@@ -1,6 +1,3 @@
-//! The Map, Book, Slideshow and Print menu items that used to be "Coming soon": toggles show their
-//! state, locking the map markers drops a pin drag, Book's page navigation stops at the ends.
-
 use serde_json::json;
 
 use crate::menubar::checked;
@@ -12,8 +9,6 @@ fn app() -> LccApp {
     LccApp::new(session, Services { png: None, ..Default::default() })
 }
 
-/// Toggles show their state in the menu; locking the markers drops a pin drag under way; Book's
-/// page navigation stops at both ends.
 #[test]
 fn toggles_show_their_state_and_book_navigation_stops_at_the_ends() {
     let mut a = app();
@@ -23,7 +18,7 @@ fn toggles_show_their_state_and_book_navigation_stops_at_the_ends() {
     a.run("map.toggleSavedLocations", json!({})).unwrap();
     assert_eq!(checked(&a, "map.toggleLockMarkers"), Some(true));
     assert_eq!(checked(&a, "map.toggleSavedLocations"), Some(false));
-    // locking drops a pin drag already under way
+
     a.map.dragging_pin = Some(vec![1]);
     a.run("map.toggleLockMarkers", json!({})).unwrap();
     assert!(a.map.dragging_pin.is_none());

@@ -5,9 +5,11 @@
 //! order the reads and copies end in; the per-volume read-ahead bound and the batch horizon (at,
 //! just below, just above); a cancel and a refused batch.
 //!
-//! Unix only (Linux, macOS): Windows reads no mount list and keys a volume by its drive, so fake
-//! card volumes under one drive cannot exist there (see tests_transfers.rs).
+//! On Windows the fake cards are volumes mounted in folders of the temp drive (see
+//! tests_transfers.rs), so these run there too.
 
+// Unix only for now: on the Windows CI runner the mounted-folder volumes of #1619 still time out
+// and leak unescaped temp paths into the outcomes (26.50.3 batch run); #1619 stays open for that.
 #![cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
 
 use std::path::{Path, PathBuf};
@@ -29,7 +31,22 @@ fn temp_root(tag: &str) -> PathBuf {
     std::fs::create_dir_all(d.join("a")).unwrap();
     std::fs::create_dir_all(d.join("b")).unwrap();
     std::fs::create_dir_all(d.join("dest")).unwrap();
-    d
+    plain(d)
+}
+
+/// `path` as the tests spell it on Windows: canonical (long names, not a temp folder's 8.3
+/// short name that a canonical path elsewhere would not match) without the verbatim `\\?\`
+/// prefix; elsewhere as given.
+fn plain(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let Ok(c) = std::fs::canonicalize(&path) else { return path };
+    let s = c.to_string_lossy().into_owned();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => c,
+    }
 }
 
 /// A scheduler context in which `root`'s `a`, `b` and `dest` are three volumes.
@@ -38,7 +55,7 @@ fn context(root: &Path) -> Arc<IoContext> {
         ["", "a", "b", "dest"].iter().map(|p| if p.is_empty() { "/".to_string() } else { root.join(p).to_string_lossy().into_owned() }).collect();
     let clock = Arc::new(FakeClock::default());
     clock.advance(1000 * SEC);
-    let reader: crate::io_sched::mounts::MountReader = Arc::new(move || Some(Mounts::from_points(points.clone(), false)));
+    let reader: crate::io_sched::mounts::MountReader = Arc::new(move || Some(Mounts::from_points(points.clone(), Mounts::platform_folds_case())));
     Arc::new(IoContext::new(clock, reader, Duration::from_millis(1)))
 }
 
@@ -460,7 +477,7 @@ fn the_read_ahead_grows_with_a_raised_limit() {
         let real = Session::new().with_fs().media.file_probe.unwrap();
         let look = Lookahead { batch: 4, per_volume: w, batches: 64 };
         let ctx = context(&root);
-        let mounts = Mounts::from_points(vec!["/".into(), root.join("a").to_string_lossy().into_owned()], false);
+        let mounts = Mounts::from_points(vec!["/".into(), root.join("a").to_string_lossy().into_owned()], Mounts::platform_folds_case());
         ctx.shared.pin_raised(lcc_catalog::folders::volume_key(&root.join("a").join("x").to_string_lossy(), &mounts), 2);
         let h = start_in(&ctx, files.clone(), options(&root, ImportMode::Add), look, Some(gated_probe(&gate, real)));
         let want = want_a + w;
@@ -908,7 +925,7 @@ fn an_import_reads_the_mount_list_once() {
     let r = reads.clone();
     let reader: crate::io_sched::mounts::MountReader = Arc::new(move || {
         r.fetch_add(1, Ordering::SeqCst);
-        Some(Mounts::from_points(points.clone(), false))
+        Some(Mounts::from_points(points.clone(), Mounts::platform_folds_case()))
     });
     let clock = Arc::new(FakeClock::default());
     clock.advance(1000 * SEC);

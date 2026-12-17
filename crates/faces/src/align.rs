@@ -1,17 +1,8 @@
-//! Cutting a face out of a photo the way recognition models expect it.
-//!
-//! With the five landmarks the detector finds (eyes, nose tip, mouth corners), the face is turned and scaled
-//! (a similarity transform, found by least squares) so those points land on the standard 112 × 112
-//! ArcFace template. Without landmarks (a box from an XMP sidecar) a padded square around the box is used
-//! instead. Both warp with supersampling, so shrinking a large face does not alias.
-//!
-//! Pure geometry on 8-bit RGB: no image types, no panics (every access is checked).
+//! Face alignment to the 112x112 ArcFace template (least-squares similarity transform) or padded box crop, with supersampled bilinear warp.
 
-/// The five template points of a 112 × 112 aligned face, image-left eye first: eye, eye, nose tip, mouth
-/// corner, mouth corner. (The standard ArcFace template.)
+/// 112x112 ArcFace template: image-left eye, right eye, nose tip, left mouth, right mouth.
 pub const TEMPLATE_112: [(f32, f32); 5] = [(38.2946, 51.6963), (73.5318, 51.5014), (56.0252, 71.7366), (41.5493, 92.3655), (70.7299, 92.2041)];
 
-/// A borrowed 8-bit RGB picture.
 #[derive(Clone, Copy)]
 pub struct Rgb<'a> {
     pub data: &'a [u8],
@@ -24,7 +15,6 @@ impl Rgb<'_> {
         self.width > 0 && self.height > 0 && self.width.checked_mul(self.height).and_then(|n| n.checked_mul(3)) == Some(self.data.len())
     }
 
-    /// The pixel at integer coordinates, clamped to the picture.
     fn at(&self, x: isize, y: isize) -> [f32; 3] {
         let (x, y) = (x.clamp(0, self.width as isize - 1) as usize, y.clamp(0, self.height as isize - 1) as usize);
         let i = (y * self.width + x) * 3;
@@ -34,7 +24,6 @@ impl Rgb<'_> {
         }
     }
 
-    /// Bilinear sample at a fractional position (pixel centres at integers).
     fn sample(&self, x: f32, y: f32) -> [f32; 3] {
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
@@ -62,7 +51,6 @@ impl Similarity {
         self.a.0.hypot(self.a.1)
     }
 
-    /// Where an output position `q` comes from in the source.
     fn invert(&self, q: (f32, f32)) -> Option<(f32, f32)> {
         let n = self.a.0 * self.a.0 + self.a.1 * self.a.1;
         if !(n.is_finite() && n > 1e-12) {
@@ -73,8 +61,7 @@ impl Similarity {
     }
 }
 
-/// The least-squares similarity transform taking `from[i]` to `to[i]` (no reflection). `None` when the points
-/// do not determine one (all the same point, or non-finite).
+/// Least-squares similarity transform `from[i]` -> `to[i]` (no reflection).
 pub fn fit_similarity(from: &[(f32, f32)], to: &[(f32, f32)]) -> Option<Similarity> {
     if from.len() != to.len() || from.len() < 2 {
         return None;
@@ -98,8 +85,6 @@ pub fn fit_similarity(from: &[(f32, f32)], to: &[(f32, f32)]) -> Option<Similari
     (a.0.is_finite() && a.1.is_finite() && t.0.is_finite() && t.1.is_finite()).then_some(Similarity { a, t })
 }
 
-/// Fill an `out_w` × `out_h` picture by taking, for each output pixel, the source under it, averaging
-/// enough sub-samples that shrinking does not alias.
 fn warp(img: &Rgb, m: &Similarity, out_w: usize, out_h: usize) -> Option<Vec<u8>> {
     if !img.valid() || out_w == 0 || out_h == 0 || out_w > 4096 || out_h > 4096 {
         return None;
@@ -130,8 +115,7 @@ fn warp(img: &Rgb, m: &Similarity, out_w: usize, out_h: usize) -> Option<Vec<u8>
     Some(out)
 }
 
-/// The face aligned to the ArcFace template, `out_w` × `out_h` (the template is for 112 × 112 and is scaled for
-/// other sizes). `landmarks` are in pixels of `img`. `None` when the landmarks cannot define a transform.
+/// Aligns face to scaled 112x112 ArcFace template; `landmarks` in `img` pixels.
 pub fn align_to_template(img: &Rgb, landmarks: &[(f32, f32); 5], out_w: usize, out_h: usize) -> Option<Vec<u8>> {
     let (sx, sy) = (out_w as f32 / 112.0, out_h as f32 / 112.0);
     let template: Vec<(f32, f32)> = TEMPLATE_112.iter().map(|(x, y)| (x * sx, y * sy)).collect();
@@ -144,8 +128,7 @@ pub fn align_to_template(img: &Rgb, landmarks: &[(f32, f32); 5], out_w: usize, o
     warp(img, &m, out_w, out_h)
 }
 
-/// An 8-bit RGB picture `width` pixels wide, mirrored left to right. A picture whose bytes are not whole rows of
-/// `width` pixels comes back unchanged (whoever reads it next says what is wrong with it).
+/// Mirrors 8-bit RGB horizontally; returns input unchanged if `rgb.len()` is not a multiple of `width * 3`.
 pub fn mirror(rgb: &[u8], width: usize) -> Vec<u8> {
     let row = width.saturating_mul(3);
     if row == 0 || !rgb.len().is_multiple_of(row) {
@@ -154,7 +137,7 @@ pub fn mirror(rgb: &[u8], width: usize) -> Vec<u8> {
     rgb.chunks_exact(row).flat_map(|r| r.as_chunks::<3>().0.iter().rev().flatten().copied()).collect()
 }
 
-/// A square around a face box (pixels of `img`), `pad` times its larger side, as `out_w` × `out_h`.
+/// Crops padded square (`pad * max_side`) around face box to `out_w` x `out_h`.
 pub fn crop_box(img: &Rgb, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32, out_w: usize, out_h: usize) -> Option<Vec<u8>> {
     if ![x0, y0, x1, y1, pad].iter().all(|v| v.is_finite()) {
         return None;

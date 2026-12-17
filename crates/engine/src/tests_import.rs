@@ -281,13 +281,13 @@ fn local_twin_import_matches_the_library_photo_before_promoting() {
     let r = s.execute("library.import", &json!({"paths": [twin]})).unwrap();
     assert_eq!(ids(&r, "imported"), 0);
     assert_eq!(r["duplicates"][0]["existing"], id);
+    // the library photo in Recently Deleted, its file still where it was: the twin is a file of
+    // its own (issue #2016), so it joins as itself and the trashed photo stays there
     s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
     let r = s.execute("library.import", &json!({"paths": [twin], "onDeleted": "skip"})).unwrap();
-    assert_eq!(ids(&r, "imported"), 0, "skip must not promote the local twin: {r}");
-    assert_eq!(r["duplicates"][0]["existingDeleted"], true);
-    let r = s.execute("library.import", &json!({"paths": [twin]})).unwrap();
-    assert_eq!(r["restored"], json!([id]));
-    assert!(s.catalog.photo(local).unwrap().local);
+    assert_eq!(r["imported"], json!([local.0]), "{r}");
+    assert!(!s.catalog.photo(local).unwrap().local);
+    assert!(s.catalog.photo(PhotoId(id)).unwrap().deleted);
     assert_eq!(s.catalog.photo(PhotoId(id)).unwrap().rating, 5);
     let _ = std::fs::remove_dir_all(src);
 }
@@ -2745,6 +2745,28 @@ fn fresh_import_of_two_trashed_photos_in_one_album_and_stack_works() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A library's `<name>.<catalog_ext>` entry file, given at launch or dropped, names its library: it is opened, never
+/// imported as a photo. A file with that extension that is not there, or any other file, is not a library.
+#[test]
+fn a_catalog_entry_file_names_its_library() {
+    use crate::import::{LaunchPath, is_catalog_entry, launch_path, library_dir_of};
+    let dir = std::env::temp_dir().join(format!("lc-launch-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lib = dir.join("Trip LC");
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.close_library().unwrap();
+    let entry = lcc_catalog::library::find_entry(&lib).expect("entry file");
+    let given = entry.to_string_lossy().to_string();
+    assert!(is_catalog_entry(&given));
+    assert!(is_catalog_entry(&format!("{}/Old.{}", dir.display(), lcc_brand::catalog_exts().last().unwrap())), "legacy extensions too");
+    assert!(!is_catalog_entry("a.jpg") && !is_catalog_entry("catalog.snap") && !is_catalog_entry("chromacat"));
+    assert_eq!(library_dir_of(&entry), Some(lib.clone()));
+    assert_eq!(launch_path(&given, None, None, |_| None), Some(LaunchPath::Library(lib.to_string_lossy().to_string())));
+    assert_eq!(library_dir_of(&dir.join(format!("Gone.{}", lcc_brand::CATALOG_EXT))), None, "no such file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #374: launch arguments never turn into a walk of a whole drive or home folder. An empty
 /// argument is ignored; `.`, `..` and (on Windows) `/` are resolved against the working folder a
 /// launcher picked, which is often a drive root; a root is replaced by its memory card's DCIM
@@ -3022,7 +3044,6 @@ fn smart_look_refresh_for(format: &str) {
     assert_eq!((r["refreshed"].as_u64(), calls.load(Ordering::SeqCst)), (Some(0), 1), "{r}");
     assert!(std::fs::read(&file).unwrap() == rebuilt);
 
-    // Build Smart Previews refreshes a stale one the same way
     edit_smart_header(&file, |h| h["look_version"] = json!(0));
     s.media.file_loader = Some(plain);
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
@@ -3177,6 +3198,7 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
         assert!(!crate::smart::look_checked(&dir), "no marker");
         let cur = crate::camera_preview::LOOK_VERSION;
         let enc = crate::smart::ENCODE_VERSION;
+        let linear = crate::linear_dng::VERSION;
         for (text, checked) in [
             (String::new(), false),
             ("banana".into(), false),
@@ -3188,8 +3210,12 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
             (format!("{cur}\n"), false),
             (format!("{cur} {}\n", enc.saturating_sub(1)), false),
             (format!("{cur} banana\n"), false),
-            (format!("{cur} {enc}\n"), true),
-            (format!(" {} {}\n", cur + 1, enc + 1), true),
+            // Written before linear DNGs were checked, or damaged there: scanned once more too.
+            (format!("{cur} {enc}\n"), false),
+            (format!("{cur} {enc} {}\n", linear - 1), false),
+            (format!("{cur} {enc} banana\n"), false),
+            (format!("{cur} {enc} {linear}\n"), true),
+            (format!(" {} {} {}\n", cur + 1, enc + 1, linear + 1), true),
         ] {
             std::fs::write(dir.join("look-version"), &text).unwrap();
             assert_eq!(crate::smart::look_checked(&dir), checked, "{text:?}");
@@ -4649,4 +4675,66 @@ fn reload_relinked_virtual_copy(from_copy: bool) {
         assert_eq!(s.catalog.photo(old.id).unwrap(), old, "reload remains one undo step");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `library.import` with a rename template numbers from `renameStart` and reports the number the next file
+/// would get (`renameNext`): the highest number it gave out, plus one. A file skipped as a duplicate takes none.
+#[test]
+fn import_reports_the_next_rename_number_after_the_ones_it_gave_out() {
+    let base = temp_dir("rename-next");
+    let (src, dest, lib) = (base.join("source"), base.join("destination"), base.join("library"));
+    let (known, dup, a, b) = (src.join("known.png"), src.join("dup.png"), src.join("a.png"), src.join("b.png"));
+    write_png(&known, 1);
+    write_png(&dup, 1); // the same picture as `known`, which the library has
+    write_png(&a, 2);
+    write_png(&b, 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [known.to_string_lossy()], "mode": "add"})).unwrap();
+
+    let r = s
+        .execute(
+            "library.import",
+            &json!({
+                "paths": [a.to_string_lossy(), dup.to_string_lossy(), b.to_string_lossy()], "mode": "copy",
+                "destination": dest.to_string_lossy(), "organize": "flat", "rename": "Shot-{seq:3}", "renameStart": 7
+            }),
+        )
+        .unwrap();
+    assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (2, 1), "{r}");
+    let mut names: Vec<String> = std::fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["Shot-007.png", "Shot-008.png"], "the duplicate took no number");
+    assert_eq!(r["renameNext"], 9, "{r}");
+
+    // nothing renamed: no number to report (added in place, or no template)
+    let c = src.join("c.png");
+    write_png(&c, 4);
+    let r =
+        s.execute("library.import", &json!({"paths": [c.to_string_lossy()], "mode": "add", "rename": "Ignored-{seq}", "renameStart": 5})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+    let d = src.join("d.png");
+    write_png(&d, 5);
+    let r = s
+        .execute(
+            "library.import",
+            &json!({"paths": [d.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat"}),
+        )
+        .unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+
+    // an import where every file fails before it is named: no number either
+    let broken = src.join("broken.png");
+    std::fs::write(&broken, b"not a picture").unwrap();
+    let r = s
+        .execute(
+            "library.import",
+            &json!({"paths": [broken.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "rename": "Z-{seq}", "renameStart": 50}),
+        )
+        .unwrap();
+    assert_eq!(ids(&r, "imported"), 0, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(base);
 }

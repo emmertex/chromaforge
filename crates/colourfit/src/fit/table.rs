@@ -1,15 +1,13 @@
-//! Hue/saturation tables (DNG `HueSatMap` / `LookTable`, ProPhoto HSV) fitted by kernel regression with a smoothness
-//! term: each sample's needed correction is splatted at its table input, then the grid is solved by Gauss–Seidel.
+//! DNG `HueSatMap`/`LookTable` (ProPhoto HSV) fitted via kernel regression + Laplacian smoothness (Gauss–Seidel).
 use lcc_raw::profile::HsvTable;
 
 pub const HUES: usize = 90;
 pub const SATS: usize = 30;
-/// A cell's correction counts fully once the cells within [`SUPPORT_REACH`] steps (hue and saturation) hold clearly
-/// more than [`SUPPORT_SHARE`] of all the sample weight, and fades towards none as that goes to 0.
+/// Full weight when [`SUPPORT_REACH`] neighbours hold > [`SUPPORT_SHARE`] of total weight; fades to 0 otherwise.
 const SUPPORT_REACH: usize = 2;
 const SUPPORT_SHARE: f64 = 0.002;
 
-/// HSV of a linear RGB colour as the DNG tables read it (hue in degrees).
+/// Linear RGB -> DNG HSV (hue in degrees).
 pub fn hsv(c: [f32; 3]) -> Option<(f64, f64, f64)> {
     let max = c[0].max(c[1]).max(c[2]);
     if !(max.is_finite() && max > 1e-6) {
@@ -37,7 +35,7 @@ fn wrap180(d: f64) -> f64 {
     (d + 180.0).rem_euclid(360.0) - 180.0
 }
 
-/// Accumulated corrections (hue shift °, ln saturation ratio, ln value ratio) on the table grid.
+/// Accumulated corrections (hue °, ln sat ratio, ln val ratio) on table grid.
 #[derive(Clone, Debug)]
 pub struct Splat {
     w: Vec<f64>,
@@ -51,8 +49,7 @@ impl Default for Splat {
 }
 
 impl Splat {
-    /// Add one sample: the table input `input`, the colour the table currently gives `out` and the wanted one
-    /// `target` (all linear ProPhoto), with weight `weight`.
+    /// Splat sample (`input`, current `out`, `target` in linear ProPhoto) with `weight`.
     pub fn add(&mut self, input: [f32; 3], out: [f32; 3], target: [f32; 3], weight: f64) {
         let (Some((hi, si, _)), Some((ho, so, vo)), Some((ht, st, vt))) = (hsv(input), hsv(out), hsv(target)) else {
             return;
@@ -60,7 +57,7 @@ impl Splat {
         if weight.is_nan() || weight <= 0.0 || so < 0.02 || st < 0.0 {
             return;
         }
-        // hue is meaningless for near-neutral colours: they correct value only, a little saturation
+        // Near-neutral: hue is undefined; correct value only.
         let hue_weight = ((so.min(st) - 0.02) / 0.08).clamp(0.0, 1.0);
         let corr = [wrap180(ht - ho) * hue_weight, (st.max(1e-4) / so).ln().clamp(-1.0, 1.0), (vt / vo).ln().clamp(-1.0, 1.0)];
         let hf = hi / 360.0 * HUES as f64;
@@ -87,8 +84,7 @@ impl Splat {
         self.w.iter().sum()
     }
 
-    /// The smooth correction grid: data term, Laplacian smoothness (`smooth` × mean cell weight) and a weak pull
-    /// to no correction where there is no data.
+    /// Solve smooth correction grid (data + Laplacian `smooth` × mean weight + weak zero prior).
     pub fn solve(&self, smooth: f64) -> Vec<[f64; 3]> {
         let n = HUES * SATS;
         let total = self.total();
@@ -122,9 +118,7 @@ impl Splat {
                 }
             }
         }
-        // Where hardly any sample lies nearby, smoothing alone carries a few odd samples' correction across a whole
-        // empty region, and each closed-loop round adds to it (a 5-photo Lumix G9 fit turned saturated blues and
-        // purples by up to 117° from 0.05 % of the sample weight). Fade each cell's correction by the data around it.
+        // Fade sparse cells by local support so smoothing doesn't extrapolate stray samples into empty regions.
         let w0 = SUPPORT_SHARE * total;
         for (k, p) in x.iter_mut().enumerate() {
             let (h, s) = (k / SATS, k % SATS);
@@ -146,7 +140,7 @@ impl Splat {
     }
 }
 
-/// `table` with `corr` composed on top (hue shifts add, scales multiply), clamped to the format's bounds.
+/// Compose `corr` onto `table` (hue adds, scales multiply), clamped to format bounds.
 pub fn compose(table: &HsvTable, corr: &[[f64; 3]], shrink: f64) -> HsvTable {
     let mut t = table.clone();
     for (e, c) in t.data.iter_mut().zip(corr) {

@@ -1,10 +1,5 @@
-//! A streaming probe of an ONNX file: the graph's inputs and outputs (name, element type, shape), without
-//! running or even fully loading the model.
-//!
-//! ONNX is protobuf. We read only the few fields we need (the producer, the opset, and the graph's input,
-//! output and initializer names) and seek past everything else, so a 260 MB model costs a few kilobytes and
-//! a few milliseconds. The file is hostile input: every length is checked against its parent message and
-//! the file size, the number of fields read is capped, strings are bounded, and nothing indexes or unwraps.
+//! Streaming ONNX protobuf probe: extracts producer, opset, and graph input/output shapes without loading weights.
+//! Hostile-input safe: bounded fields/strings, checked lengths against parent message and file size.
 
 use std::collections::HashSet;
 use std::io::{self, Read, Seek, SeekFrom};

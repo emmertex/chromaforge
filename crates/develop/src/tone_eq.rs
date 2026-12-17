@@ -1,20 +1,14 @@
-//! Tone Equalizer settings (beyond Lightroom): exposure per luminance band, from 8 EV below middle grey
-//! up to middle grey's own band (0 EV), applied through a smoothed luminance mask so detail inside a
-//! band keeps its local contrast. The pipeline side is `lcc_pipeline::tone_eq`.
-//!
-//! The model (nine bands one EV apart, a Gaussian radial-basis curve through them, a guided-filter mask)
-//! is translated from darktable's `src/iop/toneequal.c` (GPL-3.0-or-later, Aurélien Pierre and the
-//! darktable developers); the parameter names and ranges here are our own.
+//! Tone Equalizer (beyond Lightroom): exposure per luminance band, 8 EV below middle grey to 0 EV,
+//! via a smoothed luminance mask so detail keeps local contrast. Translated from darktable's
+//! `src/iop/toneequal.c` (GPL-3.0-or-later, Aurélien Pierre and the darktable developers); names ours.
 
 use serde::{Deserialize, Serialize};
 
 use crate::clamp_finite;
-
-/// Number of luminance bands.
 pub const BANDS: usize = 9;
-/// The darkest band's centre, in EV relative to middle grey; the others follow one EV apart up to 0.
+/// Darkest band centre, EV relative to middle grey; the rest follow one EV apart up to 0.
 pub const FIRST_BAND_EV: f64 = -8.0;
-/// Largest exposure change one band can ask for, in EV.
+/// Per-band exposure cap, EV.
 pub const MAX_BAND_EV: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,15 +23,15 @@ pub struct ToneEq {
     pub ev3: f64,
     pub ev2: f64,
     pub ev1: f64,
-    /// Exposure change of middle grey's band.
+    /// Middle grey's band.
     pub ev0: f64,
-    /// −1..+1: how smoothly the curve passes from one band to the next (0: darktable's default).
+    /// −1..+1: curve smoothness between bands (0: darktable's default).
     pub smoothing: f64,
-    /// 0..100: how much the mask is smoothed (detail preserved inside a band); 0 is a plain per-pixel curve.
+    /// 0..100: mask smoothing (detail preserved inside a band); 0 is a plain per-pixel curve.
     pub detail: f64,
-    /// 0..100: the smoothing's size, relative to the image's long edge (100: a tenth of it).
+    /// 0..100: smoothing size relative to the image's long edge (100: a tenth).
     pub size: f64,
-    /// 0..100: how closely the mask follows edges (higher keeps the change from bleeding across them).
+    /// 0..100: edge adherence (higher keeps the change from bleeding across edges).
     pub edges: f64,
 }
 
@@ -66,18 +60,17 @@ impl ToneEq {
         *self == ToneEq::default()
     }
 
-    /// The band exposures, darkest first (each in −2..+2; anything else, NaN included, is brought into range).
+    /// Band exposures, darkest first; each clamped to −2..+2, NaN and non-finite as 0.
     pub fn bands(&self) -> [f64; BANDS] {
         [self.ev8, self.ev7, self.ev6, self.ev5, self.ev4, self.ev3, self.ev2, self.ev1, self.ev0]
             .map(|v| clamp_finite(v, -MAX_BAND_EV, MAX_BAND_EV, 0.0))
     }
 
-    /// Whether it changes the picture: some band is not at 0.
     pub fn active(&self) -> bool {
         self.bands().iter().any(|v| *v != 0.0)
     }
 
-    /// Brought into range: every value finite and within its control's range, `-0` as `0`.
+    /// In range: every value finite and within its control's range, `-0` as `0`.
     pub fn sanitized(&self) -> ToneEq {
         let d = ToneEq::default();
         let f = |v: f64, lo: f64, hi: f64, def: f64| clamp_finite(v, lo, hi, def);

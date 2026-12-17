@@ -1,11 +1,19 @@
-//! The crop tool's aspect-ratio list (issue #1854): the built-in ratios, which of them the user
-//! hid, and the ratios the user saved under a name (as many as they like, in their own order),
-//! kept with the library preferences. Picking one is `crop.aspect` with its value.
+//! The crop tool's aspect-ratio list (issue #1854): built-in ratios, which the user hid, and ratios the user saved
+//! under a name (any number, own order), kept with library prefs. Picking one is `crop.aspect` with its value.
+//!
+//! Names follow the rules every named list shares ([`super::name_key`]: `É` is `é`; [`super::name_fault`]: trimmed, not
+//! empty, no control characters, at most [`MAX_NAME_CHARS`]); built-in keys are compared exactly: a key is the value
+//! `crop.aspect` takes, which only knows the lower-case `4x5`. What a hand-edited or newer prefs.json holds that this
+//! build can't keep is not lost silently: [`CropAspects::sanitize`] hands back every entry it leaves out, with the
+//! reason.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, cmd, str_param};
+use super::{
+    CommandSpec, MAX_USER_LIST_ENTRIES, NameFault, always, bad, cmd, index_req, name_fault, name_key, name_param, same_name, save_prefs_or_restore,
+    str_param,
+};
 use crate::{Result, Session};
 
 /// The built-in ratios of the aspect menu, in menu order: (label, `crop.aspect` value).
@@ -22,11 +30,18 @@ pub const BUILTIN_ASPECTS: [(&str, &str); 10] = [
     ("16 × 10", "16x10"),
 ];
 
+/// The built-in keys the menu always shows (never hidden).
+pub const ALWAYS_SHOWN: [&str; 2] = ["free", "original"];
+
 /// The longest name a saved ratio may have, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
 
-/// A ratio the user saved under a name (`[width, height]`): it passes [`valid_ratio`], as `crop.saveAspect` and
-/// [`CropAspects::sanitized`] check (finite, positive, 1:20 to 20:1, neither side rounding to zero hundredths).
+/// The most ratios a user may save (the cap every named list shares, [`MAX_USER_LIST_ENTRIES`]).
+pub const MAX_CUSTOM_ASPECTS: usize = MAX_USER_LIST_ENTRIES;
+
+/// A ratio the user saved under a name (`[width, height]`): passes [`valid_ratio`], as `crop.saveAspect` and
+/// [`CropAspects::sanitize`] check (finite, positive, 1:20 to 20:1, neither side rounding to zero hundredths).
+/// `crop.saveAspect` stores the pair as `crop.aspect` applies it (rounded to hundredths: `4.004:5` is `4:5`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomAspect {
@@ -34,48 +49,163 @@ pub struct CustomAspect {
     pub aspect: [f64; 2],
 }
 
-/// The user's part of the aspect menu: saved ratios in menu order, hidden built-in keys.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CropAspects {
-    #[serde(deserialize_with = "each_that_reads")]
-    pub custom: Vec<CustomAspect>,
-    #[serde(deserialize_with = "each_that_reads")]
-    pub hidden: Vec<String>,
+/// Why an entry of prefs.json is not in the aspect menu. Closed list: callers branch on it; [`DropReason::describe`]
+/// is for a log line or warning naming the entry (not a localized UI string).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    /// `cropAspects` itself is not an object.
+    NotAnObject,
+    /// `custom` / `hidden` is not a list (the whole value is dropped).
+    NotAList,
+    /// An entry that is not a `{name, aspect: [w, h]}` / a text.
+    NotReadable,
+    EmptyName,
+    NameTooLong,
+    NameHasControlCharacters,
+    /// The name of a built-in ratio (its label or key).
+    BuiltinName,
+    /// A ratio `crop.aspect` would refuse.
+    InvalidRatio,
+    /// A name already taken (ignoring case); the first one stays.
+    DuplicateName,
+    /// Past [`MAX_CUSTOM_ASPECTS`].
+    TooMany,
+    /// A key that is no built-in ratio, or Free / Original.
+    NotHideable,
+    DuplicateKey,
 }
 
-/// A list read entry by entry: one that doesn't read (a hand-edited prefs.json, a ratio that isn't two numbers) is
-/// left out instead of failing the whole file, which holds the other presets too. Not a list at all reads as empty.
-fn each_that_reads<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    let v = <Value as serde::Deserialize>::deserialize(d)?;
-    Ok(match v {
-        Value::Array(items) => items.into_iter().filter_map(|i| serde_json::from_value(i).ok()).collect(),
-        _ => Vec::new(),
-    })
+impl DropReason {
+    pub fn describe(self) -> &'static str {
+        match self {
+            DropReason::NotAnObject => "not an object",
+            DropReason::NotAList => "not a list",
+            DropReason::NotReadable => "not a readable entry",
+            DropReason::EmptyName => "empty name",
+            DropReason::NameTooLong => "name too long",
+            DropReason::NameHasControlCharacters => "name with control characters",
+            DropReason::BuiltinName => "name of a built-in ratio",
+            DropReason::InvalidRatio => "ratio crop.aspect would refuse",
+            DropReason::DuplicateName => "name already used",
+            DropReason::TooMany => "more saved ratios than allowed",
+            DropReason::NotHideable => "not a built-in ratio that can be hidden",
+            DropReason::DuplicateKey => "listed twice",
+        }
+    }
+}
+
+/// An entry of prefs.json's `cropAspects` that is not kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedAspect {
+    /// `cropAspects`, `custom` or `hidden`.
+    pub list: &'static str,
+    /// The entry's name or key, or its JSON abbreviated to 80 characters.
+    pub what: String,
+    pub reason: DropReason,
+}
+
+/// The user's part of the aspect menu: saved ratios in menu order, hidden built-in keys.
+///
+/// Read leniently ([`CropAspects::from_value`]): an unreadable entry, a non-list, even a non-object `cropAspects` never
+/// fails the whole prefs.json (which holds every other preference too); each is set aside in `unread` for
+/// [`CropAspects::sanitize`] to report.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CropAspects {
+    pub custom: Vec<CustomAspect>,
+    pub hidden: Vec<String>,
+    /// What prefs.json held that didn't read (never written back; see [`CropAspects::sanitize`]).
+    #[serde(skip)]
+    pub unread: Vec<DroppedAspect>,
+}
+
+fn brief(v: &Value) -> String {
+    v.to_string().chars().take(80).collect()
+}
+
+impl<'de> Deserialize<'de> for CropAspects {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(CropAspects::from_value(&<Value as Deserialize>::deserialize(d)?))
+    }
 }
 
 impl CropAspects {
-    /// Only what the commands would have accepted: a hand-edited prefs.json can't add a ratio
-    /// `crop.aspect` refuses, an empty, built-in or duplicate name, or hide Free / Original.
-    pub fn sanitized(self) -> CropAspects {
+    /// Read `cropAspects` as prefs.json holds it: entries that read are kept, the others (and a wrong-typed value) are
+    /// listed in `unread`. Absent / null is an empty menu.
+    pub fn from_value(v: &Value) -> CropAspects {
+        let mut out = CropAspects::default();
+        let o = match v {
+            Value::Null => return out,
+            Value::Object(o) => o,
+            other => {
+                out.unread.push(DroppedAspect { list: "cropAspects", what: brief(other), reason: DropReason::NotAnObject });
+                return out;
+            }
+        };
+        match o.get("custom") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for i in items {
+                    match serde_json::from_value::<CustomAspect>(i.clone()) {
+                        Ok(a) => out.custom.push(a),
+                        Err(_) => out.unread.push(DroppedAspect { list: "custom", what: brief(i), reason: DropReason::NotReadable }),
+                    }
+                }
+            }
+            Some(other) => out.unread.push(DroppedAspect { list: "custom", what: brief(other), reason: DropReason::NotAList }),
+        }
+        match o.get("hidden") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for i in items {
+                    match i.as_str() {
+                        Some(k) => out.hidden.push(k.to_string()),
+                        None => out.unread.push(DroppedAspect { list: "hidden", what: brief(i), reason: DropReason::NotReadable }),
+                    }
+                }
+            }
+            Some(other) => out.unread.push(DroppedAspect { list: "hidden", what: brief(other), reason: DropReason::NotAList }),
+        }
+        out
+    }
+
+    /// Only what the commands would have accepted: a hand-edited prefs.json can't add a ratio `crop.aspect` refuses,
+    /// an empty, built-in or duplicate name, or hide Free / Original. Returns what was left out, with reasons
+    /// (unreadable ones included): the next prefs.json save writes the list without them, so the caller should say so
+    /// (a library warning) rather than let them go silently.
+    pub fn sanitize(mut self) -> (CropAspects, Vec<DroppedAspect>) {
+        let mut dropped = std::mem::take(&mut self.unread);
         let mut custom: Vec<CustomAspect> = Vec::new();
         for a in self.custom {
             let name = a.name.trim();
-            if check_name(name).is_ok() && valid_ratio(a.aspect[0], a.aspect[1]) && !custom.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
-                custom.push(CustomAspect { name: name.to_string(), aspect: a.aspect });
+            let key = name_key(name);
+            // the ratio as `crop.aspect` stores it (rounded to hundredths): what the commands could have saved
+            let verdict = check_name(name)
+                .and_then(|()| check_ratio("crop.aspect", a.aspect[0], a.aspect[1]).map_err(|_| DropReason::InvalidRatio))
+                .and_then(|aspect| {
+                    if custom.iter().any(|c| name_key(&c.name) == key) {
+                        Err(DropReason::DuplicateName)
+                    } else if custom.len() >= MAX_CUSTOM_ASPECTS {
+                        Err(DropReason::TooMany)
+                    } else {
+                        Ok(aspect)
+                    }
+                });
+            match verdict {
+                Ok(aspect) => custom.push(CustomAspect { name: name.to_string(), aspect }),
+                Err(reason) => dropped.push(DroppedAspect { list: "custom", what: a.name, reason }),
             }
         }
         let mut hidden: Vec<String> = Vec::new();
         for key in self.hidden {
-            if hideable(&key) && !hidden.contains(&key) {
+            if !hideable(&key) {
+                dropped.push(DroppedAspect { list: "hidden", what: key, reason: DropReason::NotHideable });
+            } else if hidden.contains(&key) {
+                dropped.push(DroppedAspect { list: "hidden", what: key, reason: DropReason::DuplicateKey });
+            } else {
                 hidden.push(key);
             }
         }
-        CropAspects { custom, hidden }
+        (CropAspects { custom, hidden, unread: Vec::new() }, dropped)
     }
 
     pub fn is_hidden(&self, key: &str) -> bool {
@@ -83,40 +213,52 @@ impl CropAspects {
     }
 }
 
-/// A ratio `crop.aspect` takes as `[w, h]`: both positive and finite, at most 20:1 either way,
-/// and each at least 0.005 so it doesn't round to zero hundredths (what `crop.aspect` stores).
-/// The same check `crop.aspect` makes, so a ratio saved in the menu can always be applied.
+/// A ratio `crop.aspect` takes as `[w, h]`: positive, finite, at most 20:1 either way, each at least 0.005 so it
+/// doesn't round to zero hundredths (what `crop.aspect` stores). Same check as `crop.aspect`, so a saved ratio can
+/// always be applied.
 pub fn valid_ratio(w: f64, h: f64) -> bool {
-    super::develop::aspect_tuple("crop.aspect", w, h).is_ok()
+    check_ratio("crop.aspect", w, h).is_ok()
 }
 
-/// A built-in ratio the menu may leave out (every one but Free and Original).
+/// `[w, h]` as `crop.aspect` stores it (rounded to hundredths), or the error `crop.aspect` gives for `command`.
+pub fn check_ratio(command: &str, w: f64, h: f64) -> Result<[f64; 2]> {
+    let (a, b) = super::develop::aspect_tuple(command, w, h)?;
+    Ok([f64::from(a) / 100.0, f64::from(b) / 100.0])
+}
+
+/// A built-in ratio the menu may leave out (every one but Free and Original). Keys are exact: the values `crop.aspect`
+/// takes.
 fn hideable(key: &str) -> bool {
-    key != "free" && key != "original" && BUILTIN_ASPECTS.iter().any(|(_, k)| *k == key)
+    !ALWAYS_SHOWN.contains(&key) && BUILTIN_ASPECTS.iter().any(|(_, k)| *k == key)
 }
 
 fn is_builtin_name(name: &str) -> bool {
-    BUILTIN_ASPECTS.iter().any(|(label, key)| label.eq_ignore_ascii_case(name) || key.eq_ignore_ascii_case(name))
+    let key = name_key(name);
+    BUILTIN_ASPECTS.iter().any(|(label, k)| name_key(label) == key || name_key(k) == key)
 }
 
-fn check_name(name: &str) -> std::result::Result<(), String> {
-    if name.is_empty() {
-        return Err("missing `name`".into());
+/// Why `name` (trimmed) can't name a saved ratio: the shared name rules ([`name_fault`]), then a built-in's name.
+fn check_name(name: &str) -> std::result::Result<(), DropReason> {
+    match name_fault(name, MAX_NAME_CHARS) {
+        Some(NameFault::Empty) => Err(DropReason::EmptyName),
+        Some(NameFault::TooLong) => Err(DropReason::NameTooLong),
+        Some(NameFault::ControlCharacters) => Err(DropReason::NameHasControlCharacters),
+        None if is_builtin_name(name) => Err(DropReason::BuiltinName),
+        None => Ok(()),
     }
-    if name.chars().count() > MAX_NAME_CHARS {
-        return Err(format!("the name is longer than {MAX_NAME_CHARS} characters"));
-    }
-    if is_builtin_name(name) {
-        return Err(format!("`{name}` is a built-in ratio: choose another name"));
-    }
-    Ok(())
 }
 
-fn name_param(p: &Value, c: &str) -> Result<String> {
-    str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(c, "missing `name`"))
+fn name_message(reason: DropReason, name: &str) -> String {
+    match reason {
+        DropReason::EmptyName => "missing `name`".into(),
+        DropReason::NameTooLong => format!("the name is longer than {MAX_NAME_CHARS} characters"),
+        DropReason::NameHasControlCharacters => "the name can't hold control characters (a new line, a tab)".into(),
+        DropReason::BuiltinName => format!("`{name}` is a built-in ratio: choose another name"),
+        other => other.describe().into(),
+    }
 }
 
-/// `[w, h]` or `"WxH"`.
+/// `[w, h]` or `"WxH"` (`x`, `X` or `:`), as `crop.aspect` applies it: rounded to hundredths.
 fn ratio_param(p: &Value, c: &str) -> Result<[f64; 2]> {
     let (w, h) = match p.get("aspect") {
         Some(Value::Array(a)) if a.len() == 2 => match (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)) {
@@ -133,14 +275,11 @@ fn ratio_param(p: &Value, c: &str) -> Result<[f64; 2]> {
         Some(_) => return Err(bad(c, "use [w, h] or \"WxH\"")),
         None => return Err(bad(c, "missing `aspect`")),
     };
-    if !valid_ratio(w, h) {
-        return Err(bad(c, "aspect needs two positive numbers with a ratio between 1:20 and 20:1"));
-    }
-    Ok([w, h])
+    check_ratio(c, w, h)
 }
 
 fn position(s: &Session, name: &str) -> Option<usize> {
-    s.crop_aspects.custom.iter().position(|a| a.name.eq_ignore_ascii_case(name))
+    s.crop_aspects.custom.iter().position(|a| same_name(&a.name, name))
 }
 
 /// Built-ins first (each with `hidden`), then the saved ones, in menu order.
@@ -153,13 +292,10 @@ fn list(s: &Session) -> Value {
     json!({"aspects": v})
 }
 
-/// Write prefs.json after a change to the saved ratios, and the new list. When the write fails the
-/// change is undone (`before`), so the menu never shows a ratio prefs.json doesn't hold.
+/// Write prefs.json after a change to the saved ratios, and the new list. When the write fails the change is undone
+/// (`before`).
 fn persist(s: &mut Session, before: CropAspects) -> Result<Value> {
-    if let Err(e) = s.save_prefs() {
-        s.crop_aspects = before;
-        return Err(e);
-    }
+    save_prefs_or_restore(s, |s| &mut s.crop_aspects, before)?;
     Ok(list(s))
 }
 
@@ -167,11 +303,18 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "crop.saveAspect";
     let before = s.crop_aspects.clone();
     let name = name_param(p, C)?;
-    check_name(&name).map_err(|e| bad(C, e))?;
+    check_name(&name).map_err(|r| bad(C, name_message(r, &name)))?;
     let aspect = ratio_param(p, C)?;
     let entry = CustomAspect { name, aspect };
-    match position(s, &entry.name).and_then(|i| s.crop_aspects.custom.get_mut(i)) {
-        Some(a) => *a = entry,
+    match position(s, &entry.name) {
+        Some(i) => {
+            if let Some(a) = s.crop_aspects.custom.get_mut(i) {
+                *a = entry;
+            }
+        }
+        None if s.crop_aspects.custom.len() >= MAX_CUSTOM_ASPECTS => {
+            return Err(bad(C, format!("at most {MAX_CUSTOM_ASPECTS} ratios can be saved: delete one first")));
+        }
         None => s.crop_aspects.custom.push(entry),
     }
     persist(s, before)
@@ -189,14 +332,22 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     persist(s, before)
 }
 
+/// `crop.moveAspect`: `to` is the position the ratio ends up at (0 = first, saved ratios minus one = last); beyond that
+/// is an error, not a silent move to the end. Moving a ratio where it is writes nothing.
 fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "crop.moveAspect";
     let before = s.crop_aspects.clone();
     let name = name_param(p, C)?;
-    let to = p.get("to").and_then(Value::as_u64).ok_or_else(|| bad(C, "missing `to` (a position from 0)"))?;
+    let to = index_req(p, "to", C)?;
     let from = position(s, &name).ok_or_else(|| bad(C, format!("no saved ratio `{name}`")))?;
+    let last = s.crop_aspects.custom.len().saturating_sub(1);
+    if to > last {
+        return Err(bad(C, format!("`to` is {to}, but the last position is {last} ({} saved ratios)", last + 1)));
+    }
+    if to == from {
+        return Ok(list(s));
+    }
     let a = s.crop_aspects.custom.remove(from);
-    let to = usize::try_from(to).unwrap_or(usize::MAX).min(s.crop_aspects.custom.len());
     s.crop_aspects.custom.insert(to, a);
     persist(s, before)
 }
@@ -246,7 +397,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Crop Aspect Ratio",
             [],
             None,
-            "{name, to}: moves a saved ratio to position `to` (0 = first) among the saved ones",
+            "{name, to}: moves a saved ratio to position `to` (0 = first, the last saved one is the highest; beyond it is an error) among the saved ones",
             always,
             move_to
         ),

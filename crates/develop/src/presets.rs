@@ -1,16 +1,13 @@
 //! Presets and copy/paste subsets.
 //!
-//! A preset is a *partial* settings object (JSON) — only the settings it names. Applying it changes
-//! exactly the settings it names; every other setting keeps the photo's value. `amount`
-//! (0..200 %) blends each named setting from its baseline (the photo's import look when one is
-//! recorded, else its current value; [`Preset::apply_on`]) towards the preset's: sliders and point
-//! curves continuously, switches and choices by a fixed rule (the preset's at any amount above 0,
-//! with the strength of a new choice fading in; see `scale_patch`). Copy/paste/sync use the same
-//! group selection ([`SettingsGroup`]) and blend from the current settings ([`apply_partial`]).
+//! A preset is a *partial* settings JSON: applying it changes exactly the settings it names; `amount`
+//! (0..200 %) blends each named setting from its baseline (import look, else current value;
+//! [`Preset::apply_on`]) towards the preset's — numbers and curves continuously, switches and choices at
+//! any amount above 0. Copy/paste/sync use the same [`SettingsGroup`] selection and blend from the current
+//! settings ([`apply_partial`]).
 //!
-//! The rendering process ([`crate::ProcessVersion`]) is in no group: copy, paste, sync and presets
-//! made from a photo never carry it, so the photos they change keep their own. A partial that names
-//! `process` itself (Apply Settings JSON) sets it like any other field.
+//! [`crate::ProcessVersion`] belongs to no group: copy/paste/sync/presets never carry it; a partial naming
+//! `process` sets it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -18,7 +15,6 @@ use std::borrow::Cow;
 
 use crate::DevelopSettings;
 
-/// Groups shown in "Choose settings to copy" / "Create preset" (Lightroom's checklist).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SettingsGroup {
@@ -26,19 +22,15 @@ pub enum SettingsGroup {
     Treatment,
     WhiteBalance,
     Light,
-    /// Levels (beyond Lightroom): black, midtone, white and output levels per channel.
     Levels,
-    /// Tone Equalizer (beyond Lightroom): exposure per luminance band.
     ToneEq,
     ToneCurve,
     Color,
     ColorMixer,
     ColorGrading,
-    /// The colourist primaries (the Witchcraft grading mode's wheels, beyond Lightroom).
     Primaries,
     Effects,
     Vignette,
-    /// Glow, the Resolve-style bloom (beyond Lightroom).
     Glow,
     Grain,
     Detail,
@@ -51,9 +43,8 @@ pub enum SettingsGroup {
     LensBlur,
     Calibration,
     PluginFilters,
-    /// Retouch: Smooth Skin's sliders and which skin it works on, and the other retouch sections
-    /// (Teeth) with the person each is for; never the skin and parts found on the photo (each
-    /// photo's own are found for it). (Its id is still `smoothSkin`.)
+    /// Retouch sliders per section; never the skin and parts found on a photo (found per photo). Id is
+    /// still `smoothSkin`.
     SmoothSkin,
 }
 
@@ -87,13 +78,13 @@ impl SettingsGroup {
         SettingsGroup::SmoothSkin,
     ];
 
-    /// Groups a new preset includes by default: the copy defaults without White Balance (each
-    /// photo keeps its own unless the photographer ticks it; the user's decision).
+    /// New preset defaults: copy defaults without White Balance (the user's decision; each photo keeps its
+    /// own unless ticked).
     pub fn default_preset() -> Vec<SettingsGroup> {
         SettingsGroup::default_copy().into_iter().filter(|g| *g != SettingsGroup::WhiteBalance).collect()
     }
 
-    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default).
+    /// Copy defaults: all but crop, masks, spots, red eye and retouch (Lightroom excludes the first three).
     pub fn default_copy() -> Vec<SettingsGroup> {
         SettingsGroup::ALL
             .into_iter()
@@ -134,7 +125,7 @@ impl SettingsGroup {
         }
     }
 
-    /// Top-level JSON keys of `DevelopSettings` that belong to the group.
+    /// Top-level `DevelopSettings` JSON keys of the group.
     pub fn keys(self) -> &'static [&'static str] {
         match self {
             SettingsGroup::Profile => &["profile"],
@@ -167,9 +158,8 @@ impl SettingsGroup {
     }
 }
 
-/// `s` as JSON with the settings that serialization leaves out while neutral, and that a copy, a preset or a sync must
-/// still carry, written out: Brightness. A photo without Brightness then still resets the Brightness of the photo it is
-/// pasted on, and a preset blends it from the photo's own value.
+/// `s` as JSON with the neutral fields serialization omits but a copy must still carry, currently
+/// Brightness: a photo without it still resets the target's, and a preset blends from the photo's value.
 fn full_json(s: &DevelopSettings) -> Value {
     let mut full = s.to_json();
     if let Some(light) = full.get_mut("light").and_then(Value::as_object_mut) {
@@ -178,7 +168,6 @@ fn full_json(s: &DevelopSettings) -> Value {
     full
 }
 
-/// The subset of `s` covering `groups`, as a partial JSON object.
 pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     let full = full_json(s);
     let mut out = Map::new();
@@ -187,23 +176,21 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
             if let Some(v) = full.get(*k) {
                 out.insert((*k).to_string(), v.clone());
             } else if *k == "plugin_filters" {
-                // Not written while empty: an empty stack still replaces the target's on paste.
+                // An empty stack must still replace the target's on paste.
                 out.insert((*k).to_string(), Value::Array(Vec::new()));
             }
         }
-        // (neutral channels are not written either: a photo without Levels still resets the Levels it is pasted on)
+        // (neutral channels still reset the target's Levels)
         if *g == SettingsGroup::Levels {
             out.insert("levels".into(), s.levels.full_json());
         }
-        // (not written while neutral: copying it neutral still resets it where it is pasted)
         if *g == SettingsGroup::ToneEq && !out.contains_key("tone_eq") {
             out.insert("tone_eq".into(), serde_json::to_value(crate::ToneEq::default()).unwrap_or(Value::Null));
         }
-        // (not written while off: copying it off still switches it off where it is pasted)
         if *g == SettingsGroup::SmoothSkin && !out.contains_key("skin") {
             out.insert("skin".into(), serde_json::to_value(crate::SkinSmoothing::default()).unwrap_or(Value::Null));
         }
-        // (the flat-field amount isn't written at 100 %: copying it still sets it where it is pasted)
+        // (the amount isn't written at 100 %: copying it still sets the target's)
         if *g == SettingsGroup::Optics {
             with_vignetting_calibration_amount(&mut out, s);
         }
@@ -211,9 +198,9 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
             out.insert("retouch".into(), serde_json::to_value(crate::Retouch::default()).unwrap_or(Value::Null));
         }
     }
-    // a plug-in filter's measurement describes the photo it was taken on: copy / paste, sync and presets carry the
-    // entry without it, so a target reads "Not measured yet" rather than filtering with another photo's numbers
-    // (#1394). A roll measurement (`_roll`, measured on several photos together) is meant to be shared and stays.
+    // a plug-in filter's measurement describes the photo it was taken on: copy/paste, sync and presets
+    // carry the entry without it, so the target reads "Not measured yet" (#1394). A roll measurement
+    // (`_roll`) is shared and stays.
     if let Some(Value::Array(stack)) = out.get_mut("plugin_filters") {
         for e in stack.iter_mut().filter_map(Value::as_object_mut) {
             if !e.get("analysis").and_then(|a| a.get("_roll")).is_some_and(|r| !r.is_null()) {
@@ -221,8 +208,8 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
             }
         }
     }
-    // the Camera colour is left out of the settings while it is Auto; a preset or a sync of the Profile group still
-    // carries it, so that applying it turns a Colorimetric photo back to Auto
+    // the Camera colour is left out of the JSON while Auto; a preset or Profile sync still carries it,
+    // so applying it turns a Colorimetric photo back to Auto
     if let Some(Value::Object(profile)) = out.get_mut("profile") {
         profile.entry("camera_colour").or_insert_with(|| serde_json::to_value(s.profile.camera_colour).unwrap_or(Value::Null));
         profile.entry("base_curve").or_insert_with(|| Value::String(s.profile.base_curve.clone()));
@@ -230,10 +217,8 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     Value::Object(out)
 }
 
-/// One setting inside a [`SettingsGroup`] that can be ticked on its own in the New Preset, Update
-/// Preset and Copy Settings trees (Lightroom's per-setting checklist): Exposure inside Light, the
-/// Sharpening sliders inside Detail… `id` is `<group id>.<name>`; `paths` are the dot paths of the
-/// settings JSON it covers (a group's items together cover every key of the group).
+/// One setting tickable on its own in the preset/copy trees (Lightroom's checklist): `id` is
+/// `<group id>.<name>`; `paths` are the JSON dot paths it covers (a group's items cover every key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettingItem {
     pub id: &'static str,
@@ -322,7 +307,7 @@ const CROP_ITEMS: &[SettingItem] =
     &[item("crop.crop", "Crop and Straighten", &["crop"]), item("crop.orientation", "Rotation and Flip", &["orientation"])];
 
 impl SettingsGroup {
-    /// The settings that can be ticked one by one (empty: the group is one setting).
+    /// Settings tickable one by one (empty: the group is one setting).
     pub fn items(self) -> &'static [SettingItem] {
         match self {
             SettingsGroup::Light => LIGHT_ITEMS,
@@ -370,19 +355,17 @@ impl SettingsGroup {
         }
     }
 
-    /// The group with id `id`.
     pub fn from_id(id: &str) -> Option<SettingsGroup> {
         SettingsGroup::ALL.into_iter().find(|g| g.id() == id)
     }
 }
 
-/// The setting item with id `id` and its group.
 pub fn find_item(id: &str) -> Option<(SettingsGroup, &'static SettingItem)> {
     SettingsGroup::ALL.into_iter().find_map(|g| g.items().iter().find(|i| i.id == id).map(|i| (g, i)))
 }
 
-/// What to copy, save in a preset or sync: whole groups, plus single settings of groups that are only
-/// partly ticked ([`SettingItem`] ids). Remembered by the dialogs that choose it.
+/// What a copy, preset or sync carries: whole groups plus single [`SettingItem`] ids of partly ticked
+/// groups; remembered by the dialogs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SettingsPick {
@@ -392,13 +375,12 @@ pub struct SettingsPick {
 }
 
 impl SettingsPick {
-    /// Whole groups only.
     pub fn of_groups(groups: Vec<SettingsGroup>) -> SettingsPick {
         SettingsPick { groups, settings: Vec::new() }.normalized()
     }
 
-    /// A list of group and setting ids (`light`, `detail.sharpening`) as the dialogs keep them: a group
-    /// whose every setting is ticked becomes the whole group. Unknown ids are left out.
+    /// Group and setting ids as the dialogs keep them: a group with every setting ticked becomes whole;
+    /// unknown ids are dropped.
     pub fn from_ids<S: AsRef<str>>(ids: &[S]) -> SettingsPick {
         let mut pick = SettingsPick::default();
         for id in ids {
@@ -414,7 +396,7 @@ impl SettingsPick {
         pick.normalized()
     }
 
-    /// The pick as ids, one per tickable box: a group with settings lists each of them (the tree's leaves).
+    /// As ids, one per tickable box: a group with settings lists each item (the tree's leaves).
     pub fn to_ids(&self) -> Vec<String> {
         let mut out = Vec::new();
         for g in SettingsGroup::ALL {
@@ -431,8 +413,8 @@ impl SettingsPick {
         out
     }
 
-    /// Single settings of a group that is whole anyway are dropped; a group whose settings are all
-    /// there becomes whole; unknown setting ids are dropped.
+    /// Drops single settings of whole groups; a group with all settings present becomes whole; unknown ids
+    /// are dropped.
     pub fn normalized(mut self) -> SettingsPick {
         let groups = self.groups.clone();
         self.settings.retain(|s| find_item(s).is_some_and(|(g, _)| !groups.contains(&g)));
@@ -458,12 +440,10 @@ impl SettingsPick {
         self.groups.is_empty() && self.settings.is_empty()
     }
 
-    /// The pick includes all or part of `g`.
     pub fn touches(&self, g: SettingsGroup) -> bool {
         self.groups.contains(&g) || g.items().iter().any(|i| self.settings.iter().any(|s| s == i.id))
     }
 
-    /// The pick includes setting (or group) `id`.
     pub fn has(&self, id: &str) -> bool {
         if let Some(g) = SettingsGroup::from_id(id) {
             return self.groups.contains(&g);
@@ -477,7 +457,6 @@ impl SettingsPick {
         SettingsPick::from_ids(&ids)
     }
 
-    /// The part of `s` the pick covers, as a partial JSON object.
     pub fn extract(&self, s: &DevelopSettings) -> Value {
         let mut out = extract_groups(s, &self.groups);
         if self.settings.is_empty() {
@@ -490,7 +469,7 @@ impl SettingsPick {
             for path in it.paths {
                 copy_path(&full, o, path);
             }
-            // (left out of the JSON while off, as the whole group knows: copying it off switches it off)
+            // (not written while off: copying it off switches it off)
             if it.paths.contains(&"hdr") && !o.contains_key("hdr") {
                 o.insert("hdr".into(), serde_json::to_value(crate::Hdr::default()).unwrap_or(Value::Null));
             }
@@ -501,8 +480,7 @@ impl SettingsPick {
         out
     }
 
-    /// What the partial settings `partial` (a preset's) hold, as a pick: a key of a group with several
-    /// settings counts for the settings it has.
+    /// `partial`'s keys as a pick: a key of a multi-setting group counts for the settings it has.
     pub fn of_partial(partial: &Value) -> SettingsPick {
         let Some(o) = partial.as_object() else { return SettingsPick::default() };
         let mut ids: Vec<String> = Vec::new();
@@ -523,8 +501,8 @@ impl SettingsPick {
     }
 }
 
-/// Put `s`'s flat-field amount into the partial `out`'s `optics` when it isn't there (it isn't written at the
-/// default, but a copy of it must still set it).
+/// Put `s`'s flat-field amount into `out`'s `optics` when absent (not written at the default; a copy must
+/// still set it).
 fn with_vignetting_calibration_amount(out: &mut Map<String, Value>, s: &DevelopSettings) {
     let optics = out.entry("optics").or_insert_with(|| Value::Object(Map::new()));
     if let Some(o) = optics.as_object_mut() {
@@ -532,7 +510,6 @@ fn with_vignetting_calibration_amount(out: &mut Map<String, Value>, s: &DevelopS
     }
 }
 
-/// `path` (dot separated) is in `v`.
 fn path_in(v: &Value, path: &str) -> bool {
     let mut cur = v;
     for k in path.split('.') {
@@ -544,7 +521,6 @@ fn path_in(v: &Value, path: &str) -> bool {
     true
 }
 
-/// Copy the value at `path` in `from` into `to` (creating the objects on the way).
 fn copy_path(from: &Value, to: &mut Map<String, Value>, path: &str) {
     let mut parts = path.split('.').peekable();
     let mut src = from;
@@ -582,13 +558,11 @@ pub fn deep_merge(base: &mut Value, patch: &Value) {
     }
 }
 
-/// Interpolate numbers in `patch` towards/away from `base` by `t` (1 = patch as-is, 0 = base as-is).
-/// Point curves blend point by point. Discrete values (profile id, treatment, switches, seeds) take
-/// the preset's at any amount above 0, so the look fades in from nothing instead of jumping when
-/// they flip half-way (#37). When the preset changes a choice (a string) or an object's `enabled`
-/// switch, that object's `amount` blends from 0, not from the photo's (which was the strength of
-/// its own choice), so a new profile or LUT fades in; white balance `temp` / `tint` on another
-/// scale than the photo's can't be blended and are taken whole (upstream #2669 / #2896).
+/// Blend numbers in `patch` from `base` by `t` (1 = patch, 0 = base); point curves point by point. Discrete
+/// values (profile id, treatment, switches, seeds) take the preset's at any amount above 0, so the look
+/// fades in from nothing instead of jumping half-way (#37). A changed choice (string) or `enabled` switch
+/// makes that object's `amount` blend from 0, so a new profile or LUT fades in; white balance `temp` /
+/// `tint` on another scale can't be blended and are taken whole (upstream #2669 / #2896).
 fn scale_patch(base: &Value, patch: &Value, t: f64) -> Value {
     if t <= 0.0 {
         return if base.is_null() { patch.clone() } else { base.clone() };
@@ -601,7 +575,7 @@ fn scale_patch(base: &Value, patch: &Value, t: f64) -> Value {
             });
             let other_scale = (p.contains_key("temp") || p.contains_key("tint"))
                 && p.get("scale").and_then(Value::as_str).unwrap_or("legacy") != b.get("scale").and_then(Value::as_str).unwrap_or("legacy");
-            // a flat-field map (an id: a choice, taken whole) that is new fades in from no correction
+            // a new flat-field map (an id: a choice, taken whole) fades in from no correction
             let new_map = p.get("vignetting_calibration").is_some_and(|pm| !pm.is_null() && b.get("vignetting_calibration") != Some(pm));
             let zero = Value::from(0.0);
             let mut out = Map::new();
@@ -620,8 +594,8 @@ fn scale_patch(base: &Value, patch: &Value, t: f64) -> Value {
             }
             Value::Object(out)
         }
-        // Integer fields (the grain seed, ids) are discrete like strings: an interpolated seed would
-        // not deserialize as an integer, and the whole preset would silently not apply.
+        // Integer fields (grain seed, ids) are discrete like strings: an interpolated seed would not
+        // deserialize, silently dropping the whole preset.
         (Value::Number(b), Value::Number(p)) if b.is_f64() || p.is_f64() => {
             let (b, p) = (b.as_f64().unwrap_or(0.0), p.as_f64().unwrap_or(0.0));
             serde_json::Number::from_f64(b + (p - b) * t).map(Value::Number).unwrap_or(Value::Null)
@@ -679,8 +653,7 @@ fn curve_at(c: &[(f64, f64)], x: f64) -> f64 {
     last.1
 }
 
-/// Blend two point curves: the union of their x positions, each y moved from the base curve's
-/// value towards the preset's by `t`.
+/// Blend two point curves over the union of their x positions, each y moved from `b` towards `p` by `t`.
 fn blend_curves(b: &[(f64, f64)], p: &[(f64, f64)], t: f64) -> Value {
     if p.is_empty() && b.is_empty() {
         return Value::Array(Vec::new());
@@ -702,11 +675,9 @@ fn blend_curves(b: &[(f64, f64)], p: &[(f64, f64)], t: f64) -> Value {
     Value::Array(pts)
 }
 
-/// Apply a partial settings object with an amount (1.0 = 100 %; blending rules: [`scale_patch`]).
-/// Out-of-range values are clamped through the control specs, as every merge does
+/// Apply a partial settings object at `amount` (1.0 = 100 %; rules: `scale_patch`); 0 % changes nothing,
+/// 100 % merges it as it is. Out-of-range values clamp through the control specs, as every merge does
 /// ([`DevelopSettings::merged`]).
-/// At 0 % nothing changes; at 100 % the partial is merged as it is. A partial the merge rejects
-/// leaves `s` as it was; callers that must tell the user use [`try_apply_partial`].
 pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> DevelopSettings {
     try_apply_partial(s, partial, amount).unwrap_or_else(|_| s.clone())
 }
@@ -716,7 +687,7 @@ pub fn try_apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> R
     if amount <= 0.0 {
         return Ok(s.clone());
     }
-    // (a map named without an amount comes at 100 %, which the strength then blends: `DevelopSettings::merged`)
+    // (a map named without an amount comes at 100 %, then the strength blends it)
     let partial = crate::vignetting_calibration::complete_partial(partial);
     let partial = partial.as_ref();
     let patch = if (amount - 1.0).abs() < 1e-9 { Cow::Borrowed(partial) } else { Cow::Owned(scale_patch(&blend_base(s), partial, amount)) };
@@ -724,15 +695,14 @@ pub fn try_apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> R
     s.merged(&patch)
 }
 
-/// `s` as the base a partial's numbers blend from: every group written out, also the ones
-/// serialization leaves out while at their defaults (HDR), so their numbers blend from `s`'s
-/// values too.
+/// `s` as the base a partial blends from: every group written out, even those serialization omits at
+/// defaults (HDR, neutral Levels channels), so their numbers blend from `s`'s values too.
 fn blend_base(s: &DevelopSettings) -> Value {
     let mut base = full_json(s);
     if let (Some(o), Ok(hdr)) = (base.as_object_mut(), serde_json::to_value(s.hdr)) {
         o.entry("hdr").or_insert(hdr);
     }
-    // Levels leave a channel out while it is neutral: every channel blends from its own values (neutral ones too)
+    // Levels leave a channel out while neutral: every channel blends from its own values, neutral too
     if let Some(o) = base.as_object_mut() {
         o.insert("levels".into(), s.levels.full_json());
         if let Ok(t) = serde_json::to_value(s.tone_eq) {
@@ -742,16 +712,14 @@ fn blend_base(s: &DevelopSettings) -> Value {
     base
 }
 
-/// Top-level settings keys that hold the photo's own pixel repairs: a preset that names them blends
-/// from the photo's values, never from the import look's (masks are added by [`Preset::apply_on`]).
+/// Top-level keys of the photo's own pixel repairs: a preset naming them blends from the photo's values,
+/// never the import look's (masks are added by [`Preset::apply_on`]).
 const REPAIR_KEYS: [&str; 3] = ["masks", "spots", "red_eye"];
 
-/// The settings `partial` names, applied to `current` at `amount`, each blended from `original`
-/// (the photo's import look; `current` itself when none is recorded) towards the partial's value
-/// ([`scale_patch`]); every setting `partial` does not name keeps `current`'s value, edits
-/// included. At 100 % the partial's values apply as they are and `original` is not read; at 0 %
-/// each named setting takes `original`'s value. With `original` the same as `current` this is
-/// [`apply_partial`] (adapted from upstream #2207).
+/// `partial` applied to `current` at `amount`, each named setting blended from `original` (the photo's
+/// import look; `current` when none) towards the partial's ([`scale_patch`]); unnamed settings keep
+/// `current`'s, edits included. At 100 % the partial's values apply and `original` is unread; at 0 % each
+/// named setting takes `original`'s value. `original` == `current` is [`apply_partial`] (upstream #2207).
 fn compose_named(current: &DevelopSettings, original: &DevelopSettings, partial: &Value, amount: f64) -> DevelopSettings {
     if (amount - 1.0).abs() < 1e-9 || std::ptr::eq(current, original) || current == original {
         return apply_partial(current, partial, amount);
@@ -771,9 +739,8 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, partial:
     current.merged(&patch).unwrap_or_else(|_| current.clone())
 }
 
-/// `base`'s values at the places `patch` names (an object's keys, recursively; anything else is
-/// one setting). A setting `base` lacks is left out, so the photo keeps its own. A white balance
-/// number taken this way carries `base`'s scale with it, so it keeps its meaning.
+/// `base`'s values where `patch` names them (objects recursively; anything else is one setting); a setting
+/// `base` lacks is left out, so the photo keeps its own. A white balance number carries `base`'s scale.
 fn named_values(base: &Value, patch: &Value) -> Value {
     let (Some(b), Some(p)) = (base.as_object(), patch.as_object()) else { return base.clone() };
     let mut out = Map::new();
@@ -794,7 +761,6 @@ pub struct Preset {
     pub id: String,
     pub name: String,
     pub group: String,
-    /// Partial settings.
     pub settings: Value,
     #[serde(default)]
     pub favorite: bool,
@@ -808,31 +774,25 @@ impl Preset {
         Preset { id: id.into(), name: name.into(), group: group.into(), settings: extract_groups(s, groups), favorite: false, builtin: false }
     }
 
-    /// Apply at `amount` (1.0 = 100 %), as Lightroom Classic does: the preset's settings are set
-    /// (only those it has; everything else stays) and its masks are **added** to the photo's own,
-    /// their effect scaled by the amount. Masks are recipes: what a model computed for the photo
-    /// the preset was made on (Object, Describe) is dropped and computed for each photo
+    /// Apply at `amount` (1.0 = 100 %) as Lightroom Classic: preset settings are set (only those it has),
+    /// its masks **added** to the photo's own and scaled by the amount. Masks are recipes: per-photo
+    /// segmentations (Object, Describe) are dropped and computed per photo
     /// ([`crate::Mask::needs_compute`]).
     ///
-    /// The masks the latest preset application added are provisional (tagged with that preset's
-    /// id): applying the same preset again right away replaces them (no doubling); applying any
-    /// other preset first makes them the photographer's own (untagged), so the next application
-    /// of the first preset adds a fresh set. Editing a provisional mask makes it the
-    /// photographer's own too ([`settle_provisional`]). A mask with a placeholder name ("Mask 2")
-    /// is named after the preset, or after the preset and what it selects when it brings several.
+    /// Masks the latest application added are provisional (tagged with the preset id): the same preset again
+    /// replaces them; any other preset first, or a mask edit, makes them the photographer's own
+    /// ([`settle_provisional`]). A placeholder name ("Mask 2") becomes the preset's, or the preset's and its
+    /// content when several.
     ///
-    /// `s` is both the photo's current settings and the baseline the amount blends from (see
-    /// [`Preset::apply_on`]): right for the import default preset and for scratch bases.
+    /// `s` is both the photo's settings and the blend baseline (see [`Preset::apply_on`]).
     pub fn apply(&self, s: &DevelopSettings, amount: f64) -> DevelopSettings {
         self.apply_on(s, s, amount)
     }
 
-    /// [`Preset::apply`] on `current`, with each setting the preset names blended from `original`
-    /// (the photo's import look, or `current` when the photo has none) towards the preset's value:
-    /// a preset at 50 % looks the same however the photo was edited before, and at 0 % the named
-    /// settings take `original`'s values. Every setting the preset does not name keeps `current`'s
-    /// value, and the photo's pixel repairs (masks, spots, red eye) blend from its own. Adapted
-    /// from upstream #2207.
+    /// [`Preset::apply`] on `current`, each named setting blended from `original` (the import look, or
+    /// `current` when none): at 50 % the look is the same however the photo was edited before, at 0 % named
+    /// settings take `original`'s. Unnamed settings keep `current`'s; pixel repairs (masks, spots, red eye)
+    /// blend from the photo's own. Adapted from upstream #2207.
     pub fn apply_on(&self, current: &DevelopSettings, original: &DevelopSettings, amount: f64) -> DevelopSettings {
         let masks: Vec<crate::Mask> = self
             .settings
@@ -865,7 +825,7 @@ impl Preset {
                     (false, false) => short.clone(),
                 };
             }
-            // above every id the photo had, so a fresh mask never takes the id of the one it replaces
+            // above every id the photo had, so a fresh mask never takes its predecessor's id
             let top = current.masks.iter().chain(&out.masks).map(|m| m.id).max().unwrap_or(0);
             m.id = top.checked_add(1).unwrap_or_else(|| out.next_mask_id());
             m.preset = Some(self.id.clone());
@@ -876,7 +836,6 @@ impl Preset {
         out
     }
 
-    /// Whether it carries masks with AI selections (applying it computes them on each photo).
     pub fn has_ai_masks(&self) -> bool {
         self.settings
             .get("masks")
@@ -884,15 +843,12 @@ impl Preset {
             .is_some_and(|m| m.iter().filter_map(|m| serde_json::from_value::<crate::Mask>(m.clone()).ok()).any(|m| m.uses_ai()))
     }
 
-    /// Whether it has masks and no other settings (a "mask-only" preset such as Bring Sky Down).
     pub fn mask_only(&self) -> bool {
         self.settings.as_object().is_some_and(|o| o.contains_key("masks") && o.len() == 1)
     }
 }
 
-/// `partial`'s masks as recipes: no segmentation computed for one photo, no Object clicks (they
-/// point at that photo's pixels: the object is picked again on each photo), no provisional tag
-/// (what presets, copy and paste carry).
+/// `partial`'s masks as recipes: no per-photo segmentation, no Object clicks, no provisional tag.
 pub fn to_recipes(partial: &mut Value) {
     let Some(masks) = partial.get_mut("masks").and_then(Value::as_array_mut) else { return };
     for m in masks.iter_mut() {
@@ -906,9 +862,8 @@ pub fn to_recipes(partial: &mut Value) {
     }
 }
 
-/// After an edit of `before` into `after`: when the photographer changed one of the masks the
-/// latest preset application added, all of that application's masks become theirs (untagged), so
-/// applying that preset again adds rather than replaces.
+/// After an edit of `before` into `after`: when the photographer changed one of the masks the latest preset
+/// application added, all of them become theirs (untagged), so the preset adds rather than replaces.
 pub fn settle_provisional(before: &DevelopSettings, after: &mut DevelopSettings) {
     let touched = after.masks.iter().filter(|m| m.preset.is_some()).any(|m| {
         before.masks.iter().find(|b| b.id == m.id).is_some_and(|b| {
@@ -967,8 +922,6 @@ mod tests {
         Preset { id: "p".into(), name: "P".into(), group: "G".into(), settings, favorite: false, builtin: false }
     }
 
-    /// A preset changes only the settings it names: a setting in a group it styles but does not
-    /// name keeps the photo's value, and so does a whole group it leaves out, at any amount.
     #[test]
     fn apply_on_changes_only_the_settings_it_names() {
         let mut current = DevelopSettings::default();
@@ -988,8 +941,6 @@ mod tests {
         }
     }
 
-    /// A partial preset that names one colour of the mixer leaves the other colours, and the
-    /// unnamed settings of the colour it names, as the photo has them.
     #[test]
     fn apply_on_keeps_the_mixer_colours_it_does_not_name() {
         let mut current = DevelopSettings::default();
@@ -1006,8 +957,6 @@ mod tests {
         }
     }
 
-    /// The white balance is not one setting: a preset that names only the temperature keeps the
-    /// photo's tint.
     #[test]
     fn apply_on_keeps_the_white_balance_fields_it_does_not_name() {
         let mut current = DevelopSettings::default();
@@ -1019,8 +968,6 @@ mod tests {
         assert_eq!((out.wb.temp, out.wb.tint), (5000.0, 12.0));
     }
 
-    /// At 0 % a white balance number the preset names takes the original's value on the
-    /// original's scale, not a Kelvin number read on the relative scale.
     #[test]
     fn amount_zero_takes_the_originals_white_balance_on_its_scale() {
         let mut original = DevelopSettings::for_raw(5000.0, 4.0);
@@ -1032,9 +979,6 @@ mod tests {
         assert_eq!((out.wb.temp, out.wb.tint, out.wb.scale), (5000.0, 10.0, crate::WbScale::Kelvin));
     }
 
-    /// A preset's amount 0 changes nothing when the original is the photo's current settings (no
-    /// import state is recorded for the photo), and any other amount moves the named settings
-    /// from where the photo has them.
     #[test]
     fn apply_on_without_an_import_state_scales_from_the_current_settings() {
         let mut current = DevelopSettings::default();
@@ -1047,8 +991,7 @@ mod tests {
         assert_eq!(half.light.blacks, -30.0);
     }
 
-    /// An unresolved `crs:Look` reference (its profile object has no id; the importer leaves
-    /// `look` in it) changes nothing: the photo keeps its own profile.
+    /// An unresolved `crs:Look` (profile object without an id) changes nothing: the photo keeps its profile.
     #[test]
     fn an_unresolved_profile_reference_keeps_the_photos_profile() {
         let mut current = DevelopSettings::default();
@@ -1063,8 +1006,6 @@ mod tests {
         }
     }
 
-    /// The amount blends between the original and the preset, not between the visible values and
-    /// the preset: a preset at 50 % looks the same however the photo was edited before.
     #[test]
     fn apply_on_scales_against_the_original() {
         let mut current = DevelopSettings::default();
@@ -1076,8 +1017,6 @@ mod tests {
         assert_eq!(p.apply_on(&current, &original, 0.0).light.exposure, 0.0, "at 0 % the original's value");
     }
 
-    /// Pixel repairs are the photo's own: a preset's are patched in, and one without them never
-    /// restores the original's, at any amount.
     #[test]
     fn apply_on_patches_pixel_repairs_into_the_current_ones() {
         let spot = json!([{"mode": "heal", "points": [[0.5, 0.5]], "size": 0.05, "feather": 50.0, "opacity": 100.0}]);
@@ -1096,9 +1035,8 @@ mod tests {
         assert_eq!(clearing.apply_on(&current, &original, 0.0).spots.len(), 1, "at 0 % the photo's own spots are the baseline");
     }
 
-    /// A null a preset writes into an option field (here a crop aspect: null is "free") is the
-    /// preset's value, so it clears the photo's aspect at any amount above 0, as any choice of the
-    /// preset does.
+    /// A null the preset writes into an option field (crop aspect: null = "free") clears the photo's at any
+    /// amount above 0.
     #[test]
     fn a_preset_null_clears_an_option_field() {
         let mut current = DevelopSettings::default();
@@ -1111,8 +1049,6 @@ mod tests {
         }
     }
 
-    /// A null in the original (the import state had a free aspect) is the baseline at 0 %; above
-    /// it the preset's aspect applies (choices take the preset's at any amount above 0).
     #[test]
     fn a_null_in_the_original_is_the_baseline_at_amount_zero() {
         let mut current = DevelopSettings::default();
@@ -1151,9 +1087,6 @@ mod tests {
         assert_eq!(lots.light.exposure, 5.0);
     }
 
-    /// A preset with the Grain group (its seed is an integer) used to do nothing at any amount
-    /// other than 100 %: the interpolated seed failed to deserialize and the preset was dropped.
-    /// The seed is discrete: the preset's at any amount above 0 (the grain itself fades in).
     #[test]
     fn amount_keeps_integer_fields_whole() {
         let mut a = DevelopSettings::default();
@@ -1171,8 +1104,6 @@ mod tests {
         }
     }
 
-    /// #37: lowering the amount faded the preset until about 50 %, then jumped to the unedited
-    /// image because the curve, profile and switches flipped back to the photo's own there.
     #[test]
     fn amount_fades_gradually_to_nothing() {
         let mut a = DevelopSettings::default();
@@ -1195,8 +1126,6 @@ mod tests {
         }
     }
 
-    /// A preset that picks another profile fades its strength in from 0 %, not from the photo's own
-    /// profile amount; white balance on another scale is taken whole.
     #[test]
     fn a_new_choice_fades_its_amount_in_from_zero() {
         let mut a = DevelopSettings::default();
@@ -1217,7 +1146,6 @@ mod tests {
         curve_at(&pts, 0.5)
     }
 
-    /// Every group with single settings is covered by them: all ticked = the whole group.
     #[test]
     fn group_items_cover_every_key() {
         let mut s = DevelopSettings::default();
@@ -1288,8 +1216,7 @@ mod tests {
         assert_eq!(whole.intersect(&SettingsPick::from_ids(&["effects.clarity", "light"])), SettingsPick::from_ids(&["effects.clarity"]));
     }
 
-    /// Client note 8b: a preset saved without White Balance never touches a photo's own (as shot or
-    /// set by hand), and New Preset leaves it out unless it is ticked.
+    /// Client note 8b: a preset without White Balance never touches a photo's own; New Preset leaves it out.
     #[test]
     fn preset_without_white_balance_keeps_each_photos_own() {
         assert!(!SettingsGroup::default_preset().contains(&SettingsGroup::WhiteBalance));

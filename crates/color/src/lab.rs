@@ -1,24 +1,15 @@
-//! CIE 1976 L*a*b* relative to a D50 white, the reference white of ICC profile connection space
-//! and of the Lab values photo editors show in their colour readouts.
-//!
-//! Sources: CIE 15:2004 (Colorimetry, §8.2.1: the L*a*b* equations with the ε = 216/24389 and
-//! κ = 24389/27 constants of the exact rational form) and Bruce Lindbloom's published equations
-//! for XYZ → Lab and Bradford adaptation. Own implementation.
+//! CIE 1976 L*a*b* (D50). Sources: CIE 15:2004 §8.2.1; Lindbloom XYZ → Lab & Bradford.
 
 use crate::{D50, RgbSpace, SRGB, bradford, transfer::srgb_to_linear};
 
-/// ε of CIE 15:2004 in its exact rational form (216 / 24389).
 const EPSILON: f64 = 216.0 / 24389.0;
-/// κ of CIE 15:2004 in its exact rational form (24389 / 27).
 const KAPPA: f64 = 24389.0 / 27.0;
 
 fn f(t: f64) -> f64 {
     if t > EPSILON { t.cbrt() } else { (KAPPA * t + 16.0) / 116.0 }
 }
 
-/// XYZ (Y of the white = 1) relative to the D50 white → L*a*b* (L* 0..100 for colours inside
-/// the white). Non-finite input gives black (0, 0, 0); out-of-range input (negative, above white)
-/// is extended by the same formulas and never panics.
+/// XYZ (D50, white Y = 1) → L*a*b* (L* 0..100). Non-finite → `[0; 3]`.
 pub fn xyz_d50_to_lab(xyz: [f64; 3]) -> [f64; 3] {
     if xyz.iter().any(|v| !v.is_finite()) {
         return [0.0; 3];
@@ -29,14 +20,12 @@ pub fn xyz_d50_to_lab(xyz: [f64; 3]) -> [f64; 3] {
     if lab.iter().all(|v| v.is_finite()) { lab } else { [0.0; 3] }
 }
 
-/// Linear RGB in `space` → L*a*b* D50 (the space's white Bradford-adapted to D50, so the space's
-/// white is L* 100, a* = b* = 0).
+/// Linear RGB in `space` → L*a*b* D50 (Bradford-adapted).
 pub fn linear_to_lab(rgb: [f64; 3], space: &RgbSpace) -> [f64; 3] {
     let xyz = bradford(space.white, D50).apply(space.to_xyz().apply(rgb));
     xyz_d50_to_lab(xyz)
 }
 
-/// An 8-bit sRGB colour (sRGB curve) → L*a*b* D50.
 pub fn srgb8_to_lab(rgb: [u8; 3]) -> [f64; 3] {
     let lin = rgb.map(|v| f64::from(srgb_to_linear(f32::from(v) / 255.0)));
     linear_to_lab(lin, &SRGB)

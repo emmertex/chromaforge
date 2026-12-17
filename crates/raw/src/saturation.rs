@@ -1,24 +1,13 @@
-//! Sensors that clip below, or above, the stated white level.
+//! Sensors that clip below, or above, the stated white level. A DNG's `WhiteLevel` is what the writer
+//! says, not always where the sensor saturates (state 4095 for 12-bit piling up at 3567; Canon CR3:
+//! EOS RP 14558 vs a pile-up at 16383, EOS R100 ISO 640: 10439 under 13300–13700). Samples stuck below
+//! the stated level look like real light, so white balance turns highlights magenta/cyan; samples above
+//! a too-low level get rebuilt into a pale band.
 //!
-//! A DNG's `WhiteLevel` is what the writer says the sample range tops out at, not always where the
-//! sensor really saturates: a camera app can state 4095 for 12-bit data that piles up at 3567 (85 % of
-//! the range above black). Highlight handling ([`crate::highlight`]) treats samples at the white level
-//! as clipped; samples stuck 15 % below it look like real, bright, unclipped light, so white balance
-//! multiplies each channel's plateau by a different factor and the highlights turn magenta or cyan.
-//!
-//! [`RawImage::lift_clipped_samples`] finds the real saturation point of each colour from the samples
-//! (a pile-up of identical values near the top of the range) and raises the samples at or above it to
-//! the stated white level. Nothing else changes: unclipped samples keep their values, and a file whose
-//! data really reaches its white level, or has no pile-up, is left alone.
-//!
-//! The opposite also happens: Canon's CR3 `ColorData` white level sits below where the sensor saturates
-//! (EOS RP: 14558 while samples run linearly up to a pile-up at 16383; EOS R100 at ISO 640: 10439 under a
-//! pile-up spread over 13300–13700, about 0.4 EV). Samples between the two are real light, but highlight
-//! reconstruction took them as clipped and rebuilt them, which drew a hard-edged pale band where a bright
-//! sky crosses the stated level. [`RawImage::extend_white_to_saturation`] moves the white level up to the
-//! data's saturation point and adds the difference to the baseline exposure (recording it as
-//! [`crate::ColorData::white_extension_ev`], so the camera-look fit still leaves out what the file calls clipped):
-//! everything below the old white level renders exactly as before and only the highlights gain range.
+//! [`RawImage::lift_clipped_samples`] lifts samples at each colour's real pile-up to the stated white
+//! level; [`RawImage::extend_white_to_saturation`] raises the white level to the data's saturation point
+//! and records the change in [`crate::ColorData::white_extension_ev`] so camera-look fits still treat
+//! what the file called clipped as clipped. Below the old level everything renders as before.
 
 use crate::vendor::sample_row_step;
 use crate::{Cfa, RawData, RawImage};
@@ -40,7 +29,7 @@ const NEIGHBOURHOOD: usize = 64;
 /// Above the stated white level the search runs on coarse bins of this share of the range above black: a plateau
 /// made by a digital ISO pull (Canon's −⅓-stop ISOs) is spread over a few hundred values, not one.
 const ABOVE_BIN: f32 = 1.0 / 128.0;
-/// Samples above the stated white level worth acting on: at least this share of all samples (and 64 of them).
+/// Above-white samples worth acting on: at least this share of all samples (and 64 of them).
 const ABOVE_SHARE: f64 = 1e-5;
 /// A saturation plateau above the stated white level is at least this many times as populated as the bins below
 /// it (`ABOVE_REFERENCE` of them, skipping the one right under the plateau, which a spread plateau spills into).
@@ -50,8 +39,7 @@ const ABOVE_REFERENCE: usize = 8;
 const ABOVE_STRAYS: u64 = 16;
 
 impl RawImage {
-    /// The value each colour's samples saturate at, when that is clearly below the stated white level
-    /// (see the module docs). Only single-plane integer CFA data is examined.
+    /// Each colour's real saturation point, when clearly below the stated white level (see module docs).
     pub fn saturation_points(&self) -> [Option<u16>; 3] {
         let none = [None; 3];
         let Some((d, cfa, black, white)) = self.cfa_samples().filter(|&(.., white)| white <= 65535.0) else { return none };
@@ -88,9 +76,8 @@ impl RawImage {
         out
     }
 
-    /// Raise samples at or above their colour's real saturation point ([`Self::saturation_points`]) to the
-    /// stated white level, so highlight reconstruction recognises them as clipped. Returns how many
-    /// samples changed (0: the data is untouched).
+    /// Raise samples at or above [`Self::saturation_points`] to the stated white level, so highlight
+    /// reconstruction sees them as clipped. Returns the sample count changed.
     pub fn lift_clipped_samples(&mut self) -> usize {
         let points = self.saturation_points();
         if points.iter().all(Option::is_none) {
@@ -116,11 +103,9 @@ impl RawImage {
         changed
     }
 
-    /// Where the sensor saturates when its samples run past the stated white level (see the module docs): the
-    /// lowest lower edge of a colour's pile-up above that level, or the top of the bit depth when no pile-up is
-    /// found but the data reaches that top. `None` when next to nothing lies above the stated white level, when
-    /// the data ends under the top without piling up (no measured saturation point), or when the image isn't
-    /// single-plane integer CFA data with sane levels.
+    /// Where the sensor saturates past the stated white level (see module docs): the lowest pile-up lower
+    /// edge above it, or the bit-depth top when data reaches it. `None` when nothing much lies above, the
+    /// data ends under the top without piling up, or the data isn't single-plane integer CFA with sane levels.
     pub fn saturation_above_white(&self) -> Option<f32> {
         self.saturation_above_white_weighted(1.0)
     }
@@ -204,10 +189,8 @@ impl RawImage {
         (level > white + 1.0).then_some(level)
     }
 
-    /// Raise the white level to [`Self::saturation_above_white`] and add the change to the baseline exposure, so
-    /// samples below the old white level render as before while the ones above it stay real light instead of
-    /// counting as clipped. The change is also kept as [`crate::ColorData::white_extension_ev`], for fits that must
-    /// still treat what the file called clipped as clipped. Returns the new white level; the samples are not touched.
+    /// Raise the white level to [`Self::saturation_above_white`], adding the change to the baseline
+    /// exposure and [`crate::ColorData::white_extension_ev`]. Returns the new white level; samples untouched.
     pub fn extend_white_to_saturation(&mut self) -> Option<f32> {
         self.extend_white_to_saturation_weighted(1.0)
     }
@@ -247,8 +230,7 @@ impl RawImage {
 mod tests {
     use crate::*;
 
-    /// A 64 x 64 RGGB mosaic with a gradient, black 528, whose samples above `clip` (when given) are
-    /// stuck at `clip` like a sensor that saturates early.
+    /// 64×64 RGGB gradient, black 528, samples above `clip` (when given) stuck there.
     fn raw_with(clip: Option<u16>, white: f32) -> RawImage {
         let data = (0..64 * 64)
             .map(|i| {
@@ -402,8 +384,7 @@ mod tests {
         assert!(tint(after) < 0.01, "{after:?}");
     }
 
-    /// A 14-bit 128 x 128 RGGB mosaic like a Canon CR3: black `black`, stated white `white`, samples spread
-    /// evenly from black up to `top`; `pile(i, v)` may replace each sample (a sensor's saturation).
+    /// 14-bit 128×128 CR3-like RGGB: samples spread black..`top`; `pile(i, v)` may replace each sample.
     fn canon(black: f32, white: f32, top: u32, pile: impl Fn(usize, u16) -> u16) -> RawImage {
         let span = top - black as u32;
         let data = (0..128 * 128usize)

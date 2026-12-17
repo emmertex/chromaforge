@@ -1,4 +1,3 @@
-//! Reproduce numeric subfamilies without redistributing proprietary fonts.
 use super::*;
 use crate::style::CharStyle;
 
@@ -75,7 +74,6 @@ fn explicit_weight_is_not_overridden_by_a_stale_style_name() {
 
 #[test]
 fn collection_isolation_preserves_requested_face() {
-    // Two faces with identical attributes: the second must not fall back to the first.
     let sources = [numeric_font(INTER_REGULAR, "20", "Collection20"), numeric_font(INTER_SEMIBOLD, "30", "Collection30")];
     let mut bytes = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
     bytes.extend(20u32.to_be_bytes());

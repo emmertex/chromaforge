@@ -1,39 +1,18 @@
-//! Declare a window's HDR brightness range to the compositor (Vulkan `VK_EXT_hdr_metadata`).
-//!
-//! On Wayland, Mesa tags an extended-linear (scRGB) Vulkan swapchain with the colour-management
-//! protocol but, without HDR metadata, gives it the protocol's default luminances (maximum =
-//! reference white = 80 cd/m²): the content asks for no headroom, so KWin's EDR neither raises
-//! the backlight nor keeps values above 1.0. `vkSetHdrMetadataEXT` makes Mesa add the mastering
-//! luminance and max-CLL to the surface's image description, which KWin honours (verified on
-//! KWin 6.7.5 / Mesa 26.2.4 RADV).
-//!
-//! wgpu 30 can neither enable the extension nor set the metadata, so this crate goes through
-//! wgpu-hal: [`open_device`] creates the device with the extension, [`set_metadata`] sets the
-//! metadata on a configured surface's swapchain. Together with `crates/sysmem` it is the
-//! workspace's only code allowed `unsafe` (the `vulkan` module). The API is safe, and on other
-//! backends and platforms, without the extension or without a swapchain, it does nothing.
+//! Vulkan `VK_EXT_hdr_metadata` via wgpu-hal (needed on Wayland/KWin for EDR headroom; no-op elsewhere).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-/// scRGB / extended-linear 1.0, in cd/m²: the reference white of an extended-linear Wayland
-/// surface without luminances (wp_color_management_v1 defaults) and of Windows scRGB.
+/// scRGB / extended-linear 1.0 in cd/m².
 pub const LINEAR_UNIT_NITS: f32 = 80.0;
 
-/// HDR metadata for an sRGB-primaries extended-linear surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HdrMetadata {
-    /// Mastering display peak, cd/m².
     pub max_nits: f32,
-    /// Mastering display black, cd/m².
     pub min_nits: f32,
-    /// Maximum content light level, cd/m².
     pub max_cll: f32,
-    /// Maximum frame-average light level, cd/m².
     pub max_fall: f32,
 }
 
-/// The metadata for content whose SDR white is `paper_white` surface units (1.0 = 80 cd/m²) and
-/// whose highlights reach `headroom` × SDR white: peak = `headroom × paper_white × 80` cd/m².
-/// `None` for no headroom (`≤ 1`) or nonsense values.
+/// Peak = `headroom × paper_white × 80` cd/m² (clamped to 10,000). `None` if `headroom <= 1` or non-finite.
 pub fn metadata_for(headroom: f32, paper_white: f32) -> Option<HdrMetadata> {
     if !(headroom.is_finite() && paper_white.is_finite() && headroom > 1.0 && paper_white > 0.0) {
         return None;
@@ -42,9 +21,7 @@ pub fn metadata_for(headroom: f32, paper_white: f32) -> Option<HdrMetadata> {
     Some(HdrMetadata { max_nits: peak, min_nits: 0.01, max_cll: peak, max_fall: peak })
 }
 
-/// Create the device for `adapter` as `wgpu::Adapter::request_device` would, with
-/// `VK_EXT_hdr_metadata` enabled. `None` when that doesn't apply (not Vulkan, the extension
-/// isn't there, another platform): the caller then creates the device itself.
+/// Open Vulkan device with `VK_EXT_hdr_metadata` enabled; `None` if unsupported/non-Vulkan.
 pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -> Option<Result<(wgpu::Device, wgpu::Queue), String>> {
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")))]
     {
@@ -57,9 +34,7 @@ pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -
     }
 }
 
-/// Set `meta` on `surface`'s current swapchain (call after every `configure`: a new swapchain
-/// starts without it). `Ok(false)`: nothing to do here (not Vulkan, the device lacks the
-/// extension, no swapchain, another platform).
+/// Set `meta` on `surface`'s swapchain (call after every `configure`). `Ok(false)` if no-op.
 pub fn set_metadata(device: &wgpu::Device, surface: &wgpu::Surface<'_>, meta: &HdrMetadata) -> Result<bool, String> {
     if !meta.max_nits.is_finite() || meta.max_nits <= 0.0 {
         return Err(format!("HDR metadata peak {} is not a luminance", meta.max_nits));
@@ -82,9 +57,7 @@ mod vulkan {
     use ash::vk;
 
     pub fn open_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'_>) -> Option<Result<(wgpu::Device, wgpu::Queue), String>> {
-        // SAFETY: `as_hal` borrows the adapter's Vulkan object (or returns None for another
-        // backend); we only read its capabilities and open a device from it, while `adapter`
-        // stays alive for the whole block, as the wgpu docs require.
+        // SAFETY: `as_hal` borrows adapter's Vulkan object while `adapter` is alive.
         let open = unsafe {
             let hal = adapter.as_hal::<wgpu_hal::vulkan::Api>()?;
             if !hal.physical_device_capabilities().supports_extension(ash::ext::hdr_metadata::NAME) {
@@ -104,18 +77,13 @@ mod vulkan {
             Ok(o) => o,
             Err(e) => return Some(Err(format!("opening the Vulkan device with HDR metadata: {e}"))),
         };
-        // SAFETY: `open` was just created from this same adapter's hal object with the features
-        // and limits of `desc`, which is what `create_device_from_hal` requires.
+        // SAFETY: `open` was created from this adapter's hal object with `desc`'s features/limits.
         let made = unsafe { adapter.create_device_from_hal(open, desc) };
         Some(made.map_err(|e| e.to_string()))
     }
 
     pub fn set_metadata(device: &wgpu::Device, surface: &wgpu::Surface<'_>, meta: &HdrMetadata) -> bool {
-        // SAFETY: `as_hal` borrows the device's and surface's Vulkan objects (None for another
-        // backend) for the duration of the block. The extension's function is called only when
-        // the device was created with it, with the surface's live swapchain (owned by that same
-        // device, as wgpu configures surfaces on it), and with a fully initialised metadata
-        // struct; the call has no failure mode.
+        // SAFETY: `as_hal` borrows device/surface Vulkan objects; extension is enabled and swapchain is live.
         unsafe {
             let Some(dev) = device.as_hal::<wgpu_hal::vulkan::Api>() else { return false };
             if !dev.enabled_device_extensions().contains(&ash::ext::hdr_metadata::NAME) {

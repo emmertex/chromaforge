@@ -44,7 +44,6 @@ fn video_meta_trim_poster_apply_and_undo() {
     assert_eq!((v.trim_in, v.trim_out, v.poster_time), (1.5, Some(8.0), Some(4.0)));
     assert_eq!(v.trim_end(), 8.0);
     assert_eq!(v.poster(), 4.0);
-    // undo, newest first; each inverse redoes
     let redo_poster = c.apply(roundtrip(undo_poster)).unwrap();
     assert_eq!(c.photo(id).unwrap().video.as_ref().unwrap().poster(), 1.0, "default: 10 % in");
     let redo_trim = c.apply(roundtrip(undo_trim)).unwrap();
@@ -76,15 +75,12 @@ fn bad_video_values_are_errors_and_change_nothing() {
     assert!(c.apply(Op::SetVideoMeta { id, meta: Some(bad) }).is_err());
     assert!(c.apply(Op::SetVideoPoster { id: PhotoId(999), time: None }).is_err());
     assert_eq!(c.photo(id).unwrap().video, Some(meta()));
-    // a zero-fps clip has no rate, not a division by zero
     let mut z = meta();
     z.fps_den = 0;
     assert_eq!(z.fps(), None);
     assert!((meta().fps().unwrap() - 29.97).abs() < 0.01);
 }
 
-/// A format 9 snapshot (no `video` anywhere) loads with `video: None` and is upgraded to 10; a clip's
-/// meta survives a reload.
 #[test]
 fn format_nine_upgrades_and_video_persists() {
     let mut base = Catalog::default();

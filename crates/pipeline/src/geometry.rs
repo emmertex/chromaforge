@@ -543,6 +543,40 @@ impl Frame {
         SamplePlan { ow, oh, prefilter, sx, sy, mode }
     }
 
+    /// The resamplings [`Self::sample`] takes a `src_w × src_h` source through to a `w × h` output, as the colour NR's
+    /// noise model carries them ([`crate::sensor_noise`]): the orientation, the prefilter, then the bilinear sample.
+    /// The sample is a [`Resample::Shift`](crate::sensor_noise::Resample::Shift) when the mapping only moves the picture
+    /// (each output pixel then reads its source at the same fraction of a pixel; a flip does too), otherwise a phase
+    /// spread over the pixel (a rotation, a scale, a lens warp, whose vignetting gain is not carried).
+    pub fn noise_steps(&self, src_w: usize, src_h: usize, w: usize, h: usize) -> Vec<crate::sensor_noise::Resample> {
+        use crate::sensor_noise::Resample;
+        let plan = self.sample_plan(src_w, src_h, w, h);
+        let mut steps = Vec::new();
+        if self.orient != Orientation::Normal {
+            steps.push(Resample::Orient(self.orient));
+        }
+        if let Some(to) = plan.prefilter {
+            steps.push(Resample::Resize { from: (plan.ow, plan.oh), to, filter: self.downscale });
+        }
+        match plan.mode {
+            SampleMode::Copy => {}
+            SampleMode::Affine(xf) => {
+                let [a, b, c, d, e, f] = xf.0;
+                let unit = |v: f64| (v.abs() - 1.0).abs() < 1e-9;
+                if unit(a) && unit(d) && b.abs() < 1e-9 && c.abs() < 1e-9 {
+                    // output pixel x (centre x + 0.5) reads the source at ±(x + 0.5) + e, whose bilinear phase is the
+                    // fraction of that minus the half pixel
+                    let phase = |s: f64, t: f64| ((0.5 * s + t - 0.5).rem_euclid(1.0)) as f32;
+                    steps.push(Resample::Shift { x: phase(a, e), y: phase(d, f) });
+                } else {
+                    steps.push(Resample::Bilinear);
+                }
+            }
+            SampleMode::Warp(_) => steps.push(Resample::Bilinear),
+        }
+        steps
+    }
+
     /// Which pixels of a `w × h` output of a `src_w × src_h` source [`Self::sample`] fills from the photo,
     /// when some fall past its edge (lens corrections, perspective) and get [`BLANK`]. `None` when every
     /// pixel shows the photo.

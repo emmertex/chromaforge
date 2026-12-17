@@ -20,5 +20,7 @@ mod rendered_dng;
 mod robust;
 mod sony_leica_corpus;
 mod sony_lens_inventory;
+mod sparse_common;
 mod sparse_corpus;
+mod sparse_synthetic;
 mod vendor_robust;

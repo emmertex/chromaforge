@@ -474,7 +474,6 @@ mod tests {
         let seen = Arc::new(AtomicUsize::new(0));
         let seen2 = seen.clone();
         std::thread::spawn(move || {
-            // Every connection: read the request, count it, drop without replying.
             while let Ok((s, _)) = listener.accept() {
                 let mut line = String::new();
                 if BufReader::new(s).read_line(&mut line).unwrap_or(0) > 0 {
@@ -497,7 +496,6 @@ mod tests {
         let seen = Arc::new(AtomicUsize::new(0));
         let seen2 = seen.clone();
         std::thread::spawn(move || {
-            // Every connection: answer one request, then close (as after an app restart).
             while let Ok((s, _)) = listener.accept() {
                 let mut writer = s.try_clone().unwrap();
                 let mut line = String::new();

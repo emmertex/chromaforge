@@ -1,6 +1,4 @@
-//! A small ONNX U-Net and a small upscaler built in memory, for tests of the layers that read and run networks (here,
-//! in the GPU runner and in the engine): the same layer kinds and wiring as the real denoisers and the compact
-//! Real-ESRGAN upscaler, with deterministic random weights. Nothing here is a model anyone would use.
+//! In-memory synthetic ONNX U-Net and upscaler with deterministic random weights for testing.
 
 use crate::synthetic_proto::{len_field, value_info_bytes};
 

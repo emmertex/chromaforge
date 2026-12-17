@@ -151,7 +151,6 @@ pub enum Fit {
     Fill,
 }
 
-/// A stroke (border) around a cell or photo.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
     /// Width in points.
@@ -189,7 +188,6 @@ fn one() -> f32 {
     1.0
 }
 
-/// Horizontal text alignment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Align {
@@ -239,7 +237,6 @@ pub struct TextCell {
     pub source: Option<usize>,
 }
 
-/// Graphic shapes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Shape {
@@ -259,7 +256,6 @@ pub struct GraphicCell {
     pub stroke: Option<Stroke>,
 }
 
-/// What a cell holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CellKind {
@@ -268,7 +264,6 @@ pub enum CellKind {
     Graphic(GraphicCell),
 }
 
-/// A cell on a page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Cell {
     /// Position on the page (trim coordinates; may reach into the bleed).
@@ -301,17 +296,13 @@ impl Cell {
     }
 }
 
-/// A guide line placed by the user.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "axis", content = "at", rename_all = "snake_case")]
 pub enum Guide {
-    /// A vertical line at this x.
     Vertical(f32),
-    /// A horizontal line at this y.
     Horizontal(f32),
 }
 
-/// The cells and guides of one page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct PageLayout {
     #[serde(default)]
@@ -366,7 +357,6 @@ fn check_stroke(s: Option<Stroke>, i: usize) -> Result<()> {
     }
 }
 
-/// What a document is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CreationKind {
@@ -387,11 +377,10 @@ impl CreationKind {
     }
 }
 
-/// The current layout document format.
 pub const DOCUMENT_VERSION: u32 = 1;
 
-/// A layout document: a page setup and its pages (a print job, a book, a slideshow, a web
-/// gallery). Saved creations store this as JSON.
+/// A layout document: page setup + pages (print, book, slideshow, web gallery); saved creations
+/// store this as JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     #[serde(default = "doc_version")]

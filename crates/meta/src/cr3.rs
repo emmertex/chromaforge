@@ -563,7 +563,6 @@ mod tests {
                 assert!(parsed.tracks[0].data.is_none(), "{} {payload:?}: no data", String::from_utf8_lossy(table));
             }
         }
-        // a constant sample size whose count overruns the file
         let huge = [64u32, u32::MAX].into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
         let bytes = file(trak_with_table(entry(), b"stsz", &huge));
         assert!(parse_cr3(&bytes).unwrap().tracks[0].data.is_none());
@@ -653,7 +652,6 @@ mod tests {
         .unwrap();
         assert_eq!(h.focus, Some(p));
         assert!(h.bytes_read < 64 * 1024, "{}", h.bytes_read);
-        // truncated moov: no point, no panic
         let cut = &file[..200];
         assert!(crate::extract(cut).focus.is_none());
         let _ = crate::focus::read_header(cut.len() as u64, &mut |off, buf| {
@@ -869,7 +867,6 @@ mod tests {
     #[test]
     fn hostile_input_never_panics() {
         let f = sample();
-        // every truncation and single-byte corruption parses to something or nothing
         for n in 0..f.len().min(800) {
             let _ = parse_cr3(&f[..n]).map(|c| merged_exif(&c));
         }
@@ -880,7 +877,6 @@ mod tests {
                 let _ = parse_cr3(&g).map(|c| merged_exif(&c));
             }
         }
-        // a sample offset past the end is not reported
         let mut g = f.clone();
         g.truncate(4100);
         assert!(parse_cr3(&g).unwrap().tracks.iter().all(|t| t.data.is_none()));

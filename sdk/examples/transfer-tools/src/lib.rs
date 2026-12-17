@@ -1,39 +1,4 @@
-//! Example plug-in: files to and from a server over HTTP, an SFTP backup, and printing. Build:
-//! `cargo build --release --target wasm32-unknown-unknown`, then install
-//! `target/wasm32-unknown-unknown/release/transfer_tools.wasm` from the Plug-in Manager. Needs the
-//! `httpFiles`, `sftp` and `print` hosts.
-//!
-//! - **Settings**: *Photos folder* (a `folder` setting, read: the originals below it can be sent),
-//!   *Downloads folder* (a `folder` setting with `write`), the HTTP server (*Server*, a `host`
-//!   setting, with its scheme, port and API path), the SFTP server (*Saved upload server*, the name
-//!   of one saved in the app, or a host on the local network with a user and a *SFTP password*
-//!   kept as a `secret` setting, and the remote folder), and the printer (*Printer*, its `ipp://`
-//!   address, *CUPS server*, *Copies* and *Quality*).
-//! - **Send to Server** (menu command): sends each selected photo's original to the server, either
-//!   as a form (`host::http_form`: the file streamed by the host with `form_file`, the photo's id
-//!   with `form_text` and a small JSON part from memory with `form_bytes`) or as the body of a `PUT`
-//!   (`host::http_send_file`). Neither has a size cap: the bytes never pass through the plug-in. The
-//!   server's `Location` header (`HttpResponse::headers`) is logged for each.
-//! - **Fetch from Server…** (menu command): downloads one file into the downloads folder with
-//!   `host::http_download` (`saveTo`): only a whole 2xx answer is put in place; an error answer
-//!   comes back in the body instead.
-//! - **Server Status** (menu command): `host::http_request` with a 5-second `timeout` and the
-//!   answer as bytes (`responseBase64`), reporting the status, its size and the `server` header.
-//! - **Check SFTP Server** (menu command): shows the server's host key (`sftp::host_key`) and, when
-//!   it isn't trusted yet, looks at the remote folder (`sftp::stat`), which makes the app ask the
-//!   user to trust it. The user can only be asked from a command they started, so this runs before
-//!   the backup, which is a job.
-//! - **Back Up over SFTP** (a job): uploads the selected originals into the remote folder
-//!   (`sftp::mkdir` with parents, `sftp::stat` to skip a file already there at the same size,
-//!   `sftp::upload` through a temporary name), ten per call, going on with `job::continue_with`.
-//!   In a job the time spent transferring doesn't count against the call's budget, the row shows
-//!   the bytes, and ✕ stops an upload at once. It ends by listing the folder (`sftp::list`).
-//! - **Restore from SFTP…** (menu command): downloads one file from the remote folder into the
-//!   downloads folder (`sftp::download`).
-//! - **List Printers** (menu command): the printers the CUPS server shares (`print::printers`).
-//! - **Print Selected JPEGs** (menu command): asks the printer what it takes (`print::info`), sends
-//!   each selected JPEG original as it is (`print::send`, with copies, a job name and the quality),
-//!   and reports each job's state (`print::status`).
+//! Example: transfer-tools.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, export_plugin, form_bytes, form_file, form_text, host, job, print, sftp};
@@ -79,7 +44,6 @@ const MANIFEST: &str = r#"{
   ]
 }"#;
 
-/// Photos the backup job uploads per call.
 const PER_CALL: usize = 10;
 
 fn handle(req: &Request) -> Result<Value, String> {
@@ -100,48 +64,39 @@ fn message(text: impl Into<String>) -> Result<Value, String> {
     Ok(json!({"message": text.into()}))
 }
 
-/// `folder/name`, with the separator the folder already uses.
 fn join(folder: &str, name: &str) -> String {
     let sep = if folder.contains('\\') && !folder.contains('/') { '\\' } else { '/' };
     format!("{}{sep}{name}", folder.trim_end_matches(['/', '\\']))
 }
 
-/// The last part of a path.
 fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// A plain file name from a dialog: no folders, nothing hidden.
 fn plain_name(v: &Value) -> Option<String> {
     let name = v.as_str()?.trim();
     let ok = !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\']) && name.len() <= 255;
     ok.then(|| name.to_string())
 }
 
-/// A text setting, trimmed.
 fn text(key: &str) -> String {
     host::setting(key).as_str().unwrap_or_default().trim().to_string()
 }
 
-/// A selected photo's original: its path below the photos folder.
 fn original(id: &str) -> Result<String, String> {
     let v = host::call("photo.inspect", json!({"id": id}))?;
     v["source"]["path"].as_str().map(str::to_string).ok_or_else(|| format!("photo {id} has no file"))
 }
 
-// --- HTTP -----------------------------------------------------------------------------------
 
-/// The API's base URL from the settings, or what to set first.
 fn api() -> Result<String, String> {
     let server = host::chosen_host("server").ok_or("Allow a server on the plug-in's Settings tab first.")?;
     let scheme = if host::setting("scheme") == "http" { "http" } else { "https" };
-    // a number setting comes back as a JSON number, maybe with a fraction
     let port = host::setting("port").as_f64().filter(|p| (1.0..=65535.0).contains(p)).map(|p| format!(":{}", p as u16)).unwrap_or_default();
     let path = text("apiPath");
     Ok(format!("{scheme}://{server}{port}/{}", path.trim_matches('/')).trim_end_matches('/').to_string())
 }
 
-/// The content type a file of this name is sent as.
 fn content_type(name: &str) -> &'static str {
     match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
         Some("jpg" | "jpeg") => "image/jpeg",
@@ -231,10 +186,7 @@ fn status() -> Result<Value, String> {
     Ok(json!({"message": format!("The server ({server}) answered {} with {} bytes.", r.status, r.body.len()), "status": r.status}))
 }
 
-// --- SFTP -----------------------------------------------------------------------------------
 
-/// The SFTP server from the settings: a saved upload server, or a host with a user and the
-/// password kept in the secret store (never read by the plug-in: the host reads it to log in).
 fn sftp_server() -> Result<sftp::Server, String> {
     let saved = text("sftpSaved");
     if !saved.is_empty() {
@@ -247,7 +199,6 @@ fn sftp_server() -> Result<sftp::Server, String> {
     Ok(sftp::Server::with_password(&h, &user, "sftpPassword"))
 }
 
-/// The remote folder from the settings, without a trailing `/`.
 fn remote_folder() -> String {
     let f = text("sftpFolder");
     let f = f.trim_end_matches('/');
@@ -259,9 +210,6 @@ fn sftp_check() -> Result<Value, String> {
         Ok(s) => s,
         Err(e) => return message(e),
     };
-    // a saved server's key is pinned in the app; a host of the plug-in's own is trusted by the user
-    // for this plug-in, asked here (from a command they started) when the first call that logs in
-    // meets a key that isn't trusted yet
     let mut fingerprint = String::new();
     if let Some(h) = server.0["host"].as_str() {
         let key = sftp::host_key(&sftp::Server::at(h))?;
@@ -337,7 +285,6 @@ fn restore(req: &Request) -> Result<Value, String> {
     message(format!("Restored {name}, {size} bytes."))
 }
 
-// --- Printing -------------------------------------------------------------------------------
 
 fn printers() -> Result<Value, String> {
     let cups = text("cups");

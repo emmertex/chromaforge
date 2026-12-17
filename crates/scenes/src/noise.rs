@@ -1,5 +1,3 @@
-//! Deterministic gradient noise and fractal sums.
-
 #[inline]
 pub fn hash(x: i32, y: i32, seed: u32) -> u32 {
     let mut h = (x as u32).wrapping_mul(0x8da6_b343) ^ (y as u32).wrapping_mul(0xd816_3841) ^ seed.wrapping_mul(0xcb1a_b31f);
@@ -9,7 +7,6 @@ pub fn hash(x: i32, y: i32, seed: u32) -> u32 {
     h
 }
 
-/// Uniform in 0..1.
 #[inline]
 pub fn rand01(x: i32, y: i32, seed: u32) -> f32 {
     (hash(x, y, seed) & 0x00ff_ffff) as f32 / 16_777_216.0
@@ -27,7 +24,6 @@ fn fade(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
-/// Gradient noise in roughly −0.7..0.7.
 pub fn noise(x: f32, y: f32, seed: u32) -> f32 {
     let (x0, y0) = (x.floor(), y.floor());
     let (ix, iy) = (x0 as i32, y0 as i32);
@@ -42,7 +38,6 @@ pub fn noise(x: f32, y: f32, seed: u32) -> f32 {
     ab + (cd - ab) * v
 }
 
-/// Fractal Brownian motion, roughly −1..1.
 pub fn fbm(x: f32, y: f32, seed: u32, octaves: u32) -> f32 {
     let (mut sum, mut amp, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
     for o in 0..octaves {
@@ -54,7 +49,6 @@ pub fn fbm(x: f32, y: f32, seed: u32, octaves: u32) -> f32 {
     sum / norm * 1.4
 }
 
-/// Ridged multifractal, 0..1 (sharp crests — mountain ridges).
 pub fn ridged(x: f32, y: f32, seed: u32, octaves: u32) -> f32 {
     let (mut sum, mut amp, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
     for o in 0..octaves {

@@ -255,7 +255,7 @@ fn every_version_comparison_agrees_on_the_same_table() {
         let (o, i) = (lcc_plugins::manifest::parse_version(offered).unwrap(), lcc_plugins::manifest::parse_version(installed).unwrap());
         assert_eq!(lcc_plugins::manifest::version_order(&o, &i), order, "{offered} vs {installed}");
         assert_eq!(lcc_plugins::marketplace::newer(offered, installed), order == Greater, "marketplace: {offered} over {installed}");
-        let feed = json!({"e": {"id": "t.v", "version": offered, "url": "https://feed.test/v.wasm", "sha256": "0".repeat(64)}});
+        let feed = json!({"format": 1, "e": {"id": "t.v", "version": offered, "url": "https://feed.test/v.wasm", "sha256": "0".repeat(64)}});
         let mut log = Vec::new();
         let offer = lcc_plugins::updates::read_feed(feed.to_string().as_bytes(), "t.v", installed, &mut log).unwrap();
         assert_eq!(offer.is_some(), order == Greater, "update feed: {offered} over {installed}; log {log:?}");

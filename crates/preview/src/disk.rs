@@ -1,35 +1,6 @@
-//! Rendered thumbnails on disk: `<dir>/<2 hex>/<32 hex>.lcthumb`, bounded in bytes.
-//!
-//! The cache is disposable: files are written via temp + rename (readers never see partial
-//! files) but not fsynced; unreadable files are deleted and re-rendered. When the total size
-//! exceeds the budget, the least recently used files (by modification time) are removed down to
-//! 80 % of the budget.
-//!
-//! **The cache is nobody's pictures** (issues #610, #1066). A library is often in the person's
-//! Pictures folder, which photo galleries and backups look through, so:
-//! - its files are JPEG data under a name that is no picture's ([`EXT`]). They used to be
-//!   `.jpg`, and every thumbnail (one per photo, size and state of its edits) showed up in the
-//!   system's gallery as a photo of the person's. Files from then are taken over under the new
-//!   name: one that is asked for at once, the rest when the cache is tidied
-//!   ([`DiskCache::take_over_old`], which the engine does once per folder in the background).
-//!   Nothing is rendered again for it.
-//! - reading writes nothing. A file's date was brought forward on every read, so every launch
-//!   made every thumbnail in view look new; now only one that was not used for [`STALE`] is
-//!   touched. What was read in this session is remembered in memory, and a full cache lets it
-//!   go last.
-//! - a folder that holds nothing but the cache is tagged as one ([`TAG`]): when the cache
-//!   makes it, and when it is tidied.
-//!
-//! An older build that is run again writes `.jpg` files once more; in a folder that was tidied
-//! already those are taken over one by one as they are asked for, and the rest go as the cache
-//! fills.
-//!
-//! The cache only ever lists, counts, renames or deletes files of its own name shape
-//! (`<2 hex>/<32 hex>.lcthumb`, the `.jpg` of before, and the `<32 hex>.tmp…` temp files of
-//! [`DiskCache::put`], see [`is_cache_file`]): the directory may be shared with other files
-//! (e.g. a library opened on a photo folder that already has a `thumbs/` folder), and those are
-//! never touched (issue #98). A shard directory that is a symlink or junction is not followed
-//! (issue #1504).
+//! Disk thumbnail cache: `<dir>/<2 hex>/<32 hex>.lcthumb`, bounded in bytes (pruned oldest-mtime-first to 80% budget).
+//! Temp+rename writes (no fsync); corrupt files are deleted. Uses `.lcthumb` (migrating legacy `.jpg`) and `.nomedia`/tag
+//! so OS galleries ignore it (#610, #1066). Only touches own-shape files (#98); ignores symlinked shards (#1504).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -41,22 +12,14 @@ use crate::Hash128;
 
 const QUALITY: u8 = 90;
 
-/// What a cached thumbnail's file is named after its key: not a picture's ending, so that
-/// nothing that looks for the person's photos takes the cache for them.
 pub const EXT: &str = "lcthumb";
-/// What it was named before (JPEG data then as now).
 const OLD_EXT: &str = "jpg";
-/// What a small record kept beside the thumbnails is named: not a picture but an analysis
-/// result, such as a photo's eyes ([`DiskCache::put_data`]).
 pub const DATA_EXT: &str = "lcdata";
 
-/// How long a thumbnail goes unused before a read brings its date forward (the date is what a
-/// full cache lets go by, oldest first). Reads within it write nothing.
+/// Min age before a read updates mtime (avoids write amplification on launch).
 pub const STALE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
-/// The file that says the cache has looked through its folder for thumbnails under the name
-/// of before and taken them over ([`DiskCache::take_over_old`]): written after a whole pass,
-/// whatever else the folder holds, so that it is done once.
+/// Marker file written after `take_over_old` completes a full pass.
 const TIDIED: &str = crate::legacy::TIDIED;
 
 /// Files an operating system leaves in a folder that was looked at: nobody's, and no reason

@@ -175,6 +175,7 @@ fn turn_recipe(shape: &mut MaskShape, flip: bool, quarters: u8, fwd: &dyn Fn(Poi
         // (only gradients are placed through a box; every other shape is named, so a new one does not compile until it
         // says whether its recipe holds coordinates of the box)
         MaskShape::Brush { .. }
+        | MaskShape::Path { .. }
         | MaskShape::ColorRange { .. }
         | MaskShape::LuminanceRange { .. }
         | MaskShape::DepthRange { .. }
@@ -215,6 +216,7 @@ fn remap(m: &mut Mask, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Poi
             }
             MaskShape::Linear { .. } | MaskShape::Radial { .. } => {}
             MaskShape::Brush { strokes } => remap_strokes(strokes, fwd),
+            MaskShape::Path { nodes, .. } => remap_path(nodes, fwd),
             MaskShape::Object { hint, exclude, seg, detail, .. } => {
                 remap_points(hint, fwd);
                 remap_points(exclude, fwd);
@@ -239,6 +241,24 @@ fn remap(m: &mut Mask, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Poi
 fn remap_strokes(strokes: &mut [lcc_develop::BrushStroke], fwd: &dyn Fn(Point) -> Point) {
     for s in strokes {
         remap_points(&mut s.points, fwd);
+    }
+}
+
+/// A path's anchors on the new frame, each handle's end moved with them (so a mirror or a turn bends its curves the
+/// same way on the photo).
+fn remap_path(nodes: &mut [lcc_develop::PathNode], fwd: &dyn Fn(Point) -> Point) {
+    for n in nodes {
+        let (i, o) = (n.in_handle(), n.out_handle());
+        let at = fwd(n.at);
+        let rel = |p: Point| {
+            if p == n.at {
+                return Point::new(0.0, 0.0);
+            }
+            let q = fwd(p);
+            Point::new(q.x - at.x, q.y - at.y)
+        };
+        (n.h_in, n.h_out) = (rel(i), rel(o));
+        n.at = at;
     }
 }
 

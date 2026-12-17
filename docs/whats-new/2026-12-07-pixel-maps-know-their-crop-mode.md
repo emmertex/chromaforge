@@ -1,0 +1,2 @@
+### Pixel maps know where on the sensor a photo sits
+- A camera body's hot-pixel map now records where its photos sit on the sensor (a Nikon's crop modes store different parts of the same sensor, and two of them can store the same number of pixels). Photos taken in another crop mode no longer have the map's pixel positions applied to them, and no longer add to it. Maps made before this update keep working as they did and take the place of the first Nikon photo that states one.

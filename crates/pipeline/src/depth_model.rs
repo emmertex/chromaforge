@@ -112,7 +112,6 @@ fn depth_in(
     info: &SourceInfo,
     s: &DevelopSettings,
 ) -> Option<Plane> {
-    let frame = crate::auto_mask::analysis_frame(src, info, s);
     let key = crate::auto_mask::photo_key(src, info, s, "depth", ());
     // `Some(grid)`, `Some(None)` (it failed lately), `None` (not run, or the failure is old)
     let cached = || {
@@ -132,9 +131,7 @@ fn depth_in(
     if let Some(hit) = cached() {
         return hit;
     }
-    let (w, h) = frame.fit(MODEL_EDGE, MODEL_EDGE);
-    let (w, h) = (w.max(1), h.max(1));
-    let img = frame.sample(src, w, h);
+    let (img, w, h) = crate::auto_mask::model_sample(src, info, s, MODEL_EDGE);
     let rgb = crate::auto_mask::model_input(&img);
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model(&rgb, w, h))).ok().flatten().filter(usable);
     let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);

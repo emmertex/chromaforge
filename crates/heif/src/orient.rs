@@ -1,16 +1,12 @@
-//! The container's transformative properties (`clap` crop, `irot` rotation, `imir` mirror),
-//! applied to interleaved 16-bit pixels in the order the file associates them.
-//!
-//! `imir` follows libheif, which writes and reads `axis = 0` as a flip about the horizontal axis
-//! (top and bottom exchanged) and `axis = 1` as a left-right flip. heic-rs 0.1.1 names the coded
-//! values the other way round (`Mirror::LeftRight` is `axis = 0`), so they are swapped here.
+//! Container transforms (`clap`, `irot`, `imir`) on interleaved 16-bit pixels.
+//! `imir` follows libheif (`axis = 0` vertical flip, `axis = 1` horizontal flip); `heic-rs 0.1.1`
+//! names them reversed (`Mirror::LeftRight` is `axis = 0`), so they are swapped here.
 
 use heic_rs::props::Transform;
 use heic_rs::props::simple::{Clap, Mirror, Rotation};
 
 use crate::Error;
 
-/// Interleaved samples, `ch` per pixel, row-major.
 pub struct Pixels {
     pub width: usize,
     pub height: usize,
@@ -35,16 +31,7 @@ impl Pixels {
     }
 }
 
-/// Crops a decoded picture to the size the container declares (`ispe`), dropping the encoder's
-/// padding. The visible image is the top-left corner.
-///
-/// A coded HEVC picture holds whole coding blocks, so a camera writing 1920 × 1080 may code
-/// 1920 × 1088 and leave the real size to `ispe`. The SPS conformance window would say so inside
-/// the bitstream, but it is optional and Sony's HEIF files omit it: without this, the eight
-/// padding rows (video-range black, so a visible dark band on a full-range picture) reach the
-/// caller and every size disagrees with [`crate::probe`], which reads `ispe`.
-///
-/// Grids are already composed at their declared output size, so this is a no-op for them.
+/// Crops decoded coding-block padding to container `ispe` (top-left); no-op for grids.
 pub fn to_declared(mut img: Pixels, width: usize, height: usize) -> Result<Pixels, Error> {
     if img.width == width && img.height == height {
         return Ok(img);
@@ -57,12 +44,9 @@ pub fn to_declared(mut img: Pixels, width: usize, height: usize) -> Result<Pixel
     }
     let (ch, stride) = (img.ch, img.width * img.ch);
     let kept = width * ch;
-    // Only the height shrank, the common 1920 x 1088 -> 1920 x 1080: every kept row is already
-    // where it belongs and the truncate is the whole job. Moving them would memmove the picture
-    // onto itself.
+    // Height-only shrink: rows are already contiguous; truncate in place.
     if kept != stride {
-        // Compact the kept rows in place rather than allocating the picture again: row `y` keeps
-        // its first `kept` samples and moves left, so source and destination never cross.
+        // Compact rows in place (src >= dst).
         for y in 0..height {
             let (src, dst) = (y * stride, y * kept);
             img.data.copy_within(src..src + kept, dst);
@@ -74,9 +58,7 @@ pub fn to_declared(mut img: Pixels, width: usize, height: usize) -> Result<Pixel
     Ok(img)
 }
 
-/// The rectangle `(left, top, width, height)` a `clap` selects from a `w` × `h` image. Its centre
-/// is `((w - 1) / 2 + horizOff, (h - 1) / 2 + vertOff)`; a corner that falls between two pixels
-/// is rounded as libheif does: left down, top up.
+/// `(left, top, width, height)` for `clap` on `w`×`h`; rounds left down, top up (libheif).
 pub fn crop_rect(w: usize, h: usize, c: Clap) -> Result<(usize, usize, usize, usize), Error> {
     let bad = || Error::Malformed("clap selects an impossible rectangle".into());
     let size = |(n, d): (u32, u32)| (d != 0).then(|| n / d).ok_or_else(bad);
@@ -84,7 +66,7 @@ pub fn crop_rect(w: usize, h: usize, c: Clap) -> Result<(usize, usize, usize, us
     if cw == 0 || ch == 0 || cw > w || ch > h {
         return Err(bad());
     }
-    // Twice the corner, so the half pixels of odd sizes stay exact.
+    // Double coordinates to keep odd-size half-pixels exact.
     let twice = |full: usize, cropped: usize, (n, d): (i32, u32)| -> Result<i64, Error> {
         if d == 0 {
             return Err(bad());
@@ -101,9 +83,7 @@ pub fn crop_rect(w: usize, h: usize, c: Clap) -> Result<(usize, usize, usize, us
     Ok((left, top, cw, ch))
 }
 
-/// Whether a `clap` among `transforms` (applied to a `w` × `h` image) starts at an odd column
-/// or row. libheif crops such images after upsampling their chroma bilinearly instead of with
-/// its default nearest neighbour; [`crate::ycc`] follows it so the pixels match.
+/// True if any `clap` starts at an odd column/row (triggers bilinear chroma upsampling in `ycc` to match libheif).
 pub fn odd_crop(mut w: usize, mut h: usize, transforms: &[Transform]) -> Result<bool, Error> {
     for t in transforms {
         match *t {
@@ -129,14 +109,12 @@ pub fn apply(mut img: Pixels, transforms: &[Transform]) -> Result<Pixels, Error>
                 let (left, top, cw, ch) = crop_rect(w, h, c)?;
                 img.remap(cw, ch, |x, y| (x + left, y + top))
             }
-            // Counter-clockwise: the right column becomes the top row.
             Transform::Rotate(Rotation::Ccw90) => img.remap(h, w, |x, y| (w - 1 - y, x)),
             Transform::Rotate(Rotation::Ccw180) => img.remap(w, h, |x, y| (w - 1 - x, h - 1 - y)),
             Transform::Rotate(Rotation::Ccw270) => img.remap(h, w, |x, y| (y, h - 1 - x)),
             Transform::Rotate(Rotation::None) => img,
-            // `axis = 0` (heic-rs's `LeftRight`): top and bottom exchanged, as libheif reads it.
+            // `axis = 0` (heic-rs `LeftRight`): vertical flip per libheif.
             Transform::Mirror(Mirror::LeftRight) => img.remap(w, h, |x, y| (x, h - 1 - y)),
-            // `axis = 1`: left and right exchanged.
             Transform::Mirror(Mirror::TopBottom) => img.remap(w, h, |x, y| (w - 1 - x, y)),
         };
     }

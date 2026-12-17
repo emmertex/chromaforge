@@ -1,14 +1,4 @@
-//! Quarantined tests (`ci/quarantine.toml`): known-flaky tests that CI keeps running but does not gate on.
-//!
-//! - `cargo xtask quarantine check`: validate the file (also a `cargo xtask ci` step).
-//! - `cargo xtask quarantine filter [--platform P]`: print the nextest filter that excludes the active entries.
-//! - `cargo xtask quarantine test [--platform P]`: the CI test run. With cargo-nextest installed: the gating
-//!   `cargo nextest run --workspace --profile ci` without the active entries, `cargo test --workspace --doc`, then
-//!   each active entry on its own, whose failure prints a GitHub `::warning` instead of failing. Without nextest:
-//!   plain `cargo test --workspace` (nothing excluded).
-//!
-//! An entry is active on its platforms until its `until` date; an expired entry is no longer excluded (it gates
-//! again) and prints a warning. Every entry names a tracking issue. See docs/ci.md.
+//! `cargo xtask quarantine check|filter|test [--platform P]`: manage known-flaky tests (`ci/quarantine.toml`, `docs/ci.md`).
 
 use std::path::Path;
 
@@ -17,12 +7,9 @@ const PLATFORMS: [&str; 3] = ["linux", "macos", "windows"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
-    /// `<package>::<test path>`, e.g. `lcc-ui-egui::tests_dialog_fit::export_dialog_is_unchanged_in_a_tall_window`.
     pub name: String,
-    /// Integration-test target (`tests/<binary>.rs`); `None` for the library's unit tests.
     pub binary: Option<String>,
     pub platforms: Vec<String>,
-    /// `#N` (an issue in this repository) or a URL.
     pub issue: String,
     pub until: String,
     pub reason: String,
@@ -35,7 +22,6 @@ impl Entry {
     fn test_path(&self) -> &str {
         self.name.split_once("::").map_or("", |(_, t)| t)
     }
-    /// nextest filter expression matching exactly this test.
     pub fn filter(&self) -> String {
         let bin = match &self.binary {
             Some(b) => format!("{}::{b}", self.package()),
@@ -43,7 +29,6 @@ impl Entry {
         };
         format!("(binary_id(={bin}) & test(={}))", self.test_path())
     }
-    /// The issue as a link: `#N` resolves against `$GITHUB_REPOSITORY` when CI sets it.
     pub fn issue_link(&self) -> String {
         match (self.issue.strip_prefix('#'), std::env::var("GITHUB_REPOSITORY")) {
             (Some(n), Ok(repo)) if !repo.is_empty() => format!("https://github.com/{repo}/issues/{n}"),
@@ -76,7 +61,6 @@ fn date_ok(s: &str) -> bool {
         && (1..=31).contains(&num(8..10))
 }
 
-/// Parse and validate the file's text; every problem is reported.
 pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
     let table: toml::Table = text.parse().map_err(|e| format!("{FILE}: {e}"))?;
     let mut errors = Vec::new();
@@ -153,14 +137,12 @@ pub fn load(root: &Path) -> Result<Vec<Entry>, String> {
     }
 }
 
-/// Entries excluded from the gating run on `platform` (not expired), and the expired ones that apply there.
 pub fn split<'a>(entries: &'a [Entry], platform: &str, today: &str) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
     let here = entries.iter().filter(|e| e.applies(platform));
     let (expired, active): (Vec<_>, Vec<_>) = here.partition(|e| e.expired(today));
     (active, expired)
 }
 
-/// nextest `-E` expression for the gating run, or `None` when nothing is excluded.
 pub fn gating_filter(active: &[&Entry]) -> Option<String> {
     if active.is_empty() {
         return None;
@@ -169,7 +151,6 @@ pub fn gating_filter(active: &[&Entry]) -> Option<String> {
     Some(format!("not ({})", any.join(" | ")))
 }
 
-/// Civil date (UTC) for days since 1970-01-01 (Howard Hinnant's `civil_from_days`).
 fn civil(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -209,7 +190,6 @@ fn platform_arg(rest: &[&str]) -> Result<String, String> {
 }
 
 fn warn(title: &str, msg: &str) {
-    // GitHub turns this into an annotation; locally it is a readable line
     println!("::warning title={title}::{msg}");
 }
 
@@ -217,7 +197,6 @@ pub fn nextest_installed() -> bool {
     crate::cargo().args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success())
 }
 
-/// The CI test run (see the module docs).
 pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
     let entries = load(root)?;
     if !nextest_installed() {
@@ -245,7 +224,6 @@ pub fn ci_test(root: &Path, platform: &str) -> Result<(), String> {
         None => "cargo nextest run --workspace --profile ci".to_string(),
     };
     let gating = crate::run(c, &what);
-    // nextest doesn't run doctests
     let mut c = crate::cargo();
     c.args(["test", "--workspace", "--doc"]);
     let doc = crate::run(c, "cargo test --workspace --doc");
@@ -316,11 +294,9 @@ reason = "timing"
         let (active, expired) = split(&e, "macos", "2026-10-13");
         assert_eq!((active.len(), expired.len()), (1, 0));
         assert!(gating_filter(&active).unwrap().starts_with("not ((binary_id(=lcc-ui-egui) &"));
-        // the Windows entry expired on 2026-10-01: it gates again
         let (active, expired) = split(&e, "windows", "2026-10-13");
         assert_eq!((active.len(), expired.len()), (0, 1));
         assert_eq!(gating_filter(&active), None);
-        // the last day still counts
         let (active, _) = split(&e, "macos", "2026-10-27");
         assert_eq!(active.len(), 1);
         let (active, expired) = split(&e, "macos", "2026-10-28");

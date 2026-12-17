@@ -259,7 +259,6 @@ pub struct EyeShot {
     pub center: [f32; 2],
     /// The crop at 100 % ([`CROP_W`] × [`CROP_H`], smaller at the picture's edges).
     pub crop: Arc<Rgba8>,
-    /// 0–100 (see [`sharpness`]).
     pub sharpness: f32,
     /// The sharpness as a share of the photo's sharpest open eye (0–100; that eye is 100).
     pub relative: f32,
@@ -332,7 +331,6 @@ impl Verdict {
 pub struct EyeReport {
     pub photo: PhotoId,
     pub eyes: Vec<EyeShot>,
-    /// Faces found (before the [`MAX_PEOPLE`] cap).
     pub faces: usize,
     /// Of the people shown, those whose eyes couldn't be placed (a strong profile, a face buried
     /// in a shoulder): BlazeFace finds them, FaceMesh doesn't take them, and BlazeFace's own eye
@@ -340,7 +338,6 @@ pub struct EyeReport {
     pub no_eyes: usize,
     /// Every face found (normalised boxes, left to right), shown or not.
     pub boxes: Vec<[f32; 4]>,
-    /// The picture's size (pixels).
     pub size: (usize, usize),
     pub ms: f64,
 }
@@ -510,7 +507,6 @@ pub fn visible_eyes<C>(a: Option<(f32, (C, f32))>, b: Option<(f32, (C, f32))>) -
     }
 }
 
-/// Of two measured eyes (score, anything), the sharper.
 pub fn sharper<T>(a: Option<(f32, T)>, b: Option<(f32, T)>) -> Option<(f32, T)> {
     match (a, b) {
         (Some(a), Some(b)) => Some(if b.0 > a.0 { b } else { a }),

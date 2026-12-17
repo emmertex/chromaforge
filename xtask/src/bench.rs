@@ -110,8 +110,7 @@ const fn advisory(metric: &'static str, max_ms: f64, why: &'static str) -> Budge
 
 /// The budgets (docs/perf.md). One line per budget; a metric the run did not produce (no GPU, probe left out
 /// with `--only`) is reported as not measured.
-// Numbers in the notes: Windows, shared machine under heavy build load, 2026-11-24 (docs/perf.md). An
-// advisory row is a known miss on the CPU fallback (or GPU NR) path; turn it into `budget` once it is met.
+// Baseline: Windows, shared machine under load, 2026-11-24 (`docs/perf.md`). `enforce: false` = known miss.
 #[rustfmt::skip]
 pub const BUDGETS: &[Budget] = &[
     budget("render:loupe draft highlights drag (warm)/gpu/wall", 16.0, "slider, draft preview (GPU 3.9)"),
@@ -135,10 +134,7 @@ pub const BUDGETS: &[Budget] = &[
     budget("keywords:keyword tree 58k (built with its index)/cpu/wall", 400.0, "Keyword List after an edit (198)"),
 ];
 
-/// The noise allowance on a budget: a reading fails only above `max_ms * (1 + allowance)`, the same
-/// fraction as the regression `--threshold` (default 20 %), so one noisy run just over a ceiling on a shared
-/// machine does not fail `--strict`. A reading between the ceiling and the allowance is reported as over
-/// (within noise). Negative or non-finite allowances count as 0.
+/// Noise allowance: fail only above `max_ms * (1 + allowance)`.
 pub fn ceiling(b: &Budget, allowance: f64) -> f64 {
     let a = if allowance.is_finite() { allowance.max(0.0) } else { 0.0 };
     b.max_ms * (1.0 + a)

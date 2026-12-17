@@ -1,14 +1,4 @@
-//! What a `cargo xtask ci` run covered on this machine: the capability probe (OS, CPUs, RAM, GPU
-//! adapters per backend, corpus, craft-fonts), each step's result and time, and the tests that
-//! skipped for want of hardware or data. Written to `target/ci/report.json` and
-//! `target/ci/summary.md` (a block to paste into a PR) and printed after the CI summary.
-//!
-//! Tests record skips with `lcc_testkit::skip!`; each test step points
-//! `<PREFIX>_SKIP_LOG` at `target/ci/skips-<step>.jsonl`. The GPU adapters come from the ignored
-//! `gpu_probe` test of `lcc-gpu` (xtask has no wgpu). Nothing here is sent anywhere.
-//!
-//! The report holds no host name, user name or absolute path: the workspace root and the home
-//! directory are cut from skip reasons.
+//! CI capability/step/skip report (`target/ci/report.json`, `summary.md`). Redacts workspace root and home dir.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -131,9 +121,7 @@ pub fn data(root: &Path, pinned_raw: &[&str]) -> Value {
 /// Backends wgpu can probe, in the order reports list them.
 const BACKENDS: [&str; 4] = ["vulkan", "metal", "dx12", "gl"];
 
-/// Run `gpu_probe` (the pipeline's device), then once per backend: the backends the pipeline may
-/// use, or with `all` every backend in the build (`--hardware`; on Windows that loads the Vulkan
-/// driver, which the app avoids by default, issue #136).
+/// Probe `gpu_probe` per backend (with `all`, includes Vulkan on Windows, #136).
 pub fn gpu(mut probe: impl FnMut(Option<&str>) -> Result<String, String>, all: bool) -> Value {
     let pipeline = match probe(None).and_then(|s| first_json(&s)) {
         Ok(v) => v.get("pipeline").cloned().unwrap_or(Value::Null),

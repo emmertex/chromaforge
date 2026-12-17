@@ -1,9 +1,4 @@
-//! A denoise model on ONNX Runtime ([`lcc_onnxrt`]): the same `.onnx` file the pure-Rust runners read, run by ONNX
-//! Runtime on the graphics card (its WebGPU plug-in, Core ML, CUDA) or on its CPU kernels.
-//!
-//! It is one more [`TileRunner`]; the engine checks its answer on a check tile against the pure-Rust CPU runner, the
-//! reference, before a photo uses it, and runs any tile it gets wrong on the CPU. In a build without ONNX Runtime, or
-//! without the library, [`OrtRunner::load`] says why and the other runners are used.
+//! ONNX Runtime [`TileRunner`] via [`lcc_onnxrt`].
 
 use std::path::Path;
 
@@ -12,24 +7,21 @@ use lcc_onnxrt::{Session, Tensor, Want};
 use crate::manifest::DenoiserManifest;
 use crate::run::{Error, TileRunner};
 
-/// A denoise model loaded into ONNX Runtime.
 pub struct OrtRunner {
     session: Session,
-    /// Planes in, cells across a tile in, and values a tile's answer has.
     channels: usize,
     tile: usize,
     out_len: usize,
 }
 
 impl OrtRunner {
-    /// Load the model at `path`, described by `manifest`, on `want`.
     pub fn load(path: &Path, manifest: &DenoiserManifest, want: Want) -> Result<OrtRunner, Error> {
         crate::manifest::validate(manifest).map_err(|e| Error::Load(e.to_string()))?;
         let tile = manifest.tile as usize;
         let channels = manifest.domain.in_channels();
         let out_side = manifest.domain.scale().checked_mul(tile).ok_or_else(|| Error::Load("the tile is too large".into()))?;
         let out_len = out_side.checked_mul(out_side).and_then(|n| n.checked_mul(3)).ok_or_else(|| Error::Load("the tile is too large".into()))?;
-        // the tile size is fixed: say so, so ONNX Runtime plans every tensor at its real size
+        // Fixed tile size lets ORT plan tensor shapes.
         let session = Session::load_for_shape(path, want, &[1, channels, tile, tile]).map_err(|e| Error::Load(e.to_string()))?;
         if session.inputs().len() != 1 || session.outputs().len() != 1 {
             return Err(Error::Load("the model does not have one input and one output".into()));
@@ -37,12 +29,10 @@ impl OrtRunner {
         Ok(OrtRunner { session, channels, tile, out_len })
     }
 
-    /// "ONNX Runtime (WebGPU)" ([`Session::describe`]).
     pub fn describe(&self) -> String {
         self.session.describe()
     }
 
-    /// Whether it runs on the graphics card.
     pub fn on_gpu(&self) -> bool {
         self.session.provider().is_gpu()
     }
@@ -108,12 +98,10 @@ mod tests {
         let x = crate::runtime::check_tile(64);
         let w = worst(&ort.run(&x).unwrap(), &cpu.run(&x).unwrap());
         assert!(w < 1e-4, "ONNX Runtime and the CPU runner differ by {w}");
-        // a tile of the wrong size is an error
         assert!(ort.run(&x[..10]).is_err());
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The largest difference between `a` and `b`, relative to `b`'s largest value.
     fn worst(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len());
         let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12);
@@ -140,8 +128,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The real `realesr-general-x4v3.onnx` export at `LC_SR_MODEL` (its output's dimensions are named after the
-    /// input's), on ONNX Runtime's CPU and graphics-card providers, against the CPU runner.
     #[test]
     #[ignore = "needs LC_SR_MODEL: the realesr-general-x4v3 ONNX export, and a graphics card"]
     fn the_real_upscaler_agrees_with_the_cpu_runner() {

@@ -23,6 +23,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::Normalized;
+use crate::grid_stats::{smooth_levels, trimmed_mean};
 use crate::vignetting_calibration::{EvGrid, fit_centre, grid_for};
 
 /// Cells along the long side.
@@ -35,6 +36,15 @@ const FLOOR: f64 = 1e-5;
 const RINGS: usize = 16;
 /// A ring brighter than the one inside it by more than this (EV) rises.
 const RISE_EV: f64 = 0.02;
+/// Gaussian σ (cells) smoothing the grid after its 3 × 3 median.
+const SMOOTHING: f64 = 1.0;
+/// Share of a cell's samples dropped at each end before averaging (the middle 60 % stays).
+const TRIM: f64 = 0.2;
+
+/// A cell's trimmed mean of one colour's samples; NaN where it has none.
+fn cell_mean(v: &mut [f32]) -> f64 {
+    trimmed_mean(v, TRIM, f64::NAN)
+}
 
 /// A limit: above `borderline` Create asks first, above `fail` it refuses.
 #[derive(Clone, Copy, Debug)]
@@ -174,63 +184,6 @@ pub fn check(n: &Normalized) -> Option<Plausibility> {
     metrics(n).map(Plausibility::judge)
 }
 
-/// The value of a grid at `(c, r)`, padded outside by odd reflection (a ramp continues as a ramp).
-fn padded(v: &[f64], cols: usize, rows: usize, c: isize, r: isize) -> f64 {
-    let reflect = |i: isize, n: isize| -> Option<(isize, isize)> {
-        if i < 0 {
-            Some((0, (-i).min(n - 1)))
-        } else if i >= n {
-            Some((n - 1, (2 * (n - 1) - i).max(0)))
-        } else {
-            None
-        }
-    };
-    let (ci, ri) = (cols as isize, rows as isize);
-    if let Some((e, m)) = reflect(c, ci) {
-        return if cols < 2 { padded(v, cols, rows, 0, r) } else { 2.0 * padded(v, cols, rows, e, r) - padded(v, cols, rows, m, r) };
-    }
-    if let Some((e, m)) = reflect(r, ri) {
-        return if rows < 2 { padded(v, cols, rows, c, 0) } else { 2.0 * padded(v, cols, rows, c, e) - padded(v, cols, rows, c, m) };
-    }
-    v.get(r as usize * cols + c as usize).copied().unwrap_or(0.0)
-}
-
-/// 3 × 3 median, then a separable Gaussian of σ 1 cell (7 taps), edges padded by odd reflection.
-fn smooth(v: &[f64], cols: usize, rows: usize) -> Vec<f64> {
-    let mut med = Vec::with_capacity(v.len());
-    for r in 0..rows as isize {
-        for c in 0..cols as isize {
-            let mut k = [0.0f64; 9];
-            let mut i = 0;
-            for dr in -1..=1 {
-                for dc in -1..=1 {
-                    k[i] = padded(v, cols, rows, c + dc, r + dr);
-                    i += 1;
-                }
-            }
-            k.sort_by(f64::total_cmp);
-            med.push(k[4]);
-        }
-    }
-    let kernel: Vec<f64> = (-3i32..=3).map(|i| (-f64::from(i * i) / 2.0).exp()).collect();
-    let sum: f64 = kernel.iter().sum();
-    let pass = |src: &[f64], horizontal: bool| -> Vec<f64> {
-        let mut out = Vec::with_capacity(src.len());
-        for r in 0..rows as isize {
-            for c in 0..cols as isize {
-                let mut acc = 0.0;
-                for (k, i) in kernel.iter().zip(-3isize..=3) {
-                    let (cc, rr) = if horizontal { (c + i, r) } else { (c, r + i) };
-                    acc += k / sum * padded(src, cols, rows, cc, rr);
-                }
-                out.push(acc);
-            }
-        }
-        out
-    };
-    pass(&pass(&med, true), false)
-}
-
 /// The `q` quantile (nearest rank) of `v`, sorting it.
 fn quantile(v: &mut [f64], q: f64) -> f64 {
     if v.is_empty() {
@@ -246,17 +199,6 @@ fn robust_rms(r: &[f64]) -> f64 {
     let med = quantile(&mut a, 0.5);
     let mut d: Vec<f64> = r.iter().map(|x| (x - med).abs()).collect();
     1.4826 * quantile(&mut d, 0.5)
-}
-
-/// Mean of the middle 60 % of `v` (sorting it).
-fn trimmed_mean(v: &mut [f32]) -> f64 {
-    if v.is_empty() {
-        return f64::NAN;
-    }
-    v.sort_by(f32::total_cmp);
-    let k = v.len() / 5;
-    let s = &v[k..v.len() - k];
-    s.iter().map(|&x| f64::from(x)).sum::<f64>() / s.len().max(1) as f64
 }
 
 /// One cell: R, G, B trimmed means (NaN where the image has no such samples), the green samples' p10 and p90,
@@ -307,11 +249,11 @@ fn metrics(n: &Normalized) -> Option<Metrics> {
             let p10 = quantile(&mut g, 0.1);
             let p90 = quantile(&mut g, 0.9);
             let [r, gr, b] = &mut ch;
-            Cell { mean: [trimmed_mean(r), trimmed_mean(gr), trimmed_mean(b)], p10, p90, clipped, total }
+            Cell { mean: [cell_mean(r), cell_mean(gr), cell_mean(b)], p10, p90, clipped, total }
         })
         .collect();
     let lg: Vec<f64> = cells.iter().map(|c| c.mean[1].max(FLOOR).log2()).collect();
-    let sg = smooth(&lg, gx, gy);
+    let sg = smooth_levels(&lg, gx, gy, SMOOTHING);
     let residual: Vec<f64> = lg.iter().zip(&sg).map(|(a, b)| a - b).collect();
     let detail_rms = robust_rms(&residual);
     let mut abs: Vec<f64> = residual.iter().map(|r| r.abs()).collect();
@@ -325,7 +267,7 @@ fn metrics(n: &Normalized) -> Option<Metrics> {
             continue;
         }
         let ratio: Vec<f64> = cells.iter().map(|x| (x.mean[c].max(FLOOR) / x.mean[1].max(FLOOR)).log2()).collect();
-        let s = smooth(&ratio, gx, gy);
+        let s = smooth_levels(&ratio, gx, gy, SMOOTHING);
         let d: Vec<f64> = ratio.iter().zip(&s).map(|(a, b)| a - b).collect();
         colour = colour.max(robust_rms(&d));
     }

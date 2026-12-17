@@ -1,17 +1,6 @@
 #!/usr/bin/env bash
-# Repackage the app's Linux tarball as a single-file Flatpak bundle (names from brand.toml):
-#
-#   $DIST/<binary>-<version>-linux-<arch>.flatpak
-#
+# Repackage Linux tarball -> $DIST/<binary>-<version>-linux-<arch>.flatpak.
 # Usage: packaging/linux/flatpak-bundle.sh [--no-test] [TARBALL]
-#
-# TARBALL defaults to $DIST/<binary>-<version>-linux-<arch>.tar.gz from package.sh. The bundle
-# is built for the host architecture (x86_64 or aarch64), which must match the tarball's.
-# Needs flatpak, flatpak-builder and the SVG pixbuf loader (librsvg2-common) for the host's
-# `appstreamcli compose`; the freedesktop runtime and SDK named in the manifest are
-# installed per-user from Flathub. Unless --no-test, the bundle is then installed per-user and
-# `<cli_binary> --version` is run inside the sandbox as a smoke test.
-# Manifest template: packaging/linux/flatpak/{app_id}.bundle.yml.in.
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
@@ -54,12 +43,11 @@ tar -xzf "$TARBALL" -C "$WORK/stage" --strip-components=1
 brand_render "$HERE/flatpak/{app_id}.bundle.yml.in" "$WORK/$APP_ID.yml"
 
 flatpak remote-add --user --if-not-exists flathub "$FLATHUB"
-# --disable-rofiles-fuse: no FUSE in containers and CI runners.
+# --disable-rofiles-fuse: no FUSE in containers/CI
 flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --force-clean \
   --default-branch=stable --repo="$WORK/repo" --state-dir="$WORK/state" "$WORK/build" "$WORK/$APP_ID.yml"
 
 OUT="$DIST/$BASENAME.flatpak"
-# --runtime-repo lets `flatpak install` fetch the freedesktop runtime from Flathub if missing.
 flatpak build-bundle --runtime-repo="$FLATHUB" "$WORK/repo" "$OUT" "$APP_ID" stable
 echo "wrote $OUT"
 

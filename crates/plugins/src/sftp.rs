@@ -588,7 +588,7 @@ impl CallContext<'_> {
         total: u64,
         run: impl FnOnce(&mut Self, &mut dyn FnMut(u64) -> bool) -> Result<T, String>,
     ) -> Result<T, String> {
-        let (job, deadline) = (self.job, self.deadline);
+        let (job, deadline, halt) = (self.job, self.deadline, self.stop);
         let mut late = false;
         let mut shown: Option<std::time::Instant> = None;
         let mut tick = |done: u64| match job {
@@ -599,6 +599,7 @@ impl CallContext<'_> {
                 }
                 !j.cancelled()
             }
+            None if halt.is_some_and(|s| s.cancelled()) => false,
             None => {
                 late = deadline.is_some_and(|d| std::time::Instant::now() >= d);
                 !late
@@ -607,6 +608,9 @@ impl CallContext<'_> {
         let started = std::time::Instant::now();
         let r = run(self, &mut tick);
         self.sftp_pause(started);
+        if let Some(halt) = halt.filter(|s| r.is_err() && s.cancelled()) {
+            return Err(format!("{method}: {}", crate::context::stopped(halt)));
+        }
         if late && r.is_err() {
             return Err(format!(
                 "{method}: the call's time budget ran out (a command declared as a job (\"job\": true) may transfer for as long as it takes)"

@@ -47,6 +47,7 @@ fn settings_json(s: &Session, c: &CatalogSettings) -> Value {
         "testIntegrity": c.test_integrity,
         "optimize": c.optimize,
         "rawJpegCompanions": c.raw_jpeg_companions,
+        "backupGenfill": c.backup_genfill,
         "previews": s.preview_prefs.json(),
         "backupDue": c.backup_due(lcc_catalog::library::now_secs()),
     })
@@ -56,12 +57,17 @@ fn info(s: &mut Session, _: &Value) -> Result<Value> {
     let dir = s.catalog_dir().map(Path::to_path_buf);
     let entry = dir.as_deref().and_then(lcc_catalog::library::find_entry);
     let c = s.catalog_settings();
+    let mut settings = settings_json(s, &c);
+    // what the generative fills take now, to show beside the switch that leaves them out of backups (null: too many
+    // files to count at a glance, or none)
+    settings["genfillBytes"] =
+        dir.as_deref().and_then(|d| lcc_catalog::library::tree_bytes(&d.join(crate::genfill::DIR))).map_or(Value::Null, |b| json!(b));
     Ok(json!({
         "dir": dir.map(|d| d.display().to_string()),
         "entry": entry.map(|e| e.display().to_string()),
         "photos": s.catalog.len(),
         "onDisk": s.catalog_dir().is_some(),
-        "settings": settings_json(s, &c),
+        "settings": settings,
     }))
 }
 
@@ -86,6 +92,9 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(b) = p.get("rawJpegCompanions").and_then(Value::as_bool) {
         c.raw_jpeg_companions = b;
+    }
+    if let Some(b) = p.get("backupGenfill").and_then(Value::as_bool) {
+        c.backup_genfill = b;
     }
     if c != before {
         s.set_catalog_settings(&c)?;
@@ -174,6 +183,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     out["changedMetadata"] = json!(plan.changed.iter().filter(|c| c.metadata_differ).count());
     // what did not come across, as the numbers a window says (the detail is in `read` and `dropped`)
     out["readLeftOut"] = json!(plan.read.left_out());
+    out["readDamaged"] = json!(plan.read.damaged_records);
     out["readEventsFailed"] = json!(plan.read.events_failed());
     out["droppedTotal"] = json!(plan.dropped.total());
     if bool_or(p, "preview", false) {
@@ -208,20 +218,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Catalog Settings",
             [],
             None,
-            "{backup?: never|everyExit|daily|weekly|monthly, backupDir?: path (\"\" = backups/ in the catalog), keepBackups?: n (0 = all), testIntegrity?: bool, optimize?: bool, rawJpegCompanions?: bool (treat JPEGs next to raw files as companions of the raw: one photo per pair; issue #1692), previews?: library.previewSettings params} → the settings (saved in the catalog's catalog-settings.json)",
+            "{backup?: never|everyExit|daily|weekly|monthly, backupDir?: path (\"\" = backups/ in the catalog), keepBackups?: n (0 = all), testIntegrity?: bool, optimize?: bool, rawJpegCompanions?: bool (treat JPEGs next to raw files as companions of the raw: one photo per pair; issue #1692), backupGenfill?: bool (a backup holds the generative fills; default true), previews?: library.previewSettings params} → the settings (saved in the catalog's catalog-settings.json)",
             on_disk,
             settings
         ),
-        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Libraries"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup}", on_disk, backup),
+        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup}", on_disk, backup),
         cmd!(query "catalog.backupIfDue", "Back Up Catalog If Due", [], None, "{}: the exit-time backup: only when the schedule says so → {backup: path|null}", always, backup_if_due),
-        cmd!(query "catalog.checkIntegrity", "Test Catalog Integrity", ["File", "Libraries"], None, "{} → {ok, storeOk, storedPhotos, photos, danglingRefs, unreadableRecords: records the catalog could not read when it was opened (they fail the test), inconsistencies: [{kind, message}]: what a repair would change in the catalog as it was opened (stacks, folders, History…); nothing is changed for them}", on_disk, check),
+        cmd!(query "catalog.checkIntegrity", "Test Catalog Integrity", ["File", "Catalog"], None, "{} → {ok, storeOk, storedPhotos, photos, danglingRefs, unreadableRecords: records the catalog could not read when it was opened (they fail the test), inconsistencies: [{kind, message}]: what a repair would change in the catalog as it was opened (stacks, folders, History…); nothing is changed for them}", on_disk, check),
         cmd!(query "catalog.optimize", "Optimize Catalog Store", [], None, "{}: rewrite the store, rebuild indexes, compact → {bytesBefore, bytesAfter, ms}", on_disk, optimize),
         cmd!(
             query "catalog.export",
             "Export as Catalog",
             [],
             None,
-            "{parent, name, ids? | scope?: selected|visible|all, originals?: bool, previews?: bool}: a new catalog folder parent/name with these photos, their albums and stacks; originals copied into its Originals/ → {entry, photos, albums, stacks, originalsCopied, originalsFailed}",
+            "{parent, name, ids? | scope?: selected|visible|all, originals?: bool, previews?: bool}: a new catalog folder parent/name with these photos, their albums and stacks; originals copied into its Originals/, each raw's companion JPEG beside the raw's copy → {entry, photos, albums, stacks, originalsCopied, companionsCopied: companion JPEGs copied, originalsFailed: [[path, reason]] (a companion that couldn't be copied is listed here too)}; an Originals folder that can't be flushed to disk is an error",
             always,
             export
         ),
@@ -230,7 +240,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import from Another Catalog",
             [],
             None,
-            "{path, rule?: keep|replaceSettings|replaceMetadata|replaceSettingsAndMetadata, preview?: bool}: photos, albums and stacks from another catalog (read-only), one undo step; with preview only the change preview → {newPhotos, changed, unchanged, newAlbums, extendedAlbums, changedSettings, changedMetadata, imported, read: what reading the other catalog left out, dropped: what new collections named that is in neither catalog and is left out, readLeftOut / readEventsFailed / droppedTotal: those as numbers}",
+            "{path, rule?: keep|replaceSettings|replaceMetadata|replaceSettingsAndMetadata, preview?: bool}: photos, albums and stacks from another catalog (read-only), one undo step; with preview only the change preview → {newPhotos, changed, unchanged, newAlbums, extendedAlbums, changedSettings, changedMetadata, imported, read: what reading the other catalog left out, dropped: what new collections named that is in neither catalog and is left out, readLeftOut / readEventsFailed / droppedTotal: those as numbers, readDamaged: of readLeftOut, the records that failed their checksum}",
             always,
             import
         ),

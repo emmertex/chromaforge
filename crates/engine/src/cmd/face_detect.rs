@@ -6,7 +6,8 @@
 //! made do not matter), the detector runs on it, and the faces come back as fractions of the photo's width
 //! and height, the same frame face regions from XMP use. Unless `apply` is false, they are added to the photo as
 //! unnamed face regions in one undoable step; earlier detections are replaced, and regions that came from XMP (or
-//! that you drew or named) are never touched. Like every region edit it is catalog-only: no sidecar is written.
+//! that you drew or named) are never touched. Its unnamed boxes stay in the catalog: they are never written to a sidecar
+//! (`crate::sidecar`), which is not rewritten for them.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -30,6 +31,10 @@ const LOOK_EDGE: usize = 1280;
 const EXISTING_IOU: f64 = 0.3;
 /// The default score a face must reach (BlazeFace's own floor is 0.65).
 const DEFAULT_SCORE: f32 = 0.65;
+/// The score a face found only in the tiles of `fine` must reach (issue #1794). Over a hundred enlarged views of
+/// one picture make textures (foliage, windows, clothes) look like faces: on a 450-photo sample of a real library,
+/// 70 of 82 false faces were found only in the tiles, against 12 of 180 named faces.
+const TILE_ONLY_SCORE: f32 = 0.95;
 /// Most faces one photo gives.
 const DEFAULT_MAX_FACES: usize = 200;
 
@@ -65,7 +70,7 @@ impl Finder {
     /// The faces in an 8-bit RGB picture (`w × h`), left to right: boxes and five landmarks as fractions of the
     /// picture (the eyes, the nose tip and the mouth corners, from FaceMesh where it placed its landmarks). `fine`
     /// also looks in overlapping tiles of half the picture, which finds smaller faces (group photos) at about four
-    /// times the cost.
+    /// times the cost; a face found only there needs [`TILE_ONLY_SCORE`] and FaceMesh's confirmation.
     pub(crate) fn detect(&self, rgb: &[u8], w: usize, h: usize, fine: bool) -> std::result::Result<Vec<Face>, String> {
         #[cfg(feature = "sam")]
         {
@@ -74,6 +79,7 @@ impl Finder {
                 return Ok(Vec::new());
             }
             let mut dets = self.model.detect(rgb, w, h).map_err(|e| e.to_string())?;
+            let whole = if fine { dets.clone() } else { Vec::new() };
             if fine && w.min(h) >= 512 {
                 // half-size tiles, overlapping by half: each is searched like a whole photo
                 let (tw, th) = (w / 2, h / 2);
@@ -95,14 +101,13 @@ impl Finder {
             }
             let mut out = Vec::new();
             for d in dets {
+                let tile_only = fine && !whole.iter().any(|o| o.overlap(&d) > 0.3);
                 // Reject tiny/weak candidates before running the expensive landmark model.
-                if d.score < self.score || d.width().min(d.height()) < 24.0 {
+                if !passes_score(d.score, self.score, tile_only) || d.width().min(d.height()) < 24.0 {
                     continue;
                 }
                 let landmarks = self.model.landmarks(rgb, w, h, &d).map_err(|e| e.to_string())?;
-                // FaceMesh not seeing a face there, and the detector only fairly sure: a pattern, a paw, a circuit
-                // board (the detector alone takes those for faces, mostly in the tiles of `fine`)
-                if landmarks.is_none() && d.score < 0.9 {
+                if !confirmed(d.score, tile_only, landmarks.is_some()) {
                     continue;
                 }
                 // A retry crop can lock onto a neighbouring face. Never attach that person's
@@ -122,6 +127,64 @@ impl Finder {
             Err(NOT_AVAILABLE.into())
         }
     }
+
+    /// The five landmarks a recogniser aligns by (fractions of the picture, as [`Finder::detect`] gives them) for the
+    /// face inside a region box `[x0, y0, x1, y1]` (fractions of the picture) that no detection matched: a loose
+    /// sidecar box or a hand-drawn one. FaceMesh is run on the box as if the detector had found an upright face there;
+    /// `None` when it sees no face there, or one that is not the box's (a neighbour, a much smaller or larger face).
+    pub(crate) fn landmarks_in_box(&self, rgb: &[u8], w: usize, h: usize, rect: [f32; 4]) -> Option<[(f32, f32); 5]> {
+        #[cfg(feature = "sam")]
+        {
+            if w == 0 || h == 0 || rgb.len() < w.saturating_mul(h).saturating_mul(3) || !rect.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let (wf, hf) = (w as f32, h as f32);
+            let [x0, y0, x1, y1] =
+                [rect[0].clamp(0.0, 1.0) * wf, rect[1].clamp(0.0, 1.0) * hf, rect[2].clamp(0.0, 1.0) * wf, rect[3].clamp(0.0, 1.0) * hf];
+            let (bw, bh) = (x1 - x0, y1 - y0);
+            if bw.min(bh) < 24.0 {
+                return None;
+            }
+            // where BlazeFace puts an upright face's eyes, nose, mouth and ears in its box: only the eyes' slope (level)
+            // and the box itself steer where FaceMesh looks
+            let at = |u: f32, v: f32| [x0 + u * bw, y0 + v * bh];
+            let d = lcc_tflite::mediapipe::Detection {
+                x0,
+                y0,
+                x1,
+                y1,
+                score: 1.0,
+                keypoints: [at(0.3, 0.4), at(0.7, 0.4), at(0.5, 0.58), at(0.5, 0.76), at(0.05, 0.45), at(0.95, 0.45)],
+            };
+            let lm = self.model.landmarks(rgb, w, h, &d).ok()??;
+            if !lcc_tflite::mediapipe::landmarks_match_detection(&d, &lm) {
+                return None;
+            }
+            let found = crate::segment::FoundFace::from_pixels(&lcc_segment::people::Face { detection: d, landmarks: Some(lm) }, wf, hf);
+            let five = found.five();
+            five.iter().all(|(x, y)| x.is_finite() && y.is_finite()).then_some(five)
+        }
+        #[cfg(not(feature = "sam"))]
+        {
+            let _ = (rgb, w, h, rect);
+            None
+        }
+    }
+}
+
+/// Whether a detection scoring `score` is strong enough, the user's `floor` holding for every face and
+/// [`TILE_ONLY_SCORE`] for one found only in the tiles of `fine`.
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn passes_score(score: f32, floor: f32, tile_only: bool) -> bool {
+    score >= floor && (!tile_only || score >= TILE_ONLY_SCORE.max(floor))
+}
+
+/// Whether FaceMesh's verdict (`meshed`: it placed landmarks) confirms a detection. A detector at least 0.9 sure
+/// stands without it, except for a face found only in the tiles: FaceMesh not seeing a face there means a pattern, a
+/// paw, a circuit board (the detector alone takes those for faces, mostly in the tiles of `fine`).
+#[cfg_attr(not(feature = "sam"), allow(dead_code))]
+fn confirmed(score: f32, tile_only: bool, meshed: bool) -> bool {
+    meshed || (!tile_only && score >= 0.9)
 }
 
 #[cfg(not(feature = "sam"))]
@@ -309,6 +372,47 @@ pub(crate) fn offer_gpu(
     }
 }
 
+/// Prepare a TensorRT session for an ONNX face recognizer on a worker; the model's checked Rust/wgpu path remains
+/// available throughout and is used automatically if TensorRT cannot load, fails its equivalence check, or later errors.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn offer_tensorrt(s: &Session, embedder: Arc<lcc_faces::runtime::Embedder>) {
+    if cpu_only(s) {
+        return;
+    }
+    let task = s.activity.start(
+        "facesGpu",
+        "Preparing TensorRT for face recognition",
+        crate::activity::Cancel::Drop("a TensorRT session check whose result needs no saving"),
+    );
+    task.detail("TensorRT recognition");
+    set_gpu_state("recognition", GpuState { checking: true, ..GpuState::default() });
+    let spawned = std::thread::Builder::new().name("faces-tensorrt-setup".into()).spawn(move || {
+        let _task = task;
+        match embedder.enable_tensorrt() {
+            Ok(provider) => {
+                log::info!("faces: recognition uses {provider}");
+                set_gpu_state(
+                    "recognition",
+                    GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() },
+                );
+            }
+            Err(why) => {
+                log::warn!("faces: TensorRT recognition setup failed; the verified Rust/wgpu fallback stays active: {why}");
+                let fallback = if let Some(accelerator) = embedder.net().accelerator() {
+                    GpuState { device: Some(accelerator.device()), precision: Some(accelerator.precision()), ..GpuState::default() }
+                } else {
+                    GpuState { why: Some(why.to_string()), ..GpuState::default() }
+                };
+                set_gpu_state("recognition", fallback);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("faces: could not start TensorRT setup: {e}");
+        set_gpu_state("recognition", GpuState { why: Some(format!("could not start TensorRT setup: {e}")), ..GpuState::default() });
+    }
+}
+
 /// The card a model that was on the GPU (`st`) has to leave: its net dropped the accelerator (`attached` false) because
 /// that card stopped working. A model the GPU merely failed once (out of memory, a wrong answer) stays on the CPU, as
 /// before there were two cards.
@@ -357,9 +461,8 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
                 {
                     let parsed = lcc_gpu::cards::AdapterKey::parse(raw).ok_or_else(|| bad(C, format!("unknown device `{raw}`")))?;
                     let adapters = lcc_gpu::faces::available_devices();
-                    let entry = adapters
-                        .iter()
-                        .find(|a| a.key == parsed || a.key.same_model(&parsed))
+                    let entry = lcc_gpu::cards::find_card(&adapters, &parsed, |_| true)
+                        .and_then(|i| adapters.get(i))
                         .ok_or_else(|| bad(C, format!("unknown graphics card `{raw}`")))?;
                     if !entry.usable {
                         let reason = entry.why_not.as_deref().unwrap_or("card is not usable");
@@ -371,6 +474,19 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
                 {
                     return Err(bad(C, "GPU devices are not supported on this platform"));
                 }
+            }
+        }
+    };
+    let backend_param = match p.get("onnxBackend") {
+        None => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| bad(C, "`onnxBackend` must be a string"))?.trim();
+            if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+                Some("auto".to_string())
+            } else if raw.eq_ignore_ascii_case("tensorrt") {
+                Some("tensorrt".to_string())
+            } else {
+                return Err(bad(C, "`onnxBackend` is `auto` or `tensorrt`"));
             }
         }
     };
@@ -400,11 +516,11 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let resolved_device = dev_param.or_else(|| cpu_param.map(|cpu| if cpu { "cpu".to_string() } else { "auto".to_string() }));
-    if resolved_device.is_some() || prec_param.is_some() {
+    if resolved_device.is_some() || prec_param.is_some() || backend_param.is_some() {
         let dir = s.face_models_dir.clone().ok_or_else(|| bad(C, "this build has nowhere to keep face models (the desktop app does)"))?;
         #[cfg(not(target_arch = "wasm32"))]
         lcc_gpu::faces::set_cache_dir(Some(dir.join(".gpu-cache")));
-        let saved = super::face_models::set_gpu_settings(&dir, resolved_device.as_deref(), prec_param.as_deref())?;
+        let saved = super::face_models::set_gpu_settings(&dir, resolved_device.as_deref(), prec_param.as_deref(), backend_param.as_deref())?;
         let cpu = saved.is_cpu_only();
         #[cfg(not(target_arch = "wasm32"))]
         let embedder = s.faces.embedder.as_ref().map(|(_, e)| e.clone());
@@ -413,6 +529,7 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
         set_detection_cpu_only(s, cpu);
         if cpu {
             if let Some(e) = &embedder {
+                e.disable_tensorrt();
                 e.net().detach();
             }
             set_gpu_state("recognition", GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
@@ -421,8 +538,13 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 lcc_gpu::faces::reset();
                 if let Some(e) = embedder {
+                    e.disable_tensorrt();
                     e.net().detach();
-                    offer_gpu(s, "recognition", move |gpu| e.accelerate(gpu, true).map_err(|e| e.to_string()));
+                    let for_gpu = e.clone();
+                    offer_gpu(s, "recognition", move |gpu| for_gpu.accelerate(gpu, true).map_err(|e| e.to_string()));
+                    if saved.effective_onnx_backend() == "tensorrt" {
+                        offer_tensorrt(s, e);
+                    }
                 } else {
                     set_gpu_state("recognition", GpuState::default());
                 }
@@ -512,6 +634,17 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     let cpu_only = st.is_cpu_only();
     let device_choice = st.effective_device();
     let precision_choice = st.effective_precision();
+    let onnx_backend_choice = st.effective_onnx_backend();
+    let mut recognition = recognition_gpu_state(s);
+    #[cfg(not(target_arch = "wasm32"))]
+    let tensorrt_active = s.faces.embedder.as_ref().is_some_and(|(_, embedder)| embedder.tensorrt_active());
+    #[cfg(target_arch = "wasm32")]
+    let tensorrt_active = false;
+    if tensorrt_active {
+        recognition = GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() };
+    } else if recognition.device.as_deref() == Some("TensorRT (ONNX Runtime)") {
+        recognition = GpuState::default();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let gpu_devices: Vec<Value> = {
         let cards = lcc_gpu::faces::available_devices();
@@ -556,9 +689,10 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
         "cpuOnly": cpu_only,
         "deviceChoice": device_choice,
         "precisionChoice": precision_choice,
+        "onnxBackendChoice": onnx_backend_choice,
         "availableDevices": available_devices,
         "detection": detection_gpu_state(s),
-        "recognition": recognition_gpu_state(s),
+        "recognition": recognition,
     })
 }
 
@@ -799,7 +933,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Detect Faces",
             ["Library", "Faces"],
             None,
-            "{ids?, wait?: bool (false: runs in the background, an activity row, and `faces.detectPump` takes the results), apply?: bool (default true), score?: 0.65, maxFaces?: 200, fine?: bool (true: also looks in tiles, for the small faces of group photos)} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the open MediaPipe face model (Apache-2.0; download it first: `ai.models.download {id: \"face\", acknowledged: true}`) and, unless `apply` is false, adds them as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; the sidecar is not touched",
+            "{ids?, wait?: bool (false: runs in the background, an activity row, and `faces.detectPump` takes the results), apply?: bool (default true), score?: 0.65, maxFaces?: 200, fine?: bool (true: also looks in tiles, for the small faces of group photos)} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the open MediaPipe face model (Apache-2.0; download it first: `ai.models.download {id: \"face\", acknowledged: true}`) and, unless `apply` is false, adds them as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; unnamed detections are never written to the sidecar, which is not touched",
             has_selection,
             detect
         ),
@@ -826,7 +960,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Face Models on the GPU",
             [],
             None,
-            "{cpuOnly?: bool, device?: string, precision?: auto | fp16 | fp32} → {cpuOnly, deviceChoice, precisionChoice, availableDevices, detection, recognition}: where the face models run, each as {checking, device, precision, why}. The GPU is used only after a background check shows it gives the CPU's results faster; `device` picks `auto` (prefers dedicated NVIDIA GPUs), `cpu`, or an adapter key; `precision` picks `auto` (FP16 when supported & accurate, else FP32), `fp16`, or `fp32`; `cpuOnly: true` keeps every face model on the CPU",
+            "{cpuOnly?: bool, device?: string, precision?: auto | fp16 | fp32, onnxBackend?: auto | tensorrt} → {cpuOnly, deviceChoice, precisionChoice, onnxBackendChoice, availableDevices, detection, recognition}: where the face models run, each as {checking, device, precision, why}. The GPU is used only after a background check shows it gives the CPU's results faster; `device` picks `auto` (prefers dedicated NVIDIA GPUs), `cpu`, or an adapter key; `precision` picks `auto` (FP16 when supported & accurate, else FP32), `fp16`, or `fp32`; `onnxBackend: tensorrt` uses TensorRT for ONNX face-recognition models only (Face detection and FaceMesh remain TFLite); `cpuOnly: true` keeps every face model on the CPU",
             always,
             gpu
         ),
@@ -842,6 +976,23 @@ mod tests {
     }
     fn region(x0: f64, y0: f64, x1: f64, y1: f64) -> Region {
         Region { rect: lcc_geom::Rect { x0, y0, x1, y1 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }
+    }
+
+    #[test]
+    fn a_face_found_only_in_the_tiles_needs_a_higher_score_and_facemesh() {
+        // whole-picture faces keep the user's floor
+        assert!(passes_score(0.76, 0.75, false));
+        assert!(!passes_score(0.74, 0.75, false));
+        // tile-only faces need 0.95, or the floor when it is higher
+        assert!(!passes_score(0.94, 0.75, true));
+        assert!(passes_score(0.95, 0.75, true));
+        assert!(!passes_score(0.97, 0.98, true));
+        assert!(!passes_score(f32::NAN, 0.75, true));
+        // FaceMesh: a sure whole-picture face stands without it, a tile-only one never does
+        assert!(confirmed(0.92, false, false));
+        assert!(!confirmed(0.85, false, false));
+        assert!(!confirmed(0.99, true, false));
+        assert!(confirmed(0.96, true, true));
     }
 
     #[test]

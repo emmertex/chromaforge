@@ -1,14 +1,3 @@
-//! The Loupedeck+ (Loupedeck's photo-editing console: knobs, a control dial and buttons, no
-//! displays) and importing a Loupedeck profile made for another photo editor.
-//!
-//! Loupedeck's own software numbers the console's controls; its profiles (`ProfileInfo.json`,
-//! or an exported `.lp5` holding one) list, per mode and workspace, the action of each press and
-//! each turn by that number. the app's controls are those numbers: `ld.r<n>` turns, `ld.b<n>`
-//! presses. The the app plugin forwards them; the console needs no setup in the app — every
-//! control has a default here, after the labels printed on the console — and an imported profile
-//! replaces those defaults with the user's own layout (only the mapping is read: no icons or
-//! images come along).
-
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -17,7 +6,6 @@ use crate::binding::Binding;
 use crate::devices::{ControlDef, ControlKind, PageGroup};
 use crate::tactilebridge::{Mapped, Report, ReportLine};
 
-/// The id of a turn (`ld.r33`) or a press (`ld.b95`).
 pub fn rotate_id(n: usize) -> String {
     format!("ld.r{n}")
 }
@@ -32,8 +20,6 @@ const fn button(id: &'static str, label: &'static str) -> ControlDef {
     ControlDef { id, kind: ControlKind::Button, label, group: PageGroup::Dials }
 }
 
-/// The Loupedeck+'s controls, named as printed on the console. P1–P8 send 1–8, 9–16 or 17–24 by
-/// the Hue / Sat / Lum buttons, as in Loupedeck's own profiles.
 pub const CONTROLS: &[ControlDef] = &[
     knob("ld.r1", "P1 (Hue)"),
     knob("ld.r2", "P2 (Hue)"),
@@ -148,8 +134,6 @@ pub const CONTROLS: &[ControlDef] = &[
     button("ld.b116", "L3"),
 ];
 
-/// The action names of Loupedeck's own default layout for the console (after which its knobs and
-/// buttons are labelled): (control, action).
 const DEFAULTS: &[(&str, &str)] = &[
     ("ld.r33", "Exposure"),
     ("ld.r34", "Blacks"),
@@ -205,8 +189,6 @@ const DEFAULTS: &[(&str, &str)] = &[
 
 const BANDS: [&str; 8] = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
 
-/// What a control does when nothing (no profile, no import) binds it: Loupedeck's own default
-/// layout, so the console works as labelled with no setup. P1–P8 move the colour mixer.
 pub fn default_binding(control: &str) -> Option<Binding> {
     if let Some(n) = control.strip_prefix("ld.r").and_then(|n| n.parse::<usize>().ok())
         && (1..=32).contains(&n)
@@ -239,8 +221,6 @@ fn cn(command: &str, note: &'static str) -> Mapped {
 const MACRO: &str = "Loupedeck macros don't come along: set the control in {app}";
 const OTHER_APP: &str = "it works on another app";
 
-/// A develop value (`Exposure`, `HueAdjustmentRed`, `LocalizedTemperature` …) by its action
-/// name: (value id, note).
 fn value_of(name: &str) -> Option<(String, Option<&'static str>)> {
     let plain = |s: &str| Some((s.to_string(), None));
     for (prefix, field) in [("HueAdjustment", "hue"), ("SaturationAdjustment", "sat"), ("LuminanceAdjustment", "lum")] {
@@ -274,7 +254,6 @@ fn value_of(name: &str) -> Option<(String, Option<&'static str>)> {
         };
         return plain(&format!("mask.{field}"));
     }
-    // a value turned with its clipping view (Alt held) is the value itself
     let base = name.strip_suffix("Clipping").unwrap_or(name);
     let id = match base {
         "Exposure" => "light.exposure",
@@ -336,9 +315,6 @@ fn value_of(name: &str) -> Option<(String, Option<&'static str>)> {
     Some((id.into(), note))
 }
 
-/// A Loupedeck photo-editor action (`Exposure`, `RatingStar3`, `ApplyDevelopPreset___Group|Name`,
-/// `@Macro___<id>` …) as a the app binding. `preset` finds a the app preset id by the
-/// preset's name.
 pub fn map_action(action: &str, preset: &dyn Fn(&str) -> Option<String>) -> Mapped {
     let (name, param) = match action.split_once("___") {
         Some((n, p)) => (n, Some(p)),
@@ -420,7 +396,6 @@ pub fn map_action(action: &str, preset: &dyn Fn(&str) -> Option<String>) -> Mapp
         },
         "ApplyDevelopPreset" => {
             let full = param.unwrap_or_default();
-            // `Group|Name`: the app's presets go by name
             let short = full.rsplit('|').next().unwrap_or(full).trim_end_matches('.').trim();
             match preset(short).or_else(|| preset(full)) {
                 Some(id) => Mapped::To(Binding::command_with("preset.apply", json!({"id": id})), None),
@@ -443,21 +418,15 @@ fn cpn(command: &str, params: Value, note: &'static str) -> Mapped {
     Mapped::To(Binding::command_with(command, params), Some(note))
 }
 
-/// An imported Loupedeck profile: the bindings of the console's controls and what came over.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Imported {
-    /// The profile's name in Loupedeck's software.
     pub name: String,
     pub bindings: BTreeMap<String, Binding>,
     pub report: Report,
 }
 
-/// The largest profile read (a Loupedeck profile is tens of kilobytes).
 const MAX_BYTES: usize = 32 << 20;
 
-/// Read a Loupedeck profile: its `ProfileInfo.json`, or an exported `.lp5` (a ZIP holding one).
-/// Only the console's main mode (the photo in the editor) and its first workspace are read; the
-/// `Fn` workspace's presses go to the same controls when the main one leaves them empty.
 pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<Imported, String> {
     if bytes.len() > MAX_BYTES {
         return Err("This file is too large to be a Loupedeck profile.".into());
@@ -475,7 +444,6 @@ pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<I
         return Err(format!("This profile is for another Loupedeck console ({device}); only Loupedeck+ profiles can be read."));
     }
     let modes = v.pointer("/layout/layoutModes").and_then(Value::as_array).ok_or("This Loupedeck profile has no layout.")?;
-    // the editor's own mode: `loupe` (Loupedeck's name for the develop view), else the first
     let mode = modes
         .iter()
         .find(|m| m.get("modeName").and_then(Value::as_str) == Some("loupe"))
@@ -483,7 +451,6 @@ pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<I
         .ok_or("This Loupedeck profile has no layout.")?;
     let workspaces = mode.get("workspaces").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut out = Imported { name: v.get("displayName").and_then(Value::as_str).unwrap_or("Loupedeck").to_string(), ..Default::default() };
-    // (control, action) of the main workspace, then the Fn workspace for what it leaves empty
     let mut seen = std::collections::BTreeSet::new();
     for ws in workspaces.iter().take(2) {
         for (kind, id_of) in [("rotateActions", rotate_id as fn(usize) -> String), ("pressActions", press_id as fn(usize) -> String)] {
@@ -494,9 +461,7 @@ pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<I
                 if !seen.insert(control.clone()) {
                     continue;
                 }
-                // `$Lightroom___Exposure`, `$@Generic___@Macro___<id>`, `LR:Exposure`
                 let action = match raw.strip_prefix('$') {
-                    // `$<plugin>___<action>`: the action without its plugin
                     Some(owned) => owned.split_once("___").map_or(owned, |(_, rest)| rest),
                     None => raw.strip_prefix("LR:").unwrap_or(raw),
                 };
@@ -514,12 +479,10 @@ pub fn import(bytes: &[u8], preset: &dyn Fn(&str) -> Option<String>) -> Result<I
     Ok(out)
 }
 
-/// A control's printed name.
 pub fn label(control: &str) -> String {
     CONTROLS.iter().find(|c| c.id == control).map_or_else(|| control.to_string(), |c| c.label.to_string())
 }
 
-/// `ApplyDevelopPreset___Group|Name` → `ApplyDevelopPreset: Group|Name`, a macro's id dropped.
 fn pretty(action: &str) -> String {
     match action.split_once("___") {
         Some(("@Macro", _)) => "Macro".into(),

@@ -1,21 +1,10 @@
-//! Leaving: no GPU work may be in flight when the process ends (issue #620).
-//!
-//! The devices are statics that are never dropped, and the threads that render (preview workers,
-//! export, denoise, the device warm-up) are not the one that ends the process. Exiting runs the
-//! driver's own teardown while those threads keep running: a render that is inside the driver at
-//! that moment crashes there (seen as a SIGSEGV in the NVIDIA Vulkan driver), where neither the
-//! panic hook nor `catch_unwind` can help.
-//!
-//! So every entry into a device goes through [`enter`], and the host ends the process with
-//! [`crate::begin_shutdown`] (nothing new enters) and [`crate::wait_idle`] (what is in flight
-//! finishes, up to a deadline).
+//! Process-exit gate (#620): blocks new GPU work and waits for in-flight work before driver teardown.
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 struct State {
     closed: bool,
-    /// [`Work`] in flight, on any thread.
     busy: usize,
 }
 
@@ -24,18 +13,15 @@ pub(crate) struct Gate {
     idle: Condvar,
 }
 
-/// GPU work in flight (until dropped).
 pub(crate) struct Work<'a>(&'a Gate);
 
 static GATE: Gate = Gate::new();
 
-/// Start GPU work, or `None` when the process is ending: the caller then does without the GPU.
-/// Work may nest (a render that creates the device).
+/// Enters GPU work (nestable); returns `None` if shutting down.
 pub(crate) fn enter() -> Option<Work<'static>> {
     GATE.enter()
 }
 
-/// The process's gate (device creation carries a [`Work`] of it to the thread that creates it).
 pub(crate) fn gate() -> &'static Gate {
     &GATE
 }
@@ -70,12 +56,10 @@ impl Gate {
         Some(Work(self))
     }
 
-    /// Nothing enters from now on.
     pub fn close(&self) {
         self.lock().closed = true;
     }
 
-    /// Wait up to `timeout` until no work is in flight; `false` when some still is.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let t0 = Instant::now();
         let mut s = self.lock();

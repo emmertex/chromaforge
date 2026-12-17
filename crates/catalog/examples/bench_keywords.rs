@@ -1,12 +1,4 @@
-//! Keyword benchmark (`cargo xtask bench-keywords`): what the Keywording panel asks of a library
-//! with a big nested keyword list (a Lightroom Classic keyword file of a few thousand), on each
-//! selection change (the Suggestions grid) and each keystroke in the Add keyword box.
-//!
-//! ```text
-//! bench_keywords [--listed N] [--photos N]
-//! ```
-//!
-//! Output: one JSON line, then a table (milliseconds per call, the median of several runs).
+//! Keyword benchmark (`cargo xtask bench-keywords`): `bench_keywords [--listed N] [--photos N]`.
 
 use std::time::Instant;
 
@@ -22,12 +14,10 @@ fn arg(args: &[String], name: &str, default: usize) -> R<usize> {
     }
 }
 
-/// `listed` keywords three levels deep (`Topic 3|Group 12|Keyword 345`), as a keyword file gives.
 fn listed_paths(listed: usize) -> Vec<String> {
     (0..listed).map(|i| format!("Topic {}|Group {}|Keyword {i}", i % 20, i % 200)).collect()
 }
 
-/// The median time of `runs` calls of `f`, in milliseconds.
 fn time(runs: usize, mut f: impl FnMut()) -> f64 {
     let mut t: Vec<f64> = (0..runs)
         .map(|_| {

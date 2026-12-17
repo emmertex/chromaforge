@@ -1,31 +1,28 @@
-//! What dropping the files dragged over the window will do: the same sorting the drop applies,
-//! shown on a veil over the whole window while the drag lasts.
-
 use egui::{Align2, Color32, Context, Order, Rect, Stroke, StrokeKind, vec2};
 
 use crate::LccApp;
 use crate::theme::Tokens;
 
-/// Dropped paths by what becomes of them.
 #[derive(Default, Debug, PartialEq)]
 pub struct Sorted {
     /// Face models (`.onnx`): the first opens the licence dialog.
     pub models: Vec<String>,
-    /// Preset files: imported as presets.
+
     pub presets: Vec<String>,
-    /// Everything else: photos and folders, for the import.
+
+    /// Catalog entry files (`<name>.<catalog_ext>`): the first opens as the library, never imported as a photo.
+    pub catalogs: Vec<String>,
+
     pub photos: Vec<String>,
 }
 
-/// Sort `paths` as a drop does.
 pub fn classify(paths: Vec<String>) -> Sorted {
     let (models, rest): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| crate::is_model_file(p));
+    let (catalogs, rest): (Vec<String>, Vec<String>) = rest.into_iter().partition(|p| lcc_engine::import::is_catalog_entry(p));
     let (presets, photos) = crate::split_presets(rest);
-    Sorted { models, presets, photos }
+    Sorted { models, presets, catalogs, photos }
 }
 
-/// The lines the card shows for files hovering over the window (`unknown`: how many have no path
-/// to look at, as on some platforms and in browsers), for the current settings.
 fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<String> {
     #[cfg(not(target_arch = "wasm32"))]
     if crate::panels::plugins::would_take_drop(ctx, &paths) {
@@ -33,17 +30,37 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
     }
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
+    // the web build's own drop path still refuses while a dialog is open
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+        let drop = classify(paths.clone());
+        if !drop.photos.is_empty() && drop.models.is_empty() && drop.presets.is_empty() {
+            return vec![
+                if app.lightroom.is_some() {
+                    crate::i18n::tr("Finish the catalog import before adding photos")
+                } else if crate::import::running(app) {
+                    crate::i18n::tr("An import is running. Drop photos when it has finished")
+                } else {
+                    crate::i18n::tr("Drop to replace the import source")
+                }
+                .to_string(),
+            ];
+        }
+    }
     if app.ui.dialog.is_some() {
         return vec![crate::i18n::tr("Close the open dialog to drop files here").to_string()];
     }
     let drop = classify(paths);
+    if !drop.catalogs.is_empty() {
+        let busy = crate::catalog_ui::enabled(app, "catalog.open") == Some(false);
+        return vec![crate::i18n::tr(if busy { "Finish the catalog import before adding photos" } else { "Open Catalog…" }).to_string()];
+    }
     let mut out = Vec::new();
     if !drop.models.is_empty() {
         out.push(crate::i18n::tr("Drop to open the face model").to_string());
     }
     let plural = |n: usize| if n == 1 { "" } else { "s" };
-    // no library open yet (desktop: the web build's drops import into its session as before):
-    // photos wait for the library chosen, presets are refused (the drop handler does the same)
+
     let waiting = crate::panels::library_problem::holds_drops(app) && !cfg!(target_arch = "wasm32");
     if !drop.presets.is_empty() && waiting {
         out.push(crate::i18n::tr("Open a catalog first, then drop the presets again").to_string());
@@ -54,14 +71,12 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
     if !drop.photos.is_empty() && waiting {
         out.push(crate::i18n::tr("The photos are imported once a catalog is open").to_string());
     } else if !drop.photos.is_empty() && app.lightroom.is_some() && !cfg!(target_arch = "wasm32") {
-        // the drop is refused while a Lightroom catalog import owns the catalog
         out.push(crate::i18n::tr("Finish the catalog import before adding photos").to_string());
     } else if !drop.photos.is_empty() && crate::import::running(app) && !cfg!(target_arch = "wasm32") {
         out.push(crate::i18n::tr("An import is running. Drop photos when it has finished").to_string());
     } else if !drop.photos.is_empty() {
         let n = drop.photos.len();
-        // the review opens first unless Settings ▸ Import says to import drops at once (the web
-        // build has no review)
+
         if app.ui.settings.import_dropped_directly || cfg!(target_arch = "wasm32") {
             out.push(crate::i18n::tr_format!("Drop to import {n} item{}", plural(n), n = n));
         } else {
@@ -74,7 +89,6 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
     out
 }
 
-/// Veil and card while files are dragged over the window.
 pub fn show(app: &LccApp, ctx: &Context) {
     let count = ctx.input(|i| i.raw.hovered_files.len());
     if count == 0 {

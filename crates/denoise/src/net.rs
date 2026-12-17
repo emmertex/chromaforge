@@ -1,11 +1,4 @@
-//! A network as plain data: the handful of layer kinds the U-Net denoisers and the compact Real-ESRGAN upscaler
-//! (`realesr-general-x4v3`, SRVGGNetCompact) are made of, with their weights.
-//!
-//! [`onnx`](crate::onnx) reads the file into this description, shared by the pure-Rust CPU and GPU runners.
-//! Unsupported operators, groups, dilation or activations are reported as errors when loading the model.
-//!
-//! The description is checked ([`Net::new`]) because it comes from a stranger's file: channel counts must chain,
-//! weights must have the sizes the shapes need and be finite, and the depth must stay small.
+//! Validated plain-data network IR (U-Net denoisers, SRVGGNetCompact upscaler). Hostile-input checked in [`Net::new`].
 
 /// Most layers a network may have.
 pub const MAX_OPS: usize = 512;
@@ -134,8 +127,7 @@ pub enum Op {
     },
 }
 
-/// What a tensor looks like: its channels, and its resolution as a power of two below the input's (a negative
-/// level is above it).
+/// Tensor shape: `level` is power-of-2 downsampling vs input (negative = upsampled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub channels: usize,

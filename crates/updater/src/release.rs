@@ -1,38 +1,21 @@
-//! The release feed: GitHub's Releases API and the static `latest.json` the pipeline publishes.
-//!
-//! Both are read into the same [`Release`], so the update check does not care which one answered.
-//! The API path needs no authentication for a public repository (GitHub rate-limits it per IP,
-//! which the caller sees as an [`UpdateError::Http`] with `403`); `latest.json` is a plain file on
-//! the release itself and works when the API is rate-limited.
-
 use serde_json::Value;
 
 use crate::error::UpdateError;
 use crate::target::{Asset, Kind, Target};
 use crate::version::Version;
 
-/// One release, as much of it as an update needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
-    /// The git tag (`v1.2.3`).
     pub tag: String,
-    /// The release's title.
     pub title: String,
-    /// The release notes (Markdown).
     pub notes: String,
-    /// `YYYY-MM-DD` from the feed, when it says.
     pub published: Option<String>,
-    /// Whether the feed marks it a prerelease.
     pub prerelease: bool,
-    /// Every asset we can classify.
     pub assets: Vec<Asset>,
 }
 
 impl Release {
-    /// Read one release out of a feed entry (GitHub API object or one `releases` array element of
-    /// `latest.json`). `None` when it is not a release of ours: a draft, or a tag that does not
-    /// name `<binary> <version>`.
     pub fn parse(v: &Value, allow_prerelease: bool) -> Option<Release> {
         if v.get("draft").and_then(Value::as_bool) == Some(true) {
             return None;
@@ -43,15 +26,7 @@ impl Release {
         if prerelease && !allow_prerelease {
             return None;
         }
-        let notes = v
-            .get("body")
-            .or_else(|| v.get("notes"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            // a release body is Markdown a maintainer wrote; it is shown, never executed
-            .chars()
-            .take(200_000)
-            .collect::<String>();
+        let notes = v.get("body").or_else(|| v.get("notes")).and_then(Value::as_str).unwrap_or("").chars().take(200_000).collect::<String>();
         let assets = v.get("assets").and_then(Value::as_array).map(|list| list.iter().filter_map(asset_of).collect()).unwrap_or_default();
         Some(Release {
             version,
@@ -64,22 +39,16 @@ impl Release {
         })
     }
 
-    /// The file to install on `target`: an installer first, then a plain archive, each for this
-    /// architecture; `None` when the release has nothing this platform can use. A `portable` copy
-    /// takes the portable zip, never an installer ([`Target::matches_portable`]).
     pub fn best_asset(&self, target: &Target, portable: bool) -> Option<&Asset> {
         let ours = |name: &str| if portable { target.matches_portable(name) } else { target.matches_name(name) };
         self.assets.iter().filter(|a| a.kind != Kind::Checksums && ours(&a.name)).min_by_key(|a| (a.kind.rank(), a.size))
     }
 
-    /// The release's checksum list, when it publishes one.
     pub fn checksum_asset(&self) -> Option<&Asset> {
         self.assets.iter().find(|a| a.kind == Kind::Checksums)
     }
 }
 
-/// The version a tag names: `v1.2.3` and `1.2.3` both count, anything else (`nightly`) is not a
-/// release of ours.
 pub fn version_of(tag: &str) -> Option<Version> {
     Version::parse(tag).ok()
 }
@@ -91,7 +60,6 @@ fn asset_of(v: &Value) -> Option<Asset> {
         return None;
     }
     let size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
-    // the API leaves `digest` null for older uploads; `sha256:<hex>` when GitHub computed it
     let sha256 = v
         .get("sha256")
         .and_then(Value::as_str)
@@ -102,8 +70,6 @@ fn asset_of(v: &Value) -> Option<Asset> {
     Asset::new(name, url, size, sha256)
 }
 
-/// The newest release in a feed: GitHub's `GET /repos/{owner}/{repo}/releases` array, or the
-/// `latest.json` object (`{"releases": [...]}` or one release on its own).
 pub fn newest(body: &str, allow_prerelease: bool) -> Result<Release, UpdateError> {
     let json: Value = serde_json::from_str(body).map_err(|e| UpdateError::Parse(e.to_string()))?;
     let list: Vec<&Value> = match &json {
@@ -118,7 +84,6 @@ pub fn newest(body: &str, allow_prerelease: bool) -> Result<Release, UpdateError
         .filter_map(|v| Release::parse(v, allow_prerelease))
         .max_by(|a, b| a.version.cmp(&b.version))
         .ok_or_else(|| UpdateError::Parse("the release list holds no release of this app".into()))
-    // (the newest by version, not by feed order: the API lists newest first, `latest.json` need not)
 }
 
 #[cfg(test)]
@@ -221,7 +186,6 @@ mod tests {
 
     #[test]
     fn odd_feeds_are_read_or_refused_never_panicked_on() {
-        // broken feeds are errors not panics
         {
             assert!(matches!(newest("not json", false), Err(UpdateError::Parse(_))));
             assert!(matches!(newest("42", false), Err(UpdateError::Parse(_))));
@@ -230,19 +194,16 @@ mod tests {
             assert!(version_of("v1.2.3-rc.1").is_some());
             assert!(version_of("v1.2").is_none());
         }
-        // a tag that is not a version is not ours
         {
             let v = serde_json::json!([api_release("docs-2026", false, &[("app.msi", "https://x/a", 1)])]).to_string();
             assert!(newest(&v, false).is_err(), "an unversioned tag is not a release");
             let draft = serde_json::json!([{"tag_name": "v9.9.9", "draft": true, "assets": []}]).to_string();
             assert!(newest(&draft, false).is_err(), "a draft is not published yet");
         }
-        // a single release object works too
         {
             let one = serde_json::json!({"tag_name": "v2.0.0", "assets": [{"name": "app-2.0.0-macos-universal.dmg", "browser_download_url": "https://x/d", "size": 3}]}).to_string();
             assert_eq!(newest(&one, false).expect("a release").version.to_text(), "2.0.0");
         }
-        // assets without a url are skipped
         {
             let v = serde_json::json!([{"tag_name": "v1.0.1", "assets": [{"name": "app-1.0.1-windows-x64.msi", "size": 1}]}]).to_string();
             let r = newest(&v, false).expect("a release");

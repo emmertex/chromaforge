@@ -1,5 +1,4 @@
-//! The on-disk tile cache: `<dir>/<server id>/<z>/<x>/<y>.tile`, a size limit (oldest files go
-//! first) and an expiry (older tiles are refetched, but still shown while offline).
+//! On-disk tile cache: `<dir>/<server id>/<z>/<x>/<y>.tile`, oldest-mtime eviction, stale-while-offline.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,14 +8,10 @@ use std::time::{Duration, SystemTime};
 use crate::GeoError;
 use crate::mercator::TileKey;
 
-/// Default size limit: 512 MB.
 pub const DEFAULT_MAX_BYTES: u64 = 512 * 1024 * 1024;
-/// Default expiry: 30 days.
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
-/// A tile larger than this is not a tile.
 pub const MAX_TILE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// This process's id, for unique temp names (none on wasm, where there is no file system anyway).
 fn pid() -> u32 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -28,11 +23,9 @@ fn pid() -> u32 {
     }
 }
 
-/// A cached tile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cached {
     pub bytes: Vec<u8>,
-    /// Older than the expiry: show it, but fetch a fresh copy when online.
     pub stale: bool,
 }
 
@@ -53,7 +46,7 @@ impl TileCache {
     }
 
     fn path(&self, server: &str, k: TileKey) -> Option<PathBuf> {
-        // the id is validated by TileServer::validate; refuse anything that could leave `dir`
+        // Prevent path traversal outside dir.
         if server.is_empty() || !server.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return None;
         }
@@ -71,7 +64,6 @@ impl TileCache {
         Some(Cached { bytes, stale: age > self.max_age })
     }
 
-    /// Store a tile (written to a temp file and renamed, so a crash never leaves half a tile).
     pub fn put(&self, server: &str, k: TileKey, bytes: &[u8]) -> Result<(), GeoError> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_TILE_BYTES {
             return Err(GeoError::Invalid("not a tile (empty or too large)".into()));
@@ -80,8 +72,7 @@ impl TileCache {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // a temp name unique to this write (process, counter, exclusive create): two threads or app instances
-        // fetching the same tile never write into one temp file, and the rename publishes a whole tile atomically
+        // Unique temp file + atomic rename prevents partial/interleaved writes.
         static N: AtomicU64 = AtomicU64::new(0);
         let parent = p.parent().unwrap_or(&self.dir);
         let stem = format!("{}.tile", k.y);
@@ -103,18 +94,15 @@ impl TileCache {
         Err(GeoError::Invalid("no free temporary tile name".into()))
     }
 
-    /// Total bytes and files held.
     pub fn usage(&self) -> (u64, usize) {
         let files = self.files();
         (files.iter().map(|f| f.1).sum(), files.len())
     }
 
-    /// Every tile file: (path, bytes, modified).
     fn files(&self) -> Vec<(PathBuf, u64, SystemTime)> {
         let mut out = Vec::new();
         let mut stack = vec![(self.dir.clone(), 0usize)];
         while let Some((d, depth)) = stack.pop() {
-            // server/z/x/y: never deeper than 4 levels
             if depth > 4 {
                 continue;
             }
@@ -131,7 +119,6 @@ impl TileCache {
         out
     }
 
-    /// Delete the oldest tiles until the cache is under `max_bytes`. Returns bytes freed.
     pub fn prune(&self) -> u64 {
         let mut files = self.files();
         let mut total: u64 = files.iter().map(|f| f.1).sum();
@@ -152,7 +139,6 @@ impl TileCache {
         freed
     }
 
-    /// Remove every cached tile.
     pub fn clear(&self) -> Result<(), GeoError> {
         match std::fs::remove_dir_all(&self.dir) {
             Ok(()) => Ok(()),
@@ -194,7 +180,6 @@ mod tests {
         c.max_bytes = 150;
         assert!(c.prune() >= 53);
         assert!(c.usage().0 <= 150);
-        // ids that could escape the folder are refused
         assert!(c.put("../x", k, b"a").is_err());
         assert!(c.get("..", k).is_none());
         assert!(c.put("osm", k, b"").is_err());
@@ -208,7 +193,6 @@ mod tests {
         let d = tmp("concurrent");
         let c = TileCache::new(&d);
         let k = TileKey { z: 3, x: 2, y: 1 };
-        // each writer's tile is one repeated byte, large enough that interleaved writes would show
         let tiles: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 256 * 1024]).collect();
         std::thread::scope(|s| {
             for t in &tiles {
@@ -222,7 +206,6 @@ mod tests {
         });
         let got = c.get("osm", k).unwrap().bytes;
         assert!(tiles.contains(&got), "the cached tile is a mix of writes");
-        // only the tile is left: no temp files
         assert_eq!(c.usage().1, 1);
         let _ = std::fs::remove_dir_all(&d);
     }

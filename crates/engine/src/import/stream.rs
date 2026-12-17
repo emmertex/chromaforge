@@ -386,6 +386,7 @@ impl ImportJob {
         }
         if run.stop.is_some() {
             out.cut_short = !todo.is_empty();
+            out.rename_next = self.rename_next();
             return Planning::new(out, slots);
         }
         let probed: Vec<Probed> = todo.iter().map(|(pos, _)| run.take(*pos)).collect();
@@ -437,6 +438,7 @@ impl ImportJob {
                 }
             }
         }
+        out.rename_next = self.rename_next();
         Planning::new(out, slots)
     }
 }

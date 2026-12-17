@@ -1,16 +1,13 @@
-//! When each slide shows: the order (random or not), the intro and ending screens, slide and fade
-//! durations (or durations fitted to the music), repeat, and the pan-and-zoom motion of each slide.
-//!
-//! The show is a list of segments (intro, the slides, ending). Each holds for `hold` seconds and
-//! then fades for `fade` seconds into the next one, so segment `k` starts at `k * (hold + fade)`.
+//! Show timing: order, intro/ending screens, hold/fade durations (or fitted to the music), repeat,
+//! pan-and-zoom. The show is segments; each holds `hold` then fades `fade` into the next, so
+//! segment `k` starts at `k * (hold + fade)`.
 
 use crate::settings::Settings;
 
-/// One part of the show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Segment {
     Intro,
-    /// Index into the photo list the show was planned for.
+    /// Photo index.
     Slide(usize),
     Ending,
 }
@@ -21,25 +18,24 @@ pub struct Frame {
     /// Position of `current` in [`Plan::segments`].
     pub index: usize,
     pub current: Segment,
-    /// 0..1 through the current segment (drives pan and zoom).
+    /// 0..1 through the segment (drives pan and zoom).
     pub progress: f32,
     /// The segment fading in and how far (0..1).
     pub next: Option<(Segment, f32)>,
-    /// The show is over (not repeating, past the end): `current` is the last segment.
+    /// Show over (not repeating, past the end): `current` is the last segment.
     pub done: bool,
 }
 
-/// A planned show.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub segments: Vec<Segment>,
-    /// Seconds each segment holds before its fade.
+    /// Hold seconds per segment before its fade.
     pub hold: f64,
     pub fade: f64,
     pub repeat: bool,
 }
 
-/// A small deterministic generator (xorshift64*), for random order and pan directions.
+/// Deterministic xorshift64* (random order, pan directions).
 fn next_rand(state: &mut u64) -> u64 {
     let mut x = *state;
     x ^= x >> 12;
@@ -49,7 +45,7 @@ fn next_rand(state: &mut u64) -> u64 {
     x.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
-/// The photo order: `0..n`, shuffled (Fisher–Yates) when `random`, with `seed`.
+/// `0..n`, Fisher–Yates shuffled when `random`, with `seed`.
 pub fn order(n: usize, random: bool, seed: u64) -> Vec<usize> {
     let mut v: Vec<usize> = (0..n).collect();
     if random && n > 1 {
@@ -63,8 +59,7 @@ pub fn order(n: usize, random: bool, seed: u64) -> Vec<usize> {
 }
 
 impl Plan {
-    /// Plan a show of `n` photos. `music_secs`: the total length of the music, used when the
-    /// settings fit the slides to it.
+    /// Plan a show of `n` photos; `music_secs` is used when the settings fit slides to it.
     pub fn new(n: usize, s: &Settings, seed: u64, music_secs: Option<f64>) -> Plan {
         let mut segments = Vec::with_capacity(n.saturating_add(2));
         if s.titles.intro.enabled {
@@ -81,8 +76,7 @@ impl Plan {
             && let Some(total) = music_secs.filter(|t| t.is_finite() && *t > 0.0)
             && !segments.is_empty()
         {
-            // One pass: segments * hold + (segments - 1) * fade = total; a repeating show also
-            // fades from the last slide into the first, so segments * (hold + fade) = total.
+            // Repeat fades last → first too, so k * (hold + fade) = total.
             let k = segments.len() as f64;
             let fades = if s.playback.repeat { k } else { k - 1.0 };
             hold = ((total - fades * fade) / k).max(0.1);
@@ -94,7 +88,7 @@ impl Plan {
         self.hold + self.fade
     }
 
-    /// The length of one pass, in seconds.
+    /// Length of one pass, in seconds.
     pub fn duration(&self) -> f64 {
         if self.segments.is_empty() {
             return 0.0;
@@ -102,12 +96,12 @@ impl Plan {
         self.segments.len() as f64 * self.period() - if self.repeat { 0.0 } else { self.fade }
     }
 
-    /// When segment `k` starts.
+    /// Start time of segment `k`.
     pub fn start_of(&self, k: usize) -> f64 {
         k as f64 * self.period()
     }
 
-    /// What shows `t` seconds into the show; `None` for an empty show.
+    /// What shows `t` seconds in; `None` for an empty show.
     pub fn frame_at(&self, t: f64) -> Option<Frame> {
         let n = self.segments.len();
         let last = *self.segments.last()?;
@@ -140,9 +134,8 @@ impl Plan {
     }
 }
 
-/// Pan and zoom for a slide: the visible window of the photo as (zoom ≥ 1, centre x, centre y), the
-/// centre in 0..1 photo coordinates. `amount` 0..1, `progress` 0..1 through the slide; `key` picks
-/// the direction (alternating zoom in / out, a pan direction from a hash).
+/// Ken Burns window (zoom ≥ 1, centre x/y in 0..1 photo coords) for `amount`/`progress`; `key`
+/// picks the direction (even = zoom in, odd = out; pan angle hashed from `key`).
 pub fn pan_zoom(key: usize, progress: f32, amount: f32) -> (f32, f32, f32) {
     let amount = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 };
     let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
@@ -207,7 +200,6 @@ mod tests {
 
     #[test]
     fn fits_slides_to_music_once_or_repeating() {
-        // fits slides to music
         {
             let mut s = settings(false, false, false);
             s.music.enabled = true;
@@ -216,7 +208,6 @@ mod tests {
             assert!((p.duration() - 63.0).abs() < 1e-9);
             assert!((p.hold - 15.0).abs() < 1e-9);
         }
-        // fits repeating slides to music
         {
             let mut s = settings(false, false, true);
             s.music.enabled = true;

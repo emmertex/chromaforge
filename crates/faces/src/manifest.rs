@@ -1,44 +1,32 @@
-//! A face model's manifest: what the model is, what it needs and who may use it, as plain data.
-//!
-//! A manifest comes from the known-model table, from a suggestion made for a file the user dropped in, or
-//! from a `face-model.json` next to a model. All of those are untrusted: [`validate`] must pass before a
-//! manifest is used, and [`parse`] applies it after reading JSON of bounded size.
+//! Face model manifest schema and untrusted-input validation.
 
 use serde::{Deserialize, Serialize};
 
-/// Largest `face-model.json` we read.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-/// Largest model file we accept (bytes).
 pub const MAX_MODEL_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Role {
-    /// Finds faces (boxes, and landmarks when the model has them).
     Detector,
-    /// Turns an aligned face into a vector whose distance says whether two faces are the same person.
     Embedder,
 }
 
-/// Whether the weights may be used commercially.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Commercial {
     Yes,
-    /// Research or personal use only. Never bundled or redistributed by the app.
+    /// Research/personal only; never bundled or redistributed.
     No,
-    /// The licence or the training data is unclear: the user is told so before installing.
     Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Licence {
-    /// SPDX id or a short name ("MIT", "Apache-2.0", "InsightFace non-commercial research").
     pub name: String,
     pub commercial: Commercial,
     pub url: Option<String>,
-    /// Plain-language terms shown before the model is enabled.
     pub notice: String,
 }
 
@@ -58,13 +46,11 @@ pub enum Colour {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Resize {
-    /// Stretch the crop to the input size (aligned face crops).
     Stretch,
-    /// Keep the aspect ratio and pad (whole photos for a detector).
     Letterbox,
 }
 
-/// How an image becomes the model's input: NCHW float, `(pixel − mean) / std` per channel, pixel in 0..255.
+/// NCHW float input: `(pixel - mean) / std` per channel, pixel in `0..255`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct InputSpec {

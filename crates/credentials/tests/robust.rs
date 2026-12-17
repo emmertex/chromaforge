@@ -1,6 +1,3 @@
-//! Never-crash (P6.2): a damaged or doctored encrypted credentials file is an error, never a panic
-//! or an unbounded key derivation.
-
 use lcc_credentials::{FileStore, Key, Secret, SecretStore};
 
 #[test]
@@ -14,8 +11,7 @@ fn damaged_credentials_file_never_panics() {
     store.set(&Key::new("immich", "https://x|me"), &Secret::new("k")).unwrap();
     let seed = std::fs::read(&path).unwrap();
     let probe = dir.join("probe.json");
-    // Each open runs Argon2: keep the loop short and skip mutants that ask for more work than the
-    // default parameters (the cap itself is covered below).
+    // Skip mutants exceeding default KDF cost (cap tested below).
     lcc_fuzzkit::run("credentials.file", &[&seed], 120, |b| {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(b) {
             let cost = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
@@ -28,7 +24,6 @@ fn damaged_credentials_file_never_panics() {
             let _ = s.get(&Key::new("immich", "https://x|me"));
         }
     });
-    // doctored cost parameters are refused before any work
     for (m, t, p) in [(u32::MAX, 2, 1), (19456, u32::MAX, 1), (19456, 2, 0), (0, 0, 0)] {
         let mut v: serde_json::Value = serde_json::from_slice(&seed).unwrap();
         v["m_kib"] = m.into();

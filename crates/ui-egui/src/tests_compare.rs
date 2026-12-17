@@ -1,5 +1,3 @@
-//! Headless tests of Compare with the filmstrip.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -15,9 +13,6 @@ fn demo() -> Headless {
     Headless::new(app, [1400.0, 900.0], 1.0)
 }
 
-/// A filmstrip click in Compare puts the photo into the active side: the candidate after
-/// entering Compare, the select after clicking the select's pane; a photo already on the other
-/// side swaps the two. `compare.set` does the same for agents, with an explicit `side`.
 #[test]
 fn filmstrip_click_replaces_the_active_side_in_compare() {
     let mut h = demo();
@@ -33,30 +28,26 @@ fn filmstrip_click_replaces_the_active_side_in_compare() {
     };
     let active = |h: &Headless| h.app.session.selection.active.map(|p| p.0);
     let others: Vec<u64> = vis.iter().copied().filter(|v| *v != sel && *v != cand).take(3).collect();
-    // the candidate is active after entering Compare: it is replaced
+
     click_film(&mut h, others[0]);
     assert_eq!(h.app.ui.compare, Some((sel, others[0])));
     assert_eq!(active(&h), Some(others[0]));
-    // the select's photo, clicked in the filmstrip: the two swap, it stays active
+
     click_film(&mut h, sel);
     assert_eq!(h.app.ui.compare, Some((others[0], sel)));
     assert_eq!(active(&h), Some(sel));
-    // a side chosen explicitly
+
     let r = h.request("engine.execute", json!({"command": "compare.set", "params": {"id": others[1], "side": "select"}}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.compare, Some((others[1], sel)));
     assert_eq!(active(&h), Some(others[1]));
-    // the select is active now: the next filmstrip click replaces it
+
     click_film(&mut h, others[2]);
     assert_eq!(h.app.ui.compare, Some((others[2], sel)));
     let r = h.request("engine.execute", json!({"command": "compare.set", "params": {"id": others[0], "side": "left"}}), T);
     assert_eq!(r["ok"], false, "unknown side is an error: {r}");
 }
 
-/// A ⌘/Ctrl-click or Shift-click on the filmstrip in Compare changes the selection as it does in
-/// the grid (#187): the photo is toggled, or the range from the active photo is added. The two
-/// photos shown stay selected and the active one stays active, so a rating key still acts on a
-/// photo that is on screen (#744).
 #[test]
 fn modified_filmstrip_clicks_in_compare_change_the_selection_not_the_pair() {
     let mut h = demo();
@@ -79,7 +70,7 @@ fn modified_filmstrip_clicks_in_compare_change_the_selection_not_the_pair() {
     let others: Vec<u64> = vis.iter().copied().filter(|v| *v != sel && *v != cand).collect();
     assert!(others.len() >= 4, "the demo library has {} photos", vis.len());
     let before = active(&h);
-    // ⌘-click: a third photo joins the selection; the pair and the active photo stay
+
     click_film(&mut h, others[0], true, false);
     assert_eq!(selected(&h), {
         let mut v = vec![sel, cand, others[0]];
@@ -88,7 +79,7 @@ fn modified_filmstrip_clicks_in_compare_change_the_selection_not_the_pair() {
     });
     assert_eq!(h.app.ui.compare, Some((sel, cand)), "the pair is untouched");
     assert_eq!(active(&h), before, "the active photo is untouched");
-    // ⌘-click again: it leaves
+
     click_film(&mut h, others[0], true, false);
     assert_eq!(selected(&h), {
         let mut v = vec![sel, cand];
@@ -97,7 +88,7 @@ fn modified_filmstrip_clicks_in_compare_change_the_selection_not_the_pair() {
     });
     assert_eq!(h.app.ui.compare, Some((sel, cand)));
     assert_eq!(active(&h), before);
-    // Shift-click: everything from the active photo to the clicked one is selected
+
     let far = others[3];
     click_film(&mut h, far, false, true);
     let (a, b) = (vis.iter().position(|v| Some(*v) == before).unwrap(), vis.iter().position(|v| *v == far).unwrap());
@@ -108,37 +99,34 @@ fn modified_filmstrip_clicks_in_compare_change_the_selection_not_the_pair() {
     assert!(now.contains(&sel) && now.contains(&cand), "the pair stays selected: {now:?}");
     assert_eq!(h.app.ui.compare, Some((sel, cand)));
     assert_eq!(active(&h), before, "Shift-click does not move the active photo in Compare");
-    // ⌘-click on a photo that is on screen: it cannot leave the selection while it is compared
+
     click_film(&mut h, sel, true, false);
     assert!(selected(&h).contains(&sel), "the select stays selected");
     assert_eq!(h.app.ui.compare, Some((sel, cand)));
     assert_eq!(active(&h), before);
-    // ⌘-click on the active photo: `toggle` would hand "active" to another photo; it stays put
+
     click_film(&mut h, before.unwrap(), true, false);
     assert!(selected(&h).contains(&before.unwrap()), "the active photo stays selected");
     assert_eq!(h.app.ui.compare, Some((sel, cand)));
     assert_eq!(active(&h), before);
-    // a rating key acts on the active photo, which is on screen; a merely selected photo is left alone
+
     let was = rating(&h, far);
     h.request("ui.key", json!({"key": "3"}), T);
     h.settle(SETTLE);
     assert_eq!(rating(&h, before.unwrap()), Some(3));
     assert_eq!(rating(&h, far), was, "the hidden photo was rated");
-    // a plain click still replaces the active side
+
     click_film(&mut h, others[1], false, false);
     assert_ne!(h.app.ui.compare, Some((sel, cand)));
     assert!(h.app.ui.compare.is_some_and(|(s, c)| s == others[1] || c == others[1]));
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn a_compare_pane_says_rendering_while_its_edit_renders_and_when_its_render_failed() {
     use std::{cell::Cell, rc::Rc};
     let pill = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w.starts_with("compare:rendering:"));
     let mut h = demo();
-    // a compare pane says rendering while its edit renders
-    // Compare is where sharpness is judged: while a pane's render of an edit is on its way, that pane
-    // says "Rendering…" once it has lasted a moment, and stops when the render lands.
+
     {
         let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
@@ -160,9 +148,7 @@ fn a_compare_pane_says_rendering_while_its_edit_renders_and_when_its_render_fail
         open.set(true);
         assert!(h.step_until(SETTLE, |h| !pill(h)), "gone once the render lands");
     }
-    // a compare pane says when its render failed
-    // A pane whose render fails behind its thumbnail says so, as the loupe does, instead of showing
-    // the thumbnail as if it were the photo.
+
     {
         use crate::render::Slot;
         use std::{cell::Cell, rc::Rc};
@@ -174,7 +160,7 @@ fn a_compare_pane_says_rendering_while_its_edit_renders_and_when_its_render_fail
         assert!(!failed(&h));
         let open = Rc::new(Cell::new(true));
         h.app.renderer.set_offload(Box::new(crate::headless::RenderGate::failing(open, |s| matches!(s, Slot::Compare(_)))));
-        // another photo in the second pane: its render fails, its thumbnail stays up
+
         let r = h.request("engine.execute", json!({"command": "compare.set", "params": {"id": vis[2], "side": "candidate"}}), T);
         assert_eq!(r["ok"], true, "{r}");
         assert!(h.step_until(SETTLE, failed), "the failure is said");
@@ -218,7 +204,7 @@ fn invalid_or_deleted_reference_is_refused_without_replacing_the_pin() {
     }
     let deleted = h.app.run("photo.setReference", json!({"id": ids[1].0})).unwrap_err();
     assert!(deleted.contains("Recently Deleted"), "the caller learns to restore it: {deleted}");
-    // a malformed id is refused, not taken for "the active photo"
+
     h.app.run("library.select", json!({"ids": [ids[2].0]})).unwrap();
     for id in [json!(ids[2].0.to_string()), json!(-1), json!(1.5), json!([ids[2].0])] {
         assert!(h.app.run("photo.setReference", json!({"id": id})).is_err(), "{id}");
@@ -257,9 +243,6 @@ fn deleting_the_pinned_reference_stops_drawing_it_and_reentry_uses_a_live_photo(
     assert!(h.app.renderer.textures.get(&crate::render::Slot::Compare(0)).is_some_and(|t| t.photo == reference));
 }
 
-/// Clicking a colour label (or stars) in the Info panel while culling labels the active photo
-/// only, as the label keys and the bottom bar's stars and flags do, and the label shows under that
-/// photo in Compare (#2398: "Can't assign color to photo when culling").
 #[test]
 fn info_panel_label_in_compare_labels_the_active_photo_and_shows_it() {
     use lcc_catalog::{ColorLabel, PhotoId};
@@ -291,14 +274,11 @@ fn info_panel_label_in_compare_labels_the_active_photo_and_shows_it() {
     assert_eq!(photo(&h, sel).rating, 0, "the select is not rated with it");
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn survey_rings_the_active_tile_in_the_theme_colour_and_x_removes_a_photo() {
     use egui::epaint::Shape;
     let mut h = demo();
-    // survey rings the active tile in the theme colour
-    // Survey frames its active tile in the theme's active ring, which must not be the white that
-    // vanishes on a light theme's canvas.
+
     {
         h.app.ui.settings.appearance_mode = crate::state::AppearanceMode::Light;
         let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
@@ -308,7 +288,7 @@ fn survey_rings_the_active_tile_in_the_theme_colour_and_x_removes_a_photo() {
         h.settle(SETTLE);
         let t = crate::theme::Tokens::get(&h.view.ctx);
         assert_ne!(t.ring_active, egui::Color32::WHITE);
-        // the filmstrip below rings its active cell the same way: only the tile counts here
+
         let films: Vec<egui::Rect> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("film:")).map(|(_, r)| *r).collect();
         let rings: Vec<(f32, egui::Color32)> = h
             .view
@@ -334,9 +314,7 @@ fn survey_rings_the_active_tile_in_the_theme_colour_and_x_removes_a_photo() {
             .count();
         assert_eq!(white, 0, "no white 2 pt frame");
     }
-    // survey x removes the photo from the survey
-    // Issue #264: the ✕ over a Survey photo (shown while the pointer is over it) takes the photo out
-    // of the survey; the others stay.
+
     {
         let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
         let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1], vis[2]], "active": vis[1]}}), T);

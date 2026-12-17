@@ -480,6 +480,45 @@ fn an_original_export_stops_within_a_large_file_when_cancelled() {
     assert_eq!(cut, Err(crate::export::CANCELLED.to_string()), "cancelled after the first chunk (asked {asked} times)");
 }
 
+/// #1662: an Original export of a large file is copied file to file, never read into memory: the export holds none of
+/// its bytes, and every conflict policy writes the copy whole, with its sidecar, beside an earlier export it doesn't
+/// replace unless told to. With a location check to make, it is still read and checked as before.
+#[test]
+fn a_large_original_export_is_copied_file_to_file() {
+    use crate::export::{Conflict, Destination};
+    let (mut s, id, dir, src, original) = library_with_jpeg("export-original-copy");
+    let mut big = original.clone();
+    big.resize(40 << 20, 0x5a);
+    std::fs::write(&src, &big).unwrap();
+    let o = ExportOptions { format: ExportFormat::Original, naming: "{name}".into(), ..Default::default() };
+    let e = crate::export::prepare_batch(&mut s, &[id], &o).unwrap().remove(0).run_until(&|| false).unwrap();
+    assert!(e.bytes.is_empty(), "nothing of the file is held in memory");
+    assert_eq!(e.len(), big.len() as u64);
+    assert_eq!(e.contents().unwrap().len(), big.len(), "a publish upload still reads it");
+    let out = dir.join("out");
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    for (conflict, name) in [(Conflict::Unique, "IMG_1.jpg"), (Conflict::Unique, "IMG_1-2.jpg"), (Conflict::Overwrite, "IMG_1.jpg")] {
+        let files = disk_batch(&mut s, id, &ExportOptions { conflict, ..o.clone() }, &to).unwrap();
+        assert!(files[0]["path"].as_str().is_some_and(|p| p.ends_with(name)), "{conflict:?}: {files:?}");
+        assert_eq!(files[0]["bytes"].as_u64(), Some(big.len() as u64));
+        assert!(std::fs::read(out.join(name)).unwrap() == big, "{conflict:?}: {name} is the whole file");
+        assert!(out.join(name).with_extension("xmp").exists(), "{conflict:?}: with its sidecar");
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".partial")).collect();
+    assert!(leftovers.is_empty(), "no temporary copy is left: {leftovers:?}");
+    let skipped = disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Skip, ..o.clone() }, &to).unwrap();
+    assert!(skipped[0]["skipped"].is_string(), "{skipped:?}");
+    // a location check reads the file, as before
+    let e = crate::export::prepare_batch(&mut s, &[id], &ExportOptions { remove_location: true, ..o.clone() })
+        .unwrap()
+        .remove(0)
+        .run_until(&|| false)
+        .unwrap();
+    assert_eq!(e.bytes.len(), big.len());
+    assert_eq!(std::fs::read(&src).unwrap(), big, "the original is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A session whose library is the one file `file` of `bytes`, and the folder that holds it.
 fn library_of_one_file(file: &str, bytes: &[u8], tag: &str) -> (Session, lcc_catalog::PhotoId, lcc_testkit::TempDir) {
     let dir = temp_dir(tag);
@@ -525,6 +564,22 @@ fn a_cancel_during_the_read_stops_an_original_or_dng_export_before_its_next_stag
             .err()
             .expect("cancelled");
         assert_eq!(err, crate::export::CANCELLED, "{file}: the cancel made during the read is seen before the next stage");
+    }
+}
+
+/// The DNG export of a raw writes its own geometry as it is, so a gain table map (positioned on the active area) goes into
+/// the DNG with the rest of the look, for the lossless, Deflate and uncompressed packings (the lossy one frames its own
+/// picture, see `lossy_dng.rs`).
+#[test]
+fn a_dng_export_keeps_the_gain_table_map() {
+    use crate::export::DngCompression;
+    let (bytes, map) = crate::tests_xmp::synthetic_dng_with_gain_table_map();
+    let (mut s, id, _dir) = library_of_one_file("Shot.dng", &bytes, "export-dng-gain-map");
+    for dng_compression in [DngCompression::Lossless, DngCompression::Deflate, DngCompression::Uncompressed] {
+        let o = ExportOptions { format: ExportFormat::Dng, dng_compression, ..Default::default() };
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let back = lcc_raw::decode(&e.bytes).expect("our DNG decodes");
+        assert_eq!(back.color.profile.gain_table_map.as_ref(), Some(&map), "{dng_compression:?}: the map is kept");
     }
 }
 
@@ -1988,7 +2043,6 @@ mod apple_photos {
             let (_out, files) = export_two(&mut s, "photos-hold");
             let out = after.run(&files, false).unwrap();
             assert_eq!((out["job"].as_u64(), out["imported"].as_u64(), out["album"].as_str()), (Some(1), Some(2), Some("Held")), "{out}");
-            // then the slot is free
             assert_eq!(s.execute("export.addToPhotos", &json!({"paths": other})).unwrap()["job"], 2);
             // an export that fails (its AfterExport dropped) frees it too
             drop(AfterExport::apple_photos(fake(usize::MAX).0, "", &s.apple_photos_imports).unwrap());

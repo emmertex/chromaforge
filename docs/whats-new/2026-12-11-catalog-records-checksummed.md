@@ -1,0 +1,3 @@
+### A catalog damaged on disk says so when it opens
+- Every record in the catalog now carries its own checksum. If the disk damages one (a single flipped bit is enough), opening the library or importing from it leaves that photo, collection or stack out and says the catalog was damaged on disk, instead of quietly showing a wrong file or collection name. Nothing is repaired or deleted: restore the catalog from a backup, or import from it into a new library to bring across everything that can still be read.
+- Opening a library from an earlier version adds the checksums once, as part of its catalog upgrade (a copy of the library as it was is kept first, as for every upgrade).

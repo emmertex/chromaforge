@@ -81,7 +81,8 @@ fn an_unreadable_watermark_graphic_refuses_the_export() {
 
 /// Per rendered format, what the file carries of a photo's metadata under "All": every format that can hold XMP has the
 /// title and keywords; AVIF (the app writes Exif only) has the Exif part and says per file what it left out; a TIFF
-/// has the Exif part in its own IFDs as well as the XMP (FX-188); OpenEXR holds none and says so.
+/// has the Exif part in its own IFDs as well as the XMP (FX-188); OpenEXR holds its standard header subset and says
+/// what it left out (#1806).
 #[test]
 fn every_format_carries_the_metadata_or_says_what_it_left_out() {
     let mut s = Session::with_demo();
@@ -99,11 +100,11 @@ fn every_format_carries_the_metadata_or_says_what_it_left_out() {
         let o = ExportOptions { format, metadata: MetadataPolicy::All, resize: Some(crate::export::Resize::long_edge(64)), ..Default::default() };
         let e = export_photo(&mut s, id, &o, 1).unwrap();
         if format == ExportFormat::Exr {
+            // the copyright is in the `owner` attribute (#1806); the title and keywords have none
+            assert_eq!(exr_header(&e.bytes).owner.map(|t| t.to_string()).as_deref(), Some("ContentsCopyright"));
             let w = e.warnings.join("\n");
-            assert!(
-                ["OpenEXR", "copyright", "title", "keywords"].iter().all(|word| w.contains(word)),
-                "{format:?}: no word of what was left out: {w:?}"
-            );
+            assert!(["OpenEXR", "title", "keywords"].iter().all(|word| w.contains(word)), "{format:?}: no word of what was left out: {w:?}");
+            assert!(!w.contains("copyright,") && !w.contains("its copyright"), "{format:?}: the copyright was written: {w:?}");
             continue;
         }
         if format == ExportFormat::Tiff {
@@ -203,6 +204,57 @@ fn the_metadata_policy_holds_in_every_format() {
                 got("position", b.gps.is_some(), place);
                 got("city", b.city.as_deref() == Some("PolicyCity"), place && xmp);
             }
+        }
+    }
+}
+
+/// The layer attributes of an exported OpenEXR.
+fn exr_header(bytes: &[u8]) -> exr::meta::header::LayerAttributes {
+    use exr::prelude::*;
+    read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .all_channels()
+        .first_valid_layer()
+        .all_attributes()
+        .from_buffered(std::io::Cursor::new(bytes))
+        .expect("a readable EXR")
+        .layer_data
+        .attributes
+}
+
+/// #1806: an OpenEXR's header attributes follow the metadata choice and Remove Location like every other format's
+/// metadata: the copyright as `owner` under every choice but None, the caption and capture date with the description,
+/// the exposure with the camera details, the position unless the location is removed.
+#[test]
+fn the_metadata_policy_holds_in_openexr_headers() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.caption = "PolicyCaption".into();
+    meta.copyright = "PolicyCopyright".into();
+    meta.iso = Some(400);
+    meta.gps = Some((48.8566, 2.3522));
+    s.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    for policy in
+        [MetadataPolicy::None, MetadataPolicy::Copyright, MetadataPolicy::CopyrightContact, MetadataPolicy::All, MetadataPolicy::AllExceptCamera]
+    {
+        for remove_location in [false, true] {
+            let at = format!("{policy:?}, remove location {remove_location}");
+            let o = ExportOptions {
+                format: ExportFormat::Exr,
+                metadata: policy,
+                remove_location,
+                resize: Some(crate::export::Resize::long_edge(64)),
+                ..Default::default()
+            };
+            let a = exr_header(&export_photo(&mut s, id, &o, 1).unwrap().bytes);
+            let described = matches!(policy, MetadataPolicy::All | MetadataPolicy::AllExceptCamera);
+            let got = |name: &str, present: bool, want: bool| assert_eq!(present, want, "{at}: {name}");
+            got("owner", a.owner.map(|t| t.to_string()).as_deref() == Some("PolicyCopyright"), policy != MetadataPolicy::None);
+            got("comments", a.comments.map(|t| t.to_string()).as_deref() == Some("PolicyCaption"), described);
+            got("isoSpeed", a.iso_speed == Some(400.0), policy == MetadataPolicy::All);
+            got("position", a.latitude.is_some() && a.longitude.is_some(), described && !remove_location);
         }
     }
 }

@@ -1,8 +1,3 @@
-//! Headless tests of View ▸ Loupe Overlay ▸ Layout Image: a PNG with transparency drawn over the
-//! photo in the loupe, fitted and centred, its opaque parts covering the photo and its transparent
-//! parts leaving it alone; opacity, matte, ⌥⌘O, a file that can't be read, and the choice saved
-//! with the UI state.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -13,7 +8,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// The graphic's opaque band: magenta, unlike anything in the demo photos.
 const BAND: [u8; 4] = [255, 0, 255, 255];
 
 fn loupe() -> Headless {
@@ -27,7 +21,6 @@ fn loupe() -> Headless {
     h
 }
 
-/// A portrait "cover": an opaque magenta masthead across its top quarter, transparent below.
 fn cover(tag: &str) -> lcc_testkit::TempFile {
     let path = lcc_testkit::TempFile::new(&format!("lc-layout-image-{tag}"), "cover.png");
     let img = lcc_raster::Rgba8::from_fn(300, 400, |_, y| if y < 100 { BAND } else { [0, 0, 0, 0] });
@@ -69,25 +62,22 @@ fn the_layout_image_covers_the_photo_where_opaque_and_follows_opacity_matte_and_
     assert!(h.step_until(T, |h| widget(h, "canvas:layoutImage").is_some()), "the layout image is drawn once read");
     let shown = h.snapshot(SETTLE);
     let r = widget(&h, "canvas:layoutImage").unwrap();
-    // fitted inside the photo, centred, with the graphic's 3:4 shape
+
     assert!(photo.expand(1.0).contains_rect(r), "{r:?} inside {photo:?}");
     assert!((r.center().x - photo.center().x).abs() < 1.5 && (r.center().y - photo.center().y).abs() < 1.5, "{r:?} centred on {photo:?}");
     assert!((r.width() / r.height() - 0.75).abs() < 0.02, "{r:?}");
-    // the masthead covers the photo; below it the photo shows through untouched
+
     let masthead = egui::pos2(r.center().x, r.top() + r.height() * 0.12);
     let clear = egui::pos2(r.center().x, r.top() + r.height() * 0.7);
     assert!(close(px(&shown, masthead), [255, 0, 255], 12), "masthead {:?}", px(&shown, masthead));
     assert!(close(px(&shown, clear), px(&before, clear), 3), "{:?} vs {:?}", px(&shown, clear), px(&before, clear));
 
-    // half opacity: the masthead blends with the photo
     let r2 = run(&mut h, "view.layoutImageOpacity", json!({"opacity": 0.5}));
     assert_eq!(r2["ok"], true, "{r2}");
     let half = h.snapshot(SETTLE);
     let m = px(&half, masthead);
     assert!(!close(m, [255, 0, 255], 12) && !close(m, px(&before, masthead), 12), "half-opaque masthead {m:?}");
 
-    // the matte darkens the photo outside the graphic's box, and only there
-    // (a 3:4 graphic leaves the sides of a wider photo, the top and bottom of a taller one)
     let side = if r.left() - photo.left() > 8.0 {
         egui::pos2((photo.left() + r.left()) / 2.0, photo.center().y)
     } else {
@@ -101,7 +91,6 @@ fn the_layout_image_covers_the_photo_where_opaque_and_follows_opacity_matte_and_
     assert!(close(px(&matte, clear), px(&before, clear), 3), "inside the box the matte leaves the photo alone");
     assert!(run(&mut h, "view.layoutImageMatte", json!({}))["ok"] == false, "a matte is required");
 
-    // ⌥⌘O hides it and shows it again
     let k = h.request("ui.key", json!({"key": "o", "cmd": true, "alt": true}), T);
     assert_eq!(k["ok"], true, "{k}");
     h.step();
@@ -113,7 +102,6 @@ fn the_layout_image_covers_the_photo_where_opaque_and_follows_opacity_matte_and_
     run(&mut h, "view.layoutImage", json!({"show": true}));
     assert!(h.step_until(T, |h| widget(h, "canvas:layoutImage").is_some()));
 
-    // saved with the UI state (the revision is not)
     let saved = serde_json::to_value(&h.app.ui).unwrap();
     assert_eq!(saved["layoutImage"]["path"], json!(path.to_string_lossy()));
     assert_eq!(saved["layoutImage"]["show"], true);
@@ -121,7 +109,7 @@ fn the_layout_image_covers_the_photo_where_opaque_and_follows_opacity_matte_and_
     assert!(saved["layoutImage"].get("revision").is_none());
     let back: crate::state::UiState = serde_json::from_value(saved).unwrap();
     assert_eq!(back.layout_image.path, path.to_string_lossy());
-    // an older ui.json without it opens with nothing chosen
+
     let old: crate::state::UiState = serde_json::from_value(json!({})).unwrap();
     assert_eq!(old.layout_image, crate::state::LayoutImage::default());
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -130,7 +118,7 @@ fn the_layout_image_covers_the_photo_where_opaque_and_follows_opacity_matte_and_
 #[test]
 fn a_layout_image_that_cant_be_read_says_so_and_showing_none_asks_for_one() {
     let mut h = loupe();
-    // nothing chosen: showing it asks for a file, which headless has no dialog for
+
     let r = run(&mut h, "view.layoutImage", json!({}));
     assert_eq!(r["ok"], false, "{r}");
     assert!(!h.app.ui.layout_image.show);
@@ -142,7 +130,7 @@ fn a_layout_image_that_cant_be_read_says_so_and_showing_none_asks_for_one() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(T, |h| widget(h, "canvas:layoutImageError").is_some()), "the canvas says the file can't be read");
     assert!(widget(&h, "canvas:layoutImage").is_none());
-    // choosing a readable one replaces the error
+
     let r = run(&mut h, "view.chooseLayoutImage", json!({"path": dir.to_string_lossy()}));
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(T, |h| widget(h, "canvas:layoutImage").is_some()));

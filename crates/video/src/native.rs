@@ -116,7 +116,7 @@ impl Reader {
             return self.finish(p, max_side);
         }
         // reuse the decoder when the target lies ahead and its GOP starts no later than the next
-        // sample to feed (sequential playback runs on across GOPs without re-seeking)
+        // sample to feed (sequential playback runs across GOPs)
         let reuse = self.dec.is_some() && self.gop <= gop && gop <= self.next && self.last.is_none_or(|l| target > l);
         if reuse {
             self.gop = gop;

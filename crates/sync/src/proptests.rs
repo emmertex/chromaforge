@@ -1,21 +1,14 @@
-//! Property tests of the merge rules (completion plan 2.6): every merge here is a join, so copies
-//! that saw the same writes agree whatever order (and however often) they were merged in, and no
-//! merge lets a device that doesn't own a collection take more of it than its owner granted.
-//!
-//! Run with the crate's tests and by `cargo xtask sil sync` (docs/testing-sil.md);
-//! `PROPTEST_CASES` raises the case count for a deeper run.
-
 use proptest::prelude::*;
 
 use crate::clock::{Lww, Stamp};
 use crate::model::{Collection, CollectionKind, CollectionMeta, DeviceInfo, Grant, Group, Mode, Take};
 use crate::pill::Depth;
+use crate::proto::Msg;
 use crate::replica::{Item, Ref, Replica};
 
 const OWNER: &str = "o";
 const PEERS: [&str; 3] = ["p", "q", "r"];
 
-/// Few distinct stamps, so ties (same stamp, different values) come up often.
 fn stamp() -> impl Strategy<Value = Stamp> {
     (0u64..4, 0u32..2, 0u32..2).prop_map(|(t, c, d)| Stamp { t, c, d })
 }
@@ -36,8 +29,6 @@ fn name() -> impl Strategy<Value = String> {
     prop::sample::select(vec!["Trip", "Trip 2", "Family", "B"]).prop_map(str::to_string)
 }
 
-/// One device's copy of the same collection (same id, owner and kind; names already clean, as
-/// every copy a device keeps is).
 fn collection() -> impl Strategy<Value = Collection> {
     let meta = (name(), prop::option::of(Just("set".to_string()))).prop_map(|(name, parent)| CollectionMeta { name, parent });
     let takes = prop::collection::btree_map(prop::sample::select(PEERS.to_vec()).prop_map(str::to_string), lww(take()), 0..=PEERS.len());
@@ -53,7 +44,6 @@ fn collection() -> impl Strategy<Value = Collection> {
     })
 }
 
-/// One device's copy of the same group.
 fn group() -> impl Strategy<Value = Group> {
     let ids = prop::sample::select(vec![OWNER, "p", "q", "r"]).prop_map(str::to_string);
     let info = (name(), any::<bool>()).prop_map(|(name, left)| DeviceInfo { name, left });
@@ -76,14 +66,13 @@ fn group_merge(a: &mut Group, b: &Group) -> bool {
     a.merge(b)
 }
 
-/// What a device that doesn't own `c` may get of it never exceeds what its owner grants.
 fn no_leak(c: &Collection) -> Result<(), TestCaseError> {
     let most = c.grant.v.most();
     for d in PEERS {
         prop_assert!(c.take_of(d) <= most, "{d} takes {:?} of a {:?} grant", c.take_of(d), c.grant.v);
         prop_assert!(c.depth_for(d) <= most.depth());
         prop_assert!(c.take_of(d) <= c.takes.get(d).map_or(Take::None, |t| t.v), "{d} got more than it chose");
-        for depth in [Depth::Preview, Depth::Full] {
+        for depth in Depth::LEVELS {
             prop_assert!(!c.may_fetch(d, depth) || depth <= most.depth());
         }
         if c.grant.v == Grant::None {
@@ -113,7 +102,6 @@ proptest! {
         let mut again = a.clone();
         prop_assert!(!again.merge(&a), "merging a copy into itself changed it");
         prop_assert_eq!(&again, &a);
-        // merging what was already merged in changes nothing
         let ab = join(&a, &b, coll_merge);
         prop_assert_eq!(join(&ab, &b, coll_merge), ab);
     }
@@ -127,8 +115,6 @@ proptest! {
         prop_assert_eq!(again, a);
     }
 
-    /// Devices that got the same copies, in different orders and with repeats, hold the same
-    /// collection, and none of the states on the way leaks more than is granted.
     #[test]
     fn copies_converge_in_any_order_without_leaking(
         copies in prop::collection::vec(collection(), 1..6),
@@ -145,16 +131,12 @@ proptest! {
             shuffled.merge(&copies[i % n]);
             no_leak(&shuffled)?;
         }
-        // (the shuffled order may skip some copies: merge them in last, twice)
         for c in copies.iter().chain(&copies) {
             shuffled.merge(c);
         }
         prop_assert_eq!(forward, shuffled);
     }
 
-    /// Through the replica, as a sync session runs: whatever the owner grants (and takes back)
-    /// and whatever the peer asks to take, the owner never tells the peer which photos a
-    /// collection holds, nor sends their records, unless the collection is shared with it now.
     #[test]
     fn the_owner_tells_a_peer_only_what_it_was_granted(
         steps in prop::collection::vec((grant(), take(), any::<bool>()), 1..12),
@@ -174,7 +156,6 @@ proptest! {
             let key = format!("k{}", i % 3);
             owner.local_photo(&key, &[("rating", 1, false)], Depth::Full, now);
             owner.set_member("c", &key, *on, now);
-            // the peer learns of the collection and says what it takes
             if let Some(c) = owner.collection("c").cloned() {
                 peer.merge_collection(&c, OWNER, now);
                 let _ = peer.set_take("c", *take, now + 1);
@@ -197,11 +178,33 @@ proptest! {
                 owner.confirmed("p", &out);
             }
         }
-        // what is left to tell, once the dust settles, follows the final grant as well
         let c = owner.collection("c").cloned().ok_or_else(|| TestCaseError::fail("collection lost"))?;
         if !c.shares_with("p") {
             let out = owner.outgoing("p", 1000);
             prop_assert!(out.refs.iter().all(|r| !matches!(r, Ref::Member(..) | Ref::Photo(_))), "{:?}", out.refs);
+        }
+    }
+
+    /// Whatever bytes a peer sends, reading them as a message is an error or a message, never a panic;
+    /// and a `Gets` or `Blob` names a depth only by one of its four names.
+    #[test]
+    fn hostile_bytes_and_depth_names_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..256), depth in "[A-Za-z0-9 _-]{0,12}") {
+        let _ = serde_json::from_slice::<Msg>(&bytes);
+        for text in [
+            format!(r#"{{"t":"gets","wants":[{{"key":"k","depth":"{depth}"}}]}}"#),
+            format!(r#"{{"t":"blob","key":"k","depth":"{depth}","size":1,"offset":0}}"#),
+        ] {
+            let parsed = serde_json::from_str::<Msg>(&text);
+            prop_assert_eq!(parsed.is_ok(), ["none", "thumb", "preview", "full"].contains(&depth.as_str()), "{}", text);
+        }
+    }
+
+    /// A file's size is held to the cap of its depth: thumbnails to `MAX_THUMB`, the rest to `MAX_BLOB`.
+    #[test]
+    fn a_size_over_the_depth_cap_is_over(size in any::<u64>()) {
+        for d in [Depth::None, Depth::Thumb, Depth::Preview, Depth::Full] {
+            let cap = if d == Depth::Thumb { crate::proto::MAX_THUMB } else { crate::proto::MAX_BLOB };
+            prop_assert_eq!(size > crate::proto::max_blob(d), size > cap);
         }
     }
 }

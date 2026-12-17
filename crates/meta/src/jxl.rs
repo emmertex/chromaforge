@@ -157,7 +157,6 @@ mod tests {
         let f = container(&[bx(b"Exif", &exif_box(&t, 6))]);
         assert_eq!(embedded(&f).exif.as_deref(), Some(t.as_slice()));
         assert_eq!(crate::extract(&f).make.as_deref(), Some("Canon"));
-        // an offset past the payload yields nothing
         let f = container(&[bx(b"Exif", &[0, 0, 0, 100, 1, 2, 3, 4])]);
         assert_eq!(embedded(&f).exif, None);
         assert_eq!(exif_tiff(&[0, 0, 1, 0, 1, 2, 3]), None);

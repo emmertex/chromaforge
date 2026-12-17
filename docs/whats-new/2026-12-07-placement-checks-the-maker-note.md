@@ -1,0 +1,2 @@
+### Flat-field placement checks the maker note's own values
+- When the Optics panel places a Nikon (or other) raw from the start of the file, it now also checks that the values its maker note points at were read, not only the note itself. A sensor window stored past the part of the file read first is read from the next part, so a cropped-frame NEF is no longer matched to a map as if it were a full-frame one.

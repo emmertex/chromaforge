@@ -1,4 +1,4 @@
-//! `profile.base_curve`: the setting, its JSON, hash, copy/paste and the library hash. Synthetic curves only.
+//! `profile.base_curve`: setting, JSON, hash, copy/paste, library hash; synthetic curves only.
 
 use crate::DevelopSettings;
 use crate::base_curve;
@@ -26,10 +26,9 @@ fn off_by_default_and_left_out_of_the_json_and_the_hash_while_empty() {
     let d = DevelopSettings::default();
     assert!(d.profile.base_curve.is_empty());
     assert!(d.to_json()["profile"].get("base_curve").is_none(), "{}", d.to_json()["profile"]);
-    // settings that never had it keep their JSON and hash
     assert_eq!(d.hash64(), with("").hash64());
     assert_eq!(d.to_json(), with("").to_json());
-    // the JSON of the default settings, as it was before the field existed: the profile object has exactly these keys
+    // default profile JSON as before the field: exactly these keys
     let keys: Vec<String> = d.to_json()["profile"].as_object().unwrap().keys().cloned().collect();
     assert_eq!(keys, ["amount", "id"], "{keys:?}");
 }
@@ -40,7 +39,7 @@ fn a_selected_curve_is_stored_round_trips_and_changes_the_hash() {
     assert_eq!(s.to_json()["profile"]["base_curve"], json!("base:Example"));
     assert_eq!(DevelopSettings::from_json(&s.to_json()).unwrap(), s);
     assert_ne!(s.hash64(), DevelopSettings::default().hash64());
-    // settings written before the field existed load with it empty
+    // settings written before the field existed load it empty
     let old = json!({"profile": {"id": "lc.color", "amount": 100.0}});
     assert!(DevelopSettings::from_json(&old).unwrap().profile.base_curve.is_empty());
 }
@@ -64,10 +63,8 @@ fn copying_the_profile_writes_the_curve_even_when_empty_so_pasting_resets_it() {
     assert_eq!(copied["profile"]["base_curve"], json!(""), "{copied}");
     let onto = with("base:Example");
     assert_eq!(apply_partial(&onto, &copied, 1.0).profile.base_curve, "");
-    // and a curve is carried
     let copied = extract_groups(&with("base:Example"), &[SettingsGroup::Profile]);
     assert_eq!(apply_partial(&unedited, &copied, 1.0).profile.base_curve, "base:Example");
-    // other groups leave it alone
     let light = extract_groups(&unedited, &[SettingsGroup::Light]);
     assert_eq!(apply_partial(&onto, &light, 1.0).profile.base_curve, "base:Example");
 }
@@ -86,7 +83,7 @@ fn the_curve_files_content_is_part_of_the_hash_and_a_missing_file_counts_too() {
     let parsed = base_curve::parse(&b).unwrap();
     base_curve::install_library(vec![("base:HashTest".into(), parsed, base_curve::hash_bytes(&b))]);
     assert_ne!(s.hash64(), with_a, "a replaced file changes the hash");
-    // settings without a curve do not depend on the library at all
+    // settings without a curve do not depend on the library
     assert_eq!(DevelopSettings::default().hash64(), with("").hash64());
     base_curve::install_library(vec![]);
 }

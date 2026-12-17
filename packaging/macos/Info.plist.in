@@ -91,6 +91,20 @@
         <string>public.camera-raw-image</string>
       </array>
     </dict>
+    <!-- A library's catalog file: Owner, so the app is offered first and, with no other claimant, is the
+         default; it is never set as the default by the app itself. -->
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>{{display_name}} Catalog</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>{{app_id}}.catalog</string>
+      </array>
+    </dict>
     <dict>
       <key>CFBundleTypeName</key>
       <string>Image</string>
@@ -115,27 +129,27 @@
     </dict>
   </array>
 
-  <!-- The app's own format. -->
+  <!-- The app's own format: a library's catalog file, `<library name>.<catalog_ext>` (JSON). -->
   <key>UTExportedTypeDeclarations</key>
   <array>
     <dict>
       <key>UTTypeIdentifier</key>
-      <string>{{app_id}}.document</string>
+      <string>{{app_id}}.catalog</string>
       <key>UTTypeDescription</key>
-      <string>{{display_name}} Document</string>
+      <string>{{display_name}} Catalog</string>
       <key>UTTypeConformsTo</key>
       <array>
+        <string>public.json</string>
         <string>public.data</string>
-        <string>public.image</string>
       </array>
       <key>UTTypeIconFile</key>
       <string>{{display_name}}</string>
       <key>UTTypeTagSpecification</key>
       <dict>
         <key>public.filename-extension</key>
-        <array><string>pcraft</string></array>
+        <array><string>{{catalog_ext}}</string></array>
         <key>public.mime-type</key>
-        <array><string>application/x-{{binary}}</string></array>
+        <array><string>application/x-{{binary}}-catalog</string></array>
       </dict>
     </dict>
   </array>

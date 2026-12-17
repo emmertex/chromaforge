@@ -231,3 +231,31 @@ fn the_key_in_a_buffer_is_the_key() {
     }
     assert_eq!(tried, (0..=6).map(|n| 6usize.pow(n)).sum::<usize>());
 }
+
+/// Given one Windows folder catalogued under both spellings (`C:\pics` from an import, `C:/pics` from a sync tool),
+/// when the stem sidecar's owner is worked out, then the raw and the JPEG of one stem share a key and only one of
+/// them owns it, as they would if both were spelled alike (idea from upstream #5125).
+#[test]
+fn a_windows_folder_spelled_both_ways_still_has_one_owner_per_stem() {
+    assert_eq!(stem_key("C:\\pics\\IMG_1.CR3"), stem_key("C:/pics/img_1.jpg"));
+    assert_eq!(stem_key("\\\\nas\\pics\\IMG_1.CR3"), stem_key("//nas\\pics/IMG_1.JPG"));
+    // on Linux and macOS a `\` is part of a name, never a separator
+    assert_ne!(stem_key("/pics/a\\IMG_1.CR3"), stem_key("/pics/a/IMG_1.CR3"));
+    let mut c = Catalog::new();
+    let mut ids = Vec::new();
+    for (path, kind) in [("C:\\pics\\IMG_1.CR3", MediaKind::Raw), ("C:/pics/IMG_1.JPG", MediaKind::Image)] {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: path.to_string() }, "IMG_1", "X", 6, 4, "2026-01-01");
+        p.kind = kind;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id);
+    }
+    assert_eq!(namings(&StemOwners::of(&c), &c, &ids), [SidecarNaming::Stem, SidecarNaming::Full], "the raw owns it");
+    assert_eq!(namings(&StemOwners::among(&c, &ids[1..]), &c, &ids[1..]), [SidecarNaming::Full]);
+    // a JPEG arriving under the other spelling does not take the raw's packet
+    let arriving = ImportStems::for_import(Some(&c), [("c:\\pics\\IMG_1.jpeg", MediaKind::Image)].into_iter());
+    assert!(!arriving.owns("c:\\pics\\IMG_1.jpeg"));
+    // and the raw itself, imported again under the other spelling and drive-letter case, is not its own rival
+    let again = ImportStems::for_import(Some(&c), [("c:/pics/IMG_1.CR3", MediaKind::Raw)].into_iter());
+    assert!(again.owns("c:/pics/IMG_1.CR3"));
+}

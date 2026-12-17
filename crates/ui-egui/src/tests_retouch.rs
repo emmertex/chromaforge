@@ -16,7 +16,7 @@ fn detail(name: &str) -> (lcc_testkit::TempDir, Headless) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut session = lcc_engine::Session::with_demo();
-    // a models folder without the models: they are offered, never fetched
+
     session.segmenter.models_root = Some(dir.to_path_buf());
     let app = LccApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 2400.0], 1.0);
@@ -26,7 +26,6 @@ fn detail(name: &str) -> (lcc_testkit::TempDir, Headless) {
     (dir, h)
 }
 
-/// The Smooth Skin section switches it on subtly, offers the models it needs, and sets the skin and the person.
 #[test]
 fn smooth_skin_and_teeth_sections_switch_on_offer_the_models_and_set_their_values() {
     let (dir, mut h) = detail("skin");
@@ -63,7 +62,7 @@ fn smooth_skin_and_teeth_sections_switch_on_offer_the_models_and_set_their_value
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(!h.app.session.develop_of(id).unwrap().skin.active());
-    // a part's sub-section (Teeth): its sliders, the person, its eye and Turn Off
+
     open_retouch(&mut h, "teeth");
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:retouchPerson-teeth-2"), "the person picker is there");
     let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "retouch.teethWhiten", "value": 35}}), T);
@@ -89,7 +88,6 @@ fn smooth_skin_and_teeth_sections_switch_on_offer_the_models_and_set_their_value
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Open the Edit panel's Retouch section and its sub-section `key`.
 fn open_retouch(h: &mut Headless, key: &str) {
     let has = |h: &Headless, w: &str| h.app.widgets.iter().any(|(id, _)| id == w);
     if !has(h, &format!("retouch:{key}")) {
@@ -104,8 +102,6 @@ fn open_retouch(h: &mut Headless, key: &str) {
     }
 }
 
-/// The Retouch section groups Skin and Blemishes; a sub-section's eye switches it off and on (a
-/// before/after), and the section's own eye all of Retouch.
 #[test]
 fn retouch_section_groups_skin_and_blemishes_and_their_eyes_switch_them() {
     let (dir, mut h) = detail("panel");
@@ -114,7 +110,7 @@ fn retouch_section_groups_skin_and_blemishes_and_their_eyes_switch_them() {
     let id = h.app.session.active().unwrap();
     open_retouch(&mut h, "blemishes");
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:findBlemishes"), "Find Blemishes is in Retouch");
-    // Find Blemishes offers the models it needs; Include body skin is remembered
+
     let r = h.request("ui.clickWidget", json!({"id": "check:blemishBody"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -144,7 +140,7 @@ fn retouch_section_groups_skin_and_blemishes_and_their_eyes_switch_them() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(h.app.session.develop_of(id).unwrap().retouch_section_on("skin"));
-    // the whole section's eye
+
     let r = h.request("engine.execute", json!({"command": "develop.sectionEnabled", "params": {"section": "retouch", "enabled": false}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);

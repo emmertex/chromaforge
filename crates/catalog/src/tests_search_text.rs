@@ -1,5 +1,4 @@
-//! The kept search text ([`crate::index`]: free-text search fields and a Text rule's text) gives
-//! the answers reading each photo's own fields gives, through edits, inverses, adds and removes.
+//! Indexed search text (`crate::index`) matches direct field scans across edits, undos, adds, removes.
 
 use proptest::prelude::*;
 
@@ -21,7 +20,6 @@ fn library(n: u64) -> Catalog {
     c
 }
 
-/// Every answer worked out on a copy (which keeps no text) and on the catalog itself.
 fn answers(c: &Catalog) -> Vec<(Vec<PhotoId>, Vec<PhotoId>)> {
     let fresh = c.clone();
     let queries = ["ocean", "STRASSE", "straße", "i̇stanbul", "σοφος", "img_1", "name:img", "x:y", "\"ocean alps\"", ""];
@@ -52,7 +50,7 @@ proptest! {
         let mut undo = Vec::new();
         for (kind, id, w1, w2) in steps {
             let id = PhotoId(id);
-            // a query first, so the kept text exists while the ops change what it holds
+            // warm index before ops mutate it
             for (kept, read) in answers(&c) {
                 prop_assert_eq!(kept, read);
             }
@@ -89,7 +87,6 @@ proptest! {
     }
 }
 
-/// A photo that is not the catalog's own (a copy with another title) is read from its own fields.
 #[test]
 fn a_copy_of_a_photo_is_read_from_its_own_fields() {
     let c = library(3);
@@ -99,4 +96,39 @@ fn a_copy_of_a_photo_is_read_from_its_own_fields() {
     copy.meta.title = "Ocean".into();
     assert!(f.matches(&copy, &c));
     assert!(c.album(AlbumId(1)).and_then(|a| a.smart.as_ref()).unwrap().matches(&copy, &c));
+}
+
+/// The allocation-free case folds agree with lower-casing both sides, for ASCII and for text whose case
+/// changes length or folds to ASCII (the Kelvin sign, `İ`, `ß`).
+mod case_folds {
+    use proptest::prelude::*;
+
+    fn text() -> impl Strategy<Value = String> {
+        proptest::collection::vec(prop::sample::select(vec!['a', 'B', 'k', 'K', '|', ' ', '\u{212a}', 'İ', 'ß', 'é', 'É']), 0..8)
+            .prop_map(|v| v.into_iter().collect())
+    }
+
+    proptest! {
+        #[test]
+        fn contains_folded_is_lowercase_contains(hay in text(), needle in text()) {
+            let needle = needle.to_lowercase();
+            prop_assert_eq!(crate::query::contains_folded(&hay, &needle), hay.to_lowercase().contains(&needle));
+        }
+
+        #[test]
+        fn is_under_is_the_lowercase_path_test(k in text(), parent in text()) {
+            let (kl, pl) = (k.to_lowercase(), parent.to_lowercase());
+            let expected = kl == pl || kl.strip_prefix(&pl).is_some_and(|rest| rest.starts_with(crate::keywords::SEP));
+            prop_assert_eq!(crate::keywords::is_under(&k, &parent), expected);
+        }
+    }
+
+    #[test]
+    fn ascii_examples() {
+        assert!(crate::query::contains_folded("Canon EOS R5", "eos r"));
+        assert!(!crate::query::contains_folded("Canon", "nikon"));
+        assert!(crate::query::contains_folded("anything", ""));
+        assert!(crate::keywords::is_under("Places|France|Paris", "places|FRANCE"));
+        assert!(!crate::keywords::is_under("Places|Francesca", "places|france"));
+    }
 }

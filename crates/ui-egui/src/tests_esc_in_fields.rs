@@ -1,6 +1,3 @@
-//! Esc in a text field of a full-window screen (Settings, Import, Export) leaves the field first; the
-//! next Esc closes the screen. A dialog form keeps closing on Esc from a field (issue #1388).
-
 use crate::headless::Headless;
 use crate::state::Dialog;
 use crate::{LccApp, Services};
@@ -50,12 +47,10 @@ fn settings_tab(modern: bool, page: &str) -> Headless {
     h
 }
 
-/// What the first Esc does in a field of a container.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum First {
-    /// It leaves the field; the container stays, and the next Esc closes it.
     LeavesTheField,
-    /// A dialog form keeps closing on Esc from a field (issue #1388).
+
     ClosesTheDialog,
 }
 
@@ -86,7 +81,6 @@ fn new_collection() -> Headless {
     h
 }
 
-/// One row per container that can show a text field in a headless run: Esc in a field, then Esc again.
 #[test]
 fn the_first_esc_in_a_field_of_each_container() {
     let rows: [Row; 6] = [
@@ -131,7 +125,6 @@ fn the_first_esc_in_a_field_of_each_container() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// With no field focused one Esc still closes Settings.
 #[test]
 fn esc_with_no_field_focused_closes_settings() {
     let mut h = settings(false);
@@ -139,7 +132,6 @@ fn esc_with_no_field_focused_closes_settings() {
     assert!(!open(&mut h), "Esc closed Settings");
 }
 
-/// A popup open over Settings takes the first Esc, with the search field not involved.
 #[test]
 fn esc_with_a_dropdown_open_in_settings_closes_only_the_dropdown() {
     let mut h = settings(false);
@@ -152,7 +144,6 @@ fn esc_with_a_dropdown_open_in_settings_closes_only_the_dropdown() {
     assert!(!open(&mut h), "the next Esc closes Settings");
 }
 
-/// While Settings takes Esc for its field, nothing behind it moves: the loupe stays and so does the selection.
 #[test]
 fn esc_in_a_settings_field_leaves_the_photos_behind_alone() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
@@ -170,7 +161,6 @@ fn esc_in_a_settings_field_leaves_the_photos_behind_alone() {
     assert!(!open(&mut h), "Settings closed");
 }
 
-/// Modern Back (the Android key) with the cursor in a Settings field leaves the field first, then closes Settings.
 #[test]
 fn back_in_a_settings_field_leaves_the_field_first() {
     let mut h = settings(true);

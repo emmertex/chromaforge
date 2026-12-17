@@ -115,6 +115,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.person", "Show Person", None, ""),
     ("people.category", "Face Category", None, ""),
     ("person.sort", "Person Sort", None, ""),
+    ("people.sort", "People Sort", None, ""),
     ("people.buildThumbnails", "Build Face Thumbnails", None, "Library>Faces"),
     ("view.faceBoxes", "Face Boxes", None, "View>Loupe Info"),
     ("view.focusPoint", "Show Focus Point", Some("Alt+F"), "View>Loupe Info"),
@@ -126,8 +127,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("compare.set", "Show in Compare", None, ""),
     ("compare.makeSelect", "Make Candidate the Select", None, "View"),
     ("view.autoAdvance", "Auto Advance", None, "Photo"),
-    // F6 (Classic's key, `shortcuts::ALIASES`); `/` is Deselect Active Photo
-    ("view.filmstrip", "Filmstrip", None, "Window>Panels"),
+    // the older id of `panel.bottom`, which holds the key (F6)
+    ("view.filmstrip", "Filmstrip", None, ""),
     ("view.leftPanel", "My Photos Panel", Some("Cmd+Shift+L"), "Window>Panels"),
     ("view.rightPanel", "Right Panel", None, "Window>Panels"),
     ("view.beforeAfter", "Compare Before and After", Some("Y"), "View>Before/After"),
@@ -160,13 +161,16 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.colorReadoutLab", "Show Lab Color Values", None, "View>Loupe Info"),
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
-    ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window>Panels"),
+    ("view.histogram", "Histogram", Some("Cmd+Alt+Shift+H"), "Window>Panels"),
     // histograms & scopes (issue #206): which distribution the panel draws, and how tall its bins
     // are. Both take the value to select, or step to the next one with no parameter, so the menu,
     // a shortcut, the control channel and MCP all reach them by id.
     ("view.histogram.mode", "Histogram Mode", None, "Window>Panels"),
     ("view.histogram.scale", "Histogram Scale", None, "Window>Panels"),
-    ("view.histogram.second", "Second Histogram", None, "Window>Panels"),
+    // {mode?}: Window ▸ Second Histogram lists the modes (`menu_choices`)
+    ("view.histogram.second", "Second Histogram", None, "Window>Second Histogram"),
+    // {on?}: the histogram in a window of its own over the photo (issue #2097)
+    ("view.histogram.float", "Float Histogram", None, "Window>Panels"),
     ("view.maskOverlay", "Show Mask Overlay", Some("O"), "View>Tool Overlay"),
     // Ctrl+Shift+O / Cmd+Shift+O: every mask's region at once, not just the selected one
     ("view.maskOverlayAll", "Show All Mask Overlays", Some("Cmd+Shift+O"), "View>Tool Overlay"),
@@ -174,6 +178,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.maskOverlayMode", "Cycle Mask Overlay Mode", None, "View>Tool Overlay"),
     ("view.maskOverlayColor", "Cycle Mask Overlay Color", None, "View>Tool Overlay"),
     ("view.maskPins", "Show Mask Pins", None, "View>Tool Overlay"),
+    // {show?}: the Remove tool's pins and outlines (H in the Remove panel)
+    ("view.spotPins", "Show Spot Pins", None, "View>Tool Overlay"),
     ("view.maskOverlayAuto", "Automatically Toggle Mask Overlay", None, "View>Tool Overlay"),
     ("view.maskUnselectedPins", "Show Unselected Mask Pins", Some("Alt+V"), "View>Tool Overlay"),
     // {mode?: auto | always | selected | never}: when spot and mask pins show (steps to the next
@@ -259,6 +265,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.brush", "Brush", Some("B"), "Window>Tools"),
     ("tool.linear", "Linear Gradient", Some("L"), "Window>Tools"),
     ("tool.radial", "Radial Gradient", Some("R"), "Window>Tools"),
+    // {new?: bool, toggle?: bool}: arms the Path (points and curves) or Lasso (a freehand outline) for a new mask (#1613)
+    ("tool.path", "Path Mask", None, "Window>Tools"),
+    ("tool.lasso", "Lasso Mask", None, "Window>Tools"),
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
     ("tool.object", "Object Selection", None, "Window>Tools"),
     // Tools > Fringe Color Selector: arms the eyedropper; a click points Defringe at the colour under it
@@ -318,12 +327,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.slideshowOptions", "Slideshow Options…", None, "Window>Slideshow"),
     ("dialog.slideshowExport", "Export Slideshow…", None, "Window>Slideshow"),
     ("app.slideshowExport", "Export Slideshow", None, ""),
-    // the slideshow's playback controls (Space, ←/→ and Esc while it plays)
-    ("slideshow.togglePause", "Pause / Resume Slideshow", None, ""),
-    ("slideshow.next", "Next Slide", None, ""),
-    ("slideshow.previous", "Previous Slide", None, ""),
-    ("slideshow.end", "End Slideshow", None, ""),
-    ("view.secondWindow", "Second Window", Some("Cmd+F11"), "Window"),
+    ("view.secondWindow", "Show Secondary Display", Some("Cmd+F11"), "Window"),
     ("tool.keywordPainter", "Keyword Painter", None, ""),
     ("tool.painter", "Painter", Some("Cmd+Alt+K"), "Library"),
     ("view.gridCellStyle", "Grid Cell Style", None, ""),
@@ -402,7 +406,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // a merged pixel-shift photo's other frames go to Recently Deleted (frame 01 and the merged photo stay)
     (DELETE_SOURCES_ID, DELETE_SOURCES_LABEL, None, "Photo>Photo Merge"),
     ("file.addPhotos", "Import Photos…", None, "File"),
-    // the workspace tabs (Settings ▸ Import ▸ Import as a tab; OneSlips LR-IMP-WINDOW)
+    // the workspace tabs (Settings ▸ Import ▸ Cull before import; OneSlips LR-IMP-WINDOW)
     ("view.importTab", "Browse Tab", None, "Window>Modules"),
     ("view.libraryTab", "Library Tab", None, "Window>Modules"),
     // {what?: picks|selected|all}: the Import tab's big button
@@ -426,8 +430,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.addCameraRoll", "Import Camera Roll…", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "Library"),
     ("library.validateDng", "Validate DNG Files", None, ""),
-    ("file.backupLibrary", "Back Up Catalog…", None, "File>Libraries"),
-    ("file.restoreLibrary", "Restore Catalog from Backup…", None, "File>Libraries"),
+    ("file.backupLibrary", "Back Up Catalog…", None, "File>Catalog"),
+    ("file.restoreLibrary", "Restore Catalog from Backup…", None, "File>Catalog"),
     ("photo.locate", "Locate Missing File…", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them
@@ -453,9 +457,10 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.watermark", "Edit Watermarks…", None, "Edit"),
     ("app.settings", "Settings…", Some("Cmd+,"), "Edit"),
     ("app.autoImportToggle", "Enable Auto Import", None, "File>Auto Import"),
-    ("app.newLibrary", "New Catalog…", None, "File>Libraries"),
-    ("app.openLibrary", "Open Catalog…", Some("Cmd+O"), "File>Libraries"),
-    ("app.renameLibrary", "Rename Catalog…", None, "File>Libraries"),
+    ("app.newLibrary", "New Catalog…", None, "File"),
+    ("app.openLibrary", "Open Catalog…", Some("Cmd+O"), "File"),
+    ("app.renameLibrary", "Rename Catalog…", None, "File>Catalog"),
+    ("app.revealCatalog", "Show Catalog in Finder", None, "File>Catalog"),
     // libraries (crate::catalog_ui; the ids keep their older catalog name)
     ("catalog.new", "New Catalog…", None, ""),
     ("catalog.open", "Open Catalog…", None, ""),
@@ -464,7 +469,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("catalog.welcome", "Welcome…", None, ""),
     ("catalog.promptAtStartup", "Ask Which Catalog to Open at Launch", None, ""),
     ("dialog.catalogSettings", "Catalog Settings…", None, "Edit"),
-    ("dialog.exportCatalog", "Export as Catalog…", None, "File>Libraries"),
+    ("dialog.exportCatalog", "Export as Catalog…", None, "File>Catalog"),
     ("dialog.importCatalog", "Import from Another Catalog…", None, "File>More Imports"),
     crate::legacy::IMPORT_LIBRARY,
     ("app.recentLibraries", "Recent Catalogs", None, ""),
@@ -570,6 +575,11 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
         let before = if app.ui.right == p { RightPanel::None } else { app.ui.right };
         app.ui.toggle_return = Some((p, before));
         app.ui.right = p;
+        // Develop's Reference view keeps Develop whatever the panel, so a Library panel leaves it for
+        // the loupe, and the module follows the panel
+        if matches!(app.ui.view, ViewMode::Reference) && crate::module::owner(p) == Some(crate::module::ModuleId::Library) {
+            app.ui.view = ViewMode::Detail;
+        }
         app.ui.note_right();
         // opening a panel unfolds the side
         app.ui.right_collapsed = false;
@@ -596,21 +606,30 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
 pub(crate) fn switch_brush_preset(app: &mut LccApp, slot: u8) -> Value {
     let u = &mut app.ui;
     let cur = usize::from(u.brush_slot.min(1));
+    let in_use = u.brush_set(false);
     if let Some(p) = u.brush_presets.get_mut(cur) {
-        *p = crate::state::BrushPreset { size: u.brush_size, feather: u.brush_feather, flow: u.brush_flow, density: u.brush_density };
+        *p = in_use;
     }
     u.brush_slot = slot.min(1);
     if let Some(p) = u.brush_presets.get(usize::from(u.brush_slot)).copied() {
         (u.brush_size, u.brush_feather, u.brush_flow, u.brush_density) = (p.size, p.feather, p.flow, p.density);
+        u.brush_auto_mask = p.auto_mask;
     }
-    json!({"slot": if u.brush_slot == 0 { "a" } else { "b" }, "size": u.brush_size, "feather": u.brush_feather, "flow": u.brush_flow, "density": u.brush_density})
+    json!({"slot": if u.brush_slot == 0 { "a" } else { "b" }, "size": u.brush_size, "feather": u.brush_feather, "flow": u.brush_flow, "density": u.brush_density, "autoMask": u.brush_auto_mask})
+}
+
+/// Whether Lens Blur's Focus or Blur brush is on the photo: an Edit panel brush that paints with the
+/// Masking brush's Size and Feather.
+pub(crate) fn lens_blur_brush_in_hand(app: &LccApp) -> bool {
+    app.ui.right == RightPanel::Edit && app.ui.view == crate::state::ViewMode::Detail && crate::panels::lens_blur::is_brush(&app.ui.tool)
 }
 
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
-/// (and its selected spot's) or the Masking brush's.
+/// (or the spot picked on the photo) or the Masking brush's.
 pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
     if app.ui.right == RightPanel::Remove {
-        if let Some(i) = app.session.active_spot
+        // (a spot just painted keeps its size: the keys are for the next stroke)
+        if let Some(i) = app.session.picked_spot()
             && let Some(id) = app.session.active()
             && let Some(d) = app.session.develop_of(id)
             && let Some(sp) = d.spots.get(i)
@@ -630,6 +649,10 @@ pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
         app.ui.remove_size = (app.ui.remove_size * k).clamp(0.001, 0.25);
         app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
         json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
+    } else if app.ui.right != RightPanel::Masking && !lens_blur_brush_in_hand(app) {
+        // the masking brush is resized from the Masking panel, or while Lens Blur's brush (which shares
+        // its Size) is on the photo: the keys do nothing to it from another panel
+        json!({"ignored": "the brush is resized in the Masking panel"})
     } else {
         // the set in use: the eraser's while erasing; Size is a size on the screen (1..100)
         let erase = app.ui.brush_erasing();
@@ -894,12 +917,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         // (menus rebuilt from it, toasts) are already in the new language.
         crate::i18n::set_language(app.ui.language);
         return Some(Ok(json!(app.ui.language)));
-    }
-    // ←/→ in the full-screen slideshow (View ▸ Slideshow) step its playback; otherwise these ids are
-    // the Slideshow module's (`slideshow_ui`), which shares them
-    if app.ui.slideshow.is_some() && matches!(id, "slideshow.next" | "slideshow.previous") {
-        let now = app.tasks.repaint.clone().unwrap_or_default().input(|i| i.time);
-        return Some(crate::panels::slideshow::command(app, id, now));
     }
     if let Some(r) = fork::run(app, id, p) {
         return Some(r);
@@ -1181,6 +1198,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.caches.person_page = None;
             Ok(json!({"sort": sort.id()}))
         }
+        "people.sort" => {
+            // {sort}: how the People view orders its person cards (issue #1691), for a control surface or a script
+            let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::state::PeopleSort::parse) else {
+                return Some(Err("people.sort: `sort` must be count, name or recent".into()));
+            };
+            app.ui.people_sort = sort;
+            Ok(json!({"sort": sort.id()}))
+        }
         "people.buildThumbnails" => {
             // {edge?}: the People view's tiles (or, on the Confirmed category, the person cards') at
             // their current size, so the run fills the cache keys that view asks for; else the
@@ -1265,7 +1290,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.lib.painter = None;
             } else if app.ui.fullscreen {
                 app.ui.fullscreen = false;
-                app.ui.slideshow = None;
             } else if !app.ui.tool.is_empty() || app.ui.mask_new.is_some() {
                 if app.ui.right == RightPanel::Masking {
                     crate::panels::masking::disarm(app);
@@ -1308,27 +1332,17 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "view.slideshow" => {
-            // the photos in view, full screen, with the playback settings (see panels::slideshow)
-            let now = ctx.input(|i| i.time);
-            let r = crate::panels::slideshow::start(app, p, now);
+            // the photos in view, full screen, with the Slideshow module's settings (slideshow_show)
+            let r = crate::slideshow_show::impromptu(app, p);
             if r.is_ok() {
                 app.toast(&ctx, crate::i18n::tr("Slideshow · Space pauses · Esc ends"));
             }
             r
         }
-        "slideshow.togglePause" | "slideshow.next" | "slideshow.previous" | "slideshow.end" => {
-            let now = ctx.input(|i| i.time);
-            crate::panels::slideshow::command(app, id, now)
-        }
-        "view.slideshowOptions" => {
-            app.ui.dialog = Some(Dialog::Settings { tab: "slideshow".into() });
-            Ok(Value::Null)
-        }
+        // the slideshow's settings are the Slideshow module's panels
+        "view.slideshowOptions" => crate::module::switch(app, crate::module::ModuleId::Slideshow),
         "view.fullScreenPreview" => {
             app.ui.fullscreen = !app.ui.fullscreen;
-            if !app.ui.fullscreen {
-                app.ui.slideshow = None;
-            }
             if app.ui.fullscreen {
                 app.ui.zoom = Zoom::Fit;
                 app.ui.tool.clear();
@@ -1513,10 +1527,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => Err("not available here: on the desktop the catalog is a folder; back it up with your other files".into()),
             }
         }
-        "view.filmstrip" => {
-            app.ui.filmstrip = !app.ui.filmstrip;
-            Ok(Value::Null)
-        }
+        // the older id of `panel.bottom` (same switch, same key): kept so menus, scripts and saved keys keep working
+        "view.filmstrip" => crate::module::run(app, "panel.bottom", p).unwrap_or(Ok(Value::Null)).map(|_| Value::Null),
         "view.lockZoomPosition" | "view.scrollByRow" | "view.mirrorImage" => {
             // {on?: bool} (toggles when omitted) → {on}: view-only switches (`crate::view_state`)
             let flag = match id {
@@ -1673,7 +1685,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 return Some(Ok(json!({"size": app.ui.thumb_size})));
             }
             let step = if up { crate::state::THUMB_SIZE_STEP } else { -crate::state::THUMB_SIZE_STEP };
-            app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
+            app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::panels::grid::thumb_min(app), crate::state::THUMB_SIZE_MAX);
             Ok(json!({"size": app.ui.thumb_size}))
         }
         "view.navigate" => {
@@ -1821,6 +1833,19 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             Ok(json!({"mode": next.map(|m| m.name())}))
         }
+        "view.histogram.float" => {
+            // {on?: bool}: the histogram floats in a window of its own (no parameter: toggle); floating it shows it
+            let on = match p.get("on") {
+                None | Some(Value::Null) => !app.ui.histogram_floating,
+                Some(Value::Bool(on)) => *on,
+                Some(v) => return Some(Err(format!("view.histogram.float: on must be true or false, not {v}"))),
+            };
+            app.ui.histogram_floating = on;
+            if on {
+                app.ui.histogram = true;
+            }
+            Ok(json!({"on": on}))
+        }
         "view.histogram.scale" => {
             // {scale?: linear | logarithmic}; no parameter steps to the other one
             use lcc_raster::HistogramScale;
@@ -1844,18 +1869,20 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.mask_overlay_auto = auto;
                 if !auto {
                     app.ui.mask_peek_until = None;
+                } else {
+                    app.ui.mask_overlay_hidden = false;
                 }
             }
             // O always turns off whatever overlay shows, All Mask Overlays included: one key to know
             let toggle = p.get("auto").is_none().then_some(!(app.ui.mask_overlay || app.ui.mask_overlay_all));
             if let Some(show) = p.get("show").and_then(Value::as_bool).or(toggle) {
-                app.ui.mask_overlay = show;
-                app.ui.mask_overlay_pinned = show;
-                // an explicit O / checkbox overrides a picked mask's peek (issue #1109)
-                app.ui.mask_peek_until = None;
-                if !show {
-                    app.ui.mask_overlay_all = false;
+                // an explicit O / checkbox is the user's choice: kept until they change it, and over a picked mask's peek
+                if show {
+                    app.choose_overlay_on();
+                } else {
+                    app.choose_overlay_off();
                 }
+                app.sync_overlay();
             }
             Ok(json!({"maskOverlay": app.ui.mask_overlay, "auto": app.ui.mask_overlay_auto, "maskOverlayAll": app.ui.mask_overlay_all}))
         }
@@ -1881,7 +1908,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             // ⇧O shows the overlay in its new look; the overlay menu's choice of look (`show: false`) leaves it as it
             // was, so picking a look never latches the overlay on (OneSlips 0c58de7ad: how it got stuck on)
             if p.get("show").and_then(Value::as_bool) != Some(false) {
-                app.ui.mask_overlay = true;
+                app.choose_overlay_on();
             }
             app.toast(&ctx, next.label());
             Ok(json!({"mode": next.name()}))
@@ -1920,7 +1947,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.brush_erase);
             if on && app.ui.tool != "brush" {
                 // erasing needs the brush: pick it up on the selected mask
-                if let Err(e) = app.run("tool.brush", json!({})) {
+                if let Err(e) = app.run("tool.brush", json!({"selected": true})) {
                     return Some(Err(e));
                 }
             }
@@ -1947,8 +1974,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             Ok(json!({"maskPins": app.ui.mask_pins, "unselected": app.ui.mask_unselected_pins}))
         }
+        "view.spotPins" => {
+            app.ui.spot_pins = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.spot_pins);
+            Ok(json!({"spotPins": app.ui.spot_pins}))
+        }
         "view.maskOverlayAuto" => {
             app.ui.mask_overlay_auto = p.get("auto").and_then(Value::as_bool).unwrap_or(!app.ui.mask_overlay_auto);
+            app.ui.mask_overlay_hidden = false;
             Ok(json!({"auto": app.ui.mask_overlay_auto}))
         }
         "view.maskUnselectedPins" => {
@@ -1969,11 +2001,16 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"mode": mode.name()}))
         }
         "view.visualizeSpots" => {
-            // like Lightroom's A: opens the Remove tool with the view on, or toggles it there
+            // opens the Remove tool with the view on, or toggles it there; with the view on anywhere else it
+            // turns it off (it is a view of the Remove tool, never one the user is stuck in)
             if app.ui.right == RightPanel::Remove {
                 app.ui.visualize_spots = !app.ui.visualize_spots;
+            } else if app.ui.visualize_spots {
+                app.ui.visualize_spots = false;
             } else {
                 app.ui.right = RightPanel::Remove;
+                // a Develop tool: from Library this enters Develop, as Q does
+                app.ui.view = ViewMode::Detail;
                 app.ui.visualize_spots = true;
             }
             Ok(Value::Null)
@@ -2106,7 +2143,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.profiles" => {
-            // toggles between the profile browser and the Edit panel it belongs to
+            // toggles between the profile browser and the Edit panel it belongs to; a Develop panel,
+            // so from Library the view set below enters Develop
             app.ui.right = if app.ui.right == RightPanel::Profiles && crate::docking::exposed(app, crate::docking::Panel::Tools) {
                 RightPanel::Edit
             } else {
@@ -2151,6 +2189,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             Ok(Value::Null)
         }
+        // ⌘K and ⇧⌘K are Library's own accelerators: they act in Library only
+        "panel.keywords" | "panel.editKeywords" if !crate::module::can_show(app.ui.module, RightPanel::Keywords) => Ok(Value::Null),
         "panel.keywords" => {
             // ⌘K puts the cursor in the Add keyword box (as Lightroom Classic does) instead of
             // toggling the side panel on and off — which in the Library full column made the pinned
@@ -2192,22 +2232,18 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to Edit
             use RightPanel::*;
-            let no_dialog = app.ui.dialog.is_none();
-            if no_dialog && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+            if tool_done_acts(app) {
                 app.end_midi_interaction();
                 let _ = app.session.end_interaction();
                 app.ui.tool.clear();
-                if app.ui.right == RightPanel::Masking {
+                if app.ui.right == Masking {
                     crate::panels::masking::disarm(app);
                 }
-                // back to the panel shown before the tool (hidden if it was)
-                app.ui.right = app.ui.leave_tool();
-            } else if no_dialog && app.ui.right == Edit && app.ui.tool == "guidedUpright" {
-                // armed from the Edit panel's Transform section (issue #1684): Done only puts the tool
-                // down, the section stays where it is
-                app.end_midi_interaction();
-                let _ = app.session.end_interaction();
-                app.ui.tool.clear();
+                // back to the panel shown before the tool (hidden if it was); Guided Upright, armed from the Edit
+                // panel's Transform section (issue #1684), only puts the tool down
+                if matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+                    app.ui.right = app.ui.leave_tool();
+                }
             }
             Ok(Value::Null)
         }
@@ -2226,8 +2262,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 return Err(format!("{s}: no such Edit section"));
             }
             let sec = &s["section.".len()..];
-            if app.ui.right != RightPanel::Edit {
-                app.ui.right = RightPanel::Edit;
+            // in Library there is no Edit panel to open a section of
+            if !crate::module::show_edit_for_section(app) {
+                return Ok(Value::Null);
             }
             if solo == Some(true) {
                 app.ui.solo_section(sec);
@@ -2264,14 +2301,17 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "brush"})));
                     }
+                    // The key (and the tile) always arms a NEW mask, whichever mask is picked: a tool paints into an existing
+                    // mask only after that mask's Add or Subtract was chosen (`op`, a new component). `selected`
+                    // ({selected: true}) keeps what is selected, for what picks the brush up on purpose (Erase).
+                    let keep = p.get("selected").and_then(Value::as_bool) == Some(true) || p.get("op").is_some();
                     // A new mask is armed: the first stroke makes it. Add/Subtract are selection
                     // operations, not the brush's Erase mode: paint positively into a new component.
-                    if p.get("new").and_then(Value::as_bool) == Some(true) {
+                    if !keep {
                         if let Err(e) = crate::panels::masking::arm_new(app, "brush") {
                             return Some(Err(e));
                         }
                         app.ui.brush_erase = false;
-                        app.ui.mask_overlay = true;
                         return Some(Ok(json!({"armed": "brush"})));
                     }
                     if let Some(op) = p.get("op") {
@@ -2279,7 +2319,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                             return Some(Err(e));
                         }
                         app.ui.brush_erase = false;
-                        app.ui.mask_overlay = true;
                         if let Some(d) = app.session.active().and_then(|id| app.session.develop_of(id))
                             && let Some(m) = d.masks.iter().find(|m| Some(m.id) == app.session.active_mask)
                         {
@@ -2290,7 +2329,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     app.ui.view = ViewMode::Detail;
                     app.ui.tool = "brush".into();
                 }
-                "linear" | "radial" => {
+                "linear" | "radial" | "path" | "lasso" => {
                     if p.get("toggle").and_then(Value::as_bool) == Some(true) && app.ui.tool == tool {
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": tool})));
@@ -2303,15 +2342,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "object"})));
                     }
-                    let r = if p.get("new").and_then(Value::as_bool) == Some(true) || app.session.active_mask.is_none() || app.ui.mask_new.is_some() {
-                        crate::panels::masking::arm_new(app, "object")
-                    } else if let Some(op) = p.get("op").and_then(Value::as_str) {
-                        app.run("mask.addComponent", json!({"kind": "object", "op": op}))
-                    } else {
-                        app.ui.right = RightPanel::Masking;
-                        app.ui.view = ViewMode::Detail;
-                        app.ui.tool = "object".into();
-                        Ok(json!({"armed": "object"}))
+                    // the key arms a NEW mask whichever mask is picked; Add / Subtract (`op`) add a component to the picked one
+                    let r = match p.get("op").and_then(Value::as_str) {
+                        Some(op) if app.session.active_mask.is_some() && app.ui.mask_new.is_none() => {
+                            app.run("mask.addComponent", json!({"kind": "object", "op": op}))
+                        }
+                        _ => crate::panels::masking::arm_new(app, "object"),
                     };
                     return Some(r);
                 }
@@ -2431,7 +2467,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "dialog.smartAlbum" => {
-            // {id?}: edit that smart album's rules; without: a new one starting at Rating ≥ 3
+            // {id?}: edit that smart album's rules; without: a new one starting at Rating ≥ 3 (with `service`, a smart
+            // published collection of that publish service)
             let album = p
                 .get("id")
                 .and_then(Value::as_u64)
@@ -2451,12 +2488,16 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         })
                         .unwrap_or_default(),
                     parent: None,
+                    publish: None,
                 },
                 None => Dialog::SmartRules {
                     id: None,
                     name: p.get("name").and_then(Value::as_str).unwrap_or("").into(),
                     rules: lcc_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
                     parent: parent_param(p),
+                    // {service}: a smart published collection of that publish service (Lightroom: Create Smart
+                    // Collection… in a publish service)
+                    publish: p.get("service").and_then(Value::as_str).map(str::to_string),
                 },
             });
             Ok(Value::Null)
@@ -2595,41 +2636,33 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.dialog = Some(Dialog::CopySettings { groups, masks_off: Vec::new() });
             Ok(Value::Null)
         }
-        "dialog.slideshowExport" => {
-            let format = match p.get("format").and_then(Value::as_str) {
-                Some("jpeg") => lcc_engine::slideshow_export::Format::Jpeg,
-                Some("video") => lcc_engine::slideshow_export::Format::Video,
-                _ => lcc_engine::slideshow_export::Format::Pdf,
-            };
-            app.ui.dialog = Some(Dialog::SlideshowExport { settings: lcc_engine::slideshow_export::ExportSettings::for_format(format) });
-            Ok(Value::Null)
-        }
-        "app.slideshowExport" => crate::slideshow_export::start(app, id, p),
+        // the Slideshow module's exports (they ask for the folder) with its settings
+        "dialog.slideshowExport" => match p.get("format").and_then(Value::as_str) {
+            Some("jpeg") => app.run("slideshow.exportJpeg", json!({})),
+            Some("video") => app.run("slideshow.exportVideo", json!({})),
+            _ => app.run("slideshow.exportPdf", json!({})),
+        },
+        "app.slideshowExport" => app.run("slideshow.export", p.clone()),
         "dialog.contactSheet" => {
-            app.ui.dialog = Some(Dialog::ContactSheet { options: lcc_engine::contact_sheet::Options::default() });
+            app.ui.dialog = Some(Dialog::ContactSheet { options: lcc_engine::creations::ContactSheetOptions::default() });
             Ok(Value::Null)
         }
+        // File ▸ Print… / Printer…, Print ▸ Print…, ⌘P: the Print module; in it, its Print button
+        // (to the printer or file its Print Job panel names)
         "dialog.print" => {
-            app.ui.print = Default::default();
-            app.ui.dialog = Some(Dialog::Print);
-            Ok(Value::Null)
+            if app.ui.module != crate::module::ModuleId::Print {
+                return Some(app.run("module.print", json!({})));
+            }
+            app.run("printui.print", p.clone())
         }
+        // Print to PDF: the Print module's layout and Print Job settings, as a PDF file
         "app.print" => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
-            }
             let mut params = p.clone();
-            if p.get("path").is_none() {
-                let req = PickRequest::save("Print to PDF", "PDF", &["pdf"], "Print.pdf");
-                let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
-                    Picked::Now(paths) => paths,
-                    Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable => return Some(Err("no save dialog on this platform; supply path".into())),
-                };
-                let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
-                *params.field_mut("path") = json!(path);
+            if !params.is_object() {
+                params = json!({});
             }
-            crate::export_task::start_print(app, &params)
+            *params.field_mut("destination") = json!("pdf");
+            app.run("printui.print", params)
         }
         "app.contactSheet" => {
             if app.export.is_some() {
@@ -2646,14 +2679,26 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
                 *params.field_mut("path") = json!(path);
             }
+            // The sheet is always a PDF and `export.contactSheet` refuses any other name. The save
+            // dialog's answer reaches this arm in `path` (pick::poll runs the command again with it),
+            // like a path a script gives, so the name is completed here whichever way it came: a
+            // dialog that returned a bare name (rfd/GTK may not add the filter's extension) gets
+            // `.pdf`, as does a script's bare name; `export.contactSheet` stays strict.
+            // A name that had to be completed was never checked by the dialog's own "replace?"
+            // question (that asked about the bare name), so it must not land on an existing file.
+            if let Some(given) = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                let path = match completed_pdf_path(given, |p| std::path::Path::new(p).exists()) {
+                    Ok(path) => path,
+                    Err(e) => return Some(Err(e)),
+                };
+                *params.field_mut("path") = json!(path);
+            }
             crate::export_task::start_contact_sheet(app, &params)
         }
-        // File ▸ Export…, ⇧E, the top bar's Export button: the Export module on the desktop, the
-        // dialog on touch layouts (no room there for the module's settings column)
-        "file.export" => {
-            let to = if crate::modern::on(app) { "dialog.export" } else { "module.export" };
-            app.run(to, json!({}))
-        }
+        // File ▸ Export…, ⇧⌘E, the Export buttons: the Export dialog over whatever is on screen, so
+        // exporting or cancelling leaves you where you were, with the same photos selected. The
+        // module bar still opens the Export module
+        "file.export" => app.run("dialog.export", json!({})),
         "dialog.export" => {
             let prev = app.session.last_export.clone().unwrap_or_default();
             let u = |k: &str, d: u64| prev.get(k).and_then(Value::as_u64).unwrap_or(d);
@@ -2819,6 +2864,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 max_per_person,
                 rebuild_embeddings,
                 recognize_after,
+                skip_unlikely,
                 ..
             } = &mut dialog
             {
@@ -2867,6 +2913,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
                 if let Some(value) = p.get("recognizeAfter").and_then(Value::as_bool) {
                     *recognize_after = value;
+                }
+                if let Some(value) = p.get("skipUnlikely").and_then(Value::as_bool) {
+                    *skip_unlikely = value;
                 }
                 if let Some(value) = p.get("folder").and_then(Value::as_str) {
                     *folders = value.to_string();
@@ -3021,7 +3070,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     return Some(import_into_album(app, p, r));
                 }
             }
-            // Import as a tab (the default): Import… shows the Import tab; the review stays for
+            // Cull before import on: Import… shows the Import tab; the review stays for
             // files and folders given outright
             if crate::import_tab::enabled(app) {
                 return Some(crate::import_tab::switch(app, crate::import_tab::Tab::Import));
@@ -3334,7 +3383,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     None => return Some(Err("no camera or memory card found".into())),
                 },
             };
-            // Import as a tab: the card's photos are browsed there, for culling before the import
+            // Cull before import on: the card's photos are browsed there, for culling before the import
             if crate::import_tab::enabled(app) && p.get("path").is_none() && p.get("album").is_none() {
                 let dcim = std::path::Path::new(&path).join("DCIM");
                 let at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path };
@@ -3851,6 +3900,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 if failed > 0 {
                     msg += &crate::i18n::tr_format!(", {failed} file{} not readable", if failed == 1 { "" } else { "s" }, failed = failed);
                 }
+                msg += &curve_import_note(v);
                 app.toast(&ctx, msg);
             }
             return Some(r);
@@ -3891,6 +3941,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "app.showInFinder" => show_in_finder(app, p),
         "app.showInFolders" => show_in_folders(app, p.get("id").and_then(Value::as_u64).map(lcc_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
+        "app.revealCatalog" => reveal_catalog(app),
         "app.website" | "app.github" | "app.help" | "app.feedback" | "app.discord" => {
             let url = crate::links::url_of(id).unwrap_or(crate::links::APP_PAGE);
             crate::links::open(app, url)
@@ -3927,6 +3978,34 @@ fn thumb_size_view(app: &LccApp) -> bool {
 fn grid_to_return_to(app: &LccApp) -> ViewMode {
     if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
+/// `tool.done` (Return) has a tool to commit: a tool panel is open (Crop, Remove, Red Eye, Masking) or Guided
+/// Upright (Transform section) is armed, no dialog. Otherwise Return is free (a loupe clip takes it:
+/// `video_ui::handle_keys`).
+pub(crate) fn tool_done_acts(app: &LccApp) -> bool {
+    use RightPanel::*;
+    app.ui.dialog.is_none() && (matches!(app.ui.right, Crop | Remove | RedEye | Masking) || (app.ui.right == Edit && app.ui.tool == "guidedUpright"))
+}
+
+/// Photo Merge ▸ Delete Sources has sources to delete for photo `id` (active when `None`).
+pub fn merge_sources_present(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
+    id.or(app.session.active()).and_then(|id| app.session.merge_sources_to_delete(id)).is_some_and(|(present, _)| !present.is_empty())
+}
+
+/// Open Original in Other Editor can hand over photo `id` (active when `None`): only app-readable file types
+/// (#2135); decided by extension alone, so no disk/share access while a menu is drawn.
+pub fn opens_original(app: &LccApp, id: Option<lcc_catalog::PhotoId>) -> bool {
+    app.services.open_with.is_some()
+        && id.or(app.session.active()).and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| match &p.source {
+            lcc_engine::catalog::Source::File { path } => lcc_engine::open_path::is_media(std::path::Path::new(path)),
+            _ => false,
+        })
+}
+
+/// Show in Finder can show any of `ids`' files.
+pub fn can_reveal(app: &LccApp, ids: &[lcc_catalog::PhotoId]) -> bool {
+    (app.services.reveal.is_some() || app.services.reveal_many.is_some())
+        && ids.iter().any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
+}
 
 pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
     if crate::video_ui::blocked(app, id) {
@@ -3940,18 +4019,17 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         return language.in_build();
     }
     match id {
-        "merge.deleteSourcesNow" => {
-            app.session.active().and_then(|id| app.session.merge_sources_to_delete(id)).is_some_and(|(present, _)| !present.is_empty())
-        }
+        "merge.deleteSourcesNow" => merge_sources_present(app, None),
         "library.selectOnlyActive" => app.session.active().is_some(),
         "view.loupeToggle" => app.session.active().is_some() || app.ui.view == ViewMode::Detail,
         "dialog.newDiskFolder" | "dialog.synchronizeFolder" => chosen_library_folder(app).is_ok(),
         "view.thumbSizeUp" | "view.thumbSizeDown" => thumb_size_view(app),
-        "dialog.contactSheet" | "app.contactSheet" | "dialog.print" | "app.print" => {
-            !cfg!(target_arch = "wasm32") && app.session.active().is_some() && app.export.is_none()
-        }
+        "dialog.contactSheet" | "app.contactSheet" => !cfg!(target_arch = "wasm32") && app.session.active().is_some() && app.export.is_none(),
+        // from another module it opens the Print module; in it (and Print to PDF) it prints
+        "dialog.print" if app.ui.module != crate::module::ModuleId::Print => true,
+        "dialog.print" | "app.print" => !cfg!(target_arch = "wasm32") && crate::print_ui::enabled(app, "printui.print").unwrap_or(false),
         "dialog.slideshowExport" | "app.slideshowExport" => {
-            !cfg!(target_arch = "wasm32") && !app.session.slideshow_export.as_ref().is_some_and(|r| r.running())
+            !cfg!(target_arch = "wasm32") && !app.ui.slides.export_busy && !app.ui.slides.export_run.as_ref().is_some_and(|r| r.running())
         }
         s if s.starts_with("panel.")
             || s.starts_with("tool.")
@@ -3978,23 +4056,8 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
             master.is_some_and(|m| app.session.catalog.photos().any(|p| !p.deleted && p.id != id && (p.id == m || p.copy_of == Some(m))))
         }),
         "dialog.syncSnapshots" => app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| !p.versions.is_empty()),
-        "photo.openOriginalInExternal" => {
-            // only a file type the app reads can be handed over (#2135); the extension alone
-            // decides, so no disk or share is touched while a menu is drawn
-            app.services.open_with.is_some()
-                && app.session.active().and_then(|id| app.session.catalog.photo(id)).is_some_and(|p| match &p.source {
-                    lcc_engine::catalog::Source::File { path } => lcc_engine::open_path::is_media(std::path::Path::new(path)),
-                    _ => false,
-                })
-        }
-        "app.showInFinder" => {
-            (app.services.reveal.is_some() || app.services.reveal_many.is_some())
-                && app
-                    .session
-                    .selected()
-                    .iter()
-                    .any(|id| app.session.catalog.photo(*id).is_some_and(|p| matches!(p.source, lcc_engine::catalog::Source::File { .. })))
-        }
+        "photo.openOriginalInExternal" => opens_original(app, None),
+        "app.showInFinder" => can_reveal(app, &app.session.selected()),
         "app.showInFolders" => show_in_folders_enabled(app, None),
         "app.openSamModelFolder" => app.session.segmenter.dir.is_some() && app.services.open_with.is_some(),
         "dialog.aiModels" => lcc_engine::segment::Segmenter::AVAILABLE,
@@ -4023,13 +4086,13 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         "file.addFolder" => (app.services.pick_folder.is_some() || app.services.picker.is_some()) && !crate::lightroom_import::is_running(app),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "app.openLogFolder" => app.services.reveal.is_some() && app.services.log_file.is_some(),
+        "app.revealCatalog" => app.services.reveal.is_some() && app.session.library.as_ref().is_some_and(|l| l.on_disk),
         "app.openReleasePage" => app.services.open_url.is_some(),
         "app.allFilesAccess" => app.services.storage_access.is_some(),
         "file.addCameraRoll" => app.services.camera_roll.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "app.clearRecentLibraries" => !app.ui.settings.recent_libraries.is_empty(),
         "compare.swap" | "compare.makeSelect" | "compare.set" => app.ui.view == ViewMode::Compare,
-        "slideshow.togglePause" | "slideshow.next" | "slideshow.previous" | "slideshow.end" => app.ui.slideshow.is_some(),
         s if s.starts_with("dialog.merge") || (s.starts_with("merge.") && s.ends_with("Last")) => {
             app.session.selected_with_stacks().len() >= 2 && app.merge.final_task.is_none()
         }
@@ -4139,7 +4202,8 @@ fn open_delete_dialog(app: &mut LccApp) -> bool {
         return false;
     }
     let (_, disk_files) = lcc_engine::disk_delete::preview(&app.session.catalog, &targets);
-    app.ui.dialog = Some(Dialog::ConfirmDelete { count, disk_files });
+    let ids = targets.iter().map(|id| id.0).collect();
+    app.ui.dialog = Some(Dialog::ConfirmDelete { count, disk_files, ids });
     true
 }
 
@@ -4165,6 +4229,46 @@ pub fn reveal_label() -> &'static str {
         "Show in Explorer"
     } else {
         "Show in File Manager"
+    }
+}
+
+/// Platform-appropriate label for File ▸ Catalog ▸ Show Catalog in Finder, worded apart from
+/// Photo ▸ Show in Finder ([`reveal_label`]).
+pub fn catalog_reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Show Catalog in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Show Catalog in Explorer"
+    } else {
+        "Show Catalog in File Manager"
+    }
+}
+
+/// File ▸ Catalog ▸ Show Catalog in Finder: reveal the open catalog in the system file manager,
+/// its entry file (`<name>.<catalog_ext>`) selected in the catalog's folder, or the folder itself
+/// when it has no entry file.
+fn reveal_catalog(app: &mut LccApp) -> Result<Value, String> {
+    let dir = match app.session.library.as_ref() {
+        Some(l) if l.on_disk => l.dir.clone(),
+        Some(_) => return Err("this catalog is in memory and has no folder".into()),
+        None => return Err("no catalog is open".into()),
+    };
+    let path = catalog_entry_or_dir(dir).to_string_lossy().into_owned();
+    let reveal = app.services.reveal.as_mut().ok_or("not available here")?;
+    reveal(&path)?;
+    Ok(json!({"path": path}))
+}
+
+/// What a catalog reveal selects: the entry file in `dir`, or `dir` when it has none. The web
+/// keeps no catalog folders (and has no file manager), so there it is `dir` as given.
+fn catalog_entry_or_dir(dir: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        lcc_catalog::library::find_entry(&dir).unwrap_or(dir)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        dir
     }
 }
 
@@ -4417,6 +4521,90 @@ pub(crate) fn unplaceable_note(skipped: &Value) -> String {
         return String::new();
     }
     crate::i18n::tr_format!("; {unplaceable} with a time the zone can't place", unplaceable = unplaceable)
+}
+
+/// Toast suffix for what `curve.importPresets` left out: first dropped preset and why (the reply lists all, reasons
+/// as untranslated engine text), then `…` if more. Empty when nothing was dropped, so a toast's count never hides a
+/// bad preset.
+fn curve_import_note(reply: &Value) -> String {
+    let dropped = reply["dropped"].as_array().map_or(&[][..], Vec::as_slice);
+    let Some(first) = dropped.first() else { return String::new() };
+    let (name, reason) = (first["name"].as_str().unwrap_or_default(), first["reason"].as_str().unwrap_or_default());
+    let more = if dropped.len() > 1 { " …" } else { "" };
+    if name.is_empty() { format!(". {reason}{more}") } else { format!(". {name}: {reason}{more}") }
+}
+
+#[cfg(test)]
+mod curve_import_note_tests {
+    use super::*;
+
+    /// One unusable preset is named with its reason; a clean import adds nothing; several are marked; a reply
+    /// without the key (older engine) adds nothing.
+    #[test]
+    fn the_curve_import_toast_says_what_was_left_out() {
+        assert_eq!(curve_import_note(&json!({"dropped": []})), "");
+        assert_eq!(curve_import_note(&json!({})), "");
+        let one = json!({"dropped": [{"file": "a", "index": 1, "name": "Bad", "kind": "linear", "reason": "every channel is linear"}]});
+        let note = curve_import_note(&one);
+        assert!(note.contains("Bad") && note.contains("every channel is linear") && !note.contains('…'), "{note}");
+        let two = json!({"dropped": [
+            {"name": "", "reason": "5 more presets than the limit of 500"},
+            {"name": "Bad", "reason": "no name"},
+        ]});
+        let note = curve_import_note(&two);
+        assert!(note.contains("5 more presets") && note.contains('…') && !note.contains("no name"), "{note}");
+    }
+}
+
+/// `path` with a `.pdf` extension (any case) - the contact sheet is always a PDF. The name is taken
+/// as given, as `export.contactSheet` takes it (no trimming: `a.pdf ` does not end in `.pdf` there
+/// either), and a name with another extension keeps it (`v1.2` → `v1.2.pdf`: nothing is replaced).
+fn with_pdf_extension(path: &str) -> String {
+    if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") }
+}
+
+/// The contact sheet's path with `.pdf` added when the name lacks it. A completed name that
+/// `exists` is refused: nobody was asked about replacing that file (a save dialog asked about the
+/// bare name, a script named another file), and the export replaces its output. A name given with
+/// `.pdf` is the caller's own choice and passes as it is.
+fn completed_pdf_path(given: &str, exists: impl Fn(&str) -> bool) -> Result<String, String> {
+    let path = with_pdf_extension(given);
+    if path != given && exists(&path) {
+        return Err(format!("{path} already exists; give the name with .pdf to replace it"));
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod pdf_extension_tests {
+    use super::{completed_pdf_path, with_pdf_extension};
+
+    /// `Sheet` typed into the save dialog while `Sheet.pdf` exists: the dialog never asked about
+    /// replacing it, so the completed name is refused; the full name (the dialog asked, or a script
+    /// chose it) and a free completed name pass.
+    #[test]
+    fn a_completed_name_never_lands_on_an_existing_file() {
+        let exists = |p: &str| p == "/a/Sheet.pdf";
+        let err = completed_pdf_path("/a/Sheet", exists).expect_err("refused");
+        assert!(err.contains("/a/Sheet.pdf") && err.contains("already exists"), "{err}");
+        assert_eq!(completed_pdf_path("/a/Sheet.pdf", exists).as_deref(), Ok("/a/Sheet.pdf"));
+        assert_eq!(completed_pdf_path("/a/Other", exists).as_deref(), Ok("/a/Other.pdf"));
+    }
+
+    /// A save dialog that returns a bare name gets `.pdf` (the export refuses other names); a name that
+    /// already ends in it, in any case, is left alone; an empty name still ends in the extension.
+    #[test]
+    fn a_contact_sheet_path_always_ends_in_pdf() {
+        assert_eq!(with_pdf_extension("/a/Sheet"), "/a/Sheet.pdf");
+        assert_eq!(with_pdf_extension("/a/Sheet.pdf"), "/a/Sheet.pdf");
+        assert_eq!(with_pdf_extension("/a/Sheet.PDF"), "/a/Sheet.PDF");
+        assert_eq!(with_pdf_extension("/a/Sheet.pdf.txt"), "/a/Sheet.pdf.txt.pdf");
+        assert_eq!(with_pdf_extension("/a/v1.2"), "/a/v1.2.pdf");
+        assert_eq!(with_pdf_extension(""), ".pdf");
+        // taken as given, as export.contactSheet takes it: padding hides the extension there too
+        assert_eq!(with_pdf_extension("/a/Sheet.pdf "), "/a/Sheet.pdf .pdf");
+        assert_eq!(with_pdf_extension(" /a/Sheet.pdf"), " /a/Sheet.pdf");
+    }
 }
 
 #[cfg(test)]

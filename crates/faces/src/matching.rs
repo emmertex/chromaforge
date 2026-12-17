@@ -1,26 +1,16 @@
-//! Who does this face look like? Rank the people in a gallery of named faces by how close their faces are,
-//! and suggest one only when the match is strong *and* clearly ahead of the runner-up.
-//!
-//! Embeddings are unit vectors, so closeness is the dot product (cosine similarity). A person's score is the
-//! mean of their best few faces (one stray, wrongly named face cannot make a stranger look like them). The
-//! result is only ever a suggestion for the user to confirm: it is better to leave a face unnamed than to
-//! name it wrongly.
+//! Face embedding matching: unit-vector cosine similarity, scored by mean of top-K faces per person.
+//! Suggests a match only when strong and clearly ahead of the runner-up.
 
 use std::cmp::Ordering;
 
-/// How many of a person's best matching faces are averaged into their score, unless the user chose otherwise
-/// (Settings ▸ Faces). More faces make a stranger who happens to match two odd photos of someone (blurred, in
-/// profile) less likely to be suggested as them. A person with fewer faces than the count is scored on the ones they
-/// have, so their score does not change.
+/// Default number of best-matching faces averaged per person (fewer faces = scored on all available).
 pub const TOP_FACES: usize = 2;
-/// The most faces a score may be based on.
 pub const MAX_TOP_FACES: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ranked {
     pub name: String,
     pub score: f32,
-    /// How many of their faces the score is based on.
     pub faces: usize,
 }
 
@@ -28,11 +18,10 @@ pub struct Ranked {
 pub struct Suggestion {
     pub name: String,
     pub score: f32,
-    /// The next best person, and how far behind.
     pub runner_up: Option<(String, f32)>,
 }
 
-/// Cosine similarity of two unit vectors. `None` when their lengths differ or either has a non-finite number.
+/// Cosine similarity of two unit vectors (`None` if length mismatch, empty, or non-finite).
 pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
     if a.len() != b.len() || a.is_empty() {
         return None;
@@ -41,9 +30,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
     d.is_finite().then_some(d)
 }
 
-/// The dot product of two vectors of the same length, summed in eight lanes so the compiler can use the processor's
-/// vector instructions (one running sum can't be: each addition waits for the one before). The result differs from a
-/// plain running sum only in the last bits.
+/// 8-lane SIMD-friendly dot product.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut lanes = [0f32; 8];
     let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
@@ -55,14 +42,12 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     lanes.iter().sum::<f32>() + ra.iter().zip(rb).map(|(x, y)| x * y).sum::<f32>()
 }
 
-/// Rank the people in `gallery` (a name and one face's embedding per entry; a person appears once per face),
-/// best first. Names are compared case-insensitively and shown as first seen.
+/// Rank people in `gallery` (case-insensitive, first-seen casing) using `TOP_FACES`.
 pub fn rank(query: &[f32], gallery: &[(&str, &[f32])]) -> Vec<Ranked> {
     rank_top(query, gallery, TOP_FACES)
 }
 
-/// [`rank`], with each person's score the mean of their `top` best matching faces (1 to [`MAX_TOP_FACES`]; a person
-/// with fewer faces is scored on those they have).
+/// Like [`rank`], averaging each person's `top` (`1..=MAX_TOP_FACES`) best faces.
 pub fn rank_top(query: &[f32], gallery: &[(&str, &[f32])], top: usize) -> Vec<Ranked> {
     let top = top.clamp(1, MAX_TOP_FACES);
     let mut people: Vec<(String, String, Vec<f32>)> = Vec::new(); // (key, shown name, similarities)
@@ -96,10 +81,7 @@ pub fn rank_top(query: &[f32], gallery: &[(&str, &[f32])], top: usize) -> Vec<Ra
     out
 }
 
-/// One person's score for `query`, as [`rank_top`] gives it, when all of `gallery` is that person: the mean of the `top`
-/// (1 to [`MAX_TOP_FACES`]) faces most like it, or of all of them when they have fewer. `None` when no face compares.
-/// Made for scoring many faces against one person: no names to group by and nothing allocated, so it can run on
-/// every core.
+/// Allocation-free single-person score matching [`rank_top`] (mean of `top` best faces).
 pub fn person_score(query: &[f32], gallery: &[&[f32]], top: usize) -> Option<f32> {
     let top = top.clamp(1, MAX_TOP_FACES);
     // the best similarities so far, highest first
@@ -124,13 +106,10 @@ pub fn person_score(query: &[f32], gallery: &[&[f32]], top: usize) -> Option<f32
     (n > 0).then(|| kept.iter().sum::<f32>() / n as f32)
 }
 
-/// How close to a person's average face one of theirs must be to stand for them when looking for look-alikes.
+/// Min cosine similarity to a person's mean embedding to be considered representative.
 pub const TYPICAL: f32 = 0.3;
 
-/// A person's faces without the odd ones: those far from their average face ([`TYPICAL`]), mostly a face from behind
-/// or in the dark named after whoever was in the photo, or someone else named by mistake. Such a face looks like every
-/// other face of its kind in the library (backs of heads all look alike), so it would bring them all along as
-/// look-alikes. All of them are kept when fewer than three would be left.
+/// Filters out outlier faces (cosine < [`TYPICAL`] from mean), unless fewer than 3 would remain.
 pub fn typical<'a>(faces: &[&'a [f32]]) -> Vec<&'a [f32]> {
     let Some(dim) = faces.first().map(|f| f.len()) else { return Vec::new() };
     let mut mean = vec![0f32; dim];

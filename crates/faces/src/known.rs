@@ -1,21 +1,14 @@
-//! The models the app recognises by their SHA-256, with what is honestly known about each.
-//!
-//! The licence and provenance texts here are what the user reads before enabling a model, so they say what
-//! is *not* known too. Weights are never part of the app: every model is an opt-in the user installs.
+//! Known face models by SHA-256, with licence/provenance metadata. Weights are opt-in user downloads.
 
 use crate::manifest::{Colour, Commercial, InputSpec, Licence, ModelManifest, OutputSpec, Resize, Role, Thresholds};
 
-/// Detector output decoders built into the app.
 pub const DECODERS: &[&str] = &["yunet-v2"];
 
-/// The id of the face detector older versions ran (see [`yunet`]). Retired: faces are found with the
-/// open MediaPipe face model now; a YuNet already installed is listed (so it can be removed) and never used.
+/// Retired detector id; listed when installed so it can be removed, never used or downloaded.
 pub const YUNET_ID: &str = "yunet-2023mar";
 
-/// Models the app knows but no longer uses or offers: listed only when installed, never downloaded.
 pub const RETIRED: &[&str] = &[YUNET_ID];
 
-/// Whether the model `id` is retired ([`RETIRED`]).
 pub fn retired(id: &str) -> bool {
     RETIRED.contains(&id)
 }
@@ -27,8 +20,7 @@ fn licence(name: &str, commercial: Commercial, url: &str, notice: &str) -> Licen
     Licence { name: name.into(), commercial, url: Some(url.into()), notice: notice.into() }
 }
 
-/// YuNet 2023mar (OpenCV Zoo): a small face detector, retired ([`RETIRED`]): its MIT weights were trained on
-/// WIDER FACE, whose licence is CC BY-NC-ND.
+/// YuNet 2023mar (OpenCV Zoo), retired: MIT weights trained on WIDER FACE (CC BY-NC-ND).
 pub fn yunet() -> ModelManifest {
     ModelManifest {
         id: YUNET_ID.into(),
@@ -54,9 +46,7 @@ pub fn yunet() -> ModelManifest {
     }
 }
 
-/// SFace 2021dec (OpenCV Zoo). Its match threshold is a starting point: on 755 named faces (busts, matched across
-/// shots more than five seconds apart) 0.55 gave 97.5% right suggestions for 88% of faces; `faces.evaluate` checks it on
-/// your own photos.
+/// SFace 2021dec (OpenCV Zoo). Default threshold 0.55.
 pub fn sface() -> ModelManifest {
     ModelManifest {
         id: "sface-2021dec".into(),
@@ -80,8 +70,7 @@ pub fn sface() -> ModelManifest {
     }
 }
 
-/// AuraFace v1 `glintr100` (fal.ai). Starting-point threshold: on the same 755 faces 0.40 gave 96.6% right suggestions
-/// for 56% of faces (0.30: 97.3% for 85%).
+/// AuraFace v1 `glintr100` (fal.ai). Default threshold 0.40.
 pub fn auraface() -> ModelManifest {
     ModelManifest {
         id: "auraface-v1".into(),
@@ -105,18 +94,15 @@ pub fn auraface() -> ModelManifest {
     }
 }
 
-/// Every model we know by hash.
 pub fn all() -> Vec<ModelManifest> {
     vec![yunet(), sface(), auraface()]
 }
 
-/// The known model whose file has this SHA-256 (lowercase hex).
 pub fn lookup(sha256: &str) -> Option<ModelManifest> {
     all().into_iter().find(|m| m.sha256.as_deref() == Some(sha256))
 }
 
-/// Where the user's "Download" button fetches a model from. The URL is pinned to a commit of the model's own
-/// repository, and what arrives is checked against the manifest's size and SHA-256 before anything uses it.
+/// Pinned download source; verified against manifest size and SHA-256 before use.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Download {
     pub id: String,

@@ -61,6 +61,8 @@ struct Inner {
     finished: Mutex<VecDeque<BatchSummary>>,
     /// [`Activity::set_plugin_window`] in ms; 0 is [`PLUGIN_QUIT_WINDOW`].
     plugin_window_ms: AtomicU64,
+    /// Quit Anyway asked tasks to stop ([`Activity::cancel_all_for`] with [`StopReason::Shutdown`]).
+    shutting_down: AtomicBool,
 }
 
 /// Why a task was asked to stop.
@@ -93,7 +95,6 @@ const ABANDONED: u8 = 2;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchSummary {
-    /// The batch row's id.
     pub id: u64,
     /// Increases with every summary: a frontend shows the ones above the last `seq` it saw.
     pub seq: u64,
@@ -112,8 +113,6 @@ pub struct BatchSummary {
     pub reported: bool,
 }
 
-/// How a task can be cancelled. Give a task a flag wherever its work has a step to stop at; one that can't be
-/// cancelled says why, as [`Cancel::MustFinish`] or [`Cancel::Drop`] (`docs/background-tasks.md` → Cancel).
 pub enum Cancel {
     /// Not at all (no ✕), and cutting it off loses or breaks something: another program or the OS is doing the work
     /// (Photos importing), or a write that has to complete (moving files with the catalog). Quit names it, says it
@@ -165,9 +164,7 @@ impl Unit {
 pub struct Controls {
     /// The job is paused: the row offers resume.
     pub paused: bool,
-    /// The command that pauses the job (`faces.pause`).
     pub pause: &'static str,
-    /// The command that resumes it (`faces.resume`).
     pub resume: &'static str,
     /// The Settings tab with its options (`app.settings {tab}`).
     pub settings_tab: &'static str,
@@ -297,10 +294,11 @@ struct Entry {
     names: Mutex<Vec<(&'static str, String)>>,
     /// [`TaskGuard::warn_on_stop`], as written (names not in).
     stop_warning: Mutex<Option<String>>,
-    /// [`TaskGuard::set_controls`].
     controls: Mutex<Option<Controls>>,
     /// The strongest [`StopReason`] asked so far (0: none asked through the registry).
     reason: AtomicU8,
+    /// User may stop it (✕, `activity.cancel`); off, only a shutdown does ([`TaskGuard::stop_only_for_quit`]).
+    user_stops: AtomicBool,
     /// When it was told the app is shutting down.
     shutdown_at: Mutex<Option<web_time::Instant>>,
     /// [`TaskGuard::wind_down`] was called: the task gets the plug-in window after a shutdown.
@@ -350,7 +348,7 @@ impl Entry {
     fn try_cancel(&self, why: StopReason) -> bool {
         let _gate = lock(&self.gate);
         match &self.cancel {
-            Some(flag) if self.is_cancellable() => {
+            Some(flag) if self.is_cancellable() && (why == StopReason::Shutdown || self.user_stops.load(Ordering::Relaxed)) => {
                 self.reason.fetch_max(why.to_u8(), Ordering::Relaxed);
                 if why == StopReason::Shutdown {
                     lock(&self.shutdown_at).get_or_insert_with(web_time::Instant::now);
@@ -474,7 +472,6 @@ impl Entry {
         }
     }
 
-    /// The label with the names in.
     fn label(&self) -> String {
         fill(&self.label, &lock(&self.names))
     }
@@ -498,7 +495,7 @@ impl Entry {
             total,
             unit,
             detail,
-            cancellable: self.is_cancellable(),
+            cancellable: self.is_cancellable() && self.user_stops.load(Ordering::Relaxed),
             cancelling: self.is_cancelled(),
             age_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             parent: self.parent,
@@ -583,6 +580,7 @@ impl Activity {
             stop_warning: Mutex::new(None),
             controls: Mutex::new(None),
             reason: AtomicU8::new(0),
+            user_stops: AtomicBool::new(true),
             shutdown_at: Mutex::new(None),
             winds_down: AtomicBool::new(false),
             on_lapse: Mutex::new(None),
@@ -624,8 +622,22 @@ impl Activity {
 
     /// [`Self::cancel_all`], saying why: Quit Anyway's is [`StopReason::Shutdown`].
     pub fn cancel_all_for(&self, why: StopReason) -> usize {
+        if why == StopReason::Shutdown {
+            self.inner.shutting_down.store(true, Ordering::Release);
+        }
         let tasks = lock(&self.inner.tasks);
         tasks.iter().filter(|e| e.try_cancel(why)).count()
+    }
+
+    /// Quit Anyway asked tasks to stop: work that would start now (a plug-in background hook) doesn't.
+    pub fn shutting_down(&self) -> bool {
+        self.inner.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Quit called off after Quit Anyway (Cancel at a later question): work may start again; already-stopped tasks
+    /// stay stopped.
+    pub fn quit_called_off(&self) {
+        self.inner.shutting_down.store(false, Ordering::Release);
     }
 
     /// How long a task that winds down ([`TaskGuard::wind_down`]) gets after a shutdown: [`PLUGIN_QUIT_WINDOW`], or
@@ -755,6 +767,14 @@ impl TaskGuard {
     /// A step that must not be cut short (the Lightroom import's commit) turns cancelling off for its duration.
     pub fn set_cancellable(&self, yes: bool) {
         self.entry.set_cancellable(yes);
+    }
+
+    /// From now on only a shutdown stops the task: row loses its ✕, `activity.cancel` refuses it, Quit Anyway still
+    /// tells it the app is quitting (a plug-in background hook once its call runs: uninterruptible, but its host calls
+    /// fail from then on). A stop asked before still holds; read the flag after.
+    pub fn stop_only_for_quit(&self) {
+        let _gate = lock(&self.entry.gate);
+        self.entry.user_stops.store(false, Ordering::Relaxed);
     }
 
     /// Give the row pause / resume and a Settings page ([`Controls`]); `None` takes them away.

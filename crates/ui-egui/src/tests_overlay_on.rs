@@ -1,6 +1,4 @@
 //! Ported from OneSlips 0c58de7ad (MASK-TOOLS-OVERLAY, the parts engine PR 1 left out): in the Compact layout the
-//! mask overlay has a switch with its own icon, lit while the overlay is on to stay, and the photo says "Overlay on ·
-//! O" then; picking how the overlay looks never switches it on for good.
 
 use std::time::Duration;
 
@@ -19,7 +17,7 @@ fn masking(compact: bool) -> Headless {
     exec(&mut h, "view.compactLayout", json!({"on": compact}));
     exec(&mut h, "panel.masking", json!({}));
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2}));
-    // (a new mask shows the overlay; each test starts with it off)
+
     exec(&mut h, "view.maskOverlay", json!({"show": false}));
     h.step();
     h.step();
@@ -36,11 +34,6 @@ fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
-/// Compact: the overlay switched on with O is named on the photo; while a slider adjusts the note steps aside with
-/// the overlay, and comes back after; the switch is an icon button of its own, and a click turns the overlay on to
-/// stay and another off. Classic draws no such note and keeps its checkbox. Choosing how the overlay looks (the
-/// overlay menu) leaves it as it was, which is how it got stuck on; ⇧O, cycling the look from the keyboard, still
-/// shows it.
 #[test]
 fn the_compact_overlay_switch_and_note_and_the_look_menu_never_latching_it_on() {
     let mut h = masking(true);
@@ -55,7 +48,6 @@ fn the_compact_overlay_switch_and_note_and_the_look_menu_never_latching_it_on() 
     h.step();
     assert!(has(&h, "canvas:overlayOn"), "back once the slider is let go");
 
-    // the switch: a button of its own
     exec(&mut h, "view.maskOverlay", json!({"show": false}));
     h.step();
     h.step();
@@ -72,7 +64,7 @@ fn the_compact_overlay_switch_and_note_and_the_look_menu_never_latching_it_on() 
 
     let mut classic = masking(false);
     assert!(!has(&classic, "icon:maskOverlayOn") && has(&classic, "check:maskOverlay"), "Classic keeps its checkbox");
-    // the look menu does not latch the overlay on
+
     assert!(!classic.app.ui.mask_overlay);
     exec(&mut classic, "view.maskOverlayMode", json!({"mode": "whiteOnBlack", "show": false}));
     assert!(!classic.app.ui.mask_overlay, "picking a look leaves the overlay as it was");

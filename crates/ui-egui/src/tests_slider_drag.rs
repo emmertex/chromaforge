@@ -1,6 +1,3 @@
-//! A slider's thumb stays under the pointer while it is dragged, as in Lightroom Classic (fork-owned): past an end
-//! it waits there until the pointer comes back over it, and a thumb grabbed off-centre doesn't jump.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -30,7 +27,6 @@ fn blacks(h: &Headless) -> f64 {
     h.app.session.develop_of(id).expect("its settings").light.blacks
 }
 
-/// One pointer event a frame, as a real drag arrives.
 fn send(h: &mut Headless, e: egui::Event) {
     h.app.synthetic.push(e);
     h.step();
@@ -40,7 +36,6 @@ fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
 }
 
-/// Moves the pointer from `a` to `b` in `n` frames.
 fn glide(h: &mut Headless, a: egui::Pos2, b: egui::Pos2, n: usize) {
     for i in 1..=n {
         send(h, egui::Event::PointerMoved(a + (b - a) * (i as f32 / n as f32)));
@@ -59,18 +54,18 @@ fn the_thumb_stays_under_the_pointer_past_the_end_off_centre_and_lags_with_accel
     let thumb = egui::pos2(r.left() + s.position(blacks(&h)) as f32 * r.width(), r.center().y);
     send(&mut h, egui::Event::PointerMoved(thumb));
     send(&mut h, button(thumb, true));
-    // slowly, far past the left end
+
     let far = egui::pos2(r.left() - 200.0, r.center().y);
     glide(&mut h, thumb, far, 40);
     assert_eq!(blacks(&h), s.min, "at the end");
-    // back to a quarter of the track: the thumb is there, not beyond it
+
     let quarter = egui::pos2(r.left() + 0.25 * r.width(), r.center().y);
     glide(&mut h, far, quarter, 6);
     send(&mut h, button(quarter, false));
     h.settle(SETTLE);
     let want = s.value_at(0.25);
     assert!((blacks(&h) - want).abs() <= s.step.max(1.0), "under the pointer: {} (want {want})", blacks(&h));
-    // a thumb grabbed off-centre moves with the pointer without jumping
+
     let before = blacks(&h);
     let centre = r.left() + s.position(before) as f32 * r.width();
     let grab = egui::pos2(centre + 4.0, r.center().y);
@@ -82,7 +77,7 @@ fn the_thumb_stays_under_the_pointer_past_the_end_off_centre_and_lags_with_accel
     h.settle(SETTLE);
     let want = s.value_at(s.position(before) + 0.2);
     assert!((blacks(&h) - want).abs() <= s.step.max(1.0), "moved with the pointer: {} (want {want})", blacks(&h));
-    // with acceleration on the slider, a slow drag moves the thumb less than the pointer
+
     h.app.ui.settings.slider_control = crate::theme::SliderControl::AccelSlider;
     h.step();
     let before = blacks(&h);

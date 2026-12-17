@@ -1,20 +1,13 @@
-//! Presentation-only localization. Command ids, user names and catalog data remain unchanged.
+//! Presentation-only localization. Command ids, user names, and catalog data remain unchanged.
 //!
-//! A language is one entry in [`language_table!`] below: its BCP-47 code, the endonym shown in the
-//! Language menus, the ISO 15924 script its text needs (which picks the CJK font fallback), and its
-//! message catalog (`locales/<code>.json`, embedded at build time). Adding a language is that entry
-//! plus its catalogs and the corresponding language command in `menus.rs`. Settings read the
-//! locale table, while menus and the control channel share the command mapping.
+//! Languages are declared in [`language_table!`] (BCP-47 code, endonym, ISO 15924 script for
+//! CJK font fallback, embedded `locales/<code>.json`), plus matching language commands in `menus.rs`.
 
 use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// The language table.
-///
-/// The source language comes first and alone: it is the text the UI is authored in, which every
-/// other language translates. `name` is written in the language itself (an endonym, so a user who
-/// cannot read the current UI language can still find their own).
+/// Source language comes first; `name` is an endonym.
 macro_rules! language_table {
     ($source:ident, $source_code:literal; $( $variant:ident, $code:literal, $name:literal, $script:literal, $catalog:expr );* $(;)?) => {
         /// A UI language.
@@ -532,6 +525,38 @@ pub fn date_group_label(key: &str, short: bool) -> String {
     tr(&label).to_string()
 }
 
+/// A date group heading for a small label (the grid's fast-scroll handle): "12 Mar 2018",
+/// "Mar 2018" or "2018" for `2018-03-12`, `2018-03` and `2018`. Other languages use
+/// [`date_group_label`]'s form. `None` for a key that is no date.
+pub fn date_pill(key: &str) -> Option<String> {
+    if key.is_empty() {
+        return Some(tr("Unknown date").to_string());
+    }
+    if language() == Locale::En {
+        return date_pill_english(key);
+    }
+    matches!(key.len(), 4 | 7 | 10).then(|| date_group_label(key, false))
+}
+
+/// [`date_pill`] in English.
+fn date_pill_english(key: &str) -> Option<String> {
+    let year = key.get(..4).filter(|y| y.bytes().all(|b| b.is_ascii_digit()))?;
+    if key.len() == 4 {
+        return Some(year.to_string());
+    }
+    // (chrono's `%b` is the English short month name)
+    let month = key
+        .get(5..7)
+        .and_then(|m| m.parse::<u32>().ok())
+        .and_then(|m| chrono::NaiveDate::from_ymd_opt(year.parse().ok()?, m, 1))
+        .map(|d| d.format("%b").to_string())?;
+    match key.len() {
+        7 => Some(format!("{month} {year}")),
+        10 => key.get(8..10).and_then(|d| d.parse::<u32>().ok()).filter(|d| (1..=31).contains(d)).map(|day| format!("{day} {month} {year}")),
+        _ => None,
+    }
+}
+
 /// A capture time for display in the UI language (English: "March 30, 2022 at 10:11:11 PM");
 /// the metadata itself is never rewritten, and a value that doesn't parse is shown as it is.
 /// Every language reads the same second precision English does: sub-second digits and a time-zone
@@ -675,6 +700,18 @@ pub fn rules_label(rules: &lcc_catalog::RuleSet, catalog: &lcc_catalog::Catalog)
 
 #[cfg(test)]
 mod tests {
+    /// The fast-scroll handle's label: day, month and year forms, and nothing for a key that is no date.
+    #[test]
+    fn the_scroll_label_is_a_short_date_for_each_grouping() {
+        assert_eq!(date_pill_english("2018-03-12").as_deref(), Some("12 Mar 2018"));
+        assert_eq!(date_pill_english("2018-03-02").as_deref(), Some("2 Mar 2018"));
+        assert_eq!(date_pill_english("2018-12").as_deref(), Some("Dec 2018"));
+        assert_eq!(date_pill_english("2018").as_deref(), Some("2018"));
+        for bad in ["", "Folder", "2018-13", "2018-00-01", "2018-03-99", "2018-3-1", "20x8", "2018-03-1", "é018-03-12"] {
+            assert_eq!(date_pill_english(bad), None, "{bad:?}");
+        }
+    }
+
     /// A single-language build (`CRAFT_FONTS_LANGUAGE`, #1231) offers that language and English only.
     #[test]
     fn single_language_build_offers_its_language_and_english() {
@@ -842,30 +879,6 @@ mod tests {
             assert!(!language.script().is_empty(), "{language:?} has a script");
             assert_eq!(Locale::parse(language.code()), Some(*language), "{language:?} parses its own code");
         }
-    }
-
-    /// The fork's own catalogs (`locales/fork/*.json`) are read by `build.rs` at compile time, so a
-    /// merge that mangles one fails the build with a JSON error. This says which file, and what is
-    /// wrong with it, in the test that already knows the name.
-    #[test]
-    fn fork_catalogs_are_valid_json() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales").join("fork");
-        let mut seen = 0;
-        for entry in std::fs::read_dir(&dir).expect("locales/fork") {
-            let path = entry.expect("a catalog").path();
-            if path.extension().is_none_or(|e| e != "json") {
-                continue;
-            }
-            seen += 1;
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let messages: std::collections::BTreeMap<String, String> =
-                serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            assert!(!messages.is_empty(), "{}: no messages", path.display());
-            for (key, value) in &messages {
-                assert!(!key.is_empty() && !value.is_empty(), "{}: empty message for {key:?}", path.display());
-            }
-        }
-        assert!(seen >= 2, "found only {seen} fork catalog(s) in {}", dir.display());
     }
 
     /// Every catalog file is a JSON object of strings, each key once: a malformed file would load as

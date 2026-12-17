@@ -1,41 +1,27 @@
-//! Author signatures: the [`SIGNATURE_SECTION`] the SDK's `plugin-stamp sign` appends to a stamped
-//! plug-in (`docs/plugins.md` → Signing your plug-in).
-//!
-//! The section is the file's last, holds `{"v": 1, "key", "sig"}` (an ed25519 public key and a
-//! signature, standard base64), and the signature covers every byte before it: the code and the
-//! stamped manifest. The app pins the key at the first signed install ([`crate::Manager`]) and asks
-//! the user when a later file is signed by another key or not at all. A section that doesn't hold
-//! up is [`Signature::Invalid`], never the same as unsigned.
+//! Author ed25519 signatures (`SIGNATURE_SECTION`, last custom section, `{"v": 1, "key", "sig"}` over all preceding bytes).
+//! Invalid sections yield `Signature::Invalid`, never `Signature::None`.
 
 use ed25519_dalek::VerifyingKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use wasmi::Module;
 
-/// The custom section a plug-in's author signature is in. Neutral on purpose, as
-/// [`crate::MANIFEST_SECTION`].
 pub const SIGNATURE_SECTION: &str = "photo-plugin.signature";
-/// Largest signature section read; `plugin-stamp sign` writes about 150 bytes.
 pub const MAX_SIGNATURE_BYTES: usize = 1024;
-/// The section format version this host reads.
 const VERSION: u64 = 1;
 
-/// An author's public key, as a signature section names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Signer([u8; 32]);
 
 impl Signer {
-    /// The key's bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
-    /// The key in standard base64, as `plugins.json` keeps a pin.
     pub fn to_base64(&self) -> String {
         crate::b64::encode(&self.0)
     }
 
-    /// A key in standard base64 that is an ed25519 public key, or why not.
     pub fn from_base64(text: &str) -> Result<Signer, String> {
         let bytes = crate::b64::decode(text).map_err(|_| "not base64".to_string())?;
         let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| "not 32 bytes".to_string())?;
@@ -43,8 +29,7 @@ impl Signer {
         Ok(Signer(key))
     }
 
-    /// The key's fingerprint, as the user sees it: the first 16 hex digits of its SHA-256, in
-    /// groups of four (`3f2a 9c41 07be d5e8`). `plugin-stamp` prints the same.
+    /// First 16 hex digits of SHA-256 in 4-char groups (`3f2a 9c41 07be d5e8`).
     pub fn fingerprint(&self) -> String {
         let digest = Sha256::digest(self.0);
         let hex: Vec<String> = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
@@ -52,19 +37,14 @@ impl Signer {
     }
 }
 
-/// A module's author signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Signature {
-    /// No [`SIGNATURE_SECTION`]: the file isn't signed.
     None,
-    /// Signed by this key, and not changed since.
     Valid(Signer),
-    /// A signature section that doesn't hold up, and why: the file is refused.
     Invalid(String),
 }
 
 impl Signature {
-    /// The signer of a valid signature.
     pub fn signer(&self) -> Option<Signer> {
         match self {
             Signature::Valid(s) => Some(*s),
@@ -72,7 +52,6 @@ impl Signature {
         }
     }
 
-    /// `"none"`, `"valid"` or `"invalid"`, as `plugin.inspectFile` gives it.
     pub fn as_str(&self) -> &'static str {
         match self {
             Signature::None => "none",
@@ -82,10 +61,6 @@ impl Signature {
     }
 }
 
-/// The signature of `bytes`, a module wasmi has validated as `module`. Valid when there is exactly
-/// one [`SIGNATURE_SECTION`], it is the file's last section (written with the shortest lengths, as
-/// `plugin-stamp` writes it), it is at most [`MAX_SIGNATURE_BYTES`], its JSON is version 1 with a
-/// 32-byte key and a 64-byte signature, and the signature is the key's over every byte before it.
 pub(crate) fn read(module: &Module, bytes: &[u8]) -> Signature {
     let mut found = module.custom_sections().filter(|s| s.name() == SIGNATURE_SECTION).map(|s| s.data());
     let Some(data) = found.next() else { return Signature::None };
@@ -129,7 +104,7 @@ fn verify(bytes: &[u8], data: &[u8], count: usize) -> Result<Signer, String> {
     Ok(Signer(key))
 }
 
-/// The whole signature section holding `data` (id, size, name, data), with the shortest lengths.
+/// Minimal-LEB128 custom section bytes for suffix matching.
 fn section(data: &[u8]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(data.len().saturating_add(SIGNATURE_SECTION.len()).saturating_add(5));
     leb128(&mut payload, SIGNATURE_SECTION.len());

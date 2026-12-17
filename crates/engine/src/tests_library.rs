@@ -277,6 +277,33 @@ fn preset_at_import_and_hidden_marks_survive_reopen() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two user presets read back under one id (an older build could hand a new preset an id already in use) are both
+/// kept, the later under an id of its own; one with a built-in's id is still left out.
+#[test]
+fn user_presets_sharing_an_id_are_both_kept() {
+    use lcc_develop::{DevelopSettings, Preset};
+    let d = DevelopSettings::default();
+    let mut list = crate::presets::builtin();
+    let builtins = list.len();
+    let builtin_id = list[0].id.clone();
+    let user = vec![
+        Preset::from_settings("user.0.look", "Warm", "User Presets", &d, &[]),
+        Preset::from_settings("user.0.look", "Cool", "User Presets", &d, &[]),
+        Preset::from_settings("user.0.look-2", "Crisp", "User Presets", &d, &[]),
+        Preset::from_settings(&builtin_id, "Shadowing a built-in", "User Presets", &d, &[]),
+    ];
+    crate::presets::add_user_presets(&mut list, user);
+    let mine: Vec<(&str, &str)> = list[builtins..].iter().map(|p| (p.name.as_str(), p.id.as_str())).collect();
+    assert_eq!(mine.len(), 3, "{mine:?}");
+    assert_eq!(mine[0], ("Warm", "user.0.look"), "the first keeps its id");
+    assert_eq!(mine[2], ("Crisp", "user.0.look-2"), "a later preset keeps the id it had too");
+    assert!(mine[1].0 == "Cool" && !["user.0.look", "user.0.look-2"].contains(&mine[1].1), "{mine:?}");
+    let mut ids: Vec<_> = list.iter().map(|p| p.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), list.len(), "no two presets share an id");
+}
+
 #[test]
 fn the_memories_source_keeps_its_calendar_day_across_reopen() {
     let dir = temp_dir("memories-day");

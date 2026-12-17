@@ -1,23 +1,8 @@
-//! Monocular depth with Depth Anything V2 Small (Yang et al., 2024; checkpoint
 //! `depth-anything/Depth-Anything-V2-Small-hf`, Apache-2.0): relative inverse depth (larger =
-//! nearer) for a whole image, for depth-based masks.
-//!
-//! The model is a DINOv2 ViT-S/14 backbone (positional embeddings trained for 37 × 37 patches,
-//! interpolated bicubically to the input's patch grid) followed by a DPT neck (reassemble the
-//! features of layers 3, 6, 9 and 12 at four scales, fuse them coarse to fine) and a small
-//! convolutional head that outputs one value per input pixel.
-//!
-//! Preprocessing follows the reference image processor (`DPTImageProcessor` with
-//! `keep_aspect_ratio`, `ensure_multiple_of = 14`, size 518, bicubic): scale both sides by the
-//! factor closer to 1 of 518/height and 518/width (so the short side becomes ≈ 518 when
-//! downscaling), round each side to a multiple of 14, resize (antialiased bicubic), ImageNet
-//! normalization. A 1600 × 1067 photo runs at 770 × 518.
-//!
+
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
-//! the Python/PyTorch code of Hugging Face Transformers (`models/depth_anything/modeling_depth_anything.py`,
+
 //! `models/dinov2/modeling_dinov2.py`, `models/dpt/image_processing_dpt.py`), Copyright The
-//! HuggingFace Team, Meta Platforms, Inc. and the Depth Anything authors; translated to Rust on
-//! candle and restructured. See NOTICE.
 
 use std::path::Path;
 
@@ -31,51 +16,42 @@ use crate::{Error, Result, best_device};
 
 const WHAT: &str = "Depth Anything";
 const MODEL_TYPE: &str = "depth_anything";
-/// The target input size (short side, after rounding to the patch size).
+
 pub const TARGET: usize = 518;
 const PATCH: usize = 14;
 const PRETRAIN_GRID: usize = 37;
 const HIDDEN: usize = 384;
 const HEADS: usize = 6;
 const LAYERS: usize = 12;
-/// Backbone layers whose outputs feed the neck (1-based: after layers 3, 6, 9, 12).
+
 const OUT_LAYERS: [usize; 4] = [3, 6, 9, 12];
 const NECK: [usize; 4] = [48, 96, 192, 384];
 const FUSION: usize = 64;
 const HEAD_HIDDEN: usize = 32;
 const EPS: f64 = 1e-6;
-/// Largest input side accepted (patch grids beyond this make attention too large).
+
 const MAX_INPUT: usize = 2048;
 
-/// Whether `dir` holds a Depth Anything checkpoint (`model.safetensors` and a `config.json` of
-/// `model_type` `depth_anything`).
 pub fn is_depth_dir(dir: &Path) -> bool {
     dino::is_model_dir(dir, MODEL_TYPE)
 }
 
-/// A depth map over the whole image.
 #[derive(Clone, Debug)]
 pub struct DepthMap {
-    /// The model's input size (e.g. 770 × 518 for a 3:2 photo); the map covers the whole image
-    /// (stretched by at most half a patch per side), cell `(x, y)` at normalized
-    /// `((x + 0.5) / width, (y + 0.5) / height)`.
     pub width: usize,
     pub height: usize,
-    /// Relative inverse depth (larger = nearer), normalized to 0..1 over the image, row-major.
+
     pub data: Vec<f32>,
 }
 
-/// The model input size (`w × h`) for an image of `w × h` pixels (`get_resize_output_image_size`
-/// of the DPT processor with `keep_aspect_ratio` and `ensure_multiple_of = 14`).
 pub fn input_size(w: usize, h: usize) -> (usize, usize) {
     let (sw, sh) = (TARGET as f64 / w.max(1) as f64, TARGET as f64 / h.max(1) as f64);
-    // scale as little as possible
+
     let s = if (1.0 - sw).abs() < (1.0 - sh).abs() { sw } else { sh };
     let fit = |v: f64| (round_even(v / PATCH as f64) * PATCH).clamp(PATCH, MAX_INPUT / PATCH * PATCH);
     (fit(s * w as f64), fit(s * h as f64))
 }
 
-/// `DepthAnythingPreActResidualLayer`: x + conv2(relu(conv1(relu(x)))).
 struct Residual {
     c1: dino::Conv3x3,
     c2: dino::Conv3x3,
@@ -95,7 +71,6 @@ impl Residual {
     }
 }
 
-/// `DepthAnythingFeatureFusionLayer`.
 struct Fusion {
     proj: dino::Pointwise,
     res1: Residual,
@@ -103,8 +78,6 @@ struct Fusion {
 }
 
 impl Fusion {
-    /// Fuse `x` with the next finer level `residual` (if any), refine, and upsample to `size`
-    /// (or 2×), bilinear with aligned corners.
     fn forward(&self, x: &Tensor, residual: Option<&Tensor>, size: Option<(usize, usize)>) -> Result<Tensor> {
         let mut x = x.clone();
         if let Some(r) = residual {
@@ -123,19 +96,17 @@ impl Fusion {
     }
 }
 
-/// `DepthAnythingReassembleLayer` resize step.
 enum Resize {
     Up(Tensor, Tensor),
     Same,
     Down(Conv2d),
 }
 
-/// A loaded Depth Anything V2 Small model.
 pub struct DepthModel {
     device: Device,
     patch: Conv2d,
     cls: Tensor,
-    /// `[37 × 37, 384]` patch positional embeddings (CPU) and the class token's `[1, 1, 384]`.
+
     pos_table: Vec<f32>,
     pos_cls: Tensor,
     layers: Vec<Block>,
@@ -147,13 +118,10 @@ pub struct DepthModel {
 }
 
 impl DepthModel {
-    /// Load from a directory holding `model.safetensors` and `config.json` of the
-    /// `depth-anything/Depth-Anything-V2-Small-hf` checkpoint, on the best device here.
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_on(dir, best_device())
     }
 
-    /// Load on the CPU (the fallback when the GPU can't run it).
     pub fn load_cpu(dir: &Path) -> Result<Self> {
         Self::load_on(dir, Device::Cpu)
     }
@@ -231,7 +199,6 @@ impl DepthModel {
         &self.device
     }
 
-    /// The positional embeddings `[1, 1 + gh·gw, 384]` for a `gh × gw` patch grid.
     fn positions(&self, gh: usize, gw: usize) -> Result<Tensor> {
         let table = if (gh, gw) == (PRETRAIN_GRID, PRETRAIN_GRID) {
             self.pos_table.clone()
@@ -242,9 +209,6 @@ impl DepthModel {
         Ok(Tensor::cat(&[&self.pos_cls, &t], 1)?)
     }
 
-    /// The model on preprocessed pixels `[1, 3, H, W]` (H, W multiples of 14): the predicted
-    /// depth `[1, H, W]` (unnormalized), and the intermediate tensors by name (`emb`, `feat0`,
-    /// `feat3`, `fused0`, `fused3`) for tests.
     pub fn raw(&self, pixels: &Tensor) -> Result<(Tensor, Vec<(&'static str, Tensor)>)> {
         let pixels = pixels.to_device(&self.device)?;
         let (_, _, h, w) = pixels.dims4()?;
@@ -270,10 +234,10 @@ impl DepthModel {
             stages.push(("feat0", f0.clone()));
             stages.push(("feat3", f3.clone()));
         }
-        // neck: reassemble each level to an image-like map, project to the fusion width
+
         let mut levels = Vec::with_capacity(feats.len());
         for ((f, (proj, resize)), conv) in feats.iter().zip(&self.reassemble).zip(&self.convs) {
-            let tokens = proj.forward(&f.narrow(1, 1, gh * gw)?)?; // [1, N, c]
+            let tokens = proj.forward(&f.narrow(1, 1, gh * gw)?)?;
             let c = tokens.dim(2)?;
             let map = tokens.transpose(1, 2)?.reshape((1, c, gh, gw))?;
             let map = match resize {
@@ -286,7 +250,7 @@ impl DepthModel {
         if let Some(l) = levels.last() {
             prof.mark("reassemble", l);
         }
-        // fusion, coarse to fine
+
         levels.reverse();
         let mut fused: Option<Tensor> = None;
         for (i, (level, layer)) in levels.iter().zip(&self.fusion).enumerate() {
@@ -323,15 +287,12 @@ impl DepthModel {
         Ok((d, stages))
     }
 
-    /// The model input for an RGB image (8-bit, row-major, `w × h`): `[3, ih, iw]` values and
-    /// the input size `iw × ih`.
     pub fn preprocess(rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>, usize, usize)> {
         let (iw, ih) = input_size(w, h);
         let small = resize_rgb(rgb, w, h, iw, ih, Filter::Bicubic)?;
         Ok((normalize_padded(&small, iw, ih, iw, ih)?, iw, ih))
     }
 
-    /// Estimate the depth of an RGB image (8-bit, row-major, `w × h`).
     pub fn estimate(&self, rgb: &[u8], w: usize, h: usize) -> Result<DepthMap> {
         let mut prof = dino::Profile::new("depth");
         let (pixels, iw, ih) = Self::preprocess(rgb, w, h)?;
@@ -342,7 +303,6 @@ impl DepthModel {
     }
 }
 
-/// A depth map with `data` scaled to 0..1 (min → 0, max → 1; all zeros when flat).
 pub fn normalized(mut data: Vec<f32>, width: usize, height: usize) -> DepthMap {
     let (lo, hi) = data.iter().filter(|v| v.is_finite()).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
     let range = hi - lo;
@@ -358,11 +318,10 @@ mod tests {
 
     #[test]
     fn input_size_matches_the_dpt_processor() {
-        // landscape and portrait 3:2 photos: short side 518, long side a multiple of 14
         assert_eq!(input_size(1600, 1067), (770, 518));
         assert_eq!(input_size(1067, 1600), (518, 770));
         assert_eq!(input_size(518, 518), (518, 518));
-        // tiny images scale up; huge aspect ratios are capped
+
         assert_eq!(input_size(100, 100), (518, 518));
         let (w, h) = input_size(100_000, 10);
         assert!(w <= MAX_INPUT && h >= PATCH);
@@ -385,7 +344,7 @@ mod tests {
         std::fs::write(dir.join("model.safetensors"), [0u8; 4]).unwrap();
         std::fs::write(dir.join("config.json"), br#"{"model_type": "depth_anything", "backbone_config": {"hidden_size": 384, "num_attention_heads": 6, "patch_size": 14}, "fusion_hidden_size": 64}"#).unwrap();
         assert!(is_depth_dir(&dir));
-        assert!(DepthModel::load_on(&dir, Device::Cpu).is_err()); // a truncated weights file
+        assert!(DepthModel::load_on(&dir, Device::Cpu).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

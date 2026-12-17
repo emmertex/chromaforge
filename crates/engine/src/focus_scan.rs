@@ -200,7 +200,6 @@ fn candidates(s: &Session, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, String)> {
     out
 }
 
-/// Start reading `list` on a worker thread.
 fn start(s: &mut Session, list: Vec<(PhotoId, String)>, pace: Pace) -> std::result::Result<(), String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let pace = Arc::new(AtomicU8::new(pace as u8));
@@ -367,7 +366,6 @@ fn status(s: &Session) -> Value {
     json!({"active": running.is_some(), "running": running, "last": s.focus_scan.last.as_ref().map(Summary::json), "lookedAt": s.focus_scan.record.len()})
 }
 
-/// `focus.pump {pace?}`: cheap to call every frame.
 pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     follow_library(s);
     // (rank 3: paused while an export, an import or the photo on screen needs the machine, `crate::sched`)

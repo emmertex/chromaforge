@@ -1,11 +1,3 @@
-//! Metadata ▸ Update DNG Preview & Metadata in the background: the previews are set up on the UI
-//! thread ([`lcc_engine::dng_update::prepare`]), and the files are read, rendered and rewritten on a
-//! worker ([`lcc_engine::dng_update::UpdateJob::run`]) while the window keeps drawing; back on the
-//! UI thread the session drops what it cached of them ([`lcc_engine::dng_update::finish`]). Its row
-//! in the activity stack shows the count and ✕ (cancel between photos).
-//!
-//! Sources: own design, after `render_dng_task`.
-
 use crate::json_ext::JsonExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,7 +17,6 @@ pub struct DngUpdateTask {
     library_generation: u64,
 }
 
-/// Start the update for `p` on a worker → `{background: true, total}`.
 pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     if app.dng_update.is_some() {
         return Some(Err("an update of DNG previews is already running".into()));
@@ -49,7 +40,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
                 !c.load(Ordering::Relaxed)
             })
         };
-        // a panicking rewrite reports as cancelled with nothing done instead of leaving the row up
+
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| (Vec::new(), true));
         let _ = tx.send(r);
     };
@@ -63,7 +54,6 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     Some(Ok(json!({"background": true, "total": total})))
 }
 
-/// The toast's account of a finished update (`dng_update::finish`'s result).
 pub fn note(r: &Value, total: usize) -> String {
     let ok = r["updated"].as_array().map_or(0, Vec::len);
     let mut m = crate::i18n::tr_format!("DNG previews updated: {ok} of {total}", ok = ok, total = total);
@@ -80,7 +70,6 @@ pub fn note(r: &Value, total: usize) -> String {
     m
 }
 
-/// Per frame: keep the activity row up to date; when the worker is done, report.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let Some(task) = &app.dng_update else { return };
     match task.rx.try_recv() {

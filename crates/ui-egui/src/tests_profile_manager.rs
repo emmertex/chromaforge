@@ -1,7 +1,3 @@
-//! LR-PROF-MANAGE: the Profile Manager window (opened from the profile browser's Manage… and from
-//! Settings ▸ Profiles) hides and deletes profiles, a deleted profile a photo uses breaks nothing,
-//! the browser's None leaves only the camera profile, and the window fits the screen.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -12,7 +8,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(10);
 
-/// The demo library in Detail with photo `0` selected and the profile browser open.
 fn browser() -> Headless {
     let mut h = demo();
     let id = h.app.session.visible_cloned()[0];
@@ -27,7 +22,6 @@ fn manager_open(h: &Headless) -> bool {
     matches!(h.app.ui.dialog, Some(crate::state::Dialog::ProfileManager { .. }))
 }
 
-/// Give the session a LUT profile of its own (no file: nothing on disk is touched).
 fn add_lut(h: &mut Headless, id: &str) {
     let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
     lcc_pipeline::lut::register(id, lcc_pipeline::lut::Lut3d::parse_cube(cube).unwrap());
@@ -42,7 +36,7 @@ fn add_lut(h: &mut Headless, id: &str) {
 #[test]
 fn the_browser_takes_the_look_off_and_opens_the_manager_which_hides_profiles() {
     let mut h = browser();
-    // None in the profile browser takes the creative profile off in one click
+
     {
         run(&mut h, "develop.profile", json!({"id": "lc.vivid", "amount": 100}));
         let id = h.app.session.active().unwrap();
@@ -62,7 +56,7 @@ fn the_browser_takes_the_look_off_and_opens_the_manager_which_hides_profiles() {
     let listed = h.app.session.execute("profiles.list", &json!({})).unwrap();
     assert!(listed.as_array().unwrap().iter().all(|p| p["id"] != "lc.vivid"), "out of the profile menu");
     assert!(has(&h, "profileManagerRow:lc.vivid"), "a hidden profile stays in the manager, to show it again");
-    // a built-in can't be deleted: its Delete asks nothing
+
     click(&mut h, "icon:profileManagerDelete:lc.vivid");
     assert!(!has(&h, "button:profileManager:lc.vividDeleteConfirm"), "built-ins are hidden, not deleted");
     assert!(lcc_engine::presets::PROFILES.iter().any(|p| p.id == "lc.vivid"));
@@ -70,8 +64,6 @@ fn the_browser_takes_the_look_off_and_opens_the_manager_which_hides_profiles() {
     assert!(h.app.session.profile_hidden.is_empty(), "Show shows it again");
 }
 
-/// Deleting a profile a photo uses asks in its row, deletes it, and the photo keeps working: its
-/// settings stay, the browser and the manager still draw.
 #[test]
 fn deleting_a_profile_a_photo_uses_does_not_break_it() {
     let mut h = browser();
@@ -94,9 +86,9 @@ fn deleting_a_profile_a_photo_uses_does_not_break_it() {
         h.step();
     }
     assert!(!has(&h, &format!("profileManagerRow:{lut}")), "gone from the manager");
-    // the browser of the photo using it still draws
+
     h.app.ui.dialog = None;
-    // (panel.profiles toggles: open it only when it isn't)
+
     if h.app.ui.right != crate::state::RightPanel::Profiles {
         run(&mut h, "panel.profiles", json!({}));
     }
@@ -110,8 +102,6 @@ fn window(h: &Headless) -> egui::Rect {
     h.app.widgets.iter().rev().find(|(w, _)| w == "dialog:window").map(|(_, r)| *r).expect("the manager's window")
 }
 
-/// The window opens inside the screen, never grows frame after frame, remembers its size and opens
-/// at it again.
 #[test]
 fn the_manager_fits_the_screen_and_keeps_its_size() {
     for screen in [[1600.0, 1000.0], [900.0, 640.0]] {
@@ -146,8 +136,6 @@ fn the_manager_fits_the_screen_and_keeps_its_size() {
     assert!((w.width() - 700.0).abs() < 2.0 && w.height() > 440.0 && w.height() <= 500.5, "{w:?}");
 }
 
-/// Pictures of the manager and the browser for a review, into `$PROFILE_MANAGER_SNAPSHOTS` (run with
-/// `--ignored`): the table, a row's Delete asking, and the browser with Manage… and None.
 #[test]
 #[ignore = "writes pictures for a review"]
 fn profile_manager_snapshots() {
@@ -172,8 +160,6 @@ fn profile_manager_snapshots() {
     save(&mut h, "03-delete-asks.png");
 }
 
-/// Narrow the open manager to `q`, so the row under test is in view whatever else other tests put
-/// in the process-wide profile registries.
 fn search(h: &mut Headless, q: &str) {
     if let Some(crate::state::Dialog::ProfileManager { query, .. }) = h.app.ui.dialog.as_mut() {
         *query = q.into();
