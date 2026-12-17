@@ -699,3 +699,42 @@ fn auto_import_offers_a_file_that_was_still_being_copied_again() {
     assert!(!h.app.session.auto_import_tried.contains_key(&part), "and is offered again");
     assert_eq!(h.app.session.auto_import_retries.attempts(&part), 1);
 }
+
+/// A library made on disk and closed again; its entry file is what Finder hands the app.
+fn closed_library(dir: &Scratch, name: &str) -> std::path::PathBuf {
+    let lib = std::path::PathBuf::from(dir.path(name));
+    let mut s = lcc_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.close_library().unwrap();
+    let entry = lcc_catalog::library::find_entry(&lib).expect("a library keeps its entry file");
+    assert_eq!(entry.extension().and_then(|x| x.to_str()), Some(lcc_brand::CATALOG_EXT));
+    entry
+}
+
+#[test]
+fn a_catalog_entry_file_dropped_on_the_window_opens_that_library_and_imports_nothing() {
+    let dir = Scratch::new("catalog-entry");
+    let entry = closed_library(&dir, "Wedding LC");
+    let mut h = app(&dir);
+    assert!(h.app.session.library.is_none(), "no library is open yet");
+    drop_files(&mut h, &[entry.to_string_lossy().to_string()], true);
+    assert!(said(&h, "Open Catalog"), "the window says what a drop does: {:?}", h.painted_text());
+    drop_files(&mut h, &[entry.to_string_lossy().to_string()], false);
+    let open = h.app.session.library.as_ref().map(|l| l.dir.clone());
+    assert_eq!(open.as_deref(), entry.parent(), "the dropped catalog is the open library: {:?}", h.app.ui.toasts);
+    assert!(h.app.ui.dialog.is_none(), "no import review opens for a catalog file");
+    assert_eq!(photos(&h), 0, "the catalog file is not imported as a photo");
+}
+
+#[test]
+fn a_damaged_catalog_entry_file_is_reported_and_leaves_things_as_they_were() {
+    let dir = Scratch::new("catalog-damaged");
+    let mut h = app(&dir);
+    let bad = dir.path(&format!("Broken.{}", lcc_brand::CATALOG_EXT));
+    std::fs::write(&bad, "this is not a catalog").unwrap();
+    drop_files(&mut h, &[bad], false);
+    assert!(h.app.session.library.is_none(), "nothing was opened");
+    assert!(h.app.ui.dialog.is_none(), "no import review opens for a catalog file");
+    assert_eq!(photos(&h), 0);
+    assert!(h.app.ui.toast().is_some(), "the person is told why it did not open");
+}

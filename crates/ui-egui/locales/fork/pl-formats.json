@@ -297,6 +297,7 @@
   "Unflagged photos to reject: {n}": "Nieflagowane do odrzucenia: {n}",
   "Unknown group {group_number}": "Nieznana grupa {group_number}",
   "Updated {count} plug-ins": "Zaktualizowane wtyczki: {count}",
+  "Updated {name} from version {was} to {version} automatically": "Automatycznie zaktualizowano {name} z wersji {was} do wersji {version}",
   "Updated {name} to version {version}": "Zaktualizowano {name} do wersji {version}",
   "Updates from the marketplace may be out of date: {reason}": "Aktualizacje z marketplace mogą być nieaktualne: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Wysyłane: tylko ten wycinek {} × {} px (czerwony: obszar do wypełnienia) i jego maska. Nie całe zdjęcie ani jego metadane.",

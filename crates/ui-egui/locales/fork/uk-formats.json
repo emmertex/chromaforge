@@ -284,6 +284,7 @@
   "Unflagged photos to reject: {n}": "Фотографій без позначки для відхилення: {n}",
   "Unknown group {group_number}": "Невідома група {group_number}",
   "Updated {count} plug-ins": "Оновлено плагінів: {count}",
+  "Updated {name} from version {was} to {version} automatically": "{name} автоматично оновлено з версії {was} до версії {version}",
   "Updated {name} to version {version}": "{name} оновлено до версії {version}",
   "Updates from the marketplace may be out of date: {reason}": "Оновлення з маркетплейсу можуть бути застарілими: {reason}",
   "Version {new} is older than the installed version {installed}": "Версія {new} старіша за встановлену версію {installed}",

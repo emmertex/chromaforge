@@ -14,7 +14,7 @@ Assessment of UI/UX vs Lightroom Classic / Lightroom desktop. Menu/shortcut rows
 
 | Area | Target | App | Ready | Gaps |
 |---|---|---|---:|---|
-| Layout & views | Lr grid/detail/edit; Classic modules | Photo Grid, Square Grid, Detail, Compare, Survey (≤48), Before/After, People, quick slideshow, second window, filmstrip | 75% | no Classic module switcher (by design) or output modules; dark theme only |
+| Layout & views | Lr grid/detail/edit; Classic modules | Photo Grid, Square Grid, Detail, Compare, Survey (≤48), Before/After, People, quick slideshow, Secondary Display, filmstrip | 75% | no Classic module switcher (by design) or output modules; dark theme only |
 | Develop panels & sliders | Light, Color, Effects, Detail, Optics, Geometry, Lens Blur, Calibration | all global sliders; scrub, double-click reset, Alt-drag previews | 80% | Lens Blur, Calibration depth; slider feel/Shift-drag unmeasured |
 | Crop, Upright, handles | handles, aspect lock, angle, overlays (`O`/`⇧O`), guided Upright | all implemented; overlay cycle on `⇧O` | 85% | crop cutout opacity (15.5) |
 | Masking tools | brush (A/B, flow, density, auto mask, pressure), linear/radial, range, AI, pins | brush, linear, radial, colour/luma range, add/subtract/intersect/invert, masks panel, pins | 65% | no pen pressure, depth range, AI masks |

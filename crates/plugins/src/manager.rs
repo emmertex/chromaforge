@@ -48,6 +48,9 @@ pub struct Installed {
     pin: Pin,
     /// The user turned automatic updates on for it (off by default).
     auto_update: bool,
+    /// The version the user went back from ([`Manager::rollback`]): never installed by the automatic
+    /// pass again (a later one can be).
+    declined: Option<String>,
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
     /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
@@ -96,6 +99,7 @@ impl Installed {
             denied: self.denied.clone(),
             signer: self.pin.stored(),
             auto_update: self.auto_update,
+            declined: self.declined.clone(),
             last_check: self.last_check.clone(),
             order: self.order,
             background: self.background(),
@@ -169,6 +173,11 @@ impl Installed {
     /// Whether automatic updates are on for it.
     pub fn auto_update(&self) -> bool {
         self.auto_update
+    }
+
+    /// The version the user went back from: the automatic pass never installs it again.
+    pub fn declined(&self) -> Option<&str> {
+        self.declined.as_deref()
     }
 
     /// The update its feed last offered, when it has a feed and the check was of the version
@@ -426,6 +435,9 @@ struct Entry {
     /// versions saved is read as an unknown field and dropped.
     #[serde(default, rename = "autoUpdate", skip_serializing_if = "std::ops::Not::not")]
     auto_update: bool,
+    /// The version the user went back from: the automatic pass leaves it alone ([`Installed::declined`]).
+    #[serde(default, rename = "declinedVersion", skip_serializing_if = "Option::is_none")]
+    declined: Option<String>,
     #[serde(default, rename = "lastCheck", skip_serializing_if = "Option::is_none")]
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Installed::order`]).
@@ -1082,6 +1094,7 @@ impl Manager {
             let (enabled, grant, denied) =
                 state.plugins.get(&id).map_or((false, Permissions::default(), Vec::new()), |e| (e.enabled, e.grant.clone(), e.denied.clone()));
             let (auto_update, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.auto_update, e.last_check.clone()));
+            let declined = state.plugins.get(&id).and_then(|e| e.declined.clone());
             // (0: installed before the order was kept, so before every plug-in that has one)
             let order = state.plugins.get(&id).map_or(0, |e| e.order);
             let background = state.plugins.get(&id).map(|e| e.background.clone().sanitized()).unwrap_or_default();
@@ -1107,6 +1120,7 @@ impl Manager {
                 path: Some(f),
                 pin,
                 auto_update,
+                declined,
                 last_check,
                 order,
                 data_gone: Arc::new(AtomicBool::new(false)),
@@ -1393,6 +1407,11 @@ impl Manager {
             .or_else(|| self.kept.get(&id).map(|e| (e.auto_update, e.last_check.clone())))
             .unwrap_or_default();
         let last_check = last_check.filter(|c| c.version == new);
+        // the version a rollback leaves is the one the user declined; any other install keeps what was recorded
+        let declined = match (rollback, self.plugins.get(&id).map(|i| i.plugin.manifest().version.clone())) {
+            (true, Some(left)) => Some(left),
+            _ => self.plugins.get(&id).map(|i| i.declined.clone()).or_else(|| self.kept.get(&id).map(|e| e.declined.clone())).flatten(),
+        };
         let grant = grant.unwrap_or_else(|| previous.clone()).intersect(&plugin.manifest().permissions);
         // a granted program whose entry the update widened is no longer allowed: say why
         let widened: Vec<String> = plugin
@@ -1509,6 +1528,7 @@ impl Manager {
             path,
             pin,
             auto_update,
+            declined,
             last_check,
             order,
             data_gone: Arc::new(AtomicBool::new(false)),
@@ -1866,6 +1886,17 @@ impl Manager {
             return fail(format!("the downloaded file's signature doesn't hold up: {why}"));
         }
         let installed = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if auto {
+            if let Some(why) = &installed.busy {
+                return Err(Error::Busy(id.into(), why.clone()));
+            }
+            if installed.declined.as_deref() == Some(offer.version.as_str()) {
+                return fail(format!(
+                    "you went back from version {}, so it isn't installed automatically; install it by hand to take it",
+                    offer.version
+                ));
+            }
+        }
         if !installed.pin.matches(&seen.signature) || seen.signature.signer().is_none() {
             return fail(match seen.signature.signer() {
                 Some(s) => {

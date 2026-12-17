@@ -603,6 +603,8 @@ mod tests_window_config;
 #[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
+mod tests_wording;
+#[cfg(test)]
 mod tests_zoom;
 #[cfg(test)]
 mod tests_zoom_keys;
@@ -1378,7 +1380,8 @@ pub struct LccApp {
     /// ([`panels::notices::font_notice`]). The desktop app sets it from
     /// [`lcc_engine::fonts::craft_font_problems`]; headless sessions don't.
     pub font_problems: Option<&'static [lcc_engine::fonts::FontProblem]>,
-    /// This host may run the start-up update check (when the user turned it on): the desktop app
+    /// This host may run the start-up update check (when the user turned it on) and the plug-ins'
+    /// automatic update pass ([`panels::marketplace::poll`]): the desktop app
     /// with a settings folder of its own sets it. Headless sessions (the test harness, `snapshot`,
     /// MCP), `--memory` and `<PREFIX>_NO_PREFS` runs don't, so they never check at start.
     pub startup_update_check: bool,
@@ -3244,6 +3247,16 @@ impl LccApp {
             return;
         }
         let mut drop = drop_overlay::classify(dropped);
+        // a catalog's entry file (Finder's double-click, Open With, a drop on the Dock icon) opens that library: it is not a photo
+        // (a Lightroom catalog import in progress keeps the open library: `catalog.open` is disabled then, and `run` does not ask)
+        if let Some(catalog) = drop.catalogs.first() {
+            if catalog_ui::enabled(self, "catalog.open") == Some(false) {
+                self.toast(ctx, crate::i18n::tr("Finish the catalog import before adding photos"));
+            } else if let Err(e) = self.run("catalog.open", serde_json::json!({"path": catalog})) {
+                self.toast_error(ctx, e);
+            }
+            return;
+        }
         // the old Print dialog's templates: not photos, and not read any more
         let before = drop.photos.len();
         drop.photos.retain(|p| !lcc_engine::cmd::print::is_lcprint(p));
@@ -3882,7 +3895,7 @@ impl LccApp {
         // Order matters: earlier panels take the full edge (top bar spans the window; the tool strip,
         // right panels and left panel run to the bottom; the bottom bar sits between them).
         let touch = modern::on(self);
-        // the Import tab (Settings ▸ Import ▸ Import as a tab) takes the window under the top bar
+        // the Import tab (Settings ▸ Import ▸ Cull before import) takes the window under the top bar
         import_tab::keep_in_step(self);
         let importing = import_tab::showing(self);
         let mut lap = now_ms();
