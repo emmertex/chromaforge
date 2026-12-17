@@ -548,11 +548,13 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
     #[cfg(not(target_arch = "wasm32"))]
     {
         let layout = lcc_book::layoutdoc::to_layout(&book);
-        let output = if kind == lcc_book::BookKind::Jpeg { JobOutput::Jpeg } else { JobOutput::Pdf };
+        // (both kinds draw every page as a picture, a PDF with its bleed)
+        let output = JobOutput::Paged { dpi: book.settings.resolution as f32, bleed: kind == lcc_book::BookKind::Pdf };
         let budget = JobBudget::here(app.session.job_memory_override, None);
         let dpi = book.settings.resolution as f32;
         let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export")
             .map_err(|e| CommandError::from(e.into_engine("this book", "lower the book's resolution, or export fewer pages")))?;
+        let warnings: Vec<String> = prepared.warning().map(str::to_string).into_iter().collect();
         let total = book.all_pages().len();
         let guard = app.session.original_guard();
         let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
@@ -565,9 +567,6 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
             #[cfg(test)]
             drop(test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
             let src = lcc_engine::creations::run_jobs(prepared).map_err(|e| e.to_string())?;
-            if let Some(warning) = src.warning() {
-                log::warn!("book export: {warning}");
-            }
             let mut engine = lcc_text::TextEngine::with_system_fonts();
             let mut progress = |done: usize, total: usize| {
                 with_status(|s| {
@@ -597,9 +596,9 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         }
         if wait {
             let r = rx.recv().unwrap_or_else(|_| Err("the book export stopped unexpectedly".into()));
-            return r.map(|files| json!({"files": files, "taskId": task_id})).map_err(CommandError::from);
+            return r.map(|files| json!({"files": files, "taskId": task_id, "warnings": warnings})).map_err(CommandError::from);
         }
-        Ok(json!({"started": true, "pages": total, "taskId": task_id}))
+        Ok(json!({"started": true, "pages": total, "taskId": task_id, "warnings": warnings}))
     }
 }
 
@@ -1057,8 +1056,14 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
                 register(ui.ctx(), "book:export", resp.rect);
                 if resp.clicked() {
                     // (through the app, which shows a job too large for this computer in a dialog)
-                    if let Err(e) = app.run("book.export", json!({})) {
-                        app.toast_error(ui.ctx(), e);
+                    match app.run("book.export", json!({})) {
+                        Ok(v) => {
+                            let warnings: Vec<&str> = v.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                            if !warnings.is_empty() {
+                                app.toast(ui.ctx(), crate::export_task::warnings_note(&warnings).trim_start_matches(" · ").to_string());
+                            }
+                        }
+                        Err(e) => app.toast_error(ui.ctx(), e),
                     }
                 }
                 let status = with_status(|s| s.clone());

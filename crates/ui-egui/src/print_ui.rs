@@ -231,6 +231,12 @@ fn sync_trust(pu: &mut PrintUi) {
     pu.trusted_certs = lcc_print::ipp::trusted_certificates();
 }
 
+/// `warnings`, and the one about the renders if there is one.
+fn with_warning(mut warnings: Vec<String>, renders: &Option<String>) -> Vec<String> {
+    warnings.extend(renders.clone());
+    warnings
+}
+
 /// How many photos a print would take, without listing them.
 fn job_count(app: &mut LccApp, one: bool) -> usize {
     if one {
@@ -240,11 +246,11 @@ fn job_count(app: &mut LccApp, one: bool) -> usize {
     if selected > 0 { selected } else { app.session.visible().len() }
 }
 
-/// Refuses a print or saved print of more photos than one job takes, rather than leaving some out.
-fn check_job_count(app: &mut LccApp, one: bool) -> Result<(), String> {
+/// Refuses a print or saved print of more photos than `max`, rather than leaving some out.
+fn check_job_count(app: &mut LccApp, one: bool, what: &str, max: usize) -> Result<(), String> {
     let count = job_count(app, one);
-    if count > MAX_JOB_PHOTOS {
-        return Err(format!("{count} photos are selected and a print takes at most {MAX_JOB_PHOTOS}: select fewer photos"));
+    if count > max {
+        return Err(format!("{count} photos are selected and {what} takes at most {max}: select fewer photos"));
     }
     Ok(())
 }
@@ -278,8 +284,8 @@ pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Resul
     })
 }
 
-/// The photos a print shows, and takes: a selection over [`MAX_JOB_PHOTOS`] is shown in part and refused when printed
-/// or saved ([`check_job_count`]).
+/// The photos a print shows, and takes: a selection over [`MAX_JOB_PHOTOS`] is shown in part; printing or saving a
+/// selection over its limit is refused ([`check_job_count`]).
 pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
     if one {
         return app.session.active().into_iter().collect();
@@ -1042,7 +1048,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             return Err("printing is not available in the browser".into());
         }
         "printui.saveCreation" => {
-            check_job_count(app, false)?;
+            check_job_count(app, false, "a saved print", MAX_JOB_PHOTOS)?;
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
             let (mut doc, ids) = document(app)?;
             if ids.is_empty() {
@@ -1113,7 +1119,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     if let Some(d) = p.get("destination") {
         settings.destination = serde_json::from_value(d.clone()).map_err(|e| format!("destination: {e}"))?;
     }
-    check_job_count(app, one)?;
+    check_job_count(app, one, "a print", lcc_engine::creations::MAX_PHOTOS)?;
     let ids = job_photos(app, one);
     if ids.is_empty() {
         return Err("no photos to print".into());
@@ -1170,7 +1176,8 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     } else {
         lcc_pipeline::OutputDepth::U8
     };
-    let output = if settings.destination == Destination::Jpeg { JobOutput::Jpeg } else { JobOutput::Pdf };
+    // (pages are drawn at the job's own resolution even in a draft, and a printer may want them as pictures)
+    let output = if settings.destination == Destination::Pdf { JobOutput::Pdf } else { JobOutput::Paged { dpi: settings.job.dpi, bleed: false } };
     let budget = JobBudget::here(app.session.job_memory_override, None);
     let prepared = lcc_engine::creations::prepare_jobs_depth(&mut app.session, &doc, dpi, depth, output, &budget, "print")
         .map_err(|e| CommandError::from(e.into_engine("this print", "print fewer photos, or use a smaller paper or a lower resolution")))?;
@@ -1186,6 +1193,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     let work = move |handle: lcc_engine::activity::TaskHandle| -> Result<Value, String> {
         let mut src =
             lcc_engine::creations::run_jobs_until(prepared, &|| stop.load(std::sync::atomic::Ordering::Relaxed)).map_err(|e| e.to_string())?;
+        let small = src.warning().map(str::to_string);
         src.sharpen_for_print(settings.job.sharpening, settings.job.media);
         src.apply_print_color(&color);
         let text = lcc_print::text::ShapedText::with_system_fonts();
@@ -1238,13 +1246,13 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
                         "copies": sent.copies,
                         "state": sent.state.as_ref().map(|s| s.label()),
                         "pages": sent.pages,
-                        "warnings": sent.warnings,
+                        "warnings": with_warning(sent.warnings, &small),
                     }));
                 }
                 let out = lcc_print::output::to_pdf(&doc, &settings, &src, &text, &opt, progress).map_err(|e| e.to_string())?;
                 let bytes = out.files.into_iter().next().ok_or("the PDF was not written")?;
                 write_checked(&guard, &[(&path, &bytes)], &write_file)?;
-                Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": out.warnings}))
+                Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": with_warning(out.warnings, &small)}))
             }
             Destination::Jpeg => {
                 let out = lcc_print::output::to_jpeg_icc(&doc, &settings, &src, &text, color.profile.as_deref().map(Vec::as_slice), progress)
@@ -1253,7 +1261,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
                 let paths = lcc_engine::creations::page_paths(&path, out.files.len(), 1, Some("jpg"));
                 let files: Vec<(&str, &[u8])> = paths.iter().map(String::as_str).zip(out.files.iter().map(Vec::as_slice)).collect();
                 write_checked(&guard, &files, &write_file)?;
-                Ok(json!({"paths": paths, "pages": out.pages, "warnings": out.warnings}))
+                Ok(json!({"paths": paths, "pages": out.pages, "warnings": with_warning(out.warnings, &small)}))
             }
         }
     };
@@ -1268,11 +1276,13 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
             sync_trust(&mut app.print);
             match r {
                 Ok(v) => {
-                    let msg = if let Some(j) = v.get("job") {
+                    let mut msg = if let Some(j) = v.get("job") {
                         crate::i18n::tr_format!("Sent {n} page(s) to the printer (job {j})", n = v.field("pages"), j = j)
                     } else {
                         crate::i18n::tr_format!("Printed {n} page(s) to file", n = v.field("pages"))
                     };
+                    let warnings: Vec<&str> = v.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    msg += &crate::export_task::warnings_note(&warnings);
                     app.print.last = Some(v);
                     app.toast(ctx, msg);
                 }

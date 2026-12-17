@@ -366,9 +366,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 
                     let warnings: Vec<&str> =
                         files.iter().flat_map(|f| f["warnings"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
-                    if let Some(first) = warnings.first() {
-                        m += &format!(" · {} warning{}: {first}", warnings.len(), if warnings.len() == 1 { "" } else { "s" });
-                    }
+                    m += &warnings_note(&warnings);
 
                     if let Some(e) = files.iter().rev().find_map(|f| f.get("email")) {
                         m = crate::email_photo::note(e);
@@ -418,6 +416,14 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             app.toast_error(ctx, crate::i18n::tr("Export stopped unexpectedly"));
             start_next(app, ctx);
         }
+    }
+}
+
+/// What a finished job's notice adds about its warnings: how many, and the first.
+pub(crate) fn warnings_note(warnings: &[&str]) -> String {
+    match warnings.first() {
+        Some(first) => format!(" · {} warning{}: {first}", warnings.len(), if warnings.len() == 1 { "" } else { "s" }),
+        None => String::new(),
     }
 }
 

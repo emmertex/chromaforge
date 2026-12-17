@@ -330,14 +330,33 @@ fn a_print_of_too_many_photos_is_refused_not_cut() {
     let mut h = demo();
     h.app.run("module.print", json!({})).unwrap();
     let id = h.app.session.catalog.photos().next().unwrap().id;
-    let max = lcc_print::job::MAX_PHOTOS;
-    let too_many = format!("{} photos are selected and a print takes at most {max}", max + 1);
-    h.app.session.selection.ids = vec![id; max + 1];
-    for command in ["printui.print", "printui.saveCreation"] {
-        let e = h.app.run(command, json!({"path": "x.pdf", "name": "x"})).unwrap_err();
-        assert!(e.contains(&too_many), "{command}: {e}");
+    for (command, what, max) in
+        [("printui.print", "a print", lcc_engine::creations::MAX_PHOTOS), ("printui.saveCreation", "a saved print", lcc_print::job::MAX_PHOTOS)]
+    {
+        h.app.session.selection.ids = vec![id; max + 1];
+        let e = h.app.run(command, json!({"destination": "printer", "name": "x"})).unwrap_err();
+        assert!(e.contains(&format!("{} photos are selected and {what} takes at most {max}", max + 1)), "{command}: {e}");
     }
-    h.app.session.selection.ids = vec![id; max];
+    h.app.session.selection.ids = vec![id; lcc_engine::creations::MAX_PHOTOS];
     let e = h.app.run("printui.print", json!({"destination": "printer"})).unwrap_err();
     assert!(e.contains("choose a printer"), "at the limit it goes on to the next check: {e}");
+}
+
+/// A print whose photos can't be rendered as large as the page needs says so, in the result and in the notice.
+#[test]
+fn a_print_below_its_resolution_says_so() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(120);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-small");
+    let path = dir.join("big.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    // a 40 in square page at 360 ppi asks for more than 12,000 px
+    h.app.run("printui.set", json!({"settings": {"page": {"size": {"w": 2880, "h": 2880}}, "job": {"dpi": 360}}})).unwrap();
+    h.app.run("printui.printOne", json!({"destination": "pdf", "path": path})).unwrap();
+    assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{:?}", h.app.print.last);
+    let last = h.app.print.last.clone().unwrap();
+    assert!(last["warnings"].to_string().contains("below the resolution"), "{last}");
+    let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(shown.contains("1 warning") && shown.contains("below the resolution"), "{shown}");
 }

@@ -29,7 +29,7 @@ use crate::refusal::Refusal;
 use crate::{EngineError, Result, Session};
 
 /// Most distinct photos one render prepares.
-const MAX_PHOTOS: usize = 2_000;
+pub const MAX_PHOTOS: usize = 2_000;
 /// Longest side a photo is rendered at for a layout.
 const MAX_SIDE: usize = 12_000;
 
@@ -155,32 +155,44 @@ fn photo_sides(doc: &Document, dpi: f32) -> HashMap<String, usize> {
 }
 
 /// What a job writes, which decides what it holds in memory besides the renders.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JobOutput {
     /// A PDF (a file or a printer's job): every page's encoded pictures are held until it is written.
     Pdf,
-    /// Page pictures written from one page bitmap at a time, the encoded pages held until the end.
-    Jpeg,
+    /// Pages drawn as pictures one at a time (at `dpi`, which a draft print's photos are below), the encoded pages
+    /// held until the end: JPEG output, a book, and a printer, which may take pages as pictures.
+    Paged { dpi: f32, bleed: bool },
     /// Every page bitmap held at once before the first is written (`print.render` to pictures).
     Raster { bleed: bool },
 }
 
 /// The bytes a job over `doc` holds at its peak: each distinct photo's render at its largest possible size (the
-/// longest side squared; 4 bytes a pixel, 16 for 16-bit output, which keeps a deep copy and the raw samples too),
-/// and what `output` holds of the pages. Encoded pages are an estimate: half a byte a page pixel.
+/// longest side squared, as a render is made that size even from a smaller photo; 4 bytes a pixel, 16 for 16-bit
+/// output, which keeps a deep copy and the raw samples too, 22 where a PDF may embed a photo both ways up for Rotate
+/// to Fit), and what `output` holds of the pages. Encoded pages are an estimate: half a byte a page pixel.
 pub fn render_need(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutput) -> u64 {
-    let pixel = if depth == OutputDepth::U16 { 16 } else { 4 };
+    let turned = || doc.pages.iter().flat_map(|p| &p.cells).any(|c| matches!(&c.kind, CellKind::Photo(p) if p.rotate_to_fit));
+    let pixel = match depth {
+        OutputDepth::U16 if turned() => 22,
+        OutputDepth::U16 => 16,
+        _ => 4,
+    };
     let renders =
         photo_sides(doc, dpi).values().fold(0u64, |sum, side| sum.saturating_add((*side as u64).saturating_mul(*side as u64).saturating_mul(pixel)));
-    let area = if matches!(output, JobOutput::Raster { bleed: true }) { doc.page.bleed_box() } else { doc.page.trim() };
-    let k = dpi / lcc_layout::PT_PER_INCH;
+    let (bleed, page_dpi) = match output {
+        JobOutput::Pdf => (false, dpi),
+        JobOutput::Paged { dpi, bleed } => (bleed, dpi),
+        JobOutput::Raster { bleed } => (bleed, dpi),
+    };
+    let area = if bleed { doc.page.bleed_box() } else { doc.page.trim() };
+    let k = page_dpi / lcc_layout::PT_PER_INCH;
     // (a float to integer conversion saturates, and takes NaN to nothing)
     let page = ((area.w * k).round().max(1.0) as u64).saturating_mul((area.h * k).round().max(1.0) as u64);
     let pages = doc.pages.len() as u64;
     let encoded = pages.saturating_mul(page / 2);
     let held = match output {
         JobOutput::Pdf => encoded,
-        JobOutput::Jpeg => page.saturating_mul(4).saturating_add(encoded),
+        JobOutput::Paged { .. } => page.saturating_mul(4).saturating_add(encoded),
         JobOutput::Raster { .. } => pages.saturating_mul(page).saturating_mul(4),
     };
     renders.saturating_add(held)
@@ -220,6 +232,11 @@ impl Prepared {
 
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
+    }
+
+    /// What the output should say about these renders ([`PreparedPhotos::warning`]).
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
     }
 }
 
@@ -365,12 +382,12 @@ pub fn render_document(
     doc: &Document,
     opt: &RenderOptions,
     budget: &JobBudget,
-) -> std::result::Result<(Vec<Rendered>, Option<String>), PrepareError> {
+) -> std::result::Result<(Vec<Rendered>, Option<String>, Option<Claim>), PrepareError> {
     let failed = |e: String| PrepareError::Failed(e);
     doc.validate().map_err(|e| failed(e.to_string()))?;
     let output = JobOutput::Raster { bleed: opt.include_bleed };
     let prepared = prepare_jobs(s, doc, opt.dpi, output, budget, "page render")?;
-    let photos = run_jobs(prepared).map_err(|e| failed(e.to_string()))?;
+    let mut photos = run_jobs(prepared).map_err(|e| failed(e.to_string()))?;
     let n = doc.pages.len();
     let text = lcc_print::text::ShapedText::new();
     let pages = doc
@@ -379,7 +396,8 @@ pub fn render_document(
         .enumerate()
         .map(|(i, p)| render_page(&doc.page, p, &photos, &text, &RenderOptions { page: i + 1, pages: n, ..*opt }).map_err(|e| failed(e.to_string())))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok((pages, photos.warning().map(str::to_string)))
+    // (the claim goes with the page bitmaps, which the caller still holds)
+    Ok((pages, photos.warning().map(str::to_string), photos.take_claim()))
 }
 
 /// What `print.render` and `book.render` answer when their renders are not admitted or prepared.
@@ -479,7 +497,7 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
     }
     let format = if path.to_ascii_lowercase().ends_with(".png") { ExportFormat::Png } else { ExportFormat::Jpeg };
     let budget = JobBudget::here(s.job_memory_override, None);
-    let (pages, warning) = render_document(s, &doc, &opt, &budget).map_err(|e| render_refused(c, e))?;
+    let (pages, warning, _claim) = render_document(s, &doc, &opt, &budget).map_err(|e| render_refused(c, e))?;
     // every file is checked before the first is written: a page numbered onto an original leaves no partial set
     let targets = page_paths(path, pages.len(), 3, None);
     for target in &targets {
@@ -1300,7 +1318,18 @@ mod tests {
         // three renders of 100 × 100, three pages of 10,000 pixels at half a byte encoded
         assert_eq!(need(OutputDepth::U8, JobOutput::Pdf), 3 * 40_000 + 15_000);
         assert_eq!(need(OutputDepth::U16, JobOutput::Pdf), 3 * 160_000 + 15_000, "16 bytes a pixel");
-        assert_eq!(need(OutputDepth::U8, JobOutput::Jpeg), 3 * 40_000 + 40_000 + 15_000, "one page bitmap");
+        let paged = JobOutput::Paged { dpi: 100.0, bleed: false };
+        assert_eq!(need(OutputDepth::U8, paged), 3 * 40_000 + 40_000 + 15_000, "one page bitmap");
+        // a draft print: photos at a lower resolution, pages at the full one
+        let draft = JobOutput::Paged { dpi: 200.0, bleed: false };
+        assert_eq!(need(OutputDepth::U8, draft), 3 * 40_000 + 160_000 + 60_000);
+        let mut turning = doc.clone();
+        for c in turning.pages.iter_mut().flat_map(|p| &mut p.cells) {
+            if let CellKind::Photo(p) = &mut c.kind {
+                p.rotate_to_fit = true;
+            }
+        }
+        assert_eq!(render_need(&turning, 100.0, OutputDepth::U16, JobOutput::Pdf), 3 * 220_000 + 15_000, "both ways up");
         assert_eq!(need(OutputDepth::U8, JobOutput::Raster { bleed: false }), 3 * 40_000 + 3 * 40_000, "every page bitmap");
         let huge = render_need(&doc, f32::MAX, OutputDepth::U16, JobOutput::Raster { bleed: true });
         assert!(huge > 1 << 40, "saturates, no overflow: {huge}");
