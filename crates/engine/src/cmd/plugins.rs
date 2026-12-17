@@ -1,6 +1,8 @@
 //! Plug-in commands (P4.3): [`lcc_plugins::Manager`] behind engine commands (docs/plugins.md).
 //! Process-wide manager in `<PREFIX>_PLUGINS` or `<settings>/plugins`; [`SessionHost`] gates catalog access.
 
+/// The most files or selected photos one plug-in call is given (the interface says when more were left out).
+pub use lcc_plugins::MAX_BATCH;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -8,8 +10,6 @@ use lcc_plugins::{Begun, HostApi, Manager, Permissions};
 use serde_json::{Value, json};
 
 /// Lower-cased host of a plug-in's About link, or `None` if hidden.
-/// The most files or selected photos one plug-in call is given (the interface says when more were left out).
-pub use lcc_plugins::MAX_BATCH;
 pub use lcc_plugins::about::link_host;
 /// A trusted server certificate's `"<host> <fingerprint>"`, checked: the Plug-in Manager names one with it.
 pub use lcc_plugins::cert_value;
@@ -912,7 +912,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         with_library(&lib, |m| m.begin_command(id, command, &args, &selection, &source, &mut host).map_err(|e| plugin_err(C, e)))?
     };
     let r = match begun {
-        Begun::Message(m) => return Ok(json!({"message": m, "ran": false})),
+        Begun::Message(m) => return Ok(noting_left_out(json!({"message": m, "ran": false}), ids.len())),
         Begun::Call(call) if call.is_job() => {
             return super::plugin_jobs::run(s, *call, wait).map(|v| noting_left_out(v, ids.len())).map_err(|e| plugin_err(C, e));
         }
@@ -947,6 +947,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
 /// A command's reply, with `selectionLeftOut` when the selection was larger than the plug-in was given.
 fn noting_left_out(mut reply: Value, selected: usize) -> Value {
     let left_out = selected.saturating_sub(lcc_plugins::MAX_BATCH);
+    // (a command that answers nothing still has this to say)
+    if left_out > 0 && reply.is_null() {
+        reply = json!({});
+    }
     if left_out > 0
         && let Some(o) = reply.as_object_mut()
     {
@@ -1021,7 +1025,8 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Value> {
                     json!({"dialog": fields_with_values(&fields, &values), "error": error})
                 }
                 lcc_plugins::Prepared::Run(args) => json!({"run": args}),
-                lcc_plugins::Prepared::Message(message) => json!({"message": message}),
+                // (nothing runs: the message may rest on the part of the selection the plug-in was given)
+                lcc_plugins::Prepared::Message(message) => noting_left_out(json!({"message": message}), selection.len()),
             })
         })
     };
@@ -1356,7 +1361,7 @@ pub fn export_hooks(library: &str, files: &[Value], destination: Option<&Value>)
     // the destination's arguments are remembered for its dialog
     let calls = manager_for(library).as_mut().map(|m| m.export_calls(&files, dest)).unwrap_or_default();
     let files_left_out = files.len().saturating_sub(lcc_plugins::MAX_BATCH);
-    if files_left_out > 0 {
+    if files_left_out > 0 && !calls.is_empty() {
         log::warn!("plug-in export hooks: {files_left_out} of {} files are past the most one call takes and are not given to them", files.len());
     }
     (!calls.is_empty()).then_some(ExportHooks { library: library.to_string(), calls, wait: super::plugin_jobs::HOOK_WAIT, files_left_out })
@@ -2480,7 +2485,7 @@ const MAX_FIELD_PHOTOS: usize = 10_000;
 fn field_photos(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
     match p.get("ids").and_then(Value::as_array) {
         Some(a) if a.len() > MAX_FIELD_PHOTOS => {
-            Err(bad(cmd, format!("at most {MAX_FIELD_PHOTOS} photos at a time ({} given): pass fewer", a.len())))
+            Err(bad(cmd, format!("a plug-in field takes at most {MAX_FIELD_PHOTOS} photos at a time ({} given): select fewer", a.len())))
         }
         Some(a) if !a.is_empty() => a.iter().map(|v| photo_id(v).map(|v| v.to_string()).map_err(|e| bad(cmd, e))).collect(),
         _ => field_photo(s, p, cmd).map(|v| vec![v]),
@@ -2767,7 +2772,8 @@ pub(crate) mod tests {
         // a command is told how much of the selection its plug-in wasn't given
         assert_eq!(noting_left_out(json!({"message": "m"}), batch), json!({"message": "m"}));
         assert_eq!(noting_left_out(json!({"message": "m"}), batch + 1), json!({"message": "m", "selectionLeftOut": 1}));
-        assert_eq!(noting_left_out(json!(null), batch + 1), json!(null), "a reply that is no object is left as it is");
+        assert_eq!(noting_left_out(json!(null), batch + 1), json!({"selectionLeftOut": 1}));
+        assert_eq!(noting_left_out(json!(null), batch), json!(null));
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.pub").unwrap();
     }
 

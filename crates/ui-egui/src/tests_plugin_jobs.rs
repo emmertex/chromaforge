@@ -23,7 +23,7 @@ fn spinning_job(id: &str, requests: &[&str], spin: u32, reply: &str) -> Vec<u8> 
     let calls: String =
         requests.iter().enumerate().map(|(k, r)| format!("(drop (call $call (i32.const {}) (i32.const {})))", 8192 + 1024 * k, r.len())).collect();
     let src = format!(
-        r#"(module (import "host" "call" (func $call (param i32 i32) (result i32))) (memory (export "memory") 2)
+        r#"(module (import "host" "call" (func $call (param i32 i32) (result i32))) (memory (export "memory") 4)
   (data (i32.const 16) "{m}") (data (i32.const 4096) "{r}") {data}
   (func (export "lcc_abi_version") (result i32) (i32.const 1))
   (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
@@ -256,4 +256,27 @@ fn an_already_installed_module_is_noted_in_the_plug_ins_log_not_shown_over_the_w
     assert!(line.is_some_and(|l| l["source"] == "host"), "the plug-in's log has it, from the host: {log}");
     assert!(h.app.ui.toasts.is_empty(), "nothing left on screen to dismiss: {:?}", h.app.ui.toasts);
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uisame").unwrap();
+}
+
+/// A menu command on more photos than a plug-in is given says how many were left out.
+#[test]
+fn a_menu_command_on_a_very_large_selection_says_what_was_left_out() {
+    let mut h = demo_with(&job_module("test.many", &[], r#"{"ok":{}}"#));
+    let many = lcc_engine::cmd::plugins::MAX_BATCH + 2;
+    // (the selection is of photos the catalog has: that many of them)
+    let ids: Vec<lcc_catalog::PhotoId> = (0..many)
+        .map(|i| {
+            let id = h.app.session.catalog.alloc_photo_id();
+            let source = lcc_catalog::Source::File { path: format!("no/such/{i}.jpg").into() };
+            let photo = lcc_catalog::Photo::new(id, source, "p.jpg", "JPEG", 6, 4, "2026-10-09T00:00:00");
+            h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        })
+        .collect();
+    h.app.session.selection.ids = ids;
+    let r = h.request("engine.execute", json!({"command": "plugins.runItem", "params": {"plugin": "test.many", "command": "go"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["selectionLeftOut"], 2, "{r}");
+    let said = |h: &Headless| h.app.ui.toasts.iter().any(|t| t.text.contains("selected photos; 2 were not"));
+    until(&mut h, "the note", |h| said(h));
 }

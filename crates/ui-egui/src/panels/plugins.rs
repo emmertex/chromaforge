@@ -363,7 +363,10 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
                 return Some(Err("plugins.runItem needs `plugin` and `command`".into()));
             };
             let r = start_command(app, &mut s, plugin, command);
-            if let Some(m) = r.as_ref().ok().and_then(|v| v.get("message")).and_then(Value::as_str) {
+            if let Ok(v) = &r
+                && !say_left_out(app, &ctx, v)
+                && let Some(m) = v.get("message").and_then(Value::as_str)
+            {
                 app.toast(&ctx, m.to_string());
             }
             r
@@ -591,8 +594,8 @@ fn start_command(app: &mut LccApp, s: &mut State, plugin: &str, command: &str) -
     let prepared = app.session.execute("plugin.prepare", &json!({"plugin": plugin, "command": command}));
     app.session.plugin_ask_user = false;
     let prepared = prepared.map_err(|e| e.to_string())?;
-    if let Some(m) = prepared.get("message").and_then(Value::as_str) {
-        return Ok(json!({"message": m}));
+    if prepared.get("message").and_then(Value::as_str).is_some() {
+        return Ok(prepared);
     }
     let fields = prepared.field("dialog").as_array().cloned().unwrap_or_default();
     if let (true, Some(e)) = (fields.is_empty(), prepared.field("error").as_str()) {
@@ -945,15 +948,16 @@ fn report(app: &mut LccApp, ctx: &egui::Context, results: &[Value]) {
             left = left
         )
     });
-    if let Some(mut text) = left_out {
-        if let Some(first) = failed.first() {
-            text = format!("{text} · {} {first}", tr("Plug-in export hook failed:"));
-        }
-        app.toast_error(ctx, text);
-    } else if let Some(first) = failed.first() {
-        app.toast_error(ctx, format!("{} {first}", tr("Plug-in export hook failed:")));
-    } else if let Some(m) = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r.field("ok").field("message").as_str()) {
-        app.toast(ctx, m.to_string());
+    let failed = failed.first().map(|first| format!("{} {first}", tr("Plug-in export hook failed:")));
+    // else what the destination has to say (where the upload went, say)
+    let message = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r.field("ok").field("message").as_str());
+    let outcome = failed.clone().or_else(|| message.map(str::to_string));
+    if let Some(text) = left_out {
+        app.toast_error(ctx, outcome.map_or_else(|| text.clone(), |o| format!("{text} · {o}")));
+    } else if let Some(failed) = failed {
+        app.toast_error(ctx, failed);
+    } else if let Some(m) = outcome {
+        app.toast(ctx, m);
     }
 }
 
@@ -1649,18 +1653,24 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
     }
 }
 
+/// Say that a command's plug-in wasn't given the whole selection, with the command's own message; `false` when it
+/// was (nothing said). For a job too: said when it starts.
+fn say_left_out(app: &mut LccApp, ctx: &egui::Context, v: &Value) -> bool {
+    let Some(left) = v.get("selectionLeftOut").and_then(Value::as_u64) else { return false };
+    let mut text = tr_format!(
+        "The plug-in was given only the first {given} selected photos; {left} were not.",
+        given = lcc_engine::cmd::plugins::MAX_BATCH,
+        left = left
+    );
+    if let Some(m) = v.get("message").and_then(Value::as_str) {
+        text = format!("{text} · {m}");
+    }
+    app.toast_error(ctx, text);
+    true
+}
+
 fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
-    // the plug-in wasn't given the whole selection: said even for a job, and with the command's own message
-    if let Some(left) = v.get("selectionLeftOut").and_then(Value::as_u64) {
-        let mut text = tr_format!(
-            "The plug-in was given only the first {given} selected photos; {left} were not.",
-            given = lcc_engine::cmd::plugins::MAX_BATCH,
-            left = left
-        );
-        if let Some(m) = v.get("message").and_then(Value::as_str) {
-            text = format!("{text} · {m}");
-        }
-        app.toast_error(ctx, text);
+    if say_left_out(app, ctx, v) {
         return;
     }
     // a job started: its row shows it, and its message comes when it ends
@@ -3281,6 +3291,9 @@ mod tests {
         report(&mut app, &ctx, &[json!({"plugin": "a", "error": "no", "filesLeftOut": 3})]);
         let t = toast(&mut app);
         assert!(t.contains("3 were not") && t.ends_with("a: no"), "{t}");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "destination": "d", "ok": {"message": "Sent"}, "filesLeftOut": 3})]);
+        let t = toast(&mut app);
+        assert!(t.contains("3 were not") && t.ends_with("· Sent"), "{t}");
         report(&mut app, &ctx, &[json!({"plugin": "a", "ok": {}})]);
         assert_eq!(toast(&mut app), "");
         toast_result(&mut app, &ctx, &json!({"message": "Done", "selectionLeftOut": 2}));
