@@ -19,9 +19,6 @@ use crate::cmd::previews::PreviewBuild;
 /// The library file that keeps an unfinished plan across restarts.
 pub const FILE: &str = "import-finishing.json";
 
-/// The most photos a kept plan names (a library's own file, but read as hostile input).
-const MAX_IDS: usize = 1 << 20;
-
 /// What an import asked to be finished.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -167,11 +164,15 @@ impl Session {
             return;
         }
         match serde_json::from_slice::<FinishPlan>(&bytes) {
-            Ok(mut plan) if !plan.ids.is_empty() => {
-                plan.ids.truncate(MAX_IDS);
-                self.finish_pending = Some(plan);
+            Ok(mut plan) => {
+                // only the catalog's own photos, once each: a damaged file can't name more than there are, and a
+                // large import is finished whole (no count of its own cuts it)
+                let mut seen = std::collections::HashSet::new();
+                plan.ids.retain(|&id| self.catalog.photo(lcc_catalog::PhotoId(id)).is_some() && seen.insert(id));
+                if !plan.ids.is_empty() {
+                    self.finish_pending = Some(plan);
+                }
             }
-            Ok(_) => {}
             Err(e) => log::warn!("finishing import: {FILE} unreadable, left alone: {e}"),
         }
     }

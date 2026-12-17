@@ -938,7 +938,19 @@ fn report(app: &mut LccApp, ctx: &egui::Context, results: &[Value]) {
         .iter()
         .filter_map(|r| r.get("error").map(|e| format!("{}: {}", r["plugin"].as_str().unwrap_or(""), e.as_str().unwrap_or(""))))
         .collect();
-    if let Some(first) = failed.first() {
+    let left_out = results.iter().find_map(|r| r.get("filesLeftOut").and_then(Value::as_u64)).map(|left| {
+        tr_format!(
+            "Plug-ins were given only the first {given} exported files; {left} were not.",
+            given = lcc_engine::cmd::plugins::MAX_BATCH,
+            left = left
+        )
+    });
+    if let Some(mut text) = left_out {
+        if let Some(first) = failed.first() {
+            text = format!("{text} · {} {first}", tr("Plug-in export hook failed:"));
+        }
+        app.toast_error(ctx, text);
+    } else if let Some(first) = failed.first() {
         app.toast_error(ctx, format!("{} {first}", tr("Plug-in export hook failed:")));
     } else if let Some(m) = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r.field("ok").field("message").as_str()) {
         app.toast(ctx, m.to_string());
@@ -1638,6 +1650,19 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
 }
 
 fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
+    // the plug-in wasn't given the whole selection: said even for a job, and with the command's own message
+    if let Some(left) = v.get("selectionLeftOut").and_then(Value::as_u64) {
+        let mut text = tr_format!(
+            "The plug-in was given only the first {given} selected photos; {left} were not.",
+            given = lcc_engine::cmd::plugins::MAX_BATCH,
+            left = left
+        );
+        if let Some(m) = v.get("message").and_then(Value::as_str) {
+            text = format!("{text} · {m}");
+        }
+        app.toast_error(ctx, text);
+        return;
+    }
     // a job started: its row shows it, and its message comes when it ends
     if v["running"] == true && v["job"].is_u64() {
         return;
@@ -3243,6 +3268,26 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plug-in that wasn't given everything is said, after an export and after a command, with whatever else
+    /// there was to say.
+    #[test]
+    fn what_a_plug_in_was_not_given_is_said() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let toast = |app: &mut LccApp| app.ui.take_toast().map(|t| t.text).unwrap_or_default();
+        report(&mut app, &ctx, &[json!({"plugin": "a", "ok": {}, "filesLeftOut": 3})]);
+        assert_eq!(toast(&mut app), "Plug-ins were given only the first 10000 exported files; 3 were not.");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "error": "no", "filesLeftOut": 3})]);
+        let t = toast(&mut app);
+        assert!(t.contains("3 were not") && t.ends_with("a: no"), "{t}");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "ok": {}})]);
+        assert_eq!(toast(&mut app), "");
+        toast_result(&mut app, &ctx, &json!({"message": "Done", "selectionLeftOut": 2}));
+        assert_eq!(toast(&mut app), "The plug-in was given only the first 10000 selected photos; 2 were not. · Done");
+        toast_result(&mut app, &ctx, &json!({"running": true, "job": 1, "selectionLeftOut": 2}));
+        assert!(toast(&mut app).contains("2 were not"), "a job says it when it starts");
+    }
 
     /// The update check runs under a row the user can stop (✕, Quit): the row carries the flag the
     /// check reads between feeds (`check_updates_until`, tested in the engine), and a stopped check ends.

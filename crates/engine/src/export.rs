@@ -342,8 +342,8 @@ impl Resize {
         Self { value: px as f32, ..Default::default() }
     }
 
-    /// Scale factor from a `w × h` (cropped, full-resolution) photo to the output.
-    pub fn scale(&self, w: f64, h: f64) -> f64 {
+    /// The scale the settings ask for, before the limits of [`Self::scale`].
+    fn asked_scale(&self, w: f64, h: f64) -> f64 {
         let (w, h) = (w.max(1.0), h.max(1.0));
         let (long, short) = (w.max(h), w.min(h));
         let v = (self.value as f64).max(0.0);
@@ -360,7 +360,20 @@ impl Resize {
             ResizeMode::Megapixels => (v * 1e6 / (w * h)).sqrt(),
             ResizeMode::Percent => v / 100.0,
         };
-        let k = if self.dont_enlarge { k.min(1.0) } else { k };
+        if self.dont_enlarge { k.min(1.0) } else { k }
+    }
+
+    /// Whether a limit makes the output of a `w × h` photo smaller than the settings ask for (an export that says so).
+    pub fn cut_by_limits(&self, w: f64, h: f64) -> bool {
+        // (a size right on a limit computes to within rounding of it)
+        self.asked_scale(w, h) > self.scale(w, h) * (1.0 + 1e-9)
+    }
+
+    /// Scale factor from a `w × h` (cropped, full-resolution) photo to the output.
+    pub fn scale(&self, w: f64, h: f64) -> f64 {
+        let (w, h) = (w.max(1.0), h.max(1.0));
+        let (long, short) = (w.max(h), w.min(h));
+        let k = self.asked_scale(w, h);
         // an enlargement stops at 512 megapixels (Lightroom's ceiling too): 20000 typed for 2000
         // with Don't Enlarge off asked for gigapixels, more memory than a computer has
         let k = k.min((MAX_ENLARGED_PIXELS / (w * h)).sqrt().max(1.0));
@@ -2959,8 +2972,9 @@ pub struct PreparedExport {
     gpu: bool,
     /// [`Self::preview_until`] also renders an HDR file's HDR rendition ([`Self::keep_hdr`]).
     want_hdr: bool,
-    /// Said in the result's warnings when the file name was cut to fit a file system (FX-224).
-    name_cut: Option<String>,
+    /// Said in the result's warnings: what was changed from what was asked before any work (a file name cut to fit a
+    /// file system, FX-224; a size past the largest written).
+    notes: Vec<String>,
 }
 
 struct RenderWork {
@@ -3074,7 +3088,7 @@ fn prepare_as(
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let (mut file_name, cut) = o.file_name_and_cut(p, seq);
-    let name_cut = cut.then(|| name_cut_warning(&p.file_name, &file_name));
+    let mut notes: Vec<String> = cut.then(|| name_cut_warning(&p.file_name, &file_name)).into_iter().collect();
     let source_dir = original_folder(&p.source);
     if let Some(v) = p.video.as_ref().filter(|_| movie && o.format.is_rendered()) {
         let lcc_catalog::Source::File { path } = &p.source else {
@@ -3105,7 +3119,7 @@ fn prepare_as(
             mix: false,
             gpu: export_gpu(),
             want_hdr: true,
-            name_cut,
+            notes,
         });
     }
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
@@ -3123,6 +3137,9 @@ fn prepare_as(
         let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, crate::media::render_lens(p));
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
+        if o.resize.as_ref().is_some_and(|r| r.cut_by_limits(nw.round().max(1.0), nh.round().max(1.0))) {
+            notes.push(size_cut_warning(&label, (w, h)));
+        }
         // a WebP side past the format's limit fails after the whole render: refuse before it (FX-226)
         if let Some(why) = webp_size_refusal(o, (w, h)) {
             return Err(format!("{label}: {why}"));
@@ -3190,7 +3207,7 @@ fn prepare_as(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true, name_cut })
+    Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true, notes })
 }
 
 /// Why video clip `p`'s original file can't be copied under `o`: a movie's location can sit in places no reader here
@@ -3203,6 +3220,14 @@ fn video_location_refusal(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog
             p.file_name
         )
     })
+}
+
+/// The warning for a resize that asked for more than is written ([`Resize::cut_by_limits`]).
+fn size_cut_warning(name: &str, (w, h): (usize, usize)) -> String {
+    format!(
+        "{name}: the size asked for is larger than can be written (an enlargement stops at {} megapixels, a side at 65535 px), so it was written at {w} × {h}",
+        (MAX_ENLARGED_PIXELS / 1e6) as u64
+    )
 }
 
 /// The warning for a file name cut to fit the file system's name length (FX-224).
@@ -3604,9 +3629,9 @@ impl PreparedExport {
     /// [`Self::run`], giving up ([`CANCELLED`]) between its steps (decode, renders, encode) once
     /// `stop()` says so: a cancelled export stops within a step, not after the photo.
     pub fn run_until(mut self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
-        let name_cut = self.name_cut.take();
+        let notes = std::mem::take(&mut self.notes);
         let mut done = self.run_named(stop)?;
-        done.warnings.extend(name_cut);
+        done.warnings.extend(notes);
         Ok(done)
     }
 
@@ -7166,6 +7191,29 @@ mod tests {
     /// clamp with its lower bound above its upper one, which panics, in the export and in the
     /// Export dialog's preview on the UI thread. The encoders' limit wins, the short edge keeps a
     /// pixel.
+    #[test]
+    fn a_resize_past_a_limit_is_said_and_one_within_it_is_not() {
+        let enlarge = |value: f32| Resize { mode: ResizeMode::Percent, value, dont_enlarge: false, ..Default::default() };
+        // 1000 × 1000 reaches 512 megapixels at about 2262.7 %
+        let at = ((MAX_ENLARGED_PIXELS / 1e6).sqrt() * 100.0) as f32;
+        assert!(!enlarge(at - 1.0).cut_by_limits(1000.0, 1000.0));
+        assert!(enlarge(at + 1.0).cut_by_limits(1000.0, 1000.0));
+        // the encoders' longest side, at and past it
+        let long = |px: u32| Resize { dont_enlarge: false, ..Resize::long_edge(px) };
+        assert!(!long(65_535).cut_by_limits(6000.0, 4.0));
+        assert!(long(65_536).cut_by_limits(6000.0, 4.0));
+        // Don't Enlarge is what was asked for, not a limit
+        assert!(!Resize { dont_enlarge: true, ..enlarge(9000.0) }.cut_by_limits(1000.0, 1000.0));
+        // and the export of such a photo says it in its warnings
+        let mut s = crate::Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let o = ExportOptions { resize: Some(enlarge(10_000.0)), ..Default::default() };
+        let job = prepare_export(&mut s, id, &o, 1).unwrap();
+        assert!(job.notes.iter().any(|n| n.contains("larger than can be written") && n.contains("512 megapixels")), "{:?}", job.notes);
+        let job = prepare_export(&mut s, id, &ExportOptions::default(), 1).unwrap();
+        assert!(job.notes.is_empty(), "{:?}", job.notes);
+    }
+
     #[test]
     fn resize_survives_photos_too_long_for_the_encoders() {
         let modes = [
