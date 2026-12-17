@@ -376,6 +376,9 @@ fn print_contents(c: &Calibration) {
     if let Some(b) = c.camera.raw_baseline_exposure {
         println!("  raw baseline exposure {b:+.2} EV (raws without colour tags of their own, as their converted DNGs carry)");
     }
+    if let Some(b) = c.camera.dng_baseline_exposure {
+        println!("  DNG baseline exposure {b:+.2} EV (in place of a converted DNG's own; fitted on raws alone)");
+    }
     for l in &c.looks {
         println!(
             "  look \"{}\": exposure offset {:+.2} EV, {}-point tone curve{}",
@@ -602,6 +605,7 @@ mod tests {
                 forward_matrix: [fm, fm],
                 hue_sat_map: None,
                 raw_baseline_exposure: None,
+                dng_baseline_exposure: None,
             },
             looks: vec![],
             evidence: calibration::Evidence { photos: 24, ..Default::default() },

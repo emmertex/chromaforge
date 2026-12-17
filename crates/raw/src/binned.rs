@@ -1,42 +1,18 @@
 //! Reduced-size development straight from the mosaic ("superpixel" binning).
 //!
-//! When the caller needs an image at most half (or a third, a quarter…) of the sensor size — a
-//! 2560 px loupe preview or a grid thumbnail of a 24 MP raw — demosaicing the full mosaic and then
-//! downscaling throws most of the work away. Instead every `k × k` block of CFA samples becomes one
-//! output pixel whose channels are the means of the block's samples of that colour. Every block must
-//! contain all three colours (Bayer: `k` even; X-Trans: any `k >= 3` whose every window holds all three, which
-//! [`RawImage::can_bin`] checks: a multiple of 3 always does, `k = 4` and `5` do too, `k = 2` does not). There is no
-//! interpolation, so there are no demosaicing artefacts; the colour planes are offset by less than
-//! one output pixel, which is invisible at these scales.
 //!
-//! Clipping is decided per sample, before averaging. [`RawImage::develop_binned_masked`] keeps every
-//! channel the mean of its samples and says, per output pixel, which colours had a sample at or above
-//! `clip` (for [`crate::highlight::reconstruct_masked`], which rebuilds them with the mean as a lower
-//! bound). A specular point that clips one green sample of the 32 in an 8 × 8 block thus counts as
-//! partly clipped without the block's green jumping to the clip level, which would read as a green
-//! speckle once reconstructed. [`RawImage::develop_binned`] instead gives such a channel the block's
-//! maximum sample of the colour, so that plain value thresholds see it as clipped.
+//! Clipping is decided per sample, before averaging. [`RawImage::develop_binned_masked`] keeps the
+//! mean and marks, per output pixel, which colours had a sample ≥ `clip` (for
+//! [`crate::highlight::reconstruct_masked`]): a specular point clipping one green of 32 stays partly
+//! clipped without the block's green jumping to the clip level (a green speckle when rebuilt).
+//! [`RawImage::develop_binned`] gives such a channel the block's maximum instead, so plain value
+//! thresholds see it as clipped.
 
 use crate::{BlackLevel, Normalized, RawData, RawImage, Result, Rgb32f, SiteNorm};
 use rayon::prelude::*;
 
-/// The largest block edge `k` that [`RawImage::can_bin`] accepts. The app asks for 2, 3, 4, 6 and 8 (`bin_factor`,
-/// `export_bin_factor`); 64 leaves room for any reduced size worth having (a 24 MP raw, 6000 x 4000, at `k = 64` is a 93 x 62 pixel
-/// thumbnail) while bounding what an arbitrary `usize` could ask for: the `k × k` layouts of each pattern phase (at most
-/// 4096 bytes each, 36 phases for X-Trans), the `k` sample rows of a worker's scratch, and the block count `k × k`,
-/// which has to stay exactly representable in `f32` (the block means are `sum / count`).
 pub const MAX_BIN_FACTOR: usize = 64;
-
-/// How far from square (`pixel_aspect` = 1) the pixels may be for binning: `k × k` blocks of stretched pixels would be
-/// stretched blocks. A ratio at or beyond this distance from 1 is refused (the caller demosaics and resizes).
 const PIXEL_ASPECT_TOLERANCE: f32 = 0.01;
-
-/// One channel of a binned block: it is clipped when its block `max` is at or above `clip` (the clip level itself counts),
-/// and its value is then the maximum when `keep_max`, else the mean (`sum × inv`, `inv` the colour's 1 / count); the
-/// clip is also or-ed into the mask byte as bit `ch`. The one rule of the same-phase rows and of the general loop, so
-/// that they cannot drift apart. A macro, not a function: as an `#[inline(always)]` function (returning a pair, or a
-/// value and a bit) it made the same-phase rows 10 to 15 % slower on a 45 MP Z9 raw at `k = 4` (28 to 32 ms, same output
-/// bits) through changed code generation of the row closure; the macro expands to exactly the code it replaced.
 macro_rules! finish_channel {
     ($sum:expr, $max:expr, $inv:expr, $clip:expr, $keep_max:expr, $px:expr, $mask:expr, $ch:expr) => {{
         let (sum, max) = ($sum, $max);
@@ -209,10 +185,9 @@ impl RawImage {
         finish_binned(out, mask, &list3, crop, k).map(Some)
     }
 
-    /// Three samples per pixel and no mosaic, from the merged pixel-shift decoder (a NEFX): binned by plain block
-    /// means. A LinearRaw DNG keeps its own path (it has reduced copies of its own and has always been developed
-    /// whole), so only this format is taken, and the app's own pixel-shift merges (a DNG of 16-bit samples on the
-    /// camera's scale, recognised by its provenance block, [`crate::merge_provenance`]).
+    /// 3-spp, no mosaic: merged pixel-shift (NEFX), or the app's own pixel-shift merges (16-bit DNG
+    /// on the camera scale, via its [`crate::merge_provenance`] block). A LinearRaw DNG keeps its
+    /// own reduced copies and always develops whole, so it is never binned.
     fn merged_rgb(&self) -> bool {
         let merged_dng = self.format == crate::RawFormat::Dng
             && matches!(self.data, RawData::U16(_))
@@ -411,10 +386,9 @@ impl BinScratch {
 }
 
 thread_local! {
-    /// One [`BinScratch`] per worker thread, kept between rows, calls and photos. What it retains is the largest binned so
-    /// far on the thread: `k × wlen` samples for the rows plus `6 × bw` for the sums and maxima (`wlen = bw × k`, the
-    /// binned width in samples), so at most `k × W + 6 × W / k` `f32` for a picture `W` samples across, a few hundred KB
-    /// for a 24 MP raw at `k = 4`. Bounded by the image width and `k`, not by the number of photos or calls.
+    /// One [`BinScratch`] per worker thread, kept between rows, calls and photos. Retains the
+    /// largest binned so far: at most `k × W + 6 × W / k` `f32` for width `W` (a few hundred KB for
+    /// 24 MP at `k = 4`) — bounded by width and `k`, not by call count.
     static BIN_SCRATCH: std::cell::RefCell<BinScratch> = const { std::cell::RefCell::new(BinScratch { rows: Vec::new(), sum: [Vec::new(), Vec::new(), Vec::new()], max: [Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
@@ -530,11 +504,9 @@ mod tests {
         assert!(a.data == clean.develop_binned(8, 0.99).unwrap().unwrap().data);
     }
 
-    /// The per-colour row accumulation (blocks of a row all at the same pattern phase) must give the general per-block
-    /// loop's output bit for bit and the same clip mask: every Bayer order and an X-Trans, block sizes from 2 to 8 (those
-    /// the pattern allows and some it doesn't), odd image sizes and crop and active-area offsets (the phase of the first
-    /// block), clipped samples at the clip level and above, `keep_max` both ways, uniform and varying black levels and 16-bit
-    /// and float data.
+    /// Per-colour row accumulation must match the general loop bit for bit (same mask): all Bayer
+    /// orders + X-Trans, `k` 2..8, odd sizes, crop/area offsets, clip-level samples, both
+    /// `keep_max`, uniform and varying black, U16 and F32.
     #[test]
     fn per_colour_rows_equal_the_general_loop_bit_for_bit() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -600,8 +572,7 @@ mod tests {
         assert!(compared > 400 && fast_rows > 300, "compared {compared}, same-phase {fast_rows}");
     }
 
-    /// The clip level itself counts as clipped (`max >= clip`), for every colour and on both the same-phase rows and the
-    /// general loop: one level below is not clipped, one above is. 4096 and a clip of 0.5 make the normalised value exact.
+    /// `max >= clip` exactly (both paths, every colour); 4096 and clip 0.5 make the normalised value exact.
     #[test]
     fn a_sample_exactly_at_the_clip_level_is_clipped() {
         let img = Rgb32f::filled(8, 8, [0.1, 0.1, 0.1]);
@@ -986,6 +957,7 @@ mod tests {
             origin: [0.0, 0.0],
             map_planes: 1,
             gains: vec![1.5; 4],
+            header: Default::default(),
         };
         raw.opcodes.list2.push(gain);
         assert_matches_normalized(&raw, 2, 1.0, "gain map in OpcodeList2");
@@ -998,7 +970,7 @@ mod tests {
         }
         // OpcodeList1 alone (an operation the list skips) takes the same route and gives the same pixels as no list at all
         raw.opcodes.list2.clear();
-        raw.opcodes.list1.push(Opcode::Unknown { id: 99, flags: 0, params: vec![] });
+        raw.opcodes.list1.push(Opcode::Unknown { id: 99, params: vec![], header: Default::default() });
         let via_normalized = raw.develop_binned(2, 1.0).unwrap().unwrap();
         assert_eq!(via_normalized.data.len(), plain.data.len());
         for (a, b) in plain.data.iter().zip(&via_normalized.data) {
@@ -1137,12 +1109,19 @@ mod list3_tests {
         Area { top: 0, left: 0, bottom: 24, right: 32, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 }
     }
 
-    /// A lens-shading gain map in `OpcodeList3` (as DJI DNGs carry) no longer forces a full-size develop: the binned
-    /// image gets it at its own scale, and the default crop after it.
+    /// `OpcodeList3` gain map (DJI DNGs) applies at the binned scale, crop after; no full-size develop.
     #[test]
     fn a_gain_map_applies_to_the_binned_image() {
-        let gain =
-            Opcode::GainMap { area: area(), points_v: 2, points_h: 2, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![2.0; 4] };
+        let gain = Opcode::GainMap {
+            area: area(),
+            points_v: 2,
+            points_h: 2,
+            spacing: [1.0, 1.0],
+            origin: [0.0, 0.0],
+            map_planes: 1,
+            gains: vec![2.0; 4],
+            header: Default::default(),
+        };
         let plain = raw(Vec::new()).develop_binned(2, 0.99).unwrap().unwrap();
         let shaded = raw(vec![gain]).develop_binned(2, 0.99).unwrap().expect("binned despite OpcodeList3");
         assert_eq!((shaded.width, shaded.height), (plain.width, plain.height));
@@ -1157,7 +1136,7 @@ mod list3_tests {
     /// An operation that needs every pixel (per-row deltas) still refuses binning: the caller demosaics.
     #[test]
     fn a_per_row_opcode_refuses_binning() {
-        let rows = Opcode::DeltaPerRow { area: area(), deltas: vec![0.01; 24] };
+        let rows = Opcode::DeltaPerRow { area: area(), deltas: vec![0.01; 24], header: Default::default() };
         assert!(raw(vec![rows]).develop_binned(2, 0.99).unwrap().is_none());
         assert!(
             Opcode::GainMap {
@@ -1167,7 +1146,8 @@ mod list3_tests {
                 spacing: [1.0, 1.0],
                 origin: [0.0, 0.0],
                 map_planes: 1,
-                gains: vec![1.0]
+                gains: vec![1.0],
+                header: Default::default()
             }
             .binned(2, 32, 24)
             .is_none()
@@ -1204,9 +1184,7 @@ mod list3_tests {
         (1100 + x * 37 + y * 53 + c * 400 + (x * y) % 17) as u16
     }
 
-    /// A LinearRaw DNG (Lightroom's HDR and panorama merges) is not binned and develops as it always has: each
-    /// sample minus its channel's black over the range to the white level, the default crop applied. A reference
-    /// worked out here pins that, so the merged-RGB binning below can't change it.
+    /// LinearRaw DNG is never binned and develops as always; a reference pins that against the merged-RGB path below.
     #[test]
     fn a_linear_raw_dng_develops_as_before_and_is_never_binned() {
         let mut raw = rgb_raw(RawFormat::Dng, 24, 18, smooth);
@@ -1328,7 +1306,7 @@ mod list3_tests {
         assert!(nef.merged_rgb());
         // opcode lists on the raw values still decline it, as for the NEFX
         let mut with_list = merged.clone();
-        with_list.opcodes.list2.push(Opcode::Unknown { id: 99, flags: 0, params: vec![] });
+        with_list.opcodes.list2.push(Opcode::Unknown { id: 99, params: vec![], header: Default::default() });
         assert!(!with_list.can_bin(2));
     }
 
@@ -1340,10 +1318,11 @@ mod list3_tests {
         raw.opcodes.list3.push(Opcode::DeltaPerRow {
             area: Area { top: 0, left: 0, bottom: 18, right: 24, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 },
             deltas: vec![0.0; 18],
+            header: Default::default(),
         });
         assert!(raw.develop_binned(2, 0.99).unwrap().is_none());
         let mut raw = rgb_raw(RawFormat::Nef, 24, 18, smooth);
-        raw.opcodes.list2.push(Opcode::Unknown { id: 99, flags: 0, params: vec![] });
+        raw.opcodes.list2.push(Opcode::Unknown { id: 99, params: vec![], header: Default::default() });
         assert!(!raw.can_bin(2));
         let mut raw = rgb_raw(RawFormat::Nef, 24, 18, smooth);
         raw.black.delta_v = vec![0.0; 18];
@@ -1444,24 +1423,33 @@ mod list3_tests {
             .flat_map(|iy| (0..4).map(move |ix| 0.8 + 1.0 * (0.1 + 0.3 * ix as f64) + 0.6 * (0.05 + 0.45 * iy as f64)))
             .map(|g| g as f32)
             .collect();
-        Opcode::GainMap { area: all_of(w, h), points_v: 3, points_h: 4, spacing: [0.45, 0.3], origin: [0.05, 0.1], map_planes: 1, gains }
+        Opcode::GainMap {
+            area: all_of(w, h),
+            points_v: 3,
+            points_h: 4,
+            spacing: [0.45, 0.3],
+            origin: [0.05, 0.1],
+            map_planes: 1,
+            gains,
+            header: Default::default(),
+        }
     }
 
     fn falloff() -> Opcode {
-        Opcode::FixVignetteRadial { k: [-0.35, 0.1, 0.0, 0.0, 0.0], center: [0.48, 0.55] }
+        Opcode::FixVignetteRadial { k: [-0.35, 0.1, 0.0, 0.0, 0.0], center: [0.48, 0.55], header: Default::default() }
     }
 
     /// Pulls the picture in towards its centre by 20 % (30 % at the far corner): every source position is
     /// inside the picture, so the two ways of developing are not compared on the clamped edge (see
     /// [`an_outward_warp_agrees_away_from_the_edge`]).
     fn pull_in() -> Opcode {
-        Opcode::WarpRectilinear { planes: vec![[0.8, -0.1, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52] }
+        Opcode::WarpRectilinear { planes: vec![[0.8, -0.1, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52], header: Default::default() }
     }
 
     fn pull_in2() -> Opcode {
         let mut set = [0.0; crate::opcodes::WR2_LEN];
         (set[0], set[2], set[18]) = (0.8, -0.12, 1.0);
-        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.52, 0.46], reciprocal: false, optional: false }
+        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.52, 0.46], reciprocal: false, header: Default::default() }
     }
 
     /// The mean of each `k × k` block of `img` from its corner, `width / k` by `height / k` of them.
@@ -1515,13 +1503,17 @@ mod list3_tests {
     fn disagreement_one_pixel_off(w: usize, h: usize, k: usize, list: &[Opcode]) -> f32 {
         let bw = (w / k) as f64;
         let off = |op: Opcode| match op {
-            Opcode::WarpRectilinear { planes, center } => Opcode::WarpRectilinear { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]] },
-            Opcode::WarpRectilinear2 { planes, center, reciprocal, optional } => {
-                Opcode::WarpRectilinear2 { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]], reciprocal, optional }
+            Opcode::WarpRectilinear { planes, center, header } => {
+                Opcode::WarpRectilinear { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]], header }
             }
-            Opcode::FixVignetteRadial { k, center } => Opcode::FixVignetteRadial { k, center: [center[0] + 1.0 / (bw - 1.0), center[1]] },
-            Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains } => {
-                Opcode::GainMap { area, points_v, points_h, spacing, origin: [origin[0], origin[1] + 1.0 / bw], map_planes, gains }
+            Opcode::WarpRectilinear2 { planes, center, reciprocal, header } => {
+                Opcode::WarpRectilinear2 { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]], reciprocal, header }
+            }
+            Opcode::FixVignetteRadial { k, center, header } => {
+                Opcode::FixVignetteRadial { k, center: [center[0] + 1.0 / (bw - 1.0), center[1]], header }
+            }
+            Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains, header } => {
+                Opcode::GainMap { area, points_v, points_h, spacing, origin: [origin[0], origin[1] + 1.0 / bw], map_planes, gains, header }
             }
             other => other,
         };
@@ -1574,7 +1566,7 @@ mod list3_tests {
     /// edge (3 binned pixels) the same limit holds.
     #[test]
     fn an_outward_warp_agrees_away_from_the_edge() {
-        let push_out = Opcode::WarpRectilinear { planes: vec![[1.0, 0.12, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52] };
+        let push_out = Opcode::WarpRectilinear { planes: vec![[1.0, 0.12, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52], header: Default::default() };
         for (w, h) in SIZES {
             for k in BLOCKS {
                 let (binned, reference) = both_ways(rgb_raw(RawFormat::Nef, w, h, ramp(w, h)), k, std::slice::from_ref(&push_out));

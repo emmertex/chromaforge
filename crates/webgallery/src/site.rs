@@ -1,9 +1,5 @@
-//! The static site: `index.html`, one page per photo under `content/`, `assets/gallery.css`,
-//! `assets/gallery.js`, and the images the caller renders under `images/`.
-//!
-//! Every page works without JavaScript (thumbnails link to the photo pages, which link to each
-//! other); the script adds the in-page viewer (Grid / Square), the stage swap (Track) and keyboard
-//! navigation (← → Home End, Escape closes the viewer). Nothing is loaded from another host.
+//! Static site generator (`index.html`, `content/`, `assets/gallery.{css,js}`, `images/`).
+//! Works without JS; JS adds viewer, track swap, and keyboard nav. No external hosts.
 
 use std::collections::BTreeMap;
 
@@ -11,39 +7,33 @@ use crate::escape;
 use crate::settings::{GallerySettings, Template};
 use crate::tokens::expand;
 
-/// Most photos in one gallery (a cap on what a request can make us write).
 pub const MAX_PHOTOS: usize = 10_000;
 
-/// One photo going into the gallery.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GalleryPhoto {
-    /// Metadata fields for the caption tokens (`title`, `caption`, `filename`, …).
+    /// Caption token fields (`title`, `caption`, `filename`, …).
     pub fields: BTreeMap<String, String>,
-    /// The photo's (cropped) aspect ratio, width / height; used for layout boxes before load.
+    /// Cropped aspect ratio (`width / height`).
     pub aspect: f32,
 }
 
-/// An image the caller must render and write at `path`.
+/// Image for the caller to render and write at `path`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRequest {
-    /// Index into the photos passed to [`generate`].
+    /// Index into `photos`.
     pub photo: usize,
-    /// Site-relative path, e.g. `images/large/0001.jpg`.
     pub path: String,
-    /// Longest edge in pixels.
     pub long_edge: u32,
-    /// The large image (watermark applies) rather than a thumbnail.
+    /// Large image (watermark applies) vs thumbnail.
     pub large: bool,
 }
 
-/// One generated text file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SiteFile {
     pub path: String,
     pub bytes: Vec<u8>,
 }
 
-/// A generated site: the text files, plus the images still to render.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Site {
     pub files: Vec<SiteFile>,
@@ -59,7 +49,6 @@ struct Entry {
     aspect: f32,
 }
 
-/// Generates the site for `photos` with `settings`.
 pub fn generate(settings: &GallerySettings, photos: &[GalleryPhoto]) -> Result<Site, String> {
     if photos.is_empty() {
         return Err("the web gallery has no photos: select or filter some photos first".into());
@@ -125,7 +114,7 @@ fn header(s: &GallerySettings, root: &str) -> String {
     h
 }
 
-/// `https://…` stays, a bare mail address gets `mailto:`, anything else (e.g. `javascript:`) is dropped.
+/// Allows http(s)/mailto; upgrades bare emails/domains; drops other schemes (e.g. `javascript:`).
 fn link_href(link: &str) -> Option<String> {
     let l = link.trim();
     let lower = l.to_ascii_lowercase();
@@ -481,12 +470,26 @@ mod tests {
         assert!(!file(&site, "index.html").contains("javascript:"));
     }
 
+    /// The footer's contact and link are text and an attribute: a quote or a tag in either cannot end
+    /// the attribute or start an element (review 9f4f M32).
+    #[test]
+    fn the_footer_escapes_the_contact_and_the_link() {
+        let mut s = GallerySettings::default();
+        s.site.contact = "Ann <b>\"quoted\"</b>".into();
+        s.site.link = "https://example.org/?a=1&b=\"><script>x</script>".into();
+        let site = generate(&s, &photos(1)).unwrap();
+        let index = file(&site, "index.html");
+        let footer = index.split("<footer class=\"site\">").nth(1).unwrap().split("</footer>").next().unwrap();
+        assert!(!footer.contains("<b>") && !footer.contains("<script>"), "{footer}");
+        assert!(footer.contains("&lt;b&gt;") && footer.contains("&quot;"), "{footer}");
+        assert!(footer.contains("&amp;b=1") || footer.contains("a=1&amp;b="), "{footer}");
+    }
+
     #[test]
     fn empty_and_oversized_galleries_are_errors() {
         assert!(generate(&GallerySettings::default(), &[]).is_err());
         let many = vec![GalleryPhoto::default(); MAX_PHOTOS + 1];
         assert!(generate(&GallerySettings::default(), &many).is_err());
-        // NaN aspect and no fields still produce alt text
         let site = generate(&GallerySettings::default(), &[GalleryPhoto { fields: BTreeMap::new(), aspect: f32::NAN }]).unwrap();
         assert!(file(&site, "index.html").contains("alt=\"Photo 1\""));
     }

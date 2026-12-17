@@ -53,7 +53,6 @@ pub enum Lookup {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Read {
     pub placed: Option<SourcePlacement>,
-    /// Bytes read from the file.
     pub read: u64,
     /// The file's length.
     pub total: u64,
@@ -86,16 +85,25 @@ fn header_is_loaded(buf: &[u8], loaded: &lcc_raw::sparse::Ranges) -> bool {
     matches!(tiff_structure(buf, loaded), Structure::Loaded(_) | Structure::NotTiff)
 }
 
-/// The placement of the raw at `path`, from its header only (see the module docs). Blocking: for a worker thread,
-/// or for the synchronous mode.
-pub fn read(path: &str) -> Option<Read> {
+/// A raw's header as the planner has it read ([`plan`]).
+struct Planned {
+    file: std::fs::File,
+    /// The file's length, zeros where nothing is loaded (pages nobody touches are never committed).
+    buf: Vec<u8>,
+    loaded: lcc_raw::sparse::Ranges,
+    total: u64,
+    /// Whether `buf` holds all a header probe reads.
+    ready: bool,
+}
+
+/// Load what the header planner ([`lcc_raw::sparse::header_plan`]) names of the raw at `path`.
+fn plan(path: &str) -> Option<Planned> {
     let mut file = std::fs::File::open(path).ok()?;
     let total = file.metadata().ok()?.len();
     let len = usize::try_from(total).ok()?;
     if total > crate::bounded_read::MAX_MEDIA_BYTES {
         return None;
     }
-    // the file's length, zeros where nothing is loaded (pages nobody touches are never committed)
     let mut buf = vec![0u8; len];
     let mut loaded = lcc_raw::sparse::Ranges::new();
     load(&mut file, &mut buf, &mut loaded, total, 0, PLAN_PREFIX)?;
@@ -111,12 +119,27 @@ pub fn read(path: &str) -> Option<Read> {
                 }
                 loaded.extend(spans);
             }
-            lcc_raw::sparse::HeaderPlan::Ready => {
-                return Some(Read { placed: crate::files::placement_of(&buf), read: loaded.total(), total });
-            }
-            // (the planner can't say: the prefixes below)
+            lcc_raw::sparse::HeaderPlan::Ready => return Some(Planned { file, buf, loaded, total, ready: true }),
+            // (the planner can't say: the caller's other ways)
             lcc_raw::sparse::HeaderPlan::Whole(_) => break,
         }
+    }
+    Some(Planned { file, buf, loaded, total, ready: false })
+}
+
+/// What the header of the raw at `path` says, without reading its samples; `None` when the planner cannot name what to
+/// read (then nothing more is). Blocking, as [`read`] is.
+pub(crate) fn header_info(path: &str) -> Option<lcc_raw::RawInfo> {
+    let planned = plan(path).filter(|p| p.ready)?;
+    lcc_raw::probe_info(&planned.buf).ok()
+}
+
+/// The placement of the raw at `path`, from its header only (see the module docs). Blocking: for a worker thread,
+/// or for the synchronous mode.
+pub fn read(path: &str) -> Option<Read> {
+    let Planned { mut file, mut buf, mut loaded, total, ready } = plan(path)?;
+    if ready {
+        return Some(Read { placed: crate::files::placement_of(&buf), read: loaded.total(), total });
     }
     for prefix in PREFIXES {
         load(&mut file, &mut buf, &mut loaded, total, 0, prefix)?;

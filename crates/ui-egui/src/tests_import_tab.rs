@@ -1,5 +1,5 @@
-//! The Import tab (OneSlips LR-IMP-WINDOW), the default with Settings ▸ Import ▸ Import as a tab,
-//! and the import review when that is off: both paths, in the Classic, Compact and Modern layouts.
+//! The Import tab (OneSlips LR-IMP-WINDOW), with Settings ▸ Import ▸ Cull before import on,
+//! and the import review when that is off (the default): both paths, in the Classic, Compact and Modern layouts.
 
 use std::time::Duration;
 
@@ -13,9 +13,15 @@ use crate::state::{Dialog, ViewMode};
 const T: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(120);
 
+/// An app with Settings ▸ Import ▸ Cull before import on: Import is a tab.
 fn app(size: [f32; 2], layout: &str) -> Headless {
+    app_with(size, layout, true)
+}
+
+fn app_with(size: [f32; 2], layout: &str, cull_before_import: bool) -> Headless {
     let services = crate::Services { png: None, ..Default::default() };
     let mut app = LccApp::new(lcc_engine::Session::new(), services);
+    app.ui.settings.import_as_tab = cull_before_import;
     app.ui.view = ViewMode::PhotoGrid;
     match layout {
         "compact" => app.ui.settings.compact_layout = true,
@@ -59,9 +65,8 @@ fn has_widget(h: &mut Headless, name: &str) -> bool {
 }
 
 #[test]
-fn import_is_a_tab_by_default_and_browsing_shows_it() {
+fn import_is_a_tab_with_cull_before_import_on_and_browsing_shows_it() {
     let mut h = app([1400.0, 900.0], "classic");
-    assert!(h.app.ui.settings.import_as_tab, "the default");
     h.settle(SETTLE);
     assert!(has_widget(&mut h, "module:import"), "Import is in the module bar with Library, Develop…");
     exec(&mut h, "dialog.import", json!({}));
@@ -331,7 +336,7 @@ fn the_tab_imports_with_a_preset_stack_in_the_order_shown() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The import review (Import as a tab off) shows the same stack, starts with the one used last,
+/// The import review (Cull before import off) shows the same stack, starts with the one used last,
 /// imports with it in order and keeps what it ran with for the next import.
 #[test]
 fn the_review_imports_with_the_preset_stack_used_last_and_keeps_it() {
@@ -1091,4 +1096,63 @@ fn the_import_columns_in_a_narrow_window_leave_the_photos_their_minimum() {
     let (l, r) = (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
     assert!(r.left() - l.right() >= crate::state::MIN_PHOTO_WIDTH - 1.0, "the photos are {} wide ({l:?} {r:?})", r.left() - l.right());
     assert!(l.width() >= crate::state::LEFT_WIDTH.min - 0.5 && r.width() >= crate::state::RIGHT_WIDTH.min - 0.5, "{l:?} {r:?}");
+}
+
+#[test]
+fn import_opens_the_review_and_shows_no_tab_by_default() {
+    for layout in ["classic", "compact", "modern"] {
+        // a fresh app, with the setting left as it comes
+        let services = crate::Services { png: None, ..Default::default() };
+        let mut fresh = LccApp::new(lcc_engine::Session::new(), services);
+        fresh.ui.view = ViewMode::PhotoGrid;
+        assert!(!fresh.ui.settings.import_as_tab, "Cull before import starts off ({layout})");
+        let mut h = app_with([1400.0, 900.0], layout, fresh.ui.settings.import_as_tab);
+        h.settle(SETTLE);
+        assert!(!has_widget(&mut h, "module:import"), "no Import tab ({layout})");
+        exec(&mut h, "dialog.import", json!({}));
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::Import { .. })), "Import… opens the review ({layout})");
+        assert_eq!(h.app.ui.tab, Tab::Library, "{layout}");
+        assert!(!has_widget(&mut h, "panel:importTab"), "no Browse tab ({layout})");
+    }
+}
+
+#[test]
+fn a_saved_cull_before_import_choice_is_kept_and_a_missing_one_is_off() {
+    use crate::state::AppSettings;
+    let load = |j: Value| -> AppSettings { serde_json::from_value(j).unwrap() };
+    assert!(load(json!({"importAsTab": true})).import_as_tab, "on stays on");
+    assert!(!load(json!({"importAsTab": false})).import_as_tab, "off stays off");
+    assert!(!load(json!({})).import_as_tab, "a file saved before the setting existed takes the new default");
+    assert!(!AppSettings::default().import_as_tab, "a fresh file starts off");
+    let saved = serde_json::to_value(AppSettings { import_as_tab: true, ..Default::default() }).unwrap();
+    assert!(load(saved).import_as_tab, "a saved on survives a round trip");
+}
+
+#[test]
+fn settings_import_starts_with_how_an_import_begins() {
+    let mut h = app_with([1400.0, 1000.0], "classic", false);
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "import".into() });
+    h.settle(SETTLE);
+    for _ in 0..3 {
+        h.step();
+    }
+    // each section by a widget it holds, in the order the page is meant to read
+    let order = [
+        "check:settings.importAsTab",
+        "check:settings.importOnCard",
+        "check:settings.importDropped",
+        "section:autoImport",
+        "check:settings.folderPoll",
+        "combo:settingsRawPreset",
+        "combo:settingsCameraDefaultGlobal",
+        "combo:settingsOtherPreset",
+        "field:settings.copyright",
+        "check:settings.autoWriteXmp",
+    ];
+    let mut last = f32::MIN;
+    for id in order {
+        let r = h.app.widgets.iter().find(|(n, _)| n == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} is on the page"));
+        assert!(r.min.y > last, "{id} comes after the section before it (y {} vs {last})", r.min.y);
+        last = r.min.y;
+    }
 }

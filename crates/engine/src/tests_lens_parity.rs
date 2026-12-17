@@ -48,7 +48,7 @@ fn the_vignette_gain_is_the_same_through_the_raw_applier_and_the_pipeline() {
     let mut compared = 0;
     for (size, crop) in cases() {
         for centre in CENTRES {
-            let op = Opcode::FixVignetteRadial { k, center: centre };
+            let op = Opcode::FixVignetteRadial { k, center: centre, header: Default::default() };
             let raw = raw_with(size, std::slice::from_ref(&op), crop);
             let (aw, ah) = (raw.active_area.width, raw.active_area.height);
             let c = raw.crop.clipped(aw, ah);
@@ -75,7 +75,7 @@ fn the_vignette_gain_is_the_same_through_the_raw_applier_and_the_pipeline() {
 fn the_pipelines_vignette_centre_and_radius_are_the_optical_frames() {
     for (size, crop) in cases() {
         for centre in CENTRES {
-            let raw = raw_with(size, &[Opcode::FixVignetteRadial { k: [0.1; 5], center: centre }], crop);
+            let raw = raw_with(size, &[Opcode::FixVignetteRadial { k: [0.1; 5], center: centre, header: Default::default() }], crop);
             let (aw, ah) = (raw.active_area.width, raw.active_area.height);
             let c = raw.crop.clipped(aw, ah);
             let v = embedded_lens(&raw).and_then(|l| l.vignette).unwrap();
@@ -100,8 +100,8 @@ fn wr2_set(kr: &[f64], kt: [f64; 2], radii: [f64; 2]) -> [f64; WR2_LEN] {
 /// plane; `WarpRectilinear2` forward and reciprocal, whole and clamped valid radii, with tangential terms; and chains
 /// of both kinds in both orders (each opcode warps what the one before made).
 fn warp_lists(centre: [f64; 2]) -> Vec<Vec<Opcode>> {
-    let wr = |planes: Vec<[f64; 6]>| Opcode::WarpRectilinear { planes, center: centre };
-    let wr2 = |planes: Vec<[f64; WR2_LEN]>, reciprocal| Opcode::WarpRectilinear2 { planes, center: centre, reciprocal, optional: false };
+    let wr = |planes: Vec<[f64; 6]>| Opcode::WarpRectilinear { planes, center: centre, header: Default::default() };
+    let wr2 = |planes: Vec<[f64; WR2_LEN]>, reciprocal| Opcode::WarpRectilinear2 { planes, center: centre, reciprocal, header: Default::default() };
     let three = vec![
         [0.97, 0.05, -0.012, 0.002, 0.001, -0.0005],
         [0.98, 0.04, -0.010, 0.001, 0.0008, -0.0004],
@@ -125,7 +125,7 @@ fn warp_lists(centre: [f64; 2]) -> Vec<Vec<Opcode>> {
 /// crate's own warp functions, the opcodes of `list` applied in list order (so the last one maps the output first).
 fn raw_source(list: &[Opcode], active: (usize, usize), ch: usize, (x, y): (f64, f64)) -> (f64, f64) {
     list.iter().rev().fold((x, y), |(x, y), op| match op {
-        Opcode::WarpRectilinear { planes, center } => {
+        Opcode::WarpRectilinear { planes, center, .. } => {
             rectilinear_source(&OpticalFrame::new(active.0, active.1, *center), &planes[ch.min(planes.len() - 1)], x, y)
         }
         Opcode::WarpRectilinear2 { planes, center, reciprocal, .. } => {
@@ -233,10 +233,10 @@ fn apply_list3_samples_where_the_pipeline_samples() {
 
 /// A distortion strong enough that a gain read before or after the warp differs visibly, and a vignette to go with it.
 fn strong_warp(centre: [f64; 2]) -> Opcode {
-    Opcode::WarpRectilinear { planes: vec![[0.93, 0.12, -0.03, 0.01, 0.0, 0.0]], center: centre }
+    Opcode::WarpRectilinear { planes: vec![[0.93, 0.12, -0.03, 0.01, 0.0, 0.0]], center: centre, header: Default::default() }
 }
 fn strong_vignette(centre: [f64; 2]) -> Opcode {
-    Opcode::FixVignetteRadial { k: [0.5, -0.1, 0.0, 0.0, 0.0], center: centre }
+    Opcode::FixVignetteRadial { k: [0.5, -0.1, 0.0, 0.0, 0.0], center: centre, header: Default::default() }
 }
 
 /// What a flat image of ones becomes under `list` through `apply_list3`, and the pipeline's own value for the same
@@ -356,7 +356,7 @@ fn a_degenerate_wr2_set_is_evaluated_the_same_in_both_consumers() {
     let (size, crop) = ((480, 320), Rect::new(10, 6, 452, 304));
     for (name, set, reciprocal, stays) in cases {
         for centre in [[0.5, 0.5], [0.48, 0.53], [0.2, 0.8]] {
-            let list = [Opcode::WarpRectilinear2 { planes: vec![set], center: centre, reciprocal, optional: false }];
+            let list = [Opcode::WarpRectilinear2 { planes: vec![set], center: centre, reciprocal, header: Default::default() }];
             let raw = raw_with(size, &list, crop);
             let active = (raw.active_area.width, raw.active_area.height);
             let c = raw.crop.clipped(active.0, active.1);
@@ -389,8 +389,8 @@ fn a_degenerate_wr2_set_is_evaluated_the_same_in_both_consumers() {
 #[test]
 fn the_pipeline_keeps_the_first_of_each_kind_and_the_first_stages_of_a_chain() {
     let (size, crop) = ((480, 320), Rect::new(0, 0, 480, 320));
-    let wr = |k0: f64| Opcode::WarpRectilinear { planes: vec![[k0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
-    let vig = |k0: f64| Opcode::FixVignetteRadial { k: [k0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] };
+    let wr = |k0: f64| Opcode::WarpRectilinear { planes: vec![[k0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
+    let vig = |k0: f64| Opcode::FixVignetteRadial { k: [k0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() };
     let lens = embedded_lens(&raw_with(size, &[wr(0.9), vig(0.2), wr(0.8), vig(0.3)], crop)).unwrap();
     assert_eq!(lens.warp.map(|w| w.planes[0][0]), Some(0.9));
     assert_eq!(lens.vignette.map(|v| v.k[0]), Some(0.2));
@@ -398,7 +398,7 @@ fn the_pipeline_keeps_the_first_of_each_kind_and_the_first_stages_of_a_chain() {
     let wr2 = |k0: f64| {
         let mut set = [0.0; WR2_LEN];
         (set[0], set[18]) = (k0, 1.0);
-        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.5, 0.5], reciprocal: false, optional: false }
+        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.5, 0.5], reciprocal: false, header: Default::default() }
     };
     let list: Vec<Opcode> = [1.01, 1.02, 1.03, 1.04, 1.05].map(wr2).to_vec();
     let lens = embedded_lens(&raw_with(size, &list, crop)).unwrap();

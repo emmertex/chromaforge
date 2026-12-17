@@ -1,27 +1,62 @@
-//! The AHD demosaic of a Bayer raw on the GPU (`wgsl/demosaic.wgsl`; issue #1377 step 3). The CPU's
-//! (`lcc_raw::demosaic`, AHD) is the reference: the kernels are a pass-for-pass port of it, on strips of the mosaic
-//! padded by mirror reflection as the CPU pads its tiles, so a pixel differs from the CPU's only by the rounding of
-//! the device's arithmetic (and, where that rounding tips a homogeneity count, by which of the two candidates, both
-//! good, it takes).
-//!
-//! Strips keep each buffer under the device's limit and the device memory used at a few hundred MB for any size of
-//! sensor. Any failure (no device, out of memory, a device error, a panic in wgpu) is `None`: the caller demosaics on
-//! the CPU. A device error also stops renders on the device, as a render's would.
+//! GPU AHD Bayer demosaic (`wgsl/demosaic.wgsl`, #1377 step 3): pass-for-pass port of `lcc_raw::demosaic`
+//! over mirror-padded strips to bound device buffer sizes. Each demosaic takes whichever graphics card has fewer
+//! running. Any failure returns `None` for CPU fallback.
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use lcc_raster::Rgb32f;
 
 use crate::ctx::{self, FailKind, Gpu};
 
-/// Rows of the padding on each side of a strip: as deep as AHD reads (`lcc_raw::demosaic::AHD_MARGIN`; a test checks).
+/// Strip padding rows (`lcc_raw::demosaic::AHD_MARGIN`).
 const MARGIN: usize = 6;
-/// The most rows of output a strip has: about 100 MB of device buffers at 8256 columns (45 MP).
+/// Max output rows per strip (~100 MB device buffers at 8256 cols).
 const MAX_ROWS: usize = 512;
-/// The smallest strip worth a dispatch (narrower devices than this give up).
 const MIN_ROWS: usize = 16;
+/// Demosaics running on one card at once: their buffers come on top of the renders' device memory.
+const PER_CARD: usize = 2;
+/// How long to wait for a card before leaving the photo to the CPU.
+const PATIENCE: Duration = Duration::from_secs(30);
 
-/// `x` reflected into `0..n` as `lcc_raw::demosaic::reflect` does (keeps Bayer parity).
+/// Demosaics running on the editing card and on the second card.
+static RUNNING: Mutex<[usize; 2]> = Mutex::new([0; 2]);
+static FREED: Condvar = Condvar::new();
+
+/// A place on a card, given back on drop.
+struct Seat(usize);
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = running.get_mut(self.0) {
+            *n = n.saturating_sub(1);
+        }
+        drop(running);
+        FREED.notify_all();
+    }
+}
+
+/// The card for one demosaic: the less busy of the two, the second one on a tie (the editing card draws the window).
+fn take_seat() -> Option<(Arc<Gpu>, Seat)> {
+    let cards = [(1, crate::helper::current()), (0, crate::device())];
+    let started = Instant::now();
+    let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let (i, gpu) = cards.iter().filter_map(|(i, g)| g.as_ref().map(|g| (*i, g))).min_by_key(|(i, _)| running.get(*i).copied())?;
+        let n = running.get_mut(i)?;
+        if *n < PER_CARD {
+            *n += 1;
+            return Some((gpu.clone(), Seat(i)));
+        }
+        if crate::shutting_down() || started.elapsed() > PATIENCE {
+            return None;
+        }
+        running = FREED.wait_timeout(running, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
+    }
+}
+
+/// Mirror-reflect `i` into `0..n` (preserves Bayer parity).
 fn reflect(i: isize, n: usize) -> usize {
     if i >= 0 && (i as usize) < n {
         return i as usize;
@@ -38,14 +73,12 @@ fn reflect(i: isize, n: usize) -> usize {
     i as usize
 }
 
-/// AHD of the `w × h` Bayer mosaic `data` (one sample a pixel, normalised), whose colour at `(x, y)` is
-/// `pattern[(y & 1) * 2 + (x & 1)]` (0 red, 1 green, 2 blue), on the renderer's GPU. `None`: no GPU, turned off, a
-/// mosaic this does not do (smaller than 4 × 4, a pattern that is not Bayer), or the device failed.
+/// GPU AHD demosaic of `w × h` Bayer `data` (`pattern[(y & 1) * 2 + (x & 1)]` in `0..=2` = R/G/B).
+/// Returns `None` if unavailable, disabled, < 4×4, non-Bayer, or on device failure.
 pub fn ahd(w: usize, h: usize, data: &[f32], pattern: [u8; 4]) -> Option<Rgb32f> {
     ahd_in_strips(w, h, data, pattern, MAX_ROWS)
 }
 
-/// [`ahd`] in strips of at most `max_rows` rows.
 fn ahd_in_strips(w: usize, h: usize, data: &[f32], pattern: [u8; 4], max_rows: usize) -> Option<Rgb32f> {
     if w < 4 || h < 4 || data.len() != w.checked_mul(h)? || pattern.iter().any(|&c| c > 2) {
         return None;
@@ -53,7 +86,7 @@ fn ahd_in_strips(w: usize, h: usize, data: &[f32], pattern: [u8; 4], max_rows: u
     if !crate::allowed() || crate::gate::cpu_only() {
         return None;
     }
-    let gpu = crate::device()?;
+    let (gpu, _seat) = take_seat()?;
     let _work = crate::exit::enter()?;
     let _ = ctx::take_failure();
     let result = {
@@ -78,10 +111,9 @@ fn ahd_in_strips(w: usize, h: usize, data: &[f32], pattern: [u8; 4], max_rows: u
     }
 }
 
-/// Output rows a strip of `bw` padded columns can have on `gpu`, or `None` when not even [`MIN_ROWS`] fit.
 fn strip_rows(gpu: &Gpu, bw: usize, h: usize, max_rows: usize) -> Option<usize> {
     let limit = gpu.limit() as usize / 4;
-    // the largest buffer is the Lab: 6 values a padded pixel
+    // Lab buffer is largest: 6 floats per padded pixel.
     let rows = (limit / 6 / bw.max(1)).saturating_sub(2 * MARGIN).min(max_rows.max(1)).min(h);
     (rows >= MIN_ROWS.min(h).min(max_rows.max(1))).then_some(rows)
 }
@@ -105,8 +137,7 @@ fn run(gpu: &Arc<Gpu>, w: usize, h: usize, data: &[f32], pattern: [u8; 4], max_r
             padded.extend_from_slice(row);
             padded.extend((0..MARGIN).map(|k| row.get(reflect((w + k) as isize, w)).copied().unwrap_or(0.0)));
         }
-        // the padded strip's colour at (bx, by) is the image's at (bx - MARGIN, y0 + by - MARGIN): the same parity
-        // in x (MARGIN is even), shifted by y0's in y
+        // Padded strip (bx, by) maps to (bx - MARGIN, y0 + by - MARGIN); MARGIN is even so x parity is preserved.
         let mut pat = 0u32;
         for py in 0..2 {
             for px in 0..2 {
@@ -204,6 +235,8 @@ mod tests {
     /// The numeric literals of `fn name(` in the WGSL source, in order, as written (`6u`, `1.0e30`): identifiers and
     /// type names with digits in them (`vec3`, `f32`, `y3`) are not literals.
     fn literals(src: &str, name: &str) -> Vec<String> {
+        // (a Windows checkout may carry CRLF line ends in the WGSL files)
+        let src = src.replace("\r\n", "\n");
         let start = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no fn {name} in the kernels"));
         let body = &src[start..];
         let body = &body[..body.find("\n}\n").unwrap_or_else(|| panic!("fn {name} does not end"))];

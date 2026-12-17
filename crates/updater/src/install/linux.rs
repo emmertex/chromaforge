@@ -1,24 +1,3 @@
-//! Replacing a running AppImage: the swap script, the private folder it is written to, and the
-//! clean-up on the next start.
-//!
-//! The app does not swap its own file while it runs: it starts a small POSIX `sh` script and quits.
-//! The script waits for this process to exit (`kill -0 <pid>`, up to [`WAIT_FOR_EXIT`]), keeps the
-//! running file as `<file>.old` (a hard link, else a copy), then renames the staged
-//! `<file>.new-<pid>` over the running path in one atomic rename and starts it. The running path
-//! names a whole AppImage at every moment, even if the script is stopped half way. If the app is
-//! still running when the wait ends, or a step fails, the original file stays, the staged file is
-//! deleted, nothing is started, and the reason is written to [`super::FAILURE_NOTE`] in the download
-//! folder for the next start to log.
-//!
-//! The script lives in a fresh folder only this user can open (mode 0700, under
-//! `$XDG_RUNTIME_DIR`, else the download folder), created with `mkdir` and `O_EXCL` so a file or
-//! symbolic link planted under that name is an error rather than followed. It deletes itself and its
-//! folder when it finishes.
-//!
-//! Everything here is `cfg(unix)`, not Linux only, so the script is tested by running it on any
-//! Unix; only Linux installs AppImages with it.
-
-// Only Linux replaces AppImages; elsewhere these are reached from the tests alone.
 #![cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 
 use std::ffi::OsString;
@@ -33,39 +12,26 @@ use std::time::Duration;
 
 use crate::error::UpdateError;
 
-/// How long the script waits for the app to quit before it gives up on the update.
 pub(super) const WAIT_FOR_EXIT: Duration = Duration::from_secs(30);
 
-/// The script's name inside its private folder.
 const SCRIPT_NAME: &str = "swap.sh";
 
-/// `'…'` for a POSIX shell: an embedded `'` is closed, escaped and reopened.
 pub(super) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// What one swap moves, where it reports, and whom it waits for.
 pub(super) struct Swap<'a> {
-    /// The AppImage the app runs from (`$APPIMAGE`).
     pub running: &'a Path,
-    /// The new version, already beside it and runnable.
     pub staged: &'a Path,
-    /// Where the running file is kept once replaced.
     pub old: &'a Path,
-    /// Where a failure is written ([`super::FAILURE_NOTE`]).
     pub note: &'a Path,
-    /// The script's private folder, deleted with the script when it finishes.
     pub folder: &'a Path,
-    /// The process to wait for (this app).
     pub pid: u32,
-    /// How long to wait for it ([`WAIT_FOR_EXIT`]).
     pub wait: Duration,
 }
 
-/// The swap script for `swap`: POSIX `sh`, every path quoted as one argument.
 pub(super) fn swap_script(swap: &Swap) -> String {
     let q = |p: &Path| sh_quote(&p.to_string_lossy());
-    // polled every 0.1 s; at least one poll, so a zero wait still checks once
     let tenths = swap.wait.as_millis().div_ceil(100).max(1);
     let secs = swap.wait.as_secs_f64();
     format!(
@@ -120,14 +86,10 @@ pub(super) fn swap_script(swap: &Swap) -> String {
     )
 }
 
-/// Where the script's folder goes: `$XDG_RUNTIME_DIR` (per user, 0700 by spec) when it is set to
-/// an existing absolute folder, else `fallback` (the download folder in the user's cache).
 pub(super) fn script_base(runtime_dir: Option<OsString>, fallback: &Path) -> PathBuf {
     runtime_dir.map(PathBuf::from).filter(|p| p.is_absolute() && p.is_dir()).unwrap_or_else(|| fallback.to_path_buf())
 }
 
-/// Create a fresh folder under `base` that only this user can open. The name is new each time;
-/// one that is already taken (by a file, a folder or a symbolic link) is skipped, never followed.
 pub(super) fn private_folder(base: &Path) -> io::Result<PathBuf> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
@@ -145,13 +107,10 @@ pub(super) fn private_folder(base: &Path) -> io::Result<PathBuf> {
     Err(last)
 }
 
-/// `mkdir path` with mode 0700: fails on anything already there, a symbolic link included.
 pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
 }
 
-/// Write `body` as the folder's script, mode 0700, with `O_EXCL`: a file or symbolic link already
-/// there is an error, never written through.
 pub(super) fn write_script(folder: &Path, body: &str) -> io::Result<PathBuf> {
     let path = folder.join(SCRIPT_NAME);
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path)?;
@@ -160,16 +119,12 @@ pub(super) fn write_script(folder: &Path, body: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Write the swap script into a new private folder under `base` and start it. Any failure deletes
-/// the folder and the staged file, so nothing is left half done.
 pub(super) fn start(base: &Path, swap_for: impl FnOnce(&Path) -> String, staged: &Path) -> Result<PathBuf, UpdateError> {
     let started = (|| {
         let folder = private_folder(base).map_err(|e| UpdateError::Install(format!("could not make a private folder in {}: {e}", base.display())))?;
         let run = || -> Result<PathBuf, UpdateError> {
             let script = write_script(&folder, &swap_for(&folder))
                 .map_err(|e| UpdateError::Install(format!("could not write the replacement script in {}: {e}", folder.display())))?;
-            // its own process group, so a signal meant for the app (Ctrl-C in its terminal) does
-            // not stop the swap half way
             Command::new("/bin/sh")
                 .arg(&script)
                 .stdin(Stdio::null())
@@ -189,9 +144,6 @@ pub(super) fn start(base: &Path, swap_for: impl FnOnce(&Path) -> String, staged:
     })
 }
 
-/// On the start after an update: delete `<file>.old` beside the AppImage that `appimage` (the
-/// `$APPIMAGE` value) names. Only that one regular file goes; without `$APPIMAGE`, or when it does
-/// not name an existing file, nothing is touched. Returns the deleted path.
 pub(super) fn remove_previous(appimage: Option<OsString>) -> io::Result<Option<PathBuf>> {
     let Some(var) = appimage.filter(|v| !v.is_empty()) else {
         return Ok(None);
@@ -208,7 +160,6 @@ pub(super) fn remove_previous(appimage: Option<OsString>) -> io::Result<Option<P
     old_name.push(".old");
     let old = running.with_file_name(old_name);
     match fs::symlink_metadata(&old) {
-        // a folder or a link under that name is not ours
         Ok(m) if m.file_type().is_file() => fs::remove_file(&old).map(|()| Some(old)),
         Ok(_) => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -224,8 +175,6 @@ mod tests {
     use std::process::Child;
     use std::time::Instant;
 
-    /// A fresh folder for one test, with a space and a quote in its name (AC-6), deleted when
-    /// the test ends, failed or not.
     struct Scratch(PathBuf);
 
     impl std::ops::Deref for Scratch {
@@ -248,7 +197,6 @@ mod tests {
         Scratch(d)
     }
 
-    /// A stand-in AppImage: a script that writes `who` to `marker` when started.
     fn stand_in(path: &Path, who: &str, marker: &Path) {
         fs::write(path, format!("#!/bin/sh\nprintf '%s' {} > {}\n", sh_quote(who), sh_quote(&marker.to_string_lossy()))).expect("stand-in");
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -290,13 +238,10 @@ mod tests {
         Setup { dir, running, staged, old, note, marker }
     }
 
-    /// Write the script for `s` in a private folder and run it with `/bin/sh`.
     fn run_swap(s: &Setup, pid: u32, wait: Duration) -> (Child, PathBuf) {
         run_swap_with(s, pid, wait, None)
     }
 
-    /// [`run_swap`], with the folder `shims` searched first for the script's tools, and in a
-    /// process group of its own (so a test can stop it and its tools together).
     fn run_swap_with(s: &Setup, pid: u32, wait: Duration, shims: Option<&Path>) -> (Child, PathBuf) {
         let folder = private_folder(&s.dir).expect("private folder");
         let body = swap_script(&Swap { running: &s.running, staged: &s.staged, old: &s.old, note: &s.note, folder: &folder, pid, wait });
@@ -312,8 +257,6 @@ mod tests {
         (cmd.spawn().expect("run the script"), folder)
     }
 
-    /// Put a `tool` in `dir/shims` (made if needed) that runs `before` (sh), then the real tool,
-    /// found on this PATH now (no fixed `/bin` path: NixOS and the Nix sandbox have none).
     fn shim(dir: &Path, tool: &str, before: &str) -> PathBuf {
         let shims = dir.join("shims");
         fs::create_dir_all(&shims).expect("shims");
@@ -326,17 +269,14 @@ mod tests {
         shims
     }
 
-    /// A shim `mv` that runs `on_new` (sh) when an argument is a staged `.new-*` file.
     fn mv_shim(dir: &Path, on_new: &str) -> PathBuf {
         shim(dir, "mv", &format!("for a in \"$@\"; do case \"$a\" in *.new-*) {on_new} ;; esac; done"))
     }
 
-    /// A shim `ln` that always fails, as on a file system without hard links.
     fn ln_fails(dir: &Path) -> PathBuf {
         shim(dir, "ln", "exit 1")
     }
 
-    /// The pid of a process that has already exited (and been reaped).
     fn gone_app() -> u32 {
         let mut gone = Command::new("true").spawn().expect("stand-in app");
         let _ = gone.wait();
@@ -363,7 +303,6 @@ mod tests {
         assert!(s.staged.exists() && !s.old.exists(), "nothing is moved while the app runs");
         assert!(!s.marker.exists(), "nothing is started while the app runs");
         assert!(matches!(script.try_wait(), Ok(None)), "the script is still waiting");
-        // the app quits (and is reaped, as its parent would)
         let _ = app.kill();
         let _ = app.wait();
         assert!(finished(&mut script, Duration::from_secs(10)), "the script finishes once the app has quit");
@@ -381,7 +320,6 @@ mod tests {
         let mut app = Command::new("sleep").arg("30").spawn().expect("stand-in app");
         let (mut script, folder) = run_swap(&s, app.id(), Duration::from_millis(300));
         assert!(finished(&mut script, Duration::from_secs(10)), "the script gives up after its wait");
-        // the script's last step is deleting itself and its folder
         assert!(wait_until(Duration::from_secs(10), || !folder.exists()), "the script cleans up after itself");
         assert!(content(&s.running).contains("'old'"), "the original file is untouched");
         assert!(!s.old.exists(), "the original was not moved aside");
@@ -396,13 +334,11 @@ mod tests {
     #[test]
     fn a_failed_swap_puts_the_original_back_and_starts_nothing() {
         let s = setup("failed");
-        // the app has already quit; the staged file disappears before the swap
         let mut gone = Command::new("true").spawn().expect("stand-in app");
         let _ = gone.wait();
         fs::remove_file(&s.staged).expect("remove staged");
         let (mut script, folder) = run_swap(&s, gone.id(), Duration::from_secs(5));
         assert!(finished(&mut script, Duration::from_secs(10)), "the script finishes");
-        // the script's last step is deleting itself and its folder
         assert!(wait_until(Duration::from_secs(10), || !folder.exists()), "the script cleans up after itself");
         assert!(content(&s.running).contains("'old'"), "the original file is in place");
         assert!(!s.old.exists() && !s.staged.exists(), "no .old or .new file is left behind");
@@ -417,7 +353,6 @@ mod tests {
         let shims = mv_shim(&s.dir, "exit 1");
         let (mut script, folder) = run_swap_with(&s, gone_app(), Duration::from_secs(5), Some(&shims));
         assert!(finished(&mut script, Duration::from_secs(10)), "the script finishes");
-        // the script's last step is deleting itself and its folder
         assert!(wait_until(Duration::from_secs(10), || !folder.exists()), "the script cleans up after itself");
         assert!(content(&s.running).contains("'old'"), "the original file is untouched at its path");
         assert!(!s.staged.exists(), "no .new file is left behind");
@@ -430,11 +365,9 @@ mod tests {
     fn a_swap_stopped_half_way_still_leaves_a_runnable_file() {
         let s = setup("stopped");
         let reached = s.dir.join("reached");
-        // the rename of the new version hangs: the script is stopped there
         let shims = mv_shim(&s.dir, &format!(": > {}; sleep 30", sh_quote(&reached.to_string_lossy())));
         let (mut script, _folder) = run_swap_with(&s, gone_app(), Duration::from_secs(5), Some(&shims));
         assert!(wait_until(Duration::from_secs(10), || reached.exists()), "the script reaches the final rename");
-        // stop the script and its tools at that point
         let killed = Command::new("kill").args(["-s", "KILL", "--"]).arg(format!("-{}", script.id())).status().expect("kill");
         assert!(killed.success(), "the script's process group is stopped");
         assert!(finished(&mut script, Duration::from_secs(10)), "the script is stopped");
@@ -442,13 +375,10 @@ mod tests {
         assert!(content(&s.old).contains("'old'"), "and a copy is kept as .old");
     }
 
-    /// Run a whole swap for an app that has quit, with `ln` failing when `no_links` (so the copy
-    /// fallback runs).
     fn swap_after_quit(s: &Setup, no_links: bool) {
         let shims = no_links.then(|| ln_fails(&s.dir));
         let (mut script, folder) = run_swap_with(s, gone_app(), Duration::from_secs(5), shims.as_deref());
         assert!(finished(&mut script, Duration::from_secs(10)), "the script finishes");
-        // the script's last step is deleting itself and its folder
         assert!(wait_until(Duration::from_secs(10), || !folder.exists()), "the script cleans up after itself");
         assert!(!folder.exists(), "the script deletes itself and its folder");
     }
@@ -476,7 +406,6 @@ mod tests {
                 assert!(meta.file_type().is_file() && content(&s.old).contains("'old'"), "the previous version is kept as a plain .old {case}");
                 assert!(wait_until(Duration::from_secs(5), || content(&s.marker) == "new"), "the update went ahead {case}");
             }
-            // a link to nothing, and a named pipe, are removed like any file
             for kind in ["dangling link", "fifo"] {
                 let s = setup(&format!("old {kind} {no_links}"));
                 if kind == "fifo" {
@@ -493,7 +422,6 @@ mod tests {
         }
     }
 
-    /// Makes a folder writable again when dropped, so the scratch folder can be deleted.
     struct RestoreWritable(PathBuf);
 
     impl Drop for RestoreWritable {
@@ -505,7 +433,6 @@ mod tests {
     #[test]
     fn an_old_file_that_cannot_be_removed_stops_the_update_safely() {
         let mut s = setup("old locked");
-        // the AppImage in a folder of its own, made read-only; the note stays writable
         let app = s.dir.join("app");
         fs::create_dir(&app).expect("app dir");
         s.running = app.join("App Image's.AppImage");
@@ -517,7 +444,6 @@ mod tests {
         fs::set_permissions(&app, fs::Permissions::from_mode(0o555)).expect("read-only");
         let _restore = RestoreWritable(app.clone());
         if fs::write(app.join("probe"), "").is_ok() {
-            // running as root: permissions don't stop anything, so there is nothing to test
             return;
         }
         swap_after_quit(&s, false);
@@ -545,7 +471,6 @@ mod tests {
     #[test]
     fn a_script_that_cannot_be_written_deletes_the_staged_file() {
         let s = setup("unwritable");
-        // the base is a file: no folder can be made in it
         let base = s.dir.join("not a folder");
         fs::write(&base, "x").expect("file");
         let err = start(&base, |_| String::from("exit 0\n"), &s.staged).expect_err("refused");
@@ -559,7 +484,6 @@ mod tests {
         let dir = scratch("links");
         let victim = dir.join("victim");
         fs::write(&victim, "precious").expect("victim");
-        // the name the script used to have in a shared temp folder
         let predictable = dir.join(format!("{}-update-{}.sh", lcc_brand::BINARY, std::process::id()));
         symlink(&victim, &predictable).expect("plant at the old name");
 
@@ -571,7 +495,6 @@ mod tests {
         assert_eq!(mode(&folder) & 0o077, 0, "only the user can open the folder");
         assert_eq!(mode(&script) & 0o077, 0, "only the user can read the script");
 
-        // a link planted at the script's own name is an error, not followed
         let other = private_folder(&dir).expect("second folder");
         assert_ne!(other, folder, "every folder is new");
         symlink(&victim, other.join(SCRIPT_NAME)).expect("plant at the new name");
@@ -579,7 +502,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
         assert_eq!(content(&victim), "precious");
 
-        // and a link planted at a folder's name is not used as the folder
         let elsewhere = dir.join("elsewhere");
         fs::create_dir(&elsewhere).expect("dir");
         let planted = dir.join("planted");
@@ -617,7 +539,6 @@ mod tests {
         assert!(!old.exists());
         assert!(running.exists() && other_old.exists() && staged.exists(), "nothing else in the folder is touched");
         assert_eq!(remove_previous(Some(running.clone().into_os_string())).expect("ok"), None, "nothing left to delete");
-        // a folder or a link under the .old name is not ours to delete
         fs::create_dir(&old).expect("dir");
         assert_eq!(remove_previous(Some(running.clone().into_os_string())).expect("ok"), None);
         assert!(old.is_dir());

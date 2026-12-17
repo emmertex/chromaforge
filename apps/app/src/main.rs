@@ -33,6 +33,7 @@ mod control_server;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod dialog_filter;
+mod displays;
 mod editors;
 mod hdr_display;
 mod hdr_probe;
@@ -166,6 +167,14 @@ impl eframe::App for App {
             stopped_while_running(&window_gpu::lost_text(which), log_file.as_deref());
             std::process::exit(1);
         }
+        // window device ran out of memory/was lost and replaced: what the app put on the old one (GPU-direct renders) is
+        // redrawn from its next render
+        if let Some(gone) = window_gpu::take_device_replaced() {
+            if gone > 0 {
+                self.0.renderer.forget_all();
+            }
+            self.0.toast(ctx, lcc_ui_egui::i18n::tr("The window started a fresh graphics device and carries on."));
+        }
         #[cfg(target_os = "macos")]
         if let Some(m) = self.3.as_mut()
             && m.update(&mut self.0, ctx)
@@ -210,8 +219,12 @@ impl eframe::App for App {
         self.0.ui(ui);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // the control port's token file doesn't outlive a clean quit
+        lcc_ui_egui::control_channel::shutdown(&mut self.0);
         // (a size the window was just given is remembered too)
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
+        // and with the catalog (every quit comes here: menu, system, closed window)
+        lcc_ui_egui::window_config::flush(&mut self.0);
         if let Err(e) = self.1.save(&self.0) {
             log::error!("{e}");
         }
@@ -263,6 +276,16 @@ const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(test)]
 fn window_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     window_gpu::base_options()
+}
+
+/// The window renderer Settings ▸ Performance ▸ Graphics interface puts first (issue #1736: the
+/// choice used to apply to GPU rendering only, and the window stayed on DirectX 12); `None` for
+/// Automatic.
+fn window_preference(choice: lcc_ui_egui::state::GpuBackend) -> Option<lcc_engine::gpu::backend::WindowRenderer> {
+    match choice {
+        lcc_ui_egui::state::GpuBackend::Auto => None,
+        other => lcc_engine::gpu::backend::WindowRenderer::parse(other.name()),
+    }
 }
 
 /// Where the window's renderer files live (`window_gpu::Files`): nothing for `--memory` sessions
@@ -394,30 +417,16 @@ fn config_dir() -> Option<std::path::PathBuf> {
     lcc_engine::config::config_dir()
 }
 
-/// The window at the size it was last used at, zoomed if it was (`window`), or at the usual size
-/// when nothing is remembered, where it was left if that is known (issue #153). A zoomed window is
-/// given the size and place it goes back to.
-///
-/// Windows: a window built maximized could open covering half the screen while
-/// the system took it for maximized, so there (`maximize_later`) it is built at its size and
-/// maximized once it shows ([`lcc_ui_egui::window_place::StartPlace`]).
-fn as_remembered(
-    builder: egui::ViewportBuilder,
-    window: Option<lcc_ui_egui::window_place::WindowPlace>,
-    maximize_later: bool,
-) -> egui::ViewportBuilder {
+/// The window at the frame it was last used at (`window`), or at the usual size when nothing is remembered, where it
+/// was left if that is known (issue #153). Never built maximized: a window that was zoomed was remembered as the
+/// frame it filled.
+fn as_remembered(builder: egui::ViewportBuilder, window: Option<lcc_ui_egui::window_place::WindowPlace>) -> egui::ViewportBuilder {
     let builder = builder.with_inner_size(window.map_or(lcc_ui_egui::window_place::DEFAULT_SIZE, |w| w.size));
-    let builder = match window.and_then(|w| w.position) {
+    match window.and_then(|w| w.position) {
         Some(at) => builder.with_position(at),
         None => builder,
-    };
-    // (only ever asked to zoom: asked not to, macOS un-zooms a window whose size fills the screen
-    // to a size of its own choosing)
-    if window.is_some_and(|w| w.zoomed) && !maximize_later { builder.with_maximized(true) } else { builder }
+    }
 }
-
-/// Windows maximizes a remembered maximized window once it shows (see [`as_remembered`]).
-const MAXIMIZE_LATER: bool = cfg!(target_os = "windows");
 
 /// `<config>/ui.json`, the saved UI state and app settings — `None` when nothing is read or
 /// written: `<PREFIX>_NO_PREFS` (tests, scripts) or no home folder.
@@ -453,6 +462,8 @@ fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
     if recovered {
         fields.remove("docking");
     }
+    // window records hold the screen mode and the Secondary's state (`window_config`)
+    lcc_ui_egui::window_config::ui_json_from_file(fields);
     let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
     Ok((ui, recovered))
 }
@@ -544,6 +555,20 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `ui.json` contents for `ui`: window records hold the screen mode and Secondary state; Full Screen Preview is left
+/// out (`window_config::ui_json_to_file`).
+fn ui_file_bytes(ui: &UiState) -> Result<Vec<u8>, String> {
+    // Issue #44: a layout that doesn't validate is left out instead of failing the save, so the other settings (panel
+    // folds, sections, library) are still kept.
+    let mut v = match &ui.docking {
+        Some(workspace) if lcc_ui_egui::docking::validate(workspace).is_err() => serde_json::to_value(UiState { docking: None, ..ui.clone() }),
+        _ => serde_json::to_value(ui),
+    }
+    .map_err(|e| e.to_string())?;
+    lcc_ui_egui::window_config::ui_json_to_file(&mut v);
+    serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())
+}
+
 /// Saves `ui.json` (app settings, incl. the library to open at launch): as soon as the library
 /// changes, every few seconds when anything else changed, and at exit.
 ///
@@ -570,7 +595,30 @@ struct PrefsWriter {
     /// The window as it first shows: maximized then on Windows, fitted to a smaller screen.
     /// `None` once done, and in tests.
     start: Option<lcc_ui_egui::window_place::StartPlace>,
+    /// Until when (watch clock) the window is not looked at: just sent to another catalog's place; a pre-move frame
+    /// must not be saved with that catalog.
+    hold_until: Option<f64>,
+    /// When the last frame was drawn (the wall clock, which runs through sleep), to tell a wake.
+    last_frame: Option<std::time::SystemTime>,
+    /// Another catalog's frame the window is still to be sent to: it is (or is leaving) full screen, where a sent frame
+    /// is lost and leaving restores the earlier one.
+    move_to: Option<lcc_ui_egui::window_place::WindowPlace>,
+    /// Window opens in a full screen mode: built as a window, put into full screen once shown at its frame and in
+    /// front (any sooner, macOS takes the screen's frame as the one to return to, and leaving keeps covering it).
+    full_screen_at_start: bool,
 }
+
+/// A gap this long between two frames of an app that looks at its displays every few seconds means it slept.
+const WAKE_GAP_SECONDS: u64 = 8;
+
+/// How often an idle app looks at the connected displays.
+const DISPLAY_LOOK_SECONDS: u64 = 2;
+
+/// Time the window shows at its frame before going full screen at launch.
+const FULL_SCREEN_AFTER_SECONDS: f64 = 0.5;
+
+/// Time a window sent to another catalog's place gets to arrive.
+const MOVE_SETTLE_SECONDS: f64 = 1.0;
 
 impl PrefsWriter {
     fn save(&mut self, app: &LccApp) -> Result<(), String> {
@@ -586,13 +634,7 @@ impl PrefsWriter {
         let Some(path) = self.path.clone() else { return Ok(()) };
         // Issue #44: a layout that doesn't validate is left out of the file instead of failing
         // the save, so the rest of the settings (panel folds, sections, library) are still kept.
-        let bytes = match &ui.docking {
-            Some(workspace) if lcc_ui_egui::docking::validate(workspace).is_err() => {
-                serde_json::to_vec_pretty(&UiState { docking: None, ..ui.clone() })
-            }
-            _ => serde_json::to_vec_pretty(ui),
-        }
-        .map_err(|e| e.to_string())?;
+        let bytes = ui_file_bytes(ui)?;
         if bytes == self.written {
             return Ok(());
         }
@@ -623,8 +665,59 @@ impl PrefsWriter {
         // the settings hold is checked first: a script may have set it (`ui.set`)
         let remembered = app.ui.window.and_then(lcc_ui_egui::window_place::WindowPlace::checked);
         let at = self.window_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+        // the displays as they are now (a change is acted on once they have stayed so: `window_config`)
+        // (a long gap between frames, with the app polling every few seconds, is the machine having slept)
+        let wall = std::time::SystemTime::now();
+        if let Some(before) = self.last_frame.replace(wall)
+            && wall.duration_since(before).is_ok_and(|gap| gap.as_secs() >= WAKE_GAP_SECONDS)
+        {
+            app.catalog_windows.woke(now);
+        }
+        if let Some(list) = displays::list() {
+            app.catalog_windows.set_displays(list);
+            // (an idle app draws nothing by itself: look again now and then for a display coming or going)
+            ctx.request_repaint_after(std::time::Duration::from_secs(DISPLAY_LOOK_SECONDS));
+        }
+        // another catalog opened with windows of its own: the window goes where it had them
+        if let Some(place) = app.catalog_windows.take_pending().and_then(|applied| applied.primary) {
+            self.move_to = Some(place);
+        }
+        // a window in full screen (or entering/leaving) is moved once a window again: leaving is an event, so no frame
+        // need be asked for meanwhile
+        if !seen.full_screen
+            && !app.window_is_fullscreen
+            && let Some(place) = self.move_to.take()
+        {
+            for command in lcc_ui_egui::window_place::moved_to(place, zoom) {
+                ctx.send_viewport_cmd(command);
+            }
+            // its frame is not the new catalog's: what it was seen at starts over
+            self.window = lcc_ui_egui::window_place::WindowWatch::default();
+            self.hold_until = Some(at + MOVE_SETTLE_SECONDS);
+        }
         // (while the window is being placed it is not remembered: it may not be as it will be)
-        let placing = self.start.is_some();
+        let held = self.hold_until.is_some_and(|until| at < until);
+        if !held {
+            self.hold_until = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let placing = self.start.is_some() || held || self.move_to.is_some();
+        if self.full_screen_at_start && !placing {
+            // only with the app in front: macOS leaves a background app's window as is (the Secondary Display opens
+            // over the Primary and may have focus)
+            let focused = ctx.input(|i| i.viewport().focused) == Some(true) || lcc_ui_egui::panels::second::focused(app);
+            if at >= FULL_SCREEN_AFTER_SECONDS && focused {
+                self.full_screen_at_start = false;
+                if app.ui.screen_mode.window_fullscreen() && !app.window_is_fullscreen {
+                    app.ui.window_fullscreen = Some(true);
+                }
+            } else if !focused {
+                // coming to the front is an event: it draws a frame by itself
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(FULL_SCREEN_AFTER_SECONDS - at));
+            }
+        }
         if let Some(start) = &mut self.start {
             for command in start.step(&seen, at, zoom) {
                 ctx.send_viewport_cmd(command);
@@ -1023,24 +1116,6 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                 .save_file()
                 .map(|p| p.to_string_lossy().to_string())
         }),
-        pick_print_templates: picker!(|| {
-            file_dialog()
-                .set_title(lcc_ui_egui::i18n::tr("Import Print Templates"))
-                .add_filter_nocase(lcc_ui_egui::i18n::tr("Print Templates"), &[lcc_engine::print::template::FILE_EXT])
-                .pick_files()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect()
-        }),
-        save_print_template: picker!(|name: &str| {
-            file_dialog()
-                .set_title(lcc_ui_egui::i18n::tr("Export Print Template"))
-                .add_filter_nocase(lcc_ui_egui::i18n::tr("Print Templates"), &[lcc_engine::print::template::FILE_EXT])
-                .set_file_name(name)
-                .save_file()
-                .map(|p| p.to_string_lossy().to_string())
-        }),
         // atomic (temp file + sync + rename): a failed write never leaves a truncated file
         write_shared: Some(std::sync::Arc::new(lcc_engine::export::write_file)),
         write: Some(Box::new(lcc_engine::export::write_file)),
@@ -1073,6 +1148,7 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                 .map(|p| p.to_string_lossy().to_string())
         })),
         surface_listener: None,
+        control_listener: None,
         surface_plugin: logi_plugin::installer(),
     }
 }
@@ -1144,7 +1220,7 @@ fn unopened_session() -> Session {
     s.face_models_dir = lcc_engine::config::default_face_models_dir();
     s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
     s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-    s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+    s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there.
     // presets.json (40 MB for an imported Lightroom collection) is saved off the UI thread.
     s.apple_photos_background = true;
@@ -1152,8 +1228,8 @@ fn unopened_session() -> Session {
     s
 }
 
-/// The library session with the folders face models (`<config>/models`) and slideshow templates
-/// (`<config>/slideshow-templates`) are kept in. With [`Launch::Ask`] no library is opened yet:
+/// The library session with the folders face models (`<config>/models`) and the retired slideshow
+/// templates (`<config>/slideshow-templates`, brought into the Slideshow module once) are kept in. With [`Launch::Ask`] no library is opened yet:
 /// the window lists the recent ones.
 fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool, may_create: bool) -> (Session, Option<LibraryProblem>) {
     let (mut s, problem) = match launch {
@@ -1165,7 +1241,7 @@ fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool, may_create: b
     s.face_models_dir = lcc_engine::config::default_face_models_dir();
     s.ml_models_dir = lcc_engine::config::default_ml_models_dir();
     s.lens_db = lcc_engine::lens_download::LensSettings::load(lcc_engine::config::config_dir());
-    s.slide_templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slide_template::DIR_NAME));
+    s.legacy_slideshow.templates_dir = lcc_engine::config::config_dir().map(|d| d.join(lcc_engine::slideshow_legacy::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there
     s.apple_photos_background = true;
     // presets.json (40 MB for an imported Lightroom collection) is saved off the UI thread
@@ -1387,6 +1463,71 @@ fn control_token(supplied: Option<String>) -> Result<String, String> {
     let mut bytes = [0u8; control_auth::TOKEN_HEX_LEN / 2];
     getrandom::fill(&mut bytes).map_err(|e| format!("no random source for the control token: {e}"))?;
     Ok(control_auth::encode(&bytes))
+}
+
+/// The control channel Settings ▸ Connections ▸ External Control keeps open: the server and the token file it wrote.
+struct ExternalControl {
+    control: control_server::Control,
+    token_file: Option<std::path::PathBuf>,
+}
+
+impl ExternalControl {
+    /// Open the channel on `port`, or on a free one when that is taken, with a fresh token for this run, stored where
+    /// clients look ([`control_auth::token_file`]).
+    fn start(port: u16, tx: &std::sync::mpsc::Sender<lcc_ui_egui::ControlRequest>, ctx: &egui::Context) -> Result<Self, String> {
+        Self::start_with(port, tx, ctx, control_auth::token_file)
+    }
+
+    /// [`Self::start`] with the token file's place given (a test's own folder).
+    fn start_with(
+        port: u16,
+        tx: &std::sync::mpsc::Sender<lcc_ui_egui::ControlRequest>,
+        ctx: &egui::Context,
+        place: impl Fn(u16) -> Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
+        let token = control_token(None)?;
+        // The asked-for port is tried a few times before a free one is taken: a port just released by a stop can stay
+        // bound for a moment (Windows binds without address reuse while connections drain).
+        let attempts = [port, port, port, port, 0];
+        for (n, try_port) in attempts.into_iter().enumerate() {
+            if n > 0 && try_port != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let mut stored: Option<Result<std::path::PathBuf, String>> = None;
+            // the token is stored only once the port is ours
+            let publish = |bound: u16, token: &str| {
+                stored = Some(match place(bound) {
+                    Some(path) => control_auth::write_token_file(&path, token).map(|()| path),
+                    None => Err("there is no settings folder to keep the control token in".to_string()),
+                });
+            };
+            let Some(control) = control_server::start(try_port, token.clone(), tx.clone(), ctx.clone(), publish) else { continue };
+            return match stored {
+                Some(Ok(path)) => {
+                    log::info!("control token for port {}: {}", control.port, path.display());
+                    Ok(Self { control, token_file: Some(path) })
+                }
+                // a channel nobody can find is no use: close it and say why
+                Some(Err(e)) => {
+                    control.stop();
+                    Err(format!("could not store the control token: {e}"))
+                }
+                None => {
+                    control.stop();
+                    Err("the control token was not stored".to_string())
+                }
+            };
+        }
+        Err(format!("the control port {port} is taken and no other port could be opened"))
+    }
+
+    /// Close the listener and every connection, and remove the token file with it.
+    fn stop(self) {
+        self.control.stop();
+        if let Some(path) = self.token_file {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Write the token where clients on this machine find it ([`control_auth::token_file`]).
@@ -1682,20 +1823,25 @@ fn run() -> eframe::Result {
     let compose_window = prefs.as_ref().is_some_and(|ui| ui.settings.compose_window) && std::env::var_os("WGPU_BACKEND").is_none();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
-        window_gpu::choose(&win_files, compose_window);
+        window_gpu::choose(&win_files, compose_window, prefs.as_ref().and_then(|u| window_preference(u.settings.gpu_backend)));
     // HDR display output: an extended-range float surface where the platform and display offer it
     hdr_display::configure(&mut wgpu_options);
     window_gpu::watch_device_loss(&mut wgpu_options, win_files.clone(), window_renderer);
+    window_gpu::recover_window_device(&mut wgpu_options);
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
     // the window came up: a failure after this is the app stopping, not a start that failed
     let came_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let came_up_app = came_up.clone();
+    // the opening catalog has windows of its own (maybe not the last used): they open like that
+    if !in_memory && let (Some(ui), Some(dir)) = (prefs.as_mut(), library_dir.as_deref()) {
+        lcc_ui_egui::window_config::apply_at_launch(ui, dir, displays::list().as_deref());
+    }
     // how the window was when the app was last used (checked: the settings file is a file)
     let opens_as = prefs.as_ref().and_then(|ui| ui.window).and_then(lcc_ui_egui::window_place::WindowPlace::checked);
     let options = eframe::NativeOptions {
         renderer,
-        viewport: as_remembered(egui::ViewportBuilder::default().with_title(lcc_brand::DISPLAY_NAME), opens_as, MAXIMIZE_LATER)
+        viewport: as_remembered(egui::ViewportBuilder::default().with_title(lcc_brand::DISPLAY_NAME), opens_as)
             .with_min_inner_size(lcc_ui_egui::window_place::MIN_SIZE)
             .with_drag_and_drop(true)
             .with_transparent(window_gpu::composes_window(compose_window, window_renderer))
@@ -1819,13 +1965,20 @@ fn run() -> eframe::Result {
                 if problem.is_none() && files.is_empty() && upgrade.is_none() && open_dir.is_none() {
                     lcc_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
                 }
+                // the catalog's windows are saved with it from now on (this host has real ones), one configuration
+                // for each set of displays where the platform lists them
+                if let Some(list) = displays::list() {
+                    app.catalog_windows.set_displays(list);
+                }
+                lcc_ui_egui::window_config::CatalogWindows::watch(&mut app);
                 // what's on disk now: only changes are written
                 let writer = PrefsWriter {
                     path: if in_memory { None } else { prefs_path() },
-                    written: serde_json::to_vec_pretty(&app.ui).unwrap_or_default(),
+                    written: ui_file_bytes(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
                     keep_file: keep_prefs_file,
-                    start: Some(lcc_ui_egui::window_place::StartPlace::new(MAXIMIZE_LATER && opens_as.is_some_and(|w| w.zoomed))),
+                    start: Some(lcc_ui_egui::window_place::StartPlace::new()),
+                    full_screen_at_start: app.ui.screen_mode.window_fullscreen(),
                     ..Default::default()
                 };
                 // a library opened from its catalog file is the one in use from now on, as Open Library makes it
@@ -1858,13 +2011,27 @@ fn run() -> eframe::Result {
                     match control_token(control_token_arg) {
                         Ok(token) => {
                             // bind first: the token file is written only once the port is ours
-                            let publish = |token: &str| publish_control_token(port, token, supplied);
-                            control_started = control_server::start(port, token, control_tx.clone(), cc.egui_ctx.clone(), publish);
+                            let publish = |bound: u16, token: &str| publish_control_token(bound, token, supplied);
+                            control_started = control_server::start(port, token, control_tx.clone(), cc.egui_ctx.clone(), publish).is_some();
                         }
                         Err(e) => log::error!("no control server: {e}"),
                     }
                 }
                 app = if control_started { app.with_control(control_rx) } else { app.with_requests(control_rx) };
+                // a port from the command line or the environment (when it opened) wins over Settings ▸ Connections ▸ External Control
+                app.control.by_command_line = control_port.filter(|_| control_started);
+                let mut external: Option<ExternalControl> = None;
+                let (external_tx, external_ctx) = (control_tx.clone(), cc.egui_ctx.clone());
+                app.services.control_listener = Some(Box::new(move |port: Option<u16>| {
+                    if let Some(running) = external.take() {
+                        running.stop();
+                    }
+                    let Some(port) = port else { return Ok(0) };
+                    let running = ExternalControl::start(port, &external_tx, &external_ctx)?;
+                    let bound = running.control.port;
+                    external = Some(running);
+                    Ok(bound)
+                }));
                 let listener_ctx = cc.egui_ctx.clone();
                 let mut running: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
                 app.services.surface_listener = Some(Box::new(move |port: Option<u16>| {
@@ -2023,6 +2190,201 @@ mod tests {
         let paths: Vec<_> = dropped.iter().map(|f| f.path().to_path_buf()).collect();
         assert_eq!(paths, [std::path::PathBuf::from("/tmp/a b.arw"), std::path::PathBuf::from("/tmp/c.heic")]);
         assert_eq!(opened_as_dropped(Vec::new()).count(), 0);
+    }
+
+    /// The channel the setting opens is found by the file `control-token-<port>` in the settings folder, holding only the
+    /// token, readable by the user alone; the token opens a session; stopping removes the file and closes the port.
+    #[test]
+    fn the_setting_opens_a_port_found_through_its_token_file_and_a_stop_removes_it() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = std::env::temp_dir().join(format!("lcc-external-control-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = |port: u16| Some(dir.join(format!("control-token-{port}")));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let running = ExternalControl::start_with(0, &tx, &egui::Context::default(), place).expect("a free port opens");
+        let port = running.control.port;
+        let file = dir.join(format!("control-token-{port}"));
+        let text = std::fs::read_to_string(&file).expect("the discovery file is written");
+        let token = text.trim_end_matches('\n').to_string();
+        assert_eq!(token.len(), control_auth::TOKEN_HEX_LEN, "the token is the file's only content: {text:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "only the user may read the token");
+        }
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        writeln!(c, "{}", control_auth::auth_request(serde_json::json!(1), &token)).unwrap();
+        let mut reply = String::new();
+        BufReader::new(c).read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"authenticated\":true"), "the token authenticates a client: {reply}");
+        running.stop();
+        assert!(!file.exists(), "a stop removes the token file");
+        let t0 = std::time::Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the port stays open after a stop");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A taken port falls back to a free one, and a place for the token that can't be had closes the channel again.
+    #[test]
+    fn a_taken_port_uses_a_free_one_and_a_token_that_cannot_be_stored_is_an_error() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let taken = held.local_addr().unwrap().port();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("lcc-external-control-b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = ExternalControl::start_with(taken, &tx, &ctx, |p| Some(dir.join(format!("control-token-{p}")))).expect("falls back");
+        assert_ne!(running.control.port, taken, "a taken port is not reused");
+        running.stop();
+        let e = ExternalControl::start_with(0, &tx, &ctx, |_| None).err().expect("no folder, no channel");
+        assert!(e.contains("settings folder"), "it says what is missing: {e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opening another library inside the running app leaves the channel as it was: the same port, the same token file,
+    /// the same connection (it now answers for the new library), and a new connection with the token still gets in.
+    #[test]
+    fn switching_the_open_library_leaves_the_port_and_token_working() {
+        use lcc_ui_egui::headless::Headless;
+        use std::io::{BufRead, BufReader, Write};
+        let root = std::env::temp_dir().join(format!("lcc-external-control-switch-{}", std::process::id()));
+        let (a, b, cfg) = (root.join("a"), root.join("b"), root.join("cfg"));
+        std::fs::create_dir_all(&cfg).unwrap();
+        let services = lcc_ui_egui::Services { png: None, ..Default::default() };
+        let mut h = Headless::new(lcc_ui_egui::LccApp::new(lcc_engine::Session::new().with_fs(), services), [1300.0, 900.0], 1.0);
+        h.app.run("app.openLibrary", serde_json::json!({"path": a.to_string_lossy()})).unwrap();
+        h.step();
+        let running =
+            ExternalControl::start_with(0, &h.control_sender(), &egui::Context::default(), |p| Some(cfg.join(format!("control-token-{p}"))))
+                .expect("opens");
+        let port = running.control.port;
+        let file = cfg.join(format!("control-token-{port}"));
+        let token_before = std::fs::read_to_string(&file).unwrap();
+        let token = token_before.trim().to_string();
+        let b_path = b.to_string_lossy().to_string();
+        let client = std::thread::spawn(move || {
+            let connect = || {
+                let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                c.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+                writeln!(c, "{}", control_auth::auth_request(serde_json::json!(0), &token)).unwrap();
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                assert!(line.contains("\"authenticated\":true"), "{line}");
+                (c, r)
+            };
+            let ask = |c: &mut std::net::TcpStream, r: &mut BufReader<std::net::TcpStream>, id: u64, command: &str, params: serde_json::Value| {
+                writeln!(c, "{}", serde_json::json!({"id": id, "method": "engine.execute", "params": {"command": command, "params": params}}))
+                    .unwrap();
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                serde_json::from_str::<serde_json::Value>(line.trim()).unwrap()
+            };
+            let (mut c, mut r) = connect();
+            let before = ask(&mut c, &mut r, 1, "library.info", serde_json::json!({}));
+            assert_eq!(before["ok"], true, "{before}");
+            let opened = ask(&mut c, &mut r, 2, "app.openLibrary", serde_json::json!({"path": b_path}));
+            assert_eq!(opened["ok"], true, "{opened}");
+            // the switch may finish on a worker: ask until the connection answers for the new library
+            let t0 = std::time::Instant::now();
+            let after = loop {
+                let v = ask(&mut c, &mut r, 3, "library.info", serde_json::json!({}));
+                if v["result"]["path"].as_str().is_some_and(|p| p.ends_with("/b") || p.ends_with("\\b")) {
+                    break v;
+                }
+                assert!(t0.elapsed() < std::time::Duration::from_secs(30), "still on the old library: {v}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            assert_ne!(before["result"]["path"], after["result"]["path"], "the same connection now reports the new library");
+            let (mut c2, mut r2) = connect();
+            assert_eq!(ask(&mut c2, &mut r2, 4, "library.info", serde_json::json!({}))["ok"], true, "a new connection with the same token works");
+        });
+        let t0 = std::time::Instant::now();
+        while !client.is_finished() {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(t0.elapsed() < std::time::Duration::from_secs(90), "the client did not finish");
+        }
+        client.join().unwrap();
+        assert_eq!(running.control.port, port, "the port did not move");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), token_before, "the token file was not rewritten or re-keyed");
+        running.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Env var that makes [`a_killed_app_leaves_its_token_file_and_a_dead_port`]'s child hold a control port.
+    const HOLD_DIR: &str = "LCC_TEST_HOLD_CONTROL_DIR";
+
+    /// The child of [`a_killed_app_leaves_its_token_file_and_a_dead_port`]: opens the channel, says which port, and
+    /// waits to be killed. A plain run of the tests does nothing here.
+    #[test]
+    fn child_that_holds_a_control_port_until_killed() {
+        use std::io::Write;
+        let Some(dir) = std::env::var_os(HOLD_DIR).map(std::path::PathBuf::from) else { return };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let running = ExternalControl::start_with(0, &tx, &egui::Context::default(), |p| Some(dir.join(format!("control-token-{p}")))).unwrap();
+        let mut out = std::io::stdout();
+        writeln!(out, "HOLDING {}", running.control.port).unwrap();
+        out.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+
+    /// A process killed without a clean quit leaves its token file behind, and a client can tell the port is dead:
+    /// connecting is refused (the file alone says nothing, which is why consumers probe the port).
+    #[test]
+    fn a_killed_app_leaves_its_token_file_and_a_dead_port() {
+        use std::io::{BufRead, BufReader};
+        if std::env::var_os(HOLD_DIR).is_some() {
+            return; // inside the child
+        }
+        let dir = std::env::temp_dir().join(format!("lcc-external-control-kill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::child_that_holds_a_control_port_until_killed", "--nocapture", "--test-threads=1"])
+            .env(HOLD_DIR, &dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        /// Ends the child however the test ends, so a failed assertion leaves no process behind.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let stdout = child.stdout.take().unwrap();
+        let mut child = Reap(child);
+        // read on a thread, so a child that hangs before it reports fails the test instead of hanging it
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                // (libtest has written "test <name> ... " on the same line before the child's own text)
+                if let Some((_, p)) = line.split_once("HOLDING ") {
+                    let _ = said.send(p.trim().parse::<u16>());
+                    return;
+                }
+            }
+        });
+        let port: u16 = heard.recv_timeout(std::time::Duration::from_secs(60)).expect("the child did not open a port in time").unwrap();
+        let file = dir.join(format!("control-token-{port}"));
+        assert!(file.is_file(), "the live app's token file is there");
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "and its port answers");
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(file.is_file(), "a killed app can't tidy up: the file stays");
+        let t0 = std::time::Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the port of a killed app still answers");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn os(args: &[&str]) -> Vec<std::ffi::OsString> {
@@ -2626,27 +2988,16 @@ mod tests {
     }
 
     /// Given what the settings remember of the window, when the app's window is built, then it
-    /// opens at that size, zoomed if it was, where the system puts it; with nothing remembered it
-    /// opens at the usual size.
+    /// opens at that frame, never maximized; with nothing remembered it opens at the usual size.
     #[test]
     fn the_window_opens_as_it_was() {
         use lcc_ui_egui::window_place::{DEFAULT_SIZE, WindowPlace};
-        let fresh = as_remembered(egui::ViewportBuilder::default(), None, false);
+        let fresh = as_remembered(egui::ViewportBuilder::default(), None);
         assert_eq!((fresh.inner_size, fresh.position, fresh.maximized), (Some(egui::Vec2::from(DEFAULT_SIZE)), None, None));
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None }), false);
-        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, Some(true)));
-        // Windows: built at its size, maximized once it shows
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None }), true);
-        assert_eq!((b.inner_size, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None));
-        // (not asked to un-zoom: macOS would then resize a window that fills its screen)
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None }), false);
-        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, None));
+        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [2560.0, 1335.0], position: None }));
+        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(2560.0, 1335.0)), None, None));
         // where it was left (issue #153)
-        let b = as_remembered(
-            egui::ViewportBuilder::default(),
-            Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: Some([-900.0, 40.0]) }),
-            false,
-        );
+        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], position: Some([-900.0, 40.0]) }));
         assert_eq!((b.inner_size, b.position), (Some(egui::vec2(1300.0, 800.0)), Some(egui::pos2(-900.0, 40.0))));
     }
 
@@ -2663,8 +3014,9 @@ mod tests {
         app.ui.settings.library_path = "/pictures/library".into();
         let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
         writer.save(&app).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("\"window\""), "nothing to remember yet");
-        let window = WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None };
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["window"].get("size").is_none(), "no frame to remember yet (only the screen mode): {saved}");
+        let window = WindowPlace { size: [1300.0, 800.0], position: None };
         app.ui.window = Some(window);
         writer.save(&app).unwrap();
         let (restored, warning, _) = load_prefs_at(&path, false);
@@ -2683,11 +3035,11 @@ mod tests {
 
         // resized, and the app quits a moment later: the new size is what is written
         let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
-        let rest = Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None });
+        let rest = Some(WindowPlace { size: [1300.0, 800.0], position: None });
         writer.window.note(rest, &Seen { size: Some([1500.0, 900.0]), ..Default::default() }, 0.0);
         writer.window_since = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(400));
         assert!(writer.window_since.is_some());
-        assert_eq!(writer.window_at_exit(rest), Some(WindowPlace { size: [1500.0, 900.0], zoomed: false, position: None }));
+        assert_eq!(writer.window_at_exit(rest), Some(WindowPlace { size: [1500.0, 900.0], position: None }));
         assert_eq!(PrefsWriter::default().window_at_exit(rest), rest, "a window that was never seen");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2713,14 +3065,14 @@ mod tests {
         for _ in 0..3 {
             pass(&mut |_| {});
         }
-        app.ui.window = Some(WindowPlace { size: [f32::NAN, 800.0], zoomed: true, position: None });
+        app.ui.window = Some(WindowPlace { size: [f32::NAN, 800.0], position: None });
         let asked = pass(&mut |ctx| writer.tick(&mut app, ctx));
         assert_eq!(app.ui.window, None, "no window, and not yet at rest");
         assert!(asked.is_some_and(|wait| wait <= std::time::Duration::from_secs(1)), "{asked:?}");
         // a second later
         writer.window_since = writer.window_since.and_then(|since| since.checked_sub(std::time::Duration::from_secs(1)));
         pass(&mut |ctx| writer.tick(&mut app, ctx));
-        assert_eq!(app.ui.window, Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None }));
+        assert_eq!(app.ui.window, Some(WindowPlace { size: [1300.0, 800.0], position: None }));
         let asked = pass(&mut |ctx| writer.tick(&mut app, ctx));
         assert!(asked.is_none_or(|wait| wait > std::time::Duration::from_secs(3600)), "at rest and remembered: {asked:?}");
     }

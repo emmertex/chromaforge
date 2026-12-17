@@ -1,18 +1,6 @@
-//! HEIF / HEIC (the iPhone and Mac photo format), read-only.
-//!
-//! Decoding lives in the optional `lcc-heif` crate (heic-rs, a pure-Rust HEVC
-//! still-picture decoder, plus a libheif-matching colour conversion), enabled by this crate's
-//! `heif` feature — off by default because HEVC is patent-encumbered and whether a build carries
-//! an HEVC decoder is the distributor's call (the same policy as the sibling PhotoCraft). Without
-//! the feature, HEIF files are still detected and opening one is an [`Error::Unsupported`] error
-//! saying so, never a panic.
-//!
-//! HEIF records orientation in the container (`irot`/`imir`, plus a `clap` crop), not in EXIF,
-//! so the decoder applies them and `orientation` is reported as 1: the EXIF Orientation tag only
-//! mirrors what the container says, and applying it as well would turn the photo twice.
-//! The samples come back as 16-bit RGB in the container's own primaries, with its ICC profile
-//! (iPhones: Display P3) or, without one, its `nclx` / VUI colour description; like every decoder
-//! here, the colour interpretation happens in [`crate::convert::finish`].
+//! HEIF / HEIC decode (read-only) via optional `lcc-heif` (`heif` feature, off by default for HEVC
+//! patent policy). Container transforms (`irot`/`imir`/`clap`) are applied on decode, so
+//! `orientation` is always 1 (EXIF orientation mirrors container and must not be applied twice).
 
 #[cfg(feature = "heif")]
 use crate::convert::{Buf, Meta, Model, Raw, finish};
@@ -20,7 +8,6 @@ use crate::{DecodeOptions, Decoded, Error, Format, Result};
 
 const F: Format = Format::Heif;
 
-/// The reason given when this build has no HEIF decoder.
 #[cfg(not(feature = "heif"))]
 pub(crate) const NOT_IN_BUILD: &str = "HEIC/HEIF support isn't included in this build";
 
@@ -42,8 +29,7 @@ fn err(e: lcc_heif::Error) -> Error {
     }
 }
 
-/// The displayed size (container transforms applied, so orientation 1), from the container
-/// alone: no picture is decoded.
+/// Returns `(width, height, 1)` from container without decoding pixels.
 #[cfg(feature = "heif")]
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let info = lcc_heif::probe(bytes).map_err(err)?;
@@ -52,19 +38,15 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
 
 #[cfg(feature = "heif")]
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
-    // The container alone: the declared size is checked before any pixel is decoded.
     let info = lcc_heif::probe(bytes).map_err(err)?;
     if (info.width as u64).saturating_mul(info.height as u64) > opts.max_pixels {
         return Err(Error::TooLarge(info.width as u64, info.height as u64));
     }
     let options = lcc_heif::Options { max_pixels: opts.max_pixels, apply_transforms: true };
-    // A small decode (a thumbnail or a cataloguing probe) uses the file's own thumbnail image when
-    // it is at least as large as asked: iPhones store one of 320 × 240, and decoding it is a
-    // hundredth of the work of the 12 MP photo.
+    // Use embedded thumbnail (e.g. iPhone 320×240) when `max_size` is smaller than full image.
     let thumb = match opts.max_size {
         Some((mw, mh)) if mw > 0 && mh > 0 && mw.max(mh) < info.width.max(info.height) => {
             lcc_heif::decode_thumbnail(bytes, mw.max(mh), &options).ok().flatten().filter(|t| {
-                // Only a thumbnail of the same picture: same orientation and aspect within 1 %.
                 let aspect = |w: u32, h: u32| w as f64 / h.max(1) as f64;
                 (aspect(t.width, t.height) / aspect(info.width, info.height) - 1.0).abs() < 0.01
             })
@@ -90,7 +72,6 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         exif: decoded.exif,
         xmp: decoded.xmp,
         orientation: Some(1),
-        // Used when there is no (usable) ICC profile.
         hint: crate::space::SourceSpace::from_cicp(c.primaries, c.transfer),
         ..Default::default()
     };
@@ -101,7 +82,6 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
 mod tests {
     use crate::Format;
 
-    /// A HEIC container header.
     #[cfg(not(feature = "heif"))]
     const HEIC_HEADER: &[u8] = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic";
 
@@ -114,8 +94,7 @@ mod tests {
         assert!(matches!(&h, Err(crate::Error::Unsupported(Format::Heif, why)) if why.contains("isn't included in this build")), "{h:?}");
     }
 
-    /// Found by PhotoCraft's `decode_heif` fuzz target: a malformed box makes heic-rs 0.1.1 slice
-    /// out of range (`boxes.rs:130`). It must be an error, not a crash.
+    /// Fuzz regression: malformed box caused heic-rs 0.1.1 OOB slice (`boxes.rs:130`).
     #[cfg(feature = "heif")]
     const HEIC_RS_BOX_PANIC: [u8; 72] = [
         0x00, 0x00, 0x00, 0x24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x69, 0x66, 0x31, 0x4d, 0x69, 0x50,

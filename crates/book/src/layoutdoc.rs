@@ -1,11 +1,10 @@
 //! A book as a shared `lcc-layout` document and back, so books are saved creations (catalog
 //! collections holding a layout) and the engine's photo preparation and rendering apply.
 //!
-//! The layout document carries the page size, every page (covers included) with its photo and
-//! text cells (padding applied, fit/fill, zoom, pan, basic type) and background photos as
-//! full-bleed cells. Book-only settings (export settings, photo and page text, graphics, page
-//! numbers, guides, presets) travel in the book JSON; [`from_layout`] rebuilds what the layout
-//! holds.
+//! The layout doc carries page size, every page (covers included) with its photo and text cells
+//! (padding applied, fit/fill, zoom, pan, basic type) and background photos as full-bleed cells.
+//! Book-only settings (export, photo/page text, graphics, numbers, guides, presets) travel in the
+//! book JSON; [`from_layout`] rebuilds what the layout holds.
 
 use lcc_layout::{Align, Cell, CellKind, CreationKind, Document, Fit, Page, PageLayout, PhotoCell, Rect, TextCell, TextStyle};
 
@@ -48,7 +47,7 @@ fn book_style(s: &TextStyle) -> TypeStyle {
     }
 }
 
-/// The book as a layout document (front cover, pages, back cover).
+/// Book → layout document (front cover, pages, back cover).
 pub fn to_layout(book: &Book) -> Document {
     let trim = book.trim();
     let mut page = Page::new(trim);
@@ -90,8 +89,7 @@ pub fn to_layout(book: &Book) -> Document {
     doc
 }
 
-/// A book rebuilt from a layout document: size, pages and cells (the first and last page become
-/// the covers when there are three or more pages).
+/// Layout doc → book: size, pages, cells; with ≥3 pages the first and last become covers.
 pub fn from_layout(doc: &Document, name: &str) -> crate::Result<Book> {
     doc.validate()?;
     let size = doc.page.size;
@@ -154,7 +152,7 @@ pub fn from_layout(doc: &Document, name: &str) -> crate::Result<Book> {
     Ok(book)
 }
 
-/// Where a layout page index lands in the book.
+/// Layout page index → book `PageRef`.
 pub fn page_of(book: &Book, layout_index: usize) -> Option<PageRef> {
     book.all_pages().get(layout_index).copied()
 }

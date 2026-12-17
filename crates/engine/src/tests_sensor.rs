@@ -950,7 +950,7 @@ fn film_dust_is_healed_from_a_scanners_infrared_pass() {
     assert_eq!(d.masks.iter().filter(|m| m.name == crate::cmd::film_dust::MASK_NAME).count(), 1, "the earlier mask is replaced");
     // and it can be filled like any mask
     let n = d.spots.len();
-    let r = s.execute("spot.fromMask", &json!({"mode": "fill"})).unwrap();
+    let r = s.execute("spot.fromMask", &json!({"mask": r2["mask"], "mode": "fill"})).unwrap();
     assert!(r["dabs"].as_u64().unwrap() > 0);
     assert_eq!(s.develop_of(id).unwrap().spots.len(), n + 1);
 

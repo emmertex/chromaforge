@@ -1,7 +1,7 @@
 use super::*;
 
-/// A Bayer sensor as LibRaw describes one: `rows` names the 2 × 2 layout at the image area's top-left, with the
-/// second green written as 3 (LibRaw's way).
+/// A Bayer sensor as LibRaw describes one: `rows` is the 2 × 2 layout at the image area's top-left, second
+/// green written as 3.
 fn facts(rows: [[u8; 2]; 2]) -> Facts {
     let mut pattern = [[0u8; 48]; 48];
     for (r, row) in pattern.iter_mut().enumerate() {

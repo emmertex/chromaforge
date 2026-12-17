@@ -105,7 +105,7 @@ pub struct Registration {
     pub gains: bool,
     /// Tiles the positions rest on.
     pub tiles: u32,
-    /// Each frame's shift (x, y in sensor sites), rotation (radians) and scale against frame 1; empty for a plain merge.
+    /// Per frame vs frame 1: shift (x, y, sensor sites), rotation (rad), scale; empty when plain.
     pub models: Vec<[f32; 4]>,
     /// When the merge was made (UTC, ISO 8601 with milliseconds). It makes every merge of a series its own file: two
     /// merges of the same series with the same method are never the same bytes.
@@ -296,10 +296,9 @@ impl Provenance {
     }
 }
 
-/// How the image was merged, from the attributes of a block: what this version knows is read; anything else (a newer
-/// version's method, verdict or reason, an out-of-range number, malformed text) reads as unknown or none and never
-/// makes the block, the file or the library unreadable (the forward-compatibility rule in the module docs). `None` when
-/// the block has no `Method` or one this version does not know: how it was made is then not known.
+/// How the image was merged, from the block's attributes: this version's values are read; anything
+/// else (a newer version's, out-of-range, malformed) reads as unknown/none and never makes the
+/// block unreadable (forward-compatibility rule, module docs). `None` without a known `Method`.
 fn read_registration(attr: &dyn Fn(&str) -> Option<String>, shot_count: u16) -> Option<Registration> {
     let registered = match attr("Method")?.as_str() {
         "registered" => true,

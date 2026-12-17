@@ -142,6 +142,22 @@ fn camera_dng(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool) -
 /// [`camera_dng`] with `ours` previews of this app's making (a full-size JPEG each, named by this app) after the camera's, and
 /// `tweak` applied to the raw's directory before the file is written (more entries, say).
 fn camera_dng_with(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bool, ours: usize, tweak: impl FnOnce(&mut IfdBuilder)) -> Vec<u8> {
+    camera_dng_located(order, big, extra, raw_named_ours, ours, tweak, false)
+}
+
+/// The camera's GPS directory of [`camera_dng_located`]: 51° 30' N, 0° 7' 30" W at 35 m, with a distinctive date stamp.
+const CAMERA_GPS_DATE: &str = "2019:09:09";
+
+/// [`camera_dng_with`], with the camera's GPS directory when `gps`.
+fn camera_dng_located(
+    order: ByteOrder,
+    big: bool,
+    extra: usize,
+    raw_named_ours: bool,
+    ours: usize,
+    tweak: impl FnOnce(&mut IfdBuilder),
+    gps: bool,
+) -> Vec<u8> {
     let (mut raw, _) = raw_directory(order);
     tweak(&mut raw);
     if raw_named_ours {
@@ -170,6 +186,17 @@ fn camera_dng_with(order: ByteOrder, big: bool, extra: usize, raw_named_ours: bo
         t::EXIF_IFD,
         IfdBuilder::new().with(t::DATE_TIME_ORIGINAL, Value::Ascii("2026:01:01 10:00:00".into())).with(t::MAKER_NOTE, Value::Undefined(maker_note())),
     );
+    if gps {
+        let mut g = IfdBuilder::new();
+        g.set(t::GPS_VERSION_ID, Value::Byte(vec![2, 3, 0, 0]))
+            .set(t::GPS_LATITUDE_REF, Value::Ascii("N".into()))
+            .set(t::GPS_LATITUDE, Value::Rational(vec![(51, 1), (30, 1), (0, 1)]))
+            .set(t::GPS_LONGITUDE_REF, Value::Ascii("W".into()))
+            .set(t::GPS_LONGITUDE, Value::Rational(vec![(0, 1), (7, 1), (30, 1)]))
+            .set(t::GPS_ALTITUDE, Value::Rational(vec![(35, 1)]))
+            .set(t::GPS_DATE_STAMP, Value::Ascii(CAMERA_GPS_DATE.into()));
+        ifd0.set_child(t::GPS_IFD, g);
+    }
     ifd0.add_sub_ifd(raw).add_sub_ifd(camera_preview(&jpeg(24, 18), 24, 18));
     for _ in 0..ours {
         let mut ours = camera_preview(&jpeg(24, 18), 24, 18);
@@ -613,5 +640,60 @@ fn the_space_of_a_preview_of_ours_is_reused_only_when_there_is_one() {
         let after = Tiff::parse(&done.bytes).expect("parses");
         assert_eq!(after.ifds[0].sub_ifds.len(), 3, "{what}: the raw, the camera's, one of ours");
         assert_eq!(pixels(&done.bytes), pixels(&two), "{what}: the raw");
+    }
+}
+
+/// Issue #1638 entry 9: Update DNG can rewrite the camera's capture date in place and drop or replace its GPS
+/// directory, blanking the old one's bytes; the raw, the maker note and everything else stay as they were, in every
+/// layout. Without changes asked for, the Exif is left byte for byte.
+#[test]
+fn the_cameras_date_and_location_follow_the_photo() {
+    let gps_of = |file: &[u8]| lcc_meta::extract(file).gps.map(|g| (g.latitude, g.longitude));
+    for (order, big) in LAYOUTS {
+        let what = format!("{order:?}, BigTIFF {big}");
+        let original = camera_dng_located(order, big, 0, false, 0, |_| {}, true);
+        let pixels_before = pixels(&original);
+        assert!(contains(&original, CAMERA_GPS_DATE.as_bytes()), "{what}: fixture");
+        let (kept, w) = update_with_exif(&original, &jpeg(32, 24), XMP, &ExifEdits::default()).expect("updates");
+        assert_eq!(w, ExifWritten::default());
+        assert!(contains(&kept.bytes, CAMERA_GPS_DATE.as_bytes()), "{what}: nothing asked, the GPS stays");
+        assert!(gps_of(&kept.bytes).is_some(), "{what}");
+
+        let edits = ExifEdits { date_time_original: Some("2025:06:07 08:09:10".into()), gps: GpsEdit::Remove };
+        let (cleared, w) = update_with_exif(&original, &jpeg(32, 24), XMP, &edits).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(w, ExifWritten { date: true, gps: true }, "{what}");
+        let after = Tiff::parse(&cleared.bytes).expect("parses");
+        assert!(after.ifds[0].gps.is_none() && !after.ifds[0].contains(t::GPS_IFD), "{what}: no GPS directory");
+        assert!(!contains(&cleared.bytes, CAMERA_GPS_DATE.as_bytes()), "{what}: the old GPS bytes are blanked");
+        assert_eq!(after.ifds[0].exif.as_ref().and_then(|e| e.string(t::DATE_TIME_ORIGINAL)).as_deref(), Some("2025:06:07 08:09:10"));
+        assert!(after.ifds[0].exif.as_ref().is_some_and(|e| e.contains(t::MAKER_NOTE)), "{what}: the maker note stays");
+        assert_eq!(pixels(&cleared.bytes), pixels_before, "{what}: the raw decodes the same");
+        assert_eq!(gps_of(&cleared.bytes), None, "{what}");
+
+        let set = ExifEdits { date_time_original: None, gps: GpsEdit::Set { latitude: -33.8568, longitude: 151.2153 } };
+        let (moved, w) = update_with_exif(&original, &jpeg(32, 24), XMP, &set).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(w, ExifWritten { date: false, gps: true });
+        assert!(!contains(&moved.bytes, CAMERA_GPS_DATE.as_bytes()), "{what}: the old place's fields go with it");
+        let (lat, lon) = gps_of(&moved.bytes).expect("a new position");
+        assert!((lat + 33.8568).abs() < 1e-5 && (lon - 151.2153).abs() < 1e-5, "{what}: {lat}, {lon}");
+        assert_eq!(pixels(&moved.bytes), pixels_before, "{what}");
+        let after = Tiff::parse(&moved.bytes).expect("parses");
+        assert_eq!(after.ifds[0].exif.as_ref().and_then(|e| e.string(t::DATE_TIME_ORIGINAL)).as_deref(), Some("2026:01:01 10:00:00"));
+        // a second update keeps what the first wrote
+        let (again, _) = update_with_exif(&moved.bytes, &jpeg(40, 30), XMP, &ExifEdits::default()).expect("updates");
+        assert_eq!(gps_of(&again.bytes), gps_of(&moved.bytes));
+
+        // no Exif GPS to remove: nothing written; a position off the Earth is refused
+        let plain = camera_dng(order, big, 0, false);
+        let (_, w) = update_with_exif(&plain, &jpeg(32, 24), XMP, &ExifEdits { gps: GpsEdit::Remove, ..Default::default() }).expect("updates");
+        assert!(!w.gps);
+        for bad in [f64::NAN, 91.0, f64::INFINITY] {
+            let e = ExifEdits { gps: GpsEdit::Set { latitude: bad, longitude: 0.0 }, ..Default::default() };
+            assert!(update_with_exif(&plain, &jpeg(32, 24), XMP, &e).is_err(), "{what}: {bad}");
+        }
+        // a date that isn't 19 ASCII characters is not written
+        let odd = ExifEdits { date_time_original: Some("2025".into()), ..Default::default() };
+        let (_, w) = update_with_exif(&plain, &jpeg(32, 24), XMP, &odd).expect("updates");
+        assert!(!w.date);
     }
 }

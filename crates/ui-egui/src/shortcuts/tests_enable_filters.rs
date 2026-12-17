@@ -1,4 +1,3 @@
-//! Cmd+L (Library > Enable Filters) switches the filter off and on from the keyboard and the menu.
 use egui::{Key, Modifiers};
 use lcc_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::json;

@@ -1,41 +1,10 @@
-//! # lcc-psd
+//! Lossless PSD (v1) and PSB (v2) reader/writer.
 //!
-//! Faithful, lossless reader and writer for Adobe Photoshop PSD (version 1)
-//! and PSB (version 2, "large document format") files.
-//!
-//! * [`PsdFile::from_bytes`] parses a file into a format-level model;
-//!   [`PsdFile::to_bytes`] writes it back. Unmodified files round-trip byte
-//!   for byte: channel data is kept in its original encoding, unknown tagged
-//!   blocks and resources are kept raw, and padding is preserved.
-//! * Channel data is decoded lazily ([`ChannelData::decode`],
-//!   [`ImageData::decode`]) with all four compression methods supported for
-//!   both decoding and encoding.
-//! * [`PsdBuilder`] constructs new files from RGBA/gray/CMYK buffers; the
-//!   caller supplies the merged composite (this crate never composites).
-//! * [`descriptor`] parses and writes ActionDescriptors.
-//!
-//! Implemented clean-room from Adobe's public "Photoshop File Formats
-//! Specification". Undocumented details that follow MIT-licensed psd-tools
-//! or ag-psd behavior are noted in comments.
-//!
-//! The parser never panics on malformed input and enforces limits
-//! (dimensions ≤ 300000, bounded allocations, bounded descriptor nesting).
-//!
-//! ```
-//! use lcc_psd::{LayerSpec, PixelData, PsdBuilder, PsdFile};
-//!
-//! let mut b = PsdBuilder::new(2, 1);
-//! b.push_layer(LayerSpec::new("Red", 0, 0, 2, 1, PixelData::Rgba8(vec![255, 0, 0, 255, 255, 0, 0, 128])));
-//! b.composite(PixelData::Rgba8(vec![255, 0, 0, 255, 255, 0, 0, 128]));
-//! let bytes = b.to_bytes()?;
-//!
-//! let file = PsdFile::from_bytes(&bytes)?;
-//! assert_eq!(file.to_bytes()?, bytes); // byte-stable
-//! let layer = file.layer(0).unwrap();
-//! assert_eq!(layer.name(), "Red");
-//! assert_eq!(layer.rgba8()?.data[7], 128);
-//! # Ok::<(), lcc_psd::PsdError>(())
-//! ```
+//! - [`PsdFile::from_bytes`] / [`PsdFile::to_bytes`]: byte-for-byte round-trip for unmodified files.
+//! - Lazy channel decode ([`ChannelData::decode`], [`ImageData::decode`]), all 4 compressions.
+//! - [`PsdBuilder`]: builds files from pixel buffers; caller supplies merged composite.
+//! - Clean-room from Adobe PSD spec; undocumented details follow MIT `psd-tools`/`ag-psd` (noted inline).
+//! - Never panics on malformed input; dimensions ≤ 300000, bounded allocations/nesting.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]

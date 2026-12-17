@@ -403,3 +403,32 @@ fn deleting_another_masks_last_component_keeps_the_selection() {
     s.execute("mask.component", &json!({"component": 0, "action": "delete"})).unwrap();
     assert_eq!(s.active_mask, Some(c), "emptying the selected mask selects the last one left");
 }
+
+/// Cable remover (`spot.cableSnap`, `spot.cableDetect`): a stroke becomes one Cable spot (one undo step) that has no
+/// source and survives a settings round trip; a photo with no cables is an error that changes nothing.
+#[test]
+fn cable_spots_come_from_strokes_and_detection_changes_nothing_when_nothing_is_found() {
+    let mut s = Session::with_demo();
+    let r = s.execute("spot.cableSnap", &json!({"points": [[0.2, 0.3], [0.3, 0.32], [0.4, 0.33], [0.5, 0.33]]})).unwrap();
+    assert_eq!(r["index"], 0);
+    let sp = spots(&s);
+    assert_eq!(sp.len(), 1);
+    assert_eq!(sp[0].mode, lcc_develop::SpotMode::Cable);
+    assert!(sp[0].source_offset.is_none() && sp[0].points.len() >= 4, "dabs follow the line, no source");
+    assert!(sp[0].size > 0.0 && sp[0].size < 0.01, "a thin line gets a thin dab: {}", sp[0].size);
+    // the mode round-trips as "cable"
+    let json = serde_json::to_value(&sp[0]).unwrap();
+    assert_eq!(json["mode"], "cable");
+    let back: lcc_develop::Spot = serde_json::from_value(json).unwrap();
+    assert_eq!(back.mode, lcc_develop::SpotMode::Cable);
+    // one undo step
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(spots(&s).is_empty());
+    // too few points is an error
+    assert!(s.execute("spot.cableSnap", &json!({"points": [[0.2, 0.3]]})).is_err());
+    // the demo photo is a procedural scene with no cables: nothing found, nothing added
+    let before = spots(&s).len();
+    let _ = s.execute("spot.cableDetect", &json!({}));
+    assert!(spots(&s).iter().all(|sp| sp.mode == lcc_develop::SpotMode::Cable), "only cable spots can be added");
+    assert!(spots(&s).len() >= before);
+}

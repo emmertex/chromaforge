@@ -1,11 +1,8 @@
-//! Issue #1361: a batch too large for one log record (a Lightroom import of millions of photos is one) is written as
-//! several records of consecutive ops, which load back to what the whole batch did; a crash while they are written
-//! keeps the records before it.
+//! #1361: Oversized batches split across consecutive log records; torn writes keep prior records.
 
 use crate::journal::LOG;
 use crate::*;
 
-/// One batch adding `n` photos, each with a caption of `caption` bytes, applied to `c`.
 fn big_batch(c: &mut Catalog, n: usize, caption: usize) -> Op {
     let ops = (0..n)
         .map(|i| {
@@ -29,8 +26,7 @@ fn a_large_batch_is_written_as_several_records_that_load_back_whole() {
     let m = MemStore::new();
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let seq0 = j.seq();
-    // about 10 MiB of ops: more than one record holds
-    let op = big_batch(&mut c, 200, 50_000);
+    let op = big_batch(&mut c, 200, 50_000); // ~10 MiB > 1 record
     j.append(&[op]).unwrap();
     j.flush().unwrap();
     let log = m.get(LOG).unwrap();
@@ -46,7 +42,6 @@ fn a_large_batch_is_written_as_several_records_that_load_back_whole() {
     assert_eq!(report.replayed, records.len());
     assert!(loaded.photos().all(|p| p.meta.caption.len() > 50_000));
 
-    // a small batch is still one record, as it always was
     let small = big_batch(&mut c, 3, 10);
     j.append(&[small]).unwrap();
     j.flush().unwrap();
@@ -63,7 +58,7 @@ fn a_crash_while_a_large_batch_is_written_keeps_the_records_before_it() {
     drop(j);
     let log = m.get(LOG).unwrap();
     let first = lines(&log)[0].len() + 1;
-    // the write stopped half way through the second record
+    // truncate mid-second-record
     m.set(LOG, log[..first + (lines(&log)[1].len() / 2)].to_vec());
     let (_, loaded, report) = Journal::open(Box::new(m)).unwrap();
     let kept = loaded.photos().count();

@@ -85,7 +85,7 @@ pub use lcc_geom::Orientation;
 pub use lcc_meta::Metadata;
 pub use lcc_raster::Rgb32f;
 pub use lens_metadata::LensMetadata;
-pub use opcodes::{Opcode, OpcodeLists};
+pub use opcodes::{Opcode, OpcodeHeader, OpcodeLists};
 pub use preview::{
     PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering,
     embedded_preview_dynamic_range_optimized, embedded_preview_from_range,
@@ -195,6 +195,10 @@ pub enum RawError {
     Corrupt(String),
     #[error("limit exceeded: {0}")]
     Limit(&'static str),
+    /// A DNG cannot be written from a file whose opcode lists were not read whole ([`OpcodeLists::unread`]): the opcodes that
+    /// were not read cannot be carried over, so the copy would silently lose them. Carries how many.
+    #[error("{}", opcodes::unread_message(*.unread))]
+    OpcodesUnread { unread: usize },
     #[error(transparent)]
     Tiff(#[from] TiffError),
 }
@@ -264,7 +268,6 @@ impl RawFormat {
     }
 }
 
-/// Recognise a raw file from its first bytes / TIFF structure.
 pub fn probe(bytes: &[u8]) -> Option<RawFormat> {
     if bytes.len() >= 12 && &bytes[4..12] == b"ftypcrx " {
         return Some(RawFormat::Cr3);
@@ -477,7 +480,6 @@ fn other_tiff_reason(bytes: &[u8]) -> String {
     }
 }
 
-/// Decode a raw file.
 pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }
@@ -952,6 +954,12 @@ pub struct ColorData {
     /// ([`dcp::Dcp::apply`], issue #1485). 0 on a decoded file. Not a DNG or DCP tag.
     #[serde(default)]
     pub raw_baseline_exposure: f64,
+    /// On a camera profile only: the EV a converted DNG (a file with colour tags of its own) gets in place of its own
+    /// `BaselineExposure`. `Some(0.0)` on a calibration fitted on raws alone, whose tone curve already holds the
+    /// camera's baseline, so the DNG's own would count it twice ([`dcp::Dcp::apply`], issue #1485). `None`: the
+    /// file's own stands. Not a DNG tag.
+    #[serde(default)]
+    pub dng_baseline_exposure: Option<f64>,
     /// `BaselineSharpness`: sharpening relative to a reference camera (`None`: the DNG default,
     /// 1). Read and written back by DNG export; rendering doesn't use it yet.
     #[serde(default)]
@@ -1039,7 +1047,25 @@ fn stated_color(mut color: ColorData) -> ColorData {
     color
 }
 
+/// The colour tags of a DNG that holds linear (demosaiced) RGB: three samples per pixel, no mosaic.
+fn linear_dng_color<'a>(format: RawFormat, cfa: Option<&Cfa>, cpp: usize, color: &'a ColorData) -> Option<&'a ColorData> {
+    (format == RawFormat::Dng && cfa.is_none() && cpp == 3).then_some(color)
+}
+
+impl RawInfo {
+    /// [`RawImage::linear_dng_color`] of the file this describes.
+    pub fn linear_dng_color(&self) -> Option<&ColorData> {
+        linear_dng_color(self.format, self.cfa.as_ref(), self.cpp, &self.color)
+    }
+}
+
 impl RawImage {
+    /// The colour tags when this is a DNG of linear (demosaiced) RGB: three samples per pixel without a mosaic. `None`
+    /// for any other file, the app's own pixel-shift merge included (it is read as the camera's raw).
+    pub fn linear_dng_color(&self) -> Option<&ColorData> {
+        linear_dng_color(self.format, self.cfa.as_ref(), self.cpp, &self.color)
+    }
+
     /// The description without the samples (what [`probe_info`] returns for the same file).
     pub fn info(&self) -> RawInfo {
         RawInfo {
@@ -1182,6 +1208,25 @@ impl RawImage {
         let cfa = self.cfa.as_ref().map(|c| c.shifted(a.x, a.y));
         opcodes::apply_list(&self.opcodes.list2, &mut out, a.width, a.height, cpp, cfa.as_ref(), 1.0);
         Ok(Normalized { width: a.width, height: a.height, cpp, data: out, cfa })
+    }
+
+    /// [`Self::normalized`]'s sample at `(x, y)` of the active area (its size: `active_area`), read straight from the
+    /// samples as needed, for a reader that must not hold a float copy of the whole mosaic (the colour NR's noise
+    /// measurement during a decode). Only for one sample per pixel and no opcode list on the raw or normalised values
+    /// (those need the whole copy); `None` then, and for a raw [`Self::validate`] refuses. A position outside the active
+    /// area reads 0.
+    pub fn normalized_sampler(&self) -> Option<impl Fn(usize, usize) -> f32 + Sync + '_> {
+        if self.cpp != 1 || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() || self.validate().is_err() {
+            return None;
+        }
+        let (w, a, white) = (self.width, self.active_area, self.white_at(0));
+        Some(move |x: usize, y: usize| {
+            if x >= a.width || y >= a.height {
+                return 0.0;
+            }
+            // (the same per-site rule as `normalized`)
+            SiteNorm::new(white, self.black.at(x, y, 0, 1)).apply(self.data.get((a.y + y) * w + a.x + x))
+        })
     }
 
     /// Full "raw → camera RGB" path: normalise, demosaic with `method`, apply `OpcodeList3`, then the default crop.
@@ -1434,7 +1479,7 @@ mod tests {
         limit(None);
         assert!(matches!(out, Err(RawError::Limit(_))), "output buffer: {:?}", out.map(|n| n.data.len()));
         // the float copy for a raw-value opcode list is a buffer of its own: the output fits, the copy does not
-        raw.opcodes.list1.push(Opcode::Unknown { id: 0x7fff, flags: 1, params: Vec::new() });
+        raw.opcodes.list1.push(Opcode::Unknown { id: 0x7fff, params: Vec::new(), header: OpcodeHeader::OPTIONAL });
         limit(Some(23));
         let copy = raw.normalized();
         limit(None);
@@ -1772,6 +1817,46 @@ mod tests {
         assert!(raw(3, levels(2, 2, 4)).validate_for(Mode::Header).is_err());
     }
 
+    /// `normalized_sampler` reads every sample as `normalized` writes it (per-site black, an active area inside the
+    /// image), and refuses what needs the whole copy.
+    #[test]
+    fn the_sampler_reads_what_normalized_writes() {
+        let (w, h) = (10usize, 8usize);
+        let data: Vec<u16> = (0..w * h).map(|i| (i * 37 % 4000) as u16).collect();
+        let raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16(data),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 12,
+            black: BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![100.0, 200.0, 300.0, 400.0], delta_h: vec![], delta_v: vec![] },
+            white: vec![4000.0],
+            active_area: Rect::new(1, 2, 8, 5),
+            crop: Rect::default(),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+            pixel_aspect: 1.0,
+        };
+        let n = raw.normalized().unwrap();
+        let at = raw.normalized_sampler().unwrap();
+        for y in 0..n.height {
+            for x in 0..n.width {
+                assert_eq!(at(x, y).to_bits(), n.data[y * n.width + x].to_bits(), "({x}, {y})");
+            }
+        }
+        assert_eq!(at(n.width, 0), 0.0);
+        drop(at);
+        let three = RawImage { cpp: 3, cfa: None, data: RawData::U16(vec![0; 3 * w * h]), black: BlackLevel::default(), ..raw };
+        assert!(three.normalized_sampler().is_none());
+    }
+
     /// Per-site black (R/G/G/B = 100/200/300/400): a sample at the white level must normalise to exactly
     /// 1.0 at every site; subtracting the mean black's range used to tint clipped highlights.
     #[test]
@@ -1803,8 +1888,6 @@ mod tests {
             assert!((v - 1.0).abs() < 1e-6, "clipped site normalised to {v}");
         }
     }
-
-    // --- TIFF shells around a private raw block (thumbnail-only IFD0) ---
 
     use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
 
@@ -1936,8 +2019,6 @@ mod tests {
         assert_eq!(sony("DSLR-A100", 16, 8, Some(rgb_ifd(64, 48))), None, "a 16-bit A100 TIFF with a SubIFDs thumbnail");
         assert_eq!(sony("ILCE-7M4", 8, 6, raw_block()), None, "the A100's layout under another model");
     }
-
-    // --- containers that are recognised but not decoded, with a preview ---
 
     #[test]
     fn private_containers_are_recognised_by_their_magic() {
@@ -2180,8 +2261,6 @@ mod tests {
         assert_ne!(probe(&file("HASSELBLAD", 1, false)), Some(RawFormat::Arw));
         assert_ne!(probe(&file("HASSELBLAD", 7, false)), Some(RawFormat::Arw));
     }
-
-    // --- TIFF raws that describe their raw IFD the way DNG does but carry no DNG version tag ---
 
     /// 8 x 6 samples, 16 bits, value `1000 + 100 y + x`.
     fn cfa_samples() -> Vec<u16> {

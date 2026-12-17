@@ -1,6 +1,3 @@
-//! Settings ▸ Profiles (ported from OneSlips, LR-PROF-MANAGE / LR-PROF-BODY): each camera body's own
-//! camera profile, and the way to the Profile Manager (`panels::profile_manager`).
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
@@ -12,7 +9,6 @@ use crate::widgets::{register, text_button};
 
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let m = app.session.execute("profiles.manager", &json!({})).unwrap_or_default();
-    // first: a long list of bodies or camera profiles below never pushes it out of view
     super::settings::heading_help(ui, t, "Profiles", "profiles");
     hint(
         ui,
@@ -37,7 +33,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let label = format!("{} · {}", b["camera"].as_str().unwrap_or(""), b["serial"].as_str().unwrap_or(""));
         let current = b["profile"].as_str().unwrap_or("").to_string();
         let mut options = options_for(b["camera"].as_str().unwrap_or(""));
-        // (the ones the Profile Manager hides are left out; the body's own stays)
         options.retain(|(o, _)| *o == current || !app.session.profile_hidden.iter().any(|h| h == o));
         row(ui, t, &label, |ui| {
             let shown = options.iter().find(|(id, _)| *id == current).map(|(_, n)| n.clone()).unwrap_or_else(|| current.clone());
@@ -58,8 +53,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     }
-    // the imported camera profiles (.dcp): deleted here, with their copy as the camera's default (OneSlips,
-    // LR-PROF-IMPORT `profile.deleteCamera`)
     let camera: Vec<Value> = m.field("camera").as_array().cloned().unwrap_or_default();
     if !camera.is_empty() {
         heading(ui, t, "Camera profiles");
@@ -88,8 +81,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// The camera profiles a body of `camera` can start with: the camera's default, the built-in colour,
-/// and the imported (.dcp) and calibrated profiles for that camera (as the Profiles panel offers them).
 fn options_for(camera: &str) -> Vec<(String, String)> {
     let mut options: Vec<(String, String)> =
         vec![(String::new(), crate::i18n::tr("Camera default").to_string()), ("lc".into(), crate::i18n::tr("Built-in colour").to_string())];

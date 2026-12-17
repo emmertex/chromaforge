@@ -13,7 +13,7 @@ pub const MAX_PARAMS: usize = 64;
 /// Largest neighbourhood (`overlap`) a plug-in may ask for, in pixels.
 pub const MAX_OVERLAP: u32 = 256;
 
-/// What a plug-in is. ABI v1 has filters only.
+/// What a plug-in is (ABI v1: filters only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
@@ -24,10 +24,10 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Area {
-    /// The layer's non-empty pixels (like Invert or Gaussian Blur).
+    /// The layer's non-empty pixels (Invert, Gaussian Blur).
     #[default]
     Content,
-    /// The whole canvas, including transparent pixels (like Clouds).
+    /// The whole canvas, including transparent pixels (Clouds).
     Canvas,
 }
 
@@ -35,7 +35,7 @@ pub enum Area {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ParamSpec {
-    /// A real number in `min..=max` (a slider in the dialog).
+    /// A real number in `min..=max` (a slider).
     Number { min: f64, max: f64, default: f64 },
     /// A whole number in `min..=max`.
     Int {
@@ -70,7 +70,7 @@ fn int_max() -> i64 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
-    /// Stable id, `[A-Za-z0-9._-]{1,64}` (reverse-DNS style is recommended: `org.example.invert`).
+    /// Stable id, `[A-Za-z0-9._-]{1,64}` (reverse-DNS recommended: `org.example.invert`).
     pub id: String,
     /// Menu label.
     pub name: String,
@@ -84,92 +84,79 @@ pub struct Manifest {
     /// Parameters in declaration (dialog) order; a JSON object `{"name": spec, …}` in the manifest.
     #[serde(default, deserialize_with = "ordered_params", serialize_with = "params_as_object")]
     pub params: Vec<(String, ParamSpec)>,
-    /// Pixels of context the filter needs around each output pixel (0 = point filter).
+    /// Pixels of context needed around each output pixel (0 = point filter).
     #[serde(default)]
     pub overlap: u32,
     #[serde(default)]
     pub area: Area,
-    /// Where in a raw developer's pipeline the filter belongs (`"stage": "source" | "display"`, an
-    /// ABI v1.1 proposal; hosts without stages ignore it). Unknown values are ignored.
+    /// Pipeline stage (`"stage": "source" | "display"`, ABI v1.1; hosts without stages ignore it).
+    /// Unknown values are ignored.
     #[serde(default, deserialize_with = "lenient_stage", skip_serializing_if = "Option::is_none")]
     pub stage: Option<Stage>,
-    /// Which part of the photo `pc_analyze` measures (`"analyzeArea": "frame" | "crop"`, an ABI v1.1
-    /// proposal alongside `pc_analyze`; hosts without it measure the frame). Unknown values mean the frame.
+    /// What `pc_analyze` measures (`"analyzeArea": "frame" | "crop"`, ABI v1.1); unknown values mean
+    /// the frame.
     #[serde(default, deserialize_with = "lenient_area", skip_serializing_if = "AnalyzeArea::is_frame")]
     pub analyze_area: AnalyzeArea,
-    /// How a raw developer tones a Source filter's output (`"baseTone": "camera" | "neutral"`, an ABI
-    /// v1.1 proposal; hosts without it use their base tone). Unknown values mean the camera's.
+    /// Raw tone after a Source filter (`"baseTone": "camera" | "neutral"`, ABI v1.1); unknown values
+    /// mean the camera's.
     #[serde(default, deserialize_with = "lenient_base_tone", skip_serializing_if = "BaseTone::is_camera")]
     pub base_tone: BaseTone,
-    /// How the host cuts the image into bands (`"bands": "rows" | "tiles"`, an ABI v1.1 proposal):
-    /// full-width rows, or near-square tiles when the filter has an `overlap`, which repeat less of the
-    /// image in the margins and keep a long feature (a hair, a scratch) in one band more often. Hosts
-    /// without it cut rows. Unknown values mean rows.
+    /// Band shape (`"bands": "rows" | "tiles"`, ABI v1.1): tiles repeat less overlap in the margins
+    /// and keep a long feature (a hair, a scratch) in one band more often. Unknown values mean rows.
     #[serde(default, deserialize_with = "lenient_bands", skip_serializing_if = "Bands::is_rows")]
     pub bands: Bands,
-    /// Whether the host measures a new entry by itself (`"analyze": "manual" | "auto"`, ABI v1.1, #1395):
-    /// with `auto`, an entry of a filter with `pc_analyze` that has no measurement is measured in the
-    /// background as soon as its photo is open, so the filter acts without a Measure click. Hosts
-    /// without it, and unknown values, mean manual.
+    /// Whether a new entry is measured by itself (`"analyze": "manual" | "auto"`, ABI v1.1, #1395):
+    /// with `auto`, an entry of a filter with `pc_analyze` and no measurement is measured in the
+    /// background once its photo is open. Unknown values mean manual.
     #[serde(default, deserialize_with = "lenient_analyze", skip_serializing_if = "Analyze::is_manual")]
     pub analyze: Analyze,
-    /// Parameters whose change makes the measurement stale (`"analyzeParams": ["…"]`, ABI v1.1, #1395):
-    /// setting one drops the entry's measurement (an `auto` filter is then measured again). Names that
-    /// aren't parameters of the filter are dropped by [`Manifest::parse`].
+    /// Parameters whose change makes the measurement stale (`"analyzeParams": ["…"]`, ABI v1.1,
+    /// #1395): setting one drops the measurement (an `auto` filter is then measured again). Names
+    /// that aren't parameters are dropped by [`Manifest::parse`].
     #[serde(default, deserialize_with = "lenient_names", skip_serializing_if = "Vec::is_empty")]
     pub analyze_params: Vec<String>,
-    /// Display labels of parameters that declare one (`{"type": …, "label": "Dynamic range"}`), by
-    /// parameter name. Read by [`Manifest::parse`]; labels that aren't 1-64 printable characters are dropped.
+    /// Per-parameter display labels (`{"type": …, "label": "Dynamic range"}`) from the manifest;
+    /// labels that aren't 1-64 printable characters are dropped. Read by [`Manifest::parse`].
     #[serde(skip)]
     pub labels: Vec<(String, String)>,
-    /// Menu groups of choice parameters that declare them (`"groups": ["", "Kodak", "Kodak", …]`, one
-    /// per option, `""` = not in a group), by parameter name. Read by [`Manifest::parse`]; a list
-    /// whose length differs from the options', or with a name that isn't 1-64 printable characters,
-    /// is dropped (the menu stays flat).
+    /// Per-parameter choice groups, one per option (`""` = ungrouped). Read by [`Manifest::parse`];
+    /// a wrong-length list or an unprintable name is dropped (the menu stays flat).
     #[serde(skip)]
     pub groups: Vec<(String, Vec<String>)>,
-    /// Parameters that declare `"remember": true` (an ABI v1.1 proposal): the host may start a
-    /// newly added copy of the filter with the values last set for them (the film type, say)
-    /// instead of their defaults. Read by [`Manifest::parse`]; hosts without it ignore the key.
+    /// Parameters declaring `"remember": true` (ABI v1.1): a new copy of the filter starts with the
+    /// values last set for them instead of their defaults. Read by [`Manifest::parse`].
     #[serde(skip)]
     pub remember: Vec<String>,
-    /// A header picture the host may show at the top of the filter's controls (`"header": "<svg…>"`,
-    /// or `{"dark": "<svg…>", "light": "<svg…>"}` for dark and light interface themes). Read by
-    /// [`Manifest::parse`]; a picture that isn't an SVG document of at most [`MAX_HEADER_BYTES`]
-    /// is dropped (no header).
+    /// Header picture at the top of the filter's controls (`"header": "<svg…>"` or `{"dark", "light"}`).
+    /// Read by [`Manifest::parse`]; anything but an SVG document of at most [`MAX_HEADER_BYTES`] is
+    /// dropped.
     #[serde(skip)]
     pub header: Option<Header>,
-    /// Headings the host shows the parameters under (`"sections": [{"label": "Tone", "params":
-    /// ["exposure", …], "collapsed": false}, …]`, an ABI v1.1 proposal), in order. Read by
-    /// [`Manifest::parse`]; a section without a printable 1-64 character label or without a
-    /// parameter of the manifest is dropped, a parameter named twice stays in the first section,
-    /// and parameters in no section come first. Hosts without the field show a flat list.
+    /// Parameter headings (`"sections": [{"label": "Tone", "params": ["…"], "collapsed": false}]`,
+    /// ABI v1.1), in order. Read by [`Manifest::parse`]; a section without a printable 1-64 character
+    /// label or any known parameter is dropped, a parameter named twice stays in the first section,
+    /// and ungrouped parameters come first.
     #[serde(skip)]
     pub sections: Vec<ParamSection>,
-    /// The key the host may offer for adding the filter to the selected photos (`"shortcut":
-    /// "Ctrl+Alt+N"`, an ABI v1.1 proposal: modifiers `Cmd`, `Ctrl`, `Alt`, `Shift` and a key, joined
-    /// with `+`). Read by [`Manifest::parse`]; a value that isn't 1-32 printable characters is
-    /// dropped, and the host decides whether it can bind the key; the user may change it like any
-    /// shortcut. Hosts without the field ignore it.
+    /// Optional add-to-selection shortcut (`"shortcut": "Ctrl+Alt+N"`, ABI v1.1: `Cmd`, `Ctrl`,
+    /// `Alt`, `Shift` and a key joined with `+`). Read by [`Manifest::parse`]; 1-32 printable
+    /// characters or dropped. The host decides whether it can bind the key.
     #[serde(skip)]
     pub shortcut: Option<String>,
-    /// A square icon the host may show for the filter (`"icon": "<svg…>"`, drawn on the host's own
-    /// background, so it suits dark and light themes). Read by [`Manifest::parse`]; a picture that
-    /// isn't an SVG document of at most [`MAX_HEADER_BYTES`] is dropped (the host draws its own).
+    /// Optional square SVG icon, drawn on the host's own background. Read by [`Manifest::parse`];
+    /// anything but an SVG document of at most [`MAX_HEADER_BYTES`] is dropped.
     #[serde(skip)]
     pub icon: Option<String>,
-    /// Where the filter comes from (`homepage`, `repository`, `changelog`, `license`, an ABI v1.1
-    /// proposal; hosts without the fields ignore them). Read by [`Manifest::parse`]; a value the
-    /// host can't use is dropped and named in [`Manifest::dropped`].
+    /// Where the filter comes from (`homepage`, `repository`, `changelog`, `license`; ABI v1.1). Read
+    /// by [`Manifest::parse`]; unusable values are named in [`Manifest::dropped`].
     #[serde(skip)]
     pub about: About,
-    /// Manifest values [`Manifest::parse`] dropped, each with why (`"homepage: not an https://
-    /// link"`).
+    /// Manifest values [`Manifest::parse`] dropped, each with why (`"homepage: not an https:// link"`).
     #[serde(skip)]
     pub dropped: Vec<String>,
 }
 
-/// Most parameter sections a manifest may declare (see [`Manifest::sections`]).
+/// Most parameter sections a manifest may declare.
 pub const MAX_SECTIONS: usize = 16;
 
 /// A heading and the parameters under it (see [`Manifest::sections`]).
@@ -177,12 +164,12 @@ pub const MAX_SECTIONS: usize = 16;
 pub struct ParamSection {
     pub label: String,
     pub params: Vec<String>,
-    /// Shown folded until the user opens it.
+    /// Shown folded until opened.
     #[serde(default)]
     pub collapsed: bool,
 }
 
-/// `v` as the parameter sections of a manifest with parameters `params` (see [`Manifest::sections`]).
+/// `v` as parameter sections, for a manifest with parameters `params`.
 fn param_sections(v: Option<&Value>, params: &[(String, ParamSpec)]) -> Vec<ParamSection> {
     let Some(list) = v.and_then(Value::as_array) else { return Vec::new() };
     let printable = |l: &str| l.chars().count() <= 64 && l.chars().all(|c| !c.is_control() && !hidden_format(c)) && l.chars().any(visible);
@@ -206,18 +193,17 @@ fn param_sections(v: Option<&Value>, params: &[(String, ParamSpec)]) -> Vec<Para
     out
 }
 
-/// The largest header SVG kept (a logo drawn as paths is a few kilobytes).
+/// Largest header SVG kept (a logo drawn as paths is a few kilobytes).
 pub const MAX_HEADER_BYTES: usize = 24 * 1024;
 
-/// A filter's header picture (see [`Manifest::header`]): SVG documents for dark and light
-/// interface themes, at least one of them.
+/// A filter's header picture: SVG documents for dark and light themes, at least one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Header {
     pub dark: Option<String>,
     pub light: Option<String>,
 }
 
-/// `v` as an SVG document of at most [`MAX_HEADER_BYTES`] (a picture a filter carries), or `None`.
+/// `v` as an SVG document of at most [`MAX_HEADER_BYTES`], or `None`.
 fn svg_document(v: Option<&Value>) -> Option<String> {
     let t = v?.as_str()?.trim();
     (t.len() <= MAX_HEADER_BYTES && (t.starts_with("<svg") || t.starts_with("<?xml")) && t.contains("</svg>")).then(|| t.to_string())
@@ -232,8 +218,7 @@ impl Header {
         (h.dark.is_some() || h.light.is_some()).then_some(h)
     }
 
-    /// The picture for a dark (`true`) or light interface theme, or the other one when the
-    /// filter gives only one.
+    /// The picture for a dark (`true`) or light theme, falling back to the other one.
     pub fn for_theme(&self, dark: bool) -> &str {
         let (want, other) = if dark { (&self.dark, &self.light) } else { (&self.light, &self.dark) };
         want.as_deref().or(other.as_deref()).unwrap_or_default()
@@ -244,7 +229,7 @@ impl Header {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Stage {
-    /// On the decoded source, before the develop adjustments (e.g. a negative conversion).
+    /// On the decoded source, before develop adjustments (e.g. a negative conversion).
     Source,
     /// On the finished image.
     Display,
@@ -254,11 +239,11 @@ pub enum Stage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AnalyzeArea {
-    /// The whole uncropped photo, as the source decodes it: a crop or zoom never moves the measurement.
+    /// The whole uncropped photo as decoded: a crop or zoom never moves the measurement.
     #[default]
     Frame,
-    /// The photo as the develop geometry frames it (orientation, crop, straighten, flips, lens and
-    /// perspective corrections): what the source stage sees. A new crop needs a new measurement.
+    /// The photo as develop geometry frames it (orientation, crop, straighten, flips, lens and
+    /// perspective corrections). A new crop needs a new measurement.
     Crop,
 }
 
@@ -279,15 +264,14 @@ impl Analyze {
     }
 }
 
-/// The key of `pc_analyze`'s result whose string the host shows beside "Measured" (ABI v1.1, #1398).
+/// Key of `pc_analyze`'s result holding the line shown beside "Measured" (ABI v1.1, #1398).
 pub const STATUS_KEY: &str = "_status";
 
 /// Longest status line shown, in characters.
 pub const MAX_STATUS_CHARS: usize = 120;
 
-/// The status line a measurement carries under [`STATUS_KEY`]: a string of 1 to [`MAX_STATUS_CHARS`]
-/// printable characters, trimmed. Anything else (another type, control or hidden formatting
-/// characters, too long, blank) is no status.
+/// The status line under [`STATUS_KEY`]: 1 to [`MAX_STATUS_CHARS`] printable characters, trimmed.
+/// Anything else (another type, control or hidden formatting characters, too long, blank) is none.
 pub fn analysis_status(analysis: &Value) -> Option<&str> {
     let t = analysis.get(STATUS_KEY)?.as_str()?.trim();
     let ok = t.chars().count() <= MAX_STATUS_CHARS && t.chars().all(|c| !c.is_control() && !hidden_format(c)) && t.chars().any(visible);
@@ -301,7 +285,7 @@ pub enum Bands {
     /// Full-width rows (a very wide image is also cut across).
     #[default]
     Rows,
-    /// Near-square tiles, when the filter has an `overlap` (rows otherwise: nothing to save).
+    /// Near-square tiles when the filter has an `overlap` (rows otherwise: nothing to save).
     Tiles,
 }
 
@@ -323,8 +307,8 @@ pub enum BaseTone {
     /// The raw's own: its camera's tone curve, or the host's default raw curve.
     #[default]
     Camera,
-    /// None: the filter's output is already a finished rendering (a negative conversion with its
-    /// own tone curve), shown as it is, like a JPEG's. Contrast, Whites and Blacks still apply.
+    /// None: the output is already a finished rendering (a negative conversion with its own tone
+    /// curve), shown as is. Contrast, Whites and Blacks still apply.
     Neutral,
 }
 
@@ -370,8 +354,8 @@ fn lenient_stage<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     })
 }
 
-/// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`)
-/// that is there but isn't an SVG document of at most [`MAX_HEADER_BYTES`], so `parse` kept none of it.
+/// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`) that
+/// is present but not an SVG document of at most [`MAX_HEADER_BYTES`].
 fn dropped_pictures(raw: &Value, dropped: &mut Vec<String>) {
     let why = "not an SVG document of at most {} KiB";
     let why = why.replace("{}", &(MAX_HEADER_BYTES / 1024).to_string());
@@ -408,14 +392,14 @@ impl Manifest {
         let text = std::str::from_utf8(bytes).map_err(|_| Error::Manifest("manifest is not UTF-8".into()))?;
         let mut man: Manifest = serde_json::from_str(text).map_err(|e| Error::Manifest(format!("manifest: {e}")))?;
         man.validate()?;
-        // optional per-parameter labels (unknown keys to the parameter schema itself)
+        // fields the parameter schema itself doesn't carry
         let raw: Value = serde_json::from_str(text).map_err(|e| Error::Manifest(format!("manifest: {e}")))?;
         man.header = raw.get("header").and_then(Header::parse);
         man.icon = svg_document(raw.get("icon"));
         (man.about, man.dropped) = About::parse(&raw);
         dropped_pictures(&raw, &mut man.dropped);
         man.sections = param_sections(raw.get("sections"), &man.params);
-        // (only the filter's own parameters, each once)
+        // only the filter's own parameters, once each
         let mut seen = Vec::new();
         man.analyze_params.retain(|k| {
             let keep = man.params.iter().any(|(n, _)| n == k) && !seen.contains(k);
@@ -501,7 +485,7 @@ impl Manifest {
         Ok(())
     }
 
-    /// The display label of parameter `key`: the manifest's `label`, else the key humanised
+    /// Display label of parameter `key`: the manifest's `label`, else the key humanised
     /// (`dynamic_range` / `dynamicRange` → "Dynamic range").
     pub fn param_label(&self, key: &str) -> String {
         match self.labels.iter().find(|(k, _)| k == key) {
@@ -510,12 +494,12 @@ impl Manifest {
         }
     }
 
-    /// The menu group of each option of choice parameter `key` (`""`: none), when the manifest gives them.
+    /// Menu group of each option of choice parameter `key` (`""`: none), when declared.
     pub fn param_groups(&self, key: &str) -> Option<&[String]> {
         self.groups.iter().find(|(k, _)| k == key).map(|(_, g)| g.as_slice())
     }
 
-    /// The parameter notation the command registry and the generated dialogs use
+    /// The parameter notation the command registry and generated dialogs use
     /// (`{"amount":0..100=50,"mode":"a|b","mono":bool=false}`).
     pub fn params_notation(&self) -> String {
         let parts: Vec<String> = self
@@ -526,7 +510,7 @@ impl Manifest {
                 ParamSpec::Int { default, .. } => format!("\"{k}\":int={default}"),
                 ParamSpec::Bool { default } => format!("\"{k}\":bool={default}"),
                 ParamSpec::Choice { options, default } => {
-                    // The dialog's default is the first option, so list the default first.
+                    // the dialog's default is the first option, so list the default first
                     let mut opts = options.clone();
                     if let Some(d) = default
                         && let Some(i) = opts.iter().position(|o| o == d)
@@ -541,8 +525,8 @@ impl Manifest {
         format!("{{{}}}", parts.join(","))
     }
 
-    /// Validates user `params` against the schema: missing keys take their defaults, numbers (defaults
-    /// included) are clamped into range, unknown keys are dropped; a value of the wrong type is an error.
+    /// Validates `params` against the schema: missing keys take their defaults, numbers (defaults
+    /// included) are clamped into range, unknown keys are dropped; a wrong type is an error.
     pub fn resolve_params(&self, params: &Value) -> Result<Map<String, Value>> {
         let given = match params {
             Value::Null => &Map::new(),
@@ -647,7 +631,7 @@ pub fn humanise(key: &str) -> String {
         if i > 0 {
             out.push(' ');
         }
-        // keep acronyms (`ISO`) as they are; lower-case the rest after the first word
+        // keep acronyms (`ISO`); lower-case the rest after the first word
         let lowered = if w.chars().all(|c| !c.is_lowercase()) && w.chars().count() > 1 { w.clone() } else { w.to_lowercase() };
         if i == 0 {
             let mut cs = lowered.chars();
@@ -668,7 +652,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// The Unicode format characters (general category Cf, Unicode 15.1). Most draw nothing, and the bidi
-/// controls among them (U+061C, U+200E-200F, U+202A-202E, U+2066-2069) reorder the text around them.
+/// controls among them (U+061C, U+200E-200F, U+202A-202E, U+2066-2069) reorder surrounding text.
 const FORMAT: &[(char, char)] = &[
     ('\u{AD}', '\u{AD}'),
     ('\u{600}', '\u{605}'),
@@ -693,8 +677,8 @@ const FORMAT: &[(char, char)] = &[
     ('\u{E0020}', '\u{E007F}'),
 ];
 
-/// Default-ignorable characters outside Cf (fillers, variation selectors): allowed in a name, but they
-/// draw nothing on their own.
+/// Default-ignorable characters outside Cf (fillers, variation selectors): allowed in a name, but
+/// they draw nothing on their own.
 const BLANK: &[(char, char)] = &[
     ('\u{34F}', '\u{34F}'),
     ('\u{115F}', '\u{1160}'),
@@ -711,8 +695,8 @@ fn in_ranges(c: char, ranges: &[(char, char)]) -> bool {
     ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
 }
 
-/// A format character a menu label must not carry: it hides in the label or reorders it. The zero-width
-/// non-joiner and joiner stay allowed, since Persian, Indic scripts and emoji sequences need them and they
+/// A format character a label must not carry: it hides in the label or reorders it. The zero-width
+/// non-joiner and joiner stay allowed: Persian, Indic scripts and emoji sequences need them, and they
 /// cannot reorder text.
 fn hidden_format(c: char) -> bool {
     !matches!(c, '\u{200C}' | '\u{200D}') && in_ranges(c, FORMAT)
@@ -755,7 +739,7 @@ mod tests {
         assert_eq!(Manifest::parse(with(r#","analyzeArea":7"#).as_bytes()).unwrap().analyze_area, AnalyzeArea::Frame);
     }
 
-    // #1395: `analyze` is manual unless a filter asks for auto; `analyzeParams` keeps the filter's own parameters
+    // #1395: manual unless asked; `analyzeParams` keeps only the filter's own parameters
     #[test]
     fn analyze_is_manual_unless_a_filter_asks_and_its_params_are_its_own() {
         let with = |v: &str| {
@@ -771,13 +755,12 @@ mod tests {
         assert!(m("").analyze_params.is_empty());
         assert_eq!(m(r#","analyzeParams":["level","nope","level",3,"mode"]"#).analyze_params, ["level", "mode"]);
         assert!(m(r#","analyzeParams":"level""#).analyze_params.is_empty());
-        // it round-trips the way a host lists it
         let v = serde_json::to_value(m(r#","analyze":"auto","analyzeParams":["level"]"#)).unwrap();
         assert_eq!(v["analyze"], "auto");
         assert_eq!(v["analyzeParams"], json!(["level"]));
     }
 
-    // #1398: the status line is a short printable string, else nothing
+    // #1398: a short printable string, else nothing
     #[test]
     fn a_status_line_is_short_printable_text_or_nothing() {
         assert_eq!(analysis_status(&json!({"_status": "  Acts above 0.42 "})), Some("Acts above 0.42"));
@@ -804,7 +787,7 @@ mod tests {
         assert_eq!(h.for_theme(false), svg, "one picture serves both themes");
         let m = Manifest::parse(with(&format!(r#","header":{{"light":"{svg}"}}"#)).as_bytes()).unwrap();
         assert_eq!(m.header.as_ref().map(|h| h.for_theme(true)), Some(svg));
-        // not an SVG document, too large, or the wrong type: dropped, the manifest still loads
+        // not SVG, too large or the wrong type: dropped, the manifest still loads
         for bad in [r#""icon":"<html></html>""#, r#""icon":7"#, r#""header":{"dark":"png bytes"}"#, r#""header":["<svg></svg>"]"#] {
             let m = Manifest::parse(with(&format!(",{bad}")).as_bytes()).unwrap();
             assert!(m.icon.is_none() && m.header.is_none(), "{bad}");
@@ -837,7 +820,7 @@ mod tests {
 
     #[test]
     fn out_of_range_defaults_are_clamped() {
-        // Issue #1012: a missing value fell back to a default outside the declared range unclamped.
+        // #1012: a default outside the declared range was once returned unclamped
         let m = Manifest::parse(
             br#"{"id":"org.example.tone","name":"Tone","kind":"filter",
                 "params":{"amount":{"type":"number","min":0,"max":100,"default":1000},
@@ -852,7 +835,6 @@ mod tests {
         assert_eq!(Value::Object(m.resolve_params(&json!({"amount": null, "steps": null})).unwrap()), resolved);
         let given = m.resolve_params(&json!({"amount": 500, "steps": 500, "low": 0.5, "count": 5})).unwrap();
         assert_eq!(Value::Object(given), json!({"amount": 100.0, "steps": 16, "low": 0.5, "count": 5}));
-        // In-range defaults are unchanged.
         let full = Manifest::parse(FULL.as_bytes()).unwrap();
         assert_eq!(Value::Object(full.resolve_params(&json!({})).unwrap()), json!({"amount": 50.0, "mode": "hard", "mono": false, "seed": 0}));
     }
@@ -979,11 +961,11 @@ mod tests {
         ] {
             assert!(with_name(bad).is_err(), "{bad:?}");
         }
-        // Unicode names still install, with joiners where the script or emoji needs them.
+        // Unicode names install; joiners stay where the script or emoji needs them
         for good in ["Tone…", "Kontrast ±", "می\u{200C}خواهم", "\u{1F469}\u{200D}\u{1F4BB} Code", "\u{2764}\u{FE0F} Love", "色调"] {
             assert_eq!(with_name(good).map(|m| m.name).ok().as_deref(), Some(good));
         }
-        // The documented limit counts characters, not bytes.
+        // the limit counts characters, not bytes
         assert!(with_name(&"é".repeat(64)).is_ok());
         assert!(with_name(&"é".repeat(65)).is_err());
     }

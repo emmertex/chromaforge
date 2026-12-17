@@ -1,4 +1,0 @@
-## Fixes
-
-- **Raw previews read from part of the file are complete:** the byte-range plan for a raw's embedded preview and the preview reader now take their candidate ranges from one function, so a JPEG kept in a maker note, in Nikon's PreviewIFD, in Olympus's CameraSettings or in a RAF's header is loaded whole even when it lies inside the raw data, and the plan is never ready over bytes it did not read.
-- **Lossy DNG previews read from part of the file:** a lossy DNG's picture is a DCT JPEG stored as a raw image's single chunk; the preview plan held its bytes past the first 64 KiB back, so the plan was ready over a truncated JPEG. The plan now reads every JPEG range a preview may be taken from (one list, shared with the preview reader) whole when its head shows a DCT frame, and keeps holding back a lossless raw's single tile.

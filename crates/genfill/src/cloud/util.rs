@@ -20,7 +20,7 @@ pub fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Decode standard (or URL-safe) base64; whitespace is skipped. `None` for anything else.
+/// Decode standard (or URL-safe) base64, skipping whitespace; `None` for anything else.
 pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let mut acc = 0u32;
@@ -47,7 +47,7 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The bytes of a `data:<mime>;base64,<…>` URI.
+/// Bytes of a `data:<mime>;base64,<…>` URI.
 pub fn data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
     let rest = uri.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
@@ -163,8 +163,8 @@ pub fn png_encode(w: usize, h: usize, channels: usize, data: &[u8]) -> Result<Ve
 /// Largest image a provider may send back (pixels).
 pub const MAX_DECODE_PIXELS: u64 = 40_000_000;
 
-/// Decode a PNG to interleaved 8-bit RGB `(w, h, rgb)`; grey, alpha and 16-bit PNGs are
-/// converted. Anything that is not a PNG, or is larger than [`MAX_DECODE_PIXELS`], is an error.
+/// Decode a PNG to interleaved 8-bit RGB `(w, h, rgb)`; grey, alpha and 16-bit PNGs are converted.
+/// Not a PNG, or larger than [`MAX_DECODE_PIXELS`]: an error.
 pub fn png_decode_rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if bytes.get(..8) != Some(b"\x89PNG\r\n\x1a\n") {
         let kind = if bytes.get(..3) == Some(b"\xff\xd8\xff") { "a JPEG" } else { "not a PNG" };
@@ -205,8 +205,8 @@ pub fn png_decode_rgb(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     Ok((w, h, rgb))
 }
 
-/// Decode a PNG mask (any colour type): `(w, h, v)` with the first channel (or luminance) per pixel,
-/// and for RGBA its alpha (`Some`).
+/// Decode a PNG mask (any colour type): `(w, h, v)` — first channel (or luminance) per pixel, plus
+/// RGBA's alpha (`Some`).
 pub fn png_decode_mask(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>, Option<Vec<u8>>), String> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);

@@ -10,7 +10,7 @@ use crate::{Error, Filter, Limits, Result};
 pub struct Registry {
     limits: Limits,
     filters: Mutex<BTreeMap<String, Arc<Filter>>>,
-    /// Bumped on every install and removal (see [`Registry::generation`]).
+    /// Bumped on every install and removal.
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -29,8 +29,7 @@ impl Registry {
         Self { limits, filters: Mutex::new(BTreeMap::new()), generation: std::sync::atomic::AtomicU64::new(0) }
     }
 
-    /// How many times the set of installed filters has changed (an install or a removal): a
-    /// cheap way for a cache built from [`Self::list`] to know it is stale.
+    /// Installs and removals so far: a cache built from [`Self::list`] can tell it is stale.
     pub fn generation(&self) -> u64 {
         self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -56,8 +55,7 @@ impl Registry {
         Ok(self.install(Filter::load(bytes, self.limits.clone())?))
     }
 
-    /// Reads a `.wasm` file (refusing anything that isn't a regular file or exceeds the module
-    /// limit), loads and installs it.
+    /// Reads a `.wasm` file (refusing non-regular files and the oversized), loads and installs it.
     pub fn install_path(&self, path: &std::path::Path) -> Result<Arc<Filter>> {
         Ok(self.install(load_file(path, &self.limits)?))
     }
@@ -80,8 +78,8 @@ impl Registry {
         gone
     }
 
-    /// Installs every `*.wasm` directly in `dir` (not recursive), in file-name order. A bad
-    /// module is reported and skipped; the others still load.
+    /// Installs every `*.wasm` directly in `dir` (not recursive), in file-name order. A bad module
+    /// is reported and skipped; the others still load.
     pub fn load_folder(&self, dir: &std::path::Path) -> Result<FolderReport> {
         let rd = std::fs::read_dir(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
         let mut files: Vec<std::path::PathBuf> =

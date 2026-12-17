@@ -41,25 +41,57 @@ pub(crate) fn collection_id(user: &str, album: &str) -> String {
     format!("immich:{user}:{album}")
 }
 
+/// One queued change (`Lib::immich_out`): collection id, photo key, put into the album (`true`)
+/// or taken out.
+pub(crate) type Entry = (String, String, bool);
+
 /// One account's albums, as a worker listed them.
 pub(crate) struct Listing {
     pub account: String,
     pub user: String,
-    pub albums: Result<Vec<(lcc_immich::types::Album, Vec<Asset>)>, ImmichError>,
+    /// How many upload runs had finished when the listing started: a listing that comes back
+    /// after one more has finished may predate its additions and is not believed.
+    pub pushes: u64,
+    pub albums: Result<Listed, ImmichError>,
 }
 
-/// What an upload run did: links to write (photo, asset, checksum) and the first error.
+/// The albums of a listing, and what the listing did not reach: an album missing from a cut list
+/// of albums is not gone, and a photo missing from a cut list of an album's photos is not out.
+pub(crate) struct Listed {
+    pub albums: Vec<(lcc_immich::types::Album, Vec<Asset>)>,
+    /// Ids of the albums whose photo list is incomplete.
+    pub partial: BTreeSet<String>,
+    /// The server has more albums than were listed.
+    pub albums_cut: bool,
+}
+
+/// What an upload run did: links to write (photo, asset, checksum), the queue entries it carried
+/// out (the others stay queued), and the first error.
 pub(crate) struct Pushed {
     pub account: String,
     pub links: Vec<(PhotoId, String, String)>,
+    pub done: Vec<Entry>,
     pub error: Option<String>,
 }
 
+/// A photo to put into an album.
+pub(crate) struct Add {
+    pub photo: PhotoId,
+    /// The asset it is linked to already.
+    pub linked: Option<String>,
+    pub path: PathBuf,
+    pub sha1: Option<String>,
+    pub name: String,
+    pub created: String,
+    pub entry: Entry,
+}
+
 /// What one upload run is asked to do for one album.
-struct Push {
-    album: String,
-    add: Vec<(PhotoId, Option<String>, PathBuf, Option<String>, String, String)>,
-    remove: Vec<String>,
+pub(crate) struct Push {
+    pub album: String,
+    pub add: Vec<Add>,
+    /// The assets to take out, each with its queue entry.
+    pub remove: Vec<(String, Entry)>,
 }
 
 /// The session's side: running workers and when each account was last listed.
@@ -70,6 +102,10 @@ pub(crate) struct CollState {
     pub at: BTreeMap<String, Instant>,
     pub force: bool,
     pub errors: BTreeMap<String, String>,
+    /// Upload runs finished so far (see [`Listing::pushes`]).
+    pub pushes: u64,
+    /// Entries a run could not carry out stay queued; they are tried again after this.
+    pub retry_at: Option<Instant>,
 }
 
 fn in_group(s: &Session) -> bool {
@@ -99,7 +135,8 @@ pub(crate) fn tick(s: &mut Session) {
         }
     }
     let force = std::mem::take(&mut s.remote.coll.force);
-    if s.remote.coll.listing == 0 {
+    // (no listing while photos are on their way to an album: it would not hold them yet)
+    if s.remote.coll.listing == 0 && !s.remote.coll.pushing {
         for (account, user) in &accounts {
             let due = force || s.remote.coll.at.get(account).is_none_or(|t| t.elapsed() >= EVERY);
             if !due {
@@ -111,10 +148,11 @@ pub(crate) fn tick(s: &mut Session) {
             let task = s.activity.start("immich", "Listing Immich albums", crate::activity::Cancel::Yes);
             let tx = s.remote.sender();
             let (account, user) = (account.clone(), user.clone());
+            let pushes = s.remote.coll.pushes;
             std::thread::spawn(move || {
                 let albums = list(&client, &task);
                 drop(task);
-                let _ = tx.send(Msg::ImmichAlbums(Box::new(Listing { account, user, albums })));
+                let _ = tx.send(Msg::ImmichAlbums(Box::new(Listing { account, user, pushes, albums })));
             });
         }
     }
@@ -123,9 +161,11 @@ pub(crate) fn tick(s: &mut Session) {
     }
 }
 
-fn list(client: &lcc_immich::Client, task: &crate::activity::TaskGuard) -> Result<Vec<(lcc_immich::types::Album, Vec<Asset>)>, ImmichError> {
+pub(crate) fn list(client: &lcc_immich::Client, task: &crate::activity::TaskGuard) -> Result<Listed, ImmichError> {
     let mut out = Vec::new();
+    let mut partial = BTreeSet::new();
     let albums = client.albums()?;
+    let albums_cut = albums.len() > MAX_ALBUMS;
     let total = albums.len().min(MAX_ALBUMS) as u64;
     for (n, a) in albums.into_iter().take(MAX_ALBUMS).enumerate() {
         if task.is_cancelled() {
@@ -134,13 +174,16 @@ fn list(client: &lcc_immich::Client, task: &crate::activity::TaskGuard) -> Resul
         task.progress(n as u64, total);
         let q = lcc_immich::types::MetadataSearch { size: Some(1000), album_ids: Some(vec![a.id.clone()]), ..Default::default() };
         let mut assets = Vec::new();
-        client.search_all(&q, (MAX_ASSETS / 1000) as u32, |page| {
+        let (_, complete) = client.search_all_checked(&q, (MAX_ASSETS / 1000) as u32, |page| {
             assets.extend(page.iter().filter(|x| !x.is_trashed).cloned());
             assets.len() < MAX_ASSETS
         })?;
+        if !complete {
+            partial.insert(a.id.clone());
+        }
         out.push((a, assets));
     }
-    Ok(out)
+    Ok(Listed { albums: out, partial, albums_cut })
 }
 
 /// The key a listed asset has in device sync: its photo's key when it is linked here, else the
@@ -152,11 +195,21 @@ fn asset_key(s: &Session, account: &str, a: &Asset) -> Option<String> {
     }
 }
 
+/// The members of a collection a listing of its album no longer shows, which are the ones taken
+/// out. Not those still to be sent to the album (`waiting`), and none at all when the album's
+/// photo list was cut short (`partial`): "not listed" is then no evidence.
+pub(crate) fn members_to_remove(members: Vec<String>, listed: &BTreeSet<&String>, waiting: &BTreeSet<String>, partial: bool) -> Vec<String> {
+    if partial {
+        return Vec::new();
+    }
+    members.into_iter().filter(|k| !listed.contains(k) && !waiting.contains(k)).collect()
+}
+
 /// A listing came back: the collections and which photos are in them, then what this device
 /// takes of each is brought in.
 pub(crate) fn finish_listing(s: &mut Session, l: Listing) {
     s.remote.coll.listing = s.remote.coll.listing.saturating_sub(1);
-    let albums = match l.albums {
+    let listed = match l.albums {
         Ok(a) => {
             s.remote.coll.errors.remove(&l.account);
             a
@@ -166,9 +219,16 @@ pub(crate) fn finish_listing(s: &mut Session, l: Listing) {
             return;
         }
     };
+    if s.remote.coll.pushing || l.pushes != s.remote.coll.pushes {
+        // photos were sent to albums while it listed: it may not have them, and "not listed" would
+        // take them out again on every device. A fresh listing follows.
+        s.remote.coll.force = true;
+        return;
+    }
     if !in_group(s) {
         return;
     }
+    let Listed { albums, partial, albums_cut } = listed;
     let keyed: Vec<(String, String, Vec<(String, Asset)>)> = albums
         .into_iter()
         .map(|(a, assets)| {
@@ -201,8 +261,8 @@ pub(crate) fn finish_listing(s: &mut Session, l: Listing) {
                 lib.replica.set_member(&id, k, true, now);
             }
         }
-        let gone: Vec<String> = lib.replica.members_of(&id).filter(|k| !keys.contains(k) && !waiting.contains(*k)).cloned().collect();
-        for k in gone {
+        let members: Vec<String> = lib.replica.members_of(&id).cloned().collect();
+        for k in members_to_remove(members, &keys, &waiting, partial.contains(album)) {
             lib.replica.set_member(&id, &k, false, now);
         }
         let take = lib.replica.collection(&id).map_or(Take::None, |c| c.take_of(&me));
@@ -225,6 +285,7 @@ pub(crate) fn finish_listing(s: &mut Session, l: Listing) {
         .replica
         .collections
         .iter()
+        .filter(|_| !albums_cut)
         .filter(|(id, e)| e.c.immich.as_ref().is_some_and(|r| r.account == l.user && !r.album.is_empty()) && !seen.contains(*id) && !e.c.gone())
         .map(|(id, _)| id.clone())
         .collect();
@@ -258,40 +319,75 @@ pub(crate) fn finish_listing(s: &mut Session, l: Listing) {
     }
 }
 
+/// The asset `photo` is linked to on `account`, when the link is confirmed. A probable link (same
+/// name, time and size) is not identity: taking it for the photo's own asset would put another
+/// asset into the album and never upload the photo.
+pub(crate) fn confirmed_link(catalog: &lcc_catalog::Catalog, photo: PhotoId, account: &str) -> Option<String> {
+    catalog
+        .remote_of(photo)
+        .find(|x| x.service == SERVICE && x.account_id == account && x.sync_state != lcc_catalog::SyncState::Probable)
+        .map(|x| x.remote_id.clone())
+}
+
 /// Uploads (or finds by checksum) the photos added here to Immich collections, and takes out of
 /// the albums the photos taken out here.
+///
+/// An entry leaves the queue (`Lib::immich_out`) only when it was carried out ([`finish_push`]) or
+/// can never be (no such collection, the photo is not here, nothing to send). One that failed, was
+/// refused or had no connection stays and is tried again a minute later: dropping it would let the
+/// next listing take the user's addition out of the collection on every device.
 fn start_push(s: &mut Session, accounts: &[(String, String)]) {
+    if s.remote.coll.retry_at.is_some_and(|t| Instant::now() < t) {
+        return;
+    }
     let Some(lib) = &mut s.device_sync.lib else { return };
     if lib.immich_out.is_empty() {
         return;
     }
     let device = lib.replica.device.clone();
-    let out = std::mem::take(&mut lib.immich_out);
     let mut jobs: BTreeMap<String, Vec<Push>> = BTreeMap::new();
     let mut by_album: BTreeMap<(String, String), Push> = BTreeMap::new();
-    for (coll, key, on) in out {
-        let Some(r) = lib.replica.collection(&coll).and_then(|c| c.immich.clone()) else { continue };
-        let Some((account, _)) = accounts.iter().find(|(_, u)| *u == r.account) else { continue };
-        let Some(p) = lib.keys.get(&key).and_then(|id| s.catalog.photo(*id)) else { continue };
-        let linked = s.catalog.remote_of(p.id).find(|x| x.service == SERVICE && x.account_id == *account).map(|x| x.remote_id.clone());
+    let mut never: Vec<Entry> = Vec::new();
+    for entry in lib.immich_out.clone() {
+        let (coll, key, on) = &entry;
+        let Some(r) = lib.replica.collection(coll).and_then(|c| c.immich.clone()) else {
+            never.push(entry);
+            continue;
+        };
+        let Some((account, _)) = accounts.iter().find(|(_, u)| *u == r.account) else {
+            never.push(entry);
+            continue;
+        };
+        let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else {
+            never.push(entry);
+            continue;
+        };
+        let linked = confirmed_link(&s.catalog, p.id, account);
         let push = by_album.entry((account.clone(), r.album.clone())).or_insert_with(|| Push {
             album: r.album.clone(),
             add: Vec::new(),
             remove: Vec::new(),
         });
-        if on {
+        if *on {
             let path = match &p.source {
                 Source::File { path } if p.preview_only.is_none() => PathBuf::from(path),
                 // (a link-only photo is on the server already: it is only put into the album)
                 _ if linked.is_some() => PathBuf::new(),
-                _ => continue,
+                _ => {
+                    never.push(entry);
+                    continue;
+                }
             };
             let created = p.captured.clone().unwrap_or_else(|| p.imported.clone());
-            push.add.push((p.id, linked, path, p.sha1.clone(), p.file_name.clone(), created));
+            push.add.push(Add { photo: p.id, linked, path, sha1: p.sha1.clone(), name: p.file_name.clone(), created, entry });
         } else if let Some(a) = linked {
-            push.remove.push(a);
+            push.remove.push((a, entry));
+        } else {
+            // (never on the server: nothing to take out)
+            never.push(entry);
         }
     }
+    lib.immich_out.retain(|e| !never.contains(e));
     for ((account, _), push) in by_album {
         jobs.entry(account).or_default().push(push);
     }
@@ -301,6 +397,8 @@ fn start_push(s: &mut Session, accounts: &[(String, String)]) {
         runs.push((account, client, pushes));
     }
     if runs.is_empty() {
+        // (no connection to send through: the entries wait)
+        s.remote.coll.retry_at = Some(Instant::now() + EVERY);
         return;
     }
     s.remote.coll.pushing = true;
@@ -308,40 +406,58 @@ fn start_push(s: &mut Session, accounts: &[(String, String)]) {
     let tx = s.remote.sender();
     std::thread::spawn(move || {
         for (account, client, pushes) in runs {
-            let (links, error) = push(&client, &device, pushes, &task);
-            let _ = tx.send(Msg::ImmichPushed(Box::new(Pushed { account, links, error })));
+            let (links, done, error) = push(&client, &device, pushes, &task);
+            let _ = tx.send(Msg::ImmichPushed(Box::new(Pushed { account, links, done, error })));
         }
         drop(task);
         let _ = tx.send(Msg::ImmichPushDone);
     });
 }
 
-fn push(
+/// The asset Immich already holds for these bytes (the phone's own upload, another device's), if
+/// any. A match in Immich's trash is restored first, so the album is not given a trashed asset.
+/// Only a `reject` answer is a match; an error is an error, not "no match" (the photo would be
+/// uploaded a second time).
+fn existing_asset(client: &lcc_immich::Client, photo: PhotoId, sha1: &str) -> Result<Option<String>, ImmichError> {
+    let r = client.upload_check(&[lcc_immich::types::UploadCheck { id: photo.0.to_string(), checksum: sha1.to_string() }])?;
+    let Some(id) = r.into_iter().find(|x| x.action == "reject").and_then(|x| x.asset_id).filter(|a| !a.is_empty()) else { return Ok(None) };
+    let a = client.asset(&id)?;
+    if a.is_trashed {
+        client.restore_assets(std::slice::from_ref(&a.id))?;
+    }
+    Ok(Some(a.id))
+}
+
+/// One upload run. → the links to write, the queue entries carried out, the first error.
+pub(crate) fn push(
     client: &lcc_immich::Client,
     device: &str,
     pushes: Vec<Push>,
     task: &crate::activity::TaskGuard,
-) -> (Vec<(PhotoId, String, String)>, Option<String>) {
+) -> (Vec<(PhotoId, String, String)>, Vec<Entry>, Option<String>) {
     let mut links = Vec::new();
-    let mut error = None;
+    let mut done: Vec<Entry> = Vec::new();
+    let mut error: Option<String> = None;
     for p in pushes {
-        let mut ids = Vec::new();
-        for (photo, linked, path, sha1, name, created) in p.add {
+        // (asset, its entry) for each photo that has an asset by now
+        let mut ready: Vec<(String, Entry)> = Vec::new();
+        for add in p.add {
             if task.is_cancelled() {
-                return (links, error.or(Some("stopped".into())));
+                return (links, done, error.or(Some("stopped".into())));
             }
+            let Add { photo, linked, path, sha1, name, created, entry } = add;
             if let Some(a) = linked {
-                ids.push(a);
+                ready.push((a, entry));
                 continue;
             }
-            // Immich may have it already (the phone's own upload, another device's): linked, not stored twice
-            let found = sha1.as_ref().and_then(|h| {
-                client
-                    .upload_check(&[lcc_immich::types::UploadCheck { id: photo.0.to_string(), checksum: h.clone() }])
-                    .ok()?
-                    .into_iter()
-                    .find_map(|r| r.asset_id.filter(|a| !a.is_empty()))
-            });
+            let found = match sha1.as_deref().map(|h| existing_asset(client, photo, h)) {
+                Some(Ok(found)) => found,
+                Some(Err(e)) => {
+                    error.get_or_insert(format!("{name}: {e}"));
+                    continue;
+                }
+                None => None,
+            };
             let asset = match found {
                 Some(a) => Ok(a),
                 None => client
@@ -360,30 +476,51 @@ fn push(
             match asset {
                 Ok(a) => {
                     links.push((photo, a.clone(), sha1.unwrap_or_default()));
-                    ids.push(a);
+                    ready.push((a, entry));
+                }
+                Err(e) => {
+                    error.get_or_insert(format!("{name}: {e}"));
+                }
+            }
+        }
+        if !ready.is_empty() {
+            let ids: Vec<String> = ready.iter().map(|(a, _)| a.clone()).collect();
+            match client.album_add_checked(&p.album, &ids) {
+                Ok(refused) => {
+                    for (asset, why) in &refused {
+                        error.get_or_insert(format!("album {}: asset {asset}: {why}", p.album));
+                    }
+                    done.extend(ready.into_iter().filter(|(a, _)| !refused.iter().any(|(r, _)| r == a)).map(|(_, e)| e));
                 }
                 Err(e) => {
                     error.get_or_insert(e.to_string());
                 }
             }
         }
-        if !ids.is_empty()
-            && let Err(e) = client.album_add_checked(&p.album, &ids)
-        {
-            error.get_or_insert(e.to_string());
-        }
-        if !p.remove.is_empty()
-            && let Err(e) = client.album_remove(&p.album, &p.remove)
-        {
-            error.get_or_insert(e.to_string());
+        if !p.remove.is_empty() {
+            let ids: Vec<String> = p.remove.iter().map(|(a, _)| a.clone()).collect();
+            match client.album_remove(&p.album, &ids) {
+                Ok(()) => done.extend(p.remove.into_iter().map(|(_, e)| e)),
+                Err(e) => {
+                    error.get_or_insert(e.to_string());
+                }
+            }
         }
     }
-    (links, error)
+    (links, done, error)
 }
 
-/// An upload run came back: the photos are linked to their assets.
+/// An upload run came back: the photos are linked to their assets, and what it carried out leaves
+/// the queue.
 pub(crate) fn finish_push(s: &mut Session, p: Pushed) {
     let now = (s.clock)();
+    s.remote.coll.pushes += 1;
+    if let Some(lib) = &mut s.device_sync.lib {
+        lib.immich_out.retain(|e| !p.done.contains(e));
+    }
+    if p.error.is_some() {
+        s.remote.coll.retry_at = Some(Instant::now() + EVERY);
+    }
     let ops: Vec<Op> = p
         .links
         .into_iter()

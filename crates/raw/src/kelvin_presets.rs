@@ -148,11 +148,10 @@ const BRANDS: &[(&str, &[&str])] = &[("PANASONIC", &[]), ("LEICA", &[]), ("PENTA
 /// How Sony names its raw-shooting bodies, for a model given without its make (a Lightroom catalog's camera).
 const SONY_MODEL_PREFIXES: &[&str] = &["DSC-", "DSLR-", "ILCA-", "ILCE-", "ILME-", "NEX-", "SLT-", "UMC-", "ZV-"];
 
-/// Whether a raw of this Exif make and model is edited in Kelvin through its presets: a Sony body other than the
-/// three without them ([`WITHOUT_PRESETS`]); without a make, a model named as Sony names its bodies; or one of
-/// [`MODELS`]; a Fujifilm X-Trans III body ([`FUJI_MODELS`], Fujifilm make or none); a body of one of [`BRANDS`]; or a body with built-in presets ([`crate::kelvin_builtin`]). A camera with
-/// colour matrices of its own or measured comes first (see [`crate::spectral::find`]): the catalog and the file's
-/// scale ask that before this.
+/// Whether this Exif make/model is edited in Kelvin through its presets: a Sony body other than
+/// [`WITHOUT_PRESETS`]; a make-less model named as Sony names bodies; a [`MODELS`] entry; a
+/// [`FUJI_MODELS`] body (Fujifilm or DxO make); a [`BRANDS`] body; or [`crate::kelvin_builtin`].
+/// Cameras with their own or measured colour matrices come first ([`crate::spectral::find`]).
 pub fn covers(make: Option<&str>, model: &str) -> bool {
     if crate::kelvin_builtin::covers(make, model) {
         return true;
@@ -593,16 +592,13 @@ mod tests {
                 assert!(!covers_camera(c), "{c}");
             }
         }
-        // dxo dng fujifilm model is covered for kelvin
         {
-            // A DxO demosaiced DNG carries DxO as its make, not FUJIFILM, but it is still a Fujifilm model.
+            // A DxO DNG carries DxO as its make but is still a Fujifilm model.
             assert!(covers(Some("DxO"), "X-T2"));
             assert!(covers_camera("DxO X-T2"));
             assert!(!covers(Some("DxO"), "X-T3"));
         }
-        // joined nikon z5ii covers camera
-        // The catalog keeps joined camera names; Nikon Z5II's make-model split is not at the first word,
-        // so covers_camera must try every split, not just the first.
+        // Nikon Z5II's make-model split is not at the first word: every split must be tried (PR #2006).
         {
             // Direct lookup works
             assert!(covers(Some("NIKON CORPORATION"), "NIKON Z5_2"));

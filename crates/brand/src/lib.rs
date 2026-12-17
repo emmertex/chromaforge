@@ -1,13 +1,4 @@
-//! The product's name and identity, generated at build time from `brand.toml` at the workspace root
-//! (or `$BRAND_FILE`). No source file names the product: they all read it from here.
-//!
-//! - `[product]` keys (`DISPLAY_NAME`, `BINARY`, `ENV_PREFIX`, …) are the user-visible brand.
-//! - `[identity]` keys (`APP_ID`, `SETTINGS_DIR`, …) are OS and file identity; the previous values live in
-//!   `[legacy]` (`LEGACY_SETTINGS_DIRS`, …) and are migrated from on first start.
-//! - `[stable]` keys (`XMP_NAMESPACE_URI`, …) never follow the name.
-//! - `[updates]` `public_keys` is [`UPDATES_PUBLIC_KEYS`]: the key a release's checksum list is signed with (two
-//!   while it is rotated), as text (empty when the brand file has none). They are parsed where they are used
-//!   (`lcc-updater`), and a key that does not parse is treated like none: nothing is installed.
+//! Build-time brand constants from `brand.toml` (or `$BRAND_FILE`).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -17,18 +8,15 @@ use std::sync::Mutex;
 
 include!(concat!(env!("OUT_DIR"), "/brand.rs"));
 
-/// `{prefix}_{name}`, e.g. `env_var("LOG")` is `<ENV_PREFIX>_LOG`.
 pub fn env_var(name: &str) -> String {
     format!("{ENV_PREFIX}_{name}")
 }
 
-/// Reads `{ENV_PREFIX}_{name}`, falling back to each legacy prefix in order. A legacy hit logs a one-time
-/// deprecation line (through `log`-free stderr, as this crate has no dependencies).
 pub fn env(name: &str) -> Option<String> {
     env_os(name).and_then(|v| v.into_string().ok())
 }
 
-/// [`env`] for values that may not be UTF-8 (paths).
+/// `{ENV_PREFIX}_{name}` with `LEGACY_ENV_PREFIXES` fallback (warns once to stderr on legacy hit).
 pub fn env_os(name: &str) -> Option<std::ffi::OsString> {
     if let Some(v) = std::env::var_os(env_var(name)) {
         return Some(v);
@@ -43,7 +31,6 @@ pub fn env_os(name: &str) -> Option<std::ffi::OsString> {
     None
 }
 
-/// Whether `{ENV_PREFIX}_{name}` (or a legacy spelling) is set at all.
 pub fn env_is_set(name: &str) -> bool {
     env_os(name).is_some()
 }
@@ -57,38 +44,29 @@ fn warn_legacy_env(legacy: &str, current: &str) {
     }
 }
 
-/// Where the app keeps its settings and library on a platform with no home folder to derive them
-/// from (Android, whose app-private folders only the activity knows). Set once by the host at start-up,
-/// before anything asks for a folder; it then wins over the environment-based defaults.
+/// Host-provided directory overrides (e.g. Android); takes precedence over env defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformDirs {
-    /// Replaces the platform config root: the settings folder is `<config_root>/<settings_dir>`.
     pub config_root: PathBuf,
-    /// Replaces `~/Pictures`: the default library is `<pictures>/<library_default>`.
     pub pictures: PathBuf,
 }
 
 static PLATFORM_DIRS: std::sync::OnceLock<PlatformDirs> = std::sync::OnceLock::new();
 
-/// Sets the [`PlatformDirs`] for this process. Only the first call counts; returns whether this one did.
 pub fn set_platform_dirs(dirs: PlatformDirs) -> bool {
     PLATFORM_DIRS.set(dirs).is_ok()
 }
 
-/// The folders the host set with [`set_platform_dirs`], if any.
 pub fn platform_dirs() -> Option<&'static PlatformDirs> {
     PLATFORM_DIRS.get()
 }
 
-/// Whether this process is a test binary: Cargo names every crate's unit and integration test binaries
-/// `<crate>-<hash>`, a name no app or tool it builds for running has.
+/// True under `cfg(test)` or Cargo `<crate>-<16hex>` test binaries.
 pub fn is_test_binary() -> bool {
     static TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TEST.get_or_init(|| {
         cfg!(test)
             || std::env::current_exe().ok().is_some_and(|exe| {
-                // cargo names test binaries `<crate>-<16 hex digits>`, wherever its layout puts them
-                // (`target/<profile>/deps/` or `<build-dir>/<profile>/build/<crate>/<hash>/out/`)
                 exe.file_stem()
                     .and_then(|s| s.to_str())
                     .and_then(|s| s.rsplit_once('-'))
@@ -97,14 +75,10 @@ pub fn is_test_binary() -> bool {
     })
 }
 
-/// The settings root a test binary uses instead of the user's: a folder of its own in the temp folder, so no test
-/// reads or writes the real settings, whatever it forgets to override.
 fn test_config_root() -> PathBuf {
     std::env::temp_dir().join("lcc-test-settings").join(std::process::id().to_string())
 }
 
-/// The platform config root: the host's [`PlatformDirs`], else `~/Library/Application Support`,
-/// `%APPDATA%`, or `$XDG_CONFIG_HOME` / `~/.config`. In a test binary ([`is_test_binary`]), a temporary folder.
 fn config_root() -> Option<PathBuf> {
     if is_test_binary() {
         return Some(test_config_root());
@@ -123,35 +97,27 @@ fn config_root() -> Option<PathBuf> {
     }
 }
 
-/// The folder name for `name` on this platform: as written on macOS and Windows, lower-case on other
-/// Unixes (`~/.config/<settings_dir>`).
 pub fn settings_dir_name(name: &str) -> String {
     if cfg!(any(target_os = "macos", windows)) { name.to_string() } else { name.to_lowercase() }
 }
 
-/// The per-user settings folder (`…/<settings_dir>`), if the platform says where.
 pub fn settings_dir() -> Option<PathBuf> {
     config_root().map(|r| r.join(settings_dir_name(SETTINGS_DIR)))
 }
 
-/// Settings folders of previous identities, in `[legacy]` order, for migration.
 pub fn legacy_settings_dirs() -> Vec<PathBuf> {
     let Some(root) = config_root() else { return Vec::new() };
     LEGACY_SETTINGS_DIRS.iter().map(|d| root.join(settings_dir_name(d))).collect()
 }
 
-/// Name of the marker file written into a settings folder copied from a legacy one.
 pub const MIGRATED_MARKER: &str = "migrated-from";
 
-/// First-start migration: if the settings folder does not exist and a legacy one does, **copy** the legacy
-/// folder (never move it) and write a [`MIGRATED_MARKER`] naming where it came from. Returns the legacy
-/// folder that was copied. Errors are returned, never panicked on; a half-copied folder is removed.
+/// Copies first existing legacy settings dir to `settings_dir()` (never moves) and writes `MIGRATED_MARKER`.
 pub fn migrate_legacy_settings() -> std::io::Result<Option<PathBuf>> {
     let Some(current) = settings_dir() else { return Ok(None) };
     migrate_settings_from(&current, &legacy_settings_dirs())
 }
 
-/// [`migrate_legacy_settings`] with explicit folders (for tests and tools).
 pub fn migrate_settings_from(current: &std::path::Path, legacy: &[PathBuf]) -> std::io::Result<Option<PathBuf>> {
     if !is_unmigrated(current) {
         return Ok(None);
@@ -159,7 +125,7 @@ pub fn migrate_settings_from(current: &std::path::Path, legacy: &[PathBuf]) -> s
     let Some(old) = legacy.iter().find(|d| d.is_dir() && d.as_path() != current) else { return Ok(None) };
     let existed = current.exists();
     if let Err(e) = copy_dir(old, current) {
-        // a folder that already held the log file stays; only a fresh one is removed
+        // Preserve pre-existing dir (e.g. already opened `logs/`).
         if !existed {
             let _ = std::fs::remove_dir_all(current);
         }
@@ -169,24 +135,18 @@ pub fn migrate_settings_from(current: &std::path::Path, legacy: &[PathBuf]) -> s
     Ok(Some(old.clone()))
 }
 
-/// True when `current` is absent, or holds nothing but the `logs` folder (a start that opened its log file
-/// before the copy ran must not hide the legacy settings) and was not already migrated.
+/// True if `current` is absent or contains only `logs` (early log init must not block migration).
 fn is_unmigrated(current: &std::path::Path) -> bool {
     let Ok(entries) = std::fs::read_dir(current) else { return !current.exists() };
     entries.flatten().all(|e| e.file_name() == "logs")
 }
 
-/// One settings file a previous name kept, for a settings folder that already exists (so
-/// [`migrate_legacy_settings`] left it alone): when the settings folder has no `name`, **copy** it from the
-/// first legacy folder that has it (never moved, never overwriting). Returns the legacy file that was copied.
+/// Copies `name` from first legacy dir if absent in `settings_dir()` (never overwrites).
 pub fn migrate_legacy_settings_file(name: &str) -> std::io::Result<Option<PathBuf>> {
     let Some(current) = settings_dir() else { return Ok(None) };
     migrate_file_from(&current, &legacy_settings_dirs(), name)
 }
 
-/// [`migrate_legacy_settings_file`] with explicit folders (for tests and tools). `legacy` is searched in order;
-/// a folder that is `current` itself is skipped. An existing `current/name` (file, folder or anything else) is
-/// never touched. Errors are returned, never panicked on; a half-written copy is removed.
 pub fn migrate_file_from(current: &std::path::Path, legacy: &[PathBuf], name: &str) -> std::io::Result<Option<PathBuf>> {
     let dest = current.join(name);
     if std::fs::symlink_metadata(&dest).is_ok() {
@@ -197,7 +157,7 @@ pub fn migrate_file_from(current: &std::path::Path, legacy: &[PathBuf], name: &s
     };
     std::fs::create_dir_all(current)?;
     let mut src = std::fs::File::open(&from)?;
-    // `create_new`: a file that appeared since the check above is still never overwritten
+    // Atomic no-overwrite.
     let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
@@ -222,31 +182,25 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
         } else if ty.is_file() {
             std::fs::copy(entry.path(), &dest)?;
         }
-        // symlinks and special files are skipped: settings folders hold plain files
+        // Skip symlinks/special files.
     }
     Ok(())
 }
 
-/// Every preset extension this build reads: the current one first, then legacy ones.
 pub fn preset_exts() -> impl Iterator<Item = &'static str> {
     std::iter::once(PRESET_EXT).chain(LEGACY_PRESET_EXTS.iter().copied())
 }
 
-/// Every catalog extension this build reads: the current one first, then legacy ones.
 pub fn catalog_exts() -> impl Iterator<Item = &'static str> {
     std::iter::once(CATALOG_EXT).chain(LEGACY_CATALOG_EXTS.iter().copied())
 }
 
-/// Default library folder names, current first, then one per legacy settings name (`<legacy> Library`).
 pub fn library_default_names() -> Vec<String> {
     let mut v = vec![LIBRARY_DEFAULT.to_string()];
     v.extend(LEGACY_SETTINGS_DIRS.iter().map(|d| format!("{d} Library")));
     v
 }
 
-/// Replaces the `{app}` placeholder (localisation catalogs, templates) with [`DISPLAY_NAME`], and `{upstream}` (the
-/// few texts that name the project this one is forked from, such as its library format) with [`UPSTREAM_NAME`]. A brand
-/// with no `[upstream]` has an empty name, so those texts read without it.
 pub fn fill(text: &str) -> String {
     text.replace("{app}", DISPLAY_NAME).replace("{upstream}", UPSTREAM_NAME)
 }
@@ -255,7 +209,6 @@ pub fn fill(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// No test reads or writes the user's settings: in a test binary the settings folder is a temporary one.
     #[test]
     fn tests_never_use_the_real_settings_folder() {
         assert!(is_test_binary());
@@ -266,7 +219,6 @@ mod tests {
 
     #[test]
     fn settings_folder_migration() {
-        // migration copies and marks
         {
             let base = std::env::temp_dir().join(format!("brand-mig-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
@@ -280,11 +232,9 @@ mod tests {
             assert!(old.join("settings.json").exists(), "legacy folder is kept");
             assert_eq!(std::fs::read_to_string(new.join("sub/x")).unwrap(), "x");
             assert!(new.join(MIGRATED_MARKER).exists());
-            // second start: nothing to do
             assert_eq!(migrate_settings_from(&new, &[old]).unwrap(), None);
             let _ = std::fs::remove_dir_all(&base);
         }
-        // migration runs when only the log folder exists
         {
             let base = std::env::temp_dir().join(format!("brand-mig-logs-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
@@ -297,7 +247,6 @@ mod tests {
             assert!(migrate_settings_from(&new, std::slice::from_ref(&old)).unwrap().is_some());
             assert!(new.join("settings.json").exists());
             assert!(new.join("logs/app.log").exists());
-            // settings of its own: left alone
             std::fs::write(old.join("other.json"), "{}").unwrap();
             assert_eq!(migrate_settings_from(&new, &[old]).unwrap(), None);
             assert!(!new.join("other.json").exists());
@@ -305,7 +254,6 @@ mod tests {
         }
     }
 
-    /// A fresh temporary folder for one test (never the real settings folders).
     fn file_mig_base(tag: &str) -> PathBuf {
         let base = std::env::temp_dir().join(format!("brand-file-mig-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

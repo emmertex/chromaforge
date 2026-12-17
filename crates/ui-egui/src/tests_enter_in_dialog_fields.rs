@@ -1,8 +1,3 @@
-//! Return in a text field of a dialog with several fields does what its confirm button does: the
-//! Smart Collection dialog (name and rule values), Edit Capture Time, Color Label Names, Rename
-//! Photos, New Preset and its folder, and the Export screen. Where the button is off (rules that
-//! don't check) Return does nothing.
-
 use crate::headless::Headless;
 use crate::state::Dialog;
 use crate::{LccApp, Services};
@@ -80,7 +75,6 @@ fn preset_folder() -> Headless {
     h
 }
 
-/// Click the field, type nothing more, press Return.
 fn enter_in(h: &mut Headless, field: &str) {
     req(h, "ui.clickWidget", json!({"id": field}));
     assert!(h.view.ctx.egui_wants_keyboard_input(), "{field} has the keys");
@@ -88,9 +82,6 @@ fn enter_in(h: &mut Headless, field: &str) {
     h.settle(T);
 }
 
-/// One row per field: Return in it does what the dialog's button does. Most dialogs close; the
-/// Export screen starts the export, which a headless run has no writer for: it says so (the
-/// toast), where without Return it stays quiet.
 #[test]
 fn return_in_a_field_of_each_dialog_confirms_it() {
     type Row = (&'static str, fn() -> Headless, &'static str, bool);
@@ -125,8 +116,6 @@ fn return_in_the_smart_collection_name_saves_the_collection() {
     assert_eq!(smart_albums(&h), 1, "the Smart Collection was created");
 }
 
-/// Rules that don't check leave the button off, and Return does nothing: no collection, the
-/// dialog open with its marked problems, the field still holding the keys.
 #[test]
 fn return_with_rules_that_dont_check_does_nothing() {
     let mut h = smart(json!([{"field": "album", "op": "isNot", "value": null}]));
@@ -136,7 +125,6 @@ fn return_with_rules_that_dont_check_does_nothing() {
     assert!(h.view.ctx.egui_wants_keyboard_input(), "the field keeps the keys");
 }
 
-/// Return in the rule's value ends its edit and then saves, when the rules check.
 #[test]
 fn return_in_a_rule_value_ends_the_edit_and_saves() {
     let mut h = smart(json!([{"field": "title", "op": "contains", "value": ""}]));
@@ -150,7 +138,6 @@ fn return_in_a_rule_value_ends_the_edit_and_saves() {
     assert!(saved.is_some_and(|s| s.contains("sunset")), "with the typed value");
 }
 
-/// The multi-line watermark text still takes a new line on Return.
 #[test]
 fn return_in_the_multiline_watermark_text_still_starts_a_line() {
     let mut h = dialog("dialog.watermark", json!({}));
@@ -163,7 +150,6 @@ fn return_in_the_multiline_watermark_text_still_starts_a_line() {
     assert!(wm.text.contains("a\nb"), "the text is {:?}", wm.text);
 }
 
-/// Esc closes each of these dialogs as it did.
 #[test]
 fn esc_in_a_field_still_closes_each_dialog() {
     for (what, make, field) in [
@@ -179,9 +165,6 @@ fn esc_in_a_field_still_closes_each_dialog() {
     }
 }
 
-/// The Export module (the settings column beside the preview) starts the export on Return in a
-/// settings field, as its button does. A headless run has no writer, so it says so in the status
-/// line, where without Return it stays quiet.
 #[test]
 fn return_in_a_field_of_the_export_module_starts_the_export() {
     let mut h = demo();

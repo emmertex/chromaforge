@@ -326,7 +326,6 @@ impl Store {
         let mut loaded = 0usize;
         while let Some(rec_end) = cursor.checked_add(record_stride) {
             let Some(rec_slice) = bytes.get(cursor..rec_end) else {
-                // Ignore a torn tail record.
                 break;
             };
             if loaded >= MAX_STORE_RECORDS {
@@ -436,7 +435,6 @@ mod tests {
         assert_eq!(hits[0].photo_id, 10);
         assert!(hits[0].score > 0.99);
 
-        // Encode and simulate a torn 7-byte trailing append
         let mut bytes = store.encode();
         bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
         let decoded = Store::decode(&bytes, Some(tag), Some(4)).unwrap();
@@ -458,7 +456,6 @@ mod tests {
         assert!(matches!(Store::decode(&bytes, Some("other@9999"), Some(3)), Err(StoreError::TagMismatch { .. })));
         assert!(matches!(Store::decode(&bytes, Some(tag), Some(512)), Err(StoreError::DimMismatch { expected: 512, found: 3 })));
 
-        // Corrupt a float into NaN
         let mut nan_bytes = bytes.clone();
         let len = nan_bytes.len();
         nan_bytes[len - 4..len].copy_from_slice(&f32::NAN.to_le_bytes());

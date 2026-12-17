@@ -1,39 +1,15 @@
-//! What the app remembers about each camera body's sensor: its hot, dead and stuck pixels, and the dust on it.
+//! Per-body sensor defect maps (hot/dead/stuck pixels and dust spots).
 //!
-//! **Where:** one JSON file per body in [`dir`] (`<PREFIX>_SENSOR_MAPS`, else `<config>/sensor-maps`), like the
-//! camera profiles: a sensor belongs to a camera body, not to a library, so a map survives new libraries, re-imports
-//! and removed folders, and one body shooting into several libraries builds one map. The files hold positions,
-//! counts, dates and exposure figures — never image content. A file with a few damaged entries keeps the rest (the
-//! original copied aside); one that doesn't read at all is set aside (renamed `<body>.json.<time>.bad`, so a second
-//! damage never overwrites the first) with a warning and a new map starts. A failed save is tried again.
-//!
-//! **Body:** [`body_key`] — the body's serial number when the file has one, else `file:XX` from the first two
-//! characters of the file name (as `feat/camera-profiling` names bodies, so the two agree). A map also records its
-//! camera model, the raw data size and, where the file says it, where the stored frame sits on the camera's sensor
-//! ([`BodyMap::origin`]: Nikon's crop modes), and is only used for files of that model, size and place. One map per
-//! body: a file of another size or place neither takes its corrections nor adds to it. Where a file's place is
-//! unknown (a camera that does not say) it matches by size alone; where it is known to be unknowable (a Nikon file whose
-//! window is not the active area, or whose tag cannot be read: [`Place::Unplaced`]) no map serves it and none learns
-//! from it. The pixels and the dust each decide their own place from the first file they take (`origin`,
-//! `dust_origin`), and clearing one forgets its place.
-//!
-//! **What a photo gives to a map and takes from it** is decided in one place, [`PhotoSensor`]: every reader and writer
-//! of a body's pixels (decode-time repair, the learning commands, `photo.pixelDefects`, dark frames) goes through
-//! [`fixes_for_photo`], [`learn_pixels_from`] or [`learn_dark_frame`], which carry the three-sample guard, the model and
-//! size check and the place check, and answer with a typed [`Refusal`] instead of a bare `None`. The dust half goes
-//! through [`update`], which takes the place as an argument.
-//!
-//! **Pixels:** every raw decode looks for defects at the learning threshold (`lcc_raw::defects`) and the
-//! candidates are recorded here once per shot (a fingerprint of capture time, exposure and samples). A pixel seen
-//! in [`CONFIRM_HITS`] photos from [`CONFIRM_BUCKETS`] different 5-minute periods (different scenes) is confirmed,
-//! and every photo of the body has it corrected. Dark frames confirm at once. Entries expire: a one-off candidate not
-//! seen again in [`SINGLETON_TTL`] photos, a confirmed one missed in many photos taken at exposures where it showed.
-//!
-//! **Dust:** spots seen in photos of the body (sensor coordinates: the developed frame before any rotation, 0..1; a map
-//! learnt before the positions were true sensor ones carries no `dustFrame` and is kept but not used, see
-//! [`BodyMap::dust_stale`]),
-//! matched across photos, with time windows (dust moves when lenses change or the sensor cleans itself) and its size
-//! and strength per aperture. See `docs/sensor-defects.md`.
+//! - **Storage:** one JSON per body in [`dir`] (`<PREFIX>_SENSOR_MAPS` or `<config>/sensor-maps`). Corrupt files are
+//!   set aside (`<body>.json.<time>.bad`); partial damage keeps valid entries.
+//! - **Body:** [`body_key`] (serial number, else `file:XX` from first two filename chars, matching camera profiling).
+//!   Maps are keyed/guarded by camera model, raw dimensions, and sensor crop [`BodyMap::origin`] (`Place::Unplaced`
+//!   files neither read nor learn). Pixels and dust track their own `origin` / `dust_origin`.
+//! - **Pixel API:** [`PhotoSensor`] via [`fixes_for_photo`], [`learn_pixels_from`], [`learn_dark_frame`] (returns
+//!   typed [`Refusal`]). Candidates confirm after [`CONFIRM_HITS`] across [`CONFIRM_BUCKETS`] 5-min periods (dark frames
+//!   confirm immediately); singletons expire after [`SINGLETON_TTL`], confirmed pixels after [`EXPIRE_MISSES`].
+//! - **Dust:** sensor coordinates (pre-rotation developed frame, `0..1`; legacy maps without `dustFrame` are
+//!   [`BodyMap::dust_stale`]), windowed by lens/cleaning changes. See `docs/sensor-defects.md`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -43,43 +19,27 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use lcc_raw::defects::{Defect, DefectKind, Fix};
 use serde::{Deserialize, Serialize};
 
-/// Format version of the map files.
 pub const VERSION: u32 = 1;
-/// What a map's dust positions mean ([`BodyMap::dust_frame`]): true sensor positions, the developed area before the file's
-/// and the user's rotation, flips and corrections (2026-12-04; maps learnt before that took positions read off the render
-/// for sensor ones, mirrored by a flip and displaced by a correction, and carry no number: 0).
+/// `1` = true sensor coords (pre-rotation/flip/crop, 2026-12-04+); `0` = legacy render-derived coords.
 pub const DUST_FRAME: u32 = 1;
-/// Largest map file read.
 const MAX_FILE: u64 = 32 << 20;
-/// Most pixel entries a map keeps (one-off candidates go first).
 pub const MAX_PIXELS: usize = 50_000;
-/// Most dust spots a map keeps.
 pub const MAX_DUST: usize = 2_000;
-/// Shot fingerprints remembered (so a photo decoded again is not counted again).
+/// Shot fingerprints retained for deduplication.
 const MAX_SEEN: usize = 4_096;
-/// A pixel is confirmed after this many photos ...
 pub const CONFIRM_HITS: u32 = 3;
-/// ... from this many different capture periods.
 pub const CONFIRM_BUCKETS: u32 = 3;
-/// A capture period, seconds.
 pub const BUCKET_SECS: i64 = 300;
-/// A one-off candidate not seen again in this many analysed photos is dropped.
 pub const SINGLETON_TTL: u32 = 300;
-/// A confirmed pixel missed in at least this many photos (and 20 × its hits) taken in conditions where it showed is
-/// dropped (a camera service remapped it, or it recovered).
+/// Confirmed pixel expires after this many misses (and `>= 20 * hits`) in matching exposure conditions.
 pub const EXPIRE_MISSES: u32 = 150;
-/// Dust: a spot is confirmed after this many photos ...
 pub const DUST_CONFIRM_HITS: u32 = 3;
-/// ... from this many capture periods within one window.
 pub const DUST_CONFIRM_BUCKETS: u32 = 2;
-/// Photos where a dust spot could have shown and didn't, before its window closes.
 pub const DUST_WINDOW_MISSES: u32 = 3;
-/// A window covers photos up to this long before its first and after its last sighting (seconds).
+/// Window slack (seconds) before first / after last sighting.
 pub const DUST_WINDOW_SLACK: i64 = 3600;
 
-/// The key a camera body is known by: its serial number when the file has one; else `file:XX`, the first two
-/// characters of the file name after any leading `_` (`_SA94454.ARW` → `file:SA`, as photographers often name files
-/// per body); else `None`. (The same rule as camera profiles per body.)
+/// Serial number, else `file:XX` from first two alphanumeric chars of filename stem (stripping leading `_`).
 pub fn body_key(serial: Option<&str>, file_name: Option<&str>) -> Option<String> {
     if let Some(s) = serial.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(s.to_string());
@@ -89,8 +49,7 @@ pub fn body_key(serial: Option<&str>, file_name: Option<&str>) -> Option<String>
     (two.chars().count() == 2 && two.chars().all(|c| c.is_ascii_alphanumeric())).then(|| format!("file:{two}"))
 }
 
-/// How a body reads to people: a file-name key's two characters (`file:SA` → `SA`), else `…` and the serial's last
-/// four.
+/// Human-readable body label (`file:SA` → `SA`, else `…<last 4 of serial>`).
 pub fn body_label(body: &str) -> String {
     if let Some(k) = body.strip_prefix("file:") {
         return k.to_string();
@@ -111,10 +70,7 @@ pub fn dir() -> Option<PathBuf> {
     }
 }
 
-/// Under test, the store of this test process, `<temp>/lc-sensor-maps-test-<pid>`, shared by its tests. Nothing
-/// runs when a test process ends (a static's drop never does), so the first use in each process removes the
-/// stores of earlier test processes left unchanged for six hours, which keeps runs from piling them up in Temp
-/// (no test process runs that long, so a live one's store is never taken).
+/// Per-process test dir; sweeps stale (>6h) dirs from prior test processes on first use.
 #[cfg(test)]
 fn test_dir() -> &'static PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -134,17 +90,14 @@ fn test_dir() -> &'static PathBuf {
     })
 }
 
-/// File name of a body's map: letters, digits, `-` and `_` kept, anything else `_`.
 pub fn file_name(body: &str) -> String {
     let name: String = body.trim().chars().take(80).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     format!("{name}.json")
 }
 
-/// Where a pixel entry came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PixelSource {
-    /// Seen in ordinary photos.
     #[default]
     Photos,
     /// Measured on a dark frame.

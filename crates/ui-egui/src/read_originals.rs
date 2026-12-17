@@ -1,10 +1,3 @@
-//! Originals read in the background (issue #1303): a Lightroom catalog import commits its photos
-//! from the catalog first, each without its original read yet (`lcc_engine::cmd::read_originals`),
-//! and this reads those originals afterwards, in batches, as one stoppable row on the activity
-//! stack. Each batch is applied as soon as it is read, so a cancel, crash or sleep keeps what was
-//! read; the rest is read the next time the library opens (or after the next import). A file that
-//! can't be read (an offline drive) is not tried again until then.
-
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,44 +7,50 @@ use lcc_engine::cmd::read_originals;
 
 use crate::LccApp;
 
-/// The activity stack's label while originals are read.
 pub const LABEL: &str = "Reading originals";
 
-/// Files read per batch: what a cancel or crash can lose, and one journaled batch each.
 pub const BATCH: usize = 500;
 
-/// Where the background reading of one opened library stands.
 #[derive(Clone, Debug, Default)]
 pub struct OriginalsState {
-    /// The library this is about ([`lcc_engine::Session::library_generation`]).
     library: Option<u64>,
-    /// Photos tried in this library (read or not): never listed again while it stays open.
+
     tried: HashSet<PhotoId>,
-    /// Nothing to do until [`wake`]: all read or tried, or the user stopped it.
+
+    /// `tried` holds the photos whose originals were away when last tried (issue #2236).
+    seeded: bool,
+
     idle: bool,
     running: bool,
-    /// Photos this run will read, counted when it starts, for the row's progress.
+
     total: u64,
-    /// How many photos had been tried when this run started.
+
     run_start: usize,
-    /// This run's reader and cancel flag, kept from batch to batch; dropped when the run stops.
+
     run: Option<ReaderRun>,
-    /// Files per batch in tests ([`BATCH`] otherwise).
+
     #[cfg(test)]
     batch: Option<usize>,
 }
 
-/// One run's reader, which reads the batches and the next ones' files ahead meanwhile, and the
-/// cancel flag of every batch of the run. One flag for the whole run, not one per batch: the
-/// reads ahead are linked to the flag they started under, and a batch with another flag would
-/// make the reader drop them (and read those files again).
+#[cfg(test)]
+impl OriginalsState {
+    /// Whether the photos left out across launches were taken in, and the photos left to read are listed.
+    pub(crate) fn settled(&self) -> bool {
+        self.seeded && self.idle
+    }
+
+    pub(crate) fn tried(&self, id: PhotoId) -> bool {
+        self.tried.contains(&id)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ReaderRun {
     reader: Arc<Mutex<read_originals::OriginalsReader>>,
     cancel: Arc<AtomicBool>,
 }
 
-/// Files per batch.
 fn batch_size(state: &OriginalsState) -> usize {
     #[cfg(test)]
     if let Some(n) = state.batch {
@@ -61,13 +60,11 @@ fn batch_size(state: &OriginalsState) -> usize {
     BATCH
 }
 
-/// Read in batches of `n` files from now on (tests).
 #[cfg(test)]
 pub(crate) fn use_batches_of(app: &mut LccApp, n: usize) {
     app.ui.originals = OriginalsState { library: Some(app.session.library_generation()), batch: Some(n), ..OriginalsState::default() };
 }
 
-/// Look again for originals to read (called when an import has added photos without reading them).
 pub fn wake(app: &mut LccApp) {
     let state = &mut app.ui.originals;
     state.idle = false;
@@ -76,7 +73,6 @@ pub fn wake(app: &mut LccApp) {
     }
 }
 
-/// Every frame: read the next batch when there is one and none is under way.
 pub fn tick(app: &mut LccApp) {
     let library = app.session.library_generation();
     if app.ui.originals.library != Some(library) {
@@ -86,12 +82,21 @@ pub fn tick(app: &mut LccApp) {
     if state.running || state.idle {
         return;
     }
-    // a demo or browser session has no files to read
+
     let Some(probe) = read_originals::file_probe(&app.session) else {
         app.ui.originals.idle = true;
         return;
     };
-    // one listing: this batch, then the photos after it, whose files are read ahead
+    // the photos whose originals were away when last tried are left out, across launches (issue #2236); the look at
+    // whether they are back comes first, so those that are back are read
+    if !state.seeded {
+        let Some(left_out) = read_originals::left_out(&mut app.session) else { return };
+        let state = &mut app.ui.originals;
+        state.tried.extend(left_out);
+        state.seeded = true;
+    }
+    let state = &app.ui.originals;
+
     let (batch, next) = read_originals::next_batch(&app.session.catalog, &state.tried, batch_size(state), usize::MAX);
     if batch.is_empty() {
         app.ui.originals.idle = true;
@@ -101,7 +106,6 @@ pub fn tick(app: &mut LccApp) {
     }
     let state = &mut app.ui.originals;
     if state.total == 0 {
-        // (photos tried earlier in this library are still unread but not read again)
         let unread = read_originals::count_unread(&app.session.catalog);
         let tried_unread = state.tried.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| read_originals::is_unread(p))).count();
         state.total = unread.saturating_sub(tried_unread).max(batch.len()) as u64;
@@ -123,19 +127,23 @@ pub fn tick(app: &mut LccApp) {
     let work = move |task: lcc_engine::activity::TaskHandle| {
         task.progress(done_before, total);
         let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
-        reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total))
+        let results = reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total));
+        // (which of the files that couldn't be read aren't there: looked at here, off the UI thread)
+        let away = read_originals::away(&results);
+        (results, away)
     };
-    let done = move |app: &mut LccApp, _ctx: &egui::Context, results| {
+    let done = move |app: &mut LccApp, _ctx: &egui::Context, (results, away): (Vec<_>, Vec<_>)| {
         if app.session.library_generation() != library {
             return;
         }
         app.ui.originals.running = false;
-        // stopped: the rest waits for the library's next opening or the next import
+
         if stopped.load(Ordering::Relaxed) {
             app.ui.originals.idle = true;
             app.ui.originals.total = 0;
             app.ui.originals.run = None;
         }
+        read_originals::remember_away(&mut app.session, &away);
         match read_originals::apply(&mut app.session, results) {
             Ok(r) => {
                 for (id, same) in r.duplicates {
@@ -145,7 +153,16 @@ pub fn tick(app: &mut LccApp) {
             Err(e) => log::warn!("reading originals: {e}"),
         }
     };
-    if let Err(e) = crate::tasks::spawn_tracked(app, LABEL, "readOriginals", cancel, work, done) {
+    // (a worker that died never reaches `done`, the step that lets the next batch start: it stops the
+    // reading for this library, with the reason, instead of leaving it "running" for good)
+    let died = |app: &mut LccApp, _ctx: &egui::Context, why: String| {
+        log::warn!("reading originals: {why}");
+        app.ui.originals.running = false;
+        app.ui.originals.idle = true;
+        app.ui.originals.total = 0;
+        app.ui.originals.run = None;
+    };
+    if let Err(e) = crate::tasks::spawn_tracked_died(app, LABEL, "readOriginals", cancel, work, done, died) {
         log::warn!("{e}");
         app.ui.originals.running = false;
         app.ui.originals.idle = true;

@@ -1,10 +1,3 @@
-//! Reload from Disk in the app: the files are read on a worker thread (a raw's decode takes a
-//! second or more, and a selection of them froze the window), with a row in the activity stack
-//! that counts the files and can stop. What came of it is applied back here through the session's
-//! command wrapper (one undo step, saved, sidecars auto-written), unless another library was opened
-//! meanwhile or a reload started later has already been applied to the photo. Agents get the same with `wait: true`, which runs
-//! the engine's command in place.
-
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -14,19 +7,15 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 
-/// The activity stack's label while the files are read (the menu item's name, already translated).
 pub const LABEL: &str = "Reload from Disk";
 
-/// `photo.reload` from the app: start reading the targeted files in the background →
-/// `{background: true, count}`. `None` hands the command to the engine: with `wait: true`, or when
-/// no targeted photo has a file (it then answers at once, refusing an empty selection as usual).
 pub fn command(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     if p.get("wait").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let items = match reload::plan(&mut app.session, p) {
         Ok(items) => items,
-        // named as `Session::execute` names a shared parameter check's refusal
+
         Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => {
             return Some(Err(EngineError::BadParams { cmd: "photo.reload".into(), msg }.to_string()));
         }
@@ -36,7 +25,7 @@ pub fn command(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
         return None;
     }
     let count = items.len();
-    // the photos shown from their embedded preview, to say afterwards whether they decode now
+
     let preview_only: Vec<_> =
         items.iter().filter(|i| app.session.catalog.photo(i.id).is_some_and(|ph| ph.preview_only.is_some())).map(|i| i.id).collect();
     let library = app.session.library_generation();
@@ -54,14 +43,13 @@ pub fn command(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
         if app.session.library_generation() != library {
             return;
         }
-        // as the command: one undo step, the durable save and the automatic XMP sidecar write
+
         let failed = match app.session.execute_fn("photo.reload", |s| reload::apply(s, items, results).map(|a| reload::to_json(&a))) {
             Ok(r) => r.get("failed").and_then(Value::as_array).map_or(0, Vec::len),
             Err(e) => return app.toast_error(ctx, e.to_string()),
         };
         let cleared = preview_only.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|ph| ph.preview_only.is_none())).count();
-        // stopped before the files were read: they weren't tried again, so say nothing about them
-        // (a raw that did decode before the stop is still reported)
+
         let stopped = stopped.load(std::sync::atomic::Ordering::Relaxed);
         if stopped && cleared == 0 {
             return;
@@ -73,8 +61,7 @@ pub fn command(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
             (_, _, 1) => Some(crate::i18n::tr("1 raw can now be developed from its raw data").to_string()),
             (_, _, n) => Some(crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n)),
         };
-        // files that couldn't be read (gone, unreadable, a drive not responding) are said, not
-        // dropped silently; after a stop they are the ones not reached, so not then
+
         let message = match (message, failed > 0 && !stopped) {
             (Some(m), true) => format!("{m}{}", crate::i18n::tr_format!(" ({n} could not be read)", n = failed)),
             (None, true) => format!("{}{}", crate::i18n::tr(LABEL), crate::i18n::tr_format!(" ({n} could not be read)", n = failed)),

@@ -1,13 +1,4 @@
-//! `cargo xtask parity`: the Lightroom parity tracker (`docs/parity-checklist.md`).
-//!
-//! - **Reference check** (in `ci`): every `` `cmd:<id>` `` must be a registered command (engine command specs, as
-//!   listed by `app-cli commands --json`, or a UI command from `UI_COMMANDS`), every `` `ctl:<id>` `` a develop
-//!   control (`app-cli controls --json`), and every repository path in backticks must exist (with `:line`
-//!   inside the file). A trailing `*` matches an id prefix. Row ids must be unique and statuses valid.
-//! - **Summary**: per section done / partial / missing / out of scope and the share of P0 and P1 rows done;
-//!   `--write` refreshes the table between the `parity:summary` markers in the document.
-//! - **Gaps** (in `ci`): the ranked table of `docs/gaps.md` lists each gap number once. Two
-//!   branches that both edit an entry leave both copies after a merge, and nothing else notices.
+//! `cargo xtask parity [--write]`: check `docs/parity-checklist.md` (`cmd:`/`ctl:`/paths) and `docs/gaps.md` uniqueness.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -157,8 +148,7 @@ pub fn ui_command_ids(menus_rs: &str) -> Vec<String> {
         let Some(start) = menus_rs.find(table) else { continue };
         let body = &menus_rs[start..];
         let body = &body[..body.find("];").unwrap_or(body.len())];
-        // the tuple anywhere in the table's body (rustfmt may set the one-entry tables on a
-        // single line), not just at a line's start — but only a real tuple, not `Some("D")`
+        // Match tuple anywhere in body (rustfmt may single-line); exclude `Some("D")`.
         for (at, _) in body.match_indices("(\"") {
             let element_start = at > 0 && !body[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
             if element_start && let Some((id, _)) = body[at + 2..].split_once('"') {
@@ -314,10 +304,7 @@ pub fn check_gaps(md: &str) -> Vec<String> {
     problems
 }
 
-/// The CLI binary as the SIL test (`apps/cli/tests/sil.rs`) builds it: cargo builds a package's binaries for its
-/// integration tests with the test build's features, which differ from `cargo run`'s, so `cargo run` here meant a
-/// second build of the engine, UI and CLI crates right before `cargo xtask sil` built them again. `None` when
-/// that build doesn't report the binary (then `cargo run` it is).
+/// Reuse SIL test binary if available to avoid a duplicate build.
 fn cli_as_tests_build_it() -> Option<std::path::PathBuf> {
     let out = crate::cargo()
         .args(["test", "-q", "-p", "lcc-cli", "--test", "sil", "--no-run", "--message-format=json-render-diagnostics"])

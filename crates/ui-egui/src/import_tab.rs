@@ -1,5 +1,5 @@
 //! The two workspace tabs, Import and Library (OneSlips, LR-IMP-WINDOW), with Settings ▸ Import ▸
-//! "Import as a tab" (on by default; off, Import… opens the import review as before).
+//! "Cull before import" (off by default, when Import… opens the import review; on, Import is a tab).
 //!
 //! **Import** browses a folder or card without adding it (the Local view of a folder), for culling
 //! with the grid and the loupe: the sources on the left, a bar over the photos (where they are,
@@ -77,7 +77,8 @@ impl ImportSettings {
     pub fn to_preset(&self) -> Value {
         let mut v = serde_json::to_value(settings_only(self.opts.clone())).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
-            for k in ["candidates", "checked", "trashed", "sources", "onDeleted", "recipe", "recipeName", "immich"] {
+            // (`renameStart`: where the last import left its numbering, nothing a preset should carry)
+            for k in ["candidates", "checked", "trashed", "sources", "onDeleted", "recipe", "recipeName", "immich", "renameStart"] {
                 o.remove(k);
             }
             o.insert("previews".into(), json!(self.previews));
@@ -97,7 +98,7 @@ pub fn settings_only(mut d: crate::import::ImportDialog) -> crate::import::Impor
     d
 }
 
-/// Whether Import is a tab (Settings ▸ Import ▸ Import as a tab). Browsing folders needs a file
+/// Whether Import is a tab (Settings ▸ Import ▸ Cull before import). Browsing folders needs a file
 /// system: the web build keeps the import review.
 pub fn enabled(app: &LccApp) -> bool {
     app.ui.settings.import_as_tab && !cfg!(target_arch = "wasm32")
@@ -144,7 +145,7 @@ pub fn library_name(app: &LccApp) -> String {
 /// the sources to choose one from); Library goes back to the view it had.
 pub fn switch(app: &mut LccApp, tab: Tab) -> Result<Value, String> {
     if !enabled(app) {
-        return Err(crate::i18n::tr("Import is not a tab: turn on Settings ▸ Import ▸ Import as a tab").to_string());
+        return Err(crate::i18n::tr("Import is not a tab: turn on Settings ▸ Import ▸ Cull before import").to_string());
     }
     if app.ui.tab == tab {
         return Ok(json!({"tab": tab}));
@@ -357,7 +358,10 @@ pub fn use_preset(app: &mut LccApp, name: &str) -> Result<Value, String> {
         return Err(format!("no import preset `{name}`"));
     };
     let take = app.ui.settings.import_tab.take.clone();
+    // (a preset doesn't carry the numbering: the one the last import left stays)
+    let rename_start = app.ui.settings.import_tab.opts.rename_start;
     app.ui.settings.import_tab = ImportSettings::from_preset(&p.name, &p.settings);
+    app.ui.settings.import_tab.opts.rename_start = rename_start;
     app.ui.settings.import_tab.take = take;
     Ok(json!({"name": p.name}))
 }
@@ -1187,8 +1191,8 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
     if let Some(n) = chosen
         && let Some(p) = app.session.import_presets.iter().find(|p| p.name == n)
     {
-        let take = s.take.clone();
+        let (take, rename_start) = (s.take.clone(), s.opts.rename_start);
         *s = ImportSettings::from_preset(&p.name, &p.settings);
-        s.take = take;
+        (s.take, s.opts.rename_start) = (take, rename_start);
     }
 }

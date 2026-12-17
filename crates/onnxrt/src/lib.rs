@@ -1,23 +1,22 @@
 //! ONNX Runtime for the AI features (issue #491): runs an `.onnx` model on the graphics card through one of ONNX
-//! Runtime's execution providers, or on ONNX Runtime's own CPU kernels. The graphics card is reached through ONNX
-//! Runtime's WebGPU plug-in (Dawn: Direct3D 12 on Windows, Vulkan on Linux, Metal on macOS; MIT/BSD, open source),
-//! which works with any card; Core ML (macOS), CUDA (NVIDIA, when the user has it installed) and DirectML (only when
-//! the loaded library has it built in; the packages don't ship the closed `DirectML.dll`) are used when present.
+//! Runtime's execution providers, or on its CPU kernels. The graphics card is reached through ONNX Runtime's WebGPU
+//! plug-in (Dawn: Direct3D 12 on Windows, Vulkan on Linux, Metal on macOS; MIT/BSD, open source), which works with any
+//! card; Core ML (macOS), CUDA (NVIDIA, when installed) and DirectML (only when the loaded library has it built in;
+//! the packages don't ship the closed `DirectML.dll`) are used when present.
 //!
-//! The app is Rust first: every model also has a pure-Rust runner, which stays the reference and the fallback, and
-//! is all the web and Android builds have. This crate is the one place ONNX Runtime (C++, MIT) enters the product:
+//! Rust first: every model also has a pure-Rust runner, the reference and fallback and all the web and Android builds
+//! have. This crate is the one place ONNX Runtime (C++, MIT) enters the product:
 //!
-//! - **Feature `ort`** (desktop builds only) pulls in the [`ort`](https://crates.io/crates/ort) wrapper with
-//!   `load-dynamic`: nothing is linked or downloaded at build time, and the build stays pure Rust. Without the
-//!   feature every call returns [`Error::Unavailable`].
+//! - **Feature `ort`** (desktop only) pulls in the [`ort`](https://crates.io/crates/ort) wrapper with `load-dynamic`:
+//!   nothing is linked or downloaded at build time. Without the feature every call returns [`Error::Unavailable`].
 //! - **The library is found at run time** ([`library_candidates`]): `<PREFIX>_ONNXRUNTIME` (a file, or `off`), next to
 //!   the executable, in the package's `lib/` or macOS `Frameworks/`, then (not on Windows) the system's library path.
 //!   No library, one older than ONNX Runtime 1.24, or one that fails to start: [`runtime`] says why, once, and callers
 //!   keep their pure-Rust runners. The WebGPU plug-in ([`webgpu_names`]) is looked for beside the library, or named by
 //!   `<PREFIX>_ONNXRUNTIME_WEBGPU`, and registered when found.
-//! - **Never crash:** every call into `ort` runs under `catch_unwind`, inputs and outputs are bounded and checked, and
-//!   the model file is read with a size cap. A fault inside the C++ library itself can't be caught; that is the price
-//!   of the feature, which is why callers check a session's answer against their own runner before trusting it.
+//! - **Never crash:** every call into `ort` runs under `catch_unwind`, tensors are bounded and checked, and the model
+//!   file is read with a size cap. A fault inside the C++ library can't be caught, which is why callers check a
+//!   session's answer against their own runner before trusting it.
 //!
 //! The `unsafe` lives in `ort` (FFI and `libloading`); this crate is safe code only.
 
@@ -27,6 +26,47 @@
 pub mod graph;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+static PREFER_TENSORRT: AtomicBool = AtomicBool::new(false);
+static LIBRARY_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Prefer ONNX Runtime's TensorRT execution provider for subsequent GPU sessions. If it is missing,
+/// cannot load a model, or fails at run time, the normal provider chain is tried instead.
+pub fn set_tensorrt_preferred(preferred: bool) {
+    PREFER_TENSORRT.store(preferred, Ordering::Relaxed);
+}
+
+/// Whether TensorRT is preferred for new GPU sessions.
+pub fn tensorrt_preferred() -> bool {
+    PREFER_TENSORRT.load(Ordering::Relaxed)
+}
+
+/// Select a separately installed ONNX Runtime shared library or a folder containing it before first use. The path is
+/// not copied into the app; ONNX Runtime and any provider dependencies remain externally installed. `None` restores
+/// normal library discovery.
+pub fn set_library_override(path: Option<PathBuf>) -> Result<(), Error> {
+    if compiled_in() && imp::peek().is_some() {
+        if library_override() == path {
+            return Ok(());
+        }
+        return Err(Error::Unavailable("ONNX Runtime is already initialized; restart the app before changing its library".into()));
+    }
+    if let Some(path) = path.as_ref()
+        && !path.is_file()
+        && !path.is_dir()
+    {
+        return Err(Error::Unavailable(format!("ONNX Runtime library or folder does not exist: {}", path.display())));
+    }
+    *LIBRARY_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner) = path;
+    Ok(())
+}
+
+/// The externally selected runtime library, without loading it.
+pub fn library_override() -> Option<PathBuf> {
+    LIBRARY_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 #[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
 mod imp;
@@ -44,16 +84,16 @@ pub const MAX_RANK: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    /// ONNX Runtime can't be used here: not in this build, no library found, or it failed to start.
+    /// Not in this build, no library found, or it failed to start.
     #[error("ONNX Runtime is not available: {0}")]
     Unavailable(String),
-    /// The model could not be loaded (a bad file, an operator the runtime lacks, no usable execution provider).
+    /// A bad file, an operator the runtime lacks, or no usable execution provider.
     #[error("ONNX Runtime could not load the model: {0}")]
     Load(String),
     /// Running the model failed.
     #[error("ONNX Runtime failed while running the model: {0}")]
     Run(String),
-    /// The caller's tensors don't fit the model, or the model's answer is not what was promised.
+    /// The tensors don't fit the model, or its answer is not what was promised.
     #[error("{0}")]
     Input(String),
 }
@@ -67,6 +107,8 @@ pub enum Provider {
     DirectMl,
     /// Core ML (Apple GPU and Neural Engine).
     CoreMl,
+    /// NVIDIA TensorRT (needs TensorRT and CUDA libraries installed).
+    TensorRt,
     /// NVIDIA CUDA (needs the CUDA and cuDNN libraries installed).
     Cuda,
     /// ONNX Runtime's own CPU kernels.
@@ -80,17 +122,19 @@ impl Provider {
             Provider::WebGpu => "WebGPU",
             Provider::DirectMl => "DirectML",
             Provider::CoreMl => "Core ML",
+            Provider::TensorRt => "TensorRT",
             Provider::Cuda => "CUDA",
             Provider::Cpu => "CPU",
         }
     }
 
-    /// A stable id for status JSON (`directml`, `coreml`, `cuda`, `cpu`).
+    /// A stable id for status JSON (`webgpu`, `directml`, `coreml`, `cuda`, `cpu`).
     pub fn id(self) -> &'static str {
         match self {
             Provider::WebGpu => "webgpu",
             Provider::DirectMl => "directml",
             Provider::CoreMl => "coreml",
+            Provider::TensorRt => "tensorrt",
             Provider::Cuda => "cuda",
             Provider::Cpu => "cpu",
         }
@@ -112,20 +156,20 @@ impl Provider {
     }
 }
 
-/// What a session is asked to run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Want {
-    /// The first graphics-card provider that loads the model (see [`Provider::gpu_candidates`]); an error when none
-    /// does, so the caller can keep its own GPU or CPU runner.
+    /// The first graphics-card provider that loads the model; when [`set_tensorrt_preferred`] is on, TensorRT is
+    /// tried before [`Provider::gpu_candidates`]. An error when none does lets the caller keep its own GPU or CPU runner.
     Gpu,
+    /// TensorRT only. Callers should retain their own verified GPU/CPU runner as the fallback.
+    TensorRt,
     /// ONNX Runtime's CPU kernels, with at most this many threads (0: ONNX Runtime's choice).
     Cpu { threads: usize },
 }
 
-/// The loaded runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Runtime {
-    /// ONNX Runtime's version ("1.32.0"), when its build says it: Microsoft's release builds name no branch
+    /// ONNX Runtime's version ("1.32.0") when its build says it: Microsoft's release builds name no branch
     /// (`git-branch=HEAD`), and the version call needs `unsafe`.
     pub version: Option<String>,
     /// The library file it was loaded from.
@@ -145,13 +189,13 @@ impl Runtime {
     }
 }
 
-/// ONNX Runtime, loaded on first use (every later call gets the same answer). `Err` says why it can't be used.
+/// ONNX Runtime, loaded on first use (later calls get the same answer); `Err` says why it can't be used.
 pub fn runtime() -> Result<&'static Runtime, Error> {
     imp::runtime()
 }
 
-/// The runtime when something already loaded it (or tried to), without loading it: `None` until the first
-/// [`runtime`] call. For status displays, which must not stall on loading a library.
+/// The runtime if something already loaded it (or tried to), without loading: `None` until the first [`runtime`]
+/// call. For status displays, which must not stall on loading a library.
 pub fn peek() -> Option<Result<&'static Runtime, Error>> {
     imp::peek()
 }
@@ -161,6 +205,9 @@ pub fn peek() -> Option<Result<&'static Runtime, Error>> {
 pub fn status() -> std::collections::BTreeMap<&'static str, String> {
     let mut m = std::collections::BTreeMap::new();
     m.insert("compiledIn", compiled_in().to_string());
+    if let Some(path) = library_override() {
+        m.insert("configuredLibrary", path.display().to_string());
+    }
     match peek() {
         None => {
             m.insert("state", "notLoaded".into());
@@ -208,7 +255,7 @@ impl Tensor {
     }
 }
 
-/// `Ok` when `shape` is non-empty, has no zero dimension, at most [`MAX_RANK`] dimensions, and holds exactly `len`
+/// `Ok` when `shape` is non-empty, has no zero dimension and at most [`MAX_RANK`] dimensions, and holds exactly `len`
 /// (≤ [`MAX_ELEMENTS`]) values.
 pub fn check_shape(shape: &[usize], len: usize) -> Result<(), Error> {
     if shape.is_empty() || shape.len() > MAX_RANK || shape.contains(&0) {
@@ -223,12 +270,54 @@ pub fn check_shape(shape: &[usize], len: usize) -> Result<(), Error> {
     }
 }
 
-/// A model loaded into ONNX Runtime. Runs are serialised (one at a time per session), as DirectML needs.
+/// A tensor element type a model's inputs and outputs may have. Callers hand over `f32` (converted to `f16` where the
+/// model wants half precision) or `i64`; outputs come back as `f32` whatever the model stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elem {
+    F32,
+    F16,
+    I64,
+}
+
+/// One input of [`Session::run_inputs`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    /// Floating point (sent as `f16` to a model input declared half precision).
+    F32(Tensor),
+    /// 64-bit integers (token ids, positions).
+    I64 { shape: Vec<usize>, data: Vec<i64> },
+}
+
+impl Input {
+    pub fn shape(&self) -> &[usize] {
+        match self {
+            Input::F32(t) => &t.shape,
+            Input::I64 { shape, .. } => shape,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Input::F32(t) => t.data.len(),
+            Input::I64 { data, .. } => data.len(),
+        }
+    }
+
+    /// A checked integer input (see [`Tensor::new`]).
+    pub fn i64(shape: Vec<usize>, data: Vec<i64>) -> Result<Input, Error> {
+        check_shape(&shape, data.len())?;
+        Ok(Input::I64 { shape, data })
+    }
+}
+
+/// A model loaded into ONNX Runtime. Runs are serialised (one per session at a time), as DirectML needs.
 pub struct Session {
     inner: imp::Session,
     provider: Provider,
     inputs: Vec<String>,
     outputs: Vec<String>,
+    /// Each input's element type and declared dimensions (-1: free).
+    input_types: Vec<(Elem, Vec<i64>)>,
 }
 
 impl std::fmt::Debug for Session {
@@ -238,28 +327,24 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
-    /// Load the model file at `path` for `want`.
     pub fn load(path: &Path, want: Want) -> Result<Session, Error> {
         Session::load_for_shape(path, want, &[])
     }
 
-    /// Load the model file at `path` for `want`, for a first input that is always `shape` (empty: any shape).
-    ///
-    /// The model's named free dimensions on that input are fixed to `shape`'s sizes. Some exports name an output's
-    /// dimensions after the input's even when the output is larger (Real-ESRGAN's `realesr-general-x4v3` says its
-    /// 4× output is `height × width`); ONNX Runtime's WebGPU provider then plans the output into the input's buffer
-    /// and fails. Fixed sizes let it work the real sizes out.
+    /// Load `path` for `want`, fixing the first input's named free dimensions to `shape` (empty: any shape). Some
+    /// exports name an output's dimensions after the input's even when the output is larger (Real-ESRGAN's
+    /// `realesr-general-x4v3` says its 4× output is `height × width`); the WebGPU provider then plans the output into
+    /// the input's buffer and fails. Fixed sizes let it work the real sizes out.
     pub fn load_for_shape(path: &Path, want: Want, shape: &[usize]) -> Result<Session, Error> {
         let bytes = read_model(path)?;
         Session::from_bytes_for_shape(&bytes, want, shape)
     }
 
-    /// Load a model from its bytes.
     pub fn from_bytes(bytes: &[u8], want: Want) -> Result<Session, Error> {
         Session::from_bytes_for_shape(bytes, want, &[])
     }
 
-    /// Load a model from its bytes, for a first input that is always `shape` ([`Session::load_for_shape`]).
+    /// [`Session::load_for_shape`] from bytes.
     pub fn from_bytes_for_shape(bytes: &[u8], want: Want, shape: &[usize]) -> Result<Session, Error> {
         if bytes.is_empty() {
             return Err(Error::Load("the model file is empty".into()));
@@ -268,21 +353,42 @@ impl Session {
             return Err(Error::Load(format!("an input shape with {} dimensions", shape.len())));
         }
         let rt = runtime()?;
-        let (inner, provider, inputs, outputs) = imp::load(rt, bytes, want, shape)?;
-        Ok(Session { inner, provider, inputs, outputs })
+        let (inner, provider, inputs, outputs, input_types) = imp::load(rt, imp::Source::Bytes(bytes), want, shape)?;
+        Ok(Session { inner, provider, inputs, outputs, input_types })
     }
 
-    /// Where this session runs.
+    /// Load the model at `path` with ONNX Runtime reading the file itself, so weights kept in files beside it
+    /// (external data: `model.onnx.data`, `model-00000.data`…, named inside the model) are found and memory-mapped.
+    /// For models larger than [`MAX_MODEL_BYTES`]; the `.onnx` file itself is still capped at that size.
+    pub fn load_file(path: &Path, want: Want) -> Result<Session, Error> {
+        let meta = std::fs::metadata(path).map_err(|e| Error::Load(format!("{}: {e}", path.display())))?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MODEL_BYTES {
+            return Err(Error::Load(format!("{} is not a model file of at most {} MiB", path.display(), MAX_MODEL_BYTES / (1024 * 1024))));
+        }
+        let rt = runtime()?;
+        let (inner, provider, inputs, outputs, input_types) = imp::load(rt, imp::Source::File(path), want, &[])?;
+        Ok(Session { inner, provider, inputs, outputs, input_types })
+    }
+
+    /// The element type of each input, in the model's order.
+    pub fn input_types(&self) -> Vec<Elem> {
+        self.input_types.iter().map(|(t, _)| *t).collect()
+    }
+
+    /// Input `name`'s declared dimensions (-1 where the model leaves one free), if the model has that input.
+    pub fn input_dims(&self, name: &str) -> Option<&[i64]> {
+        let i = self.inputs.iter().position(|n| n == name)?;
+        self.input_types.get(i).map(|(_, d)| d.as_slice())
+    }
+
     pub fn provider(&self) -> Provider {
         self.provider
     }
 
-    /// The model's input names, in order.
     pub fn inputs(&self) -> &[String] {
         &self.inputs
     }
 
-    /// The model's output names, in order.
     pub fn outputs(&self) -> &[String] {
         &self.outputs
     }
@@ -295,15 +401,28 @@ impl Session {
         }
     }
 
-    /// Run the model on `inputs`, given in the model's input order, and return every output in the model's order.
+    /// Run on `inputs` (the model's input order); every output, in the model's order.
     pub fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>, Error> {
+        let inputs: Vec<Input> = inputs.iter().cloned().map(Input::F32).collect();
+        self.run_inputs(&inputs)
+    }
+
+    /// [`Session::run`] with inputs of any [`Input`] type; each must match the model's declared type
+    /// ([`Session::input_types`]: `f32` goes to an `f32` or `f16` input, `i64` to an `i64` one).
+    pub fn run_inputs(&self, inputs: &[Input]) -> Result<Vec<Tensor>, Error> {
         if inputs.len() != self.inputs.len() {
             return Err(Error::Input(format!("the model takes {} inputs, {} were given", self.inputs.len(), inputs.len())));
         }
-        for t in inputs {
-            check_shape(&t.shape, t.data.len())?;
+        for (i, (t, (want, _))) in inputs.iter().zip(&self.input_types).enumerate() {
+            check_shape(t.shape(), t.len())?;
+            let fits = matches!((t, want), (Input::F32(_), Elem::F32 | Elem::F16) | (Input::I64 { .. }, Elem::I64));
+            if !fits {
+                let name = self.inputs.get(i).map_or("?", String::as_str);
+                return Err(Error::Input(format!("input `{name}` takes {want:?} values")));
+            }
         }
-        let out = imp::run(&self.inner, &self.inputs, inputs)?;
+        let types = self.input_types();
+        let out = imp::run(&self.inner, &self.inputs, &types, inputs)?;
         if out.len() != self.outputs.len() {
             return Err(Error::Run(format!("the model gave {} outputs, it names {}", out.len(), self.outputs.len())));
         }
@@ -313,7 +432,6 @@ impl Session {
         Ok(out)
     }
 
-    /// Run a model with one input and one output.
     pub fn run_one(&self, input: Tensor) -> Result<Tensor, Error> {
         self.run(std::slice::from_ref(&input))?.into_iter().next().ok_or_else(|| Error::Run("the model gave no output".into()))
     }
@@ -364,17 +482,16 @@ pub fn webgpu_candidates(library: &Path) -> Vec<PathBuf> {
     candidates(set.as_deref(), dir.as_deref(), webgpu_names(), false)
 }
 
-/// The newest ONNX Runtime release a Windows WebGPU plug-in was tested against: plug-in 0.5.0 is built from ONNX
-/// Runtime 1.31. Plug-in 0.6.0 (ONNX Runtime 1.32) ends the process on Windows (docs/onnxruntime.md), and nothing
-/// in-process can catch that, so a newer plug-in is refused unless `<PREFIX>_ONNXRUNTIME_WEBGPU_UNTESTED=1` (for
-/// retesting before the pin moves).
+/// The newest ONNX Runtime release a Windows WebGPU plug-in was tested against (plug-in 0.5.0 is built from 1.31).
+/// Plug-in 0.6.0 (1.32) ends the process on Windows (docs/onnxruntime.md), which nothing in-process can catch, so a
+/// newer plug-in is refused unless `<PREFIX>_ONNXRUNTIME_WEBGPU_UNTESTED=1` (for retesting before the pin moves).
 pub const WEBGPU_TESTED_WINDOWS: (u16, u16) = (1, 31);
 
 /// Largest file [`pe_file_version`] reads.
 const MAX_PE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The file version (`major.minor.build.revision`) in a Windows DLL's `VS_VERSION_INFO` resource, read as plain bytes
-/// (the library is not loaded). `None` when the file has none or can't be read.
+/// (the library is not loaded); `None` when the file has none or can't be read.
 pub fn pe_file_version(path: &Path) -> Option<[u16; 4]> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
@@ -401,7 +518,7 @@ pub fn file_version_in(bytes: &[u8]) -> Option<[u16; 4]> {
 }
 
 /// Why the Windows WebGPU plug-in at `path` must not be registered: it was built from an ONNX Runtime newer than
-/// [`WEBGPU_TESTED_WINDOWS`], and `untested` (the setting) does not allow it. `None`: go ahead (other systems, an
+/// [`WEBGPU_TESTED_WINDOWS`] and `untested` (the setting) does not allow it. `None`: go ahead (other systems, an
 /// unreadable version, a tested one).
 pub fn webgpu_refusal(path: &Path, windows: bool, untested: bool) -> Option<String> {
     if !windows || untested {
@@ -425,12 +542,17 @@ pub fn webgpu_untested_allowed() -> bool {
     lcc_brand::env_os("ONNXRUNTIME_WEBGPU_UNTESTED").is_some_and(|v| matches!(v.to_str().map(str::trim), Some("1" | "yes" | "true" | "on")))
 }
 
-/// Where the library is looked for, in order: `<PREFIX>_ONNXRUNTIME` when it names a file or folder (`off` or `0`:
-/// nowhere), then beside the executable (Windows), its `lib/` folder, the Linux packages' `../lib/<binary>/`, `../lib/`,
-/// and the macOS bundle's `../Frameworks/`, then
-/// (not on Windows, where a bare name would search the current folder) the bare names for the system's loader.
+/// Where the library is looked for, in order: `<PREFIX>_ONNXRUNTIME` when it names a file or folder (`off`/`0`:
+/// nowhere), then beside the executable (Windows), its `lib/`, the Linux packages' `../lib/<binary>/` and `../lib/`,
+/// the macOS bundle's `../Frameworks/`, then (not on Windows, where a bare name would search the current folder) the
+/// bare names for the system's loader.
 pub fn library_candidates() -> Vec<PathBuf> {
     let set = lcc_brand::env_os("ONNXRUNTIME").filter(|v| !v.is_empty());
+    if set.is_none()
+        && let Some(path) = library_override()
+    {
+        return candidates(Some(path.as_os_str()), None, library_names(), false);
+    }
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
     candidates(set.as_deref(), exe_dir.as_deref(), library_names(), !cfg!(windows))
 }

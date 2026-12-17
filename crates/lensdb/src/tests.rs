@@ -1,6 +1,6 @@
 use super::*;
 
-/// A synthetic database in the lensfun format (made-up coefficients, not lensfun data).
+/// A synthetic lensfun-format database (made-up coefficients).
 const DB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <lensdatabase version="2">
   <mount><name>Test Mount</name></mount>
@@ -118,9 +118,8 @@ fn finds_lenses_by_exif_model_with_or_without_the_maker() {
 
 #[test]
 fn lens_names_with_maker_designation_codes_match_exif_names_without_them() {
-    // Issue #671: lensfun names Tamron's 16-300mm "… Macro B016"; Sony A77 II EXIF reports the name
-    // without the maker's code. Its digits ("016" of "B016") must not fail the number match, and the
-    // long qualifier tail must not push the score below the match threshold.
+    // Issue #671: lensfun names Tamron's 16-300mm "… Macro B016"; EXIF omits the code, whose digits ("016")
+    // must not fail the number match nor push the score below the threshold.
     let xml = r#"<lensdatabase>
   <camera><maker>Sony</maker><model>ILCA-77M2</model><mount>Sony Alpha</mount><cropfactor>1.534</cropfactor></camera>
   <lens><maker>Tamron</maker><model>Tamron 16-300mm f/3.5-6.3 Di II VC PZD Macro B016</model>
@@ -140,9 +139,8 @@ fn lens_names_with_maker_designation_codes_match_exif_names_without_them() {
 
 #[test]
 fn a_compacts_built_in_lens_wins_over_a_same_numbers_name_match_off_its_mount() {
-    // Issue #671: the Sony RX100 VII's lensfun profile is named "fixed lens"; EXIF reports only
-    // "9.0-72.0 mm f/2.8-4.5". A same-maker lens on another mount that shares the EXIF numbers ("72mm
-    // f/2.8") must not win the name match over the camera's own built-in lens.
+    // Issue #671: the RX100 VII's profile is "fixed lens"; EXIF reports only "9.0-72.0 mm f/2.8-4.5". A
+    // same-maker off-mount lens sharing the numbers must not win the name match.
     let xml = r#"<lensdatabase>
   <camera><maker>Sony</maker><model>DSC-RX100M7</model><mount>sonyRX100VI</mount><cropfactor>2.66</cropfactor></camera>
   <lens><maker>Sony</maker><model>DSC-RX100 VI &amp; compatibles</model><model lang="en">fixed lens</model>
@@ -186,10 +184,8 @@ fn distortion_matches_the_model_within_half_a_pixel_on_a_grid() {
 
 #[test]
 fn straight_lines_stay_straight_after_correction() {
-    // A synthetic barrel-distorted chart: the camera recorded straight scene lines at r_d = r_u·ratio(r_u).
-    // Correcting means: for each output point of a straight line, the warp fetches the recorded point, which must
-    // be that line's recorded (curved) image. So sample the curved recorded line by inverting the model, then
-    // check the warp sends straight output points onto it.
+    // Synthetic barrel-distorted chart: a straight scene line is recorded curved at r_d = r_u·ratio(r_u);
+    // invert the model by bisection, then check the warp maps straight output points onto that curve.
     let db = db();
     let lens = &db.lenses[0];
     let (w, h) = (6000.0, 4000.0);
@@ -249,7 +245,7 @@ fn vignetting_interpolates_in_aperture_and_focal() {
 
 #[test]
 fn crop_factor_scales_the_profile() {
-    // On a 1.5× body the image covers the centre of the full-frame calibration: much less distortion at its corner.
+    // On a 1.5× body the image covers the calibration's centre: much less distortion at its corner.
     let db = db();
     let l = &db.lenses[1];
     let ff = l.correction(&shot(50.0)).unwrap().warp.unwrap();
@@ -304,19 +300,19 @@ fn built_in_lens_matches_by_camera_mount_and_focal_range() {
     assert!(db.find_camera("", "Canon PowerShot S5 IS").is_some());
     // the exact-name lookup never falls back to the camera's mount
     assert!(db.find_lens_named(None, "6.0-72.0 mm f/2.7-3.5", cam).is_none());
-    // a DNG that records only the specification finds the built-in lens through the camera's mount
+    // a DNG recording only the specification finds the built-in lens through the camera's mount
     let spec = spec_name([6.0, 72.0, 2.7, 3.5]);
     assert_eq!(db.find_built_in_lens(&spec, cam.unwrap()).map(|l| l.mounts.clone()), Some(vec!["canonS5".to_string()]));
     let ef = db.find_camera("Canon", "Canon EOS 5D");
     assert!(ef.is_none_or(|c| db.find_built_in_lens(&spec, c).is_none()));
-    // a focal length that overflows to infinity is ignored, not taken as an unbounded range
+    // a focal overflowing to infinity is ignored, not an unbounded range
     let huge = format!("6.0-{}9 mm f/2.7-3.5", "9".repeat(400));
     assert_eq!(db.find_lens(None, &huge, cam).unwrap().mounts, ["canonS5"]);
     assert_eq!(exif_focal_range(&tokens(&huge)), Some((6.0, 6.0)));
 }
 
-/// A file that names no lens gets its camera's built-in lens, and only a camera with a fixed lens has one: on a
-/// body's mount a lone profile whose name the fixed-lens match accepts (no "mm") is some lens, not the lens (#3855).
+/// A file naming no lens gets the camera's built-in lens, and only a fixed-lens camera has one: on a body's
+/// mount a lone acceptable profile is some lens, not the lens (#3855).
 #[test]
 fn a_built_in_lens_needs_a_fixed_lens_camera() {
     let xml = r#"<lensdatabase>
@@ -337,7 +333,7 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
     assert!(db.find_built_in_lens("", &body).is_none(), "any lens of the mount could be on a body");
     assert!(db.find_built_in_lens("100mm f/2", &body).is_none());
     assert!(db.find_built_in_lens("", &mountless).is_none());
-    // a second profile on the compact's mount (the lens with a converter): the focal range picks, and nothing does without it
+    // a second profile on the mount (lens + converter): the focal range picks, nothing does without it
     let mut converter = db.lenses[0].clone();
     converter.models = vec!["Testcam Compact C1 with tele converter".into()];
     converter.distortion = vec![(62.0, converter.distortion[0].1)];
@@ -346,10 +342,8 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
     assert!(db.find_built_in_lens("", &compact).is_none());
 }
 
-/// A hand-edited or corrupt database may carry any number: infinities, NaN, enormous or negative
-/// coefficients, absurd crop factors and aspect ratios. Whatever loads must give corrections that
-/// are `None` or entirely finite, for any shot including nonsense ones; names of any shape find
-/// nothing rather than panic.
+/// A corrupt database may carry any number. Whatever loads must give `None` or entirely finite corrections,
+/// for any shot including nonsense ones; names of any shape find nothing, never panic.
 #[test]
 fn hostile_numbers_give_finite_corrections_or_none() {
     let values = ["inf", "-inf", "NaN", "1e300", "-1e300", "1e-300", "0", "-1", "1e6", "99999"];
@@ -421,8 +415,8 @@ fn spec_names_need_an_exact_profile_name() {
     assert!(!aliased.names_exactly("24-105mm f/4"));
 }
 
-/// Another maker's lens with the same specification scores as high as the aliased one; coming first in the
-/// database it must not hide the profile named for the specification.
+/// A same-spec lens from another maker ties at the same score; coming first in the database, it must not hide
+/// the profile named for the specification.
 #[test]
 fn a_named_profile_is_found_behind_a_tie() {
     let lens = |maker: &str, models: &str| {
@@ -488,7 +482,7 @@ fn calibration_crop_inherits_only_when_omitted_and_accepts_valid_overrides() {
         for value in ["0.05", "1", "2", "20"] {
             let db = LensDb::parse(&crop_xml(parent, &format!(r#"cropfactor="{value}""#))).unwrap();
             assert_eq!(db.lenses[0].crop_factor, value.parse().ok());
-            // With no shot crop the valid calibration supplies the scale, even at the range boundaries.
+            // with no shot crop the valid calibration supplies the scale, even at the range boundaries
             assert!(db.lenses[0].correction(&Shot { crop_factor: None, ..shot(50.0) }).is_some());
         }
     }
@@ -584,8 +578,8 @@ fn load_dir_refuses_a_non_regular_xml_entry() {
     assert_eq!(errs.len(), 1, "{errs:?}");
 }
 
-/// Of two equally good lens matches, the one whose calibration crop is known wins: the other
-/// cannot be converted to the shot's frame at all, so file order must not decide.
+/// Of two equally good matches, the known-crop profile wins: an unknown crop cannot convert at all, so file
+/// order must not decide.
 #[test]
 fn tied_lens_matches_prefer_a_known_calibration_crop() {
     let name = spec_name([50.0, 50.0, 1.8, 1.8]);
@@ -609,7 +603,7 @@ fn tied_lens_matches_prefer_a_known_calibration_crop() {
     }
 }
 
-/// A FIFO named `*.xml` is refused without opening it: opening a FIFO for reading blocks until a writer appears.
+/// A FIFO named `*.xml` is refused without opening it: a FIFO open blocks until a writer appears.
 #[cfg(unix)]
 #[test]
 fn load_dir_refuses_a_fifo_without_blocking() {

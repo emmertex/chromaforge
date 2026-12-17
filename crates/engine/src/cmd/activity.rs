@@ -20,12 +20,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cancel Background Task",
             [],
             None,
-            "{id} | {all: true} → {cancelled: n}: ask a task (or every cancellable task) to stop; it stops at its next file or photo. An unknown id (it may have just finished) or a task that can't be cancelled is an error",
+            "{id} | {all: true} → {cancelled: n}: ask a task (or every background action: Stop all) to stop; it stops at its next file or photo. `all` also forgets the import finish (it is not taken up again after a restart), drops every queued skin / teeth analysis at once and pauses the scans that keep their queue (faces, search indexing); `cancelled` counts what was stopped. An unknown id (it may have just finished) or a task that can't be cancelled is an error",
             always,
             |s, p| {
                 const C: &str = "activity.cancel";
                 if p.get("all").and_then(Value::as_bool) == Some(true) {
-                    return Ok(json!({"cancelled": s.activity.cancel_all()}));
+                    // every action at once (Stop all): the import finish, the analysis queues and every cancellable row
+                    return Ok(json!({"cancelled": s.stop_background()}));
                 }
                 let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad(C, "id or all"))?;
                 s.activity.cancel(id).map_err(|e| bad(C, e))?;

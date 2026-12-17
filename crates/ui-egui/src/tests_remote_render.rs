@@ -1,6 +1,3 @@
-//! `ui.render {inline: true}` returns the PNG in the reply, so an MCP server on another machine
-//! (`mcp --connect host:port`) can show a render it could never read from a path.
-
 use serde_json::{Value, json};
 
 use crate::control::{ControlRequest, Outcome, handle};
@@ -24,7 +21,7 @@ fn inline_render_returns_the_png_in_the_reply() {
     let (w, h) = (reply["result"]["width"].as_u64().unwrap(), reply["result"]["height"].as_u64().unwrap());
     assert_eq!(w.max(h), 64, "{reply}");
     assert_eq!(reply["result"]["png"], lcc_engine::base64::encode(&[w as u8, 1, 2]), "{reply}");
-    // without `inline` the reply stays small
+
     let plain = render(&mut app, json!({"size": 64}));
     assert!(plain["result"].get("png").is_none(), "{plain}");
 }

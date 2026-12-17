@@ -44,12 +44,37 @@ pub struct HardDrive {
     recorded: BTreeMap<String, Vec<String>>,
     guard: Option<GuardFn>,
     trash: Option<TrashFn>,
+    /// File names the collection's other photos already publish under (their links), and those this
+    /// run has handed out: a file of one of these names is not "this photo's".
+    claimed: std::collections::BTreeSet<String>,
+}
+
+/// The file a Hard Drive service published a photo as (`remote_id`: its file name in the collection's folder).
+/// `None` when the name isn't a plain file name or the service has no usable folder.
+pub fn published_file(svc: &ServiceConfig, coll: &CollectionConfig, remote_id: &str) -> Option<PathBuf> {
+    let name = safe_name(remote_id).filter(|n| n == remote_id)?;
+    Some(service_dir(svc).ok()?.join(safe_name(&coll.folder)?).join(name))
 }
 
 impl HardDrive {
     pub fn open(svc: &ServiceConfig, coll: &CollectionConfig) -> Result<HardDrive, PublishError> {
         let folder = safe_name(&coll.folder).ok_or_else(|| PublishError::Config(format!("`{}` can't be a folder name", coll.folder)))?;
-        Ok(HardDrive { folder: service_dir(svc)?.join(folder), recorded: coll.sidecars.clone(), guard: None, trash: None })
+        Ok(HardDrive {
+            folder: service_dir(svc)?.join(folder),
+            recorded: coll.sidecars.clone(),
+            guard: None,
+            trash: None,
+            claimed: Default::default(),
+        })
+    }
+
+    /// The names the collection's photos are published under already (their links), so that a file of
+    /// one of those names is never taken for a new photo's: two photos with one export name and the same
+    /// rendered bytes (a duplicate import, a virtual copy of an unchanged master) get `a.jpg` and
+    /// `a-2.jpg`, and removing one never takes the other's file.
+    pub fn with_published_names(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.claimed.extend(names);
+        self
     }
 
     /// Check every file before it is written or removed (the library's originals guard).
@@ -65,7 +90,6 @@ impl HardDrive {
         self
     }
 
-    /// The sidecars recorded as written with the published file `name`.
     fn recorded_sidecars(&self, name: &str) -> &[String] {
         self.recorded.get(name).map_or(&[], Vec::as_slice)
     }
@@ -78,7 +102,6 @@ impl HardDrive {
         }
     }
 
-    /// The collection's folder.
     pub fn folder(&self) -> &Path {
         &self.folder
     }
@@ -107,7 +130,7 @@ impl HardDrive {
 
     /// [`Self::free_name`] trying the numbers below `below` only.
     pub(crate) fn free_name_below(&self, wanted: &str, up: &Upload<'_>, below: u32) -> Result<String, PublishError> {
-        if up.previous.is_none() && self.holds(wanted, up.bytes) {
+        if up.previous.is_none() && !self.claimed.contains(wanted) && self.holds(wanted, up.bytes) {
             return Ok(wanted.to_string());
         }
         // the previous publication's file and the sidecars recorded with it. One with no record (published before
@@ -153,7 +176,6 @@ fn remove_file(path: &Path) -> Result<(), PublishError> {
     }
 }
 
-/// `name` with its extension replaced by `ext` (a sidecar's name).
 pub fn with_ext(name: &str, ext: &str) -> String {
     let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
     format!("{stem}.{ext}")
@@ -168,6 +190,7 @@ impl PublishService for HardDrive {
         let wanted = safe_name(up.file_name).ok_or_else(|| PublishError::Config(format!("`{}` can't be a file name", up.file_name)))?;
         std::fs::create_dir_all(&self.folder).map_err(|e| PublishError::Io(format!("{}: {e}", self.folder.display())))?;
         let name = self.free_name(&wanted, up)?;
+        self.claimed.insert(name.clone());
         let path = self.folder.join(&name);
         let sidecars: Vec<String> = up.sidecars.iter().map(|(ext, _)| with_ext(&name, ext)).collect();
         // never over an original or its sidecar, whatever name the folder left free

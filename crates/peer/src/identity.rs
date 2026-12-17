@@ -1,8 +1,5 @@
-//! This device's identity (a random id, a name people see, an Ed25519 key) and the devices it is
-//! paired with, kept in one JSON file (`<settings>/sync/peers.json`).
-//!
-//! The private key sits in that file, readable only by the user on Unix. It only proves which
-//! device is talking; it guards no photo data at rest.
+//! Device identity (random id, display name, Ed25519 key) and paired-device store (`<settings>/sync/peers.json`).
+//! The private key is user-readable only on Unix and only authenticates transport, not data at rest.
 
 use std::path::{Path, PathBuf};
 
@@ -13,18 +10,71 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
-/// The longest device name kept (characters).
+/// Max device name length in chars.
 pub const MAX_NAME: usize = 64;
 
-/// This device.
+/// Why a typed address or port isn't usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressProblem {
+    /// There is no `host:port` shape (no port, or an IPv6 address without brackets).
+    Shape,
+    /// The host is empty or isn't a name or an IP address.
+    Host,
+    /// The port isn't a number from 1 to 65535.
+    Port,
+}
+
+impl std::fmt::Display for AddressProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AddressProblem::Shape => "the address must look like host:port",
+            AddressProblem::Host => "the host must be a name or an IP address",
+            AddressProblem::Port => "the port must be a number from 1 to 65535",
+        })
+    }
+}
+
+fn port_number(s: &str) -> Option<u16> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u16>().ok()).flatten().filter(|p| *p != 0)
+}
+
+/// A `host:port` typed by hand, in the form that is stored: the host a name or an IP address (an IPv6 one in
+/// brackets), the port 1 to 65535. Empty means no address (`None`).
+pub fn parse_address(text: &str) -> std::result::Result<Option<String>, AddressProblem> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let (host, port) = if let Some(rest) = t.strip_prefix('[') {
+        let (v6, after) = rest.split_once(']').ok_or(AddressProblem::Shape)?;
+        let port = after.strip_prefix(':').ok_or(AddressProblem::Shape)?;
+        v6.parse::<std::net::Ipv6Addr>().map_err(|_| AddressProblem::Host)?;
+        (format!("[{v6}]"), port)
+    } else {
+        let (host, port) = t.rsplit_once(':').ok_or(AddressProblem::Shape)?;
+        if host.contains(':') {
+            return Err(AddressProblem::Shape);
+        }
+        let name = host.len() <= 253
+            && !host.is_empty()
+            && host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            && !host.starts_with('-');
+        if !name {
+            return Err(AddressProblem::Host);
+        }
+        (host.to_string(), port)
+    };
+    let port = port_number(port).ok_or(AddressProblem::Port)?;
+    Ok(Some(format!("{host}:{port}")))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Identity {
-    /// Random, 32 hex digits; never changes.
+    /// 32 hex digits; immutable.
     pub device_id: String,
-    /// What other devices show.
     pub name: String,
-    /// The Ed25519 secret key, base64.
+    /// Base64 Ed25519 secret key.
     secret: String,
 }
 
@@ -40,7 +90,6 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(b)
 }
 
-/// A random id: 32 hex digits.
 pub fn random_id() -> Result<String> {
     Ok(hex(&random::<16>()?))
 }
@@ -49,7 +98,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A device name cut to [`MAX_NAME`] characters, without control characters; `fallback` if empty.
 pub fn clean_name(name: &str, fallback: &str) -> String {
     let s: String = name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
     let s = s.trim();
@@ -69,7 +117,7 @@ impl Identity {
         Ok(SigningKey::from_bytes(&bytes))
     }
 
-    /// The public key, base64 (what beacons and paired devices carry).
+    /// Base64 Ed25519 public key.
     pub fn public_key(&self) -> Result<String> {
         Ok(B64.encode(self.signing_key()?.verifying_key().to_bytes()))
     }
@@ -79,7 +127,6 @@ impl Identity {
     }
 }
 
-/// Checks `sig` over `msg` by the device whose public key (base64) is `key`.
 pub(crate) fn verify(key: &str, msg: &[u8], sig: &[u8]) -> bool {
     let Ok(bytes) = B64.decode(key) else { return false };
     let Ok(bytes) = <[u8; 32]>::try_from(bytes) else { return false };
@@ -88,42 +135,43 @@ pub(crate) fn verify(key: &str, msg: &[u8], sig: &[u8]) -> bool {
     vk.verify(msg, &sig).is_ok()
 }
 
-/// A device this one is paired with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Peer {
     pub device_id: String,
     pub name: String,
-    /// Its Ed25519 public key, base64: a connection claiming this device must prove it.
+    /// Base64 Ed25519 public key.
     pub public_key: String,
-    /// When it was paired (Unix seconds).
+    /// Unix seconds.
     pub paired_at: u64,
+    /// Where to reach it when mDNS can't (a VPN such as Tailscale): "host:port", the host a name or
+    /// an IP. Optional; set by editing `peers.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
-/// What `peers.json` holds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Store {
     pub identity: Identity,
     #[serde(default)]
     pub peers: Vec<Peer>,
+    /// The TCP port the listener was on last time, bound again at the next start (so a paired device can
+    /// keep a manual [`Peer::address`] for this one). Picked and saved by the service on a first run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
 }
 
-/// The largest `peers.json` read (a damaged or hostile file is refused, not loaded).
 const MAX_FILE: u64 = 1 << 20;
-/// The most paired devices kept when merging with what another copy of the app wrote.
 const MAX_PEERS: usize = 1024;
 
-/// `path` with `suffix` appended to its file name (`peers.json` → `peers.json.corrupt`).
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_else(|| "peers.json".into());
     name.push(suffix);
     path.with_file_name(name)
 }
 
-/// Holds `<path>.lock` while this copy of the app reads, merges and writes the store, so two
-/// copies don't interleave. `None` (no lock; the save still goes ahead) where the file system has
-/// no locks or another copy holds it for seconds.
+/// Best-effort advisory lock on `<path>.lock` across concurrent app instances.
 fn lock_store(path: &Path) -> Option<std::fs::File> {
     let f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(sibling(path, ".lock")).ok()?;
     for _ in 0..40 {
@@ -136,15 +184,11 @@ fn lock_store(path: &Path) -> Option<std::fs::File> {
     None
 }
 
-/// The comparison key of a device name: case and surrounding blanks don't make two names differ.
 fn name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-/// `base` (cleaned as [`clean_name`] does), or, when a device in `taken` already has that name,
-/// `base` with " 2", " 3"… appended: the first that is free. The result never exceeds
-/// [`MAX_NAME`] characters (the base is cut, at a character boundary, to make room). Names are
-/// compared without regard to case or surrounding blanks.
+/// Returns `base` or `"<base> <n>"` not in `taken` (case/whitespace-insensitive, <= [`MAX_NAME`] chars).
 pub fn unique_name(base: &str, taken: &[String]) -> String {
     let base = clean_name(base, "Device");
     let taken: std::collections::HashSet<String> = taken.iter().map(|t| name_key(t)).collect();
@@ -185,13 +229,12 @@ impl Store {
     }
 
     fn create(path: &Path, name: &str) -> Result<Store> {
-        let store = Store { identity: Identity::generate(name)?, peers: Vec::new() };
+        let store = Store { identity: Identity::generate(name)?, peers: Vec::new(), listen_port: None };
         store.save(path)?;
         Ok(store)
     }
 
-    /// The store at `path`; a new identity (named `name`) when there is no file yet. A file that
-    /// can't be used is an error and stays where it is ([`Store::load_or_recover`] moves it aside).
+    /// Loads or creates a new identity; returns [`Error::Corrupt`] on invalid file (see [`Store::load_or_recover`]).
     pub fn load_or_create(path: &Path, name: &str) -> Result<Store> {
         match Self::read(path)? {
             Some(store) => Ok(store),
@@ -199,10 +242,7 @@ impl Store {
         }
     }
 
-    /// As [`Store::load_or_create`], but a file that can't be used doesn't end sync for good: it
-    /// is moved aside (`peers.json.corrupt`, replacing an older one) and a new identity is made.
-    /// The second value is then the path of the file moved aside: the pairings in it are lost
-    /// (every device has to be paired again), which the caller should tell the person.
+    /// Like [`Store::load_or_create`], but moves corrupt files to `<path>.corrupt` and returns that backup path.
     pub fn load_or_recover(path: &Path, name: &str) -> Result<(Store, Option<PathBuf>)> {
         match Self::read(path) {
             Ok(Some(store)) => Ok((store, None)),
@@ -218,8 +258,7 @@ impl Store {
         }
     }
 
-    /// Writes the store atomically (a temporary file of its own in the same folder, then rename),
-    /// private to the user on Unix.
+    /// Atomic write (temp file + rename), user-only permissions on Unix.
     pub fn save(&self, path: &Path) -> Result<()> {
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
         let json = serde_json::to_vec_pretty(self).map_err(|e| Error::Io(e.to_string()))?;
@@ -250,11 +289,7 @@ impl Store {
         written.map_err(io)
     }
 
-    /// Saves without undoing what another copy of the app saved since this one loaded: the file
-    /// is read again and the paired devices only it knows are kept (the union of both lists; of
-    /// two entries for one device the later pairing wins), except `removed`, the device being
-    /// unpaired now. A file of another identity, or one that can't be read, is replaced.
-    /// A lock file (`peers.json.lock`) keeps two copies from doing this at the same moment.
+    /// Locked read-merge-write: unions peers by latest `paired_at`, excluding `removed`.
     pub fn save_merged(&mut self, path: &Path, removed: Option<&str>) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
@@ -286,8 +321,7 @@ impl Store {
         self.peers.iter().any(|p| name_key(&p.name) == mine) || others.iter().any(|n| name_key(n) == mine)
     }
 
-    /// Stores a paired device's new name; `true` when it changed. Only for a name the device sent
-    /// over the authenticated channel, never one from an advert.
+    /// Updates a paired device's name (only from authenticated channel, never from an advert); returns `true` if changed.
     pub fn rename_peer(&mut self, device_id: &str, name: &str) -> bool {
         match self.peers.iter_mut().find(|p| p.device_id == device_id) {
             Some(p) if p.name != name => {
@@ -295,6 +329,17 @@ impl Store {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Sets (or clears) the address of a paired device; returns `false` if it isn't paired.
+    pub fn set_address(&mut self, device_id: &str, address: Option<String>) -> bool {
+        match self.peers.iter_mut().find(|p| p.device_id == device_id) {
+            Some(p) => {
+                p.address = address;
+                true
+            }
+            None => false,
         }
     }
 
@@ -337,12 +382,47 @@ mod tests {
         let path = dir.join("peers.json");
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Store::load_or_create(&path, "Tablet").unwrap();
-        s.add_peer(Peer { device_id: "x".into(), name: "Desk".into(), public_key: s.identity.public_key().unwrap(), paired_at: 1 });
+        s.add_peer(Peer { device_id: "x".into(), name: "Desk".into(), public_key: s.identity.public_key().unwrap(), paired_at: 1, address: None });
         s.save(&path).unwrap();
         let again = Store::load_or_create(&path, "Other").unwrap();
         assert_eq!(again.identity.device_id, s.identity.device_id);
         assert_eq!(again.peers, s.peers);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_addresses_and_ports_are_checked() {
+        use AddressProblem::*;
+        assert_eq!(parse_address("  "), Ok(None));
+        for (typed, stored) in [
+            ("desk.tail1234.ts.net:4711", "desk.tail1234.ts.net:4711"),
+            (" 100.64.0.7:1 ", "100.64.0.7:1"),
+            ("localhost:65535", "localhost:65535"),
+            ("[fd7a:115c::1]:8080", "[fd7a:115c::1]:8080"),
+            ("host:0042", "host:42"),
+        ] {
+            assert_eq!(parse_address(typed), Ok(Some(stored.to_string())), "{typed}");
+        }
+        for (typed, why) in [
+            ("desk", Shape),
+            ("fd7a::1:4711", Shape),
+            ("[fd7a::1]", Shape),
+            ("[fd7a::1:80", Shape),
+            (":4711", Host),
+            ("de sk:4711", Host),
+            ("-x:80", Host),
+            ("a..b:80", Host),
+            ("[nope]:80", Host),
+            ("desk:", Port),
+            ("desk:0", Port),
+            ("desk:65536", Port),
+            ("desk:-1", Port),
+            ("desk:+80", Port),
+            ("desk:http", Port),
+        ] {
+            assert_eq!(parse_address(typed), Err(why), "{typed}");
+        }
+        assert_eq!(parse_address(&format!("{}:80", "a".repeat(300))), Err(Host));
     }
 
     #[test]
@@ -367,7 +447,7 @@ mod tests {
     }
 
     fn peer(id: &str, name: &str, paired_at: u64) -> Peer {
-        Peer { device_id: id.into(), name: name.into(), public_key: "k".into(), paired_at }
+        Peer { device_id: id.into(), name: name.into(), public_key: "k".into(), paired_at, address: None }
     }
 
     /// A store that can't be used is moved aside and replaced, whatever is in it; one that is
@@ -424,7 +504,7 @@ mod tests {
         assert!(on_disk.peer("aa").is_none() && on_disk.peer("bb").is_some());
 
         // another identity's file, or junk, is not merged (and is no error)
-        let mut stranger = Store { identity: Identity::generate("S").unwrap(), peers: vec![peer("cc", "C", 1)] };
+        let mut stranger = Store { identity: Identity::generate("S").unwrap(), peers: vec![peer("cc", "C", 1)], listen_port: None };
         stranger.save_merged(&path, None).unwrap();
         assert!(stranger.peer("bb").is_none());
         std::fs::write(&path, b"{ not json").unwrap();
@@ -465,7 +545,7 @@ mod tests {
 
     #[test]
     fn a_name_shared_with_another_device_is_reported() {
-        let mut s = Store { identity: Identity::generate("Desk").unwrap(), peers: vec![peer("aa", "Tablet", 1)] };
+        let mut s = Store { identity: Identity::generate("Desk").unwrap(), peers: vec![peer("aa", "Tablet", 1)], listen_port: None };
         assert!(!s.name_collides(&[]));
         assert!(s.name_collides(&["  desk".to_string()]));
         s.peers.push(peer("bb", "DESK", 2));

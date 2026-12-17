@@ -1,8 +1,6 @@
-//! Photoshop PSD/PSB merged-composite reader (clean-room, from the public file-format description):
-//! 8/16/32-bit gray, RGB, CMYK, indexed, duotone (as gray); raw or PackBits/RLE image data;
-//! ICC (resource 1039), EXIF (1058), XMP (1060); transparency when the layer count is negative.
-//! Also a flat-file writer ([`encode`]): the merged image of an 8- or 16-bit gray/RGB document
-//! with no layers, so an image editor opens it as one background layer and saves back to it.
+//! PSD/PSB merged-composite reader (8/16/32-bit gray, RGB, CMYK, indexed, duotone-as-gray;
+//! raw or PackBits RLE; ICC 1039, EXIF 1058, XMP 1060; merged transparency when layer count < 0)
+//! and flat-file writer ([`encode`], 8/16-bit gray/RGB).
 
 use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::encode::{EncodeImage, EncodeMeta, Samples};
@@ -62,16 +60,14 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         return Err(err("bad channel count"));
     }
 
-    // Colour mode data (palette for indexed).
     let cm_len = r.u32()? as usize;
     let color_mode_data = r.take(cm_len)?;
 
-    // Image resources.
     let res_len = r.u32()? as usize;
     let res = r.take(res_len)?;
     let (icc, exif, xmp) = resources(res);
 
-    // Layer and mask information: only the layer count sign matters (merged transparency).
+    // Negative layer count indicates merged-image transparency.
     let lm_len = if psb { r.u64()? } else { u64::from(r.u32()?) };
     let lm = r.take(usize::try_from(lm_len).map_err(|_| err("truncated"))?)?;
     let merged_transparency = if lm.len() >= if psb { 10 } else { 6 } {
@@ -82,7 +78,6 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         false
     };
 
-    // Image data.
     let compression = r.u16()?;
     let bpc = match depth {
         8 => 1usize,
@@ -104,8 +99,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         return Err(err("too few channels"));
     }
     let alpha = merged_transparency && channels > n_color && mode != 2;
-    // Only the colour (+ alpha) planes are decoded; extra channels (spot colours, masks) are
-    // stored after them and never touched.
+    // Decode colour (+ alpha) planes only; skip trailing spot/mask channels.
     let used = n_color + alpha as usize;
     let too_large = || Error::TooLarge(width as u64, height as u64);
     let n = width.checked_mul(height).ok_or_else(too_large)?;
@@ -133,10 +127,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
                     _ => 0,
                 }
             };
-            // PackBits expands at most 64× (a 2-byte repeat run yields 128 bytes), so a row needs
-            // at least this many encoded bytes. Requiring it (and the data being present) before
-            // allocating bounds the decoded planes by the file size: a tiny file can no longer
-            // declare gigabytes of zero-padded or repeat-run rows.
+            // PackBits expands <=64x (2-byte run -> 128 bytes); validate min_row and total data_len
+            // before allocating to bound decoded planes by file size.
             let min_row = row_bytes.div_ceil(128).saturating_mul(2);
             let mut data_len = 0usize;
             for i in 0..used.saturating_mul(height) {

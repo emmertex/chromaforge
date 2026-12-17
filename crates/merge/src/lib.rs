@@ -59,6 +59,22 @@ pub enum MergeError {
     Cancelled,
     #[error("could not write the result: {0}")]
     Output(String),
+    /// The reference photo's opcode lists were damaged or too long to be read whole (the count is how many opcodes could not
+    /// be read): the result would silently lack them, so it is not written ([`lcc_raw::RawError::OpcodesUnread`]).
+    #[error("{}", lcc_raw::opcodes::unread_message(*.0))]
+    OpcodesUnread(usize),
+}
+
+impl MergeError {
+    /// The error of a DNG that could not be written: the typed refusal for opcodes that were not read
+    /// ([`lcc_raw::RawError::OpcodesUnread`]), else [`MergeError::Output`] with the writer's message. The one mapping every
+    /// merge output goes through.
+    pub(crate) fn from_dng_write(e: lcc_raw::RawError) -> MergeError {
+        match e {
+            lcc_raw::RawError::OpcodesUnread { unread } => MergeError::OpcodesUnread(unread),
+            e => MergeError::Output(e.to_string()),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, MergeError>;

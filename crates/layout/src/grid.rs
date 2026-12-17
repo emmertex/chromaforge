@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Cell, LayoutError, Page, PageLayout, Rect, Result};
 
-/// A grid of photo cells.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Grid {
     pub rows: u32,

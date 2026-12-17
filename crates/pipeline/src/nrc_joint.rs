@@ -474,21 +474,36 @@ pub fn tolerance(detail: f32) -> f32 {
 /// The speck brake at Color `amount` (0..=1): the chroma excess (in noise variances of the two chroma
 /// components together) from which a pixel starts to count as a colour speck (fully at twice that), and
 /// the largest share of its colour that is replaced. Weak at the default 25 (only extreme specks, at most
-/// half), stronger up to 100. Below 25 the final blend (`strength`) fades it out with the rest.
+/// half), stronger up to 100. Below 25 the final blend (`strength`) fades it out with the rest. No ceiling: any excess
+/// past the threshold counts (process V8 to V13; [`speck_brake_for`]).
 pub fn speck_brake(amount: f32) -> SpeckBrake {
     let t = ((amount - 0.25) / 0.75).clamp(0.0, 1.0);
-    SpeckBrake { threshold: 64.0 - 39.0 * t, share: 0.5 + 0.5 * t }
+    SpeckBrake { threshold: 64.0 - 39.0 * t, share: 0.5 + 0.5 * t, ceiling: f32::INFINITY }
 }
 
-/// See [`speck_brake`]; `share` 0 turns the brake off.
+/// How far past the threshold a speck may stand out from process V14 ([`CEILING_TIMES`] the threshold, fading out over
+/// as much again): a colour difference that far beyond the noise is a thing in the picture (a small leaf, a berry), not
+/// noise, once the noise is the sensor's (`crate::sensor_noise`). Up to V13 the noise model, measured on the render,
+/// read texture as noise, so nothing stood that far out of it.
+pub const CEILING_TIMES: f32 = 16.0;
+
+/// [`speck_brake`] under `process`: from V14 with the ceiling ([`CEILING_TIMES`]).
+pub fn speck_brake_for(amount: f32, process: lcc_develop::Process) -> SpeckBrake {
+    let b = speck_brake(amount);
+    if process >= lcc_develop::Process::V14 { SpeckBrake { ceiling: CEILING_TIMES * b.threshold, ..b } } else { b }
+}
+
+/// See [`speck_brake`]; `share` 0 turns the brake off. A pixel's excess past `ceiling` fades the brake out, to none at
+/// twice it (infinite: no ceiling).
 #[derive(Clone, Copy, Debug)]
 pub struct SpeckBrake {
     pub threshold: f32,
     pub share: f32,
+    pub ceiling: f32,
 }
 
 impl SpeckBrake {
-    pub const OFF: SpeckBrake = SpeckBrake { threshold: f32::INFINITY, share: 0.0 };
+    pub const OFF: SpeckBrake = SpeckBrake { threshold: f32::INFINITY, share: 0.0, ceiling: f32::INFINITY };
 }
 
 /// The comparators of the 19-comparator sorting network of 8 values (an optimal one): each `(i, j)` puts the smaller of
@@ -566,6 +581,11 @@ fn speck_share(p: [f32; 3], ring: &[[f32; 3]; 8], rest: impl Iterator<Item = [f3
     if excess <= brake.threshold {
         return (0.0, m);
     }
+    // far beyond the noise: a thing in the picture, not a speck (from V14, `speck_brake_for`)
+    let far = if excess > brake.ceiling { (2.0 - excess / brake.ceiling).clamp(0.0, 1.0) } else { 1.0 };
+    if far <= 0.0 {
+        return (0.0, m);
+    }
     let m = [median8(ring.map(|q| q[0])), m[1], m[2]];
     // luminance: full brake up to half the chroma excess, none from 1.5 times it
     let dy = p[0] - m[0];
@@ -584,7 +604,7 @@ fn speck_share(p: [f32; 3], ring: &[[f32; 3]; 8], rest: impl Iterator<Item = [f3
         .map(|q| ((q[1] - m[1]) * du / vu + (q[2] - m[2]) * dv / vv) / excess)
         .fold((0.0f32, 0.0f32), |(a, b), s| if s > a { (s, a) } else { (a, b.max(s)) });
     let compact = ((COMPACT_FROM - second) / COMPACT_SPAN).clamp(0.0, 1.0);
-    (brake.share * smoothstep(brake.threshold, BRAKE_REACH * brake.threshold, excess) * alone * compact, m)
+    (brake.share * smoothstep(brake.threshold, BRAKE_REACH * brake.threshold, excess) * alone * compact * far, m)
 }
 
 /// Replace the chroma of compact colour specks by that of their surroundings (see `speck_share`), in the
@@ -632,10 +652,10 @@ fn despeck(img: &mut Rgb32f, noise: &JointNoise, brake: SpeckBrake) {
 }
 
 /// `noise`: the frame's noise model (see [`noise_of_tiles`]); `None` measures it on `img`.
-pub(crate) fn denoise(img: &mut Rgb32f, params: &NrcParams, detail: f32, amount: f32, noise: Option<&JointNoise>) {
+pub(crate) fn denoise(img: &mut Rgb32f, params: &NrcParams, detail: f32, amount: f32, noise: Option<&JointNoise>, process: lcc_develop::Process) {
     // Continuous ramp from zero; from the ordinary default Color=25 onward the spatial
     // scale controls the extra smoothing. Noise calibration and edge decisions stay fixed.
-    denoise_with(img, params, 1, detail, strength(amount), speck_brake(amount), noise);
+    denoise_with(img, params, 1, detail, strength(amount), speck_brake_for(amount, process), noise);
 }
 
 #[cfg(test)]
@@ -1275,13 +1295,13 @@ mod tests {
         let input = noisy(&clean, 0x2545_f491_4f6c_dd1d, 0.004);
         for (amount, detail) in [(0.1, 0.3), (0.125, 0.5), (0.25, 0.5), (0.6, 0.9)] {
             let (mut a, mut b) = (input.clone(), input.clone());
-            denoise(&mut a, &params(1), detail, amount, None);
+            denoise(&mut a, &params(1), detail, amount, None, lcc_develop::Process::V13);
             denoise_grid(&mut b, &params(1), 1, detail, strength(amount), speck_brake(amount));
             assert_eq!(a.data, b.data, "Color {amount}, detail {detail}");
             // and the share is the ramp's: half the correction at 12.5 as at 25
             if amount == 0.125 {
                 let mut full = input.clone();
-                denoise(&mut full, &params(1), detail, 0.25, None);
+                denoise(&mut full, &params(1), detail, 0.25, None, lcc_develop::Process::V13);
                 for ((p, h), f) in input.data.iter().zip(&a.data).zip(&full.data) {
                     for k in 0..3 {
                         assert!((h[k] - p[k] - 0.5 * (f[k] - p[k])).abs() < 1e-6, "half the correction at Color 12.5");

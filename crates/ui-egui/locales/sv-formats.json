@@ -330,5 +330,7 @@
   "The chart's greys measure about {cct:.0} K": "Kortets grått mäter cirka {cct:.0} K",
   "These charts come from two different camera bodies ({x}, {y})": "Dessa kort kommer från två olika kamerahus ({x}, {y})",
   "Used by {n} photos; they will update.": "Används av {n} foton; de uppdateras.",
-  "Finding “{text}”…": "Söker ”{text}”…"
+  "Finding “{text}”…": "Söker ”{text}”…",
+  "Detected NVIDIA adapter: {name} · {platform}": "NVIDIA-adapter hittades: {name} · {platform}",
+  "No NVIDIA adapter detected · {platform}": "Ingen NVIDIA-adapter hittades · {platform}"
 }

@@ -1,19 +1,8 @@
-//! `cargo xtask fuzz`: time-boxed runs of the pure-Rust fuzz targets (stable Rust, no cargo-fuzz).
-//!
-//! Each target is a `fuzz_target` test built on `lcc-fuzzkit` in the crate that owns the format. A plain
-//! `cargo test` runs it briefly; this driver runs it in release mode with `LCC_FUZZ_SECS` (time box),
-//! `LCC_FUZZ_RNG` (a fresh mutation stream per run), `LCC_FUZZ_CORPUS` (the gitignored `corpus/`, when
-//! present) and `LCC_FUZZ_CRASH_DIR` (`target/fuzz/crashes/<target>/`). Docs: `docs/testing-sil.md`.
-//!
-//! `--parallel` builds every selected target first, one `cargo test --no-run` after another (no two cargo
-//! builds race on one target dir), then runs the built test binaries at once, each single-threaded, so N
-//! targets take one time box instead of N. Each target's output goes to `target/fuzz/logs/<target>.log`.
+//! `cargo xtask fuzz`: time-boxed pure-Rust fuzzing (`lcc-fuzzkit`, `docs/testing-sil.md`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// (name, package, test selector): `--test fuzz_target` for integration tests, `--lib` + a filter for
-/// targets that need crate-private seeds.
 pub const TARGETS: &[(&str, &str, &[&str])] = &[
     ("raw", "lcc-raw", &["--test", "fuzz_target"]),
     ("tiff", "lcc-tiff", &["--test", "fuzz_target"]),
@@ -118,7 +107,6 @@ fn report(o: &Options, failed: &[&str], crashes: &Path) -> Result<(), String> {
     }
 }
 
-/// The test executable(s) a `cargo test --no-run --message-format=json` build produced.
 fn test_executables(json: &str) -> Vec<PathBuf> {
     json.lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
@@ -132,7 +120,6 @@ fn run_parallel(root: &Path, o: &Options, corpus: &Path, crashes: &Path) -> Resu
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let logs = root.join("target").join("fuzz").join("logs");
     std::fs::create_dir_all(&logs).map_err(|e| format!("fuzz: {}: {e}", logs.display()))?;
-    // Phase 1: build, one cargo at a time (shared dependencies compile once).
     let mut built = Vec::new();
     for name in &o.targets {
         let Some((_, pkg, sel)) = TARGETS.iter().find(|t| t.0 == *name) else { continue };
@@ -155,7 +142,6 @@ fn run_parallel(root: &Path, o: &Options, corpus: &Path, crashes: &Path) -> Resu
         };
         built.push((*name, *pkg, exe.clone(), filter));
     }
-    // Phase 2: run every binary at once.
     let mut running: Vec<(&str, std::process::Child, PathBuf)> = Vec::new();
     for (name, pkg, exe, filter) in built {
         println!("fuzz: {name} ({pkg}) for {}s, LCC_FUZZ_RNG={}", o.secs, o.rng);
@@ -175,7 +161,7 @@ fn run_parallel(root: &Path, o: &Options, corpus: &Path, crashes: &Path) -> Resu
         let child = match c.spawn() {
             Ok(child) => child,
             Err(e) => {
-                // Don't leave the already-started targets running unattended.
+                // Kill already-started targets on failure.
                 for (_, mut started, _) in running {
                     let _ = started.kill();
                     let _ = started.wait();

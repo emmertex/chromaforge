@@ -208,7 +208,7 @@ pub fn local_get(a: &LocalAdjustments, key: &str) -> f64 {
 
 /// Every kind of mask, in Create New Mask's order, with its tile label (OneSlips 1138a5edd): the tiles and the Add /
 /// Subtract / Intersect menus offer all of them, in the same order, with the same icons.
-pub(crate) const MASK_KINDS: [(&str, &str); 13] = [
+pub(crate) const MASK_KINDS: [(&str, &str); 15] = [
     ("object", "Object"),
     ("prompt", "Describe"),
     ("subject", "Subject"),
@@ -219,6 +219,9 @@ pub(crate) const MASK_KINDS: [(&str, &str); 13] = [
     ("brush", "Brush"),
     ("linear", "Linear"),
     ("radial", "Radial"),
+    // an outline placed point by point, or traced freehand (#1613)
+    ("path", "Path"),
+    ("lasso", "Lasso"),
     ("luminanceRange", "Luminance"),
     ("colorRange", "Color"),
     // (Depth Anything V2 Small; without it the AI Models settings offer its download, issue #1144)
@@ -232,6 +235,8 @@ fn kind_icon(kind: &str) -> Icon {
         "brush" => Icon::Brush,
         "linear" => Icon::Linear,
         "radial" => Icon::Radial,
+        "path" => Icon::PenPath,
+        "lasso" => Icon::Lasso,
         "colorRange" => Icon::Picker,
         "luminanceRange" => Icon::Luminance,
         "depthRange" => Icon::Depth,
@@ -252,6 +257,7 @@ fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
         MaskShape::Brush { .. } => ("brush", "Brush"),
         MaskShape::Linear { .. } => ("linear", "Linear Gradient"),
         MaskShape::Radial { .. } => ("radial", "Radial Gradient"),
+        MaskShape::Path { .. } => ("path", "Path"),
         MaskShape::ColorRange { .. } => ("colorRange", "Color Range"),
         MaskShape::LuminanceRange { .. } => ("luminanceRange", "Luminance Range"),
         MaskShape::DepthRange { .. } => ("depthRange", "Depth Range"),
@@ -1685,10 +1691,10 @@ fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, comp: usize, 
                 .collect()
         })
         .unwrap_or_default();
-    names.sort_by_key(|n| n.to_lowercase());
+    names.sort_by_cached_key(|n| lcc_catalog::names::name_key(n));
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let mut roles: Vec<String> = app.session.people_store().roles.iter().map(|b| b.role.clone()).collect();
-    roles.sort_by_key(|r| r.to_lowercase());
+    roles.sort_by_cached_key(|r| lcc_catalog::names::name_key(r));
     roles.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let current = match who {
         Some(lcc_develop::recipe::Who::Name(n)) => n.clone(),
@@ -1843,6 +1849,66 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
+/// A Path's settings (#1613): Feather (the soft band centred on the outline), Grow (the edge moved out or in), Density
+/// (how much of the effect it carries), and Straighten, Undo Point and Clear; the Path and Lasso tools to draw with.
+fn path_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, points: usize, [feather, grow, density]: [f64; 3], shape: &MaskShape) {
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        for (tool, label) in [("path", "Path"), ("lasso", "Lasso")] {
+            let on = app.ui.tool == tool;
+            if text_button(ui, &format!("pathTool:{comp}:{tool}"), crate::i18n::tr(label), on).clicked() {
+                app.ui.tool = tool.into();
+                app.ui.active_mask_component = Some(comp);
+                if let Some(photo) = app.session.active() {
+                    app.ui.tool_photo = Some(photo.0);
+                }
+            }
+        }
+    });
+    if points < 3 {
+        ui.label(egui::RichText::new(crate::i18n::tr("Click the photo to place points, or trace an outline with the Lasso")).color(t.text_dim));
+    }
+    let specs = [
+        ("feather", "Feather", 0.0, 100.0, 0.0, Track::Plain, feather),
+        ("grow", "Grow", -100.0, 100.0, 0.0, Track::Centered, grow),
+        ("density", "Density", 0.0, 100.0, 100.0, Track::Plain, density),
+    ];
+    for (id, label, min, max, default, track, v) in specs {
+        let spec =
+            ControlSpec { id, label, section: Section::Light, min, max, default, step: 1.0, decimals: 0, track, shade: lcc_develop::Shade::Plain };
+        let out = slider(ui, &spec, v, true, None);
+        let base = shape.clone();
+        apply_slider_out(app, &spec, out, |app, v| {
+            let mut s = base.clone();
+            if let MaskShape::Path { feather, grow, density, .. } = &mut s {
+                let v = v.clamp(min, max);
+                match id {
+                    "feather" => *feather = v,
+                    "grow" => *grow = v,
+                    _ => *density = v,
+                }
+            }
+            app.run("mask.update", json!({"component": comp, "shape": s}))
+        });
+    }
+    ui.horizontal(|ui| {
+        for (cmd, label, enabled) in [
+            ("mask.pathStraighten", "Straighten", points > 0),
+            ("mask.pathRemovePoint", "Undo Point", points > 0),
+            ("mask.pathClear", "Clear", points > 0),
+        ] {
+            let b = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)));
+            register(ui.ctx(), format!("pathAction:{comp}:{cmd}"), b.rect);
+            if b.clicked()
+                && let Err(e) = app.run(cmd, json!({"component": comp}))
+            {
+                app.toast_error(ui.ctx(), e);
+            }
+        }
+    });
+}
+
 fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &MaskShape) {
     let t = Tokens::get(ui.ctx());
     let update = |app: &mut LccApp, shape: MaskShape| {
@@ -1937,13 +2003,9 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
             if r.changed() {
                 // the luminance map: the photo in black & white with the selected range tinted
                 if map {
-                    app.ui.luminance_map_restore = Some((app.ui.mask_overlay, app.ui.mask_overlay_mode.clone()));
-                    app.ui.mask_overlay = true;
-                    app.ui.mask_overlay_mode = "colorOnBw".into();
+                    app.start_luminance_map();
                 } else {
-                    let (on, mode) = app.ui.luminance_map_restore.take().unwrap_or((false, "color".into()));
-                    app.ui.mask_overlay = on;
-                    app.ui.mask_overlay_mode = if mode == "colorOnBw" { "color".into() } else { mode };
+                    app.end_luminance_map();
                 }
             }
         }
@@ -2016,6 +2078,7 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
                 app.run("mask.update", json!({"component": comp, "shape": MaskShape::DepthRange { lo, hi, feather: v / 100.0 * 0.5 }}))
             });
         }
+        MaskShape::Path { nodes, feather, grow, density } => path_controls(app, ui, comp, nodes.len(), [*feather, *grow, *density], shape),
         MaskShape::Radial { feather, .. } => {
             // the softness of the edge, as the inner ring on the photo shows it (both stay in step)
             let spec = ControlSpec {
@@ -2352,7 +2415,8 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
         "people" | "concept" => {
             // one picker at a time, its selection combined with the selected mask
             app.mask_pick_op = Some(op.to_string());
-            app.ui.people_pick = (kind == "people").then(|| (0, Vec::new()));
+            app.ui.people_pick = (kind == "people").then(|| (Vec::new(), Vec::new()));
+            app.ui.people_separate = false;
             app.ui.concept_pick = kind == "concept";
             return;
         }
@@ -2363,7 +2427,7 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
             if let Err(e) = app.run_typed("mask.addComponent", json!({"op": op, "kind": kind})) {
                 return app.ai_error(ctx, e, None);
             }
-            if matches!(kind, "linear" | "radial" | "colorRange" | "luminanceRange" | "depthRange") {
+            if matches!(kind, "linear" | "radial" | "path" | "lasso" | "colorRange" | "luminanceRange" | "depthRange") {
                 app.ui.tool = kind.to_string();
             }
         }
@@ -2425,17 +2489,18 @@ fn brush_settings(app: &mut LccApp, ui: &mut egui::Ui) {
                 disarm(app);
             }
         });
-        let mut auto = app.ui.brush_auto_mask;
-        if ui
-            .checkbox(&mut auto, crate::i18n::tr("Auto Mask"))
-            .on_hover_text(crate::i18n::tr("Paint only areas like the one under the brush"))
-            .changed()
-        {
-            app.ui.brush_auto_mask = auto;
+        // painting and erasing each keep their own
+        let mut auto = app.ui.brush_set(erasing).auto_mask;
+        let check =
+            ui.checkbox(&mut auto, crate::i18n::tr("Auto Mask")).on_hover_text(crate::i18n::tr("Paint only areas like the one under the brush"));
+        register(ui.ctx(), "check:brushAutoMask", check.rect);
+        if check.changed() {
+            let s = app.ui.brush_set(erasing);
+            app.ui.set_brush_set(erasing, BrushPreset { auto_mask: auto, ..s });
         }
     });
     // under Auto Mask, lined up with the brush's other sliders
-    if app.ui.brush_auto_mask {
+    if app.ui.brush_set(erasing).auto_mask {
         auto_range_slider(app, ui);
     }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 0, bottom: 0 }).show(ui, |ui| {
@@ -2543,7 +2608,8 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
         "people" => {
             app.ui.concept_pick = false;
             app.mask_pick_op = None;
-            app.ui.people_pick = Some((0, Vec::new()));
+            app.ui.people_pick = Some((Vec::new(), Vec::new()));
+            app.ui.people_separate = false;
         }
         "concept" => {
             app.ui.people_pick = None;
@@ -2551,16 +2617,33 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
             app.ui.concept_pick = true;
         }
         "brush" | "linear" | "radial" => {
-            let _ = app.run(&format!("tool.{kind}"), json!({"new": true}));
-        }
-        // no depth model: the AI Models settings offer its download
-        "depthRange" => {
-            if let Err(e) = app.run_typed("mask.add", json!({"kind": "depthRange"})) {
-                app.ai_error(ctx, e, None);
+            if let Err(e) = app.run(&format!("tool.{kind}"), json!({"new": true})) {
+                app.toast_error(ctx, e);
             }
         }
+        // armed: the first click (Path) or trace (Lasso) on the photo makes the mask
+        "path" => match arm_new(app, "path") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Click to place points · drag to pull out a curve · ⌥-drag a handle to bend one side")),
+            Err(e) => app.toast_error(ctx, e),
+        },
+        "lasso" => match arm_new(app, "lasso") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Drag round what to select; the outline closes when you let go")),
+            Err(e) => app.toast_error(ctx, e),
+        },
+        // armed: the first click on the photo makes the mask and, for a Luminance Range, picks the tones there
+        "luminanceRange" => match arm_new(app, "luminanceRange") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to pick the tones · drag over an area for its range")),
+            Err(e) => app.toast_error(ctx, e),
+        },
+        // armed: the first click makes the mask (no depth model: the AI Models settings offer its download)
+        "depthRange" => match arm_new(app, "depthRange") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to make a Depth Range mask")),
+            Err(e) => app.toast_error(ctx, e),
+        },
         k => {
-            let _ = app.run("mask.add", json!({"kind": k}));
+            if let Err(e) = app.run("mask.add", json!({"kind": k})) {
+                app.toast_error(ctx, e);
+            }
         }
     }
 }
@@ -2568,7 +2651,18 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
 pub(crate) fn is_mask_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "brush" | "linear" | "radial" | "object" | "prompt" | "depthRange" | "luminanceRange" | "lumRange" | "colorRange" | "maskPointColor"
+        "brush"
+            | "linear"
+            | "radial"
+            | "path"
+            | "lasso"
+            | "object"
+            | "prompt"
+            | "depthRange"
+            | "luminanceRange"
+            | "lumRange"
+            | "colorRange"
+            | "maskPointColor"
     ) || tool.starts_with("maskMixer:")
 }
 
@@ -2577,7 +2671,7 @@ pub(crate) fn is_mask_tool(tool: &str) -> bool {
 /// and a tool waiting for a new one are never at once).
 pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value, String> {
     let photo = app.session.active().ok_or_else(|| format!("tool.{kind}: no photo"))?;
-    app.cancel_brush_gesture();
+    cancel_mask_gestures(app);
     app.run("mask.select", json!({"id": null}))?;
     app.ui.active_mask_component = None;
     app.ui.mask_new = Some((photo.0, kind.into()));
@@ -2589,8 +2683,24 @@ pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value,
     Ok(json!({"armed": kind}))
 }
 
+/// End what a mask tool has in hand: a brush stroke, a handle or pin drag, a gradient being drawn (its undo step
+/// closed) and a range pick's area. A tool key, Esc, another panel or another photo leaves none of it behind.
+pub(crate) fn cancel_mask_gestures(app: &mut LccApp) {
+    use crate::panels::detail::Gesture;
+    app.cancel_brush_gesture();
+    let handle = matches!(app.gesture, Some(Gesture::MaskHandle { .. }));
+    if handle || matches!(app.gesture, Some(Gesture::RangeArea { .. } | Gesture::ColorPin { .. })) {
+        app.gesture = None;
+    }
+    let drawing = app.ui.mask_drawing.take().is_some();
+    if (handle || drawing) && app.session.interaction.is_some() {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+}
+
 /// Put every mask tool away: the tool on the photo and a tool waiting for a new mask.
 pub(crate) fn disarm(app: &mut LccApp) {
+    cancel_mask_gestures(app);
     if is_mask_tool(&app.ui.tool) {
         app.ui.tool.clear();
     }
@@ -2627,6 +2737,7 @@ pub(crate) fn edit_component(app: &mut LccApp, p: &serde_json::Value) -> Result<
         MaskShape::Brush { .. } => "brush",
         MaskShape::Linear { .. } => "linear",
         MaskShape::Radial { .. } => "radial",
+        MaskShape::Path { .. } => "path",
         MaskShape::ColorRange { .. } => "colorRange",
         MaskShape::LuminanceRange { .. } => "luminanceRange",
         MaskShape::DepthRange { .. } => "depthRange",
@@ -2657,6 +2768,14 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
     let carried = carry_component(app, photo);
     let other_photo = app.ui.tool_photo.is_some() && app.ui.tool_photo != photo && !carried;
     let picked = app.ui.mask_new.is_some() && app.session.active_mask.is_some() && app.ui.mask_drawing.is_none();
+    // a drag in hand does not outlive the Masking panel; nor does a half-typed Describe (its field keeps the keyboard).
+    // The Lens Blur brush paints from the Edit panel, so its stroke stays.
+    if left && !crate::menus::lens_blur_brush_in_hand(app) {
+        cancel_mask_gestures(app);
+    }
+    if left || other_photo {
+        app.ui.describe = None;
+    }
     if armed && (left || other_photo || picked) {
         app.cancel_brush_gesture();
         disarm(app);
@@ -2669,10 +2788,21 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
         app.ui.tool_photo = None;
     }
     app.ui.mask_held = photo.zip(app.session.active_mask).map(|(p, m)| (p, m, app.ui.active_mask_component));
+    // a detail pass waiting for a mask belongs to the photo it was asked on, whichever path changed the photo
+    match (app.ui.detail_due.is_some(), app.ui.detail_due_photo) {
+        (false, _) => app.ui.detail_due_photo = None,
+        (true, None) => app.ui.detail_due_photo = photo,
+        (true, Some(p)) if Some(p) != photo => {
+            app.ui.detail_due = None;
+            app.ui.detail_due_photo = None;
+        }
+        (true, Some(_)) => {}
+    }
     keep_selection(app);
 }
 
-/// What Masks remembers to land on a mask (OneSlips 0d9d4fb7d, test notes 2026-10-25 notes 8 and 9).
+/// What Masks remembers of the masks picked in this visit (OneSlips 0d9d4fb7d, test notes 2026-10-25 notes 8 and 9;
+/// entering Masks no longer lands on a mask: nothing is selected until the user picks one on the photo).
 #[derive(Default)]
 pub(crate) struct Landing {
     /// The mask selected last on each photo, this session.
@@ -2681,17 +2811,13 @@ pub(crate) struct Landing {
     seen: Option<(Option<u64>, bool)>,
     /// The mask selected when a tool was armed for a new one (photo, mask).
     before_arm: Option<(u64, Option<u32>)>,
-    /// The mask that came selected with the photo (photo, mask): landed on by Masks, or carried by the engine from
-    /// the photo before, not picked or made on this one. The Brush key arms a new mask there instead of painting
-    /// into it; picking or making a mask on purpose ends this.
-    pub(crate) auto: Option<(u64, u32)>,
 }
 
 /// Which mask Masks has selected, worked out every frame:
 ///
-/// - entering Masks, or another photo while in Masks, lands on a mask when the photo has any and none is selected
-///   (another photo's linked copy is selected by the engine): the only one; else the one selected last on this
-///   photo; else the first;
+/// - entering Masks, or another photo while in Masks, selects nothing: a mask the engine carried over from the photo
+///   before is put away (the Brush painting on across photos keeps its mask). A mask the user picked on this photo
+///   earlier in the same visit (until Masks is left) is selected again;
 /// - a tool armed for a new mask deselects the selected one ([`arm_new`]); put away without making a mask (Esc, the
 ///   tile again) the one selected before is selected again.
 pub(crate) fn keep_selection(app: &mut LccApp) {
@@ -2710,34 +2836,35 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
         && photo == Some(p)
         && let Some(id) = before.filter(|id| has(*id))
     {
-        // put away without making a mask: the one selected before (still the one that came with the photo, if it was)
-        let was_auto = app.mask_landing.auto;
+        // put away without making a mask: the one selected before
         let _ = app.run("mask.select", json!({"id": id}));
-        if was_auto == Some((p, id)) {
-            app.mask_landing.auto = was_auto;
-        }
     }
     let seen = (photo, in_masks);
     let entered = in_masks && app.mask_landing.seen != Some(seen);
-    let arrived = app.mask_landing.seen.map(|s| s.0) != Some(photo);
     app.mask_landing.seen = Some(seen);
-    if arrived
-        && !armed
-        && let Some((p, id)) = photo.zip(app.session.active_mask.filter(|id| has(*id)))
-    {
-        // (the engine carried the linked copy of the mask selected on the photo before)
-        app.mask_landing.auto = Some((p, id));
+    // a visit to Masks ends when it is left: what was picked in it is forgotten
+    if !in_masks {
+        app.mask_landing.memory.clear();
     }
     let Some(p) = photo.filter(|_| in_masks) else { return };
-    if entered && !armed && !app.session.active_mask.is_some_and(has) {
-        let memory = app.mask_landing.memory.get(&p).copied().filter(|id| has(*id));
-        let landing = match d.masks.as_slice() {
-            [only] => Some(only.id),
-            masks => memory.or_else(|| masks.first().map(|m| m.id)),
-        };
-        if let Some(id) = landing {
-            let _ = app.run("mask.select", json!({"id": id}));
-            app.mask_landing.auto = Some((p, id));
+    if entered && !armed {
+        // Nothing is selected on entering Masks or on another photo, unless the user picked a mask on this photo in this
+        // visit. A mask that came selected (the engine carries the linked copy of the one selected on the photo before;
+        // a mask left selected) is put away, unless the Brush is painting on across photos.
+        let picked = app.mask_landing.memory.get(&p).copied().filter(|id| has(*id));
+        let brush_carried = app.ui.tool == "brush" && app.ui.mask_new.is_none();
+        match (app.session.active_mask.filter(|id| has(*id)), picked) {
+            // (the Brush painting on across photos keeps the linked copy it was carried to)
+            (Some(_), _) if brush_carried => {}
+            (current, Some(id)) => {
+                if current != Some(id) {
+                    let _ = app.run("mask.select", json!({"id": id}));
+                }
+            }
+            (Some(_), None) => {
+                let _ = app.run("mask.select", json!({"id": null}));
+            }
+            _ => {}
         }
     }
     if let Some(id) = app.session.active_mask.filter(|id| has(*id)) {
@@ -2834,7 +2961,7 @@ mod tests {
     /// written through one row is read back by that row and by no other, and changes no other field.
     #[test]
     fn each_brush_slider_reads_and_writes_its_own_field() {
-        let base = BrushPreset { size: 11.0, feather: 22.0, flow: 33.0, density: 44.0 };
+        let base = BrushPreset { size: 11.0, feather: 22.0, flow: 33.0, density: 44.0, auto_mask: false };
         let expected = [("ui.brushSize", 11.0), ("ui.brushFeather", 22.0), ("ui.brushFlow", 33.0), ("ui.brushDensity", 44.0)];
         assert_eq!(BRUSH_SLIDERS.len(), expected.len());
         for row in &BRUSH_SLIDERS {

@@ -500,7 +500,7 @@ fn joint_colour_noise_reduction_matches() {
     check("joint colour NR 1600 of 6000", &big, &preview, &s, &RenderRequest::fit(1600, 1200));
     let win = lcc_pipeline::PixelWindow { x: 700, y: 400, w: 320, h: 240 };
     check("joint colour NR window", &big, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(1600, 1200) });
-    // a second window of the frame takes the noise model the first worked out (the tiles of a
+    // another window of the frame takes the noise model the first worked out (the tiles of a
     // zoomed view), and still matches the CPU
     let next = lcc_pipeline::PixelWindow { x: 1020, y: 400, w: 320, h: 240 };
     check("joint colour NR next window", &big, &info, &s, &RenderRequest { window: Some(next), ..RenderRequest::fit(1600, 1200) });
@@ -512,6 +512,89 @@ fn joint_colour_noise_reduction_matches() {
     let (r, texels) = lcc_gpu::try_render_hdr_texels(&big, &info, &s, &req, None, 4.0).expect("the GPU renders HDR texels");
     assert_eq!((r.image.width, r.image.height), (win.w, win.h), "the HDR window's own size");
     assert_eq!(texels.len(), 4 * win.w * win.h, "four texel values per pixel of the window");
+}
+
+/// Process V14: the joint colour NR filters the sensor noise the source carries (`lcc_pipeline::sensor_noise`), and the
+/// speck brake leaves alone colour far beyond it (its ceiling, `nrc_joint::speck_brake_for`). A low-noise picture
+/// strewn with small coloured dots, some within the brake's reach and some past its ceiling, renders the same on the
+/// device as on the CPU, at Color 25 and 100, whole, scaled down and as a zoomed window; V13 of the same source too.
+#[test]
+fn sensor_noise_and_the_speck_ceiling_match() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (640usize, 480usize);
+    let hash = |x: usize, y: usize, c: usize| {
+        let n = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663) ^ (c as u32 + 1).wrapping_mul(83492791);
+        (n.wrapping_mul(2654435761).rotate_left(13) >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    };
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let base = [0.09, 0.1, 0.08];
+        // a dot every 9 px: one in three a strong colour (past the ceiling), the others faint (within the brake's reach)
+        let dot = x % 9 == 4 && y % 9 == 4;
+        let tint = match (x / 9 + y / 9) % 3 {
+            0 if dot => [0.06, -0.03, -0.04],
+            _ if dot => [0.004, -0.002, 0.003],
+            _ => [0.0; 3],
+        };
+        std::array::from_fn(|c| base[c] + tint[c] + 0.0015 * hash(x, y, c))
+    }));
+    let carried = lcc_pipeline::sensor_noise::SourceNoise {
+        a: 2e-5,
+        b: 2e-7,
+        develop: lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+        multipliers: [2.0, 1.0, 1.5],
+        matrix: [[1.6, -0.5, -0.1], [-0.15, 1.35, -0.2], [0.03, -0.4, 1.37]],
+        steps: Vec::new(),
+    };
+    let info = SourceInfo { raw: true, sensor_noise: Some(Arc::new(carried)), ..Default::default() };
+    for p in [Process::V13, Process::V14] {
+        for color in [25.0, 100.0] {
+            let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+            s.detail.nr_color = color;
+            check(&format!("sensor noise {color} {p:?}"), &src, &info, &s, &RenderRequest::fit(w, h));
+            check(&format!("sensor noise {color} {p:?} 1/2"), &src, &info, &s, &RenderRequest::fit(w / 2, h / 2));
+            let win = lcc_pipeline::PixelWindow { x: 200, y: 120, w: 240, h: 180 };
+            check(&format!("sensor noise {color} {p:?} window"), &src, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) });
+        }
+    }
+}
+
+/// Issue #1718: from V13 the white balance keeps negative values (`local::wb_floors`); the device's `wb_k` floors at zero
+/// only for V1–V12, as the CPU does. A dark frame under zero-mean noise (half its samples negative) renders the same on
+/// both, as shot and warmed (a white-balance matrix), with the raw import defaults and with no noise reduction.
+#[test]
+fn dark_noise_with_negative_values_matches() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (320usize, 240usize);
+    let noise = |x: usize, y: usize, c: usize| {
+        let n = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663) ^ (c as u32 + 1).wrapping_mul(83492791);
+        let n = n.wrapping_mul(2654435761).rotate_left(13).wrapping_mul(2246822519);
+        // a triangular, zero-mean sample in -1..1
+        let a = (n >> 16) as f32 / 65536.0;
+        let b = (n & 0xFFFF) as f32 / 65536.0;
+        a + b - 1.0
+    };
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let level = 0.002 + 0.03 * x as f32 / w as f32;
+        let sigma = [0.04, 0.016, 0.05];
+        std::array::from_fn(|c| level + sigma[c] * noise(x, y, c))
+    }));
+    assert!(src.data.iter().flatten().any(|v| *v < 0.0));
+    let info = SourceInfo { raw: true, ..Default::default() };
+    for p in [Process::V12, Process::V13] {
+        for (name, nr, warm) in [("raw defaults", 25.0, false), ("raw defaults, warmed", 25.0, true), ("no NR", 0.0, false)] {
+            let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+            s.detail.nr_color = nr;
+            if warm {
+                s.wb.mode = lcc_develop::WbMode::Custom;
+                s.wb.temp = 8000.0;
+            }
+            check(&format!("dark noise {name} {p:?}"), &src, &info, &s, &RenderRequest::fit(w, h));
+        }
+    }
 }
 
 /// A render big enough for the per-pixel stage to run in several bands of rows (and the render
@@ -803,6 +886,11 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.detail.nr_detail = 30.0;
             s.detail.nr_color = 60.0;
             s.detail.nr_color_smoothness = 50.0;
+        }),
+        ("noise reduction with Contrast (process V11)", |s| {
+            s.detail.nr_luminance = 70.0;
+            s.detail.nr_detail = 30.0;
+            s.detail.nr_contrast = 60.0;
         }),
         ("crop + straighten + flip", |s| {
             s.crop.geometry.rect = Rect::new(0.1, 0.05, 0.85, 0.9);
@@ -1369,6 +1457,82 @@ fn gpu_matches_cpu() {
         worst = (worst.0.max(m), worst.1.max(x));
     }
     eprintln!("worst: mean {:.4} LSB, max {} LSB", worst.0, worst.1);
+}
+
+/// Float samples of the two cases with an open cross-card difference (#1938): Recolor and local Color Mixer differ in
+/// a few of a million floats by <1e-5 (below a 16-bit step). Every other case, and these two in 8 bits, must match
+/// bit for bit.
+fn nearly(case: &str, a: &Option<lcc_pipeline::DeepImage>, b: &Option<lcc_pipeline::DeepImage>) -> bool {
+    use lcc_pipeline::DeepSamples::F32;
+    matches!(case, "masks (recolor)" | "masks (local color mixer)")
+        && matches!((a, b), (Some(a), Some(b))
+            if matches!((&a.samples, &b.samples), (F32(a), F32(b))
+                if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-5)))
+}
+
+/// Issue #1938: every GPU renders the same bits, so an export on the second card equals the editing card's file and
+/// the preview matches both. Each shader compiler picks its own multiply-add fusion, so kernels request unfused
+/// math (`NO_CONTRACTION`). Every case of [`gpu_matches_cpu`] is compared (8-bit and float) on each other card of
+/// the editing card's vendor (other vendors round `exp`/`pow` differently).
+#[test]
+fn every_card_renders_the_same_bits() {
+    if !gpu() {
+        return;
+    }
+    let editing = lcc_gpu::adapter_name().unwrap_or_default();
+    let cards = lcc_gpu::refresh_adapters();
+    let Some(mine) = cards.iter().find(|c| c.backend == "vulkan" && editing == format!("{} (Vulkan)", c.name)) else {
+        lcc_testkit::skip!(Gpu, "the same bits are promised on Vulkan; the editing device is {editing}");
+        return;
+    };
+    let others: Vec<_> = cards.iter().filter(|c| c.usable && c.key.vendor == mine.key.vendor && c.key != mine.key).collect();
+    if others.is_empty() {
+        lcc_testkit::skip!(Gpu, "one graphics card of this maker");
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let sdr = RenderRequest::fit(720, 720);
+    let float = RenderRequest { depth: lcc_pipeline::OutputDepth::F32Hdr, ..sdr };
+    for other in others {
+        lcc_gpu::set_helper(&other.key.to_string());
+        let waited = std::time::Instant::now();
+        // (the card is picked on its own thread, so it reads "off" briefly first)
+        while lcc_gpu::helper_status() != ("ready", Some(other.name.clone())) {
+            if lcc_gpu::helper_status().0 == "failed" || waited.elapsed() > std::time::Duration::from_secs(60) {
+                lcc_testkit::skip!(Gpu, "the second card {} did not start: {:?}", other.name, lcc_gpu::helper_status());
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut differ = Vec::new();
+        for (name, edit) in cases() {
+            let mut s = DevelopSettings::default();
+            edit(&mut s);
+            for req in [&sdr, &float] {
+                let here = lcc_gpu::try_render(&src, &raw, &s, req, None);
+                let there = lcc_gpu::as_batch(|| {
+                    let _turn = loop {
+                        if let Some(turn) = lcc_gpu::try_batch_turn_on(true, 960 * 640, 720 * 720) {
+                            break turn;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    };
+                    let before = lcc_gpu::thread_render_counts().helper_batch;
+                    let r = lcc_gpu::try_render(&src, &raw, &s, req, None);
+                    assert!(r.is_err() || lcc_gpu::thread_render_counts().helper_batch > before, "{name}: not on the second card");
+                    r
+                });
+                match (here, there) {
+                    (Ok(a), Ok(b)) if a.image.data == b.image.data && (a.deep == b.deep || nearly(name, &a.deep, &b.deep)) => {}
+                    (Err(a), Err(b)) if a == b => {}
+                    _ => differ.push(format!("{name} ({:?})", req.depth)),
+                }
+            }
+        }
+        lcc_gpu::set_helper("off");
+        assert!(differ.is_empty(), "{} and {} render differently: {differ:?}", mine.name, other.name);
+    }
 }
 
 /// Issue #523: a raw's clipped highlights rebuilt as the raw decode does it (fully clipped ones to the neutral of
@@ -1956,8 +2120,9 @@ fn a_zoomed_window_of_a_big_brush_matches_and_is_quick() {
 /// upload with the view's stages counted it against the stage budget on every tick of a drag and
 /// got the stages cleared, and the upload and resampling redone: the window's stages are its own
 /// pixels, not the photo's.
-// (these two share the process's one big source: a test lock keeps them from replacing each other's)
-static BIG_SOURCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// (these two share the process's one big source: a test lock keeps them from replacing each other's; the fallback test takes it
+// too, since its simulated out-of-memory releases what the device keeps, that source included)
+pub(crate) static BIG_SOURCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn a_window_does_not_keep_the_whole_source_on_the_device() {
@@ -2665,10 +2830,13 @@ fn spots_match() {
         ),
     ];
     for (name, spots) in sets {
-        let mut s = DevelopSettings::default();
-        typical(&mut s);
-        s.spots = spots;
-        check(&format!("spots: {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        // both Heal recipes: V11 blurs the surroundings in a shader, V12 reads the stroke's edge
+        for process in [lcc_develop::Process::V11, lcc_develop::Process::V12] {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            typical(&mut s);
+            s.spots = spots.clone();
+            check(&format!("spots ({process:?}): {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        }
     }
 }
 
@@ -3208,4 +3376,79 @@ fn bundled_base_curves_match() {
         check_hdr(&format!("{id} hdr"), &src, &info, &s, 320, 240);
     }
     lcc_develop::base_curve::install_library(vec![]);
+}
+
+/// Process V14's noise model takes the demosaic's response to noise from the CPU's AHD (`lcc_pipeline::sensor_noise`,
+/// measured once per white balance); a full-size decode demosaics on the GPU (`lcc_gpu::demosaic_ahd`). The same noisy
+/// flat mosaics (a grey under typical multipliers, noise with the shot mix and with the read mix of the model) through
+/// both: the noise each passes on has the same per-channel variance (within 3 %), the same correlation between the
+/// channels and the same correlation with the next pixel across and down (within 0.03).
+#[test]
+fn the_gpu_ahd_passes_on_the_noise_the_cpu_ahd_does() {
+    if !gpu() {
+        return;
+    }
+    let n = 256usize;
+    let m = [2.05f32, 1.0, 1.48];
+    let cfa = lcc_raw::Cfa::bayer("RGGB").unwrap();
+    let colour = |x: usize, y: usize| cfa.color_at(x, y) as usize;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut normal = move || {
+        let mut u = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+        };
+        let (a, b) = (u(), u());
+        (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+    };
+    let clean: Vec<f32> = (0..n * n).map(|i| 0.18 / m[colour(i % n, i / n)]).collect();
+    let planes = |data: &[f32]| {
+        let cpu = lcc_raw::demosaic(
+            &lcc_raw::Normalized { width: n, height: n, cpp: 1, data: data.to_vec(), cfa: Some(cfa.clone()) },
+            lcc_raw::Method::Ahd,
+        );
+        let gpu = lcc_gpu::demosaic_ahd(n, n, data, [0, 1, 1, 2]).expect("the GPU demosaics");
+        (cpu, gpu)
+    };
+    let (cpu_clean, gpu_clean) = planes(&clean);
+    for (mix, sigma) in [("shot", [1.0 / m[0], 1.0 / m[1], 1.0 / m[2]]), ("read", [1.0f32; 3])] {
+        let noisy: Vec<f32> = clean.iter().enumerate().map(|(i, v)| v + 0.02 * sigma[colour(i % n, i / n)].sqrt() * normal()).collect();
+        let (cpu, gpu) = planes(&noisy);
+        // per channel variance, the channels' correlations, and each channel's correlation with the pixel across and down
+        let stats = |noisy: &Rgb32f, clean: &Rgb32f| {
+            let d = |x: usize, y: usize| -> [f64; 3] {
+                let (p, q) = (noisy.data[y * n + x], clean.data[y * n + x]);
+                std::array::from_fn(|c| f64::from(p[c] - q[c]))
+            };
+            let (mut cov, mut across, mut down, mut count) = ([[0.0f64; 3]; 3], [0.0f64; 3], [0.0f64; 3], 0.0);
+            for y in 12..n - 13 {
+                for x in 12..n - 13 {
+                    let (p, r, b) = (d(x, y), d(x + 1, y), d(x, y + 1));
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            cov[i][j] += p[i] * p[j];
+                        }
+                        across[i] += p[i] * r[i];
+                        down[i] += p[i] * b[i];
+                    }
+                    count += 1.0;
+                }
+            }
+            let var: [f64; 3] = std::array::from_fn(|i| cov[i][i] / count);
+            let corr: [f64; 3] = [(0, 1), (0, 2), (1, 2)].map(|(i, j)| cov[i][j] / count / (var[i] * var[j]).sqrt());
+            let lag: [f64; 6] = std::array::from_fn(|k| if k < 3 { across[k] / count / var[k] } else { down[k - 3] / count / var[k - 3] });
+            (var, corr, lag)
+        };
+        let ((cv, cc, cl), (gv, gc, gl)) = (stats(&cpu, &cpu_clean), stats(&gpu, &gpu_clean));
+        eprintln!("AHD {mix} noise: variance gpu / cpu {:.4?}; ", [0, 1, 2].map(|c| gv[c] / cv[c]));
+        eprintln!("  channel correlation cpu {cc:.3?} gpu {gc:.3?}; lag 1 cpu {cl:.3?} gpu {gl:.3?}");
+        for c in 0..3 {
+            assert!((gv[c] / cv[c] - 1.0).abs() < 0.03, "{mix}: channel {c} variance {} on the GPU, {} on the CPU", gv[c], cv[c]);
+        }
+        for (g, c) in gc.iter().chain(&gl).zip(cc.iter().chain(&cl)) {
+            assert!((g - c).abs() < 0.03, "{mix}: correlations {gc:?} {gl:?} on the GPU, {cc:?} {cl:?} on the CPU");
+        }
+    }
 }

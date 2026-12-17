@@ -15,7 +15,6 @@ use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Device {
-    /// The volume's name ("EOS_DIGITAL", "Untitled").
     pub name: String,
     /// Its `DCIM` folder (what gets imported).
     pub path: String,

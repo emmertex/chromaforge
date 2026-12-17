@@ -27,6 +27,7 @@ mod fuji;
 mod gpx;
 mod heif;
 mod iptc;
+mod jpeg_xmp_write;
 pub mod jxl;
 mod legacy;
 pub mod mrw;
@@ -43,16 +44,18 @@ pub use focus::FocusPoint;
 pub use fuji::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
+pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
 pub use tags::{TagRow, file_tag_rows, tag_rows};
 pub use xmp::{
-    CRS_NS, FILTERS_PREFIX, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp, plugin_fields,
-    plugin_fields_ns, plugin_filters, plugin_filters_ns, video_ns, write_xmp, write_xmp_ext, write_xmp_filters, write_xmp_lc, write_xmp_video,
+    CRS_NS, FILTERS_PREFIX, IGNORED_FACE_TYPE, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp,
+    plugin_fields, plugin_fields_ns, plugin_filters, plugin_filters_ns, regions_element, video_ns, write_xmp, write_xmp_ext, write_xmp_filters,
+    write_xmp_lc, write_xmp_video,
 };
 pub use xmp_merge::{MergeRules, merge_xmp};
 
 mod exif_carry;
-pub use exif_carry::{exif_leaves_out, metadata_fields};
+pub use exif_carry::{exif_leaves_out, exr_carries, exr_leaves_out, metadata_fields};
 
 use serde::{Deserialize, Serialize};
 
@@ -92,8 +95,8 @@ pub struct Region {
 pub enum RegionKind {
     Face,
     /// A face the user chose to ignore (a blurry crop, a false detection): kept in the catalog so it is not
-    /// detected again and can be restored, left out of people, matching and the face gallery. Catalog-only:
-    /// regions are never written to XMP.
+    /// detected again and can be restored, left out of people, matching and the face gallery. Written to
+    /// sidecars as `mwg-rs:Type` [`IGNORED_FACE_TYPE`] and read back from it (issue #1799).
     IgnoredFace,
     Pet,
     Focus,
@@ -275,7 +278,6 @@ macro_rules! overlay {
 }
 
 impl Metadata {
-    /// Fill every empty field of `self` from `other`.
     /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]).
     fn place_names(&self) -> [&Option<String>; 5] {
         [&self.sublocation, &self.city, &self.state, &self.country, &self.country_code]
@@ -752,7 +754,6 @@ mod tests {
         ] {
             assert_eq!(format_exposure_time(t).as_deref(), Some(want), "{t}");
         }
-        // extremes format without panicking
         assert!(format_exposure_time(f64::MIN_POSITIVE).is_some() && format_exposure_time(f64::MAX).is_some());
         for t in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(format_exposure_time(t), None, "{t}");
@@ -794,7 +795,6 @@ mod tests {
         ];
         for (field, mut m) in cases {
             assert!(m.has_location(), "{field} is a location");
-            // written to XMP, it is a location property there too
             let xmp = parse_xmp(&write_xmp(&m, None)).unwrap();
             assert!(xmp.states(is_location_property), "{field}: {:?}", xmp.properties);
             m.title = Some("kept".into());
@@ -882,7 +882,6 @@ mod tests {
             let did = upright_regions(&mut regions, drawn_on, o, stored);
             (did, regions[0].rect)
         };
-        // drawn on the 6000 × 4000 photo as stored: every quarter turn and its mirror image land elsewhere
         for (o, want) in [
             (Orientation::Rotate90, TURNED_6),
             (Orientation::Rotate270, [0.325, 0.7, 0.475, 0.8]),
@@ -920,7 +919,6 @@ mod tests {
                 j.extend(u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
                 j.extend(payload);
             };
-            // orientation 6, 6000 × 4000 as stored
             seg([b"Exif\0\0".as_slice(), &crate::exif::tests::sample_exif(lcc_tiff::ByteOrder::Little)].concat());
             seg([b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet.as_bytes()].concat());
             j.extend([0xff, 0xd9]);

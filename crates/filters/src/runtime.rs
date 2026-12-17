@@ -35,8 +35,8 @@ pub struct Limits {
     pub fuel_per_sample: u64,
     /// Deepest call nesting.
     pub max_recursion_depth: usize,
-    /// Wall-clock budget for one filter run (all bands), in milliseconds. Native builds only:
-    /// the web build has no monotonic clock in `std`, so the fuel budget alone bounds it there.
+    /// Wall-clock budget for one run (all bands), ms. Native only: the web build has no monotonic
+    /// clock in `std`, so fuel alone bounds it there.
     pub wall_time_ms: u64,
 }
 
@@ -54,8 +54,8 @@ impl Default for Limits {
     }
 }
 
-/// A loaded, validated filter. Cheap to share (`Arc`) and safe to run from several threads:
-/// every run gets its own store and instance.
+/// A loaded, validated filter. Cheap to share (`Arc`) and safe to run concurrently: every run gets
+/// its own store and instance.
 pub struct Filter {
     manifest: Manifest,
     engine: Engine,
@@ -64,9 +64,9 @@ pub struct Filter {
     size: usize,
     module_hash: String,
     source: Option<String>,
-    /// The module exports the optional `pc_analyze` (ABI v1.1 proposal).
+    /// Exports the optional `pc_analyze` (ABI v1.1).
     analyze: bool,
-    /// The module exports the optional `pc_merge` (ABI v1.1 proposal): one measurement from several.
+    /// Exports the optional `pc_merge` (ABI v1.1): one measurement from several.
     merge: bool,
     /// The manifest JSON as the module gave it.
     manifest_json: String,
@@ -85,8 +85,8 @@ impl std::fmt::Debug for Filter {
     }
 }
 
-/// When a run must stop: a wall-clock deadline (native), the caller's cancel flag and a flag
-/// shared by parallel bands.
+/// When a run must stop: the caller's cancel flags, a wall-clock deadline (native) and an abort
+/// error shared by parallel bands.
 #[derive(Clone)]
 pub(crate) struct Deadline<'a> {
     /// Any of these set stops the run.
@@ -109,7 +109,7 @@ impl<'a> Deadline<'a> {
     }
     pub(crate) fn abort(&self, error: Error) {
         // Publish the cause with the cancellation state so siblings cannot replace it with a
-        // generic cancellation error, even when results are collected in a different order.
+        // generic `Cancelled`, whatever order results arrive in.
         self.abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(error);
     }
     pub(crate) fn check(&self) -> Result<()> {
@@ -130,7 +130,7 @@ impl<'a> Deadline<'a> {
     }
 }
 
-/// One live instance: a store with its own memory limit, and the module's exports.
+/// One live instance: a store with its own memory limit and the module's exports.
 pub(crate) struct Live {
     store: Store<StoreLimits>,
     instance: Instance,
@@ -142,7 +142,7 @@ fn wasm_err(e: wasmi::Error) -> Error {
 }
 
 impl Filter {
-    /// Validates and loads a module: checks the ABI version and reads the manifest.
+    /// Validates and loads a module: ABI version, manifest and required exports.
     pub fn load(bytes: &[u8], limits: Limits) -> Result<Filter> {
         if bytes.len() > limits.max_module_bytes {
             return Err(Error::Module(format!("module is {} bytes (limit {})", bytes.len(), limits.max_module_bytes)));
@@ -152,8 +152,8 @@ impl Filter {
         }
         let mut config = Config::default();
         config.consume_fuel(true).enforced_limits(EnforcedLimits::strict()).set_max_recursion_depth(limits.max_recursion_depth.max(16));
-        // Translate every function now. Lazy translation is charged to the call that first runs a
-        // function, and running out of fuel there can't be resumed, so it failed calls at a slice's end.
+        // Translate every function now: lazy translation is charged to the first call that runs a
+        // function, and running out of fuel there cannot be resumed, so calls failed at a slice's end.
         config.compilation_mode(wasmi::CompilationMode::Eager);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, bytes).map_err(|e| Error::Module(e.to_string()))?;
@@ -194,7 +194,7 @@ impl Filter {
             live.memory.data(&live.store).get(ptr..ptr.saturating_add(len)).ok_or_else(|| Error::Abi("pc_manifest points outside memory".into()))?;
         p.manifest = Manifest::parse(text)?;
         p.manifest_json = String::from_utf8_lossy(text).into_owned();
-        // The other exports must exist with the right types.
+        // the other exports must exist with the right types
         live.func::<i32, i32>("pc_alloc")?;
         live.func::<FilterArgs, i32>("pc_filter")?;
         p.analyze = match live.instance.get_export(&live.store, "pc_analyze") {
@@ -228,11 +228,10 @@ impl Filter {
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
-    /// Lower-case hex SHA-256 of the module bytes (identifies the exact build in sidecars and caches).
+    /// Lower-case hex SHA-256 of the module bytes (identifies the exact build).
     pub fn module_hash(&self) -> &str {
         &self.module_hash
     }
-    /// Module size in bytes.
     pub fn size(&self) -> usize {
         self.size
     }
@@ -240,11 +239,11 @@ impl Filter {
     pub fn source(&self) -> Option<&str> {
         self.source.as_deref()
     }
-    /// The module exports `pc_analyze` (a whole-image measurement, ABI v1.1 proposal).
+    /// The module exports `pc_analyze` (a whole-image measurement, ABI v1.1).
     pub fn has_analyze(&self) -> bool {
         self.analyze
     }
-    /// The module exports `pc_merge` (one measurement from several photos', ABI v1.1 proposal).
+    /// The module exports `pc_merge` (one measurement from several photos', ABI v1.1).
     pub fn has_merge(&self) -> bool {
         self.merge
     }
@@ -259,7 +258,7 @@ impl Filter {
             StoreLimitsBuilder::new().memory_size(self.limits.max_memory_bytes).memories(1).tables(4).table_elements(100_000).instances(1).build();
         let mut store = Store::new(&self.engine, limits);
         store.limiter(|l| l);
-        // The start function (if any) runs on this fuel.
+        // the start function (if any) runs on this fuel
         store.set_fuel(self.limits.fuel_base).map_err(wasm_err)?;
         let linker = Linker::<StoreLimits>::new(&self.engine);
         let instance = linker.instantiate_and_start(&mut store, &self.module).map_err(wasm_err)?;
@@ -328,8 +327,7 @@ impl Filter {
         Ok(())
     }
 
-    /// Runs `pc_analyze` on `data` in a fresh instance: the module's JSON result (`None` when it
-    /// returns 0 = nothing to report).
+    /// Runs `pc_analyze` on `data` in a fresh instance: its JSON result (`None` when it returns 0).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn analyze_buffer(
         &self,
@@ -349,8 +347,8 @@ impl Filter {
         self.json_call(&mut live, "pc_analyze", args, fuel, deadline)
     }
 
-    /// Runs `pc_merge` on `text` (UTF-8 JSON: a list of `count` measurements) in a fresh instance:
-    /// the module's merged measurement (`None` when it returns 0 = nothing to report).
+    /// Runs `pc_merge` on `text` (UTF-8 JSON, a list of `count` measurements) in a fresh instance:
+    /// its merged measurement (`None` when it returns 0).
     pub(crate) fn merge_buffer(&self, text: &[u8], count: u32, params: &[u8], deadline: &Deadline<'_>) -> Result<Option<serde_json::Value>> {
         if !self.merge {
             return Err(Error::Abi("the module does not export `pc_merge`".into()));
@@ -381,8 +379,8 @@ impl Filter {
         Ok(Some(v))
     }
 
-    /// A fresh instance with `data` and `params` copied into blocks from `pc_alloc`: the live
-    /// instance, the pixel block's range and the `pc_filter`-style arguments.
+    /// A fresh instance with `data` and `params` copied into `pc_alloc` blocks: the instance, the
+    /// pixel block's range and the `pc_filter`-style arguments.
     #[allow(clippy::too_many_arguments)]
     fn stage_call(
         &self,
@@ -403,8 +401,8 @@ impl Filter {
         self.stage_bytes(bytes, fill, w, h, channels, format, params, deadline)
     }
 
-    /// A fresh instance with a `bytes`-byte block (filled by `fill`) and `params` copied into blocks
-    /// from `pc_alloc`: the live instance, the block's bounds and the call's arguments.
+    /// A fresh instance with a `bytes`-byte block (filled by `fill`) and `params` copied into
+    /// `pc_alloc` blocks: the instance, the block's bounds and the call's arguments.
     #[allow(clippy::too_many_arguments)]
     fn stage_bytes(
         &self,

@@ -41,7 +41,6 @@ use crate::merge::ByteReader;
 use crate::model_download::Downloads;
 use crate::{Selection, Session};
 
-/// Extension of a product file.
 pub const EXT: &str = "lcdn";
 /// Where the products of a library are kept, inside the library's folder (safe to delete, like `thumbs/`).
 pub const DIR: &str = "denoise";
@@ -60,7 +59,6 @@ const SETTINGS_TTL: Duration = Duration::from_secs(2);
 /// Stack of the threads that run the model (the runtime recurses through its graph).
 pub(crate) const STACK: usize = 16 << 20;
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the model
 
 /// Where the model runs (Settings ▸ AI Denoise ▸ Speed; `denoise.settings {runOn}`).
@@ -340,7 +338,6 @@ struct CardSide {
     gpu: OnceLock<Result<GpuSide, String>>,
     /// Tiles the card got wrong (an error, numbers that are not finite) and the CPU ran.
     fallbacks: AtomicUsize,
-    /// Photos running on it now.
     photos: AtomicUsize,
 }
 
@@ -857,7 +854,6 @@ impl Model for Network {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the built-in denoiser on the graphics card
 
 /// The noise the check tile is made with and the built-in denoiser is told for it (variance = a · signal + b).
@@ -965,7 +961,6 @@ struct BuiltinSide {
     gpu: OnceLock<Result<BuiltinGpu, String>>,
     /// Tiles the card got wrong (an error, numbers that are not finite) and the CPU ran.
     fallbacks: AtomicUsize,
-    /// Photos running on it now.
     photos: AtomicUsize,
 }
 
@@ -1015,7 +1010,6 @@ pub(crate) fn builtin_marker(onnx: &Path) -> PathBuf {
 
 #[cfg(feature = "denoise")]
 impl BuiltinCard {
-    /// The side at `i` ([`lcc_gpu::nn::CARDS`]' order).
     fn side(&self, i: usize) -> Option<&BuiltinSide> {
         self.sides.get(i)
     }
@@ -1129,7 +1123,6 @@ impl BuiltinCard {
         Some(v)
     }
 
-    /// Where the tiles run (see [`Model::device`]).
     fn device(&self, run_on: RunOn) -> Value {
         if run_on != RunOn::Cpu && self.sides.iter().any(|s| s.gpu.get().is_none()) {
             return json!({"kind": "pending"});
@@ -1149,7 +1142,6 @@ struct CardRunner {
     gpu: lcc_gpu::bm3d::BuiltinRunner,
     cpu: lcc_denoise::builtin::Builtin,
     card: Arc<BuiltinCard>,
-    /// The leased side ([`BuiltinCard::lease`]).
     side: usize,
 }
 
@@ -1263,7 +1255,6 @@ pub fn serving(dir: Option<&Path>, id: Option<&str>, run_on: RunOn) -> Result<Se
 /// A model that is loaded on first use and kept, shared by the background job and the exports.
 pub(crate) type ModelSlot = Arc<Mutex<Option<Arc<dyn Model>>>>;
 
-// ---------------------------------------------------------------------------------------------------------------------
 // settings and installed models
 
 /// `settings.json` in the models folder.
@@ -1422,7 +1413,6 @@ pub(crate) struct Active {
     pub model: ModelSlot,
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // products
 
 /// Which kind of model photo `p` takes: a raw developed from its sensor data takes a Bayer model, a finished picture
@@ -1506,7 +1496,6 @@ impl Drop for Slot {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // making a product
 
 /// Everything a thread needs to make one product, detached from the session.
@@ -1798,7 +1787,6 @@ fn make_rgb_product(spec: &JobSpec, bytes: Vec<u8>, progress: Option<&Progress>,
     Ok(true)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the session's state
 
 /// How hard the background work may go (the app picks it from what the user is doing, like the face scan).
@@ -1846,7 +1834,6 @@ pub enum PhotoState {
     /// Its picture is made: the Amount slider works.
     Ready,
     Queued {
-        /// Photos ahead of it (0 = next).
         ahead: usize,
     },
     Running {
@@ -1906,14 +1893,13 @@ pub(crate) struct State {
     /// The index must be made again (the library, the model or the cache changed).
     dirty: bool,
     /// The catalog revision and time of the last index, to look again when photos changed.
-    reindexed: Option<(u64, web_time::Instant)>,
+    pub(crate) reindexed: Option<(u64, web_time::Instant)>,
     queue: VecDeque<PhotoId>,
     /// The photos being made, oldest first: one per graphics card that works ([`Model::lanes`]).
     running: Vec<Running>,
     failed: HashMap<PhotoId, Failure>,
     /// Counts every change of what is ready, so the interface knows to draw again.
     pub generation: u64,
-    /// Photos made since the session started.
     made: u64,
     /// AI Denoise's batch row in the activity stack, while a photo is being made or waits its
     /// turn: the photos done and failed since the queue was last idle, and the time left.
@@ -1926,7 +1912,18 @@ pub(crate) struct State {
     backlog: VecDeque<PhotoId>,
     /// How many photos the queue holds (tests make it small).
     pub(crate) queue_cap: usize,
+    /// The most changed photos the index looks at one by one ([`REINDEX_PHOTOS_MAX`]; tests make it small).
+    pub(crate) reindex_max: usize,
+    /// Photos the index has looked at, in all (tests: an edit looks at the photos it changed, not at every photo).
+    #[cfg(test)]
+    pub(crate) looked_at: usize,
 }
+
+/// The most changed photos [`Session::denoise_reindex`] looks at one by one. Each is a look at its product's file, which
+/// on an external disk or a network share is a seek or a round trip: after a change to many photos at once (a preset
+/// applied to the library, an import's follow-up) the one listing of the products folder that the whole look makes is
+/// far quicker than hundreds of thousands of such looks.
+pub(crate) const REINDEX_PHOTOS_MAX: usize = 128;
 
 impl Default for State {
     fn default() -> Self {
@@ -1950,6 +1947,9 @@ impl Default for State {
             held: HashSet::new(),
             backlog: VecDeque::new(),
             queue_cap: MAX_QUEUE,
+            reindex_max: REINDEX_PHOTOS_MAX,
+            #[cfg(test)]
+            looked_at: 0,
         }
     }
 }
@@ -2102,26 +2102,87 @@ impl Session {
     fn denoise_spec_with(&self, p: &Photo, mosaic: &MosaicRepair) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_active_for(p)?);
         let key = product_key(&active.fingerprint, p, mosaic);
-        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
+        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None, damage: self.media.denoise.damage.clone() }, key))
     }
 
     /// Make the index of ready photos from the products on disk (a directory listing and a hash per photo: no file is
     /// opened). Pictures that appeared or vanished drop the decoded sources they affect. The photo being made is its
     /// job's to report (see [`Self::denoise_check_photo`]).
     pub(crate) fn denoise_reindex(&mut self) {
+        // Only the photos that changed since the last look, while the catalog still knows which: the whole look works
+        // out every photo's product name (its camera's mosaic settings included), which on a library of 386,000 photos
+        // was half a second of the interface's thread every two seconds of editing (issue #2245).
+        if !self.denoise.dirty
+            && let Some((rev, _)) = self.denoise.reindexed
+            && let Some(ids) = self.catalog.touched_since(rev).filter(|ids| ids.len() <= self.denoise.reindex_max)
+            && let Some(dir) = self.denoise_products_dir().filter(|_| self.denoise_any_active())
+        {
+            self.denoise_reindex_photos(&dir, &ids);
+            return;
+        }
+        self.denoise_reindex_all();
+    }
+
+    /// [`Self::denoise_reindex`] for photos `ids` only (at most [`REINDEX_PHOTOS_MAX`]: each is a look at its file) (the products in `dir`): what the whole look would find for them.
+    fn denoise_reindex_photos(&mut self, dir: &Path, ids: &[PhotoId]) {
+        self.denoise.reindexed = Some((self.catalog.revision, web_time::Instant::now()));
+        let damage = self.media.denoise.damage.clone();
+        let mut changed = false;
+        for &id in ids {
+            #[cfg(test)]
+            {
+                self.denoise.looked_at += 1;
+            }
+            // (a photo being made is left out, as the whole look leaves it out: its job reports its picture)
+            let running = self.denoise.running.iter().any(|r| r.photo == id);
+            let spec = self.catalog.photo(id).filter(|p| !running && eligible(p)).and_then(|p| {
+                let active = self.denoise_active_for(p)?;
+                let key = product_key(&active.fingerprint, p, &mosaic_of(p));
+                let product = product_path(dir, &key);
+                product.is_file().then(|| DenoiseSpec { product, key, make: None, damage: damage.clone() })
+            });
+            match spec {
+                Some(spec) => {
+                    if self.media.denoise.spec(id).is_none_or(|old| old.key != spec.key) {
+                        self.media.denoise.set(id, spec);
+                        self.media.forget(id);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if self.media.denoise.spec(id).is_some() {
+                        self.media.denoise.remove(id);
+                        self.media.forget(id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.denoise.generation += 1;
+        }
+    }
+
+    /// [`Self::denoise_reindex`] over every photo, from the products the folder holds.
+    fn denoise_reindex_all(&mut self) {
         self.denoise.dirty = false;
         self.denoise.reindexed = Some((self.catalog.revision, web_time::Instant::now()));
         let running: Vec<PhotoId> = self.denoise.running.iter().map(|r| r.photo).collect();
         let mut now: HashMap<PhotoId, DenoiseSpec> = HashMap::new();
+        let damage = self.media.denoise.damage.clone();
         if let Some(dir) = self.denoise_products_dir().filter(|_| self.denoise_any_active()) {
             let names: HashSet<String> =
                 products_in(&dir).into_iter().filter_map(|(p, _, _)| p.file_stem().and_then(|s| s.to_str()).map(str::to_string)).collect();
             if !names.is_empty() {
                 for p in self.catalog.photos().filter(|p| eligible(p) && !running.contains(&p.id)) {
+                    #[cfg(test)]
+                    {
+                        self.denoise.looked_at += 1;
+                    }
                     let Some(active) = self.denoise_active_for(p) else { continue };
                     let key = product_key(&active.fingerprint, p, &mosaic_of(p));
                     if names.contains(&key) {
-                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
+                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None, damage: damage.clone() });
                     }
                 }
             }
@@ -2489,6 +2550,42 @@ impl Session {
         self.denoise.generation += 1;
     }
 
+    /// Take in the pictures that a read found damaged (issue #1947). Each such photo stops counting as denoised (its
+    /// slider would otherwise do nothing while it says Ready), its damaged file is removed so the next request makes
+    /// it again instead of finding it "current", and the photo shows a failure that says so, with Try again. Nothing
+    /// is made again on its own: one failing disk must not queue a model run for every photo on it. Logged once a file.
+    pub(crate) fn denoise_take_damage(&mut self) {
+        let reports = self.media.denoise.damage.take();
+        if reports.is_empty() {
+            return;
+        }
+        for (path, why) in reports {
+            let ids: Vec<PhotoId> =
+                self.media.denoise.ids().into_iter().filter(|id| self.media.denoise.spec(*id).is_some_and(|s| s.product == path)).collect();
+            let Some(&first) = ids.first() else { continue };
+            let Some(key) = self.media.denoise.spec(first).map(|s| s.key.clone()) else { continue };
+            let removed = match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            let name = self.catalog.photo(first).map(|p| p.file_name.clone()).unwrap_or_default();
+            log::warn!("denoise: the cached denoised picture of {name} ({}) is damaged: {why}; removed: {removed:?}", path.display());
+            let why = match removed {
+                Ok(()) => "its saved AI Denoise picture was damaged on disk and was removed; Try again makes it again".to_string(),
+                Err(e) => {
+                    format!("its saved AI Denoise picture is damaged on disk and could not be removed ({e}); delete {} and try again", path.display())
+                }
+            };
+            for id in ids {
+                self.media.denoise.remove(id);
+                self.media.forget(id);
+                self.denoise.failed.insert(id, Failure { key: key.clone(), why: why.clone(), unsupported: false });
+            }
+            self.denoise.generation += 1;
+        }
+    }
+
     /// Delete every product of this library (they are made again when wanted).
     pub(crate) fn denoise_clear(&mut self) -> (usize, u64) {
         self.denoise_cancel(None, true);
@@ -2517,6 +2614,7 @@ impl Session {
         if self.denoise.dirty || stale {
             self.denoise_reindex();
         }
+        self.denoise_take_damage();
         self.denoise_poll();
         if !self.denoise_any_active() || self.denoise_products_dir().is_none() {
             return;
@@ -2684,7 +2782,7 @@ impl Session {
             Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
             Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
         });
-        Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make) }, loader)))
+        Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make), damage: self.media.denoise.damage.clone() }, loader)))
     }
 }
 
@@ -2731,7 +2829,6 @@ mod gpu_tests {
         two_cards(Err(lcc_gpu::nn::NO_SECOND_CARD.into()), editing)
     }
 
-    /// The two cards' sides, set up as given.
     fn two_cards(second: Result<GpuSide, String>, editing: Result<GpuSide, String>) -> [CardSide; 2] {
         use lcc_gpu::nn::Card;
         let side = |card, g| {

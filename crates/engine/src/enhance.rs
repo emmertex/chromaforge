@@ -247,6 +247,9 @@ impl EnhanceWork {
         )
         .map_err(|e| format!("{}: {e}", self.path))?;
         drop(bytes);
+        // an Enhance writes a DNG carrying the photo's lens corrections: a file whose opcodes were not all read is refused here,
+        // before the minutes the enhancement takes, not at the write
+        frame.require_opcodes_read().map_err(|e| format!("{}: {e}", self.path))?;
         if cancelled() {
             return Err("cancelled".into());
         }
@@ -267,8 +270,9 @@ impl EnhanceWork {
             frame.baseline_exposure,
             lcc_merge::DngSamples::Half,
             &frame.lens,
+            frame.unread_opcodes,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{}: {e}", self.path))?;
         Ok(Enhanced { id: self.id, path: self.path.clone(), dng, size })
     }
 }
@@ -303,6 +307,7 @@ fn render_linear(
         frame.baseline_exposure,
         lcc_merge::DngSamples::Half,
         &frame.lens,
+        frame.unread_opcodes,
     )
     .map_err(|e| e.to_string())?;
     let (src, info) = crate::files::load_bytes(&dng, edge)?;

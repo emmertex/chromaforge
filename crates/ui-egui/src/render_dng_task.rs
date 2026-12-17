@@ -1,13 +1,3 @@
-//! Photo ▸ Render to DNG in the background: the renders are set up on the UI thread
-//! ([`lcc_engine::render_dng::prepare`]), rendered and written on a worker
-//! ([`lcc_engine::render_dng::RenderDngJob::run`]) while the window keeps drawing, and the
-//! DNGs are added to the library, stacked on their originals, back on the UI thread when the
-//! worker is done ([`lcc_engine::render_dng::finish`]). Its row in the activity stack shows
-//! the count and ✕ (cancel between photos).
-//!
-//! Needs [`crate::Services::write_shared`]; without it (web, headless scripts) the engine command
-//! runs synchronously.
-
 use crate::json_ext::JsonExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,8 +17,6 @@ pub struct RenderDngTask {
     library_generation: u64,
 }
 
-/// Start Render to DNG for `p` on a worker → `{background: true, total}`; `None` when this app
-/// can't write from a worker (the engine command then runs as usual).
 pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     let write = app.services.write_shared.clone()?;
     if app.render_dng.is_some() {
@@ -53,7 +41,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
                 !c.load(Ordering::Relaxed)
             })
         };
-        // a panicking render reports as cancelled with nothing made instead of leaving the row up
+
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| (Vec::new(), true));
         let _ = tx.send(r);
     };
@@ -67,7 +55,6 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     Some(Ok(json!({"background": true, "total": total})))
 }
 
-/// Per frame: keep the activity row up to date; when the worker is done, add the DNGs and report.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let Some(task) = &app.render_dng else { return };
     match task.rx.try_recv() {

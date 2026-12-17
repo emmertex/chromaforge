@@ -200,47 +200,6 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// The XMP sidecars beside `src`, both naming conventions (`IMG_1.xmp`, `IMG_1.CR3.xmp`; the
-/// `.xmp` extension in any case): (path, named after the stem).
-pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
-    let Some(dir) = src.parent() else { return Vec::new() };
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    sidecars_among(src, xmp_files(rd))
-}
-
-/// The XMP files of a folder listing (files only).
-pub(crate) fn xmp_files(rd: fs::ReadDir) -> Vec<PathBuf> {
-    rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) && p.is_file()).collect()
-}
-
-/// [`sidecars_of`] among `xmp` (the XMP files of `src`'s folder, [`xmp_files`]).
-pub(crate) fn sidecars_among(src: &Path, xmp: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, bool)> {
-    let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else { return Vec::new() };
-    let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut out: Vec<(PathBuf, bool)> = xmp
-        .into_iter()
-        .filter_map(|path| {
-            let n = path.file_name()?.to_string_lossy().to_string();
-            let (base, ext) = n.rsplit_once('.')?;
-            if !ext.eq_ignore_ascii_case("xmp") {
-                return None;
-            }
-            // `IMG_1.cr3.xmp` names `IMG_1.CR3` too: some apps lower-case the photo's extension
-            let full = base == name
-                || base.rsplit_once('.').is_some_and(|(s, x)| s == stem && name.rsplit_once('.').is_some_and(|(_, y)| x.eq_ignore_ascii_case(y)));
-            if full {
-                Some((path, false))
-            } else if base == stem {
-                Some((path, true))
-            } else {
-                None
-            }
-        })
-        .collect();
-    out.sort();
-    out
-}
-
 /// Put `src` into `dir` as `name` (-1, -2… when taken) with its sidecars, leaving the source
 /// untouched. On failure nothing is left at the destination.
 pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String> {
@@ -265,7 +224,9 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
     let Some(dst) = dst else { return Err(format!("move {}: no free name in {}", src.display(), dir.display())) };
     let mut placed = Placed { src: src.to_path_buf(), dst, sidecars: Vec::new(), companions: Vec::new() };
     on(Side::Source);
-    let sidecars = sidecars_of(src);
+    // the photo's own sidecars, and the stem one only when it is this file's (a raw's, not its JPEG's: a `{seq}`
+    // rename must not give both a copy of one packet), by the rule of `sidecar_owner`
+    let sidecars = crate::sidecar_owner::sidecars_beside(src, false);
     on(Side::Dest);
     for (sc, stem_named) in sidecars {
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
@@ -382,11 +343,23 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }
-        if sc.stem
-            && let Some(other) = sibling_photo(&sc.src)
-        {
-            kept.push((path, format!("also the sidecar of {other}: kept beside it")));
-            continue;
+        if sc.stem {
+            let user = sc.src.parent().and_then(crate::sidecar_owner::list).map(|names| {
+                let name = sc.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                crate::sidecar_owner::stem_user(&name, &names, &[]).map(str::to_string)
+            });
+            match user {
+                Some(Some(other)) => {
+                    kept.push((path, format!("also the sidecar of {other}: kept beside it")));
+                    continue;
+                }
+                // a folder that can't be listed: the sidecar may be another photo's, so it stays
+                None => {
+                    kept.push((path, "its folder can't be listed, so it may be another photo's: kept".into()));
+                    continue;
+                }
+                Some(None) => {}
+            }
         }
         if let Err(e) = fs::remove_file(&sc.src) {
             kept.push((path, format!("could not remove the sidecar ({e})")));
@@ -407,14 +380,22 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     Ok(kept)
 }
 
-/// A photo (by extension) still beside a stem-named sidecar, sharing its stem.
+/// After every photo of an import finished: a stem sidecar its owner left on the card because another photo sharing its
+/// stem was still there (`IMG_1.xmp` while `IMG_1.JPG` waited its turn) goes once none is left, when its copy at the
+/// destination is still the same. Whether it went.
+pub(crate) fn finish_left_stem(sc: &PlacedSidecar) -> bool {
+    if !sc.stem || !sc.src.is_file() || sibling_photo(&sc.src).is_some() || !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        return false;
+    }
+    fs::remove_file(&sc.src).is_ok()
+}
+
+/// A photo (by extension) still beside a stem-named sidecar, sharing its stem (compared without case). A folder that
+/// can't be listed answers with the sidecar's own name: it may be another photo's, so it stays.
 pub(crate) fn sibling_photo(sidecar: &Path) -> Option<String> {
-    let dir = sidecar.parent()?;
-    let stem = sidecar.file_stem()?.to_string_lossy().to_string();
-    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find_map(|f| {
-        let ok = f.file_stem().is_some_and(|s| s.to_string_lossy() == stem) && crate::import::is_supported(&f);
-        ok.then(|| f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
-    })
+    let name = sidecar.file_name()?.to_string_lossy().into_owned();
+    let Some(names) = sidecar.parent().and_then(crate::sidecar_owner::list) else { return Some(name) };
+    crate::sidecar_owner::stem_user(&name, &names, &[]).map(str::to_string)
 }
 
 /// Flush folder `dir`'s entries (the names in it) to disk. A file's own sync doesn't cover the folder entry that names

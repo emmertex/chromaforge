@@ -227,7 +227,6 @@ pub struct GivenLens {
     pub maker: Option<String>,
     /// The lens model: one of a profile's names ([`LensDb`]'s `models`), as `lens.db.list` reports them.
     pub model: String,
-    /// Focal length, mm; the file's when `None`.
     pub focal: Option<f64>,
     /// F-number; the file's when `None`.
     pub aperture: Option<f64>,
@@ -516,7 +515,6 @@ pub fn resolve(file: Option<EmbeddedLens>, database: impl FnOnce() -> Option<(Em
 #[serde(rename_all = "camelCase")]
 pub struct ListedLens {
     pub maker: String,
-    /// The name to pass back as [`GivenLens::model`].
     pub model: String,
     /// Every name the lens goes by.
     pub models: Vec<String>,

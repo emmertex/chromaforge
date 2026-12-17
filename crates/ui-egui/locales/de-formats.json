@@ -372,5 +372,7 @@
   "Both charts are set to {light}; set the second to {other}.": "Beide Karten stehen auf {light}; stellen Sie die zweite auf {other}.",
   "Used by {n} photos; they will update.": "Von {n} Fotos verwendet; sie werden aktualisiert.",
   "These charts come from two different camera bodies ({x}, {y})": "Diese Karten stammen von zwei verschiedenen Kameragehäusen ({x}, {y})",
-  "Finding “{text}”…": "Suche „{text}“…"
+  "Finding “{text}”…": "Suche „{text}“…",
+  "Detected NVIDIA adapter: {name} · {platform}": "Erkannter NVIDIA-Adapter: {name} · {platform}",
+  "No NVIDIA adapter detected · {platform}": "Kein NVIDIA-Adapter erkannt · {platform}"
 }

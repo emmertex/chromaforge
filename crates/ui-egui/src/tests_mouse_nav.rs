@@ -1,5 +1,3 @@
-//! Headless tests of the mouse's Back and Forward buttons (issue #3303).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -11,7 +9,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// Press and release one mouse button over the photo, with real egui pointer events.
 fn press(h: &mut Headless, button: egui::PointerButton) {
     let pos = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
     h.app.synthetic.push(egui::Event::PointerMoved(pos));
@@ -20,12 +17,6 @@ fn press(h: &mut Headless, button: egui::PointerButton) {
     h.settle(SETTLE);
 }
 
-/// Forward (Extra2) shows the next photo and Back (Extra1) the previous one, as → and ← do; a
-/// dialog keeps them, as it keeps the keys.
-/// Each press steps once, in the order pressed, also when several arrive in one frame's input
-/// (a fast double press, or a frame that took long): two Forward presses show the photo two
-/// on, and on the last photo Forward (which stays there) then Back shows the one before it
-/// (issue #3303).
 #[test]
 fn back_and_forward_step_once_per_press_in_order_even_within_one_frame() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -38,14 +29,13 @@ fn back_and_forward_step_once_per_press_in_order_even_within_one_frame() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!((h.app.ui.view, h.app.session.active()), (ViewMode::Detail, Some(first)));
-    // one press at a time: Forward shows the next photo, Back the previous one
+
     press(&mut h, egui::PointerButton::Extra2);
     assert_eq!(h.app.session.active(), Some(second), "Forward shows the next photo");
     press(&mut h, egui::PointerButton::Extra1);
     assert_eq!(h.app.session.active(), Some(first), "Back shows the previous one");
     let pos = h.app.canvas_rect.map_or(egui::pos2(600.0, 400.0), |r| r.center());
-    // the host's input for one frame, as a real host hands it over (`synthetic` would spread the
-    // presses over several frames)
+
     let one_frame = |h: &mut Headless, buttons: &[egui::PointerButton]| {
         h.events.push(egui::Event::PointerMoved(pos));
         for button in buttons {
@@ -66,20 +56,16 @@ fn back_and_forward_step_once_per_press_in_order_even_within_one_frame() {
     assert_eq!(h.app.session.active(), Some(last), "Forward on the last photo stays there");
     one_frame(&mut h, &[egui::PointerButton::Extra2, egui::PointerButton::Extra1]);
     assert_eq!(h.app.session.active(), Some(before_last), "Forward, then Back");
-    // an open dialog keeps the buttons, as it keeps the keys
+
     h.app.ui.dialog = Some(Dialog::About);
     press(&mut h, egui::PointerButton::Extra2);
     assert_eq!(h.app.session.active(), Some(before_last), "a dialog keeps the buttons");
 }
 
-/// The develop settings of photo `id`.
 fn develop(h: &Headless, id: lcc_catalog::PhotoId) -> lcc_develop::DevelopSettings {
     (*h.app.session.develop_of(id).unwrap_or_default()).clone()
 }
 
-/// Forward pressed over an Edit slider shows the next photo and moves no slider. egui never sees
-/// the button: the slider can't take a press that wobbles a little before the release as a drag
-/// to the pointer, on the photo navigation switches to (issue #3303).
 #[test]
 fn forward_over_a_slider_changes_no_develop_setting() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -92,7 +78,7 @@ fn forward_over_a_slider_changes_no_develop_setting() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let track = h.app.widgets.iter().rev().find(|(w, _)| w == "slider:light.exposure").map(|(_, r)| *r).expect("the Exposure slider is on screen");
-    // well right of the slider's middle (0 EV): a drag the slider took would set about +3 EV
+
     let at = egui::pos2(track.left() + track.width() * 0.8, track.center().y);
     let (before_first, before_second) = (develop(&h, first), develop(&h, second));
     for (button, shown) in [(egui::PointerButton::Extra2, second), (egui::PointerButton::Extra1, first)] {

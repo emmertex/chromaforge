@@ -29,7 +29,6 @@ const NOT_SHOWN: &[(&str, &str)] = &[
     ),
     // The one known dead slider: stored, imported from XMP and shown, but no stage reads it (review PIPE2-134 / PIPE2-155).
     // Do not add to this line: either give it a reader or take the control away (docs/gaps.md, gap 44).
-    ("detail.nrContrast", "DEAD: no stage reads Noise Reduction Contrast; implement or remove (see docs/gaps.md)"),
 ];
 
 /// A scene with colour, tone, edges and sensor-like noise, so that every kind of stage has something to act on.
@@ -259,23 +258,5 @@ fn every_develop_control_changes_the_render_or_is_listed_with_why() {
     // an entry that names no control is stale (a renamed or removed control); the family prefixes name at least one
     for (entry, _) in NOT_SHOWN {
         assert!(CONTROLS.iter().any(|c| entry_matches(entry, c.id)), "NOT_SHOWN lists `{entry}`, which names no control");
-    }
-}
-
-/// The one control known to be dead stays dead until someone decides: if a stage starts reading Noise Reduction Contrast
-/// this fails, and its entry (and the gap, the parity row, the manual text) must go.
-#[test]
-fn noise_reduction_contrast_is_the_known_dead_control() {
-    let spec = CONTROLS.iter().find(|c| c.id == "detail.nrContrast").expect("the control exists");
-    for context in contexts() {
-        assert!(
-            !changes_the_render(spec, &context),
-            "detail.nrContrast now changes the render: remove it from NOT_SHOWN, the gap and the parity caveat"
-        );
-    }
-    // its neighbours do read their controls (the test can see a noise reduction control at all)
-    for id in ["detail.nrLuminance", "detail.nrDetail", "detail.nrColor"] {
-        let spec = CONTROLS.iter().find(|c| c.id == id).expect("the control exists");
-        assert!(changes_the_render(spec, &context("armed", armed(false))), "{id}");
     }
 }

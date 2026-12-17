@@ -1,24 +1,3 @@
-//! The Profile Manager (LR-PROF-MANAGE, ported from OneSlips' Profile Manager): every profile in one
-//! table, drawn like the Presets Manager ([`super::manager_table`]): the user's camera profiles
-//! (`.dcp`) grouped by camera model, the user's LUT profiles by their groups, the built-in looks,
-//! and the bundled camera profiles of each camera.
-//!
-//! Per profile: Favorite (looks and LUTs), Rename (double-click the name, or the pencil; looks and
-//! LUTs: a camera profile keeps the name its file gives it), Group (looks and LUTs), Hide / Show
-//! (hidden profiles leave the profile menu, the browser and the camera profile choices but stay
-//! here) and Delete for the user's own files (asked in its row; built-ins are hidden, not
-//! deleted). The details column says what it is, how many photos of this library use it and the
-//! camera bodies it is the default of. Per group: fold, Rename (look and LUT groups), Hide / Show
-//! all, and Delete of the user's own profiles in it (asked at the group). Import Profiles… and
-//! Import Folder… sit above the list, with a search over names, groups and camera models.
-//!
-//! A photo that uses a deleted profile falls back safely: a gone LUT renders without it (its settings
-//! stay), a gone camera profile goes back to the camera's default (`profile.deleteImported`, `profile.deleteCamera`).
-//!
-//! The window opens at a size that fits the screen, never grows from its content, and keeps the
-//! size the user drags it to, as the Presets Manager's does
-//! ([`super::presets_manager::window_size`]).
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::hash::{Hash, Hasher};
@@ -33,13 +12,10 @@ use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
-/// The manager's window id (its size lives under it).
 pub const WINDOW: &str = "app-profile-manager";
-/// The list's key (its group headers' widgets, and its drag and drop).
 const KEY: &str = "profileManager";
 const COLS: Columns = Columns { info_w: 230.0 };
 
-/// What a profile is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Look,
@@ -47,11 +23,9 @@ enum Kind {
     Camera,
 }
 
-/// One profile as the manager shows it.
 #[derive(Clone, Debug)]
 struct Item {
     id: String,
-    /// The name as shown (a built-in's in the UI language) and as the engine keeps it.
     shown: String,
     name: String,
     kind: Kind,
@@ -59,37 +33,24 @@ struct Item {
     hidden: bool,
     favorite: bool,
     used: u64,
-    /// Camera bodies it is the default camera profile of.
     defaults: Vec<String>,
 }
 
-/// One group: `key` is unique in the list (`look:<group>` or `camera:<model>`), `name` the
-/// engine's group name (or the camera model).
 #[derive(Clone, Debug)]
 struct Group {
     key: String,
     name: String,
     shown: String,
     camera: bool,
-    /// Holds built-in profiles only.
     builtin: bool,
     items: Vec<Item>,
 }
 
-/// One row of the list.
 #[derive(Clone, Debug)]
 enum Row {
-    Group {
-        g: usize,
-        open: bool,
-    },
-    /// Asking before the user's profiles of group `g` are deleted (under its header).
+    Group { g: usize, open: bool },
     Confirm(usize),
-    Item {
-        g: usize,
-        i: usize,
-        n: usize,
-    },
+    Item { g: usize, i: usize, n: usize },
 }
 
 #[derive(Default)]
@@ -98,7 +59,6 @@ struct Built {
     removed: usize,
 }
 
-/// The command that deletes one of the user's own profiles (built-ins are never offered one).
 fn delete_action(i: &Item) -> (&'static str, Value) {
     match i.kind {
         Kind::Camera => ("profile.deleteCamera", json!({"id": i.id})),
@@ -110,8 +70,6 @@ fn fold_key(key: &str) -> String {
     format!("profileManager:{key}")
 }
 
-/// What the profile list is built from: changes whenever a profile, its marks or a photo's
-/// settings change.
 fn source_key(app: &LccApp) -> u64 {
     let s = &app.session;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -133,8 +91,6 @@ fn source_key(app: &LccApp) -> u64 {
     h.finish()
 }
 
-/// The groups from `profiles.manager`: the user's camera profiles first (by camera model), then
-/// the user's LUT groups, the built-in looks, and the bundled camera profiles of each camera.
 fn build(m: &Value) -> Built {
     let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let mut looks: Vec<Group> = Vec::new();
@@ -169,7 +125,6 @@ fn build(m: &Value) -> Built {
             }
         }
     }
-    // the groups in the user's order, empty ones too (a place to move profiles to)
     let order: Vec<String> = m["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     for g in &order {
         if !looks.iter().any(|x| x.name == *g) {
@@ -208,11 +163,9 @@ fn build(m: &Value) -> Built {
             }
         }
     }
-    // the user's own profiles first in each camera group
     for g in &mut cameras {
         g.items.sort_by_key(|i| i.builtin);
     }
-    // the user's own groups first, built-in ones after (a stable sort keeps each part's order)
     let mut groups: Vec<Group> = Vec::new();
     groups.extend(cameras.iter().filter(|g| !g.builtin).cloned());
     groups.extend(looks.iter().filter(|g| !g.builtin).cloned());
@@ -221,10 +174,6 @@ fn build(m: &Value) -> Built {
     Built { groups, removed: m["removed"].as_array().map_or(0, Vec::len) }
 }
 
-/// `profiles.manager`'s answer `m` with what the table shows besides: how many photos of this
-/// library use each look, and every camera profile as `cameras` (the imported ones `m["camera"]`
-/// lists, then the bundled calibrated looks), each with its photo count, whether it is hidden and
-/// the bodies it starts.
 fn with_counts_and_cameras(app: &LccApp, m: &mut Value) {
     let s = &app.session;
     let mut looks: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
@@ -263,7 +212,6 @@ fn with_counts_and_cameras(app: &LccApp, m: &mut Value) {
     }
 }
 
-/// The groups, rebuilt only when what they are built from changed.
 fn groups(ui: &egui::Ui, app: &mut LccApp) -> Arc<Built> {
     let key = source_key(app);
     let id = egui::Id::new("profileManagerGroups");
@@ -285,8 +233,6 @@ fn groups(ui: &egui::Ui, app: &mut LccApp) -> Arc<Built> {
     built
 }
 
-/// The list's rows for `needle` (lowercase): a search opens what it finds; `confirm`: the group
-/// asking before a delete.
 fn rows(app: &LccApp, built: &Built, needle: &str, confirm: Option<&str>) -> Vec<Row> {
     let mut out = Vec::new();
     for (gi, g) in built.groups.iter().enumerate() {
@@ -305,7 +251,6 @@ fn rows(app: &LccApp, built: &Built, needle: &str, confirm: Option<&str>) -> Vec
         if hits.is_empty() && !needle.is_empty() {
             continue;
         }
-        // the user's own groups start open, the bundled camera profiles folded
         let default_open = !(g.camera && g.builtin);
         let open = !needle.is_empty() || app.ui.group_is_open(&fold_key(&g.key), default_open);
         out.push(Row::Group { g: gi, open });
@@ -319,14 +264,10 @@ fn rows(app: &LccApp, built: &Built, needle: &str, confirm: Option<&str>) -> Vec
     out
 }
 
-/// The rows drawn last frame (for the tests: only those in view are laid out).
 pub fn drawn_rows(ctx: &egui::Context) -> Option<(usize, usize)> {
     ctx.data(|d| d.get_temp::<(usize, usize)>(egui::Id::new("profileManagerDrawn")))
 }
 
-/// The dialog's body. `query`: the search; `confirm`: the row whose Delete waits for a yes
-/// (`profile:<id>`, `group:<key>`); `rename`: the row renamed in place and its text
-/// (`profile:<id>`, `group:<key>`).
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &mut Option<String>, rename: &mut Option<(String, String)>) {
     let t = Tokens::get(ui.ctx());
     let mut actions: Vec<(&'static str, Value)> = Vec::new();
@@ -355,8 +296,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
     let confirm_group = confirm.as_deref().and_then(|c| c.strip_prefix("group:")).map(str::to_string);
     let list = rows(app, &built, &needle, confirm_group.as_deref());
     let look_groups: Vec<String> = built.groups.iter().filter(|g| !g.camera).map(|g| g.name.clone()).collect();
-    // the rest of the window, less the footer below (measured last frame); with room to spare, so
-    // the body never makes the window grow
     let footer = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(WINDOW).with("dialog-footer"))).unwrap_or(48.0).clamp(0.0, 200.0);
     let spacing = ui.spacing().item_spacing.y;
     let height = (ui.max_rect().bottom() - ui.cursor().top() - footer - 2.0 * spacing - 12.0).max(120.0);
@@ -412,7 +351,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
     }
 }
 
-/// Import Profiles…, Import Folder… and, after built-in looks were removed, Restore Built-in Looks.
 fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, built: &Built, actions: &mut Vec<(&'static str, Value)>) {
     ui.horizontal_wrapped(|ui| {
         let b = ui
@@ -439,7 +377,6 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, built: &Built, actions: &mut Vec
     });
 }
 
-/// A group's header row.
 #[allow(clippy::too_many_arguments)]
 fn group_row(
     app: &mut LccApp,
@@ -468,7 +405,6 @@ fn group_row(
     let act = table::group_header(ui, t, &COLS, &head, &mut renaming);
     if renaming != was {
         *rename = renaming.map(|(k, text)| {
-            // a rename just started edits the group's name (the table offers the key's last part)
             let text = if was.is_none() && k == g.key { g.name.clone() } else { text };
             (format!("group:{k}"), text)
         });
@@ -492,8 +428,6 @@ fn group_row(
     }
 }
 
-/// Asking before the user's own profiles of group `g` are deleted, in a box under its header.
-/// `Some(true)`: delete them; `Some(false)`: cancelled.
 fn confirm_group_delete(ui: &mut egui::Ui, t: &Tokens, g: &Group) -> Option<bool> {
     let own = g.items.iter().filter(|i| !i.builtin).count();
     let used: u64 = g.items.iter().filter(|i| !i.builtin).map(|i| i.used).sum();
@@ -530,7 +464,6 @@ fn confirm_group_delete(ui: &mut egui::Ui, t: &Tokens, g: &Group) -> Option<bool
     out
 }
 
-/// One profile's row: favourite, name, details, then Rename, Group, Hide and Delete in their columns.
 #[allow(clippy::too_many_arguments)]
 fn item_row(
     ui: &mut egui::Ui,
@@ -546,7 +479,6 @@ fn item_row(
     let id = p.id.clone();
     let row_key = format!("profile:{id}");
     let sz = egui::vec2(24.0, 24.0);
-    // asking before a delete takes the row
     if confirm.as_deref() == Some(row_key.as_str()) {
         let question = if p.used > 0 {
             tr_format!("Delete “{name}” and its file? {n} photos use it; they fall back safely.", name = p.shown, n = p.used)
@@ -571,7 +503,6 @@ fn item_row(
     if renamable && resp.drag_started() && !renaming {
         table::drag_start(ui.ctx(), KEY, Dragged::Items(vec![id.clone()]));
     }
-    // dropped on a profile of another look group: into that group
     if !g.camera
         && let Some((Dragged::Items(ids), true)) = table::drop_target(ui, t, KEY, rect)
         && !ids.contains(&id)
@@ -702,7 +633,6 @@ mod tests {
         let own = &b.groups[0].items[0];
         assert!(!own.builtin && own.used == 3 && own.defaults == ["Cam B|71"]);
         assert!(b.groups[2].builtin && b.groups[3].builtin && !b.groups[1].builtin);
-        // nonsense reads as nothing, never a panic
         assert!(build(&json!({"profiles": [{"id": 4}], "cameras": "x"})).groups.is_empty());
         assert!(build(&Value::Null).groups.is_empty());
     }

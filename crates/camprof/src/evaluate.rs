@@ -1,14 +1,7 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/evaluate.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Profile evaluation: how closely a profile reproduces measured colours.
-//!
-//! Evaluation is always relative to a measurement target. For every patch the
-//! module compares the reference colour with the colour the profile predicts,
-//! and reports the overall CIEDE2000 difference plus its decomposition into a
-//! lightness, a chroma and a hue component. Summary statistics (mean, median,
-//! 90th percentile, worst) are what tell you whether an error is a systematic
-//! shift or a few bad patches.
+//! Profile accuracy evaluation against a `PatchSet` (CIEDE2000 overall/L/C/H + summary stats).
 
 use crate::color::{ciede2000, ciède2000_components, describe_color, xyz_to_srgb_u24};
 use crate::linalg::{Mat3, Vec3};
@@ -17,21 +10,15 @@ use crate::profile::Profile;
 use crate::target::PatchSet;
 use core::fmt;
 
-/// Which rendering path was evaluated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookupType {
-    /// The linear colour matrix only.
     Matrix,
-    /// The engine's own chromaticity correction table.
     NativeLut,
-    /// A DNG HueSatMap.
     DcpHueSatMap,
-    /// An ICC CLUT.
     IccLut,
 }
 
 impl LookupType {
-    /// Human readable name, as used in report headings.
     pub fn label(self) -> &'static str {
         match self {
             Self::Matrix => "Matrix",
@@ -41,7 +28,6 @@ impl LookupType {
         }
     }
 
-    /// Padding that aligns the summary lines under the label.
     pub fn pad(self) -> &'static str {
         match self {
             Self::Matrix => "      ",
@@ -52,74 +38,56 @@ impl LookupType {
     }
 }
 
-/// Per-patch result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatchError {
-    /// Index of the patch in the evaluated target.
     pub index: usize,
-    /// The colour the profile predicted.
     pub predicted_xyz: Vec3,
-    /// `[overall, lightness, chroma, hue]` differences, rounded to 0.001.
+    /// `[overall, L, C, H]` CIEDE2000, rounded to 0.001.
     pub errors: [f64; 4],
 }
 
-/// Aggregate statistics for one error dimension.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ErrorStats {
-    /// Arithmetic mean of the absolute differences.
     pub mean: f64,
-    /// Median absolute difference.
     pub median: f64,
-    /// 90th percentile absolute difference.
     pub p90: f64,
-    /// Largest absolute difference.
     pub max: f64,
-    /// Indices of the worst patches, worst first.
+    /// Up to 5 worst patch indices, worst first.
     pub worst: Vec<usize>,
-    /// Indices of the best patches, best first.
+    /// Up to 5 best patch indices, best first.
     pub best: Vec<usize>,
 }
 
-/// The result of an evaluation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evaluation {
-    /// Rendering path that was evaluated.
     pub lookup_type: LookupType,
-    /// Reference white point used for the differences.
     pub white_point: Vec3,
-    /// One entry per patch.
     pub patches: Vec<PatchError>,
-    /// Statistics for `[overall, lightness, chroma, hue]`.
+    /// `[overall, L, C, H]`.
     pub stats: [ErrorStats; 4],
 }
 
-/// Names of the four error dimensions, for reports.
 pub const ERROR_DIMENSIONS: [&str; 4] = ["Overall DE", "Lightness DE", "Chroma DE", "Hue DE"];
 
 impl Evaluation {
-    /// Number of patches evaluated.
     pub fn patch_count(&self) -> usize {
         self.patches.len()
     }
 
-    /// Mean overall difference.
     pub fn mean_de(&self) -> f64 {
         self.stats[0].mean
     }
 
-    /// Largest overall difference.
     pub fn max_de(&self) -> f64 {
         self.stats[0].max
     }
 
-    /// The patch with the largest overall difference.
     pub fn worst_patch(&self) -> Option<&PatchError> {
         self.stats[0].worst.first().and_then(|i| {
             self.patches.iter().find(|p| p.index == *i && p.errors[0].abs() > 0.0).or_else(|| self.patches.iter().find(|p| p.index == *i))
         })
     }
 
-    /// One line summary.
     pub fn summary(&self) -> String {
         format!(
             "{}: mean DE {:.2}, median {:.2}, p90 {:.2}, max {:.2}",
@@ -131,7 +99,6 @@ impl Evaluation {
         )
     }
 
-    /// Render a full text report.
     pub fn report(&self, ps: &PatchSet, per_patch: bool) -> String {
         let mut out = String::new();
         let name = self.lookup_type.label();
@@ -209,10 +176,7 @@ impl core::ops::Index<usize> for ErrorStats {
     }
 }
 
-/// Evaluate a set of predictions against a target.
-///
-/// `predict` receives the camera signal of a patch and returns the colour the
-/// profile claims it produces.
+/// Evaluates `predict(patch_idx, cam_rgb) -> xyz` against `ps.patches` under `white_point`.
 pub fn evaluate_with<F>(ps: &PatchSet, white_point: Vec3, lookup_type: LookupType, mut predict: F) -> Evaluation
 where
     F: FnMut(usize, Vec3) -> Vec3,
@@ -223,10 +187,9 @@ where
         let (overall, lightness, chroma, hue) = ciède2000_components(p.xyz, predicted, white_point);
         let mut errors = [overall, lightness, chroma, hue];
         for e in &mut errors {
-            // Rounded to a thousandth, which is the precision reports quote.
             *e = (*e * 1000.0).round() / 1000.0;
             if *e == 0.0 {
-                *e = 0.0; // normalise -0.0
+                *e = 0.0;
             }
         }
         patches.push(PatchError { index: i, predicted_xyz: predicted, errors });
@@ -235,18 +198,12 @@ where
     Evaluation { lookup_type, white_point, patches, stats }
 }
 
-/// The transform from the profile connection space (D50) to the illuminant a
-/// target's reference colours are stated under.
-///
-/// A profile renders into D50, while a target's reference colours are XYZ
-/// under the light it was measured in; comparing the two directly would count
-/// the illuminant difference as error.
+/// Bradford-adapts profile PCS (D50) to target's `illuminant_white_point`.
 fn pcs_to_target(prof: &Profile) -> Mat3 {
     crate::color::bradford_map_white(crate::color::D50, prof.illuminant_white_point)
 }
 
-/// Evaluate a fitted profile against a target whose reference colours are
-/// under the profile's calibration illuminant.
+/// Evaluates full profile (LUT if present, else matrix) adapted to `prof.illuminant_white_point`.
 pub fn evaluate_profile(prof: &Profile, ps: &PatchSet) -> Evaluation {
     let lookup_type = if prof.lut.is_some() { LookupType::NativeLut } else { LookupType::Matrix };
     let wp = prof.illuminant_white_point;
@@ -254,20 +211,16 @@ pub fn evaluate_profile(prof: &Profile, ps: &PatchSet) -> Evaluation {
     evaluate_with(ps, wp, lookup_type, |_, cam| to_target * prof.render(cam))
 }
 
-/// Evaluate the profile's colour matrix path only, ignoring the correction
-/// table.
 pub fn evaluate_matrix_only(prof: &Profile, ps: &PatchSet) -> Evaluation {
     let wp = prof.illuminant_white_point;
     let to_target = pcs_to_target(prof);
     evaluate_with(ps, wp, LookupType::Matrix, |_, cam| to_target * prof.render_matrix_only(cam))
 }
 
-/// Evaluate a bare correction table applied on top of a matrix.
 pub fn evaluate_table(cam2xyz: Mat3, table: &ChromaTable, ps: &PatchSet, wp: Vec3) -> Evaluation {
     evaluate_with(ps, wp, LookupType::NativeLut, |_, cam| table.correct_xyz(cam2xyz * cam))
 }
 
-/// Compute the summary statistics of a set of patch errors.
 fn compute_stats(patches: &[PatchError]) -> [ErrorStats; 4] {
     let mut stats: [ErrorStats; 4] = Default::default();
     if patches.is_empty() {
@@ -288,52 +241,33 @@ fn compute_stats(patches: &[PatchError]) -> [ErrorStats; 4] {
     stats
 }
 
-/// Colour difference of a single patch rendered through the profile, with the
-/// reference given under the profile's calibration illuminant.
+/// Single-patch CIEDE2000 under `prof.illuminant_white_point`.
 pub fn patch_de(prof: &Profile, reference: Vec3, cam: Vec3) -> f64 {
     ciede2000(reference, pcs_to_target(prof) * prof.render(cam), prof.illuminant_white_point)
 }
 
-/// True when the evaluation is within a typical acceptance threshold.
-///
-/// A mean under 2 DE and a maximum under 6 DE is the bar most camera
-/// profiling workflows use for a profile that behaves well in practice.
 pub fn is_acceptable(evaluation: &Evaluation) -> bool {
     evaluation.mean_de() < 2.0 && evaluation.max_de() < 6.0
 }
 
-/// One row of a per-patch report, ready for display.
-///
-/// A user interface wants the camera signal, the reference colour and the
-/// predicted colour side by side, with the error decomposition alongside it.
-/// This gathers all of it, so a front end does not have to reach into the
-/// profile and the evaluation separately and keep the two in step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatchRow {
-    /// Patch identifier, or its index when the measurement had no name.
+    /// Patch ID, or 1-based index string if empty.
     pub id: String,
-    /// Camera signal the patch was measured at.
     pub camera: Vec3,
-    /// Reference colour from the measurement.
     pub reference: Vec3,
-    /// Colour the profile predicts for `camera`.
     pub predicted: Vec3,
-    /// `[overall, lightness, chroma, hue]` differences.
+    /// `[overall, L, C, H]` CIEDE2000, rounded to 0.001.
     pub errors: [f64; 4],
-    /// `#RRGGBB` of the reference colour.
+    /// `#RRGGBB` sRGB.
     pub reference_hex: String,
-    /// `#RRGGBB` of the predicted colour.
+    /// `#RRGGBB` sRGB.
     pub predicted_hex: String,
 }
 
 impl Profile {
-    /// Per-patch rows describing how this profile renders its own target.
-    ///
-    /// Empty when the profile was loaded from a file rather than fitted, since a
-    /// stored profile carries no target to compare against.
+    /// Per-patch errors in D50 PCS for the fitted target (empty if loaded from file).
     pub fn patch_rows(&self) -> Vec<PatchRow> {
-        // The fitted target is stored in the connection space, as is what the
-        // profile renders.
         let wp = crate::color::D50;
         self.camera_rgb
             .iter()
@@ -342,7 +276,6 @@ impl Profile {
             .map(|(i, (cam, reference))| {
                 let predicted = self.render(*cam);
                 let (overall, lightness, chroma, hue) = ciède2000_components(*reference, predicted, wp);
-                // Reported to a thousandth, with negative zero normalised away.
                 let round = |v: f64| {
                     let r = (v * 1000.0).round() / 1000.0;
                     if r == 0.0 { 0.0 } else { r }
@@ -360,10 +293,7 @@ impl Profile {
             .collect()
     }
 }
-/// Group an evaluation by patch class, returning one evaluation per class.
-///
-/// Patches that were never classified are reported together under the
-/// `"unclassified"` name, so every patch appears in exactly one group.
+/// Evaluates per `class_names` group; unclassified patches grouped under `"unclassified"`.
 pub fn by_class(prof: &Profile, ps: &PatchSet) -> Vec<(String, Evaluation)> {
     let lookup = if prof.lut.is_some() { LookupType::NativeLut } else { LookupType::Matrix };
     let wp = prof.illuminant_white_point;
@@ -423,8 +353,6 @@ mod tests {
     fn fitted(count: usize) -> (Profile, PatchSet) {
         let ps = target(count);
         let (prof, _) = profile::fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
-        // The fit normalises its working copy, so evaluate against the target
-        // scaled the same way.
         (prof, ps)
     }
 
@@ -439,7 +367,6 @@ mod tests {
     #[test]
     fn statistics_are_ordered_correctly() {
         let ps = target(20);
-        // Add a growing error so the ordering is known.
         let eval = evaluate_with(&ps, crate::color::D50, LookupType::Matrix, |i, _| {
             let lab = crate::color::xyz_to_lab(ps.patches[i].xyz, crate::color::D50);
             crate::color::lab_to_xyz(lab + Vec3::new(i as f64 * 0.3, 0.0, 0.0), crate::color::D50)
@@ -471,18 +398,11 @@ mod tests {
     fn evaluation_of_a_fitted_profile_is_accurate() {
         let (prof, ps) = fitted(40);
         let eval = evaluate_profile(&prof, &ps);
-        // A profile is defined in the units of the measurement it was fitted
-        // from, so it must reproduce that measurement directly.
         assert!(eval.mean_de() < 3.0, "{}", eval.mean_de());
         assert!(eval.max_de() < 12.0, "{}", eval.max_de());
-        // Converting the target to another unit system must not change the
-        // profile's accuracy, so both evaluations agree after the conversion.
-        // (The residual difference is the lightness term, which does depend on
-        // the absolute level.)
         let scaled = crate::target::normalized(&ps, Some(crate::target::find_neutral_patch(&ps, crate::color::D50).index));
         let eval_scaled = evaluate_profile(&prof, &scaled);
         assert!((eval.mean_de() - eval_scaled.mean_de()).abs() < 1.0, "{} vs {}", eval.mean_de(), eval_scaled.mean_de());
-        // the matrix alone is no better than the matrix with its table
         let matrix_only = evaluate_matrix_only(&prof, &ps);
         assert!(matrix_only.mean_de() >= eval.mean_de() - 1.0e-9, "matrix only {} vs {}", matrix_only.mean_de(), eval.mean_de());
     }
@@ -508,8 +428,6 @@ mod tests {
             assert!(!name.is_empty());
             assert!(eval.patch_count() > 0);
         }
-        // The fixture classifies exactly one patch as "white"; everything else
-        // is unclassified, and every patch must be covered exactly once.
         let total: usize = groups.iter().map(|(_, e)| e.patch_count()).sum();
         let names: Vec<&str> = groups.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(total, ps.len(), "{names:?}");

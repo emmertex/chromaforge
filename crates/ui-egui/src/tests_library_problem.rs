@@ -1,7 +1,3 @@
-//! Issue #100: a library that can't be opened at launch is never replaced by a silent in-memory
-//! demo session. The window says why and offers Try Again / Choose Another Library… / Continue
-//! Without Saving / Quit; a temporary session shows a banner and never writes to the library.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -27,7 +23,6 @@ fn unopenable_library_asks_instead_of_running_a_demo() {
     let photo = dir.join("a.png");
     std::fs::write(&photo, png).unwrap();
 
-    // another program has the library open: the launch fails like the desktop host's would
     let held = lcc_catalog::LibraryLock::acquire(&lib, "another program").unwrap();
     let mut session = lcc_engine::Session::new().with_fs();
     let err = session.open_library(&lib, true).unwrap_err().to_string();
@@ -60,14 +55,11 @@ fn unopenable_library_asks_instead_of_running_a_demo() {
     assert!(p["error"].as_str().unwrap().contains("already open in another program"), "{p}");
     assert_eq!(p["temporarySession"], false);
 
-    // still locked: Try Again keeps the window, with the error
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:libraryRetry"}), T)["ok"], true);
     h.step();
     assert!(h.app.session.library.is_none());
     assert!(has(&h, "button:libraryRetry"));
 
-    // Continue Without Saving: a banner, the command-line photo in the temporary session, and
-    // nothing written into the library folder
     let before: Vec<_> = std::fs::read_dir(&lib).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:libraryTemporary"}), T)["ok"], true);
     h.step();
@@ -75,7 +67,7 @@ fn unopenable_library_asks_instead_of_running_a_demo() {
     assert!(!has(&h, "button:libraryRetry"));
     assert!(has(&h, "indicator:temporarySession"));
     assert!(h.app.session.library.is_none());
-    // imported on the import worker (issue #374: never synchronously on the UI thread)
+
     h.step_until(T, |h| h.app.import.is_none() && h.app.session.catalog.len() == 1);
     assert_eq!(h.app.session.catalog.len(), 1, "the command-line photo is imported into the temporary session");
     if let Some(p) = lcc_brand::env_os("TEST_SHOTS") {
@@ -86,7 +78,6 @@ fn unopenable_library_asks_instead_of_running_a_demo() {
     let after: Vec<_> = std::fs::read_dir(&lib).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(before, after, "the temporary session never writes to the library");
 
-    // the other program quits; Open Library… → Try Again opens it, the banner goes away
     drop(held);
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:libraryReopen"}), T)["ok"], true);
     h.step();
@@ -102,8 +93,6 @@ fn unopenable_library_asks_instead_of_running_a_demo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A library in an older catalog format is upgraded on a worker thread with a progress window,
-/// then opened (command-line files imported after).
 #[test]
 fn old_catalog_is_upgraded_with_progress_then_opened() {
     let dir = lcc_testkit::TempDir::new("lc-ui-libupgrade");
@@ -153,8 +142,6 @@ fn old_catalog_is_upgraded_with_progress_then_opened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Files that waited for a library find an import running: they are kept and imported once it
-/// ends, instead of being dropped (upstream #3403).
 #[test]
 fn files_waiting_for_a_library_wait_for_a_running_import() {
     let dir = lcc_testkit::TempDir::new("lc-ui-waiting-import");
@@ -184,16 +171,12 @@ fn files_waiting_for_a_library_wait_for_a_running_import() {
     let _ = std::fs::remove_file(&late);
 }
 
-/// The catalog opens on a worker thread once the window is up ([`start_open`]): a small window
-/// says so while it runs (the launch open used to block the window's first frames), and is gone
-/// when the library is there; command-line files are imported into it after, as behind the
-/// upgrade window.
 #[test]
 fn catalog_opens_on_a_worker_with_a_window() {
     let dir = lcc_testkit::TempDir::new("lc-ui-libopen");
     let _ = std::fs::remove_dir_all(&dir);
     let lib = dir.join("lib");
-    // a library in the current format: the open is the plain one the worker hands back
+
     let mut made = lcc_engine::Session::new().with_fs();
     made.open_library(&lib, false).unwrap();
     drop(made);
@@ -202,9 +185,6 @@ fn catalog_opens_on_a_worker_with_a_window() {
     let photo = dir.join("a.png");
     std::fs::write(&photo, png).unwrap();
 
-    // the window while the catalog opens: a bar (sweeping, or an upgrade's phase) and no way out
-    // — it is not a choice. A task of the open's label keeps it up, as the real worker would
-    // (one whose worker stopped becomes the problem window instead)
     let mut held = LccApp::new(lcc_engine::Session::new().with_fs(), Services::default());
     held.library_problem = Some(LibraryProblem { opening: true, ..LibraryProblem::new(lib.to_string_lossy(), "") });
     let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -228,8 +208,6 @@ fn catalog_opens_on_a_worker_with_a_window() {
     release.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(h);
 
-    // the open itself: the worker prepares the library (a format upgrade on the way), then it
-    // opens; the window goes away and the waiting file is imported
     let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), Services::default());
     crate::panels::library_problem::start_open(&mut app, lib.clone(), vec![photo.to_string_lossy().to_string()], false, false);
     assert!(app.library_problem.as_ref().is_some_and(|p| p.opening));
@@ -243,15 +221,13 @@ fn catalog_opens_on_a_worker_with_a_window() {
     h.step();
     assert!(h.app.library_problem.is_none(), "{:?}", h.app.library_problem);
     assert!(!has(&h, "progress:libraryOpening"), "the window is gone");
-    // imported on the import worker once the library is open (issue #374)
+
     h.step_until(T, |h| h.app.import.is_none() && h.app.session.catalog.len() == 1);
     assert_eq!(h.app.session.catalog.len(), 1, "the command-line photo is imported into the library");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A catalog the worker can't open (another program has it) ends as the usual problem window
-/// with the error, never a stuck opening.
 #[test]
 fn an_unopenable_catalog_ends_as_the_problem_window() {
     let dir = lcc_testkit::TempDir::new("lc-ui-libopen-fail");
@@ -273,12 +249,10 @@ fn an_unopenable_catalog_ends_as_the_problem_window() {
     }
     let p = h.app.library_problem.as_ref().unwrap();
     assert!(p.error.contains("already open in another program"), "{}", p.error);
-    // (the first frame only readies the fonts; the window is drawn on the next, and its centred
-    // position settles once the wrapped error text has its height)
+
     h.settle(Duration::from_secs(5));
     assert!(has(&h, "button:libraryRetry"), "the usual problem window");
 
-    // the other program quits; Try Again opens it and the problem is over
     drop(held);
     assert!(h.click_as_user("button:libraryRetry"), "the Try Again button is on screen");
     let t0 = std::time::Instant::now();
@@ -291,8 +265,6 @@ fn an_unopenable_catalog_ends_as_the_problem_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An opening whose worker stops without an answer (it panicked) becomes the problem window,
-/// never a window without a way out.
 #[test]
 fn a_stopped_open_ends_as_the_problem_window() {
     let mut app = LccApp::new(lcc_engine::Session::new(), Services::default());
@@ -305,4 +277,41 @@ fn a_stopped_open_ends_as_the_problem_window() {
     assert!(!p.error.is_empty(), "says what happened: {}", p.error);
     assert!(has(&h, "button:libraryRetry"), "the usual problem window, with a way out");
     drop(h);
+}
+
+/// Issue #2244: the opening window's bar says what the open is doing (an update's copy only while one is made, else
+/// the catalog's bytes and then its photo records, counted) and never leaves its range.
+#[test]
+fn the_opening_bar_counts_the_read_and_names_an_update_only_while_one_runs() {
+    use crate::panels::library_problem::opening_bar;
+    use lcc_engine::catalog::progress::{MigrationKind, MigrationPhase, MigrationProgress, OpenPhase, OpenProgress};
+    let open = |phase, done, total, read_first| OpenProgress { library: "lib".into(), phase, done, total, read_first };
+    let (f, text) = opening_bar(&None, Some(&open(OpenPhase::Photos, 1500, 386_186, true)), 0.0);
+    let digits = text.replace([',', '\u{a0}'], "");
+    assert!(digits.contains("1500") && digits.contains("386186"), "the photos read are counted: {text}");
+    assert!((0.5..0.51).contains(&f), "{f}");
+    let (f, text) = opening_bar(&None, Some(&open(OpenPhase::Reading, 50, 200, true)), 0.0);
+    assert!(text.contains("25 %"), "{text}");
+    assert_eq!(f, 0.125);
+    let update = Some(MigrationProgress { library: "lib".into(), kind: MigrationKind::FormatBump, phase: MigrationPhase::Backup, done: 1, total: 2 });
+    let (_, text) = opening_bar(&update, Some(&open(OpenPhase::Photos, 1, 2, false)), 0.0);
+    assert!(!text.contains('/'), "an update's own progress goes first, not the read's count: {text}");
+    // nothing measured yet: a sweep, whatever the clock says
+    for t in [0.0, 1.3, 1e12, f64::NAN, f64::INFINITY, -5.0] {
+        let (f, _) = opening_bar(&None, None, t);
+        assert!((0.0..=1.0).contains(&f), "{t}: {f}");
+    }
+    // a store read in pieces, before its photos and after them: nothing to count, so the bar sweeps (a bar standing
+    // at 0 % or at the last photo looked stopped) and says what is read
+    let (a, text) = opening_bar(&None, Some(&open(OpenPhase::Reading, 0, 0, false)), 0.3);
+    let (b, _) = opening_bar(&None, Some(&open(OpenPhase::Reading, 0, 0, false)), 0.9);
+    assert!(a != b && !text.contains('%'), "{a} {b} {text}");
+    let (a, text) = opening_bar(&None, Some(&open(OpenPhase::Rest, 0, 0, true)), 0.3);
+    let (b, _) = opening_bar(&None, Some(&open(OpenPhase::Rest, 0, 0, true)), 0.9);
+    assert!(a != b && !text.contains('/'), "{a} {b} {text}");
+    // hostile counts
+    for (d, t) in [(u64::MAX, 1), (0, 0), (1, u64::MAX)] {
+        let (f, text) = opening_bar(&None, Some(&open(OpenPhase::Reading, d, t, true)), 0.0);
+        assert!((0.0..=1.0).contains(&f) && !text.contains("NaN"), "{d}/{t}: {f} {text}");
+    }
 }

@@ -571,7 +571,7 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     // 1. white points
     let prior = prior(&make, &model_name, train.iter().find_map(|p| p.dng.as_ref()));
     let (cm, white_points) = fit_white(&train, &prior.cm);
-    let mut model = Model { cm, fm: Some(prior.fm_target), hsm: None, raw_baseline: 0.0 };
+    let mut model = Model { cm, fm: Some(prior.fm_target), hsm: None, raw_baseline: 0.0, dng_baseline: None };
 
     // 2–3. tone and forward matrices, alternated once
     let base_pairs = pairs(&base_train, LM_SAMPLES);
@@ -595,6 +595,11 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
         model.fm = Some(fm);
         tone = fit_tone(&tone_pairs(&model, &no_look, &base_train, &base_pairs))?;
         lut = lut_for(&tone)?;
+    }
+
+    // raws alone (no converted DNG): the tone holds the camera's baseline, so a DNG's own would count it twice
+    if train.iter().all(|p| p.dng.is_none()) {
+        model.dng_baseline = Some(0.0);
     }
 
     // 4. hue/saturation map
@@ -639,7 +644,7 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
 
     // 7. evidence and gates
     let candidate = assemble(&who, &model, &looks, prior_fm, Evidence::default());
-    let before_model = Model { cm: prior.cm, fm: prior.fm, hsm: None, raw_baseline: 0.0 };
+    let before_model = Model { cm: prior.cm, fm: prior.fm, hsm: None, raw_baseline: 0.0, dng_baseline: None };
     let before_lut = pipe::Lut::build(None)?;
     let mut rows = Vec::new();
     for l in &looks {
@@ -793,6 +798,7 @@ fn assemble(who: &Who, model: &Model, looks: &[FittedLook], prior_fm: [Mat3; 2],
             forward_matrix: model.fm.unwrap_or(prior_fm),
             hue_sat_map: model.hsm.clone(),
             raw_baseline_exposure: (model.raw_baseline != 0.0).then_some(model.raw_baseline),
+            dng_baseline_exposure: model.dng_baseline,
         },
         looks: looks
             .iter()

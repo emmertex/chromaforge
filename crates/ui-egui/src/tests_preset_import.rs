@@ -1,6 +1,3 @@
-//! File ▸ Import Profiles & Presets…: `.cube` LUTs become profiles, everything else presets, and
-//! one toast says what happened to both (issue #942).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -28,8 +25,7 @@ fn temp_dir(tag: &str) -> lcc_testkit::TempDir {
 fn import(h: &mut Headless, paths: &[&std::path::Path]) -> serde_json::Value {
     let paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
     let r = h.request("engine.execute", json!({"command": "file.importPresets", "params": {"paths": paths}}), T);
-    // a few frames apply the import to the UI; a full settle could outlast the toast on a slow
-    // runner (it is shown for 1.4 s of frame time), and the tests read it
+
     for _ in 0..5 {
         h.step();
     }
@@ -40,7 +36,6 @@ fn toast(h: &Headless) -> String {
     h.app.ui.toast().cloned().map(|t| t.text).unwrap_or_default()
 }
 
-/// A 2×2×2 identity LUT.
 fn identity_cube() -> String {
     let mut s = String::from("TITLE \"Identity\"\nLUT_3D_SIZE 2\n");
     for b in 0..2 {
@@ -53,7 +48,6 @@ fn identity_cube() -> String {
     s
 }
 
-/// Importing only `.cube` files reports the profiles, not "No new presets".
 #[test]
 fn a_cube_only_import_reports_the_profiles() {
     let dir = temp_dir("ok");
@@ -68,7 +62,6 @@ fn a_cube_only_import_reports_the_profiles() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A `.cube` that can't be imported says which file and why.
 #[test]
 fn a_broken_cube_says_why() {
     let dir = temp_dir("bad");
@@ -82,7 +75,7 @@ fn a_broken_cube_says_why() {
     assert!(!t.contains("No new presets"), "{t}");
     let reason = r["result"]["profiles"]["failed"][0][1].as_str().unwrap_or_default().to_string();
     assert!(!reason.is_empty() && t.contains(&reason), "{t} / {r}");
-    // with a good one alongside, both outcomes are in the one toast
+
     let good = dir.join("Good.cube");
     std::fs::write(&good, identity_cube()).unwrap();
     import(&mut h, &[&good, &bad]);
@@ -91,8 +84,6 @@ fn a_broken_cube_says_why() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Importing presets while Develop's left column shows the Presets panel keeps them there: the
-/// presets column does not open and move the panel to the right (issue #469).
 #[test]
 fn importing_presets_in_develop_keeps_them_in_the_left_column() {
     let dir = temp_dir("left");
@@ -115,7 +106,7 @@ fn importing_presets_in_develop_keeps_them_in_the_left_column() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(toast(&h).contains("Imported 1 preset"), "{}", toast(&h));
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "the Edit panels stay on the right");
-    // with the left column hidden, it comes back to show them: the presets never go to the right
+
     h.app.ui.left_panel = false;
     h.settle(SETTLE);
     let other = dir.join("Other.xmp");
@@ -126,9 +117,6 @@ fn importing_presets_in_develop_keeps_them_in_the_left_column() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Importing a Lightroom Classic `.lrtemplate` export preset preserves its supported settings in
-/// the Export dialog and clearly lists any unsupported settings so the user can see what needs to
-/// be configured manually.
 #[test]
 fn importing_lightroom_export_preset_populates_export_dialog_and_lists_unsupported_settings() {
     use lcc_engine::export::{Conflict, DestinationMode, ExportFormat, MetadataPolicy, OutputSpace, ResizeMode, SharpenAmount, SharpenFor};
@@ -190,12 +178,10 @@ fn importing_lightroom_export_preset_populates_export_dialog_and_lists_unsupport
     let r = h.request("engine.execute", json!({"command": "file.importPresets", "params": {"paths": [file.to_string_lossy()]}}), T);
     assert_eq!(r["ok"], true, "{r}");
 
-    // The toast clearly lists the unsupported settings
     let t = toast(&h);
     assert!(t.contains("Imported 1 export preset"), "{t}");
     assert!(t.contains("watermark") && t.contains("after export action") && t.contains("add to this catalog"), "{t}");
 
-    // The Export dialog retains all supported settings from the imported preset
     let Some(crate::state::Dialog::Export { opts, full_size, resize, limit_kb, dir: export_dir, .. }) = &h.app.ui.dialog else {
         panic!("expected Export dialog to be open");
     };
@@ -214,17 +200,12 @@ fn importing_lightroom_export_preset_populates_export_dialog_and_lists_unsupport
     assert_eq!(opts.subfolder, "Proofs");
     assert_eq!(opts.conflict, Conflict::Overwrite);
 
-    // And the Export dialog itself displays the unsupported-settings note
     let w = h.request("ui.widgets", json!({"filter": "label:exportPresetUnmapped"}), T);
     assert!(w["result"].as_array().is_some_and(|a| !a.is_empty()), "unsupported settings note shown in Export dialog: {w}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Importing presets from Library must not open the presets column: Develop draws that column in
-/// place of its Edit panel, and with no tool strip nothing on screen brings the panel back, so the
-/// next visit to Develop had the presets and no sliders (issue #875). The presets go to Develop's
-/// left column, unfolded, and Develop opens with its Edit panel.
 #[test]
 fn importing_presets_in_library_leaves_develop_its_edit_panel() {
     let dir = temp_dir("library");

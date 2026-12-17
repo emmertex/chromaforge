@@ -1,7 +1,3 @@
-//! Pickers (targeted adjustments, Point Color) are put away when another tab is chosen, a slider is touched or Esc
-//! is pressed; with no tool armed a click on the photo zooms, in Masks as in Edit (test notes 2026-10-24 notes 8 and
-//! 23).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -43,7 +39,6 @@ fn widget(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} drawn"))
 }
 
-/// A press, a short drag and a release at `from`.
 fn drag(h: &mut Headless, from: egui::Pos2, by: egui::Vec2) {
     let m = egui::Modifiers::NONE;
     h.events.push(egui::Event::PointerMoved(from));
@@ -68,7 +63,6 @@ fn click_at(h: &mut Headless, at: egui::Pos2) {
     h.step();
 }
 
-/// The Color Mixer's other tab (Mixer ↔ Point Color).
 fn point_tab(h: &mut Headless) {
     h.app.ui.toggle_flyout("pointColor");
     h.step();
@@ -82,16 +76,16 @@ fn a_picker_is_put_away_by_another_tab_a_slider_or_esc() {
     click(&mut h, "icon:tatMixer-lum");
     assert_eq!(h.app.ui.tool, "tat:lum");
     h.step();
-    // another group: put away
+
     click(&mut h, "button:mixerGroup-sat");
     assert_eq!(h.app.ui.tool, "", "Saturation chosen: the Luminance picker is put away");
-    // a slider touched
+
     click(&mut h, "icon:tatMixer-sat");
     assert_eq!(h.app.ui.tool, "tat:sat");
     let s = widget(&h, "slider:mixer.red.sat");
     drag(&mut h, s.center(), egui::vec2(30.0, 0.0));
     assert_eq!(h.app.ui.tool, "", "a slider touched puts the picker away");
-    // Esc
+
     click(&mut h, "icon:tatMixer-sat");
     assert_eq!(h.app.ui.tool, "tat:sat");
     let r = h.request("ui.key", json!({"key": "escape"}), T);
@@ -99,7 +93,7 @@ fn a_picker_is_put_away_by_another_tab_a_slider_or_esc() {
     h.step();
     h.step();
     assert_eq!(h.app.ui.tool, "", "Esc puts it away");
-    // the Point Color tab: its picker goes when the Mixer tab is chosen again, and doesn't follow into Masks
+
     point_tab(&mut h);
     click(&mut h, "icon:pointColorPicker");
     assert_eq!(h.app.ui.tool, "pointColor");
@@ -124,7 +118,7 @@ fn with_no_tool_armed_a_click_zooms_in_masks_too() {
     assert_eq!(h.app.ui.right, RightPanel::Masking);
     assert!(matches!(h.app.ui.zoom, Zoom::Fit));
     let img = widget(&h, "canvas:image");
-    // away from the mask's pin and handles
+
     click_at(&mut h, img.min + egui::vec2(img.width() * 0.1, img.height() * 0.1));
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "a click zooms in Masks: {:?}", h.app.ui.zoom);
     assert_eq!(h.app.session.develop_of(h.app.session.active().unwrap()).map(|d| d.masks.len()), Some(1), "and makes no mask");

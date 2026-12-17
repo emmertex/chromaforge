@@ -54,7 +54,7 @@ fn prect(r: &lcc_layout::Rect, dx: f64, dy: f64) -> PRect {
 }
 
 /// RGB samples of `img` composited over white.
-fn rgb_over_white(img: &Rgba8) -> Vec<u8> {
+pub(crate) fn rgb_over_white(img: &Rgba8) -> Vec<u8> {
     let mut out = Vec::with_capacity(img.data.len().saturating_mul(3));
     for p in &img.data {
         let a = u32::from(p[3]);
@@ -114,11 +114,12 @@ pub fn to_pdf(
     progress: Progress,
 ) -> Result<Output> {
     doc.validate()?;
-    let dpi = f64::from(settings.job.dpi.clamp(36.0, 1200.0));
+    let dpi = f64::from(settings.job.dpi.clamp(crate::job::MIN_DPI, crate::job::MAX_DPI));
     let page = &doc.page;
     let bleed = f64::from(page.bleed.max(0.0));
     // marks start outside the bleed, so the page grows with it to keep them on the paper
-    let pad = if settings.options.crop_marks { MARK_OFFSET.max(bleed) + MARK_LENGTH + 4.0 } else { 0.0 };
+    let crop_marks = settings.page_crop_marks();
+    let pad = if crop_marks { MARK_OFFSET.max(bleed) + MARK_LENGTH + 4.0 } else { 0.0 };
     let margin = pad.max(bleed);
     let (pw, ph) = (f64::from(page.size.w) + 2.0 * margin, f64::from(page.size.h) + 2.0 * margin);
     let mut pdf = lcc_pdf::Document::new();
@@ -234,7 +235,7 @@ pub fn to_pdf(
                 }
             }
         }
-        if settings.options.crop_marks {
+        if crop_marks {
             out.crop_marks(trim, MARK_OFFSET.max(bleed), MARK_LENGTH, MARK_WIDTH);
         }
         pdf.push_page(out).map_err(|e| PrintError::Output(e.to_string()))?;
@@ -373,7 +374,7 @@ impl PhotoSource for MapSource {
 /// The longest side (pixels) each photo of `doc` is needed at for `dpi`.
 pub fn needed_sizes(doc: &Document, dpi: f32) -> HashMap<String, usize> {
     let mut m: HashMap<String, usize> = HashMap::new();
-    let k = if dpi.is_finite() { dpi.clamp(1.0, 1200.0) / 72.0 } else { 1.0 };
+    let k = if dpi.is_finite() { dpi.clamp(1.0, crate::job::MAX_DPI) / 72.0 } else { 1.0 };
     for p in &doc.pages {
         for c in &p.cells {
             if let Some(ph) = c.as_photo()

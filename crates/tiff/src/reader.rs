@@ -3,39 +3,26 @@
 use crate::{ByteOrder, Entry, FieldType, Ifd, Result, Tiff, TiffError, Value, tags};
 use std::collections::HashSet;
 
-/// The default [`ParseOptions::max_entries`]: the most entries read from one IFD. Every reader of IFDs in the workspace
-/// takes its limit from here (the image decoders' EXIF walker in `lcc-codecs` does), so one directory reads the same in all of them.
+/// Default max entries per IFD (shared with `lcc-codecs` EXIF walker).
 pub const DEFAULT_MAX_ENTRIES: usize = 8192;
-/// The default [`ParseOptions::max_ifds`]: the most IFDs visited in all (chain and children, every copy of a shared one).
+/// Default max IFDs visited (chain + children, including shared copies).
 pub const DEFAULT_MAX_IFDS: usize = 1024;
-/// The default [`ParseOptions::max_entries_total`]: the most entries read across all IFDs. `lcc-raw`'s sparse header
-/// walk holds itself to the same figures (it decides which bytes of a file a reader needs, so it must not stop later
-/// than the reader does).
+/// Default max total entries across all IFDs (shared with `lcc-raw` sparse header walk).
 pub const DEFAULT_MAX_ENTRIES_TOTAL: usize = 65536;
 
-/// Limits applied while parsing. The defaults are generous for real files and safe for hostile ones.
+/// Parsing limits; defaults are safe for hostile inputs.
 #[derive(Clone, Debug)]
 pub struct ParseOptions {
-    /// Maximum number of IFDs visited in total (chain + children).
     pub max_ifds: usize,
-    /// Maximum nesting depth of child IFDs.
     pub max_depth: usize,
-    /// Maximum number of entries read from one IFD.
     pub max_entries: usize,
-    /// Maximum total number of entries read across all IFDs (chain + children).
-    ///
-    /// Hostile files can reuse the same bytes for up to `max_ifds` tables of `max_entries`
-    /// entries each (overlapping IFD tables via SubIFD pointers shifted by one entry), which can
-    /// allocate millions of `Entry`s from a small input (~100 KB → ~400 MB). This hard cap bounds
-    /// that amplification regardless of entry size. 65 536 is generous for real files — a 50 MB
-    /// scanned TIFF with thousands of entries across chain + children stays well under it — yet
-    /// stops a small file from allocating hundreds of megabytes of `Entry`s.
+    /// Caps amplification from overlapping IFD tables via shifted SubIFD pointers (~100 KB -> ~400 MB).
     pub max_entries_total: usize,
-    /// Maximum total bytes of decoded values; `None` = `8 × input length + 1 MiB`.
+    /// Max decoded value bytes; `None` = `8 * input_len + 1 MiB`.
     pub value_budget: Option<u64>,
     /// Follow `SubIFDs` / Exif / GPS / Interop pointers.
     pub follow_children: bool,
-    /// Accept the TIFF-like magic numbers used by some raw formats (ORF `IIRO`/`IIRS`, RW2 `IIU`).
+    /// Accept raw-format TIFF-like magics (ORF `IIRO`/`IIRS`, RW2 `IIU`).
     pub accept_raw_magic: bool,
 }
 

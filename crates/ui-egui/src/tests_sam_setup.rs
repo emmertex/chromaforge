@@ -1,6 +1,3 @@
-//! The manual-install folder action uses the engine-configured directory and the normal host
-//! opener. These tests never download or load a model, or start a native file manager.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

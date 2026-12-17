@@ -300,9 +300,8 @@ fn parallel_grading_keeps_frame_order() {
     }
 }
 
-/// A cancel while every stage is busy (slow grade) stops and leaves no file. Promptness is
-/// proven by completion (a stage that ignored the cancel would hang until the deadline), not by
-/// a stopwatch, so a loaded machine cannot fail it.
+/// A cancel while every stage is busy (slow grade) stops and leaves no file. Proven by
+/// completion, not a stopwatch, so a loaded machine cannot fail it.
 #[test]
 fn cancel_mid_pipeline_is_prompt() {
     let dir = scratch("cancel-mid");
@@ -328,8 +327,8 @@ fn cancel_mid_pipeline_is_prompt() {
     assert!(!out.exists() && !dir.join("out.mp4.partial").exists());
 }
 
-/// Every grader mid-frame when the cancel lands: they find the encoder gone, and the decoder,
-/// blocked on its full queue, must still be released (it once hung the export forever).
+/// Every grader mid-frame when the cancel lands: they find the encoder gone; the decoder, blocked
+/// on its full queue, must still be released (it once hung the export forever).
 #[test]
 fn cancel_while_every_grader_is_busy_does_not_hang() {
     let dir = scratch("cancel-busy");

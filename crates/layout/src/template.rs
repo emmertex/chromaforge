@@ -33,10 +33,9 @@ impl Template {
         Ok(t)
     }
 
-    /// A document with `photos` placed into the template's photo cells in order. The template's
-    /// pages repeat until every photo is placed (a 4×5 contact sheet of 45 photos makes three
-    /// pages); with no photos, one copy of the template's pages. With `repeat_one`, every photo
-    /// cell of a page gets the same photo, one page per photo (picture packages).
+    /// A document with `photos` placed into the template's photo cells in order; its pages repeat
+    /// until every photo is placed (one copy with no photos). With `repeat_one`, every photo cell
+    /// of a page gets the same photo, one page per photo (picture packages).
     pub fn instantiate(&self, photos: &[String], repeat_one: bool) -> Result<Document> {
         let mut doc = Document { pages: Vec::new(), ..self.document.clone() };
         let slots: usize = self.document.pages.iter().map(|p| p.photo_cells().count()).sum();

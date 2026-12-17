@@ -447,7 +447,6 @@ pub(super) mod tests {
         assert_eq!(decode(raf_flagged(w, h, 12, le.clone(), None, b"", 1)), RawData::U16(px.clone()));
         // flag clear: the same bytes are read as the LSB-first stream, which gives other samples
         assert_ne!(decode(raf_flagged(w, h, 12, le, None, b"", 0)), RawData::U16(px.clone()));
-        // flag clear: the LSB-first stream still decodes
         assert_eq!(decode(raf_flagged(w, h, 12, pack(&px, 12), None, b"", 0)), RawData::U16(px));
     }
 
@@ -480,7 +479,8 @@ pub(super) mod tests {
             if expected == 0 {
                 continue;
             }
-            let [crate::Opcode::FixVignetteRadial { .. }, crate::Opcode::WarpRectilinear { planes, center }] = full.opcodes.list3.as_slice() else {
+            let [crate::Opcode::FixVignetteRadial { .. }, crate::Opcode::WarpRectilinear { planes, center, .. }] = full.opcodes.list3.as_slice()
+            else {
                 panic!("{model}: {:?}", full.opcodes.list3)
             };
             assert_eq!((planes.len(), *center), (1, [0.5, 0.5]), "{model}");

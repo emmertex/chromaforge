@@ -93,7 +93,7 @@ struct Layer {
 
 /// Render `img` (scene-linear, sensor orientation, `r`'s colour) as the pipeline renders a merged DNG, at full size.
 fn render(img: &Rgb32f, r: &HdrResult, space: OutputSpace) -> Result<(usize, usize, Vec<u16>), String> {
-    let dng = lcc_merge::write_linear_dng(img, &r.color, r.orientation, &r.metadata, r.baseline_exposure, DngSamples::Half, &[])
+    let dng = lcc_merge::write_linear_dng(img, &r.color, r.orientation, &r.metadata, r.baseline_exposure, DngSamples::Half, &[], 0)
         .map_err(|e| e.to_string())?;
     let edge = img.width.max(img.height);
     let (src, info) = crate::files::load_bytes(&dng, edge)?;

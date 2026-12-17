@@ -1,6 +1,3 @@
-//! LR-PREF-WINDOW: Settings opens on the section shown last, and Ctrl+Tab / Ctrl+Shift+Tab step
-//! through its sections.
-
 use std::time::Duration;
 
 use serde_json::json;

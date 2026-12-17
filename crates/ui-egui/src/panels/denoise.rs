@@ -1,10 +1,3 @@
-//! AI denoise in the interface: the line under the Detail panel's Denoise slider (what the picture is doing), the
-//! Settings ▸ Denoise tab (the model and the cache) and the per-frame pump that keeps the engine's background work going.
-//!
-//! The Amount slider is an ordinary develop control (`enhance.denoise`); everything here is about the cleaned picture the
-//! slider mixes in. It is cached data made in the background for the photos being looked at, and never a file in the
-//! library. A model is fetched only when the user presses Download and accepts its terms.
-
 use crate::i18n::{tr, tr_format};
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -18,31 +11,22 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// How long a read of the model list is reused (it is a few small files, but not for every frame).
 const REFRESH_SECS: f64 = 1.5;
-/// Cache limits offered (GB).
 const CACHE_LIMITS: [u32; 6] = [5, 10, 20, 50, 100, 250];
 
-/// What the interface keeps between frames.
 #[derive(Default)]
 pub struct Ui {
     next_pump: f64,
     generation: u64,
     active: bool,
-    /// (tiles done, tiles in all) of the photo being made.
     running: Option<(u64, u64)>,
     queued: u64,
-    /// Bumped when a model is installed, removed or chosen, so Settings re-reads the list at once.
     pub epoch: u64,
-    /// Models the user pressed Download for that have not been installed yet.
     dl_watch: Vec<String>,
     list: Option<(u64, f64, Value)>,
-    /// Why the last file picked with Install from file… was refused, shown under the button.
     rejected: Option<String>,
 }
 
-/// Called every frame: keeps the engine's denoise work going and asks for a redraw when a photo's picture appears (the
-/// loupe and the thumbnails then render from it) or while one is being made (the progress).
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     watch_downloads(app, ctx);
     let now = ctx.input(|i| i.time);
@@ -83,13 +67,11 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         } else {
             1.0
         };
-    // frames are drawn only when something asks for one: while a photo is being made, ask again for its progress
     if busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
-/// The engine's model list, re-read at most every [`REFRESH_SECS`], or at once after an action changed it.
 fn models(app: &mut LccApp, ctx: &egui::Context) -> Value {
     let now = ctx.input(|i| i.time);
     let epoch = app.caches.denoise.epoch;
@@ -104,8 +86,6 @@ fn models(app: &mut LccApp, ctx: &egui::Context) -> Value {
     v
 }
 
-/// Follows the downloads the user started: keeps redrawing while one runs (the progress bar), and says so when a
-/// model has been installed and is in use (the engine does all of that by itself).
 fn watch_downloads(app: &mut LccApp, ctx: &egui::Context) {
     if app.caches.denoise.dl_watch.is_empty() {
         return;
@@ -134,7 +114,6 @@ fn watch_downloads(app: &mut LccApp, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(120));
 }
 
-/// Per-photo AI Denoise switch, under its "AI Denoise" heading: named Enable, so the name is not said twice (issue #449).
 pub fn detail_toggle(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, on: bool, applicable: bool) {
     let mut enabled = on;
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 6, bottom: 2 }, 3, 2)).show(ui, |ui| {
@@ -154,10 +133,6 @@ pub fn detail_toggle(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, on: bool,
     });
 }
 
-/// The bar under the Denoise slider while a photo's picture is made: at most 240 px wide, and
-/// sweeping while the number of tiles is not known yet. The percentage is `progress::percent`, as the
-/// bar's accessible value is: 100 % only once done. (The panel shows the job in the activity
-/// stack instead; the bar stays for the progress-bar tests.)
 #[cfg(test)]
 pub(crate) fn detail_bar(ui: &mut egui::Ui, done: u64, total: u64) -> egui::Response {
     let fraction = crate::progress::fraction_of(done, total);
@@ -168,12 +143,10 @@ pub(crate) fn detail_bar(ui: &mut egui::Ui, done: u64, total: u64) -> egui::Resp
     crate::progress::Progress::new(fraction).label(text).width(ui.available_width().min(240.0)).widget("denoise:progress").show(ui)
 }
 
-/// The bar in Settings, AI Denoise: 380 px wide however wide the tab is.
 pub(crate) fn settings_bar(ui: &mut egui::Ui, done: u64, total: u64, text: String) -> egui::Response {
     crate::progress::Progress::new(crate::progress::fraction_of(done, total)).label(text).width(380.0).widget("denoise:settingsProgress").show(ui)
 }
 
-/// The line under the Denoise slider for the photo `id`, whose Amount is `amount`.
 pub fn detail_status(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, amount: f64) {
     let t = Tokens::get(ui.ctx());
     let state = app.session.denoise_photo_state(id);
@@ -184,7 +157,6 @@ pub fn detail_status(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, amount: f
     match state {
         PhotoState::Ready => {}
         PhotoState::NotApplicable => {
-            // the switch is greyed out: say why, or it looks broken
             if let Some((why, detail)) = not_applicable(app, id) {
                 egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
                     note(ui, why, t.text_dim);
@@ -194,13 +166,9 @@ pub fn detail_status(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, amount: f
                 });
             }
         }
-        // Waiting, in line and being made are passing states of background work: they add no line here (it would
-        // push every control under it down and back up while the user drags a slider); the activity stack shows the
-        // progress, with the photo's file name.
         PhotoState::Idle => {
             let held = app.session.denoise_held(id);
             if amount > 0.0 && app.session.denoise_auto() && !held {
-                // the pump has not met this photo yet: let it come round soon instead of waiting out its pause
                 let now = ui.ctx().input(|i| i.time);
                 app.caches.denoise.next_pump = app.caches.denoise.next_pump.min(now + 0.05);
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
@@ -238,7 +206,6 @@ pub fn detail_status(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, amount: f
     }
 }
 
-/// The Settings ▸ Denoise tab.
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     super::settings::heading_help(ui, t, "AI Denoise", "denoise");
@@ -275,7 +242,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     work_section(app, ui, t, &list);
 }
 
-/// Models a person brings themselves: Install from file…, and the ones installed that way (Settings ▸ AI Models).
 pub fn other_models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     if list.field("dir").is_null() {
@@ -319,7 +285,6 @@ pub fn other_models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             _ => {}
         }
     }
-    // the models this app can download are listed with the other AI models; only the user's own are here
     for m in all.iter().filter(|m| m["known"] != true) {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
         model_row(app, ui, t, m, dl, runtime);
@@ -329,8 +294,6 @@ pub fn other_models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// The AI Models dialog's AI Denoise and AI Super Resolution groups: each denoise model and upscaler the app knows how
-/// to download, with its size and licence, under the same Download (terms first, then the activity stack), Use and Remove as Settings ▸ AI Denoise.
 pub fn ai_models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     let known: Vec<Value> =
@@ -344,7 +307,6 @@ pub fn ai_models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         .execute("denoise.models.downloads", &json!({}))
         .map(|v| v.field("downloads").as_array().cloned().unwrap_or_default())
         .unwrap_or_default();
-    // denoise models and upscalers share the models folder, but each gets its own group under its own name
     let (upscalers, denoisers): (Vec<&Value>, Vec<&Value>) = known.iter().partition(|m| slot_kind(m) == "upscale");
     let groups = [
         (
@@ -372,7 +334,6 @@ pub fn ai_models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// What the cache holds, its limit, and what is being made.
 fn work_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, list: &Value) {
     let status = app.session.execute("denoise.status", &json!({})).unwrap_or(Value::Null);
     if status.field("enabled") != true {
@@ -396,7 +357,6 @@ fn work_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, list: &Value) {
         let r = crate::dialog_frame::control_row(ui, |ui| ui.small_button(crate::i18n::tr("Try the graphics card again")));
         register(ui.ctx(), "denoise:retryGpu", r.rect);
         if r.clicked() {
-            // choosing where it runs, even the same again, forgets the failed set-up
             let _ = app.run("denoise.settings", json!({"runOn": run_on}));
             app.caches.denoise.epoch += 1;
         }
@@ -477,8 +437,6 @@ fn work_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, list: &Value) {
     });
 }
 
-/// Where the work runs, in a sentence (`denoise.status` → `device`), for the setting `run_on`. No timings: they are this
-/// computer's, and only the comparison matters.
 fn device_line(d: &Value, run_on: &str) -> String {
     match d["kind"].as_str() {
         _ if run_on == "cpu" => tr("The processor does the work.").into(),
@@ -490,7 +448,6 @@ fn device_line(d: &Value, run_on: &str) -> String {
     }
 }
 
-/// What kind of photo a model is made for, as its row says it.
 fn made_for(m: &Value) -> &'static str {
     tr(match m["domain"].as_str() {
         Some("rgbToRgb") => "For JPEG and other finished pictures",
@@ -499,7 +456,6 @@ fn made_for(m: &Value) -> &'static str {
     })
 }
 
-/// The settings slot a model fills (`kind` of `denoise.models.select`).
 fn slot_kind(m: &Value) -> &'static str {
     match m["domain"].as_str() {
         Some("rgbToRgb") => "rgb",
@@ -604,7 +560,6 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
                                 app.caches.denoise.dl_watch.retain(|w| w != &id);
                             }
                         }
-                        // the engine installs it within a moment; nothing to press
                         Some("done" | "installing") => {}
                         _ => {
                             if let Some(url) = m["source"].as_str() {
@@ -637,8 +592,6 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
     });
 }
 
-/// Pressing Download: the model's terms first, in the licence dialog. Accepting them starts the download;
-/// nothing is fetched before.
 fn open_download_dialog(app: &mut LccApp, m: &Value) {
     let info = json!({
         "kind": "known",
@@ -655,7 +608,6 @@ fn open_download_dialog(app: &mut LccApp, m: &Value) {
     app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info, accepted: false });
 }
 
-/// The dialog's OK for a denoise model: start the download and watch it.
 pub fn install(app: &mut LccApp, info: &Value, accepted: bool) -> Result<Value, String> {
     if !accepted {
         return Err(tr("Tick the box to accept the model's terms first").into());
@@ -674,7 +626,6 @@ pub fn install(app: &mut LccApp, info: &Value, accepted: bool) -> Result<Value, 
     r
 }
 
-/// What an engine error says, without the command it came from (the install job's errors read the same way).
 fn plain(e: &lcc_engine::EngineError) -> String {
     match e {
         lcc_engine::EngineError::BadParams { msg, .. } => msg.clone(),
@@ -682,7 +633,6 @@ fn plain(e: &lcc_engine::EngineError) -> String {
     }
 }
 
-/// "1 photo" / "3 photos": the count with the right noun.
 fn count(n: u64, one: &str, many: &str) -> String {
     tr_format!("{n} {noun}", n = n, noun = tr(if n == 1 { one } else { many }))
 }
@@ -696,7 +646,6 @@ fn pace_for(focused: bool, minimized: bool, worked: f64, moved: f64, watching: b
     if minimized {
         "light"
     } else if !focused {
-        // still on screen, but the user is working in another app: no input here to get in the way of
         "normal"
     } else if worked < 0.4 {
         "pause"
@@ -718,9 +667,6 @@ pub(super) fn mb(bytes: Option<u64>) -> String {
     }
 }
 
-/// Why AI Denoise can't be used on photo `id`: a raw shown from its embedded preview, with the raw
-/// decoder's reason, or a file that isn't a raw. `None` when there is nothing to explain (a photo
-/// not in the library, in Recently Deleted, or one denoise does apply to).
 pub(crate) fn not_applicable(app: &LccApp, id: PhotoId) -> Option<(&'static str, Option<String>)> {
     let p = app.session.catalog.photo(id)?;
     if p.deleted {

@@ -2,8 +2,6 @@ use egui::{Rect, vec2};
 
 use crate::{LccApp, Services, headless::HeadlessView, i18n::Locale};
 
-/// Issue #538: a breadcrumb opens its folder spelled as the path is, keeping a UNC share's leading
-/// `\\` and giving a bare drive its root back.
 #[test]
 fn breadcrumbs_open_their_folder_as_spelled() {
     let to = |path: &str| super::crumbs(path).into_iter().map(|(name, to)| (name.to_string(), to)).collect::<Vec<_>>();
@@ -17,8 +15,6 @@ fn breadcrumbs_open_their_folder_as_spelled() {
     assert!(to("").is_empty() && to("/").is_empty() && to(r"\\").is_empty());
 }
 
-/// LRC-LIB-PUBLISH: a published collection's grid is split into New / Modified / Published
-/// sections, one header each, in the engine's order; photos without a section are left out.
 #[test]
 fn publish_sections_become_header_runs() {
     use lcc_catalog::PhotoId;
@@ -101,8 +97,6 @@ fn local_folder_header_text_and_controls_do_not_overlap() {
     }
 }
 
-/// Upstream issue #3776: one selected photo is counted in the header as two or more are ("1 selected · 3
-/// photos"); with nothing selected the header shows the photo count alone.
 #[test]
 fn the_header_counts_a_single_selected_photo() {
     if lcc_engine::fonts::BUILD_LANGUAGE.is_some() {
@@ -131,7 +125,6 @@ fn the_header_counts_a_single_selected_photo() {
             assert!(!painted.iter().any(|s| s.contains("selected ·")), "nothing selected, no count: {painted:?}");
         }
     }
-    // a language whose word for "selected" agrees with the number reads "noun: number", right for one as for many
     for (locale, expected) in [(Locale::Es, "Seleccionadas: 1 · x"), (Locale::PtBr, "Selecionadas: 1 · x"), (Locale::Sv, "Markerade: 1 · x")] {
         crate::i18n::set_language(locale);
         let one = crate::i18n::tr_format!("{sel_n} selected · {counted}", sel_n = 1, counted = "x");

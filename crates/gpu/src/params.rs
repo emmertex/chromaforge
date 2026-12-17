@@ -1,5 +1,4 @@
-//! Parameter blocks: the per-pixel stage's [`FinishParams`] packed into the 32-bit words the
-//! `finish` kernel reads (`F_*` constants, generated from [`FIELDS`]), plus its auxiliary tables.
+//! Packs `FinishParams` into 32-bit uniform words (`F_*` from `FIELDS`) + auxiliary tables for the `finish` kernel.
 
 use lcc_color::spline::Lut1;
 use lcc_develop::VignetteStyle;
@@ -8,21 +7,14 @@ use lcc_pipeline::finish::{CURVE_LUT_N, FinishParams, MASK_TERMS, srgb_lut};
 
 use crate::ctx::{FailKind, fail};
 
-// The parameter block holds `("PC", 8 * POINT_WORDS)` and `LOCAL_POINT_WORDS` is built from 8: raising the settings'
-// limit without growing the block would make the card silently drop samples 9 and up (the CPU keeps them).
 const _: () =
     assert!(lcc_develop::MAX_POINT_COLORS == 8, "the GPU's Point Color block holds 8 samples: grow `PC` and `LOCAL_POINT_WORDS` with the limit");
-
-/// Entries per tone-curve table (`lcc_pipeline::finish` builds them at this size).
 pub const CURVE_N: u32 = CURVE_LUT_N as u32;
 
-/// Words per mask in the local colour records: the number of Point Color samples, whether the mask
-/// has a Color Mixer, the mixer's [`MIXER_WORDS`], then up to 8 samples of [`POINT_WORDS`].
+/// Words per mask in local color records: `[count, has_mixer, mixer.., 8 * POINT_WORDS]`.
 pub const LOCAL_POINT_WORDS: usize = 2 + MIXER_WORDS + 8 * POINT_WORDS;
-/// Offset of the first Point Color sample in a local colour record.
 pub const LOCAL_POINT_SAMPLES: usize = 2 + MIXER_WORDS;
 
-/// Field name and number of 32-bit words.
 const FIELDS: &[(&str, usize)] = &[
     ("W", 1),
     ("H", 1),

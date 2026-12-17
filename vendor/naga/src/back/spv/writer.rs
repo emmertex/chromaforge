@@ -66,6 +66,36 @@ impl Function {
 }
 
 impl Writer {
+    /// Patch (no contraction): decorate the results of `function`'s float arithmetic with
+    /// `NoContraction`. (These opcodes are float-only: integer arithmetic has its own.)
+    fn decorate_no_contraction(&mut self, function: &Function) {
+        use spirv::Op;
+        let ids: Vec<Word> = function
+            .blocks
+            .iter()
+            .flat_map(|block| block.body.iter())
+            .filter(|i| {
+                matches!(
+                    i.op,
+                    Op::FNegate
+                        | Op::FAdd
+                        | Op::FSub
+                        | Op::FMul
+                        | Op::FDiv
+                        | Op::VectorTimesScalar
+                        | Op::MatrixTimesScalar
+                        | Op::VectorTimesMatrix
+                        | Op::MatrixTimesVector
+                        | Op::MatrixTimesMatrix
+                )
+            })
+            .filter_map(|i| i.result_id)
+            .collect();
+        for id in ids {
+            self.decorate(id, spirv::Decoration::NoContraction, &[]);
+        }
+    }
+
     pub fn new(options: &Options) -> Result<Self, Error> {
         let (major, minor) = options.lang_version;
         if major != 1 {
@@ -119,6 +149,7 @@ impl Writer {
                 options.use_storage_input_output_16,
             ),
             debug_printf: None,
+            no_contraction: false,
             task_dispatch_limits: options.task_dispatch_limits,
             mesh_shader_primitive_indices_clamp: options.mesh_shader_primitive_indices_clamp,
         })
@@ -213,6 +244,7 @@ impl Writer {
             has_ray_tracing_pipeline: false,
             io_f16_polyfills: take(&mut self.io_f16_polyfills).reclaim(),
             debug_printf: None,
+            no_contraction: false,
         };
 
         *self = fresh;
@@ -1759,6 +1791,11 @@ impl Writer {
         } = context;
         self.saved_cached = cached;
         self.temp_list = temp_list;
+
+        // Patch (no contraction): every float operation of the function keeps its own rounding
+        if self.no_contraction {
+            self.decorate_no_contraction(&function);
+        }
 
         function.to_words(&mut self.logical_layout.function_definitions);
 
@@ -3677,6 +3714,12 @@ impl Writer {
         ep_index: Option<usize>,
         debug_info: &Option<DebugInfo>,
     ) -> Result<(), Error> {
+        // Patch (no contraction)
+        self.no_contraction = ir_module
+            .constants
+            .iter()
+            .any(|(_, c)| c.name.as_deref() == Some(super::NO_CONTRACTION));
+
         fn has_view_index_check(
             ir_module: &crate::Module,
             binding: Option<&crate::Binding>,

@@ -514,12 +514,6 @@ fn bound_candidates(found: &mut Vec<&[u8]>, file_len: usize) {
 /// walking the marker segments and the entropy-coded data. `None` when it is not a complete, displayable
 /// (baseline or progressive) JPEG, so a stray `D8 FF` in other data is rejected. `*reach` is left at
 /// the furthest byte looked at (what the walk cost; see [`scan_for_jpeg`]).
-/// Where a preview lives in a file, so a caller with a seekable file can read just that part of it.
-///
-/// Why it exists: a 56 MB Fuji RAF keeps its JPEG in the first 5.6 MB (measured: DSCF9492.RAF at
-/// 5.6 MB), so a grid thumbnail or a loupe preview has no reason to pull the remaining 50 MB —
-/// which on a network share is the difference between a moment and half a minute. A caller that has
-/// only bytes (`wasm`, tests) keeps using [`embedded_preview`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewRange {
     /// Byte offset of the preview in the file.

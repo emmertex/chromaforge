@@ -133,6 +133,7 @@ pub fn fit(reference: &RawImage) -> Result<FlatField, FlatFieldError> {
             origin: [0.0, 0.0],
             map_planes: 1,
             gains,
+            header: Default::default(),
         });
     }
     Ok(FlatField { layout, ops })

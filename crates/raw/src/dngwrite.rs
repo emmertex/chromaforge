@@ -25,7 +25,9 @@ pub enum DngCompression {
     /// and the default crop applied), scaled down to at most `long_edge` pixels on the long side when given,
     /// then stored as 8-bit baseline JPEG tiles of `tile × tile` pixels (`tile` as for Deflate) at JPEG `quality` (1–100). The 8-bit
     /// codes follow a 1/2.2 power curve that a `LinearizationTable` maps back to linear 16-bit values, so
-    /// shadows keep their precision. The colour tags (matrices, white balance, profile look) are kept.
+    /// shadows keep their precision. The colour tags (matrices, white balance, profile look) are kept. The file has no opcode
+    /// lists of its own, so a raw whose lists were not read whole ([`crate::OpcodeLists::unread`]) is written all the same,
+    /// where every other compression refuses it ([`crate::RawError::OpcodesUnread`]).
     LossyJpeg { tile: u32, quality: u8, long_edge: Option<u32> },
 }
 
@@ -54,6 +56,10 @@ fn half_sample(v: f32) -> f32 {
 /// The image a lossy DNG stores: `raw` developed to linear camera RGB (white = 1), scaled to fit
 /// `long_edge`, as 8-bit codes (in `u16` samples) on the [`LOSSY_GAMMA`] curve, with the levels,
 /// geometry and opcode lists that this data needs (black 0, white 65535 after linearization).
+///
+/// The picture carries no opcode list: `develop` has applied the opcodes that were read, and unread ones
+/// ([`crate::OpcodeLists::unread`]) are not carried (the lossy picture is a rendering, not a copy of the file's opcodes), so
+/// this path does not refuse them as [`write_dng`] does for the others.
 fn lossy_source(raw: &RawImage, long_edge: Option<u32>) -> Result<RawImage> {
     let mut rgb = raw.develop(crate::Method::Ahd)?;
     if let Some(edge) = long_edge.map(|e| e.max(1) as usize) {
@@ -390,8 +396,16 @@ fn float_white_rescaled(raw: &RawImage) -> Result<Option<RawImage>> {
 }
 
 /// Serialise `raw` as a DNG.
+///
+/// A raw whose opcode lists were not read whole ([`crate::OpcodeLists::unread`] above 0: a list longer than the reader's cap
+/// or cut short) cannot be written without losing the opcodes that were not read, so it is refused with
+/// [`RawError::OpcodesUnread`] and nothing is written; this holds for every compression but the lossy one, which carries no
+/// opcode list (`lossy_source` bakes the opcodes that were read into its pixels and writes `OpcodeLists::default()`).
 pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     raw.validate()?;
+    if !matches!(opts.compression, DngCompression::LossyJpeg { .. }) {
+        raw.opcodes.require_all_read()?;
+    }
     let lossy;
     let raw = match opts.compression {
         DngCompression::LossyJpeg { long_edge, .. } => {
@@ -739,8 +753,10 @@ const TAG_REQUIRES: [(u16, SpecVersion); 3] =
 /// place that knows which feature needs which version; it reads the IFD that is going to be written, so a feature added to
 /// the writer is counted or it is not written without anyone deciding so. Requirements (DNG 1.7 specification, "Compression",
 /// "SampleFormat", "Predictor" and the tag tables): Adobe Deflate, 32-bit or 16-bit float samples, the floating-point
-/// predictors and the lossy JPEG coding are DNG 1.4; `ProfileGainTableMap` is 1.6 and `ProfileGainTableMap2` 1.7; a list
-/// holding `WarpRectilinear2` is 1.6.
+/// predictors and the lossy JPEG coding are DNG 1.4; `ProfileGainTableMap` is 1.6 and `ProfileGainTableMap2` 1.7. An opcode
+/// list asks for the highest version word of the opcodes it does not mark optional ([`opcodes::required_dng_version`]: DNG 1.7.1.0
+/// Compatibility Issues 7 and 16, so a required `WarpRectilinear2` is 1.6 and an optional one asks for nothing), never above
+/// [`crate::dng::IMPLEMENTED_DNG_VERSION`] (1.7: a version the reader refuses is never written).
 fn dng_versions(ifd: &IfdBuilder, opcodes: &crate::OpcodeLists) -> ([u8; 4], [u8; 4]) {
     let shorts = |tag: u16| match ifd.entries.get(&tag) {
         Some(Value::Short(v)) => v.as_slice(),
@@ -760,7 +776,9 @@ fn dng_versions(ifd: &IfdBuilder, opcodes: &crate::OpcodeLists) -> ([u8; 4], [u8
     }
     for list in [opcodes.pending_list1(), &opcodes.list2, &opcodes.list3] {
         if let Some(v) = opcodes::required_dng_version(list) {
-            require(v, true);
+            // (a required opcode of a newer specification than this reader implements keeps its own version word in the list; the
+            // backward version is held to what this reader opens, so that the app can open the file it wrote)
+            require(v.min(crate::dng::IMPLEMENTED_DNG_VERSION), true);
         }
     }
     let version = need.max(WRITER_VERSION);
@@ -1037,13 +1055,47 @@ mod tests {
             planes: vec![[0.0; crate::opcodes::WR2_LEN]; 3],
             center: [0.5, 0.5],
             reciprocal: false,
-            optional: false,
+            header: Default::default(),
         };
-        let fix = crate::Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 };
-        for (what, list, need) in [("a WarpRectilinear2 opcode", vec![fix.clone(), wr2], [1, 6]), ("a 1.3 opcode", vec![fix], [1, 3])] {
-            let mut raw = tiny_raw();
-            raw.opcodes.list2 = list;
-            cases.push((what.to_string(), raw, opts(DngCompression::Uncompressed), need));
+        let fix = crate::Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0, header: Default::default() };
+        // an opcode from a specification newer than the one defining its id, as a file states it in its header
+        let newer = |version: u32, flags: u32| crate::Opcode::Unknown {
+            id: 0x7000,
+            params: vec![],
+            header: crate::OpcodeHeader::read(0x7000, version, flags),
+        };
+        let optional_wr2 = wr2.clone().with_header(crate::OpcodeHeader::OPTIONAL);
+        // (DNG 1.7.1.0 Compatibility Issues 7 and 16: the backward version is the highest of the opcodes not marked optional)
+        let list_cases = [
+            ("a required WarpRectilinear2 opcode", vec![fix.clone(), wr2.clone()], [1, 6]),
+            ("an optional WarpRectilinear2 opcode (a reader may skip it)", vec![fix.clone(), optional_wr2.clone()], [1, 3]),
+            ("an optional and a required WarpRectilinear2", vec![optional_wr2, wr2.clone()], [1, 6]),
+            (
+                "a WarpRectilinear2 whose header says 1.3 (its id is 1.6 whatever the header)",
+                vec![wr2.clone().with_header(crate::OpcodeHeader::read(14, 0x0103_0000, 0))],
+                [1, 6],
+            ),
+            ("a 1.3 opcode", vec![fix.clone()], [1, 3]),
+            ("a required opcode of version 1.5", vec![fix.clone(), newer(0x0105_0000, 0)], [1, 5]),
+            ("a required opcode of version 1.7", vec![newer(0x0107_0000, 2)], [1, 7]),
+            ("an optional opcode of version 1.5", vec![newer(0x0105_0000, 1)], [1, 3]),
+            ("an optional opcode of version 1.5 with the preview bit as well", vec![newer(0x0105_0000, 3)], [1, 3]),
+            ("a required opcode of version 1.9 (held to what the reader opens)", vec![newer(0x0109_0000, 0)], [1, 7]),
+            ("a required opcode of version 2.0", vec![newer(0x0200_0000, 0)], [1, 7]),
+            ("a required opcode of version 255.255", vec![newer(0xffff_ffff, 0)], [1, 7]),
+            ("a required opcode of version 0", vec![newer(0, 0)], [1, 3]),
+        ];
+        for (what, list, need) in list_cases {
+            // (each list is checked where it can be: list 1 and 3 count as well as list 2)
+            for n in [1, 2, 3] {
+                let mut raw = tiny_raw();
+                match n {
+                    1 => raw.opcodes.list1 = list.clone(),
+                    2 => raw.opcodes.list2 = list.clone(),
+                    _ => raw.opcodes.list3 = list.clone(),
+                }
+                cases.push((format!("{what} in list {n}"), raw, opts(DngCompression::Uncompressed), need));
+            }
         }
         // the newest feature decides, not the first one found
         let mut both = float_raw();

@@ -1,28 +1,3 @@
-//! The running peer service: mDNS adverts out, adverts in, connections in, and the pairing in progress.
-//!
-//! Discovery is multicast DNS service discovery (RFC 6762 / RFC 6763, see [`crate::beacon`]):
-//! while looking for devices or when paired devices exist, one thread announces this device every
-//! couple of seconds (and a goodbye when it stops), and browses for the service type; one thread
-//! reads the multicast group (answers, and queries it answers by announcing); one accepts
-//! connections, and each connection gets its own short-lived thread. Every loop checks the stop flag at least twice a second, so dropping the [`Service`]
-//! ends them promptly. Nothing here panics on what the network sends.
-//!
-//! The multicast group is joined again every half minute and when a send or a read fails, on
-//! every interface that can do multicast: a network that came up late, changed or woke from sleep
-//! is heard again without a restart.
-//!
-//! What an unpaired host on the network can and can't do:
-//! - Adverts are not authenticated. They only say where a device might be: a name is stored, a
-//!   device is trusted, only after the handshake proved its key ([`crate::secure`]). Flooding the
-//!   list of found devices pushes out the oldest unpaired entries (a few per sender), never a
-//!   paired device.
-//! - A connection must finish its handshake and say what it wants within a few seconds; half of
-//!   the connection slots are kept for the addresses of paired devices.
-//! - A pairing request shows up only after its handshake. The person can dismiss it at once
-//!   ([`Service::cancel_pairing`]), and choosing a device to pair with replaces a request nobody
-//!   answered. After many unfinished handshakes pairing requests are refused for a while: that is
-//!   what trying connection after connection for a matching pairing code looks like.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -73,6 +48,12 @@ const REJOIN_EVERY: Duration = Duration::from_secs(30);
 const REJOIN_NO_SOONER: Duration = Duration::from_secs(2);
 /// The most interfaces the group is joined on (the system allows about 20 per socket).
 const MAX_INTERFACES: usize = 16;
+/// How often a device only reachable at its configured address is tried: each try is a full
+/// handshake, over a VPN and maybe mobile data, so not often.
+const ADDRESS_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How long a device reached at its configured address counts as online after a check (longer
+/// than [`ADDRESS_CHECK_EVERY`]; a failed check drops it at once).
+const ADDRESS_FRESH: Duration = Duration::from_secs(90);
 /// How often a paired device that is online is asked whether it is still paired (and its name).
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// A paired device advertising another name than the stored one is asked sooner than that.
@@ -81,6 +62,73 @@ const CHECK_RENAMED_AFTER: Duration = Duration::from_secs(10);
 /// [`DECIDE_WITHIN`], after which pairing requests are refused: the pairing code has a million
 /// values and each such connection may be one guess at it.
 const MAX_ABANDONED: usize = 16;
+
+/// Where a [`Service`] listens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// 127.0.0.1 only, and only services of this process find each other (a stand-in for the
+    /// multicast group): nothing outside the machine can connect, so no firewall asks about it.
+    /// What tests get.
+    #[default]
+    Loopback,
+    /// Every interface and the mDNS multicast group: what the app uses.
+    Lan,
+}
+
+impl Reach {
+    /// The address the connection listener is bound to.
+    fn bind_ip(self) -> Ipv4Addr {
+        match self {
+            Reach::Loopback => Ipv4Addr::LOCALHOST,
+            Reach::Lan => Ipv4Addr::UNSPECIFIED,
+        }
+    }
+
+    /// The address an advert gives for this device, if known.
+    fn advert_ip(self) -> Option<Ipv4Addr> {
+        match self {
+            Reach::Loopback => Some(Ipv4Addr::LOCALHOST),
+            Reach::Lan => local_ip(),
+        }
+    }
+
+    /// The discovery socket.
+    fn discovery_socket(self, port: u16) -> Result<UdpSocket> {
+        match self {
+            Reach::Loopback => {
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+                udp.set_read_timeout(Some(Duration::from_millis(400)))?;
+                Ok(udp)
+            }
+            Reach::Lan => mdns_socket(port),
+        }
+    }
+}
+
+/// The multicast group's stand-in on [`Reach::Loopback`]: the discovery sockets of this process,
+/// each under the group port it would have joined. A message "to the group" goes to each of them.
+static LOOPBACK_GROUP: Mutex<Vec<(u16, SocketAddr)>> = Mutex::new(Vec::new());
+
+/// A loopback service's place in [`LOOPBACK_GROUP`], left when dropped. It holds the socket open
+/// until then, so the port can't pass to another service while it is still listed.
+struct Seat {
+    addr: SocketAddr,
+    _udp: UdpSocket,
+}
+
+impl Seat {
+    fn take(port: u16, udp: &UdpSocket) -> Result<Seat> {
+        let seat = Seat { addr: udp.local_addr()?, _udp: udp.try_clone()? };
+        lock(&LOOPBACK_GROUP).push((port, seat.addr));
+        Ok(seat)
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        lock(&LOOPBACK_GROUP).retain(|(_, a)| *a != self.addr);
+    }
+}
 
 /// Where a pairing is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -138,9 +186,16 @@ struct State {
     not_paired_there: HashSet<String>,
     /// When each paired device was last asked whether it is still paired.
     checked: HashMap<String, Instant>,
+    /// Paired devices (by id) a check reached at their configured [`Peer::address`], and when.
+    by_address: HashMap<String, (SocketAddr, Instant)>,
 }
 
 impl State {
+    /// Where a check reached the paired device at its configured address, if that is recent.
+    fn by_address_fresh(&self, device_id: &str) -> Option<SocketAddr> {
+        self.by_address.get(device_id).filter(|(_, t)| t.elapsed() < ADDRESS_FRESH).map(|(a, _)| *a)
+    }
+
     fn current(&mut self, id: u64) -> Option<&mut Pairing> {
         self.pairing.as_mut().filter(|p| p.id == id)
     }
@@ -162,6 +217,7 @@ impl State {
 }
 
 struct Inner {
+    reach: Reach,
     stop: AtomicBool,
     finding: AtomicBool,
     /// Ask the beacon thread to send now (a change worth announcing).
@@ -187,8 +243,9 @@ struct Inner {
 }
 
 impl Inner {
-    fn new(store: Store, store_path: PathBuf, tcp_port: u16, lost: Option<PathBuf>) -> Inner {
+    fn new(reach: Reach, store: Store, store_path: PathBuf, tcp_port: u16, lost: Option<PathBuf>) -> Inner {
         Inner {
+            reach,
             stop: AtomicBool::new(false),
             finding: AtomicBool::new(false),
             nudge: AtomicBool::new(true),
@@ -203,6 +260,14 @@ impl Inner {
             abandoned: Mutex::new(VecDeque::new()),
             checking: AtomicBool::new(false),
             lost,
+        }
+    }
+
+    /// A send or a read failed: have the beacon thread join the multicast group again soon. Loopback
+    /// has no group to join.
+    fn join_again_soon(&self) {
+        if self.reach == Reach::Lan {
+            self.rejoin.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -272,6 +337,11 @@ pub struct Status {
     pub pairing: Option<PairingStatus>,
     /// This device's name is also a paired or found device's name ([`Service::name_collides`]).
     pub name_collides: bool,
+    /// The port connections are accepted on now.
+    pub port: u16,
+    /// This machine's addresses other devices can reach it on, as `ip:port` (IPv6 in brackets): every
+    /// interface address that isn't loopback or link-local, then the port ([`Status::port`]).
+    pub addresses: Vec<String>,
     /// The stored pairings couldn't be read at start and were set aside ([`Service::pairings_lost`]).
     pub pairings_lost: bool,
 }
@@ -295,6 +365,8 @@ pub struct PairedDevice {
     /// Heard on the network in the last few seconds.
     pub online: bool,
     pub paired_at: u64,
+    /// Where it is tried when the network doesn't announce it ("host:port"), if set.
+    pub address: Option<String>,
     /// It answered that it isn't paired with this device (any more): unpaired on the other side.
     pub not_paired_there: bool,
 }
@@ -351,12 +423,39 @@ enum Reply {
 pub struct Service {
     inner: Arc<Inner>,
     threads: Vec<JoinHandle<()>>,
+    /// The discovery socket's and the connection listener's addresses.
+    bound: [SocketAddr; 2],
+    /// Dropped after the threads ended ([`Drop`] runs first).
+    _seat: Option<Seat>,
 }
 
 impl std::fmt::Debug for Service {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Service").field("tcp_port", &self.inner.tcp_port).finish_non_exhaustive()
     }
+}
+
+/// Opens the connection listener on the port this device used last time (`store.listen_port`), so the
+/// address another device has typed in keeps working. A first start, or a port that is taken now, gets a
+/// free one, which is remembered (saved) for the next start.
+fn bind_remembered(ip: Ipv4Addr, store: &mut Store, store_path: &std::path::Path) -> Result<TcpListener> {
+    let remembered = store.listen_port;
+    if let Some(port) = remembered {
+        match TcpListener::bind((ip, port)) {
+            Ok(l) => return Ok(l),
+            Err(e) => log::warn!("peer: can't listen on port {port} again: {e}; picking a new one"),
+        }
+    }
+    let tcp = TcpListener::bind((ip, 0))?;
+    let port = tcp.local_addr()?.port();
+    if remembered.is_some() {
+        log::warn!("peer: listening on port {port} now; devices with this device's old address need the new one");
+    }
+    store.listen_port = Some(port);
+    if let Err(e) = store.save_merged(store_path, None) {
+        log::warn!("peer: can't remember the port: {e}");
+    }
+    Ok(tcp)
 }
 
 /// The IPv4 addresses of the interfaces that are up and can do multicast.
@@ -376,6 +475,55 @@ fn interface_addrs() -> Vec<Ipv4Addr> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "freebsd")))]
 fn interface_addrs() -> Vec<Ipv4Addr> {
     Vec::new()
+}
+
+/// The addresses of this machine other devices could reach it on: not loopback, not link-local, not
+/// multicast; IPv4 first, then global IPv6.
+fn reachable_addrs() -> Vec<IpAddr> {
+    let mut v4: Vec<IpAddr> = Vec::new();
+    let mut v6: Vec<IpAddr> = Vec::new();
+    for ip in all_interface_ips() {
+        match ip {
+            IpAddr::V4(a) if !(a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() || a.is_broadcast()) => v4.push(ip),
+            // global unicast 2000::/3 only (not unique-local, link-local or loopback)
+            IpAddr::V6(a) if a.segments()[0] & 0xe000 == 0x2000 => v6.push(ip),
+            _ => {}
+        }
+    }
+    v4.extend(v6);
+    v4.dedup();
+    v4.truncate(MAX_SHOWN_ADDRS);
+    v4
+}
+
+/// The most addresses listed.
+const MAX_SHOWN_ADDRS: usize = 8;
+
+/// The addresses of the interfaces that are up.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+fn all_interface_ips() -> Vec<IpAddr> {
+    use nix::net::if_::InterfaceFlags;
+    let Ok(addrs) = nix::ifaddrs::getifaddrs() else { return Vec::new() };
+    addrs
+        .filter(|a| a.flags.contains(InterfaceFlags::IFF_UP))
+        .filter_map(|a| {
+            let s = a.address.as_ref()?;
+            s.as_sockaddr_in().map(|s| IpAddr::V4(s.ip())).or_else(|| s.as_sockaddr_in6().map(|s| IpAddr::V6(s.ip())))
+        })
+        .collect()
+}
+
+/// Elsewhere the interfaces can't be listed without code outside Rust: the address the default route
+/// leaves by (a UDP socket "connected" to a public address sends nothing; it only picks the route).
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+fn all_interface_ips() -> Vec<IpAddr> {
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|s| {
+            s.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
+            s.local_addr()
+        })
+        .map(|a| vec![a.ip()])
+        .unwrap_or_default()
 }
 
 /// Joins the mDNS group again: on the default interface, on the one the route to the group
@@ -434,14 +582,18 @@ impl Service {
     /// Opens (or creates) the store at `store_path` and starts listening. `default_name` names a
     /// new device. `port` is the multicast DNS port ([`beacon::PORT`], 5353; tests pass their own
     /// so they neither hear the network nor each other). A store that can't be used is moved
-    /// aside and replaced ([`Service::pairings_lost`]).
-    pub fn start(store_path: PathBuf, default_name: &str, port: u16) -> Result<Service> {
-        let (store, lost) = Store::load_or_recover(&store_path, default_name)?;
-        let udp = mdns_socket(port)?;
-        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    /// aside and replaced ([`Service::pairings_lost`]). `reach` says who can reach it.
+    pub fn start(store_path: PathBuf, default_name: &str, port: u16, reach: Reach) -> Result<Service> {
+        let (mut store, lost) = Store::load_or_recover(&store_path, default_name)?;
+        let udp = reach.discovery_socket(port)?;
+        let tcp = bind_remembered(reach.bind_ip(), &mut store, &store_path)?;
         tcp.set_nonblocking(true)?;
-        let tcp_port = tcp.local_addr()?.port();
-        let inner = Arc::new(Inner::new(store, store_path, tcp_port, lost));
+        let bound = [udp.local_addr()?, tcp.local_addr()?];
+        let seat = match reach {
+            Reach::Loopback => Some(Seat::take(port, &udp)?),
+            Reach::Lan => None,
+        };
+        let inner = Arc::new(Inner::new(reach, store, store_path, bound[1].port(), lost));
         let mut threads = Vec::new();
         let spawn =
             |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).map_err(|e| Error::Io(e.to_string()));
@@ -452,7 +604,12 @@ impl Service {
         threads.push(spawn("peer-listen", Box::new(move || listen_loop(&i, &udp)))?);
         let i = inner.clone();
         threads.push(spawn("peer-accept", Box::new(move || accept_loop(&i, &tcp)))?);
-        Ok(Service { inner, threads })
+        Ok(Service { inner, threads, bound, _seat: seat })
+    }
+
+    /// The addresses the service's sockets are bound to (discovery, then connections).
+    pub fn listening_on(&self) -> [SocketAddr; 2] {
+        self.bound
     }
 
     /// Looks for devices to pair with (or stops looking).
@@ -472,6 +629,9 @@ impl Service {
 
     pub fn status(&self) -> Status {
         let store = lock(&self.inner.store).clone();
+        // getifaddrs can be slow: ask before taking the state lock
+        let port = self.bound[1].port();
+        let addresses: Vec<String> = reachable_addrs().into_iter().map(|ip| SocketAddr::new(ip, port).to_string()).collect();
         let mut st = lock(&self.inner.state);
         st.found.retain(|_, f| f.fresh());
         let mut found: Vec<FoundDevice> = st
@@ -496,8 +656,9 @@ impl Service {
             .map(|p| PairedDevice {
                 device_id: p.device_id.clone(),
                 name: p.name.clone(),
-                online: st.found.contains_key(&p.device_id),
+                online: st.found.contains_key(&p.device_id) || st.by_address_fresh(&p.device_id).is_some(),
                 paired_at: p.paired_at,
+                address: p.address.clone(),
                 not_paired_there: st.not_paired_there.contains(&p.device_id),
             })
             .collect();
@@ -517,6 +678,8 @@ impl Service {
             paired,
             pairing,
             name_collides: store.name_collides(&others),
+            port,
+            addresses,
             pairings_lost: self.inner.lost.is_some(),
         }
     }
@@ -599,7 +762,10 @@ impl Service {
         store
             .peers
             .into_iter()
-            .filter(|p| st.found.get(&p.device_id).is_some_and(Found::fresh) && !st.not_paired_there.contains(&p.device_id))
+            .filter(|p| {
+                (st.found.get(&p.device_id).is_some_and(Found::fresh) || st.by_address_fresh(&p.device_id).is_some())
+                    && !st.not_paired_there.contains(&p.device_id)
+            })
             .collect()
     }
 
@@ -620,7 +786,10 @@ impl Service {
     fn paired_at(&self, device_id: &str) -> Result<(Peer, SocketAddr)> {
         let peer = lock(&self.inner.store).peer(device_id).cloned().ok_or(Error::NotPaired)?;
         let st = lock(&self.inner.state);
-        let f = st.found.get(device_id).filter(|f| f.fresh()).ok_or_else(|| Error::Protocol(format!("{} isn't on the network", peer.name)))?;
+        let Some(f) = st.found.get(device_id).filter(|f| f.fresh()) else {
+            let addr = st.by_address_fresh(device_id).ok_or_else(|| Error::Protocol(format!("{} isn't on the network", peer.name)))?;
+            return Ok((peer, addr));
+        };
         if f.beacon.proto != beacon::PROTO {
             return Err(Error::Version);
         }
@@ -718,6 +887,22 @@ impl Service {
         self.inner.lost.clone()
     }
 
+    /// Sets or clears the address ("host:port", as [`crate::parse_address`] returns it) a paired device is
+    /// tried at when the network doesn't announce it; saved. The device is checked again soon.
+    pub fn set_address(&self, device_id: &str, address: Option<String>) -> Result<()> {
+        {
+            let mut store = lock(&self.inner.store);
+            if !store.set_address(device_id, address) {
+                return Err(Error::NotPaired);
+            }
+            store.save_merged(&self.inner.store_path, None)?;
+        }
+        let mut st = lock(&self.inner.state);
+        st.by_address.remove(device_id);
+        st.checked.remove(device_id);
+        Ok(())
+    }
+
     pub fn unpair(&self, device_id: &str) -> Result<bool> {
         let removed = {
             let mut store = lock(&self.inner.store);
@@ -801,6 +986,58 @@ fn note_name(inner: &Inner, device_id: &str, name: &str) {
     }
 }
 
+/// How long a manual address's hostname may take to resolve before the check gives up.
+const RESOLVE_WITHIN: Duration = Duration::from_secs(3);
+/// How many hostname lookups may be outstanding at once: a lookup that times out keeps running
+/// on its helper thread until the OS resolver gives up, so only this many are left to do that.
+const MAX_LOOKUPS: usize = 4;
+/// The lookups running on helper threads now.
+static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// The socket address of a manual "host:port": IPv4 first, else IPv6. An IP literal is used as
+/// is; a hostname is looked up for at most `RESOLVE_WITHIN`.
+fn resolve(address: &str) -> std::io::Result<SocketAddr> {
+    use std::net::ToSocketAddrs as _;
+    resolve_within(address, RESOLVE_WITHIN, &LOOKUPS, |a| a.to_socket_addrs().map(Iterator::collect))
+}
+
+/// `resolve` with the time limit, the count of outstanding lookups and the lookup itself given.
+/// The lookup runs on a helper thread that is left to finish by itself after a timeout; at
+/// `MAX_LOOKUPS` outstanding, this fails at once instead of starting another.
+fn resolve_within(
+    address: &str,
+    timeout: Duration,
+    outstanding: &'static AtomicUsize,
+    lookup: impl FnOnce(&str) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> std::io::Result<SocketAddr> {
+    if let Ok(a) = address.parse::<SocketAddr>() {
+        return Ok(a);
+    }
+    /// Counts one outstanding lookup until dropped (also if the lookup panics).
+    struct Slot(&'static AtomicUsize);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if outstanding.fetch_add(1, Ordering::AcqRel) >= MAX_LOOKUPS {
+        outstanding.fetch_sub(1, Ordering::AcqRel);
+        return Err(std::io::Error::other(format!("too many hostname lookups still running; not resolving {address}")));
+    }
+    let slot = Slot(outstanding);
+    let (tx, rx) = channel();
+    let name = address.to_string();
+    std::thread::Builder::new().name("peer-resolve".into()).spawn(move || {
+        let _slot = slot;
+        let _ = tx.send(lookup(&name));
+    })?;
+    let all = match rx.recv_timeout(timeout) {
+        Ok(found) => found?,
+        Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("timed out resolving {address}"))),
+    };
+    all.iter().find(|a| a.is_ipv4()).or(all.first()).copied().ok_or_else(|| std::io::Error::other("no address"))
+}
+
 /// Starts a check of one paired device that is due for it, if none is running: a device not
 /// asked for a while, or one advertising another name than the stored one (the advert only
 /// prompts the question; the name that is stored is the one the device answers with).
@@ -812,15 +1049,24 @@ fn check_one_due(inner: &Arc<Inner>) {
     let due = {
         let mut st = lock(&inner.state);
         st.checked.retain(|id, _| peers.iter().any(|p| &p.device_id == id));
+        st.by_address.retain(|id, _| peers.iter().any(|p| &p.device_id == id));
         let due = peers.into_iter().find_map(|p| {
             // one that said "not paired" isn't asked again: pairing anew or its own hello clears that
             if st.not_paired_there.contains(&p.device_id) {
                 return None;
             }
-            let f = st.found.get(&p.device_id).filter(|f| f.fresh() && f.beacon.proto == beacon::PROTO)?;
+            let Some(f) = st.found.get(&p.device_id).filter(|f| f.fresh()) else {
+                // not heard by mDNS: try the configured address (resolved in the check's thread)
+                p.address.as_ref()?;
+                let due = st.checked.get(&p.device_id).is_none_or(|t| t.elapsed() >= ADDRESS_CHECK_EVERY);
+                return due.then_some((None, p));
+            };
+            if f.beacon.proto != beacon::PROTO {
+                return None;
+            }
             let wait = if f.beacon.name == p.name { CHECK_EVERY } else { CHECK_RENAMED_AFTER };
             let due = st.checked.get(&p.device_id).is_none_or(|t| t.elapsed() >= wait);
-            due.then(|| (SocketAddr::new(f.ip, f.beacon.port), p))
+            due.then(|| (Some(SocketAddr::new(f.ip, f.beacon.port)), p))
         });
         if let Some((_, p)) = &due {
             st.checked.insert(p.device_id.clone(), Instant::now());
@@ -831,8 +1077,26 @@ fn check_one_due(inner: &Arc<Inner>) {
     inner.checking.store(true, Ordering::Relaxed);
     let running = Checking(inner.clone());
     let spawned = std::thread::Builder::new().name("peer-check".into()).spawn(move || {
-        if let Err(e) = check(&running.0, &peer, addr) {
-            log::debug!("peer: check of {}: {e}", peer.device_id);
+        let by_address = addr.is_none();
+        let addr = match addr {
+            Some(a) => Ok(a),
+            None => resolve(peer.address.as_deref().unwrap_or_default()),
+        };
+        match addr.map_err(Error::from).and_then(|a| check(&running.0, &peer, a).map(|()| a)) {
+            Ok(a) if by_address => {
+                // not if it was unpaired while this check ran: the entry would be inert until the next check
+                let paired = lock(&running.0.store).peers.iter().any(|p| p.device_id == peer.device_id);
+                if paired {
+                    lock(&running.0.state).by_address.insert(peer.device_id.clone(), (a, Instant::now()));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if by_address {
+                    lock(&running.0.state).by_address.remove(&peer.device_id);
+                }
+                log::debug!("peer: check of {}: {e}", peer.device_id);
+            }
         }
     });
     if let Err(e) = spawned {
@@ -866,7 +1130,7 @@ fn local_ip() -> Option<Ipv4Addr> {
 
 /// The records that advertise `b`: PTR (type → instance), SRV (instance → host, port), TXT, and A
 /// (host → address) when the address is known. `ttl` 0 is the goodbye.
-fn advert(b: &Beacon, stype: &str, ttl: u32) -> Message {
+fn advert(b: &Beacon, stype: &str, ttl: u32, ip: Option<Ipv4Addr>) -> Message {
     let instance = format!("{}.{stype}", b.device_id);
     let host = format!("{}.local", b.device_id);
     let mut records = vec![
@@ -874,25 +1138,30 @@ fn advert(b: &Beacon, stype: &str, ttl: u32) -> Message {
         Record { name: instance.clone(), ttl, flush: true, data: Data::Srv { port: b.port, target: host.clone() } },
         Record { name: instance, ttl, flush: true, data: Data::Txt(b.txt()) },
     ];
-    if let Some(ip) = local_ip() {
+    if let Some(ip) = ip {
         records.push(Record { name: host, ttl, flush: true, data: Data::A(ip) });
     }
     Message { flags: dns::FLAGS_RESPONSE, questions: vec![], records }
 }
 
 /// Sends `msg` to the group; `false` when it couldn't be sent (no route: the network changed).
-fn send(udp: &UdpSocket, port: u16, msg: &Message) -> bool {
+fn send(udp: &UdpSocket, reach: Reach, port: u16, msg: &Message) -> bool {
     let Some(bytes) = msg.encode() else {
         log::debug!("peer: an mDNS message couldn't be encoded");
         return true;
     };
-    match udp.send_to(&bytes, SocketAddr::from((beacon::GROUP, port))) {
-        Ok(_) => true,
-        Err(e) => {
+    let to: Vec<SocketAddr> = match reach {
+        Reach::Loopback => lock(&LOOPBACK_GROUP).iter().filter(|(p, _)| *p == port).map(|(_, a)| *a).collect(),
+        Reach::Lan => vec![SocketAddr::from((beacon::GROUP, port))],
+    };
+    let mut sent = true;
+    for addr in to {
+        if let Err(e) = udp.send_to(&bytes, addr) {
             log::debug!("peer: mDNS message not sent: {e}");
-            false
+            sent = false;
         }
     }
+    sent
 }
 
 fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
@@ -907,14 +1176,14 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
     let mut joined = vec![Ipv4Addr::UNSPECIFIED];
     let mut last_join: Option<Instant> = None;
     let say = |msg: &Message| {
-        if !send(udp, port, msg) {
-            inner.rejoin.store(true, Ordering::Relaxed);
+        if !send(udp, inner.reach, port, msg) {
+            inner.join_again_soon();
         }
     };
     while !inner.stop.load(Ordering::Relaxed) {
         let wanted = inner.finding.load(Ordering::Relaxed) || !lock(&inner.store).peers.is_empty();
         if wanted {
-            if rejoin_due(last_join, inner.rejoin.load(Ordering::Relaxed), Instant::now()) {
+            if inner.reach == Reach::Lan && rejoin_due(last_join, inner.rejoin.load(Ordering::Relaxed), Instant::now()) {
                 inner.rejoin.store(false, Ordering::Relaxed);
                 join_group(udp, &mut joined);
                 last_join = Some(Instant::now());
@@ -922,7 +1191,7 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
             let due = last_announce.is_none_or(|t| t.elapsed() >= BEACON_EVERY) || inner.nudge.swap(false, Ordering::Relaxed);
             if due {
                 if let Some(b) = my_beacon(inner) {
-                    say(&advert(&b, &stype, RECORD_TTL));
+                    say(&advert(&b, &stype, RECORD_TTL, inner.reach.advert_ip()));
                     announced = Some(b);
                 }
                 last_announce = Some(Instant::now());
@@ -936,7 +1205,7 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
                 check_one_due(inner);
             }
         } else if let Some(old) = announced.take() {
-            say(&advert(&old, &stype, 0));
+            say(&advert(&old, &stype, 0, inner.reach.advert_ip()));
             last_announce = None;
             // idle from here: whatever the network does meanwhile, join afresh when wanted again
             last_join = None;
@@ -944,7 +1213,7 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
         std::thread::sleep(Duration::from_millis(100));
     }
     if let Some(old) = announced {
-        send(udp, port, &advert(&old, &stype, 0));
+        send(udp, inner.reach, port, &advert(&old, &stype, 0, inner.reach.advert_ip()));
     }
 }
 
@@ -958,7 +1227,7 @@ fn listen_loop(inner: &Inner, udp: &UdpSocket) {
             Err(e) => {
                 // the interface went away under the socket: join again, and don't spin meanwhile
                 log::debug!("peer: mDNS read: {e}");
-                inner.rejoin.store(true, Ordering::Relaxed);
+                inner.join_again_soon();
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
@@ -1048,11 +1317,13 @@ fn take_answers(found: &mut HashMap<String, Found>, msg: &Message, from: IpAddr,
     }
 }
 
-/// Whether a paired device was heard at `ip` lately.
+/// Whether a paired device was heard at `ip` lately (by mDNS, or reached there at its configured address).
 fn heard_paired_at(inner: &Inner, ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     let paired: HashSet<String> = lock(&inner.store).peers.iter().map(|p| p.device_id.clone()).collect();
-    lock(&inner.state).found.values().any(|f| (f.ip == ip || f.from == ip) && f.fresh() && paired.contains(&f.beacon.device_id))
+    let st = lock(&inner.state);
+    st.found.values().any(|f| (f.ip == ip || f.from == ip) && f.fresh() && paired.contains(&f.beacon.device_id))
+        || paired.iter().any(|id| st.by_address_fresh(id).is_some_and(|a| a.ip().to_canonical() == ip))
 }
 
 fn accept_loop(inner: &Arc<Inner>, tcp: &TcpListener) {
@@ -1257,8 +1528,10 @@ fn decide(inner: &Inner, id: u64, mut ch: Channel, name: &str) -> Result<Peer> {
             Err(_) => return Err(Error::Protocol("the other device ended the pairing".into())),
         }
     }
-    let peer = Peer { device_id: ch.peer_device.clone(), name: name.to_string(), public_key: ch.peer_key.clone(), paired_at: now_secs() };
     let mut store = lock(&inner.store);
+    // pairing the same device again keeps the address set for it by hand
+    let address = store.peer(&ch.peer_device).and_then(|p| p.address.clone());
+    let peer = Peer { device_id: ch.peer_device.clone(), name: name.to_string(), public_key: ch.peer_key.clone(), paired_at: now_secs(), address };
     store.add_peer(peer.clone());
     store.save_merged(&inner.store_path, None)?;
     Ok(peer)

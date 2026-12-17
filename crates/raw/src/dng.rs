@@ -30,7 +30,7 @@ fn neutral_multipliers(color: &ColorData) -> Option<[f32; 3]> {
 /// The newest DNG specification (major, minor) this reader implements: 1.7, the one whose JPEG XL coding and interleave tags
 /// it reads. A file whose `DNGBackwardVersion` is newer says that a reader older than that must not read it: its raw data may
 /// be coded by a structure this reader has no code for, and what would come out is a wrong picture, not an error.
-const IMPLEMENTED_DNG_VERSION: (u8, u8) = (1, 7);
+pub(crate) const IMPLEMENTED_DNG_VERSION: (u8, u8) = (1, 7);
 
 /// Refuse a file whose `DNGBackwardVersion` (IFD 0) is newer than [`IMPLEMENTED_DNG_VERSION`], naming the version. The patch
 /// levels do not count (a 1.7.1.0 file is a 1.7 file to this reader), and an absent or malformed tag (fewer than the four
@@ -282,6 +282,7 @@ pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
             + get(t::BASELINE_EXPOSURE_OFFSET).and_then(first_finite).unwrap_or(0.0),
         white_extension_ev: 0.0,
         raw_baseline_exposure: 0.0,
+        dng_baseline_exposure: None,
         passthrough: {
             let mut kept: Vec<(u16, lcc_tiff::Value)> =
                 PASSTHROUGH_TAGS.iter().filter_map(|&tag| raw.get(tag).or_else(|| ifd0.get(tag)).map(|e| (tag, e.value.clone()))).collect();

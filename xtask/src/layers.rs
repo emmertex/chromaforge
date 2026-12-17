@@ -1,21 +1,12 @@
-//! Dependency layering rules (plan/architecture.md §3).
-//!
-//! The rule engine works on a small, metadata-independent model so it can be
-//! unit-tested; `from_metadata` builds that model from `cargo metadata`.
+//! Dependency layering rules (`plan/architecture.md` §3).
 
 use serde_json::Value;
 
-/// Where a workspace crate sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// Regular layered crate.
     Layer(u8),
-    /// Layer 0, and additionally may depend on no workspace crate at all.
     Standalone,
-    /// Test tooling: may depend on anything up to L5 (it sits at L6 for rule
-    /// purposes); other crates may use it only as a dev-dependency.
     Testkit,
-    /// Binaries and build tooling: exempt from the rules.
     Exempt,
 }
 
@@ -30,8 +21,6 @@ impl Class {
     }
 }
 
-/// The layering table. Names are package names without the `lcc-`
-/// prefix.
 pub const TABLE: &[(&str, Class)] = &[
     ("brand", Class::Layer(0)),
     ("geom", Class::Layer(0)),
@@ -81,11 +70,11 @@ pub const TABLE: &[(&str, Class)] = &[
     ("develop", Class::Layer(1)),
     ("lensdb", Class::Layer(2)),
     ("inpaint", Class::Layer(1)),
+    ("cable", Class::Layer(1)),
     ("genfill", Class::Layer(1)),
     ("faces", Class::Layer(1)),
     // the pure-Rust TFLite interpreter and MediaPipe pre/post-processing (People masks, Faces)
     ("tflite", Class::Layer(1)),
-    ("geocode", Class::Layer(1)),
     ("scenes", Class::Layer(1)),
     ("text", Class::Layer(1)),
     ("inpaint", Class::Layer(1)),
@@ -97,6 +86,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("immich", Class::Layer(3)),
     ("publish", Class::Layer(3)),
     ("tether", Class::Layer(3)),
+    ("watch", Class::Layer(0)),
     ("webgallery", Class::Layer(1)),
     ("preview", Class::Layer(3)),
     ("export", Class::Layer(3)),
@@ -110,9 +100,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ml", Class::Layer(3)),
     ("video", Class::Layer(3)),
     ("engine", Class::Layer(4)),
+    // the Slideshow module's logic (the one slideshow since #2065)
     ("classic-slideshow", Class::Layer(4)),
-    // slide layout and the CPU slide composer (upstream's crate; the Classic module is `classic-slideshow`)
-    ("slideshow", Class::Layer(1)),
     ("ui-egui", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
     ("surface", Class::Layer(2)),
@@ -139,8 +128,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "tiff"],
     &["brand", "sysmem"],
     &["brand", "diag"],
-    &["brand", "fetch"],
-    &["brand", "net"],
+    // the model downloader is a layer over the one HTTP stack
+    &["brand", "net", "fetch"],
     &["brand", "onnxrt"],
     // the updater reads the release feed over the network crate, for the brand's repository
     &["brand", "net", "updater"],
@@ -153,6 +142,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
     &["tiff", "raster"],
     &["denoise-core", "denoise"],
+    // the cable remover rebuilds a line with the content-aware fill's membrane and dilation helpers
+    &["inpaint", "cable"],
     // the MediaPipe models run on the face models' device program and accelerator (the GPU)
     &["faces", "tflite"],
     &["meta", "raw"],

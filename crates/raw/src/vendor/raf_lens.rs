@@ -1,5 +1,5 @@
-//! Fujifilm's per-shot lens correction tables from the RAF raw IFD, expressed as DNG opcodes for the shared optics
-//! pipeline (the same path as Sony `arw_lens` and Panasonic `rw2`).
+//! Fujifilm's per-shot RAF lens-correction tables as DNG opcodes for the shared optics pipeline (same path as Sony
+//! `arw_lens`, Panasonic `rw2`).
 //!
 //! Tag identity: the ExifTool FujiFilm tag-name documentation names `0xf00b` GeometricDistortionParams and
 //! `0xf010` VignettingParams (signed rationals). Layout, units, radius normalisation and geometry were derived from
@@ -124,7 +124,7 @@ fn scale_matches(model: &str, scale_times_n: f64, half_diagonal: f64) -> bool {
         && (scale_times_n / XTRANS5_40MP_HALF_DIAGONAL - 1.0).abs() <= SCALE_TOLERANCE
 }
 
-/// Read and sanity-check a table. `half_diagonal` is the recorded image's half diagonal in pixels, which
+/// Read a table, sanity-checked; `half_diagonal` is the recorded image's half diagonal in pixels, which
 /// `scale × n` must reproduce.
 fn read(model: &str, ifd: &Ifd, tag: u16, half_diagonal: f64) -> Option<Table> {
     let v = ifd.f64s(tag)?;
@@ -293,7 +293,7 @@ fn warp(model: &str, ifd: &Ifd, w: usize, h: usize) -> Option<Opcode> {
     let nearest = (w.min(h) as f64 - 1.0) / 2.0 / frame.radius();
     let g = Geometry { table: Some(&table), zoom: zoom(&table, nearest)? };
     let k = polynomial(|r| g.source(r))?;
-    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre() })
+    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre(), header: Default::default() })
 }
 
 /// The frame of a recorded image of `w × h` pixels: the tables are centred on it, so the optical centre is the middle and
@@ -323,7 +323,7 @@ fn vignette(model: &str, ifd: &Ifd, w: usize, h: usize) -> Option<Opcode> {
     if error > MAX_GAIN_ERROR || (0..=SAMPLES).any(|j| 1.0 + basis(j as f64 / SAMPLES as f64).iter().zip(k).map(|(a, b)| a * b).sum::<f64>() < 0.5) {
         return None;
     }
-    Some(Opcode::FixVignetteRadial { k, center: centre })
+    Some(Opcode::FixVignetteRadial { k, center: centre, header: Default::default() })
 }
 
 /// The lens corrections of a RAF whose camera `model` was validated (anything else, and any table that is not in
@@ -384,7 +384,9 @@ mod tests {
     #[test]
     fn x_t4_tables_become_a_warp_and_a_vignette_gain() {
         let ops = corrections("X-T4", &xt4(), XT4_AREA);
-        let [Opcode::FixVignetteRadial { k, center: vc }, Opcode::WarpRectilinear { planes, center }] = ops.as_slice() else { panic!("{ops:?}") };
+        let [Opcode::FixVignetteRadial { k, center: vc, .. }, Opcode::WarpRectilinear { planes, center, .. }] = ops.as_slice() else {
+            panic!("{ops:?}")
+        };
         assert_eq!((*center, *vc), ([0.5, 0.5], [0.5, 0.5]));
         assert_eq!(planes.len(), 1, "no colour planes: lateral CA is not applied");
         // barrel distortion: zoomed to fill the frame, the corner samples inside the raw (-6.4 % bracket; the measured
@@ -498,7 +500,7 @@ mod tests {
         };
         // X-S20 on its uncropped 26 MP sensor emits both WarpRectilinear and FixVignetteRadial
         let ops = corrections("X-S20", &ifd, XT4_AREA);
-        let [Opcode::FixVignetteRadial { k, center: vc }, Opcode::WarpRectilinear { planes, center: wc }] = ops.as_slice() else {
+        let [Opcode::FixVignetteRadial { k, center: vc, .. }, Opcode::WarpRectilinear { planes, center: wc, .. }] = ops.as_slice() else {
             panic!("expected warp and vignette for X-S20: {ops:?}");
         };
         assert_eq!((*wc, *vc), ([0.5, 0.5], [0.5, 0.5]));

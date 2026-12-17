@@ -1,23 +1,6 @@
-//! PDF 1.7 writer for print, books and contact sheets (L1).
-//!
-//! A [`Document`] holds pages, images and metadata; [`Document::to_bytes`] writes the file:
-//!
-//! * **pages** with media, bleed, trim, crop and art boxes ([`Page`]);
-//! * **images**: JPEG passthrough (DCTDecode) and 8/16-bit samples with Flate, in Gray, RGB,
-//!   CMYK or an ICC-based colour space, with an optional alpha soft mask ([`Image`]);
-//! * **text** laid out by `lcc-text` ([`Page::text`]): every face is subset to the glyphs used
-//!   and embedded (TrueType and CFF outlines, CJK and vertical type included), with a ToUnicode
-//!   map; faces that cannot be embedded are drawn as outlines;
-//! * **vector paths** for guides, borders, crop and registration marks ([`Path`], [`Page::fill`],
-//!   [`Page::stroke`], [`Page::crop_marks`]);
-//! * **colour**: ICC-based image colour spaces and a document **OutputIntent** ([`OutputIntent`]);
-//! * **metadata**: the Info dictionary and an XMP packet ([`Metadata`]).
-//!
-//! Coordinates are PDF points (1/72 in) with the origin at the **top-left** of the media box and
-//! y pointing down, like the app's layout model; the writer flips them.
-//!
-//! Built on `pdf-writer` (object serialization) and `subsetter` (font subsetting), both
-//! MIT/Apache-2.0, pure Rust. Sources: ISO 32000-1 (PDF 1.7); own design.
+//! PDF 1.7 writer (L1) built on `pdf-writer` and `subsetter` (MIT/Apache-2.0).
+//! Coordinates: PDF points (1/72 in), origin top-left of media box, y-down (flipped on write).
+//! Sources: ISO 32000-1 (PDF 1.7); own design.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -65,7 +48,7 @@ impl std::error::Error for PdfError {}
 pub const MIN_SIDE: f64 = 3.0;
 pub const MAX_SIDE: f64 = 14_400.0;
 
-/// A rectangle in points, origin top-left of the page, y down.
+/// Points, origin top-left, y-down.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f64,

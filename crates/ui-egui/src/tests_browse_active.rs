@@ -1,8 +1,3 @@
-//! Showing a Local folder picks the active photo the way every other source does (issue #1447):
-//! the current one when the folder shows it, else the folder's first photo, so Photo Grid marks
-//! it, the info and histogram describe it, and Detail opens on it instead of a photo from
-//! another source.
-
 use std::time::Duration;
 
 use lcc_catalog::PhotoId;
@@ -29,7 +24,6 @@ fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
     r
 }
 
-/// A folder of `n` small PNGs (different bytes each) in the temporary folder.
 fn folder(name: &str, n: u8) -> lcc_testkit::TempDir {
     let dir = lcc_testkit::TempDir::new(&format!("lc-ui-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -51,7 +45,7 @@ fn browsing_a_local_folder_makes_its_first_photo_active() {
     let mut h = demo();
     h.settle(SETTLE);
     let dir = folder("browse-active", 3);
-    // a library photo is active: the folder doesn't show it
+
     let before = h.app.session.visible_cloned()[0];
     exec(&mut h, "library.select", json!({"ids": [before.0]}));
     exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
@@ -59,13 +53,12 @@ fn browsing_a_local_folder_makes_its_first_photo_active() {
     assert_eq!(vis.len(), 3);
     assert_eq!(active(&h), Some(vis[0]), "the folder's first photo is active, not a photo the grid doesn't show");
     assert_eq!(h.app.session.selection.ids, vec![vis[0]], "and selected");
-    // the grid marks it, and Detail opens on it
+
     assert!(h.app.widgets.iter().any(|(w, _)| *w == format!("thumb:{}", vis[0].0)));
     h.request("ui.set", json!({"view": "detail"}), T);
     h.settle(SETTLE);
     assert_eq!(active(&h), Some(vis[0]));
 
-    // the folder shows the current photo again: it stays active
     h.request("ui.set", json!({"view": "photoGrid"}), T);
     exec(&mut h, "library.select", json!({"ids": [vis[2].0]}));
     exec(&mut h, "library.source", json!({"kind": "all"}));
@@ -76,7 +69,6 @@ fn browsing_a_local_folder_makes_its_first_photo_active() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An album behaves the same (it already did: kept here as the rule's reference).
 #[test]
 fn choosing_an_album_keeps_or_picks_the_active_photo() {
     let mut h = demo();

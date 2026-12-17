@@ -1,17 +1,3 @@
-//! File ▸ Import Lightroom or Capture One Catalog…: where the catalog goes (issue #2672).
-//!
-//! Before the import starts, a window asks whether the catalog's photos, collections and edits
-//! merge into the library open now or go into a new library, named after the catalog and put next
-//! to the open one. The new library is made and opened as File ▸ New Library… does
-//! (`app.newLibrary`: refused in a folder that isn't empty, or while another import runs), then the
-//! catalog is imported into it. Settings ▸ General ▸ Library (or the window's "Don't ask again")
-//! turns the question off: the catalog then merges into the open library, as it always did.
-//!
-//! Only the app command `file.importLightroom` changes: it takes `{into?: "open" | "new", name?,
-//! location?}` so the control channel can make the choice without the window. The import itself
-//! (`library.importLightroom`, [`crate::lightroom_import`]) is unchanged. A session with no
-//! library on disk (in memory) has nothing to put a new library next to: it merges without asking.
-
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -19,29 +5,23 @@ use serde_json::{Value, json};
 use crate::LccApp;
 use crate::state::{Dialog, LightroomImport};
 
-/// Where `file.importLightroom {into}` puts the catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
-    /// `"open"`: merge into the library open now.
     Open,
-    /// `"new"`: a new library, opened before the import.
+
     New,
 }
 
-/// The destination params of `file.importLightroom`, checked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
-    /// `into`; `None`: ask (or merge, as the setting says).
     pub into: Option<Destination>,
-    /// `name`: the new library's name (default: the catalog file's name without `.lrcat`).
+
     pub name: Option<String>,
-    /// `location`: the folder the new library goes in (default: the open library's parent folder).
+
     pub location: Option<String>,
 }
 
 impl Request {
-    /// Read `{into?, name?, location?}` from `file.importLightroom`'s params. A wrong type or an
-    /// unknown `into` is an error, before any file dialog opens.
     pub fn parse(p: &Value) -> Result<Request, String> {
         let into = match p.get("into") {
             None | Some(Value::Null) => None,
@@ -58,22 +38,15 @@ impl Request {
     }
 }
 
-/// What `file.importLightroom` does with a catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Plan {
-    /// Import into the library open now.
     Merge,
-    /// Make a new library, open it, import into it.
+
     NewLibrary,
-    /// Show the window; `new_library`: "Create a new catalog" is the choice it opens with.
+
     Ask { new_library: bool },
 }
 
-/// The decision, from the setting, the open library (`on_disk`: saved in a folder, not in memory;
-/// `photos`: how many it holds) and the command's `into`. `into` always wins; without it a library
-/// in memory, or the setting "Always merge", merges; otherwise the window asks, opening on "Merge"
-/// when the library is empty (there is nothing to merge with) and on "Create a new catalog" when
-/// it holds photos.
 pub fn decide(setting: LightroomImport, on_disk: bool, photos: usize, into: Option<Destination>) -> Plan {
     match into {
         Some(Destination::Open) => Plan::Merge,
@@ -83,23 +56,18 @@ pub fn decide(setting: LightroomImport, on_disk: bool, photos: usize, into: Opti
     }
 }
 
-/// The photos in the open library (not those in Recently Deleted or browsed under Local).
 fn library_photos(app: &LccApp) -> usize {
     app.session.catalog.photos().filter(|p| p.in_library()).count()
 }
 
-/// The open library's folder, when it is saved on disk.
 fn library_dir(app: &LccApp) -> Option<PathBuf> {
     app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())
 }
 
-/// Where a new library goes by default: next to the open one (its parent folder).
 pub fn default_location(app: &LccApp) -> Option<PathBuf> {
     library_dir(app).and_then(|d| d.parent().map(Path::to_path_buf))
 }
 
-/// The new library's default name: the catalog's file name without `.lrcat` (`Travel.lrcat` →
-/// `Travel`), or `Travel 2`, `Travel 3`… when `location` has something by that name already.
 pub fn default_name(catalog: &Path, location: Option<&Path>) -> String {
     let stem = catalog.file_stem().map(|s| s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty());
     let stem = stem.unwrap_or_else(|| "Lightroom Catalog".to_string());
@@ -109,8 +77,6 @@ pub fn default_name(catalog: &Path, location: Option<&Path>) -> String {
     }
 }
 
-/// Refuse while a Lightroom catalog task or another import runs (as the import itself would),
-/// before a window asks a question whose answer couldn't be carried out.
 fn busy(app: &LccApp) -> Result<(), String> {
     if crate::lightroom_import::is_running(app) {
         return Err("a Lightroom catalog task is already running; wait for it to finish".into());
@@ -121,12 +87,7 @@ fn busy(app: &LccApp) -> Result<(), String> {
     Ok(())
 }
 
-/// `file.importLightroom` once the catalog `path` is known: merge, make a new library first, or
-/// ask, as [`decide`] says. Returns the import's start (`{running, kind, path}`), with
-/// `library: {path, name, photos}` when a new library was made, or `{asking: true, path, into}`
-/// while the window asks (`into`: the choice it opens with).
 pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, String> {
-    // the browser build can't import a catalog at all: the import says so (and no library is made)
     if cfg!(target_arch = "wasm32") {
         return app.run("library.importLightroom", json!({"path": path}));
     }
@@ -156,9 +117,6 @@ pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, Stri
     }
 }
 
-/// Make the new library (`app.newLibrary {path: location, name}`: its rules, its errors), open it
-/// and import the catalog there. The catalog is checked first, so a mistyped path doesn't leave an
-/// empty library behind.
 fn into_new_library(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, String> {
     busy(app)?;
     if !Path::new(path).is_file() {
@@ -181,15 +139,10 @@ fn into_new_library(app: &mut LccApp, path: &str, req: &Request) -> Result<Value
     Ok(started)
 }
 
-/// The window's choice as `file.importLightroom` params.
 fn params(catalog: &str, new_library: bool, name: &str, location: &str) -> Value {
     if new_library { json!({"path": catalog, "into": "new", "name": name, "location": location}) } else { json!({"path": catalog, "into": "open"}) }
 }
 
-/// The window's confirm button: import as chosen. "Don't ask again" is kept once a merge has
-/// started (it only applies to merging). Another library opened while the window was up (by an
-/// agent, the control channel) makes the window stale for both choices: nothing is merged into
-/// it, and no new library is made from defaults that described the library it replaced.
 pub fn confirm(app: &mut LccApp, dialog: &Dialog) -> Result<Value, String> {
     let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, generation, .. } = dialog else {
         return Err("not the Lightroom catalog destination window".into());
@@ -204,13 +157,10 @@ pub fn confirm(app: &mut LccApp, dialog: &Dialog) -> Result<Value, String> {
     Ok(r)
 }
 
-/// After a failed confirm the window stays open to be corrected (a folder that isn't empty, a
-/// name a folder can't have), unless the library it named has gone.
 pub fn keeps_open_on_error(app: &LccApp, dialog: &Dialog) -> bool {
     matches!(dialog, Dialog::LightroomDestination { generation, .. } if *generation == app.session.library_generation())
 }
 
-/// The confirm button's label.
 pub fn ok_label(dialog: &Dialog) -> &'static str {
     match dialog {
         Dialog::LightroomDestination { new_library: true, .. } => "Create Catalog and Import",
@@ -218,7 +168,6 @@ pub fn ok_label(dialog: &Dialog) -> &'static str {
     }
 }
 
-/// The window's body: the two choices, the new library's name and location, and "Don't ask again".
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
     let Dialog::LightroomDestination { catalog, library, photos, new_library, name, location, dont_ask, .. } = dialog else { return };
     let t = crate::theme::Tokens::get(ui.ctx());
@@ -258,7 +207,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
     let r = ui.radio_value(new_library, true, tr("Create a new catalog"));
     crate::widgets::register(ui.ctx(), "radio:lightroomDestination-new", r.rect);
     ui.add_enabled_ui(*new_library, |ui| {
-        // a field's caption, left-aligned in a column as wide as the longer one (in any language)
         let font = egui::TextStyle::Body.resolve(ui.style());
         let caption_w = [tr("Catalog name"), tr("Location")]
             .iter()
@@ -299,7 +247,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
         note(ui, tr("{app} opens the new catalog, then imports the Lightroom catalog into it. Its folder must be new or empty."));
     });
     ui.add_space(4.0);
-    // (it only speaks of merging: unticked and greyed out while a new library is chosen)
+
     let mut ticked = *dont_ask && !*new_library;
     let c = ui.add_enabled(!*new_library, egui::Checkbox::new(&mut ticked, tr("Don't ask again (always merge into the open catalog)")));
     crate::widgets::register(ui.ctx(), "check:lightroomDontAsk", c.rect);
@@ -317,7 +265,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
 mod tests {
     use super::*;
 
-    /// Every combination of the setting, an empty or full library on disk or in memory, and `into`.
     #[test]
     fn the_setting_the_library_and_into_decide() {
         use Destination::{New, Open};
@@ -325,24 +272,22 @@ mod tests {
         for setting in [Ask, AlwaysMerge] {
             for on_disk in [true, false] {
                 for photos in [0, 5] {
-                    // `into` always wins: the control channel acts without asking
                     assert_eq!(decide(setting, on_disk, photos, Some(Open)), Plan::Merge);
                     assert_eq!(decide(setting, on_disk, photos, Some(New)), Plan::NewLibrary);
                 }
             }
         }
-        // without it: ask, opening on Merge for an empty library and on a new library for a full one
+
         assert_eq!(decide(Ask, true, 0, None), Plan::Ask { new_library: false });
         assert_eq!(decide(Ask, true, 5, None), Plan::Ask { new_library: true });
-        // "Always merge" doesn't ask
+
         assert_eq!(decide(AlwaysMerge, true, 0, None), Plan::Merge);
         assert_eq!(decide(AlwaysMerge, true, 5, None), Plan::Merge);
-        // a library in memory has no folder to put a new one next to: it merges, as before
+
         assert_eq!(decide(Ask, false, 0, None), Plan::Merge);
         assert_eq!(decide(Ask, false, 5, None), Plan::Merge);
     }
 
-    /// `into`, `name` and `location` are read, and a wrong one is an error naming the command.
     #[test]
     fn params_are_checked_before_anything_happens() {
         assert_eq!(Request::parse(&json!({})).unwrap(), Request::default());
@@ -356,14 +301,13 @@ mod tests {
         }
     }
 
-    /// The catalog's file name, or the next free one in the location.
     #[test]
     fn the_new_library_is_named_after_the_catalog() {
         assert_eq!(default_name(Path::new("/x/Travel.lrcat"), None), "Travel");
         assert_eq!(default_name(Path::new("/x/Lightroom Catalog-v13-3.lrcat"), None), "Lightroom Catalog-v13-3");
-        // nothing to name it after
+
         assert_eq!(default_name(Path::new(""), None), "Lightroom Catalog");
-        // a name taken in the location: the next free one
+
         let dir = lcc_testkit::TempDir::new("lc-ui-lrdest-name");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Travel")).unwrap();

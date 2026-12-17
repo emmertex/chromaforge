@@ -191,6 +191,7 @@ fn upload_version(s: &mut Session, p: &Value) -> Result<Value> {
     );
     let tx = s.remote.sender();
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(true);
+    let library = std::sync::Arc::clone(&s.library_identity);
     let run = move || {
         let result = work(&client, &job);
         drop(task);
@@ -198,7 +199,7 @@ fn upload_version(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if background {
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Version(Box::new(run())));
+            let _ = tx.send(crate::remote::State::tag(&library, Msg::Version(Box::new(run()))));
         });
         return Ok(json!({"started": true}));
     }
@@ -245,22 +246,56 @@ fn work(c: &lcc_immich::Client, job: &Job) -> std::result::Result<Uploaded, Stri
     if let Some(prev) = &job.replace
         && *prev != asset
     {
-        match c.albums_of(prev) {
-            Ok(albums) => {
-                for a in albums {
-                    if let Err(e) = c.album_add(&a.id, std::slice::from_ref(&asset)) {
-                        warnings.push(format!("album {}: {e}", a.album_name));
-                    }
-                }
-            }
-            Err(e) => warnings.push(format!("albums: {e}")),
-        }
-        match c.trash_assets(std::slice::from_ref(prev)) {
-            Ok(()) => trashed = Some(prev.clone()),
-            Err(e) => warnings.push(format!("trash the previous upload: {e}")),
-        }
+        replace_previous(c, prev, &asset, &mut warnings, &mut trashed);
     }
     Ok(Uploaded { asset, duplicate, stacked, trashed, warnings })
+}
+
+/// Replace: carry the albums of `prev` over to `asset`, then send `prev` to Immich's trash.
+///
+/// Both steps are guarded, because the trash is the only step that loses something:
+/// - `prev` is trashed only when this app uploaded it (device id [`DEVICE`]). The photo's link can
+///   point at the phone's own upload (a checksum link), an external-library asset (a path link) or,
+///   after a duplicate answer, an asset the user uploaded some other way. A lookup that fails counts
+///   as "not ours".
+/// - `prev` is trashed only when every one of its albums took `asset`; otherwise it would leave
+///   every album it was in with nothing in its place.
+///
+/// What is left in place is named in `warnings`, so the user can finish by hand.
+fn replace_previous(c: &lcc_immich::Client, prev: &str, asset: &str, warnings: &mut Vec<String>, trashed: &mut Option<String>) {
+    match c.asset(prev) {
+        Ok(a) if a.device_id.as_deref() == Some(DEVICE) => {}
+        Ok(_) => {
+            warnings.push(format!("kept the previous asset {prev}: it was not uploaded by this app, so Replace does not trash it"));
+            return;
+        }
+        Err(e) => {
+            warnings.push(format!("kept the previous asset {prev}: could not check who uploaded it: {e}"));
+            return;
+        }
+    }
+    let albums = match c.albums_of(prev) {
+        Ok(albums) => albums,
+        Err(e) => {
+            warnings.push(format!("kept the previous asset {prev}: its albums could not be listed, so they were not carried over: {e}"));
+            return;
+        }
+    };
+    let mut carried = true;
+    for a in albums {
+        if let Err(e) = c.album_add(&a.id, &[asset.to_string()]) {
+            warnings.push(format!("album {}: {e}", a.album_name));
+            carried = false;
+        }
+    }
+    if !carried {
+        warnings.push(format!("kept the previous asset {prev}: the new version could not be added to all of its albums"));
+        return;
+    }
+    match c.trash_assets(&[prev.to_string()]) {
+        Ok(()) => *trashed = Some(prev.to_string()),
+        Err(e) => warnings.push(format!("trash the previous upload: {e}")),
+    }
 }
 
 /// Take a finished upload in: link the version to its new asset. → the outcome

@@ -1,9 +1,6 @@
-//! The correction models and their conversion to the DNG-style polynomials the pipeline applies.
-//!
-//! All models are functions of a normalized radius `r`. Following the lensfun database documentation, distortion and
-//! TCA use `r = 1` at half the shorter side of the calibration frame, vignetting `r = 1` at half its diagonal (the
-//! corner). Distortion and TCA map a corrected (undistorted) radius to the radius where the light actually landed,
-//! which is the inverse map a resampler needs.
+//! The correction models and their DNG polynomial conversion. Radius `r` is normalized per lensfun: distortion
+//! and TCA `r = 1` at half the shorter calibration-frame side, vignetting at half the diagonal. Distortion and
+//! TCA map corrected → recorded radius: the inverse map a resampler needs.
 
 /// Radial distortion: `r_d = r_u · ratio(r_u)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12,7 +9,7 @@ pub enum Distortion {
     Poly3 { k1: f64 },
     /// `r_d = r_u · (1 + k1·r_u² + k2·r_u⁴)`.
     Poly5 { k1: f64, k2: f64 },
-    /// Panorama Tools: `r_d = r_u · (a·r_u³ + b·r_u² + c·r_u + 1 − a − b − c)`.
+    /// PanoTools: `r_d = r_u · (a·r_u³ + b·r_u² + c·r_u + 1 − a − b − c)`.
     PtLens { a: f64, b: f64, c: f64 },
 }
 
@@ -67,7 +64,7 @@ impl Vignetting {
     }
 }
 
-/// Least squares `Σ w (Σ_j c_j·basis_j(x) − y)²` for small dense systems (normal equations, partial pivoting).
+/// Least squares for small dense systems (normal equations, partial pivoting).
 /// `None` when the system is singular or a value isn't finite.
 pub(crate) fn least_squares<const N: usize>(samples: &[([f64; N], f64)]) -> Option<[f64; N]> {
     let mut a = [[0.0; N]; N];
@@ -104,8 +101,8 @@ pub(crate) fn least_squares<const N: usize>(samples: &[([f64; N], f64)]) -> Opti
     x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
-/// Fit `ratio(r) ≈ k0 + k1·r² + k2·r⁴ + k3·r⁶` over `r ∈ [0, 1]` (the DNG `WarpRectilinear` radial form).
-/// Returns the coefficients and the largest radial error `max |r·(fit − ratio)|`, in the same units as `r`.
+/// Fit `ratio(r) ≈ k0 + k1·r² + k2·r⁴ + k3·r⁶` over `r ∈ [0, 1]` (the DNG `WarpRectilinear` form); returns the
+/// coefficients and largest radial error `max |r·(fit − ratio)|`.
 pub fn fit_even4(ratio: impl Fn(f64) -> f64) -> Option<([f64; 4], f64)> {
     let pts: Vec<f64> = (0..=SAMPLES).map(|i| i as f64 / SAMPLES as f64).collect();
     let samples: Vec<([f64; 4], f64)> = pts

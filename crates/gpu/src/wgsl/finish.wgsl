@@ -970,10 +970,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let k = k0 * (0.4 + 0.6 * k0);
             let t = max(1.0 - 0.95 * k * d, 0.3);
             let veil = min(air * (1.0 - t), 0.9 * max(cmin, 0.0));
-            c = max((c - veil) / t, vec3<f32>(0.0));
+            // `finish::dehaze_floor`: never below where the channel started or 0
+            c = max((c - veil) / t, min(c, vec3<f32>(0.0)));
         } else if (dz > 0.0) {
             let t = max(1.0 - 0.95 * min(dz, 1.0) * d, 0.12);
-            c = max((c - air * (1.0 - t)) / t, vec3<f32>(0.0));
+            c = max((c - air * (1.0 - t)) / t, min(c, vec3<f32>(0.0)));
         } else {
             let k = min(-dz, 1.0) * 0.7 * (0.35 + 0.65 * d);
             c = c + (air * 0.9 - c) * k;

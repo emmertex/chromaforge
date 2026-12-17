@@ -204,7 +204,6 @@ const IMPORTED: &[&str] = &["ZEXPOSURE", "ZROTATION", "ZFLIP", "ZCROP", "ZCROPAS
 /// A slider read from one column, with a factor onto the app's scale for each sign.
 struct Slider {
     column: &'static str,
-    /// The app's group and name.
     group: &'static str,
     name: &'static str,
     negative: f64,

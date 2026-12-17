@@ -1,18 +1,12 @@
-//! Web-Mercator (EPSG:3857) as slippy maps use it: the world is a square of `256·2^zoom` pixels,
-//! x east from 180°W, y south from ~85.05°N; tile `(z, x, y)` covers pixels `[256x, 256x+256)`.
+//! Web-Mercator (EPSG:3857) slippy-map projection: world is `256·2^zoom` px, x east from 180°W, y south from ~85.05°N.
 
 use serde::{Deserialize, Serialize};
 
-/// The tile edge in pixels.
 pub const TILE: f64 = 256.0;
-/// Highest zoom the app asks for (servers stop at 19–20).
 pub const MAX_ZOOM: u8 = 20;
-/// Latitude limit of the projection.
 pub const MAX_LAT: f64 = 85.051_128_779_806_59;
-/// Mean Earth radius (m).
 pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
 
-/// A position in degrees.
 #[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct LatLon {
     pub lat: f64,
@@ -24,13 +18,11 @@ impl LatLon {
         LatLon { lat, lon }
     }
 
-    /// Finite and on Earth.
     pub fn is_valid(self) -> bool {
         self.lat.is_finite() && self.lon.is_finite() && self.lat.abs() <= 90.0 && self.lon.abs() <= 180.0
     }
 }
 
-/// One tile of a zoom level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TileKey {
     pub z: u8,
@@ -39,29 +31,24 @@ pub struct TileKey {
 }
 
 impl TileKey {
-    /// `None` when `x`/`y` are outside the zoom level's grid.
     pub fn new(z: u8, x: u32, y: u32) -> Option<TileKey> {
         let n = tiles_across(z)?;
         (z <= MAX_ZOOM && x < n && y < n).then_some(TileKey { z, x, y })
     }
 
-    /// The parent tile one level up.
     pub fn parent(self) -> Option<TileKey> {
         (self.z > 0).then(|| TileKey { z: self.z - 1, x: self.x / 2, y: self.y / 2 })
     }
 }
 
-/// Tiles across a zoom level (`2^z`), `None` past [`MAX_ZOOM`].
 pub fn tiles_across(z: u8) -> Option<u32> {
     (z <= MAX_ZOOM).then(|| 1u32 << z)
 }
 
-/// The world's size in pixels at a (fractional) zoom.
 pub fn world_px(zoom: f64) -> f64 {
     TILE * zoom.clamp(0.0, MAX_ZOOM as f64).exp2()
 }
 
-/// Position → normalized world coordinates in `[0, 1]²` (x east, y south).
 pub fn project(p: LatLon) -> (f64, f64) {
     let lat = p.lat.clamp(-MAX_LAT, MAX_LAT).to_radians();
     let x = (p.lon.clamp(-180.0, 180.0) + 180.0) / 360.0;
@@ -69,7 +56,6 @@ pub fn project(p: LatLon) -> (f64, f64) {
     (x, y.clamp(0.0, 1.0))
 }
 
-/// Normalized world coordinates → position (x wraps, y is clamped).
 pub fn unproject(x: f64, y: f64) -> LatLon {
     let x = if x.is_finite() { x.rem_euclid(1.0) } else { 0.5 };
     let y = if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.5 };
@@ -77,9 +63,7 @@ pub fn unproject(x: f64, y: f64) -> LatLon {
     LatLon { lat: n.sinh().atan().to_degrees(), lon: x * 360.0 - 180.0 }
 }
 
-/// The tiles covering a view `width × height` pixels centred on `centre` at integer `zoom`:
-/// x wraps around the antimeridian, y stops at the poles. Capped (a hostile size can't ask
-/// for millions).
+/// Tiles covering `width × height` px centred on `centre`; x wraps antimeridian, y stops at poles, size capped.
 pub fn visible_tiles(centre: LatLon, zoom: u8, width: f64, height: f64) -> Vec<(TileKey, f64, f64)> {
     let Some(n) = tiles_across(zoom) else { return Vec::new() };
     let world = TILE * n as f64;
@@ -96,7 +80,6 @@ pub fn visible_tiles(centre: LatLon, zoom: u8, width: f64, height: f64) -> Vec<(
         for tx in tx0..=tx1 {
             let x = tx.rem_euclid(n as i64) as u32;
             if let Some(k) = TileKey::new(zoom, x, ty as u32) {
-                // screen offset of the tile's top-left from the view's top-left
                 out.push((k, tx as f64 * TILE - left, ty as f64 * TILE - top));
             }
             if out.len() >= 1024 {

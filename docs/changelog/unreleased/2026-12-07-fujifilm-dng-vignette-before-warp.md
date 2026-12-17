@@ -1,3 +1,0 @@
-## Import, export and formats
-
-- **Fujifilm DNG opcode order:** the RAF reader now emits `[FixVignetteRadial, WarpRectilinear]` for the lens data it turns into opcodes (it was `[WarpRectilinear, FixVignetteRadial]`), because the vignetting table is the relative illumination at a radius of the recorded image. A DNG written from a RAF carries the new order; the in-app render is unchanged (the pipeline reads a vignette at the source position either way), the colour-fit develops that run the opcode list in order change by well under a percent of gain. A DNG's opcodes act in list order (DNG 1.7.1.0, chapter 7: "Each opcode is performed in sequence").

@@ -113,7 +113,7 @@ fn the_sensor_frame_holds_the_developed_picture() {
 fn the_lens_frame_follows_the_developed_picture() {
     let centre = [0.4, 0.55];
     for crop in crops() {
-        let raw = raw_of(W, H, crop, vec![Opcode::FixVignetteRadial { k: [0.1; 5], center: centre }]);
+        let raw = raw_of(W, H, crop, vec![Opcode::FixVignetteRadial { k: [0.1; 5], center: centre, header: Default::default() }]);
         let want = expected(crop, 1);
         let v = embedded_lens(&raw.info()).and_then(|l| l.vignette).unwrap_or_else(|| panic!("a vignette for {crop:?}"));
         let frame = OpticalFrame::new(W, H, centre);
@@ -175,7 +175,7 @@ fn the_bin_factors_are_for_the_picture_a_binned_develop_gets() {
 /// size is accepted, as the develop gives it.
 #[test]
 fn the_lens_proxy_is_of_the_picture_a_binned_develop_gets() {
-    let list3 = vec![Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }];
+    let list3 = vec![Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
     let lens = lens_geometry(&list3).expect("radial terms only");
     for k in [2usize, 4] {
         for crop in crops() {

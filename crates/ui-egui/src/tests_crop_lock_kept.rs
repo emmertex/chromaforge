@@ -1,9 +1,3 @@
-//! Straightening never unlocks the crop's aspect ratio (test notes 2026-10-31 note 9). On an
-//! untouched photo the crop tool shows the crop locked to the photo's shape while the crop itself
-//! carries no lock yet; an edit of the angle (the Straighten slider, the Straighten tool's line,
-//! Auto, rotating with the pointer, `develop.set`), a flip or Constrain Crop first stores that
-//! lock, so the crop stays locked and keeps its ratio. Nothing but the lock button (and A) unlocks it.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -37,14 +31,12 @@ fn ask(h: &mut Headless, method: &str, params: serde_json::Value) -> serde_json:
     r
 }
 
-/// The photo's own width / height, as shown (after its orientation).
 fn photo_ratio(h: &Headless) -> f64 {
     let p = h.app.session.catalog.photo(h.app.session.active().expect("a photo")).expect("the photo");
     let (w, ht) = (p.width as f64, p.height as f64);
     if p.develop.orientation.swaps_axes() { ht / w } else { w / ht }
 }
 
-/// (stored lock as width / height, the crop rect's width / height, the angle)
 fn crop_state(h: &Headless) -> (Option<f64>, f64, f64) {
     let p = h.app.session.catalog.photo(h.app.session.active().expect("a photo")).expect("the photo");
     let (w, ht) = (p.width as f64, p.height as f64);
@@ -54,7 +46,6 @@ fn crop_state(h: &Headless) -> (Option<f64>, f64, f64) {
     (c.aspect.map(|(a, b)| f64::from(a) / f64::from(b)), r.width() / r.height(), c.geometry.angle)
 }
 
-/// After `what`, the crop is still locked to `want` (width / height) and the rect keeps that ratio.
 fn assert_locked(h: &Headless, want: f64, what: &str) {
     let (lock, rect, angle) = crop_state(h);
     assert!(angle.abs() > 0.05, "{what}: the photo was straightened (angle {angle})");
@@ -65,7 +56,6 @@ fn assert_locked(h: &Headless, want: f64, what: &str) {
     assert!(shown.is_some_and(|s| (s - want).abs() < 0.01), "{what}: the tool shows {shown:?}");
 }
 
-/// Undo until the photo is untouched again (an edit is one undo step, or two with a stored lock).
 fn back_to_untouched(h: &mut Headless, what: &str) {
     let id = h.app.session.active().expect("a photo");
     for _ in 0..3 {
@@ -79,8 +69,6 @@ fn back_to_untouched(h: &mut Headless, what: &str) {
     assert!(h.app.crop_tool_aspect().is_some(), "{what}: undone, the tool shows the photo locked again");
 }
 
-/// However the angle is set on an untouched photo (a command, the Straighten slider, rotating with the pointer,
-/// the Straighten tool's line), the crop stays locked to the photo's shape; one session, undone between the ways.
 #[test]
 fn straightening_keeps_the_lock_however_the_angle_is_set() {
     let mut h = crop_tool();
@@ -95,7 +83,7 @@ fn straightening_keeps_the_lock_however_the_angle_is_set() {
         ask(&mut h, "engine.execute", json!({"command": command, "params": params}));
         assert_locked(&h, want, what);
         assert_eq!(h.app.session.undo.len(), undo + 1, "{what}: one undo step");
-        // and one Undo puts the photo back as it was: untouched, shown locked
+
         h.app.run("edit.undo", json!({})).expect("undo");
         let id = h.app.session.active().expect("a photo");
         assert!(untouched(&h, id), "{what}: Undo takes the angle and the stored lock back together");
@@ -124,8 +112,6 @@ fn straightening_keeps_the_lock_however_the_angle_is_set() {
     assert_locked(&h, want, "the Straighten tool's line");
 }
 
-/// A photo with a horizon tilted by 6° and bands below it parallel to it (several agreeing lines,
-/// as Auto needs): bright sky over a striped ground.
 fn tilted_horizon() -> (lcc_testkit::TempDir, lcc_engine::Session) {
     let dir = lcc_testkit::TempDir::new("lc-ui-crop-lock-auto");
     let _ = std::fs::remove_dir_all(&dir);
@@ -196,7 +182,7 @@ fn flips_and_constrain_crop_keep_the_lock() {
         if !untouched(&h, id) {
             assert!(crop_state(&h).0.is_some(), "{what}: the crop carries the lock it shows");
         }
-        // each from the untouched photo
+
         while h.app.session.undo.len() > undo {
             h.app.run("edit.undo", json!({})).expect("undo");
         }
@@ -212,13 +198,11 @@ fn only_the_lock_unlocks_it() {
     assert!(h.app.crop_tool_aspect().is_some());
     ask(&mut h, "engine.execute", json!({"command": "crop.lockAspect"}));
     assert_eq!(h.app.crop_tool_aspect(), None, "the lock toggle unlocks it");
-    // and a free crop stays free when straightened again
+
     ask(&mut h, "engine.execute", json!({"command": "crop.straighten", "params": {"angle": -2.0}}));
     assert_eq!(h.app.crop_tool_aspect(), None, "a free crop isn't locked by straightening");
 }
 
-/// The remembered choice "free" (the lock toggled off on an earlier photo) is respected: an
-/// untouched photo straightened stays free.
 #[test]
 fn a_remembered_free_crop_stays_free() {
     let mut h = crop_tool();

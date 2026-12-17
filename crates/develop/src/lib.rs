@@ -1,8 +1,4 @@
-//! The non-destructive edit model of the app.
-//!
-//! [`DevelopSettings`] is the complete description of a photo's look: pure, serializable data.
-//! The pipeline evaluates it; the catalog stores it; presets, copy/paste, sync, versions and history
-//! are operations on it. Numeric sliders are addressed by id through [`controls`].
+//! Non-destructive edit model: [`DevelopSettings`] is pure, serializable state; numeric sliders are addressed via [`controls`].
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -11,8 +7,10 @@ pub mod brush_model;
 pub mod controls;
 pub mod levels_curve;
 mod levels_table;
+pub mod path_mask;
 pub mod presets;
 pub mod recipe;
+pub mod remove_selection;
 pub mod retouch;
 pub mod segmask;
 pub mod settings;
@@ -20,7 +18,9 @@ pub mod tone_eq;
 pub mod vignetting_calibration;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Shade, Track};
+pub use path_mask::PathNode;
 pub use presets::{Preset, SettingItem, SettingsGroup, SettingsPick, apply_partial, extract_groups, try_apply_partial};
+pub use remove_selection::{RemoveSelection, SelOp, SelPart, SelStroke};
 pub use retouch::{MAX_RETOUCH_MASKS, PartRequest, Retouch, RetouchAnalysis, RetouchMask, RetouchPart, RetouchTeeth};
 pub use segmask::SegMask;
 pub use settings::*;
@@ -31,48 +31,33 @@ pub use vignetting_calibration::{
 
 use serde_json::Value;
 
-/// The default look (Craft Colour): adds nothing of its own, so over a camera profile with a look of its own (a
-/// tone curve or look table) the photo develops with that look, "As profile".
+/// Default look ("As profile"): adds nothing, so camera profile look/tone curve applies.
 pub const DEFAULT_LOOK: &str = "lc.color";
 
-/// `v` held to `lo..=hi`, or `or` when it is not a number (NaN or infinite): the one "finite, then clamp, else the
-/// fallback" rule every range check of settings and every numeric input of the render uses, each passing the fallback that
-/// is its own (0, the struct's default). `lo` and `hi` are the caller's constants (`lo <= hi`). A negative zero comes out
-/// as 0 (`+ 0.0`), so equal values never hash or write differently.
+/// Clamps finite `v` to `lo..=hi`, else `or`; normalizes `-0.0` to `0.0`.
 pub fn clamp_finite(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
     (if v.is_finite() { v.clamp(lo, hi) } else { or }) + 0.0
 }
 
-/// A curve point held to the unit square (a coordinate that is not a number is 0): the one rule for the photo's own curve
-/// and the masks'.
 fn unit_point(p: lcc_geom::Point) -> lcc_geom::Point {
     let unit = |v: f64| clamp_finite(v, 0.0, 1.0, 0.0);
     lcc_geom::Point::new(unit(p.x), unit(p.y))
 }
 
-/// What [`DevelopSettings::from_untrusted_json_keeping_readable`] read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadableSettings {
-    /// Every readable key over the defaults (a dropped key is at its default here: for a photo that has no settings yet).
     pub settings: DevelopSettings,
-    /// The JSON of the keys that read (the whole document when none was dropped): merge it over a photo's own
-    /// settings ([`DevelopSettings::merged`]) to change only what could be read.
     pub kept: Value,
-    /// The top-level keys that could not be read, each with what serde said (in the document's key order).
     pub dropped: Vec<(String, String)>,
 }
 
 impl DevelopSettings {
-    /// Whether the camera profile's own look (its tone curve and look table) applies: with the default look ("As
-    /// profile", [`DEFAULT_LOOK`]). Any other look sits on the camera profile's calibration only, so two looks are
-    /// never stacked (OneSlips, LR-PROF-LAYERS). Settings from before this rule keep their JSON: a photo on the
-    /// default look renders as it did, one on another look loses the camera profile's look under it.
+    /// True when the camera profile's own look/tone curve applies (default look only; other looks replace it, never stack).
     pub fn keeps_camera_look(&self) -> bool {
         self.profile.id.is_empty() || self.profile.id == DEFAULT_LOOK
     }
 
-    /// Settings for a freshly imported raw file (Lightroom applies capture sharpening and colour
-    /// noise reduction by default to raw files).
+    /// Raw import defaults (Lightroom capture sharpening + colour NR).
     pub fn for_raw(as_shot_temp: f64, as_shot_tint: f64) -> DevelopSettings {
         let mut s = DevelopSettings::default();
         s.wb.temp = as_shot_temp;
@@ -83,8 +68,6 @@ impl DevelopSettings {
         s
     }
 
-    /// The settings as JSON. Serialization of these settings cannot fail (no map keys but strings; a number that is not a
-    /// number is written as `null`), so the `Null` of a failure is not reached.
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
@@ -93,19 +76,29 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::from_json`] for settings from outside the app, such as a sidecar's `lc:settings`
-    /// (issue #2555): kept in range as [`Self::merged`] keeps them.
+    /// `from_json` for untrusted/sidecar input (#2555): clamps out-of-range values and deduplicates mask ids.
     pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let mut s = DevelopSettings::from_json(v)?;
         s.keep_in_range(&DevelopSettings::default());
+        s.renumber_duplicate_mask_ids();
         Ok(s)
     }
 
-    /// [`Self::from_untrusted_json`] that does not lose the whole document to one key it cannot read (a field of the
-    /// wrong type, an enum value a newer build wrote): when the document as a whole does not read, each top-level key is
-    /// tried on its own over the defaults, the keys that read are kept and the ones that do not are dropped, named with
-    /// what serde said about each. A document that is not an object does not read at all (an error, as before), and a
-    /// key no settings field is named is not an error (serde ignores it, as it always did).
+    /// Assigns fresh ids past the max to any duplicate mask ids (commands address masks by id).
+    pub fn renumber_duplicate_mask_ids(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.masks.iter().map(|m| m.id).max().unwrap_or(0);
+        for m in &mut self.masks {
+            if !seen.insert(m.id) {
+                next = next.saturating_add(1);
+                m.id = next;
+                seen.insert(next);
+            }
+        }
+    }
+
+    /// Like `from_untrusted_json`, but on whole-doc failure tries each top-level key independently over defaults,
+    /// returning readable keys in `kept` and failing keys in `dropped`.
     pub fn from_untrusted_json_keeping_readable(v: &Value) -> Result<ReadableSettings, serde_json::Error> {
         match DevelopSettings::from_untrusted_json(v) {
             Ok(settings) => Ok(ReadableSettings { settings, kept: v.clone(), dropped: Vec::new() }),
@@ -128,18 +121,14 @@ impl DevelopSettings {
                 }
                 let kept = Value::Object(kept);
                 // (each key read on its own; read together they could still not, in which case the whole error stands)
-                let settings = DevelopSettings::default().merged(&kept).map_err(|_| whole)?;
+                let mut settings = DevelopSettings::default().merged(&kept).map_err(|_| whole)?;
+                settings.renumber_duplicate_mask_ids();
                 Ok(ReadableSettings { settings, kept, dropped })
             }
         }
     }
 
-    /// These (a photo's own) settings after a document of which only some top-level keys could be read
-    /// ([`Self::from_untrusted_json_keeping_readable`]) is applied to them: every key the document could read takes the
-    /// document's value, and the default when the document leaves it out (serialization leaves a group out while it is at
-    /// its default, so a missing key is a reset, as in a document that read whole), and only the `dropped` keys, which
-    /// the document could not say anything about, keep these settings' own. Read as a whole it would be the document; the
-    /// unreadable keys are the only thing a reader cannot know, so they are the only thing it leaves as it found them.
+    /// Applies `kept` over defaults while preserving `self`'s values for `dropped` (unreadable) keys.
     pub fn merged_readable(&self, kept: &Value, dropped: &[String]) -> Result<DevelopSettings, serde_json::Error> {
         let mut doc = kept.as_object().cloned().unwrap_or_default();
         if let Some(own) = self.to_json().as_object() {
@@ -159,16 +148,13 @@ impl DevelopSettings {
         if !doc.contains_key("process") {
             doc.insert("process".to_string(), serde_json::to_value(ProcessVersion::legacy()).unwrap_or(Value::Null));
         }
-        DevelopSettings::default().merged(&Value::Object(doc))
+        let mut merged = DevelopSettings::default().merged(&Value::Object(doc))?;
+        merged.renumber_duplicate_mask_ids();
+        Ok(merged)
     }
 
-    /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
-    /// names no [`WbScale`] keeps the meaning it always had (`Legacy`), whatever scale these settings were on: a
-    /// partial from before the scale existed, or one that never said, must not become Kelvin by landing on
-    /// Kelvin settings. Out-of-range values are brought back into range ([`DevelopSettings::keep_in_range`]).
-    /// A flat-field map (`optics.vignetting_calibration`, an id) named without `optics.vignetting_calibration_amount` comes at the default
-    /// amount (100); `null` removes it and keeps the amount. A portable partial's map (`optics.vignetting_calibration_map`) only
-    /// sets the id here: storing the map is the catalog's ([`vignetting_calibration::absorb_portable`]).
+    /// Merge a partial JSON object into `self`, clamping out-of-range values.
+    /// Unspecified `wb.scale` stays `Legacy`; `optics.vignetting_calibration` defaults amount to 100 (`null` clears id only).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let partial = vignetting_calibration::complete_partial(partial);
         let mut owned;
@@ -613,6 +599,20 @@ mod tests {
         // within the limits, nothing changes
         let few = json!({"masks": [{"id": 3, "components": [linear.clone(), linear]}], "redEye": []});
         assert_eq!(DevelopSettings::from_json(&few).unwrap().masks[0].components.len(), 2);
+    }
+
+    /// Audit ENG-15: masks that share an id in a sidecar's settings get distinct ones.
+    #[test]
+    fn a_sidecars_duplicate_mask_ids_are_made_distinct() {
+        let mask = |id: u32, name: &str| serde_json::json!({"id": id, "name": name});
+        let v = serde_json::json!({"masks": [mask(3, "A"), mask(3, "B"), mask(4, "C"), mask(3, "D")]});
+        let s = DevelopSettings::from_untrusted_json(&v).unwrap();
+        let ids: Vec<u32> = s.masks.iter().map(|m| m.id).collect();
+        assert_eq!(ids[0], 3, "the first keeps its id");
+        assert_eq!(ids[2], 4);
+        let distinct: std::collections::HashSet<u32> = ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 4, "{ids:?}");
+        assert_eq!(s.masks.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C", "D"], "order and names kept");
     }
 
     /// `over_list_limits` and `cap_lists` cover the same lists: settings built in code past every

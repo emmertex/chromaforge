@@ -1,3 +1,0 @@
-## Fixes
-
-- **Dust maps learnt under the old position convention are marked, not applied:** PIPE1-23 changed what a stored dust position means (true sensor position instead of the render's) but the map version stayed 1, so old maps kept feeding mirrored or displaced spots into new photos and the body's shared map. Maps now carry `dustFrame`; one without it that holds dust is stale (kept as it is, not applied, not added to; reported by `spot.findDust`, build jobs and `camera.dustMap.status`) until `camera.dustMap.rebuild` clears and relearns it. A map for another sensor size or model is reported (`otherSensor`) instead of looking like "nothing to learn", and map spots left out for lying off the photo or being unmeasurable are counted.

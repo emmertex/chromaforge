@@ -84,7 +84,7 @@ pub fn sections<'a>(list: &'a Unnamed, decided: &[(u64, usize)]) -> Vec<Section<
             None => out.push((name, vec![face])),
         }
     }
-    out.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    out.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| lcc_catalog::names::name_order(a.0, b.0)));
     out.into_iter().map(|(name, faces)| Section { name, total: faces.len(), faces }).collect()
 }
 

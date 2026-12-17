@@ -1,22 +1,8 @@
-//! Printing through a printer/paper ICC profile ("Color Management ▸ Profile" in the Print
-//! module): a 3D table from sRGB-encoded photo colour to the printer's device RGB, built through
-//! the CMS with the chosen rendering intent and, for relative colorimetric, optional black point
-//! compensation.
+//! Printer/paper ICC profile transform: 3D LUT (`PRINT_GRID³`) from sRGB-encoded [0, 1] to
+//! device RGB (RGB or grey profiles only; CMYK is rejected), with optional BPC (relative
+//! colorimetric only: `c' = Yb + (1 − Yb)·c` in linear Rec.2020).
 //!
-//! - The table is sampled on a `PRINT_GRID³` lattice of sRGB-encoded input (the photos the print
-//!   module receives are sRGB renders) and applied with trilinear interpolation, at 8 or 16 bits.
-//! - **Black point compensation** (relative colorimetric only; perceptual tables already map
-//!   black): the device's darkest neutral is found by taking device black back through the
-//!   profile, and the source is scaled linearly in light so that source black lands on it
-//!   (`c' = Yb + (1 − Yb)·c` per linear Rec.2020 channel, white unchanged). Shadow detail then
-//!   compresses into the printable range instead of clipping.
-//! - Only RGB (and grey) printer profiles are printable: photo printer drivers take RGB. A CMYK
-//!   profile is an error that says so (it can still be soft-proofed).
-//!
-//! Sources: ICC.1:2022 (rendering intents); the published description of black point
-//! compensation (Adobe, "Adobe Systems' Implementation of Black Point Compensation", 2006: a linear
-//! scaling in XYZ mapping source black to destination black), applied here as a neutral scaling in
-//! linear RGB; the transforms are moxcms's. Own design otherwise.
+//! Sources: ICC.1:2022; Adobe BPC (2006); transforms via `moxcms`.
 
 use lcc_color::{REC2020, SRGB};
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
@@ -24,17 +10,15 @@ use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOpt
 use crate::display::MAX_PROFILE_BYTES;
 pub use crate::proof::ProofIntent as PrintIntent;
 
-/// Lattice size of [`PrinterTransform`]s.
 pub const PRINT_GRID: usize = 33;
 
-/// sRGB-encoded RGB → printer device RGB (both 0..1).
+/// sRGB-encoded RGB → printer device RGB (both [0, 1]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrinterTransform {
     n: usize,
     data: Vec<[f32; 3]>,
-    /// The profile's description.
     pub description: Option<String>,
-    /// The device black (linear Rec.2020 luminance) black point compensation mapped to; 0 when off.
+    /// Device black (linear Rec.2020 luminance) mapped by BPC; 0 when off.
     pub black_point: f32,
 }
 
@@ -43,7 +27,6 @@ fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 impl PrinterTransform {
-    /// The transform into the printer profile `bytes`. Errors say what's wrong with the file.
     pub fn new(bytes: &[u8], intent: PrintIntent, black_point_compensation: bool) -> Result<PrinterTransform, String> {
         if bytes.len() > MAX_PROFILE_BYTES {
             return Err("the profile is too large".into());
@@ -95,7 +78,6 @@ impl PrinterTransform {
         Ok(PrinterTransform { n, data, description, black_point })
     }
 
-    /// Device RGB (0..1) of sRGB-encoded `rgb` (0..1).
     pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
         let m = (self.n - 1) as f32;
         let f = rgb.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) * m } else { 0.0 });

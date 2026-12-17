@@ -1465,6 +1465,13 @@ fn find_similar_decodes_the_library_in_parallel_once_per_file() {
     use lcc_catalog::{Photo, PhotoId, Source};
     use std::sync::{Arc, Mutex};
     let mut s = Session::new();
+    let dir = std::env::temp_dir().join(format!(
+        "similar-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let cache = || Arc::new(lcc_preview::PreviewCache::with_disk(1024, &dir, 1 << 20));
+    s.media.rendered = cache();
     for i in 1..=16u64 {
         let name = format!("sim{i}.jpg");
         s.catalog
@@ -1501,6 +1508,22 @@ fn find_similar_decodes_the_library_in_parallel_once_per_file() {
     }
     s.execute("library.findSimilar", &json!({"id": 2})).unwrap();
     assert_eq!(seen.lock().unwrap().len(), 16, "signatures are cached: a second Find Similar decodes nothing");
+    let mut reopened = Session::new();
+    reopened.catalog = s.catalog.clone();
+    reopened.media.file_loader = s.media.file_loader.clone();
+    drop(s);
+    reopened.media.rendered = cache();
+    assert_eq!(reopened.execute("library.findSimilar", &json!({"id":1})).unwrap(), r);
+    assert_eq!(seen.lock().unwrap().len(), 16, "reopening the cache avoids every decode");
+    // An invalid disk entry should cost one decode, not poison matching.
+    let stamp = crate::media::content_key(reopened.catalog.photo(PhotoId(1)).unwrap());
+    let key = lcc_preview::Hasher128::new().str("find-similar-v1").str(&stamp).finish();
+    reopened.media.rendered.put_data(key, &[255; 256]);
+    reopened.signatures.clear();
+    assert_eq!(reopened.execute("library.findSimilar", &json!({"id":1})).unwrap(), r);
+    assert_eq!(seen.lock().unwrap().len(), 17);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// "exactly" or "at most" no stars in the filter bar shows the unrated photos, as in Lightroom,
@@ -1690,10 +1713,12 @@ fn ai_masks_without_the_model_explain_themselves() {
     assert!(e.contains("SAM 3") || e.contains("not available"), "{e}");
     let e = s.execute("mask.add", &json!({"kind": "prompt", "text": "sky"})).unwrap_err().to_string();
     assert!(e.contains("SAM 3") || e.contains("not available"), "{e}");
-    let empty = std::env::temp_dir().join(format!("lc-no-sam3-{}", std::process::id()));
-    s.segmenter.dir = Some(empty.clone());
+    let root = std::env::temp_dir().join(format!("lc-no-sam-{}", std::process::id()));
+    s.segmenter.dir = Some(root.join("sam3"));
     let e = s.execute("mask.objectPoint", &json!({"x": 0.5, "y": 0.5})).unwrap_err().to_string();
-    assert!(e.contains(&empty.display().to_string()) || e.contains("not available"), "names the folder: {e}");
+    // Automatic is SAM 2.1, the open model, whose folder sits beside SAM 3's
+    let named = e.contains("SAM 2.1") && e.contains(&root.display().to_string());
+    assert!(named || e.contains("not available"), "names the folder: {e}");
     assert_eq!(s.develop_of(id).unwrap().masks.len(), 1);
     // bad input is an error, not a crash
     assert!(s.execute("mask.objectPoint", &json!({"x": 1.5, "y": 0.5})).is_err());
@@ -2452,7 +2477,6 @@ fn masks_get_automatic_names_until_renamed() {
     }
 }
 
-// ---- upstream #3148 (issue #3056): Paste Selected Settings pastes groups the copy left out; a pasted crop is
 // refitted to the target's shape as Sync and Auto Sync refit it (`sync_same::synced_crop`)
 
 /// Two demo photos of the same shape and one of the other (landscape / portrait).
@@ -2597,4 +2621,146 @@ fn auto_sync_refits_a_crop_like_sync() {
         s.develop_of(tall).unwrap().crop
     };
     assert_eq!(crop_of_tall(true), crop_of_tall(false));
+}
+
+/// A command given `ids`/`id` (the right-clicked photo) acts on those photos whatever is selected (even nothing, or a
+/// selection its menu check would refuse, e.g. stack command with no stack); selection and active photo untouched.
+#[test]
+fn commands_given_their_photos_act_on_them_whatever_is_selected() {
+    use lcc_catalog::{AlbumId, Flag, PhotoId};
+    // b, c, e are a stack (b on top), d is in Recently Deleted, b has an edit (copied) and is in album `al`
+    let setup = || {
+        let mut s = demo();
+        let ids = s.visible();
+        let (a, b, c, d, e) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+        s.execute("stack.group", &json!({"ids": [b.0, c.0, e.0], "top": b.0, "collapsed": false})).unwrap();
+        s.execute("photo.delete", &json!({"ids": [d.0]})).unwrap();
+        s.selection = Selection::single(b);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let al = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("album.addPhotos", &json!({"id": al, "ids": [b.0]})).unwrap();
+        s.execute("develop.copy", &json!({"id": b.0})).unwrap();
+        (s, [a, b, c, d], AlbumId(al))
+    };
+    // each check gets the session after the call and the as-set-up one (`was`)
+    type Check = fn(&Session, &Session, [PhotoId; 4], AlbumId) -> bool;
+    let (_, [a, b, c, d], al) = setup();
+    let calls: [(&str, Value, Check); 23] = [
+        ("photo.flag", json!({"ids": [b.0], "flag": "pick"}), |s, was, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().flag == Flag::Pick && s.catalog.photo(a).unwrap().flag == was.catalog.photo(a).unwrap().flag
+        }),
+        ("photo.rate", json!({"ids": [b.0], "rating": 5}), |s, was, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().rating == 5 && s.catalog.photo(a).unwrap().rating == was.catalog.photo(a).unwrap().rating
+        }),
+        ("photo.label", json!({"ids": [b.0], "label": "red"}), |s, was, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().label != was.catalog.photo(b).unwrap().label
+                && s.catalog.photo(a).unwrap().label == was.catalog.photo(a).unwrap().label
+        }),
+        ("photo.setMeta", json!({"ids": [b.0], "addKeywords": ["harbour"]}), |s, _, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().meta.keywords.iter().any(|k| k == "harbour")
+                && !s.catalog.photo(a).unwrap().meta.keywords.iter().any(|k| k == "harbour")
+        }),
+        ("album.toggleTarget", json!({"ids": [b.0]}), |s, _, [a, b, ..], _| {
+            s.catalog.quick_collection().and_then(|q| s.catalog.album(q)).is_some_and(|q| q.photos.contains(&b) && !q.photos.contains(&a))
+        }),
+        ("album.addPhotos", json!({"id": al.0, "ids": [c.0]}), |s, _, [a, _, c, _], al| {
+            s.catalog.album(al).is_some_and(|x| x.photos.contains(&c) && !x.photos.contains(&a))
+        }),
+        ("album.removePhotos", json!({"id": al.0, "ids": [b.0]}), |s, _, [_, b, ..], al| s.catalog.album(al).is_some_and(|x| !x.photos.contains(&b))),
+        ("album.setCover", json!({"id": al.0, "photo": b.0}), |s, _, [_, b, ..], al| s.catalog.album(al).is_some_and(|x| x.cover == Some(b))),
+        ("photo.rotateLeft", json!({"ids": [b.0]}), |s, _, [a, b, ..], _| {
+            s.develop_of(b).unwrap_or_default().orientation != Default::default()
+                && s.develop_of(a).unwrap_or_default().orientation == Default::default()
+        }),
+        ("photo.rotateRight", json!({"ids": [b.0]}), |s, _, [_, b, ..], _| s.develop_of(b).unwrap_or_default().orientation != Default::default()),
+        ("photo.restore", json!({"ids": [d.0]}), |s, _, [.., d], _| !s.catalog.photo(d).unwrap().deleted),
+        ("develop.reset", json!({"ids": [b.0]}), |s, _, [_, b, ..], _| s.develop_of(b).unwrap_or_default().light.exposure == 0.0),
+        ("version.create", json!({"id": b.0}), |s, _, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().versions.len() == 1 && s.catalog.photo(a).unwrap().versions.is_empty()
+        }),
+        ("develop.copy", json!({"id": c.0}), |s, _, [_, _, c, _], _| s.clipboard_from == Some(c)),
+        ("develop.paste", json!({"ids": [c.0]}), |s, _, [a, _, c, _], _| {
+            s.develop_of(c).unwrap_or_default().light.exposure == 1.0 && s.develop_of(a).unwrap_or_default().light.exposure == 0.0
+        }),
+        ("stack.setTop", json!({"id": c.0}), |s, _, [_, _, c, _], _| s.catalog.stack_of(c).and_then(|st| st.photos.first().copied()) == Some(c)),
+        ("stack.moveDown", json!({"id": c.0}), |s, _, [_, _, c, _], _| s.catalog.stack_of(c).and_then(|st| st.position(c)) == Some(2)),
+        ("stack.moveUp", json!({"id": c.0}), |s, _, [_, _, c, _], _| s.catalog.stack_of(c).and_then(|st| st.position(c)) == Some(0)),
+        ("stack.split", json!({"id": c.0}), |s, _, [_, b, c, _], _| s.catalog.stack_of(b).is_none_or(|st| !st.photos.contains(&c))),
+        ("stack.remove", json!({"ids": [c.0]}), |s, _, [_, _, c, _], _| s.catalog.stack_of(c).is_none()),
+        ("stack.ungroup", json!({"ids": [b.0]}), |s, _, [_, b, ..], _| s.catalog.stack_of(b).is_none()),
+        ("photo.virtualCopy", json!({"ids": [b.0]}), |s, _, [_, b, ..], _| s.catalog.photos().any(|p| p.copy_of == Some(b))),
+        ("photo.reload", json!({"ids": [b.0], "wait": true}), |_, _, _, _| true),
+    ];
+    for selection in [Selection::default(), Selection::single(a)] {
+        for (cmd, p, check) in &calls {
+            let (mut s, ..) = setup();
+            let (was, ..) = setup();
+            s.selection = selection.clone();
+            let r = s.execute(cmd, p);
+            assert!(r.is_ok(), "{cmd} {p} with selection {:?}: {r:?}", selection.ids);
+            assert!(check(&s, &was, [a, b, c, d], al), "{cmd} {p} with selection {:?} acted on the photos it names", selection.ids);
+            if *cmd != "photo.virtualCopy" {
+                assert_eq!(s.selection, selection, "{cmd} leaves the selection and the active photo alone");
+            }
+        }
+    }
+    // without `ids`, the album commands still judge the selection
+    let (mut s, ..) = setup();
+    s.selection = Selection::default();
+    assert!(s.execute("album.addPhotos", &json!({"id": al.0})).is_err(), "nothing selected and no `ids`: refused as before");
+    assert!(s.execute("album.removePhotos", &json!({"id": al.0})).is_err(), "nothing selected and no `ids`: refused as before");
+    assert!(s.execute("album.setCover", &json!({"id": al.0})).is_err(), "no active photo and no `photo`: refused as before");
+}
+
+/// Create Version and Copy Edit Settings take the photo as `id` (default: active photo); an unknown photo errors.
+#[test]
+fn create_version_and_copy_settings_take_the_photo_as_id() {
+    let mut s = demo();
+    let ids = s.visible();
+    let (a, b) = (ids[0], ids[1]);
+    s.selection = Selection::single(a);
+    s.execute("version.create", &json!({"id": b.0})).unwrap();
+    assert_eq!(s.catalog.photo(b).unwrap().versions.len(), 1, "the version is of the photo named");
+    assert!(s.catalog.photo(a).unwrap().versions.is_empty(), "not of the active photo");
+    s.execute("version.create", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().versions.len(), 1, "without `id`: the active photo");
+
+    s.execute("develop.copy", &json!({"id": b.0})).unwrap();
+    assert_eq!(s.clipboard_from, Some(b), "the settings copied are the named photo's");
+    s.execute("develop.copy", &json!({})).unwrap();
+    assert_eq!(s.clipboard_from, Some(a), "without `id`: the active photo's");
+
+    for cmd in ["version.create", "develop.copy"] {
+        assert!(s.execute(cmd, &json!({"id": 999_999})).is_err(), "{cmd}: a photo the library doesn't have is an error");
+        assert!(s.execute(cmd, &json!({"id": "two"})).is_err(), "{cmd}: an id that isn't one is an error");
+    }
+}
+
+#[test]
+fn find_similar_background_cancel_preserves_filter_and_success_matches_sync() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let before = s.filter.clone();
+    let params = json!({"id":id.0,"wait":false});
+    let pump = |s: &mut Session| {
+        let start = std::time::Instant::now();
+        loop {
+            let r = s.execute("library.findSimilar", &json!({"pump":true})).unwrap();
+            if r["active"] != true {
+                return r;
+            }
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert_eq!(s.execute("library.findSimilar", &params).unwrap()["active"], true);
+    assert_eq!(s.filter, before);
+    s.activity.cancel_all();
+    assert_eq!(pump(&mut s)["cancelled"], true);
+    assert_eq!(s.filter, before);
+    s.signatures.clear();
+    assert_eq!(s.execute("library.findSimilar", &params).unwrap()["active"], true);
+    let found = pump(&mut s);
+    assert!(!s.filter.only.is_empty());
+    assert_eq!(found, s.execute("library.findSimilar", &params).unwrap());
 }
