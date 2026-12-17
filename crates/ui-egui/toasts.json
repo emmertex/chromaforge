@@ -1180,6 +1180,10 @@
    "class": "failure"
   },
   {
+    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
+    "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::<text>#2",
    "class": "guidance"
   },
