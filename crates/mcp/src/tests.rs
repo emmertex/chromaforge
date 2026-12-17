@@ -254,6 +254,17 @@ fn export_tool_forwards_jpeg_xl_options() {
     }
 }
 
+/// A custom metadata selection reaches the export command whole: without its `metadataFields` the command refuses
+/// `metadata: "custom"`.
+#[test]
+fn export_tool_forwards_a_custom_metadata_selection() {
+    let params = json!({"path": "out.jpg", "metadata": "custom", "metadataFields": ["copyright", "gps"]});
+    let mut b = Recorder(vec![]);
+    let result = call_tool(&mut b, "export", &params);
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(b.0, vec![("engine.execute".to_string(), json!({"command": "app.export", "params": params}))]);
+}
+
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
 /// `export` tool, `lcc-cli run`): the files written go to Photos and the result says how
 /// it went; where Photos isn't (not macOS), it is refused before anything is written. A fake
