@@ -30,7 +30,7 @@ sidebar:
 | `Shift+F` | Next Screen Mode |
 | `Ctrl+Alt+F` | Normal |
 | `Ctrl+Alt+6` | Print |
-| `Ctrl+F11` | Second Window |
+| `Ctrl+F11` | Show Secondary Display |
 | `Shift+C` | Secondary Compare |
 | `Shift+G` | Secondary Grid |
 | `Shift+E` | Secondary Loupe |

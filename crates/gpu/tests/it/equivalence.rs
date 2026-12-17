@@ -500,7 +500,7 @@ fn joint_colour_noise_reduction_matches() {
     check("joint colour NR 1600 of 6000", &big, &preview, &s, &RenderRequest::fit(1600, 1200));
     let win = lcc_pipeline::PixelWindow { x: 700, y: 400, w: 320, h: 240 };
     check("joint colour NR window", &big, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(1600, 1200) });
-    // a second window of the frame takes the noise model the first worked out (the tiles of a
+    // another window of the frame takes the noise model the first worked out (the tiles of a
     // zoomed view), and still matches the CPU
     let next = lcc_pipeline::PixelWindow { x: 1020, y: 400, w: 320, h: 240 };
     check("joint colour NR next window", &big, &info, &s, &RenderRequest { window: Some(next), ..RenderRequest::fit(1600, 1200) });

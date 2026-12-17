@@ -1576,7 +1576,7 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let resp = ui.interact(r, egui::Id::new(("cell", id.0)), Sense::click_and_drag());
     if resp.hovered() {
-        // the secondary window's Live loupe follows the pointer
+        // the Secondary Display's Live loupe follows the pointer
         app.ui.hovered_photo = Some(id.0);
     }
     register(ui.ctx(), format!("thumb:{}", id.0), r);

@@ -166,7 +166,7 @@ Weights/depth: Import 15%/80%, Browse 10%/85%, Rate/flag 5%/90%, Basic sliders 2
 | 2026-11-02 | patch | RawNIND weights CC BY 4.0 opt-in `rawnind-model` (upstream #1760) |
 | 2026-10-26 | minor | Built-in BM3D Bayer denoiser without model (upstream #2982) |
 | 2026-10-21 | minor | HDR 80% → 85% (GPU HDR render, gap 14 closed; X11/XWayland SDR limit) |
-| 2026-10-20 | minor | HDR 70% → 80% (zoomed views, Before/After, Compare, second window, HDR Preview toggle) |
+| 2026-10-20 | minor | HDR 70% → 80% (zoomed views, Before/After, Compare, Secondary Display, HDR Preview toggle) |
 | 2026-10-20 | minor | Gap 29 narrowed to AI Denoise on merged DNGs (JPEG response curve + f16 frames done) |
 | 2026-10-20 | minor | Gaps audit: gaps 2 & 8 non-blocking; 5 `B` gaps ~170–310 h; beta ~280–480 h |
 | 2026-10-18 | minor | Minolta MRW sensor decode; 6 Konica Minolta verified |

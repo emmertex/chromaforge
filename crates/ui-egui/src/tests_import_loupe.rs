@@ -22,6 +22,7 @@ fn app_sized(compact: bool, size: [f32; 2]) -> Headless {
     let services = crate::Services { png: None, ..Default::default() };
     let mut app = LccApp::new(lcc_engine::Session::new(), services);
     app.ui.view = ViewMode::PhotoGrid;
+    app.ui.settings.import_as_tab = true;
     app.ui.settings.compact_layout = compact;
     Headless::new(app, size, 1.0)
 }

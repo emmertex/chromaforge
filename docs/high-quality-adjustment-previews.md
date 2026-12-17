@@ -6,7 +6,7 @@ Settings ▸ Performance ▸ **High quality adjustment previews** (pref `highQua
 
 - **Fit:** Same size, full-quality processing, and Lanczos display fit as settled view; histogram updates match release (`panels::edit::shown_histogram`, incl. HDR bins).
 - **Zoomed (≥100%):** Native-resolution visible window + filter context per pane, reusing its stage cache across the drag.
-- **Linked views:** Before/After, HDR view (float HDR display path throughout, fork PR #423), Compare/Reference zoomed panes, and second window follow the setting. In HDR mode, Histogram renders a small live frame until release.
+- **Linked views:** Before/After, HDR view (float HDR display path throughout, fork PR #423), Compare/Reference zoomed panes, and the Secondary Display follow the setting. In HDR mode, Histogram renders a small live frame until release.
 - **Unchanged:** **Preview size** pref, GPU texture limits, source availability, colour management, exports, undo history, coalescing (newest supersedes, stale frames discarded, previous image held until ready).
 - **Off (default):** Uses `region::DragScale` adaptive drafts (≤60% W/H on CPU or slow drags, cheaper filters, no display fit).
 
