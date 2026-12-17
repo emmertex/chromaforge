@@ -1,0 +1,180 @@
+use super::*;
+
+const MIB: u64 = 1 << 20;
+
+/// A desktop with `gib` of memory and the automatic cache budget (a quarter, at most 16 GiB).
+fn desktop(gib: u64) -> MachineMemory {
+    MachineMemory { total: Some(gib * GIB), standing: (gib / 4).min(16) * GIB, ..Default::default() }
+}
+
+fn pressed(mut m: MachineMemory, level: Pressure, trust: Trust) -> MachineMemory {
+    m.pressure = Some(PressureReading { level, trust });
+    m
+}
+
+fn render(m: &MachineMemory, claimed: u64) -> (u64, Basis) {
+    let g = grant(JobClass::Render, m, claimed, None);
+    (g.bytes, g.basis)
+}
+
+#[test]
+fn the_grant_is_half_of_memory_within_what_the_pool_has_left() {
+    assert_eq!(render(&desktop(16), 0), (8 * GIB, Basis::PoolShare));
+    assert_eq!(render(&desktop(128), 0), (64 * GIB, Basis::PoolShare));
+    assert_eq!(render(&desktop(8), 0), (4 * GIB, Basis::PoolShare));
+    // pool 12, cache 4: a render holding 3 leaves 5
+    assert_eq!(render(&desktop(16), 3 * GIB), (5 * GIB, Basis::PoolShare));
+    assert_eq!(render(&desktop(16), 8 * GIB), (512 * MIB, Basis::MinimumGrant));
+    assert_eq!(render(&desktop(16), u64::MAX), (512 * MIB, Basis::MinimumGrant), "no overflow");
+    let unknown = MachineMemory { standing: 3 * GIB / 2, ..Default::default() };
+    assert_eq!((unknown.pool(), render(&unknown, 0)), (6 * GIB, (4 * GIB, Basis::AssumedTotal)));
+}
+
+#[test]
+fn only_trusted_pressure_shrinks_a_grant() {
+    let m = desktop(16);
+    assert_eq!(render(&pressed(m, Pressure::Normal, Trust::Trusted), 0), (8 * GIB, Basis::PoolShare));
+    assert_eq!(render(&pressed(m, Pressure::Warn, Trust::Trusted), 0), (4 * GIB, Basis::PoolReducedByPressure));
+    assert_eq!(render(&pressed(m, Pressure::Critical, Trust::Trusted), 0), (2 * GIB, Basis::PoolReducedByPressure));
+    assert_eq!(render(&pressed(desktop(128), Pressure::Critical, Trust::Trusted), 0), (20 * GIB, Basis::PoolReducedByPressure));
+    for level in [Pressure::Warn, Pressure::Critical] {
+        assert_eq!(render(&pressed(m, level, Trust::Advisory), 0), (8 * GIB, Basis::PoolShare), "{level:?}");
+    }
+}
+
+#[test]
+fn android_has_half_the_pool_and_half_the_share() {
+    let phone = MachineMemory { total: Some(8 * GIB), standing: GIB, android: true, ..Default::default() };
+    assert_eq!((phone.pool(), render(&phone, 0)), (3 * GIB, (2 * GIB, Basis::PoolShare)));
+}
+
+#[test]
+fn free_memory_only_takes_away_and_only_outside_a_container() {
+    let mut m = desktop(32);
+    m.mem_available = Some(4 * GIB);
+    assert_eq!(render(&m, 0), (2 * GIB, Basis::FreeMemoryVeto), "less a sixteenth");
+    m.mem_available = Some(64 * GIB);
+    assert_eq!(render(&m, 0), (16 * GIB, Basis::PoolShare), "never raises");
+    m.mem_available = Some(GIB);
+    assert_eq!(render(&m, 0), (512 * MIB, Basis::MinimumGrant), "saturates at nothing, then the floor");
+    m.mem_available = Some(0);
+    m.container = Some(Container { limit: 16 * GIB, headroom: Some(12 * GIB) });
+    assert_eq!(render(&m, 0).0, 12 * GIB, "a container's own headroom is the bound there");
+}
+
+#[test]
+fn a_containers_headroom_wins_even_over_the_floor() {
+    let inside =
+        |headroom| MachineMemory { total: Some(GIB), standing: 256 * MIB, container: Some(Container { limit: GIB, headroom }), ..Default::default() };
+    assert_eq!(render(&inside(Some(600 * MIB)), 0), (512 * MIB, Basis::PoolShare));
+    assert_eq!(render(&inside(Some(200 * MIB)), 0), (200 * MIB, Basis::CgroupHeadroom));
+    assert_eq!(render(&inside(Some(0)), 0), (0, Basis::CgroupHeadroom));
+    // usage unreadable: the limit less the caches
+    assert_eq!(render(&inside(None), 0).0, 512 * MIB);
+    assert_eq!(render(&inside(None), 512 * MIB).0, 256 * MIB, "a small machine's floor is a quarter of it");
+}
+
+#[test]
+fn a_set_figure_replaces_the_grant_whatever_else_says() {
+    let mut m = pressed(desktop(16), Pressure::Critical, Trust::Trusted);
+    m.container = Some(Container { limit: GIB, headroom: Some(0) });
+    for bytes in [1, 64 * GIB] {
+        assert_eq!(grant(JobClass::Render, &m, u64::MAX, Some(bytes)), Grant { bytes, basis: Basis::Override });
+    }
+    assert_eq!(gib_bytes(0.5), Some(512 * MIB));
+    assert_eq!(gib_bytes(1e300), Some(u64::MAX));
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(gib_bytes(bad), None, "{bad}");
+    }
+    assert_eq!(render_override(Some(7), None), Some(7), "the session's figure comes first");
+}
+
+#[test]
+fn a_claim_is_held_until_dropped() {
+    let ledger = MemoryLedger::new();
+    let m = desktop(16);
+    let claim = ledger.try_claim(JobClass::Render, 8 * GIB, "first", &m, None).unwrap();
+    assert_eq!(claim.grant, 8 * GIB);
+    assert_eq!(ledger.claims(), [ClaimRow { class: JobClass::Render, bytes: 8 * GIB, owner: "first" }]);
+    // the pool is full: a small job still runs, a larger one is told what holds the memory
+    let small = ledger.try_claim(JobClass::Render, 512 * MIB, "small", &m, None).unwrap();
+    let no = ledger.try_claim(JobClass::Render, 512 * MIB + 1, "second", &m, None).unwrap_err();
+    assert_eq!((no.needed, no.granted, no.basis), (512 * MIB + 1, 512 * MIB, Basis::MinimumGrant));
+    assert_eq!(no.holder, Some(Holder::Render { bytes: 8 * GIB + 512 * MIB }));
+    assert_eq!(no.advice, [Advice::FewerPhotos, Advice::SmallerOutput, Advice::RaiseOverride]);
+    assert_eq!(ledger.last_refusal(), Some(no));
+    drop(claim);
+    drop(small);
+    assert!(ledger.claims().is_empty());
+    assert!(ledger.try_claim(JobClass::Render, 8 * GIB, "third", &m, None).is_ok(), "at the grant");
+    assert!(ledger.try_claim(JobClass::Render, 8 * GIB + 1, "fourth", &m, None).is_err(), "one past it");
+}
+
+#[test]
+fn a_claim_reserves_what_is_needed_not_the_whole_grant() {
+    let ledger = MemoryLedger::new();
+    let m = desktop(16);
+    let sheet = ledger.try_claim(JobClass::Render, 40 * MIB, "sheet", &m, None).unwrap();
+    assert!(ledger.try_claim(JobClass::Render, 600 * MIB, "print", &m, None).is_ok());
+    drop(sheet);
+}
+
+#[test]
+fn a_claim_is_given_back_when_its_job_panics() {
+    let ledger = MemoryLedger::new();
+    let claim = ledger.try_claim(JobClass::Render, GIB, "job", &desktop(16), None).unwrap();
+    let ended = std::thread::spawn(move || {
+        let _held = claim;
+        panic!("the job failed");
+    })
+    .join();
+    assert!(ended.is_err());
+    assert!(ledger.claims().is_empty());
+}
+
+#[test]
+fn close_other_apps_is_advised_only_when_they_are_the_reason() {
+    let ledger = MemoryLedger::new();
+    let advised = |m: MachineMemory| {
+        let no = ledger.try_claim(JobClass::Render, 100 * GIB, "job", &m, None).unwrap_err();
+        (no.advice.contains(&Advice::CloseOtherApps), no.holder)
+    };
+    let m = desktop(16);
+    assert_eq!(advised(m), (false, None), "the class's own share is what is short");
+    assert_eq!(advised(pressed(m, Pressure::Warn, Trust::Advisory)), (true, None));
+    assert_eq!(advised(pressed(m, Pressure::Warn, Trust::Trusted)), (true, Some(Holder::Pressure)));
+    let mut free = m;
+    free.mem_available = Some(2 * GIB);
+    assert_eq!(advised(free), (true, None));
+    let mut cache = m;
+    cache.standing = 8 * GIB;
+    assert_eq!(advised(cache), (false, Some(Holder::CacheBudget { bytes: 8 * GIB })));
+}
+
+#[test]
+fn the_override_command_sets_clears_and_refuses_bad_figures() {
+    let mut s = crate::Session::new();
+    let set = |s: &mut crate::Session, p: serde_json::Value| s.execute("app.jobMemoryOverride", &p);
+    let r = set(&mut s, serde_json::json!({"class": "render", "gib": 0.5})).unwrap();
+    assert_eq!((s.job_memory_override, r["renderOverride"].as_u64()), (Some(512 * MIB), Some(512 * MIB)));
+    assert_eq!((r["renderGrant"].as_u64(), r["renderBasis"].as_str()), (Some(512 * MIB), Some("override")));
+    for bad in [
+        serde_json::json!({"class": "render", "gib": 0}),
+        serde_json::json!({"class": "render", "gib": -1}),
+        serde_json::json!({"class": "render", "gib": "4"}),
+        serde_json::json!({"class": "render"}),
+        serde_json::json!({"class": "import", "gib": 1}),
+        serde_json::json!({"gib": 1}),
+    ] {
+        assert!(set(&mut s, bad.clone()).is_err(), "{bad}");
+        assert_eq!(s.job_memory_override, Some(512 * MIB), "{bad} changes nothing");
+    }
+    set(&mut s, serde_json::json!({"class": "render", "gib": null})).unwrap();
+    assert_eq!(s.job_memory_override, None);
+
+    let report = s.execute("app.jobMemory", &serde_json::json!({})).unwrap();
+    for key in ["total", "pool", "standing", "claims", "renderGrant", "renderBasis", "lastRefusal", "exportBytes"] {
+        assert!(report.get(key).is_some(), "{key}: {report}");
+    }
+    assert!(s.execute("library.memory", &serde_json::json!({})).unwrap()["jobs"]["pool"].as_u64().is_some_and(|b| b > 0));
+}

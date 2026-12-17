@@ -2441,6 +2441,10 @@ pub struct KeywordCategoryProposal {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// A job too large for this computer: what it needs, what it could have, and what to do.
+    JobRefusal {
+        refusal: lcc_engine::refusal::Refusal,
+    },
     /// Publish Services ▸ Edit Settings… / Set Up Publish Service…: the service's own settings and the export
     /// settings of what it sends (Lightroom Classic's Publishing Manager).
     #[cfg(not(target_arch = "wasm32"))]

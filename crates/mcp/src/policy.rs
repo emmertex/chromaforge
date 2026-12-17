@@ -30,6 +30,8 @@ pub const SAFE_DENY: &[&str] = &[
     "ui.dropFiles",
     "app.quit",
     "folder.move",
+    // lets a job take any amount of memory
+    "app.jobMemoryOverride",
 ];
 
 /// Helper tool names refused under `<PREFIX>_MCP_SAFE=1`.
@@ -398,6 +400,7 @@ mod tests {
             let p = from_vars(&[("MCP_SAFE", on)]);
             assert!(p.safe, "{on}");
             assert!(SAFE_DENY.iter().all(|id| p.deny.contains(*id)), "{on}: {:?}", p.deny);
+            assert!(p.command_denied("app.jobMemoryOverride"), "{on}");
             assert!(SAFE_DENY_TOOLS.iter().all(|t| p.deny_tools.contains(*t)), "{on}");
         }
         for off in ["0", "", "no"] {

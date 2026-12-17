@@ -181,9 +181,12 @@ fn a_typed_error_reaches_the_control_reply() {
     assert_eq!(r["errorKind"], "cancelled", "{r}");
     assert!(r.get("errorData").is_none(), "{r}");
 
-    let click = h.request("ui.menu.invoke", json!({"command": "test.typedError", "params": {"kind": "resourceLimit"}}), t);
-    assert_eq!(click["error"], "too large for this computer", "{click}");
+    // a menu click is a person's: a missing model is only its message, a job too large its dialog
+    let click = h.request("ui.menu.invoke", json!({"command": "test.typedError", "params": {"kind": "modelMissing"}}), t);
+    assert_eq!(click["error"], "no model", "{click}");
     assert!(click.get("errorKind").is_none() && click.get("errorData").is_none(), "{click}");
+    let click = h.request("ui.menu.invoke", json!({"command": "test.typedError", "params": {"kind": "resourceLimit"}}), t);
+    assert_eq!(click["result"]["dialog"], "jobRefusal", "{click}");
     let plain = h.request("engine.execute", json!({"command": "test.typedError", "params": {"kind": "x"}}), t);
     assert!(plain.get("errorKind").is_none() && plain.get("errorData").is_none(), "{plain}");
 }
@@ -229,4 +232,65 @@ fn every_print_job_id_is_a_command() {
         assert!(known.contains(&id), "{id} is not a command");
     }
     assert!(!crate::menubar::is_print_job("printui.set"));
+}
+
+/// A contact sheet too large for the computer: a person gets a dialog with the figures, from the menu and from the
+/// contact sheet's own dialog; a script gets the figures and no dialog.
+#[test]
+fn a_contact_sheet_too_large_is_explained_in_a_dialog() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-job-refusal");
+    let path = dir.join("sheet.pdf").to_string_lossy().into_owned();
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+
+    let script = h.request("engine.execute", json!({"command": "app.contactSheet", "params": {"path": path}}), t);
+    assert_eq!(script["errorKind"], "resourceLimit", "{script}");
+    assert_eq!(script["errorData"]["basis"], "override", "{script}");
+    assert!(script["error"].as_str().unwrap().contains("fewer photos"), "{script}");
+    assert_eq!(h.app.ui.dialog, None, "a script opens nothing");
+    // the engine's own command, the same
+    let script = h.request("engine.execute", json!({"command": "export.contactSheet", "params": {"path": path}}), t);
+    assert_eq!(script["errorKind"], "resourceLimit", "{script}");
+
+    let asked = h.app.run("app.contactSheet", json!({"path": path})).unwrap();
+    assert_eq!(asked, json!({"asked": true, "dialog": "jobRefusal"}));
+    let Some(Dialog::JobRefusal { refusal }) = h.app.ui.dialog.clone() else { panic!("{:?}", h.app.ui.dialog) };
+    assert!(refusal.needed > refusal.granted);
+    h.step();
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
+    assert_eq!(h.app.ui.dialog, None, "OK only closes it");
+
+    // a menu click stands for a person
+    let click = h.request("ui.menu.invoke", json!({"command": "app.contactSheet", "params": {"path": path}}), t);
+    assert_eq!(click["result"]["dialog"], "jobRefusal", "{click}");
+    h.app.ui.dialog = None;
+
+    // from the contact sheet's dialog, with the path already chosen by a file dialog's answer
+    h.app.ui.dialog = Some(Dialog::ContactSheet { options: Default::default() });
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+    h.step();
+    assert!(!dir.join("sheet.pdf").exists(), "nothing was written");
+    assert!(h.app.export.is_none(), "and nothing started");
+}
+
+#[test]
+fn a_refusal_says_what_holds_the_memory_and_what_to_do() {
+    use lcc_engine::refusal::{Advice, Basis, Holder, Refusal};
+    let lines = |basis, holder, advice: &[Advice]| {
+        crate::panels::dialogs::job_refusal_lines(&Refusal { needed: 900 << 20, granted: 512 << 20, basis, holder, advice: advice.to_vec() })
+            .join("\n")
+    };
+    let all = lines(Basis::PoolShare, Some(Holder::Render { bytes: 3 << 20 }), &[Advice::FewerPhotos, Advice::CloseOtherApps, Advice::RaiseOverride]);
+    for part in ["900 MB", "512 MB", "holding 3 MB", "fewer photos", "Close other apps", "_RENDER_MEMORY"] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    assert!(lines(Basis::PoolShare, Some(Holder::CacheBudget { bytes: 2 << 20 }), &[]).contains("caches are set to keep 2 MB"));
+    assert!(lines(Basis::PoolReducedByPressure, Some(Holder::Pressure), &[]).contains("short of memory"));
+    assert!(lines(Basis::CgroupHeadroom, None, &[]).contains("container"));
+    assert!(lines(Basis::FreeMemoryVeto, None, &[]).contains("free right now"));
+    let bare = lines(Basis::Override, None, &[]);
+    assert!(bare.lines().count() == 1 && !bare.contains("other apps"), "{bare}");
 }

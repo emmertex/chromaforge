@@ -66,6 +66,26 @@ pub fn mem_available() -> Option<u64> {
     }
 }
 
+/// The cgroup limit and the room left under it, when a limit is smaller than the computer's memory (Linux/Android
+/// only). A limit at or above the memory there is binds nothing.
+pub fn binding_cgroup() -> Option<(u64, Option<u64>)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let meminfo = read(Path::new("/proc/meminfo")).unwrap_or_default();
+        binding(meminfo_bytes(&meminfo, "MemTotal"), cgroup_memory())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn binding(memory: Option<u64>, cgroup: CgroupMemory) -> Option<(u64, Option<u64>)> {
+    let limit = cgroup.limit?;
+    memory.is_none_or(|total| limit < total).then_some((limit, cgroup.headroom))
+}
+
 /// The pressure-stall file that speaks for this process (Linux).
 #[cfg(target_os = "linux")]
 pub(crate) fn pressure_file() -> Option<PathBuf> {
@@ -440,6 +460,15 @@ mod tests {
     }
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_limit_binds_only_below_the_memory_there_is() {
+        let cgroup = |limit| CgroupMemory { limit, headroom: Some(5) };
+        assert_eq!(binding(Some(100), cgroup(Some(99))), Some((99, Some(5))));
+        assert_eq!(binding(Some(100), cgroup(Some(100))), None);
+        assert_eq!(binding(Some(100), cgroup(None)), None);
+        assert_eq!(binding(None, cgroup(Some(100))), Some((100, Some(5))));
+    }
 
     #[test]
     fn the_stall_file_is_the_systems_without_a_limit_and_the_own_cgroups_under_one() {

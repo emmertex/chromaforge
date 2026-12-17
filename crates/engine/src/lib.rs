@@ -101,6 +101,7 @@ mod import_move;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod instance;
 mod io_sched;
+pub mod job_memory;
 pub mod legacy;
 pub mod lens_download;
 pub mod lens_profiles;
@@ -914,6 +915,8 @@ pub struct Session {
     presets_saver: Option<presets_save::Saver>,
     /// Moves a file to the system trash (`photo.deleteFromDisk`). `None` in wasm and sessions without a filesystem.
     pub trash: Option<disk_delete::TrashFn>,
+    /// What `app.jobMemoryOverride` set for renders (bytes), for this session.
+    pub job_memory_override: Option<u64>,
 }
 
 impl Default for Session {
@@ -1217,6 +1220,7 @@ impl Session {
             background_saves: false,
             presets_saver: None,
             trash: None,
+            job_memory_override: None,
         }
     }
 
