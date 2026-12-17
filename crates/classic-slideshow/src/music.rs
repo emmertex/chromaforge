@@ -1,20 +1,17 @@
-//! Slideshow music: decode WAV (hound), FLAC (claxon) and Ogg Vorbis (lewton), all pure Rust and
-//! permissive, to interleaved stereo `f32`; measure track lengths (for "fit to music"); apply volume
-//! and balance; and, with the `audio-out` feature, play through the sound card (`lcc-audio-out`).
-//!
-//! MP3 and AAC are not decoded yet: the pure-Rust decoder that covers them (symphonia) is MPL-2.0,
-//! which the licence policy rejects.
+//! Slideshow music: decode WAV (hound), FLAC (claxon) and Ogg Vorbis (lewton) — all pure Rust and
+//! permissive — to interleaved stereo `f32`; track lengths; volume/balance; playback through
+//! `lcc-audio-out` (`audio-out` feature). MP3/AAC not supported: symphonia is MPL-2.0, rejected
+//! by the licence policy.
 
 use std::path::Path;
 
-/// Longest track decoded (in seconds), so a hostile or huge file can't exhaust memory.
+/// Per-track decode cap (seconds): a hostile or huge file can't exhaust memory.
 pub const MAX_SECONDS: f64 = 30.0 * 60.0;
 
-/// Longest total of all a show's tracks together (in seconds): 3 hours of 48 kHz stereo `f32` is
-/// about 4 GB, so longer music is refused up front rather than failing late.
+/// Total cap (seconds): 3 h of 48 kHz stereo `f32` ≈ 4 GB, so refuse longer music up front.
 pub const MAX_TOTAL_SECONDS: f64 = 3.0 * 60.0 * 60.0;
 
-/// Decoded audio: interleaved stereo samples in −1..1.
+/// Decoded audio: interleaved stereo `f32`, −1..1.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Audio {
     pub rate: u32,
@@ -32,14 +29,14 @@ fn ext(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
 }
 
-/// The formats [`decode`] reads.
+/// Formats [`decode`] reads.
 pub const EXTENSIONS: &[&str] = &["wav", "flac", "ogg", "oga"];
 
 fn cap(rate: u32, channels: usize) -> usize {
     (f64::from(rate) * MAX_SECONDS) as usize * channels.max(1)
 }
 
-/// Push one frame of `ch` channel samples as stereo.
+/// Push one frame of `ch` channel samples as stereo (mono duplicated).
 fn push_frame(out: &mut Vec<f32>, frame: &[f32]) {
     match frame {
         [] => {}
@@ -124,7 +121,6 @@ fn decode_vorbis(path: &Path) -> Result<Audio, String> {
     Ok(Audio { rate, samples })
 }
 
-/// Decode a music file (by extension).
 pub fn decode(path: &Path) -> Result<Audio, String> {
     match ext(path).as_str() {
         "wav" | "wave" => decode_wav(path),
@@ -135,7 +131,7 @@ pub fn decode(path: &Path) -> Result<Audio, String> {
     }
 }
 
-/// A track's length in seconds without keeping the samples.
+/// Track length in seconds without decoding the samples.
 pub fn duration(path: &Path) -> Result<f64, String> {
     match ext(path).as_str() {
         "wav" | "wave" => {
@@ -158,7 +154,7 @@ pub fn duration(path: &Path) -> Result<f64, String> {
     }
 }
 
-/// The total length of the tracks that decode; the problems with the others.
+/// Total length of the decodable tracks, plus errors for the others.
 pub fn total_duration(tracks: &[String]) -> (f64, Vec<String>) {
     let mut total = 0.0;
     let mut problems = Vec::new();
@@ -172,8 +168,7 @@ pub fn total_duration(tracks: &[String]) -> (f64, Vec<String>) {
     (total, problems)
 }
 
-/// Refuse a track list whose total length is over [`MAX_TOTAL_SECONDS`], measured from file headers
-/// where the format allows, before the tracks are decoded for playback or export.
+/// Refuse a track list over [`MAX_TOTAL_SECONDS`], measured from headers before decoding.
 pub fn check_total(tracks: &[String]) -> Result<(), String> {
     let mut total = 0.0;
     for t in tracks {
@@ -189,7 +184,7 @@ pub fn check_total(tracks: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Apply volume (0..1) and balance (−1 left … 1 right) to stereo samples in place.
+/// In-place volume (0..1) and balance (−1 left … 1 right) on stereo samples.
 pub fn mix(samples: &mut [f32], volume: f32, balance: f32) {
     let v = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 0.0 };
     let b = if balance.is_finite() { balance.clamp(-1.0, 1.0) } else { 0.0 };
@@ -202,18 +197,17 @@ pub fn mix(samples: &mut [f32], volume: f32, balance: f32) {
     }
 }
 
-/// Whether this build can play sound (always on macOS, Windows, Linux and the BSDs; elsewhere
-/// `lcc-audio-out` built with its `audio-out` feature).
+/// Whether this build can play sound.
 pub const CAN_PLAY: bool = lcc_audio_out::CAN_PLAY;
 
-/// Music playing on the default output device; dropping it stops the sound.
+/// Music on the default output device; dropping it stops the sound.
 pub struct Player {
     _out: lcc_audio_out::Output,
 }
 
 impl Player {
-    /// Start playing `audio` (already mixed), looping when `repeat`. Without the `audio-out`
-    /// feature: an error (the show plays silently).
+    /// Play `audio` (already mixed), looping when `repeat`; errors without the `audio-out`
+    /// feature.
     pub fn play(audio: Audio, repeat: bool) -> Result<Player, String> {
         let mut pos = 0usize;
         let data = audio.samples;

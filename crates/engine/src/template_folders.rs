@@ -22,7 +22,6 @@ pub const MAX_FOLDER_NAME: usize = 80;
 
 /// A template that lives in a folder.
 pub trait Foldered {
-    /// The template's name.
     fn name(&self) -> &str;
     /// The folder the template is listed in; `None` is [`DEFAULT_FOLDER`].
     fn folder(&self) -> Option<&str>;
@@ -45,7 +44,7 @@ pub fn clean_folder(name: &str) -> Result<String, String> {
 
 /// Sorts `folders` by name, ignoring case.
 pub fn sort_folders(folders: &mut [String]) {
-    folders.sort_by_cached_key(|f| f.to_lowercase());
+    folders.sort_by_cached_key(|f| lcc_catalog::names::name_key(f));
 }
 
 /// Makes folders and templates read from a preferences file consistent: folders with a bad,

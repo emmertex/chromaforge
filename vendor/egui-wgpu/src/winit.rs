@@ -51,6 +51,13 @@ pub struct Painter {
     surfaces: ViewportIdMap<SurfaceState>,
     capture_tx: CaptureSender,
     capture_rx: CaptureReceiver,
+
+    // Patch (device recovery): the frames that failed in a row (see [`crate::FailureWatch`]), how the frame being
+    // painted ended (`Some(true)` failed, `Some(false)` drawn and shown, `None` skipped for a reason that is no
+    // fault of the device: occluded, resized), and how many devices the window has had after the first.
+    failure_watch: crate::FailureWatch,
+    frame_failed: Option<bool>,
+    device_generation: u64,
 }
 
 impl Painter {
@@ -91,6 +98,10 @@ impl Painter {
 
             capture_tx,
             capture_rx,
+
+            failure_watch: crate::FailureWatch::default(),
+            frame_failed: None,
+            device_generation: 0,
         }
     }
 
@@ -608,6 +619,86 @@ impl Painter {
         capture_data: Vec<UserData>,
         window: &Arc<winit::window::Window>,
     ) -> f32 {
+        // Patch (device recovery): a window whose device ran out of memory or was lost fails every frame; after
+        // enough of them in a row the window gets a new device (see `recover.rs`).
+        self.frame_failed = None;
+        let vsync_sec = self.paint_frame(
+            viewport_id,
+            pixels_per_point,
+            clear_color,
+            clipped_primitives,
+            textures_delta,
+            capture_data,
+            window,
+        );
+        let now = web_time::Instant::now();
+        match self.frame_failed.take() {
+            Some(true) => self.failure_watch.failed(now),
+            Some(false) => self.failure_watch.fine(),
+            None => {}
+        }
+        if self.failure_watch.should_replace(now) {
+            self.replace_device();
+            self.context.request_repaint_of(viewport_id);
+        }
+        vsync_sec
+    }
+
+    /// Patch (device recovery): give the window a new device on its adapter, and tell the app.
+    fn replace_device(&mut self) {
+        let Some(render_state) = self.render_state.as_mut() else {
+            return;
+        };
+        log::warn!(
+            "egui-wgpu: {} frames in a row could not be drawn: the window's graphics device is out of memory or lost; making a new one",
+            self.failure_watch.streak().max(crate::FAILED_FRAMES)
+        );
+        let hook = self.config.replace_device.clone();
+        let make = move |adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'static>| match &hook {
+            Some(hook) => hook(adapter, desc),
+            None => crate::request_device(adapter, desc),
+        };
+        let lost_textures = match render_state.replace_device(&make) {
+            Ok(lost) => lost,
+            Err(err) => {
+                log::error!("egui-wgpu: could not make a new graphics device for the window: {err}");
+                return;
+            }
+        };
+        self.device_generation += 1;
+        // The surfaces were configured for the old device: make them again, and the views made on it.
+        #[expect(clippy::iter_over_hash_type)]
+        for surface in self.surfaces.values_mut() {
+            surface.needs_recreate = true;
+        }
+        self.depth_texture_view.clear();
+        self.msaa_texture_view.clear();
+        self.screen_capture_state = None;
+        log::warn!(
+            "egui-wgpu: the window has a new graphics device (number {}); {} texture(s) the app made itself are to be made again",
+            self.device_generation,
+            lost_textures.len()
+        );
+        if let Some(on_replaced) = &self.config.on_device_replaced {
+            on_replaced(&crate::DeviceReplaced {
+                render_state: render_state.clone(),
+                lost_textures,
+                generation: self.device_generation,
+            });
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn paint_frame(
+        &mut self,
+        viewport_id: ViewportId,
+        pixels_per_point: f32,
+        clear_color: [f32; 4],
+        clipped_primitives: &[epaint::ClippedPrimitive],
+        textures_delta: &mut epaint::textures::TexturesDelta,
+        capture_data: Vec<UserData>,
+        window: &Arc<winit::window::Window>,
+    ) -> f32 {
         profiling::function_scope!();
 
         /// Guard to ensure that commands are always submitted to the renderer queue
@@ -708,13 +799,18 @@ impl Painter {
                 }
             }
 
-            renderer.update_buffers(
+            let user_cmd_bufs = renderer.update_buffers(
                 &render_state.device,
                 &render_state.queue,
                 &mut encoder,
                 clipped_primitives,
                 &screen_descriptor,
-            )
+            );
+            // Patch (device recovery): no staging buffer: the device is out of memory or lost.
+            if renderer.take_frame_failed() {
+                self.frame_failed = Some(true);
+            }
+            user_cmd_bufs
         };
 
         // Patch (unconfigured surface): skip the frame while the surface can't be configured,
@@ -722,6 +818,9 @@ impl Painter {
         let Some((output_frame, waited)) =
             Self::acquire_frame(surface_state, render_state, &self.config.surface)
         else {
+            // Patch (device recovery): a surface that can't be configured is a failed frame (a device that is lost
+            // refuses it); one that is only slow to configure at launch passes in a few frames.
+            self.frame_failed = Some(true);
             self.context
                 .request_repaint_after_for(CONFIGURE_RETRY, viewport_id);
             return vsync_sec;
@@ -743,6 +842,16 @@ impl Painter {
                 frame
             }
             other => {
+                // Patch (device recovery): a hidden, resized or slow surface is no fault of the device; anything
+                // else (Lost, Validation) is a failed frame.
+                if !matches!(
+                    other,
+                    wgpu::CurrentSurfaceTexture::Occluded
+                        | wgpu::CurrentSurfaceTexture::Outdated
+                        | wgpu::CurrentSurfaceTexture::Timeout
+                ) {
+                    self.frame_failed = Some(true);
+                }
                 // Patch (no panic on a lost queue submit): a lost surface skips the empty submit.
                 if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
                     render_queue_guard.commands_submitted = true;
@@ -875,6 +984,7 @@ impl Painter {
             vsync_sec += start.elapsed().as_secs_f32();
             if submitted.is_err() {
                 log::error!("Queue::submit panicked (device lost)");
+                self.frame_failed = Some(true);
                 render_queue_guard.commands_submitted = true;
                 let _ = (*self.config.on_surface_status)(&wgpu::CurrentSurfaceTexture::Lost);
                 surface_state.needs_recreate = true;
@@ -924,6 +1034,9 @@ impl Painter {
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
         }
+
+        // Patch (device recovery): drawn and shown (unless the buffers failed earlier in this frame).
+        self.frame_failed.get_or_insert(false);
 
         vsync_sec
     }

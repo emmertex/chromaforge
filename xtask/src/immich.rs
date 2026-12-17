@@ -1,12 +1,4 @@
-//! `cargo xtask immich up|down|seed`: a pinned local Immich server for integration tests (plan/immich.md).
-//!
-//! - `up` starts `xtask/immich/compose.yml` with `docker compose` and waits until `GET /api/server/ping` answers.
-//! - `down [--volumes]` stops it (`--volumes` also deletes its uploads and database).
-//! - `seed` creates the admin user (first run only), logs in, creates an API key, uploads a small fixture set of
-//!   PNGs generated here (our own work, CC0) into an album, and writes the key to `target/immich/api-key`.
-//!
-//! The server URL defaults to [`DEFAULT_URL`]; `IMMICH_URL` overrides it (for an already running test server).
-//! Only `docker` and `curl` are invoked, through `std::process::Command`; nothing here talks to a real library.
+//! `cargo xtask immich up|down|seed`: local Immich test server (`xtask/immich/compose.yml`).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -17,7 +9,6 @@ use serde_json::{Value, json};
 
 pub const COMPOSE: &str = "xtask/immich/compose.yml";
 pub const DEFAULT_URL: &str = "http://127.0.0.1:2284";
-/// Test-only admin account of the throw-away server.
 const ADMIN_EMAIL: &str = "admin@example.invalid";
 const ADMIN_PASSWORD: &str = "xtask-immich-admin";
 const ADMIN_NAME: &str = "Test Admin";
@@ -27,14 +18,11 @@ const WAIT: Duration = Duration::from_secs(300);
 
 const USAGE: &str = "usage: cargo xtask immich up [--version min|pinned|latest|vX.Y.Z] [--port N] | down [--volumes] [--port N] | seed [--port N]";
 
-/// The version matrix: the oldest release the app supports (`lcc_immich::types::MIN_VERSION`),
-/// the pinned one the recorded fixtures come from, and Immich's moving `release` tag.
 pub const MIN_SERVER: &str = "v3.0.0";
 pub const PINNED_SERVER: &str = "v3.3.1";
 pub const LATEST_SERVER: &str = "release";
 const DEFAULT_PORT: u16 = 2284;
 
-/// The image tag for `--version` (an alias or a `vX.Y.Z` tag).
 pub fn version_tag(v: &str) -> Result<String, String> {
     let v = v.trim();
     let tag = match v {
@@ -53,12 +41,10 @@ pub fn version_tag(v: &str) -> Result<String, String> {
     Ok(tag)
 }
 
-/// The value after `flag` in `args`.
 fn flag<'a>(args: &[&'a str], flag: &str) -> Option<&'a str> {
     args.iter().position(|a| *a == flag).and_then(|i| args.get(i + 1)).copied()
 }
 
-/// Server options from the command line: image tag and host port.
 struct Opts {
     tag: String,
     port: u16,
@@ -87,13 +73,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// The server URL without a trailing slash (`IMMICH_URL` or the compose default).
 pub fn base_url(env: Option<&str>) -> String {
     env.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_URL).trim_end_matches('/').to_string()
 }
 
-/// The compose project: one per port, so a second server (another version) runs beside the
-/// default one without touching its volumes.
 pub fn project(port: u16) -> String {
     if port == DEFAULT_PORT { "xtask-immich".into() } else { format!("xtask-immich-{port}") }
 }
@@ -111,8 +94,7 @@ fn status_ok(mut c: Command, what: &str) -> Result<(), String> {
 }
 
 fn up(root: &Path, url: &str, o: &Opts) -> Result<(), String> {
-    // made here, by the user: docker would create the bind-mounted folder as root, and `seed`
-    // could then not write the key or the fixtures next to it
+    // Pre-create as user so docker doesn't create bind mounts as root.
     for d in host_dirs(root, std::env::var("IMMICH_EXTLIB_DIR").ok().as_deref()) {
         std::fs::create_dir_all(&d).map_err(|e| format!("create {}: {e}", d.display()))?;
     }
@@ -135,9 +117,6 @@ fn up(root: &Path, url: &str, o: &Opts) -> Result<(), String> {
     }
 }
 
-/// The host folders `up` creates before compose runs: `target/immich`, its `fixtures`, and the
-/// external-library mount (`IMMICH_EXTLIB_DIR`, relative to the compose file's folder, or
-/// `target/immich/extlib`).
 pub fn host_dirs(root: &Path, extlib: Option<&str>) -> Vec<PathBuf> {
     let base = root.join("target/immich");
     let ext = match extlib.map(str::trim).filter(|s| !s.is_empty()) {
@@ -173,11 +152,8 @@ impl Auth {
     }
 }
 
-/// Marker curl prints after the body (`-w`), so the status code can be split off.
 const STATUS_MARK: &str = "\n@@xtask-http-status:";
 
-/// Split curl's output (`<body>` + [`STATUS_MARK`] + `<code>`) into status and JSON body (`Null` when empty or
-/// not JSON).
 pub fn split_status(out: &str) -> Option<(u16, Value)> {
     let (body, code) = out.rsplit_once(STATUS_MARK)?;
     let code = code.trim().parse().ok()?;
@@ -210,7 +186,6 @@ fn request(url: &str, method: &str, path: &str, auth: &Auth, body: Option<&Value
     finish(c, &format!("{method} {path}"))
 }
 
-/// A 2xx response's body, or an error with the server's message.
 fn expect_ok(what: &str, (code, body): (u16, Value)) -> Result<Value, String> {
     if (200..300).contains(&code) { Ok(body) } else { Err(format!("{what}: HTTP {code}: {body}")) }
 }
@@ -224,7 +199,6 @@ fn seed(root: &Path, url: &str) -> Result<(), String> {
     let version = expect_ok("server version", request(url, "GET", "/api/server/version", &Auth::None, None)?)?;
     println!("Immich {}.{}.{} at {url}", version["major"], version["minor"], version["patch"]);
 
-    // the first sign-up creates the admin; afterwards the endpoint refuses, which is fine
     let signup = json!({ "email": ADMIN_EMAIL, "password": ADMIN_PASSWORD, "name": ADMIN_NAME });
     match request(url, "POST", "/api/auth/admin-sign-up", &Auth::None, Some(&signup))? {
         (c, _) if (200..300).contains(&c) => println!("created admin {ADMIN_EMAIL}"),
@@ -274,7 +248,6 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Write the key readable by the owner only (where the platform supports it).
 fn write_secret(path: &Path, secret: &str) -> Result<(), String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -287,7 +260,6 @@ fn write_secret(path: &Path, secret: &str) -> Result<(), String> {
     writeln!(f, "{secret}").map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// Multipart upload (`POST /api/assets`); a duplicate (same checksum) is answered with `status: duplicate`.
 fn upload(url: &str, auth: &Auth, path: &Path, time: &str) -> Result<(u16, Value), String> {
     let mut c = curl(url, "POST", "/api/assets", auth);
     c.arg("-F").arg(format!("assetData=@{};type=image/png", path.display()));
@@ -297,7 +269,6 @@ fn upload(url: &str, auth: &Auth, path: &Path, time: &str) -> Result<(u16, Value
     finish(c, &format!("upload {}", path.display()))
 }
 
-/// Capture time of fixture `i`: one per day from 2024-01-01, so the timeline has distinct buckets.
 pub fn fixture_time(i: usize) -> String {
     format!("2024-01-{:02}T12:00:00.000Z", (i % 28) + 1)
 }
@@ -313,7 +284,6 @@ fn write_fixtures(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
-/// Fixture `i`: a 64×48 RGB gradient with its own hue, so every file has a distinct checksum.
 pub fn fixture_png(i: usize) -> Result<Vec<u8>, String> {
     let (w, h) = (64u32, 48u32);
     let hue = (i as f32 * 360.0 / FIXTURES as f32) % 360.0;
@@ -339,7 +309,6 @@ fn hue_rgb(hue: f32) -> [f32; 3] {
     [f(5.0), f(3.0), f(1.0)]
 }
 
-/// CRC-32 (ISO-HDLC, as PNG uses), bitwise.
 pub fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for b in parts.iter().flat_map(|p| p.iter()) {
@@ -360,7 +329,6 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Minimal 8-bit RGB PNG (filter 0 on every row, zlib from `flate2`).
 pub fn png_rgb8(w: u32, h: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
     let row = w as usize * 3;
     if w == 0 || h == 0 || rgb.len() != row * h as usize {

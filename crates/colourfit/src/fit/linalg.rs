@@ -1,6 +1,4 @@
-//! Small dense least squares: Gaussian elimination and Levenberg–Marquardt with a numeric Jacobian.
-
-/// Solve `a · x = b` (n × n, row-major) by Gaussian elimination with partial pivoting; `None` when singular.
+/// Solve `a · x = b` (n × n, row-major) via Gaussian elimination with partial pivoting; `None` if singular.
 pub fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
     if a.len() != n || a.iter().any(|r| r.len() != n) {
@@ -35,8 +33,7 @@ fn cost(r: &[f64]) -> f64 {
     r.iter().map(|v| v * v).sum()
 }
 
-/// Minimise `Σ f(x)²` from `x0` by Levenberg–Marquardt (forward-difference Jacobian, step `h`), projecting every
-/// accepted point with `project`. Returns the best point found (never worse than `x0`).
+/// Minimise `Σ f(x)²` from `x0` via Levenberg–Marquardt (forward-diff Jacobian, step `h`), projecting with `project`. Never returns worse than `x0`.
 pub fn levenberg_marquardt(x0: Vec<f64>, iterations: usize, h: f64, f: impl Fn(&[f64]) -> Vec<f64>, project: impl Fn(&mut [f64])) -> Vec<f64> {
     let n = x0.len();
     let mut x = x0;
@@ -48,7 +45,6 @@ pub fn levenberg_marquardt(x0: Vec<f64>, iterations: usize, h: f64, f: impl Fn(&
     }
     let mut mu = 1e-3;
     for _ in 0..iterations {
-        // Jacobian columns
         let mut jac: Vec<Vec<f64>> = Vec::with_capacity(n);
         for i in 0..n {
             let mut xp = x.clone();

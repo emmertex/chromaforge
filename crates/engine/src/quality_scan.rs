@@ -64,7 +64,6 @@ pub struct ScanOptions {
     pub apply_flags: bool,
     /// Measure photos that carry a score already, and overwrite their score.
     pub rescan: bool,
-    /// The factors measured and their weights.
     pub weights: QualityWeights,
     /// Measure sharpness inside the photo's detected face boxes (the catalog's face regions) so a
     /// deliberately soft background (Portrait Mode, bokeh) does not lower the score; a photo with
@@ -820,6 +819,23 @@ impl Session {
             }
             last = Some(now);
         }
+    }
+
+    /// Before a front end without a window ends (lcc-cli `run`, the MCP server; issue #1768), with a scan still running —
+    /// started without `wait`, or a `wait` that passed its limit. Nothing drives a scan there but the caller (the app's
+    /// frames do it through `photo.qualityScanPump`), so the process would otherwise drop it and every score it measured.
+    /// `to_the_end` (the user at a shell asked for the scan) measures the rest first; otherwise (an agent's server going
+    /// away) it stops between batches. Either way what was measured is written. The run's summary, when one was running.
+    pub fn finish_quality_scan_before_exit(&mut self, to_the_end: bool) -> Option<Value> {
+        let run = self.quality_scan.as_ref()?;
+        if to_the_end {
+            log::warn!("Image Quality Scan: finishing the scan still running before exiting");
+        } else {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+        // (no limit: a cancelled run ends with the batch measuring now; a run to the end measures only what was asked, and
+        // Ctrl+C still stops the process)
+        Some(self.wait_for_quality_scan(std::time::Duration::MAX))
     }
 }
 

@@ -222,8 +222,7 @@ fn h264_pic(p: filmcraft_h264::Picture) -> Pic {
     let c = p.color;
     let color = coded_colour(p.width, p.height, vui(c.primaries, c.transfer, c.matrix, c.full_range));
     let planes = [tight(&p.y, p.y_stride, w, h), tight(&p.u, p.uv_stride, cw, ch), tight(&p.v, p.uv_stride, cw, ch)].map(Arc::new);
-    // interlaced pictures come out woven, top field on even lines; field order isn't exposed,
-    // so the top field is the one kept by the deinterlacer
+    // interlaced pictures come out woven, top field on even lines; the deinterlacer keeps the top field
     let field = p.interlaced.then_some(true);
     Pic { field, pts: p.pts, frame: frame(p.width, p.height, PixelData::Yuv8 { planes, chroma: Chroma::C420, alpha: None }, color) }
 }

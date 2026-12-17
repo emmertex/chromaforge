@@ -50,7 +50,6 @@ pub struct Entry {
     pub key: String,
     pub id: VignettingMapId,
     pub map: EmbeddedVignettingMap,
-    /// Withdrawn as a reference ([`LibraryFile::withdrawn`]).
     pub withdrawn: bool,
 }
 

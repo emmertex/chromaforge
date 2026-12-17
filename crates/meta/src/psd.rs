@@ -133,7 +133,6 @@ mod tests {
         let actual = crate::extract(&dated_image(1));
         assert_eq!(actual.capture_time, expected);
         assert_eq!(actual.gps, dated_metadata().gps);
-        // psb capture time is extracted
         {
             let expected = dated_metadata().capture_time;
             let actual = crate::extract(&dated_image(2));

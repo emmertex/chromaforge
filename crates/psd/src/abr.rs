@@ -1,8 +1,6 @@
-//! Photoshop brush files (`.abr`): the legacy v1/v2 layout and the sectioned v6+ layout.
+//! Photoshop brush files (`.abr`): legacy v1/v2 and sectioned v6+.
 //!
-//! Implemented clean-room from public descriptions of the format (the layout notes published with
-//! open-source readers such as GIMP's and ag-psd's, and observation of files written by Photoshop).
-//! No code was copied. All numbers are big-endian.
+//! Clean-room from public format descriptions (GIMP, `ag-psd` notes, Photoshop file observation). BE.
 //!
 //! ```text
 //! v1 / v2   := version u16 (1|2), count u16, count × brush
@@ -18,20 +16,12 @@
 //!              264 if 2), bounds 4 × i32, depth i16, compression u8, data
 //! "patt"    := patterns as in the `Patt` global block
 //! "desc"    := version u32 (16) + ActionDescriptor; key `Brsh` lists `brushPreset` objects
-//! "phry"    := version u32 (16) + ActionDescriptor; key `hierarchy` lists objects read as a
-//!              token stream: `Grup` { `Nm  ` name, `zuid` uuid } opens a folder, `preset` {} is
-//!              the next preset of `desc` (in order), `groupEnd` {} closes the current folder
+//! "phry"    := version u32 (16) + ActionDescriptor; key `hierarchy` token stream:
+//!              `Grup` (`Nm  `, `zuid`) opens folder, `preset` = next `desc` preset, `groupEnd` closes
 //! ```
 //!
-//! The `phry` (preset hierarchy) section keeps the Brushes panel folders of Photoshop CC (2018+)
-//! files: [`AbrFile::folders`] gives each preset's folder path. Folders nest (a `Grup` inside a
-//! `Grup`); presets outside any folder are at the top level. A damaged hierarchy never fails the
-//! parse: mismatches become warnings and the presets they affect land at the top level.
-//!
-//! [`parse`] never panics: every length is bounds-checked, sizes are capped ([`MAX_EDGE`],
-//! [`MAX_TOTAL_BYTES`]) and a damaged brush is skipped with a warning when the rest of the file
-//! is still readable. [`write_v12`] and [`write_v6`] produce files in the same layouts (used by
-//! the tests and fuzz seeds; exporting brushes reuses them).
+//! Damaged `phry` hierarchies emit warnings and place affected presets at top level.
+//! Damaged brushes are skipped with a warning; sizes capped at [`MAX_EDGE`], [`MAX_TOTAL_BYTES`].
 
 use crate::compression::{Compression, PlaneLayout, decode_planes, encode_planes};
 use crate::descriptor::{Descriptor, Value, VersionedDescriptor};

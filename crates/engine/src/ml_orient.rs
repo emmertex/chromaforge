@@ -33,7 +33,6 @@ use crate::{AiModel, EngineError, Session};
 pub(crate) const ROW_KIND: &str = "mlOrient";
 const ROW_LABEL: &str = "Detecting orientation";
 const FIT_ROW_LABEL: &str = "Fitting the orientation classifier";
-/// The jobs' key prefix on the AI queue.
 pub(crate) const KEY: &str = "orient:";
 /// The job key for the gradient-descent fit step that runs once all photo views are embedded.
 pub(crate) const FIT_TRAIN_KEY: &str = "orient-fit:train";
@@ -65,7 +64,6 @@ struct Found {
     verdict: Verdict,
 }
 
-/// A `photo.autoOrient` run.
 struct Run {
     waiting: HashSet<PhotoId>,
     total: usize,
@@ -78,7 +76,6 @@ struct Run {
     cancel: Arc<AtomicBool>,
 }
 
-/// An `ml.orientation.fit` run (phase 1 embeds photo views; phase 2 runs `orient::fit` on the AI queue).
 struct Fit {
     waiting: HashSet<PhotoId>,
     total: usize,
@@ -99,7 +96,6 @@ pub(crate) struct State {
     pub(crate) pace: Arc<AtomicU8>,
     run: Option<Run>,
     fit: Option<Fit>,
-    /// The last finished run's answer (`ml.orientation.status`).
     last: Option<Value>,
     /// The last finished fit's answer (`ml.orientation.status`).
     last_fit: Option<Value>,
@@ -177,7 +173,7 @@ enum NotApplied {
     ApplyOff,
     /// It was turned by hand while the run looked at it: the answer was about how it was.
     TurnedMeanwhile,
-    /// A video clip: its frames are never turned (see `photo.rotateLeft`).
+    /// A video clip: Auto Orient judges one poster frame, so it leaves a clip to Rotate Left / Right.
     VideoClip,
     /// The photo has no settings to turn (it left the catalog), or the batch could not be saved.
     NotSaved,

@@ -1,47 +1,33 @@
-//! Font embedding: every face used on any page is subset to the glyphs drawn (`subsetter`) and
-//! embedded as a CID-keyed Type 0 font (Identity-H, CID = subset glyph id), TrueType outlines as
-//! `CIDFontType2` + `FontFile2`, CFF outlines as `CIDFontType0` + `FontFile3 /OpenType`. A
-//! `ToUnicode` CMap maps glyphs back to the characters they were shaped from (where the font's
-//! character map says so), so text can be searched and copied.
-//!
-//! Faces that cannot be embedded (variable-font instances, fonts the subsetter rejects, fonts
-//! whose licence forbids embedding) are drawn as filled outlines instead: the page looks the same,
-//! only the text is not selectable.
-//!
-//! Sources: ISO 32000-1 §9.7 (composite fonts), §9.10.3 (ToUnicode); own design.
+//! Font subsetting and CID Type 0 embedding (Identity-H; `CIDFontType2`+`FontFile2` or `CIDFontType0`+`FontFile3 /OpenType`) with `ToUnicode` CMap.
+//! Unembeddable faces (variable instances, subsetter failures, restricted `fsType`) fall back to filled outlines.
+//! Sources: ISO 32000-1 §9.7, §9.10.3; own design.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
-/// Identity of a face: the font blob's id and collection index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct FaceKey {
     pub blob: u64,
     pub index: u32,
 }
 
-/// A face used in the document and the glyphs drawn with it.
 pub(crate) struct FaceUse {
     pub font: lcc_text::FontData,
     pub glyphs: BTreeSet<u16>,
-    /// Characters drawn with this face (for ToUnicode).
     pub chars: BTreeSet<char>,
-    /// Drawn as outlines (never embedded): variable instances.
     pub outlines_only: bool,
 }
 
-/// A subset font ready to write.
 pub(crate) struct Embedded {
     pub base_font: String,
     pub cff: bool,
     pub data: Vec<u8>,
-    /// Old glyph id -> new glyph id (CID).
+    /// Old glyph id -> CID.
     pub remap: BTreeMap<u16, u16>,
-    /// CID -> advance width in 1/1000 em.
+    /// CID -> advance width (1/1000 em).
     pub widths: Vec<(u16, f32)>,
-    /// CID -> character.
     pub to_unicode: Vec<(u16, char)>,
     pub ascent: f32,
     pub descent: f32,
@@ -52,18 +38,17 @@ pub(crate) struct Embedded {
     pub fixed: bool,
 }
 
-/// The OS/2 `fsType` "restricted licence embedding" bit: the font must not be embedded.
+/// OS/2 `fsType` restricted-licence embedding bit (0x0002).
 fn embedding_forbidden(font: &FontRef<'_>) -> bool {
     font.os2().is_ok_and(|os2| os2.fs_type() & 0x000F == 0x0002)
 }
 
-/// A PostScript-name-safe string (PDF names allow more, but viewers display this one).
 fn sanitize(name: &str) -> String {
     let s: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(60).collect();
     if s.is_empty() { "Font".into() } else { s }
 }
 
-/// Six capital letters derived from the subset (ISO 32000-1 §9.6.4).
+/// Six-letter subset prefix (ISO 32000-1 §9.6.4).
 fn subset_tag(seed: u64) -> String {
     let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
     (0..6)
@@ -75,7 +60,6 @@ fn subset_tag(seed: u64) -> String {
 }
 
 impl FaceUse {
-    /// Subsets and describes the face, or `None` when it must be drawn as outlines.
     pub fn embed(&self) -> Option<Embedded> {
         if self.outlines_only || self.glyphs.is_empty() {
             return None;

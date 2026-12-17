@@ -1,6 +1,3 @@
-//! #782: dialogs that only show something (System Info, All Metadata, What's New) end with one
-//! Close, like About, instead of a Cancel / OK pair that both just close them.
-
 use crate::headless::Headless;
 use crate::{LccApp, Services};
 use serde_json::json;
@@ -13,14 +10,11 @@ fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
-/// Open the dialog through its menu item; let the new window size itself before reading it.
 fn open(h: &mut Headless, id: &str) {
     let r = h.request("ui.menu.invoke", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
     assert!(h.app.ui.dialog.is_some(), "{id}: no dialog");
-    // a new window sizes itself over its first frames, and on a loaded machine renders still
-    // arriving keep the app busy: wait (by the clock, not a frame count) until nothing is pending
-    // and the Close button has stayed put for a few frames, so a click lands where it is drawn
+
     let (mut last, mut still) = (None, 0);
     let t0 = std::time::Instant::now();
     while still < 5 && t0.elapsed() < SETTLE {
@@ -53,7 +47,7 @@ fn information_dialogs_end_with_one_close() {
         assert_eq!(r["ok"], true, "{id}: {r}");
         let closed = h.step_until(SETTLE, |h| h.app.ui.dialog.is_none());
         assert!(closed, "{id}: Close closes the dialog (clicked {}, button now at {:?})", r["result"], rect(&h, "button:dialogOk"));
-        // Esc still closes it too
+
         open(&mut h, id);
         let r = h.request("ui.key", json!({"key": "Escape"}), T);
         assert_eq!(r["ok"], true, "{id}: {r}");

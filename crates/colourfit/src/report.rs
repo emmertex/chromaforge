@@ -1,14 +1,12 @@
-//! The local report: held-out ΔE00 per look and side-by-side crops (the app before, the app with the calibration,
-//! Lightroom) of a few photos. It holds the contributor's photos, so it stays on their machine: never sent.
+//! Local HTML report (held-out ΔE00 + side-by-side crops). Contains user photos: never transmitted.
 use crate::dataset::PhotoSamples;
 use crate::{Error, Result};
 use lcc_camdb::calibration::{Calibration, Look};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Long edge of the images in the report.
+/// Report image long edge (px).
 const EDGE: usize = 360;
-/// The registry id the candidate is rendered under.
 const CANDIDATE: &str = "dcp:colourfit-candidate";
 
 fn escape(s: &str) -> String {
@@ -23,7 +21,6 @@ fn escape(s: &str) -> String {
         .collect()
 }
 
-/// A file rendered at the report's size with the sliders at zero, as PNG bytes.
 fn render_png(bytes: &[u8], camera: &str) -> Result<Vec<u8>> {
     let options = lcc_engine::media::LoadOptions { camera: camera.to_string(), ..Default::default() };
     let (img, info) = lcc_engine::files::load_bytes_with(bytes, EDGE, options).map_err(Error)?;
@@ -31,7 +28,6 @@ fn render_png(bytes: &[u8], camera: &str) -> Result<Vec<u8>> {
     lcc_codecs::encode::encode_png(&lcc_codecs::encode::EncodeImage::rgba8(&out.image), &Default::default()).map_err(|e| Error(e.to_string()))
 }
 
-/// The three images of one photo, written next to the report as `p<n>-before|after|lightroom.png`.
 fn photo_images(dir: &Path, n: usize, p: &PhotoSamples) -> Result<[String; 3]> {
     let raw = std::fs::read(&p.raw_path).map_err(|e| Error(format!("reading a raw: {e}")))?;
     let export = std::fs::read(&p.export_path).map_err(|e| Error(format!("reading an export: {e}")))?;
@@ -44,9 +40,7 @@ fn photo_images(dir: &Path, n: usize, p: &PhotoSamples) -> Result<[String; 3]> {
     Ok(names)
 }
 
-/// Write `index.html` (and its images) into `dir`: the held-out evidence per look and, for up to `max_photos`
-/// held-out photos, the app's colour before, with the calibration and Lightroom's export side by side.
-/// Returns the report's path.
+/// Write `index.html` and side-by-side PNGs into `dir`; returns `index.html` path.
 pub fn write(dir: &Path, cal: &Calibration, photos: &[PhotoSamples], max_photos: usize) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| Error(format!("creating the report folder: {e}")))?;
     let mut html = String::new();
@@ -87,7 +81,7 @@ pub fn write(dir: &Path, cal: &Calibration, photos: &[PhotoSamples], max_photos:
         );
     }
     html.push_str("</table><p>ΔE00 against Lightroom on photos the fit did not see.</p>");
-    // the candidate renders through the imported-profile registry: keep what was there and put it back after
+    // Candidate renders through imported-profile registry; save/restore existing entries.
     let saved = lcc_raw::dcp::library();
     let mut shown = 0usize;
     let mut chosen: Vec<&PhotoSamples> = photos.iter().filter(|p| p.held_out).collect();

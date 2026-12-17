@@ -1,8 +1,6 @@
-//! Saved creations in the Collections panel (P3.7): Saved Prints, Books, Slideshows and Web
-//! Galleries are collections carrying a layout or module settings (`lcc_engine::creations`).
-//! The panel marks each kind with its own icon; a double-click (or `creation.open {id}`) shows
-//! the collection and opens the creation in its module. A double-click on a smart collection opens
-//! its editor instead.
+//! Saved creations in the Collections panel (P3.7): Saved Prints, Books, Slideshows, and Web
+//! Galleries (`lcc_engine::creations`). Double-click or `creation.open {id}` shows the collection
+//! and opens its module; double-click on a smart collection opens its editor.
 //!
 //! Sources: own design.
 

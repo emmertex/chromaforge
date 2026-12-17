@@ -1,5 +1,3 @@
-//! Help ▸ What's New: one disclosure per date (the newest open), built a batch at a time as the scroll reaches
-//! the end; inline Markdown in the notes. (The update panel's notes: `tests_update.rs`.)
 #![allow(clippy::indexing_slicing, reason = "test code: clippy.toml allows indexing in tests, but its test check misses cfg(all(test, ...))")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -11,7 +9,6 @@ use std::time::Duration;
 
 const T: Duration = Duration::from_secs(20);
 
-/// The app with What's New open in a window of `size`, settled.
 fn open(size: [f32; 2]) -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, size, 1.0);
@@ -37,7 +34,6 @@ fn is_shown(h: &Headless, text: &str) -> bool {
     shown(h).iter().any(|t| t == text)
 }
 
-/// The first `### ` title of section `n` that no earlier section shares.
 fn title_of(n: usize) -> &'static str {
     let all = parsed();
     all[n]
@@ -66,12 +62,12 @@ fn each_date_is_a_header_and_only_the_newest_starts_open() {
     assert!(is_shown(&h, all[0].heading), "the newest date is a header: {:?}", shown(&h));
     assert!(header_ids(&h).len() >= 2, "every date has a header, built as far as the batch goes");
     assert!(is_shown(&h, title_of(0)), "the newest date's entries are shown");
-    // closing the newest brings the next header into the window whatever the newest holds
+
     click(&mut h, "disclosure:whatsNew-0");
     assert!(!is_shown(&h, title_of(0)), "the newest closed");
     assert!(is_shown(&h, all[1].heading), "so the next date's header is in view: {:?}", shown(&h));
     assert!(!is_shown(&h, title_of(1)), "the next date's entries are folded away");
-    // opening one leaves the others as they were
+
     click(&mut h, "disclosure:whatsNew-1");
     assert!(is_shown(&h, title_of(1)), "the header opened");
     assert!(!is_shown(&h, title_of(0)), "the newest stayed closed");
@@ -83,7 +79,7 @@ fn each_date_is_a_header_and_only_the_newest_starts_open() {
 #[test]
 fn each_opening_starts_over_with_the_newest_open() {
     let mut h = open([1300.0, 900.0]);
-    // close the newest first: a long newest section can push the next header out of view
+
     click(&mut h, "disclosure:whatsNew-0");
     click(&mut h, "disclosure:whatsNew-1");
     h.request("ui.key", json!({"key": "Escape"}), T);
@@ -103,7 +99,7 @@ fn only_what_fills_the_window_is_built_and_the_rest_comes_with_the_scroll() {
     assert!(first >= FIRST_BATCH, "at least the first batch: {first}");
     assert!(first < total(), "not every date is built when the window opens: {first} of {}", total());
     assert_eq!(header_ids(&h).len(), first, "what is built is what is laid out");
-    // scroll to the end, as far as it goes at each step
+
     let window = h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| r.center()).unwrap();
     h.request("ui.move", json!({"x": window.x, "y": window.y}), T);
     let mut last = first;
@@ -147,8 +143,6 @@ fn headers_can_be_reached_and_named_without_the_pointer() {
     }
 }
 
-/// One frame of `sections` in an egui context `ctx`, with the pointer events `events`: the text painted, the
-/// automation ids registered and the link that was clicked.
 fn frame(ctx: &egui::Context, sections: &[Section<'_>], events: Vec<egui::Event>) -> (Vec<String>, Vec<(String, egui::Rect)>, Option<String>) {
     let t = crate::theme::Tokens::default();
     let raw =
@@ -168,7 +162,6 @@ fn frame(ctx: &egui::Context, sections: &[Section<'_>], events: Vec<egui::Event>
     (text, ids, clicked)
 }
 
-/// `sections` drawn once the layout has settled: the text painted and the automation ids registered.
 fn drawn(sections: &[Section<'_>]) -> (Vec<String>, Vec<(String, egui::Rect)>) {
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
@@ -209,7 +202,6 @@ fn inline_markup_is_drawn_without_its_markers() {
     assert!(text.contains("a lone ** and a ` and [x]( stay"), "markup that isn't closed shows as written: {text}");
 }
 
-/// Clicks the centre of the link `id` in `sections`: the URL the click opened, and the link ids that were drawn.
 fn click_link(sections: &[Section<'_>], id: &str) -> (Option<String>, Vec<String>) {
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
@@ -243,11 +235,11 @@ fn a_clicked_link_opens_through_the_host_and_a_host_that_cannot_says_so() {
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() }), [800.0, 600.0], 1.0);
     h.settle(Duration::from_secs(60));
     let ctx = h.view.ctx.clone();
-    // no host service: the person is told
+
     assert!(h.app.ui.toast().is_none());
     crate::notes_view::open_link(&mut h.app, &ctx, "https://example.com/a");
     assert!(h.app.ui.toast().is_some(), "a host with no way to open links says so");
-    // a host that opens it gets the URL as written
+
     let opened = Arc::new(Mutex::new(Vec::<String>::new()));
     let o = opened.clone();
     h.app.services.open_url = Some(Box::new(move |u: &str| {

@@ -81,7 +81,7 @@ pub(crate) fn forward3(x: &Plane, phases: [u8; 3]) -> Bands3 {
     Bands3 { ll3, hl3, lh3, hh3, hl2, lh2, hh2, hl1, lh1, hh1 }
 }
 
-// ---- RDD 34 line encoder (mirror of `llvc::vld_decode_line`; port of the Phase 0 reference model's encoder) ----
+// RDD 34 line encoder (mirror of `llvc::vld_decode_line`; port of the Phase 0 reference model's encoder)
 
 /// MSB-first bit sink; one `0`/`1` per element until `finish`.
 #[derive(Default)]
@@ -205,7 +205,7 @@ pub(crate) fn vld_encode_line(values: &[i32], width: usize, out: &mut BitWriter)
     }
 }
 
-// ---- tile / file serialiser (`tilewrite.py::TileModel.serialize`, `arw6dump.py`) ----
+// Tile/file serialiser (`tilewrite.py::TileModel.serialize`, `arw6dump.py`)
 
 /// Per-band quantiser indices: `l1`/`l2`/`l3` per component, bands in HL, LH, HH order.
 #[derive(Clone)]

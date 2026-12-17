@@ -1,13 +1,4 @@
-//! The freedesktop Secret Service API (GNOME Keyring, KWallet, KeePassXC) over the D-Bus session
-//! bus, with `zbus`'s blocking API.
-//!
-//! Sources: the freedesktop.org Secret Service API specification (0.2). Own implementation.
-//!
-//! Items carry the attributes `application` (the app id from `lcc_brand`), `service` and
-//! `account`; lookups match all three. The session uses the `plain` algorithm: the secret travels
-//! over the local session bus to the keyring daemon, as with most clients. A locked collection
-//! that needs an unlock prompt is reported as [`CredError::Locked`]; [`SecretStore::unlock`] shows the
-//! keyring's own unlock dialog (the spec's `Prompt` object) and waits for its `Completed` signal.
+//! freedesktop.org Secret Service API (0.2) over D-Bus (`zbus` blocking, `plain` session).
 
 use std::collections::HashMap;
 
@@ -24,7 +15,7 @@ const ITEM: &str = "org.freedesktop.Secret.Item";
 const SESSION: &str = "org.freedesktop.Secret.Session";
 const PROMPT: &str = "org.freedesktop.Secret.Prompt";
 
-/// The Secret struct `(oayays)`: session, parameters, value, content type.
+/// `(session, params, value, content_type)`.
 type WireSecret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 
 fn unavailable(e: zbus::Error) -> CredError {
@@ -35,7 +26,6 @@ pub(crate) struct SecretService {
     conn: Connection,
 }
 
-/// An open `plain` session, closed on drop.
 struct Session<'a> {
     conn: &'a Connection,
     path: OwnedObjectPath,
@@ -57,7 +47,7 @@ impl SecretService {
     pub(crate) fn connect() -> Result<SecretService, CredError> {
         let conn = Connection::session().map_err(unavailable)?;
         let svc = SecretService { conn };
-        // fail now, not at first use, when nothing provides the service
+        // Eagerly probe default alias so missing service fails at connect.
         svc.service()?.call::<_, _, OwnedObjectPath>("ReadAlias", &"default").map_err(unavailable)?;
         Ok(svc)
     }
@@ -83,7 +73,6 @@ impl SecretService {
         ])
     }
 
-    /// Matching items, unlocked.
     fn find(&self, key: &Key) -> Result<Vec<OwnedObjectPath>, CredError> {
         let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
             self.service()?.call("SearchItems", &Self::attributes(key)).map_err(unavailable)?;
@@ -140,10 +129,10 @@ impl SecretStore for SecretService {
         }
         let (_, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = self.service()?.call("Unlock", &vec![collection]).map_err(unavailable)?;
         if is_root(&prompt) {
-            return Ok(()); // it was not locked
+            return Ok(());
         }
         let p = self.proxy(&prompt, PROMPT)?;
-        // subscribe before prompting, so the answer can't be missed
+        // Subscribe before prompting so Completed cannot race.
         let mut done = p.receive_signal("Completed").map_err(unavailable)?;
         p.call_method("Prompt", &"").map_err(unavailable)?;
         let msg = done.next().ok_or_else(|| CredError::Unavailable("the keyring prompt went away".into()))?;

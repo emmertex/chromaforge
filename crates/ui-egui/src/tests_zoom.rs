@@ -1,5 +1,3 @@
-//! 100 % means the photo's own pixels as it is shown: after the crop and the user's rotation.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -10,7 +8,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// The demo library in a 1400×900 window at 1 px per point, the first photo open in Detail.
 fn detail() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LccApp::new(lcc_engine::Session::with_demo(), services);
@@ -41,8 +38,6 @@ fn size_of(h: &Headless) -> (f32, f32) {
     (p.width as f32, p.height as f32)
 }
 
-// 100 % is the photo's pixel size; with a crop to half the width and a third of the height, the cropped
-// pixels; rotated a quarter turn, its pixel size with the axes swapped
 #[test]
 fn a_photo_at_100_is_its_pixel_size_after_the_crop_and_the_rotation() {
     let mut h = detail();
@@ -60,10 +55,6 @@ fn a_photo_at_100_is_its_pixel_size_after_the_crop_and_the_rotation() {
     assert!((w - nh).abs() < 1.5 && (hh - nw).abs() < 1.5, "rotated: {w}×{hh} for {nh}×{nw}");
 }
 
-/// Zoomed in, side by side and stacked Before / After views each stay in their pane: the margins
-/// around the panes and the gap between them show the background, as at Fit. The whole-frame
-/// renders used to be drawn unclipped, so the After's (magnified, blurred) covered the Before
-/// pane's margins.
 #[test]
 fn zoomed_before_after_views_stay_in_their_panes() {
     use crate::state::{BeforeAfter, Zoom};
@@ -81,7 +72,7 @@ fn zoomed_before_after_views_stay_in_their_panes() {
         }
         let (zoomed, img, canvas) = &shots[1];
         assert!(!canvas.contains_rect(*img), "{mode:?}: 100 % reaches past the pane ({img:?})");
-        // outside both panes: the canvas' edges and the gap between the panes
+
         let c = canvas.center();
         let points = [
             egui::pos2(canvas.left() + 4.0, c.y),
@@ -99,8 +90,6 @@ fn zoomed_before_after_views_stay_in_their_panes() {
     }
 }
 
-/// The "Before" label (\ or the Before view) at 100 %: the photo's corner is off screen, and the
-/// label used to leave with it (issue #2267). It now sits at the canvas' corner, in view.
 #[test]
 fn zoomed_in_the_before_label_stays_in_view_and_clear_of_the_info_overlay() {
     use crate::state::{BeforeAfter, Zoom};
@@ -125,7 +114,7 @@ fn zoomed_in_the_before_label_stays_in_view_and_clear_of_the_info_overlay() {
     let zoomed = label(&mut h);
     assert!(canvas.contains_rect(zoomed), "the label stays in view: {zoomed:?} in {canvas:?}");
     assert_eq!(zoomed.min, canvas.min + egui::vec2(8.0, 8.0));
-    // with the info overlay on, the label sits below the overlay's lines instead of under them
+
     h.app.ui.info_overlay = crate::state::InfoOverlay::Exposure;
     h.app.ui.zoom = Zoom::Percent(100.0);
     h.app.ui.pan = (0.3, 0.4);
@@ -142,15 +131,10 @@ fn zoomed_in_the_before_label_stays_in_view_and_clear_of_the_info_overlay() {
     assert!(canvas.contains_rect(badge), "and still in view: {badge:?} in {canvas:?}");
 }
 
-/// A crop of no size (or a hair wide), from a sidecar, gave the loupe a NaN aspect:
-/// the photo was laid out at a NaN size, which egui's debug checks stop on (a panic in a debug
-/// build) and nothing could be drawn or clicked. It now lays out at a finite size, fitted and at
-/// 100 %.
 #[test]
 fn a_crop_of_no_size_lays_out_at_a_finite_size() {
     let mut h = detail();
     for rect in [[0.5, 0.5, 0.5, 0.5], [0.0, 0.0, 1e-9, 1.0], [0.0, 0.3, 1.0, 0.3]] {
-        // as a sidecar can set it: `crop.set` refuses a crop this small
         edit(&mut h, |d| d.crop.geometry.rect = lcc_geom::Rect::new(rect[0], rect[1], rect[2], rect[3]));
         for zoom in ["view.zoomFit", "view.zoom100"] {
             let r = h.request("engine.execute", json!({"command": zoom}), T);

@@ -1,7 +1,3 @@
-//! Plug-in jobs in the window: a job started from its menu item returns at once, shows a row in the
-//! activity stack with its progress, the row's ✕ stops it, and how it ended comes as a toast. Quit names a running job,
-//! follows it as it ends, and Quit Anyway gives it a short window before it stops waiting.
-
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -11,7 +7,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(60);
 
-/// A job `go` ("Go Far") of plug-in `id` that sends each of `requests`, then replies `reply`.
 fn job_module(id: &str, requests: &[&str], reply: &str) -> Vec<u8> {
     spinning_job(id, requests, 0, reply)
 }
@@ -46,7 +41,6 @@ fn spinning_job(id: &str, requests: &[&str], spin: u32, reply: &str) -> Vec<u8> 
 }
 
 fn demo_with(module: &[u8]) -> Headless {
-    // install into memory, never into the real user's settings folder
     lcc_engine::cmd::plugins::use_in_memory_manager();
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().install_bytes(module, None, false).unwrap();
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -59,14 +53,12 @@ fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
-/// Runs the plug-in's job from its menu item: its activity id.
 fn start(h: &mut Headless, plugin: &str) -> u64 {
     let r = h.request("engine.execute", json!({"command": "plugins.runItem", "params": {"plugin": plugin, "command": "go"}}), T);
     assert_eq!(r["ok"], true, "{r}");
     r["result"]["job"].as_u64().unwrap_or_else(|| panic!("the menu item returns at once with the job's id: {r}"))
 }
 
-/// Steps frames until `f` holds (at most 20 s).
 fn until(h: &mut Headless, what: &str, mut f: impl FnMut(&mut Headless) -> bool) {
     let t = Instant::now();
     while !f(h) {
@@ -83,7 +75,6 @@ fn row(h: &mut Headless, id: u64) -> Option<Value> {
 
 #[test]
 fn a_job_shows_its_progress_and_its_cross_stops_it() {
-    // reports progress, then asks to go on: it runs until it is stopped
     let mut h = demo_with(&job_module(
         "test.uijob",
         &[r#"{"method":"job.progress","params":{"done":1,"total":3}}"#, r#"{"method":"job.detail","params":{"text":"a.jpg"}}"#],
@@ -94,7 +85,7 @@ fn a_job_shows_its_progress_and_its_cross_stops_it() {
     let r = row(&mut h, id).unwrap();
     assert_eq!(r["label"], "Go Far (Job Test)", "{r}");
     assert_eq!((r["done"].as_u64(), r["total"].as_u64()), (Some(1), Some(3)), "{r}");
-    // the window keeps drawing frames while the job runs, and shows the row with its ✕
+
     let cross = format!("activity:cancel:{id}");
     until(&mut h, "the row's ✕", |h| has(h, &cross));
     assert_eq!(h.request("ui.clickWidget", json!({"id": cross}), T)["ok"], true);
@@ -188,6 +179,40 @@ fn quit_anyway_stops_waiting_for_a_job_past_its_window() {
     // (the job ends on its own; the plug-in is free again before the next test)
     until(&mut h, "the job's end", |h| !h.app.session.activity.list().iter().any(|t| t.id == id));
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uilate").unwrap();
+}
+
+/// Quit prompt: names a plug-in's queued work once however many items; says queued work is lost; counts a running
+/// background hook (no ✕) with the plug-ins Quit tells, not with unstoppable tasks; work ending while it asks leaves
+/// the list at once.
+#[test]
+fn quit_names_queued_work_once_and_a_running_background_hook_with_the_plugins() {
+    use lcc_engine::activity::{Activity, Cancel};
+    let a = Activity::default();
+    let item = || {
+        let g = a.start_batch("pluginJob", "{command} ({plugin})", Cancel::Yes);
+        g.name("command", "Spin");
+        g.name("plugin", "Spawn Test");
+        g.name("queued", "Spawn Test");
+        g
+    };
+    let (first, second) = (item(), item());
+    let hook = a.start("pluginBackground", "Running a timer ({plugin})", Cancel::Yes);
+    hook.name("plugin", "Ticker");
+    hook.stop_only_for_quit();
+    let text = crate::panels::notices::tasks_question(&a).unwrap_or_default();
+    assert!(text.contains("2 plug-ins are still working: queued work of Spawn Test, Running a timer (Ticker)."), "{text}");
+    assert_eq!(text.matches("Spawn Test").count(), 1, "the queue is named once: {text}");
+    assert!(text.contains("Queued work that hasn't started yet is lost."), "{text}");
+    assert!(!text.contains("can't be stopped"), "the running hook is told of the quit: {text}");
+    drop(hook);
+    let text = crate::panels::notices::tasks_question(&a).unwrap_or_default();
+    assert!(text.starts_with("1 plug-in is still working: queued work of Spawn Test."), "the ended hook left the list: {text}");
+    drop(second);
+    let text = crate::panels::notices::tasks_question(&a).unwrap_or_default();
+    assert!(text.contains("queued work of Spawn Test"), "{text}");
+    assert!(!text.contains("hasn't started yet"), "with only the running item left, nothing queued is lost: {text}");
+    drop(first);
+    assert_eq!(crate::panels::notices::tasks_question(&a), None, "nothing left to ask about");
 }
 
 /// Opens the Plug-in Manager window and drops `path` on it.

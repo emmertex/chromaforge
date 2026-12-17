@@ -1,5 +1,3 @@
-//! Headless tests of the Photo Merge dialog's preview: click to zoom in, drag to pan, click to fit.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -47,13 +45,12 @@ fn a_click_on_the_merge_preview_zooms_in_and_a_drag_pans() {
     assert_eq!(h.app.merge.zoom, None, "the preview opens fitted");
 
     let area = rect(&h, "merge.preview");
-    // right of and above the middle: a point of the fitted image whatever its aspect
+
     let at = area.center() + egui::vec2(area.width() * 0.2, area.height() * -0.1);
     click_at(&mut h, at);
     let (u, v) = h.app.merge.zoom.expect("the click zoomed in");
     assert!(u > 0.55 && v < 0.5, "zoomed in on the point clicked ({u}, {v})");
 
-    // drag left: the image follows the pointer, so a point further right comes to the middle
     let from = area.center();
     let to = from - egui::vec2(60.0, 0.0);
     h.app.synthetic.push(egui::Event::PointerMoved(from));

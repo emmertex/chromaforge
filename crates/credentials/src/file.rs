@@ -1,8 +1,4 @@
-//! The fallback store: one JSON file whose payload is the secrets map encrypted with
-//! XChaCha20-Poly1305 under a key derived from a passphrase with Argon2id (RFC 9106).
-//!
-//! Sources: RFC 9106 (Argon2), RFC 8439 and draft-irtf-cfrg-xchacha (XChaCha20-Poly1305);
-//! file layout is own design.
+//! Passphrase-encrypted JSON file store: Argon2id (RFC 9106) + XChaCha20-Poly1305 (RFC 8439 / draft-irtf-cfrg-xchacha).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -17,12 +13,11 @@ use zeroize::Zeroizing;
 use crate::{CredError, Key, Secret, SecretStore};
 
 const FORMAT: u32 = 1;
-/// Bound to the ciphertext so a payload can't be moved into another kind of file.
+/// Prevents cross-context ciphertext transplant.
 const AAD: &[u8] = b"credentials-file-v1";
-/// Largest file read.
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 
-/// Argon2id cost for new files (OWASP's minimum recommendation: 19 MiB, 2 passes).
+/// OWASP minimum Argon2id cost (19 MiB, 2 passes).
 const M_KIB: u32 = 19 * 1024;
 const T: u32 = 2;
 const P: u32 = 1;
@@ -57,7 +52,7 @@ fn random<const N: usize>() -> Result<[u8; N], CredError> {
 }
 
 fn derive(passphrase: &Secret, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<Zeroizing<[u8; 32]>, CredError> {
-    // bound the cost read from the file: a doctored header must not exhaust memory or time
+    // Bound KDF cost from untrusted header to prevent DoS.
     if !(8..=1024 * 1024).contains(&m_kib) || !(1..=16).contains(&t) || !(1..=16).contains(&p) {
         return Err(CredError::Corrupt("key derivation parameters out of range".into()));
     }
@@ -74,13 +69,11 @@ fn map_key(k: &Key) -> String {
     format!("{}\n{}", k.service, k.account)
 }
 
-/// Secrets in a passphrase-encrypted file. Every call reads and (for changes) rewrites the file,
-/// so several handles on one file stay consistent.
+/// Reads/rewrites on each call so multiple handles stay consistent.
 pub struct FileStore {
     path: PathBuf,
     key: Zeroizing<[u8; 32]>,
     salt: Vec<u8>,
-    /// Argon2 cost (m_kib, t, p) the key was derived with; written back unchanged on save.
     kdf: (u32, u32, u32),
     lock: Mutex<()>,
 }
@@ -92,15 +85,14 @@ impl std::fmt::Debug for FileStore {
 }
 
 impl FileStore {
-    /// Open `path` with `passphrase`, or create an empty store there (written on the first
-    /// [`SecretStore::set`]). A wrong passphrase for an existing file is [`CredError::WrongPassphrase`].
+    /// Opens `path` or defers creation until first `set`. Returns `WrongPassphrase` if existing file fails decryption.
     pub fn open(path: &Path, passphrase: &Secret) -> Result<FileStore, CredError> {
         match read_envelope(path)? {
             Some(env) => {
                 let salt = unhex(&env.salt).ok_or_else(|| CredError::Corrupt("bad salt".into()))?;
                 let key = derive(passphrase, &salt, env.m_kib, env.t, env.p)?;
                 let store = FileStore { path: path.to_path_buf(), key, salt, kdf: (env.m_kib, env.t, env.p), lock: Mutex::new(()) };
-                store.decrypt(&env)?; // proves the passphrase
+                store.decrypt(&env)?;
                 Ok(store)
             }
             None => {
@@ -180,7 +172,6 @@ fn read_envelope(path: &Path) -> Result<Option<Envelope>, CredError> {
     serde_json::from_slice(&bytes).map(Some).map_err(|_| CredError::Corrupt("not a credentials file".into()))
 }
 
-/// Write to a temporary file (owner-only on Unix), sync, then rename over `path`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CredError> {
     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;

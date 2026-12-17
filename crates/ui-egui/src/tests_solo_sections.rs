@@ -1,6 +1,3 @@
-//! Headless tests of Solo Mode: opening one Edit section closes the others (Lightroom Classic's
-//! panel Solo Mode), from the Window menu command, the section header's menu and ⌥-click.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -10,7 +7,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 
-/// Detail view with the Edit panel open and Light (the default) expanded.
 fn edit_open() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LccApp::new(lcc_engine::Session::with_demo(), services);
@@ -30,7 +26,6 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     r["result"].clone()
 }
 
-/// A real click through the control channel: `{id, button?, alt?}` as `ui.clickWidget` takes them.
 fn click(h: &mut Headless, params: serde_json::Value) {
     let r = h.request("ui.clickWidget", params.clone(), T);
     assert_eq!(r["ok"], true, "click {params}: {r}");
@@ -40,7 +35,7 @@ fn click(h: &mut Headless, params: serde_json::Value) {
 #[test]
 fn solo_mode_closes_the_other_sections_when_one_opens() {
     let mut h = edit_open();
-    // bad flags and unknown sections are refused and change nothing
+
     for (command, params) in
         [("view.soloSections", json!({"on": "yes"})), ("section.color", json!({"solo": 1})), ("section.typo", json!({"solo": true}))]
     {
@@ -59,10 +54,10 @@ fn solo_mode_closes_the_other_sections_when_one_opens() {
 
     click(&mut h, json!({"id": "section:detail"}));
     assert_eq!(h.app.ui.open_sections, ["detail"]);
-    // the Window > Edit Sections shortcuts follow it too
+
     exec(&mut h, "section.optics", json!({}));
     assert_eq!(h.app.ui.open_sections, ["optics"]);
-    // closing the open one leaves none open
+
     exec(&mut h, "section.optics", json!({}));
     assert!(h.app.ui.open_sections.is_empty());
 
@@ -76,18 +71,16 @@ fn solo_mode_closes_the_other_sections_when_one_opens() {
 fn option_click_opens_just_that_section_and_the_header_menu_turns_solo_mode_on() {
     let mut h = edit_open();
     click(&mut h, json!({"id": "section:mixer"}));
-    // (headers on screen: with Light and Color open, the ones below sit under the panel's
-    // Previous / Reset bar)
+
     click(&mut h, json!({"id": "section:light", "alt": true}));
     assert_eq!(h.app.ui.open_sections, ["light"], "⌥-click closes the others");
     click(&mut h, json!({"id": "section:mixer", "alt": true}));
     assert_eq!(h.app.ui.open_sections, ["mixer"], "⌥-click opens a closed section alone");
     assert!(!h.app.ui.single_panel, "⌥-click doesn't turn Solo Mode on");
-    // agents do the same with the section's command (Calibration has one, though not in the menu)
+
     exec(&mut h, "section.calibration", json!({"solo": true}));
     assert_eq!(h.app.ui.open_sections, ["calibration"]);
-    // the header's Solo Mode item turns the mode on and keeps the one open section
-    // (a header near the top: the ones further down sit under the panel's Previous / Reset bar)
+
     click(&mut h, json!({"id": "section:light", "button": "right"}));
     click(&mut h, json!({"id": "sectionMenu:solo"}));
     assert!(h.app.ui.single_panel, "the header's Solo Mode item turns it on");

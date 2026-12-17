@@ -239,8 +239,6 @@ pub(crate) fn stream_halves(tile: &[u8], s: &StreamRef, ntu: usize) -> Result<Ve
     Ok(halves)
 }
 
-// ---- sensor-anchored frame geometry and tile reconstruction (*Frame geometry*) ----
-
 /// Halves of `vs` plane rows are anchored to the sensor: half `n` covers plane rows `8n - 6 + s .. 8n + 1 + s`, so
 /// `ceil((vs - 2 - s) / 8) + 1` halves are needed, two per TU (*Container*).
 pub(crate) fn tu_count(vs: usize, s: u8) -> usize {
@@ -692,7 +690,6 @@ mod tests {
         let two = arw6_file(&[(0, 0, 64, 48, tile.clone()), (0, 0, 64, 48, tile.clone())], 128, 48);
         assert!(parse_tile_table(strip_of(&two), 128, 48).is_err()); // overlapping
         assert!(parse_tile_table(&strip[..7], 64, 48).is_err()); // truncated table
-        // tile table validation cases
         {
             let (tile, _) = one_tile(64, 48, 0, Qis::ZERO);
             let many = |n: usize| {
@@ -725,7 +722,6 @@ mod tests {
             put32(&mut huge, 28, 1 << 20);
             assert!(matches!(parse_tile_table(&huge, 1 << 20, 1 << 20), Err(RawError::Limit(_))));
         }
-        // tile table round trips
         {
             let (tile, _) = one_tile(64, 48, 0, Qis::ZERO);
             let file = arw6_file(&[(0, 0, 64, 48, tile.clone())], 64, 48);
@@ -757,7 +753,6 @@ mod tests {
         bad[13] = 0xff; // corrupts word 0's BBD bits: any picture-header deviation is Unsupported
         assert!(matches!(parse_tile_header(&bad, 64, 48), Err(RawError::Unsupported(_))));
         assert!(parse_tile_header(&tile, 64, 50).is_err()); // VS != th / 2
-        // tile header and stream validation cases
         {
             let (tile, _) = one_tile(64, 48, 0, Qis::REAL);
             let h = parse_tile_header(&tile, 64, 48).unwrap();
@@ -1056,7 +1051,6 @@ mod tests {
         let strip = strip_of(&arw6_file(&[(0, 0, 64, 48, tile)], 64, 48)).to_vec();
         assert!(decode(&strip, 64, 48, crate::Mode::Header).is_ok());
         assert!(matches!(decode(&strip, 64, 48, crate::Mode::Full), Err(RawError::Corrupt(_))));
-        // garbage streams import then fail
         {
             let (mut tile, _) = one_tile(64, 48, 0, Qis::REAL);
             let h = parse_tile_header(&tile, 64, 48).unwrap();

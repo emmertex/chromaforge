@@ -45,7 +45,6 @@ pub enum Decoder {
 impl Decoder {
     pub const ALL: [Decoder; 4] = [Decoder::Auto, Decoder::Lcc, Decoder::Libraw, Decoder::Dnglab];
 
-    /// The id commands and `prefs.json` use.
     pub fn id(self) -> &'static str {
         match self {
             Decoder::Auto => "auto",
@@ -78,7 +77,6 @@ pub struct Frame {
     pub data: Vec<u16>,
     /// The colour filter pattern anchored at sample (0, 0); `None` for a monochrome sensor.
     pub cfa: Option<lcc_raw::Cfa>,
-    /// Significant bits of the samples.
     pub bits: u32,
     /// Black level, anchored at the active area's top-left corner (LibRaw `black` + `cblack`).
     pub black: lcc_raw::BlackLevel,
@@ -380,6 +378,71 @@ fn libraw() -> Option<Arc<dyn Backend>> {
     libraw_slot().read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// What reads one camera's files, as a value that can be kept: the choice made for the camera when the reader was
+/// made, and a number for that choice and the decoders there are ([`Reader::key`]). A job that names its product or its
+/// cached frame by the reader and decodes with it ([`decode_with`]) names what it reads: a choice changed in between
+/// cannot leave a picture named for one decoder holding another's mosaic. The number moves only when *this camera's*
+/// choice (or a decoder's availability) does, not when another camera's does ([`key`] is every camera's).
+///
+/// A reader of no camera (an empty label: a photo whose camera the catalog does not know) keeps no choice: it decides
+/// from the file when it reads, as [`decode`] does, and its number is [`key`]'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reader {
+    /// The camera's choice then; `None`: not a known camera, [`decode`] decides from the file.
+    choice: Option<Decoder>,
+    key: u64,
+}
+
+impl Reader {
+    /// A number for what this reader reads with: 0 for a known camera on Auto with no other decoder to hand a file to
+    /// (the number the cache keys had before decoders could be chosen), else a hash of the choice and the decoders'
+    /// names; for a reader of no camera, [`key`].
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// The choice kept for the camera; `None` for a reader of no camera.
+    pub fn choice(&self) -> Option<Decoder> {
+        self.choice
+    }
+}
+
+impl Default for Reader {
+    /// The reader of no camera ([`reader_for`] of an empty label).
+    fn default() -> Self {
+        reader_for("")
+    }
+}
+
+/// The reader of the camera with library label `camera` (as chosen now).
+pub fn reader_for(camera: &str) -> Reader {
+    if camera_key(camera).is_empty() {
+        return Reader { choice: None, key: key() };
+    }
+    let choice = choice_for(camera);
+    let names = [libraw_name(), dnglab_name()];
+    let key = if choice == Decoder::Auto && names.iter().all(Option::is_none) {
+        0
+    } else {
+        // FNV-1a over the choice and the decoders' names (as [`key`] does over every camera's choice)
+        let text = format!("{}|{}|{}", choice.id(), names[0].as_deref().unwrap_or_default(), names[1].as_deref().unwrap_or_default());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in text.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        h.max(1)
+    };
+    Reader { choice: Some(choice), key }
+}
+
+/// [`decode`] with the choice `reader` kept (the decoders available are the ones installed now).
+pub fn decode_with(bytes: &[u8], reader: &Reader) -> lcc_raw::Result<lcc_raw::RawImage> {
+    match reader.choice {
+        None => decode(bytes),
+        Some(choice) => decode_as(bytes, choice, libraw().as_deref(), dnglab().as_deref()).map(|(r, _)| r),
+    }
+}
+
 /// The choice for a camera label (`Auto` when it has none).
 pub fn choice_for(camera: &str) -> Decoder {
     choice_in(&choices().read().unwrap_or_else(PoisonError::into_inner), camera)
@@ -440,6 +503,26 @@ pub fn decode_reporting(bytes: &[u8]) -> lcc_raw::Result<(lcc_raw::RawImage, Use
         Decoder::Auto
     };
     decode_as(bytes, choice, libraw.as_deref(), dnglab.as_deref())
+}
+
+/// The file's description, as the decoder that will develop it sees it: `lcc-raw`'s header probe, and for a variant it
+/// refuses as unsupported, the frame another decoder (LibRaw, dnglab, as [`decode`] would pick it) reads. Without this
+/// an import or Reload marks such a file preview-only from the header probe alone and [`decode`]'s fallback is never
+/// reached (e.g. Canon EOS R6 Mark II RAW burst frames: CRX encoding 3, which LibRaw reads). Costs a full decode, only
+/// for those files; when no other decoder reads it the refusal stands.
+pub fn probe_info(bytes: &[u8]) -> lcc_raw::Result<lcc_raw::RawInfo> {
+    probe_info_by(bytes, || decode_reporting(bytes))
+}
+
+/// [`probe_info`], with `decode` as the read of a variant `lcc-raw` refuses (called only then).
+fn probe_info_by(bytes: &[u8], decode: impl FnOnce() -> lcc_raw::Result<(lcc_raw::RawImage, Used)>) -> lcc_raw::Result<lcc_raw::RawInfo> {
+    match lcc_raw::probe_info(bytes) {
+        Err(lcc_raw::RawError::Unsupported(why)) => match decode() {
+            Ok((raw, used)) if used != Used::Lcc => Ok(raw.into_info()),
+            _ => Err(lcc_raw::RawError::Unsupported(why)),
+        },
+        other => other,
+    }
 }
 
 /// Decode `bytes` as `choice` says, with `libraw` and `dnglab` as those decoders (`None`: not available).

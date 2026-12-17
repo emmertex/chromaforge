@@ -1,8 +1,3 @@
-//! Plug-in permissions in the UI: the install dialog only lists what a plug-in may ask for, a
-//! command the user starts asks for a permission it needs (Allow runs it again, Deny is
-//! remembered), and only the user's own clicks allow: the control channel's are ignored, and say
-//! so.
-
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -20,7 +15,6 @@ fn turn() -> MutexGuard<'static, ()> {
 }
 
 fn app() -> Headless {
-    // install into memory, never into the real user's settings folder
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let services = Services { png: None, ..Default::default() };
     lcc_engine::scene_disk::use_build_dir();
@@ -39,7 +33,6 @@ fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
     r["result"].clone()
 }
 
-/// A click through the control channel (`ui.clickWidget`): an agent's or a script's.
 fn agent_click(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "ui.clickWidget {id}: {r}");
@@ -49,6 +42,21 @@ fn agent_click(h: &mut Headless, id: &str) {
 fn has_widget(h: &mut Headless, id: &str) -> bool {
     let w = h.request("ui.widgets", json!({}), T);
     w["result"].as_array().into_iter().flatten().any(|x| x["id"] == id)
+}
+
+/// Seconds the permission prompt is up before Allow takes a press (`ALLOW_AFTER` in `panels/plugins.rs`). The
+/// held-press case needs it plus a few frames to stay under egui's `max_click_duration` (0.8 s), else egui drops the
+/// long press as a click itself and the case passes for the wrong reason.
+const ALLOW_AFTER: f64 = 0.5;
+
+/// Runs frames until Allow takes a press: [`ALLOW_AFTER`] from now, so valid from any moment the prompt came up.
+fn wait_for_allow(h: &mut Headless) {
+    let until = h.time() + ALLOW_AFTER + 0.05;
+    assert!(h.step_until(T, |h| h.time() >= until), "time runs on");
+}
+
+fn on_screen(h: &Headless, id: &str) -> bool {
+    h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
 fn painted(h: &Headless, text: &str) -> bool {
@@ -67,8 +75,6 @@ fn folder(name: &str) -> lcc_testkit::TempDir {
     dir
 }
 
-/// A plug-in `id` asking for `catalog` and `metadataWrite` whose command `go` sends `request`
-/// and returns the reply, written to `dir/<id>.wasm`.
 fn module_file(dir: &Path, id: &str, request: &str) -> String {
     let manifest = json!({"id": id, "name": "Asker", "version": "1.0.0", "permissions": {"catalog": true, "metadataWrite": true},
         "commands": [{"id": "go", "label": "Go"}]})
@@ -102,9 +108,6 @@ fn write_module(dir: &Path, id: &str, manifest: &str, request: &str) -> String {
     path.display().to_string()
 }
 
-/// A plug-in `id` asking for `catalog` whose command `go` has a prepare step that makes a catalog
-/// call and answers with the reply, written to `dir/<id>.wasm`. Refused, the reply is an error; let
-/// through, it is a catalog answer that is no prepare answer, which the host logs and shows.
 fn prepare_module_file(dir: &Path, id: &str) -> String {
     let manifest = json!({"id": id, "name": "Preparer", "version": "1.0.0", "permissions": {"catalog": true},
         "commands": [{"id": "go", "label": "Go", "prepare": true}]})
@@ -134,8 +137,6 @@ fn prepare_module_file(dir: &Path, id: &str) -> String {
     path.display().to_string()
 }
 
-/// AC-4: the install dialog lists what the plug-in may ask for, with nothing to tick, and a fresh
-/// install has nothing granted.
 #[test]
 fn the_install_dialog_only_lists_the_permissions() {
     let _turn = turn();
@@ -151,11 +152,10 @@ fn the_install_dialog_only_lists_the_permissions() {
         "{:?}",
         h.painted_text()
     );
-    // the old dialog ticked each permission; plain egui checkboxes carry no widget id, so look at
-    // what a screen reader sees
+
     assert!(!painted(&h, "Tick the ones you allow"), "the old prompt is gone: {:?}", h.painted_text());
     let update = h.view.access.as_ref().expect("the access tree is on");
-    // (the app has checkboxes of its own, "Auto Sync" among them: only a permission's matters)
+
     let ticks: Vec<_> = update
         .nodes
         .iter()
@@ -171,8 +171,6 @@ fn the_install_dialog_only_lists_the_permissions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// AC-3: on the Permissions tab an agent's click on Allow changes nothing and says why; the
-/// user's allows; an agent's Forbidden takes it back.
 #[test]
 fn only_the_users_click_allows_on_the_permissions_tab() {
     let _turn = turn();
@@ -287,9 +285,6 @@ fn a_refused_permission_shows_both_sides_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// AC-6, AC-7: a command the user starts that needs a permission they were never asked about
-/// shows a prompt; an agent's Allow is ignored, the user's grants it and runs the command again.
-/// Deny is remembered: the tab shows the date, and the next run asks nothing.
 #[test]
 fn a_command_asks_for_what_it_needs_and_remembers_a_no() {
     let _turn = turn();
@@ -307,6 +302,8 @@ fn a_command_asks_for_what_it_needs_and_remembers_a_no() {
     run(&mut h);
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "the prompt is up");
     assert!(painted(&h, "Asker asks to: Write photo metadata"), "it names the plug-in and the permission: {:?}", h.painted_text());
+    // (Allow takes presses by now: the agent's click is refused, not an early one)
+    wait_for_allow(&mut h);
     agent_click(&mut h, "button:pluginAskAllow");
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "an agent's Allow leaves the prompt up");
     assert_eq!(state(&mut h, id, "metadataWrite")["state"], "never", "and allows nothing");
@@ -315,7 +312,7 @@ fn a_command_asks_for_what_it_needs_and_remembers_a_no() {
     assert_eq!(state(&mut h, id, "metadataWrite")["state"], "allowed");
     let meta = exec(&mut h, "photo.inspect", json!({"id": photo}));
     assert_eq!(meta["meta"]["title"], "Asked for", "Allow ran the command again");
-    // revoked, it asks again; Deny is remembered
+
     exec(&mut h, "plugin.revoke", json!({"id": id, "group": "metadataWrite"}));
     run(&mut h);
     assert!(has_widget(&mut h, "button:pluginAskDeny"), "asked again after a revoke");
@@ -333,8 +330,6 @@ fn a_command_asks_for_what_it_needs_and_remembers_a_no() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A prepare step the user started (a command with `prepare`) leaves the same prompt; an agent's
-/// Allow does nothing, the user's grants it and starts the command again, which now gets through.
 #[test]
 fn a_prepare_step_asks_and_allow_starts_the_command_again() {
     let _turn = turn();
@@ -351,16 +346,72 @@ fn a_prepare_step_asks_and_allow_starts_the_command_again() {
         exec(h, "plugin.log", json!({"id": id})).as_array().unwrap().iter().filter_map(|l| l["text"].as_str().map(str::to_string)).collect()
     };
     assert!(log(&mut h).last().is_some_and(|l| l.contains("permission `catalog` not granted")), "the prepare step was refused: {:?}", log(&mut h));
+    // (Allow takes presses by now: the agent's click is refused, not an early one)
+    wait_for_allow(&mut h);
     agent_click(&mut h, "button:pluginAskAllow");
     assert!(has_widget(&mut h, "button:pluginAskAllow"), "an agent's Allow leaves the prompt up");
     assert_eq!(state(&mut h, id, "catalog")["state"], "never");
     assert!(h.click_as_user("button:pluginAskAllow"));
     assert!(!has_widget(&mut h, "button:pluginAskAllow"), "answered, and not asked again");
     assert_eq!(state(&mut h, id, "catalog")["state"], "allowed");
-    // Allow started the command again: its prepare step ran with the permission and got as far as an answer
+
     let after = log(&mut h);
     let granted = after.iter().position(|l| l == "allowed catalog").expect("the grant is logged");
     assert!(after[granted..].iter().any(|l| l.contains("the answer must be")), "the prepare step ran again: {after:?}");
     exec(&mut h, "plugin.uninstall", json!({"id": id}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Install plug-in `id` (asks `catalog`; command `go` reads it) and start `go` as from its menu item; returns the
+/// time its prompt came up (prompt on screen, not settled).
+fn prompt_for(h: &mut Headless, dir: &Path, id: &str) -> f64 {
+    let path = module_file(dir, id, r#"{"method":"catalog.stats","params":{}}"#);
+    exec(h, "plugin.install", json!({"path": path}));
+    let _ = h.request("engine.execute", json!({"command": "plugins.runItem", "params": {"plugin": id, "command": "go"}}), T);
+    assert!(h.step_until(T, |h| on_screen(h, "button:pluginAskAllow")), "the prompt is up");
+    h.time()
+}
+
+/// Allow takes no press in the prompt's first half second: a click arriving as it appears allows nothing and isn't
+/// kept, nor is a press made then and released later; a click after that allows. Deny is never held back.
+#[test]
+fn allow_takes_no_press_in_the_prompts_first_half_second() {
+    let _turn = turn();
+    let dir = folder("arming");
+    let mut h = app();
+    // Deny answers as the prompt appears
+    let no = "test.perm.no";
+    let shown = prompt_for(&mut h, &dir, no);
+    assert!(h.press_as_user("button:pluginAskDeny", true) && h.press_as_user("button:pluginAskDeny", false));
+    assert!(h.time() - shown < ALLOW_AFTER, "clicked {:.3} s after the prompt came up", h.time() - shown);
+    h.settle(T);
+    assert!(!has_widget(&mut h, "button:pluginAskDeny"), "Deny answers at once");
+    assert_eq!(state(&mut h, no, "catalog")["state"], "denied");
+    // a click on Allow as the prompt appears
+    let early = "test.perm.early";
+    let shown = prompt_for(&mut h, &dir, early);
+    assert!(h.press_as_user("button:pluginAskAllow", true) && h.press_as_user("button:pluginAskAllow", false));
+    assert!(h.time() - shown < ALLOW_AFTER, "clicked {:.3} s after the prompt came up", h.time() - shown);
+    wait_for_allow(&mut h);
+    h.settle(T);
+    assert!(has_widget(&mut h, "button:pluginAskAllow"), "the early click leaves the prompt up");
+    assert_eq!(state(&mut h, early, "catalog")["state"], "never", "and allows nothing, now or later");
+    assert!(h.click_as_user("button:pluginAskAllow"));
+    assert!(!has_widget(&mut h, "button:pluginAskAllow"), "a click once it's been up allows");
+    assert_eq!(state(&mut h, early, "catalog")["state"], "allowed");
+    // pressed as it appears, released once Allow would take a press
+    let held = "test.perm.held";
+    let shown = prompt_for(&mut h, &dir, held);
+    assert!(h.press_as_user("button:pluginAskAllow", true));
+    assert!(h.time() - shown < ALLOW_AFTER, "pressed {:.3} s after the prompt came up", h.time() - shown);
+    wait_for_allow(&mut h);
+    assert!(h.press_as_user("button:pluginAskAllow", false));
+    h.settle(T);
+    assert!(has_widget(&mut h, "button:pluginAskAllow"), "a release late for an early press leaves the prompt up");
+    assert_eq!(state(&mut h, held, "catalog")["state"], "never", "and allows nothing");
+    assert!(h.click_as_user("button:pluginAskDeny"));
+    for id in [no, early, held] {
+        exec(&mut h, "plugin.uninstall", json!({"id": id}));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

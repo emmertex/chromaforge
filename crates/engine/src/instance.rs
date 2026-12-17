@@ -46,7 +46,6 @@ struct Message {
     args: Vec<String>,
 }
 
-/// The message a new launch sends.
 pub fn message(token: &str, args: &[String]) -> String {
     let m = Message { v: 1, token: token.to_string(), args: args.to_vec() };
     serde_json::to_string(&m).unwrap_or_default()
@@ -101,7 +100,6 @@ fn new_token() -> String {
     s
 }
 
-/// The running copy's listener: hand-offs arrive on [`Server::rx`].
 pub struct Server {
     path: PathBuf,
     token: String,

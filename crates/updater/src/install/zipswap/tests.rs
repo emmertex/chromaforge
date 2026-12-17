@@ -1,12 +1,10 @@
 use super::*;
 use std::io::Write;
 
-/// The test's folder in Temp, removed when the test ends.
 fn scratch(name: &str) -> lcc_testkit::TempDir {
     lcc_testkit::TempDir::new(&format!("lcc-zipswap-{name}"))
 }
 
-/// A zip of `files` (path, contents), deflated.
 fn zip_of(path: &Path, files: &[(&str, &str)]) {
     let mut w = zip::ZipWriter::new(File::create(path).unwrap());
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -17,7 +15,6 @@ fn zip_of(path: &Path, files: &[(&str, &str)]) {
     w.finish().unwrap();
 }
 
-/// A copy unpacked from an older zip, with the user's own files beside it.
 fn copy_in(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("app.exe"), "old app").unwrap();
@@ -36,7 +33,6 @@ fn manifest(dir: &Path) -> Option<Manifest> {
     fs::read_to_string(manifest_path(dir, "app.exe")).ok().and_then(|t| Manifest::parse(&t))
 }
 
-/// Swap `files` (as a zip with a top folder) into the copy in `dir`; the program started, if any.
 fn update(root: &Path, dir: &Path, files: &[(&str, &str)]) -> Result<Vec<PathBuf>, UpdateError> {
     let zip = root.join("u.zip");
     let named: Vec<(String, &str)> = files.iter().map(|(n, b)| (format!("app-2.0.0-windows-x64-portable/{n}"), *b)).collect();
@@ -50,7 +46,6 @@ fn update(root: &Path, dir: &Path, files: &[(&str, &str)]) -> Result<Vec<PathBuf
     Ok(started)
 }
 
-/// The new version's start, as a zip update starts it.
 fn start_new(dir: &Path) -> (Start, Vec<PathBuf>, bool) {
     let mut waited = false;
     let mut started = Vec::new();
@@ -61,7 +56,6 @@ fn start_new(dir: &Path) -> (Start, Vec<PathBuf>, bool) {
     (s, started, waited)
 }
 
-/// The start that counted ends without confirming (it crashed): its lock goes with it.
 fn crash(dir: &Path) {
     drop(take_running(&manifest_path(dir, "app.exe")));
 }
@@ -77,20 +71,16 @@ fn an_update_swaps_in_starts_waits_and_is_confirmed() {
     assert_eq!(started, [dir.join("app.exe")]);
     assert_eq!(read(&dir.join("app.exe")), "new app");
     assert_eq!(read(&dir.join("OFL-Inter.txt")), "font", "a file the update adds is added");
-    // the previous files are kept until the new version confirms; the user's files are untouched
     assert_eq!(read(&dir.join("app.exe.update-old")), "old app");
     assert!(dir.join("portable.txt").is_file());
     assert_eq!(read(&dir.join("AppData").join("settings.json")), "{}");
     let m = manifest(&dir).unwrap();
     assert_eq!((m.state, m.attempts, m.files.last().map(PathBuf::as_path)), (State::Swapped, 0, Some(Path::new("app.exe"))));
-    // no unpack folder is left
     assert!(fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".app-update-")));
 
-    // the new version starts: it waits for the old one, counts the start, and goes on
     let (s, relaunched, waited) = start_new(&dir);
     assert_eq!((s, relaunched.is_empty(), waited), (Start::AfterUpdate, true, true));
     assert_eq!(manifest(&dir).unwrap().attempts, 1);
-    // once it is up, the previous files and the manifest go
     confirm(&dir.join("app.exe"));
     for f in ["app.exe", "app-cli.exe", "LICENSE.txt"] {
         assert!(!dir.join(format!("{f}.update-old")).exists(), "{f}");
@@ -101,8 +91,6 @@ fn an_update_swaps_in_starts_waits_and_is_confirmed() {
     assert!(dir.join("portable.txt").is_file() && dir.join("AppData").join("settings.json").is_file());
 }
 
-/// A second start while the first start of the new version is still coming up (it holds the
-/// manifest) leaves the update alone: one by hand, or a child that inherited the variable.
 #[test]
 fn a_second_start_before_the_first_confirms() {
     for (case, after_update) in [("renderer relaunch", true), ("by hand", false)] {
@@ -114,18 +102,14 @@ fn a_second_start_before_the_first_confirms() {
         assert!(waited);
         assert_eq!(first, Start::AfterUpdate);
         let second = on_start(&dir.join("app.exe"), after_update, &mut || {}, &mut |_| Ok(()));
-        // a process that inherited the variable waited like the relaunch did, so it goes on as one
         assert!(matches!(second, Start::Go | Start::AfterUpdate), "{case}: a start while the first is still coming up undid the update");
         assert_eq!(read(&dir.join("app.exe")), "new app", "{case}");
         assert_eq!(manifest(&dir).unwrap().attempts, 1, "{case}: the second start isn't counted");
-        // the first comes up and confirms
         confirm(&dir.join("app.exe"));
         assert!(!manifest_path(&dir, "app.exe").exists(), "{case}");
     }
 }
 
-/// The renderer's relaunch carries on the start that made it: once that one has ended (its lock
-/// gone), the relaunch neither counts nor undoes, and confirms in its place.
 #[test]
 fn the_renderers_relaunch_carries_on_the_counted_start() {
     let root = scratch("again");
@@ -133,17 +117,14 @@ fn the_renderers_relaunch_carries_on_the_counted_start() {
     copy_in(&dir);
     update(&root, &dir, &[("app.exe", "new app")]).unwrap();
     assert_eq!(start_new(&dir).0, Start::AfterUpdate);
-    // the first renderer failed: the start relaunches and ends
     crash(&dir);
     let s = on_start_again(&dir.join("app.exe"), true, &mut || {}, &mut |_| panic!("no undo"));
     assert_eq!(s, Start::AfterUpdate);
     assert_eq!(read(&dir.join("app.exe")), "new app");
     assert_eq!(manifest(&dir).unwrap().attempts, 1);
-    // a start by hand meanwhile sees it coming up
     assert_eq!(on_start(&dir.join("app.exe"), false, &mut || {}, &mut |_| panic!("no undo")), Start::Go);
     confirm(&dir.join("app.exe"));
     assert!(!dir.join("app.exe.update-old").exists() && !manifest_path(&dir, "app.exe").exists());
-    // a relaunch of a start that wasn't counted (it found another start coming up) counts itself
     let dir = root.join("uncounted");
     copy_in(&dir);
     update(&root, &dir, &[("app.exe", "new app")]).unwrap();
@@ -152,8 +133,6 @@ fn the_renderers_relaunch_carries_on_the_counted_start() {
     crash(&dir);
 }
 
-/// A relaunch that ends on purpose (its library is open in another copy) takes its start back: the
-/// next start counts afresh instead of undoing.
 #[test]
 fn a_start_taken_back_is_not_a_failed_one() {
     let root = scratch("release");
@@ -169,8 +148,6 @@ fn a_start_taken_back_is_not_a_failed_one() {
     crash(&dir);
 }
 
-/// The new version started once and never came up (it crashed before its first frame): its next
-/// start puts the previous version back and starts it.
 #[test]
 fn a_new_version_that_never_came_up_is_undone_on_its_next_start() {
     let root = scratch("undo");
@@ -178,11 +155,9 @@ fn a_new_version_that_never_came_up_is_undone_on_its_next_start() {
     copy_in(&dir);
     update(&root, &dir, &[("app.exe", "new app"), ("app-cli.exe", "new cli"), ("NEW.txt", "added")]).unwrap();
     assert_eq!(start_new(&dir).0, Start::AfterUpdate);
-    // no confirm: it crashed. The next start (by hand, so without the variable) undoes the update
     crash(&dir);
     let mut started = Vec::new();
     let s = on_start(&dir.join("app.exe"), false, &mut || panic!("nothing to wait for"), &mut |exe| {
-        // the undoing start has let go of the manifest: the previous version's clean-up can run
         assert!(Held::open(&manifest_path(exe.parent().unwrap(), "app.exe")).unwrap().is_some(), "the manifest is still held");
         started.push(exe.to_path_buf());
         Ok(())
@@ -194,7 +169,6 @@ fn a_new_version_that_never_came_up_is_undone_on_its_next_start() {
     assert!(!dir.join("NEW.txt").exists(), "a file the update added is moved aside");
     assert_eq!(read(&dir.join("app.exe.update-failed")), "new app");
     assert_eq!(manifest(&dir).unwrap().state, State::Undone);
-    // the previous version's start finds the undone update and deletes what it left
     assert_eq!(on_start(&dir.join("app.exe"), false, &mut || {}, &mut |_| panic!("no start")), Start::Go);
     clean_up(&dir, "app.exe");
     assert!(!dir.join("app.exe.update-failed").exists() && !dir.join("NEW.txt.update-failed").exists());
@@ -202,14 +176,10 @@ fn a_new_version_that_never_came_up_is_undone_on_its_next_start() {
     assert!(dir.join("portable.txt").is_file());
 }
 
-/// The old version stopped half way through moving files (the power went off): the next start puts
-/// every file back as it was.
 #[test]
 fn a_swap_that_stopped_half_way_is_put_back_at_the_next_start() {
     let dir = scratch("interrupted");
     copy_in(&dir);
-    // as left by a swap that moved app-cli.exe aside, put the new one in, then moved LICENSE.txt
-    // aside and stopped
     fs::rename(dir.join("app-cli.exe"), dir.join("app-cli.exe.update-old")).unwrap();
     fs::write(dir.join("app-cli.exe"), "new cli").unwrap();
     fs::rename(dir.join("LICENSE.txt"), dir.join("LICENSE.txt.update-old")).unwrap();
@@ -222,8 +192,6 @@ fn a_swap_that_stopped_half_way_is_put_back_at_the_next_start() {
         attempts: 0,
     };
     fs::write(manifest_path(&dir, "app.exe"), m.to_json()).unwrap();
-    // the program itself was never swapped: it is what runs now, so this start goes on, on the
-    // previous files
     assert_eq!(on_start(&dir.join("app.exe"), false, &mut || {}, &mut |_| panic!("no start")), Start::Go);
     assert_eq!(read(&dir.join("app-cli.exe")), "old cli");
     assert_eq!(read(&dir.join("LICENSE.txt")), "old licence");
@@ -251,19 +219,15 @@ fn an_update_waits_for_the_last_one_to_be_confirmed() {
     let dir = root.join("copy");
     copy_in(&dir);
     update(&root, &dir, &[("app.exe", "new app")]).unwrap();
-    // quitting was cancelled and Install pressed again: the first update isn't finished
     let err = update(&root, &dir, &[("app.exe", "newer app")]).unwrap_err();
     assert!(err.to_string().contains("isn't finished"), "{err}");
     assert_eq!(read(&dir.join("app.exe")), "new app");
-    // once it is confirmed, the next one goes ahead
     confirm(&dir.join("app.exe"));
     update(&root, &dir, &[("app.exe", "newer app")]).unwrap();
     assert_eq!(read(&dir.join("app.exe")), "newer app");
     assert_eq!(read(&dir.join("app.exe.update-old")), "new app");
 }
 
-/// While one process swaps (it holds the manifest's lock), another one's start and clean-up leave
-/// everything alone.
 #[test]
 fn nothing_is_touched_while_another_process_holds_the_manifest() {
     let dir = scratch("locked");
@@ -280,7 +244,6 @@ fn nothing_is_touched_while_another_process_holds_the_manifest() {
         attempts: 0,
     };
     held.write(&m).unwrap();
-    // `File` locks are per handle, so a second open in this process is refused like another process
     assert_eq!(on_start(&dir.join("app.exe"), false, &mut || {}, &mut |_| panic!("no start")), Start::Go);
     clean_up(&dir, "app.exe");
     assert!(dir.join("app-cli.exe.update-old").exists() && !dir.join("app-cli.exe").exists(), "the swap's half-moved file is left to it");
@@ -288,7 +251,6 @@ fn nothing_is_touched_while_another_process_holds_the_manifest() {
     held.remove();
 }
 
-/// A process that only inherited the variable (a child of the new version) waits for nothing.
 #[test]
 fn only_a_version_an_update_put_in_place_waits() {
     let dir = scratch("inherited");
@@ -323,20 +285,17 @@ fn a_hostile_or_wrong_zip_changes_nothing() {
     ];
     for (name, files, why) in cases {
         let zip = root.join("case.zip");
-        // the zip writer refuses some names itself; those can't reach an update either
         let written = std::panic::catch_unwind(|| zip_of(&zip, &files));
         if written.is_err() {
             continue;
         }
         let err = swap_in(&zip, &dir, "app.exe", "1", "2", &mut |_| panic!("{name}: nothing may start")).unwrap_err();
-        // Windows refuses names it can't hold as paths outside the folder, too
         let held = why.contains(&"can't hold") && err.to_string().contains("outside its folder");
         assert!(held || why.iter().any(|w| err.to_string().contains(w)), "{name}: {err}");
         assert_eq!(read(&dir.join("app.exe")), "old app", "{name}");
         assert!(!root.join("evil.txt").exists() && !dir.join("app.exe.update-old").exists(), "{name}");
         assert!(!manifest_path(&dir, "app.exe").exists(), "{name}");
     }
-    // not a zip at all, and a zip that isn't there
     let junk = root.join("junk.zip");
     fs::write(&junk, b"PK\x03\x04 truncated").unwrap();
     for zip in [junk, root.join("missing.zip")] {
@@ -358,8 +317,6 @@ fn windows_names_are_checked_everywhere() {
     }
 }
 
-/// A name with a leading `/` is read as relative to the zip (the zip format has no absolute
-/// names): it lands inside the copy, never at the drive's root.
 #[test]
 fn a_rooted_name_stays_inside_the_copy() {
     let root = scratch("rooted");
@@ -382,8 +339,6 @@ fn the_top_folder_is_dropped_only_when_everything_is_in_it() {
     assert_eq!(p(&[]), None);
 }
 
-/// The clean-up acts on the manifest's files and the program's own folder only: a person's file
-/// that happens to end in `.update-old`, in the data folder or beside the program, is left alone.
 #[test]
 fn clean_up_touches_only_what_an_update_left() {
     let dir = scratch("clean");
@@ -419,7 +374,6 @@ fn a_hostile_manifest_is_not_followed() {
         r#"{"from":"1","to":"2","fi"#,
     ] {
         assert_eq!(Manifest::parse(text), None, "{text}");
-        // whichever reads it first deletes it, and follows nothing in it
         for reader in ["start", "clean-up", "confirm"] {
             fs::write(manifest_path(&dir, "app.exe"), text).unwrap();
             match reader {
@@ -435,8 +389,6 @@ fn a_hostile_manifest_is_not_followed() {
     let _ = fs::remove_file(dir.join("..").join("outside.update-old"));
 }
 
-/// A manifest left empty (a write cut off on a file system that can't rename over a file, or a
-/// crash of a build that truncated before writing) doesn't refuse later updates.
 #[test]
 fn an_empty_manifest_does_not_block_updates() {
     let root = scratch("empty");
@@ -447,8 +399,6 @@ fn an_empty_manifest_does_not_block_updates() {
     assert!(update(&root, &dir, &[("app.exe", "new app")]).is_ok());
 }
 
-/// A write that stopped before its rename leaves the previous manifest whole and a temporary file,
-/// which is ignored and then deleted.
 #[test]
 fn a_write_cut_off_before_its_rename_leaves_the_manifest_whole() {
     let root = scratch("cut-off");
@@ -463,15 +413,11 @@ fn a_write_cut_off_before_its_rename_leaves_the_manifest_whole() {
     confirm(&dir.join("app.exe"));
     clean_up(&dir, "app.exe");
     assert!(!tmp.exists() && !manifest_path(&dir, "app.exe").exists());
-    // and one with no manifest beside it
     fs::write(&tmp, "x").unwrap();
     clean_up(&dir, "app.exe");
     assert!(!tmp.exists());
 }
 
-/// On a file system that can't rename over a file in one step (FAT), a write can stop after the
-/// manifest is gone and before its new contents, written in full, are renamed in: those contents
-/// are the manifest.
 #[test]
 fn a_whole_last_write_stands_in_for_a_lost_manifest() {
     let root = scratch("lost");
@@ -480,17 +426,13 @@ fn a_whole_last_write_stands_in_for_a_lost_manifest() {
     update(&root, &dir, &[("app.exe", "new app"), ("app-cli.exe", "new cli")]).unwrap();
     assert_eq!(start_new(&dir).0, Start::AfterUpdate);
     crash(&dir);
-    // the counted start's write, cut off half way through the rename
     fs::rename(manifest_path(&dir, "app.exe"), dir.join(".app-update.json.tmp")).unwrap();
-    // so the next start still knows a start was counted, and undoes the update
     let s = on_start(&dir.join("app.exe"), false, &mut || {}, &mut |_| Ok(()));
     assert_eq!(s, Start::Undone(dir.join("app.exe")));
     assert_eq!(read(&dir.join("app.exe")), "old app");
     assert_eq!(read(&dir.join("app-cli.exe")), "old cli");
 }
 
-/// The lock's file stays (deleting it could let two processes each lock a file of that name), and
-/// the next update goes ahead with it there.
 #[test]
 fn the_lock_file_stays_and_does_not_stop_the_next_update() {
     let root = scratch("lock-stays");
@@ -504,8 +446,6 @@ fn the_lock_file_stays_and_does_not_stop_the_next_update() {
     assert_eq!(read(&dir.join("app.exe")), "newer app");
 }
 
-/// A manifest too large to be read back whole is refused before any file moves (it would be
-/// deleted as unreadable, and the undo with it).
 #[test]
 fn an_update_too_large_to_record_changes_nothing() {
     let root = scratch("huge");
@@ -522,8 +462,6 @@ fn an_update_too_large_to_record_changes_nothing() {
     assert!(!manifest_path(&dir, "app.exe").exists() && !dir.join(format!("{long}0")).exists());
 }
 
-/// A read-only previous file (a copy restored from a backup) is made deletable when it is moved
-/// aside, so the confirm can delete it.
 #[test]
 fn a_read_only_file_is_replaced_and_its_previous_copy_deleted() {
     let root = scratch("readonly");
@@ -541,15 +479,12 @@ fn a_read_only_file_is_replaced_and_its_previous_copy_deleted() {
     assert!(!manifest_path(&dir, "app.exe").exists());
 }
 
-/// On Windows the running program can be renamed but not deleted: the swap works while it runs,
-/// and the confirm leaves its file (and the manifest) for a later start.
 #[cfg(windows)]
 #[test]
 fn a_running_program_is_renamed_aside_and_deleted_once_it_has_quit() {
     let root = scratch("running");
     let dir = root.join("copy");
     copy_in(&dir);
-    // a real program that keeps running: a copy of Windows' ping
     let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("PING.EXE");
     fs::copy(&ping, dir.join("app.exe")).unwrap();
     let mut child =
@@ -564,7 +499,6 @@ fn a_running_program_is_renamed_aside_and_deleted_once_it_has_quit() {
     swapped.unwrap();
     assert_eq!(read(&dir.join("app.exe")), "new app");
     assert!(still_there, "the running program's file can't be deleted yet");
-    // once it has quit, a later start's clean-up deletes it
     let deadline = Instant::now() + Duration::from_secs(10);
     while manifest_path(&dir, "app.exe").exists() && Instant::now() < deadline {
         clean_up(&dir, "app.exe");
@@ -573,9 +507,6 @@ fn a_running_program_is_renamed_aside_and_deleted_once_it_has_quit() {
     assert!(!dir.join("app.exe.update-old").exists() && !manifest_path(&dir, "app.exe").exists());
 }
 
-/// An undo that can't put the previous program back (Windows refusing the rename past `RETRY_FOR`: a virus scanner or
-/// another process holding it; `chflags uchg` stands in for that here) leaves the new program in its place and the
-/// update unfinished, so nothing is deleted; the next start, once the rename works, puts the previous version back.
 #[cfg(target_os = "macos")]
 #[test]
 fn an_undo_that_could_not_put_the_program_back_never_deletes_the_new_one() {
@@ -589,7 +520,6 @@ fn an_undo_that_could_not_put_the_program_back_never_deletes_the_new_one() {
     update(&root, &dir, &[("app.exe", "new app"), ("app-cli.exe", "new cli")]).unwrap();
     assert_eq!(start_new(&dir).0, Start::AfterUpdate);
     crash(&dir);
-    // the previous program can't be renamed back
     let old = dir.join("app.exe.update-old");
     chflags("uchg", &old);
     let s = on_start(&dir.join("app.exe"), false, &mut || {}, &mut |_| panic!("the previous version isn't there to start"));
@@ -598,12 +528,10 @@ fn an_undo_that_could_not_put_the_program_back_never_deletes_the_new_one() {
     assert_eq!(read(&dir.join("app.exe")), "new app", "the new program is back in its place");
     assert_eq!(read(&old), "old app");
     assert_eq!(manifest(&dir).unwrap().state, State::Swapping, "not recorded as undone");
-    // the new version coming up now doesn't confirm a half-undone copy, and a clean-up deletes nothing
     confirm(&dir.join("app.exe"));
     clean_up(&dir, "app.exe");
     assert_eq!(read(&dir.join("app.exe")), "new app");
     assert_eq!(read(&old), "old app");
-    // the next start puts the previous version back and starts it
     let mut started = Vec::new();
     let s = on_start(&dir.join("app.exe"), false, &mut || {}, &mut |exe| {
         started.push(exe.to_path_buf());

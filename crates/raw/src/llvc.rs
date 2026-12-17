@@ -371,7 +371,6 @@ mod tests {
             assert_eq!(v, vec![1, 0, 0, 0, 7, 7, -7, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
             assert_eq!(used, 43);
         }
-        // width zero returns empty line
         {
             let (v, used) = line("1111", 0);
             assert!(v.is_empty());
@@ -425,7 +424,6 @@ mod tests {
     fn dequant_does_not_overflow() {
         assert_eq!(dequant(i32::MAX, 31), i32::MAX);
         assert_eq!(dequant(i32::MIN, 40), -i32::MAX);
-        // extreme coefficients do not overflow
         {
             for v in [i32::MAX, i32::MIN] {
                 for (w, h) in [(7usize, 9usize), (16, 16), (9, 16)] {

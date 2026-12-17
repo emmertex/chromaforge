@@ -1,6 +1,4 @@
-//! Calendar helpers for ISO 8601 local times (`2026-09-30T14:05:00`): seconds ↔ civil date,
-//! weekday and month names, shifting a time by an offset, and grouping a photo list into runs of
-//! the same day / month / year (the date headers of the photo grid).
+//! ISO 8601 local time helpers: seconds <-> civil date, date shifting, and grid date-run grouping.
 
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
@@ -12,67 +10,57 @@ pub const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "
 pub const MONTHS: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-/// Unix seconds → `YYYY-MM-DDTHH:MM:SS` (UTC, proleptic Gregorian). A time outside chrono's year
-/// range still converts: the calendar repeats every 400 years, so the instant is moved into range
-/// by whole cycles and only the year is carried (matching the old `civil_from_days`), rather than
-/// resetting to the epoch. The callers here stay well inside years 0000–9999.
+/// Unix seconds -> `YYYY-MM-DDTHH:MM:SS` (UTC, proleptic Gregorian; shifts by 400y cycles outside chrono's range).
 pub fn civil(secs: i64) -> String {
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (cycles, rest) = (days.div_euclid(146_097), days.rem_euclid(146_097));
-    // `rest + 719_163` (1970-01-01 is CE day 719_163) is always a valid CE day, and `sod` < 86_400.
+    // `rest + 719_163` (1970-01-01 = CE day 719_163) is always a valid CE day.
     let date = i32::try_from(rest + 719_163).ok().and_then(chrono::NaiveDate::from_num_days_from_ce_opt);
     let time = u32::try_from(sod).ok().and_then(|s| chrono::NaiveTime::from_num_seconds_from_midnight_opt(s, 0));
     match (date, time) {
         (Some(d), Some(t)) => {
             let y = i128::from(d.year()) + i128::from(cycles) * 400;
             let y = i64::try_from(y).unwrap_or(if y < 0 { i64::MIN } else { i64::MAX });
-            // `{:04}` rather than `%Y`, which writes a `+` before years past 9999 (the old `{y:04}` did not).
+            // `{:04}` avoids `%Y`'s `+` prefix for years > 9999.
             format!("{y:04}-{}", d.and_time(t).format("%m-%dT%H:%M:%S"))
         }
-        _ => "1970-01-01T00:00:00".to_string(), // unreachable
+        _ => "1970-01-01T00:00:00".to_string(),
     }
 }
 
-/// Unix seconds → RFC 3339 in this computer's time zone (`2026-10-29T09:00:00+11:00`), the clock
-/// time photos are sorted and grouped by. `None` outside 1970..=9999.
+/// Unix seconds -> local RFC 3339 (`None` outside 1970..=9999).
 pub fn local(secs: i64) -> Option<String> {
-    // chrono's local zone lookup can panic far outside the years a file is dated
+    // Guard against chrono local-zone lookup panics on extreme timestamps.
     if !(0..=253_402_300_799).contains(&secs) {
         return None;
     }
     let local = chrono::DateTime::from_timestamp(secs, 0)?.with_timezone(&chrono::Local);
-    // the last day of 9999 lands in year 10000 in a zone east of UTC; a five-digit year is not an
-    // ISO date this module reads back
+    // Reject 5-digit years caused by positive UTC offsets on 9999-12-31.
     if chrono::Datelike::year(&local) > 9999 {
         return None;
     }
     Some(local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
 
-/// This computer's time now, as [`local`] writes it. Stamps and relative rules read this, so
-/// "today" is the day on the wall and not the UTC day.
+/// Current local time as RFC 3339.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn now_local() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     local(secs).unwrap_or_else(|| civil(secs))
 }
 
-/// The moment an ISO time names, as Unix seconds, for comparing it with a file's date: a zone is
-/// read, and no zone is UTC, which is how stamps were written before [`now_local`]. (Not
-/// [`iso_seconds`], which reads the wall clock and ignores the zone.)
+/// Parse ISO time to Unix seconds; respects timezone offset, defaults naive times to UTC.
 pub fn instant(iso: &str) -> Option<i64> {
     let iso = iso.trim();
     chrono::DateTime::parse_from_rfc3339(iso).map(|t| t.timestamp()).ok().or_else(|| iso_seconds(iso))
 }
 
-/// Weekday name of an ISO date (`None` if it doesn't parse).
 pub fn weekday(iso: &str) -> Option<&'static str> {
     let days = iso_seconds(iso.get(..10)?)?.div_euclid(86_400);
     let date = chrono::NaiveDate::from_num_days_from_ce_opt(i32::try_from(days.checked_add(719_163)?).ok()?)?;
     Some(WEEKDAYS[date.weekday().num_days_from_monday() as usize])
 }
 
-/// Days in `month` (1–12) of `year` (Gregorian); 0 for a month that doesn't exist.
 pub fn days_in_month(year: i32, month: u32) -> u32 {
     let first = chrono::NaiveDate::from_ymd_opt(year, month, 1);
     let next = first.and_then(|f| f.checked_add_months(chrono::Months::new(1)));
@@ -82,17 +70,12 @@ pub fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
-/// Shift an ISO time by `secs`, keeping anything after the seconds (fractions, zone) as it was.
-/// A date without a time gets one. `None` if it doesn't parse, or if the result leaves years
-/// 0000–9999 (an ISO date here has four year digits, so it couldn't be read back); `secs` may be
-/// anything, it never overflows. Stricter than [`iso_seconds`], which reads what it can for sorting:
-/// a time cut short, seconds that aren't digits or anything after the zone is `None` here, not
-/// written back as a clean-looking time.
+/// Shift ISO time by `secs`, preserving fractional seconds and timezone; `None` if unparseable or outside 0000..=9999.
 pub fn shift_iso(iso: &str, secs: i64) -> Option<String> {
     let iso = iso.trim();
     let tail = iso.get(tail_start(iso)?..)?;
     let base = iso_seconds(iso)?;
-    // reject impossible dates that the arithmetic silently rolls over (2026-02-30)
+    // Reject impossible calendar dates (e.g. 2026-02-30) that arithmetic would roll over.
     if civil(base).get(..10) != iso.get(..10) {
         return None;
     }
@@ -104,9 +87,7 @@ pub fn shift_iso(iso: &str, secs: i64) -> Option<String> {
     Some(format!("{}{tail}", civil(t)))
 }
 
-/// Where the part of an ISO time that [`shift_iso`] keeps as it was (fraction, zone) starts, or
-/// `None` unless `iso` is a date alone (`2026-01-01`) or a date and `HH:MM`, optional `:SS` with
-/// an optional fraction (`.5`), and an optional zone (`Z`, `+02:00`, `-0500`, `+02`), and nothing after.
+/// Byte index where preserved suffix (fraction/zone) starts, or `None` if `iso` has trailing garbage.
 fn tail_start(iso: &str) -> Option<usize> {
     let b = iso.as_bytes();
     let digits = |x: &[u8]| !x.is_empty() && x.iter().all(u8::is_ascii_digit);
@@ -121,7 +102,7 @@ fn tail_start(iso: &str) -> Option<usize> {
     if !((at(10, b'T') || at(10, b' ')) && digits_at(11, 13) && at(13, b':') && digits_at(14, 16)) {
         return None;
     }
-    // the seconds are optional (`10:00+02:00`): without them the tail starts right after the minutes
+    // Seconds are optional (`10:00+02:00`); if absent, tail starts after minutes.
     let start = if !at(16, b':') {
         16
     } else if digits_at(17, 19) {
@@ -130,7 +111,7 @@ fn tail_start(iso: &str) -> Option<usize> {
         return None;
     };
     let mut zone = b.get(start..)?;
-    // a fraction only after the seconds: `10:00.5` is half a minute, not half a second
+    // Fraction only allowed after seconds (`10:00.5` is invalid).
     if let ([b'.', rest @ ..], 19) = (zone, start) {
         let n = rest.iter().take_while(|c| c.is_ascii_digit()).count();
         zone = rest.get(n..)?;
@@ -147,9 +128,7 @@ fn tail_start(iso: &str) -> Option<usize> {
     ok.then_some(start)
 }
 
-/// A capture time stated only to the year (`1983`) or the month (`1983-04`): the reduced ISO 8601
-/// dates XMP allows, as for a scanned print whose day isn't known. `Some((year, month))` for exactly
-/// those two forms, a year 0001–9999 and a month 01–12; `None` for anything else, a full date included.
+/// Reduced ISO 8601 capture date: `YYYY` (0001–9999) or `YYYY-MM` (01–12).
 pub fn partial_capture(s: &str) -> Option<(u16, Option<u8>)> {
     let digits = |x: &str| x.bytes().all(|c| c.is_ascii_digit());
     let year = s.get(..4).filter(|y| digits(y)).and_then(|y| y.parse::<u16>().ok()).filter(|y| *y > 0)?;
@@ -162,9 +141,7 @@ pub fn partial_capture(s: &str) -> Option<(u16, Option<u8>)> {
     }
 }
 
-/// What a capture time stands for when the library sorts, groups, filters or compares it: a
-/// [`partial_capture`] is the start of its period (`1983` → `1983-01-01T00:00:00`, `1983-04` →
-/// `1983-04-01T00:00:00`); any other time is itself.
+/// Expands `partial_capture` to period start (`YYYY-MM-01T00:00:00`) for sorting/grouping/filtering.
 pub fn capture_start(c: &str) -> std::borrow::Cow<'_, str> {
     match partial_capture(c) {
         Some((y, m)) => format!("{y:04}-{:02}-01T00:00:00", m.unwrap_or(1)).into(),
@@ -172,7 +149,6 @@ pub fn capture_start(c: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Whether `s` is a valid calendar prefix (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`).
 pub fn valid_date_prefix(s: &str) -> bool {
     let part = |range: std::ops::Range<usize>| -> Option<u32> {
         let sub = s.get(range)?;
@@ -192,31 +168,26 @@ pub fn valid_date_prefix(s: &str) -> bool {
     }
 }
 
-/// Whether the library can hold `c` as a capture time: a time [`iso_seconds`] reads, or a
-/// [`partial_capture`]. (`Op::SetCaptured` refuses anything else.)
+/// True if `c` is a valid capture time (`iso_seconds` or `partial_capture`); enforced by `Op::SetCaptured`.
 pub fn is_capture_time(c: &str) -> bool {
     iso_seconds(&capture_start(c)).is_some()
 }
 
-/// Normalize user input to `YYYY-MM-DDTHH:MM:SS` (accepts a space instead of `T`, missing
-/// seconds or time). `None` if it isn't a valid date.
+/// Normalize user input to `YYYY-MM-DDTHH:MM:SS`; `None` if invalid.
 pub fn normalize_iso(s: &str) -> Option<String> {
-    // longer than the bare date means a full `HH:MM`: a truncated time is not a date (iso_seconds stays lenient)
+    // Reject truncated times (11..16 chars).
     if (11..16).contains(&s.trim().len()) {
         return None;
     }
     let t = iso_seconds(s)?;
     let out = civil(t);
-    // reject impossible dates that the arithmetic silently rolls over (2026-02-30)
     if out.get(..10) != s.trim().get(..10) {
         return None;
     }
     Some(out)
 }
 
-/// [`normalize_iso`], keeping what follows the seconds as typed: a fraction of a second and a UTC
-/// offset (`2026-07-10T08:47:46+01:00`), as an import from Exif keeps them. Edit Capture Time
-/// uses it so a corrected time can carry its zone. `None` if it isn't a valid date.
+/// `normalize_iso` preserving fractional seconds and timezone offset.
 pub fn normalize_iso_keeping_zone(s: &str) -> Option<String> {
     let out = normalize_iso(s)?;
     let s = s.trim();
@@ -224,11 +195,9 @@ pub fn normalize_iso_keeping_zone(s: &str) -> Option<String> {
     Some(format!("{out}{tail}"))
 }
 
-/// Granularity of the grid's date headers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GroupBy {
-    /// Day headers, or months/years when the thumbnails are small (decided by the UI).
     #[default]
     Auto,
     None,
@@ -248,7 +217,6 @@ impl GroupBy {
             _ => return None,
         })
     }
-    /// Length of the ISO prefix that identifies a group.
     fn prefix(self) -> usize {
         match self {
             GroupBy::Year => 4,
@@ -258,23 +226,15 @@ impl GroupBy {
     }
 }
 
-/// A run of consecutive photos with the same date (one header in the grid).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DateRun {
-    /// `2026-09-30` / `2026-09` / `2026`, or empty for photos without a usable date.
     pub key: String,
-    /// "Wednesday, 30 September 2026" / "September 2026" / "2026" / "Unknown Date".
     pub label: String,
-    /// Index of the first photo in the list.
     pub start: usize,
     pub count: usize,
 }
 
-/// A capture time for display: `2022-03-30T22:11:11` → "March 30, 2022 at 10:11:11 PM" (the
-/// date alone when there is no time, "April 1983" / "1983" for a [`partial_capture`]; the input
-/// unchanged when it doesn't parse).
 pub fn display_time(iso: &str) -> String {
-    // a year or a month alone shows as such: "1983", "April 1983"
     if partial_capture(iso).is_some() {
         return group_label(iso);
     }
@@ -282,7 +242,7 @@ pub fn display_time(iso: &str) -> String {
     let (Some(y), Some(mo), Some(d)) = (num(0..4), num(5..7), num(8..10)) else { return iso.to_string() };
     let Some(month) = MONTHS.get((mo as usize).wrapping_sub(1)) else { return iso.to_string() };
     let date = format!("{month} {d}, {y}");
-    // seconds only after a `:` (not the hours of a `+02:00` zone that follows the minutes)
+    // Require `:` before seconds so `+02:00` zone hours aren't read as seconds.
     let secs = if iso.get(16..17) == Some(":") { num(17..19) } else { None };
     match (num(11..13), num(14..16), secs) {
         (Some(h), Some(mi), s) => {
@@ -298,10 +258,8 @@ pub fn display_time(iso: &str) -> String {
     }
 }
 
-/// Header text for a group key.
 pub fn group_label(key: &str) -> String {
     let month = |k: &str| k.get(5..7).and_then(|m| m.parse::<usize>().ok()).and_then(|m| MONTHS.get(m.wrapping_sub(1)));
-    // `get` rather than `[..]`: a non-ASCII key must not split a character
     let year = key.get(..4).unwrap_or(key);
     match key.len() {
         10 => match (weekday(key), month(key), key.get(8..10).and_then(|d| d.parse::<u32>().ok())) {
@@ -315,10 +273,7 @@ pub fn group_label(key: &str) -> String {
 }
 
 impl Catalog {
-    /// Split `ids` (the grid order) into runs of the same day / month / year for `key`'s date.
-    /// Members of a stack share the group of the stack's first photo in the list, so a stack is
-    /// never split by a header. Empty for sort keys without a date and for [`GroupBy::None`]
-    /// ([`GroupBy::Auto`] means days here).
+    /// Group `ids` into consecutive date runs; stack members inherit their first member's group.
     pub fn date_runs(&self, ids: &[PhotoId], key: SortKey, by: GroupBy) -> Vec<DateRun> {
         if !groups_by_date(key, by) || ids.is_empty() {
             return Vec::new();
@@ -326,9 +281,6 @@ impl Catalog {
         date_runs_of(ids, &self.stack_index(), |_, id| self.date_group(id, key, by))
     }
 
-    /// The date group of photo `id` on its own for [`Catalog::date_runs`] (`2026-09-30` /
-    /// `2026-09` / `2026`; empty without a usable date): a stack's members take the group of its
-    /// first photo in the list there.
     pub fn date_group(&self, id: PhotoId, key: SortKey, by: GroupBy) -> String {
         let Some(p) = self.photo(id) else { return String::new() };
         let d = match key {
@@ -337,19 +289,15 @@ impl Catalog {
             SortKey::EditDate => p.edited.as_deref(),
             _ => None,
         };
-        // a partial capture time (`1983-04`) groups at the start of its period
         let d = d.map(capture_start);
         d.as_deref().filter(|d| iso_seconds(d.get(..10).unwrap_or("")).is_some()).and_then(|d| d.get(..by.prefix())).unwrap_or("").to_string()
     }
 }
 
-/// Whether [`Catalog::date_runs`] has runs for sort key `key` grouped `by`.
 pub fn groups_by_date(key: SortKey, by: GroupBy) -> bool {
     by != GroupBy::None && matches!(key, SortKey::CaptureDate | SortKey::ImportDate | SortKey::EditDate)
 }
 
-/// [`Catalog::date_runs`] from each photo's own group (`group(position, id)`, see
-/// [`Catalog::date_group`]) and the stack index ([`Catalog::stack_index`]).
 pub fn date_runs_of<K: AsRef<str>>(
     ids: &[PhotoId],
     stacks: &std::collections::HashMap<PhotoId, (crate::StackId, usize)>,
@@ -374,14 +322,7 @@ pub fn date_runs_of<K: AsRef<str>>(
     runs
 }
 
-/// The capture time a file name states (`IMG_20260921_143000.jpg`, `2026-09-21-12-00-00.raw`,
-/// `PXL_20260921_143000123.jpg`, `IMG-20260921-WA0001.jpg`, `2026-09-21 14.30.00.heic`), as
-/// `YYYY-MM-DDTHH:MM:SS`; a date with no time after it is midnight. The first run of digits that
-/// starts a valid date in years 1800–2199 wins: year, month and day are four, two and two digits,
-/// each pair optionally separated by one of `-_. `, and a time may follow (`T`, `_`, `-`, `.` or
-/// a space, then hours, minutes and optional seconds, separated by nothing or one of `-_.:`; extra
-/// digits after the seconds, such as milliseconds, are ignored). Dates and times are checked by
-/// chrono (no 30 February, no 25:00). `None` when the name holds no such date.
+/// Extract first valid `YYYY-MM-DD[THH:MM[:SS]]` (years 1800–2199) from filename; missing time defaults to 00:00:00.
 pub fn date_from_filename(name: &str) -> Option<String> {
     let b = name.as_bytes();
     let is_digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
@@ -425,7 +366,7 @@ pub fn date_from_filename(name: &str) -> Option<String> {
         })();
         let time = match time {
             Some(t) => t,
-            // a date that runs on into more digits (`202609211`) is a number, not a date
+            // Reject dates immediately followed by another digit (e.g. `202609211`).
             None if is_digit(end) => continue,
             None => chrono::NaiveTime::MIN,
         };

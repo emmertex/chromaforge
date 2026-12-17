@@ -1,5 +1,3 @@
-//! Rendered regressions: label colour belongs on thumbnail chrome and the label HUD, not pixels.
-
 use std::time::Duration;
 
 use egui::{Color32, ColorImage, Pos2};
@@ -24,8 +22,7 @@ fn app(view: ViewMode) -> Headless {
     h.app.ui.view = view;
     h.app.ui.right = crate::state::RightPanel::None;
     h.app.ui.thumb_size = 160.0;
-    // Parallel UI tests can leave a quiet spell before thumbnail jobs complete. Require the
-    // fixture's real textures before comparing photo pixels, as well as settled layout.
+
     assert!(h.step_until(SETTLE, |h| h.app.renderer.thumb_textures() == 6), "all fixture thumbnails must be ready");
     assert!(h.settle(SETTLE), "label fixture did not settle");
     h

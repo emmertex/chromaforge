@@ -1,8 +1,4 @@
-//! Denoising a whole Bayer mosaic with a tile model: cut it into overlapping tiles, run the model on each, bring
-//! each tile's scale back to the input's, keep clipped highlights as they were, and blend the tiles together.
-//!
-//! The model itself is a [`TileRunner`], so everything around it (packing, tiling, scale matching, highlight
-//! protection, blending, cancelling, progress) is tested without one.
+//! Tiled Bayer mosaic denoising via [`TileRunner`]: pack, run, gain-match, preserve clipped highlights, blend.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

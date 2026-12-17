@@ -2,7 +2,7 @@
 
 use crate::{AllocError, AllocErrorKind, Image, Rgba8, par_rows};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Filter {
     Box,
     Bilinear,

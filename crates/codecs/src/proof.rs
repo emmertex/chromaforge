@@ -1,25 +1,14 @@
-//! Soft proofing against an output-device ICC profile (a printer/paper profile, RGB or CMYK, matrix
-//! or LUT based): a 3D table that takes a colour in the pipeline's working space (linear Rec.2020)
-//! through the device and back, so the loupe shows what the print can hold.
+//! Soft proofing against an output-device ICC profile (RGB, CMYK, grey; matrix or LUT):
+//! builds a 3D LUT from working-space linear Rec.2020 through device and back, with optional
+//! Simulate Paper & Ink (media white scale in linear Rec.2020) and gamut distance.
 //!
-//! - Forward with the chosen intent (perceptual or relative colorimetric), back with relative
-//!   colorimetric: colours outside the device gamut come back mapped into it.
-//! - **Simulate Paper & Ink**: absolute colorimetric rendering of the way back. The paper's white
-//!   (the profile's media white point) replaces the screen's white, and the ink's black is the
-//!   darkest the device tables give (no black-point compensation). The white is applied as a
-//!   per-channel scale in linear Rec.2020 (a von Kries adaptation in RGB, close enough for the
-//!   near-neutral whites of papers).
-//! - Each entry carries a gamut flag: how far the relative-colorimetric round trip moved the colour.
-//!
-//! Sources: ICC.1:2022 (rendering intents, media white point, absolute colorimetric scaling);
-//! the transforms are moxcms's. Own design otherwise.
+//! Sources: ICC.1:2022; transforms via `moxcms`.
 
 use lcc_color::{D50, D65, REC2020, bradford};
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
 
 use crate::display::MAX_PROFILE_BYTES;
 
-/// Rendering intent of the forward (image → device) conversion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ProofIntent {
     #[default]
@@ -44,9 +33,7 @@ impl ProofIntent {
     }
 }
 
-/// A proof table: `n³` entries over working-space RGB encoded with the sRGB curve (index
-/// `(r * n + g) * n + b`), each the simulated linear Rec.2020 colour plus a gamut distance
-/// (`[3]`, 0 = in gamut; colours whose round trip moved them more than ~0.02 are outside).
+/// `n³` sRGB-encoded working-space LUT → `[R, G, B, gamut_dist]` (0 = in gamut, > ~0.02 = out).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProofTable {
     pub n: usize,
@@ -54,15 +41,13 @@ pub struct ProofTable {
     pub description: Option<String>,
 }
 
-/// Grid size of [`ProofTable`]s.
 pub const PROOF_GRID: usize = 33;
 
 fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 
-/// Build the proof table for an output profile. Errors say what's wrong with the file; nothing here
-/// panics on a hostile profile.
+/// Builds proof table; never panics on hostile profiles.
 pub fn proof_table(bytes: &[u8], intent: ProofIntent, paper_ink: bool) -> Result<ProofTable, String> {
     if bytes.len() > MAX_PROFILE_BYTES {
         return Err("the profile is too large".into());
@@ -111,12 +96,12 @@ pub fn proof_table(bytes: &[u8], intent: ProofIntent, paper_ink: bool) -> Result
     Ok(ProofTable { n, data, description })
 }
 
-/// The paper's white in linear Rec.2020 (screen white = (1, 1, 1)), from the media white point.
+/// Paper white in linear Rec.2020 from `media_white_point` (screen white = [1, 1, 1]).
 fn paper_white(p: &ColorProfile) -> [f32; 3] {
     let Some(w) = p.media_white_point else { return [1.0; 3] };
     let to_xyz = bradford(D65, D50).mul(&REC2020.to_xyz());
     let Some(from_xyz) = to_xyz.inverse() else { return [1.0; 3] };
-    // the PCS white is D50 = Rec.2020 (1, 1, 1) after adaptation; the paper is relative to it
+    // PCS white is D50 = Rec.2020 (1, 1, 1) after adaptation; paper is relative to it.
     let d50 = to_xyz.apply([1.0; 3]);
     let s = [w.x / d50[0], w.y / d50[1], w.z / d50[2]];
     let rgb = from_xyz.apply([d50[0] * s[0], d50[1] * s[1], d50[2] * s[2]]);

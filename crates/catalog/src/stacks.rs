@@ -1,11 +1,4 @@
-//! Stacks: photos grouped under a top photo.
-//!
-//! A stack is catalog data ([`Stack`], changed by `AddStack` / `RemoveStack` / `SetStack` ops), so
-//! grouping is undoable and journaled like everything else. The helpers here build the ops for the
-//! usual gestures (group, ungroup, remove from stack, set top, collapse) and for programmatic
-//! grouping such as merge results stacked with their sources ([`Catalog::stack_with_ops`]).
-//! [`Catalog::arrange_stacks`] turns a query result into display order (members together,
-//! collapsed stacks reduced to one photo).
+//! Photo stacks (`Stack`, `AddStack` / `RemoveStack` / `SetStack` ops, display ordering, auto-stacking).
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,16 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Catalog, CatalogError, MediaKind, Op, PhotoId, Result, Stack, StackId};
 
-/// Which photo an automatic stack shows on top.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StackTop {
-    /// The first photo in time, as the groups are ordered.
     #[default]
     First,
-    /// A raw file.
     Raw,
-    /// A JPEG or other non-raw image.
     Jpeg,
 }
 
@@ -34,11 +23,9 @@ impl Catalog {
     pub fn stacks(&self) -> impl Iterator<Item = &Stack> {
         self.stacks.values()
     }
-    /// The stack a photo belongs to.
     pub fn stack_of(&self, photo: PhotoId) -> Option<&Stack> {
         self.stack_id_of(photo).and_then(|id| self.stacks.get(&id))
     }
-    /// Photo → (stack, position in the stack), for every stacked photo.
     pub fn stack_index(&self) -> HashMap<PhotoId, (StackId, usize)> {
         self.stacks.iter().flat_map(|(id, s)| s.photos.iter().enumerate().map(move |(i, p)| (*p, (*id, i)))).collect()
     }
@@ -62,9 +49,7 @@ impl Catalog {
         Ok(())
     }
 
-    /// Ops that put `top` and `members` into one stack with `top` on top. Stacks they already
-    /// belong to are merged into it (their other members follow, in order). `None` if fewer than
-    /// two photos would be in the stack.
+    /// Group `top` and `members` into one stack, merging any existing stacks they belong to.
     pub fn group_ops(&mut self, top: PhotoId, members: &[PhotoId], collapsed: bool) -> Option<Op> {
         let mut order: Vec<PhotoId> = Vec::new();
         let push = |order: &mut Vec<PhotoId>, p: PhotoId| {
@@ -103,16 +88,11 @@ impl Catalog {
         Some(Op::Batch { ops })
     }
 
-    /// Stack `sources` under `result` (e.g. an HDR or panorama merge with the photos it was made
-    /// from), collapsed so the grid shows the result.
     pub fn stack_with_ops(&mut self, result: PhotoId, sources: &[PhotoId]) -> Option<Op> {
         self.group_ops(result, sources, true)
     }
 
-    /// Put `new` into `anchor`'s stack directly above it (Lightroom's Edit In: the edited version
-    /// sits on the photo it was made from, inside the stack that photo already belongs to), or
-    /// stack `[new, anchor]` when `anchor` isn't stacked. `new` leaves any stack it was in first.
-    /// `collapsed` sets the stack's state. `None` when either photo is missing or they're the same.
+    /// Insert `new` directly above `anchor` in `anchor`'s stack (or create `[new, anchor]`).
     pub fn insert_above_ops(&mut self, new: PhotoId, anchor: PhotoId, collapsed: bool) -> Option<Op> {
         if new == anchor || !self.photos.contains_key(&new) || !self.photos.contains_key(&anchor) {
             return None;
@@ -141,8 +121,6 @@ impl Catalog {
         Some(Op::Batch { ops })
     }
 
-    /// Move `photo` `delta` places within its stack (towards the top for negative; index 0 is the
-    /// top). `None` when it isn't stacked or can't move.
     pub fn move_in_stack_ops(&self, photo: PhotoId, delta: isize) -> Option<Op> {
         let st = self.stack_of(photo)?;
         let i = st.photos.iter().position(|p| *p == photo)?;
@@ -156,8 +134,6 @@ impl Catalog {
         Some(Op::SetStack { id: st.id, photos, collapsed: st.collapsed })
     }
 
-    /// Split `photo`'s stack in two: the photos before it stay, it and the ones after it form a
-    /// new stack (topped by it). A part with a single photo is no longer stacked.
     pub fn split_stack_ops(&mut self, photo: PhotoId) -> Option<Op> {
         let st = self.stack_of(photo)?.clone();
         let i = st.photos.iter().position(|p| *p == photo)?;
@@ -177,13 +153,11 @@ impl Catalog {
         Some(Op::Batch { ops })
     }
 
-    /// Ops that dissolve every stack containing one of `photos`.
     pub fn ungroup_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
         let ids: HashSet<StackId> = photos.iter().filter_map(|p| self.stack_id_of(*p)).collect();
         self.stacks.values().filter(|s| ids.contains(&s.id)).map(|s| Op::RemoveStack { id: s.id }).collect()
     }
 
-    /// Ops that take `photos` out of their stacks (a stack left with one photo is dissolved).
     pub fn remove_from_stacks_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
         let ids: HashSet<StackId> = photos.iter().filter_map(|p| self.stack_id_of(*p)).collect();
         let photos: HashSet<PhotoId> = photos.iter().copied().collect();
@@ -197,7 +171,6 @@ impl Catalog {
             .collect()
     }
 
-    /// The op that moves `photo` to the top of its stack (`None` if unstacked or already on top).
     pub fn set_top_ops(&self, photo: PhotoId) -> Option<Op> {
         let s = self.stack_of(photo)?;
         if s.top() == Some(photo) {
@@ -208,7 +181,6 @@ impl Catalog {
         Some(Op::SetStack { id: s.id, photos, collapsed: s.collapsed })
     }
 
-    /// Ops that collapse or expand stacks.
     pub fn set_collapsed_ops(&self, stacks: &[StackId], collapsed: bool) -> Vec<Op> {
         stacks
             .iter()
@@ -218,9 +190,7 @@ impl Catalog {
             .collect()
     }
 
-    /// Display order for a query result: a stack's members appear together (in stack order) where
-    /// its first member appears; a collapsed stack shows only its highest-ranked member in `ids` (the top,
-    /// unless the filter hides it).
+    /// Group stack members at first occurrence; collapsed stacks emit only their first visible member.
     pub fn arrange_stacks(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
         if self.stacks.is_empty() {
             return ids.to_vec();
@@ -252,9 +222,6 @@ impl Catalog {
         out
     }
 
-    /// Auto-stack by capture time: runs of `ids` (not deleted, not already stacked, with a
-    /// capture time) whose consecutive captures are at most `gap_secs` apart, in time order.
-    /// Only runs of two or more are returned.
     pub fn auto_stack_groups(&self, ids: &[PhotoId], gap_secs: f64) -> Vec<Vec<PhotoId>> {
         let index = self.stack_index();
         let mut timed: Vec<(i64, PhotoId)> = ids
@@ -278,9 +245,6 @@ impl Catalog {
         groups
     }
 
-    /// `groups` (as [`Catalog::auto_stack_groups`] orders them) with the first photo of the kind
-    /// `top` prefers moved to the front of each, the others keeping their order. A group with none
-    /// keeps its first photo on top.
     pub fn auto_stack_tops(&self, groups: &mut [Vec<PhotoId>], top: StackTop) {
         let wanted = |id: PhotoId| match top {
             StackTop::First => false,
@@ -299,10 +263,7 @@ impl Catalog {
 }
 
 impl Catalog {
-    /// The bracket sets among `ids`, an HDR merge each: every stack one of them is in (its photos, less earlier merge
-    /// results), then the unstacked ones in capture order, a set running while each starts within about a second of the
-    /// previous one's end (its shutter time; capture times are whole seconds). A run is a set when its exposures span at
-    /// least ½ EV: a burst at one exposure is no bracket. Photos without a capture time or shutter speed are left out.
+    /// HDR bracket sets (>= 2 photos, >= 0.5 EV spread, excluding prior merges).
     pub fn bracket_sets(&self, ids: &[PhotoId]) -> Vec<Vec<PhotoId>> {
         let merged = |p: &crate::Photo| crate::query::merged_kind(&p.file_name).is_some();
         let mut sets: Vec<Vec<PhotoId>> = Vec::new();
@@ -352,8 +313,7 @@ impl Catalog {
     }
 }
 
-/// Seconds since 1970-01-01 for an ISO 8601 local time (`2026-04-01T10:00:00`, `2026-04-01 10:00`,
-/// `2026-04-01`; fractions and zone suffixes are ignored). `None` if it doesn't parse.
+/// Unix seconds for ISO 8601 local time (ignores fractions/zone).
 pub fn iso_seconds(s: &str) -> Option<i64> {
     let s = s.trim();
     let num = |a: usize, b: usize| -> Option<i64> { s.get(a..b).filter(|x| x.bytes().all(|c| c.is_ascii_digit())).and_then(|x| x.parse().ok()) };
@@ -366,9 +326,7 @@ pub fn iso_seconds(s: &str) -> Option<i64> {
     if hh >= 24 || mm >= 60 || ss >= 60 {
         return None;
     }
-    // Days since 1970-01-01 (proleptic Gregorian). A day past the month's length rolls over the
-    // way the old Hinnant arithmetic did (e.g. 2026-02-30 → 2026-03-02), which `normalize_iso`
-    // relies on to reject impossible dates.
+    // Proleptic Gregorian; out-of-range days roll over (relied on by `normalize_iso`).
     let first = chrono::NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, u32::try_from(m).ok()?, 1)?;
     let date = first.checked_add_days(chrono::Days::new(u64::try_from(d - 1).ok()?))?;
     let days = (date - chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?).num_days();

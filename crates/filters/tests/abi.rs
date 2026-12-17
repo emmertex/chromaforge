@@ -1,7 +1,7 @@
-//! The filter ABI end to end with WAT fixtures: well-behaved filters (invert, a neighbourhood
-//! filter needing overlap, a position-dependent gradient) and hostile modules (traps, infinite
-//! loops, memory bombs, imports, bad manifests, NaN output), which must all fail with an error,
-//! quickly, and leave the image untouched.
+//! The filter ABI end to end with WAT fixtures: well-behaved filters (invert, a neighbourhood filter
+//! needing overlap, a position-dependent gradient) and hostile modules (traps, infinite loops, memory
+//! bombs, imports, bad manifests, NaN output), which must fail with an error, quickly, leaving the
+//! image untouched.
 
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -130,7 +130,7 @@ fn image(w: usize, h: usize) -> Vec<f32> {
 }
 
 fn small_bands() -> Limits {
-    // About 40 px per band, so even small test images are cut into many bands.
+    // about 40 px per band, so even small test images are cut into many bands
     Limits { band_bytes: 40 * 12, ..Limits::default() }
 }
 
@@ -166,7 +166,7 @@ fn overlap_makes_neighbourhood_filters_seamless_across_bands() {
     let bytes = module(&manifest(r#","overlap":1"#), 1, SHIFT_RIGHT, "");
     let (w, h) = (31, 19);
     let orig = image(w, h);
-    // Expected: each pixel takes its left neighbour; the first column repeats itself (edge).
+    // each pixel takes its left neighbour; the first column repeats itself (edge)
     let mut want = orig.clone();
     for y in 0..h {
         for x in 1..w {
@@ -411,7 +411,7 @@ fn image_metadata_reports_draft_and_source() {
     let no = AtomicBool::new(false);
     let (w, h) = (64u32, 64u32);
 
-    // Normal run: draft is false; draftScale, nativeCanvasWidth/Height, and source are omitted.
+    // normal run: draft is false, draftScale/nativeCanvas*/source are omitted
     let mut img = image(w as usize, h as usize);
     f.apply_rgb(&mut img, w, h, FrameInfo::whole(w, h), &json!({}), &no).unwrap();
     let params = decode_echoed_params(&img);
@@ -422,7 +422,7 @@ fn image_metadata_reports_draft_and_source() {
     assert!(im.get("nativeCanvasHeight").is_none());
     assert!(im.get("source").is_none());
 
-    // Draft run with untagged 16-bit integer source: all draft and source fields are present; float omitted.
+    // draft run with an untagged 16-bit integer source: every draft and source field, no float
     let mut img = image(w as usize, h as usize);
     let draft_frame = FrameInfo {
         x: 10,
@@ -444,7 +444,7 @@ fn image_metadata_reports_draft_and_source() {
     assert_eq!(im["nativeCanvasHeight"], 3000);
     assert_eq!(im["source"], json!({"origin": "untagged", "bitsPerSample": 16}));
 
-    // Float source includes "float": true.
+    // float source adds `float`
     let mut img = image(w as usize, h as usize);
     let float_frame =
         FrameInfo { source: Some(ImageSource { origin: "container".into(), bits_per_sample: 32, float: true }), ..FrameInfo::whole(w, h) };
@@ -453,7 +453,7 @@ fn image_metadata_reports_draft_and_source() {
     assert_eq!(params["_image"]["draft"], false);
     assert_eq!(params["_image"]["source"], json!({"origin": "container", "bitsPerSample": 32, "float": true}));
 
-    // pc_analyze receives draft: false and optional source provenance.
+    // pc_analyze also gets draft: false and optional source provenance
     let small = vec![0.5f32; 4 * 4 * 3];
     let analyzed_plain = f.analyze_rgb(&small, 4, 4, &json!({}), &no).unwrap().unwrap();
     assert_eq!(analyzed_plain["_image"]["draft"], false);
@@ -471,7 +471,7 @@ fn hostile_frame_metadata_never_panics() {
     let no = AtomicBool::new(false);
     let (w, h) = (64u32, 64u32);
 
-    // Non-finite or non-positive draft_scale values are omitted cleanly instead of emitting null/panicking.
+    // non-finite or non-positive draft_scale is omitted, never null or a panic
     for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.5] {
         let mut img = image(w as usize, h as usize);
         let frame = FrameInfo {
@@ -487,7 +487,7 @@ fn hostile_frame_metadata_never_panics() {
         assert!(params["_image"].get("draftScale").is_none(), "non-finite/non-positive scale {bad_scale} omitted");
     }
 
-    // Extreme origin strings (empty, control chars, quotes, and large strings) serialize cleanly without panics.
+    // extreme origin strings (empty, control chars, quotes, large) serialize without panics
     let big_origin = "x".repeat(32_000);
     let huge_origin = "y".repeat(100_000);
     let small = vec![0.25f32; 4 * 4 * 3];

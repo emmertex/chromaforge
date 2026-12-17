@@ -35,6 +35,7 @@ fn raw_frame(image: Rgb32f, color: &ColorData, wb_multipliers: Multipliers) -> F
         metadata: Metadata::default(),
         baseline_exposure: 0.0,
         lens: Vec::new(),
+        unread_opcodes: 0,
         wb_multipliers,
         display_referred: false,
     }
@@ -69,7 +70,7 @@ fn assert_close(got: [f64; 3], want: [f64; 3], tolerance: f64) {
 
 /// The panorama as a DNG and read back with the repo's own raw reader.
 fn dng_of(res: &PanoResult) -> lcc_raw::RawImage {
-    let bytes = write_linear_dng(&res.image, &res.color, Orientation::Normal, &res.metadata, res.baseline_exposure, DngSamples::U16, &[]).unwrap();
+    let bytes = write_linear_dng(&res.image, &res.color, Orientation::Normal, &res.metadata, res.baseline_exposure, DngSamples::U16, &[], 0).unwrap();
     lcc_raw::decode(&bytes).unwrap()
 }
 
@@ -195,8 +196,17 @@ fn an_hdr_merge_of_raw_frames_has_their_median_white_balance() {
     assert_eq!(res.wb_multipliers, Some(DAYLIGHT));
     assert_close(hdr_neutral(&res).expect("an as-shot neutral"), reciprocal([2.0, 1.0, 1.6f32.into()]), 1e-6);
     // the DNG says it, to the precision of a TIFF rational
-    let bytes =
-        write_linear_dng(&res.radiance, &res.color, res.orientation, &res.metadata, res.baseline_exposure, DngSamples::Half, &res.lens).unwrap();
+    let bytes = write_linear_dng(
+        &res.radiance,
+        &res.color,
+        res.orientation,
+        &res.metadata,
+        res.baseline_exposure,
+        DngSamples::Half,
+        &res.lens,
+        res.unread_opcodes,
+    )
+    .unwrap();
     let raw = lcc_raw::decode(&bytes).unwrap();
     assert_close(raw.color.as_shot_neutral.expect("AsShotNeutral in the DNG"), [0.5, 1.0, 0.625], 2e-6);
     // an even count takes the mean of the middle two; frames without multipliers do not vote

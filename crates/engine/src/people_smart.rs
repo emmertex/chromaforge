@@ -68,7 +68,6 @@ impl Session {
         }
     }
 
-    /// The people store (roles, appearance examples).
     pub fn people_store(&mut self) -> &PeopleStore {
         self.people_load();
         &self.people.store

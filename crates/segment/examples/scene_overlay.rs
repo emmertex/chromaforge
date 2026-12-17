@@ -1,9 +1,3 @@
-//! Run the EoMT scene model on photos and write what it selects, to look at.
-//!
-//! `cargo run --release -p lcc-segment --example scene_overlay -- <model dir> <out dir> <photo.ppm>…`
-//! Each photo is a binary PPM (P6, 8-bit). For each, `<name>-{sky,water,vegetation,person}.pgm`
-//! are written on the model's grid (0..255 = probability), and one timing line per photo on stdout.
-
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -11,7 +5,7 @@ use lcc_segment::scene::{self, SceneModel};
 
 fn read_ppm(path: &Path) -> Result<(Vec<u8>, usize, usize), String> {
     let b = std::fs::read(path).map_err(|e| e.to_string())?;
-    // header: P6 <w> <h> <max>, whitespace separated, then one byte of whitespace
+
     let mut fields = Vec::new();
     let mut i = 0;
     while fields.len() < 4 {
@@ -54,7 +48,7 @@ fn main() -> Result<(), String> {
     ];
     for p in photos {
         let (rgb, w, h) = read_ppm(Path::new(p))?;
-        // the first run of a size warms up; time the second
+
         let _ = model.segment(&rgb, w, h).map_err(|e| e.to_string())?;
         let t = Instant::now();
         let s = model.segment(&rgb, w, h).map_err(|e| e.to_string())?;

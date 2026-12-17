@@ -1,11 +1,3 @@
-//! The eye focus strip (`view.eyeFocus`): across the top of the loupe, each person's sharper eye at
-//! 100 %, left to right as they stand, with a dot saying how sharp it is (see
-//! [`lcc_engine::eyes`]). A click shows that eye at 100 % in the loupe.
-//!
-//! The eyes are found on the eye finder's own thread for the photo on screen first, then for the
-//! next ones in the direction of travel, and kept per photo, so stepping never waits for them:
-//! the strip appears when its photo's result is there.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,21 +9,16 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Results kept (a few crops each: about 50 kB a photo).
 const KEEP: usize = 64;
-/// The type size (points) of the verdict under each crop, read at a glance from culling distance
-/// rather than fine print.
+
 const LABEL_PT: f32 = 13.5;
-/// Height of the verdict line under each crop.
+
 const LABEL_H: f32 = 20.0;
-/// The smallest a crop is drawn (points wide) before the group wraps into another row; a big
-/// group (more than [`BIG_GROUP`] people) goes down to [`MIN_THUMB_W_BIG`] first.
+
 const MIN_THUMB_W: f32 = 96.0;
 const MIN_THUMB_W_BIG: f32 = 76.0;
 const BIG_GROUP: usize = 24;
 
-/// The order a big group is shown in: the people to look at first (closed, blurry, half closed,
-/// soft), then those whose eyes can't be seen, then the sharp and open ones.
 pub fn look_first(v: Verdict) -> u8 {
     match v {
         Verdict::Closed => 0,
@@ -43,22 +30,19 @@ pub fn look_first(v: Verdict) -> u8 {
     }
 }
 
-/// The most photos after the one on screen whose eyes are found ahead (how many is set in
-/// Settings ▸ Performance ▸ Prepare photos in the background: `prep::ModePrep::eye_ahead`).
 pub const AHEAD: usize = lcc_engine::prep::MAX_AHEAD as usize;
 
-/// What the strip keeps between frames.
 #[derive(Default)]
 pub struct EyeStrip {
     scanner: Option<EyeScanner>,
-    /// Result per job key, and when it was last wanted.
+
     results: HashMap<u64, (Result<Arc<EyeReport>, String>, u64)>,
     tick: u64,
-    /// The keys last handed to the scanner, in order.
+
     wanted: Vec<u64>,
-    /// The crops of the photo on screen, as textures.
+
     textures: Option<(u64, Vec<egui::TextureHandle>)>,
-    /// A big group scrolled down this many rows (for the photo of this key).
+
     scrolled: (u64, usize),
 }
 
@@ -68,24 +52,21 @@ impl std::fmt::Debug for EyeStrip {
     }
 }
 
-/// What the strip shows for a photo.
 #[derive(Debug, PartialEq)]
 pub enum Shown {
     Pending,
     Failed(String),
     NoFaces,
-    /// Faces, but none with an eye that can be judged.
+
     NoEyes(usize),
     Eyes(usize),
 }
 
 impl EyeStrip {
-    /// The finished report for an eye job's key, when there is one.
     pub fn report(&self, key: u64) -> Option<Arc<EyeReport>> {
         self.results.get(&key).and_then(|(r, _)| r.as_ref().ok()).cloned()
     }
 
-    /// The state for `ui.inspect`.
     pub fn to_json(&self, key: Option<u64>) -> serde_json::Value {
         let r = key.and_then(|k| self.results.get(&k)).map(|(r, _)| r);
         serde_json::json!({
@@ -102,8 +83,6 @@ impl EyeStrip {
         })
     }
 
-    /// Take in finished results and ask for `jobs` (the photo on screen first). `model` is where
-    /// the model is installed.
     fn update(&mut self, model: std::path::PathBuf, jobs: Vec<lcc_engine::eyes::EyeJob>) {
         if self.scanner.as_ref().is_none_or(|s| s.model_dir() != model) {
             self.scanner = EyeScanner::start(model);
@@ -131,7 +110,6 @@ impl EyeStrip {
         self.trim();
     }
 
-    /// Keep the [`KEEP`] results wanted last.
     fn trim(&mut self) {
         if self.results.len() > KEEP {
             let mut ages: Vec<(u64, u64)> = self.results.iter().map(|(k, v)| (v.1, *k)).collect();
@@ -153,7 +131,6 @@ impl EyeStrip {
     }
 }
 
-/// The strip's colour for a focus.
 pub fn focus_colour(f: Focus) -> Color32 {
     match f {
         Focus::Sharp => Color32::from_rgb(0x3f, 0xb9, 0x50),
@@ -162,8 +139,6 @@ pub fn focus_colour(f: Focus) -> Color32 {
     }
 }
 
-/// A person's frame colour: the worse of lids and focus (closed is red however sharp), grey when
-/// no eye shows (sunglasses).
 pub fn verdict_colour(v: Verdict) -> Color32 {
     match v {
         Verdict::Sharp => focus_colour(Focus::Sharp),
@@ -173,7 +148,6 @@ pub fn verdict_colour(v: Verdict) -> Color32 {
     }
 }
 
-/// The closed-eye marker's word, `None` for an open eye (or one whose lids couldn't be measured).
 fn lids_word(l: Lids) -> Option<&'static str> {
     match l {
         Lids::Closed => Some(crate::i18n::tr("Closed")),
@@ -182,7 +156,6 @@ fn lids_word(l: Lids) -> Option<&'static str> {
     }
 }
 
-/// A small closed eye (a lid's curve with lashes) at `c`, `w` wide.
 fn closed_eye_icon(p: &egui::Painter, c: egui::Pos2, w: f32, colour: Color32) {
     let pts: Vec<egui::Pos2> = (0..=8)
         .map(|i| {
@@ -206,8 +179,6 @@ fn focus_word(f: Focus) -> &'static str {
     }
 }
 
-/// Lay out `n` thumbnails `w × h` (points) with `gap` between them in `width`: their size, scaled
-/// down (never up) so they fit.
 pub fn fit_thumbs(n: usize, w: f32, h: f32, gap: f32, width: f32) -> (f32, f32) {
     if n == 0 || !(w > 0.0 && h > 0.0) || !width.is_finite() {
         return (w.max(0.0), h.max(0.0));
@@ -217,7 +188,6 @@ pub fn fit_thumbs(n: usize, w: f32, h: f32, gap: f32, width: f32) -> (f32, f32) 
     if need <= width { (w, h) } else { (w * s, h * s) }
 }
 
-/// How the strip lays out `n` crops: `cols` across, each `w × h`, and how many are `shown`.
 #[derive(Debug, PartialEq)]
 pub struct StripGrid {
     pub cols: usize,
@@ -226,10 +196,6 @@ pub struct StripGrid {
     pub shown: usize,
 }
 
-/// Lay out `n` crops of `w × h` (points, at 100 %) with `gap` between them and a `label_h` line
-/// under each, in `width` × `max_h`: one row while each crop can stay [`MIN_THUMB_W`] wide, else
-/// rows of crops that size, as many rows as fit (a group of a hundred people still shows the people
-/// to look at; the rest are counted).
 pub fn strip_grid(n: usize, w: f32, h: f32, gap: f32, label_h: f32, width: f32, max_h: f32) -> StripGrid {
     if n == 0 || !(w > 0.0 && h > 0.0 && width.is_finite() && max_h.is_finite()) {
         return StripGrid { cols: n.max(1), w: w.max(0.0), h: h.max(0.0), shown: n };
@@ -246,12 +212,10 @@ pub fn strip_grid(n: usize, w: f32, h: f32, gap: f32, label_h: f32, width: f32, 
     StripGrid { cols, w: tw, h: th, shown }
 }
 
-/// The scroll bar of a band that holds more rows than it shows: along its right edge.
 fn scroll_track(band: Rect) -> Rect {
     Rect::from_min_max(pos2(band.right() - 9.0, band.top() + 6.0), pos2(band.right() - 3.0, band.bottom() - 6.0))
 }
 
-/// The first row shown after a drag of `moved` rows from row `from`, kept within `0..=max_first`.
 pub fn rows_after(from: usize, moved: f32, max_first: usize) -> usize {
     if !moved.is_finite() {
         return from.min(max_first);
@@ -260,7 +224,6 @@ pub fn rows_after(from: usize, moved: f32, max_first: usize) -> usize {
     if to <= 0.0 { 0 } else { (to as usize).min(max_first) }
 }
 
-/// The first row shown when the bar `track` is pressed at `y`: the rows shown centred there.
 pub fn row_at(track: Rect, y: f32, rows_all: usize, rows_shown: usize) -> usize {
     let max_first = rows_all.saturating_sub(rows_shown);
     if track.height() <= 0.0 || !y.is_finite() || rows_all == 0 {
@@ -270,10 +233,9 @@ pub fn row_at(track: Rect, y: f32, rows_all: usize, rows_shown: usize) -> usize 
     rows_after(0, f.round(), max_first)
 }
 
-/// Draw the strip across the top of `canvas` for photo `id` (`upcoming`: the photos likely next).
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoId, upcoming: &[PhotoId]) {
     let t = Tokens::get(ui.ctx());
-    // the messages sit under the activity stack's cards ("Finding faces"), never behind them
+
     let top = message_top(canvas, app.activity_bottom);
     let Some(model) = app.session.eye_model_dir() else {
         needs_model(app, ui, canvas, top);
@@ -306,14 +268,12 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, id: PhotoId, upco
     }
 }
 
-/// Find the eyes of photo `id` in the background with the strip off (Space zooms to them:
-/// `panels::detail::focus_pan`). Nothing without the face model; never waited for.
 pub fn find_quietly(app: &mut LccApp, id: PhotoId) {
     let Some(model) = app.session.eye_model_dir() else { return };
     let Some(job) = app.session.eye_job(id) else { return };
     let key = job.key;
     app.eye_strip.update(model, vec![job]);
-    // (a frame now and then picks up the result)
+
     if app.eye_strip.shown(key) == Shown::Pending
         && let Some(ctx) = app.tasks.repaint.as_ref()
     {
@@ -321,8 +281,6 @@ pub fn find_quietly(app: &mut LccApp, id: PhotoId) {
     }
 }
 
-/// Reject Closed and Blurry Eyes running in the background (`photo.rejectEyes`): when it ends, its
-/// rejects are flagged in one undo step and its summary shown. Cheap every frame.
 pub fn reject_pump(app: &mut LccApp) {
     let Ok(v) = app.session.execute("photo.rejectEyesPump", &serde_json::json!({})) else { return };
     if v.get("done").and_then(serde_json::Value::as_bool) != Some(true) {
@@ -343,7 +301,6 @@ pub fn reject_pump(app: &mut LccApp) {
     app.ui.show_toast(crate::Toast::new(crate::ToastKind::Message, text, now));
 }
 
-/// The top the strip's messages are laid out from: the loupe's top, or under the activity stack.
 pub fn message_top(canvas: Rect, activity_bottom: Option<f32>) -> f32 {
     match activity_bottom {
         Some(b) if b.is_finite() && b + 4.0 > canvas.top() => (b + 4.0).min(canvas.bottom() - 40.0).max(canvas.top()),
@@ -351,7 +308,6 @@ pub fn message_top(canvas: Rect, activity_bottom: Option<f32>) -> f32 {
     }
 }
 
-/// The "needs the model" strip, with its button.
 fn needs_model(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, top: f32) {
     let t = Tokens::get(ui.ctx());
     let text = crate::i18n::tr("Eye focus needs the face AI model");
@@ -388,12 +344,10 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
     let ppp = ui.ctx().pixels_per_point().max(0.5);
     let n = report.eyes.len();
     let (gap, label_h) = (8.0, LABEL_H);
-    // no summary text beside the crops: the photographer glances at the band, and each crop's
-    // colour and closed-eye marker already say what matters
+
     let room = (canvas.width() - 24.0).max(1.0);
     let max_h = canvas.height() * 0.45;
-    // a big group wraps into rows of smaller crops; past what fits, the people to look at come
-    // first and the rest scroll (wheel, drag, or the bar at the band's right edge)
+
     let grid = strip_grid(n, lcc_engine::eyes::CROP_W as f32 / ppp, lcc_engine::eyes::CROP_H as f32 / ppp, gap, label_h, room, max_h);
     let (w, h) = (grid.w, grid.h);
     let cols = grid.cols.max(1);
@@ -413,7 +367,6 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
     let band_h = rows_shown as f32 * row_h + gap * 0.5;
     let band = Rect::from_min_size(pos2(canvas.center().x - band_w / 2.0, message_top(canvas, app.activity_bottom) + 6.0), vec2(band_w, band_h));
     if scrollable {
-        // the wheel over the band, a drag on it, or a press / drag on its bar move the rows
         let wheel = ui.input(|i| {
             if i.pointer.hover_pos().is_some_and(|p| band.contains(p)) {
                 i.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum::<f32>()
@@ -452,7 +405,6 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
     p.rect_filled(band, 8.0, Color32::from_black_alpha(175));
     register(ui.ctx(), "eyes:strip", band);
     if scrollable {
-        // a bar at the band's right edge: where these rows are in the group
         let track = scroll_track(band);
         let a = track.top() + track.height() * first_row as f32 / rows_all as f32;
         let b = (a + track.height() * rows_shown as f32 / rows_all as f32).min(track.bottom());
@@ -464,7 +416,7 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
         let (col, row) = (slot % cols, slot / cols);
         let r =
             Rect::from_min_size(pos2(band.left() + gap + col as f32 * (w + gap), band.top() + gap + row as f32 * (h + label_h + gap)), vec2(w, h));
-        // the crop is shown whole (smaller at the picture's edges: centred in its place)
+
         let [cw, ch] = tx.size();
         let s = (w / (cw as f32 / ppp)).min(h / (ch as f32 / ppp)).min(1.0);
         let img = Rect::from_center_size(r.center(), vec2(cw as f32 / ppp * s, ch as f32 / ppp * s));
@@ -484,7 +436,7 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
             t.font(LABEL_PT),
             Color32::from_gray(230),
         );
-        // closed or half closed: a marker of its own, apart from the sharpness colour
+
         if let Some(word) = lids_word(e.lids) {
             let g = p.layout_no_wrap(word.to_string(), t.semibold(11.5), Color32::WHITE);
             let pill = Rect::from_min_size(pos2(r.left() + 3.0, r.bottom() - 21.0), vec2(g.size().x + 28.0, 18.0));
@@ -498,7 +450,7 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
             p.galley(pos2(pill.left() + 21.0, pill.center().y - g.size().y / 2.0), g, Color32::WHITE);
             register(ui.ctx(), format!("eyes:closed:{i}"), pill);
         }
-        // the person's verdict: sharp and open is a keeper
+
         let v = pos2(r.left() + 8.0, r.top() + 8.0);
         if e.good() {
             p.circle_filled(v, 6.0, Color32::from_black_alpha(150));
@@ -515,10 +467,6 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
     controls(app, ui, canvas, band, first_shown);
 }
 
-/// The strip's controls, shown while the pointer is over it: ✕ hides the strip (and the quick
-/// settings bar flashes where it turns back on: `view.dismissEyeFocus`), the eye shows the first
-/// eye shown at 100 % (`view.zoomToEye`). Beside the band's top-right corner, or inside it when the
-/// band fills the loupe.
 fn controls(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, band: Rect, first: usize) {
     const SIDE: f32 = 22.0;
     let (close, eye) = if band.right() + 6.0 + SIDE <= canvas.right() - 4.0 {
@@ -567,7 +515,6 @@ fn controls(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, band: Rect, first
     }
 }
 
-/// Show the point `center` (normalised to the picture) at 100 % in the loupe.
 pub fn zoom_to(app: &mut LccApp, center: [f32; 2]) {
     if center.iter().all(|v| v.is_finite()) {
         app.ui.zoom = crate::state::Zoom::Percent(100.0);
@@ -586,7 +533,7 @@ mod tests {
         assert_eq!(message_top(canvas, Some(10.0)), 40.0);
         let top = message_top(canvas, Some(120.0));
         assert!(top >= 120.0, "{top}");
-        // never pushed off the loupe, junk ignored
+
         assert!(message_top(canvas, Some(5000.0)) < canvas.bottom());
         assert_eq!(message_top(canvas, Some(f32::NAN)), 40.0);
     }
@@ -602,7 +549,6 @@ mod tests {
         assert_eq!(w, 160.0);
     }
 
-    /// A big group wraps into rows of readable crops; past what fits, the rest are counted.
     #[test]
     fn a_big_group_wraps_and_is_capped_to_the_room() {
         let one = strip_grid(4, 160.0, 100.0, 8.0, LABEL_H, 1400.0, 400.0);
@@ -618,8 +564,6 @@ mod tests {
         assert!(narrow.cols >= 1 && narrow.shown >= 1);
     }
 
-    /// A group of 60 (notes item 19): the crops fit the loupe at every width, and a bar or a drag
-    /// scrolls the rows. No summary text sits beside them (test notes 2026-10-22, note 2).
     #[test]
     fn a_big_group_never_spills_off_the_loupe() {
         for canvas_w in [700.0f32, 1000.0, 1400.0, 2400.0] {
@@ -628,12 +572,12 @@ mod tests {
             let thumbs_w = g.cols.min(60) as f32 * (g.w + 8.0) + 8.0;
             assert!(thumbs_w <= room + 0.5, "{canvas_w}: {thumbs_w} > {room} ({g:?})");
         }
-        // a drag moves whole rows, kept in range
+
         assert_eq!(rows_after(2, 1.0, 5), 3);
         assert_eq!(rows_after(2, -4.0, 5), 0);
         assert_eq!(rows_after(2, 9.0, 5), 5);
         assert_eq!(rows_after(2, f32::NAN, 5), 2);
-        // the bar: its top shows the first rows, its bottom the last
+
         let track = Rect::from_min_max(pos2(0.0, 0.0), pos2(6.0, 100.0));
         assert_eq!(row_at(track, 0.0, 10, 2), 0);
         assert_eq!(row_at(track, 100.0, 10, 2), 8);
@@ -642,8 +586,6 @@ mod tests {
         assert_eq!(row_at(Rect::NOTHING, 5.0, 10, 2), 0);
     }
 
-    /// The strip has its own switch while importing (on at first: culling) and in the library
-    /// (off at first: editing); the button and Shift+T switch the one where the user is.
     #[test]
     fn the_strip_is_on_while_importing_and_off_in_the_library_until_switched() {
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
@@ -652,21 +594,19 @@ mod tests {
         assert!(app.importing() && app.eye_focus_on(), "on while importing at first");
         assert_eq!(app.run("view.eyeFocus", serde_json::json!({})).unwrap()["on"], false);
         assert!(!app.ui.eye_focus_import);
-        // (a library view is the Library tab: browsed photos show only in the Import tab)
+
         app.run("library.source", serde_json::json!({"kind": "all"})).unwrap();
         assert!(!app.importing());
         assert_eq!(app.run("view.eyeFocus", serde_json::json!({})).unwrap()["on"], true);
         assert!(app.ui.eye_focus && !app.ui.eye_focus_import, "each side keeps its own");
     }
 
-    /// In a big group the people to look at come first: closed, blurry, half closed, soft, then
-    /// eyes not visible, then the sharp and open.
     #[test]
     fn a_big_group_shows_the_people_to_look_at_first() {
         let mut v = [Verdict::Sharp, Verdict::NotVisible, Verdict::Soft, Verdict::Closed, Verdict::HalfClosed, Verdict::Blurry];
         v.sort_by_key(|x| look_first(*x));
         assert_eq!(v, [Verdict::Closed, Verdict::Blurry, Verdict::HalfClosed, Verdict::Soft, Verdict::NotVisible, Verdict::Sharp]);
-        // 120 people on a 1,300-point loupe: crops at least 76 points wide, several rows
+
         let g = strip_grid(120, 160.0, 100.0, 8.0, LABEL_H, 1276.0, 360.0);
         assert!(g.w >= MIN_THUMB_W_BIG - 0.01 && g.cols >= 14 && g.shown >= 50 && g.shown < 120, "{g:?}");
     }

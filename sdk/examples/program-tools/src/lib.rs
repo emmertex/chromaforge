@@ -1,15 +1,4 @@
-//! Example plug-in. Build: `cargo build --release --target wasm32-unknown-unknown`, then install
-//! `target/wasm32-unknown-unknown/release/program_tools.wasm` from the Plug-in Manager; the first
-//! run asks to "Start the program Example Converter".
-//!
-//! - **Send to Converter** (menu command): writes the selected photos' ids and original files into
-//!   the run's folder, one `<photo id>\t<original>` line each, and the album the command was
-//!   started from (if any) into `album.txt`, then starts the converter with the list's path. The
-//!   converter (a stand-in in the host's tests) writes its result next to each original and lists
-//!   them in `result.txt` next to the job: `<photo id>\t<path of what it made>` lines.
-//! - **`program.end` hook**: reads `result.txt`, adds each result to the library, stacked on its
-//!   photo and in the album the command was started from, and records it in the plug-in's own
-//!   metadata namespace (`converted`).
+//! Example: program-tools.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, export_plugin, host};
@@ -46,8 +35,6 @@ fn handle(req: &Request) -> Result<Value, String> {
     }
 }
 
-/// Starts the converter on `photos`, or says why it can't. `album`: the album the command was
-/// started from, where the results go too.
 fn send(photos: &[String], album: Option<&str>) -> Result<Value, String> {
     if photos.is_empty() {
         return Ok(json!({"message": "Select the photos to convert first."}));
@@ -77,8 +64,6 @@ fn send(photos: &[String], album: Option<&str>) -> Result<Value, String> {
     Ok(json!({"message": format!("Sent {} photo(s) to {name}.", photos.len()), "run": run}))
 }
 
-/// Adds what the converter made to the library, from `result.txt` in the run's folder: stacked on
-/// its photo, and in the album the command was started from.
 fn end(req: &Request) -> Result<Value, String> {
     if req.status() != "exited" {
         host::log(&format!("{}: {}", req.run(), req.status()));
@@ -94,7 +79,6 @@ fn end(req: &Request) -> Result<Value, String> {
     let (mut converted, mut photos) = (Vec::new(), Vec::new());
     for line in result.lines() {
         let Some((photo, path)) = line.split_once('\t') else { continue };
-        // a photo that left the album meanwhile still gets its result, stacked
         let added = host::library_add(path, photo, true, album).or_else(|e| match album {
             Some(_) => host::library_add(path, photo, true, None),
             None => Err(e),

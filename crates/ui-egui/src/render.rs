@@ -89,12 +89,18 @@ pub enum Slot {
     /// The loupe while hovering a preset or profile: the photo with the hovered look (nothing is
     /// committed).
     Hover,
+    /// The Navigator while the White Balance Selector hovers the photo: the photo with the white balance a click
+    /// there would set (Lightroom Classic's preview; nothing is committed).
+    NavHover,
     /// An import candidate's thumbnail in the import review dialog (by index).
     Import(u32),
     /// A duplicate group member's thumbnail in the Find Duplicates window (by index).
     Duplicates(u32),
-    /// The second window's view of the active photo.
+    /// The Secondary Display's view of the active photo.
     Second,
+    /// A photo of a playing slideshow, rendered at the size its slide draws it (the one up and the
+    /// next one; see [`crate::slideshow_ui`]). Released when the show moves on or ends.
+    Show(PhotoId),
     /// A tile of a zoomed view (see [`crate::region::TileCache`]): the pane it is shown in
     /// ([`PANE_AFTER`]…) and its place in the grid. Its result goes to [`Renderer::tiles`], not
     /// [`Renderer::textures`].
@@ -103,12 +109,6 @@ pub enum Slot {
         col: u16,
         row: u16,
     },
-    /// A slideshow slide (the one up, the one fading out, the next ones prepared in advance; see
-    /// [`crate::panels::slideshow`]): a photo's, or a title screen.
-    Slide(lcc_engine::slideshow::Item),
-    /// The small composed slide in Settings ▸ Slideshow (the active photo with the layout being
-    /// edited).
-    SlidePreview,
     /// A slider drag's live HDR histogram: a small full-quality render of an HDR edit, beside the
     /// drafts (which have no HDR histogram), with no texture ([`Renderer::live_hdr_histogram`]).
     HdrHistogram,
@@ -123,7 +123,7 @@ pub enum Slot {
 }
 
 /// The views an HDR edit is shown in HDR in ([`Slot::HdrView`], [`crate::HdrOutput::upload`]):
-/// the loupe's whole frame, its Before side, the second window, the zoomed window of a pane
+/// the loupe's whole frame, its Before side, the Secondary Display, the zoomed window of a pane
 /// (`HDR_ZOOMED + pane`, see [`PANE_AFTER`]…) and the Compare / Reference photos
 /// (`HDR_COMPARE + i`).
 pub const HDR_LOUPE: u8 = 0;
@@ -232,9 +232,29 @@ pub struct WindowGeom {
     pub full: (usize, usize),
     pub window: lcc_engine::pipeline::PixelWindow,
     pub look: u64,
+    /// The key of the view's tiles when it was asked for: `look` and what is rendered with it
+    /// (overlay, soft proof, hidden grading). A window stands for tiles of its own key only.
+    pub key: u64,
     /// Rendered at full quality (a high quality drag's update, or the window after a drag), not
     /// a draft: at rest it stands for the tiles it covers.
     pub full_quality: bool,
+    /// The window of a view at rest, which is also kept as tiles (their look and side), so that a pan
+    /// away and back, or an undo, has them. `None`: a slider drag's window.
+    pub tiles: Option<(u64, usize)>,
+}
+
+/// The window requests whose geometry is remembered. A window's result is only shown with its
+/// geometry, and while one renders every step of a drag is another request: with 32 remembered, a
+/// render that took longer than a few dozen steps was thrown away, so the picture stood still
+/// until the slider was let go.
+const WINDOW_REQS_KEPT: usize = 1024;
+
+/// A tile render asked for: the job's key, the window of the frame rendered, and the tiles cut from
+/// it.
+struct TileBatch {
+    job: u64,
+    window: lcc_engine::pipeline::PixelWindow,
+    tiles: Vec<(crate::region::TileKey, lcc_engine::pipeline::PixelWindow)>,
 }
 
 /// Full-quality whole-frame loupe renders ([`Slot::Main`]) kept after the view moved on, newest
@@ -347,16 +367,20 @@ pub(crate) fn color_image(img: &lcc_raster::Rgba8) -> egui::ColorImage {
     egui::ColorImage { size: [img.width, img.height], source_size: egui::vec2(img.width as f32, img.height as f32), pixels }
 }
 
-/// How far over the budget the open photo's window and before caches may run before they are cut.
-const HARD_FACTOR: usize = 4;
+/// How far over the stage budget the open photo's window and before caches may run before they are
+/// cut: 4 times on a computer, twice on a phone, where four times an eighth of 7 GB was 220 MB of
+/// float planes the loupe's caches could hold besides the budget's own ([`lcc_engine::memory::Shares`]).
+fn hard_factor() -> usize {
+    lcc_engine::memory::shares(0, lcc_engine::memory::COMPACT).stage_hard_factor
+}
 
 /// Which stage caches to clear, in order, so that the rest fit `budget` bytes.
 ///
 /// What nothing is looking at goes first, the cheapest to rebuild and least reused first (hover,
-/// compare, second window, background work). The open photo's own views are what a slider drag
+/// compare, Secondary Display, background work). The open photo's own views are what a slider drag
 /// reuses on every tick, and a cache cleared every frame is rebuilt every frame (a drag on a
 /// 2800 px canvas got 3.6x slower), so they stay — counted and reported — up to
-/// [`HARD_FACTOR`] times the budget; past that (a runaway: 8:1 on a huge canvas, both sides of
+/// [`hard_factor`] times the budget; past that (a runaway: 8:1 on a huge canvas, both sides of
 /// Before/After) the before side's and the zoom window's go, the before side first. The
 /// whole-frame view's cache is never named. Empty caches are never named.
 ///
@@ -373,7 +397,7 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
         _ => s,
     };
     let idle_rank = |s: Slot| match view_slot(s) {
-        Slot::Hover => 0,
+        Slot::Hover | Slot::NavHover => 0,
         Slot::Compare(_) => 2,
         Slot::Second => 3,
         _ => 5,
@@ -396,7 +420,7 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
         held = held.saturating_sub(bytes);
         out.push(slot);
     }
-    let hard = budget.saturating_mul(HARD_FACTOR);
+    let hard = budget.saturating_mul(hard_factor());
     let mut views: Vec<(Slot, usize, u8)> = sizes.iter().filter_map(|(s, b)| view_rank(*s).filter(|_| *b > 0).map(|r| (*s, *b, r))).collect();
     views.sort_by_key(|(_, _, r)| *r);
     for (slot, bytes, _) in views {
@@ -426,12 +450,6 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
     }
     out
 }
-
-/// The share of the memory budget the per-view stage caches (the loupe's, the zoom window's, the
-/// before / hover renders') may hold together before the idle ones are cleared (see
-/// [`stage_trim_order`] for the open photo's own): they are the decoded-image sized buffers that the
-/// engine's own caches do not count.
-const STAGE_BUDGET_SHARE: usize = 4;
 
 /// Variant thumbnails kept as textures (LRU), when nothing asks for more.
 pub const VARIANT_TEXTURES: usize = 96;
@@ -548,6 +566,8 @@ pub struct Renderer {
     /// ([`Self::retry_found_original`]): once per generation, so a file that keeps failing is not
     /// read on every frame.
     found_back: HashMap<PhotoId, u64>,
+    /// The arrival ([`lcc_engine::media::MediaCache::arrival`]) of a synced file each photo's failure was last lifted for.
+    arrived_seen: HashMap<PhotoId, u64>,
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// (a relinked or re-imported file).
     catalog_rev: u64,
@@ -572,8 +592,6 @@ pub struct Renderer {
     variant_want: usize,
     /// Frames polled so far.
     frame: u64,
-    /// Slideshow slides may be held ([`Self::release_slides`] has something to do).
-    slides_live: bool,
     /// Stage caches cleared to stay in budget (see [`stage_trim_order`]).
     stages_trimmed: u64,
     /// A budget other than the memory budget's share (tests).
@@ -584,7 +602,7 @@ pub struct Renderer {
     /// Tiles of zoomed views, by what they show (see [`crate::region`]).
     pub tiles: crate::region::TileCache<Tex>,
     /// Tile slot → (job key, what it shows, window rendered, tile within it) of its request.
-    tile_meta: HashMap<Slot, (u64, crate::region::TileKey, lcc_engine::pipeline::PixelWindow, lcc_engine::pipeline::PixelWindow)>,
+    tile_meta: HashMap<Slot, TileBatch>,
     /// Request id → where a [`Slot::Window`] request's pixels go (a late draft is still shown, so
     /// each request keeps its own; bounded).
     window_req: HashMap<u64, WindowGeom>,
@@ -620,9 +638,12 @@ pub const BIG_UPLOAD_BYTES: usize = 32 << 20;
 /// The [`Slot::Prefetch`] of the open photo's full-resolution source, decoded ahead of a zoom to 1:1.
 pub const FULL_SOURCE_PREFETCH: u8 = 2;
 
-/// After this long without renders the GPU renderer's pool of recycled buffers is freed.
+/// After this long without renders the GPU renderer's pool of recycled buffers is freed. On a phone,
+/// whose GPU buffers are RAM the system wants back, a second and a half: 820 MB sat idle in its pool,
+/// and the next render of a pinch-zoom reallocates in moments.
 #[cfg(not(target_arch = "wasm32"))]
-const IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(3);
+const IDLE_TRIM: std::time::Duration =
+    if cfg!(target_os = "android") { std::time::Duration::from_millis(1500) } else { std::time::Duration::from_secs(3) };
 
 /// What [`Renderer::trim_when_idle`] reads and does on the GPU: batch renders running, bytes of
 /// recycled buffers pooled (both cards), and the trim itself.
@@ -637,16 +658,27 @@ impl Slot {
     /// An interactive view of the open photo: slider drags redo only the stages they feed, and a
     /// draft that finishes late still replaces older pixels.
     pub fn is_view(self) -> bool {
-        matches!(self, Slot::Main | Slot::Window(_) | Slot::Before | Slot::Hover | Slot::HdrHistogram | Slot::HdrView(_))
+        matches!(self, Slot::Main | Slot::Window(_) | Slot::Before | Slot::Hover | Slot::NavHover | Slot::HdrHistogram | Slot::HdrView(_))
     }
 }
 
 impl Default for Renderer {
     fn default() -> Self {
-        let threads = if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(6) };
+        let threads =
+            if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers) };
         Self::with_worker_threads(threads)
     }
 }
+
+/// The most render workers whatever the memory. Each holds a photo's worth of float planes while it
+/// renders (a window of a big photo, 100 MB and up), so a phone's eight cores would keep six of them
+/// at once, a few times what its memory has room for: [`Renderer::default`] takes the fewer of the
+/// cores' and the budget's ([`lcc_engine::memory::Shares::workers`]: a phone's budget over 256 MB,
+/// 3 on a 7 GB one).
+pub const MAX_WORKERS: usize = 6;
+
+/// The grid thumbnail textures kept when the app goes to the background ([`Renderer::trim_memory`]).
+pub const HIDDEN_THUMBS: usize = 48;
 
 /// Workers kept for the stand-ins ([`Slot::is_stand_in`]) on top of the others: the cheapest
 /// pictures (a raw's embedded JPEG, a cached thumbnail or render) never wait for a worker while the
@@ -685,10 +717,10 @@ impl Renderer {
         pool
     }
 
-    /// Explicit worker count for hosts and bounded validation runs (one to six on native).
+    /// Explicit worker count for hosts and bounded validation runs (one to [`MAX_WORKERS`] on native).
     /// Browser hosts continue to use inline jobs or their installed worker offload.
     pub fn with_worker_threads(threads: usize) -> Self {
-        let threads = if cfg!(target_arch = "wasm32") { 0 } else { threads.clamp(1, 6) };
+        let threads = if cfg!(target_arch = "wasm32") { 0 } else { threads.clamp(1, MAX_WORKERS) };
         Renderer {
             #[cfg(test)]
             thumb_jobs_built: 0,
@@ -740,6 +772,7 @@ impl Renderer {
             thumb_failures: HashMap::new(),
             missing_originals: std::collections::HashSet::new(),
             found_back: HashMap::new(),
+            arrived_seen: HashMap::new(),
             catalog_rev: 0,
             prefetched: HashMap::new(),
             ready_views: HashMap::new(),
@@ -750,7 +783,6 @@ impl Renderer {
             variant_used: HashMap::new(),
             variant_want: 0,
             frame: 0,
-            slides_live: false,
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
@@ -784,6 +816,11 @@ impl Renderer {
     /// The size bucket of the thumbnail this photo has or is getting, while the photo is unchanged.
     pub fn thumb_bucket_kept(&self, photo: &Arc<lcc_catalog::Photo>) -> Option<usize> {
         self.thumb_inputs.get(&photo.id).filter(|(old, ..)| old.as_ptr() == Arc::as_ptr(photo)).map(|(_, size, ..)| *size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_priority(&self, slot: Slot) -> Option<u32> {
+        self.pending.get(&slot).map(|p| p.1)
     }
 
     pub fn thumb_current(&self, photo: &Arc<lcc_catalog::Photo>, bucket: usize, priority: u32) -> bool {
@@ -874,6 +911,32 @@ impl Renderer {
         self.missing_originals.insert(id);
     }
 
+    /// Forget photo `id`'s remembered thumbnail failures, so its cell asks again.
+    fn lift_thumb_failures(&mut self, id: PhotoId) {
+        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+            self.failed.remove(&slot);
+            self.quick_tried.remove(&slot);
+            self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
+        }
+        self.thumb_inputs.remove(&id);
+        self.embedded_thumbs.remove(&id);
+    }
+
+    /// A file of photo `id` (its smart preview or original) arrived from another device (`arrival`: the
+    /// number [`lcc_engine::media::MediaCache::arrival`] gives): a cell that shows a failure from before it asks
+    /// again, once per arrival, so a file that is truly unreadable is not decoded again and again.
+    pub fn retry_arrived(&mut self, id: PhotoId, arrival: u64) {
+        if arrival == 0 || self.arrived_seen.get(&id) == Some(&arrival) {
+            return;
+        }
+        if self.arrived_seen.len() >= THUMB_FAILURES_MAX && !self.arrived_seen.contains_key(&id) {
+            self.arrived_seen.clear();
+        }
+        self.arrived_seen.insert(id, arrival);
+        self.missing_originals.remove(&id);
+        self.lift_thumb_failures(id);
+    }
+
     /// The original of photo `id` is there (`generation`: the availability's gone generation): if its grid cell
     /// shows the photo's kept thumbnail (`kept`), or a failure from while the original was missing, it asks again,
     /// once per generation. Both stand for the thumbnail's key, so nothing else would until a restart, a relink or
@@ -887,13 +950,7 @@ impl Renderer {
             self.found_back.clear();
         }
         self.found_back.insert(id, generation);
-        for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
-            self.failed.remove(&slot);
-            self.quick_tried.remove(&slot);
-            self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
-        }
-        self.thumb_inputs.remove(&id);
-        self.embedded_thumbs.remove(&id);
+        self.lift_thumb_failures(id);
         // (a kept picture shown as the thumbnail itself becomes its stand-in: the grid then asks for the real one)
         if self.textures.get(&Slot::Thumb(id)).is_some_and(|t| t.quick == Some(QuickSource::Kept)) {
             self.release(Slot::ThumbQuick(id));
@@ -918,7 +975,7 @@ impl Renderer {
     /// Views that render straight into the display profile's primaries (wide gamut); everything
     /// else is rendered for sRGB and converted ([`lcc_engine::display::present`]).
     fn renders_for_display(slot: Slot) -> bool {
-        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::Compare(_) | Slot::Second | Slot::Slide(_))
+        matches!(slot, Slot::Main | Slot::Before | Slot::Hover | Slot::NavHover | Slot::Compare(_) | Slot::Second | Slot::Show(_))
     }
 
     /// `job` as [`Self::request`] would run it for `slot` (its key included): views render for
@@ -1321,9 +1378,6 @@ impl Renderer {
 
     /// Request a render for `slot` (no-op if already current or pending at the same priority).
     pub fn request(&mut self, slot: Slot, job: RenderJob, priority: u32) {
-        if matches!(slot, Slot::Slide(_)) {
-            self.slides_live = true;
-        }
         let mut job = self.job_for(slot, job);
         if slot == Slot::Main && self.textures.get(&slot).is_none_or(|t| t.key != job.key) && self.take_kept_view(job.key, job.photo) {
             return;
@@ -1548,24 +1602,6 @@ impl Renderer {
         self.release(slot);
     }
 
-    /// Render a slideshow title screen into `slot` (once per screen key, like [`Self::request`]):
-    /// a slide with no photo, composed on a worker (on wasm: the job pool's inline runs, not the
-    /// offload, which only knows photo renders).
-    pub fn request_title(&mut self, slot: Slot, compose: Arc<lcc_engine::slide_title::TitleCompose>, priority: u32) {
-        if matches!(slot, Slot::Slide(_)) {
-            self.slides_live = true;
-        }
-        let key = compose.key();
-        if !self.request_needed(slot, key, priority) {
-            return;
-        }
-        self.pending.insert(slot, (key, priority));
-        let request_id = lcc_preview::next_tick();
-        self.requests.insert(slot, Requested { id: request_id, source: None });
-        let display = self.display.clone();
-        self.pool.submit(slot, key, priority, Box::new(move || Self::run_for(slot, || compose.result(request_id), &display, None)));
-    }
-
     /// Prepare a photo in the background (a [`Slot::Prefetch`] job runs once per key; a newer one
     /// replaces it while queued). Memory stays bounded by the engine's source caches.
     pub fn prefetch(&mut self, slot: Slot, job: RenderJob, priority: u32) {
@@ -1615,23 +1651,6 @@ impl Renderer {
         self.prefetched.get(&slot) == Some(&key)
     }
 
-    /// Drop the slideshow slides other than `keep`: their textures and their requests that have
-    /// not started (a slide that is no longer near is not worth rendering).
-    pub fn release_slides(&mut self, keep: &[lcc_engine::slideshow::Item]) {
-        if !self.slides_live {
-            return;
-        }
-        let gone = |s: &Slot| matches!(s, Slot::Slide(id) if !keep.contains(id));
-        self.textures.retain(|s, _| !gone(s));
-        let _ = self.pool.reprioritize(|s, p| if gone(s) { None } else { Some(p) });
-        self.queue.retain(|q| !gone(&q.slot));
-        // (a render already running finishes unclaimed: its result is dropped)
-        self.pending.retain(|s, _| !gone(s));
-        self.requests.retain(|s, _| !gone(s));
-        self.failed.retain(|s, _| !gone(s));
-        self.slides_live = !keep.is_empty();
-    }
-
     /// Is a request for `slot` queued or running?
     /// Drop every texture and cached stage (another library was opened: photo ids changed meaning).
     pub fn forget_all(&mut self) {
@@ -1675,11 +1694,11 @@ impl Renderer {
         let slot = Slot::Window(pane);
         self.request(slot, job, priority);
         if let Some(id) = self.requests.get(&slot).map(|r| r.id) {
-            if self.window_req.len() >= 32 {
-                // the oldest requests go: their results are superseded by now
+            if self.window_req.len() >= WINDOW_REQS_KEPT {
+                // the oldest requests go: their renders have long ended
                 let mut ids: Vec<u64> = self.window_req.keys().copied().collect();
                 ids.sort_unstable();
-                for old in ids.into_iter().take(16) {
+                for old in ids.into_iter().take(WINDOW_REQS_KEPT / 2) {
                     self.window_req.remove(&old);
                 }
             }
@@ -1693,22 +1712,54 @@ impl Renderer {
         Some((self.textures.get(&slot)?, *self.window_shown.get(&slot)?))
     }
 
-    /// Ask for tile `key`: `job` renders `window` of the frame, of which `tile` is kept. Nothing
-    /// happens when the tile is held or already asked for.
-    pub fn request_tile(
+    /// Where the window render `pane` is waiting for will sit (`None`: it waits for none).
+    pub fn pending_window(&self, pane: u8) -> Option<WindowGeom> {
+        let slot = Slot::Window(pane);
+        if !self.pending.contains_key(&slot) {
+            return None;
+        }
+        self.window_req.get(&self.requests.get(&slot)?.id).copied()
+    }
+
+    /// Ask for `tiles` (a rectangle of them, each with its pixels): `job` renders `window` of the
+    /// frame, which they are cut from. The render is asked for in the first tile's slot, which is
+    /// returned (`None`: no tiles).
+    pub fn request_tiles(
         &mut self,
-        key: crate::region::TileKey,
         job: RenderJob,
         window: lcc_engine::pipeline::PixelWindow,
-        tile: lcc_engine::pipeline::PixelWindow,
+        tiles: Vec<(crate::region::TileKey, lcc_engine::pipeline::PixelWindow)>,
         priority: u32,
-    ) {
-        if self.tiles.has_render(&key) {
-            return;
-        }
+    ) -> Option<Slot> {
+        let (key, _) = tiles.first()?;
         let slot = Slot::Tile { pane: key.pane, col: key.tile.col, row: key.tile.row };
-        self.tile_meta.insert(slot, (job.key, key, window, tile));
+        self.tile_meta.insert(slot, TileBatch { job: job.key, window, tiles });
         self.request(slot, job, priority);
+        Some(slot)
+    }
+
+    /// The slot of the tile render under way that holds tile `key`.
+    pub fn tile_slot(&self, key: &crate::region::TileKey) -> Option<Slot> {
+        self.tile_meta.iter().find(|(s, b)| self.pending.contains_key(s) && b.tiles.iter().any(|(k, _)| k == key)).map(|(s, _)| *s)
+    }
+
+    /// Cut `tiles` out of `img`, a render of `window`, and keep them.
+    fn keep_tiles(
+        &mut self,
+        ctx: &egui::Context,
+        img: &lcc_raster::Rgba8,
+        window: lcc_engine::pipeline::PixelWindow,
+        tiles: &[(crate::region::TileKey, lcc_engine::pipeline::PixelWindow)],
+        ms: f64,
+    ) {
+        for (key, rect) in tiles {
+            if self.tiles.has_render(key) {
+                continue;
+            }
+            let Some(part) = crate::region::crop_tile(img, window, *rect) else { continue };
+            let tex = self.tile_tex(ctx, *key, &part, ms);
+            self.tiles.insert(*key, tex, part.width.saturating_mul(part.height).saturating_mul(4), false);
+        }
     }
 
     /// Show `img` for tile `key` until its render arrives (a part of a 1:1 preview).
@@ -1990,11 +2041,10 @@ impl Renderer {
         if self.fill_jobs.is_empty() {
             self.fill_row = None;
         } else if self.fill_row.is_none() {
-            self.fill_row = Some(session.activity.start(
-                "fill",
-                "Filling spots",
-                lcc_engine::activity::Cancel::Drop("a summary row over renders, which write nothing"),
-            ));
+            // the row's cancel stops the fill being solved and leaves that spot out until it is edited
+            let flag = lcc_pipeline::spots::fill_cancel();
+            flag.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.fill_row = Some(session.activity.start("fill", "Filling spots", lcc_engine::activity::Cancel::Flag(flag)));
         }
     }
 
@@ -2191,21 +2241,27 @@ impl Renderer {
                 }
                 continue;
             }
-            if let Slot::Window(_) = slot {
-                match self.window_req.get(&r.request_id) {
+            if let Slot::Window(pane) = slot {
+                match self.window_req.get(&r.request_id).copied() {
                     Some(g) => {
-                        self.window_shown.insert(slot, *g);
+                        self.window_shown.insert(slot, g);
+                        if let Some((look, side)) = g.tiles.filter(|_| g.full_quality) {
+                            let tiles: Vec<_> = crate::region::accurate_part(g.full, g.window)
+                                .map(|a| crate::region::tiles_within(g.full, side, a))
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(tile, rect)| (crate::region::TileKey { photo: g.photo, pane, full: g.full, tile, look }, rect))
+                                .collect();
+                            self.keep_tiles(ctx, &rendered.image, g.window, &tiles, ms);
+                        }
                     }
                     None => continue,
                 }
             }
             if let Slot::Tile { .. } = slot {
-                if let Some(&(key, tile_key, window, tile)) = self.tile_meta.get(&slot)
-                    && key == r.key
-                    && let Some(img) = crate::region::crop_tile(&rendered.image, window, tile)
-                {
-                    let tex = self.tile_tex(ctx, tile_key, &img, ms);
-                    self.tiles.insert(tile_key, tex, img.width.saturating_mul(img.height).saturating_mul(4), false);
+                if let Some(b) = self.tile_meta.get(&slot).filter(|b| b.job == r.key) {
+                    let (window, tiles) = (b.window, b.tiles.clone());
+                    self.keep_tiles(ctx, &rendered.image, window, &tiles, ms);
                     changed = true;
                 }
                 continue;
@@ -2386,7 +2442,7 @@ impl Renderer {
         if let Some(b) = self.stage_budget_override {
             return b;
         }
-        lcc_engine::memory::budget() / STAGE_BUDGET_SHARE
+        lcc_engine::memory::limits().stage_cache
     }
 
     /// Clear stage caches, least useful first, until what they hold fits [`Self::stage_budget`],
@@ -2399,6 +2455,8 @@ impl Renderer {
                 lcc_engine::gpu::drop_stages(c);
             }
         }
+        // (the tiles' share follows the budget when a person sets another one)
+        self.tiles.set_budget(crate::region::tile_budget());
         let sizes: Vec<(Slot, usize)> = self.stages.iter().map(|(slot, c)| (*slot, c.bytes() + lcc_engine::gpu::stage_bytes(c))).collect();
         for slot in stage_trim_order(&sizes, self.stage_budget()) {
             if let Some(c) = self.stages.get(&slot) {
@@ -2407,10 +2465,10 @@ impl Renderer {
             }
         }
         // the device buffers on their own budget, from the card's memory (the open photo's views
-        // may hold up to `HARD_FACTOR` times what `stage_trim_order` is given: that is the share)
+        // may hold up to [`hard_factor`] times what `stage_trim_order` is given: that is the share)
         if let Some(gpu_budget) = self.stage_gpu_budget() {
             let sizes: Vec<(Slot, usize)> = self.stages.iter().map(|(slot, c)| (*slot, lcc_engine::gpu::stage_bytes(c))).collect();
-            for slot in stage_trim_order(&sizes, gpu_budget / HARD_FACTOR) {
+            for slot in stage_trim_order(&sizes, gpu_budget / hard_factor()) {
                 if let Some(c) = self.stages.get(&slot) {
                     lcc_engine::gpu::drop_stages(c);
                     self.stages_trimmed += 1;
@@ -2478,6 +2536,48 @@ impl Renderer {
         self.requests.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
         self.textures.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
         self.quick_tried.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
+    }
+
+    /// The system wants memory back (Android's `onTrimMemory`, [`LccApp::trim_memory`]): everything
+    /// that is made again when it is drawn goes. The zoomed views' tiles and windows, the camera JPEG
+    /// under them, the stand-ins made ahead, the Before / Compare / Secondary Display renders and every
+    /// stage cache (the float planes a slider drag re-uses: the next render makes them again). The
+    /// pinch-zoom of a big photo is where the memory goes, and these are what it holds. `hidden` (the
+    /// app went to the background): the grid's thumbnail textures go down to [`HIDDEN_THUMBS`].
+    pub fn trim_memory(&mut self, hidden: bool) {
+        self.tiles.clear();
+        self.tile_meta.clear();
+        let slots: Vec<Slot> = self
+            .textures
+            .keys()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    Slot::Window(_)
+                        | Slot::QuickFull
+                        | Slot::QuickAhead(_)
+                        | Slot::Hover
+                        | Slot::NavHover
+                        | Slot::Before
+                        | Slot::Compare(_)
+                        | Slot::Second
+                        | Slot::Show(_)
+                        | Slot::Variant(_)
+                        | Slot::Import(_)
+                        | Slot::Duplicates(_)
+                )
+            })
+            .collect();
+        for slot in slots {
+            self.forget(slot);
+        }
+        for cache in self.stages.values() {
+            cache.clear();
+        }
+        if hidden {
+            self.evict_thumbs(&std::collections::HashSet::new(), HIDDEN_THUMBS);
+        }
     }
 
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
@@ -2632,6 +2732,7 @@ mod thumbnail_tests {
     fn queued_quick_thumbnail(id: PhotoId) -> (Arc<Photo>, QuickJob) {
         let mut session = Session::new();
         session.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
+        let loader = session.media.preview_loader.clone().unwrap();
         let mut raw = (*photo()).clone();
         raw.id = id;
         raw.kind = lcc_catalog::MediaKind::Raw;
@@ -2639,7 +2740,24 @@ mod thumbnail_tests {
         session.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         let p = session.catalog.photo(id).unwrap().clone();
         let job = session.thumb_job(id, 384).unwrap();
-        (p, session.quick_thumb_job(&job).unwrap())
+        // (no view of a photo shows its camera JPEG first any more; the import dialog's cells still do, as a quick job
+        // like this one, so the queue's handling of such a stand-in is checked with one built by hand)
+        let quick = QuickJob {
+            request_id: 0,
+            photo: id,
+            key: job.key,
+            cached: Vec::new(),
+            embedded: Some(("a.cr3".into(), loader, 384)),
+            embedded_cache: None,
+            embedded_on_disk: false,
+            small: Some(Box::new(job)),
+            latest: Vec::new(),
+            fit: None,
+            draft: None,
+            want: None,
+            kept: None,
+        };
+        (p, quick)
     }
 
     #[test]
@@ -2928,6 +3046,13 @@ mod thumbnail_tests {
     fn take_job(work: &std::rc::Rc<std::cell::RefCell<Work>>) -> (Slot, RenderJob) {
         work.borrow_mut().jobs.pop().unwrap()
     }
+    /// Photo `id`'s thumbnail (at `edge`) as an earlier render left it in the cache: a stand-in that is the photo's own
+    /// render, shown at once and final (the app has no other kind of first picture for a raw).
+    fn cache_thumb(session: &mut Session, id: PhotoId, edge: usize, rgba: [u8; 4]) {
+        let job = session.thumb_job(id, edge).unwrap();
+        let (cache, key) = job.cache.clone().unwrap();
+        cache.put(key, Arc::new(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![rgba; 16] }));
+    }
 
     /// The loupe's stand-ins made ahead are taken over at the step (no job, the texture
     /// at once), a photo still wanted keeps its slot as the photos shift, and a step to a photo whose
@@ -2944,6 +3069,8 @@ mod thumbnail_tests {
         let raw = |id: u64| {
             let mut p = Photo::new(PhotoId(id), Source::File { path: format!("r{id}.cr3") }, &format!("r{id}.cr3"), "CR3", 6000, 4000, "2026-01-01");
             p.kind = lcc_catalog::MediaKind::Raw;
+            // (browsed: only a photo not imported stands in with its camera JPEG)
+            p.local = true;
             p.develop = Arc::new(p.camera_defaults());
             p
         };
@@ -3209,15 +3336,16 @@ mod thumbnail_tests {
         std::fs::remove_file(replacement).unwrap();
     }
 
-    /// An edited raw: a fast draft of its edit from the camera JPEG (never the camera JPEG itself,
-    /// unedited) is the cell's first picture, ahead of every render, and the real thumbnail behind
-    /// it is background work that waits while another cell on screen still lacks its first picture.
+    /// An edited raw never rendered: the render of its edit is the cell's first picture (never the camera JPEG, which
+    /// is unedited, nor a draft developed from it that the render would then change), asked for once at the priority of
+    /// a cell on screen, and it is the work the on-screen cell waits for.
     #[test]
-    fn an_edited_raw_shows_a_draft_of_its_edit_first_and_the_render_waits_behind_the_stand_ins() {
+    fn an_edited_raw_never_rendered_has_its_render_as_the_first_picture() {
         let mut s = Session::new();
         s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
+        raw.local = true;
         let mut d = raw.camera_defaults();
         d.light.exposure = 0.3;
         raw.develop = Arc::new(d);
@@ -3226,39 +3354,32 @@ mod thumbnail_tests {
         let id = PhotoId(1);
         assert!(!app.session.embedded_thumb_is_final(app.session.catalog.photo(id).unwrap()));
         crate::panels::grid::request_thumb(&mut app, id, 384, 10);
-        assert_eq!(app.renderer.pending[&Slot::ThumbQuick(id)].1, crate::panels::grid::STAND_IN_ON_SCREEN, "the stand-in comes before renders");
-        assert!(work.borrow().jobs.is_empty(), "no raw render before the stand-in");
+        assert!(!app.renderer.is_pending(Slot::ThumbQuick(id)), "no stand-in from the camera JPEG");
+        assert!(app.renderer.is_pending(Slot::Thumb(id)), "the render is the first picture");
         // the cell on screen has no picture yet: background work waits for it
         crate::panels::grid::note_cell(&mut app, id);
         assert!(app.pictures_busy(app.renderer.frame()));
-        assert!(lcc_engine::prep::pictures_busy());
-        assert_eq!(app.renderer.pool.run_inline(1), 1);
-        app.renderer.poll(&ctx, &mut app.session);
-        assert_eq!(app.renderer.thumb(id).and_then(|t| t.quick), Some(QuickSource::Draft), "the draft of the edit is on screen");
-        // another cell still waits for its picture in this frame: the real render is held back
-        app.pictures_missing(app.renderer.frame());
-        crate::panels::grid::request_thumb(&mut app, id, 384, 10);
-        assert!(work.borrow().jobs.is_empty(), "the real thumbnail waits while a cell lacks its first picture");
-        // a couple of frames later every cell has one: the real render follows, at background priority
-        app.renderer.poll(&ctx, &mut app.session);
-        app.renderer.poll(&ctx, &mut app.session);
-        assert!(!app.pictures_busy(app.renderer.frame()));
-        crate::panels::grid::request_thumb(&mut app, id, 384, 10);
-        let (slot, _) = take_job(&work);
-        assert_eq!(slot, Slot::Thumb(id), "the edit is rendered behind the stand-in");
-        assert_eq!(app.renderer.thumb(id).and_then(|t| t.quick), Some(QuickSource::Draft), "the stand-in stays until then");
+        let (slot, job) = take_job(&work);
+        assert_eq!(slot, Slot::Thumb(id));
+        assert_eq!(job.settings.light.exposure, 0.3, "a render of the edit");
+        finish(&mut app, &work, &ctx, slot, job.run());
+        assert!(app.renderer.thumb(id).is_some_and(|t| t.quick.is_none()), "its picture is the render, not a stand-in");
     }
 
     #[test]
     fn grid_queued_standin_changes_priority_without_restarting() {
-        let mut s = Session::new();
-        s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
+        // a raw whose thumbnail an earlier render left in the cache: that render is the cell's stand-in (final: it is the
+        // photo's own picture)
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
-        raw.develop = Arc::new(raw.camera_defaults());
-        let (mut app, work, ctx) = fixture_with(s, raw);
+        raw.local = true;
+        let mut d = raw.camera_defaults();
+        d.light.exposure = 0.3;
+        raw.develop = Arc::new(d);
+        let (mut app, work, ctx) = fixture_with(Session::new(), raw);
         app.renderer.pool = JobPool::new(0); // deterministic: no quick job starts until run_inline
         let id = PhotoId(1);
+        cache_thumb(&mut app.session, id, 384, [200, 100, 50, 255]);
         let slot = Slot::ThumbQuick(id);
 
         crate::panels::grid::request_thumb(&mut app, id, 384, 5);
@@ -3281,15 +3402,16 @@ mod thumbnail_tests {
         assert_eq!(app.renderer.requests[&slot].id, request_id);
         assert_eq!(app.renderer.pool.queued(), 0);
         app.renderer.poll(&ctx, &mut app.session);
-        assert_eq!(app.renderer.textures[&slot].quick, Some(QuickSource::Embedded));
+        // the cached render is the photo's own picture: installed as its thumbnail, not as a stand-in
+        assert_eq!(app.renderer.textures[&Slot::Thumb(id)].quick, Some(QuickSource::Cached));
 
         crate::panels::grid::request_thumb(&mut app, id, 384, 10);
         crate::panels::grid::request_thumb(&mut app, id, 384, 5);
         assert_eq!(app.renderer.thumb_jobs_built, built);
         assert_eq!(app.renderer.pool.queued(), 0);
         assert!(!app.renderer.is_pending(Slot::Thumb(id)));
-        assert!(!app.renderer.textures.contains_key(&Slot::Thumb(id)));
-        assert!(work.borrow().jobs.is_empty(), "the final embedded thumbnail needs no real render");
+        assert!(!app.renderer.textures.contains_key(&slot));
+        assert!(work.borrow().jobs.is_empty(), "the cached thumbnail needs no real render");
     }
 
     #[test]
@@ -3427,49 +3549,35 @@ mod thumbnail_tests {
     }
 
     #[test]
-    fn raw_quick_path_frames_build_no_jobs() {
-        // an unedited raw: the grid shows its embedded preview (held here until released) and stops
-        // there — the camera JPEG at 4 416 × 2 944 already covers a 512 px thumbnail, so decoding the
-        // whole raw behind it only costs the file read (45 s a photo on a 1.2 MB/s share)
-        let gate = Arc::new(std::sync::Mutex::new(()));
-        let held = gate.lock().unwrap();
+    fn raw_thumbnail_frames_build_no_extra_jobs() {
+        // a raw as shot, browsed or imported: its thumbnail is rendered, never its camera JPEG (which the render would
+        // then replace with another colour, tone and framing). The grid asking every frame neither rebuilds the job nor
+        // starts a stand-in, and the camera JPEG is never read
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut s = Session::new();
-        let g = gate.clone();
+        let r = reads.clone();
         s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
-            drop(g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
         }));
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
+        raw.local = true;
         raw.develop = Arc::new(raw.camera_defaults());
-        let (mut app, _, ctx) = fixture_with(s, raw);
+        let (mut app, _, _ctx) = fixture_with(s, raw);
         app.renderer.set_offload(Box::new(Blocked));
-        let quick = Slot::ThumbQuick(PhotoId(1));
-        // the stand-in is running
         for _ in 0..180 {
             request(&mut app);
         }
-        assert!(app.renderer.is_pending(quick));
         assert_eq!(app.renderer.thumb_jobs_built, 1);
-        drop(held);
-        let t0 = std::time::Instant::now();
-        while !app.renderer.textures.contains_key(&quick) {
-            assert!(t0.elapsed() < std::time::Duration::from_secs(60), "the embedded preview never arrived");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            app.renderer.poll(&ctx, &mut app.session);
-        }
-        // the embedded preview is the thumbnail: no real render is queued behind it, and the grid
-        // asking every frame neither rebuilds the job nor re-requests the preview
-        for _ in 0..180 {
-            request(&mut app);
-        }
-        assert_eq!(app.renderer.thumb_jobs_built, 1, "an unedited raw's embedded preview is the thumbnail");
-        assert!(app.renderer.queue.is_empty(), "nothing is decoded behind it");
-        assert!(!app.renderer.is_pending(Slot::Thumb(PhotoId(1))));
+        assert!(!app.renderer.is_pending(Slot::ThumbQuick(PhotoId(1))), "no stand-in from the camera JPEG");
+        assert!(app.renderer.is_pending(Slot::Thumb(PhotoId(1))) || !app.renderer.queue.is_empty(), "the thumbnail is rendered");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0, "the camera JPEG is never read for the cell");
 
-        // an edit takes the embedded preview out of the picture: the real thumbnail is rendered then
+        // an edit renders its thumbnail the same way
         let mut edited = (*photo()).clone();
         edited.kind = lcc_catalog::MediaKind::Raw;
+        edited.local = true;
         edited.develop = Arc::new({
             let mut d = edited.camera_defaults();
             d.light.exposure = 0.5;
@@ -3597,12 +3705,14 @@ mod thumbnail_tests {
         app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "hdr".into(), edited: None }).unwrap();
         app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("simulated decode failure".into())));
         let c = WindowCtx {
+            spot_base: None,
             id: PhotoId(1),
             frame_edge: Some(8),
             aspect: 1.0,
             texture_side: 4096,
             crop_tool: false,
             interacting: false,
+            still: false,
             look: 0,
             holding: false,
             overlay: lcc_pipeline::Overlay::None,
@@ -3999,6 +4109,29 @@ mod thumbnail_tests {
         assert_eq!(r.thumb_failure(id), Some("decode failed"));
     }
 
+    /// A smart preview (or original) that arrives through peer sync lifts the failure its photo's cell remembered, once
+    /// per arrival: a file that stays unreadable is not decoded again and again.
+    #[test]
+    fn a_thumbnail_failure_is_lifted_once_per_arrival_of_a_synced_file() {
+        let id = PhotoId(9);
+        let mut r = Renderer::default();
+        let fail = |r: &mut Renderer| {
+            r.failed.insert(Slot::Thumb(id), (4, "no such file".into(), 0, id));
+            r.thumb_failures.insert((id, false), (4, "no such file".into()));
+        };
+        fail(&mut r);
+        r.retry_arrived(id, 0);
+        assert!(r.thumb_failure(id).is_some(), "nothing arrived: the failure stands");
+        r.retry_arrived(id, 1);
+        assert_eq!(r.thumb_failure(id), None, "the file arrived: the cell asks again");
+        assert!(!r.thumb_failures.contains_key(&(id, false)));
+        fail(&mut r);
+        r.retry_arrived(id, 1);
+        assert!(r.thumb_failure(id).is_some(), "the same arrival: a file that fails again is not retried again");
+        r.retry_arrived(id, 2);
+        assert_eq!(r.thumb_failure(id), None, "another arrival: once more");
+    }
+
     #[test]
     fn thumb_failure_waits_for_a_new_quick_request_but_not_for_a_retry_of_the_failed_one() {
         let id = PhotoId(6);
@@ -4181,15 +4314,18 @@ mod thumbnail_tests {
     }
 
     #[test]
-    fn undo_to_embedded_thumb_rejects_late_full_render() {
-        let mut s = Session::new();
-        s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
+    fn undo_to_a_cached_thumb_rejects_late_full_render() {
+        // settings A: a raw whose thumbnail an earlier render left in the cache (final: no render behind it)
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
-        raw.develop = Arc::new(raw.camera_defaults());
-        let (mut app, work, ctx) = fixture_with(s, raw);
+        raw.local = true;
+        let mut d = raw.camera_defaults();
+        d.light.exposure = 0.3;
+        raw.develop = Arc::new(d);
+        let (mut app, work, ctx) = fixture_with(Session::new(), raw);
         app.renderer.pool = JobPool::new(0);
         let id = PhotoId(1);
+        cache_thumb(&mut app.session, id, 384, [200, 100, 50, 255]);
         let quick_slot = Slot::ThumbQuick(id);
         let full_slot = Slot::Thumb(id);
         let settings_a = app.session.catalog.photo(id).unwrap().develop.clone();
@@ -4199,17 +4335,16 @@ mod thumbnail_tests {
         app.renderer.poll(&ctx, &mut app.session);
         let (key_a, pixels_a) = {
             let shown = app.renderer.thumb(id).unwrap();
-            assert_eq!(shown.quick, Some(QuickSource::Embedded));
+            assert_eq!(shown.quick, Some(QuickSource::Cached));
             (shown.key, shown.pixels.as_ref().unwrap().pixels.clone())
         };
-        assert!(app.renderer.textures.contains_key(&quick_slot));
-        assert!(!app.renderer.textures.contains_key(&full_slot));
+        assert!(app.renderer.textures.contains_key(&full_slot), "the cached render is the photo's thumbnail");
+        assert!(!app.renderer.textures.contains_key(&quick_slot));
         assert!(work.borrow().jobs.is_empty());
 
         let mut settings_b = (*settings_a).clone();
         settings_b.light.exposure += 0.5;
         app.session.commit("Exposure", Op::SetDevelop { id, settings: Arc::new(settings_b), label: "Exposure".into(), edited: None }).unwrap();
-        assert!(!app.session.embedded_thumb_is_final(app.session.catalog.photo(id).unwrap()));
         crate::panels::grid::request_thumb(&mut app, id, 384, 10);
         // Manual owns dispatched jobs: hold B until the real Undo command restores A.
         let (slot, held_b) = take_job(&work);
@@ -4220,15 +4355,23 @@ mod thumbnail_tests {
 
         app.run("edit.undo", serde_json::json!({})).unwrap();
         assert_eq!(app.session.catalog.photo(id).unwrap().develop.as_ref(), settings_a.as_ref());
-        assert!(app.session.embedded_thumb_is_final(app.session.catalog.photo(id).unwrap()));
         crate::panels::grid::request_thumb(&mut app, id, 384, 10);
         {
             let restored = app.renderer.thumb(id).unwrap();
             assert_eq!(restored.key, key_a);
             assert_eq!(restored.pixels.as_ref().unwrap().pixels, pixels_a);
-            assert_eq!(restored.quick, Some(QuickSource::Embedded));
+            assert_eq!(restored.quick, Some(QuickSource::Cached));
         }
-        assert!(work.borrow().jobs.is_empty(), "restoring embedded-final A needs no full render");
+        // as for any undo over a pending edit, A may be asked for again to supersede B: that job is answered by the
+        // cache (the stored picture comes back, nothing is rendered)
+        let again = std::mem::take(&mut work.borrow_mut().jobs);
+        assert!(again.len() <= 1, "one request for A at most");
+        for (s, job) in again {
+            assert_eq!((s, job.key), (full_slot, key_a));
+            let result = job.run();
+            assert_eq!(color_image(&result.rendered.as_ref().unwrap().image).pixels, pixels_a, "the cached picture, not a new render");
+            finish(&mut app, &work, &ctx, s, result);
+        }
         assert_eq!(app.renderer.pool.queued(), 0);
 
         let result_b = held_b.run();
@@ -4238,12 +4381,10 @@ mod thumbnail_tests {
         finish(&mut app, &work, &ctx, slot, result_b);
 
         let shown = app.renderer.thumb(id).unwrap();
-        assert_eq!(shown.key, key_a, "late edited Thumb(B) must not replace restored embedded ThumbQuick(A)");
+        assert_eq!(shown.key, key_a, "late edited Thumb(B) must not replace the restored cached thumbnail of A");
         assert_eq!(shown.pixels.as_ref().unwrap().pixels, pixels_a);
-        assert_eq!(shown.quick, Some(QuickSource::Embedded));
-        let quick = app.renderer.textures.get(&quick_slot).expect("the correct embedded thumbnail must remain installed");
+        let quick = app.renderer.textures.get(&full_slot).expect("the correct cached thumbnail must remain installed");
         assert_eq!(quick.key, key_a);
-        assert_eq!(quick.quick, Some(QuickSource::Embedded));
         assert_eq!(quick.pixels.as_ref().unwrap().pixels, pixels_a);
         assert!(!app.renderer.is_pending(full_slot));
     }
@@ -4329,7 +4470,7 @@ mod stage_budget_tests {
         assert!(main > 0 && gpu(&renderer, Slot::Hover) > 0 && gpu(&renderer, Slot::Second) > 0);
         renderer.stage_budget_override = Some(usize::MAX / 8);
         // room on the card for the loupe's device stages alone
-        renderer.stage_gpu_budget_override = Some(main * HARD_FACTOR);
+        renderer.stage_gpu_budget_override = Some(main * hard_factor());
         renderer.trim_stages();
         assert_eq!(gpu(&renderer, Slot::Main), main, "the loupe's device stages stay");
         assert_eq!((gpu(&renderer, Slot::Hover), gpu(&renderer, Slot::Second)), (0, 0), "the idle views' go");
@@ -4347,7 +4488,7 @@ mod stage_budget_tests {
             [(Slot::Main, 300 * MB), (Slot::Hover, 100 * MB), (Slot::Second, 80 * MB), (Slot::Compare(0), 60 * MB), (Slot::Compare(1), 60 * MB)];
         // 600 held, 500 allowed: the hover render's 100 is enough
         assert_eq!(stage_trim_order(&sizes, 500 * MB), vec![Slot::Hover]);
-        // 400 allowed: the compare tiles' too (380 left), then, at 350, the second window's
+        // 400 allowed: the compare tiles' too (380 left), then, at 350, the Secondary Display's
         assert_eq!(stage_trim_order(&sizes, 400 * MB), vec![Slot::Hover, Slot::Compare(0), Slot::Compare(1)]);
         assert_eq!(stage_trim_order(&sizes, 350 * MB), vec![Slot::Hover, Slot::Compare(0), Slot::Compare(1), Slot::Second]);
     }
@@ -4355,13 +4496,13 @@ mod stage_budget_tests {
     // Given the open photo's views over the budget, they are not trimmed: they are what a slider
     // drag reuses on every tick, and clearing them every frame costs far more than the memory
     // (issue #323 review: 3.6x slower drags on a 2800 px canvas). They are counted and reported,
-    // and only a runaway (more than HARD_FACTOR times the budget) cuts the window and before
+    // and only a runaway (more than hard_factor() times the budget) cuts the window and before
     // caches, never the whole-frame view's.
     #[test]
     fn the_open_photos_views_are_trimmed_only_in_a_runaway_and_never_the_whole_frame() {
         let views = [(Slot::Main, 400 * MB), (Slot::Window(PANE_AFTER), 500 * MB), (Slot::Window(PANE_BEFORE), 500 * MB), (Slot::Before, 100 * MB)];
         assert_eq!(stage_trim_order(&views, 400 * MB), vec![], "1.5 GB against a 400 MB budget is a busy Before/After, not a runaway");
-        // against a 100 MB budget (HARD_FACTOR 4 = 400 MB) it is: the before side goes first, then the window
+        // against a 100 MB budget (a hard factor of 4 = 400 MB) it is: the before side goes first, then the window
         assert_eq!(stage_trim_order(&views, 100 * MB), vec![Slot::Window(PANE_BEFORE), Slot::Before, Slot::Window(PANE_AFTER)]);
         let mut with_idle = views.to_vec();
         with_idle.push((Slot::Hover, 50 * MB));
@@ -4534,6 +4675,7 @@ mod extended_linear_tests {
                 max_edge: 100,
                 loader: None,
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: Default::default(),
                 reduced: None,
@@ -4568,7 +4710,6 @@ mod extended_linear_tests {
             view_cache: None,
             stages: None,
             display: None,
-            slide: None,
             preview_cut: None,
         };
 

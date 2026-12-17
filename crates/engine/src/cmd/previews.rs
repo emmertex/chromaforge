@@ -1,7 +1,5 @@
-//! Build previews ahead of time: each photo's grid thumbnail and its loupe view (standard size,
-//! or 1:1), rendered into the memory + disk preview cache so browsing and the loupe are instant.
-//! Runs on a background thread (the app keeps working; progress / cancel by command, and a row in
-//! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
+//! Pre-build grid thumbnails and loupe previews (standard or 1:1) into memory + disk cache.
+//! Runs on a background thread (with activity stack progress/cancel, #345) or inline with `wait`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,11 +11,9 @@ use crate::activity::{Cancel, TaskGuard};
 use crate::media::{RenderJob, THUMB_SIZES};
 use crate::{Result, Session};
 
-/// The long edge of a standard-sized preview.
 pub const STANDARD_EDGE: usize = 2048;
 
-/// When 1:1 previews are discarded on their own (the catalog setting "Automatically discard 1:1
-/// previews"): this long after they were built or last shown.
+/// Auto-discard age for 1:1 previews after build or last view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DiscardAfter {
@@ -48,7 +44,7 @@ impl DiscardAfter {
         }
     }
 
-    /// The age past which a 1:1 preview goes (`None`: never).
+    /// `None` = never.
     pub fn max_age(self) -> Option<std::time::Duration> {
         let day = 24 * 3600;
         match self {
@@ -60,11 +56,9 @@ impl DiscardAfter {
     }
 }
 
-/// Which previews an import builds once its photos are in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ImportPreviews {
-    /// Thumbnails only, as the grid asks for them.
     #[default]
     Minimal,
     Standard,
@@ -90,8 +84,8 @@ impl ImportPreviews {
     }
 }
 
-/// The preview store's settings, per library (saved in its `prefs.json`).
-// TODO(P1.5): move into the catalog's own settings once its storage rework lands.
+/// Per-library preview settings (`prefs.json`).
+// TODO(P1.5): move into catalog settings after storage rework.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PreviewPrefs {
@@ -115,38 +109,31 @@ impl PreviewPrefs {
     }
 }
 
-/// A preview build in progress.
 #[derive(Debug, Default)]
 pub struct PreviewBuild {
     pub total: usize,
     pub done: AtomicUsize,
     pub failed: AtomicUsize,
-    /// Shared with the build's row in the activity stack (its ✕ sets it).
+    /// Shared with activity stack row.
     pub cancel: Arc<AtomicBool>,
     pub finished: AtomicBool,
     /// Damaged smart previews rebuilt (Build Smart Previews only).
     pub repaired: AtomicUsize,
-    /// What is built ("" = previews; "smart previews" — Build Smart Previews runs the same way).
+    /// `""` = previews; `"smart previews"` = Build Smart Previews.
     pub what: &'static str,
-    /// Why the whole build failed (e.g. the smart previews folder isn't there).
     pub error: std::sync::Mutex<Option<String>>,
-    /// Photos whose previews were there already (from an earlier build, the loupe or the photos
-    /// prepared ahead): counted as done, not rendered again.
+    /// Already cached; counted as done without re-rendering.
     pub skipped: AtomicUsize,
-    /// Photos left alone because another build was rendering them at that moment.
+    /// Skipped because another build is rendering them.
     pub shared: AtomicUsize,
-    /// Started by the background preparation ([`crate::prep`]): it yields to the photo on screen
-    /// and to the user's own work, and a build the user (or an import) asks for replaces it.
+    /// Background prep (`crate::prep`): yields to active/user work; replaced by explicit/import builds.
     pub background: bool,
-    /// The photos in build order (ids), and where the user is among them: the next photo built
-    /// is the nearest one not built yet from there, in the direction of travel
-    /// ([`PreviewBuild::focus_on`]).
+    /// Build order (photo ids); next photo is nearest unbuilt from `focus` in `backward` direction.
     pub order: Vec<u64>,
     pub focus: AtomicUsize,
     pub backward: AtomicBool,
-    /// Each photo of `order`'s render jobs, made as the build needs them ([`feed`]).
     pub(crate) queue: Queue,
-    /// The view edge the jobs are made for (`None` = 1:1).
+    /// Target edge (`None` = 1:1).
     pub(crate) edge: Option<usize>,
 }
 
@@ -387,7 +374,7 @@ impl Drop for Building {
 /// The build's row in the activity stack (`what` as in [`PreviewBuild::what`]).
 fn task_for(s: &Session, state: &PreviewBuild) -> TaskGuard {
     let (kind, label) = match state.what {
-        "" if state.background => ("previews", "Preparing photos in the background"),
+        "" if state.background => ("previews", "Building previews in the background"),
         "" => ("previews", "Building previews"),
         "smart previews" => ("smartPreviews", "Building smart previews"),
         _ => ("smartPreviews", "Discarding smart previews"),
@@ -959,11 +946,23 @@ type SmartJob = (lcc_catalog::PhotoId, std::path::PathBuf, Option<crate::media::
 /// declares, which a look version bump can change too (#2654). And so does a raw developed through a camera
 /// profile without a tone curve of its own: it keeps the tone fitted with the photo's own colour.
 #[cfg(not(target_arch = "wasm32"))]
-fn preview_fitted_look(photo: &lcc_catalog::Photo) -> bool {
+pub(crate) fn preview_fitted_look(photo: &lcc_catalog::Photo) -> bool {
     photo.fitted_look()
         || (photo.develops_raw() && photo.format.eq_ignore_ascii_case("DNG"))
         || (photo.kind == lcc_catalog::MediaKind::Raw && photo.preview_only.is_some())
         || crate::camera_profiles::photo_profile(photo).is_some_and(|d| crate::camera_preview::keeps_photo_tone(&d))
+}
+
+/// Whether the proxy at `path` is out of date for its photo, read from `source`: [`crate::smart::is_stale_for`], or a
+/// linear DNG's from before those rendered as they do now (its original's header is read only for a proxy that old).
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_is_stale(path: &std::path::Path, source: Option<&crate::media::SourceRef>, look: bool) -> bool {
+    let original = match source {
+        Some(crate::media::SourceRef::File { path, .. }) if path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("dng")) => Some(path),
+        _ => None,
+    };
+    crate::smart::is_stale_for(path, look)
+        || original.is_some_and(|original| crate::smart::precedes_linear_dngs(path) && crate::linear_dng::matches(original))
 }
 
 /// Held while one proxy is checked and (re)written, so Build Smart Previews and the opening look
@@ -998,7 +997,7 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
     use crate::media::SourceRef;
     match source {
         SourceRef::File { path, max_edge, loader, denoise, options, .. } => {
-            Some(SourceRef::File { path, max_edge, loader, fallback: None, denoise, options, reduced: None })
+            Some(SourceRef::File { path, max_edge, loader, fallback: None, fallback_fit: false, denoise, options, reduced: None })
         }
         SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy && !d.reduced => Some(SourceRef::Loaded(d)),
         _ => None,
@@ -1043,7 +1042,7 @@ fn smart_run(
             // fit (see `smart::ENCODE_VERSION` and `camera_preview::LOOK_VERSION`) when its
             // original can be read
             let damaged = path.exists();
-            let stale = damaged && crate::smart::is_stale_for(&path, look);
+            let stale = damaged && smart_is_stale(&path, source.as_ref(), look);
             if damaged && !stale && crate::smart::is_valid(&path) {
                 n.built += 1;
             } else {
@@ -1192,7 +1191,7 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
     let stale: Vec<SmartJob> = jobs
         .into_iter()
         .map(|(id, path, source, look)| (id, crate::smart::existing_file_path(dir, path), source, look))
-        .filter(|(_, path, _, look)| crate::smart::is_stale_for(path, *look))
+        .filter(|(_, path, source, look)| smart_is_stale(path, source.as_ref(), *look))
         .collect();
     if !stale.is_empty() {
         // `custom`: the folder is there already, and must not be recreated if it went away since
@@ -1279,10 +1278,19 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
 #[derive(Default)]
 pub struct SmartScan {
     listing: Option<std::thread::JoinHandle<std::collections::HashSet<String>>>,
+    /// When the listing running now started.
+    listing_since: Option<web_time::Instant>,
+    /// The listing's row in the activity stack, once it has taken longer than [`SMART_SCAN_ROW_AFTER`].
+    row: Option<TaskGuard>,
     /// Another listing was asked for while one ran: that one's answer is out of date (another folder, or built since).
     again: bool,
     pub(crate) after: Option<Arc<PreviewBuild>>,
 }
+
+/// How long the smart previews folder's listing goes on before it shows in the activity stack: a folder of hundreds of
+/// thousands of previews on an external disk is minutes of disk activity, which issue #2245 saw with nothing on screen
+/// to say why; a quick one never flickers a row.
+const SMART_SCAN_ROW_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Session {
     /// Tell the catalog which photos have a smart preview file now, listing the folder here (a command's own answer
@@ -1291,6 +1299,7 @@ impl Session {
     pub fn scan_smart_previews(&mut self) {
         // a listing still running answers an older question
         self.smart_scan.listing = None;
+        self.smart_scan.row = None;
         self.smart_scan.again = false;
         let names = self.media.smart_dir.as_deref().map(crate::smart::names).unwrap_or_default();
         self.apply_smart_names(&names);
@@ -1315,7 +1324,10 @@ impl Session {
                 return;
             }
             match std::thread::Builder::new().name("lc-smart-scan".into()).spawn(move || crate::smart::names(&dir)) {
-                Ok(h) => self.smart_scan.listing = Some(h),
+                Ok(h) => {
+                    self.smart_scan.listing = Some(h);
+                    self.smart_scan.listing_since = Some(web_time::Instant::now());
+                }
                 Err(e) => {
                     log::warn!("smart preview listing could not start: {e}");
                     self.scan_smart_previews();
@@ -1327,9 +1339,18 @@ impl Session {
     /// Apply a finished listing, and start the next one when the background build that asked for it has ended
     /// (cheap; every frame, from [`Session::finishing_tick`]).
     pub fn poll_smart_scan(&mut self) {
+        let running = self.smart_scan.listing.as_ref().is_some_and(|h| !h.is_finished());
+        if running && self.smart_scan.row.is_none() && self.smart_scan.listing_since.is_some_and(|t| t.elapsed() >= SMART_SCAN_ROW_AFTER) {
+            self.smart_scan.row = Some(self.activity.start(
+                "smartPreviews",
+                "Listing smart previews",
+                crate::activity::Cancel::Drop("only lists the smart previews folder, which is listed again when needed"),
+            ));
+        }
         if self.smart_scan.listing.as_ref().is_some_and(|h| h.is_finished())
             && let Some(h) = self.smart_scan.listing.take()
         {
+            self.smart_scan.row = None;
             match h.join() {
                 Ok(_) if std::mem::take(&mut self.smart_scan.again) => self.start_smart_scan(),
                 Ok(names) => self.apply_smart_names(&names),
@@ -1531,6 +1552,7 @@ mod tests {
             max_edge: 512,
             loader: None,
             fallback: None,
+            fallback_fit: false,
             denoise: None,
             options: Default::default(),
             reduced: None,

@@ -1,11 +1,5 @@
-//! The built-in denoiser: what AI Denoise runs when no model has been installed, so it works out of the box.
-//!
-//! It is a [`TileRunner`] with the same contract as a model (four Bayer planes in, camera RGB at twice the plane
-//! size out), written from scratch and needing no file: the noise level of the photo is measured from the photo itself
-//! (Poisson-Gaussian: variance = a · signal + b; [`estimate_noise`], with a tile's own measure as the fallback), the
-//! four planes are cleaned together by block-matching collaborative filtering on variance-stabilised data
-//! ([`crate::bm3d`]; the non-local-means filter of [`crate::nlm`] is the fallback), which cleans harder as the noise
-//! grows, and the cleaned mosaic is demosaiced with edge-directed green and colour-difference red and blue.
+//! Built-in fallback [`TileRunner`] (4 Bayer planes -> 2x camera RGB): Poisson-Gaussian noise estimation,
+//! Anscombe + Hadamard + CBM3D ([`crate::bm3d`], NLM fallback [`crate::nlm`]), edge-directed demosaic.
 
 use crate::bayer::reflect;
 use crate::licence::{Commercial, Licence};
@@ -184,47 +178,64 @@ impl Default for NoiseProbe {
 
 /// [`estimate_noise`] with its settings given.
 pub fn estimate_noise_with(mosaic: &[f32], width: usize, height: usize, probe: &NoiseProbe) -> (f32, f32) {
-    let (pw, ph) = (width / 2, height / 2);
-    let b = probe.block.clamp(6, 64);
-    if pw < b + 2 || ph < b + 2 || width.checked_mul(height) != Some(mosaic.len()) {
+    if width.checked_mul(height) != Some(mosaic.len()) {
         return (0.0, MIN_VARIANCE);
     }
-    let mut blocks: Vec<(f32, f32)> = Vec::new();
-    let mut plane = vec![0f32; pw * ph];
-    for c in 0..4 {
-        let (dx, dy) = (c % 2, c / 2);
-        for (y, row) in plane.chunks_exact_mut(pw).enumerate() {
-            for (x, v) in row.iter_mut().enumerate() {
-                *v = mosaic.get((2 * y + dy) * width + 2 * x + dx).copied().unwrap_or(0.0);
-            }
-        }
-        let at = |x: usize, y: usize| plane.get(y * pw + x).copied().unwrap_or(0.0);
-        let mut by = 1;
-        while by + b < ph {
-            let mut bx = 1;
-            while bx + b < pw {
-                let (mut sum, mut sq, mut top) = (0f64, 0f64, f32::MIN);
-                for y in by..by + b {
-                    for x in bx..bx + b {
-                        let m = at(x, y);
-                        let r = 4.0 * m - 2.0 * (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1))
-                            + (at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1) + at(x + 1, y + 1));
-                        sum += f64::from(m);
-                        sq += f64::from(r * r);
-                        top = top.max(m);
-                    }
-                }
-                let cells = (b * b) as f64;
-                let (mean, variance) = ((sum / cells) as f32, (sq / cells / 36.0) as f32);
-                if top < CLIPPED && mean.is_finite() && variance.is_finite() {
-                    blocks.push((mean, variance));
-                }
-                bx += b;
-            }
-            by += b;
-        }
+    estimate_noise_by(width, height, probe, |x, y| mosaic.get(y * width + x).copied().unwrap_or(0.0))
+}
+
+/// [`estimate_noise_with`] of the `width × height` mosaic whose sample at `(x, y)` is `sample(x, y)` (black 0, white 1),
+/// for a caller that holds the samples in another form (a raw's integers with their black and white levels) and need
+/// not make a copy of the whole mosaic as floats. The four colour planes are read in parallel, each into a copy of its
+/// own a quarter the mosaic's size; the result is the same as from a float mosaic of those samples.
+pub fn estimate_noise_by(width: usize, height: usize, probe: &NoiseProbe, sample: impl Fn(usize, usize) -> f32 + Sync) -> (f32, f32) {
+    use rayon::prelude::*;
+    let (pw, ph) = (width / 2, height / 2);
+    let b = probe.block.clamp(6, 64);
+    if pw < b + 2 || ph < b + 2 || width.checked_mul(height).is_none() {
+        return (0.0, MIN_VARIANCE);
     }
-    fit_quiet_blocks(blocks, probe.quantile, probe.correction)
+    // each plane's blocks, the planes in their order (so the blocks are listed as a single pass lists them)
+    let per_plane: Vec<Vec<(f32, f32)>> = (0..4usize)
+        .into_par_iter()
+        .map(|c| {
+            let (dx, dy) = (c % 2, c / 2);
+            let mut plane = vec![0f32; pw * ph];
+            for (y, row) in plane.chunks_exact_mut(pw).enumerate() {
+                for (x, v) in row.iter_mut().enumerate() {
+                    *v = sample(2 * x + dx, 2 * y + dy);
+                }
+            }
+            let at = |x: usize, y: usize| plane.get(y * pw + x).copied().unwrap_or(0.0);
+            let mut blocks = Vec::new();
+            let mut by = 1;
+            while by + b < ph {
+                let mut bx = 1;
+                while bx + b < pw {
+                    let (mut sum, mut sq, mut top) = (0f64, 0f64, f32::MIN);
+                    for y in by..by + b {
+                        for x in bx..bx + b {
+                            let m = at(x, y);
+                            let r = 4.0 * m - 2.0 * (at(x - 1, y) + at(x + 1, y) + at(x, y - 1) + at(x, y + 1))
+                                + (at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1) + at(x + 1, y + 1));
+                            sum += f64::from(m);
+                            sq += f64::from(r * r);
+                            top = top.max(m);
+                        }
+                    }
+                    let cells = (b * b) as f64;
+                    let (mean, variance) = ((sum / cells) as f32, (sq / cells / 36.0) as f32);
+                    if top < CLIPPED && mean.is_finite() && variance.is_finite() {
+                        blocks.push((mean, variance));
+                    }
+                    bx += b;
+                }
+                by += b;
+            }
+            blocks
+        })
+        .collect();
+    fit_quiet_blocks(per_plane.into_iter().flatten().collect(), probe.quantile, probe.correction)
 }
 
 /// Fit `variance = a · signal + b` through the `(mean, variance)` of blocks: at each brightness (about 300 blocks of

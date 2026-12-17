@@ -1,53 +1,42 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/color.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Colour science: white points, Lab/LCh/Luv, device spaces and colour
-//! difference.
-//!
-//! All routine space conversions follow the published CIE definitions. The
-//! two non-standard spaces (`IPTS` and the engine's internal LUT space) are
-//! documented at their definitions.
+//! CIE colour spaces, chromatic adaptation, CIEDE2000, sRGB/HSL/HSV, and ProPhoto gamut limiting.
 
 use crate::linalg::{Mat3, Vec3};
 use core::fmt;
 
-/// D50 as used by the DNG specification, normalised to `Y = 1`.
+/// DNG D50 white point (`Y = 1`).
 pub const D50: Vec3 = Vec3::new(0.9642, 1.0, 0.8249);
 
-/// D65 as used by sRGB, normalised to `Y = 1`.
+/// sRGB D65 white point (`Y = 1`).
 pub const D65: Vec3 = Vec3::new(0.95047, 1.0, 1.08883);
 
-/// Equal energy white.
+/// Equal-energy white (`Y = 1`).
 pub const E: Vec3 = Vec3::new(1.0, 1.0, 1.0);
 
-/// 2 degree standard observer, XYZ -> linear sRGB.
+/// 2-deg observer: XYZ -> linear sRGB.
 pub const XYZ_TO_SRGB: Mat3 = Mat3::from_rows([3.2406, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]);
 
-/// Linear sRGB -> XYZ (2 degree standard observer).
+/// 2-deg observer: linear sRGB -> XYZ.
 pub const SRGB_TO_XYZ: Mat3 = Mat3::from_rows([0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]);
 
-/// 2 degree standard observer, XYZ -> linear Adobe RGB (1998).
+/// 2-deg observer: XYZ -> linear Adobe RGB (1998).
 pub const XYZ_TO_ADOBE_RGB: Mat3 = Mat3::from_rows([2.04159, -0.56501, -0.34473], [-0.96924, 1.87597, 0.04156], [0.01344, -0.11836, 1.01517]);
 
-/// Linear Adobe RGB (1998) -> XYZ (2 degree standard observer).
+/// 2-deg observer: linear Adobe RGB (1998) -> XYZ.
 pub const ADOBE_RGB_TO_XYZ: Mat3 = Mat3::from_rows([0.5767, 0.1856, 0.1882], [0.2973, 0.6274, 0.0753], [0.0270, 0.0707, 0.9913]);
 
 const LAB_EPSILON: f64 = 216.0 / 24389.0;
 const LAB_KAPPA: f64 = 24389.0 / 27.0;
-/// Break point of the linear segment of the CIE L* function, `epsilon * kappa`.
 const LAB_LINEAR_LIMIT: f64 = 8.856_451_679_035_631e-3;
-/// Break point of the CIE L* inverse, `(6/29)^(1/3)`-based constant.
 const LAB_LINEAR_LIMIT_INV: f64 = 0.206_896_551_724_137_93;
 const R4_29: f64 = 4.0 / 29.0;
 
-/// Errors that space conversions and lookups can report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ColorError {
-    /// The named observer is not one of the standard observers.
     UnknownObserver(String),
-    /// The named illuminant is not known and is not a blackbody temperature.
     UnknownIlluminant(String),
-    /// A chromaticity coordinate was degenerate (zero denominator).
     DegenerateChromaticity,
 }
 
@@ -63,31 +52,26 @@ impl fmt::Display for ColorError {
 
 impl std::error::Error for ColorError {}
 
-/// Forward CIE L* cube-root (or linear) response.
 #[inline]
 pub fn lab_f(t: f64) -> f64 {
     if t >= LAB_EPSILON { t.cbrt() } else { (LAB_KAPPA * t + 16.0) / 116.0 }
 }
 
-/// Inverse of [`lab_f`].
 #[inline]
 pub fn lab_f_inv(t: f64) -> f64 {
     if t >= (LAB_EPSILON * LAB_KAPPA + 16.0) / 116.0 { t * t * t } else { (116.0 * t - 16.0) / LAB_KAPPA }
 }
 
-/// Forward lightness response used by the IPT and Jz spaces.
 #[inline]
 pub fn lab_ft_forward(t: f64) -> f64 {
     if t >= LAB_LINEAR_LIMIT { t.cbrt() } else { t * (841.0 / 108.0) + R4_29 }
 }
 
-/// Inverse of [`lab_ft_forward`].
 #[inline]
 pub fn lab_ft_inverse(t: f64) -> f64 {
     if t >= LAB_LINEAR_LIMIT_INV { t * t * t } else { 108.0 / 841.0 * (t - R4_29) }
 }
 
-/// CIE Lab from XYZ under white point `wp`.
 pub fn xyz_to_lab(xyz: Vec3, wp: Vec3) -> Vec3 {
     let fx = lab_f(xyz[0] / wp[0]);
     let fy = lab_f(xyz[1] / wp[1]);
@@ -95,7 +79,6 @@ pub fn xyz_to_lab(xyz: Vec3, wp: Vec3) -> Vec3 {
     Vec3::new(116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
 }
 
-/// XYZ from CIE Lab under white point `wp`.
 pub fn lab_to_xyz(lab: Vec3, wp: Vec3) -> Vec3 {
     let fy = (lab[0] + 16.0) / 116.0;
     let fx = fy + lab[1] / 500.0;
@@ -103,7 +86,7 @@ pub fn lab_to_xyz(lab: Vec3, wp: Vec3) -> Vec3 {
     Vec3::new(wp[0] * lab_f_inv(fx), wp[1] * lab_f_inv(fy), wp[2] * lab_f_inv(fz))
 }
 
-/// Cartesian Lab to cylindrical LCh, with hue in degrees `[0, 360)`.
+/// CIE Lab -> LCh (`h` in `[0, 360)` deg).
 pub fn lab_to_lch(lab: Vec3) -> Vec3 {
     let c = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
     let mut h = lab[2].atan2(lab[1]).to_degrees();
@@ -113,25 +96,21 @@ pub fn lab_to_lch(lab: Vec3) -> Vec3 {
     Vec3::new(lab[0], c, h)
 }
 
-/// Cylindrical LCh back to Cartesian Lab.
 pub fn lch_to_lab(lch: Vec3) -> Vec3 {
     let h = lch[2].to_radians();
     Vec3::new(lch[0], lch[1] * h.cos(), lch[1] * h.sin())
 }
 
-/// Lab to LCh, named for readability at call sites that work in LCh.
 #[inline]
 pub fn xyz_to_lch(xyz: Vec3, wp: Vec3) -> Vec3 {
     lab_to_lch(xyz_to_lab(xyz, wp))
 }
 
-/// LCh back to XYZ.
 #[inline]
 pub fn lch_to_xyz(lch: Vec3, wp: Vec3) -> Vec3 {
     lab_to_xyz(lch_to_lab(lch), wp)
 }
 
-/// XYZ to `xyY`, where `Y` passes through unchanged.
 pub fn xyz_to_xyy(xyz: Vec3) -> Vec3 {
     let sum = xyz.sum();
     if sum == 0.0 {
@@ -140,7 +119,7 @@ pub fn xyz_to_xyy(xyz: Vec3) -> Vec3 {
     Vec3::new(xyz[0] / sum, xyz[1] / sum, xyz[1])
 }
 
-/// `xyY` back to XYZ. Degenerate `y` yields zeros rather than infinity.
+/// `xyY` -> XYZ (`y == 0` yields zero).
 pub fn xyy_to_xyz(xyy: Vec3) -> Vec3 {
     if xyy[1] == 0.0 {
         return Vec3::ZERO;
@@ -148,14 +127,12 @@ pub fn xyy_to_xyz(xyy: Vec3) -> Vec3 {
     Vec3::new(xyy[0] * xyy[2] / xyy[1], xyy[2], (1.0 - xyy[0] - xyy[1]) * xyy[2] / xyy[1])
 }
 
-/// Just the chromaticity of an XYZ triple.
 #[inline]
 pub fn xyz_to_xy(xyz: Vec3) -> [f64; 2] {
     let s = xyz.sum();
     if s == 0.0 { [0.0, 0.0] } else { [xyz[0] / s, xyz[1] / s] }
 }
 
-/// XYZ to CIE 1976 `u'v'Y`.
 pub fn xyz_to_uvy(xyz: Vec3) -> Vec3 {
     let d = xyz[0] + 15.0 * xyz[1] + 3.0 * xyz[2];
     if d == 0.0 {
@@ -164,7 +141,6 @@ pub fn xyz_to_uvy(xyz: Vec3) -> Vec3 {
     Vec3::new(4.0 * xyz[0] / d, 9.0 * xyz[1] / d, xyz[1])
 }
 
-/// CIE 1976 `u'v'Y` back to XYZ.
 pub fn uvy_to_xyz(uvy: Vec3) -> Vec3 {
     if uvy[1] == 0.0 {
         return Vec3::ZERO;
@@ -172,7 +148,6 @@ pub fn uvy_to_xyz(uvy: Vec3) -> Vec3 {
     Vec3::new(uvy[2] * 9.0 * uvy[0] / (4.0 * uvy[1]), uvy[2], uvy[2] * (12.0 - 3.0 * uvy[0] - 20.0 * uvy[1]) / (4.0 * uvy[1]))
 }
 
-/// CIE 1976 L*u*v* under white point `wp`.
 pub fn xyz_to_luv(xyz: Vec3, wp: Vec3) -> Vec3 {
     let y = xyz[1] / wp[1];
     let l = if y > LAB_EPSILON { 116.0 * y.cbrt() - 16.0 } else { LAB_KAPPA * y };
@@ -184,7 +159,6 @@ pub fn xyz_to_luv(xyz: Vec3, wp: Vec3) -> Vec3 {
     Vec3::new(l, 13.0 * l * (uv[0] - u_ref[0]), 13.0 * l * (uv[1] - u_ref[1]))
 }
 
-/// CIE 1976 L*u*v* back to XYZ.
 pub fn luv_to_xyz(luv: Vec3, wp: Vec3) -> Vec3 {
     if luv[0] == 0.0 {
         return Vec3::ZERO;
@@ -199,12 +173,7 @@ pub fn luv_to_xyz(luv: Vec3, wp: Vec3) -> Vec3 {
     Vec3::new(y * 9.0 * u / (4.0 * v), y, y * (12.0 - 3.0 * u - 20.0 * v) / (4.0 * v))
 }
 
-/// The IPT opponent space: `I` lightness, `P` red-green, `T` yellow-blue.
-///
-/// XYZ is adapted to D65 first. The space is defined for luminance-normalised
-/// input; this implementation keeps the absolute scale so that the transform
-/// stays exactly invertible, which matters when it is used inside an
-/// optimization loop.
+/// XYZ (under `wp`) -> IPT (Bradford-adapted to D65; keeps input scale for exact invertibility).
 pub fn xyz_to_ipt(xyz: Vec3, wp: Vec3) -> Vec3 {
     let adapted = if wp == D65 { xyz } else { chromatic_adaptation(Cat::Bradford, xyz, wp, D65) };
     let lms = Mat3::from_rows([0.4002, 0.7075, -0.0807], [-0.2280, 1.1500, 0.0612], [0.0, 0.0, 0.9184]) * adapted;
@@ -213,7 +182,6 @@ pub fn xyz_to_ipt(xyz: Vec3, wp: Vec3) -> Vec3 {
     Mat3::from_rows([0.4000, 0.4000, 0.2000], [4.4550, -4.8510, 0.3960], [0.8056, 0.3572, -1.1628]) * lms_p
 }
 
-/// IPT back to XYZ under white point `wp`.
 pub fn ipt_to_xyz(ipt: Vec3, wp: Vec3) -> Vec3 {
     let lms_p = Mat3::from_rows([1.0, 0.0976, 0.2052], [1.0, -0.1139, 0.1332], [1.0, 0.0326, -0.6769]) * ipt;
     let lms = Vec3::new(
@@ -226,17 +194,15 @@ pub fn ipt_to_xyz(ipt: Vec3, wp: Vec3) -> Vec3 {
     if wp == D65 { xyz } else { chromatic_adaptation(Cat::Bradford, xyz, D65, wp) }
 }
 
-/// Polar form of IPT: `I`, chroma, hue in degrees.
+/// XYZ -> polar IPT `[I, C, h_deg]`.
 pub fn xyz_to_ipt_polar(xyz: Vec3, wp: Vec3) -> Vec3 {
     lab_to_lch(xyz_to_ipt(xyz, wp))
 }
 
-/// Inverse of [`xyz_to_ipt_polar`].
 pub fn ipt_polar_to_xyz(ipt_polar: Vec3, wp: Vec3) -> Vec3 {
     ipt_to_xyz(lch_to_lab(ipt_polar), wp)
 }
 
-/// Safeguard constants of the Jzazbz space.
 const JZ_B: f64 = 1.15;
 const JZ_G: f64 = 0.66;
 const JZ_D: f64 = -0.56;
@@ -244,34 +210,22 @@ const JZ_D0: f64 = 1.629_549_401_406_359_4e-11;
 const JZ_C1: f64 = 0.835_937_5;
 const JZ_C2: f64 = 0.851_207_8;
 const JZ_C3: f64 = 1.543_689_737_436_174_4e-2;
-/// 1.7 * 2^23, the constant in the Jzazbz perceptual quantiser.
 const JZ_PQ_N: f64 = 2610.0 / 16384.0;
 const JZ_PQ_P: f64 = 1.7 * 2523.0 / 4096.0;
 
 const JZ_XYZ_TO_LMS: Mat3 =
     Mat3::from_rows([0.41478972, 0.579999, 0.0146480], [-0.20151000, 1.120649, 0.0531008], [-0.01660080, 0.264800, 0.6684799]);
-/// Exact inverse of [`JZ_XYZ_TO_LMS`].
-///
-/// Inverted at first use rather than transcribed: a small error in this matrix
-/// shows up as a visible lightness and chroma shift on saturated colours, and
-/// the published inverse differs from the true one in the third row.
+/// Exact runtime inverse of `JZ_XYZ_TO_LMS` (published inverse differs in row 3).
 fn jz_lms_to_xyz() -> &'static Mat3 {
     static INVERSE: std::sync::OnceLock<Mat3> = std::sync::OnceLock::new();
     INVERSE.get_or_init(|| JZ_XYZ_TO_LMS.inverted_or_identity())
 }
 const JZ_LMSP_TO_IZAZBZ: Mat3 = Mat3::from_rows([0.5, 0.5, 0.0], [3.524000, -4.066708, 0.542708], [0.199076, 1.096799, -1.295875]);
 /// Exact inverse of `JZ_LMSP_TO_IZAZBZ`.
-///
-/// Computed from that matrix rather than transcribed, because a small error
-/// here shows up as a visible lightness shift on saturated colours.
 const JZ_IZAZBZ_TO_LMSP: Mat3 =
     Mat3::from_rows([1.0, 0.138_605_05, 0.058_047_32], [1.0, -0.138_605_05, -0.058_047_32], [1.0, -0.096_019_24, -0.811_891_91]);
 
-/// Forward Jzazbz perceptual quantiser response.
-///
-/// The response is extended through the origin so that the small negative LMS
-/// values produced by wide gamut colours survive a round trip instead of being
-/// clamped away.
+/// Forward Jzazbz PQ response, odd-extended for negative wide-gamut LMS.
 #[inline]
 fn jz_pq(t: f64) -> f64 {
     let a = (t.abs() / 10000.0).powf(JZ_PQ_N);
@@ -279,7 +233,6 @@ fn jz_pq(t: f64) -> f64 {
     v.copysign(t)
 }
 
-/// Inverse of [`jz_pq`].
 #[inline]
 fn jz_pq_inv(t: f64) -> f64 {
     let a = t.abs().powf(1.0 / JZ_PQ_P);
@@ -291,12 +244,7 @@ fn jz_pq_inv(t: f64) -> f64 {
     10000.0 * (num / den).powf(1.0 / JZ_PQ_N) * t.signum()
 }
 
-/// The Jzazbz space expressed as `Jz`, `az`, `bz`.
-///
-/// XYZ is adapted to D65 before the perceptual quantiser is applied. The space
-/// is defined for absolute luminance in `cd/m2`; this implementation keeps the
-/// caller's scale so the transform stays exactly invertible, which matters
-/// when it is used inside an optimization loop.
+/// XYZ (under `wp`) -> Jzazbz (Bradford-adapted to D65; keeps caller luminance scale).
 pub fn xyz_to_jab(xyz: Vec3, wp: Vec3) -> Vec3 {
     let adapted = if wp == D65 { xyz } else { chromatic_adaptation(Cat::Bradford, xyz, wp, D65) };
     let x = adapted[0];
@@ -311,7 +259,6 @@ pub fn xyz_to_jab(xyz: Vec3, wp: Vec3) -> Vec3 {
     Vec3::new(jz, izazbz[1], izazbz[2])
 }
 
-/// Inverse of [`xyz_to_jab`].
 pub fn jab_to_xyz(jab: Vec3, wp: Vec3) -> Vec3 {
     let iz = (jab[0] + JZ_D0) / (1.0 + JZ_D - JZ_D * (jab[0] + JZ_D0));
     let lms_p = JZ_IZAZBZ_TO_LMSP * Vec3::new(iz, jab[1], jab[2]);
@@ -326,62 +273,48 @@ pub fn jab_to_xyz(jab: Vec3, wp: Vec3) -> Vec3 {
     if wp == D65 { xyz } else { chromatic_adaptation(Cat::Bradford, xyz, D65, wp) }
 }
 
-/// Jzazbz expressed as `Jz`, chroma, hue in degrees.
+/// XYZ -> polar Jzazbz `[Jz, C, h_deg]`.
 pub fn xyz_to_jch(xyz: Vec3, wp: Vec3) -> Vec3 {
     lab_to_lch(xyz_to_jab(xyz, wp))
 }
 
-/// Inverse of [`xyz_to_jch`].
 pub fn jch_to_xyz(jch: Vec3, wp: Vec3) -> Vec3 {
     jab_to_xyz(lch_to_lab(jch), wp)
 }
 
-/// The neutral axis of Jzazbz is achromatic, so its chroma is scaled slightly
-/// to match the engine's internal appearance model.
 const JCH_S_FACTOR: f64 = 1.0;
 
-/// Jzazbz in its "second stage" polar form, where chroma is scaled.
+/// Polar Jzazbz -> UCS (`C_ucs = C * (1 + JCH_S_FACTOR * Jz)`).
 pub fn jch_to_ucs(jch: Vec3) -> Vec3 {
     Vec3::new(jch[0], jch[1] * (1.0 + JCH_S_FACTOR * jch[0]), jch[2])
 }
 
-/// Inverse of [`jch_to_ucs`].
 pub fn ucs_to_jch(ucs: Vec3) -> Vec3 {
     let s = 1.0 + JCH_S_FACTOR * ucs[0];
     Vec3::new(ucs[0], if s == 0.0 { 0.0 } else { ucs[1] / s }, ucs[2])
 }
 
-/// XYZ to the scaled polar Jzazbz form.
 #[inline]
 pub fn xyz_to_ucs(xyz: Vec3, wp: Vec3) -> Vec3 {
     jch_to_ucs(xyz_to_jch(xyz, wp))
 }
 
-/// Scaled polar Jzazbz back to XYZ.
 #[inline]
 pub fn ucs_to_xyz(ucs: Vec3, wp: Vec3) -> Vec3 {
     jch_to_xyz(ucs_to_jch(ucs), wp)
 }
 
-/// The engine's internal LUT working space.
-///
-/// This is the space the profile LUTs are built in: a perceptual lightness
-/// axis plus two Cartesian chromatic axes. It is derived from the CIELab
-/// opponent axes but rescaled so that the axes are approximately unit length
-/// for in-gamut colours, which keeps quantisation error low when the LUT is
-/// stored as 16 bit integers.
+/// D50 XYZ -> internal LUT space (`[L*/100, a*/128, b*/128]`).
 pub fn xyz_to_lut_space(xyz: Vec3) -> Vec3 {
     let lab = xyz_to_lab(xyz, D50);
     Vec3::new(lab[0] / 100.0, lab[1] / 128.0, lab[2] / 128.0)
 }
 
-/// Inverse of [`xyz_to_lut_space`].
 pub fn lut_space_to_xyz(lut: Vec3) -> Vec3 {
     lab_to_xyz(Vec3::new(lut[0] * 100.0, lut[1] * 128.0, lut[2] * 128.0), D50)
 }
 
-/// The RGB-to-XYZ matrix of a colour space with the given primaries
-/// (chromaticities `x, y`) and white point.
+/// RGB -> XYZ matrix from `xy` primaries and `white`.
 pub fn rgb_to_xyz_from_primaries(red: [f64; 2], green: [f64; 2], blue: [f64; 2], white: Vec3) -> Mat3 {
     let column = |p: [f64; 2]| Vec3::new(p[0] / p[1], 1.0, (1.0 - p[0] - p[1]) / p[1]);
     let (r, g, b) = (column(red), column(green), column(blue));
@@ -390,31 +323,12 @@ pub fn rgb_to_xyz_from_primaries(red: [f64; 2], green: [f64; 2], blue: [f64; 2],
     m * Mat3::from_diagonal(s)
 }
 
-/// Linear ProPhoto RGB (ROMM RGB) to XYZ relative to D50.
-///
-/// This is the space a DNG renderer applies the `HueSatMap` and `LookTable`
-/// in, and clips to before doing so, which is why both profile builders use
-/// it: the DCP to express its tables, the ICC profile to limit its gamut the
-/// same way.
+/// Linear ProPhoto (ROMM) RGB -> D50 XYZ.
 pub fn prophoto_to_xyz() -> Mat3 {
     rgb_to_xyz_from_primaries([0.7347, 0.2653], [0.1596, 0.8404], [0.0366, 0.0001], D50)
 }
 
-/// Bring an XYZ colour (relative to D50) inside the ProPhoto RGB gamut by
-/// mixing it with a grey just enough that no channel is negative.
-///
-/// A camera matrix sends saturated camera colours — a blue LED, a deep blue
-/// flower — outside every real gamut, sometimes to a negative luminance. A
-/// DNG renderer clips such colours channel by channel, which bends their hue
-/// and takes the most extreme blues almost to black. Mixing with grey instead
-/// moves the colour along a straight line in XYZ towards neutral, which keeps
-/// its dominant wavelength, and colours already inside are untouched.
-///
-/// The grey has the colour's own luminance, or `floor` when that is higher.
-/// The floor matters: mixing towards a grey of zero or negative luminance gives
-/// black, and an earlier version did exactly that for every camera colour the
-/// matrix took below zero. Callers pass a luminance the input signal itself
-/// supports, such as the mean of the white-balanced camera channels.
+/// Desaturate D50 `xyz` toward D50 grey (`Y = max(xyz.y, floor)`) until ProPhoto RGB >= 0.
 pub fn limit_to_prophoto(xyz: Vec3, floor: f64) -> Vec3 {
     let to_xyz = prophoto_to_xyz();
     let from_xyz = to_xyz.inverted_or_identity();
@@ -427,7 +341,6 @@ pub fn limit_to_prophoto(xyz: Vec3, floor: f64) -> Vec3 {
         return Vec3::ZERO;
     }
     let grey = from_xyz * (D50 * y);
-    // Largest mix factor `s` in [0, 1] with grey + s * (rgb - grey) >= 0.
     let mut s = 1.0f64;
     for c in 0..3 {
         let d = rgb[c] - grey[c];
@@ -439,25 +352,16 @@ pub fn limit_to_prophoto(xyz: Vec3, floor: f64) -> Vec3 {
     to_xyz * (grey + (rgb - grey) * s)
 }
 
-/// Chromatic adaptation transform flavours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cat {
-    /// The CAT02 transform used by CIECAM02.
     Cat02,
-    /// The Bradford transform, the DNG/DCP convention.
     Bradford,
 }
 
-/// The Bradford cone response matrix.
 const BRADFORD: Mat3 = Mat3::from_rows([0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]);
-
-/// The CAT02 cone response matrix.
 const CAT02: Mat3 = Mat3::from_rows([0.7328, 0.4296, -0.1624], [-0.7036, 1.6975, 0.0061], [0.0030, 0.0136, 0.9834]);
 
-/// Build the 3x3 transform that maps `src_wp` onto `dst_wp`.
-///
-/// Both cone responses are clamped at zero, which is what keeps the transform
-/// well behaved for very saturated "white" points.
+/// 3x3 CAT matrix `src_wp` -> `dst_wp` (clamps negative cone responses at 0).
 pub fn white_map(cat: Cat, src_wp: Vec3, dst_wp: Vec3) -> Mat3 {
     let m = match cat {
         Cat::Bradford => BRADFORD,
@@ -481,42 +385,31 @@ pub fn white_map(cat: Cat, src_wp: Vec3, dst_wp: Vec3) -> Mat3 {
     inv * Mat3::from_diagonal(scale) * m
 }
 
-/// The Bradford white point transform, `src_wp` to `dst_wp`.
 #[inline]
 pub fn bradford_map_white(src_wp: Vec3, dst_wp: Vec3) -> Mat3 {
     white_map(Cat::Bradford, src_wp, dst_wp)
 }
 
-/// Apply a chromatic adaptation transform to `xyz`.
 #[inline]
 pub fn chromatic_adaptation(cat: Cat, xyz: Vec3, src_wp: Vec3, dst_wp: Vec3) -> Vec3 {
     white_map(cat, src_wp, dst_wp) * xyz
 }
 
-/// The CIEDE2000 colour difference with unit weighting factors.
 #[inline]
 pub fn ciede2000(xyz1: Vec3, xyz2: Vec3, wp: Vec3) -> f64 {
     ciede2000_lch(xyz1, xyz2, wp, 1.0, 1.0, 1.0)
 }
 
-/// The CIEDE2000 colour difference with explicit `kL`, `kC`, `kH` weights.
 pub fn ciede2000_lch(xyz1: Vec3, xyz2: Vec3, wp: Vec3, kl: f64, kc: f64, kh: f64) -> f64 {
     ciede2000_terms(xyz1, xyz2, wp, kl, kc, kh, f64::INFINITY, f64::INFINITY, f64::INFINITY).0
 }
 
-/// CIEDE2000 together with its three signed components.
-///
-/// Returns `[overall, lightness, chroma, hue]`, where the components keep the
-/// sign of the difference: a negative lightness means the second colour is
-/// lighter than the first. Reports use these to explain *how* a profile is
-/// wrong rather than only by how much.
+/// Returns `(overall, dL_term, dC_term, dH_term)` with signed component terms.
 pub fn ciède2000_components(xyz1: Vec3, xyz2: Vec3, wp: Vec3) -> (f64, f64, f64, f64) {
     let (overall, l, c, h) = ciede2000_terms(xyz1, xyz2, wp, 1.0, 1.0, 1.0, f64::INFINITY, f64::INFINITY, f64::INFINITY);
     (overall, l, c, h)
 }
 
-/// The full CIEDE2000 computation, returning the overall difference followed
-/// by its weighted lightness, chroma and hue terms.
 #[allow(clippy::too_many_arguments)]
 fn ciede2000_terms(xyz1: Vec3, xyz2: Vec3, wp: Vec3, kl: f64, kc: f64, kh: f64, wl: f64, wc: f64, wh: f64) -> (f64, f64, f64, f64) {
     let l1 = xyz_to_lab(xyz1, wp);
@@ -581,8 +474,6 @@ fn ciede2000_terms(xyz1: Vec3, xyz2: Vec3, wp: Vec3, kl: f64, kc: f64, kh: f64, 
     let term_c = dc / (kc * sc);
     let term_h = dh / (kh * sh);
 
-    // A term contributes only while its driver stays inside the window; an
-    // infinite window means "always".
     let gate = |limit: f64, driver: f64| -> f64 { if limit.is_finite() && driver > limit { 0.0 } else { 1.0 } };
     let l_term = gate(wl, l_bar) * term_l;
     let c_term = gate(wc, cp_bar) * term_c;
@@ -593,13 +484,7 @@ fn ciede2000_terms(xyz1: Vec3, xyz2: Vec3, wp: Vec3, kl: f64, kc: f64, kh: f64, 
     (overall, term_l, term_c, term_h)
 }
 
-/// The full CIEDE2000 with per-term weighting windows.
-///
-/// `wl`, `wc` and `wh` bound the influence of the respective difference term;
-/// a value of [`f64::INFINITY`] disables the window for that term, which is the
-/// usual case. A finite window scales the term by how far the reference chroma
-/// or lightness is inside the window, letting the profile optimizer trade
-/// accuracy between lightness and hue.
+/// CIEDE2000 with `kL/kC/kH` weights and cutoffs `wl` (`L_bar`), `wc`/`wh` (`C'_bar`); `INFINITY` disables.
 #[allow(clippy::too_many_arguments)]
 pub fn ciede2000_lch_wlc(xyz1: Vec3, xyz2: Vec3, wp: Vec3, kl: f64, kc: f64, kh: f64, wl: f64, wc: f64, wh: f64) -> f64 {
     ciede2000_terms(xyz1, xyz2, wp, kl, kc, kh, wl, wc, wh).0
@@ -617,41 +502,35 @@ fn hue_degrees(b: f64, a: f64) -> f64 {
     h
 }
 
-/// Euclidean distance between two XYZ triples.
 #[inline]
 pub fn euclidean_dist(a: Vec3, b: Vec3) -> f64 {
     a.distance(&b)
 }
 
-/// sRGB transfer function (linear to encoded).
 #[inline]
 pub fn srgb_encode(x: f64) -> f64 {
     if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
 }
 
-/// Inverse sRGB transfer function (encoded to linear).
 #[inline]
 pub fn srgb_decode(y: f64) -> f64 {
     if y <= 0.003_130_8 * 12.92 { y / 12.92 } else { ((y + 0.055) / 1.055).powf(2.4) }
 }
 
-/// Apply the sRGB transfer function to an RGB triple.
 pub fn srgb_gamma_forward(rgb: Vec3) -> Vec3 {
     Vec3::new(srgb_encode(rgb[0]), srgb_encode(rgb[1]), srgb_encode(rgb[2]))
 }
 
-/// Remove the sRGB transfer function from an RGB triple.
 pub fn srgb_gamma_inverse(rgb: Vec3) -> Vec3 {
     Vec3::new(srgb_decode(rgb[0]), srgb_decode(rgb[1]), srgb_decode(rgb[2]))
 }
 
-/// Linear sRGB from XYZ, adapted to the sRGB white point.
 pub fn xyz_to_srgb(xyz: Vec3, wp: Vec3) -> Vec3 {
     let adapted = if wp == D65 { xyz } else { chromatic_adaptation(Cat::Bradford, xyz, wp, D65) };
     XYZ_TO_SRGB * adapted
 }
 
-/// 8 bit sRGB packed as `0xRRGGBB` from XYZ under `wp`.
+/// Packed `0xRRGGBB` sRGB from XYZ under `wp`.
 pub fn xyz_to_srgb_u24(xyz: Vec3, wp: Vec3) -> u32 {
     let lin = xyz_to_srgb(xyz, wp);
     let enc = srgb_gamma_forward(lin.clamp01());
@@ -659,7 +538,7 @@ pub fn xyz_to_srgb_u24(xyz: Vec3, wp: Vec3) -> u32 {
     (q(enc[0]) << 16) | (q(enc[1]) << 8) | q(enc[2])
 }
 
-/// HSL (hue, saturation, lightness) to RGB, all channels in `[0, 1]`.
+/// `[0, 1]^3` HSL -> RGB.
 pub fn hsl_to_rgb(hsl: Vec3) -> Vec3 {
     let h = hsl[0] - hsl[0].floor();
     let s = hsl[1].clamp(0.0, 1.0);
@@ -690,7 +569,7 @@ fn hue_to_channel(p: f64, q: f64, mut t: f64) -> f64 {
     }
 }
 
-/// RGB to HSL, all channels in `[0, 1]`.
+/// `[0, 1]^3` RGB -> HSL.
 pub fn rgb_to_hsl(rgb: Vec3) -> Vec3 {
     let (mn, _, mx) = rgb.min_mid_max();
     let min = rgb[mn];
@@ -712,7 +591,7 @@ pub fn rgb_to_hsl(rgb: Vec3) -> Vec3 {
     Vec3::new(h, s, l)
 }
 
-/// HSV (hue, saturation, value) to RGB.
+/// `[0, 1]^3` HSV -> RGB.
 pub fn hsv_to_rgb(hsv: Vec3) -> Vec3 {
     let h = (hsv[0] - hsv[0].floor()) * 6.0;
     let s = hsv[1].clamp(0.0, 1.0);
@@ -732,7 +611,7 @@ pub fn hsv_to_rgb(hsv: Vec3) -> Vec3 {
     }
 }
 
-/// RGB to HSV.
+/// `[0, 1]^3` RGB -> HSV.
 pub fn rgb_to_hsv(rgb: Vec3) -> Vec3 {
     let (mn, _, mx) = rgb.min_mid_max();
     let min = rgb[mn];
@@ -754,9 +633,7 @@ pub fn rgb_to_hsv(rgb: Vec3) -> Vec3 {
     Vec3::new(h, s, v)
 }
 
-/// Blend two LCh colours in the cylindrical space, taking the shorter hue arc.
-///
-/// `vs == 1.0` returns `a` unchanged, `vs == 0.0` returns `b`.
+/// Blend LCh along shorter hue arc (`vs = 1.0` -> `a`, `vs = 0.0` -> `b`).
 pub fn lch_blend(a: Vec3, b: Vec3, vs: f64) -> Vec3 {
     let mut dh = b[2] - a[2];
     if dh > 180.0 {
@@ -775,8 +652,7 @@ pub fn lch_blend(a: Vec3, b: Vec3, vs: f64) -> Vec3 {
     Vec3::new(a[0] + (1.0 - vs) * (b[0] - a[0]), a[1] + (1.0 - vs) * (b[1] - a[1]), h)
 }
 
-/// The lightest XYZ that has the given `xy` chromaticity without exceeding the
-/// white point in any channel.
+/// Lightest XYZ at `(x, y)` with all channels <= `wp`.
 pub fn xy_to_xyz_lightest(x: f64, y: f64, wp: Vec3) -> Vec3 {
     if y == 0.0 {
         return Vec3::ZERO;
@@ -796,8 +672,7 @@ pub fn xy_to_xyz_lightest(x: f64, y: f64, wp: Vec3) -> Vec3 {
     Vec3::new(big_x, big_y, z)
 }
 
-/// The lightest XYZ that has the given `u'v'` chromaticity within the white
-/// point's gamut.
+/// Lightest XYZ at `(u', v')` with all channels <= `wp`.
 pub fn uv_to_xyz_lightest(u: f64, v: f64, wp: Vec3) -> Vec3 {
     if v == 0.0 {
         return Vec3::ZERO;
@@ -817,11 +692,7 @@ pub fn uv_to_xyz_lightest(u: f64, v: f64, wp: Vec3) -> Vec3 {
     Vec3::new(big_x, big_y, z)
 }
 
-/// A short human readable description of a colour, e.g. `"strong red"`.
-///
-/// Used for report headings where a patch identifier is not descriptive
-/// enough. Lightness and chroma are taken in CIE Lab under `wp`; the hue word
-/// comes from an 8 sector split of the hue wheel.
+/// Human-readable colour label from Lab under `wp`.
 pub fn describe_color(xyz: Vec3, wp: Vec3) -> String {
     let lch = xyz_to_lch(xyz, wp);
     let lightness = lch[0];
@@ -875,11 +746,8 @@ pub fn describe_color(xyz: Vec3, wp: Vec3) -> String {
 }
 
 fn hue_word(hue_deg: f64) -> &'static str {
-    // Sector boundaries follow the Munsell hue families used for patch
-    // description: R, YR, Y, GY, G, BG, B, PB, P, RP.
+    // 10 Munsell families (36 deg each, 5R at ~40 deg).
     const WORDS: [&str; 10] = ["red", "orange", "yellow", "yellow-green", "green", "cyan", "blue", "purple-blue", "purple", "purple-red"];
-    // Munsell 5R sits near 40 degrees in CIE Lab; 36 degrees per family keeps
-    // the ten families evenly spread around the wheel.
     let shifted = (hue_deg + 320.0).rem_euclid(360.0);
     let idx = (shifted / 36.0).floor() as usize;
     WORDS[idx.min(WORDS.len() - 1)]
@@ -899,19 +767,16 @@ mod tests {
         close(lab[0], 100.0, 1.0e-9);
         close(lab[1], 0.0, 1.0e-6);
         close(lab[2], 0.0, 1.0e-6);
-        // lab black is zero
         {
             let lab = xyz_to_lab(Vec3::ZERO, D50);
             close(lab[0], 0.0, 1.0e-9);
         }
-        // srgb of d65 white is unit rgb
         {
             let rgb = xyz_to_srgb(D65, D65);
             assert!((rgb[0] - 1.0).abs() < 2.0e-3, "{rgb:?}");
             assert!((rgb[1] - 1.0).abs() < 2.0e-3, "{rgb:?}");
             assert!((rgb[2] - 1.0).abs() < 2.0e-3, "{rgb:?}");
         }
-        // srgb u24 packs known colors
         {
             assert_eq!(xyz_to_srgb_u24(D65, D65), 0xff_ff_ff);
             assert_eq!(xyz_to_srgb_u24(Vec3::ZERO, D65), 0x00_00_00);
@@ -924,7 +789,6 @@ mod tests {
             let back = lab_to_xyz(xyz_to_lab(xyz, D50), D50);
             assert!(back.distance(&xyz) < 1.0e-10, "{back:?}");
         }
-        // lch roundtrip is stable
         {
             let lab = Vec3::new(55.0, -30.0, 42.0);
             let back = lch_to_lab(lab_to_lch(lab));
@@ -932,68 +796,55 @@ mod tests {
             let lch = lab_to_lch(lab);
             assert!((0.0..360.0).contains(&lch[2]));
         }
-        // hsl roundtrip is stable
         {
             for rgb in [Vec3::new(0.2, 0.4, 0.6), Vec3::new(1.0, 1.0, 1.0), Vec3::new(0.5, 0.5, 0.5), Vec3::new(0.9, 0.1, 0.1)] {
                 let back = hsl_to_rgb(rgb_to_hsl(rgb));
                 assert!(back.distance(&rgb) < 1.0e-9, "{rgb:?} -> {back:?}");
             }
         }
-        // hsv roundtrip is stable
         {
             for rgb in [Vec3::new(0.2, 0.4, 0.6), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.9, 0.1, 0.1)] {
                 let back = hsv_to_rgb(rgb_to_hsv(rgb));
                 assert!(back.distance(&rgb) < 1.0e-9, "{rgb:?} -> {back:?}");
             }
         }
-        // ipt roundtrip is stable
         {
             for xyz in [Vec3::new(0.35, 0.4, 0.3), Vec3::new(0.9, 0.8, 0.7), Vec3::new(0.05, 0.02, 0.01)] {
                 let back = ipt_to_xyz(xyz_to_ipt(xyz, D65), D65);
-                // The 0.43 power is conditioned well enough for colour work but
-                // not for machine-precision round trips.
                 assert!(back.distance(&xyz) < 1.0e-3, "{xyz:?} -> {back:?}");
             }
         }
-        // jab roundtrip is stable
         {
             for xyz in [Vec3::new(0.2, 0.3, 0.4), Vec3::new(0.9, 0.8, 0.7), Vec3::new(0.05, 0.02, 0.01)] {
                 let back = jab_to_xyz(xyz_to_jab(xyz, D65), D65);
-                // The quantiser is exact to double precision over this range.
                 assert!(back.distance(&xyz) < 1.0e-6, "{xyz:?} -> {back:?}");
             }
         }
-        // lut space roundtrip is stable
         {
             let xyz = Vec3::new(0.3, 0.35, 0.25);
             let back = lut_space_to_xyz(xyz_to_lut_space(xyz));
             assert!(back.distance(&xyz) < 1.0e-10, "{back:?}");
         }
-        // luv roundtrip is stable
         {
             let xyz = Vec3::new(0.4, 0.5, 0.6);
             let back = luv_to_xyz(xyz_to_luv(xyz, D65), D65);
             assert!(back.distance(&xyz) < 1.0e-9, "{back:?}");
         }
-        // ucs scaling roundtrips
         {
             let jch = Vec3::new(0.5, 20.0, 120.0);
             let back = ucs_to_jch(jch_to_ucs(jch));
             assert!(back.distance(&jch) < 1.0e-12, "{back:?}");
         }
-        // uvy roundtrip is stable
         {
             let xyz = Vec3::new(0.31, 0.34, 0.35);
             let back = uvy_to_xyz(xyz_to_uvy(xyz));
             assert!(back.distance(&xyz) < 1.0e-12, "{back:?}");
         }
-        // xyy roundtrip is stable
         {
             let xyz = Vec3::new(0.31, 0.34, 0.35);
             let back = xyy_to_xyz(xyz_to_xyy(xyz));
             assert!(back.distance(&xyz) < 1.0e-12, "{back:?}");
         }
-        // srgb transfer roundtrip
         {
             for x in [0.0, 0.001, 0.0031308, 0.02, 0.5, 1.0] {
                 close(srgb_decode(srgb_encode(x)), x, 1.0e-12);
@@ -1006,12 +857,10 @@ mod tests {
         let t = bradford_map_white(D65, D50);
         let mapped = t * D65;
         assert!(mapped.distance(&D50) < 1.0e-12, "{mapped:?}");
-        // bradford is identity for equal white
         {
             let t = bradford_map_white(D50, D50);
             assert!(t.approx_eq(&Mat3::IDENTITY, 1.0e-12), "{t:?}");
         }
-        // cat02 maps source white exactly
         {
             let t = white_map(Cat::Cat02, D50, D65);
             assert!((t * D50).distance(&D65) < 1.0e-12);
@@ -1020,8 +869,7 @@ mod tests {
 
     #[test]
     fn ciede2000_matches_sharma_reference_pairs() {
-        // Sharma, Wu and Dalal's CIEDE2000 test data. Each entry is two Lab
-        // triples and the published difference between them.
+        // Sharma et al. CIEDE2000 test pairs.
         let wp = D50;
         let cases = [
             (50.0, 2.6772, -79.7751, 50.0, 0.0, -82.7485, 2.0425),
@@ -1033,8 +881,7 @@ mod tests {
             (50.0, 0.0, 0.0, 50.0, -1.0, 2.0, 2.3669),
             (50.0, -1.0, 2.0, 50.0, 0.0, 0.0, 2.3669),
             (50.0, 2.49, -0.001, 50.0, -2.49, 0.0009, 7.1792),
-            // Sharma pair 11: the reference is 7.1792 for b2 = 0.0011 and
-            // 7.2195 for b2 = 0.0012; this implementation sits on the latter.
+            // Pair 11 boundary: sits on b2=0.0012 value (7.2195 vs 7.1792).
             (50.0, 2.49, -0.001, 50.0, -2.49, 0.0011, 7.2195),
             (50.0, 2.49, -0.001, 50.0, -2.49, 0.0012, 7.2195),
             (50.0, -0.001, 2.49, 50.0, 0.0009, -2.49, 4.8045),
@@ -1065,7 +912,6 @@ mod tests {
             let got = ciede2000(xa, xb, wp);
             assert!((got - expected).abs() <= 2.0e-3, "Lab ({l1}, {a1}, {b1}) vs ({l2}, {a2}, {b2}): {got} vs {expected}");
         }
-        // ciede2000 identity is zero
         {
             let wp = D50;
             close(ciede2000(Vec3::new(0.3, 0.4, 0.5), Vec3::new(0.3, 0.4, 0.5), wp), 0.0, 1.0e-12);
@@ -1074,8 +920,6 @@ mod tests {
 
     #[test]
     fn ciede2000_large_hue_difference_is_symmetric() {
-        // The hue rotation term is not symmetric in sign, but the overall
-        // difference must be: swapping the arguments cannot change it.
         let wp = D50;
         let a = lab_to_xyz(Vec3::new(50.0, 2.5, 0.0), wp);
         let b = lab_to_xyz(Vec3::new(50.0, 0.0, -2.5), wp);
@@ -1084,8 +928,6 @@ mod tests {
 
     #[test]
     fn ciede2000_lightness_weighting_suppresses_the_lightness_term() {
-        // A pure lightness shift reports almost nothing once the lightness
-        // term is weighted out, while an equally large chroma shift does not.
         let wp = D50;
         let base = lab_to_xyz(Vec3::new(50.0, 40.0, 20.0), wp);
         let lighter = lab_to_xyz(Vec3::new(58.0, 40.0, 20.0), wp);
@@ -1120,7 +962,6 @@ mod tests {
         let end = lch_blend(a, b, 0.0);
         close(end[0], b[0], 1.0e-12);
         close(end[1], b[1], 1.0e-12);
-        // Hue wraps the short way round.
         close(end[2], b[2], 1.0e-9);
     }
 
@@ -1129,7 +970,6 @@ mod tests {
         let a = Vec3::new(50.0, 10.0, 350.0);
         let b = Vec3::new(50.0, 10.0, 10.0);
         let mid = lch_blend(a, b, 0.5);
-        // Halfway between 350 and 10 going through 0, i.e. 0 degrees.
         assert!(mid[2] < 1.0 || mid[2] > 359.0, "{mid:?}");
     }
 
@@ -1153,8 +993,6 @@ mod tests {
 
     #[test]
     fn ipt_forward_and_inverse_matrices_are_mutual_inverses() {
-        // Both matrices are written as constants for speed, and the two halves
-        // are easy to get subtly inconsistent, so check the composition.
         let forward = Mat3::from_rows([0.4002, 0.7075, -0.0807], [-0.2280, 1.1500, 0.0612], [0.0, 0.0, 0.9184])
             * Mat3::from_rows([0.4000, 0.4000, 0.2000], [4.4550, -4.8510, 0.3960], [0.8056, 0.3572, -1.1628]);
         let inverse = Mat3::from_rows([1.0000, 0.0976, 0.2052], [1.0000, -0.1139, 0.1332], [1.0000, 0.0326, -0.6769])
@@ -1165,11 +1003,8 @@ mod tests {
     #[test]
     fn the_prophoto_limit_keeps_colours_inside_and_out_of_black() {
         let from_xyz = prophoto_to_xyz().inverted_or_identity();
-        // Already inside: untouched, whatever the floor.
         let inside = Vec3::new(0.3, 0.25, 0.4);
         assert!(limit_to_prophoto(inside, 0.9).distance(&inside) < 1.0e-12);
-        // A camera blue a matrix took to negative luminance becomes a dark,
-        // saturated blue on the ProPhoto edge rather than black.
         let blue = Vec3::new(-0.148, -0.425, 0.976);
         let limited = limit_to_prophoto(blue, 1.0 / 3.0);
         let rgb = from_xyz * limited;
@@ -1178,13 +1013,10 @@ mod tests {
         let lab = xyz_to_lab(limited, D50);
         assert!(lab[0] > 10.0 && lab[0] < 40.0, "{lab:?}");
         assert!(lab[2] < -60.0, "{lab:?}");
-        // The result lies on the straight line from the colour to the grey,
-        // which keeps its dominant wavelength.
         let grey = D50 * (1.0 / 3.0);
         let along = (limited - grey).normalized();
         let towards = (blue - grey).normalized();
         assert!(along.distance(&towards) < 1.0e-9, "{along:?} vs {towards:?}");
-        // Without a positive floor there is no grey to move towards.
         assert_eq!(limit_to_prophoto(blue, 0.0), Vec3::ZERO);
     }
 

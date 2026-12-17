@@ -1,33 +1,14 @@
-//! The global tone map: scene luminance → display-linear luminance.
-//!
-//! Built in the log domain around middle grey (0.18): contrast scales log-exposure about grey,
-//! whites move the shoulder (white point), blacks move the toe. The shoulder is an extended
-//! Reinhard curve so highlights roll off smoothly instead of clipping.
-//!
-//! Rendered (display-referred) sources such as JPEGs use [`ToneMap::display`] instead: identity at
-//! neutral settings (an unedited JPEG renders exactly as the file), with contrast/whites/blacks as
-//! S-curve adjustments in a gamma-2.2 perceptual domain and a short shoulder above 0.95.
-//!
-//! Provenance: the Whites and Blacks response tables ([`WB_X`] and the four tables after it) are black-box
-//! fits to Adobe Lightroom Classic's slider response on one Sony A7 V raw (issue #1371); see the note on the
-//! tables and `NOTICE`. The repository does not record who owns that raw or that the owner agreed to the
-//! measurement, which AGENTS.md requires of a photo (it is open: `docs/license-status.md`, "Open questions").
-//! Everything else here is our own design.
-
 pub const GREY: f32 = 0.18;
-/// The tone LUT spans `LUT_MIN_EV..LUT_MAX_EV` around grey in `LUT_N` steps.
+/// Tone LUT spans `LUT_MIN_EV..LUT_MAX_EV` around grey in `LUT_N` steps.
 pub const LUT_MIN_EV: f32 = -14.0;
 pub const LUT_MAX_EV: f32 = 10.0;
 pub const LUT_N: usize = 4096;
-/// Nodes of a camera chroma curve, evenly spaced over display luminance 0..=1.
+/// Nodes of a camera chroma curve, evenly spaced over display luminance `0..=1`.
 pub const CHROMA_N: usize = 8;
 const NO_CHROMA: [f32; CHROMA_N] = [1.0; CHROMA_N];
 
-/// A file-local camera look, fitted independently of the scene-linear colour transform.
-/// Knots are scene/display-linear luminance pairs. Keeping this in the finish stage preserves
-/// RAW exposure and highlight headroom; it is never baked into the decoded sensor pixels.
-/// `chroma` scales colourfulness by display luminance after the curve (a camera's per-channel
-/// curve saturates shadows and bleaches highlights toward white, which a luminance curve can't).
+/// File-local camera look: `[scene, display]` linear luminance knots + `chroma` scale by display luminance.
+/// Applied in finish stage to preserve RAW exposure and highlight headroom.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct CameraTone {
     knots: [[f32; 2]; 32],

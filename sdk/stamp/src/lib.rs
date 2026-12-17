@@ -1,22 +1,5 @@
-//! Stamps a WebAssembly plug-in's manifest into the module as a custom section, so a tool can read
-//! what a plug-in is and what it asks for without running it (`docs/plugins.md` → Stamping your
-//! plug-in).
-//!
-//! The section is named [`SECTION`] and holds exactly the bytes the module's `lcc_manifest` export
-//! returns. [`stamp`] gets them by running the module once in a sandbox of its own: every import is
-//! defined as a trap, and fuel, memory and recursion are capped ([`Limits`]). So the section equals
-//! `lcc_manifest` however the plug-in builds its manifest (a literal, a string filled at run time,
-//! the SDK's `package:` form). `lcc_manifest` stays the authority: the section is a copy for tools
-//! that must not run the module, and nothing has to trust this tool to have written it.
-//!
-//! It also signs a stamped plug-in with its author's ed25519 key ([`sign`]): a [`SIGNATURE_SECTION`]
-//! appended as the file's last section, holding the public key and a signature over every byte
-//! before it (the code and the stamped manifest). The app pins the key at the first signed install
-//! and asks the user when a later file is signed by another one (`docs/plugins.md` → Signing your
-//! plug-in). Stamping a signed file drops its signature: the bytes it covered changed.
-//!
-//! Everything here reads hostile input: a malformed module or section is an [`Error`], never a
-//! panic.
+//! Stamps manifest custom section ([`SECTION`]) from sandboxed `lcc_manifest` export and signs with ed25519 ([`SIGNATURE_SECTION`]).
+//! Hostile input returns [`Error`], never panics.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -33,38 +16,36 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use wasmi::{Config, EnforcedLimits, Engine, ExternType, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
-/// The custom section's name. Neutral on purpose: it is stored in plug-in files, so it never follows
-/// the product's name.
+/// Neutral custom section name stored in plug-in files.
 pub const SECTION: &str = "photo-plugin.manifest";
-/// The plug-in ABI version this tool reads (`lcc_abi_version` must return it).
+/// Expected `lcc_abi_version` return value.
 pub const ABI_VERSION: i32 = 1;
-/// Largest module accepted, before and after stamping (the host's default limit).
+/// Max module size (host default).
 pub const MAX_MODULE_BYTES: usize = 32 << 20;
-/// Largest manifest accepted (the host's limit); the section is capped at the same size.
+/// Max manifest/section size (host limit).
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-/// The author signature's custom section ([`sign`]). Neutral on purpose, as [`SECTION`].
+/// Neutral signature section name ([`sign`]).
 pub const SIGNATURE_SECTION: &str = "photo-plugin.signature";
-/// Largest signature section accepted (the host's limit); [`sign`] writes about 150 bytes.
+/// Max signature section size (host limit).
 pub const MAX_SIGNATURE_BYTES: usize = 1024;
-/// The signature section's format version.
+/// Signature format version.
 pub const SIGNATURE_VERSION: u64 = 1;
-/// How a secret key file's text starts ([`secret_key_text`]).
+/// Secret key file prefix ([`secret_key_text`]).
 pub const SECRET_KEY_PREFIX: &str = "photo-plugin-secret-key:";
 
-/// The only imports a plug-in may have, all in module `host` (as the app's host requires).
+/// Allowed `host` module imports.
 const HOST_IMPORTS: &[&str] = &["call", "response", "log"];
 
-/// `\0asm`, then binary format version 1.
 const HEADER: &[u8] = b"\0asm\x01\0\0\0";
 
-/// The sandbox `lcc_manifest` runs in.
+/// Sandbox limits for `lcc_manifest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Instructions (fuel) instantiation and the two calls may use together.
+    /// Fuel budget for instantiation + calls.
     pub fuel: u64,
-    /// Cap on the module's linear memory.
+    /// Max linear memory bytes.
     pub max_memory_bytes: usize,
-    /// Cap on nested calls.
+    /// Max call recursion depth.
     pub max_recursion_depth: usize,
 }
 
@@ -74,25 +55,23 @@ impl Default for Limits {
     }
 }
 
-/// Why a module couldn't be stamped or checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Not a well-formed WebAssembly module: header, size, section framing or validation.
+    /// Malformed WASM (header, size, framing, validation).
     Module(String),
-    /// Running the module failed: a missing export, a trap, a host import called, the fuel used up.
+    /// Execution failure (missing export, trap, host import called, fuel exhausted).
     Run(String),
-    /// `lcc_manifest`'s answer, or the section, can't be a manifest: too large, not UTF-8, not a JSON object.
+    /// Invalid manifest (size, non-UTF-8, non-JSON-object).
     Manifest(String),
-    /// The module has no [`SECTION`]: it wasn't stamped.
+    /// Missing [`SECTION`].
     Missing,
-    /// The module has this many [`SECTION`]s; a stamped module has one.
+    /// Multiple [`SECTION`]s (expected 1).
     Duplicate(usize),
-    /// The section differs from what `lcc_manifest` returns. Holds the top-level fields that differ
-    /// (empty when the section isn't a JSON object).
+    /// Section differs from `lcc_manifest` output; holds differing top-level keys (empty if non-object).
     Stale(Vec<String>),
-    /// Reading or writing a file.
+    /// File I/O error.
     Io(String),
-    /// A secret key that can't be used: not a key file's text, not base64, not 32 bytes.
+    /// Invalid secret key (bad prefix, base64, or length != 32).
     Key(String),
 }
 
@@ -118,8 +97,7 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Runs the module's `lcc_manifest` in the sandbox and returns its answer, checked to be a UTF-8
-/// JSON object within [`MAX_MANIFEST_BYTES`].
+/// Run `lcc_manifest` in sandbox; returns UTF-8 JSON object <= [`MAX_MANIFEST_BYTES`].
 pub fn manifest(wasm: &[u8], limits: &Limits) -> Result<Vec<u8>> {
     check_size(wasm)?;
     let mut config = Config::default();
@@ -132,7 +110,7 @@ pub fn manifest(wasm: &[u8], limits: &Limits) -> Result<Vec<u8>> {
     let mut store = Store::new(&engine, store_limits);
     store.limiter(|l| l);
     store.set_fuel(limits.fuel).map_err(run_err)?;
-    // the host's three functions are there, and trap when called; anything else is refused, as the host refuses it
+    // Host imports trap when called; all other imports rejected.
     let mut linker = Linker::<StoreLimits>::new(&engine);
     let mut defined = BTreeSet::new();
     for import in module.imports() {
@@ -151,7 +129,7 @@ pub fn manifest(wasm: &[u8], limits: &Limits) -> Result<Vec<u8>> {
             .map_err(|e| Error::Module(e.to_string()))?;
     }
     let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| {
-        // a trap (the start function, the fuel) is the module running; anything else is a module that can't be set up
+        // Traps/fuel = Run error; setup failures = Module error.
         if e.as_trap_code().is_some() || e.downcast_ref::<ImportCalled>().is_some() {
             run_err(e)
         } else {
@@ -184,10 +162,7 @@ pub fn manifest(wasm: &[u8], limits: &Limits) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Returns `wasm` with exactly one [`SECTION`], holding what `lcc_manifest` returns. Every other
-/// section is kept as it was, in its place; an earlier [`SECTION`] is dropped and the new one goes
-/// last. A [`SIGNATURE_SECTION`] is dropped too (the bytes it signed change): sign the result
-/// again. The same input always gives the same output.
+/// Return `wasm` with one [`SECTION`] (appended last) holding `lcc_manifest` output; drops prior [`SECTION`] and [`SIGNATURE_SECTION`]. Deterministic.
 pub fn stamp(wasm: &[u8], limits: &Limits) -> Result<Vec<u8>> {
     stamp_and_manifest(wasm, limits).map(|(stamped, _)| stamped)
 }
@@ -195,7 +170,7 @@ pub fn stamp(wasm: &[u8], limits: &Limits) -> Result<Vec<u8>> {
 /// [`stamp`], also returning the manifest it stamped.
 fn stamp_and_manifest(wasm: &[u8], limits: &Limits) -> Result<(Vec<u8>, Vec<u8>)> {
     check_size(wasm)?;
-    // walk the sections before running anything: a module whose framing is broken is refused as such
+    // Validate framing before executing module.
     for s in sections(wasm)? {
         s?;
     }
@@ -221,9 +196,7 @@ fn stamp_and_manifest(wasm: &[u8], limits: &Limits) -> Result<(Vec<u8>, Vec<u8>)
     Ok((out, manifest))
 }
 
-/// The module's [`SECTION`], read without running anything: `None` when it has none (it wasn't
-/// stamped). Two or more are an error, as is a section over [`MAX_MANIFEST_BYTES`] or a module
-/// whose sections can't be walked.
+/// Read [`SECTION`] without executing; `None` if absent. Errors on >1 section or >[`MAX_MANIFEST_BYTES`].
 pub fn read_section(wasm: &[u8]) -> Result<Option<&[u8]>> {
     check_size(wasm)?;
     let mut found = None;
@@ -246,18 +219,14 @@ pub fn read_section(wasm: &[u8]) -> Result<Option<&[u8]>> {
     Ok(found)
 }
 
-/// Checks that the module has exactly one [`SECTION`] and that it equals what `lcc_manifest`
-/// returns; returns the manifest when it does.
+/// Verify [`SECTION`] == `lcc_manifest` output; returns manifest.
 pub fn check(wasm: &[u8], limits: &Limits) -> Result<Vec<u8>> {
     let section = read_section(wasm)?.ok_or(Error::Missing)?;
     let manifest = manifest(wasm, limits)?;
     if section == manifest.as_slice() { Ok(manifest) } else { Err(Error::Stale(differing_fields(section, &manifest))) }
 }
 
-/// Stamps the file `input` and writes the result to `output` (`input` itself when `None`). The
-/// file is written to a temporary name beside it and renamed, so on any error both paths are left
-/// as they were. It keeps the permissions of the file it replaces (of `input` for a new file).
-/// Returns the manifest.
+/// Atomically stamp `input` to `output` (or in-place if `None`), preserving permissions. Returns manifest.
 pub fn stamp_file(input: &Path, output: Option<&Path>, limits: &Limits) -> Result<Vec<u8>> {
     let wasm = read_file(input)?;
     let (stamped, manifest) = stamp_and_manifest(&wasm, limits)?;
@@ -273,24 +242,18 @@ pub fn check_file(path: &Path, limits: &Limits) -> Result<Vec<u8>> {
     check(&read_file(path)?, limits)
 }
 
-/// A module's author signature ([`signature`]).
+/// Author signature status ([`signature`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Signature {
-    /// No [`SIGNATURE_SECTION`]: the file isn't signed.
+    /// No [`SIGNATURE_SECTION`].
     None,
-    /// Signed by this public key, and nothing was changed since.
+    /// Valid signature by this ed25519 public key.
     Valid { key: [u8; 32] },
-    /// A signature section that doesn't hold up, and why. Never the same as unsigned: the app
-    /// refuses such a file.
+    /// Invalid [`SIGNATURE_SECTION`] (refused by host).
     Invalid(String),
 }
 
-/// Reads and checks the module's [`SIGNATURE_SECTION`], without running anything. It is valid when
-/// there is exactly one, it is the file's last section (written as [`sign`] writes it, with the
-/// shortest lengths), it is at most [`MAX_SIGNATURE_BYTES`], its JSON is `{"v": 1, "key", "sig"}`
-/// with a 32-byte ed25519 public key and a 64-byte signature in standard base64, and the signature
-/// is the key's over every byte before the section. An error only when the module's sections
-/// can't be walked.
+/// Verify [`SIGNATURE_SECTION`] without executing: single last section, <= [`MAX_SIGNATURE_BYTES`], `{"v":1,"key","sig"}` (base64 32B/64B), valid ed25519 over preceding bytes.
 pub fn signature(wasm: &[u8]) -> Result<Signature> {
     check_size(wasm)?;
     let mut count = 0usize;
@@ -362,12 +325,7 @@ fn signature_section(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Signs a stamped module with the 32-byte ed25519 secret key `secret` (a seed, as
-/// [`secret_key_from_text`] reads it): returns it with a [`SIGNATURE_SECTION`] as its last section,
-/// an earlier one dropped. Refused unless the module has exactly one [`SECTION`] equal to what
-/// `lcc_manifest` returns ([`check`]): the app refuses a stale stamp anyway. Takes the key's bytes,
-/// not a file, so a release tool can pass a key from a CI secret without writing it to disk. The
-/// same input always gives the same output (ed25519 is deterministic).
+/// Sign a checked module with 32-byte ed25519 `secret` seed; appends [`SIGNATURE_SECTION`] last (drops prior). Deterministic.
 pub fn sign(wasm: &[u8], secret: &[u8; 32], limits: &Limits) -> Result<Vec<u8>> {
     check(wasm, limits)?;
     let mut out = Vec::with_capacity(wasm.len().saturating_add(256));
@@ -411,16 +369,14 @@ pub fn public_key(secret: &[u8; 32]) -> [u8; 32] {
     SigningKey::from_bytes(secret).verifying_key().to_bytes()
 }
 
-/// A public key's fingerprint, as the app shows it: the first 16 hex digits of the key's SHA-256,
-/// in groups of four (`3f2a 9c41 07be d5e8`).
+/// Public key SHA-256 fingerprint: first 16 hex digits in 4-char groups.
 pub fn fingerprint(key: &[u8; 32]) -> String {
     let digest = Sha256::digest(key);
     let hex: Vec<String> = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     hex.chunks(2).map(|c| c.concat()).collect::<Vec<_>>().join(" ")
 }
 
-/// Makes a new secret key and writes it to `out` ([`secret_key_text`]), readable by its owner only
-/// (on Unix); an existing file is never overwritten. Returns the public key.
+/// Generate new secret key at `out` (0600 on Unix, fails if exists). Returns public key.
 pub fn new_key_file(out: &Path) -> Result<[u8; 32]> {
     let named = |e: std::io::Error| Error::Io(format!("writing {}: {e}", out.display()));
     let mut seed = [0u8; 32];
@@ -488,7 +444,7 @@ fn write_file(path: &Path, bytes: &[u8], permissions: Option<std::fs::Permission
     let kept = written.and_then(|()| permissions.map_or(Ok(()), |p| std::fs::set_permissions(&tmp, p)));
     let renamed = kept.and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = renamed {
-        // a read-only temporary file (kept permissions) can't be deleted on Windows until it is writable again
+        // Windows: clear read-only before removing temp file.
         if let Ok(m) = std::fs::metadata(&tmp) {
             let mut p = m.permissions();
             #[allow(clippy::permissions_set_readonly_false)]
@@ -556,7 +512,7 @@ struct Section<'a> {
     data: &'a [u8],
 }
 
-/// Walks the module's sections without collecting them (a hostile module may hold millions).
+/// Walk WASM sections lazily (avoids OOM on hostile modules with millions of sections).
 fn sections(wasm: &[u8]) -> Result<impl Iterator<Item = Result<Section<'_>>>> {
     let mut rest = wasm.strip_prefix(HEADER).ok_or_else(|| Error::Module("no WebAssembly version 1 header (\\0asm, 1)".into()))?;
     let mut index = 0usize;

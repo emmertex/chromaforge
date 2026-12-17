@@ -1,14 +1,5 @@
-//! Library-wide keyword operations: the keyword tree (hierarchical keywords are written
-//! `parent|child|grandchild`), rename / delete / merge across every photo, and suggestions.
-//!
-//! Rename, delete and merge produce one [`Op::Batch`] of [`Op::SetMeta`]s — one per photo that
-//! changes — so they are a single undo step and replay from the op log like any other edit.
-//! Keyword names compare case-insensitively; renaming a keyword renames its children too
-//! (`travel|italy` → `trips|italy`).
-//!
-//! The **keyword list** holds keywords on their own ([`Op::SetKeyword`]): created before any
-//! photo has them, or given attributes ([`KeywordInfo`]: synonyms, export options, person). The
-//! tree is the keyword list together with the keywords photos carry.
+//! Library-wide keyword tree (`parent|child|grandchild`), case-insensitive rename/delete/merge
+//! (emitted as one [`Op::Batch`] of [`Op::SetMeta`]s), and keyword list attributes ([`KeywordInfo`]).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -16,23 +7,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Catalog, CatalogError, Meta, Op, Result};
 
-/// Separator of hierarchical keyword levels.
 pub const SEP: char = '|';
 
-/// Normalize a keyword: trim every level, drop empty levels, keep at most [`MAX_TREE_LEVELS`] levels
-/// (a file's keyword is input: thousands of levels would overflow the tree walks' stack).
+/// Normalize: trim levels, drop empties, cap at [`MAX_TREE_LEVELS`] (prevents stack overflow on deep input).
 pub fn clean(k: &str) -> String {
     levels(k).collect::<Vec<_>>().join("|")
 }
 
-/// A keyword's levels as the catalog reads them: each trimmed, empty ones skipped, at most
-/// [`MAX_TREE_LEVELS`]. [`clean`] and the keyword tree both go by it, so they can't disagree.
+/// Trimmed non-empty levels, capped at [`MAX_TREE_LEVELS`].
 pub fn levels(k: &str) -> impl Iterator<Item = &str> {
     k.split(SEP).map(str::trim).filter(|s| !s.is_empty()).take(MAX_TREE_LEVELS)
 }
 
-/// A keyword path as typed, with `|` between its levels: Lightroom Classic also reads
-/// `parent > child` and `child < parent`. Text mixing `>` and `<` is kept as typed (one name).
+/// Convert typed `parent > child` or `child < parent` to `|`-separated; mixed `>`/`<` is kept literal.
 pub fn typed_path(typed: &str) -> String {
     match (typed.contains('>'), typed.contains('<')) {
         (true, false) => typed.replace('>', "|"),
@@ -41,24 +28,25 @@ pub fn typed_path(typed: &str) -> String {
     }
 }
 
-/// The same name, whatever the case of any of its letters (not only ASCII ones).
+/// Case-insensitive equality (full Unicode).
 pub fn same(a: &str, b: &str) -> bool {
     a == b || a.to_lowercase() == b.to_lowercase()
 }
 
-/// `k` is `parent` or one of its descendants (`parent|…`), ignoring case.
+/// `k` is `parent` or a descendant (`parent|…`), case-insensitive.
 pub fn is_under(k: &str, parent: &str) -> bool {
+    // ASCII fast-path avoids allocation; non-ASCII uses Unicode case folding.
+    if k.is_ascii() && parent.is_ascii() {
+        let (k, p) = (k.as_bytes(), parent.as_bytes());
+        return k.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)) && k.get(p.len()).is_none_or(|&c| char::from(c) == SEP);
+    }
     let (k, p) = (k.to_lowercase(), parent.to_lowercase());
     k == p || k.strip_prefix(&p).is_some_and(|rest| rest.starts_with(SEP))
 }
 
-/// The keywords photos carry, set up so that "does any of them lie under keyword `p`" ([`is_under`]: is `p` or below
-/// it, ignoring case) is answered in a few comparisons however many photos and keywords there are: each distinct
-/// keyword is lower-cased once and they are kept sorted, where the ones under `p` lie together, right after `p`.
+/// Sorted, lower-cased distinct keywords for O(log n) [`UsedKeywords::has_under`] queries.
 pub(crate) struct UsedKeywords {
-    /// Distinct, lower-cased, in byte order.
     sorted: Vec<String>,
-    /// Comparisons made by [`UsedKeywords::has_under`] so far (an operation counter: tests bound it; not in release builds).
     #[cfg(test)]
     probes: std::cell::Cell<usize>,
 }
@@ -106,32 +94,24 @@ impl UsedKeywords {
     }
 }
 
-/// Replace the `from` prefix of `k` (which [`is_under`] `from`) with `to`. By levels, not bytes:
-/// `from` may be written in another case, which can change a letter's length (ẞ / ß).
+/// Replace `from` prefix of `k` with `to` by level count (byte lengths can differ under case folding, e.g. ẞ/ß).
 pub fn reparent(k: &str, from: &str, to: &str) -> String {
     let skip = from.split(SEP).filter(|s| !s.trim().is_empty()).count();
     let rest: Vec<&str> = k.split(SEP).filter(|s| !s.trim().is_empty()).skip(skip).collect();
     std::iter::once(to).filter(|t| !t.is_empty()).chain(rest).collect::<Vec<_>>().join("|")
 }
 
-/// A photo's keywords as a sidecar writes them: the two lists [`to_file`] fills.
+/// Sidecar keyword lists ([`to_file`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileKeywords {
-    /// For `dc:subject`: every level of every keyword, each once.
+    /// For `dc:subject`: every level of every keyword, deduplicated.
     pub flat: Vec<String>,
-    /// For `lr:hierarchicalSubject`: every keyword as its path, when any keyword has levels;
-    /// empty otherwise, so a library without hierarchy doesn't gain the property.
+    /// For `lr:hierarchicalSubject`: full paths when any keyword has levels, else empty.
     pub hierarchical: Vec<String>,
 }
 
-/// A photo's keywords as a sidecar writes them, the inverse of [`from_file`]. `dc:subject` is the
-/// flat list other applications search, so it gets names (`travel`, `Italy`, `Rome`), never paths,
-/// as Lightroom Classic and darktable write it; the paths go to `lr:hierarchicalSubject`. Unlike
-/// [`Catalog::export_keywords`] it applies no export options (a sidecar is the photo's own record,
-/// not an export): no keyword is left out and no synonym added, so [`from_file`] reads the pair
-/// back as the same keywords. When any keyword has levels, every keyword is listed in
-/// `hierarchical`, the flat ones too: a flat `Rome` beside `travel|Italy|Rome` would otherwise be
-/// taken for a level of the path on the way back.
+/// Format keywords for sidecar (`dc:subject` + `lr:hierarchicalSubject`), inverse of [`from_file`].
+/// Applies no export options; includes flat keywords in `hierarchical` when any path has levels.
 pub fn to_file(keywords: &[String]) -> FileKeywords {
     let mut paths: Vec<String> = keywords.iter().map(|k| clean(k)).collect();
     dedupe(&mut paths);
@@ -141,13 +121,8 @@ pub fn to_file(keywords: &[String]) -> FileKeywords {
     FileKeywords { flat, hierarchical }
 }
 
-/// A file's keywords as a photo carries them: the paths of `lr:hierarchicalSubject`, then the
-/// names of `dc:subject` that aren't levels of those paths (Lightroom Classic writes each keyword's
-/// name, its parents' and synonyms flat besides its path). Each once, cleaned.
-///
-/// An entry holding several lines is several keywords: some cameras' metadata presets write the
-/// whole list as one `dc:subject` item, a keyword a line ("Beautiful Bride&#xD;&#xA; Bride and
-/// Groom…"). Read as one, it would be a single keyword many lines tall.
+/// Parse sidecar `dc:subject` + `lr:hierarchicalSubject` into deduplicated cleaned keywords,
+/// splitting multi-line entries and dropping flat names already present as hierarchical levels.
 pub fn from_file(flat: &[String], hierarchical: &[String]) -> Vec<String> {
     let lines = |v: &[String]| -> Vec<String> { v.iter().flat_map(|k| split_lines(k)).collect() };
     let (flat, hierarchical) = (lines(flat), lines(hierarchical));
@@ -177,17 +152,13 @@ pub fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// The deepest a keyword list file may nest keywords: a file is input, so its nesting is bounded.
+/// Max nesting in a keyword list file.
 pub const MAX_LEVELS: usize = 64;
 
-/// The most bytes of full keyword paths a keyword list file may spell out. Every line names its
-/// keyword by its whole path (`parent|child`), so a file of one long keyword with many short ones
-/// inside it would otherwise grow into far more memory than its own size (CWE-400). Lightroom
-/// Classic's own lists of tens of thousands of keywords come to a few MiB.
+/// Cap on total path bytes in a keyword list file (CWE-400).
 pub const MAX_LIST_PATH_BYTES: usize = 64 << 20; // 64 MiB
 
-/// The deepest a photo's keyword, and so the keyword tree, goes: the tree is walked recursively
-/// (here and in the panels), so an `a|a|a|…` keyword thousands of levels deep overflowed the stack.
+/// Max tree depth (recursive walks).
 pub const MAX_TREE_LEVELS: usize = 128;
 
 /// A keyword list as written by [`Catalog::keyword_list_text`]: the file's text, the keywords in
@@ -502,8 +473,8 @@ impl Catalog {
     }
 
     /// What exported files carry for a photo with these keywords (Lightroom Classic's keyword tag
-    /// options, [`KeywordInfo`]): a keyword left out of export goes nowhere; otherwise its name
-    /// and full path, the keywords containing it that are exported themselves (unless "export
+    /// options, [`KeywordInfo`]): a keyword left out of export goes nowhere, not even as a level of
+    /// another keyword's path; otherwise its name and its path (the levels that are exported), the keywords containing it that are exported themselves (unless "export
     /// containing keywords" is off) and synonyms (unless "export synonyms" is off). Each name once,
     /// whatever its case.
     pub fn export_keywords(&self, keywords: &[String]) -> ExportKeywords {
@@ -544,6 +515,17 @@ impl Catalog {
                 }
             };
             names(levels.len().saturating_sub(1), me);
+            // the containing keywords that go out: a keyword left out of export goes nowhere, also not as a level of
+            // another keyword's hierarchical path (`Places|Lisbon` with `Places` left out is written `Lisbon`, #1783)
+            let mut kept: Vec<&str> = Vec::with_capacity(levels.len());
+            for at in 0..levels.len().saturating_sub(1) {
+                let parent = levels.get(..=at).map(|l| l.join("|")).unwrap_or_default();
+                if !left_out(info(&parent))
+                    && let Some(name) = levels.get(at)
+                {
+                    kept.push(name);
+                }
+            }
             if me.export_containing {
                 for at in (0..levels.len().saturating_sub(1)).rev() {
                     let parent = levels.get(..=at).map(|l| l.join("|")).unwrap_or_default();
@@ -553,7 +535,10 @@ impl Catalog {
                     }
                 }
             }
-            push(&mut out.hierarchical, &mut paths_seen, &path);
+            if let Some(leaf) = levels.last() {
+                kept.push(leaf);
+            }
+            push(&mut out.hierarchical, &mut paths_seen, &kept.join("|"));
         }
         out
     }
@@ -1143,7 +1128,7 @@ mod tests {
         }
         fn build(at: Option<String>, levels: &HashMap<String, Level>, kids: &mut HashMap<Option<String>, Vec<String>>) -> Vec<KeywordNode> {
             let Some(mut list) = kids.remove(&at) else { return Vec::new() };
-            list.sort_by_key(|l| levels[l].name.to_lowercase());
+            list.sort_by_cached_key(|l| crate::names::name_key(&levels[l].name));
             list.into_iter()
                 .map(|l| {
                     let lv = &levels[&l];
@@ -1253,7 +1238,7 @@ mod tests {
 
     fn listed(c: &Catalog) -> Vec<(String, KeywordInfo)> {
         let mut v: Vec<(String, KeywordInfo)> = c.listed_keywords().map(|k| (k.path.clone(), k.info.clone())).collect();
-        v.sort_by_key(|(p, _)| p.to_lowercase());
+        v.sort_by_cached_key(|(p, _)| crate::names::name_key(p));
         v
     }
 
@@ -1653,7 +1638,8 @@ mod tests {
     }
 
     /// A keyword not included on export is left out, path and all; a parent left out (a keyword that
-    /// only organizes others) isn't exported as a containing keyword, but its children are.
+    /// only organizes others) isn't exported as a containing keyword, nor as a level of its children's
+    /// paths (#1783), but its children are.
     #[test]
     fn keywords_left_out_of_export_stay_out() {
         let mut c = Catalog::new();
@@ -1662,7 +1648,13 @@ mod tests {
         c.apply(Op::SetKeyword { path: "draft".into(), info: Some(out) }).unwrap();
         let (flat, paths) = exported(&c, &["Places|Lisbon", "draft"]);
         assert_eq!(flat, ["Lisbon"]);
-        assert_eq!(paths, ["Places|Lisbon"]);
+        assert_eq!(paths, ["Lisbon"]);
+        // a level in the middle leaves the path; the ones around it stay
+        c.apply(Op::SetKeyword { path: "travel|Italy".into(), info: Some(KeywordInfo { include_on_export: false, ..KeywordInfo::default() }) })
+            .unwrap();
+        let (flat, paths) = exported(&c, &["travel|Italy|Rome"]);
+        assert_eq!(flat, ["Rome", "travel"]);
+        assert_eq!(paths, ["travel|Rome"]);
     }
 
     /// Without "export containing keywords" only the keyword's own name goes out flat; synonyms go
@@ -2167,7 +2159,7 @@ impl KeywordIndex {
     /// first and then the photos in order, so a level's name and path are as first written.
     pub(crate) fn tree(&self, cat: &Catalog) -> Vec<KeywordNode> {
         // every keyword level (`travel`, `travel|italy`…), one per lower-case path; `seen` is the
-        // last photo counted (photo numbers start at 1), `sort` the name in lower case
+        // last photo counted (photo numbers start at 1), `sort` the name's list order key (`names::sort_key`)
         struct Level {
             name: String,
             sort: String,
@@ -2195,8 +2187,7 @@ impl KeywordIndex {
                     lower.push(SEP);
                 }
                 path.push_str(part);
-                let sort = part.to_lowercase();
-                lower.push_str(&sort);
+                lower.push_str(&part.to_lowercase());
                 let i = match by_lower.get(&lower) {
                     Some(&i) => i,
                     None => {
@@ -2205,7 +2196,7 @@ impl KeywordIndex {
                             Some(k) => k.push(i),
                             None => roots.push(i),
                         }
-                        levels.push(Level { name: part.to_string(), sort, path: path.clone(), count: 0, seen: 0 });
+                        levels.push(Level { name: part.to_string(), sort: crate::names::sort_key(part), path: path.clone(), count: 0, seen: 0 });
                         kids.push(Vec::new());
                         by_lower.insert(lower.clone(), i);
                         i
@@ -2239,7 +2230,7 @@ impl KeywordIndex {
         }
         // (recursion as deep as MAX_TREE_LEVELS)
         fn build(mut list: Vec<usize>, levels: &[Level], kids: &mut [Vec<usize>]) -> Vec<KeywordNode> {
-            list.sort_by(|&a, &b| levels.get(a).map(|l| &l.sort).cmp(&levels.get(b).map(|l| &l.sort)));
+            list.sort_by(|&a, &b| levels.get(a).map(|l| (&l.sort, &l.name)).cmp(&levels.get(b).map(|l| (&l.sort, &l.name))));
             list.into_iter()
                 .filter_map(|i| {
                     let lv = levels.get(i)?;

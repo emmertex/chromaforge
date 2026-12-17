@@ -1,0 +1,3 @@
+### Merges repair hot and dead pixels first
+- The raw frames of Pixel Shift, HDR, Panorama and Focus Stack merges, and the photo Enhance (Raw Details, Super Resolution) starts from, now have their hot, dead and stuck pixels corrected before anything is merged, as the photo itself would be, using each photo's own **Fix hot and dead pixels** and **Hot pixel removal** settings and the camera body's confirmed pixels. A defective photosite is in the same place in every frame of a Pixel Shift series, and used to become a block of 16 identical bright dots in the merged DNG that no later repair could single out.
+- A merge learns nothing into the camera body's pixel map, and a merged or demosaiced file is never added to it or corrected by it.

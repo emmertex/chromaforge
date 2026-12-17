@@ -247,6 +247,16 @@
     "params": {
      "command": "module.map"
     }
+   },
+   {
+    "method": "engine.execute",
+    "params": {
+     "command": "panel.toggle",
+     "params": {
+      "edge": "left",
+      "show": true
+     }
+    }
    }
   ]
  },

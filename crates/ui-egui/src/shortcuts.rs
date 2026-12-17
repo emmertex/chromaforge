@@ -96,7 +96,7 @@ pub fn bindable() -> &'static [Bindable] {
 /// Control key, so `Ctrl+Alt+N` and `Cmd+Alt+N` are the same press there (on macOS they differ).
 /// Conflicts between shortcuts are judged on this, so giving one command `Ctrl+Alt+N` there takes
 /// `Cmd+Alt+N` from another.
-fn same_key((m, k): (Modifiers, Key)) -> (Modifiers, Key) {
+pub(crate) fn same_key((m, k): (Modifiers, Key)) -> (Modifiers, Key) {
     if cfg!(target_os = "macos") || !m.ctrl {
         return (m, k);
     }
@@ -304,9 +304,8 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Shift+E", "file.export", "{}"),
     ("Cmd+E", "app.exportPrevious", "{}"),
     ("Space", "view.zoomToggle", "{}"),
-    // Lightroom Classic: F6 toggles the filmstrip, F7 the left library panel.
+    // Lightroom Classic: F7 toggles the left library panel (F6, the filmstrip, is `panel.bottom`'s own key).
     // Keep existing primary shortcuts and honour custom keymap assignments.
-    ("F6", "view.filmstrip", "{}"),
     ("F7", "view.leftPanel", "{}"),
     // and F8 the right panel
     ("F8", "view.rightPanel", "{}"),
@@ -618,8 +617,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(modifiers) = orphan {
         ctx.input_mut(|i| i.events.push(egui::Event::Key { key: Key::V, physical_key: None, pressed: true, repeat: false, modifiers }));
     }
-    // a video in the loupe: Space plays / pauses, ←/→ step frames while paused
-    crate::video_ui::handle_keys(app, ctx);
+    // a clip in the loupe: Return gives its playback controls Space and ←/→ (Esc takes them back), unless a tool
+    // panel's Done or a user-bound command takes Return
+    set_active(app.ui.settings.keymap_set);
+    let enter = (Modifiers::NONE, Key::Enter);
+    let enter_free = !app.native_shortcuts.contains("Enter")
+        && !crate::menus::tool_done_acts(app)
+        && !bindable().iter().any(|b| b.id != "tool.done" && binding(&app.ui.settings.keymap, b.id, b.default()).and_then(parse) == Some(enter));
+    crate::video_ui::handle_keys(app, ctx, enter_free);
     // a held speed-edit key (Develop) keeps its press until it's let go without adjusting anything
     crate::speed_edit::intercept(app, ctx);
     canvas_nudge(app, ctx);
@@ -754,6 +759,15 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
         let _ = app.run("view.maskPins", json!({}));
         fire.retain(|f| f != "panel.remove");
     }
+    // the same in the Remove panel, for its spot pins
+    if h_press
+        && tool_panel(app) == crate::state::RightPanel::Remove
+        && !app.ui.fullscreen
+        && crate::docking::exposed(app, crate::docking::Panel::Tools)
+    {
+        let _ = app.run("view.spotPins", json!({}));
+        fire.retain(|f| f != "panel.remove");
+    }
     use crate::panels::compare;
     // rating/flag/label keys: in Compare/Survey they act on the active photo only; Shift+key or
     // Auto Advance then moves on (next candidate in Compare, next photo elsewhere)
@@ -766,13 +780,6 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
         }
     };
     for (id, params) in aliased {
-        // a slideshow: Space pauses / resumes
-        if id == "view.zoomToggle" && app.ui.slideshow.is_some() {
-            if let Ok(v) = app.run("slideshow.togglePause", json!({})) {
-                app.toast(ctx, crate::i18n::tr(if v.field("paused") == true { "Slideshow paused" } else { "Slideshow resumed" }));
-            }
-            continue;
-        }
         // over a tool on the photo, held Space is the view's hand; a tap toggles on its release
         if id == "view.zoomToggle" && crate::space_hand::begin(app, ctx) {
             continue;
@@ -801,11 +808,6 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     // X is both reject and swap crop aspect: when both fire in one press the swap runs once (issue #293)
     let rotate_fired = fire.iter().any(|f| f == "crop.rotateAspect");
     for f in fire {
-        // a slideshow: ←/→ step (a cut)
-        if app.ui.slideshow.is_some() && matches!(f.as_str(), "library.next" | "library.previous") {
-            let _ = app.run(if f == "library.next" { "slideshow.next" } else { "slideshow.previous" }, json!({}));
-            continue;
-        }
         if let Some(plugin) = f.strip_prefix(PLUGIN_ADD) {
             // Add <filter>: on every selected photo that has none; the Develop panel's section opens
             match app.run("develop.pluginFilter.addTo", json!({"plugin": plugin})) {
@@ -1079,17 +1081,16 @@ fn tool_panel(app: &LccApp) -> crate::state::RightPanel {
 }
 
 /// Arrow keys reach the canvas tools from the keyboard (accessibility; the tools are otherwise
-/// pointer-only): while cropping they move the crop frame and with ⌥ move its right / bottom edge;
-/// in Remove they move the selected spot. 1 % of the image per press, ⇧ ×10; one undo step each.
-/// Outside these tools ← / → keep stepping through photos.
+/// pointer-only): while cropping they move the crop frame and with ⌥ move its right / bottom edge.
+/// 1 % of the image per press, ⇧ ×10; one undo step each. Spots, masks and their pins are never moved by
+/// the arrows (only by a handle the user Tabbed onto): ← / → step through photos in every other tool.
 fn canvas_nudge(app: &mut LccApp, ctx: &egui::Context) {
     use crate::state::RightPanel as R;
     if app.ui.view != crate::state::ViewMode::Detail {
         return;
     }
     let crop = app.ui.right == R::Crop;
-    let spot = app.ui.right == R::Remove && app.session.active_spot.is_some();
-    if !crop && !spot {
+    if !crop {
         return;
     }
     let arrows = [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)];
@@ -1103,24 +1104,19 @@ fn canvas_nudge(app: &mut LccApp, ctx: &egui::Context) {
                 (Modifiers::SHIFT, 0.1, false),
                 (Modifiers::NONE, 0.01, false),
             ] {
-                if (crop || !edge) && i.consume_key(m, key) {
+                if i.consume_key(m, key) {
                     moves.push((dx * step, dy * step, edge));
                 }
             }
         }
     });
     for (dx, dy, edge) in moves {
-        let r = if crop {
-            let handle = match (edge, dx != 0.0) {
-                (false, _) => "move",
-                (true, true) => "right",
-                (true, false) => "bottom",
-            };
-            app.run("crop.drag", json!({"handle": handle, "from": [0.5, 0.5], "to": [0.5 + dx, 0.5 + dy]}))
-        } else {
-            app.run("spot.update", json!({"move": [dx, dy]}))
+        let handle = match (edge, dx != 0.0) {
+            (false, _) => "move",
+            (true, true) => "right",
+            (true, false) => "bottom",
         };
-        if let Err(e) = r {
+        if let Err(e) = app.run("crop.drag", json!({"handle": handle, "from": [0.5, 0.5], "to": [0.5 + dx, 0.5 + dy]})) {
             app.toast_error(ctx, e);
         }
     }

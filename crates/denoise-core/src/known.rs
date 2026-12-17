@@ -1,7 +1,4 @@
-//! The denoise and upscaling models the app knows about: what each one is, who may use it, and where to fetch it.
-//!
-//! None is part of the app. A model with an address here can be downloaded when the user asks and has accepted
-//! its terms; anything else is brought by the user as an `.onnx` file with a `denoise-model.json` beside it.
+//! Known denoise/upscale models (opt-in downloads via features; none bundled).
 
 #[cfg(any(feature = "rawnind-model", feature = "own-model", feature = "realesrgan-model", test))]
 use crate::licence::{Commercial, Licence};
@@ -10,18 +7,14 @@ use crate::manifest::DenoiserManifest;
 #[cfg(any(feature = "rawnind-model", feature = "own-model", feature = "realesrgan-model", test))]
 use crate::manifest::{Domain, Gain};
 
-/// A known model, and how to get it.
 pub struct Known {
     pub manifest: DenoiserManifest,
-    /// What to fetch (an archive or the `.onnx` itself); `None` when the user must bring the file.
     pub download: Option<Download>,
-    /// The `.onnx` inside the downloaded archive (`None`: the download is the `.onnx`).
+    /// `.onnx` entry inside downloaded archive (`None` if download is `.onnx` directly).
     pub entry: Option<&'static str>,
 }
 
-/// RawNIND's UtNet2 for Bayer sensors, as published for darktable (`rawdenoise-nind.dtmodel`, a zip with a Bayer and a
-/// linear model). Its author dual-licenses the weights under GPL-3.0 and CC BY 4.0 (rawnind_jddc README, issue #1760);
-/// we offer them under CC BY 4.0, which asks only for credit. The training pictures are CC BY 4.0 and CC0.
+/// RawNIND UtNet2 Bayer denoiser (GPL-3.0 / CC BY 4.0 dual-licensed; offered under CC BY 4.0).
 #[cfg(any(feature = "rawnind-model", test))]
 fn rawnind_bayer() -> Known {
     let manifest = DenoiserManifest {
@@ -65,34 +58,25 @@ fn rawnind_bayer() -> Known {
     Known { manifest, download: Some(download), entry: Some("model_bayer.onnx") }
 }
 
-/// The upstream project's lower-case name, as its model's id and file name spell it.
 fn upstream_slug() -> String {
     lcc_brand::UPSTREAM_NAME.to_ascii_lowercase()
 }
 
-/// Where the upstream project's own model is downloaded from first: a release asset of that project (its maintainers
-/// upload the file there; until they do, this address fails and the next one is used).
 pub fn own_bayer_url() -> String {
     format!("{}/releases/download/denoise-model-0.1.0/{}", lcc_brand::UPSTREAM_REPOSITORY, own_bayer_file())
 }
 
-/// The second source, used when the first fails: radfilms.com.au, the trainer's site, serving the same file. Its size
-/// and SHA-256 (below) are checked whichever source served it.
 pub fn own_bayer_fallback_url() -> String {
     format!("https://radfilms.com.au/{}/models/{}", upstream_slug(), own_bayer_file())
 }
 
-/// The file name of that model.
 fn own_bayer_file() -> String {
     format!("{}-bayer-0.1.0.onnx", upstream_slug())
 }
 
-/// The environment variable (after `<PREFIX>_`) that replaces both sources with one (an `https://` address), so a
-/// build or a maintainer can host the same file elsewhere. There is no other source.
+/// Env var (after `<PREFIX>_`) overriding both default `own_bayer` URLs with a single `https://` URL.
 pub const OWN_BAYER_URL_ENV: &str = "DENOISE_MODEL_URL";
 
-/// The addresses the own model is fetched from, in order: `<PREFIX>_`[`OWN_BAYER_URL_ENV`] alone when it holds an
-/// `https://` address, else [`own_bayer_url`] then [`own_bayer_fallback_url`].
 pub fn own_bayer_urls() -> Vec<String> {
     urls_or_default(lcc_brand::env(OWN_BAYER_URL_ENV).as_deref())
 }
@@ -104,9 +88,7 @@ fn urls_or_default(set: Option<&str>) -> Vec<String> {
     }
 }
 
-/// NIND's U-Net for finished pictures (JPEG, PNG, TIFF …), as published for darktable (`denoise-nind.dtmodel`). It takes
-/// and gives gamma-encoded sRGB, so it is the model for photos that have no sensor data left. Its weights are GPL-3.0;
-/// the training pictures are CC BY 4.0 and CC0.
+/// NIND sRGB U-Net (GPL-3.0 weights; CC BY 4.0 / CC0 training data).
 #[cfg(any(feature = "rawnind-model", test))]
 fn nind_rgb() -> Known {
     let manifest = DenoiserManifest {
@@ -145,15 +127,12 @@ fn nind_rgb() -> Known {
     Known { manifest, download: Some(download), entry: Some("model.onnx") }
 }
 
-/// SHA-256 and size of that `.onnx` (`tools/denoise-train/export.py` prints both).
 #[cfg(any(feature = "own-model", test))]
 const OWN_BAYER_SHA256: &str = "abd3c4cdea163b27439cefae8972a21755510bce18ee036e991d20cf3247dea9";
 #[cfg(any(feature = "own-model", test))]
 const OWN_BAYER_BYTES: u64 = 31_091_398;
 
-/// The upstream project's own Bayer denoiser: a U-Net trained by its contributors with `tools/denoise-train` on CC0
-/// raw samples from raw.pixls.us with synthetic, calibrated sensor noise. The weights are MIT OR Apache-2.0; the
-/// download is the `.onnx` itself.
+/// Upstream Bayer U-Net (MIT OR Apache-2.0; trained on CC0 raw.pixls.us + synthetic noise).
 #[cfg(any(feature = "own-model", test))]
 fn own_bayer() -> Known {
     let up = lcc_brand::UPSTREAM_NAME;
@@ -198,8 +177,7 @@ fn own_bayer() -> Known {
     Known { manifest, download: Some(download), entry: None }
 }
 
-/// Real-ESRGAN's compact general-purpose 4× upscaler (`realesr-general-x4v3`, SRVGGNetCompact), as an ONNX export
-/// re-hosted on Hugging Face (pinned to a revision). Code and weights are BSD-3-Clause.
+/// Real-ESRGAN General v3 4x upscaler (SRVGGNetCompact, BSD-3-Clause).
 #[cfg(any(feature = "realesrgan-model", test))]
 fn realesr_general_x4v3() -> Known {
     let manifest = DenoiserManifest {
@@ -224,7 +202,7 @@ fn realesr_general_x4v3() -> Known {
             .into(),
         domain: Domain::RgbToRgb4x,
         tile: 256,
-        // its 18 convolutions see 18 pixels far: the quarter of the overlap that counts for nothing (20) covers that
+        // 18 convolutions -> 18px receptive field; 20px zero-weight border covers it.
         overlap: 80,
         gain: Gain::None,
     };
@@ -239,7 +217,6 @@ fn realesr_general_x4v3() -> Known {
     Known { manifest, download: Some(download), entry: None }
 }
 
-/// Every model the app knows (none in a default build: each is offered by its own feature).
 pub fn all() -> Vec<Known> {
     Vec::from([
         #[cfg(feature = "own-model")]
@@ -253,12 +230,10 @@ pub fn all() -> Vec<Known> {
     ])
 }
 
-/// The known model with this id.
 pub fn find(id: &str) -> Option<Known> {
     all().into_iter().find(|k| k.manifest.id == id)
 }
 
-/// The known model whose `.onnx` has this SHA-256.
 pub fn by_sha256(sha256: &str) -> Option<DenoiserManifest> {
     all().into_iter().map(|k| k.manifest).find(|m| m.sha256.as_deref() == Some(sha256))
 }

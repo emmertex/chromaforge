@@ -1,9 +1,3 @@
-//! A simulated PTP camera, in process: it keeps a card of objects, the tether bar's properties
-//! and an event queue, and answers operations as a camera would. It is reachable as a direct
-//! [`Transport`] ([`SimCamera::transport`]), as a USB bulk pipe ([`SimCamera::usb`], exercising
-//! the container framing) and as a PTP/IP responder ([`super::ptpip::serve`]). CI tests and the
-//! app's `sim` device use it.
-
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -13,7 +7,6 @@ use super::transport::{BulkPipe, Container, Event, Response, Transport, UsbTrans
 use super::vendor::{ext_id, nikon};
 use super::{PtpError, dt, ev, op, prop, rc};
 
-/// Makes the bytes of shot number `n` (1-based).
 pub type ShotMaker = Box<dyn Fn(u32) -> Vec<u8> + Send>;
 
 struct State {
@@ -26,11 +19,9 @@ struct State {
     info: DeviceInfo,
     make: ShotMaker,
     live_view: bool,
-    /// Fail the next operation with this response (tests).
     fail_next: Option<u16>,
 }
 
-/// A simulated camera (cheap to clone; clones share the camera).
 #[derive(Clone)]
 pub struct SimCamera(Arc<Mutex<State>>);
 
@@ -45,14 +36,11 @@ fn enum_desc(code: u16, data_type: u16, current: i64, values: &[i64]) -> PropDes
     }
 }
 
-/// A tiny but valid-looking file for shot `n` when no maker is given (not an image).
 fn default_shot(n: u32) -> Vec<u8> {
     format!("simulated shot {n}\n").into_bytes()
 }
 
 impl SimCamera {
-    /// A camera that identifies as "Simulated PTP Camera". `nikon_live_view`: also offer the
-    /// Nikon live view operations (and identify with Nikon's extension id).
     pub fn new(make: Option<ShotMaker>, nikon_live_view: bool) -> SimCamera {
         let mut operations = vec![
             op::GET_DEVICE_INFO,
@@ -123,7 +111,6 @@ impl SimCamera {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Press the shutter on the camera body: a shot lands on the card and the events say so.
     pub fn shoot(&self) -> u32 {
         let mut s = self.state();
         s.shots = s.shots.saturating_add(1);
@@ -145,22 +132,18 @@ impl SimCamera {
         handle
     }
 
-    /// Handles of the objects on the card.
     pub fn card(&self) -> Vec<u32> {
         self.state().objects.keys().copied().collect()
     }
 
-    /// The current raw value of a property.
     pub fn prop(&self, code: u16) -> Option<PropValue> {
         self.state().props.get(&code).map(|d| d.current.clone())
     }
 
-    /// Make the next operation fail with `code`.
     pub fn fail_next(&self, code: u16) {
         self.state().fail_next = Some(code);
     }
 
-    /// Answer one operation.
     pub fn handle(&self, code: u16, params: &[u32], data_out: Option<&[u8]>) -> (Response, Vec<u8>) {
         match self.answer(code, params, data_out) {
             Ok(data) => (Response { code: rc::OK, params: vec![] }, data),
@@ -257,7 +240,6 @@ impl SimCamera {
                 if !s.live_view {
                     return Err(rc::ACCESS_DENIED);
                 }
-                // a vendor header, then the frame
                 let n = s.shots.saturating_add(1);
                 let mut b = vec![0u8; 64];
                 b.extend((s.make)(n));
@@ -271,19 +253,15 @@ impl SimCamera {
         self.state().events.pop_front()
     }
 
-    /// The camera as a direct transport.
     pub fn transport(&self) -> Box<dyn Transport> {
         Box::new(SimTransport(self.clone()))
     }
 
-    /// The camera behind a USB bulk pipe (container framing on the wire).
     pub fn usb(&self) -> Box<dyn Transport> {
         Box::new(UsbTransport { pipe: SimPipe { cam: self.clone(), out: VecDeque::new(), pending: None } })
     }
 }
 
-/// The ObjectFormat the simulated camera lists for raws (undefined non-image is 0x3000; this
-/// stands in for a maker raw).
 const FORMAT_RAW: u16 = 0xB101;
 
 struct SimTransport(SimCamera);
@@ -313,12 +291,9 @@ impl Transport for SimTransport {
     }
 }
 
-/// The camera's side of a USB link: parses the host's containers, queues its answers, split
-/// into 512-byte transfers like a high-speed bulk endpoint.
 struct SimPipe {
     cam: SimCamera,
     out: VecDeque<Vec<u8>>,
-    /// A command waiting for its data phase.
     pending: Option<Container>,
 }
 

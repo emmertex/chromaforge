@@ -1,13 +1,5 @@
-//! Block-matching collaborative filtering (after Dabov, Foi, Katkovnik and Egiazarian, "Image denoising by sparse 3-D
-//! transform-domain collaborative filtering", 2007; the colour variant is their CBM3D), written from the paper.
-//!
-//! It works on the same planes as [`crate::nlm`]: four Bayer planes of unit noise (see [`crate::nlm::Stabiliser`]),
-//! rotated by a Hadamard transform into a brightness plane and three colour-difference planes. Blocks of the
-//! brightness plane that look alike are stacked into a group; the stack is transformed (2-D DCT of each block, Haar
-//! across the stack) where the picture is sparse and the noise is not, shrunk, transformed back and put back with
-//! weights. The first step shrinks by a hard threshold and gives a basic estimate; the second matches blocks on that
-//! cleaner estimate and shrinks by a Wiener filter built from it. Every plane of a group follows the brightness
-//! plane's matches, so the colour differences are only averaged across like brightness.
+//! CBM3D collaborative filtering (Dabov, Foi, Katkovnik, Egiazarian 2007) on unit-noise Hadamard Bayer planes:
+//! 2D DCT + 1D Haar across matched luma blocks; hard-threshold basic estimate -> Wiener second pass.
 
 use crate::nlm::hadamard;
 use std::f32::consts::FRAC_1_SQRT_2;

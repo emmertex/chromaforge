@@ -13,15 +13,11 @@ pub(crate) fn neighbour_table(m: &Mosaic) -> Vec<[Vec<(isize, isize)>; 3]> {
         for px in 0..cfa.width {
             let mut per: [Vec<(isize, isize)>; 3] = Default::default();
             for (c, list) in per.iter_mut().enumerate() {
-                for r in [1isize, 2] {
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            let (x, y) = (px as isize + dx + 6 * cfa.width as isize, py as isize + dy + 6 * cfa.height as isize);
-                            if cfa.color_at(x as usize, y as usize) as usize == c {
-                                list.push((dx, dy));
-                            }
-                        }
-                    }
+                // (the 3 × 3 window, or the 5 × 5 one when it has none; scan order, the position itself included when it is
+                // of colour `c`: NOT `cfa_offsets::same_colour_offsets`, which takes the position's own colour only, leaves
+                // it out and sorts by distance and caps the list: the sums here run in scan order, as the border path's do)
+                for r in [1usize, 2] {
+                    *list = crate::cfa_offsets::colour_offsets(cfa, px, py, c as u8, r, true);
                     if !list.is_empty() {
                         break;
                     }

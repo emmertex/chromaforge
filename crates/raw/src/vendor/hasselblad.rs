@@ -240,7 +240,16 @@ mod tests {
         for i in (8..header.len()).step_by(3) {
             header[i] ^= 0x5a;
             match decode_file(&fff(Some(header.clone()), false)) {
-                Ok(_) | Err(RawError::Corrupt(_) | RawError::Tiff(_) | RawError::Unsupported(_) | RawError::Limit(_) | RawError::NotRaw) => {}
+                // (a decode never writes: `OpcodesUnread` is the writer's refusal, listed so that the set stays closed)
+                Ok(_)
+                | Err(
+                    RawError::Corrupt(_)
+                    | RawError::Tiff(_)
+                    | RawError::Unsupported(_)
+                    | RawError::Limit(_)
+                    | RawError::NotRaw
+                    | RawError::OpcodesUnread { .. },
+                ) => {}
             }
         }
     }
@@ -311,7 +320,6 @@ mod tests {
         let tall = aliased(2000);
         assert!(tall.len() < 8 * 2000 * 3);
         assert_eq!(rgb_preview(&Tiff::parse(&tall).unwrap(), &tall), None);
-        // short preview strip gives none
         // A preview strip cut short by a truncated file gives no preview, not a partial picture.
         {
             let mut ifd0 = rgb_ifd();

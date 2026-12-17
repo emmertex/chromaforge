@@ -696,6 +696,20 @@ fn people_from_named_face_regions() {
     );
     assert_eq!(names(Filter { people: vec!["Sam".into()], ..rated }), names(Filter { rating: 1, ..Default::default() }), "and so is its list (#213)");
     assert_eq!(names(Filter { rating: 5, ..Default::default() }), vec![], "nobody in the filtered photos");
+
+    // each person's newest capture time, for the People view's "Most Recent" sort (#1691): a partial one counts as
+    // the start of its period, and someone with no dated photo has none
+    c.apply(Op::SetCaptured { id: a, captured: Some("2019-06-01T10:00:00".into()) }).unwrap();
+    c.apply(Op::SetCaptured { id: d, captured: Some("2023".into()) }).unwrap();
+    let latest: Vec<(String, Option<String>)> = c.people().into_iter().map(|p| (p.name, p.latest)).collect();
+    assert_eq!(
+        latest,
+        vec![
+            ("Jane Doe".to_string(), Some("2019-06-01T10:00:00".to_string())),
+            ("John Roe".to_string(), Some("2023-01-01T00:00:00".to_string())),
+            ("Sam".to_string(), None),
+        ]
+    );
 }
 
 // ---- random sort: Given a seed, the order is a stable, reproducible shuffle of the matching photos
@@ -837,6 +851,35 @@ fn a_smart_album_can_exclude_another() {
     let inside: RuleSet = serde_json::from_value(serde_json::json!({"rules": [{"field": "album", "op": "is", "value": 1}]})).unwrap();
     assert_eq!(c.photos().filter(|p| inside.matches(p, &c)).count(), 2);
     let _ = (red, rejected);
+}
+
+/// `smart_photos` lists what a smart album with the same rules lists once made (deleted photos left out, a rule that
+/// tests another smart album answered), and changes nothing.
+#[test]
+fn smart_photos_are_what_the_album_would_hold() {
+    let mut c = Catalog::new();
+    let filter = |rules: serde_json::Value| -> Filter { serde_json::from_value(serde_json::json!({"ruleSet": rules})).unwrap() };
+    let rejects = filter(serde_json::json!({"rules": [{"field": "flag", "op": "is", "value": "reject"}]}));
+    c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(rejects)), ..Album::new(AlbumId(1), "Rejects") } }).unwrap();
+    let travel = |c: &mut Catalog, name: &str, flag: Flag, deleted: bool| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, name, "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.meta.keywords = vec!["travel".into()];
+        p.flag = flag;
+        p.deleted = deleted;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let keep = travel(&mut c, "keep.jpg", Flag::Pick, false);
+    travel(&mut c, "rejected.jpg", Flag::Reject, false);
+    travel(&mut c, "deleted.jpg", Flag::None, true);
+    let rules = filter(serde_json::json!({"rules": [
+        {"field": "keywords", "op": "contains", "value": "travel"}, {"field": "album", "op": "isNot", "value": 1}]}));
+    let albums = c.albums().count();
+    assert_eq!(c.smart_photos(&rules), vec![keep]);
+    assert_eq!(c.albums().count(), albums, "no album is made");
+    c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(rules.clone())), ..Album::new(AlbumId(2), "Travel") } }).unwrap();
+    assert_eq!(c.album_photos(AlbumId(2)), c.smart_photos(&rules), "the album holds the same photos");
 }
 
 /// An album can't include itself, directly or through other smart albums: the check refuses the

@@ -37,9 +37,23 @@ use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Thumbnail render size (pixels, long edge) for a cell of `pts` points.
+/// How many grid thumbnail textures stay in memory once they scroll away (the ones on screen always do): a
+/// phone's grid is three cells wide, so a screen holds about thirty, and each is up to 512 × 340 px of
+/// RGBA (0.7 MB): 600 of them were 400 MB of a phone's memory.
+fn kept_thumbs() -> usize {
+    lcc_engine::memory::limits().kept_thumbs
+}
+
+/// Thumbnail render size (pixels, long edge) for a cell of `pts` points at `ppp` pixels to the point: the
+/// smallest of 256, 384 and 512 px that covers the cell's pixels, on a desktop. A phone stretches a thumbnail
+/// up to [`PHONE_STRETCH`] times and never asks below 384 px ([`phone_thumb_px`]).
 fn thumb_px(pts: f32, ppp: f32) -> usize {
-    let px = (pts * ppp).ceil() as usize;
+    if cfg!(target_os = "android") { phone_thumb_px(pts, ppp) } else { cell_bucket(pts * ppp) }
+}
+
+/// The smallest grid bucket (256, 384 or 512 px) that covers `px` pixels; 512 for anything larger.
+fn cell_bucket(px: f32) -> usize {
+    let px = if px.is_finite() { px.max(0.0).ceil() as usize } else { 0 };
     if px <= 256 {
         256
     } else if px <= 384 {
@@ -47,6 +61,20 @@ fn thumb_px(pts: f32, ppp: f32) -> usize {
     } else {
         512
     }
+}
+
+/// How far a phone's grid stretches a thumbnail over its cell. At a phone's 400-500 dpi a picture 1.5x its
+/// pixels in a cell an inch or two wide reads as sharp; the 512 px thumbnail it saves is twice the pixels, the
+/// texture memory and the render.
+const PHONE_STRETCH: f32 = 1.5;
+
+/// A phone's grid bucket for a cell of `pts` points: the smallest that covers the cell's pixels shrunk by
+/// [`PHONE_STRETCH`], never less than 384 px. One size for every zoom up to a cell of 576 px (two columns of a
+/// 1080 px screen are 520 px each, three are 350), so a pinch does not render the grid again, and a 384 px
+/// thumbnail stored by an earlier zoom is what each of them asks for; only a cell larger than that (a tablet's,
+/// a single column) asks for 512 px.
+fn phone_thumb_px(pts: f32, ppp: f32) -> usize {
+    cell_bucket(pts * ppp / PHONE_STRETCH).max(384)
 }
 
 /// Counters of the grid's work, cumulative over frames (benchmarks and tests: an unchanged frame
@@ -459,6 +487,80 @@ impl GridAnchor {
     }
 }
 
+/// The smallest thumbnail size the grid draws: the desktop's minimum, or the phone's Modern layout's
+/// ([`crate::modern::phone`]), which a pinch reaches ([`crate::state::THUMB_SIZE_MIN_PHONE`]).
+pub(crate) fn thumb_min(app: &LccApp) -> f32 {
+    thumb_min_for(crate::modern::on(app) && crate::modern::phone(app))
+}
+
+/// [`thumb_min`] for the phone's Modern layout (`phone`) or any other (a computer's, Modern or not).
+fn thumb_min_for(phone: bool) -> f32 {
+    if phone { crate::state::THUMB_SIZE_MIN_PHONE } else { crate::state::THUMB_SIZE_MIN }
+}
+
+/// The thumbnail size a pinch gives: `size` scaled by the pinch's `zoom` (more than 1 = fingers
+/// apart = bigger), kept between `min` and `max`. A zoom that is not a number changes nothing.
+pub(crate) fn pinch_size(size: f32, zoom: f32, min: f32, max: f32) -> f32 {
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    (size.min(max) * zoom).clamp(min, max.max(min))
+}
+
+/// The cell nearest to `p` (layout coordinates): the one it is in, or the closest to it.
+pub(crate) fn pinch_pick(cells: &[Rect], p: egui::Pos2) -> Option<usize> {
+    let dist = |c: &Rect| {
+        let d = vec2((c.left() - p.x).max(0.0).max(p.x - c.right()), (c.top() - p.y).max(0.0).max(p.y - c.bottom()));
+        d.length_sq()
+    };
+    cells.iter().enumerate().filter(|(_, c)| dist(c).is_finite()).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).map(|(i, _)| i)
+}
+
+/// The scroll offset that puts the point a pinch holds back where it was on screen, in the layout
+/// that follows the size change: `frac` down `cell` (the cell it was in) sits `view_dy` below the
+/// view's top.
+pub(crate) fn pinch_offset(cell: Rect, frac: f32, view_dy: f32) -> f32 {
+    (cell.top() + frac * cell.height() - view_dy).max(0.0)
+}
+
+/// What a pinch holds in place: the photo under its centre, how far down that photo the centre is
+/// (0 to 1), and how far below the view's top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PinchHold {
+    photo: PhotoId,
+    frac: f32,
+    view_dy: f32,
+}
+
+/// Two fingers on the Modern layout's grid change the thumbnail size (fingers together: smaller,
+/// more photos), keeping the photo under them where it is. Returns the photo being held while a
+/// pinch that began over `rect` goes on.
+fn pinch_grid(app: &mut LccApp, ui: &egui::Ui, rect: Rect, ids: &[PhotoId]) -> Option<PinchHold> {
+    let key = egui::Id::new("grid-pinch");
+    let touch = if crate::modern::on(app) { ui.input(|i| i.multi_touch()).filter(|t| rect.contains(t.start_pos)) } else { None };
+    let Some(touch) = touch else {
+        ui.data_mut(|d| d.remove::<PinchHold>(key));
+        return None;
+    };
+    let held: Option<PinchHold> = ui.data(|d| d.get_temp(key));
+    let hold = held.or_else(|| {
+        // the layout and the view as last drawn
+        let (_, lay) = app.caches.grid.layout.as_ref()?;
+        let top = app.grid_scroll?;
+        let p = pos2(touch.center_pos.x - rect.left(), touch.center_pos.y - rect.top() + top);
+        let i = pinch_pick(&lay.cells, p)?;
+        let cell = lay.cells.get(i)?;
+        let frac = if cell.height() > 0.0 { ((p.y - cell.top()) / cell.height()).clamp(0.0, 1.0) } else { 0.5 };
+        Some(PinchHold { photo: *ids.get(i)?, frac, view_dy: p.y - top })
+    });
+    if let Some(h) = hold {
+        ui.data_mut(|d| d.insert_temp(key, h));
+    }
+    let size = pinch_size(app.ui.thumb_size, touch.zoom_delta, thumb_min(app), thumb_max(app));
+    if size != app.ui.thumb_size {
+        app.ui.thumb_size = size;
+    }
+    hold
+}
+
 fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let (generation, ids) = app.session.visible_shared();
@@ -495,11 +597,34 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
                 count_w += bw + 10.0;
                 bw_taken = bw + 10.0;
             }
+            // a published collection: its service after the title, and Publish left of the count, as Lightroom Classic's
+            // bar above a published collection's grid
+            #[allow(unused_mut)]
+            let mut service: Option<String> = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(on) = lcc_engine::cmd::publish::on_screen(&app.session) {
+                let label = crate::i18n::tr("Publish");
+                let bw = ui.painter().layout_no_wrap(label.to_string(), t.semibold(11.5), t.text).size().x + 18.0;
+                let br = egui::Rect::from_center_size(pos2(hr.right() - 30.0 - count_w - bw / 2.0, hr.center().y), vec2(bw, 24.0));
+                let enabled = crate::panels::publish::now_enabled(app);
+                let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(br));
+                if bar.add_enabled_ui(enabled, |ui| crate::widgets::text_button(ui, "gridPublish", "Publish", false)).inner.clicked() {
+                    let _ = app.run("publish.now", serde_json::json!({}));
+                }
+                count_w += bw + 10.0;
+                bw_taken = bw + 10.0;
+                service = Some(on.service_name);
+            }
+            let service_w = service.as_ref().map_or(0.0, |n| ui.painter().layout_no_wrap(n.clone(), t.font(12.5), t.text_dim).size().x + 12.0);
             // the title gives way to the count: a long album or folder name is trimmed, in full on hover
-            let room = (hr.width() - 20.0 - count_w - 36.0 - if crate::modern::on(app) { 20.0 } else { 0.0 }).max(0.0);
+            let room = (hr.width() - 20.0 - count_w - 36.0 - service_w - if crate::modern::on(app) { 20.0 } else { 0.0 }).max(0.0);
             let font = t.semibold(17.0);
             let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
             let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
+            if let Some(name) = &service {
+                let r = ui.painter().text(pos2(title_rect.right() + 12.0, hr.center().y), Align2::LEFT_CENTER, name, t.font(12.5), t.text_dim);
+                crate::widgets::register(ui.ctx(), "grid:service", r);
+            }
             let count_x = hr.right() - 20.0;
             let count_box = Rect::from_min_max(pos2(count_x - (count_w - bw_taken).max(0.0), hr.top()), pos2(count_x, hr.bottom()));
             let label =
@@ -558,6 +683,9 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let ppp = ui.ctx().pixels_per_point();
     let square = app.ui.view == ViewMode::SquareGrid;
+    // the desktop's minimum applies off the phone layout (a size from the phone, or a settings file)
+    app.ui.thumb_size = app.ui.thumb_size.max(thumb_min(app));
+    let pinch = pinch_grid(app, ui, ui.available_rect_before_wrap(), &ids);
     let target = app.ui.thumb_size.min(thumb_max(app));
     let avail_w = ui.available_width() - 8.0;
     // (the view puts the most recent year first there, whatever the sort)
@@ -640,17 +768,31 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut area_ui = egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_bar_visibility(if modern {
         egui::scroll_area::ScrollBarVisibility::AlwaysHidden
     } else {
-        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+        // (drawn solid whenever the shoot is taller than the view, and not at all when it fits)
+        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
     });
     let mut viewport_seen = Rect::NOTHING;
     // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
     let mut empty_click = false;
+    // a pinch keeps the photo under the fingers where they are, whatever the size does to the rows
+    let pinch_to = pinch.and_then(|h| {
+        let i = ids.iter().position(|p| *p == h.photo)?;
+        Some(pinch_offset(*lay.cells.get(i)?, h.frac, h.view_dy))
+    });
+    // a finger's scroll goes in before the rows are laid out (see `crate::modern_input::scroll_ahead`).
+    // The area's id as egui makes it from its `id_salt` (an `IdSalt` of the name, not the name: an id
+    // made from the bare name found no state, and every move was drawn a frame late)
+    let grid_area_id = ui.make_persistent_id(egui::IdSalt::new("grid-scroll"));
+    // (a finger's only: a mouse wheel or a trackpad scrolls the area as on Classic)
+    let finger_scroll = modern && app.ui.modern.finger_scroll();
     if scroll_to.is_none()
-        && let Some(y) = handle_to.or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
+        && let Some(y) = handle_to.or(pinch_to).or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay))).or_else(|| {
+            finger_scroll.then(|| crate::modern_input::scroll_ahead(ui.ctx(), ui.layer_id(), grid_area_id, scroll_rect, total_h)).flatten()
+        })
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }
-    area_ui.show_viewport(ui, |ui, viewport| {
+    let scrolled = area_ui.show_viewport(ui, |ui, viewport| {
         viewport_seen = viewport;
         let next = GridAnchor::follow(last, lay_id, &ids, &lay, viewport, active);
         ui.ctx().data_mut(|d| match next {
@@ -725,12 +867,30 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             group_header(app, ui, run, &ids, hr, true);
         }
     });
+    // (where the bar is: the viewport is narrower by the bar's width while there is one)
+    register(ui.ctx(), "gridViewport", scrolled.inner_rect);
     if empty_click {
         // no photo selected and no active photo (Cmd+D clears the active photo too)
         let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
     }
-    // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls
-    scroll_position_label(app, ui, scroll_rect, viewport_seen, total_h, &ids, &lay);
+    // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls.
+    // The phone's fast-scroll handle carries a small date label instead (below).
+    if date_label(modern, crate::modern::phone(app)) {
+        // (without date groups, the day the first photo at the top of the view was taken)
+        let top = viewport_seen.top();
+        let date = match scroll_date_key(&runs, &lay.rows, top) {
+            Some(key) => crate::i18n::date_pill(key),
+            None => lay
+                .rows
+                .get(lay.rows.partition_point(|r| r.bottom < top))
+                .and_then(|r| ids.get(r.start))
+                .and_then(|id| app.session.catalog.photo(*id))
+                .and_then(|p| p.captured.as_deref().and_then(|c| c.get(..10)).and_then(crate::i18n::date_pill)),
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("modern-grid-scroll-date"), date.unwrap_or_default()));
+    } else {
+        scroll_position_label(app, ui, scroll_rect, viewport_seen, total_h, &ids, &lay);
+    }
     // the Modern layout's fast-scroll handle: where the view is, how far it may go, how tall the shoot is
     if viewport_seen.is_positive() {
         ui.ctx().data_mut(|d| {
@@ -738,7 +898,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         });
     }
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids, 600);
+    app.renderer.evict_thumbs(&visible_ids, kept_thumbs());
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
 
@@ -892,7 +1052,8 @@ pub(crate) fn thumb_max(app: &LccApp) -> f32 {
 
 /// The Photo Grid's cut-off: the smallest size from which its rows stay as they are up to the largest size, apart from
 /// the last row of each group, which grows alone with the size. Above it only those rows would grow, so the keys and
-/// the slider stop there. Kept from the last frame while the width, the strip and the photos are unchanged, since each layout is a pass over every photo.
+/// the slider stop there. Cached from the last frame while width, strip and photos are unchanged (each layout is a
+/// pass over every photo).
 fn photo_cut(prev: Option<&GridStep>, shapes: &[f32], avail_w: f32, footer: f32, runs: &Arc<Vec<DateRun>>) -> f32 {
     if let Some(p) = prev
         && !p.square
@@ -940,7 +1101,7 @@ fn last_true(n: u32, holds: impl Fn(u32) -> bool) -> u32 {
 pub(crate) fn next_thumb_size(app: &LccApp, up: bool) -> Option<f32> {
     let step = app.caches.grid.step.as_ref()?;
     let current = app.ui.thumb_size;
-    let min = crate::state::THUMB_SIZE_MIN;
+    let min = thumb_min(app);
     let max = thumb_max(app);
     let current = current.min(max);
     if app.ui.view == crate::state::ViewMode::SquareGrid {
@@ -1137,11 +1298,10 @@ fn group_header(app: &mut LccApp, ui: &mut egui::Ui, run: &DateRun, ids: &[Photo
     }
 }
 
-/// Request a grid/filmstrip thumbnail at `priority`. An unedited raw without a thumbnail texture
-/// gets its embedded camera preview, and the render of the raw behind it follows in the background
-/// — except where that render would only redraw what the embedded JPEG already shows (see
-/// [`lcc_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
-/// network share is the difference between reading every file whole and reading a preview each.
+/// Request a grid/filmstrip thumbnail at `priority`. A raw's thumbnail is always the app's own render of it, never
+/// its embedded camera preview ([`lcc_engine::media::Session::embedded_thumb_is_final`]): a cached render shows at
+/// once, and otherwise the cell fills when the render arrives. For a raw without a reduced decode that means reading
+/// the whole file.
 pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) {
     // A slider drag changes the photos it edits every frame (the active one, the others of a
     // multi-photo edit, and those Auto Sync carries along). Under the loupe their thumbnails follow
@@ -1227,6 +1387,13 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     if !kept && app.renderer.thumb_failure(id).is_none() {
         return;
     }
+    // a file of it came from another device since (peer sync): the failure was from before it
+    if !kept {
+        app.renderer.retry_arrived(id, app.session.media.arrival(id));
+        if app.renderer.thumb_failure(id).is_none() {
+            return;
+        }
+    }
     let Some(lcc_catalog::Source::File { path }) = app.session.catalog.photo(id).map(|p| &p.source) else { return };
     let availability = &app.session.media.availability;
     match availability.exists(path) {
@@ -1286,6 +1453,22 @@ pub(crate) fn group_digits(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// Where the view is in the shoot is told by a small date label beside the fast-scroll handle: the
+/// phone's Modern layout (`modern`, `phone`). Any other grid, a computer's Modern one included, keeps
+/// the "1,234 / 2,233" label by the bar.
+fn date_label(modern: bool, phone: bool) -> bool {
+    modern && phone
+}
+
+/// The date group (its key: `2018-03-12`, `2018-03`, `2018`, empty for no date) of the photos at
+/// the top of a view scrolled to `top` (layout coordinates): the group of the first row that
+/// reaches into the view (or the next one below, when only a header does). `None` for no groups or no rows.
+pub(crate) fn scroll_date_key<'a>(runs: &'a [DateRun], rows: &[GridRow], top: f32) -> Option<&'a str> {
+    let row = rows.get(rows.partition_point(|r| r.bottom < top)).or(rows.last())?;
+    let g = runs.partition_point(|r| r.start <= row.start).checked_sub(1)?;
+    runs.get(g).map(|r| r.key.as_str())
 }
 
 /// While the grid scrolls (or its bar is dragged): a label by the bar saying where the view is in
@@ -1369,12 +1552,10 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
 #[allow(clippy::too_many_arguments)]
-/// A quiet cue on a thumbnail's placeholder while the picture is still on its way (an unreadable one
-/// says "!" instead): three small dots in the middle, in the icon color (3:1 on every theme's placeholder). It stands still, so
-/// Reduce motion has nothing to stop. It is left off tiles too small to hold it: judged by the
-/// `tile` (the placeholder's cell, smaller than 32 pt either way) and by the `rect` (the
-/// placeholder, which must have room for the dots). Registered as `{prefix}{id}` (the grid's
-/// `badge:loading:{id}`, the filmstrip's `film:badge:loading:{id}`).
+/// Quiet loading cue on a thumbnail placeholder (an unreadable one shows "!" instead): three small static dots in
+/// the icon color (3:1 on every theme's placeholder; nothing for Reduce motion to stop). Omitted on tiles too small:
+/// `tile` (placeholder cell) under 32 pt either way, or `rect` (placeholder) without room for the dots. Registered
+/// as `{prefix}{id}` (grid `badge:loading:{id}`, filmstrip `film:badge:loading:{id}`).
 pub(crate) fn paint_loading_cue(p: &egui::Painter, t: &Tokens, tile: Rect, rect: Rect, prefix: &str, id: u64) {
     const RADIUS: f32 = 1.75;
     const GAP: f32 = 7.0;
@@ -1395,7 +1576,7 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let resp = ui.interact(r, egui::Id::new(("cell", id.0)), Sense::click_and_drag());
     if resp.hovered() {
-        // the secondary window's Live loupe follows the pointer
+        // the Secondary Display's Live loupe follows the pointer
         app.ui.hovered_photo = Some(id.0);
     }
     register(ui.ctx(), format!("thumb:{}", id.0), r);
@@ -2006,14 +2187,19 @@ pub fn toast_skipped(app: &mut LccApp, ctx: &egui::Context, r: &serde_json::Valu
     }
 }
 
-/// "Set Color Label" items for the active photo, shared by context menus.
-pub fn label_menu(app: &mut LccApp, ui: &mut egui::Ui) {
-    let current = app.session.active().and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
+/// The photo menu's "Set Color Label" items; checks the right-clicked photo's label (selected: the active one's,
+/// which the selection's label follows).
+pub fn label_menu(app: &mut LccApp, ui: &mut egui::Ui, t: MenuTargets) {
+    let shown = if t.explicit { Some(t.clicked) } else { app.session.active() };
+    let current = shown.and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
     if let Some(l) = label_items(app, ui, current, "photoLabel") {
-        let _ = crate::menubar::run_item(app, "photo.label", json!({"label": label_param(l)}));
+        mark(app, t, "photo.label", json!({"label": label_param(l)}));
         ui.close();
     }
 }
+
+/// The spaces ahead of a colour label's name, where its dot is drawn.
+const LABEL_ROOM: &str = "\u{2003}\u{2002}";
 
 /// The colour label items of a menu (coloured dot + the label's name, then None and Edit Label
 /// Names…), `current` checked; each colour is widget `<widget>:<colour>` (`<widget>:none`) for
@@ -2022,13 +2208,15 @@ pub fn label_items(app: &mut LccApp, ui: &mut egui::Ui, current: Option<ColorLab
     let mut chosen = None;
     for l in ColorLabel::ALL {
         let name = crate::i18n::color_label(&app.session.catalog, l);
-        let resp = ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 5.0, label_color(l));
-            ui.pick_label(current == Some(l), name)
-        });
-        register(ui.ctx(), format!("{widget}:{}", label_param(Some(l))), resp.inner.rect);
-        if resp.inner.clicked() {
+        // (one row like every other item, so its highlight covers the whole row; the dot is drawn in
+        // the room the leading spaces leave)
+        let resp = ui.pick_label(current == Some(l), format!("{LABEL_ROOM}{name}"));
+        // (the dot is centred in the width of the leading spaces, whatever the font makes of them)
+        let room = ui.painter().layout_no_wrap(LABEL_ROOM.to_string(), egui::TextStyle::Button.resolve(ui.style()), Color32::WHITE).size().x;
+        let dot = pos2(resp.rect.left() + ui.spacing().button_padding.x + room / 2.0, resp.rect.center().y);
+        ui.painter().circle_filled(dot, 5.0, label_color(l));
+        register(ui.ctx(), format!("{widget}:{}", label_param(Some(l))), resp.rect);
+        if resp.clicked() {
             chosen = Some(Some(l));
         }
     }
@@ -2089,11 +2277,112 @@ pub fn toggle_stack(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
     }
 }
 
-pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
-    if !app.session.selection.contains(id) {
-        let _ = app.run("library.select", json!({"ids": [id.0]}));
+/// Targets of the photo menu (Grid, Filmstrip, Loupe, Compare, Survey). A right-click leaves selection and active
+/// photo unchanged: on a selected photo the menu acts on the selection (as the Photo menu); on any other, on that
+/// photo alone (flag/rating/label: on all its photos if its stack is collapsed, as for a selected collapsed stack).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MenuTargets {
+    /// Right-clicked photo.
+    pub clicked: PhotoId,
+    /// The menu names the clicked photo, not the selection (it isn't selected).
+    pub explicit: bool,
+}
+
+impl MenuTargets {
+    pub fn of(s: &lcc_engine::Session, clicked: PhotoId) -> Self {
+        Self { clicked, explicit: !s.selected().contains(&clicked) }
     }
-    if ui.button(crate::i18n::tr("Open in Detail")).clicked() {
+
+    /// Photos the menu acts on.
+    pub fn photos(&self, s: &lcc_engine::Session) -> Vec<PhotoId> {
+        if self.explicit { vec![self.clicked] } else { s.selected() }
+    }
+
+    /// Photos a flag/rating/label marks (a collapsed stack stands for its photos); Photo Merge counts them.
+    pub fn marked(&self, s: &lcc_engine::Session) -> Vec<PhotoId> {
+        if !self.explicit {
+            return s.selected_with_stacks();
+        }
+        s.catalog.stack_of(self.clicked).filter(|st| st.collapsed).map_or_else(|| vec![self.clicked], |st| st.photos.clone())
+    }
+
+    /// `params` with `key` = `ids` when the menu doesn't act on the selection; else as given (command takes the
+    /// selection).
+    fn name(&self, mut p: serde_json::Value, key: &str, ids: serde_json::Value) -> serde_json::Value {
+        if self.explicit
+            && let Some(o) = p.as_object_mut()
+        {
+            o.insert(key.into(), ids);
+        }
+        p
+    }
+
+    /// `params` with the clicked photo as `ids` (multi-photo commands).
+    pub fn ids(&self, p: serde_json::Value) -> serde_json::Value {
+        self.name(p, "ids", json!([self.clicked.0]))
+    }
+
+    /// `params` with the clicked photo as `id`, selected or not: single-photo commands, which otherwise take the active
+    /// one (the menu may be open on another selected photo).
+    pub fn id(&self, mut p: serde_json::Value) -> serde_json::Value {
+        if let Some(o) = p.as_object_mut() {
+            o.insert("id".into(), json!(self.clicked.0));
+        }
+        p
+    }
+
+    /// `params` with [`Self::marked`] as `ids`.
+    pub fn marks(&self, s: &lcc_engine::Session, p: serde_json::Value) -> serde_json::Value {
+        let ids: Vec<u64> = self.marked(s).iter().map(|i| i.0).collect();
+        self.name(p, "ids", json!(ids))
+    }
+
+    /// Call before an item whose dialog/confirmation reads the selection on close: selects the clicked photo if
+    /// unselected (as a left-click), so the dialog targets it. Only choosing such an item changes the selection.
+    pub fn select_for_dialog(&self, app: &mut LccApp) {
+        if self.explicit {
+            let _ = app.run("library.select", json!({"ids": [self.clicked.0]}));
+        }
+    }
+}
+
+/// Flag/rating/label from the photo menu: on the selection as the Photo menu runs it (culling views: the active
+/// photo, then auto-advance); on an unselected photo, on it (its collapsed stack), active photo unchanged.
+fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) {
+    if t.explicit {
+        let p = t.marks(&app.session, params);
+        let _ = app.run(cmd, p);
+    } else {
+        let _ = crate::menubar::run_item(app, cmd, params);
+    }
+}
+
+/// Menu item as widget `contextMenu:<name>` (control channel).
+fn item(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, enabled: bool) -> egui::Response {
+    let r = ui.add_enabled(enabled, egui::Button::new(label));
+    register(ui.ctx(), format!("contextMenu:{name}"), r.rect);
+    r
+}
+
+/// Photo-menu submenu as widget `contextMenu:<name>`.
+fn submenu(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, add: impl FnOnce(&mut egui::Ui)) {
+    let r = crate::widgets::menu_button(ui, label, add);
+    register(ui.ctx(), format!("contextMenu:{name}"), r.response.rect);
+}
+
+/// Photo menu for photo `id` (right-click on a thumbnail, loupe, Compare/Survey tile); targets: [`MenuTargets`].
+/// Command items pass the clicked photo as `ids`/`id` when unselected; dialog items reading the selection select it
+/// first ([`MenuTargets::select_for_dialog`]); Open in Detail opens it.
+pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    let t = MenuTargets::of(&app.session, id);
+    // Open in Detail: as a double-click, the photo becomes active (a selection holding it stays)
+    if item(ui, "openInDetail", crate::i18n::tr("Open in Detail"), true).clicked() {
+        if t.explicit {
+            let _ = app.run("library.select", json!({"ids": [id.0]}));
+        } else if app.session.active() != Some(id) {
+            let ids: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
+            let _ = app.run("library.select", json!({"ids": ids, "active": id.0}));
+        }
         let _ = app.run("view.detail", json!({}));
     }
     // a photo that doesn't work: the frames around it in its folder, imported or not
@@ -2105,87 +2394,84 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         app.toast_error(ui.ctx(), e);
     }
     // Photo ▸ Edit In: a copy with this photo's edits, opened in PhotoCraft or another editor
-    // (desktop only: the web can't start programs)
-    ui.add_enabled_ui(crate::menus::ui_enabled(app, "photo.editInPhotoCraft"), |ui| {
-        crate::widgets::menu_button(ui, crate::i18n::tr("Edit In"), |ui| {
-            if ui.button(crate::i18n::tr("Edit in PhotoCraft")).clicked() {
-                let _ = app.run("photo.editInPhotoCraft", json!({}));
-            }
-            if ui.button(crate::i18n::tr("Edit in Other Editor")).clicked() {
-                let _ = app.run("photo.editInExternal", json!({}));
-            }
-            if ui.button(crate::i18n::tr("Edit in Default Editor")).clicked() {
-                let _ = app.run("photo.editInDefault", json!({}));
+    // (desktop only: the web can't start programs). Each asks first or hands over the active photo: select the
+    // right-clicked photo first.
+    let edit_in = app.services.open_with.is_some();
+    ui.add_enabled_ui(edit_in, |ui| {
+        submenu(ui, "editIn", crate::i18n::tr("Edit In"), |ui| {
+            for (name, cmd, label) in [
+                ("editInPhotoCraft", "photo.editInPhotoCraft", "Edit in PhotoCraft"),
+                ("editInExternal", "photo.editInExternal", "Edit in Other Editor"),
+                ("editInDefault", "photo.editInDefault", "Edit in Default Editor"),
+            ] {
+                if item(ui, name, crate::i18n::tr(label), true).clicked() {
+                    t.select_for_dialog(app);
+                    let _ = app.run(cmd, json!({}));
+                }
             }
             // the raw itself, unrendered: for a raw developer set as the other editor
-            if ui
-                .add_enabled(
-                    crate::menus::ui_enabled(app, "photo.openOriginalInExternal"),
-                    egui::Button::new(crate::i18n::tr("Open Original in Other Editor (RAW, no copy)")),
-                )
-                .clicked()
-            {
+            let raw = crate::menus::opens_original(app, Some(id));
+            if item(ui, "openOriginalInExternal", crate::i18n::tr("Open Original in Other Editor (RAW, no copy)"), raw).clicked() {
+                t.select_for_dialog(app);
                 let _ = app.run("photo.openOriginalInExternal", json!({}));
             }
         });
     });
     ui.separator();
-    crate::widgets::menu_button(ui, crate::i18n::tr("Set Flag"), |ui| {
+    submenu(ui, "setFlag", crate::i18n::tr("Set Flag"), |ui| {
         for (l, f) in [("Pick", "pick"), ("Reject", "reject"), ("Unflagged", "none")] {
-            if ui.button(crate::i18n::tr(l)).clicked() {
-                let _ = crate::menubar::run_item(app, "photo.flag", json!({"flag": f}));
+            if item(ui, &format!("flag:{f}"), crate::i18n::tr(l), true).clicked() {
+                mark(app, t, "photo.flag", json!({"flag": f}));
             }
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("Set Rating"), |ui| {
+    submenu(ui, "setRating", crate::i18n::tr("Set Rating"), |ui| {
         for r in 0..=5 {
-            if ui.button(if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) }).clicked() {
-                let _ = crate::menubar::run_item(app, "photo.rate", json!({"rating": r}));
+            if item(ui, &format!("rating:{r}"), if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) }, true).clicked() {
+                mark(app, t, "photo.rate", json!({"rating": r}));
             }
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("Set Color Label"), |ui| label_menu(app, ui));
-    crate::widgets::menu_button(ui, crate::i18n::tr("Assisted Culling"), |ui| {
-        if ui.button(crate::i18n::tr("Mark as Select")).clicked() {
-            let _ = app.run("cull.setBadge", json!({"badge": "select"}));
-            ui.close();
-        }
-        if ui.button(crate::i18n::tr("Mark as Reject")).clicked() {
-            let _ = app.run("cull.setBadge", json!({"badge": "reject"}));
-            ui.close();
-        }
-        if ui.button(crate::i18n::tr("Clear Badge")).clicked() {
-            let _ = app.run("cull.setBadge", json!({"badge": "clear"}));
-            ui.close();
-        }
-        if ui.button(crate::i18n::tr("Restore Automatic Badge")).clicked() {
-            let _ = app.run("cull.setBadge", json!({"badge": "auto"}));
-            ui.close();
+    submenu(ui, "setLabel", crate::i18n::tr("Set Color Label"), |ui| label_menu(app, ui, t));
+    submenu(ui, "assistedCulling", crate::i18n::tr("Assisted Culling"), |ui| {
+        for (name, label, badge) in [
+            ("badge:select", "Mark as Select", "select"),
+            ("badge:reject", "Mark as Reject", "reject"),
+            ("badge:clear", "Clear Badge", "clear"),
+            ("badge:auto", "Restore Automatic Badge", "auto"),
+        ] {
+            if item(ui, name, crate::i18n::tr(label), true).clicked() {
+                let _ = app.run("cull.setBadge", t.ids(json!({"badge": badge})));
+                ui.close();
+            }
         }
         ui.separator();
-        if ui.button(crate::i18n::tr("Assisted Culling…")).clicked() {
+        // dialog and burst stacker work on the selection
+        if item(ui, "cullDialog", crate::i18n::tr("Assisted Culling…"), true).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("dialog.cull", json!({}));
             ui.close();
         }
-        if ui.button(crate::i18n::tr("Stack Similar Bursts")).clicked() {
+        if item(ui, "stackBursts", crate::i18n::tr("Stack Similar Bursts"), true).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("cull.stackBursts", json!({}));
             ui.close();
         }
     });
-    // the keyword shortcut (Set Keyword Shortcut…), given to the selected photos
+    // keyword shortcut (Set Keyword Shortcut…), applied to the menu's photos
     let keywords = app.session.keyword_shortcut.clone();
     if !keywords.is_empty() {
         let names = keywords.iter().map(|k| k.replace('|', " › ")).collect::<Vec<_>>().join(", ");
         let add = ui.button(crate::i18n::tr_format!("Add Keyword “{keywords}”", keywords = names));
         register(ui.ctx(), "button:contextAddKeywordShortcut", add.rect);
         if add.clicked() {
-            let _ = app.run("photo.setMeta", json!({"addKeywords": keywords}));
+            let _ = app.run("photo.setMeta", t.ids(json!({"addKeywords": keywords})));
             ui.close();
         }
     }
     ui.separator();
-    quick_collection_item(app, ui);
-    if local_only(app, &app.session.selected()) {
+    quick_collection_item(app, ui, t);
+    if local_only(app, &t.photos(&app.session)) {
         // albums hold library photos (issue #684): nothing here to add until they join My Photos
         let add = ui.add_enabled(false, egui::Button::new(crate::i18n::tr("Add to Collection"))).on_disabled_hover_text(albums_hint());
         register(ui.ctx(), "button:contextAddToAlbum", add.rect);
@@ -2197,7 +2483,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 let b = ui.button(name);
                 register(ui.ctx(), format!("button:contextAlbum:{aid}"), b.rect);
                 if b.clicked() {
-                    match app.run("album.addPhotos", json!({"id": aid})) {
+                    match app.run("album.addPhotos", t.ids(json!({"id": aid}))) {
                         Ok(r) => toast_skipped(app, ui.ctx(), &r),
                         Err(e) => app.toast_error(ui.ctx(), e),
                     }
@@ -2211,14 +2497,15 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let new = ui.button(crate::i18n::tr("New Collection…"));
             register(ui.ctx(), "button:contextNewAlbum", new.rect);
             if new.clicked() {
+                t.select_for_dialog(app);
                 let _ = app.run("dialog.newAlbum", json!({}));
             }
-            // in a (non-smart) album: take the selection out of it, or make this photo its cover
+            // in a (non-smart) album: remove the menu's photos, or make this photo the cover
             if let lcc_engine::LibrarySource::Album(aid) = app.session.source
                 && app.session.catalog.album(aid).is_some_and(|a| !a.folder && !a.is_smart())
             {
-                if ui.button(crate::i18n::tr("Remove from Collection")).clicked() {
-                    let _ = app.run("album.removePhotos", json!({"id": aid.0}));
+                if item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), true).clicked() {
+                    let _ = app.run("album.removePhotos", t.ids(json!({"id": aid.0})));
                 }
                 if ui.button(crate::i18n::tr("Set as Collection Cover")).clicked() {
                     let _ = app.run("album.setCover", json!({"id": aid.0, "photo": id.0}));
@@ -2227,49 +2514,65 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         });
         register(ui.ctx(), "button:contextAddToAlbum", add.response.rect);
     }
-    crate::widgets::menu_button(ui, crate::i18n::tr("Virtual Copy & Version"), |ui| {
-        if ui.button(crate::i18n::tr("Create Virtual Copy")).clicked() {
-            let _ = app.run("photo.virtualCopy", json!({}));
+    // in a published collection, as in Lightroom: the menu's published photos go out again with the next publish
+    // (publishing is native-only)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+        && lcc_engine::cmd::publish::is_published_collection(&app.session, aid)
+    {
+        let published = lcc_engine::cmd::publish::any_published(&app.session, aid, &t.photos(&app.session));
+        if item(ui, "markToRepublish", crate::i18n::tr("Mark to Republish"), published).clicked() {
+            let _ = app.run("publish.markToRepublish", t.ids(json!({"collection": aid.0})));
         }
-        if ui.button(crate::i18n::tr("Create Version")).clicked() {
-            let _ = app.run("version.create", json!({}));
+    }
+    submenu(ui, "copyAndVersion", crate::i18n::tr("Virtual Copy & Version"), |ui| {
+        // (the new copy becomes the selection, as in the Photo menu)
+        if item(ui, "virtualCopy", crate::i18n::tr("Create Virtual Copy"), true).clicked() {
+            let _ = app.run("photo.virtualCopy", t.ids(json!({})));
+        }
+        if item(ui, "createVersion", crate::i18n::tr("Create Version"), true).clicked() {
+            let _ = app.run("version.create", t.id(json!({})));
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("Stack"), |ui| {
+    submenu(ui, "stack", crate::i18n::tr("Stack"), |ui| {
         let stacked = app.session.catalog.stack_of(id).is_some();
-        let several = app.session.selection.ids.len() > 1;
-        for (label, cmd, on) in [
-            ("Group into Stack", "stack.group", several),
-            ("Ungroup Stack", "stack.ungroup", stacked),
-            ("Remove from Stack", "stack.remove", stacked),
-            ("Set as Top of Stack", "stack.setTop", stacked),
-            ("Move Up in Stack", "stack.moveUp", stacked),
-            ("Move Down in Stack", "stack.moveDown", stacked),
-            ("Split Stack", "stack.split", stacked),
-            ("Expand/Collapse Stack", "stack.toggle", stacked),
+        // grouping needs several photos: only the selection has them
+        let several = !t.explicit && app.session.selection.ids.len() > 1;
+        for (name, label, cmd, on, one) in [
+            ("stackGroup", "Group into Stack", "stack.group", several, false),
+            ("stackUngroup", "Ungroup Stack", "stack.ungroup", stacked, false),
+            ("stackRemove", "Remove from Stack", "stack.remove", stacked, false),
+            ("stackSetTop", "Set as Top of Stack", "stack.setTop", stacked, true),
+            ("stackMoveUp", "Move Up in Stack", "stack.moveUp", stacked, true),
+            ("stackMoveDown", "Move Down in Stack", "stack.moveDown", stacked, true),
+            ("stackSplit", "Split Stack", "stack.split", stacked, true),
+            ("stackToggle", "Expand/Collapse Stack", "stack.toggle", stacked, false),
         ] {
-            if ui.add_enabled(on, egui::Button::new(crate::i18n::tr(label))).clicked() {
-                let _ = app.run(cmd, json!({}));
+            if item(ui, name, crate::i18n::tr(label), on).clicked() {
+                let p = if one { t.id(json!({})) } else { t.ids(json!({})) };
+                let _ = app.run(cmd, p);
             }
         }
         ui.separator();
         if ui.button(crate::i18n::tr("Auto-Stack by Capture Time…")).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("dialog.autoStack", json!({}));
         }
     });
     ui.separator();
-    if ui.button(crate::i18n::tr("Copy Edit Settings")).clicked() {
-        let _ = app.run("develop.copy", json!({}));
+    if item(ui, "copySettings", crate::i18n::tr("Copy Edit Settings"), true).clicked() {
+        let _ = app.run("develop.copy", t.id(json!({})));
     }
-    if ui.add_enabled(app.session.clipboard.is_some(), egui::Button::new(crate::i18n::tr("Paste Edit Settings"))).clicked() {
-        let _ = app.run("develop.paste", json!({}));
+    if item(ui, "pasteSettings", crate::i18n::tr("Paste Edit Settings"), app.session.clipboard.is_some()).clicked() {
+        let _ = app.run("develop.paste", t.ids(json!({})));
     }
-    crate::widgets::menu_button(ui, crate::i18n::tr("Develop Settings"), |ui| {
+    submenu(ui, "developSettings", crate::i18n::tr("Develop Settings"), |ui| {
         if ui.add_enabled(app.session.clipboard.is_some(), egui::Button::new(crate::i18n::tr("Paste Selected Settings…"))).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("dialog.pasteSettings", json!({}));
         }
-        if ui.button(crate::i18n::tr("Reset Edits")).clicked() {
-            let _ = app.run("develop.reset", json!({}));
+        if item(ui, "resetEdits", crate::i18n::tr("Reset Edits"), true).clicked() {
+            let _ = app.run("develop.reset", t.ids(json!({})));
         }
         let live = super::compare::live(app, id);
         let set_reference = ui
@@ -2281,9 +2584,11 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             app.toast_error(ui.ctx(), e);
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("Photo Merge"), |ui| {
-        let n = app.session.selected_with_stacks().len();
-        for (id, label) in [
+    submenu(ui, "photoMerge", crate::i18n::tr("Photo Merge"), |ui| {
+        // (merge dialogs read the selection: select the right-clicked photo first; alone, with its collapsed stack's
+        // photos, it can suffice)
+        let n = t.marked(&app.session).len();
+        for (cmd, label) in [
             ("dialog.mergeHdr", "HDR…"),
             ("dialog.mergePanorama", "Panorama…"),
             ("dialog.mergeHdrPanorama", "HDR Panorama…"),
@@ -2291,49 +2596,58 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             (crate::menus::PIXEL_SHIFT_ID, crate::menus::PIXEL_SHIFT_LABEL),
             (crate::menus::PIXEL_SHIFT_PLAIN_ID, crate::menus::PIXEL_SHIFT_PLAIN_LABEL),
         ] {
-            if ui.add_enabled(n >= 2, egui::Button::new(crate::i18n::tr(label))).clicked() {
-                let _ = app.run(id, json!({}));
+            if item(ui, cmd, crate::i18n::tr(label), n >= 2).clicked() {
+                t.select_for_dialog(app);
+                let _ = app.run(cmd, json!({}));
             }
         }
         ui.separator();
-        let can_delete_sources = crate::menus::ui_enabled(app, crate::menus::DELETE_SOURCES_ID);
-        if ui.add_enabled(can_delete_sources, egui::Button::new(crate::i18n::tr(crate::menus::DELETE_SOURCES_LABEL))).clicked() {
+        // (merged photo's sources: asks first about the active photo, so select the right-clicked one first)
+        let can_delete_sources = crate::menus::merge_sources_present(app, Some(id));
+        if item(ui, "deleteMergeSources", crate::i18n::tr(crate::menus::DELETE_SOURCES_LABEL), can_delete_sources).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run(crate::menus::DELETE_SOURCES_ID, json!({}));
         }
     });
     ui.separator();
-    crate::widgets::menu_button(ui, crate::i18n::tr("Rotate"), |ui| {
-        if ui.button(crate::i18n::tr("Rotate Left")).clicked() {
-            let _ = app.run("photo.rotateLeft", json!({}));
+    submenu(ui, "rotate", crate::i18n::tr("Rotate"), |ui| {
+        if item(ui, "rotateLeft", crate::i18n::tr("Rotate Left"), true).clicked() {
+            let _ = app.run("photo.rotateLeft", t.ids(json!({})));
         }
-        if ui.button(crate::i18n::tr("Rotate Right")).clicked() {
-            let _ = app.run("photo.rotateRight", json!({}));
+        if item(ui, "rotateRight", crate::i18n::tr("Rotate Right"), true).clicked() {
+            let _ = app.run("photo.rotateRight", t.ids(json!({})));
         }
     });
-    crate::widgets::menu_button(ui, crate::i18n::tr("File"), |ui| {
-        if ui.button(crate::i18n::tr("Rename…")).clicked() {
+    submenu(ui, "file", crate::i18n::tr("File"), |ui| {
+        if item(ui, "rename", crate::i18n::tr("Rename…"), true).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("dialog.rename", json!({}));
         }
         let can_pick = app.services.pick_folder.is_some() || app.services.picker.is_some();
         if can_pick && ui.button(crate::i18n::tr("Move to Folder…")).clicked() {
-            // the folder dialog goes through the shared picker (off the UI thread where the host has
-            // one: then photo.moveToFolder runs when it closes)
+            // folder dialog via the shared picker (off the UI thread where available); photo.moveToFolder then runs
+            // on close with the photos named here)
+            let p = t.ids(json!({}));
             let req = crate::pick::PickRequest::folder(crate::i18n::tr("Move to Folder…"));
             let picked =
-                crate::pick::ask(app, "photo.moveToFolder", &json!({}), "folder", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x]));
+                crate::pick::ask(app, "photo.moveToFolder", &p, "folder", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x]));
             if let crate::pick::Picked::Now(v) = picked
                 && let Some(into) = v.into_iter().next()
             {
-                match app.run("photo.moveToFolder", json!({"folder": into})) {
+                let mut p = p;
+                if let Some(o) = p.as_object_mut() {
+                    o.insert("folder".into(), json!(into));
+                }
+                match app.run("photo.moveToFolder", p) {
                     Ok(r) if r.field("moved").as_u64().unwrap_or(0) == 0 => app.toast(ui.ctx(), crate::i18n::tr_format!("Moved {} photo(s)", 0)),
                     Ok(_) => {}
                     Err(e) => app.toast_error(ui.ctx(), e),
                 }
             }
         }
-        if ui.button(crate::i18n::tr("Reload from Disk")).clicked() {
+        if item(ui, "reload", crate::i18n::tr("Reload from Disk"), true).clicked() {
             // the files are read in the background (activity row `reload`)
-            if let Err(e) = app.run("photo.reload", json!({})) {
+            if let Err(e) = app.run("photo.reload", t.ids(json!({}))) {
                 app.toast_error(ui.ctx(), e);
             }
         }
@@ -2341,13 +2655,12 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         // (a cached answer, checked off the UI thread)
         let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
         if missing && ui.button(crate::i18n::tr("Locate Missing File…")).clicked() {
+            t.select_for_dialog(app);
             let _ = app.run("photo.locate", json!({}));
         }
-        if ui
-            .add_enabled(crate::menus::ui_enabled(app, "app.showInFinder"), egui::Button::new(crate::i18n::tr(crate::menus::reveal_label())))
-            .clicked()
-        {
-            let _ = app.run("app.showInFinder", json!({}));
+        let reveal = crate::menus::can_reveal(app, &t.photos(&app.session));
+        if item(ui, "showInFinder", crate::i18n::tr(crate::menus::reveal_label()), reveal).clicked() {
+            let _ = app.run("app.showInFinder", t.ids(json!({})));
         }
         // the photo's folder in the sidebar's Folders section, as Lightroom's Go to Folder in Library
         // (the photo right-clicked, which a multi-selection may leave other than the active one)
@@ -2357,25 +2670,19 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
     if ui.button(crate::i18n::tr("Find Similar Photos")).clicked() {
         match app.run("library.findSimilar", json!({"id": id.0})) {
-            Ok(r) => {
-                let n = r.field("photos").as_array().map_or(0, Vec::len);
-                app.ui.view = crate::state::ViewMode::PhotoGrid;
-                app.toast(
-                    ui.ctx(),
-                    crate::i18n::tr_format!("{n} similar photo{} · View ▸ Clear Filters to see all", if n == 1 { "" } else { "s" }, n = n),
-                );
-            }
+            Ok(r) => crate::cull_scan::similar_summary(app, ui.ctx(), &r),
             Err(e) => app.toast_error(ui.ctx(), e),
         }
     }
     ui.separator();
-    if ui.button(crate::i18n::tr("Export…")).clicked() {
+    if item(ui, "export", crate::i18n::tr("Export…"), true).clicked() {
+        t.select_for_dialog(app);
         let _ = app.run("file.export", json!({}));
     }
     crate::widgets::menu_button(ui, crate::i18n::tr("Export with Preset"), |ui| {
         for (p, _) in app.session.all_export_presets() {
             if ui.button(&p.name).clicked() {
-                match app.run("app.export", json!({"preset": p.name, "background": true})) {
+                match app.run("app.export", t.ids(json!({"preset": p.name, "background": true}))) {
                     Ok(r) if r.get("background").is_some() => {}
                     Ok(r) => {
                         let n = r.field("files").as_array().map_or(0, Vec::len);
@@ -2387,30 +2694,35 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     ui.separator();
-    if crate::menubar::selection_deleted(app) {
-        if ui.button(crate::i18n::tr("Restore")).clicked() {
-            let _ = app.run("photo.restore", json!({}));
+    // Recently Deleted items for the menu's photos; Delete / Delete Permanently ask first about the selection, so
+    // select the right-clicked photo first
+    let deleted = t.photos(&app.session).iter().any(|p| app.session.catalog.photo(*p).is_some_and(|p| p.deleted));
+    if deleted {
+        if item(ui, "restore", crate::i18n::tr("Restore"), true).clicked() {
+            let _ = app.run("photo.restore", t.ids(json!({})));
         }
-        if ui.button(crate::i18n::tr("Delete Permanently")).clicked() {
+        if item(ui, "deletePermanently", crate::i18n::tr("Delete Permanently"), true).clicked() {
+            t.select_for_dialog(app);
             let _ = crate::menubar::run_item(app, "photo.deletePermanently", json!({}));
         }
     } else {
         let delete = ui.button(crate::i18n::tr("Delete Photo"));
         register(ui.ctx(), "button:contextDeletePhoto", delete.rect);
         if delete.clicked() {
+            t.select_for_dialog(app);
             let _ = crate::menubar::run_item(app, "photo.delete", json!({}));
         }
     }
 }
 
-/// Add to / Remove from Quick Collection (B), as Lightroom Classic's photo menu has it: the target
-/// album when one is set, labelled by whether the whole selection is already in it.
-fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui) {
+/// Add to / Remove from Quick Collection (B), as Lightroom Classic's photo menu: the target album when set,
+/// labelled by whether the menu's photos are all in it already.
+fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui, t: MenuTargets) {
     let s = &app.session;
     let target = s.target_album.filter(|a| s.catalog.album(*a).is_some_and(|al| !al.is_smart() && !al.folder));
     let quick = target.is_none();
     let album = target.or_else(|| s.catalog.quick_collection()).and_then(|a| s.catalog.album(a));
-    let sel = s.selected();
+    let sel = t.photos(s);
     let all_in = !sel.is_empty() && album.is_some_and(|al| sel.iter().all(|t| al.photos.contains(t)));
     let text = match (all_in, quick) {
         (false, true) => "Add to Quick Collection",
@@ -2423,10 +2735,11 @@ fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui) {
     if let Some(sc) = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "album.toggleTarget") {
         b = b.shortcut_text(crate::menubar::shortcut_text(sc, mac));
     }
-    let r = ui.add_enabled(crate::menus::ui_enabled(app, "album.toggleTarget"), b);
+    let on = if t.explicit { !local_only(app, &[t.clicked]) } else { crate::menus::ui_enabled(app, "album.toggleTarget") };
+    let r = ui.add_enabled(on, b);
     register(ui.ctx(), "button:contextQuickCollection", r.rect);
     if r.clicked() {
-        match app.run("album.toggleTarget", json!({})) {
+        match app.run("album.toggleTarget", t.ids(json!({}))) {
             Ok(r) => toast_skipped(app, ui.ctx(), &r),
             Err(e) => app.toast_error(ui.ctx(), e),
         }
@@ -2435,6 +2748,36 @@ fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
+    /// A cell draws from a render of its own size (the nearest of 256, 384 and 512 px above what it
+    /// covers on the screen), never from the 1024 px a thumbnail used to be sent at: a phone's cell
+    /// (about 128 points at 2.8 pixels to the point) is a 384 px picture.
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn a_cell_asks_for_a_picture_of_about_its_own_size() {
+        assert_eq!(super::thumb_px(128.0, 2.8125), 384);
+        assert_eq!(super::thumb_px(90.0, 2.8125), 256);
+        assert_eq!(super::thumb_px(190.0, 2.8125), 512, "two columns");
+        assert_eq!(super::thumb_px(2000.0, 3.0), 512, "never more than 512");
+        assert!(super::thumb_px(128.0, 2.8125) <= 512);
+    }
+
+    /// A phone's cell asks for 384 px at the zooms a phone's grid shows: the Photo Grid's default (two 4:3
+    /// photos a row: 185 points, 520 px at 2.81 pixels to the point, which asked for 512 px and rendered every
+    /// thumbnail again from the smart preview while a 384 px one was stored), three columns, and the smallest
+    /// cells; only a cell more than 1.5x 384 px (a single column, a tablet's) asks for 512 px.
+    #[test]
+    fn a_phone_cell_asks_for_384_px_unless_it_is_much_larger() {
+        let ppp = 2.8125;
+        assert_eq!(super::cell_bucket(185.0 * ppp), 512, "the desktop rule: the default phone cell's pixels are over 384");
+        assert_eq!(super::phone_thumb_px(185.0, ppp), 384, "two 4:3 photos a row");
+        assert_eq!(super::phone_thumb_px(128.0, ppp), 384, "three columns");
+        assert_eq!(super::phone_thumb_px(45.0, ppp), 384, "the smallest cells: one size for every zoom");
+        assert_eq!(super::phone_thumb_px(204.0, ppp), 384, "576 px: 1.5x 384");
+        assert_eq!(super::phone_thumb_px(376.0, ppp), 512, "a single column of a 1080 px screen");
+        assert_eq!(super::phone_thumb_px(2000.0, 3.0), 512, "never more than 512");
+        assert_eq!(super::phone_thumb_px(f32::NAN, ppp), 384);
+    }
+
     #[test]
     fn the_exposure_line_names_the_parts_a_file_has() {
         let mut m = lcc_catalog::Meta { shutter: "1/250".into(), aperture: Some(2.8), iso: Some(400), focal_mm: Some(85.0), ..Default::default() };
@@ -2554,6 +2897,99 @@ mod tests {
         let last = l.cells.last().unwrap();
         assert!(last.right() <= 604.0 + 0.5);
         assert!((l.height - (last.bottom() + 6.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_pinch_scales_the_size_within_the_layouts_range() {
+        // fingers apart: bigger; together: smaller
+        assert!((pinch_size(200.0, 1.1, 45.0, 480.0) - 220.0).abs() < 1e-3);
+        assert!((pinch_size(200.0, 0.5, 45.0, 480.0) - 100.0).abs() < 1e-3);
+        // the phone's range reaches 45 points (about eight columns on 390 points); the desktop's stops at 90
+        assert_eq!(pinch_size(60.0, 0.2, crate::state::THUMB_SIZE_MIN_PHONE, 480.0), 45.0);
+        assert_eq!(pinch_size(100.0, 0.2, crate::state::THUMB_SIZE_MIN, 480.0), 90.0);
+        // and the top: the Photo Grid's cut-off
+        assert_eq!(pinch_size(300.0, 3.0, 45.0, 320.0), 320.0);
+        // a size above the cut-off comes down to it first
+        assert!(pinch_size(480.0, 0.9, 45.0, 320.0) < 320.0);
+        // nonsense changes nothing
+        for z in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            assert_eq!(pinch_size(200.0, z, 45.0, 480.0), 200.0, "{z}");
+        }
+    }
+
+    #[test]
+    fn a_pinch_keeps_the_photo_under_the_fingers_where_it_was_on_screen() {
+        let ids: Vec<PhotoId> = (0..400).map(PhotoId).collect();
+        let spans = [(0, 400)];
+        let width = 390.0;
+        let before = layout(&vec![1.0; 400], &spans, width, 130.0, true);
+        // fingers on a point a quarter down a cell in the middle of the view, scrolled 900 down
+        let top = 900.0;
+        let centre = pos2(200.0, 250.0);
+        let p = pos2(centre.x, centre.y + top);
+        let i = pinch_pick(&before.cells, p).expect("a cell");
+        let cell = before.cells[i];
+        assert!(cell.contains(p), "the point is in the cell it picks");
+        let frac = (p.y - cell.top()) / cell.height();
+        let view_dy = p.y - top;
+        for size in [45.0, 70.0, 90.0, 130.0, 200.0, 330.0] {
+            let after = layout(&vec![1.0; 400], &spans, width, size, true);
+            let to = pinch_offset(after.cells[i], frac, view_dy);
+            let c = after.cells[i];
+            let on_screen = c.top() + frac * c.height() - to;
+            assert!((on_screen - centre.y).abs() < 0.01 || to == 0.0, "{size}: the held point stays {on_screen} vs {}", centre.y);
+        }
+        // eight columns at the phone's minimum
+        let small = layout(&vec![1.0; 400], &spans, width, crate::state::THUMB_SIZE_MIN_PHONE, true);
+        let per_row = small.rows.first().map_or(0, |r| r.end - r.start);
+        assert!(per_row >= 8, "{per_row} columns at the phone minimum");
+        // nearest cell outside any cell
+        assert_eq!(pinch_pick(&before.cells, pos2(-50.0, -50.0)), Some(0));
+        assert_eq!(pinch_pick(&[], pos2(0.0, 0.0)), None);
+        assert_eq!(ids.len(), 400);
+    }
+
+    #[test]
+    fn auto_grouping_stays_sensible_at_the_phones_small_sizes() {
+        for size in [45.0, 60.0, 89.0, 100.0] {
+            assert_eq!(resolve_group(GroupBy::Auto, size), GroupBy::Year, "{size}");
+        }
+        assert_eq!(resolve_group(GroupBy::Auto, 120.0), GroupBy::Month);
+        assert_eq!(resolve_group(GroupBy::Auto, 220.0), GroupBy::Day);
+        assert_eq!(resolve_group(GroupBy::Day, 45.0), GroupBy::Day, "a chosen grouping is kept");
+    }
+
+    /// A computer's grid, the Modern layout's included, keeps the desktop's smallest thumbnail size
+    /// (what the size keys and menus step down to) and the "1,234 / 2,233" position label; only the
+    /// phone's Modern layout reaches 45 points and shows the date label by its fast-scroll handle.
+    #[test]
+    fn only_the_phones_grid_has_the_small_minimum_and_the_date_label() {
+        assert_eq!(thumb_min_for(false), crate::state::THUMB_SIZE_MIN);
+        assert_eq!(thumb_min_for(true), crate::state::THUMB_SIZE_MIN_PHONE);
+        assert!(!date_label(true, false), "a computer's Modern grid: the position label");
+        assert!(!date_label(false, false) && !date_label(false, true), "Classic: the position label");
+        assert!(date_label(true, true), "the phone's: the date label");
+    }
+
+    #[test]
+    fn the_scroll_label_names_the_group_at_the_top_of_the_view() {
+        let run = |key: &str, start, count| DateRun { key: key.into(), label: String::new(), start, count };
+        let runs = vec![run("2018-03-12", 0, 30), run("2018-03-02", 30, 12), run("", 42, 6)];
+        let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.count)).collect();
+        let lay = layout(&[1.0; 48], &spans, 390.0, 130.0, true);
+        let at = |top: f32| scroll_date_key(&runs, &lay.rows, top);
+        assert_eq!(at(0.0), Some("2018-03-12"));
+        assert_eq!(at(lay.rows[lay.rows.len() - 1].top), Some(""), "photos without a date");
+        let second = lay.rows.iter().find(|r| r.start == 30).expect("the second group's first row");
+        assert_eq!(at(second.top), Some("2018-03-02"));
+        let before = lay.rows.iter().find(|r| r.end == 30).expect("the first group's last row");
+        assert_eq!(at(before.bottom - 1.0), Some("2018-03-12"), "still in the first group's last row");
+        assert_eq!(at(before.bottom + 1.0), Some("2018-03-02"), "the second group's header reaches the view: its photos are next");
+        // past the end: the last group; no rows or groups: nothing
+        assert_eq!(at(1.0e6), Some(""));
+        assert_eq!(scroll_date_key(&runs, &[], 0.0), None);
+        assert_eq!(scroll_date_key(&[], &lay.rows, 0.0), None);
+        assert_eq!(crate::i18n::date_pill("2018-03-12").map(|s| s.is_empty()), Some(false));
     }
 
     #[test]
@@ -2763,7 +3199,7 @@ mod tests {
     /// read at a glance (the reject no longer a thin struck-through outline).
     #[test]
     fn compact_pick_and_reject_marks_differ_in_shape() {
-        // lit pixels of the mark drawn white at 40 points: the whole icon, and its lower right quarter (under the banner)
+        // lit pixels of the mark drawn white at 40 pt: whole icon, and lower-right quarter (under the banner)
         let ink = |icon: Icon| {
             let mut view = crate::headless::HeadlessView::new();
             let raw = crate::headless::HeadlessView::raw_input(vec2(40.0, 40.0), 1.0, 0.0, vec![]);

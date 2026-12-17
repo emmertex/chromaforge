@@ -1,5 +1,4 @@
 //! Ported from OneSlips (NOTES-1028 notes 15, 16 and 29): how soon a slider follows the pointer, ← / → through a
-//! selection, and what a brush stroke on a synced selection sets off.
 
 use std::time::Duration;
 
@@ -26,7 +25,6 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     r["result"].clone()
 }
 
-/// Selects the first `n` photos of the view (the first active), with Auto Sync on for more than one.
 fn select_synced(h: &mut Headless, n: usize) -> Vec<PhotoId> {
     let ids: Vec<PhotoId> = h.app.session.visible_cloned().into_iter().take(n).collect();
     assert_eq!(ids.len(), n, "the demo has {n} photos");
@@ -41,11 +39,8 @@ fn press(h: &mut Headless, pos: egui::Pos2, pressed: bool) {
     h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
 }
 
-/// Note 15: a press on a slider and a slow drag (1 point a frame) moves the value from the first frames the pointer
-/// moves (it waited for egui's 6-point click distance), and the drag is one undo step.
 #[test]
 fn a_slider_follows_a_slow_drag_from_its_first_move() {
-    // (three photos with Auto Sync: the single photo's drag is the same path without the sync)
     {
         let n = 3usize;
         let mut h = detail();
@@ -81,7 +76,6 @@ fn a_slider_follows_a_slow_drag_from_its_first_move() {
     }
 }
 
-/// Note 16 in the app: → and ← (keys) step through the selection in Detail and Grid, keep it, and wrap.
 #[test]
 fn arrow_keys_step_through_the_selection_in_detail_and_grid() {
     let mut h = detail();
@@ -104,8 +98,6 @@ fn arrow_keys_step_through_the_selection_in_detail_and_grid() {
     }
 }
 
-/// Note 29: while the photographer paints (and for a moment after each stroke) the thumbnails of the other photos an
-/// edit reached keep the one they have; then they follow.
 #[test]
 fn while_painting_the_other_photos_thumbnails_wait() {
     let mut h = detail();
@@ -129,7 +121,6 @@ fn while_painting_the_other_photos_thumbnails_wait() {
     assert_ne!(key(&h), before, "its thumbnail follows once the painting pauses");
 }
 
-/// The mean brightness (0..255) of the loupe's picture in the headless frame.
 fn loupe_brightness(h: &Headless) -> f64 {
     let img = h.app.image_rect.expect("the photo on screen");
     let shot = h.paint();
@@ -148,8 +139,7 @@ fn loupe_brightness(h: &Headless) -> f64 {
 }
 
 /// Ported from OneSlips (NOTES-1028 note 14): dragging an Optics slider (a lens correction changes the
-/// warp) keeps the photo on screen: a picture is drawn until the next draft arrives, never a black
-/// loupe.
+
 #[test]
 fn an_optics_drag_never_shows_a_black_loupe() {
     let mut h = detail();
@@ -171,11 +161,6 @@ fn an_optics_drag_never_shows_a_black_loupe() {
     }
 }
 
-/// Gap 26 / plan 4.8 (opt-in, run with
-/// `<PREFIX>_PROBES=1 cargo test --release -p lcc-ui-egui wheel_scroll_100k -- --nocapture`): one frame of wheel
-/// scrolling on a 100k-photo grid, timed frame by frame (a wheel notch delivered as input, then the frame drawn),
-/// against the 16 ms budget. Prints the median, 95th percentile and the grid panel's own share; the ceiling it
-/// asserts is loose (shared, loaded machines), so only a real regression fails.
 #[test]
 fn wheel_scroll_100k_frame() {
     if !lcc_testkit::probe("wheel_scroll_100k_frame") {
@@ -211,6 +196,6 @@ fn wheel_scroll_100k_frame() {
     };
     let (median, p95, in_grid) = (pick(&mut frames, 0.5), pick(&mut frames, 0.95), pick(&mut panel, 0.5));
     eprintln!("wheel scroll 100k | frame median {median:.1} ms, p95 {p95:.1} ms, grid panel median {in_grid:.2} ms (budget 16 ms)");
-    eprintln!("wheel scroll 100k | frame median: {median:.1} ms wall"); // the `cargo xtask bench` row
+    eprintln!("wheel scroll 100k | frame median: {median:.1} ms wall");
     assert!(median < 160.0, "wheel-scroll frame median {median:.0} ms, ten times the 16 ms budget");
 }

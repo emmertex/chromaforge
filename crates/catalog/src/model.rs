@@ -1,5 +1,3 @@
-//! Catalog records.
-
 use std::sync::Arc;
 
 use lcc_develop::{DevelopSettings, WbMode};
@@ -17,13 +15,13 @@ pub struct AlbumId(pub u64);
 #[serde(transparent)]
 pub struct StackId(pub u64);
 
-/// A stack: photos grouped under a top photo (bursts, brackets, merge results with their sources).
+/// Grouped under `photos[0]` (top).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stack {
     pub id: StackId,
-    /// Members in stack order; `photos[0]` is the top of the stack. At least two.
+    /// `photos[0]` = top; >= 2 members.
     pub photos: Vec<PhotoId>,
-    /// Collapsed stacks show only their top photo in the grid.
+    /// Collapsed shows only top photo in grid.
     #[serde(default)]
     pub collapsed: bool,
 }
@@ -85,32 +83,28 @@ impl ColorLabel {
     }
 }
 
-/// Where the pixels come from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Source {
-    /// A file on disk (native) or in the browser's storage (web).
+    /// Disk (native) or browser storage (web).
     File { path: String },
-    /// A procedurally generated demo scene (by `lcc-scenes` id).
+    /// Procedural `lcc-scenes` id.
     Demo { scene: u32 },
 }
 
-/// Copyright status (IPTC / XMP Rights Management `xmpRights:Marked`).
+/// IPTC / XMP `xmpRights:Marked`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CopyrightStatus {
-    /// Not stated (no `xmpRights:Marked`).
     #[default]
     Unknown,
-    /// `xmpRights:Marked` = True.
     Copyrighted,
-    /// `xmpRights:Marked` = False.
     PublicDomain,
 }
 
 impl CopyrightStatus {
     pub const ALL: [CopyrightStatus; 3] = [CopyrightStatus::Unknown, CopyrightStatus::Copyrighted, CopyrightStatus::PublicDomain];
-    /// `unknown` / `copyrighted` / `publicDomain` (also `public domain`, `public-domain`).
+    /// Accepts `unknown`, `copyrighted`, `publicDomain` (with spaces/hyphens/underscores).
     pub fn parse(s: &str) -> Option<CopyrightStatus> {
         match s.trim().to_ascii_lowercase().replace([' ', '-', '_'], "").as_str() {
             "unknown" | "" => Some(CopyrightStatus::Unknown),
@@ -119,7 +113,7 @@ impl CopyrightStatus {
             _ => None,
         }
     }
-    /// The id used by commands (`photo.setMeta`'s `copyrightStatus`).
+    /// Command id (`photo.setMeta` `copyrightStatus`).
     pub fn id(self) -> &'static str {
         match self {
             CopyrightStatus::Unknown => "unknown",
@@ -134,7 +128,6 @@ impl CopyrightStatus {
             CopyrightStatus::PublicDomain => "Public Domain",
         }
     }
-    /// As `xmpRights:Marked`: `Some(true)` copyrighted, `Some(false)` public domain.
     pub fn marked(self) -> Option<bool> {
         match self {
             CopyrightStatus::Unknown => None,
@@ -154,9 +147,7 @@ impl CopyrightStatus {
     }
 }
 
-/// A shutter speed as cameras write it (`1/250`, `0.5`, `2″`, `2"`, `30s`) in seconds; `None` for
-/// anything that isn't a positive, finite time. Both primes of a whole second parse: `″` (U+2033) is what
-/// [`lcc_meta::Metadata::exposure_display`] writes into the catalog, `"` what a user types.
+/// Parse shutter speed (`1/250`, `0.5`, `2″`, `2"`, `30s`) in seconds; `None` if not positive/finite.
 pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
     let s = s.trim().trim_end_matches(['s', 'S']).trim().trim_end_matches(['″', '"', '\'', '”']).trim();
     match s.split_once('/') {
@@ -170,8 +161,7 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
 }
 
 impl Meta {
-    /// Shutter speed in seconds: the exact [`Meta::exposure_time`] while `shutter` still shows it, otherwise
-    /// whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
+    /// Exact `exposure_time` if `shutter` still matches it, else parsed `shutter`.
     pub fn shutter_seconds(&self) -> Option<f64> {
         self.exposure_time
             .filter(|t| lcc_meta::exposure_display_of(*t).is_some_and(|text| text == self.shutter.trim()))
@@ -179,8 +169,7 @@ impl Meta {
     }
 }
 
-/// The library label for a camera: the model alone when it already names the maker ("Canon IXUS
-/// 185"), otherwise "Make Model" ("Sony A7 IV"). Exports keep the two parts as read.
+/// Omit `make` if `model` already starts with it.
 pub fn camera_label(make: &str, model: &str) -> String {
     let (make, model) = (make.trim(), model.trim());
     if make.is_empty() {
@@ -195,7 +184,6 @@ pub fn camera_label(make: &str, model: &str) -> String {
     }
 }
 
-/// Descriptive + capture metadata.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meta {
@@ -411,6 +399,11 @@ pub struct Photo {
     /// Catalog format 24.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_jpeg: Option<String>,
+    /// A raw's sensor noise, measured on its mosaic by the decode for the colour noise reduction of process V14 on
+    /// (`lcc_pipeline::sensor_noise`), so the file is measured once. Written for the photo and its virtual copies (they
+    /// share the file); a fact of the file, not an edit (no undo step). Catalog format 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_noise: Option<SensorNoiseRecord>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -586,6 +579,10 @@ pub struct Analysis {
     /// Combined 0..1 cull score from classical measures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cull_score: Option<f32>,
+    /// AI aesthetic score 1..10 (issue #488; catalog format 27): the photo's CLIP embedding through a linear head
+    /// (zero-shot from caption pairs, or fitted to the user's ratings). Absent until the photo is indexed and scored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_aesthetic: Option<f32>,
     /// Suggested star rating 1..=5 from the cull score (bulk culling's starting point; the engine
     /// never applies it over a rating the user set). Absent until a run suggested one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1307,6 +1304,7 @@ impl Photo {
             as_shot_wb: None,
             content_hash: None,
             companion_jpeg: None,
+            sensor_noise: None,
             embedded_lens: None,
             copy_of: None,
             copy_name: None,
@@ -1961,5 +1959,23 @@ mod merged_colour_tests {
         // the format the library shows and the lens correction it starts with are the DNG's own
         assert_eq!(merged.format, "DNG");
         assert_eq!(dng.colour_format(), "DNG");
+    }
+}
+
+/// A raw's sensor noise as the catalog keeps it ([`Photo::sensor_noise`]): the variance of a black-subtracted sample
+/// `x` (white 1) of its mosaic is `a · x + b`, by the measurement of `version` (the decode measures again when its own
+/// version is newer).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SensorNoiseRecord {
+    pub a: f32,
+    pub b: f32,
+    pub version: u32,
+}
+
+impl SensorNoiseRecord {
+    /// Whether the numbers can be a measurement: finite, not negative, below 1, not both 0.
+    pub fn is_valid(&self) -> bool {
+        let ok = |v: f32| v.is_finite() && (0.0..1.0).contains(&v);
+        ok(self.a) && ok(self.b) && (self.a > 0.0 || self.b > 0.0)
     }
 }

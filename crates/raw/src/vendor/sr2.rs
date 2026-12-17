@@ -132,8 +132,7 @@ pub(crate) struct SubIfd {
 }
 
 impl SubIfd {
-    /// Find and decrypt the file's `SR2SubIFD`; `None` when it has none, it lies outside the file, is larger than
-    /// [`MAX_LEN`].
+    /// Find and decrypt the file's `SR2SubIFD`; `None` when absent, outside the file, or over [`MAX_LEN`].
     pub(crate) fn read(bytes: &[u8], ifd0: &Ifd, order: ByteOrder) -> Option<Self> {
         let at = order.read_u32(ifd0.bytes(t::DNG_PRIVATE_DATA)?, 0)?;
         let fields = private_fields(bytes, u64::from(at), order);
@@ -162,9 +161,8 @@ impl SubIfd {
         self.order
     }
 
-    /// The decrypted block (the directory from its entry count on) and the file offset it was stored at, which its
-    /// value offsets count from: for readers that check each entry's exact type and count themselves
-    /// (`arw_lens`).
+    /// The decrypted block (directory from its entry count on) and the file offset its value
+    /// offsets count from: for readers that check each entry's type and count (`arw_lens`).
     pub(crate) fn block(&self) -> (&[u8], usize) {
         (&self.plain, self.start)
     }
@@ -205,13 +203,11 @@ struct PrivateFields {
     key: Option<[u8; 4]>,
 }
 
-/// The block's file offset, length and key from the `SR2Private` directory at `at`, exactly as the TIFF reader would
-/// give them (`parse_ifd_at` with its default limits, then its `u64` and `bytes` lookups), without decoding the
-/// directory. The selection uses the reader's own rules: its directory layout and entry limit
-/// ([`directory_entries`]), which entries it can read ([`entry_span`]) and its value budget; each field is its first
-/// readable occurrence. Of that entry only the first value is decoded (the key's first five bytes, which settle
-/// whether it is four bytes), so a hostile directory can't make this allocate memory sized by its other entries,
-/// which could each alias the whole file, before the block's own [`MAX_LEN`] is checked.
+/// The block's offset, length and key from the `SR2Private` directory at `at`, exactly as the TIFF
+/// reader would give them, without decoding the directory: the reader's own rules ([`directory_entries`]
+/// limit, [`entry_span`] readability, value budget; first readable occurrence per field). Only the
+/// first value of an entry is decoded, so a hostile directory can't allocate memory sized by its
+/// other entries (each able to alias the whole file) before [`MAX_LEN`] is checked.
 fn private_fields(bytes: &[u8], at: u64, order: ByteOrder) -> PrivateFields {
     let opts = ParseOptions::default();
     let Ok(dir) = directory_entries(bytes, at, order, false, opts.max_entries) else { return PrivateFields::default() };
@@ -303,11 +299,9 @@ pub(crate) mod tests {
         apply_keystream(block);
     }
 
-    /// Keystream bytes recovered earlier, each from plain tag values or ExifTool's decrypted dump at one position,
-    /// before the generator existed: the black level's 8 bytes at 2510 (#148), and the positional tables the black
-    /// level was read with until #535 (#542: the directory's count and first entry, and the black-level value in the
-    /// four layouts of bodies without a plain `0x7310`). The generator must reproduce every one of them, so the black
-    /// levels it decrypts are those the tables gave.
+    /// Keystream bytes recovered before the generator existed (from plain tag values or ExifTool's
+    /// dump): 8 bytes at 2510 (#148) and the positional tables read until #535. The generator must
+    /// reproduce every one, so its black levels are those the tables gave.
     #[test]
     fn keystream_matches_bytes_recovered_at_single_positions() {
         let mut ks = vec![0u8; 62114];

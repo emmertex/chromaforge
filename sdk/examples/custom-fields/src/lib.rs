@@ -1,13 +1,4 @@
-//! Example plug-in: custom metadata fields. Build: `cargo build --release --target wasm32-unknown-unknown`,
-//! then install `target/wasm32-unknown-unknown/release/custom_fields.wasm` from the Plug-in Manager.
-//!
-//! - **Metadata fields** Client, Job, Usage (editable in the Metadata panel's plug-in section) and
-//!   Delivered (read-only: the plug-in sets it). Values live in the plug-in's own namespace, never
-//!   in the catalog, and need no permission.
-//! - **Set Job Fields…** (Plug-in Extras, with a dialog): fills Client / Job / Usage for the
-//!   selected photos.
-//! - **Export hook**: marks every exported photo Delivered.
-//! - **Metadata provider**: suggests the client as a keyword.
+//! Example: custom-fields.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, export_plugin, host};
@@ -43,7 +34,6 @@ fn handle(req: &Request) -> Result<Value, String> {
             for id in &ids {
                 for key in ["client", "job", "usage"] {
                     let v = req.arg(key);
-                    // an empty text leaves the field as it is
                     if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
                         host::ns_set(id, key, json!(v.as_str().unwrap_or_default().trim()))?;
                     }

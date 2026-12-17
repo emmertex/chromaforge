@@ -1,7 +1,3 @@
-//! Getting Started (fork-owned, `onboarding`): it follows a first welcome once the library is open,
-//! steps forward and back, lands its choices in the existing settings, downloads only what was ticked,
-//! and fits a desktop window and a phone.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -24,7 +20,6 @@ fn step(app: &LccApp) -> Option<usize> {
     app.onboarding.wizard.as_ref().map(|w| w.step)
 }
 
-/// A feature row whose "download" is a harmless command, so a test sees which ones Finish sends.
 fn fake_row(key: &'static str, on: bool, installed: bool) -> AiRow {
     AiRow {
         key,
@@ -59,7 +54,6 @@ fn defaults_follow_the_computer_and_never_tick_faces_or_search() {
     }
 }
 
-// Scenario: the first start's welcome creates a library; the guide then opens at its AI page, once
 #[test]
 fn the_guide_follows_the_first_welcome_once() {
     let root = temp("follow");
@@ -71,18 +65,18 @@ fn the_guide_follows_the_first_welcome_once() {
     h.app.run("catalog.new", json!({"parent": root.to_string_lossy(), "name": "First", "demo": false})).unwrap();
     h.settle(SETTLE);
     assert_eq!(step(&h.app), Some(STEP_AI), "the AI page follows the new library");
-    // Esc skips: nothing downloads, the library stays open, and it counts as seen
+
     h.request("ui.key", json!({"key": "Escape"}), T);
     h.settle(SETTLE);
     assert_eq!(step(&h.app), None);
     assert!(h.app.ui.settings.onboarding_done);
     assert!(h.app.session.library.is_some(), "Esc never loses the library");
-    // another welcome (File ▸ Welcome…) doesn't bring it back once seen
+
     h.app.run("catalog.welcome", json!({})).unwrap();
     h.app.run("catalog.new", json!({"parent": root.to_string_lossy(), "name": "Second", "demo": false})).unwrap();
     h.settle(SETTLE);
     assert_eq!(step(&h.app), None, "first run only");
-    // Help ▸ Getting Started… opens it again
+
     h.app.run("app.gettingStarted", json!({})).unwrap();
     assert_eq!(step(&h.app), Some(STEP_AI));
     h.app.session.close_library().unwrap();
@@ -126,12 +120,11 @@ fn finish_sends_only_the_ticked_downloads() {
     app.onboarding.wizard.as_mut().unwrap().rows =
         vec![fake_row("denoise", true, false), fake_row("faces", false, false), fake_row("lens", true, true)];
     let r = app.run("app.gettingStarted", json!({"action": "finish"})).unwrap();
-    // one command for the ticked row; the unticked one and the installed one send nothing
+
     assert_eq!(ran(&r).len(), 1, "{r}");
     assert!(app.ui.settings.onboarding_done);
 }
 
-// The real feature rows of this build: unticked, Finish sends none of their download commands
 #[test]
 fn unticked_real_features_never_download() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
@@ -144,7 +137,6 @@ fn unticked_real_features_never_download() {
     assert!(app.session.activity.list().iter().all(|t| t.kind != "download"), "no download row");
 }
 
-// The interface page writes the existing settings, at once
 #[test]
 fn interface_and_settings_choices_land_in_the_settings() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
@@ -162,14 +154,14 @@ fn interface_and_settings_choices_land_in_the_settings() {
     assert_eq!(s.appearance_mode, crate::state::AppearanceMode::Light);
     assert_eq!(s.ui_font_size, crate::theme::UiFontSize::Large);
     assert_eq!(s.grading_mode, crate::state::GradingMode::Eboda);
-    // Undo these changes puts the look back
+
     let r = h.request("ui.clickWidget", json!({"id": "button:wizardUndoLook"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let d = crate::state::AppSettings::default();
     assert!(!h.app.ui.settings.compact_layout);
     assert_eq!(h.app.ui.settings.ui_font_size, d.ui_font_size);
-    // the key settings page
+
     h.app.run("app.gettingStarted", json!({"action": "next"})).unwrap();
     h.settle(SETTLE);
     assert_eq!(step(&h.app), Some(STEP_SETTINGS));
@@ -182,7 +174,6 @@ fn interface_and_settings_choices_land_in_the_settings() {
     assert_eq!(h.app.ui.settings.at_launch, crate::state::LaunchLibrary::Ask);
 }
 
-/// With `<PREFIX>_TEST_SHOTS=<dir>`, a picture of the screen as `<dir>/<name>.png` (to look at).
 fn shot(h: &mut Headless, name: &str) {
     let Some(dir) = lcc_brand::env_os("TEST_SHOTS") else { return };
     h.app.services.png = Some(Box::new(|img: &lcc_raster::Rgba8| {
@@ -194,7 +185,6 @@ fn shot(h: &mut Headless, name: &str) {
     assert_eq!(r["ok"], true, "{r}");
 }
 
-// Every page, on a desktop window and on a phone: the buttons are on screen and inside the window
 #[test]
 fn every_page_fits_a_desktop_window_and_a_phone() {
     for (name, size) in [("desktop", [1440.0, 900.0]), ("small", [400.0, 700.0])] {

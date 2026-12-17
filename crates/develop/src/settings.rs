@@ -73,6 +73,80 @@ where
 }
 
 impl DevelopSettings {
+    /// Whether it holds what the models found for Smooth Skin or Retouch (`skin_analysis`, `retouch_analysis`): data of
+    /// its own, a few hundred KB a photo, found again from the photo whenever it is missing.
+    pub fn holds_analyses(&self) -> bool {
+        self.skin_analysis.is_some() || self.retouch_analysis.is_some()
+    }
+
+    /// `s` as the History and the Versions keep it: without the analyses ([`DevelopSettings::holds_analyses`]), so a
+    /// photo's steps never carry a copy each of what the models found (50 steps meant 50 copies in every record written:
+    /// a 748-photo library grew from 106 MB to 852 MB in 25 minutes). Going to such a step finds the analysis again
+    /// (kept while it still fits, else from the session's cache or the models). `s` itself when it holds none.
+    pub fn lean(s: &std::sync::Arc<DevelopSettings>) -> std::sync::Arc<DevelopSettings> {
+        if !s.holds_analyses() {
+            return s.clone();
+        }
+        let mut d = (**s).clone();
+        d.skin_analysis = None;
+        d.retouch_analysis = None;
+        std::sync::Arc::new(d)
+    }
+
+    /// Whether `self` and `other` are the same settings but for the analyses (a Version or History step against the
+    /// photo's current settings).
+    pub fn same_ignoring_analyses(&self, other: &DevelopSettings) -> bool {
+        // Compared field by field, without a copy: the Versions panel asks this every frame for every Version, and an
+        // analysis is a few hundred KB. Every field is named, so a new one fails to compile until it is listed here.
+        macro_rules! same {
+            ($($field:ident),+) => {{
+                let DevelopSettings { $($field,)+ skin_analysis: _, retouch_analysis: _ } = self;
+                true $(&& *$field == other.$field)+
+            }};
+        }
+        same!(
+            version,
+            process,
+            profile,
+            treatment,
+            wb,
+            light,
+            hdr,
+            curve,
+            color,
+            mixer,
+            point_colors,
+            bw_mix,
+            grading,
+            primaries,
+            levels,
+            tone_eq,
+            hsl_curves,
+            effects,
+            vignette,
+            glow,
+            grain,
+            detail,
+            optics,
+            geometry,
+            crop,
+            orientation,
+            masks,
+            spots,
+            red_eye,
+            lens_blur,
+            enhance,
+            calibration,
+            skin,
+            retouch,
+            sensor,
+            film_dust,
+            disabled_sections,
+            plugin_filters,
+            edge_fill
+        )
+    }
+
     /// Some list holds more than its limit (`MAX_MASKS` and the rest): settings built in code, or
     /// stored before the limits existed. The same lists as [`DevelopSettings::cap_lists`].
     pub fn over_list_limits(&self) -> bool {
@@ -254,6 +328,20 @@ pub enum Process {
     /// instead of on the output's sRGB-encoded values; strong per-channel curves then act as in Lightroom
     /// and an edit no longer depends on the export colour space (fork issue #1142).
     V10,
+    /// Noise Reduction's Contrast works: luminance NR leaves alone changes larger than noise, so detail keeps contrast
+    /// as the slider rises (gap 44; idea from upstream #1259). V1–V10 store the slider but never read it.
+    V11,
+    /// Heal (and Remove with a source) takes its tone from the stroke's edge pixels, spread smoothly across the spot,
+    /// not a blur of everything around it (nearby things bled into the patch).
+    V12,
+    /// White balance keeps negative channel values instead of flooring each channel at zero on every pixel, so
+    /// zero-mean sensor noise stays zero-mean and high-ISO shadows no longer turn magenta (fork issue #1718).
+    V13,
+    /// The colour noise reduction filters the sensor's noise: measured once on a raw's mosaic and carried through the
+    /// demosaic, the colour model and every resampling to the render's size (`lcc_pipeline::sensor_noise`), instead of
+    /// measured on each render's own pixels, where fine colour texture (foliage) counted as noise and was smoothed
+    /// away, most of all in small exports. The speck brake leaves alone colour differences far beyond any noise.
+    V14,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -263,15 +351,31 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 => 1.0 - (1.0 - a).powi(3),
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 => {
+            1.0 - (1.0 - a).powi(3)
+        }
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 10] =
-        [Process::V1, Process::V2, Process::V3, Process::V4, Process::V5, Process::V6, Process::V7, Process::V8, Process::V9, Process::V10];
-    pub const LATEST: Process = Process::V10;
+    pub const ALL: [Process; 14] = [
+        Process::V1,
+        Process::V2,
+        Process::V3,
+        Process::V4,
+        Process::V5,
+        Process::V6,
+        Process::V7,
+        Process::V8,
+        Process::V9,
+        Process::V10,
+        Process::V11,
+        Process::V12,
+        Process::V13,
+        Process::V14,
+    ];
+    pub const LATEST: Process = Process::V14;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -285,6 +389,10 @@ impl Process {
             Process::V8 => ProcessVersion(8),
             Process::V9 => ProcessVersion(9),
             Process::V10 => ProcessVersion(10),
+            Process::V11 => ProcessVersion(11),
+            Process::V12 => ProcessVersion(12),
+            Process::V13 => ProcessVersion(13),
+            Process::V14 => ProcessVersion(14),
         }
     }
 }
@@ -895,6 +1003,49 @@ impl ToneCurve {
         self.green = p.green;
         self.blue = p.blue;
     }
+
+    /// The points of one channel, to change.
+    pub fn point_channel_mut(&mut self, ch: PointChannel) -> &mut Vec<Point> {
+        match ch {
+            PointChannel::Master => &mut self.master,
+            PointChannel::Red => &mut self.red,
+            PointChannel::Green => &mut self.green,
+            PointChannel::Blue => &mut self.blue,
+        }
+    }
+}
+
+/// One of a curve's four point channels (Tone Curve and mask local Curve). Accepted spellings live only in
+/// [`PointChannel::NAMES`]; all name readers use [`PointChannel::parse`] (`develop.curve`, `curve.reset`,
+/// [`PointCurves::channel`]) so they can't disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointChannel {
+    Master,
+    Red,
+    Green,
+    Blue,
+}
+
+impl PointChannel {
+    /// Accepted spellings, in command-listing order (`rgb`, `luma` alias master).
+    pub const NAMES: [(&'static str, PointChannel); 6] = [
+        ("master", PointChannel::Master),
+        ("rgb", PointChannel::Master),
+        ("luma", PointChannel::Master),
+        ("red", PointChannel::Red),
+        ("green", PointChannel::Green),
+        ("blue", PointChannel::Blue),
+    ];
+
+    /// Channel for `name` (exact, lower case).
+    pub fn parse(name: &str) -> Option<PointChannel> {
+        Self::NAMES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+    }
+
+    /// Spellings, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::NAMES.iter().map(|(n, _)| *n)
+    }
 }
 
 /// Point curves without a parametric part: a mask's local Curve. Points in 0..1 (in, out); a
@@ -928,26 +1079,34 @@ impl PointCurves {
         [&self.master, &self.red, &self.green, &self.blue].iter().all(|c| ToneCurve::point_curve_is_identity(c))
     }
 
-    /// Channel `ch`: `master` (also `rgb`), `red`, `green` or `blue`.
-    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+    /// The points of one channel.
+    pub fn points_of(&self, ch: PointChannel) -> &Vec<Point> {
         match ch {
-            "master" | "rgb" => Some(&self.master),
-            "red" => Some(&self.red),
-            "green" => Some(&self.green),
-            "blue" => Some(&self.blue),
-            _ => None,
+            PointChannel::Master => &self.master,
+            PointChannel::Red => &self.red,
+            PointChannel::Green => &self.green,
+            PointChannel::Blue => &self.blue,
         }
+    }
+
+    /// The points of one channel, to change.
+    pub fn points_of_mut(&mut self, ch: PointChannel) -> &mut Vec<Point> {
+        match ch {
+            PointChannel::Master => &mut self.master,
+            PointChannel::Red => &mut self.red,
+            PointChannel::Green => &mut self.green,
+            PointChannel::Blue => &mut self.blue,
+        }
+    }
+
+    /// Channel `ch`, by any spelling in [`PointChannel::NAMES`] (`master`, `rgb`, `luma`, `red`, `green`, `blue`).
+    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+        PointChannel::parse(ch).map(|c| self.points_of(c))
     }
 
     /// Channel `ch` to change (see [`PointCurves::channel`]).
     pub fn channel_mut(&mut self, ch: &str) -> Option<&mut Vec<Point>> {
-        match ch {
-            "master" | "rgb" => Some(&mut self.master),
-            "red" => Some(&mut self.red),
-            "green" => Some(&mut self.green),
-            "blue" => Some(&mut self.blue),
-            _ => None,
-        }
+        PointChannel::parse(ch).map(|c| self.points_of_mut(c))
     }
 }
 
@@ -2303,6 +2462,21 @@ pub enum MaskShape {
         feather: f64,
         invert: bool,
     },
+    /// A closed outline drawn anchor by anchor (straight edges or Bézier curves) or traced freehand (a lasso,
+    /// smoothed into anchors): everything inside is selected ([`crate::path_mask`]). Feather 0..100 softens the
+    /// edge over a band centred on the outline (up to [`crate::path_mask::PATH_FEATHER_MAX`] of the long edge),
+    /// Grow −100..100 moves the edge out or in (up to [`crate::path_mask::PATH_GROW_MAX`]), Density 0..100 scales
+    /// the selection (the sub-mask's opacity).
+    Path {
+        #[serde(deserialize_with = "capped::<{ crate::path_mask::MAX_PATH_NODES }, _, _>")]
+        nodes: Vec<crate::PathNode>,
+        #[serde(default)]
+        feather: f64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        grow: f64,
+        #[serde(default = "full_density")]
+        density: f64,
+    },
     /// Colour range: sampled OkLab colours with a refine amount 0..100.
     ColorRange {
         #[serde(deserialize_with = "capped::<MAX_COLOR_SAMPLES, _, _>")]
@@ -2422,6 +2596,19 @@ impl MaskShape {
                 *angle = if angle.is_finite() { *angle % 360.0 } else { 0.0 };
                 *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
             }
+            MaskShape::Path { nodes, feather, grow, density } => {
+                for n in nodes.iter_mut() {
+                    point(&mut n.at);
+                    // a handle reaches at most as far as a point may lie from the photo
+                    for h in [&mut n.h_in, &mut n.h_out] {
+                        h.x = clamp_finite(h.x, -2.0 * MASK_POINT_LIMIT, 2.0 * MASK_POINT_LIMIT, 0.0);
+                        h.y = clamp_finite(h.y, -2.0 * MASK_POINT_LIMIT, 2.0 * MASK_POINT_LIMIT, 0.0);
+                    }
+                }
+                *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
+                *grow = clamp_finite(*grow, -100.0, 100.0, 0.0);
+                *density = clamp_finite(*density, 0.0, 100.0, 100.0);
+            }
             MaskShape::ColorRange { samples, refine, areas } => {
                 *refine = clamp_finite(*refine, 0.0, 100.0, 0.0);
                 for v in samples.iter_mut().flatten() {
@@ -2520,6 +2707,10 @@ pub struct Mask {
     pub link: String,
 }
 
+fn full_density() -> f64 {
+    100.0
+}
+
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
@@ -2568,6 +2759,9 @@ pub enum SpotMode {
     /// stored as a patch of the photo's own pixels ([`GenFill`]). Until it is generated (or when
     /// it was moved since, or its patch file is missing) it changes nothing: it only marks the area.
     Generate,
+    /// Cable remover: a thin line (wire, cord) rebuilt from both sides with the photo's own grain (`lcc-cable`); the
+    /// spot's dabs follow the cable. No source.
+    Cable,
 }
 
 /// A generative fill: which patches a [`SpotMode::Generate`] spot shows. The pixels are never in the
@@ -2740,6 +2934,11 @@ pub struct Spot {
     /// Added by an automatic finder (Remove Dust), not drawn by hand; `None` once the user moves or resizes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<AutoSpot>,
+    /// The area Remove works on, chosen with Remove's own selection tools (brush, Subject, Sky, …, colour key). It is
+    /// never a mask: it is not in the mask list and mask sync, copy and paste never see it. `points` hold its fill
+    /// strokes (compiled from it), so the pipeline reads one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::remove_selection::RemoveSelection>,
 }
 
 impl Default for Spot {
@@ -2753,6 +2952,7 @@ impl Default for Spot {
             source_offset: None,
             generated: None,
             auto: None,
+            selection: None,
         }
     }
 }

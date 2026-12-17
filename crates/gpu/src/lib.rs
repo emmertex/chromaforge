@@ -1,25 +1,6 @@
-//! The develop pipeline on the GPU (wgpu compute, WGSL kernels).
-//!
-//! The CPU pipeline (`lcc-pipeline`) is the reference: every kernel here is a port of a CPU
-//! stage, both read the same resolved parameters ([`lcc_pipeline::Plan`],
-//! [`lcc_pipeline::finish::FinishParams`]), and the equivalence tests (`tests/`) render the
-//! same settings on both and bound the difference in 8-bit sRGB. Stages without a kernel run on the
-//! CPU inside the same render (per-stage hybrid); see `docs/gpu-pipeline.md`.
-//!
-//! Which backends wgpu may load (DX12 only on Windows; `{ENV_PREFIX}_GPU_BACKEND`, `WGPU_BACKEND`) and
-//! the crash sentinel around device creation: [`backend`] (issue #136). Device creation has a time
-//! limit (`{ENV_PREFIX}_GPU_INIT_TIMEOUT`, issue #3068, see `init.rs`).
-//!
-//! Use [`render`]: it returns `None` when the GPU is unavailable, disabled (`{ENV_PREFIX}_GPU=0`,
-//! `{ENV_PREFIX}_GPU_BACKEND=off` or [`set_enabled`]), the render does not fit the device, or the device reported an error, ran out
-//! of memory or returned an incomplete image — callers then render on the CPU. [`try_render`] is
-//! the same call reporting why *this* render fell back ([`Fallback`]); [`unavailable_reason`] and
-//! [`last_fallback`] (the latest fallback in the process) feed the status displays (`ui.inspect` →
-//! `perf.gpuReason` / `perf.gpuFallback`).
-//! The browser build has no GPU path yet (WebGPU device creation is asynchronous): everything here
-//! compiles to the CPU fallback on wasm32.
-//!
-//! Before the process ends: [`begin_shutdown`], then [`wait_idle`] (issue #620, see `exit.rs`).
+//! GPU develop pipeline (wgpu compute, WGSL kernels); CPU (`lcc-pipeline`) is the reference, with per-stage hybrid fallback.
+//! Returns `None` on unavailable/disabled/error/OOM so callers fall back to CPU; wasm32 compiles to CPU fallback.
+//! Call [`begin_shutdown`] then [`wait_idle`] before process exit (#620).
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -316,6 +297,104 @@ pub fn wait_batch_turn_any(src_px: usize, out_px: usize, stop: &dyn Fn() -> bool
         #[cfg(target_arch = "wasm32")]
         let gpu = false;
         if !gpu || stop() || shutting_down() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+/// The cards a batch photo may take a turn on now, in order (`true`: the second card); empty:
+/// either, whichever would finish it soonest. Asked again while the photo waits, so a second card
+/// lost meanwhile stops being waited for.
+pub type CardsNow = fn() -> &'static [bool];
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// The photo this thread renders takes its card after each plan ([`card_after_plan`]).
+    static AFTER_PLAN: std::cell::RefCell<Option<AfterPlan>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct AfterPlan {
+    cards: CardsNow,
+    /// Hold the first turn until the scope ends.
+    same_card: bool,
+    /// That turn: given back when the scope is dropped.
+    _held: Option<BatchTurn>,
+}
+
+/// Run `f`, the renders of one batch photo (inside [`as_batch`]), with each render taking its
+/// card's turn only once it is planned. The plan is the processor's part (AI mask analysis, the
+/// tone analyses): a turn taken before it holds the card idle while the processor works, and the
+/// other photos queue behind it. With `same_card` the first turn is held until `f` returns, for an
+/// export's SDR and HDR renditions, which share a card and the stages left there.
+pub fn card_after_plan<R>(cards: CardsNow, same_card: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        /// Puts the thread's earlier state back, and gives a held turn back, however `f` ends.
+        struct Restore(Option<AfterPlan>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let was = self.0.take();
+                // (the scope's turn is dropped here, after the borrow has ended)
+                let scope = AFTER_PLAN.try_with(|c| c.try_borrow_mut().ok().map(|mut c| std::mem::replace(&mut *c, was)));
+                drop(scope);
+            }
+        }
+        let scope = AfterPlan { cards, same_card, _held: None };
+        let _restore = Restore(AFTER_PLAN.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.replace(scope))));
+        f()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (cards, same_card);
+        f()
+    }
+}
+
+/// Whether the render starting on this thread takes its card after its plan.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_card_after_plan() -> bool {
+    gate::is_batch() && !gate::in_turn() && batch_cards() > 0 && AFTER_PLAN.with(|c| c.try_borrow().is_ok_and(|c| c.is_some()))
+}
+
+/// Inside [`card_after_plan`], with the render planned: wait for a card with room. The turn
+/// returned is the caller's to hold while it renders; `None` when the scope holds it (`same_card`),
+/// or there is nothing to take (no card, the app closing).
+#[cfg(not(target_arch = "wasm32"))]
+fn take_card(src_px: usize, out_px: usize) -> Option<BatchTurn> {
+    let (cards, same_card) = AFTER_PLAN.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|a| (a.cards, a.same_card))))?;
+    let start = std::time::Instant::now();
+    let turn = wait_batch_turn_among(cards, src_px, out_px, &shutting_down)?;
+    if render::profiling() {
+        eprintln!("  gpu: waited {:.0} ms for a card", start.elapsed().as_secs_f64() * 1000.0);
+    }
+    if !same_card {
+        return Some(turn);
+    }
+    AFTER_PLAN.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut()
+            && let Some(a) = c.as_mut()
+        {
+            a._held = Some(turn);
+        }
+    });
+    None
+}
+
+/// [`wait_batch_turn_any`], on the cards `cards` allows.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_batch_turn_among(cards: CardsNow, src_px: usize, out_px: usize, stop: &dyn Fn() -> bool) -> Option<BatchTurn> {
+    loop {
+        let only = cards();
+        if only.is_empty() {
+            return wait_batch_turn_any(src_px, out_px, stop);
+        }
+        if let Some(t) = only.iter().find_map(|h| try_batch_turn_on(*h, src_px, out_px)) {
+            return Some(t);
+        }
+        // (no GPU at all: the render goes to the processor by itself)
+        if batch_cards() == 0 || stop() || shutting_down() {
             return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -1477,6 +1556,39 @@ pub fn set_pool_vram_share(share: u64) {
     let _ = share;
 }
 
+/// A view's stages keep its uploaded source between renders only when the view renders at least `1/share` of the
+/// source's pixels (0, the default: whatever size it renders at). A phone's viewer renders the screen's pixels from a
+/// 2560 px preview, five times as many: the 50 MB upload its stages kept was more than everything else they held, and
+/// only a change of geometry (a crop, a zoom) samples the source again; a slider reuses what was sampled.
+pub fn set_view_source_share(share: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::VIEW_SOURCE_SHARE.store(share, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = share;
+}
+
+/// Hold the joint colour noise reduction's bands to at most `bytes` besides its output (`None`, the default: as many
+/// rows as the device's memory allows, see `render::band_budget_from`), but never narrower than one band with its halo:
+/// the cap never sends the step to the CPU. A phone's device reports about all of its RAM as its own memory, so the
+/// plan filtered a zoomed window's whole 4-5 MP at once: a dozen float values a pixel, 300 MB.
+pub fn set_nr_band_cap(bytes: Option<usize>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::NR_BAND_CAP.store(bytes.unwrap_or(0), Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = bytes;
+}
+
+/// Whether the GPU's memory is the system's RAM (a phone's): its pool then keeps at most the limit
+/// [`set_pool_limit`] sets, never a share of what the driver reports as the card's own memory
+/// ([`set_pool_vram_share`]), which on a phone is about the whole RAM. Off by default: a computer's
+/// pool, an integrated GPU's included, may hold that share.
+pub fn set_unified_memory(on: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx::UNIFIED_MEMORY.store(on, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = on;
+}
+
 /// Keep at most `bytes` of recycled buffers in the free pool from now on (trimming it now), or
 /// more while a card works when [`set_pool_vram_share`] allows it.
 pub fn set_pool_limit(bytes: u64) {
@@ -1619,15 +1731,23 @@ const STAGE_VRAM_SHARE: u64 = 5;
 /// it, 4.3 GB with 64 GB of RAM, and the open photo's views up to four times that): on a 12 GB card
 /// with the pool, the renders in flight and the window's own textures beside them, a 1:1 view of a
 /// 45 MP raw with masks took the card to 9.9 GB and renders ran out of memory (2026-11-28).
+/// On unified memory ([`set_unified_memory`]: a phone, whose "card memory" is about all of its RAM)
+/// there is no card share: `None`, and the stage caches keep to the RAM budget's share alone.
 pub fn stage_vram_budget() -> Option<usize> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        slot::existing().and_then(|g| g.vram).map(|v| usize::try_from(v / STAGE_VRAM_SHARE).unwrap_or(usize::MAX))
+        slot::existing().and_then(|g| stage_share(g.vram, ctx::UNIFIED_MEMORY.load(Ordering::Relaxed)))
     }
     #[cfg(target_arch = "wasm32")]
     {
         None
     }
+}
+
+/// [`stage_vram_budget`] for a card of `vram` bytes, or none on `unified` memory.
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_share(vram: Option<u64>, unified: bool) -> Option<usize> {
+    ctx::own_memory(vram, unified).map(|v| usize::try_from(v / STAGE_VRAM_SHARE).unwrap_or(usize::MAX))
 }
 
 /// The editing card ran out of memory, or its device was replaced (see [`take_memory_pressure`]).
@@ -1792,6 +1912,16 @@ fn try_render_with(
     )
 }
 
+/// Pixels of the frame a render of `req` draws: its window's, else the whole plan's `w` × `h` (the
+/// plan's own size, lens and all, not a second sizing of it).
+#[cfg(not(target_arch = "wasm32"))]
+fn frame_px(req: &RenderRequest, w: usize, h: usize) -> usize {
+    match req.window {
+        Some(win) => win.w.saturating_mul(win.h),
+        None => w.saturating_mul(h),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_render_inner(
     src: &Arc<Rgb32f>,
@@ -1822,6 +1952,10 @@ fn try_render_inner(
             return Err(Fallback::NotTried);
         }
         let s = &*lcc_pipeline::settings_for(s, req);
+        // A batch photo that takes its card after its plan (`card_after_plan`) is planned here,
+        // then waits for a card with room, before one is chosen.
+        let planned = takes_card_after_plan().then(|| lcc_pipeline::plan(src, info, s, req));
+        let _card = planned.as_ref().and_then(|p| take_card(src.width.saturating_mul(src.height), frame_px(req, p.w, p.h)));
         // in flight until this returns; not tried once the process is ending (issue #620). Batch
         // work goes to the second card when there is one (inside a turn: the turn's card)
         let on_helper = if gate::in_turn() { gate::uses_helper() } else { batch_helper().is_some() };
@@ -1833,14 +1967,13 @@ fn try_render_inner(
         // The plan (Upright, the masks' tone ranges, red eye, the settings resolved) is the
         // CPU's work: made before the turn, so an export waiting for the GPU never holds it with
         // the processor's part of its render.
-        let plan = lcc_pipeline::plan(src, info, s, req);
+        let plan = match planned {
+            Some(p) => p,
+            None => lcc_pipeline::plan(src, info, s, req),
+        };
         // An export's turn at the GPU (see `gate.rs`): it waits while other exports use the card's
         // memory, while a view renders and while the window asked for room. Views never wait.
-        let out_px = match req.window {
-            Some(w) => w.w.saturating_mul(w.h),
-            // (the plan's own size: the frame the render draws, lens and all, not a second sizing of it)
-            None => plan.w.saturating_mul(plan.h),
-        };
+        let out_px = frame_px(req, plan.w, plan.h);
         let vram = gpu.vram.unwrap_or(gpu.max_buffer);
         let enter = || gate::enter(gate::job_bytes(src.width.saturating_mul(src.height), out_px), vram, &shutting_down);
         let _turn = if on_helper { gate::on_helper(enter) } else { enter() }.ok_or(Fallback::NotTried)?;
@@ -2000,6 +2133,17 @@ pub(crate) fn validate_wgsl(name: &str, src: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use lcc_pipeline::{OutputDepth, Overlay};
+
+    /// The views' device stages take a fifth of a card's own memory, and none of a phone's: its
+    /// driver reports about all of its RAM as the card's (7 GB on a 7 GB phone, 1.4 GB of stages).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_buffers_take_no_share_of_a_phones_card_memory() {
+        let gib = 1u64 << 30;
+        assert_eq!(super::stage_share(Some(10 * gib), false), Some(2 << 30), "a card with memory of its own");
+        assert_eq!(super::stage_share(Some(7 * gib), true), None, "unified memory: the RAM budget alone");
+        assert_eq!(super::stage_share(None, false), None);
+    }
 
     /// Every kind of "unavailable" says something, and what it says is the one text the rest of the program uses for it
     /// (the kind is a value; the words are only its `Display`): a kind that carries a reason shows that reason, the kinds

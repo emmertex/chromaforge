@@ -5,10 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::{BookError, MAX_CELLS, MAX_PAGES, Result};
 use lcc_layout::{PT_PER_INCH, PT_PER_MM, Size};
 
-/// The current book format.
 pub const BOOK_VERSION: u32 = 1;
 
-/// What the book is exported as (ordering printed books from a service is out of scope).
+/// Export format (print-service ordering is out of scope).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BookKind {
@@ -17,7 +16,6 @@ pub enum BookKind {
     Jpeg,
 }
 
-/// Page sizes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "size")]
 pub enum BookSize {
@@ -42,7 +40,6 @@ impl BookSize {
     pub const PRESETS: [BookSize; 6] =
         [BookSize::SmallSquare, BookSize::StandardLandscape, BookSize::StandardPortrait, BookSize::LargeLandscape, BookSize::Letter, BookSize::A4];
 
-    /// Trim size in points.
     pub fn points(self) -> Size {
         match self {
             BookSize::SmallSquare => Size::inches(7.0, 7.0),
@@ -93,7 +90,6 @@ impl BookSize {
     }
 }
 
-/// The cover.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CoverType {
@@ -103,7 +99,6 @@ pub enum CoverType {
     None,
 }
 
-/// Output sharpening.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Sharpening {
@@ -114,20 +109,20 @@ pub enum Sharpening {
     High,
 }
 
-/// Export settings and the paper note.
+/// Export settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BookSettings {
     pub kind: BookKind,
     pub size: BookSize,
     pub cover: CoverType,
-    /// The paper the book will be printed on (a note for the printer).
+    /// Paper note for the printer.
     pub paper: String,
     /// 1–100.
     pub jpeg_quality: u8,
-    /// Output colour profile (`sRGB` is the one written for now).
+    /// Colour profile (only sRGB is written for now).
     pub color_profile: String,
-    /// Pixels per inch of photos and JPEG pages (72–600).
+    /// PPI of photos and JPEG pages (72–600).
     pub resolution: u32,
     pub sharpening: Sharpening,
     /// Bleed around every page, points (0–36).
@@ -150,7 +145,7 @@ impl Default for BookSettings {
     }
 }
 
-/// A rectangle in normalized trim coordinates (0–1, top-left origin).
+/// Rect in normalized trim coordinates (0–1, top-left origin).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct NRect {
     pub x: f32,
@@ -164,7 +159,6 @@ impl NRect {
     pub const fn new(x: f32, y: f32, w: f32, h: f32) -> NRect {
         NRect { x, y, w, h }
     }
-    /// In points on a `size` page.
     pub fn to_points(self, size: Size) -> lcc_layout::Rect {
         lcc_layout::Rect::new(self.x * size.w, self.y * size.h, self.w * size.w, self.h * size.h)
     }
@@ -173,7 +167,7 @@ impl NRect {
     }
 }
 
-/// Cell padding in points; `linked` = one value for every side (the UI's link toggle).
+/// Padding in points; `linked` = `top` mirrored to all sides (UI link toggle).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Padding {
@@ -196,7 +190,6 @@ impl Padding {
     }
 }
 
-/// Font weight/slant pick of the Type panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FontStyle {
@@ -225,7 +218,6 @@ impl FontStyle {
     }
 }
 
-/// Horizontal alignment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HAlign {
@@ -236,7 +228,6 @@ pub enum HAlign {
     Justify,
 }
 
-/// Vertical alignment in the text box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum VAlign {
@@ -246,7 +237,6 @@ pub enum VAlign {
     Bottom,
 }
 
-/// Automatic kerning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kerning {
@@ -256,26 +246,23 @@ pub enum Kerning {
     Off,
 }
 
-/// Manual kerning between one character and the next (the Type panel's per-pair kerning).
+/// Manual kerning of one character pair.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KernPair {
-    /// Index (in characters) of the left character of the pair, in the text as typed. On a
-    /// token such as `{Title}` the closing `}` kerns after the token's last character; the
-    /// token's other characters don't kern.
+    /// Char index (text as typed) of the pair's left character; on a `{Title}`-style token only
+    /// the `}` kerns, after the token's last character.
     pub at: u32,
-    /// Extra space after that character, 1/1000 em (−1000 … 1000; negative tightens).
+    /// Extra space after the character, 1/1000 em (−1000…1000; negative tightens).
     pub amount: f32,
 }
 
-/// At most this many manual kerning pairs per text.
 pub const MAX_KERN_PAIRS: usize = 4096;
 
-/// The Type panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TypeStyle {
-    /// Font family (empty = the UI font, Inter).
+    /// Font family (empty = UI font, Inter).
     pub font: String,
     pub style: FontStyle,
     /// Points (1–500).
@@ -284,18 +271,19 @@ pub struct TypeStyle {
     pub opacity: f32,
     /// sRGB.
     pub color: [u8; 3],
-    /// Letter spacing, 1/1000 em (−500 … 2000).
+    /// Letter spacing, 1/1000 em (−500…2000).
     pub tracking: f32,
-    /// Baseline shift, points (positive raises).
+    /// Baseline shift, points (+ raises).
     pub baseline: f32,
-    /// Line spacing, points (`None` = auto, 1.2 × size).
+    /// Leading, points (`None` = auto = 1.2 × size).
     pub leading: Option<f32>,
     pub kerning: Kerning,
-    /// Manual kerning of single pairs, on top of `kerning` (not part of text presets).
+    /// Manual kern pairs on top of `kerning`; not part of text presets.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kerns: Vec<KernPair>,
-    /// Text columns (1–6) and the gap between them (points).
+    /// Text columns (1–6).
     pub columns: u8,
+    /// Gutter between columns, points.
     pub gutter: f32,
     pub align: HAlign,
     pub valign: VAlign,
@@ -326,12 +314,12 @@ impl TypeStyle {
     pub fn sized(size: f32) -> TypeStyle {
         TypeStyle { size, ..TypeStyle::default() }
     }
-    /// The manual kerning of the pair starting at character `at` (0 when there is none).
+    /// Manual kern at char `at` (0 if none).
     pub fn kern_at(&self, at: u32) -> f32 {
         self.kerns.iter().find(|k| k.at == at).map_or(0.0, |k| k.amount)
     }
 
-    /// Sets (or with 0, removes) the manual kerning of the pair starting at character `at`.
+    /// Set the kern at char `at` (0 removes).
     pub fn set_kern(&mut self, at: u32, amount: f32) -> Result<()> {
         if !(amount.is_finite() && (-1000.0..=1000.0).contains(&amount)) {
             return Err(BookError::Invalid("kerning out of range (−1000 … 1000)".into()));
@@ -368,7 +356,6 @@ impl TypeStyle {
     }
 }
 
-/// Where photo text sits relative to its photo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PhotoTextPos {
@@ -379,13 +366,13 @@ pub enum PhotoTextPos {
     Over,
 }
 
-/// A photo's caption: token text (`{Title}`, `{Caption}`, `{Filename}`…) or custom text.
+/// Photo caption: token text (`{Title}`, `{Caption}`, `{Filename}`…) or literal.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PhotoText {
     pub text: String,
     pub position: PhotoTextPos,
-    /// Distance from the photo, points.
+    /// Offset from the photo, points.
     pub offset: f32,
     pub style: TypeStyle,
 }
@@ -396,7 +383,6 @@ impl Default for PhotoText {
     }
 }
 
-/// Where page text sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PageTextPos {
@@ -405,13 +391,12 @@ pub enum PageTextPos {
     Bottom,
 }
 
-/// Text across the page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PageText {
     pub text: String,
     pub position: PageTextPos,
-    /// From the page edge, points.
+    /// Offset from the page edge, points.
     pub offset: f32,
     pub style: TypeStyle,
 }
@@ -427,22 +412,21 @@ impl Default for PageText {
     }
 }
 
-/// What a cell holds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum CellContent {
     #[serde(rename_all = "camelCase")]
     Photo {
-        /// Catalog id as text; `None` = an empty slot.
+        /// Catalog id; `None` = empty slot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         photo: Option<String>,
-        /// Zoom to fill the cell (true) or fit the whole photo (false).
+        /// `true` fill the cell, `false` fit the whole photo.
         #[serde(default = "yes")]
         fill: bool,
         /// Extra magnification (1–10).
         #[serde(default = "one")]
         zoom: f32,
-        /// −1 … 1 per axis, 0 = centred.
+        /// −1…1 per axis, 0 = centred.
         #[serde(default)]
         pan: [f32; 2],
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,7 +448,6 @@ fn one() -> f32 {
     1.0
 }
 
-/// A cell on a page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookCell {
@@ -525,7 +508,7 @@ impl BookCell {
     }
 }
 
-/// A decorative graphic drawn behind the page content (our own vector designs).
+/// Decorative vector graphic drawn behind page content.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Graphic {
@@ -554,7 +537,7 @@ impl Graphic {
     }
 }
 
-/// A page background: colour, then a photo, then a graphic.
+/// Page background: colour, then photo, then graphic.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Background {
@@ -593,7 +576,6 @@ impl Background {
     }
 }
 
-/// Page number placement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NumberPos {
@@ -619,13 +601,12 @@ impl NumberPos {
     }
 }
 
-/// Page numbers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PageNumbers {
     pub show: bool,
     pub position: NumberPos,
-    /// Distance from the trim edge, points.
+    /// Offset from the trim edge, points.
     pub offset: f32,
     pub style: TypeStyle,
 }
@@ -636,7 +617,7 @@ impl Default for PageNumbers {
     }
 }
 
-/// Guides drawn in the editor (never exported).
+/// Editor guides; never exported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Guides {
@@ -644,7 +625,7 @@ pub struct Guides {
     pub bleed: bool,
     pub text_safe: bool,
     pub photo_cells: bool,
-    /// Placeholder text in empty text cells.
+    /// Filler text in empty text cells.
     pub filler_text: bool,
 }
 
@@ -654,14 +635,12 @@ impl Default for Guides {
     }
 }
 
-/// Distance of the text-safe area from the trim, points (a quarter inch).
+/// Text-safe inset from the trim, points (¼ inch).
 pub const TEXT_SAFE: f32 = 18.0;
 
-/// One page (or a cover).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BookPage {
-    /// The template it was made from.
     pub template: String,
     pub cells: Vec<BookCell>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -669,7 +648,6 @@ pub struct BookPage {
     /// Overrides the book background.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
-    /// Hide this page's number.
     pub hide_number: bool,
 }
 
@@ -700,14 +678,13 @@ impl BookPage {
     }
 }
 
-/// A named text style.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextPreset {
     pub name: String,
     pub style: TypeStyle,
 }
 
-/// Which page: the front cover, the back cover or a numbered page (0-based).
+/// Front cover, back cover or a numbered page (0-based).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PageRef {
@@ -735,7 +712,6 @@ impl PageRef {
     }
 }
 
-/// A photo book.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Book {
@@ -748,9 +724,8 @@ pub struct Book {
     pub background: Background,
     pub numbers: PageNumbers,
     pub guides: Guides,
-    /// Favourite template ids.
     pub favorites: Vec<String>,
-    /// User text style presets (built-ins are in [`crate::text::builtin_presets`]).
+    /// User text presets (built-ins: [`crate::text::builtin_presets`]).
     pub text_presets: Vec<TextPreset>,
 }
 
@@ -773,7 +748,6 @@ impl Default for Book {
 }
 
 impl Book {
-    /// Trim size in points.
     pub fn trim(&self) -> Size {
         self.settings.size.points()
     }
@@ -798,7 +772,7 @@ impl Book {
         }
     }
 
-    /// Every page in book order: front cover, pages, back cover.
+    /// All pages in book order: front cover, pages, back cover.
     pub fn all_pages(&self) -> Vec<PageRef> {
         let mut v = Vec::with_capacity(self.pages.len() + 2);
         if self.has_cover() {
@@ -811,18 +785,17 @@ impl Book {
         v
     }
 
-    /// Every photo placed, in book order (backgrounds excluded).
+    /// Every placed photo in book order (backgrounds excluded).
     pub fn photos(&self) -> Vec<&str> {
         self.all_pages().into_iter().filter_map(|r| self.page(r)).flat_map(BookPage::photos).collect()
     }
 
-    /// The background a page shows.
     pub fn background_of(&self, r: PageRef) -> &Background {
         self.page(r).and_then(|p| p.background.as_ref()).unwrap_or(&self.background)
     }
 
-    /// Spreads as shown in the spread view: page 1 alone on the right, then 2–3, 4–5, …
-    /// (`None` = the empty side).
+    /// Spread pairs as shown in the spread view: page 1 alone right, then 2–3, 4–5…
+    /// (`None` = empty side).
     pub fn spreads(&self) -> Vec<[Option<usize>; 2]> {
         let n = self.pages.len();
         let mut out = Vec::new();
@@ -871,7 +844,7 @@ impl Book {
         serde_json::to_string_pretty(self).map_err(|e| BookError::Json(e.to_string()))
     }
 
-    /// Parses and validates.
+    /// Parse and validate.
     pub fn from_json(s: &str) -> Result<Book> {
         let b: Book = serde_json::from_str(s).map_err(|e| BookError::Json(e.to_string()))?;
         b.validate()?;
@@ -879,6 +852,6 @@ impl Book {
     }
 }
 
-/// Points per inch and per millimetre (re-exported for the UI's unit fields).
+/// Points per inch/mm (re-exported for UI unit fields).
 pub const PT_IN: f32 = PT_PER_INCH;
 pub const PT_MM: f32 = PT_PER_MM;

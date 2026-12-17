@@ -1,7 +1,3 @@
-//! Headless tests of the Modern layout (`crate::modern`): the floating chrome, the dock's groups and
-//! their cards of pill sliders, the tools, the dock's two places, the menu bar, the Library /
-//! Develop switch, and bad commands as errors.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -22,7 +18,6 @@ fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
     ask(h, "engine.execute", json!({"command": command, "params": params}))
 }
 
-/// The demo library in Develop on its first photo, Modern layout on.
 fn develop(size: [f32; 2]) -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, size, 1.0);
@@ -44,9 +39,6 @@ fn value(h: &Headless, control: &str) -> f64 {
     lcc_develop::controls::get(&h.app.session.develop_of(id).unwrap_or_default(), control).unwrap()
 }
 
-/// One Develop session through the chrome: a tap on the photo hides and shows it; a group opens
-/// its card of pills and a drag is one undo step; the dock moves to the side and back; ☰ opens the
-/// menus; the switch goes to Library and back.
 #[test]
 fn the_chrome_its_cards_the_dock_the_menu_and_the_module_switch() {
     let mut h = develop([1280.0, 800.0]);
@@ -60,7 +52,6 @@ fn the_chrome_its_cards_the_dock_the_menu_and_the_module_switch() {
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:canvas", "fx": 0.4, "fy": 0.4}));
     assert!(h.app.ui.modern.chrome && has(&h, "modern:dock"), "a second tap shows it");
 
-    // a group's card of pills; one drag, one undo step
     let before = value(&h, "light.exposure");
     assert_eq!(ask(&mut h, "ui.clickWidget", json!({"id": "modern:group:light"}))["ok"], true);
     assert_eq!(h.app.ui.modern.group, Some(crate::modern_dock::Group::Light));
@@ -71,7 +62,7 @@ fn the_chrome_its_cards_the_dock_the_menu_and_the_module_switch() {
     let after = value(&h, "light.exposure");
     assert!(after > before, "dragging right raises exposure ({before} → {after})");
     assert_eq!(h.app.session.undo.len(), undo + 1, "one drag, one undo step");
-    // a second tap on the open group puts it away; a tap on the photo does too
+
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:group:light"}));
     assert!(h.app.ui.modern.group.is_none() && !has(&h, "modern:card"));
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:group:effects"}));
@@ -80,13 +71,12 @@ fn the_chrome_its_cards_the_dock_the_menu_and_the_module_switch() {
     assert!(h.app.ui.modern.group.is_none(), "a tap on the photo puts the card away");
     assert!(h.app.ui.modern.chrome, "and leaves the chrome");
 
-    // the dock moves to the side and back
     let dock = |h: &Headless| h.app.widgets.iter().rev().find(|(w, _)| w == "modern:dock").map(|(_, r)| *r).unwrap();
     assert!(dock(&h).width() > dock(&h).height(), "along the bottom");
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:dockSwitch"}));
     assert!(h.app.ui.modern.dock_side);
     assert!(dock(&h).height() > dock(&h).width() && dock(&h).left() < 40.0, "down the side");
-    // clear of the top row's ☰ (and of the menu bar it opens), however short the window
+
     let menu = h.app.widgets.iter().rev().find(|(w, _)| w == "modern:menu").map(|(_, r)| *r).unwrap();
     assert!(dock(&h).top() > menu.bottom(), "below ☰: {:?} vs {menu:?}", dock(&h));
     ask(&mut h, "ui.resize", json!({"width": 900, "height": 420}));
@@ -96,11 +86,10 @@ fn the_chrome_its_cards_the_dock_the_menu_and_the_module_switch() {
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:dockSwitch"}));
     assert!(!h.app.ui.modern.dock_side);
 
-    // ☰ opens on Shortcuts and reaches every menu; Esc closes it and nothing more
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:menu"}));
     assert_eq!(h.app.ui.modern.menu.as_deref(), Some("Shortcuts"));
     assert!(has(&h, "modern:shortcut:import") && has(&h, "modern:shortcut:export") && has(&h, "modern:shortcut:settings"));
-    // Settings opens the settings dialog, like Edit ▸ Settings
+
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:shortcut:settings"}));
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "settings dialog");
     ask(&mut h, "ui.key", json!({"key": "Escape"}));
@@ -115,7 +104,6 @@ fn the_chrome_its_cards_the_dock_the_menu_and_the_module_switch() {
     assert!(h.app.ui.modern.menu.is_none(), "Esc closes it");
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop, "and nothing more");
 
-    // the switch goes between Library and Develop
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:mode:library"}));
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Library);
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:mode:develop"}));
@@ -128,7 +116,7 @@ fn the_tools_open_their_panels_and_dodge_starts_a_lightening_brush() {
     exec(&mut h, "modern.chrome", json!({"on": true}));
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:group:crop"}));
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Crop);
-    // the card holds the crop's own controls, not Classic's histogram and Previous / Reset bar
+
     let card = h.app.widgets.iter().rev().find(|(w, _)| w == "modern:card").map(|(_, r)| *r).unwrap();
     assert!(!h.app.widgets.iter().any(|(w, r)| w.starts_with("histogram") && card.intersects(*r)), "no histogram in the crop card");
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:group:crop"}));
@@ -152,9 +140,9 @@ fn bad_modern_commands_are_errors_not_panics() {
     assert_eq!(exec(&mut h, "modern.menu", json!({"menu": "Nope"}))["ok"], false);
     assert_eq!(exec(&mut h, "modern.menu", json!({"menu": 7}))["ok"], true, "not a name: the first menu");
     exec(&mut h, "modern.menu", json!({"on": false}));
-    // the old touch command names are gone
+
     assert_eq!(exec(&mut h, "modern.tool", json!({"tool": "basic"}))["ok"], false);
-    // the layout turned off leaves Classic's edges
+
     exec(&mut h, "view.modernLayout", json!({"on": false}));
     assert!(!has(&h, "modern:canvas"));
 }
@@ -176,8 +164,6 @@ fn a_tap_in_the_library_grid_opens_the_photo() {
     assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
 }
 
-/// A tap opens the photo under the finger, wherever on its cell it lands, not the photo that was active before
-/// (on a phone a tap near a cell's corner opened the photo edited last).
 #[test]
 fn a_tap_opens_the_photo_under_the_finger_not_the_one_active_before() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -193,7 +179,7 @@ fn a_tap_opens_the_photo_under_the_finger_not_the_one_active_before() {
     let last = on_screen.iter().map(|c| c.0).max().unwrap();
     exec(&mut h, "library.select", json!({"ids": [last]}));
     h.settle(SETTLE);
-    // another photo, where it is now, tapped near its cell's bottom-right corner (where its badges are)
+
     let (other, rect) = cells(&h).into_iter().find(|c| c.0 != last).unwrap();
     let at = rect.max - egui::vec2(4.0, 4.0);
     h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
@@ -204,7 +190,6 @@ fn a_tap_opens_the_photo_under_the_finger_not_the_one_active_before() {
 
 #[test]
 fn the_empty_library_offers_finger_sized_ways_in_without_desktop_hints() {
-    // a folding phone's cover screen and its inner, near-square screen
     for size in [[412.0, 960.0], [1092.0, 984.0]] {
         let app = LccApp::new(lcc_engine::Session::new(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, size, 1.0);
@@ -217,8 +202,6 @@ fn the_empty_library_offers_finger_sized_ways_in_without_desktop_hints() {
     }
 }
 
-/// Every develop setting is reachable in Modern: a slider with more behind it carries a mark and a
-/// right-click (or long press) opens its whole section; each group's section buttons open the rest.
 #[test]
 fn every_setting_is_reachable_through_the_groups_sections() {
     let mut h = develop([1280.0, 800.0]);
@@ -230,7 +213,7 @@ fn every_setting_is_reachable_through_the_groups_sections() {
     for id in ["vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights", "grain.size", "grain.roughness"] {
         assert!(has(&h, &format!("slider:{id}")), "{id} in Effects");
     }
-    // Back: to the group's sliders first
+
     let r = exec(&mut h, "modern.back", json!({}));
     assert_eq!(r["result"]["closed"], "section", "{r}");
     assert!(h.app.ui.modern.group.is_some() && h.app.ui.modern.more.is_none());
@@ -244,23 +227,20 @@ fn every_setting_is_reachable_through_the_groups_sections() {
             assert!(h.app.ui.modern.more.is_none(), "‹ goes back");
         }
     }
-    // the tone curve and colour grading are there
+
     exec(&mut h, "modern.group", json!({"group": "colour"}));
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:more:grading"}));
     assert_eq!(h.app.ui.modern.more.as_deref(), Some("grading"));
-    // and that card follows the grading mode (Settings ▸ General). Witchcraft (the default): the
-    // colourist's Primaries palette and the HSL curves
+
     assert!(has(&h, "wheel:primaries-lift"), "the colourist wheels");
     assert!(has(&h, "curve:hsl"), "the HSL curves");
     assert!(!has(&h, "wheel:shadows"), "not Lightroom's 3-way");
-    // Eboda: Lightroom's own 3-way wheels
+
     exec(&mut h, "view.gradingMode", json!({"mode": "eboda"}));
     assert!(has(&h, "wheel:shadows"), "the 3-way wheels");
     assert!(!has(&h, "wheel:primaries-lift"));
 }
 
-/// While a pill is dragged the chrome fades away (the slider and the histogram stay), and it comes
-/// back when the drag ends.
 #[test]
 fn the_chrome_fades_while_a_slider_is_dragged() {
     let mut h = develop([1280.0, 800.0]);

@@ -72,6 +72,8 @@ lcc-testkit = { workspace = true }
 lcc-scenes = { workspace = true }
 # (the flat-field scenario writes Bayer DNGs)
 lcc-color = { workspace = true }
+# (tests/slideshow_parity.rs reads the command listing's rows the two hosts share)
+lcc-classic-slideshow = { workspace = true }
 
 # P4.7 end-to-end session (tests/session_e2e.rs): an in-process SFTP server, SHA-1s for a fake Immich.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
