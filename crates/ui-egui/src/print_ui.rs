@@ -1,4 +1,8 @@
 use crate::json_ext::JsonExt as _;
+use lcc_engine::creations::JobOutput;
+use lcc_engine::job_memory::JobBudget;
+
+use crate::CommandError;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
@@ -227,6 +231,55 @@ fn sync_trust(pu: &mut PrintUi) {
     pu.trusted_certs = lcc_print::ipp::trusted_certificates();
 }
 
+/// How many photos a print would take, without listing them.
+fn job_count(app: &mut LccApp, one: bool) -> usize {
+    if one {
+        return usize::from(app.session.active().is_some());
+    }
+    let selected = app.session.selection.ids.len();
+    if selected > 0 { selected } else { app.session.visible().len() }
+}
+
+/// Refuses a print or saved print of more photos than one job takes, rather than leaving some out.
+fn check_job_count(app: &mut LccApp, one: bool) -> Result<(), String> {
+    let count = job_count(app, one);
+    if count > MAX_JOB_PHOTOS {
+        return Err(format!("{count} photos are selected and a print takes at most {MAX_JOB_PHOTOS}: select fewer photos"));
+    }
+    Ok(())
+}
+
+/// The commands that start a print. They come here and not through the module's other commands so that a job too
+/// large for this computer keeps its figures. `None`: not one of them.
+pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    Some(match id {
+        // File ▸ Print… / Printer…, Print ▸ Print…, ⌘P: the Print module; in it, its Print button (to the printer or
+        // file its Print Job panel names)
+        "dialog.print" if app.ui.module != crate::module::ModuleId::Print => app.run_typed("module.print", json!({})),
+        "dialog.print" => app.run_typed("printui.print", p.clone()),
+        // Print to PDF: the Print module's layout and Print Job settings, as a PDF file
+        "app.print" => {
+            let mut params = p.clone();
+            if !params.is_object() {
+                params = json!({});
+            }
+            *params.field_mut("destination") = json!("pdf");
+            app.run_typed("printui.print", params)
+        }
+        "printui.print" | "printui.printOne" => {
+            ensure_loaded(app);
+            let r = start(app, id, p);
+            if r.is_ok() {
+                persist_reported(app, None);
+            }
+            r
+        }
+        _ => return None,
+    })
+}
+
+/// The photos a print shows, and takes: a selection over [`MAX_JOB_PHOTOS`] is shown in part and refused when printed
+/// or saved ([`check_job_count`]).
 pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
     if one {
         return app.session.active().into_iter().collect();
@@ -988,8 +1041,8 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             #[cfg(target_arch = "wasm32")]
             return Err("printing is not available in the browser".into());
         }
-        "printui.print" | "printui.printOne" => return start(app, id, p),
         "printui.saveCreation" => {
+            check_job_count(app, false)?;
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
             let (mut doc, ids) = document(app)?;
             if ids.is_empty() {
@@ -1048,7 +1101,7 @@ fn write_checked(
     files.iter().try_for_each(|(path, bytes)| write(path, bytes))
 }
 
-fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     if cfg!(target_arch = "wasm32") {
         return Err("printing is not available in the browser".into());
     }
@@ -1060,6 +1113,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     if let Some(d) = p.get("destination") {
         settings.destination = serde_json::from_value(d.clone()).map_err(|e| format!("destination: {e}"))?;
     }
+    check_job_count(app, one)?;
     let ids = job_photos(app, one);
     if ids.is_empty() {
         return Err("no photos to print".into());
@@ -1116,7 +1170,10 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     } else {
         lcc_pipeline::OutputDepth::U8
     };
-    let (jobs, infos) = lcc_engine::creations::prepare_jobs_depth(&mut app.session, &doc, dpi, depth)?;
+    let output = if settings.destination == Destination::Jpeg { JobOutput::Jpeg } else { JobOutput::Pdf };
+    let budget = JobBudget::here(app.session.job_memory_override, None);
+    let prepared = lcc_engine::creations::prepare_jobs_depth(&mut app.session, &doc, dpi, depth, output, &budget, "print")
+        .map_err(|e| CommandError::from(e.into_engine("this print", "print fewer photos, or use a smaller paper or a lower resolution")))?;
     let pages = doc.pages.len();
     let title = app.print.template.clone().unwrap_or_else(|| "Print".into());
     let write = app.services.write_shared.clone();
@@ -1127,7 +1184,8 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancel.clone();
     let work = move |handle: lcc_engine::activity::TaskHandle| -> Result<Value, String> {
-        let mut src = lcc_engine::creations::run_jobs_until(jobs, infos, &|| stop.load(std::sync::atomic::Ordering::Relaxed))?;
+        let mut src =
+            lcc_engine::creations::run_jobs_until(prepared, &|| stop.load(std::sync::atomic::Ordering::Relaxed)).map_err(|e| e.to_string())?;
         src.sharpen_for_print(settings.job.sharpening, settings.job.media);
         src.apply_print_color(&color);
         let text = lcc_print::text::ShapedText::with_system_fonts();

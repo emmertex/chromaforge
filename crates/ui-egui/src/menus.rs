@@ -2678,23 +2678,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.dialog = Some(Dialog::ContactSheet { options: lcc_engine::creations::ContactSheetOptions::default() });
             Ok(Value::Null)
         }
-        // File ▸ Print… / Printer…, Print ▸ Print…, ⌘P: the Print module; in it, its Print button
-        // (to the printer or file its Print Job panel names)
-        "dialog.print" => {
-            if app.ui.module != crate::module::ModuleId::Print {
-                return Some(app.run("module.print", json!({})));
-            }
-            app.run("printui.print", p.clone())
-        }
-        // Print to PDF: the Print module's layout and Print Job settings, as a PDF file
-        "app.print" => {
-            let mut params = p.clone();
-            if !params.is_object() {
-                params = json!({});
-            }
-            *params.field_mut("destination") = json!("pdf");
-            app.run("printui.print", params)
-        }
         // File ▸ Export…, ⇧⌘E, the Export buttons: the Export dialog over whatever is on screen, so
         // exporting or cancelling leaves you where you were, with the same photos selected. The
         // module bar still opens the Export module

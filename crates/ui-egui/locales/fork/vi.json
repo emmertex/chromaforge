@@ -3586,7 +3586,7 @@
   "Select by Rating": "Chọn theo xếp hạng",
   "Select color label": "Nhãn màu ảnh chọn",
   "Select confirmed faces for prototype training:": "Chọn khuôn mặt đã xác nhận để huấn luyện nguyên mẫu:",
-  "Select fewer photos, or use a bigger grid.": "Chọn ít ảnh hơn, hoặc dùng lưới lớn hơn.",
+  "Select fewer photos, or make the output smaller.": "Chọn ít ảnh hơn, hoặc thu nhỏ kết quả đầu ra.",
   "Select group": "Chọn nhóm",
   "Select group for maintenance": "Chọn nhóm để bảo trì",
   "Select none": "Bỏ chọn tất cả",

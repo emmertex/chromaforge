@@ -3326,7 +3326,7 @@
   "Select by Rating": "評価で選択",
   "Select color label": "選択のカラーラベル",
   "Select confirmed faces for prototype training:": "プロトタイプのトレーニング用に確定済みの顔を選択:",
-  "Select fewer photos, or use a bigger grid.": "選択する写真を減らすか、グリッドを大きくしてください。",
+  "Select fewer photos, or make the output smaller.": "選択する写真を減らすか、出力を小さくしてください。",
   "Select group": "グループを選択",
   "Select group for maintenance": "メンテナンス用にグループを選択",
   "Select none": "選択を解除",

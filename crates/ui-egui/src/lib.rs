@@ -1870,8 +1870,13 @@ impl LccApp {
         if video_ui::blocked(self, id) {
             return Err(CommandError::from(i18n::tr(video_ui::NOT_FOR_VIDEO).to_string()));
         }
-        if id == "app.contactSheet" {
-            let r = menus::contact_sheet_command(self, &params);
+        // the commands that render many photos at once have their own functions, which keep a refusal's figures
+        let job = match id {
+            "app.contactSheet" => Some(menus::contact_sheet_command(self, &params)),
+            "book.export" => Some(book::export_command(self, id, &params)),
+            _ => print_ui::job_command(self, id, &params),
+        };
+        if let Some(r) = job {
             if r.is_ok() {
                 docking::reveal_command(self, id)?;
             }

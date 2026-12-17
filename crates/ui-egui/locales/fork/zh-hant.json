@@ -3324,7 +3324,7 @@
   "Select by Rating": "依評分選取",
   "Select color label": "選定色標",
   "Select confirmed faces for prototype training:": "選取已確認人臉用於訓練原型：",
-  "Select fewer photos, or use a bigger grid.": "請少選一些照片，或使用較大的格線。",
+  "Select fewer photos, or make the output smaller.": "請少選一些照片，或縮小輸出尺寸。",
   "Select group": "選取群組",
   "Select group for maintenance": "選取群組以進行維護",
   "Select none": "全部不選",

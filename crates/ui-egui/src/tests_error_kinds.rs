@@ -300,3 +300,44 @@ fn a_refusal_says_what_holds_the_memory_and_what_to_do() {
     let bare = lines(Basis::Override, None, &[]);
     assert!(bare.lines().count() == 1 && !bare.contains("other apps"), "{bare}");
 }
+
+/// Every way of printing is held to the memory budget (the book's export is checked with the other book tests): a script gets the figures and no dialog, a
+/// person the dialog, and nothing is written.
+#[test]
+fn every_print_entry_refuses_a_job_too_large() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-budget");
+    let path = dir.join("out.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    for command in ["printui.print", "printui.printOne", "app.print", "dialog.print"] {
+        let params = json!({"path": path, "destination": "pdf"});
+        let script = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        assert_eq!(script["errorKind"], "resourceLimit", "{command}: {script}");
+        assert_eq!(h.app.ui.dialog, None, "{command}: a script opens nothing");
+        assert_eq!(h.app.run(command, params).unwrap(), json!({"asked": true, "dialog": "jobRefusal"}), "{command}");
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::JobRefusal { .. })), "{command}");
+        h.app.ui.dialog = None;
+    }
+    assert!(!dir.join("out.pdf").exists() && !h.app.print.busy);
+}
+
+/// A selection over what one job takes is refused, not cut to the first photos.
+#[test]
+fn a_print_of_too_many_photos_is_refused_not_cut() {
+    let mut h = demo();
+    h.app.run("module.print", json!({})).unwrap();
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    let max = lcc_print::job::MAX_PHOTOS;
+    let too_many = format!("{} photos are selected and a print takes at most {max}", max + 1);
+    h.app.session.selection.ids = vec![id; max + 1];
+    for command in ["printui.print", "printui.saveCreation"] {
+        let e = h.app.run(command, json!({"path": "x.pdf", "name": "x"})).unwrap_err();
+        assert!(e.contains(&too_many), "{command}: {e}");
+    }
+    h.app.session.selection.ids = vec![id; max];
+    let e = h.app.run("printui.print", json!({"destination": "printer"})).unwrap_err();
+    assert!(e.contains("choose a printer"), "at the limit it goes on to the next check: {e}");
+}

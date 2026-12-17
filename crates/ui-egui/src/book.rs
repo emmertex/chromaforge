@@ -1,4 +1,10 @@
 use crate::json_ext::JsonExt as _;
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_engine::creations::JobOutput;
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_engine::job_memory::JobBudget;
+
+use crate::CommandError;
 use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -288,7 +294,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
             Ok(json!({"page": page_json(st.current), "cell": st.cell}))
         }
-        "book.export" => export(app, id, p),
         "book.undo" | "book.redo" => {
             let (from, to) = if id == "book.undo" { (&mut st.undo, &mut st.redo) } else { (&mut st.redo, &mut st.undo) };
             let b = from.pop().ok_or(if id == "book.undo" { "nothing to undo in the book" } else { "nothing to redo in the book" })?;
@@ -504,7 +509,8 @@ pub fn photo_info(app: &LccApp, id: &str) -> lcc_layout::tokens::PhotoInfo {
     id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
 }
 
-fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+/// `book.export`. Not through [`run`], so that a book too large for this computer keeps its figures.
+pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     if with_status(|s| s.running) {
         return Err("a book export is already running".into());
     }
@@ -516,7 +522,7 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let kind = match p.get("kind").and_then(Value::as_str) {
         Some(k) if k.eq_ignore_ascii_case("jpeg") || k.eq_ignore_ascii_case("jpg") => lcc_book::BookKind::Jpeg,
         Some(k) if k.eq_ignore_ascii_case("pdf") => lcc_book::BookKind::Pdf,
-        Some(k) => return Err(format!("unknown kind: {k} (pdf|jpeg)")),
+        Some(k) => return Err(format!("unknown kind: {k} (pdf|jpeg)").into()),
         None => book.settings.kind,
     };
     let path = match p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
@@ -542,7 +548,11 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let layout = lcc_book::layoutdoc::to_layout(&book);
-        let (jobs, infos) = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, book.settings.resolution as f32)?;
+        let output = if kind == lcc_book::BookKind::Jpeg { JobOutput::Jpeg } else { JobOutput::Pdf };
+        let budget = JobBudget::here(app.session.job_memory_override, None);
+        let dpi = book.settings.resolution as f32;
+        let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export")
+            .map_err(|e| CommandError::from(e.into_engine("this book", "lower the book's resolution, or export fewer pages")))?;
         let total = book.all_pages().len();
         let guard = app.session.original_guard();
         let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
@@ -554,7 +564,10 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         let work = move || -> Result<Vec<String>, String> {
             #[cfg(test)]
             drop(test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            let src = lcc_engine::creations::run_jobs(jobs, infos)?;
+            let src = lcc_engine::creations::run_jobs(prepared).map_err(|e| e.to_string())?;
+            if let Some(warning) = src.warning() {
+                log::warn!("book export: {warning}");
+            }
             let mut engine = lcc_text::TextEngine::with_system_fonts();
             let mut progress = |done: usize, total: usize| {
                 with_status(|s| {
@@ -580,11 +593,11 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         });
         if let Err(e) = spawned {
             with_status(|s| s.running = false);
-            return Err(format!("can't start the book export: {e}"));
+            return Err(format!("can't start the book export: {e}").into());
         }
         if wait {
             let r = rx.recv().unwrap_or_else(|_| Err("the book export stopped unexpectedly".into()));
-            return r.map(|files| json!({"files": files, "taskId": task_id}));
+            return r.map(|files| json!({"files": files, "taskId": task_id})).map_err(CommandError::from);
         }
         Ok(json!({"started": true, "pages": total, "taskId": task_id}))
     }
@@ -1043,7 +1056,10 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
                 let resp = ui.button(crate::i18n::tr(label));
                 register(ui.ctx(), "book:export", resp.rect);
                 if resp.clicked() {
-                    op(app, ui.ctx(), "book.export", json!({}));
+                    // (through the app, which shows a job too large for this computer in a dialog)
+                    if let Err(e) = app.run("book.export", json!({})) {
+                        app.toast_error(ui.ctx(), e);
+                    }
                 }
                 let status = with_status(|s| s.clone());
                 if status.running {
@@ -1966,6 +1982,18 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-"));
         let r = run(&mut h, "book.export", json!({"path": dir.join("pages").to_string_lossy(), "kind": "jpeg", "wait": true}));
         assert!(r["files"].as_array().unwrap().len() >= 3, "{r}");
+
+        // too large for this computer: a script gets the figures, the button and the menu a dialog, and nothing starts
+        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+        let over = dir.join("over.pdf");
+        let e = h.app.run_typed("book.export", json!({"path": over.to_string_lossy()})).unwrap_err();
+        assert_eq!(e.kind, lcc_engine::ErrorKind::ResourceLimit, "{e}");
+        assert_eq!(h.app.ui.dialog, None, "a script opens nothing");
+        let asked = h.app.run("book.export", json!({"path": over.to_string_lossy()})).unwrap();
+        assert_eq!(asked, json!({"asked": true, "dialog": "jobRefusal"}));
+        h.app.ui.dialog = None;
+        assert!(!over.exists() && !with_status(|s| s.running));
+        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": null})).unwrap();
 
         {
             let _gate = test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
