@@ -254,7 +254,7 @@ fn screen_modes_and_lights_out() {
     assert_eq!(img.pixels.first().map(|c| (c.r(), c.g(), c.b())), Some((0, 0, 0)));
 }
 
-/// The secondary window's own controls (here in egui's embedded window, as on the web): the mode
+/// The Secondary Display's own controls (here in egui's embedded window, as on the web): the mode
 /// switcher and the filmstrip under the loupe; clicks select photos. It has no filter of its own.
 #[test]
 fn secondary_window_has_its_own_switcher_and_filmstrip() {
@@ -274,7 +274,7 @@ fn secondary_window_has_its_own_switcher_and_filmstrip() {
                 .widgets
                 .iter()
                 .any(|(w, _)| w.starts_with("field:secondFilter") || w.starts_with("secondFilterRating:") || w.starts_with("check:secondFilter")),
-            "the secondary window has no filter bar of its own ({m})"
+            "the Secondary Display has no filter bar of its own ({m})"
         );
     }
 
@@ -327,7 +327,7 @@ fn secondary_grid_follows_the_main_windows_filter_in_every_module() {
     let shown: Vec<String> = h.app.session.visible_cloned().iter().map(|p| p.0.to_string()).collect();
     assert!(shown.contains(&star.0.to_string()) && shown.len() < everything.len(), "the filter narrows the main window: {shown:?}");
     assert_eq!(second_tiles(&h), shown, "the secondary grid follows the main window's filter");
-    // a module switch alone changes nothing in the secondary window
+    // a module switch alone changes nothing in the Secondary Display
     for m in ["module.develop", "module.map", "module.book", "module.slideshow", "module.print", "module.web", "module.library"] {
         run(&mut h, m, json!({}));
         h.step();
@@ -345,7 +345,7 @@ fn secondary_grid_follows_the_main_windows_filter_in_every_module() {
     assert!(has_widget(&h, "view:secondWindow"));
 }
 
-/// A `ui.json` written before the secondary window lost its filter still loads: the old
+/// A `ui.json` written before the Secondary Display lost its filter still loads: the old
 /// `secondFilter` value is dropped and every other setting kept.
 #[test]
 fn an_old_secondary_filter_in_saved_settings_is_dropped_on_load() {

@@ -71,7 +71,8 @@ fn browsed(n: u64, delay: Arc<AtomicU64>, profile: Profile) -> Headless {
             s.body_profiles.insert("Canon EOS R5 C|653499300171".into(), "lc".into());
         }
     }
-    let app = LccApp::new(s, Services { png: None, ..Default::default() });
+    let mut app = LccApp::new(s, Services { png: None, ..Default::default() });
+    app.ui.settings.import_as_tab = true;
     Headless::new(app, [1400.0, 900.0], 1.0)
 }
 

@@ -286,6 +286,7 @@
   "Unflagged photos to reject: {n}": "Photos sans drapeau à rejeter : {n}",
   "Unknown group {group_number}": "Groupe inconnu {group_number}",
   "Updated {count} plug-ins": "{count} modules mis à jour",
+  "Updated {name} from version {was} to {version} automatically": "{name} mis à jour automatiquement de la version {was} vers la version {version}",
   "Updated {name} to version {version}": "{name} mis à jour vers la version {version}",
   "Updates from the marketplace may be out of date: {reason}": "Les mises à jour de la place de marché peuvent être obsolètes : {reason}",
   "Version {new} is older than the installed version {installed}": "La version {new} est plus ancienne que la version installée {installed}",

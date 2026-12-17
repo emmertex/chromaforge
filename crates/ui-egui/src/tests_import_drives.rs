@@ -15,6 +15,7 @@ fn import_from_lists_the_drives_as_folder_trees() {
     let _drive = DRIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
     app.ui.view = ViewMode::PhotoGrid;
+    app.ui.settings.import_as_tab = true;
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     h.settle(T);
     let r = h.request("engine.execute", json!({"command": "dialog.import", "params": {}}), T);
@@ -50,6 +51,7 @@ fn import_folder_arrow_only_expands_and_the_name_loads() {
     let _drive = DRIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
     app.ui.view = ViewMode::PhotoGrid;
+    app.ui.settings.import_as_tab = true;
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     h.settle(T);
     let r = h.request("engine.execute", json!({"command": "dialog.import", "params": {}}), T);

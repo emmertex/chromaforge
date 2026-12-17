@@ -19,8 +19,11 @@ const LOOK: &str = "test.uimarket.look";
 const ELSEWHERE: &str = "test.uimarket.elsewhere";
 
 fn plugin(id: &str, version: &str) -> Vec<u8> {
-    let manifest =
-        json!({"id": id, "name": "Market Tools", "version": version, "permissions": {"catalog": true, "network": ["api.example.org"]}}).to_string();
+    plugin_asking(id, version, json!({"catalog": true, "network": ["api.example.org"]}))
+}
+
+fn plugin_asking(id: &str, version: &str, permissions: Value) -> Vec<u8> {
+    let manifest = json!({"id": id, "name": "Market Tools", "version": version, "permissions": permissions}).to_string();
     let esc = manifest.replace('"', "\\\"");
     let src = format!(
         r#"(module (memory (export "memory") 2)
@@ -122,6 +125,7 @@ fn the_marketplace_lists_installs_and_updates() {
     window::LIVE.set(true);
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    h.app.startup_update_check = true;
     h.settle(T);
 
     open(&mut h, true, None);
@@ -214,6 +218,51 @@ fn the_marketplace_lists_installs_and_updates() {
     open(&mut h, true, Some(TOOLS));
     assert!(!has(&h, &format!("button:marketplaceRemove:{TOOLS}")) && has(&h, &format!("button:marketplaceOpenInstalled:{TOOLS}")));
 }
+/// The automatic pass starts only where the app may do network work by itself and keeps its settings: a
+/// headless session, `--memory` or `NO_PREFS` run (the host flag is off) installs nothing. Where it runs, an
+/// installed update says so with both versions and a button that goes back.
+#[test]
+fn the_automatic_pass_runs_only_on_a_host_that_may_and_says_what_it_installed_with_a_way_back() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, counting) = served_app();
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    exec(&mut h, "plugin.setAutoUpdate", json!({"id": TOOLS, "on": true}));
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    let fetched = counting.fetches();
+
+    assert!(!h.app.startup_update_check, "a headless session is not a host that may");
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.0.0"), "no automatic pass without the host's say-so");
+    assert_eq!(counting.fetches(), fetched, "and nothing fetched");
+    assert!(h.app.ui.toast_action.is_none());
+
+    h.app.startup_update_check = true;
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    let notice = h.app.ui.toast_action.clone().expect("the install is announced with a way back");
+    assert_eq!((notice.command.as_str(), &notice.params), ("plugin.rollback", &json!({"id": TOOLS})), "{notice:?}");
+    for part in [format!("Name of {TOOLS}"), "1.0.0".to_string(), "1.1.0".to_string()] {
+        assert!(notice.text.contains(&part), "{part}: {}", notice.text);
+    }
+
+    // an update that asks for more is left for the user, and the notice says why
+    h.app.ui.toast_action = None;
+    let more = json!({"catalog": true, "network": ["api.example.org", "evil.example"]});
+    market.list(TOOLS, "1.2.0", "vetted", &plugin_asking(TOOLS, "1.2.0", more), json!({}));
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"), "it stays as it is");
+    let said: Vec<String> = h.app.ui.toasts_shown().iter().map(|t| t.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("Not updated automatically") && t.contains("evil.example")), "the notice says why: {said:?}");
+}
+
 // ---- One dialog: the Plug-in Manager's Installed and Marketplace tabs ----
 
 /// Counts fetches of the marketplace index, serving what `inner` serves.

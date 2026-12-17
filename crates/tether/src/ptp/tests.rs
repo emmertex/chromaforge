@@ -6,7 +6,7 @@ use super::transport::{Container, kind};
 use super::vendor::Vendor;
 use super::*;
 
-fn transports(cam: &SimCamera) -> Vec<(&'static str, Box<dyn Transport>)> {
+fn ptpip_transport(cam: &SimCamera) -> Box<dyn Transport> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = cam.clone();
@@ -15,13 +15,20 @@ fn transports(cam: &SimCamera) -> Vec<(&'static str, Box<dyn Transport>)> {
     });
     let ip = ptpip::PtpIpTransport::connect(&addr.to_string(), [7; 16], "test host").unwrap();
     assert_eq!(ip.camera_name, "Simulated PTP Camera");
-    vec![("direct", cam.transport()), ("usb", cam.usb()), ("ptpip", Box::new(ip))]
+    Box::new(ip)
 }
+
+/// Each transport, connected to a camera only when its turn comes. The PTP/IP server takes its camera's events from the
+/// moment it is connected, so one connected early takes events another transport is waiting for.
+type Connect = fn(&SimCamera) -> Box<dyn Transport>;
+const TRANSPORTS: [(&str, Connect); 3] = [("direct", SimCamera::transport), ("usb", SimCamera::usb), ("ptpip", ptpip_transport)];
 
 #[test]
 fn session_capture_download_delete_over_every_transport() {
-    for (name, t) in transports(&SimCamera::new(Some(Box::new(|n| vec![n as u8; 3000])), false)) {
-        let mut c = Camera::open(t, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+    for (name, connect) in TRANSPORTS {
+        // (a camera of its own for each: nothing one leg leaves queued reaches the next)
+        let cam = SimCamera::new(Some(Box::new(|n| vec![n as u8; 3000])), false);
+        let mut c = Camera::open(connect(&cam), None).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(c.name(), "Simulated PTP Camera", "{name}");
         assert!(c.can_capture());
         c.capture().unwrap();
@@ -41,8 +48,8 @@ fn session_capture_download_delete_over_every_transport() {
 #[test]
 fn readouts_and_settings() {
     let cam = SimCamera::new(None, false);
-    for (name, t) in transports(&cam) {
-        let mut c = Camera::open(t, None).unwrap();
+    for (name, connect) in TRANSPORTS {
+        let mut c = Camera::open(connect(&cam), None).unwrap();
         let r = c.readouts();
         let names: Vec<_> = r.iter().map(|x| x.name).collect();
         assert_eq!(names, ["shutter", "aperture", "iso", "wb", "ev", "battery"], "{name}");

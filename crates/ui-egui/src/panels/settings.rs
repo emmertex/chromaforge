@@ -862,17 +862,175 @@ fn raw_decoder_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 
 fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let d = app.session.import_defaults.clone();
-    // (browsing folders needs a file system: the web keeps the import review)
+    // (native only: the web has no folder browsing, card detection, drop import or watched folders)
     if !cfg!(target_arch = "wasm32") {
         heading_help(ui, t, crate::i18n::tr("Import Window"), "importWindow");
-        check(ui, "settings.importAsTab", &mut app.ui.settings.import_as_tab, "Import as a tab");
+        check(ui, "settings.importAsTab", &mut app.ui.settings.import_as_tab, "Cull before import");
         hint(
             ui,
             t,
             crate::i18n::tr(
-                "On: Import is a tab beside Library, where a card or folder is culled before its picks are imported. Off: Import… opens the import review.",
+                "On: Cull photos from a card or folder before importing picked photos to your library.\nOff: Go directly to a review screen, apply presets, then import photos.",
             ),
         );
+        heading(ui, t, crate::i18n::tr("Cameras and Cards"));
+        let mut on_card = d.show_on_card;
+        if check(ui, "settings.importOnCard", &mut on_card, "Show the import review when a camera or card is connected") {
+            let _ = app.run("library.preferences", json!({"import": {"showOnCard": on_card}}));
+        }
+        heading(ui, t, crate::i18n::tr("Drag and Drop"));
+        check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped photos without review");
+        hint(ui, t, crate::i18n::tr("Off: photos and folders dropped on the window open the import review first."));
+        let r = ui.scope(|ui| heading_help(ui, t, crate::i18n::tr("Auto Import"), "autoImport")).response;
+        register(ui.ctx(), "section:autoImport", r.rect);
+        if app.ui.settings_section.as_deref() == Some("autoImport") {
+            r.scroll_to_me(Some(egui::Align::TOP));
+            app.ui.settings_section = None;
+        }
+        hint(ui, t, crate::i18n::tr("Photos that arrive in this folder (tethering, a scanner, a sync app) are added as soon as they're complete."));
+        if d.auto_folder.is_some() {
+            let mut on = !d.auto_paused;
+            if check(ui, "settings.autoImportEnabled", &mut on, "Enable Auto Import") {
+                let _ = app.run("library.autoImport", json!({"enabled": on}));
+            }
+        }
+        row(ui, t, crate::i18n::tr("Watched folder"), |ui| {
+            match &d.auto_folder {
+                Some(folder) => path_label(
+                    ui,
+                    "settingsAutoFolder",
+                    folder,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    t.text,
+                    button_width(ui, crate::i18n::tr("Choose…")) + button_width(ui, crate::i18n::tr("Turn Off")),
+                ),
+                None => drop(ui.label(RichText::new(crate::i18n::tr("Off")).color(t.text))),
+            }
+            let can = app.services.pick_folder.is_some();
+            let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose…")));
+            register(ui.ctx(), "button:settingsAutoFolder", r.rect);
+            if r.clicked()
+                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
+                && let Err(e) = app.run("library.autoImport", json!({"folder": f}))
+            {
+                app.toast_error(ui.ctx(), e);
+            }
+            if d.auto_folder.is_some() && ui.button(crate::i18n::tr("Turn Off")).clicked() {
+                let _ = app.run("library.autoImport", json!({"folder": null}));
+            }
+        });
+        // the last listing of the watched folder failed: say why (it reads "path: reason")
+        if let (Some(folder), Some((failed, e))) = (&d.auto_folder, &app.ui.auto_import_error)
+            && folder == failed
+        {
+            let reason = e.strip_prefix(folder.as_str()).and_then(|r| r.strip_prefix(": ")).unwrap_or(e);
+            row(ui, t, "", |ui| {
+                ui.label(RichText::new(crate::i18n::tr_format!("Can't read this folder: {reason}", reason = reason)).size(11.0).color(t.caution));
+            });
+        }
+        if d.auto_folder.is_some() {
+            row(ui, t, "", |ui| {
+                let mut copy = d.auto_copy;
+                if ui.checkbox(&mut copy, crate::i18n::tr("Copy into the catalog (else use the files where they are)")).changed() {
+                    let _ = app.run("library.autoImport", json!({"copy": copy}));
+                }
+            });
+            row(ui, t, crate::i18n::tr("Collection"), |ui| {
+                let id = egui::Id::new("auto-album");
+                let mut name = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| d.auto_album.clone().unwrap_or_default());
+                let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("None")).desired_width(180.0));
+                if r.lost_focus() {
+                    let _ = app.run("library.autoImport", json!({"album": name.trim()}));
+                }
+                ui.data_mut(|m| m.insert_temp(id, name));
+            });
+            let o = d.auto_options.clone();
+            row(ui, t, "", |ui| {
+                let mut sub = o.subfolders;
+                if ui.checkbox(&mut sub, crate::i18n::tr("Include subfolders")).changed() {
+                    let _ = app.run("library.autoImport", json!({"subfolders": sub}));
+                }
+            });
+            hint(ui, t, crate::i18n::tr("Added to every photo that arrives. The file naming applies to copies; separate keywords with commas."));
+            row(ui, t, crate::i18n::tr("File naming"), |ui| {
+                let id = egui::Id::new("auto-rename");
+                let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| o.rename.clone());
+                let r = ui
+                    .add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr("keep names, or e.g. {date}_{seq:3}")).desired_width(240.0));
+                register(ui.ctx(), "field:settings.autoImportRename", r.rect);
+                if r.lost_focus() {
+                    let _ = app.run("library.autoImport", json!({"rename": text.trim()}));
+                }
+                ui.data_mut(|m| m.insert_temp(id, text));
+            });
+            row(ui, t, crate::i18n::tr("Develop preset"), |ui| {
+                if let Some(v) = preset_combo(app, ui, "settingsAutoPreset", o.preset.as_deref(), "None") {
+                    let _ = app.run("library.autoImport", json!({"preset": v}));
+                }
+            });
+            row(ui, t, crate::i18n::tr("Metadata preset"), |ui| {
+                let cur = o.metadata_preset.clone();
+                let mut pick = None;
+                let r = crate::widgets::combo_box("settingsAutoMetaPreset")
+                    .width(240.0)
+                    .selected_text(cur.clone().unwrap_or_else(|| crate::i18n::tr("None").into()))
+                    .show_ui(ui, |ui| {
+                        if ui.pick_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
+                            pick = Some(String::new());
+                        }
+                        for m in &app.session.metadata_presets {
+                            if ui.pick_label(cur.as_deref() == Some(m.name.as_str()), &m.name).clicked() {
+                                pick = Some(m.name.clone());
+                            }
+                        }
+                    });
+                register(ui.ctx(), "combo:settingsAutoMetaPreset", r.response.rect);
+                if let Some(n) = pick {
+                    let _ = app.run("library.autoImport", json!({"metadataPreset": n}));
+                }
+            });
+            row(ui, t, crate::i18n::tr("Keywords"), |ui| {
+                let id = egui::Id::new("auto-keywords");
+                let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| o.keywords.join(", "));
+                let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr("None")).desired_width(240.0));
+                register(ui.ctx(), "field:settings.autoImportKeywords", r.rect);
+                if r.lost_focus() {
+                    let _ = app.run("library.autoImport", json!({"keywords": text.trim()}));
+                }
+                ui.data_mut(|m| m.insert_temp(id, text));
+            });
+        }
+        // issue #123: off by default, as listing folders costs something on a VPN or a slow link
+        heading_help(ui, t, crate::i18n::tr("Folder Polling"), "folderPolling");
+        hint(
+            ui,
+            t,
+            crate::i18n::tr(
+                "Look for photos other apps added to the catalog's folders when the catalog opens, when the app comes to the front and every few minutes. Only folders whose listing changed are scanned.",
+            ),
+        );
+        let mut w = app.session.folder_watch;
+        if check(ui, "settings.folderPoll", &mut w.poll, "Check folders for new photos") {
+            let _ = app.run("folder.watchPreferences", json!({"poll": w.poll}));
+        }
+        row(ui, t, crate::i18n::tr("Every"), |ui| {
+            let mut m = w.interval_minutes;
+            if choices(ui, "settingsFolderPollInterval", &[(1, "1 min"), (5, "5 min"), (15, "15 min"), (60, "1 hour")], &mut m) {
+                let _ = app.run("folder.watchPreferences", json!({"intervalMinutes": m}));
+            }
+        });
+        row(ui, t, crate::i18n::tr("New photos"), |ui| {
+            use lcc_engine::folder_watch::NewFilePolicy as P;
+            let mut p = w.new_files;
+            if choices(
+                ui,
+                "settingsFolderNewFiles",
+                &[(P::Ask, crate::i18n::tr("Ask (show “N new”)")), (P::Add, crate::i18n::tr("Add automatically"))],
+                &mut p,
+            ) {
+                let _ = app.run("folder.watchPreferences", json!({"newFiles": p.as_str()}));
+            }
+        });
     }
     heading_help(ui, t, crate::i18n::tr("Raw defaults"), "rawDefaults");
     hint(ui, t, crate::i18n::tr("Settings new raw photos start from. Changing them doesn't touch photos already in the catalog."));
@@ -1118,166 +1276,6 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let _ = app.run("library.xmpPreferences", json!({"naming": naming}));
         }
     });
-    if !cfg!(target_arch = "wasm32") {
-        // issue #123: off by default, as listing folders costs something on a VPN or a slow link
-        heading_help(ui, t, crate::i18n::tr("Folder Polling"), "folderPolling");
-        hint(
-            ui,
-            t,
-            crate::i18n::tr(
-                "Look for photos other apps added to the catalog's folders when the catalog opens, when the app comes to the front and every few minutes. Only folders whose listing changed are scanned.",
-            ),
-        );
-        let mut w = app.session.folder_watch;
-        if check(ui, "settings.folderPoll", &mut w.poll, "Check folders for new photos") {
-            let _ = app.run("folder.watchPreferences", json!({"poll": w.poll}));
-        }
-        row(ui, t, crate::i18n::tr("Every"), |ui| {
-            let mut m = w.interval_minutes;
-            if choices(ui, "settingsFolderPollInterval", &[(1, "1 min"), (5, "5 min"), (15, "15 min"), (60, "1 hour")], &mut m) {
-                let _ = app.run("folder.watchPreferences", json!({"intervalMinutes": m}));
-            }
-        });
-        row(ui, t, crate::i18n::tr("New photos"), |ui| {
-            use lcc_engine::folder_watch::NewFilePolicy as P;
-            let mut p = w.new_files;
-            if choices(
-                ui,
-                "settingsFolderNewFiles",
-                &[(P::Ask, crate::i18n::tr("Ask (show “N new”)")), (P::Add, crate::i18n::tr("Add automatically"))],
-                &mut p,
-            ) {
-                let _ = app.run("folder.watchPreferences", json!({"newFiles": p.as_str()}));
-            }
-        });
-        heading(ui, t, crate::i18n::tr("Drag and Drop"));
-        check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped photos without review");
-        hint(ui, t, crate::i18n::tr("Off: photos and folders dropped on the window open the import review first."));
-        heading(ui, t, crate::i18n::tr("Cameras and Cards"));
-        let mut on_card = d.show_on_card;
-        if check(ui, "settings.importOnCard", &mut on_card, "Show the import review when a camera or card is connected") {
-            let _ = app.run("library.preferences", json!({"import": {"showOnCard": on_card}}));
-        }
-        let r = ui.scope(|ui| heading_help(ui, t, crate::i18n::tr("Auto Import"), "autoImport")).response;
-        register(ui.ctx(), "section:autoImport", r.rect);
-        if app.ui.settings_section.as_deref() == Some("autoImport") {
-            r.scroll_to_me(Some(egui::Align::TOP));
-            app.ui.settings_section = None;
-        }
-        hint(ui, t, crate::i18n::tr("Photos that arrive in this folder (tethering, a scanner, a sync app) are added as soon as they're complete."));
-        if d.auto_folder.is_some() {
-            let mut on = !d.auto_paused;
-            if check(ui, "settings.autoImportEnabled", &mut on, "Enable Auto Import") {
-                let _ = app.run("library.autoImport", json!({"enabled": on}));
-            }
-        }
-        row(ui, t, crate::i18n::tr("Watched folder"), |ui| {
-            match &d.auto_folder {
-                Some(folder) => path_label(
-                    ui,
-                    "settingsAutoFolder",
-                    folder,
-                    egui::TextStyle::Body.resolve(ui.style()),
-                    t.text,
-                    button_width(ui, crate::i18n::tr("Choose…")) + button_width(ui, crate::i18n::tr("Turn Off")),
-                ),
-                None => drop(ui.label(RichText::new(crate::i18n::tr("Off")).color(t.text))),
-            }
-            let can = app.services.pick_folder.is_some();
-            let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose…")));
-            register(ui.ctx(), "button:settingsAutoFolder", r.rect);
-            if r.clicked()
-                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
-                && let Err(e) = app.run("library.autoImport", json!({"folder": f}))
-            {
-                app.toast_error(ui.ctx(), e);
-            }
-            if d.auto_folder.is_some() && ui.button(crate::i18n::tr("Turn Off")).clicked() {
-                let _ = app.run("library.autoImport", json!({"folder": null}));
-            }
-        });
-        // the last listing of the watched folder failed: say why (it reads "path: reason")
-        if let (Some(folder), Some((failed, e))) = (&d.auto_folder, &app.ui.auto_import_error)
-            && folder == failed
-        {
-            let reason = e.strip_prefix(folder.as_str()).and_then(|r| r.strip_prefix(": ")).unwrap_or(e);
-            row(ui, t, "", |ui| {
-                ui.label(RichText::new(crate::i18n::tr_format!("Can't read this folder: {reason}", reason = reason)).size(11.0).color(t.caution));
-            });
-        }
-        if d.auto_folder.is_some() {
-            row(ui, t, "", |ui| {
-                let mut copy = d.auto_copy;
-                if ui.checkbox(&mut copy, crate::i18n::tr("Copy into the catalog (else use the files where they are)")).changed() {
-                    let _ = app.run("library.autoImport", json!({"copy": copy}));
-                }
-            });
-            row(ui, t, crate::i18n::tr("Collection"), |ui| {
-                let id = egui::Id::new("auto-album");
-                let mut name = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| d.auto_album.clone().unwrap_or_default());
-                let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text(crate::i18n::tr("None")).desired_width(180.0));
-                if r.lost_focus() {
-                    let _ = app.run("library.autoImport", json!({"album": name.trim()}));
-                }
-                ui.data_mut(|m| m.insert_temp(id, name));
-            });
-            let o = d.auto_options.clone();
-            row(ui, t, "", |ui| {
-                let mut sub = o.subfolders;
-                if ui.checkbox(&mut sub, crate::i18n::tr("Include subfolders")).changed() {
-                    let _ = app.run("library.autoImport", json!({"subfolders": sub}));
-                }
-            });
-            hint(ui, t, crate::i18n::tr("Added to every photo that arrives. The file naming applies to copies; separate keywords with commas."));
-            row(ui, t, crate::i18n::tr("File naming"), |ui| {
-                let id = egui::Id::new("auto-rename");
-                let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| o.rename.clone());
-                let r = ui
-                    .add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr("keep names, or e.g. {date}_{seq:3}")).desired_width(240.0));
-                register(ui.ctx(), "field:settings.autoImportRename", r.rect);
-                if r.lost_focus() {
-                    let _ = app.run("library.autoImport", json!({"rename": text.trim()}));
-                }
-                ui.data_mut(|m| m.insert_temp(id, text));
-            });
-            row(ui, t, crate::i18n::tr("Develop preset"), |ui| {
-                if let Some(v) = preset_combo(app, ui, "settingsAutoPreset", o.preset.as_deref(), "None") {
-                    let _ = app.run("library.autoImport", json!({"preset": v}));
-                }
-            });
-            row(ui, t, crate::i18n::tr("Metadata preset"), |ui| {
-                let cur = o.metadata_preset.clone();
-                let mut pick = None;
-                let r = crate::widgets::combo_box("settingsAutoMetaPreset")
-                    .width(240.0)
-                    .selected_text(cur.clone().unwrap_or_else(|| crate::i18n::tr("None").into()))
-                    .show_ui(ui, |ui| {
-                        if ui.pick_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
-                            pick = Some(String::new());
-                        }
-                        for m in &app.session.metadata_presets {
-                            if ui.pick_label(cur.as_deref() == Some(m.name.as_str()), &m.name).clicked() {
-                                pick = Some(m.name.clone());
-                            }
-                        }
-                    });
-                register(ui.ctx(), "combo:settingsAutoMetaPreset", r.response.rect);
-                if let Some(n) = pick {
-                    let _ = app.run("library.autoImport", json!({"metadataPreset": n}));
-                }
-            });
-            row(ui, t, crate::i18n::tr("Keywords"), |ui| {
-                let id = egui::Id::new("auto-keywords");
-                let mut text = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| o.keywords.join(", "));
-                let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr("None")).desired_width(240.0));
-                register(ui.ctx(), "field:settings.autoImportKeywords", r.rect);
-                if r.lost_focus() {
-                    let _ = app.run("library.autoImport", json!({"keywords": text.trim()}));
-                }
-                ui.data_mut(|m| m.insert_temp(id, text));
-            });
-        }
-    }
     if app.session.library.is_none() {
         hint(ui, t, crate::i18n::tr("In-memory session: these settings last until {app} quits."));
     }

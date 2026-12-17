@@ -1679,6 +1679,18 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/marketplace.rs::auto_notice::toast::Not updated automatically: {reason}",
+   "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/marketplace.rs::auto_notice::toast_with_action::<text>",
+   "class": "button"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/marketplace.rs::auto_notice::toast::Updated {count} plug-ins",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/mask_effects.rs::apply::toast_error::<e>",
    "class": "failure"
   },

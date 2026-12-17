@@ -310,6 +310,7 @@
   "Unflagged photos to reject: {n}": "Hylättävät liputtomat kuvat: {n}",
   "Unknown group {group_number}": "Tuntematon ryhmä {group_number}",
   "Updated {count} plug-ins": "Päivitettyjä laajennuksia: {count}",
+  "Updated {name} from version {was} to {version} automatically": "{name} päivitetty automaattisesti versiosta {was} versioon {version}",
   "Updated {name} to version {version}": "{name} päivitetty versioon {version}",
   "Updates from the marketplace may be out of date: {reason}": "Kauppapaikan päivitykset voivat olla vanhentuneita: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Lähetetään: vain tämä {} × {} px:n rajaus (punainen: täytettävä alue) ja sen maski. Ei koko kuvaa eikä sen metatietoja.",

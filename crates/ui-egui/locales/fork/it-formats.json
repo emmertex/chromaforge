@@ -300,6 +300,7 @@
   "Unflagged photos to reject: {n}": "Foto senza contrassegno da rifiutare: {n}",
   "Unknown group {group_number}": "Gruppo sconosciuto {group_number}",
   "Updated {count} plug-ins": "Plug-in aggiornati: {count}",
+  "Updated {name} from version {was} to {version} automatically": "{name} aggiornato automaticamente dalla versione {was} alla versione {version}",
   "Updated {name} to version {version}": "{name} aggiornato alla versione {version}",
   "Updates from the marketplace may be out of date: {reason}": "Gli aggiornamenti dal marketplace potrebbero non essere aggiornati: {reason}",
   "Uploaded: only this {} × {} px crop (red: the area to fill) and its mask. Not the whole photo, not its metadata.": "Caricato: solo questo ritaglio di {} × {} px (in rosso: l'area da riempire) e la sua maschera. Non la foto intera né i suoi metadati.",

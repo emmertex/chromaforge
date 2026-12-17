@@ -280,7 +280,9 @@ const AUTO_LOOK: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let mut s = state();
     let first = s.auto_looked.is_none();
-    if live() && s.auto_looked.is_none_or(|at| at.elapsed() >= AUTO_LOOK) && !running() {
+    // only where the app may do network work by itself and keeps its settings: not a headless session,
+    // `--memory` or a `<PREFIX>_NO_PREFS` run (the same host flag as the start-up update check)
+    if live() && app.startup_update_check && s.auto_looked.is_none_or(|at| at.elapsed() >= AUTO_LOOK) && !running() {
         s.auto_looked = Some(std::time::Instant::now());
         if market::auto_update_wanted()
             && (first || (market::refresh_due() && !market::last_fetch_offline()))
@@ -332,10 +334,16 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         Done::Updates { auto, by_user, downloads } => {
             let r = market::install_updates(&mut app.session, &downloads, auto, by_user);
             let updated = at(&r, "updated").as_array().map_or(0, Vec::len);
-            match (updated, first_updated(&r, "name"), first_updated(&r, "version")) {
-                (0, ..) => {}
-                (1, Some(name), Some(version)) => app.toast(ctx, tr_format!("Updated {name} to version {version}", name = name, version = version)),
-                (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
+            if auto {
+                auto_notice(app, ctx, &r, updated);
+            } else {
+                match (updated, first_updated(&r, "name"), first_updated(&r, "version")) {
+                    (0, ..) => {}
+                    (1, Some(name), Some(version)) => {
+                        app.toast(ctx, tr_format!("Updated {name} to version {version}", name = name, version = version))
+                    }
+                    (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
+                }
             }
             if !auto && let Some(why) = at(&r, "waiting").get(0).and_then(|w| w.get("why")).and_then(Value::as_str) {
                 s.message = why.to_string();
@@ -344,6 +352,30 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
     set_state(s);
     ctx.request_repaint();
+}
+
+/// What the automatic pass says when it installed something or left something for the user. One
+/// plug-in updated: its name and both versions, with a button that goes back to the version it
+/// replaced (`plugin.rollback`). Several: how many (each one's page has its own Go Back). Nothing
+/// installed but one left for the user: why (the Installed tab keeps the reason too).
+fn auto_notice(app: &mut LccApp, ctx: &egui::Context, r: &Value, updated: usize) {
+    let first = |key: &str| first_updated(r, key).map(str::to_string);
+    match (updated, first("id"), first("name"), first("version")) {
+        (0, ..) => {
+            let left = at(r, "waiting").as_array().and_then(|w| w.iter().find_map(|w| Some((w.get("name")?.as_str()?, w.get("why")?.as_str()?))));
+            if let Some((name, why)) = left {
+                app.toast(ctx, tr_format!("Not updated automatically: {reason}", reason = format!("{name}: {why}")));
+            }
+        }
+        (1, Some(id), Some(name), Some(version)) => {
+            let text = match first("was") {
+                Some(was) => tr_format!("Updated {name} from version {was} to {version} automatically", name = name, was = was, version = version),
+                None => tr_format!("Updated {name} to version {version}", name = name, version = version),
+            };
+            app.toast_with_action(ctx, text, tr("Go Back"), "plugin.rollback", json!({"id": id}));
+        }
+        (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
+    }
 }
 
 const LIST_W: f32 = 270.0;
