@@ -243,20 +243,18 @@ pub(crate) fn switch_question(activity: &lcc_engine::activity::Activity) -> Opti
     let (plugins, running): (Vec<_>, Vec<_>) = running.into_iter().partition(is_plugin_work);
     let stops = match running.len() {
         0 => None,
-        1 => Some(crate::i18n::tr_format!("1 task is still running: {names}. Opening another catalog stops it.", names = names(&running))),
-        n => {
-            Some(crate::i18n::tr_format!("{n} tasks are still running: {names}. Opening another catalog stops them.", n = n, names = names(&running)))
-        }
+        1 => Some(crate::i18n::tr_format!("1 task is still running: {names}. Closing this catalog stops it.", names = names(&running))),
+        n => Some(crate::i18n::tr_format!("{n} tasks are still running: {names}. Closing this catalog stops them.", n = n, names = names(&running))),
     };
     let (work, queued) = plugin_work_names(&plugins);
     let told = match work.len() {
         0 => None,
         1 => Some(crate::i18n::tr_format!(
-            "1 plug-in is still working: {names}. Opening another catalog tells it its catalog is closing and gives it a few seconds to finish; what it hasn't saved by then is lost.",
+            "1 plug-in is still working: {names}. Closing this catalog tells it so and gives it a few seconds to finish; what it hasn't saved by then is lost.",
             names = work.join(", ")
         )),
         n => Some(crate::i18n::tr_format!(
-            "{n} plug-ins are still working: {names}. Opening another catalog tells them their catalog is closing and gives them a few seconds to finish; what they haven't saved by then is lost.",
+            "{n} plug-ins are still working: {names}. Closing this catalog tells them so and gives them a few seconds to finish; what they haven't saved by then is lost.",
             n = n,
             names = work.join(", ")
         )),
@@ -462,7 +460,7 @@ fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::TaskDrain) {
             app.task_drain = None;
             switch_given_up(app, &left);
         } else {
-            drain_card(ctx, "switch-draining", "Open another catalog while tasks are running?", &left, elapsed);
+            drain_card(ctx, "switch-draining", "Close this catalog while tasks are running?", &left, elapsed);
         }
         return;
     }
@@ -511,7 +509,7 @@ fn switch_given_up(app: &mut LccApp, left: &[lcc_engine::activity::TaskInfo]) {
     }
     let names = left.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
     app.notices.push(crate::i18n::tr_format!(
-        "The other catalog wasn't opened: {names} didn't stop in time, so the catalog open stays open. Try again once it has finished.",
+        "Nothing was closed: {names} didn't stop in time, so this catalog stays open. Try again once it has finished.",
         names = names
     ));
 }
@@ -604,21 +602,23 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         // as the quit prompt: about the work still running when the user answers
         let stopping = !switch_waits_for(&app.session.activity).is_empty();
         let question = switch_question(&app.session.activity).or_else(|| stopping.then(|| asked.clone()));
-        let label = if question.is_some() { "Switch Anyway" } else { "Open Catalog" };
-        let text = question.unwrap_or_else(|| crate::i18n::tr("The tasks have finished. Open the other catalog now?").to_string());
+        let label = if question.is_some() { "Switch Anyway" } else { "Continue" };
+        let text = question.unwrap_or_else(|| crate::i18n::tr("The tasks have finished. Go on now?").to_string());
         app.quit_prompt = Some(QuitPrompt::Switch { text: text.clone(), then: then.clone() });
         if !app.session.activity.list().is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         let buttons = [("switchAnyway", label, Choice::QuitAnyway), ("switchCancel", "Cancel", Choice::Cancel)];
         let Some((_, _, choice)) =
-            plain_window(ctx, "switch-tasks", "Open another catalog while tasks are running?", &text, None, &buttons).and_then(|i| buttons.get(i))
+            plain_window(ctx, "switch-tasks", "Close this catalog while tasks are running?", &text, None, &buttons).and_then(|i| buttons.get(i))
         else {
             return;
         };
         // Cancel: nothing was touched, the catalog, its tasks and the window stay as they were
         app.quit_prompt = None;
         if matches!(choice, Choice::QuitAnyway) {
+            // the catalog window that asked (a restore's, New Catalog's) has done its part, as when nothing was running
+            app.catalog_ui.dialog = None;
             // plug-ins learn their catalog is closing, not the user's ✕, and get their window to wind down
             app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Switch);
             if switch_waits_for(&app.session.activity).is_empty() {

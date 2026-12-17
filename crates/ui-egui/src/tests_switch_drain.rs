@@ -109,7 +109,7 @@ fn a_running_task_asks_first_and_cancel_changes_nothing() {
         matches!(&h.app.quit_prompt, Some(QuitPrompt::Switch { then, .. }) if then.params["path"].as_str().is_some_and(|p| p.ends_with("second")))
     );
     h.step();
-    assert!(text(&h).contains("Open another catalog while tasks are running?"), "{}", text(&h));
+    assert!(text(&h).contains("Close this catalog while tasks are running?"), "{}", text(&h));
     click(&mut h, "button:switchCancel");
     assert!(h.app.quit_prompt.is_none() && h.app.task_drain.is_none());
     assert!(is(&h, &dir, "first"), "the catalog stays open");
@@ -209,7 +209,7 @@ fn a_task_that_does_not_stop_in_time_leaves_the_catalog_open() {
     assert!(h.app.task_drain.is_none(), "the timer ended the wait");
     assert!(is(&h, &dir, "first"), "the catalog stays open");
     assert!(!dir.join("second").exists(), "the other catalog wasn't made");
-    assert!(h.app.notices.first().is_some_and(|n| n.contains("Exporting") && n.contains("wasn't opened")), "{:?}", h.app.notices);
+    assert!(h.app.notices.first().is_some_and(|n| n.contains("Exporting") && n.contains("Nothing was closed")), "{:?}", h.app.notices);
     assert_eq!(h.app.session.activity.winding_down(), None, "work may start again");
     click(&mut h, "button:noticeOk");
     assert!(h.app.notices.is_empty(), "the notice is dismissed");
@@ -360,4 +360,89 @@ fn a_launch_list_switch_that_fails_after_the_wait_keeps_the_list_and_says_why() 
     assert!(!p.error.is_empty(), "the list says why");
     let row = p.chooser.as_ref().and_then(|c| c.libraries.iter().find(|l| l.path == second.to_string_lossy()));
     assert!(row.is_some_and(|l| l.unavailable.is_some()), "the chosen row is marked: {:?}", row.map(|l| &l.unavailable));
+}
+
+/// AC-8d: a restore replaces the open catalog, so it asks and waits the same way: Cancel leaves the catalog as it was,
+/// Switch Anyway starts the restore once the task has stopped. Undo Last Restore asks too, and with nothing running goes
+/// ahead at once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_restore_asks_and_waits_like_a_switch() {
+    let dir = temp("switch-drain-restore");
+    let mut h = app_in(&dir);
+    let first = open_dir(&h);
+    let backup = h.app.run("catalog.backup", json!({})).unwrap()["backup"].as_str().unwrap().to_string();
+    let start = json!({"backup": backup, "confirm": true});
+    let g = export(&h);
+    let r = h.app.run("catalog.restoreStart", start.clone()).unwrap();
+    assert_eq!(r["asking"], true, "{r}");
+    assert!(r["tasks"].as_str().is_some_and(|t| t.contains("Exporting")), "{r}");
+    assert!(!h.app.session.restore_running() && is(&h, &dir, "first"), "nothing replaced while it asks");
+    click(&mut h, "button:switchCancel");
+    assert!(!h.app.session.restore_running() && !g.is_cancelled(), "Cancel leaves the catalog and the task");
+    h.app.run("catalog.restoreStart", start).unwrap();
+    click(&mut h, "button:switchAnyway");
+    assert!(h.app.task_drain.is_some() && !h.app.session.restore_running(), "it waits before the restore starts");
+    assert_eq!(g.stop_reason(), Some(StopReason::Switch));
+    drop(g);
+    for _ in 0..600 {
+        h.step();
+        if h.app.task_drain.is_none() && !h.app.session.restore_running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.session.library.is_some(), "the catalog is open again after the restore");
+    assert!(lcc_catalog::restore_apply::latest_restore(&first).ok().flatten().is_some(), "the restore was made once the task stopped");
+    // Undo Last Restore asks while a task runs, and with nothing running goes ahead at once
+    let g = export(&h);
+    let r = h.app.run("catalog.restoreUndo", json!({})).unwrap();
+    assert_eq!(r["asking"], true, "{r}");
+    click(&mut h, "button:switchCancel");
+    drop(g);
+    let r = h.app.run("catalog.restoreUndo", json!({})).unwrap();
+    assert!(r.get("asking").is_none(), "nothing running: undone at once: {r}");
+    assert!(h.app.quit_prompt.is_none() && h.app.task_drain.is_none());
+}
+
+/// AC-1 and AC-8d from the restore window: while it asks, the window stays behind the question with the backup and
+/// plan chosen, so Cancel leaves it as it was; Switch Anyway closes it. If the catalog changed during the wait (a task
+/// committing as it stopped), the restore isn't the one that was shown: nothing is replaced, and the app says so.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_restore_window_stays_behind_the_question_and_a_changed_catalog_is_not_replaced() {
+    use crate::catalog_ui::CatalogDialog;
+    let dir = temp("switch-drain-restore-window");
+    let mut h = app_in(&dir);
+    let first = open_dir(&h);
+    h.app.run("catalog.backup", json!({})).unwrap();
+    h.app.run("dialog.restoreCatalog", json!({})).unwrap();
+    assert!(matches!(h.app.catalog_ui.dialog, Some(CatalogDialog::RestoreCatalog(_))), "setup: the restore window");
+    let g = export(&h);
+    click(&mut h, "button:restoreConfirm");
+    assert!(matches!(h.app.quit_prompt, Some(QuitPrompt::Switch { .. })), "it asks: {:?}", h.app.quit_prompt);
+    assert!(matches!(h.app.catalog_ui.dialog, Some(CatalogDialog::RestoreCatalog(_))), "the window stays behind the question");
+    let r = h.request("ui.key", json!({"key": "escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    steps(&mut h, 2);
+    assert!(matches!(h.app.catalog_ui.dialog, Some(CatalogDialog::RestoreCatalog(_))), "Escape doesn't close the window behind the question");
+    click(&mut h, "button:switchCancel");
+    assert!(matches!(h.app.catalog_ui.dialog, Some(CatalogDialog::RestoreCatalog(_))), "Cancel leaves the window as it was");
+    assert!(!h.app.session.restore_running());
+    click(&mut h, "button:restoreConfirm");
+    click(&mut h, "button:switchAnyway");
+    assert!(h.app.catalog_ui.dialog.is_none(), "Switch Anyway closes the window");
+    assert!(h.app.task_drain.is_some() && !h.app.session.restore_running(), "it waits first");
+    // meanwhile the catalog changes, as when a stopping import commits its last batch
+    let photo = dir.join("late.png");
+    let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[40, 90, 200, 255]; 64] };
+    std::fs::write(&photo, lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap()).unwrap();
+    h.app.run("library.import", json!({"paths": [photo.to_string_lossy()]})).unwrap();
+    let toasts = h.app.ui.toasts.len();
+    drop(g);
+    steps(&mut h, 4);
+    assert!(h.app.task_drain.is_none() && !h.app.session.restore_running());
+    assert!(is(&h, &dir, "first") && h.app.session.catalog.len() == 1, "the catalog stays open as it is");
+    assert!(lcc_catalog::restore_apply::latest_restore(&first).ok().flatten().is_none(), "nothing was restored");
+    assert!(h.app.ui.toasts.iter().skip(toasts).any(|t| t.text.contains("not the one that was shown")), "the app says why: {:?}", h.app.ui.toasts);
 }

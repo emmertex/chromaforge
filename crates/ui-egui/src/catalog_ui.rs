@@ -453,7 +453,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         app.catalog_ui.dialog = Some(dlg);
     }
 
-    if !welcoming && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // a question in front (tasks still running) takes the keys: the window stays behind it until it's answered
+    if !welcoming && app.quit_prompt.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
     if close {
@@ -463,7 +464,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         let prev = app.catalog_ui.dialog.take();
         let r = app.run(&cmd, params);
 
+        // tasks are running: the window stays behind the question, so Cancel leaves it as it was (Switch Anyway closes it)
+        let asking = r.as_ref().is_ok_and(|v| v.get("asking").and_then(Value::as_bool) == Some(true));
         let keep = r.is_err()
+            || asking
             || (welcoming && cmd == "catalog.open" && picking_catalog(app) && app.session.library.is_none())
             || matches!(cmd.as_str(), "catalog.backup" | "catalog.checkIntegrity" | "catalog.optimize");
         if keep && app.catalog_ui.dialog.is_none() {
@@ -573,6 +577,10 @@ fn welcome_ui(
 }
 
 fn done_message(cmd: &str, v: &Value) -> Option<String> {
+    // tasks are running: the question about them is up, and nothing is done yet
+    if v.get("asking").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     Some(match cmd {
         "catalog.export" => format!("{}: {}", crate::i18n::tr("Photos exported as a catalog"), v["photos"]),
         "catalog.import" if v["imported"] == true => crate::i18n::tr("Imported from the other catalog").to_string(),
