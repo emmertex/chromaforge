@@ -730,6 +730,8 @@ pub(crate) struct FaceScanStatus {
     pub task_id: Option<u64>,
     pub trained_faces: Option<usize>,
     pub people_updated: Option<usize>,
+    /// Why a finished pass's training wasn't done or saved.
+    pub problem: Option<String>,
     /// Photos in the scope that needed nothing (already searched, nothing left to embed): never queued.
     pub skipped: u64,
     /// Photos the quick check found no face in, so the detailed search was left out (`skipUnlikely`).
@@ -757,6 +759,11 @@ impl FaceScanStatus {
         {
             map.insert("trainedFaces".to_string(), json!(trained));
             map.insert("peopleUpdated".to_string(), json!(people));
+        }
+        if let Some(problem) = &self.problem
+            && let Some(map) = out.as_object_mut()
+        {
+            map.insert("problem".to_string(), json!(problem));
         }
         out
     }
@@ -803,6 +810,7 @@ impl FaceScanRun {
             task_id: Some(self.task.id()),
             trained_faces: None,
             people_updated: None,
+            problem: None,
             skipped: self.skipped,
             unlikely: self.unlikely,
         }

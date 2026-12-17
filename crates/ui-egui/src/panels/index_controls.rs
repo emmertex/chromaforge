@@ -36,9 +36,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, ix: &Indexer, statu
     let (done, total) = (status["done"].as_u64().unwrap_or(0), status["total"].as_u64().unwrap_or(0));
     let paused = status["paused"].as_bool() == Some(true);
     super::settings::row(ui, t, "Status", |ui| {
-        let mut text = tr(state_text(state)).to_string();
+        // (with a problem said below, an idle index isn't "not started": only the count is shown)
+        let stopped = status["problem"].is_string() && state == "idle";
+        let mut text = if stopped { String::new() } else { tr(state_text(state)).to_string() };
         if total > 0 && state != "off" {
-            text += &format!(" · {}", tr_format!("{done} of {total} photos", done = done.min(total), total = total));
+            if !text.is_empty() {
+                text += " · ";
+            }
+            text += &tr_format!("{done} of {total} photos", done = done.min(total), total = total);
         }
         let r = ui.label(egui::RichText::new(text).color(t.text));
         register(ui.ctx(), format!("{}:status", ix.key), r.rect);

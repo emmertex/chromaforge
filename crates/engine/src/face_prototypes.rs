@@ -278,6 +278,11 @@ impl Prototypes {
         self.blocked.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn refuse_saves_for_test(&mut self, why: &str) {
+        self.blocked = Some(why.to_string());
+    }
+
     fn limit(&self) -> u64 {
         self.limit.unwrap_or_else(crate::memory::own_file_limit)
     }
@@ -285,7 +290,7 @@ impl Prototypes {
     fn block(&mut self, path: &Path, why: &str) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let message = format!(
-            "the trained faces in {name} weren't loaded: the file {why}. It is left as it is; clear the trained faces or move the file aside to start again"
+            "the trained faces in {name} weren't loaded: the file {why}. It is left as it is; move it out of the library folder to start again"
         );
         log::warn!("{message}");
         self.blocked = Some(message);
@@ -301,12 +306,12 @@ impl Prototypes {
 
     /// Atomically write the prototypes for the active model to disk (or remove the file when empty).
     pub fn save(&self) -> std::io::Result<()> {
-        let Some(path) = self.path.as_ref() else {
-            return Ok(());
-        };
         if let Some(why) = &self.blocked {
             return Err(std::io::Error::other(why.clone()));
         }
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
         if self.people.is_empty() {
             match std::fs::remove_file(path) {
                 Ok(()) => return Ok(()),

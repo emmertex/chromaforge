@@ -1983,7 +1983,12 @@ mod imp {
         let people = people_filter_param(p, C)?;
         // nothing trained: no file to rewrite and no suggestion cache to refresh
         // (clearing everyone also removes a file that couldn't be read)
-        if s.faces.prototypes.is_empty() && !(people.is_none() && s.faces.prototypes.problem().is_some()) {
+        if let Some(why) = s.faces.prototypes.problem()
+            && people.is_some()
+        {
+            return Err(bad(C, why.to_string()));
+        }
+        if s.faces.prototypes.is_empty() && s.faces.prototypes.problem().is_none() {
             return Ok(json!({"clearedPeople": 0, "remainingPeople": 0}));
         }
         let cleared = if let Some(keys) = people {
@@ -2001,9 +2006,7 @@ mod imp {
             }
             count
         };
-        if let Err(e) = s.faces.prototypes.save() {
-            log::warn!("could not save cleared face prototypes: {e}");
-        }
+        s.faces.prototypes.save().map_err(|e| bad(C, format!("the cleared faces couldn't be saved: {e}")))?;
         s.faces.suggestions.complete = false;
         s.faces.suggestions.indexed = usize::MAX;
         Ok(json!({"clearedPeople": cleared, "remainingPeople": s.faces.prototypes.len()}))
@@ -2283,13 +2286,18 @@ mod imp {
             let cancelled = run.cancelled || run.task.is_cancelled();
             let state = if cancelled { "cancelled" } else { "complete" };
             let mut status = run.status(state);
-            if !cancelled
-                && let Some(plan) = &run.prototype_plan
-                && let Ok(summary) = apply_prototype_training(s, &plan.faces, plan.replace, plan.merge, plan.recognize_after)
-                && summary.not_saved.is_none()
-            {
-                status.trained_faces = Some(summary.trained_faces);
-                status.people_updated = Some(summary.people_updated);
+            if !cancelled && let Some(plan) = &run.prototype_plan {
+                // (training that failed, or would be gone at the next launch, is not reported as done)
+                match apply_prototype_training(s, &plan.faces, plan.replace, plan.merge, plan.recognize_after) {
+                    Ok(summary) => match summary.not_saved {
+                        Some(why) => status.problem = Some(why),
+                        None => {
+                            status.trained_faces = Some(summary.trained_faces);
+                            status.people_updated = Some(summary.people_updated);
+                        }
+                    },
+                    Err(e) => status.problem = Some(e.to_string()),
+                }
             }
             s.faces.last_maintenance = Some(status);
         }

@@ -701,6 +701,7 @@ fn a_search_index_beyond_the_memory_bound_stops_growing_and_is_never_overwritten
     let st = s.execute("ml.indexStatus", &json!({})).unwrap();
     assert_eq!((st["state"].clone(), st["done"].clone(), st["total"].clone()), (json!("idle"), json!(2), json!(3)), "{st}");
     assert!(st["problem"].as_str().unwrap().contains("full at 2 photos"), "{st}");
+    assert!(s.execute("ml.index", &json!({})).unwrap()["problem"].as_str().unwrap().contains("full at 2"));
     s.ml.save_store_now();
     drop(s);
     let file = lib_dir.join(lcc_ml::store::store_file_name("test-clip"));
@@ -711,6 +712,9 @@ fn a_search_index_beyond_the_memory_bound_stops_growing_and_is_never_overwritten
     let _ = small.execute("ml.status", &json!({}));
     let err = small.execute("search.semantic", &json!({"text": "red"})).unwrap_err().to_string();
     assert!(err.contains("left as it is"), "{err}");
+    assert!(small.execute("ml.index", &json!({})).unwrap_err().to_string().contains("left as it is"));
+    // the model itself is still there for what needs no index
+    assert!(small.ensure_encoder_for_test().is_ok());
     for _ in 0..10 {
         let _ = small.execute("ml.pump", &json!({"pace": "full"}));
         std::thread::sleep(Duration::from_millis(5));

@@ -1731,6 +1731,16 @@ fn maintenance_trains_prototypes_and_renames_and_index_drops_keep_them_in_step()
     // a rebuild of every named face keeps the prototypes in step with the new embeddings
     s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).unwrap();
     assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 1);
+
+    // a pass whose training can't be saved says so instead of reporting it done
+    s.faces.prototypes.refuse_saves_for_test("the file couldn't be read");
+    let r = s.execute("faces.maintain", &json!({"mode": "trainPrototypes", "scope": "all", "recognizeAfter": false})).unwrap();
+    assert!(r["problem"].as_str().is_some_and(|p| p.contains("couldn't be read")), "{r} {:?}", s.faces.prototypes.problem());
+    assert!(r.get("trainedFaces").is_none(), "{r}");
+    assert!(s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).is_err());
+    assert!(s.execute("faces.clearPrototypes", &json!({"people": ["Bea"]})).is_err());
+    s.execute("faces.clearPrototypes", &json!({})).unwrap();
+    assert!(s.execute("faces.prototypes", &json!({})).unwrap()["problem"].is_null(), "clearing everyone starts again");
     let _ = std::fs::remove_dir_all(&d);
 }
 

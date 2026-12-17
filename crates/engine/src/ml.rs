@@ -1373,6 +1373,11 @@ impl Session {
         self.ml_progress()
     }
 
+    /// Why there is no index to work with, when its file was refused.
+    fn store_refusal(&self) -> Option<String> {
+        if self.ml.store.is_some() { None } else { self.ml.store_problem.clone() }
+    }
+
     /// What stops the search index from holding the library, if anything does.
     fn index_problem(&self, unindexed: usize) -> Option<String> {
         if let Some(why) = &self.ml.store_problem {
@@ -1763,11 +1768,7 @@ impl Session {
             && let Some((_, enc)) = &self.ml.encoder
             && self.ml.last_checked.is_some_and(|t| t.elapsed() < MODEL_RECHECK)
         {
-            // (a refused index is said again, not searched as an empty one; the file is re-read after the recheck time)
-            return match &self.ml.store_problem {
-                Some(why) => Err(why.clone()),
-                None => Ok(Arc::clone(enc)),
-            };
+            return Ok(Arc::clone(enc));
         }
         if fresh {
             self.ml.models_cache = None;
@@ -1849,12 +1850,17 @@ impl Session {
                     if self.ml.store_problem.as_deref() != Some(why.as_str()) {
                         log::warn!("ml: {why}");
                     }
-                    self.ml.store_problem = Some(why.clone());
-                    return Err(why);
+                    // (the model still serves what needs no index; what needs it asks `store_refusal`)
+                    self.ml.store_problem = Some(why);
                 }
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensure_encoder_for_test(&mut self) -> Result<(), String> {
+        self.ensure_ml_encoder(false).map(|_| ())
     }
 
     /// Drain finished `embed:*` jobs from `ml.queue` into `ml.store`.
@@ -2173,7 +2179,7 @@ impl Session {
             ready = true;
             // (a library with every photo indexed is not looked through again each second: issue #2245)
             if pace != Pace::Pause {
-                if self.unindexed_photo_count() > 0 {
+                if self.unindexed_photo_count() > 0 && !self.ml.store.as_ref().is_some_and(Store::is_full) {
                     let _ = self.queue_ml_photos(&enc, None, Priority::Background);
                 }
                 // the AI aesthetic score keeps up with the index (#488)
@@ -2262,6 +2268,9 @@ impl Session {
         let budget_ms = p.get("budgetMs").and_then(Value::as_u64).unwrap_or(30_000).clamp(1, 300_000);
 
         let enc = self.ensure_ml_encoder(true).map_err(|e| bad(C, e))?;
+        if let Some(why) = self.store_refusal() {
+            return Err(bad(C, why));
+        }
         self.ml.paused_by_user = false;
         self.ml.pace.store(Pace::Normal as u8, Ordering::Relaxed);
         match &explicit_ids {
@@ -2305,6 +2314,7 @@ impl Session {
             "indexedPhotos": indexed,
             "unindexedPhotos": unindexed,
             "inFlight": self.ml.in_flight.len(),
+            "problem": self.index_problem(unindexed),
         }))
     }
 
@@ -2375,6 +2385,10 @@ impl Session {
     /// Encode `text` using the active ML embedder (reusing `ml.last_query` when the text and model tag match).
     fn encode_query_vec(&mut self, cmd_name: &'static str, text: &str) -> crate::Result<(Arc<dyn Encoder>, String, Vec<f32>)> {
         let enc = self.ensure_ml_encoder(false).map_err(|e| bad(cmd_name, e))?;
+        // (a refused index is said, not searched as an empty one)
+        if let Some(why) = self.store_refusal() {
+            return Err(bad(cmd_name, why));
+        }
         let tag = enc.manifest().tag();
         self.drain_ml_results();
 
