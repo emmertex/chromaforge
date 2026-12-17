@@ -860,6 +860,9 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
     }
     let mut params = p.clone();
     if p.get("path").is_none() {
+        // whether the sheet can be made, and is wanted, before a file name is asked for
+        let asked = if p.is_null() { json!({}) } else { p.clone() };
+        lcc_engine::creations::contact_sheet_allowed(&mut app.session, &asked)?;
         let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
         let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
             Picked::Now(paths) => paths,

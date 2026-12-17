@@ -13,14 +13,14 @@ Loopback JSON-lines TCP server (`127.0.0.1:PORT`, default `7980`): `chromaforge 
 
 A failed request is `{"id", "ok": false, "error": "<message>"}`. The message is for people and gets reworded: don't decide on it.
 
-For some errors a caller acts on, `engine.execute` and `command` also send `errorKind` and, for some kinds, `errorData`. Every other error has neither, and neither does a `ui.menu.invoke` reply: it stands for a person's click, so a job refused for its size opens the dialog a person would see and replies `ok: true` with `{"asked": true, "dialog": "jobRefusal"}`. Not every cancel or missing model is typed yet, so a reply without `errorKind` may still be either.
+For some errors a caller acts on, `engine.execute` and `command` also send `errorKind` and, for some kinds, `errorData`. Every other error has neither, and neither does a `ui.menu.invoke` reply: it stands for a person's click, so a job refused for its size opens the dialog a person would see and replies `ok: true` with `{"asked": true, "dialog": "jobRefusal"}` (`"printReview"` for a large job that waits for a yes). Not every cancel or missing model is typed yet, so a reply without `errorKind` may still be either.
 
 | `errorKind` | `errorData` | Meaning |
 |---|---|---|
 | `cancelled` | — | The work was cancelled: not a failure. Sent by semantic search and by fitting the orientation classifier; a cancelled export, contact sheet or book is a plain error |
 | `modelMissing` | `{model}`: `faceDetector`, `people`, `sam3`, `sam2`, `describe`, `scene`, `depth`, `clip`, `orientationClassifier` or `captioner` | The command needs a model that isn't installed. Sent by face detection, masks, Retouch, captions, keywords, orientation and the aesthetic score; semantic search, indexing, face recognition and generative fill send a plain error |
 | `resourceLimit` | `{needed, granted, basis, holder, advice}`: bytes; `basis` `poolShare`, `poolReducedByPressure`, `cgroupHeadroom`, `freeMemoryVeto`, `minimumGrant`, `assumedTotal`, `override` or `pressureStop`; `holder` `null` or `{kind: render\|cacheBudget, bytes}` or `{kind: pressure}`; `advice` a list of `{kind}`: `fewerPhotos`, `smallerOutput`, `useDisk` (with `scratchBytes`, `freeBytes`), `raiseOverride`, `smallerCache`, `closeOtherApps` | The job needs more than this computer can give it. Sent by the contact sheet, printing (`printui.print`, `app.print`), `print.render`, `book.render` and `book.export` |
-| `needsConfirmation` | `{destination, photos, pages, sheets, paperAreaMm2, wholeLibrary, triggers}` | A large job waits for a yes; nothing ran. No command returns this yet |
+| `needsConfirmation` | `{destination, photos, pages, sheets, paperAreaMm2, wholeLibrary, triggers}` | A large job waits for a yes; nothing ran. Run the command again with `confirmReview` set to the whole of `errorData` (a figure that has changed asks again; `true` is refused). Sent by printing, `print.render` and the contact sheet |
 
 ```text
 → {"id": 2, "method": "engine.execute", "params": {"command": "faces.detect", "params": {}}}

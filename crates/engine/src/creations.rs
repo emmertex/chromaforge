@@ -27,9 +27,10 @@ use crate::job_memory::{Claim, JobBudget, JobClass};
 use crate::media::RenderJob;
 use crate::refusal::Refusal;
 use crate::{EngineError, Result, Session};
+use lcc_print::review::{Review, ReviewInput, SelectionBasis};
 
 /// Most distinct photos one render prepares.
-pub const MAX_PHOTOS: usize = 2_000;
+pub const MAX_PHOTOS: usize = lcc_print::job::MAX_PHOTOS;
 /// Longest side a photo is rendered at for a layout.
 const MAX_SIDE: usize = 12_000;
 
@@ -278,6 +279,55 @@ impl std::fmt::Display for RenderStop {
     }
 }
 
+/// Refuses a job this computer can't hold, without reserving anything: asked before the person is asked about the job
+/// or about a file name.
+pub fn precheck_job(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutput, budget: &JobBudget) -> std::result::Result<(), PrepareError> {
+    let need = render_need(doc, dpi, depth, output);
+    budget.ledger.precheck(JobClass::Render, need, &budget.machine, budget.override_bytes).map_err(PrepareError::Refusal)
+}
+
+/// The review a print of `doc` is confirmed with, or `None` for one small enough to run unasked.
+pub fn review_of(s: &Session, doc: &Document, destination: lcc_print::job::Destination, copies: u32, basis: SelectionBasis) -> Option<Review> {
+    let photos: std::collections::HashSet<&str> = doc
+        .pages
+        .iter()
+        .flat_map(|p| &p.cells)
+        .filter_map(|c| match &c.kind {
+            CellKind::Photo(p) => p.photo.as_deref(),
+            _ => None,
+        })
+        .collect();
+    lcc_print::review::review(&ReviewInput {
+        destination,
+        copies,
+        page_size: doc.page.size,
+        photos: photos.len() as u64,
+        pages: doc.pages.len() as u64,
+        library_size: s.catalog.photos().count() as u64,
+        basis,
+        area_limit_mm2: s.print_confirm_area_mm2,
+    })
+}
+
+/// Lets a job through that needs no confirmation, or whose call carries the review it was shown
+/// (`confirmReview`, the whole of it: a figure that changed since asks again, and a bare yes is refused).
+pub fn confirmed(p: &Value, review: Option<Review>) -> Result<()> {
+    let Some(review) = review else { return Ok(()) };
+    if let Some(given) = p.get("confirmReview").filter(|v| !v.is_null()) {
+        let given: Review = serde_json::from_value(given.clone())
+            .map_err(|_| EngineError::Other("`confirmReview` must be the whole review the refusal carried (errorData), not a yes".into()))?;
+        if review.answered_by(&given) {
+            return Ok(());
+        }
+    }
+    let area = if review.paper_area_mm2 > 0 { format!(", {:.1} m² of paper", review.paper_area_mm2 as f64 / 1e6) } else { String::new() };
+    let msg = format!(
+        "this job is large and waits for a yes: {} photos on {} pages, {} sheets{area}; run it again with `confirmReview` set to the review (errorData)",
+        review.photos, review.pages, review.sheets
+    );
+    Err(EngineError::NeedsConfirmation { review, msg })
+}
+
 /// Render jobs for every photo `doc` places, each at the largest size a cell needs at `dpi`, once the memory the job
 /// will hold ([`render_need`]) is claimed from `budget` for `owner`.
 pub fn prepare_jobs(
@@ -472,6 +522,26 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         show_guides: p.get("guides").and_then(Value::as_bool).unwrap_or(false),
         ..RenderOptions::default()
     };
+    // a large print is asked about, once the computer is known to hold it (books have their own page limit)
+    if kind == CreationKind::Print {
+        let pdf = path.to_ascii_lowercase().ends_with(".pdf");
+        let budget = JobBudget::here(s.job_memory_override, None);
+        let (at, output) = if pdf {
+            (dpi.clamp(lcc_print::job::MIN_DPI, lcc_print::job::MAX_DPI), JobOutput::Pdf)
+        } else {
+            (dpi, JobOutput::Raster { bleed: opt.include_bleed })
+        };
+        let destination = if pdf { lcc_print::job::Destination::Pdf } else { lcc_print::job::Destination::Jpeg };
+        let named = p.get("ids").is_some() || p.get("document").is_some() || !s.selection.ids.is_empty();
+        let basis = if named { SelectionBasis::Selection } else { SelectionBasis::AllVisible };
+        if let Some(review) = review_of(s, &doc, destination, 1, basis) {
+            precheck_job(&doc, at, OutputDepth::U8, output, &budget).map_err(|e| render_refused(c, e))?;
+            confirmed(p, Some(review)).map_err(|e| match e {
+                EngineError::Other(msg) => bad(c, msg),
+                e => e,
+            })?;
+        }
+    }
     if path.to_ascii_lowercase().ends_with(".pdf") {
         // vector PDF: photos at `dpi` (36–1200), shaped text with embedded fonts, optional crop marks.
         // The call has no print settings, so its page is a Single Image: `cropMarks` always applies.
@@ -735,9 +805,6 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---- export.contactSheet ----------------------------------------------------------------------
 
-/// Most photos and pages in one `export.contactSheet`.
-pub const CONTACT_SHEET_MAX_PHOTOS: usize = 1_000;
-pub const CONTACT_SHEET_MAX_PAGES: usize = 100;
 /// The contact sheet's own setting (an environment variable, `<PREFIX>_CONTACT_SHEET_MEMORY`, in GiB) for the memory
 /// its renders may take. [`crate::job_memory::RENDER_MEMORY_ENV`] and `app.jobMemoryOverride` come first.
 pub const CONTACT_SHEET_MEMORY_ENV: &str = "CONTACT_SHEET_MEMORY";
@@ -745,7 +812,7 @@ pub const CONTACT_SHEET_MEMORY_ENV: &str = "CONTACT_SHEET_MEMORY";
 /// Resolution the contact sheet's photos are placed at.
 const CONTACT_SHEET_DPI: f32 = 150.0;
 /// What `export.contactSheet` takes besides its settings.
-const CONTACT_SHEET_TARGETS: [&str; 3] = ["path", "ids", "id"];
+const CONTACT_SHEET_TARGETS: [&str; 4] = ["path", "ids", "id", "confirmReview"];
 
 /// `export.contactSheet`'s settings. The sheet is the Print module's Single Image / Contact Sheet
 /// layout ([`lcc_print::PrintSettings`]) on the given paper: photos fitted in a grid of
@@ -850,10 +917,27 @@ pub fn prepare_contact_sheet(s: &mut Session, p: &Value) -> Result<ContactSheetW
 /// [`prepare_contact_sheet`] admitted against `budget`: a sheet too large for it is a
 /// [`EngineError::ResourceLimit`], any other refusal an [`EngineError::Other`] with its message.
 fn prepare_contact_sheet_within(s: &mut Session, p: &Value, budget: &JobBudget) -> Result<ContactSheetWork> {
-    let (doc, settings, photos) = lay_out_contact_sheet(s, p).map_err(EngineError::Other)?;
+    let (doc, settings, photos) = admit_contact_sheet(s, p, budget)?;
     let prepared = prepare_jobs(s, &doc, settings.job.dpi, JobOutput::Pdf, budget, "contact sheet")
         .map_err(|e| e.into_engine("this contact sheet", "select fewer photos or use a bigger grid"))?;
     Ok(ContactSheetWork { doc, settings, prepared, photos })
+}
+
+/// Lays the sheet out, refuses it where the computer can't hold it, and asks about a large one.
+fn admit_contact_sheet(s: &mut Session, p: &Value, budget: &JobBudget) -> Result<(Document, lcc_print::PrintSettings, usize)> {
+    let (doc, settings, photos) = lay_out_contact_sheet(s, p).map_err(EngineError::Other)?;
+    precheck_job(&doc, settings.job.dpi, OutputDepth::U8, JobOutput::Pdf, budget)
+        .map_err(|e| e.into_engine("this contact sheet", "select fewer photos or use a bigger grid"))?;
+    let basis =
+        if p.get("ids").is_some() || p.get("id").is_some() || !s.selection.ids.is_empty() { SelectionBasis::Selection } else { SelectionBasis::One };
+    confirmed(p, review_of(s, &doc, lcc_print::job::Destination::Pdf, 1, basis))?;
+    Ok((doc, settings, photos))
+}
+
+/// Whether the sheet `p` asks for may be made: what the app checks before it asks for a file name.
+pub fn contact_sheet_allowed(s: &mut Session, p: &Value) -> Result<()> {
+    let budget = JobBudget::here(s.job_memory_override, Some(CONTACT_SHEET_MEMORY_ENV));
+    admit_contact_sheet(s, p, &budget).map(|_| ())
 }
 
 /// The pages the call asks for, its settings and how many photos they hold.
@@ -876,11 +960,8 @@ fn lay_out_contact_sheet(s: &mut Session, p: &Value) -> std::result::Result<(Doc
         return Err("id must be a photo id".into());
     }
     let ids = s.targets(p).map_err(|e| e.to_string())?;
-    if ids.is_empty() || ids.len() > CONTACT_SHEET_MAX_PHOTOS {
-        return Err(format!("select between 1 and {CONTACT_SHEET_MAX_PHOTOS} photos"));
-    }
-    if ids.len().div_ceil(options.columns.saturating_mul(options.rows).max(1)) > CONTACT_SHEET_MAX_PAGES {
-        return Err(format!("contact sheets are limited to {CONTACT_SHEET_MAX_PAGES} pages; increase the grid size or select fewer photos"));
+    if ids.is_empty() {
+        return Err("select at least one photo".into());
     }
     let settings = options.settings()?;
     let keys: Vec<String> = ids.iter().map(|i| i.0.to_string()).collect();
@@ -970,7 +1051,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.templates", "Layout Templates", [], None, "{kind?: print|book|slideshow|web} → {templates: [{name, kind, builtin, pages, photoCells, page: {w, h} (points)}]}", always, templates),
         cmd!(query "print.render", "Render Print Pages", [], None,
-            "{path (.jpg, .png or .pdf, anything else is JPEG; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200; the photos and pages must fit the shared job memory, `app.jobMemory`, else `resourceLimit`), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
+            "{path (.jpg, .png or .pdf, anything else is JPEG; several pages get -001, -002… before the extension, all checked against the originals before any is written), template? (built-in name) + ids? (else the selection) + repeatOne?, or document? (layout JSON), dpi? (a positive number, default 150; JPEG/PNG: at most 2400, else an error; PDF: clamped to 36–1200; the photos and pages must fit the shared job memory, `app.jobMemory`, else `resourceLimit`), confirmReview? (print.render: a PDF or JPEG job of more than 200 pages or 1000 distinct photos is `needsConfirmation` until the review it carries is given back), bleed? and guides? (JPEG/PNG only), cropMarks? (PDF only; the document's own cells are drawn on a Single Image page, so the page grows by the marks)} → {pages: [{path, width, height}] (a PDF: {path, pages, bytes}), warnings}",
             always, |s, p| render_cmd(s, p, "print.render", CreationKind::Print)),
         cmd!(query "book.render", "Render Book Pages", [], None,
             "as print.render, for book layouts",
@@ -1165,8 +1246,6 @@ mod tests {
             json!({"ids": ["bad"]}),
             json!({"ids": []}),
             json!({"ids": [id, u64::MAX]}),
-            json!({"ids": vec![id; 1001]}),
-            json!({"ids": vec![id; 101], "columns": 1, "rows": 1}),
             json!({"id": "x"}),
             json!("not an object"),
         ] {
@@ -1246,18 +1325,14 @@ mod tests {
                 .map(|w| (w.photos, w.len()))
                 .map_err(|e| e.to_string())
         };
-        // photos: 1 to 1000 (the same photo twice is two cells and one render)
+        // no cap of its own: the same photo twice is two cells and one render; a large sheet is asked about
         assert_eq!(sheet(1, 8, 10), Ok((1, 1)));
-        assert_eq!(sheet(CONTACT_SHEET_MAX_PHOTOS, 8, 10), Ok((CONTACT_SHEET_MAX_PHOTOS, 1)));
-        assert!(sheet(CONTACT_SHEET_MAX_PHOTOS + 1, 8, 10).is_err());
+        assert_eq!(sheet(1_001, 8, 10), Ok((1_001, 1)), "one distinct photo");
         assert!(sheet(0, 8, 10).is_err());
         assert_eq!(sheet(3, 3, 1), Ok((3, 1)), "duplicates are placed, not dropped");
-        // pages: 100 one-photo pages are fine, 101 are not; the last page may be partly filled
-        assert!(sheet(CONTACT_SHEET_MAX_PAGES, 1, 1).is_ok());
-        let e = sheet(CONTACT_SHEET_MAX_PAGES + 1, 1, 1).unwrap_err();
-        assert!(e.contains("100 pages"), "{e}");
-        assert!(sheet(199, 2, 1).is_ok() && sheet(200, 2, 1).is_ok(), "99.5 and 100 pages");
-        assert!(sheet(201, 2, 1).is_err(), "100.5 pages is 101");
+        assert!(sheet(200, 1, 1).is_ok());
+        let e = sheet(201, 1, 1).unwrap_err();
+        assert!(e.contains("201 pages") && e.contains("confirmReview"), "{e}");
         // the file is a PDF: any other extension (or none) is refused, whatever the case
         for (path, ok) in [
             ("a.pdf", true),
@@ -1342,6 +1417,52 @@ mod tests {
         assert_eq!(below_resolution(&square(1, 120.0), 100.0), None);
         let over = below_resolution(&square(2, 120.0), 100.1).unwrap();
         assert!(over.starts_with("2 photo(s)") && over.contains("12000"), "{over}");
+    }
+
+    /// A large job runs only once its whole review is echoed back; a stale or bare one asks again, and nothing is
+    /// written without it.
+    #[test]
+    fn a_large_job_waits_for_its_review_to_be_echoed() {
+        let mut s = Session::with_demo();
+        let dir = lcc_testkit::TempDir::new("lc-print-confirm");
+        let id = s.catalog.photos().next().unwrap().id.0;
+        for (command, name, params) in [
+            ("export.contactSheet", "c.pdf", json!({"ids": vec![id; 201], "columns": 1, "rows": 1, "captions": false})),
+            ("print.render", "p.pdf", json!({"template": "1 Large, Letter", "ids": vec![id; 201], "dpi": 40})),
+        ] {
+            let path = dir.join(name);
+            let mut p = params.clone();
+            p["path"] = json!(path.to_string_lossy());
+            let e = s.execute(command, &p).unwrap_err();
+            assert_eq!(e.kind(), crate::ErrorKind::NeedsConfirmation, "{command}: {e}");
+            let review = e.wire_data().unwrap();
+            assert_eq!((review["pages"].as_u64(), &review["triggers"]), (Some(201), &json!(["pages"])), "{command}");
+            let mut stale = review.clone();
+            stale["pages"] = json!(200);
+            for given in [json!(true), stale] {
+                p["confirmReview"] = given.clone();
+                assert!(s.execute(command, &p).is_err(), "{command}: {given}");
+                assert!(!path.exists(), "{command}: {given}");
+            }
+            p["confirmReview"] = review;
+            s.execute(command, &p).unwrap();
+            assert!(path.exists(), "{command}");
+        }
+    }
+
+    #[test]
+    fn the_paper_area_setting_is_set_and_refused_at_its_bounds() {
+        let mut s = Session::new();
+        let mut set = |p: Value| s.execute("app.printConfirmArea", &p).map(|r| r["m2"].as_f64().unwrap());
+        assert_eq!(set(json!({})).unwrap(), 7.723144);
+        for ok in [0.01, 1.5, 1000.0] {
+            assert_eq!(set(json!({"m2": ok})).unwrap(), ok);
+        }
+        for bad in [json!(0.009), json!(1000.1), json!(0), json!(-1), json!("2")] {
+            assert!(set(json!({"m2": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(set(json!({})).unwrap(), 1000.0, "a refused figure changes nothing");
+        assert_eq!(set(json!({"m2": null})).unwrap(), 7.723144);
     }
 
     /// Every command that renders a layout is admitted against the pool: refused with figures when it can't be held.

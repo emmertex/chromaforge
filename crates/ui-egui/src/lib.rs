@@ -1165,6 +1165,9 @@ pub struct LccApp {
     pub copied: Option<String>,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
+    /// The command a large job's question is about, run again with its answer. Not in the dialog, which is copied
+    /// every frame and this may name very many photos.
+    pub(crate) pending_review: Option<(String, Value)>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1619,6 +1622,7 @@ impl LccApp {
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            pending_review: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -1815,12 +1819,29 @@ impl LccApp {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_typed(id, params).or_else(|e| self.ask_about(e))
+        // (kept only where a yes would run the command again)
+        let again = (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone());
+        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
     }
 
     /// What a person is shown for a typed error that needs more than a line: a job too large for this computer opens a
     /// dialog with its figures, so no menu, key or button drops it. Every other error is its message.
-    fn ask_about(&mut self, e: CommandError) -> Result<Value, String> {
+    fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
+        if e.kind == ErrorKind::NeedsConfirmation
+            && let Some(mut params) = again
+            && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
+        {
+            // the photos asked about now, not whatever is selected when the person answers
+            if params.get("ids").is_none() && params.get("document").is_none() {
+                let ids: Vec<u64> = print_ui::job_photos(self, id == "printui.printOne").iter().map(|p| p.0).collect();
+                let mut object = params.as_object().cloned().unwrap_or_default();
+                object.insert("ids".into(), serde_json::json!(ids));
+                params = Value::Object(object);
+            }
+            self.pending_review = Some((id.to_string(), params));
+            self.ui.dialog = Some(state::Dialog::PrintReview { review });
+            return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+        }
         if e.kind == ErrorKind::ResourceLimit
             && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
         {
@@ -1964,6 +1985,14 @@ impl LccApp {
                     .and_then(|photo| self.session.develop_of(photo))
                     .map(|d| d.crop.aspect.map_or(serde_json::json!("free"), |(w, h)| serde_json::json!([w as f64 / 100.0, h as f64 / 100.0])))
             };
+        }
+        // the paper area a print is asked about is the person's: kept with their settings
+        if let Ok(v) = &r
+            && id == "app.printConfirmArea"
+            && params.get("m2").is_some()
+        {
+            let mm2 = (v.get("m2").and_then(Value::as_f64).unwrap_or(0.0) * 1e6).round() as u64;
+            self.ui.settings.print_confirm_area_mm2 = if params.get("m2").is_some_and(Value::is_null) { 0 } else { mm2 };
         }
         if r.is_ok() && id == "library.toggleFilters" {
             // the search field shows the active text or semantic filter: empty while the filters are off, back with them
@@ -3393,6 +3422,10 @@ impl LccApp {
             self.session.segmenter.dir = if sam3.is_empty() { lcc_engine::config::default_sam3_dir() } else { Some(std::path::PathBuf::from(&sam3)) };
         }
         self.sam3_applied = Some(sam3);
+        // (0, or a stored figure out of range, is the usual area)
+        self.session.print_confirm_area_mm2 = Some(self.ui.settings.print_confirm_area_mm2)
+            .filter(|mm2| (10_000..=1_000_000_000).contains(mm2))
+            .unwrap_or(lcc_print::review::CONFIRM_AREA_MM2);
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {

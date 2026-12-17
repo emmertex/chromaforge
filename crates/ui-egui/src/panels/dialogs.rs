@@ -308,6 +308,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::Export { .. } => "Export",
         Dialog::ContactSheet { .. } => "Contact Sheet PDF",
         Dialog::JobRefusal { .. } => "Not Enough Memory",
+        Dialog::PrintReview { .. } => "Confirm a Large Job",
         Dialog::Timelapse { .. } => "Timelapse Video",
         Dialog::RunPresets { .. } => "Export with Several Presets",
         Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
@@ -2092,6 +2093,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),
                 Dialog::JobRefusal { refusal } => job_refusal_body(ui, refusal),
+                Dialog::PrintReview { review } => {
+                    for line in print_review_lines(review) {
+                        ui.label(line);
+                    }
+                }
                 Dialog::LightroomCatalog { folder, catalog } => {
                     ui.label(crate::i18n::tr("This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?"));
                     crate::dialog_frame::note(ui, egui::RichText::new(catalog.as_deref().unwrap_or(folder.as_str())).color(t.text_dim));
@@ -2405,6 +2411,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 let add_label;
                 let ok = match &dlg {
+                    Dialog::PrintReview { .. } => {
+                        if app.pending_review.as_ref().is_some_and(|(command, _)| command.contains("contactSheet") || command == "print.render") {
+                            "Export"
+                        } else {
+                            "Print"
+                        }
+                    }
                     Dialog::Import { opts } => {
                         #[cfg(not(target_arch = "wasm32"))]
                         let n = if opts.immich { crate::panels::connections::selected_count(app) } else { opts.selected_paths().len() };
@@ -3494,6 +3507,13 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         | Dialog::WhatsNew
         | Dialog::AiModels { .. }
         | Dialog::JobRefusal { .. } => Ok(serde_json::Value::Null),
+        Dialog::PrintReview { review } => {
+            let Some((command, mut params)) = app.pending_review.take() else { return Ok(serde_json::Value::Null) };
+            if let Some(o) = params.as_object_mut() {
+                o.insert("confirmReview".into(), serde_json::to_value(review).map_err(|e| e.to_string())?);
+            }
+            app.run(&command, params)
+        }
         Dialog::Cull {
             reject_below,
             pick_best,
@@ -5921,6 +5941,22 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
 
 /// A dialog that only shows something: one Close, nothing to confirm or cancel. (Synchronize
 /// Folder is one when its folder turned out up to date.)
+/// The lines of the dialog that asks about a large job.
+pub(crate) fn print_review_lines(review: &lcc_print::review::Review) -> Vec<String> {
+    let mut lines = vec![crate::i18n::tr_format!("{photos} photos on {pages} pages.", photos = review.photos, pages = review.pages)];
+    if review.sheets != review.pages {
+        lines.push(crate::i18n::tr_format!("{sheets} sheets of paper, with the copies.", sheets = review.sheets));
+    }
+    if review.paper_area_mm2 > 0 {
+        let area = format!("{:.1}", review.paper_area_mm2 as f64 / 1e6);
+        lines.push(crate::i18n::tr_format!("About {area} m² of paper.", area = area));
+    }
+    if review.whole_library {
+        lines.push(crate::i18n::tr("This takes in every photo, not a chosen selection.").to_string());
+    }
+    lines
+}
+
 /// The lines of the dialog for a job too large for this computer, from the refusal's figures and reasons.
 pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<String> {
     use lcc_engine::refusal::{Advice, Basis, Holder};

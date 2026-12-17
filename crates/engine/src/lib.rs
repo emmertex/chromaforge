@@ -917,6 +917,8 @@ pub struct Session {
     pub trash: Option<disk_delete::TrashFn>,
     /// What `app.jobMemoryOverride` set for renders (bytes), for this session.
     pub job_memory_override: Option<u64>,
+    /// The paper a print may use before it is asked about (mm², `app.printConfirmArea`).
+    pub print_confirm_area_mm2: u64,
 }
 
 impl Default for Session {
@@ -1221,6 +1223,7 @@ impl Session {
             presets_saver: None,
             trash: None,
             job_memory_override: None,
+            print_confirm_area_mm2: lcc_print::review::CONFIRM_AREA_MM2,
         }
     }
 
