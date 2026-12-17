@@ -1227,7 +1227,7 @@ impl Session {
             trash: None,
             job_memory_override: None,
             print_confirm_area_mm2: lcc_print::review::CONFIRM_AREA_MM2,
-            scratch_dir: if cfg!(target_arch = "wasm32") { None } else { lcc_brand::cache_dir().map(|d| d.join("spill")) },
+            scratch_dir: spill::default_root(),
         }
     }
 

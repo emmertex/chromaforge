@@ -1929,6 +1929,12 @@ fn run() -> eframe::Result {
                     let activity = app.session.activity.clone();
                     app.session.lens_db.fetch_on_first_run(&activity);
                 }
+                // scratch files of a print that was cut off by closing the app (they are rendered photos)
+                if let Some(root) = lcc_engine::spill::default_root()
+                    && let Err(e) = std::thread::Builder::new().name("scratch-sweep".into()).spawn(move || lcc_engine::spill::sweep(&root))
+                {
+                    log::warn!("could not clear old scratch files: {e}");
+                }
                 // the window and the app are up: a zip update that put this version here worked
                 lcc_engine::update::confirm_update();
                 app.hdr_display_sdr = !display.is_hdr();

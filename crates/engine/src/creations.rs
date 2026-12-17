@@ -259,11 +259,14 @@ pub fn spill_need(doc: &Document, dpi: f32, output: JobOutput) -> (u64, u64) {
     let areas: Vec<u64> = photo_sides(doc, dpi).values().map(|side| (*side as u64).saturating_mul(*side as u64)).collect();
     let all = areas.iter().fold(0u64, |sum, a| sum.saturating_add(*a));
     let largest = areas.iter().copied().max().unwrap_or(0);
-    let at_once = (render_width() as u64).saturating_add(2);
     let pictures = all.saturating_mul(if turned { 6 } else { 3 }) / 2;
-    let memory = largest.saturating_mul(4).saturating_mul(at_once).saturating_add(pictures).saturating_add(page_need(doc, dpi, output));
+    let memory = largest.saturating_mul(4).saturating_mul(SPILL_AT_ONCE).saturating_add(pictures).saturating_add(page_need(doc, dpi, output));
     (memory, all.saturating_mul(4))
 }
+
+/// The renders a job on disk is counted as holding: the widest batch made at once on any computer (4), the one being
+/// read back and its turned copy. Not this computer's own batch, so that a job's need is the same everywhere.
+const SPILL_AT_ONCE: u64 = 6;
 
 /// Renders made at once.
 fn render_width() -> usize {
@@ -294,6 +297,8 @@ fn spill_offer(
     if memory >= render_need(doc, dpi, depth, output) || !budget.ledger.fits(JobClass::Render, memory, &budget.machine, budget.override_bytes) {
         return None;
     }
+    // what a job that was cut off left doesn't count against this one
+    crate::spill::sweep(root);
     let free = lcc_sysmem::free_disk_space(root)?;
     (scratch.saturating_add(DISK_SPARE) <= free).then_some((scratch, free))
 }
@@ -1656,6 +1661,7 @@ mod tests {
             color: lcc_print::color::ColorJob::load(&lcc_print::job::PrintColor { adjust: true, brightness: 20.0, ..Default::default() }).unwrap(),
         };
         let text = lcc_print::text::ShapedText::new();
+        settings.options.page_numbers = true;
         let mut made = Vec::new();
         for spill in [false, true] {
             let mut prepared = match spill {
@@ -1673,6 +1679,30 @@ mod tests {
         }
         assert_eq!(made[0], made[1]);
         assert!(scratch_is_empty(&root));
+        // and the finish is in both: a job without one makes a different file
+        let plain = run_jobs(prepare_jobs(&mut s, &doc, 40.0, JobOutput::Pdf, &roomy(), "t").unwrap()).unwrap();
+        let pdf = lcc_print::output::to_pdf(&doc, &settings, &plain, &text, &Default::default(), &mut |_, _| true).unwrap();
+        assert_ne!(pdf.files, made[0].0);
+    }
+
+    #[test]
+    fn sixteen_bit_renders_are_finished_too() {
+        let mut s = Session::with_demo();
+        let (doc, _) = sheet_of(&s, 2, false);
+        let mut run = |finish: Option<PrintFinish>| {
+            let mut prepared = prepare_jobs_depth(&mut s, &doc, 40.0, OutputDepth::U16, JobOutput::Pdf, &roomy(), "t").unwrap();
+            if let Some(finish) = finish {
+                prepared.set_finish(finish);
+            }
+            run_jobs(prepared).unwrap().deep
+        };
+        let color = lcc_print::color::ColorJob::load(&lcc_print::job::PrintColor { adjust: true, brightness: 20.0, ..Default::default() }).unwrap();
+        let finish = PrintFinish { sharpening: lcc_print::PrintSharpening::Off, media: lcc_print::PrintMedia::Matte, color };
+        let (plain, finished) = (run(None), run(Some(finish)));
+        assert!(!plain.is_empty());
+        for (id, deep) in &plain {
+            assert_ne!(deep.data, finished[id].data, "{id}");
+        }
     }
 
     /// A render that can't be read back stops the job: it never becomes a grey box on paper.
@@ -1737,7 +1767,7 @@ mod tests {
         let r = precheck_print(&one, 40.0, u8_, pdf, &budget(need_one - 1), root, true);
         assert_eq!(offered(r), Some(None));
         // nor where Rotate to Fit has a PDF keep both ways up of every photo: nothing to gain
-        let (turned, _) = sheet_of(&s, 24, true);
+        let (turned, _) = sheet_of(&s, 12, true);
         assert!(spill_need(&turned, 40.0, pdf).0 >= render_need(&turned, 40.0, u8_, pdf));
     }
 

@@ -17,6 +17,11 @@ const LOCK: &str = "lock";
 /// A folder without a lock file (its process died between making the two) is removed once this old.
 const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// Where jobs keep their scratch files, under the app's cache folder; `None` where there is none.
+pub fn default_root() -> Option<PathBuf> {
+    if cfg!(target_arch = "wasm32") { None } else { lcc_brand::cache_dir().map(|d| d.join("spill")) }
+}
+
 /// One job's scratch folder.
 pub struct Scratch {
     dir: PathBuf,
@@ -110,15 +115,16 @@ pub fn sweep(root: &Path) -> usize {
 
 /// Removes one job's folder if its job is over.
 fn remove_if_stale(dir: &Path) -> bool {
-    let stale = match File::options().read(true).write(true).open(dir.join(LOCK)) {
-        // (a lock another handle holds, in this process or another, can't be taken)
-        Ok(lock) => lock.try_lock().is_ok(),
+    match File::options().read(true).write(true).open(dir.join(LOCK)) {
+        // (a lock another handle holds, in this process or another, can't be taken; ours is kept until the folder
+        // is gone, so that a job just making it can't take it in between)
+        Ok(lock) => lock.try_lock().is_ok() && std::fs::remove_dir_all(dir).is_ok(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::metadata(dir).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED_AFTER))
+            let old = std::fs::metadata(dir).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED_AFTER));
+            old && std::fs::remove_dir_all(dir).is_ok()
         }
         Err(_) => false,
-    };
-    stale && std::fs::remove_dir_all(dir).is_ok()
+    }
 }
 
 #[cfg(test)]

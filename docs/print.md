@@ -83,6 +83,6 @@ A job too large for memory is refused with `resourceLimit`. Where keeping its re
 
 - **Offered only** for 8-bit output whose pages are made one at a time (PDF, JPEG, a printer), when the need on disk is below the need in memory and fits, and the cache folder's disk has the scratch space and 1 GiB besides. `lcc_engine::creations::spill_need` is the figure: the renders being made or read at once, each photo's picture as a PDF keeps it, and the pages.
 - **What is on disk:** one raw RGBA file a photo, already sharpened and colour-converted, in a folder for the job under `<cache>/spill` (`lcc_brand::cache_dir`), readable by this user only. Never in the library. Not in the system's temporary folder, which on many Linux systems is held in memory.
-- **Cleanup:** the folder is removed when the job ends, however it ends. A killed process leaves its folder; the next spill removes every folder no running job holds locked.
+- **Cleanup:** the folder is removed when the job returns: done, failed or cancelled. A process that exits or is killed while a job runs leaves its folder; the desktop app at its next start, and any later spill before it counts the free space, remove every folder no running job holds locked.
 - **Failure:** a file that can't be read back stops the job with nothing written or sent; it never prints as an empty slot.
 

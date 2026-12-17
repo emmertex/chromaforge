@@ -100,7 +100,8 @@ fn config_root() -> Option<PathBuf> {
 /// Where files that can be made again, or are only needed while a job runs, go (`~/Library/Caches/<app>`,
 /// `%LOCALAPPDATA%\<app>`, `~/.cache/<app>`).
 pub fn cache_dir() -> Option<PathBuf> {
-    cache_root().map(|r| r.join(settings_dir_name(SETTINGS_DIR)))
+    // (never under whatever folder the app was started from: an empty `HOME`, a relative `XDG_CACHE_HOME`)
+    cache_root().filter(|r| r.is_absolute()).map(|r| r.join(settings_dir_name(SETTINGS_DIR)))
 }
 
 fn cache_root() -> Option<PathBuf> {

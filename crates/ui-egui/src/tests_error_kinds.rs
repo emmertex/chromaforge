@@ -604,3 +604,24 @@ fn a_print_too_large_for_memory_offers_the_disk() {
     assert!(std::fs::read_dir(&root).unwrap().next().is_none(), "the scratch files are gone");
     assert_eq!(h.app.ui.dialog, None);
 }
+
+/// The Print module finishes its renders for print: Print Adjustment changes the file.
+#[test]
+fn a_print_is_finished_with_the_print_adjustment() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-finish");
+    h.app.run("module.print", json!({})).unwrap();
+    let mut files = Vec::new();
+    for (name, brightness) in [("plain.pdf", 0.0), ("bright.pdf", 40.0)] {
+        let color = json!({"adjust": true, "brightness": brightness});
+        h.app.run("printui.set", json!({"settings": {"destination": "pdf", "job": {"dpi": 72, "color": color}}})).unwrap();
+        let path = dir.join(name);
+        h.app.print.last = None;
+        h.app.run("printui.print", json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{name}");
+        files.push(std::fs::read(path).unwrap());
+    }
+    assert_ne!(files[0], files[1]);
+}
