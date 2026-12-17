@@ -709,7 +709,12 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
         o.input_options.line_scroll_speed = WHEEL_LINE_POINTS;
         o.input_options.scroll_zoom_speed = WHEEL_ZOOM_PER_POINT;
     });
-    let t = Tokens { dense: compact(ctx), ..Tokens::for_kind(kind) };
+    let mut t = Tokens { dense: compact(ctx), ..Tokens::for_kind(kind) };
+    crate::look::set_theme(ctx, kind);
+    if t.dense && kind == ThemeKind::Charcoal {
+        // the new look's panel grey: Charcoal takes the design's own value
+        t.chrome = crate::look::style::of(kind).panel;
+    }
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::NULL, t);
         d.insert_temp(theme_id(), kind);
