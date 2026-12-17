@@ -106,6 +106,10 @@ USAGE:
                              --opt format=original (copy + XMP sidecar) --opt metadata=none
                              --opt addToPhotos=true --opt photosAlbum=NAME (macOS: then add
                              the file to Apple Photos, into that album)
+                             --opt metadata=custom --opt metadataFields=[\"copyright\",\"gps\"]
+                             (only those metadata groups, of: copyright creator creatorContact
+                             gps placeNames titleCaption categories keywords personKeywords
+                             captureTime camera exposure rating software developSettings)
   {cli} snapshot [OPTIONS] [FILES/FOLDERS…]
       Run the full app UI headlessly (no window, no GPU: CPU-rasterized egui) and write PNGs.
       Options:
