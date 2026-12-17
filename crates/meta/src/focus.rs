@@ -190,7 +190,7 @@ pub fn read(data: &[u8], tiff: &Tiff, make: Option<&str>, model: Option<&str>, o
         if mn.kind != makernote::MakerNoteKind::NikonV3 {
             return None;
         }
-        return crate::focus_nikon::focus(&mn.ifd, mn.order, orientation.unwrap_or_default());
+        return crate::focus_nikon::focus(&mn.ifd, mn.order, orientation.unwrap_or_default(), model?);
     }
     if !make.to_ascii_uppercase().starts_with("SONY") || !SONY_MODELS.contains(&model?.trim()) {
         return None;

@@ -1,5 +1,6 @@
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
-//! Nikon Z bodies' autofocus box, from the maker note's AFInfo2 (`0x00b7`), which is not enciphered.
+//! Nikon bodies' autofocus box, from the maker note's AFInfo2 (`0x00b7`), which is not enciphered. This module reads the
+//! Z bodies' coordinates and hands the DSLR layouts to `focus_nikon_dslr`.
 //!
 //! Tag identities, offsets and area names come from the public ExifTool tag-name documentation and
 //! `Image/ExifTool/Nikon.pm` (Nikon AFInfo2V0300 and V0400 tables). Confirmed on real Z 9, Z6_3 and Z 7 NEFs
@@ -17,8 +18,8 @@
 //!
 //! **No point**: a body not in [`NIKON_MODELS`]; manual focus (the camera still records where the AF frame was
 //! parked); no coordinates (nothing was focused on, or only a set of grid points, which is not read); a zero size or a
-//! centre outside the image. Not read: the DSLR layouts `0100`/`0101`, which record point numbers and no positions for
-//! phase-detect AF, and the older AFInfo (`0x0088`). Of AFInfo2 the detection method, focus-point schema, points-used
+//! centre outside the image. The DSLR layouts `0100`/`0101` record point numbers (`focus_nikon_dslr`). Not read: the older
+//! AFInfo (`0x0088`). Of AFInfo2 the detection method, focus-point schema, points-used
 //! bitmask, primary point and focus result are not kept.
 
 use crate::focus::FocusPoint;
@@ -30,7 +31,10 @@ pub(crate) const AF_INFO2: u16 = 0x00b7;
 
 /// Bodies whose boxes have been checked on real files. Another body may store the same version differently: it shows
 /// no focus point until its files are checked. Named as after `NIKON ` in the Exif Model.
-pub const NIKON_MODELS: &[&str] = &["Z 30", "Z 5", "Z 50", "Z 6", "Z 6_2", "Z 7", "Z 7_2", "Z 8", "Z 9", "Z f", "Z fc", "Z6_3"];
+pub const NIKON_MODELS: &[&str] = &[
+    "Z 30", "Z 5", "Z 50", "Z 6", "Z 6_2", "Z 7", "Z 7_2", "Z 8", "Z 9", "Z f", "Z fc", "Z6_3", // Z bodies
+    "D300", "D3", "D3S", "D3X", "D4S", "D5", "D500", "D7200", "D810", "D850", // DSLRs (`focus_nikon_dslr`)
+];
 
 /// Whether `name` (an Exif Model, `NIKON Z 9`, or a camera as the catalog names it, make then model) is one of
 /// [`NIKON_MODELS`].
@@ -74,12 +78,15 @@ fn is_manual(mode: &str) -> bool {
 }
 
 /// Decode the focus box of a parsed Nikon maker-note IFD.
-pub(crate) fn focus(ifd: &Ifd, order: ByteOrder, orientation: Orientation) -> Option<FocusPoint> {
+pub(crate) fn focus(ifd: &Ifd, order: ByteOrder, orientation: Orientation, model: &str) -> Option<FocusPoint> {
     let mode = ifd.string(FOCUS_MODE).map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     if mode.as_deref().is_some_and(is_manual) {
         return None;
     }
     let info = ifd.bytes(AF_INFO2)?;
+    if matches!(info.get(..4)?, b"0100" | b"0101") {
+        return crate::focus_nikon_dslr::focus(ifd, order, orientation, model, mode, info);
+    }
     let at = values_at(info.get(..4)?)?;
     if *info.get(7)? != 1 {
         return None;
@@ -207,7 +214,7 @@ mod tests {
         for model in NIKON_MODELS {
             assert!(model_verified(&format!("NIKON {model}")) && model_verified(&format!("NIKON CORPORATION NIKON {model}")), "{model}");
         }
-        for other in ["NIKON ZR", "NIKON Z50_2", "NIKON D850", "Z 9", "SONY Z 9", "NIKON Z 90", "", "NIKON "] {
+        for other in ["NIKON ZR", "NIKON Z50_2", "NIKON D700", "Z 9", "SONY Z 9", "NIKON Z 90", "", "NIKON "] {
             assert!(!model_verified(other), "{other}");
         }
         assert_eq!(point("NIKON ZR", 1, "AF-C", &record(b"0400", 197, 1, GOOD)), None);

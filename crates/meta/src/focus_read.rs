@@ -36,7 +36,7 @@ const MAX_ENTRIES: u64 = 8192;
 /// The focus tags whose values [`crate::focus`] reads from a Sony maker note.
 const FOCUS_TAGS: [u16; 6] = [0x201b, 0x201c, 0x2021, 0x2027, 0x2037, 0x9402];
 /// The focus tags of a Nikon maker note (`focus_nikon`).
-const NIKON_FOCUS_TAGS: [u16; 2] = [crate::focus_nikon::FOCUS_MODE, crate::focus_nikon::AF_INFO2];
+const NIKON_FOCUS_TAGS: [u16; 3] = [crate::focus_nikon::FOCUS_MODE, crate::focus_nikon::AF_INFO2, crate::focus_nikon_dslr::CROP_HI_SPEED];
 
 /// What [`read_header`] found, and what it cost.
 #[derive(Clone, Debug, PartialEq)]

@@ -23,6 +23,7 @@ pub mod fits;
 pub mod focus;
 mod focus_canon;
 mod focus_nikon;
+mod focus_nikon_dslr;
 mod focus_read;
 mod fuji;
 mod gpx;
@@ -33,6 +34,7 @@ pub mod jxl;
 mod legacy;
 pub mod mrw;
 mod nikon;
+mod nikon_af_points;
 mod nikon_lens_ids;
 mod nikon_notes;
 mod psd;
@@ -270,7 +272,7 @@ pub struct Metadata {
     pub label: Option<String>,
     /// Face/pet/focus/barcode regions (`mwg-rs:Regions`), read from XMP only.
     pub regions: Vec<Region>,
-    /// Where the camera focused, from its maker notes ([`focus`]; Sony, Canon and Nikon Z), on the upright photo.
+    /// Where the camera focused, from its maker notes ([`focus`]; Sony, Canon and Nikon), on the upright photo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusPoint>,
     /// The body's running image number when the photo was taken, as recorded (Nikon: maker note `0x00a7`
