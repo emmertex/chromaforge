@@ -38,7 +38,7 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/backup_ui.rs::ended::toast_error::<message>",
+   "key": "crates/ui-egui/src/backup_ui.rs::ended::toast_error::<message.clone()>",
    "class": "failure"
   },
   {
@@ -2485,6 +2485,10 @@
   {
    "key": "crates/ui-egui/src/restore_ui.rs::ended::toast::<text>",
    "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/restore_ui.rs::ended::toast_error::Some caches were not restored from the backup.",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/restore_ui.rs::ended::toast::Restore stopped",
