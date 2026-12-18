@@ -929,6 +929,14 @@ fn pin_error(pin: &Pin, file: &Signature) -> String {
     }
 }
 
+/// Why a call of `id` finds nothing loaded: its module file is missing, or it isn't installed.
+fn not_loaded_error(failed: &[Failed], id: &str) -> Error {
+    match failed.iter().find(|f| f.id == id && f.file_missing()) {
+        Some(f) => Error::Failed(format!("{id:?} can't run: its module file {} is missing", f.file)),
+        None => Error::NotFound(id.into()),
+    }
+}
+
 /// A module in the plug-in folder that didn't load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failed {
@@ -945,6 +953,12 @@ pub struct Failed {
 }
 
 impl Failed {
+    /// The plug-in has an entry in `plugins.json` but its module file is gone ([`Failed::file`] is
+    /// where it would be): nothing is loaded, and its grant is kept.
+    pub fn file_missing(&self) -> bool {
+        !self.id.is_empty() && self.path.is_none()
+    }
+
     /// A failure that isn't a module in the folder (the folder itself couldn't be opened).
     pub fn new(file: String, error: String) -> Failed {
         Failed { file, error, missing: Vec::new(), id: String::new(), path: None }
@@ -1133,6 +1147,29 @@ impl Manager {
             }
             m.plugins.insert(id, installed);
         }
+        // an entry whose module file is gone: listed with its grant kept, never loaded
+        let known: std::collections::BTreeSet<String> =
+            m.plugins.keys().cloned().chain(m.failed.iter().map(|f| f.id.clone())).chain(m.kept.keys().cloned()).collect();
+        for id in state.plugins.keys().filter(|id| !known.contains(*id)) {
+            // an id that can't name a module file (hand-edited plugins.json) is never turned into a path
+            if !crate::manifest::valid_id(id) {
+                m.keep(&state, id);
+                log::warn!("plugins.json: an entry with the id {id:?} is kept as it is: it can't name a module file");
+                continue;
+            }
+            let file = dir.join(format!("{id}.wasm"));
+            // missing only when the folder says so: a file past the most it loads exists, and one that
+            // can't be looked at (no access) is not known to be gone
+            if !matches!(file.try_exists(), Ok(false)) || !m.skipped.is_empty() {
+                m.keep(&state, id);
+                continue;
+            }
+            m.keep(&state, id);
+            let granted = state.plugins.get(id).map(|e| e.grant.requests().iter().map(Request::describe).collect::<Vec<_>>()).unwrap_or_default();
+            let granted = if granted.is_empty() { "nothing granted".to_string() } else { format!("granted: {}", granted.join(", ")) };
+            let error = format!("its module file {} is missing ({granted}); put the file back, or remove the plug-in", file.display());
+            m.failed.push(Failed { file: file.display().to_string(), error, missing: Vec::new(), id: id.clone(), path: None });
+        }
         if pinned_now
             && readable
             && let Err(e) = m.save_over(&state)
@@ -1140,6 +1177,11 @@ impl Manager {
             log::warn!("plug-ins: the signers pinned at start-up couldn't be saved to plugins.json: {e}");
         }
         Ok(m)
+    }
+
+    /// What plug-in `id` was granted, for a module that isn't loaded (its entry is kept).
+    pub fn kept_grant(&self, id: &str) -> Option<&Permissions> {
+        self.kept.get(id).map(|e| &e.grant)
     }
 
     /// Plug-in `id`'s settings: from its file, or in memory without a folder. A damaged file gives
@@ -2176,7 +2218,7 @@ impl Manager {
         let Lent { files: lent, read: lent_read, dirs: lent_dirs, write_dirs: lent_dirs_rw } = lent;
         let library = self.library.clone();
         let dir = self.dir.clone();
-        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let Some(p) = self.plugins.get_mut(id) else { return Err(not_loaded_error(&self.failed, id)) };
         if !p.enabled {
             return Err(Error::Disabled(id.into()));
         }
@@ -2587,7 +2629,7 @@ impl Manager {
         host: &mut dyn HostApi,
         needs: Option<&mut Vec<Request>>,
     ) -> Result<Prepared> {
-        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let p = self.plugins.get(id).ok_or_else(|| not_loaded_error(&self.failed, id))?;
         let decl = p.plugin.manifest().command(command).ok_or_else(|| Error::Params(format!("plug-in {id} has no command {command:?}")))?.clone();
         if !decl.prepare {
             return Ok(Prepared::Dialog { fields: decl.dialog, error: None });
@@ -2670,7 +2712,7 @@ impl Manager {
         source: &Value,
         host: &mut dyn HostApi,
     ) -> Result<Begun> {
-        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let p = self.plugins.get(id).ok_or_else(|| not_loaded_error(&self.failed, id))?;
         let decl = p.plugin.manifest().command(command).ok_or_else(|| Error::Params(format!("plug-in {id} has no command {command:?}")))?;
         let declared = decl.dialog.clone();
         let job = decl.job.then(|| decl.label.clone());
