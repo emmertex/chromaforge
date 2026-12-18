@@ -218,7 +218,9 @@ pub enum JobOutput {
 /// The bytes a job over `doc` holds at its peak: each distinct photo's render at its largest possible size (the
 /// longest side squared, as a render is made that size even from a smaller photo; 4 bytes a pixel, 16 for 16-bit
 /// output, which keeps a deep copy and the raw samples too, 22 where a PDF may embed a photo both ways up for Rotate
-/// to Fit), and what `output` holds of the pages. Encoded pages are an estimate: half a byte a page pixel.
+/// to Fit), and what `output` holds of the pages (encoded pages are an estimate: half a byte a page pixel), and the
+/// working memory of one render being made ([`render_transient`], which a job is claimed for more of where its grant
+/// has the room).
 pub fn render_need(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutput) -> u64 {
     let turned = || doc.pages.iter().flat_map(|p| &p.cells).any(|c| matches!(&c.kind, CellKind::Photo(p) if p.rotate_to_fit));
     let pixel = match depth {
@@ -254,7 +256,8 @@ fn page_need(doc: &Document, dpi: f32, output: JobOutput) -> u64 {
 /// What a job holds in memory, and writes to disk, when its renders go to scratch files: the few renders being
 /// made or read at once (each at its largest possible size), every photo's picture as a PDF keeps it (an estimate:
 /// a byte and a half a pixel, twice that where Rotate to Fit may embed it both ways up) and the pages as in
-/// [`render_need`]; on disk, every render. 8-bit only: a 16-bit PDF keeps its pictures' samples whole.
+/// [`render_need`], and the working memory of one render ([`render_transient`]); on disk, every render. 8-bit only: a
+/// 16-bit PDF keeps its pictures' samples whole.
 pub fn spill_need(doc: &Document, dpi: f32, output: JobOutput) -> (u64, u64) {
     let turned = doc.pages.iter().flat_map(|p| &p.cells).any(|c| matches!(&c.kind, CellKind::Photo(p) if p.rotate_to_fit));
     let areas: Vec<u64> = photo_sides(doc, dpi).values().map(|side| (*side as u64).saturating_mul(*side as u64)).collect();
@@ -288,7 +291,8 @@ const RENDER_TRANSIENT_16: u64 = 16;
 const SOURCE_BYTES: u64 = 56;
 
 /// The source size, in pixels, a render is counted as decoding: as many as it has itself, at most this (the catalog's
-/// own sizes aren't known where a job is first checked). A source larger than this is counted short.
+/// own sizes aren't known where a job is first checked, nor how far a photo's own crop is cut in). So a render from a
+/// small photo is counted high, and one from a photo larger than this, or cropped tightly, short.
 const SOURCE_MAX_PIXELS: u64 = 64_000_000;
 
 /// What one render in flight holds besides what the job keeps ([`RENDER_TRANSIENT_8`]), at the largest side `doc`
@@ -1790,8 +1794,8 @@ mod tests {
         assert!(render_need(&doc, f32::NAN, OutputDepth::U8, JobOutput::Pdf) < 1 << 20);
     }
 
-    /// Renders made at once follow the room the grant has: one more for each `render_transient` it leaves, up to the
-    /// photos there are and this computer's own width.
+    /// Renders made at once follow the room the grant has: one more for each two `render_transient` it leaves (half of
+    /// what is left is kept for another job), up to the photos there are and this computer's own width.
     #[test]
     fn renders_at_once_follow_the_room_the_grant_leaves() {
         let mut s = Session::with_demo();
@@ -1807,9 +1811,9 @@ mod tests {
         let most = 4.min(render_width());
         for extra in 0..most {
             let extra = extra as u64;
-            assert_eq!(width_with(need + extra * each, &mut s).ok(), Some(extra as usize + 1), "room for {extra} more");
+            assert_eq!(width_with(need + 2 * extra * each, &mut s).ok(), Some(extra as usize + 1), "room for {extra} more");
             if extra > 0 {
-                assert_eq!(width_with(need + extra * each - 1, &mut s).ok(), Some(extra as usize), "one byte short of {extra} more");
+                assert_eq!(width_with(need + 2 * extra * each - 1, &mut s).ok(), Some(extra as usize), "one byte short of {extra} more");
             }
         }
         assert_eq!(width_with(u64::MAX, &mut s).ok(), Some(most), "never more than the computer makes at once or the photos there are");

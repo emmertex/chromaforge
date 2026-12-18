@@ -1260,7 +1260,11 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
         let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
         let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
         let src = match lcc_engine::creations::run_jobs_watched(prepared, &|_| !stopped(), &watch) {
-            Ok(src) => src,
+            Ok(src) => {
+                // (the renders are done: a note left from the last look at memory is stale)
+                say(lcc_engine::pressure_watch::Note::Clear);
+                src
+            }
             // stopped for memory with nothing written: a result like any other, not an error
             Err(lcc_engine::creations::RenderStop::Pressure(refusal)) => return Ok(json!({"stopped": "pressure", "held": refusal.needed})),
             Err(e) => return Err(e.to_string()),

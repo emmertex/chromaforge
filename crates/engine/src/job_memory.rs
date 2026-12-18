@@ -233,8 +233,10 @@ impl MemoryLedger {
     }
 
     /// [`Self::try_claim`] for a job that goes faster with more of `extra_each` bytes (one more render at once): `need`
-    /// is the least it can run on, and each of up to `extra_max` more is claimed too while the grant has room for it.
-    /// Returns the claim and how many were taken. Refused only when `need` itself doesn't fit.
+    /// is the least it can run on, and each of up to `extra_max` more is claimed too while half of what the grant
+    /// leaves beside `need` has room for it (the extras are held until the job ends, so the other half stays for a
+    /// job that starts meanwhile). Returns the claim and how many were taken. Refused only when `need` itself
+    /// doesn't fit.
     pub fn try_claim_up_to(
         &self,
         class: JobClass,
@@ -247,7 +249,7 @@ impl MemoryLedger {
     ) -> Result<(Claim, u64), Refusal> {
         let mut state = self.lock();
         let grant = admit(&mut state, class, need, machine, override_bytes)?;
-        let spare = grant.bytes.saturating_sub(need);
+        let spare = grant.bytes.saturating_sub(need) / 2;
         let taken = spare.checked_div(extra_each).map_or(extra_max, |room| extra_max.min(room));
         let bytes = need.saturating_add(taken.saturating_mul(extra_each));
         state.next = state.next.wrapping_add(1);
