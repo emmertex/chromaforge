@@ -315,9 +315,9 @@ pub fn render_transient_px(pixels: u64, long_side: u64, depth: OutputDepth) -> u
 const SOURCE_BYTES_SMALL: u64 = 16;
 
 /// Bytes a pixel of a source that a render beyond a preview decodes, where the source's size is known: a 4,096 px
-/// gallery image from the same raws peaked 31 bytes above the transient, a 3,840 × 2,160 filled frame 34. Rounded up. (Which [`SOURCE_BYTES`] already covers where
-/// the render is as large as the source.)
-const SOURCE_BYTES_BINNED: u64 = 36;
+/// gallery image from the same raws peaked 31 bytes above the transient, a 3,840 × 2,160 filled frame 34 to 35. Rounded up with room.
+/// Where the render is as large as the source, [`SOURCE_BYTES`] covers it.
+const SOURCE_BYTES_BINNED: u64 = 40;
 
 /// [`render_transient_px`] where the largest source it comes from has `source_px` pixels (0: not known): what a
 /// movie, a slideshow or a gallery counts for its render in flight. Sources over [`SOURCE_MAX_PIXELS`] count short.

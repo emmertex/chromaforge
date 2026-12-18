@@ -259,7 +259,13 @@ struct ImageJob {
     large: bool,
     created: String,
     work: crate::export::PreparedExport,
-    /// What the encoded image is counted for while it waits to be written ([`gallery_need`]).
+    foot: Footprint,
+}
+
+/// What an image of a gallery holds ([`gallery_need`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Footprint {
+    /// Its encoded bytes, as they wait to be written.
     encoded: u64,
     /// Pixels and longest side of its render.
     pixels: u64,
@@ -268,9 +274,23 @@ struct ImageJob {
     source: u64,
 }
 
-/// Bytes a pixel of a gallery's JPEG is counted for: every encoded image is held until the last is made, then
-/// written or sent together. An estimate, high for photographs at quality 80 to 95.
-const JPEG_BYTES_PER_PIXEL: u64 = 1;
+/// Pixels of a gallery's JPEG that are counted as one byte: every encoded image is held until the last is made, then
+/// written or sent together, at half a byte a pixel. An estimate, high for photographs at quality 80 to 95 (the raws
+/// measured came to a tenth of it).
+const JPEG_PIXELS_PER_BYTE: u64 = 2;
+
+impl Footprint {
+    /// An image `long_edge` long from a photo of `pw` by `ph` pixels.
+    fn of(long_edge: u32, pw: u32, ph: u32) -> Self {
+        let (pixels, edge) = image_footprint(long_edge, pw, ph);
+        // (a photo of no known size is as large as its render)
+        let source = match u64::from(pw).saturating_mul(u64::from(ph)) {
+            0 => pixels,
+            known => known,
+        };
+        Self { encoded: pixels.div_ceil(JPEG_PIXELS_PER_BYTE), pixels, edge, source }
+    }
+}
 
 /// An image `long_edge` long (never larger than its photo, which is `pw` by `ph`): its pixels and longest side.
 fn image_footprint(long_edge: u32, pw: u32, ph: u32) -> (u64, u64) {
@@ -286,18 +306,11 @@ fn image_footprint(long_edge: u32, pw: u32, ph: u32) -> (u64, u64) {
     (w.saturating_mul(h), w.max(h))
 }
 
-/// What a gallery holds at its peak: its pages, every encoded image, and the one render being made.
-fn gallery_need(pages: &[(String, Vec<u8>)], images: &[ImageJob]) -> u64 {
-    let pages = pages.iter().fold(0u64, |sum, (_, b)| sum.saturating_add(b.len() as u64));
-    let encoded = images.iter().fold(0u64, |sum, i| sum.saturating_add(i.encoded));
-    let (pixels, edge) = images.iter().fold((0u64, 0u64), |(p, e), i| (p.max(i.pixels), e.max(i.edge)));
-    let source = images.iter().map(|i| i.source).max().unwrap_or(0);
-    peak(pages, encoded, pixels, edge, source)
-}
-
-/// [`gallery_need`] from its parts: `pages` and `encoded` bytes held, and the render of `pixels` pixels (longest side
-/// `edge`) made beside them from a photo of `source` pixels.
-fn peak(pages: u64, encoded: u64, pixels: u64, edge: u64, source: u64) -> u64 {
+/// What a gallery holds at its peak: its `pages` (bytes), every encoded image, and the one render being made (the
+/// largest of them, from the largest photo).
+fn gallery_need(pages: u64, feet: impl Iterator<Item = Footprint>) -> u64 {
+    let (encoded, pixels, edge, source) =
+        feet.fold((0u64, 0u64, 0u64, 0u64), |(e, p, d, s), f| (e.saturating_add(f.encoded), p.max(f.pixels), d.max(f.edge), s.max(f.source)));
     pages.saturating_add(encoded).saturating_add(crate::creations::render_transient_from(pixels, edge, source, crate::export::OutputDepth::U8))
 }
 
@@ -326,18 +339,9 @@ fn prepare_site(s: &mut Session, g: &GallerySettings, ids: &[PhotoId], c: &str) 
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
         let created = lcc_catalog::dates::capture_start(&created).into_owned();
         let (pw, ph) = s.catalog.photo(id).map_or((0, 0), |p| (p.width, p.height));
-        let (pixels, edge) = image_footprint(r.long_edge, pw, ph);
+        let foot = Footprint::of(r.long_edge, pw, ph);
         let created = if created.len() == 19 { format!("{created}.000Z") } else { created };
-        images.push(ImageJob {
-            path: r.path.clone(),
-            large: r.large,
-            created,
-            work,
-            encoded: pixels.saturating_mul(JPEG_BYTES_PER_PIXEL),
-            pixels,
-            edge,
-            source: u64::from(pw).saturating_mul(u64::from(ph)),
-        });
+        images.push(ImageJob { path: r.path.clone(), large: r.large, created, work, foot });
     }
     Ok((pages, images))
 }
@@ -422,8 +426,12 @@ pub fn prepare(s: &mut Session, c: &str, p: &Value) -> Result<WebJob> {
         }
         Target::Sftp { .. } => {}
     }
-    let claim = crate::job_memory::claim_here(s.job_memory_override, gallery_need(&pages, &images), "web gallery")
-        .map_err(|r| crate::creations::PrepareError::Refusal(r).into_engine("this gallery", "choose fewer photos or a smaller image size"))?;
+    let claim = crate::job_memory::claim_here(
+        s.job_memory_override,
+        gallery_need(pages.iter().map(|(_, b)| b.len() as u64).fold(0, u64::saturating_add), images.iter().map(|i| i.foot)),
+        "web gallery",
+    )
+    .map_err(|r| crate::creations::PrepareError::Refusal(r).into_engine("this gallery", "choose fewer photos or a smaller image size"))?;
     Ok(WebJob { target, pages, images, photos: ids.len(), _claim: claim })
 }
 
@@ -682,12 +690,21 @@ mod tests {
 
     #[test]
     fn a_gallery_is_counted_for_its_pages_its_images_and_one_render() {
-        use super::peak;
-        let render = crate::creations::render_transient_px(1_000_000, 1000, crate::export::OutputDepth::U8);
-        assert_eq!(peak(0, 0, 1_000_000, 1000, 0), render);
-        assert_eq!(peak(10, 20, 1_000_000, 1000, 0), render + 30);
-        assert!(peak(0, 0, 1_000_000, 1000, 45_000_000) > render, "the decode of a large source is counted");
-        assert_eq!(peak(u64::MAX, u64::MAX, 1_000_000, 1000, 0), u64::MAX, "saturates");
+        use super::{Footprint, gallery_need};
+        let f = |encoded, pixels, edge, source| Footprint { encoded, pixels, edge, source };
+        let render = |pixels, edge, source| crate::creations::render_transient_from(pixels, edge, source, crate::export::OutputDepth::U8);
+        assert_eq!(gallery_need(0, std::iter::empty()), 0, "nothing to hold");
+        // the images' bytes add up; the render is that of the largest image from the largest photo, not their sum
+        let feet = [f(10, 1_000_000, 1000, 0), f(20, 400_000, 800, 45_000_000), f(30, 2_000_000, 1600, 0)];
+        assert_eq!(gallery_need(5, feet.into_iter()), 5 + 60 + render(2_000_000, 1600, 45_000_000));
+        assert_eq!(gallery_need(5, feet[..1].iter().copied()), 5 + 10 + render(1_000_000, 1000, 0));
+        assert_eq!(gallery_need(u64::MAX, [f(u64::MAX, 1, 1, 0)].into_iter()), u64::MAX, "saturates");
+        // an encoded image is counted at half a byte a pixel (rounded up), and a photo of no size is as large as its render
+        let a = Footprint::of(1600, 4000, 3000);
+        assert_eq!((a.pixels, a.encoded, a.source), (1600 * 1200, 1600 * 1200 / 2, 4000 * 3000));
+        assert_eq!(Footprint::of(3, 1, 1).encoded, 1, "rounds up");
+        let unknown = Footprint::of(1600, 0, 0);
+        assert_eq!((unknown.pixels, unknown.source), (1600 * 1600, 1600 * 1600));
     }
 
     /// A gallery the computer cannot hold is refused as a resource limit, before anything is made or written.

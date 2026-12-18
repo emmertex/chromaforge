@@ -261,7 +261,9 @@ fn prepare_unclaimed(
         let info = SlideInfo::from_photo(p, seq + 1, ids.len());
         let (bw, bh) = render_box(width, height, p.width, p.height, &settings);
         box_side = box_side.max(bw.max(bh));
-        source_px = source_px.max(u64::from(p.width).saturating_mul(u64::from(p.height)));
+        // (a photo of no known size is counted as large as its render)
+        let known = u64::from(p.width).saturating_mul(u64::from(p.height));
+        source_px = source_px.max(if known == 0 { (bw as u64).saturating_mul(bh as u64) } else { known });
         let job = session.export_job(*id, bw, bh, OutputSpace::Srgb, OutputDepth::U8)?;
         items.push(Item { info, job });
     }
@@ -860,6 +862,12 @@ mod tests {
         assert!(prepare(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").is_ok(), "at the figure");
         session.job_memory_override = Some(b - 1);
         assert!(prepare_pdf(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").is_err(), "a PDF needs more than a sequence");
+        session.job_memory_override = Some(b);
+        assert!(prepare_pdf(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").is_ok(), "a PDF at its figure");
+        session.job_memory_override = Some(c - 1);
+        assert!(prepare_video(&mut session, &ids, &s, 640, 480, 85, 24, VideoFormat::H264, &dir, "show", "").is_err(), "a movie one byte under");
+        session.job_memory_override = Some(c);
+        assert!(prepare_video(&mut session, &ids, &s, 640, 480, 85, 24, VideoFormat::H264, &dir, "show", "").is_ok(), "a movie at its figure");
     }
 
     #[test]

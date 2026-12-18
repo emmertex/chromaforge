@@ -157,7 +157,8 @@ pub struct Prepared {
 }
 
 /// Bytes a pixel of a frame the writer encodes is counted for besides the frames below: its own planes and the
-/// reference frames an encoder keeps. An estimate, to be replaced by a measurement.
+/// reference frames an encoder keeps. An estimate: the timelapse measured at 0.79 to 0.99 of its count with it (lab
+/// repo `tools/x5-exporters`).
 pub const ENCODER_BYTES: u64 = 24;
 
 /// What a movie holds at its peak: the frame being placed, the one before it and the cross-fade between them (3
@@ -234,7 +235,9 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, PrepareError> {
         let (bw, bh) = render_box(&options, ph.width, ph.height);
         box_px = box_px.max((bw as u64).saturating_mul(bh as u64));
         box_edge = box_edge.max(bw.max(bh) as u64);
-        source_px = source_px.max(u64::from(ph.width).saturating_mul(u64::from(ph.height)));
+        // (a photo of no known size is counted as large as its render)
+        let known = u64::from(ph.width).saturating_mul(u64::from(ph.height));
+        source_px = source_px.max(if known == 0 { (bw as u64).saturating_mul(bh as u64) } else { known });
         let job = s.export_job(id, bw, bh, OutputSpace::Srgb, OutputDepth::U8)?;
         items.push((name, job));
     }
@@ -379,7 +382,10 @@ impl Prepared {
 
 /// `export.timelapse` on the calling thread, with an activity row whose ✕ stops it.
 pub fn run_command(s: &mut Session, p: &Value) -> crate::Result<Value> {
-    let prepared = prepare(s, p).map_err(|e| e.into_engine("this timelapse", TIMELAPSE_SHRINK))?;
+    let prepared = prepare(s, p).map_err(|e| match e {
+        PrepareError::Failed(msg) => crate::cmd::bad("export.timelapse", msg),
+        refusal => refusal.into_engine("this timelapse", TIMELAPSE_SHRINK),
+    })?;
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let row = s.activity.start("export", "Exporting timelapse", crate::activity::Cancel::Flag(cancel.clone()));
     let total = prepared.len() as u64;
