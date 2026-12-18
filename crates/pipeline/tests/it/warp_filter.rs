@@ -214,25 +214,3 @@ fn v15_windows_are_the_same_pixels_as_the_whole() {
         }
     }
 }
-
-/// Where the filter matters: a mapping that reads between pixels. (The GPU, which has only the bilinear sample until its
-/// kernels have the new one, leaves every other frame where it is.)
-#[test]
-fn moves_between_pixels_says_where_the_filter_decides() {
-    let src = lcc_scenes::demo_library()[2].render(300, 200);
-    let cases: [(&str, Box<dyn Fn(&mut DevelopSettings)>, bool, (usize, usize), bool); 8] = [
-        ("whole picture", Box::new(|_| {}), false, (300, 200), false),
-        ("flip", Box::new(|s| s.crop.flip_h = true), false, (300, 200), false),
-        ("crop on whole pixels", Box::new(|s| s.crop.geometry.rect = Rect { x0: 0.1, y0: 0.25, x1: 0.7, y1: 0.75 }), false, (180, 100), false),
-        // (a smaller output is brought to size by the area prefilter, and the sample after it is a copy)
-        ("a smaller output", Box::new(|_| {}), false, (150, 100), false),
-        ("shift by a fraction", Box::new(|s| s.crop.geometry.rect = Rect { x0: 0.0033, y0: 0.005, x1: 1.0, y1: 1.0 }), false, (299, 199), true),
-        ("straighten", Box::new(|s| s.crop.geometry.angle = 1.3), false, (280, 190), true),
-        ("perspective", Box::new(|s| s.geometry.vertical = 25.0), false, (260, 180), true),
-        ("embedded lens", Box::new(|s| s.optics.lens_profile = true), true, (300, 200), true),
-    ];
-    for (name, edit, with_lens, (w, h), moves) in cases {
-        let f = frame(Process::V15, &src, with_lens, edit);
-        assert_eq!(f.moves_between_pixels(src.width, src.height, w, h), moves, "{name}");
-    }
-}

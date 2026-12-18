@@ -586,27 +586,6 @@ impl Frame {
         SamplePlan { ow, oh, prefilter, sx, sy, mode }
     }
 
-    /// Whether sampling a `w × h` output of a `src_w × src_h` source reads between the source's pixels, so that the
-    /// frame's [`WarpFilter`] decides the values: a warp, a scale or a turn does, and so does a shift by a fraction of a
-    /// pixel; a copy, a flip or a shift by whole pixels reads pixel centres and gives the pixels themselves, whatever the
-    /// filter.
-    pub fn moves_between_pixels(&self, src_w: usize, src_h: usize, w: usize, h: usize) -> bool {
-        match self.sample_plan(src_w, src_h, w, h).mode {
-            SampleMode::Copy => false,
-            SampleMode::Warp(_) => true,
-            SampleMode::Affine(xf) => {
-                let [a, b, c, d, e, f] = xf.0;
-                let unit = |v: f64| (v.abs() - 1.0).abs() < 1e-9;
-                // (as `noise_steps`: output pixel x reads the source at ±(x + 0.5) + e, a pixel centre when that is whole)
-                let whole = |s: f64, t: f64| {
-                    let phase = (0.5 * s + t - 0.5).rem_euclid(1.0);
-                    phase < 1e-6 || phase > 1.0 - 1e-6
-                };
-                !(unit(a) && unit(d) && b.abs() < 1e-9 && c.abs() < 1e-9 && whole(a, e) && whole(d, f))
-            }
-        }
-    }
-
     /// The resamplings [`Self::sample`] takes a `src_w × src_h` source through to a `w × h` output, as the colour NR's
     /// noise model carries them ([`crate::sensor_noise`]): the orientation, the prefilter, then the sample (bilinear, or
     /// Catmull-Rom from process V15: [`WarpFilter`]).
