@@ -114,3 +114,10 @@ colour must differ.
 - **Compare and Survey** captions take the kit's text and marks; unnamed faces take the kit's face frame.
 - Left for later: the filter bar rows and the People and person-page cards.
 
+## Left panels (package nui-left)
+
+- **Library, Develop and Import columns**: the kit's panel header, 20 px rows, a tray for each group of rows (closed groups next to each other share one), and the foot bar with its two keys (Import and Export, Copy and Paste).
+- **Navigator**: the photo in a tray of its own at the full width of the column, with Fit, Fill, 1:1 and a custom level as one joined strip in the header.
+- **Presets** and **Versions**: preset groups as trays; the version rows carry a small picture, the name and the time; Named and Auto as card tabs.
+- **Publish services** and **Import sources** take the same rows. Classic draws as before.
+

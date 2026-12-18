@@ -616,14 +616,51 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui) {
 
 fn heading(ui: &mut egui::Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the group's name in bold, title case, on the kit's name column (inside the group's tray)
+        let g = &s.grid;
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.list_row), Sense::hover());
+        let d = crate::look::Draw::of(ui);
+        let room = Rect::from_min_max(pos2(r.left() + g.margin + g.tick + g.step, r.top()), pos2(r.right() - g.margin, r.bottom()));
+        d.text(room, egui::Align::Min, r.center().y, crate::look::parts::Text { strong: true, ..d.body() }, crate::i18n::tr(text));
+        return;
+    }
     ui.add_space(10.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     ui.painter().text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr(text).to_uppercase(), t.semibold(11.0), t.text_dim);
 }
 
+/// A group of the sources: its heading and rows. In the new look each group is a sunken tray of its own.
+fn group(ui: &mut egui::Ui, text: &str, rows: impl FnOnce(&mut egui::Ui)) {
+    if crate::look::dense(ui).is_some() {
+        crate::look::rows::card(ui, None, |ui| {
+            heading(ui, text);
+            rows(ui);
+        });
+        let step = crate::look::style_of(ui).grid.step;
+        ui.add_space(step);
+    } else {
+        heading(ui, text);
+        rows(ui);
+    }
+}
+
 /// A row of the sources: a label that browses `path` when clicked.
-fn source_row(app: &mut LccApp, ui: &mut egui::Ui, wid: &str, label: &str, path: &str, on: bool) {
+fn source_row(app: &mut LccApp, ui: &mut egui::Ui, wid: &str, label: &str, path: &str, on: bool, icon: crate::icons::Icon) {
     let t = Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the kit's row: icon and name on its columns, the name cut with an ellipsis (the path on hover)
+        let h = if crate::dialog_frame::finger_sized(ui) { 40.0 } else { s.grid.list_row };
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+        register(ui.ctx(), format!("button:{wid}"), r);
+        let row = crate::look::Row { icon: Some(icon), name: label, ..Default::default() };
+        crate::look::Draw::new(ui.painter(), s).row(r, &row, crate::look::parts::state_of(&resp, crate::look::Is { selected: on, enabled: true }));
+        let resp = resp.on_hover_text(path);
+        if resp.clicked() {
+            browse(app, ui.ctx(), path);
+        }
+        return;
+    }
     let h = if crate::dialog_frame::finger_sized(ui) { 40.0 } else { 26.0 };
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     register(ui.ctx(), format!("button:{wid}"), r);
@@ -696,70 +733,118 @@ pub(crate) fn list_drives(_: &str) -> Vec<(String, String)> {
 }
 
 fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
+    use crate::icons::Icon;
     let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing.y = 0.0;
-    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    let dense = crate::look::dense(ui);
+    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), dense.map_or(46.0, |s| s.grid.header_h)), Sense::hover());
     register(ui.ctx(), "label:importFrom", hr);
-    ui.painter().text(pos2(hr.left() + 14.0, hr.center().y - 7.0), Align2::LEFT_CENTER, crate::i18n::tr("Import from"), t.semibold(14.0), t.text);
-    ui.painter().text(
-        pos2(hr.left() + 14.0, hr.center().y + 10.0),
-        Align2::LEFT_CENTER,
-        crate::i18n::tr("A card, a drive or a folder"),
-        t.font(11.0),
-        t.text_dim,
-    );
+    if let Some(s) = dense {
+        // the kit's bar: the title at the left, the hint in the second ink at the right (cut when the column is narrow)
+        let g = &s.grid;
+        let d = crate::look::Draw::of(ui);
+        d.block(hr.with_max_y(hr.top() + g.seam), s.seam);
+        d.face(hr.with_min_y(hr.top() + g.seam), egui::CornerRadius::ZERO, &s.header.normal);
+        let y = hr.top() + g.seam + (g.header_h - g.seam) / 2.0;
+        let title = crate::i18n::tr("Import from");
+        let title_w = d.p.layout_no_wrap(title.to_owned(), egui::FontId::proportional(s.text.title), s.ink).size().x;
+        let room = Rect::from_min_max(pos2(hr.left() + g.margin, hr.top()), pos2(hr.right() - g.margin, hr.bottom()));
+        d.text(room, egui::Align::Min, y, crate::look::parts::Text { size: s.text.title, strong: false, color: s.ink }, title);
+        let hint = Rect::from_min_max(pos2(hr.left() + g.margin + title_w + g.pad, hr.top()), pos2(hr.right() - g.margin, hr.bottom()));
+        if hint.width() > 40.0 {
+            d.text(hint, egui::Align::Max, y, d.dim(), crate::i18n::tr("A card, a drive or a folder"));
+        }
+    } else {
+        ui.painter().text(pos2(hr.left() + 14.0, hr.center().y - 7.0), Align2::LEFT_CENTER, crate::i18n::tr("Import from"), t.semibold(14.0), t.text);
+        ui.painter().text(
+            pos2(hr.left() + 14.0, hr.center().y + 10.0),
+            Align2::LEFT_CENTER,
+            crate::i18n::tr("A card, a drive or a folder"),
+            t.font(11.0),
+            t.text_dim,
+        );
+    }
     let current = app.session.browse.clone().filter(|_| app.session.source == LibrarySource::Folder).map(|b| b.path);
-    egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(ui, |ui| {
+    // the file picker stays at the foot of the column in the new look
+    let foot_h = dense.map_or(0.0, |s| s.grid.footer_h);
+    let full = ui.available_rect_before_wrap();
+    let body = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - foot_h));
+    let mut scroll = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+    scroll.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(&mut scroll, |ui| {
+        if dense.is_some() {
+            ui.add_space(crate::look::style_of(ui).grid.step);
+        }
         let cards = crate::import_screen::devices(ui.ctx());
         if !cards.is_empty() {
-            heading(ui, "Cards and Cameras");
-            for (i, (name, path)) in cards.iter().enumerate() {
-                // a card opens at its DCIM folder
-                let dcim = std::path::Path::new(path).join("DCIM");
-                let open_at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path.clone() };
-                let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, &open_at));
-                source_row(app, ui, &format!("importCard-{i}"), name, &open_at, on);
-            }
-        }
-        // This PC: every drive, each a folder tree to open down to the folder to import from
-        heading(ui, "This PC");
-        let drives = crate::panels::left::fs_cached(ui, "import-drives", "", 5.0, list_drives).unwrap_or_default();
-        if drives.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                ui.label(egui::RichText::new(crate::i18n::tr("Looking for drives…")).color(t.text_dim));
+            group(ui, "Cards and Cameras", |ui| {
+                for (i, (name, path)) in cards.iter().enumerate() {
+                    // a card opens at its DCIM folder
+                    let dcim = std::path::Path::new(path).join("DCIM");
+                    let open_at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path.clone() };
+                    let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, &open_at));
+                    source_row(app, ui, &format!("importCard-{i}"), name, &open_at, on, Icon::Card);
+                }
             });
         }
-        for (label, path) in &drives {
-            // each drive its own tree (`place` = the drive): a card lies inside the disk it is mounted on too,
-            // and its two rows must not share an arrow (issue #1234)
-            crate::panels::left::folder_tree(app, ui, &format!("drives:{path}"), label, path, 0.0, current.as_deref(), true, false);
-        }
-        heading(ui, "Folders");
-        crate::panels::left::local_body(app, ui);
+        // This PC: every drive, each a folder tree to open down to the folder to import from
+        group(ui, "This PC", |ui| {
+            let drives = crate::panels::left::fs_cached(ui, "import-drives", "", 5.0, list_drives).unwrap_or_default();
+            if drives.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(egui::RichText::new(crate::i18n::tr("Looking for drives…")).color(t.text_dim));
+                });
+            }
+            for (label, path) in &drives {
+                // each drive its own tree (`place` = the drive): a card lies inside the disk it is mounted on too,
+                // and its two rows must not share an arrow (issue #1234)
+                crate::panels::left::folder_tree(app, ui, &format!("drives:{path}"), label, path, 0.0, current.as_deref(), true, false);
+            }
+        });
+        group(ui, "Folders", |ui| crate::panels::left::local_body(app, ui));
         // the folders browsed lately, newest first
         let mut recent: Vec<(String, String)> = app.session.catalog.browsed_folders().iter().map(|(f, at)| (at.clone(), f.clone())).collect();
         recent.sort_by(|a, b| b.cmp(a));
         let recent: Vec<String> = recent.into_iter().map(|(_, f)| f).filter(|f| std::path::Path::new(f).is_dir()).take(6).collect();
         if !recent.is_empty() {
-            heading(ui, "Recent");
-            for (i, f) in recent.iter().enumerate() {
-                let name = std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
-                let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, f));
-                source_row(app, ui, &format!("importRecent-{i}"), &name, f, on);
-            }
+            group(ui, "Recent", |ui| {
+                for (i, f) in recent.iter().enumerate() {
+                    let name = std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
+                    let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, f));
+                    source_row(app, ui, &format!("importRecent-{i}"), &name, f, on, Icon::Folder);
+                }
+            });
         }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
-                && let Err(e) = app.run("file.addPhotos", json!({}))
-            {
-                app.toast_error(ui.ctx(), e);
-            }
-        });
-        ui.add_space(16.0);
+        if dense.is_none() {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
+                    && let Err(e) = app.run("file.addPhotos", json!({}))
+                {
+                    app.toast(ui.ctx(), e);
+                }
+            });
+            ui.add_space(16.0);
+        }
     });
+    if let Some(s) = dense {
+        let g = &s.grid;
+        let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - foot_h), full.max);
+        crate::look::Draw::of(ui).bar(bar);
+        let key = Rect::from_min_size(
+            pos2(bar.left() + g.margin - g.step, bar.top() + g.line + (bar.height() - g.line - g.footer_key) / 2.0),
+            vec2(bar.width() - 2.0 * (g.margin - g.step), g.footer_key),
+        );
+        register(ui.ctx(), "button:importFiles", key);
+        if crate::look::parts::key(ui, key, "import-files", crate::look::Mark::Text(crate::i18n::tr("Import Individual Files…")), crate::look::PLAIN)
+            .clicked()
+            && let Err(e) = app.run("file.addPhotos", json!({}))
+        {
+            app.toast(ui.ctx(), e);
+        }
+    }
 }
 
 /// The bar over the photos: where they come from, what the big button takes and the button. On a
