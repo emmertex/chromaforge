@@ -35,6 +35,7 @@ pub mod layout_overlay;
 pub mod left;
 pub mod lens_blur;
 pub mod levels;
+pub mod lib_form;
 pub mod library_problem;
 pub mod manager_table;
 #[cfg(not(target_arch = "wasm32"))]

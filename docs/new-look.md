@@ -121,3 +121,10 @@ colour must differ.
 - **Presets** and **Versions**: preset groups as trays; the version rows carry a small picture, the name and the time; Named and Auto as card tabs.
 - **Publish services** and **Import sources** take the same rows. Classic draws as before.
 
+## Library right panel and Import settings (package nui-libright)
+
+- **Library right column**: Quick Develop, Keywording, Keyword List and Metadata as cards on the kit's form: a label column, 22 px rows, joined keys for the stepping buttons, tabs over the keyword chips, the keyword set drop-down and the sync bar at the foot.
+- **Metadata**: its own dense form (`panels/metadata_dense.rs`), with the preset drop-down and Copy / Paste.
+- **Import tab**: the settings column on the same form (Transfer, Into, folders, rename template, Apply cards), and the bottom bar with Show, Take and Import. Narrow columns read whole: Transfer and Previews take two rows, the Into path keeps its drive and its end.
+- Classic and Modern draw as before.
+
