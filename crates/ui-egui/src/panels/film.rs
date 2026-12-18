@@ -365,7 +365,7 @@ fn one(app: &mut LccApp, ui: &mut egui::Ui, d: &Draw<'_>, id: lcc_catalog::Photo
             app.run("library.select", json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture)}))
         };
         if compare && let Err(e) = r {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
     }
     // a double-clicked thumbnail centres the map on its pin and zooms in, even when the pin was already on screen
