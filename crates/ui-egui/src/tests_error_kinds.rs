@@ -324,6 +324,37 @@ fn every_print_entry_refuses_a_job_too_large() {
     assert!(!dir.join("out.pdf").exists() && !h.app.print.busy);
 }
 
+/// A slideshow export, a timelapse and a web gallery are held to the memory budget the same way: a script gets the
+/// figures and no dialog, a person the dialog, and nothing is written.
+#[test]
+fn the_slideshow_timelapse_and_web_exports_refuse_a_job_too_large() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-exporter-budget");
+    let out = dir.join("out").to_string_lossy().into_owned();
+    let movie = dir.join("tl.mp4").to_string_lossy().into_owned();
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    let cases = [
+        ("slideshow.exportJpeg", json!({"dir": out})),
+        ("slideshow.exportPdf", json!({"dir": out})),
+        ("slideshow.exportVideo", json!({"dir": out})),
+        ("slideshow.export", json!({"dir": out, "format": "jpeg"})),
+        ("app.timelapse", json!({"path": movie, "size": "64x64"})),
+        ("webui.export", json!({"dir": out})),
+    ];
+    for (command, params) in cases {
+        let script = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        assert_eq!(script["errorKind"], "resourceLimit", "{command}: {script}");
+        assert_eq!(h.app.ui.dialog, None, "{command}: a script opens nothing");
+        assert_eq!(h.app.run(command, params).unwrap(), json!({"asked": true, "dialog": "jobRefusal"}), "{command}");
+        let Some(Dialog::JobRefusal { refusal }) = h.app.ui.dialog.clone() else { panic!("{command}: {:?}", h.app.ui.dialog) };
+        assert!(refusal.needed > refusal.granted, "{command}: {refusal:?}");
+        h.app.ui.dialog = None;
+    }
+    assert!(!std::path::Path::new(&out).exists() && !std::path::Path::new(&movie).exists(), "nothing is written");
+}
+
 /// A selection over what one job holds is refused, not cut to the first photos.
 #[test]
 fn a_print_of_too_many_photos_is_refused_not_cut() {

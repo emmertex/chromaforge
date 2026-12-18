@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::command_error::CommandError;
 use crate::pick::{PickRequest, Picked};
 use crate::state::Dialog;
 
@@ -37,28 +38,34 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
             app.ui.dialog = Some(new_dialog());
             Ok(Value::Null)
         }
-        "app.timelapse" if COMMANDS.iter().any(|c| c.0 == id) => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
-            }
-            let mut params = p.clone();
-            if p.get("path").is_none() {
-                let prores = p.get("format").and_then(Value::as_str) == Some("prores");
-                let (filter, ext, name): (&str, &'static [&'static str], &str) =
-                    if prores { ("QuickTime", &["mov"], "Timelapse.mov") } else { ("MPEG-4", &["mp4"], "Timelapse.mp4") };
-                let req = PickRequest::save(crate::i18n::tr("Timelapse Video"), filter, ext, name);
-                let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
-                    Picked::Now(paths) => paths,
-                    Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable => return Some(Err("no save dialog on this platform; supply path".into())),
-                };
-                let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
-                *params.field_mut("path") = json!(path);
-            }
-            start(app, &params)
-        }
+        "app.timelapse" => return job_command(app, id, p).map(|r| r.map_err(|e| e.message)),
         _ => return None,
     })
+}
+
+/// `app.timelapse`, which keeps a memory refusal's figures (a person is shown them in a dialog: [`LccApp::run`]).
+pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    if id != "app.timelapse" || !COMMANDS.iter().any(|c| c.0 == id) {
+        return None;
+    }
+    if app.export.is_some() {
+        return Some(Err("an export is already running".into()));
+    }
+    let mut params = p.clone();
+    if p.get("path").is_none() {
+        let prores = p.get("format").and_then(Value::as_str) == Some("prores");
+        let (filter, ext, name): (&str, &'static [&'static str], &str) =
+            if prores { ("QuickTime", &["mov"], "Timelapse.mov") } else { ("MPEG-4", &["mp4"], "Timelapse.mp4") };
+        let req = PickRequest::save(crate::i18n::tr("Timelapse Video"), filter, ext, name);
+        let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
+            Picked::Now(paths) => paths,
+            Picked::Later => return Some(Ok(Value::Null)),
+            Picked::Unavailable => return Some(Err("no save dialog on this platform; supply path".into())),
+        };
+        let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
+        *params.field_mut("path") = json!(path);
+    }
+    Some(start(app, &params))
 }
 
 pub fn dialog_params(d: &Dialog) -> Option<Value> {
@@ -69,12 +76,12 @@ pub fn dialog_params(d: &Dialog) -> Option<Value> {
     }))
 }
 
-pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
+pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, CommandError> {
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
     let prepared = lcc_engine::timelapse::prepare(&mut app.session, params)
-        .map_err(|e| e.into_message("this timelapse", lcc_engine::timelapse::TIMELAPSE_SHRINK))?;
+        .map_err(|e| CommandError::from(e.into_engine("this timelapse", lcc_engine::timelapse::TIMELAPSE_SHRINK)))?;
     let total = prepared.len();
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));

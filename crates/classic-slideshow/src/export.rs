@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use lcc_catalog::PhotoId;
 use lcc_engine::bounded_read::{ReadError, read_bounded};
+use lcc_engine::creations::PrepareError;
 use lcc_engine::export::{ExportFormat, ExportOptions, encode_image, write_file};
 use lcc_engine::originals::OriginalGuard;
 use lcc_engine::{RenderJob, Session};
@@ -123,8 +124,9 @@ fn export_need(p: &Prepared) -> u64 {
     need
 }
 
-/// How an export needs less memory, for a refusal's message.
-const SHRINK: &str = "choose fewer photos or a smaller size";
+/// What a refusal of an export calls it, and how it can need less ([`PrepareError::into_engine`]).
+pub const MEMORY_WHAT: &str = "this slideshow export";
+pub const MEMORY_SHRINK: &str = "choose fewer photos or a smaller size";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoFormat {
@@ -219,7 +221,7 @@ pub fn prepare(
     dir: &Path,
     name: &str,
     plate: &str,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, PrepareError> {
     let mut p = prepare_unclaimed(session, ids, settings, width, height, quality, dir, name, plate)?;
     p.claim_memory(session)?;
     Ok(p)
@@ -335,7 +337,7 @@ pub fn prepare_video(
     dir: &Path,
     name: &str,
     plate: &str,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, PrepareError> {
     if !(1..=60).contains(&fps) {
         return Err("frame rate must be 1…60".into());
     }
@@ -343,7 +345,8 @@ pub fn prepare_video(
     if width < MIN_VIDEO_EDGE || height < MIN_VIDEO_EDGE || width > MAX_VIDEO_EDGE || height > MAX_VIDEO_EDGE || width * height > MAX_VIDEO_PIXELS {
         return Err(format!(
             "a movie frame is {MIN_VIDEO_EDGE}…{MAX_VIDEO_EDGE} px a side and at most {MAX_VIDEO_PIXELS} pixels (4096 × 2304), not {width} × {height}"
-        ));
+        )
+        .into());
     }
     let mut p = prepare_unclaimed(session, ids, settings, width, height, quality, dir, name, plate)?;
     let (music, warning) = match mixed_music(&p.settings) {
@@ -356,7 +359,7 @@ pub fn prepare_video(
     let secs = music.as_ref().map(crate::music::Audio::seconds);
     let plan = Plan::new(ids.len(), &once, 0x5eed, secs);
     if plan.duration() > MAX_VIDEO_SECONDS {
-        return Err(format!("a slideshow movie runs at most {} hours", MAX_VIDEO_SECONDS / 3600.0));
+        return Err(format!("a slideshow movie runs at most {} hours", MAX_VIDEO_SECONDS / 3600.0).into());
     }
     p.segments = plan.segments;
     p.timing = (plan.hold, plan.fade);
@@ -386,7 +389,7 @@ pub fn prepare_pdf(
     dir: &Path,
     name: &str,
     plate: &str,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, PrepareError> {
     let mut p = prepare_unclaimed(session, ids, settings, width, height, quality, dir, name, plate)?;
     p.pdf = true;
     p.claim_memory(session)?;
@@ -399,9 +402,9 @@ const PT_PER_PX: f64 = 0.75;
 impl Prepared {
     /// Count the export in the shared memory pool until it is dropped; refused, with what it needs and what it can
     /// have, when the computer can't hold it.
-    fn claim_memory(&mut self, session: &Session) -> Result<(), String> {
-        let claim = lcc_engine::job_memory::claim_here(session.job_memory_override, export_need(self), "slideshow export")
-            .map_err(|r| lcc_engine::creations::PrepareError::Refusal(r).into_message("this slideshow export", SHRINK))?;
+    fn claim_memory(&mut self, session: &Session) -> Result<(), PrepareError> {
+        let claim =
+            lcc_engine::job_memory::claim_here(session.job_memory_override, export_need(self), "slideshow export").map_err(PrepareError::Refusal)?;
         self.claim = Some(claim);
         Ok(())
     }
@@ -857,6 +860,8 @@ mod tests {
         drop((stills, pdf, movie));
         session.job_memory_override = Some(a - 1);
         let e = prepare(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").err().unwrap();
+        assert!(matches!(e, PrepareError::Refusal(_)), "{e:?}");
+        let e = e.into_message(MEMORY_WHAT, MEMORY_SHRINK);
         assert!(e.contains("this slideshow export") && e.contains("choose fewer photos"), "{e}");
         session.job_memory_override = Some(a);
         assert!(prepare(&mut session, &ids, &s, 640, 480, 85, &dir, "show", "").is_ok(), "at the figure");
@@ -1026,7 +1031,7 @@ mod tests {
         assert!(dir.join("Trip (2024).v2.pdf").exists());
         for bad in ["", "  ", "a/b", "../x", "x:y"] {
             let e = prepare(&mut session, &ids, &Settings::default(), 160, 90, 85, &dir, bad, "").map(|_| ()).unwrap_err();
-            assert!(!e.is_empty(), "{bad}");
+            assert!(!e.to_string().is_empty(), "{bad}");
         }
         let _ = std::fs::remove_dir_all(dir);
 
@@ -1082,7 +1087,7 @@ mod tests {
             match r {
                 Ok(_) => true,
                 Err(e) => {
-                    assert!(e.contains("movie frame"), "{w}×{h}: {e}");
+                    assert!(e.to_string().contains("movie frame"), "{w}×{h}: {e}");
                     false
                 }
             }
@@ -1182,6 +1187,7 @@ mod tests {
             prepare(&mut session, &ids, &Settings::default(), 160, 90, 85, &dir, &format!("{name}n"), "")
                 .map(|_| ())
                 .unwrap_err()
+                .to_string()
                 .contains("too long")
         );
         let _ = std::fs::remove_dir_all(dir);

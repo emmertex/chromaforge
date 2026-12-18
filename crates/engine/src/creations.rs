@@ -536,6 +536,22 @@ impl std::fmt::Display for RenderStop {
     }
 }
 
+impl std::fmt::Display for PrepareError {
+    /// A refusal as the figures it holds, without a job's name (a caller that names the job uses
+    /// [`PrepareError::into_message`]).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refusal(r) => write!(
+                f,
+                "the computer cannot hold this job: it needs about {} MB and can give it {} MB",
+                crate::job_memory::needed_mb(r.needed),
+                r.granted >> 20
+            ),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
 impl From<String> for PrepareError {
     fn from(msg: String) -> Self {
         Self::Failed(msg)
