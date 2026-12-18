@@ -1,0 +1,3 @@
+### Large prints and contact sheets count the memory a render uses while it is made
+- A render in progress holds a good deal more than the picture it leaves behind, about 36 bytes for each pixel of the photo for an 8-bit job (16 for a 16-bit one). Measured: a print of four 12,000 px photos used about 13 GB where it had been counted as needing 2.6 GB. That working memory is now counted, so a job that would have outgrown the computer is refused (or offered the disk) instead of slowing it to a crawl.
+- A job makes as many renders at once as its share of memory has room for, up to as many as the computer makes at once, and one at a time where it is tight. A large job on a smaller computer is slower, not refused, as long as one render fits.

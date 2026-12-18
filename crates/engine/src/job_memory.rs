@@ -232,6 +232,30 @@ impl MemoryLedger {
         Ok(Claim { ledger: self.clone(), id, grant: grant.bytes })
     }
 
+    /// [`Self::try_claim`] for a job that goes faster with more of `extra_each` bytes (one more render at once): `need`
+    /// is the least it can run on, and each of up to `extra_max` more is claimed too while the grant has room for it.
+    /// Returns the claim and how many were taken. Refused only when `need` itself doesn't fit.
+    pub fn try_claim_up_to(
+        &self,
+        class: JobClass,
+        need: u64,
+        extra_each: u64,
+        extra_max: u64,
+        owner: &'static str,
+        machine: &MachineMemory,
+        override_bytes: Option<u64>,
+    ) -> Result<(Claim, u64), Refusal> {
+        let mut state = self.lock();
+        let grant = admit(&mut state, class, need, machine, override_bytes)?;
+        let spare = grant.bytes.saturating_sub(need);
+        let taken = spare.checked_div(extra_each).map_or(extra_max, |room| extra_max.min(room));
+        let bytes = need.saturating_add(taken.saturating_mul(extra_each));
+        state.next = state.next.wrapping_add(1);
+        let id = state.next;
+        state.claims.push((id, ClaimRow { class, bytes, owner }));
+        Ok((Claim { ledger: self.clone(), id, grant: grant.bytes }, taken))
+    }
+
     /// Whether a claim of `need` would be granted now, reserving nothing: to refuse a job before asking anything
     /// about it.
     pub fn precheck(&self, class: JobClass, need: u64, machine: &MachineMemory, override_bytes: Option<u64>) -> Result<(), Refusal> {
