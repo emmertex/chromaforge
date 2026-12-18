@@ -30,6 +30,45 @@ pub const BLANK: [f32; 3] = [0.55, 0.55, 0.55];
 /// catch (issue #3320).
 pub const MAX_RENDER_PIXELS: f64 = 512e6;
 
+/// How a frame's one resample reads the source ([`Frame::sample`], and the GPU's warp kernels follow it): chosen by the
+/// photo's rendering process so existing edits keep the look they were made with ([`WarpFilter::of`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WarpFilter {
+    /// Bilinear (processes V1 to V14): two pixels on each axis. A sample between pixels averages them, so a picture
+    /// moved by a fraction of a pixel (every lens warp, perspective, a straightening, a crop on a fractional pixel) keeps
+    /// about 80 % of its fine detail.
+    #[default]
+    Bilinear,
+    /// Catmull-Rom held to the range of the four pixels that bracket the sample (V15): about 92 % of the fine detail, and no
+    /// halo at a hard edge ([`Rgb32f::sample_catmull_rom_clamped`]).
+    CatmullRomClamped,
+}
+
+impl WarpFilter {
+    /// The filter a photo of `process` is resampled with.
+    pub fn of(process: lcc_develop::Process) -> WarpFilter {
+        if process >= lcc_develop::Process::V15 { WarpFilter::CatmullRomClamped } else { WarpFilter::Bilinear }
+    }
+
+    /// The source's value at continuous pixel coordinates (pixel centres at +0.5).
+    #[inline]
+    pub fn sample(self, img: &Rgb32f, x: f32, y: f32) -> [f32; 3] {
+        match self {
+            WarpFilter::Bilinear => img.sample_bilinear(x, y),
+            WarpFilter::CatmullRomClamped => img.sample_catmull_rom_clamped(x, y),
+        }
+    }
+
+    /// One channel of [`WarpFilter::sample`], where only that channel is wanted (the lens warp's red and blue positions).
+    #[inline]
+    pub fn sample_channel(self, img: &Rgb32f, x: f32, y: f32, ch: usize) -> f32 {
+        match self {
+            WarpFilter::Bilinear => img.sample_bilinear(x, y).get(ch).copied().unwrap_or(0.0),
+            WarpFilter::CatmullRomClamped => img.sample_catmull_rom_clamped_channel(x, y, ch),
+        }
+    }
+}
+
 /// The geometric frame of a render.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
@@ -54,6 +93,9 @@ pub struct Frame {
     /// Filter of the area downscale ahead of the bilinear resample ([`Frame::sample`]); see
     /// [`crate::Downscale`].
     pub downscale: Filter,
+    /// The filter of the one resample ([`WarpFilter::of`] the photo's process). Masks and alpha planes follow the pixels'
+    /// positions but always sample bilinearly ([`Frame::sample_alpha`]): a matte must not ring.
+    pub filter: WarpFilter,
 }
 
 /// Where a windowed [`Frame`]'s pixels sit in the full output: its offset and the full output's
@@ -108,6 +150,7 @@ impl Frame {
             view: None,
             downscale: Filter::Mitchell,
             masks_on_photo: false,
+            filter: WarpFilter::of(s.process.process()),
         };
         // (an extended crop keeps the canvas the lens correction shows past the photo, for the fill)
         if Frame::keeps_crop_inside_photo(s, apply_crop) {
@@ -543,6 +586,27 @@ impl Frame {
         SamplePlan { ow, oh, prefilter, sx, sy, mode }
     }
 
+    /// Whether sampling a `w × h` output of a `src_w × src_h` source reads between the source's pixels, so that the
+    /// frame's [`WarpFilter`] decides the values: a warp, a scale or a turn does, and so does a shift by a fraction of a
+    /// pixel; a copy, a flip or a shift by whole pixels reads pixel centres and gives the pixels themselves, whatever the
+    /// filter.
+    pub fn moves_between_pixels(&self, src_w: usize, src_h: usize, w: usize, h: usize) -> bool {
+        match self.sample_plan(src_w, src_h, w, h).mode {
+            SampleMode::Copy => false,
+            SampleMode::Warp(_) => true,
+            SampleMode::Affine(xf) => {
+                let [a, b, c, d, e, f] = xf.0;
+                let unit = |v: f64| (v.abs() - 1.0).abs() < 1e-9;
+                // (as `noise_steps`: output pixel x reads the source at ±(x + 0.5) + e, a pixel centre when that is whole)
+                let whole = |s: f64, t: f64| {
+                    let phase = (0.5 * s + t - 0.5).rem_euclid(1.0);
+                    phase < 1e-6 || phase > 1.0 - 1e-6
+                };
+                !(unit(a) && unit(d) && b.abs() < 1e-9 && c.abs() < 1e-9 && whole(a, e) && whole(d, f))
+            }
+        }
+    }
+
     /// The resamplings [`Self::sample`] takes a `src_w × src_h` source through to a `w × h` output, as the colour NR's
     /// noise model carries them ([`crate::sensor_noise`]): the orientation, the prefilter, then the bilinear sample.
     /// The sample is a [`Resample::Shift`](crate::sensor_noise::Resample::Shift) when the mapping only moves the picture
@@ -675,19 +739,20 @@ impl Frame {
         h: usize,
         alloc: impl Fn(usize, usize) -> Result<Rgb32f, AllocError>,
     ) -> Result<Rgb32f, AllocError> {
+        let filter = self.filter;
         let affine = |xf: Affine| -> Result<Rgb32f, AllocError> {
             let mut out = alloc(w, h)?;
             par_rows(&mut out.data, w, |y, row| {
                 for (x, px) in row.iter_mut().enumerate() {
                     let p = xf.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-                    *px = base.sample_bilinear(p.x as f32, p.y as f32);
+                    *px = filter.sample(&base, p.x as f32, p.y as f32);
                 }
             });
             Ok(out)
         };
         match (plan.mode, self.warp.as_ref()) {
             (SampleMode::Copy, _) => Ok(base.into_owned()),
-            (SampleMode::Warp(o2t), Some(warp)) => Ok(sample_warped(&base, plan.sx, plan.sy, warp, o2t, alloc(w, h)?)),
+            (SampleMode::Warp(o2t), Some(warp)) => Ok(sample_warped(&base, self.filter, plan.sx, plan.sy, warp, o2t, alloc(w, h)?)),
             // `sample_plan` plans a warp only when there is one; without it the same mapping is affine
             (SampleMode::Warp(o2t), None) => affine(Affine::scale(plan.sx, plan.sy) * o2t),
             (SampleMode::Affine(xf), _) => affine(xf),
@@ -789,7 +854,7 @@ fn infallible(r: Result<Rgb32f, AllocError>) -> Rgb32f {
 
 /// One resample through the warp: `o2t` maps output px → transformed px, the warp maps those to source px
 /// (scaled by `sx, sy` into `base`). `out` is the `w × h` output buffer.
-fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, mut out: Rgb32f) -> Rgb32f {
+fn sample_warped(base: &Rgb32f, filter: WarpFilter, sx: f64, sy: f64, wp: &Warp, o2t: Affine, mut out: Rgb32f) -> Rgb32f {
     let w = out.width;
     let per_channel = wp.per_channel();
     let gain = wp.has_gain();
@@ -799,11 +864,11 @@ fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, mut ou
                 *px = BLANK;
                 continue;
             };
-            let mut v = base.sample_bilinear((g.x * sx) as f32, (g.y * sy) as f32);
+            let mut v = filter.sample(base, (g.x * sx) as f32, (g.y * sy) as f32);
             if per_channel {
                 for ch in [0usize, 2] {
                     let q = wp.corrected_to_source(c, ch);
-                    v[ch] = base.sample_bilinear((q.x * sx) as f32, (q.y * sy) as f32)[ch];
+                    v[ch] = filter.sample_channel(base, (q.x * sx) as f32, (q.y * sy) as f32, ch);
                 }
             }
             if gain {

@@ -901,8 +901,14 @@ pub fn render(
             host.sampled = Some(img);
             b
         }
-        // (a WarpRectilinear2 chain also goes to the CPU: its degree-14 polynomial needs f64)
-        None if gpu.fits(src.data.len() * 3) && !plan.frame.warp.as_ref().is_some_and(|w| w.needs_f64()) => {
+        // (a WarpRectilinear2 chain also goes to the CPU: its degree-14 polynomial needs f64; so does a frame whose
+        // filter the kernels do not have yet and that reads between pixels: only the bilinear one is on the device,
+        // `lcc_pipeline::geometry::WarpFilter`)
+        None if gpu.fits(src.data.len() * 3)
+            && !plan.frame.warp.as_ref().is_some_and(|w| w.needs_f64())
+            && (plan.frame.filter == lcc_pipeline::geometry::WarpFilter::Bilinear
+                || !plan.frame.moves_between_pixels(src.width, src.height, w, h)) =>
+        {
             let upload = || gpu.upload(rgb_words(src));
             // (a source too big for a view's stages to keep is the one shared copy: a window is
             // cut from the photo's own pixels, and what its stages keep is its own sampled pixels)
