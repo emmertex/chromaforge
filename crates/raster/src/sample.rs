@@ -83,6 +83,11 @@ impl Rgb32f {
 /// The four Catmull-Rom weights (summing to 1) for a sample `t` (0..1) past the second of the four pixels it reads: pixel
 /// `k` (0..4) is at distance `t + 1 − k`. At `t = 0` and `t = 1` they are exactly 0 and 1, so a sample on a pixel
 /// centre is the pixel.
+///
+/// Sources: E. Catmull and R. Rom, "A class of local interpolating splines", in Barnhill and Riesenfeld (eds.),
+/// Computer Aided Geometric Design, Academic Press, 1974; R. G. Keys, "Cubic convolution interpolation for digital
+/// image processing", IEEE Trans. Acoustics, Speech and Signal Processing 29(6), 1981 (the a = −0.5 member of the family).
+/// The clamp to the bracketing pixels (`sample_catmull_rom_clamped`) is this project's own design.
 pub fn catmull_rom_taps(t: f32) -> [f32; 4] {
     let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     let (t2, t3) = (t * t, t * t * t);

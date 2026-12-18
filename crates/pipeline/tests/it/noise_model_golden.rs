@@ -25,7 +25,7 @@ fn lens() -> EmbeddedLens {
             radius: 0.6,
         }),
         vignette: None,
-        stages: Default::default(),
+        ..Default::default()
     }
 }
 

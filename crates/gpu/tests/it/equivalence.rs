@@ -3466,7 +3466,7 @@ fn fringed_lens() -> lcc_develop::EmbeddedLens {
             radius: 0.6,
         }),
         vignette: None,
-        stages: Default::default(),
+        ..Default::default()
     }
 }
 
