@@ -439,6 +439,17 @@ pub struct SidecarData {
 /// The name [`SidecarData::settings_dropped`] and the warning built from it use for the whole `lc:settings` block.
 const SETTINGS_BLOCK: &str = "lc:settings";
 
+impl SidecarData {
+    /// Whether the sidecar's develop settings turn lens corrections on themselves.
+    pub(crate) fn turns_lens_on(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(d)) => d.optics.lens_profile,
+            Some(DevelopPatch::Readable { kept: v, .. } | DevelopPatch::Partial(v)) => crate::crs::turns_lens_on(v),
+            None => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DevelopPatch {
     /// Our own complete settings (`lc:settings`).

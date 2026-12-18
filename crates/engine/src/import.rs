@@ -682,6 +682,16 @@ impl ImportDefaults {
     }
 }
 
+/// Whether import's defaults would turn lens corrections on for `p` without a camera's own correction (a default
+/// preset). Such a photo gets no stand-in record ([`crate::files::unread_camera_lens`]): the switch is not the
+/// camera's, so reading the file must not take it back.
+pub(crate) fn lens_on_without_camera(s: &Session, p: &Photo) -> bool {
+    let mut plain = p.clone();
+    plain.embedded_lens = None;
+    apply_import_defaults(s, &mut plain);
+    plain.develop.optics.lens_profile
+}
+
 /// Give a freshly imported photo its default settings: the camera defaults, then the matching
 /// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
 pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
@@ -3540,7 +3550,12 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     .map(|prov| Box::new(s.restored_merge_sources(&merged_path, &prov)));
                 p.set_preview_only(info.preview_only.clone());
                 // a raw that can't be decoded yet: its camera's own correction still starts on
-                if p.embedded_lens.is_none() && info.preview_only.is_some() && crate::files::camera_corrects_lens(p.extension(), &p.meta.camera_model)
+                // (not one a sidecar or a default preset switches on itself)
+                if p.embedded_lens.is_none()
+                    && info.preview_only.is_some()
+                    && crate::files::camera_corrects_lens(p.extension(), &p.meta.camera_model)
+                    && !sidecar.as_ref().is_some_and(crate::sidecar::SidecarData::turns_lens_on)
+                    && !lens_on_without_camera(s, &p)
                 {
                     p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
                 }

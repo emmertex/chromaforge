@@ -2470,7 +2470,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // a camera's own correction starts on before the file is read, so these defaults, Lightroom's settings,
             // History and snapshots, and Reset all have it
             let model = Some(text(&src.image, EXIF_CAMERA_MODEL)).filter(|m| !m.is_empty()).unwrap_or(&p.meta.camera_model);
-            if p.kind == lcc_catalog::MediaKind::Raw && crate::files::camera_corrects_lens(p.extension(), model) {
+            if p.kind == lcc_catalog::MediaKind::Raw
+                && crate::files::camera_corrects_lens(p.extension(), model)
+                // (develop settings replace a default preset's; without them a preset that switches the box on keeps it)
+                && !(src.settings.is_empty() && crate::import::lens_on_without_camera(s, &p))
+            {
                 p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
             }
             crate::import::apply_import_defaults(s, &mut p);
@@ -2630,7 +2634,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     (partial, unknown)
                 })
             };
-            match apply_mapped(&base, own(mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect))) {
+            let mapped = mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect);
+            // Lightroom's own switch, on: the photo's edit, not the camera's default
+            let adobe_on = mapped.as_ref().is_ok_and(|(v, _)| crate::crs::turns_lens_on(v));
+            match apply_mapped(&base, own(mapped)) {
                 Ok((develop, unknown)) => {
                     p.develop = Arc::new(develop);
                     if touched.is_none() {
@@ -2669,6 +2676,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             if !versions.is_empty() {
                 snapshots_imported += versions.len();
                 p.versions = versions;
+            }
+            // (kept until here so History and snapshots read the photo as one whose camera corrects it)
+            if adobe_on && p.embedded_lens.as_deref() == Some(&crate::files::unread_camera_lens()) {
+                p.embedded_lens = None;
             }
         } else if let Some(c1) = src.capture_one.as_deref()
             && !keep_develop
@@ -6434,16 +6445,33 @@ pub(crate) mod tests {
     #[test]
     fn a_catalog_switch_does_not_turn_off_a_cameras_own_correction() {
         use SqlValue::{Integer as I, Null as N, Text as T};
-        for (model, later) in [("NIKON Z 9", false), ("NIKON Z 9", true), ("NIKON D850", false), ("NIKON D850", true)] {
-            let own = model == "NIKON Z 9";
-            let dir = std::env::temp_dir().join(format!("lcc-lrcat-own-lens-{own}-{later}-{}", std::process::id()));
+        // (body; read later; the file has the camera's correction; Lightroom's switch; a default preset switches it on)
+        // (`adobe`: Lightroom's switch, `None` for a photo without develop settings)
+        for case @ (model, later, in_file, adobe, preset) in [
+            ("NIKON Z 9", false, true, Some(0), false),
+            ("NIKON Z 9", true, true, Some(0), false),
+            ("NIKON D850", false, false, Some(0), false),
+            ("NIKON D850", true, false, Some(0), false),
+            // read, and the camera did not correct this one
+            ("NIKON Z 9", false, false, Some(0), false),
+            ("NIKON Z 9", true, false, Some(0), false),
+            // Lightroom's develop settings replace a default preset's
+            ("NIKON Z 9", true, false, Some(0), true),
+            // switched on by something other than the camera: reading the file does not take it back
+            ("NIKON Z 9", true, false, Some(1), false),
+            ("NIKON Z 9", true, false, None, true),
+            ("NIKON Z 9", true, true, Some(1), false),
+        ] {
+            let body_corrects = model == "NIKON Z 9";
+            let dir =
+                std::env::temp_dir().join(format!("lcc-lrcat-own-lens-{body_corrects}-{later}-{in_file}-{adobe:?}-{preset}-{}", std::process::id()));
             std::fs::create_dir_all(dir.join("Photos")).unwrap();
             let source = dir.join("source.lrcat");
             std::fs::write(dir.join("Photos/test.NEF"), b"original").unwrap();
             let mut tables = photo_tables((dir.to_str().unwrap(), ""));
             tables.retain(|t| t.0 != "AgLibraryFile");
             tables.push(("AgLibraryFile", "id_local INTEGER PRIMARY KEY, folder, idx_filename", vec![N, I(1), T("test.NEF".into())]));
-            let off = |exposure: &str| T(format!("s = {{ LensProfileEnable = 0, Exposure2012 = {exposure} }}"));
+            let off = |exposure: &str| T(format!("s = {{ LensProfileEnable = {}, Exposure2012 = {exposure} }}", adobe.unwrap_or(0)));
             tables.extend([
                 ("Adobe_imageDevelopSettings", "image INTEGER, text", vec![I(1), off("0.5")]),
                 (
@@ -6455,16 +6483,31 @@ pub(crate) mod tests {
                 ("AgHarvestedExifMetadata", "image INTEGER, cameraModelRef INTEGER", vec![I(1), I(1)]),
                 ("AgInternedExifCameraModel", "id_local INTEGER PRIMARY KEY, value", vec![N, T(model.into())]),
             ]);
+            if adobe.is_none() {
+                tables.retain(|t| !t.0.contains("Develop"));
+            }
             std::fs::write(&source, native_catalog(&tables)).unwrap();
             let mut s = crate::Session::new();
+            if preset {
+                s.presets.push(lcc_develop::Preset {
+                    id: "user.lens".into(),
+                    name: "lens".into(),
+                    group: "User".into(),
+                    settings: json!({"optics": {"lens_profile": true}}),
+                    favorite: false,
+                    builtin: false,
+                });
+                s.import_defaults.raw_preset = Some("user.lens".into());
+            }
             s.media.file_probe = Some(Arc::new(move |_| {
-                let lens = own.then(|| lcc_develop::EmbeddedLens { on_by_default: true, warp: Some(Default::default()), ..Default::default() });
+                let lens = in_file.then(|| lcc_develop::EmbeddedLens { on_by_default: true, warp: Some(Default::default()), ..Default::default() });
                 Ok(crate::media::ProbeInfo {
                     format: "NEF".into(),
                     width: 20,
                     height: 10,
                     content_hash: Some("read".into()),
                     embedded_lens: lens,
+                    lens_from_file: in_file,
                     meta: lcc_catalog::Meta { camera_model: model.into(), ..Default::default() },
                     ..Default::default()
                 })
@@ -6472,21 +6515,29 @@ pub(crate) mod tests {
             let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap().read_originals_later(later);
             let prepared = job.prepare(&std::sync::Arc::new(AtomicBool::new(false))).unwrap();
             crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap();
-            let check = |s: &crate::Session, when: &str| {
+            // the switch and Reset's value: `read` once the file has been
+            let check = |s: &crate::Session, read: bool| {
                 let photo = s.catalog.photos().next().unwrap();
-                assert_eq!(photo.develop.light.exposure, 0.5);
-                assert_eq!(photo.develop.optics.lens_profile, own, "{model}, later = {later}, {when}");
-                assert!(!photo.history.is_empty() && !photo.versions.is_empty());
-                assert!(photo.history.iter().all(|h| h.settings.optics.lens_profile == own), "History: {model}, {later}, {when}");
-                assert!(photo.versions.iter().all(|v| v.settings.optics.lens_profile == own), "Versions: {model}, {later}, {when}");
-                assert_eq!(photo.import_defaults().optics.lens_profile, own, "Reset: {model}, {later}, {when}");
+                let other = adobe == Some(1) || adobe.is_none() && preset;
+                // before its file is read, an unread original of a checked body is taken to be corrected
+                let camera = body_corrects && (in_file || (later && !read));
+                let on = camera || other;
+                assert_eq!(photo.develop.light.exposure, if adobe.is_some() { 0.5 } else { 0.0 });
+                assert_eq!(photo.develop.optics.lens_profile, on, "{case:?}, read = {read}");
+                assert!(adobe.is_none() || !photo.history.is_empty() && !photo.versions.is_empty());
+                assert!(photo.history.iter().all(|h| h.settings.optics.lens_profile == on), "History: {case:?}, {read}");
+                assert!(photo.versions.iter().all(|v| v.settings.optics.lens_profile == on), "Versions: {case:?}, {read}");
+                // (Lightroom's own "on" is the photo's edit, not its default)
+                let reset = adobe.is_none() && preset || camera && adobe != Some(1);
+                assert_eq!(photo.import_defaults().optics.lens_profile, reset, "Reset: {case:?}, {read}");
             };
-            check(&s, "imported");
+            check(&s, !later);
             if later {
                 s.execute("library.readOriginals", &serde_json::json!({})).unwrap();
-                check(&s, "read");
+                check(&s, true);
                 let photo = s.catalog.photos().next().unwrap();
-                assert_eq!(photo.embedded_lens.as_deref().map(|l| (l.on_by_default, l.warp.is_some())), own.then_some((true, true)));
+                let record = photo.embedded_lens.as_deref().map(|l| (l.on_by_default, l.warp.is_some()));
+                assert_eq!(record, in_file.then_some((adobe != Some(1), true)), "{case:?}");
             }
             std::fs::remove_dir_all(dir).unwrap();
         }

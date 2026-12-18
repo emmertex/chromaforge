@@ -591,6 +591,11 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
 /// Lightroom applies a camera's own lens correction (Nikon Z) whether or not "Enable Profile Corrections" is ticked,
 /// so an Adobe "off" for such a photo (its catalog's, or another app's sidecar) leaves the photo's switch as it is.
 /// `own`: the photo has such a correction ([`crate::files::photo_corrects_lens`]).
+/// Whether mapped settings turn "Enable Lens Corrections" on themselves.
+pub(crate) fn turns_lens_on(partial: &Value) -> bool {
+    partial.get("optics").and_then(|o| o.get("lens_profile")) == Some(&Value::Bool(true))
+}
+
 pub(crate) fn keep_own_lens_correction(partial: &mut Value, own: bool) {
     if own
         && let Some(optics) = partial.get_mut("optics").and_then(Value::as_object_mut)
