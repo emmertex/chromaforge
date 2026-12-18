@@ -1285,6 +1285,11 @@ pub fn menu_bar(app: &LccApp) -> Vec<(String, Vec<MenuNode>)> {
     bar
 }
 
+/// The items of the menu titled `title` (see [`menu_bar`]); built on demand, for the one menu that is open.
+fn menu_items(app: &LccApp, title: &str) -> Vec<MenuNode> {
+    menu_bar(app).into_iter().find(|(t, _)| t == title).map(|(_, items)| items).unwrap_or_default()
+}
+
 /// Run a menu item. Rating, flag and label items behave like their keys (the active photo only in
 /// Compare/Survey; Auto Advance moves on).
 /// The text-editing shortcuts a focused text field owns (⌘A / ⌘C / ⌘X / ⌘V / ⌘Z / ⇧⌘Z).
@@ -1439,10 +1444,12 @@ pub fn bar_width(ui: &egui::Ui, module: crate::module::ModuleId) -> f32 {
 /// "Menu" button when the space is too narrow. Returns the width used.
 pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
-    let bar = menu_bar(app);
+    // Only the titles are needed to draw the closed bar; the items of every menu (a few ms to build) are made
+    // when a menu is open, inside its popup.
+    let names: &[&str] = crate::lrc_menus::titles(app.ui.module);
     let font = t.font(13.0);
     let widths: Vec<f32> =
-        bar.iter().map(|(title, _)| ui.painter().layout_no_wrap(crate::i18n::tr(title).to_string(), font.clone(), t.text).size().x).collect();
+        names.iter().map(|title| ui.painter().layout_no_wrap(crate::i18n::tr(title).to_string(), font.clone(), t.text).size().x).collect();
     let text: f32 = widths.iter().sum();
     let n = widths.len().max(1) as f32;
     let gap = ((max_width - text) / n).clamp(MIN_TITLE_GAP, TITLE_GAP);
@@ -1458,9 +1465,9 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         ui.spacing_mut().item_spacing.x = (gap - 2.0 * TITLE_PAD).max(0.0);
         // All titles first, then their popups, so a title the pointer moves onto can take over
         // from the open menu before either is drawn (no frame with two menus or none).
-        let (titles, galleys): (Vec<egui::Response>, Vec<_>) = bar
+        let (titles, galleys): (Vec<egui::Response>, Vec<_>) = names
             .iter()
-            .map(|(title, _)| {
+            .map(|title| {
                 let (r, g) = title_button(ui, crate::i18n::tr(title), font.clone(), t.text_label);
                 crate::widgets::register(ui.ctx(), format!("menu:{title}"), r.rect);
                 (r, g)
@@ -1471,7 +1478,8 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         for (r, g) in titles.iter().zip(galleys) {
             paint_title(ui, r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(r)));
         }
-        for ((_, items), r) in bar.iter().zip(&titles) {
+        let shared: &LccApp = app;
+        for (title, r) in names.iter().zip(&titles) {
             // (opening and closing by click is done in `switch_open_title`)
             // (the click confirming a menu a hover opened must not close it again)
             let close = if confirmed == Some(egui::Popup::default_response_id(r)) {
@@ -1479,18 +1487,19 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
             } else {
                 egui::PopupCloseBehavior::CloseOnClick
             };
-            egui::Popup::menu(r)
-                .gap(MENU_GAP)
-                .close_behavior(close)
-                .open_memory(None)
-                .show(|ui| crate::menu_level::level(ui, 1, bar_bottom, |ui| nodes_ui(ui, items, mac, &mut clicked, 1, bar_bottom)));
+            egui::Popup::menu(r).gap(MENU_GAP).close_behavior(close).open_memory(None).show(|ui| {
+                let items = menu_items(shared, title);
+                crate::menu_level::level(ui, 1, bar_bottom, |ui| nodes_ui(ui, &items, mac, &mut clicked, 1, bar_bottom))
+            });
         }
         ui.spacing_mut().item_spacing.x = saved;
     } else {
         let (r, g) = title_button(ui, crate::i18n::tr("Menu"), font.clone(), t.text_label);
         crate::widgets::register(ui.ctx(), "menu:all", r.rect);
         paint_title(ui, &r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r)));
+        let shared: &LccApp = app;
         egui::Popup::menu(&r).gap(MENU_GAP).show(|ui| {
+            let bar = menu_bar(shared);
             crate::menu_level::level(ui, 1, bar_bottom, |ui| {
                 for (title, items) in &bar {
                     submenu(ui, title, menu_text(crate::i18n::tr(title)), 1, bar_bottom, |ui| nodes_ui(ui, items, mac, &mut clicked, 2, bar_bottom));
