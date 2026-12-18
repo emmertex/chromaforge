@@ -244,7 +244,10 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: 
             }
             std::fs::create_dir(to_dir.join(name)).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
             let inside = files_in_tree(&src, MAX_TREE_ENTRIES).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
-            sources.extend(inside.into_iter().map(|(file, path)| (format!("{name}/{file}"), path, true)));
+            // (a folder of content-named files: only the finished ones, never one still being written)
+            let only = crate::library_files::entry_for(name).and_then(|f| f.content_named);
+            let inside = inside.into_iter().filter(|(file, _)| only.is_none_or(|x| Path::new(file).extension().is_some_and(|e| e == x)));
+            sources.extend(inside.map(|(file, path)| (format!("{name}/{file}"), path, true)));
         } else if src.is_file() {
             sources.push((name.clone(), src, false));
         } else if src.is_dir() {
@@ -263,7 +266,12 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: 
         {
             std::fs::create_dir_all(parent).map_err(|e| io::Error::new(e.kind(), format!("backup of {name}: {e}")))?;
         }
-        match copy_verified(&src, &dest, Some((total, &mut written)), ctl) {
+        let copied = if !in_tree && crate::library_files::entry_for(&name).is_some_and(|f| f.appended) {
+            copy_verified_prefix(&src, &dest, Some((total, &mut written)), ctl)
+        } else {
+            copy_verified(&src, &dest, Some((total, &mut written)), ctl)
+        };
+        match copied {
             Ok(()) => {}
             Err(e) if in_tree && e.kind() == io::ErrorKind::NotFound => {
                 log::warn!("backup: {} was gone when it was copied, so it is not in the backup", src.display());
@@ -368,17 +376,23 @@ impl Read for Source<'_> {
 /// `src` (the file as it was opened: an app that renames a new file over its path meanwhile is no mismatch). The one
 /// copy-and-verify of the backups and of an exported catalog's originals. `progress` is `(total, running total)` over
 /// all the files of one backup (it is what the migration progress reports); `None` reports nothing.
+/// [`copy_verified`] of a file the app appends to while it runs ([`crate::library_files::LibraryFile::appended`]): the
+/// bytes it held when it was opened, and what is added during the copy is not an error.
+pub(crate) fn copy_verified_prefix(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
+    copy_verified_as(src, dst, progress, ctl, true, true)
+}
+
 pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
-    copy_verified_as(src, dst, progress, ctl, true)
+    copy_verified_as(src, dst, progress, ctl, true, false)
 }
 
 /// [`copy_verified`] that follows no link: `src` must be a regular file itself. A restore's staging copy reads a backup, which
 /// is not trusted to hold none.
 pub(crate) fn copy_verified_no_follow(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
-    copy_verified_as(src, dst, progress, ctl, false)
+    copy_verified_as(src, dst, progress, ctl, false, false)
 }
 
-fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl, follow: bool) -> io::Result<()> {
+fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl, follow: bool, prefix: bool) -> io::Result<()> {
     let counted = progress.is_some();
     let report = counted && crate::progress::active();
     let mut own = 0u64;
@@ -391,8 +405,12 @@ fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, c
     };
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
     let mut buf = vec![0u8; CHUNK];
+    // (a prefix copy stops at the length the file had when it was opened; a whole copy reads to the end)
+    let mut left = if prefix { input.metadata()?.len() } else { u64::MAX };
     loop {
-        let n = read_retrying(&mut Source(&mut input), &mut buf)?;
+        let want = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        let n = read_retrying(&mut Source(&mut input), buf.get_mut(..want).unwrap_or_default())?;
+        left = left.saturating_sub(n as u64);
         if n == 0 {
             break;
         }
@@ -445,10 +463,27 @@ fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, c
     }
     // (against the file that was read, from its start: `src` by its path may be another file by now)
     input.seek(SeekFrom::Start(0))?;
-    if !same_bytes(&mut input, &mut File::open(dst)?)? {
+    let mut copy = File::open(dst)?;
+    let same = if prefix { starts_with(&mut input, &mut copy)? } else { same_bytes(&mut input, &mut copy)? };
+    if !same {
         return Err(io::Error::other(format!("the copy of {} doesn't match it (was it changed meanwhile?)", src.display())));
     }
     Ok(())
+}
+
+/// `whole`, read from where it stands, begins with every byte of `part`.
+fn starts_with(whole: &mut File, part: &mut File) -> io::Result<bool> {
+    let (mut ba, mut bb) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    loop {
+        let m = read_full(part, &mut bb)?;
+        if m == 0 {
+            return Ok(true);
+        }
+        let n = read_full(whole, ba.get_mut(..m).unwrap_or_default())?;
+        if ba.get(..n) != bb.get(..m) {
+            return Ok(false);
+        }
+    }
 }
 
 fn same_bytes(fa: &mut File, fb: &mut File) -> io::Result<bool> {

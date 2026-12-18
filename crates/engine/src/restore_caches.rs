@@ -2,7 +2,8 @@
 //!
 //! The stores' own loaders reset to an empty store on anything they don't like and keep their state in a session; these read
 //! the files as bytes, change nothing about how the app loads them, and write a new file. An entry is kept only when the
-//! restored catalog backs it:
+//! restored catalog backs it. The two embedding files are also merged with the backup's own where it holds them: the
+//! library's records win, and the backup's fill in for the photos (or faces) the library has none for.
 //!
 //! - **ML embeddings** (`ml-embeddings-<model>.bin`): the photo is in the catalog, its id is below the trim point, and the
 //!   record's fingerprint is that of the photo's pixels (a replaced file's record fails it).
@@ -68,45 +69,73 @@ fn below(limit: Option<u64>, photo: u64) -> bool {
     limit.is_none_or(|t| photo < t)
 }
 
-fn ml(job: &CacheJob<'_>) -> Result<CacheResult, String> {
-    let meta = std::fs::symlink_metadata(job.inplace).map_err(|e| e.to_string())?;
+/// A search index file as the app would load it (the decoder skips a half-written last record and merges two records of one
+/// photo).
+fn read_ml(path: &Path) -> Result<lcc_ml::store::Store, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > ML_MAX_BYTES {
         return Err("it is not a store the app reads".into());
     }
-    let bytes = std::fs::read(job.inplace).map_err(|e| e.to_string())?;
-    let mut store = lcc_ml::store::Store::decode(&bytes, None, None).map_err(|e| e.to_string())?;
-    // (the decoder skips a half-written last record and merges two records of one photo: what it read is what the app would load)
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    lcc_ml::store::Store::decode(&bytes, None, None).map_err(|e| e.to_string())
+}
+
+fn ml(job: &CacheJob<'_>) -> Result<CacheResult, String> {
+    let mut store = read_ml(job.inplace)?;
+    let backed = |store: &lcc_ml::store::Store, id: u64| job.facts.get(id).is_some_and(|f| store.has(id, f.fingerprint));
     let before = store.len() as u64;
-    let keep: HashSet<u64> =
-        store.ids().filter(|id| below(job.limit, *id) && job.facts.get(*id).is_some_and(|f| store.has(*id, f.fingerprint))).collect();
-    if keep.len() as u64 == before {
+    let keep: HashSet<u64> = store.ids().filter(|id| below(job.limit, *id) && backed(&store, *id)).collect();
+    store.retain(|id| keep.contains(&id));
+    let kept = keep.len() as u64;
+    // the backup's records of photos the library has none for, where the same model made them (its ids are the restored
+    // catalog's own, so the trim point does not apply to them)
+    let mut from_backup = 0u64;
+    let theirs = job.backup.and_then(|p| read_ml(p).ok()).filter(|t| t.tag() == store.tag() && t.dim() == store.dim());
+    if let Some(theirs) = theirs {
+        for id in theirs.ids() {
+            if keep.contains(&id) || !backed(&theirs, id) {
+                continue;
+            }
+            let Some(record) = theirs.get_record(id) else { continue };
+            match store.insert(id, record.fingerprint, record.embedding.clone()) {
+                Ok(()) => from_backup += 1,
+                Err(e) => log::warn!("restore: a search index record of the backup is left out: {e}"),
+            }
+        }
+    }
+    if kept == before && from_backup == 0 {
         return Ok(CacheResult::Unchanged);
     }
-    store.retain(|id| keep.contains(&id));
     if let Err(e) = lcc_catalog::safe_file::write_atomic(job.out, &store.encode()) {
         return Ok(CacheResult::NotWritten(e.to_string()));
     }
-    Ok(CacheResult::Rewritten { kept: keep.len() as u64, dropped: before - keep.len() as u64, from_backup: 0, rescan: None })
+    Ok(CacheResult::Rewritten { kept, dropped: before - kept, from_backup, rescan: None })
 }
 
 fn face_embeddings(job: &CacheJob<'_>) -> Result<CacheResult, String> {
     let facts = job.facts;
     let limit = job.limit;
-    let rewritten = faces_index::rewrite_embeddings(job.inplace, job.out, &mut |photo, key| {
-        below(limit, photo)
-            && facts.get(photo).is_some_and(|f| f.faces.iter().any(|r| region_key(&lcc_geom::Rect { x0: r[0], y0: r[1], x1: r[2], y1: r[3] }) == key))
-    });
-    let (kept, dropped) = match rewritten {
-        Ok(counts) => counts,
+    let has_face = |photo: u64, key: [i32; 4]| {
+        facts.get(photo).is_some_and(|f| f.faces.iter().any(|r| region_key(&lcc_geom::Rect { x0: r[0], y0: r[1], x1: r[2], y1: r[3] }) == key))
+    };
+    let rewritten = faces_index::rewrite_embeddings(
+        job.inplace,
+        job.out,
+        &mut |photo, key| below(limit, photo) && has_face(photo, key),
+        job.backup,
+        &mut |photo, key| has_face(photo, key),
+    );
+    let done = match rewritten {
+        Ok(done) => done,
         Err(faces_index::Rewrite::Unreadable(why)) => return Err(why),
         Err(faces_index::Rewrite::NotWritten(why)) => return Ok(CacheResult::NotWritten(why)),
     };
-    if dropped == 0 {
-        // (nothing to drop: the library's file stays as it is, and the copy just written is not wanted)
+    if done.dropped == 0 && done.from_backup == 0 {
+        // (nothing to drop or add: the library's file stays as it is, and the copy just written is not wanted)
         let _ = std::fs::remove_file(job.out);
         return Ok(CacheResult::Unchanged);
     }
-    Ok(CacheResult::Rewritten { kept, dropped, from_backup: 0, rescan: None })
+    Ok(CacheResult::Rewritten { kept: done.kept, dropped: done.dropped, from_backup: done.from_backup, rescan: None })
 }
 
 /// The ids of a scanned record file: the file's own marks, or `None` when another detector made it (the app would ignore it).

@@ -2191,6 +2191,12 @@ impl Session {
             log::warn!("backup: the face scan's record could not be saved first: {e}");
         }
         crate::focus_scan::save_record(self);
+        // the face embeddings and the search index are held in memory between saves (a failed save leaves the file as
+        // it was, so the copy is behind, never wrong)
+        if let Err(e) = self.faces.index.save() {
+            log::warn!("backup: the face embeddings could not be saved first: {e}");
+        }
+        self.ml.save_store_now();
         Ok(())
     }
 }

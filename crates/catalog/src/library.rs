@@ -199,11 +199,11 @@ fn backup_names(dir: &Path, options: &crate::library_files::BackupOptions) -> st
     let mut names = names_to_keep(dir)?;
     let mut trees = Vec::new();
     for f in crate::library_files::backup_files(options).filter(|f| f.backups_only) {
-        names.push(f.name.to_string());
         if f.tree {
             trees.push(f.name.to_string());
         }
     }
+    names.extend(expand_names(dir, crate::library_files::backup_files(options).filter(|f| f.backups_only).map(|f| f.name))?);
     Ok((names, trees))
 }
 
@@ -219,9 +219,14 @@ pub fn tree_bytes(folder: &Path) -> Option<u64> {
 /// the folder has that match it, and the rest stay as they are (the copy skips one the library lacks). A folder with
 /// more entries than a copy scans is an error: a copy that left some out would be no copy of it.
 fn names_to_keep(dir: &Path) -> std::io::Result<Vec<String>> {
+    expand_names(dir, files_to_keep())
+}
+
+/// `wanted` for the library in `dir`, patterns expanded (see [`names_to_keep`]).
+fn expand_names(dir: &Path, wanted: impl IntoIterator<Item = &'static str>) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
     let mut listing: Option<Vec<String>> = None;
-    for name in files_to_keep() {
+    for name in wanted {
         if !name.contains('*') {
             names.push(name.to_string());
             continue;

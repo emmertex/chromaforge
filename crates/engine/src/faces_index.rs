@@ -346,59 +346,9 @@ pub(crate) enum Rewrite {
     NotWritten(String),
 }
 
-/// Copy the face embeddings file `input` to `out`, record by record, keeping each record for which `keep(photo, region key)`
-/// is true, in the file's order (the last of two records of one face wins at load, so order is kept). A half-written last record
-/// is dropped (and counted). Returns `(kept, dropped)`. The head is copied as it is: the tag and size stay the model's.
-pub(crate) fn rewrite_embeddings(input: &Path, out: &Path, keep: &mut dyn FnMut(u64, [i32; 4]) -> bool) -> Result<(u64, u64), Rewrite> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|e| Rewrite::Unreadable(e.to_string()))?);
-    let mut fixed = [0u8; 7];
-    file.read_exact(&mut fixed).map_err(|_| Rewrite::Unreadable("it is cut short".to_string()))?;
-    let tag_len = usize::from(u16::from_le_bytes([fixed[5], fixed[6]]));
-    let mut head = fixed.to_vec();
-    head.resize(7 + tag_len + 4, 0);
-    file.read_exact(&mut head[7..]).map_err(|_| Rewrite::Unreadable("it is cut short".to_string()))?;
-    let (_, record) = embeddings_layout(&head).map_err(Rewrite::Unreadable)?;
-    let (mut kept, mut dropped) = (0u64, 0u64);
-    let mut buf = vec![0u8; record];
-    let mut unread = false;
-    lcc_catalog::safe_file::write_atomic_with(out, &mut |w| {
-        w.write_all(&head)?;
-        loop {
-            let mut got = 0;
-            while got < record {
-                let n = file.read(&mut buf[got..]).inspect_err(|_| unread = true)?;
-                if n == 0 {
-                    break;
-                }
-                got += n;
-            }
-            if got == 0 {
-                return Ok(());
-            }
-            if got < record {
-                dropped += 1;
-                return Ok(());
-            }
-            let photo = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8]));
-            let mut key = [0i32; 4];
-            for (i, k) in key.iter_mut().enumerate() {
-                *k = i32::from_le_bytes(buf[8 + i * 4..12 + i * 4].try_into().unwrap_or([0; 4]));
-            }
-            if keep(photo, key) {
-                w.write_all(&buf)?;
-                kept += 1;
-            } else {
-                dropped += 1;
-            }
-        }
-    })
-    .map_err(|e| if unread { Rewrite::Unreadable(e.to_string()) } else { Rewrite::NotWritten(e.to_string()) })?;
-    Ok((kept, dropped))
-}
-
-/// The photos a face embeddings file holds records of, read record by record. A half-written last record is not counted.
-pub(crate) fn embedding_photos(input: &Path) -> Result<HashSet<u64>, String> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|e| e.to_string())?);
+/// A face embeddings file opened at its first record: the reader, the head as it is, and the size of a record.
+fn open_embeddings(path: &Path) -> Result<(std::io::BufReader<std::fs::File>, Vec<u8>, usize), String> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let mut fixed = [0u8; 7];
     file.read_exact(&mut fixed).map_err(|_| "it is cut short".to_string())?;
     let tag_len = usize::from(u16::from_le_bytes([fixed[5], fixed[6]]));
@@ -406,11 +356,117 @@ pub(crate) fn embedding_photos(input: &Path) -> Result<HashSet<u64>, String> {
     head.resize(7 + tag_len + 4, 0);
     file.read_exact(&mut head[7..]).map_err(|_| "it is cut short".to_string())?;
     let (_, record) = embeddings_layout(&head)?;
-    let mut photos = HashSet::new();
+    Ok((file, head, record))
+}
+
+/// Give `each` every whole record of `file`, in order. `Ok(true)` when a half-written last one was left over.
+fn each_record(file: &mut impl Read, record: usize, each: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<bool> {
     let mut buf = vec![0u8; record];
-    while file.read_exact(&mut buf).is_ok() {
-        photos.insert(u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8])));
+    loop {
+        let mut got = 0;
+        while got < record {
+            let n = file.read(&mut buf[got..])?;
+            if n == 0 {
+                return Ok(got > 0);
+            }
+            got += n;
+        }
+        each(&buf)?;
     }
+}
+
+/// The photo and region key a record is of.
+fn record_key(buf: &[u8]) -> Key {
+    let photo = u64::from_le_bytes(buf.get(..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]));
+    let mut key = [0i32; 4];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = i32::from_le_bytes(buf.get(8 + i * 4..12 + i * 4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+    }
+    (photo, key)
+}
+
+/// What [`rewrite_embeddings`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rewritten {
+    /// Records of the library's file that were kept.
+    pub kept: u64,
+    /// Records of the library's file that were not (a half-written last one among them).
+    pub dropped: u64,
+    /// Records of the backup's file that the library's lacked and that were added.
+    pub from_backup: u64,
+}
+
+/// Copy the face embeddings file `input` to `out`, record by record, keeping each record for which `keep(photo, region key)`
+/// is true, in the file's order (the last of two records of one face wins at load, so order is kept). A half-written last record
+/// is dropped (and counted). The head is copied as it is: the tag and size stay the model's.
+///
+/// `backup` adds the records of another file of the same model (the same head; else it is left alone) that `keep_backup`
+/// accepts and of which `input` keeps none, before the library's own, which therefore win.
+pub(crate) fn rewrite_embeddings(
+    input: &Path,
+    out: &Path,
+    keep: &mut dyn FnMut(u64, [i32; 4]) -> bool,
+    backup: Option<&Path>,
+    keep_backup: &mut dyn FnMut(u64, [i32; 4]) -> bool,
+) -> Result<Rewritten, Rewrite> {
+    let (mut file, head, record) = open_embeddings(input).map_err(Rewrite::Unreadable)?;
+    let mut theirs = backup.and_then(|p| open_embeddings(p).ok()).filter(|(_, h, _)| *h == head).map(|(f, _, _)| f);
+    let mut done = Rewritten { kept: 0, dropped: 0, from_backup: 0 };
+    // the faces the library's file keeps, which the backup's records give way to
+    let mut mine: HashSet<Key> = HashSet::new();
+    if theirs.is_some() {
+        let (mut first, _, _) = open_embeddings(input).map_err(Rewrite::Unreadable)?;
+        each_record(&mut first, record, &mut |buf| {
+            let (photo, key) = record_key(buf);
+            if keep(photo, key) {
+                mine.insert((photo, key));
+            }
+            Ok(())
+        })
+        .map_err(|e| Rewrite::Unreadable(e.to_string()))?;
+    }
+    let mut unread = false;
+    lcc_catalog::safe_file::write_atomic_with(out, &mut |w| {
+        w.write_all(&head)?;
+        if let Some(theirs) = theirs.as_mut() {
+            each_record(theirs, record, &mut |buf| {
+                let (photo, key) = record_key(buf);
+                if !mine.contains(&(photo, key)) && keep_backup(photo, key) {
+                    w.write_all(buf)?;
+                    done.from_backup += 1;
+                }
+                Ok(())
+            })?;
+        }
+        // (a failed write ends the pass; which of reading or writing failed decides what the restore does)
+        let mut not_written = false;
+        let torn = each_record(&mut file, record, &mut |buf| {
+            let (photo, key) = record_key(buf);
+            if keep(photo, key) {
+                w.write_all(buf).inspect_err(|_| not_written = true)?;
+                done.kept += 1;
+            } else {
+                done.dropped += 1;
+            }
+            Ok(())
+        })
+        .inspect_err(|_| unread = !not_written)?;
+        done.dropped += u64::from(torn);
+        Ok(())
+    })
+    .map_err(|e| if unread { Rewrite::Unreadable(e.to_string()) } else { Rewrite::NotWritten(e.to_string()) })?;
+    Ok(done)
+}
+
+/// The photos a face embeddings file holds records of, read record by record. A half-written last record is not counted.
+pub(crate) fn embedding_photos(input: &Path) -> Result<HashSet<u64>, String> {
+    let (mut file, _, record) = open_embeddings(input)?;
+    let mut photos = HashSet::new();
+    each_record(&mut file, record, &mut |buf| {
+        photos.insert(record_key(buf).0);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     Ok(photos)
 }
 

@@ -103,6 +103,68 @@ fn shape_of(name: &str) -> (bool, bool) {
     LIBRARY_FILES.iter().find(|f| name_matches(f.name, name)).map_or((false, false), |f| (f.folder, f.tree))
 }
 
+/// The most files a restore adds one by one to content-named folders the library already has (each is a path of the
+/// restore's journal, which holds [`crate::restore_journal::MAX_TARGETS`]); the rest are left to be made again.
+const MAX_ADDED: usize = 50_000;
+
+/// One thing a restore stages: the path it goes to, and its files as `(path inside it, the backup's file, length)`.
+type Listed = (Source, Vec<(String, PathBuf, u64)>);
+
+/// The extension of the files of the content-named folder `path` ([`crate::library_files::LibraryFile::content_named`]).
+fn content_named(path: &str) -> Option<&'static str> {
+    crate::library_files::entry_for(path).and_then(|f| f.content_named)
+}
+
+/// What a restore takes of the backup's content-named folder `s`: the whole of it when the library has none, else each
+/// file the library lacks (what it has of the same name was made from the same things, so it stays). Nothing where the
+/// library's folder can't be added to, a link or another drive, or where the backup holds none: `notes` says why.
+fn content_named_sources(
+    dir: &Path,
+    backup: &Path,
+    s: &Source,
+    extension: &str,
+    room: &mut usize,
+    notes: &mut Vec<String>,
+) -> Result<Vec<Listed>, RestoreError> {
+    let mut files = list_no_follow(&backup.join(&s.path), !s.tree).map_err(|e| refused(format!("{} in the backup can't be used: {e}", s.path)))?;
+    files.retain(|(rel, _, _)| Path::new(rel).extension().is_some_and(|x| x == extension));
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let here = dir.join(&s.path);
+    match fs::symlink_metadata(&here) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![(s.clone(), files)]),
+        Err(e) => return Err(io_refused(&format!("{} can't be read", s.path), &e)),
+        Ok(m) if m.is_dir() && same_drive(dir, &here) => {}
+        Ok(_) => {
+            notes.push(format!(
+                "{} in the library is a link, a file or on another drive, so nothing is put back into it; what is missing there is made again.",
+                s.path
+            ));
+            return Ok(Vec::new());
+        }
+    }
+    let mut out = Vec::new();
+    let mut left = 0u64;
+    for (rel, from, bytes) in files {
+        let path = format!("{}/{rel}", s.path);
+        parents_are_real_folders(dir, &path)?;
+        if exists(&dir.join(&path)).map_err(|e| io_refused(&format!("{path} can't be read"), &e))? {
+            continue;
+        }
+        if *room == 0 {
+            left += 1;
+            continue;
+        }
+        *room -= 1;
+        out.push((Source { path, folder: false, tree: false }, vec![(String::new(), from, bytes)]));
+    }
+    if left > 0 {
+        notes.push(format!("{left} files of {} in the backup are not put back (more than a restore adds at once); they are made again.", s.path));
+    }
+    Ok(out)
+}
+
 /// What a backup holds that a restore takes, and what it ignores (with why).
 struct Contents {
     sources: Vec<Source>,
@@ -754,8 +816,18 @@ pub(crate) fn probe_rename(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn report_of(targets: &[Target], before: &Report) -> Report {
-    let items = targets
+    // (the files added one by one to a content-named folder are one item, the folder's)
+    let inside = |path: &str| path.split_once('/').map(|(top, _)| top.to_string()).filter(|top| content_named(top).is_some());
+    let mut folders: BTreeSet<String> = BTreeSet::new();
+    let mut items: Vec<Item> = targets
         .iter()
+        .filter(|t| match inside(&t.path) {
+            Some(folder) => {
+                folders.insert(folder);
+                false
+            }
+            None => true,
+        })
         .map(|t| {
             let class = path_class(&t.path);
             let (action, why) = match (t.kind, t.original) {
@@ -767,6 +839,10 @@ pub(crate) fn report_of(targets: &[Target], before: &Report) -> Report {
             Item { path: t.path.clone(), action, class, why }
         })
         .collect();
+    items.extend(folders.into_iter().map(|path| {
+        let class = path_class(&path);
+        Item { path, action: Action::Add, class, why: "the backup's files the library lacks are added" }
+    }));
     Report {
         items,
         ignored: before.ignored.clone(),
@@ -878,11 +954,20 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     let staging = Staging { dir: partial.clone(), library: dir.to_path_buf(), armed: true };
 
     // what is to be copied, and the room it takes on the library's drive (with the catalog's throwaway copy)
-    let mut listed: Vec<(Source, Vec<(String, PathBuf, u64)>)> = Vec::new();
+    let mut listed: Vec<Listed> = Vec::new();
     let mut need = SPACE_MARGIN;
     let mut catalog_bytes = 0u64;
+    let mut notes = Vec::new();
+    let mut room = MAX_ADDED;
     for s in &contents.sources {
         if s.path == SETTINGS_FILE || s.path == lineage::LINEAGE_FILE {
+            continue;
+        }
+        if let Some(extension) = content_named(&s.path) {
+            for (source, files) in content_named_sources(dir, backup, s, extension, &mut room, &mut notes)? {
+                need = files.iter().fold(need, |a, (_, _, n)| a.saturating_add(*n));
+                listed.push((source, files));
+            }
             continue;
         }
         let files = if s.folder {
@@ -913,7 +998,10 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     let total = listed.iter().fold(0u64, |a, (_, files)| files.iter().fold(a, |a, (_, _, n)| a.saturating_add(*n)));
     let mut written = 0u64;
     let mut staged: Vec<Staged> = Vec::new();
+    let mut unreadable = 0u64;
     for (s, files) in &listed {
+        // (a file made from the photos again is not worth refusing the restore for; a full disk still is)
+        let remade = content_named(top_of(&s.path)).is_some();
         let to = partial.join(&s.path);
         if let Some(parent) = to.parent()
             && parent != partial
@@ -933,8 +1021,22 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
             match copy_verified_no_follow(from, &dest, Some((total, &mut written)), ctl) {
                 Ok(()) => {}
                 Err(e) if is_cancelled(&e) => return Err(RestoreError::Cancelled),
+                Err(e) if remade && e.kind() != io::ErrorKind::StorageFull => {
+                    log::warn!("restore: {} is left out: {e}", from.display());
+                    unreadable += 1;
+                    // (a half-written copy does not go in)
+                    if let Err(e) = fs::remove_file(&dest)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(io_refused(&format!("{} can't be staged", s.path), &e));
+                    }
+                }
                 Err(e) => return Err(refused(format!("{} can't be copied from the backup: {e}", s.path))),
             }
+        }
+        // (the one file of a path that could not be read: there is nothing to put in place)
+        if remade && !s.folder && !exists(&to).map_err(|e| io_refused(&format!("{} can't be staged", s.path), &e))? {
+            continue;
         }
         let (bytes, count) = weigh(&to, s.folder).map_err(|e| refused(format!("{} was not staged whole: {e}", s.path)))?;
         staged.push(Staged { path: s.path.clone(), folder: s.folder, bytes, files: count });
@@ -944,7 +1046,9 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
 
     // what was staged is what the manifest says the backup held (a name inside a folder was checked above)
     if let Some(m) = &manifest {
-        for s in staged.iter().filter(|s| !s.path.contains('/')) {
+        // (not the content-named folders: only part of one may be staged, and a damaged file there is found when it
+        // is read and made again)
+        for s in staged.iter().filter(|s| !s.path.contains('/') && content_named(&s.path).is_none()) {
             check_against_manifest(&partial, m, &s.path)?;
         }
     }
@@ -953,7 +1057,9 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     let restored = check_catalog(&partial, manifest.as_ref(), has(DB_FILE))?;
 
     // the settings and the lineage are made, not copied
-    let mut notes = Vec::new();
+    if unreadable > 0 {
+        notes.push(format!("{unreadable} of the backup's cached files could not be read and are left out; they are made again."));
+    }
     // (the closed library's store, read without writing: its head record's counter, a lower bound)
     let library_next = crate::db::CatalogDb::open(&dir.join(DB_FILE)).and_then(|db| db.standing()).ok().and_then(|s| s.head_next_photo);
     let mut relation = relation_of(dir, backup, manifest.as_ref(), library_next, &mut notes);
@@ -1068,7 +1174,16 @@ pub fn preview(dir: &Path, backup: &Path, library_next: Option<u64>) -> Result<P
     let assessment = relation.assess(relation.library_next);
     let mut bytes = 0u64;
     let mut staged: Vec<Staged> = Vec::new();
+    let mut room = MAX_ADDED;
     for s in &contents.sources {
+        if let Some(extension) = content_named(&s.path) {
+            for (source, files) in content_named_sources(dir, backup, s, extension, &mut room, &mut notes)? {
+                let size = files.iter().fold(0u64, |a, (_, _, n)| a.saturating_add(*n));
+                bytes = bytes.saturating_add(size);
+                staged.push(Staged { path: source.path, folder: source.folder, bytes: size, files: files.len() as u64 });
+            }
+            continue;
+        }
         let (size, files) = if s.path == lineage::LINEAGE_FILE {
             (0, 1)
         } else {
@@ -1222,5 +1337,28 @@ fn catalog_refusal(e: crate::CatalogError) -> RestoreError {
     match e {
         crate::CatalogError::Newer(m) => RestoreError::Newer(m),
         e => refused(format!("The catalog in the backup can't be read: {e}. It was not restored.")),
+    }
+}
+
+#[cfg(test)]
+mod content_named_tests {
+    use super::*;
+
+    /// The room a restore has for files added one by one: at what is missing, one below and one above.
+    #[test]
+    fn what_does_not_fit_the_room_is_left_out_and_said() {
+        let s = crate::tests_v4::Scratch::new("rs-room");
+        let (library, backup) = (s.0.join("library"), s.0.join("backup"));
+        for (at, name) in [(&library, "k0"), (&backup, "k0"), (&backup, "k1"), (&backup, "k2")] {
+            std::fs::create_dir_all(at.join("denoise")).unwrap();
+            std::fs::write(at.join(format!("denoise/{name}.lcdn")), name).unwrap();
+        }
+        let source = Source { path: "denoise".into(), folder: true, tree: true };
+        for (room, taken, said) in [(0, 0, Some("2 files")), (1, 1, Some("1 files")), (2, 2, None), (3, 2, None)] {
+            let (mut left, mut notes) = (room, Vec::new());
+            let out = content_named_sources(&library, &backup, &source, "lcdn", &mut left, &mut notes).unwrap();
+            assert_eq!((out.len(), left), (taken, room - taken), "room {room}");
+            assert_eq!(notes.first().map(|n| n.starts_with(said.unwrap_or("-"))), said.map(|_| true), "room {room}: {notes:?}");
+        }
     }
 }

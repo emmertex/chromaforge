@@ -323,3 +323,83 @@ fn a_cache_whose_new_file_cannot_be_written_is_said_to_be_so() {
     std::fs::write(&inplace, b"not a record").unwrap();
     assert!(EngineCaches.rework(&job).is_err());
 }
+
+// ---- merging the backup's embeddings -------------------------------------------------------------------------------
+
+/// The library's records win, the backup's fill in for photos the library has none for (or a stale one), and only those
+/// the restored catalog backs.
+#[test]
+fn an_ml_store_takes_from_the_backups_the_records_the_librarys_lacks() {
+    let (d, scratch, bk) = (dir("ml-merge"), dir("ml-merge-out"), dir("ml-merge-bk"));
+    let name = "ml-embeddings-a.bin";
+    // the library: 1 stale, 2 good. The backup: 1 good, 2 (also held by the library), 3 good, 4 of no photo
+    ml_file(&d.join(name), &[(1, 99), (2, 22)]);
+    ml_file(&bk.join(name), &[(1, 11), (2, 22), (3, 33), (4, 44)]);
+    // (a trim point below the backup's ids: they are the restored catalog's own, so it does not apply to them)
+    let (r, run) = go(d.path(), name, Some(&bk.join(name)), Some(3), &facts(), scratch.path());
+    assert_eq!(r.unwrap(), CacheResult::Rewritten { kept: 1, dropped: 1, from_backup: 2, rescan: None });
+    assert_eq!(ml_ids(&run.out), vec![1, 2, 3]);
+
+    // the backup adds nothing and nothing is stale: the library's file stays
+    ml_file(&d.join(name), &[(1, 11), (2, 22), (3, 33)]);
+    let (r, _) = go(d.path(), name, Some(&bk.join(name)), Some(100), &facts(), scratch.path());
+    assert_eq!(r.unwrap(), CacheResult::Unchanged);
+
+    // another model's store, and a backup copy that is not a store, are left out
+    ml_file(&d.join(name), &[(2, 22)]);
+    let mut other = Store::new("clip@other", 4).unwrap();
+    other.insert(1, 11, vec![1.0; 4]).unwrap();
+    std::fs::write(bk.join(name), other.encode()).unwrap();
+    let (r, _) = go(d.path(), name, Some(&bk.join(name)), Some(100), &facts(), scratch.path());
+    assert_eq!(r.unwrap(), CacheResult::Unchanged);
+    std::fs::write(bk.join(name), b"not a store").unwrap();
+    let (r, _) = go(d.path(), name, Some(&bk.join(name)), Some(100), &facts(), scratch.path());
+    assert_eq!(r.unwrap(), CacheResult::Unchanged);
+}
+
+fn faces_file(path: &Path, tag: &str, entries: &[(u64, Rect, f32)]) {
+    let _ = std::fs::remove_file(path);
+    let mut idx = Index::default();
+    idx.reset(tag, 4, Some(path.to_path_buf()));
+    for (photo, r, v) in entries {
+        idx.insert(*photo, r, vec![*v; 4]);
+    }
+    idx.save().unwrap();
+}
+
+fn loaded(path: &Path) -> Index {
+    let mut idx = Index::default();
+    idx.reset("model@x", 4, Some(path.to_path_buf()));
+    idx
+}
+
+#[test]
+fn face_embeddings_take_from_the_backups_the_faces_the_librarys_lacks() {
+    let (d, scratch, bk) = (dir("faces-merge"), dir("faces-merge-out"), dir("faces-merge-bk"));
+    let name = "face-embeddings-m.bin";
+    let facts = Facts::from_photos([
+        (1, Fact { fingerprint: 11, has_face_region: true, faces: vec![arr(&rect(0.1)), arr(&rect(0.5))] }),
+        (2, Fact { fingerprint: 22, has_face_region: true, faces: vec![arr(&rect(0.1))] }),
+    ]);
+    faces_file(&d.join(name), "model@x", &[(1, rect(0.1), 1.0)]);
+    // the backup: the same face (the library's wins), a face the library lost, one of another photo, one of no region
+    faces_file(&bk.join(name), "model@x", &[(1, rect(0.1), 7.0), (1, rect(0.5), 2.0), (2, rect(0.1), 3.0), (2, rect(0.7), 4.0)]);
+    let (r, run) = go(d.path(), name, Some(&bk.join(name)), Some(1), &facts, scratch.path());
+    // (the trim point drops the library's own record of photo 1, so the backup's stands in for it)
+    assert_eq!(r.unwrap(), CacheResult::Rewritten { kept: 0, dropped: 1, from_backup: 3, rescan: None });
+    let (r, run2) = go(d.path(), name, Some(&bk.join(name)), Some(100), &facts, scratch.path());
+    assert_eq!(r.unwrap(), CacheResult::Rewritten { kept: 1, dropped: 0, from_backup: 2, rescan: None });
+    drop(run);
+    let merged = loaded(&run2.out);
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged.get(1, &rect(0.1)).map(|e| e[0]), Some(1.0), "the library's own record of a face it has");
+    assert!(merged.get(1, &rect(0.5)).is_some() && merged.get(2, &rect(0.1)).is_some() && merged.get(2, &rect(0.7)).is_none());
+
+    // another model's file is left out; so is one cut short in its head
+    faces_file(&bk.join(name), "model@y", &[(2, rect(0.1), 3.0)]);
+    let (r, _) = go(d.path(), name, Some(&bk.join(name)), Some(100), &facts, scratch.path());
+    assert_eq!(r.unwrap(), CacheResult::Unchanged);
+    std::fs::write(bk.join(name), b"LCF").unwrap();
+    let (r, _) = go(d.path(), name, Some(&bk.join(name)), Some(100), &facts, scratch.path());
+    assert_eq!(r.unwrap(), CacheResult::Unchanged);
+}
