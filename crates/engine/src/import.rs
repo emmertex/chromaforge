@@ -3526,6 +3526,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 }
                 p.sha1 = info.sha1.filter(|h| lcc_catalog::is_sha1_hex(h));
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                // (where it came from, so the Optics panel doesn't have to guess)
+                s.lens_from_file.insert(id, info.lens_from_file);
                 // a merged pixel-shift file says in its own XMP which frames it was made from: those in the library
                 // are found again, when the photos agree with what the file says (a frame that is not there, or whose
                 // photo does not agree, stays in the list as not found; see `Session::restored_merge_sources`)

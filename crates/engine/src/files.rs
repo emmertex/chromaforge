@@ -3762,6 +3762,34 @@ pub(crate) mod tests {
     /// Issue #10: a raw variant we can't decode imports as "preview only" with the decoder's
     /// reason, is rendered as the rendered JPEG it is (not as raw), says so to agents, survives a
     /// library reopen, and Reload / Relink clear it once the file decodes (undoably).
+    /// An import notes where each photo's lens record came from, so the Optics panel knows without guessing.
+    #[test]
+    fn import_records_whether_the_lens_correction_is_the_files_own() {
+        for from_file in [true, false] {
+            let dir = std::env::temp_dir().join(format!("lcc-lens-source-{from_file}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.NEF"), b"raw").unwrap();
+            let mut s = crate::Session::new().with_fs();
+            s.media.file_probe = Some(std::sync::Arc::new(move |_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    width: 20,
+                    height: 10,
+                    content_hash: Some("h".into()),
+                    embedded_lens: Some(lcc_develop::EmbeddedLens { warp: Some(Default::default()), ..Default::default() }),
+                    lens_from_file: from_file,
+                    ..Default::default()
+                })
+            }));
+            s.execute("library.import", &serde_json::json!({"paths": [dir.join("a.NEF").to_string_lossy()]})).unwrap();
+            let id = s.catalog.photos().next().unwrap().id;
+            assert_eq!(s.lens_from_file.get(&id), Some(&from_file));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
         use serde_json::json;

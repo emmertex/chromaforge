@@ -131,6 +131,15 @@ fn lens_camera(p: &lcc_catalog::Photo) -> (&str, &str) {
     if p.meta.camera_model.is_empty() { ("", &p.meta.camera) } else { (&p.meta.camera_make, &p.meta.camera_model) }
 }
 
+/// What the lens database says of the lens `p`'s metadata names (or of `given`, in its place). A name only the maker
+/// note gives is matched as corrections match it ([`crate::lens_profiles::match_maker_lens`]), not by shared words.
+fn match_by_metadata(p: &lcc_catalog::Photo, given: Option<&crate::lens_profiles::GivenLens>) -> crate::lens_profiles::Match {
+    match p.meta.maker_lens.as_ref().filter(|m| given.is_none() && m.name == p.meta.lens) {
+        Some(m) => crate::lens_profiles::match_maker_lens(&m.profile_name, &m.name, lens_camera(p)),
+        None => crate::lens_profiles::match_lens_with(None, p.meta.profile_lens(), lens_camera(p), given),
+    }
+}
+
 impl Session {
     /// Look for the SAM 3 model in the shared default folder ([`default_sam3_dir`]), and for the user's
     /// download mirrors in `<config>/models/sam3-mirrors.txt`.
@@ -276,16 +285,12 @@ impl Session {
         if p.embedded_lens.is_some() {
             // the file's own, as this session recorded when it looked the photo up; unrecorded, the file's unless
             // the database matches its lens name (only then could the correction have come from there)
-            let from_file = self
-                .lens_from_file
-                .get(&p.id)
-                .copied()
-                .unwrap_or_else(|| !matches!(crate::lens_profiles::match_lens(None, p.meta.profile_lens(), lens_camera(p)), Match::Found(_)));
+            let from_file = self.lens_from_file.get(&p.id).copied().unwrap_or_else(|| !matches!(match_by_metadata(p, None), Match::Found(_)));
             if from_file {
                 return None;
             }
         }
-        let m = crate::lens_profiles::match_lens_with(None, p.meta.profile_lens(), lens_camera(p), given);
+        let m = match_by_metadata(p, given);
         let has_focal = given.and_then(|g| g.focal).or(p.meta.focal_mm.map(f64::from)).is_some_and(|f| f.is_finite() && f > 0.0);
         match m {
             Match::Chosen(name) if !has_focal => Some(Match::NoFocal(name)),

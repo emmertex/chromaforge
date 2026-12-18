@@ -325,8 +325,8 @@ impl Meta {
         if self.camera_serial.is_empty() { &self.maker_serial } else { &self.camera_serial }
     }
 
-    /// The lens name lens profiles are matched by: [`Meta::lens`], except that a name only the maker note gives does
-    /// not take part (the file's correction is looked up without it too).
+    /// The lens name lens profiles are matched by loosely: [`Meta::lens`], except that a name only the maker note gives
+    /// does not take part. That name is matched only exactly (the engine's `match_maker_lens`).
     pub fn profile_lens(&self) -> &str {
         match &self.maker_lens {
             Some(m) if m.name == self.lens => &m.profile_name,
