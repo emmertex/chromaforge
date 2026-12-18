@@ -687,11 +687,15 @@ pub struct RawOptions {
     /// Where the file's stored frame sits on the camera's sensor ([`window_place`]; Nikon's crop modes): the body's map
     /// is only used and added to for the same place. `None`: read it from the file.
     pub place: Option<crate::sensor_maps::Place>,
+    /// Correct the clear defects this one photo shows, as well as the body's known ones. Off for the frames of a Pixel Shift
+    /// series ([`repair_for_series`]): a photosite that one frame shows as an outlier may be light that fell on it in that
+    /// frame only, and the series decides across its frames which photosites are defective.
+    pub statistical: bool,
 }
 
 impl Default for RawOptions {
     fn default() -> Self {
-        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None }
+        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None, statistical: true }
     }
 }
 
@@ -834,6 +838,73 @@ pub(crate) fn repair_for_merge(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: 
     repair_decoded(raw, bytes, &opts, repair.outliers);
 }
 
+/// [`repair_for_merge`] for a frame of a Pixel Shift series: the body's confirmed pixels (its map, `pixel_fix`) and
+/// nothing a single frame decides. The frames of one series show one scene through a sensor that moves by whole
+/// photosites, so a speck that falls on one photosite in one frame looks exactly like a hot photosite there, and
+/// replacing it (the statistical pixel repair, the outlier pass) punches a hole into the merged speck. The series decides
+/// instead ([`series_defects`]): a photosite that is an outlier in most of its frames is defective, and only those are
+/// replaced ([`lcc_raw::RawImage::replace_photosites`]).
+pub(crate) fn repair_for_series(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: &str, repair: &MosaicRepair) {
+    let opts = RawOptions { learn: false, statistical: false, ..RawOptions::for_path(path, repair.pixel_fix) };
+    repair_decoded(raw, bytes, &opts, false);
+}
+
+/// The share of a series' frames a photosite must be an outlier in to count as defective: three quarters (12 of 16).
+/// Measured on four real 16-shot Z 8 series: the photosites that are an outlier in exactly n frames are tens of thousands
+/// for n = 1 and fall steadily (56 000, 22 000, 8 500, 4 100, 1 800, 900, 400, 230, 94, 35, 22 for n = 1 to 11 in the
+/// series with the most) to nothing: in the other three no photosite is an outlier in more than 7 frames. What stands
+/// out of that tail is the photosites that are hot in (nearly) every frame: 5 at 12 or more frames with the body's map
+/// applied first, 15 without it, 9 of them in all 16. 12 of 16 cuts where the tail ends.
+const SERIES_DEFECT_SHARE: (usize, usize) = (3, 4);
+
+/// How many of `frames` frames a photosite must be an outlier in to be defective ([`SERIES_DEFECT_SHARE`]); at least 2.
+pub(crate) fn series_defect_quorum(frames: usize) -> usize {
+    (frames * SERIES_DEFECT_SHARE.0).div_ceil(SERIES_DEFECT_SHARE.1).max(2)
+}
+
+/// The defective photosites of a series, found across its frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeriesDefects {
+    /// The stored frame's size the sites are in.
+    pub size: [usize; 2],
+    /// `(x, y)`, sorted.
+    pub sites: Vec<(usize, usize)>,
+    /// How many frames were looked at, and how many photosites were an outlier in at least one of them (for the profile).
+    pub frames: usize,
+    pub candidates: usize,
+    /// How many photosites were an outlier in exactly `n` frames, `n` = index (index 0 unused): where the quorum cuts, for the profile.
+    pub by_count: Vec<usize>,
+}
+
+/// Tally the outlier photosites each frame shows (`per_frame`, `(size, sites)` of every frame looked at) and keep those
+/// that at least [`series_defect_quorum`] frames show, in frames of the same size. Pure counting: nothing is read here.
+pub(crate) fn series_defects(per_frame: &[([usize; 2], Vec<(usize, usize)>)]) -> SeriesDefects {
+    // (the size most frames have, the first frame's on a tie: a frame of another size cannot be compared place by place)
+    let mut sizes: Vec<([usize; 2], usize)> = Vec::new();
+    for (s, _) in per_frame {
+        match sizes.iter_mut().find(|(t, _)| t == s) {
+            Some((_, n)) => *n += 1,
+            None => sizes.push((*s, 1)),
+        }
+    }
+    let Some(&(size, _)) = sizes.iter().rev().max_by_key(|(_, n)| *n) else { return SeriesDefects::default() };
+    let same: Vec<&Vec<(usize, usize)>> = per_frame.iter().filter(|(s, _)| *s == size).map(|(_, sites)| sites).collect();
+    let mut seen: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for sites in &same {
+        for &p in sites.iter() {
+            *seen.entry(p).or_default() += 1;
+        }
+    }
+    let need = series_defect_quorum(same.len());
+    let mut sites: Vec<(usize, usize)> = seen.iter().filter(|&(_, &n)| n >= need).map(|(&p, _)| p).collect();
+    sites.sort_unstable();
+    let mut by_count = vec![0usize; same.len() + 1];
+    for &n in seen.values() {
+        by_count[n] += 1;
+    }
+    SeriesDefects { size, sites, frames: same.len(), candidates: seen.len(), by_count }
+}
+
 /// What a photo tells the maps: a fingerprint of its samples and capture facts, and those facts.
 pub fn shot_of(raw: &lcc_raw::RawImage) -> crate::sensor_maps::Shot {
     let m = &raw.metadata;
@@ -879,7 +950,8 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
     }
     let t0 = web_time::Instant::now();
     let found = detect(raw, &Thresholds::LEARN);
-    let strict = refine(raw, &found, &Thresholds::CORRECT);
+    // (the clear ones this photo shows, unless the caller leaves that to a comparison of frames)
+    let strict = if opts.statistical { refine(raw, &found, &Thresholds::CORRECT) } else { Vec::new() };
     let mut fixes: Vec<Fix> = strict.iter().map(Fix::from).collect();
     let mut from_map = 0;
     let mut grow_truncated = false;
