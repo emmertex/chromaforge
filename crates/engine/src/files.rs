@@ -900,7 +900,9 @@ pub(crate) fn series_defects(per_frame: &[([usize; 2], Vec<(usize, usize)>)]) ->
     sites.sort_unstable();
     let mut by_count = vec![0usize; same.len() + 1];
     for &n in seen.values() {
-        by_count[n] += 1;
+        if let Some(slot) = by_count.get_mut(n) {
+            *slot += 1;
+        }
     }
     SeriesDefects { size, sites, frames: same.len(), candidates: seen.len(), by_count }
 }
