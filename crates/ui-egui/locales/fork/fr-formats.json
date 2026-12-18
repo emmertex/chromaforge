@@ -41,6 +41,7 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Tri assisté : {select} à retenir, {review} à revoir, {reject} à rejeter",
   "Built-in presets restored ({n} changes undone)": "Paramètres prédéfinis intégrés rétablis ({n} modifications annulées)",
   "Burst stacks updated: {n}": "Piles de rafales mises à jour : {n}",
+  "Cached files left out of the backup because they could not be copied: {n}": "Fichiers de cache absents de la sauvegarde, faute d’avoir pu être copiés : {n}",
   "Camera Profiles · {model}": "Profils d’appareil · {model}",
   "Camera profile “{name}” created": "Profil d’appareil « {name} » créé",
   "Camera profile “{name}” replaced": "Profil d’appareil « {name} » remplacé",

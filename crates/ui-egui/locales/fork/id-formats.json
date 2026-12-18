@@ -45,6 +45,7 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Kurasi terbantu: {select} pilih, {review} tinjau, {reject} tolak",
   "Built-in presets restored ({n} changes undone)": "Preset bawaan dipulihkan ({n} perubahan dibatalkan)",
   "Burst stacks updated: {n}": "Tumpukan foto beruntun diperbarui: {n}",
+  "Cached files left out of the backup because they could not be copied: {n}": "File cache yang tidak masuk cadangan karena tidak dapat disalin: {n}",
   "Camera Profiles · {model}": "Profil Kamera · {model}",
   "Camera profile “{name}” created": "Profil kamera “{name}” dibuat",
   "Camera profile “{name}” replaced": "Profil kamera “{name}” diganti",

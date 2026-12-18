@@ -140,6 +140,9 @@ pub struct LibraryFile {
     /// a copy takes only the files with that extension (not one still being written), and a restore adds those the
     /// library lacks instead of replacing the folder.
     pub content_named: Option<&'static str>,
+    /// A cache the app makes again from the photos, at a cost of hours: a backup takes it when it can, and neither a
+    /// backup nor a restore fails over it (it is left out, and said to be).
+    pub remade: bool,
 }
 
 /// What a user may switch off in a backup.
@@ -183,6 +186,7 @@ const fn kept(name: &'static str, class: Class, folder: bool) -> LibraryFile {
         switch: None,
         appended: false,
         content_named: None,
+        remade: false,
     }
 }
 
@@ -215,6 +219,10 @@ impl LibraryFile {
 
     const fn appended_to(self) -> LibraryFile {
         LibraryFile { appended: true, ..self }
+    }
+
+    const fn made_again(self) -> LibraryFile {
+        LibraryFile { remade: true, ..self }
     }
 
     /// A folder of content-named files ([`LibraryFile::content_named`]), taken whole.
@@ -271,10 +279,10 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     // what takes hours of a processor or graphics card to make again: the face embeddings and the search index (one file
     // per model, tied to photo ids, so a restore merges them), the denoised pictures and the Subject model's selections.
     // Only a backup takes them; thumbnails, smart previews and spot fills are left out (made again as they are wanted)
-    kept(FACE_EMBEDDINGS, Class::Paired, false).in_backups_only().appended_to(),
-    kept(ML_EMBEDDINGS, Class::Paired, false).in_backups_only(),
-    kept("denoise", Class::Bulky, true).in_backups_only().content_named_by("lcdn"),
-    kept("subject-masks", Class::Bulky, true).in_backups_only().content_named_by("lcsm"),
+    kept(FACE_EMBEDDINGS, Class::Paired, false).in_backups_only().made_again().appended_to(),
+    kept(ML_EMBEDDINGS, Class::Paired, false).in_backups_only().made_again(),
+    kept("denoise", Class::Bulky, true).in_backups_only().made_again().content_named_by("lcdn"),
+    kept("subject-masks", Class::Bulky, true).in_backups_only().made_again().content_named_by("lcsm"),
     // left out on purpose
     left(
         "view.json",

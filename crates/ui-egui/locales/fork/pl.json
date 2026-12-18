@@ -361,6 +361,7 @@
   "Backing up the catalog": "Tworzenie kopii zapasowej katalogu",
   "Backup": "Kopia zapasowa",
   "Backup folder": "Folder kopii zapasowych",
+  "Backup made without the caches: not enough free space.": "Utworzono kopię zapasową bez pamięci podręcznych: za mało wolnego miejsca.",
   "Backup stopped": "Zatrzymano tworzenie kopii zapasowej",
   "Backups of this Catalog": "Kopie zapasowe tego katalogu",
   "Balanced": "Zrównoważone",

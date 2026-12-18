@@ -352,6 +352,7 @@
   "Backing up the catalog": "Fazendo backup do catálogo",
   "Backup": "Backup",
   "Backup folder": "Pasta de backup",
+  "Backup made without the caches: not enough free space.": "Backup feito sem os caches: não há espaço livre suficiente.",
   "Backup stopped": "Backup interrompido",
   "Backups of this Catalog": "Backups deste catálogo",
   "Balanced": "Equilibrado",

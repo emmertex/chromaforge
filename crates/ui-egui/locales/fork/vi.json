@@ -378,6 +378,7 @@
   "Backing up the catalog": "Đang sao lưu catalog",
   "Backup": "Sao lưu",
   "Backup folder": "Thư mục sao lưu",
+  "Backup made without the caches: not enough free space.": "Đã tạo bản sao lưu không kèm bộ nhớ đệm: không đủ dung lượng trống.",
   "Backup stopped": "Đã dừng sao lưu",
   "Backups of this Catalog": "Các bản sao lưu của catalog này",
   "Balanced": "Cân bằng",

@@ -355,6 +355,7 @@
   "Backing up the catalog": "Резервное копирование каталога",
   "Backup": "Резервная копия",
   "Backup folder": "Папка резервных копий",
+  "Backup made without the caches: not enough free space.": "Резервная копия создана без кэшей: недостаточно свободного места.",
   "Backup stopped": "Резервное копирование остановлено",
   "Backups of this Catalog": "Резервные копии этого каталога",
   "Balanced": "Сбалансированная",

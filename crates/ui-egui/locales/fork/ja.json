@@ -352,6 +352,7 @@
   "Backing up the catalog": "カタログをバックアップ中",
   "Backup": "バックアップ",
   "Backup folder": "バックアップフォルダ",
+  "Backup made without the caches: not enough free space.": "キャッシュを含めずにバックアップしました：空き容量が足りません。",
   "Backup stopped": "バックアップを中止しました",
   "Backups of this Catalog": "このカタログのバックアップ",
   "Balanced": "バランス",

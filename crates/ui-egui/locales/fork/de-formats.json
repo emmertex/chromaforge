@@ -42,6 +42,7 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Assistierte Auswahl: {select} auswählen, {review} prüfen, {reject} ablehnen",
   "Built-in presets restored ({n} changes undone)": "Integrierte Vorgaben wiederhergestellt ({n} Änderungen zurückgenommen)",
   "Burst stacks updated: {n}": "Serienstapel aktualisiert: {n}",
+  "Cached files left out of the backup because they could not be copied: {n}": "Cache-Dateien, die nicht kopiert werden konnten und in der Sicherung fehlen: {n}",
   "Camera Profiles · {model}": "Kameraprofile · {model}",
   "Camera profile “{name}” created": "Kameraprofil „{name}“ erstellt",
   "Camera profile “{name}” replaced": "Kameraprofil „{name}“ ersetzt",

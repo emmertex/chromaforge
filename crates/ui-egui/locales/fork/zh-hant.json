@@ -352,6 +352,7 @@
   "Backing up the catalog": "正在備份目錄",
   "Backup": "備份",
   "Backup folder": "備份資料夾",
+  "Backup made without the caches: not enough free space.": "備份未包含快取：可用空間不足。",
   "Backup stopped": "備份已停止",
   "Backups of this Catalog": "此目錄的備份",
   "Balanced": "平衡",

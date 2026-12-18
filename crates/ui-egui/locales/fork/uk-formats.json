@@ -41,6 +41,7 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Допомога у відборі: {select} вибрати, {review} переглянути, {reject} відхилити",
   "Built-in presets restored ({n} changes undone)": "Вбудовані пресети відновлено (скасовано змін: {n})",
   "Burst stacks updated: {n}": "Оновлено стеків серій: {n}",
+  "Cached files left out of the backup because they could not be copied: {n}": "Файли кешу, що не потрапили до резервної копії, бо їх не вдалося скопіювати: {n}",
   "Camera Profiles · {model}": "Профілі камер · {model}",
   "Camera profile “{name}” created": "Профіль камери «{name}» створено",
   "Camera profile “{name}” replaced": "Профіль камери «{name}» замінено",

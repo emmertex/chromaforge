@@ -356,6 +356,7 @@
   "Backing up the catalog": "Katalogia varmuuskopioidaan",
   "Backup": "Varmuuskopio",
   "Backup folder": "Varmuuskopiokansio",
+  "Backup made without the caches: not enough free space.": "Varmuuskopio tehtiin ilman välimuisteja: vapaata tilaa ei ole tarpeeksi.",
   "Backup stopped": "Varmuuskopiointi pysäytetty",
   "Backups of this Catalog": "Tämän katalogin varmuuskopiot",
   "Balanced": "Tasapainoinen",

@@ -52,6 +52,7 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Chọn lọc hỗ trợ: {select} chọn, {review} xem lại, {reject} loại",
   "Built-in presets restored ({n} changes undone)": "Đã khôi phục các preset có sẵn (hoàn tác {n} thay đổi)",
   "Burst stacks updated: {n}": "Đã cập nhật chồng loạt ảnh: {n}",
+  "Cached files left out of the backup because they could not be copied: {n}": "Tệp bộ nhớ đệm không có trong bản sao lưu vì không thể sao chép: {n}",
   "Camera Profiles · {model}": "Hồ sơ máy ảnh · {model}",
   "Camera profile “{name}” created": "Đã tạo hồ sơ máy ảnh “{name}”",
   "Camera profile “{name}” replaced": "Đã thay thế hồ sơ máy ảnh “{name}”",

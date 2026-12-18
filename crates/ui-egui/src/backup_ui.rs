@@ -55,10 +55,29 @@ pub fn hold(app: &mut LccApp, ctx: &egui::Context) -> bool {
     }
 }
 
+/// What to say of the caches a backup left out; nothing when it holds them all.
+pub(crate) fn left_out_messages(no_room: bool, failed: u64) -> Vec<String> {
+    let mut said = Vec::new();
+    if no_room {
+        said.push(crate::i18n::tr("Backup made without the caches: not enough free space.").to_string());
+    }
+    if failed > 0 {
+        said.push(crate::i18n::tr_format!("Cached files left out of the backup because they could not be copied: {n}", n = failed));
+    }
+    said
+}
+
 fn ended(app: &mut LccApp, ctx: &egui::Context, after: After, event: BackupEvent) {
     match event {
         BackupEvent::Done(folder) => {
             app.toast(ctx, format!("{} {}", crate::i18n::tr("Catalog backed up to"), folder.display()));
+            if let Ok(Some(manifest)) = lcc_catalog::manifest::read(&folder)
+                && let Some(left) = manifest.caches_left_out
+            {
+                for message in left_out_messages(left.no_room, left.failed) {
+                    app.toast(ctx, message);
+                }
+            }
             if after == After::Quit {
                 // (made: the exit hook has nothing left to do, and the window may close)
                 app.exit_backup = Some(false);

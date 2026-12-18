@@ -323,6 +323,7 @@
   "Backing up the catalog": "Katalog wird gesichert",
   "Backup": "Sicherung",
   "Backup folder": "Sicherungsordner",
+  "Backup made without the caches: not enough free space.": "Sicherung ohne die Caches erstellt: nicht genügend freier Speicherplatz.",
   "Backup stopped": "Sicherung angehalten",
   "Backups of this Catalog": "Sicherungen dieses Katalogs",
   "Balanced": "Ausgewogen",

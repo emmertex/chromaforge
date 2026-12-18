@@ -337,6 +337,7 @@
   "Backing up the catalog": "Zálohování katalogu",
   "Backup": "Záloha",
   "Backup folder": "Složka záloh",
+  "Backup made without the caches: not enough free space.": "Záloha vytvořena bez mezipamětí: nedostatek volného místa.",
   "Backup stopped": "Zálohování zastaveno",
   "Backups of this Catalog": "Zálohy tohoto katalogu",
   "Balanced": "Vyvážené",

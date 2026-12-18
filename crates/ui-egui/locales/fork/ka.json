@@ -374,6 +374,7 @@
   "Backing up the catalog": "კატალოგის სარეზერვო ასლი იქმნება",
   "Backup": "სარეზერვო ასლი",
   "Backup folder": "სარეზერვო ასლების საქაღალდე",
+  "Backup made without the caches: not enough free space.": "სარეზერვო ასლი ქეშების გარეშე შეიქმნა: თავისუფალი ადგილი არ არის საკმარისი.",
   "Backup stopped": "სარეზერვო ასლის შექმნა შეჩერდა",
   "Backups of this Catalog": "ამ კატალოგის სარეზერვო ასლები",
   "Balanced": "დაბალანსებული",

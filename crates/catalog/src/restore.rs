@@ -110,8 +110,37 @@ const MAX_ADDED: usize = 50_000;
 /// One thing a restore stages: the path it goes to, and its files as `(path inside it, the backup's file, length)`.
 type Listed = (Source, Vec<(String, PathBuf, u64)>);
 
+/// The longest name a file added one by one may have: the app's own are under 60, and longer ones would let 50,000
+/// paths outgrow the journal.
+const MAX_ADDED_NAME: usize = 100;
+
+/// Whether `path` is of a cache the app makes again ([`crate::library_files::LibraryFile::remade`]).
+fn remade(path: &str) -> bool {
+    crate::library_files::entry_for(top_of(path)).is_some_and(|f| f.remade)
+}
+
+/// What the room on the library's drive allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    All,
+    /// The catalog and the user's files, without the caches.
+    NoCaches,
+    Refused,
+}
+
+/// Whether a restore that needs `need` bytes, `caches` of them for caches, goes on a drive with `free`.
+fn room_for(free: u64, need: u64, caches: u64) -> Room {
+    if free >= need {
+        Room::All
+    } else if caches > 0 && free >= need.saturating_sub(caches) {
+        Room::NoCaches
+    } else {
+        Room::Refused
+    }
+}
+
 /// The extension of the files of the content-named folder `path` ([`crate::library_files::LibraryFile::content_named`]).
-fn content_named(path: &str) -> Option<&'static str> {
+pub(crate) fn content_named(path: &str) -> Option<&'static str> {
     crate::library_files::entry_for(path).and_then(|f| f.content_named)
 }
 
@@ -152,7 +181,7 @@ fn content_named_sources(
         if exists(&dir.join(&path)).map_err(|e| io_refused(&format!("{path} can't be read"), &e))? {
             continue;
         }
-        if *room == 0 {
+        if *room == 0 || rel.len() > MAX_ADDED_NAME {
             left += 1;
             continue;
         }
@@ -958,6 +987,9 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     let mut need = SPACE_MARGIN;
     let mut catalog_bytes = 0u64;
     let mut notes = Vec::new();
+    if manifest.as_ref().is_some_and(|m| m.caches_left_out.is_some()) {
+        notes.push("This backup was made without all of the caches, so those are not restored from it.".into());
+    }
     let mut room = MAX_ADDED;
     for s in &contents.sources {
         if s.path == SETTINGS_FILE || s.path == lineage::LINEAGE_FILE {
@@ -984,14 +1016,23 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
         listed.push((s.clone(), files));
     }
     need = need.saturating_add(catalog_bytes);
-    if let Some(free) = lcc_sysmem::free_disk_space(dir)
-        && free < need
-    {
-        return Err(refused(format!(
-            "There isn't room on the library's drive: the restore needs about {} and {} is free. Free some space, then try again.",
-            megabytes(need),
-            megabytes(free)
-        )));
+    if let Some(free) = lcc_sysmem::free_disk_space(dir) {
+        let caches =
+            listed.iter().filter(|(s, _)| remade(&s.path)).flat_map(|(_, files)| files.iter()).fold(0u64, |a, (_, _, n)| a.saturating_add(*n));
+        match room_for(free, need, caches) {
+            Room::All => {}
+            Room::NoCaches => {
+                listed.retain(|(s, _)| !remade(&s.path));
+                notes.push("The backup's caches are not restored: there is not room for them on the library's drive.".into());
+            }
+            Room::Refused => {
+                return Err(refused(format!(
+                    "There isn't room on the library's drive: the restore needs about {} and {} is free. Free some space, then try again.",
+                    megabytes(need.saturating_sub(caches)),
+                    megabytes(free)
+                )));
+            }
+        }
     }
 
     // stage: each file copied without following a link, and read back
@@ -1001,7 +1042,7 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     let mut unreadable = 0u64;
     for (s, files) in &listed {
         // (a file made from the photos again is not worth refusing the restore for; a full disk still is)
-        let remade = content_named(top_of(&s.path)).is_some();
+        let remade = remade(&s.path);
         let to = partial.join(&s.path);
         if let Some(parent) = to.parent()
             && parent != partial
@@ -1046,11 +1087,21 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
 
     // what was staged is what the manifest says the backup held (a name inside a folder was checked above)
     if let Some(m) = &manifest {
-        // (not the content-named folders: only part of one may be staged, and a damaged file there is found when it
-        // is read and made again)
+        // (not the content-named folders, of which only part may be staged: a denoised picture carries its own
+        // checksums, and a selection is checked for its shape as the library's own are)
+        let mut damaged: Vec<String> = Vec::new();
         for s in staged.iter().filter(|s| !s.path.contains('/') && content_named(&s.path).is_none()) {
-            check_against_manifest(&partial, m, &s.path)?;
+            match check_against_manifest(&partial, m, &s.path) {
+                Ok(()) => {}
+                Err(_) if remade(&s.path) => damaged.push(s.path.clone()),
+                Err(e) => return Err(e),
+            }
         }
+        for path in &damaged {
+            fs::remove_file(partial.join(path)).map_err(|e| io_refused(&format!("{path} can't be left out"), &e))?;
+            unreadable += 1;
+        }
+        staged.retain(|s| !damaged.contains(&s.path));
     }
 
     // the catalog is sound, in a format this build reads
@@ -1172,6 +1223,9 @@ pub fn preview(dir: &Path, backup: &Path, library_next: Option<u64>) -> Result<P
     let mut notes = Vec::new();
     let relation = relation_of(dir, backup, manifest.as_ref(), library_next, &mut notes);
     let assessment = relation.assess(relation.library_next);
+    if manifest.as_ref().is_some_and(|m| m.caches_left_out.is_some()) {
+        notes.push("This backup was made without all of the caches, so those are not restored from it.".into());
+    }
     let mut bytes = 0u64;
     let mut staged: Vec<Staged> = Vec::new();
     let mut room = MAX_ADDED;
@@ -1360,5 +1414,19 @@ mod content_named_tests {
             assert_eq!((out.len(), left), (taken, room - taken), "room {room}");
             assert_eq!(notes.first().map(|n| n.starts_with(said.unwrap_or("-"))), said.map(|_| true), "room {room}: {notes:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::{Room, room_for};
+
+    #[test]
+    fn a_restore_without_room_for_the_caches_leaves_them_out() {
+        assert_eq!(room_for(100, 100, 40), Room::All, "exactly");
+        assert_eq!(room_for(99, 100, 40), Room::NoCaches, "a byte short");
+        assert_eq!(room_for(60, 100, 40), Room::NoCaches, "exactly without them");
+        assert_eq!(room_for(59, 100, 40), Room::Refused);
+        assert_eq!(room_for(99, 100, 0), Room::Refused, "nothing to leave out");
     }
 }

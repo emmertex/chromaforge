@@ -359,6 +359,7 @@
   "Backing up the catalog": "Säkerhetskopierar katalogen",
   "Backup": "Säkerhetskopia",
   "Backup folder": "Mapp för säkerhetskopior",
+  "Backup made without the caches: not enough free space.": "Säkerhetskopian gjordes utan cacheminnena: inte tillräckligt med ledigt utrymme.",
   "Backup stopped": "Säkerhetskopieringen stoppad",
   "Backups of this Catalog": "Säkerhetskopior av den här katalogen",
   "Balanced": "Balanserad",

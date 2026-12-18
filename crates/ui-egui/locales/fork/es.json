@@ -352,6 +352,7 @@
   "Backing up the catalog": "Haciendo copia de seguridad del catálogo",
   "Backup": "Copia de seguridad",
   "Backup folder": "Carpeta de copias de seguridad",
+  "Backup made without the caches: not enough free space.": "Copia de seguridad creada sin las cachés: no hay suficiente espacio libre.",
   "Backup stopped": "Copia de seguridad detenida",
   "Backups of this Catalog": "Copias de seguridad de este catálogo",
   "Balanced": "Equilibrado",

@@ -46,6 +46,7 @@
   "Auto ({})": "Automaattiset ({})",
   "Built-in presets restored ({n} changes undone)": "Sisäänrakennetut esiasetukset palautettu ({n} muutosta peruttu)",
   "Burst stacks updated: {n}": "Sarjapinoja päivitetty: {n}",
+  "Cached files left out of the backup because they could not be copied: {n}": "Välimuistitiedostoja jäi pois varmuuskopiosta, koska niitä ei voitu kopioida: {n}",
   "Camera Profiles · {model}": "Kameraprofiilit · {model}",
   "Camera profile “{name}” created": "Kameraprofiili ”{name}” luotu",
   "Camera profile “{name}” replaced": "Kameraprofiili ”{name}” korvattu",

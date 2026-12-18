@@ -1282,7 +1282,7 @@ impl BackupJob {
             .map_err(|e| {
                 if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(CatalogError::Io(e.to_string())) }
             })
-            .and_then(|()| {
+            .and_then(|left_out| {
                 #[cfg(test)]
                 after_copy(&self.staging);
                 let mut copy = CatalogDb::open(&self.staging.join(DB_FILE)).map_err(BackupStop::Failed)?;
@@ -1295,7 +1295,7 @@ impl BackupJob {
                 drop(copy);
                 // the manifest goes in last, after the integrity test (which opens the copy writable and may rewrite
                 // it): what it checksums is what the folder holds when it is published
-                let manifest = crate::manifest::Manifest::of_copy(
+                let mut manifest = crate::manifest::Manifest::of_copy(
                     &self.staging,
                     self.reason,
                     Some(self.id.clone()),
@@ -1305,6 +1305,7 @@ impl BackupJob {
                     ctl,
                 )
                 .map_err(|e| if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(ioe(e)) })?;
+                manifest.caches_left_out = (left_out != Default::default()).then_some(left_out);
                 crate::manifest::write(&self.staging, &manifest).map_err(|e| BackupStop::Failed(ioe(e)))?;
                 #[cfg(test)]
                 before_publish(&self.staging);

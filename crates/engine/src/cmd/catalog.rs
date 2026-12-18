@@ -109,7 +109,9 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
 fn backup(s: &mut Session, p: &Value) -> Result<Value> {
     let root = str_param(p, "dir").map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from);
     let out = s.backup_catalog(root.as_deref())?;
-    Ok(json!({"backup": out.display().to_string()}))
+    // (what the manifest says was left out of the caches; `null` when the backup holds them all)
+    let left = lcc_catalog::manifest::read(&out).ok().flatten().and_then(|m| m.caches_left_out);
+    Ok(json!({"backup": out.display().to_string(), "cachesLeftOut": left.map(|l| json!({"noRoom": l.no_room, "failed": l.failed}))}))
 }
 
 /// The library folder a restore command is about: `library` if given, else the open library's.
@@ -440,7 +442,7 @@ pub fn specs() -> Vec<CommandSpec> {
             on_disk,
             settings
         ),
-        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup}", on_disk, backup),
+        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup, cachesLeftOut: null | {noRoom, failed}} (the caches a backup takes when it can: a full drive or an unreadable file leaves them out rather than failing it)", on_disk, backup),
         cmd!(query "catalog.backups", "Backups of this Catalog", [], None, "{library?}: the backups a restore may take, newest first → {library, backups: [{path, name, kind: backup|beforeUpgrade, created, reason, catalogFormat, seq, nextPhoto, bytes, verified: has a manifest (checksummed), problem}]}", always, backups),
         cmd!(
             query "catalog.restore",

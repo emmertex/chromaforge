@@ -335,6 +335,7 @@
   "Backing up the catalog": "Backup del catalogo in corso",
   "Backup": "Backup",
   "Backup folder": "Cartella di backup",
+  "Backup made without the caches: not enough free space.": "Backup creato senza le cache: spazio libero insufficiente.",
   "Backup stopped": "Backup interrotto",
   "Backups of this Catalog": "Backup di questo catalogo",
   "Balanced": "Bilanciato",
