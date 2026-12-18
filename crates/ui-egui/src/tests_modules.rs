@@ -173,7 +173,8 @@ fn panel_state_is_per_module_and_persists() {
 #[test]
 fn every_module_has_its_bar_the_picker_hides_modules_and_the_identity_plate_is_checked() {
     let mut h = demo();
-    for m in ModuleId::ALL {
+    // (Export is a popup now: its command opens that and the module stays)
+    for m in ModuleId::ALL.into_iter().filter(|m| *m != ModuleId::Export) {
         run(&mut h, m.command(), json!({}));
         h.settle(SETTLE);
         assert!(has_widget(&h, "region:moduleBar") && has_widget(&h, "region:identityPlate"), "{m:?}");
@@ -663,4 +664,82 @@ fn export_module_single_photo_preview_renders_full_quality() {
     assert!(main.is_some_and(|t| t.photo == id && t.quick.is_none()), "the preview has the loupe's render of the photo");
     let long = main.map(|t| t.size[0].max(t.size[1])).unwrap_or(0);
     assert!(long > 512, "the render is bigger than the thumbnail ladder's 512 px cap (got {long})");
+}
+
+/// Every way into Export opens the popup over Library and over Develop: the chord, File > Export,
+/// the commands and the Export button. Esc closes it.
+#[test]
+fn every_way_into_export_opens_the_popup_in_library_and_develop() {
+    crate::shortcuts::set_active(crate::shortcuts::KeymapSet::Classic);
+    let mut h = demo();
+    h.app.ui.settings.compact_layout = true;
+    let open = |h: &Headless| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Export { .. }));
+    for module in ["module.library", "module.develop"] {
+        run(&mut h, module, json!({}));
+        let shown = h.app.ui.module;
+        let ways: [(&str, serde_json::Value); 6] = [
+            ("chord", json!({"key": "E", "cmd": true, "shift": true})),
+            ("file.export", json!({"command": "file.export"})),
+            ("module.export", json!({"command": "module.export"})),
+            ("dialog.export", json!({"command": "dialog.export"})),
+            ("menu", json!({"menu": "file.export"})),
+            ("button", json!({"widget": "button:leftBar-export"})),
+        ];
+        for (name, how) in ways {
+            if name == "button" && module == "module.develop" {
+                continue;
+            }
+            if let Some(cmd) = how.get("command").and_then(|c| c.as_str()) {
+                run(&mut h, cmd, json!({}));
+            } else if let Some(id) = how.get("menu").and_then(|c| c.as_str()) {
+                let r = h.request("ui.menu.invoke", json!({"id": id}), T);
+                assert_eq!(r["ok"], true, "{name}: {r}");
+            } else if let Some(w) = how.get("widget").and_then(|c| c.as_str()) {
+                let r = h.request("ui.set", json!({"leftPanel": true}), T);
+                assert_eq!(r["ok"], true, "{r}");
+                for _ in 0..4 {
+                    h.step();
+                }
+                let r = h.request("ui.clickWidget", json!({"id": w}), T);
+                assert_eq!(r["ok"], true, "{name} ({module}): {r}");
+            } else {
+                let r = h.request("ui.key", how, T);
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            h.step();
+            assert!(open(&h), "{name} opens Export from {module}: {:?}", h.app.ui.dialog);
+            assert_eq!(h.app.ui.module, shown, "{name} leaves the module");
+            let r = h.request("ui.key", json!({"key": "Escape"}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.step();
+            assert!(h.app.ui.dialog.is_none(), "Esc closes it after {name}");
+        }
+    }
+}
+
+/// Compact Develop > Masking with no mask: no "Overlay on" chip over the photo (the overlay shows only when asked), and
+/// the empty note sits inside the Masks card.
+#[test]
+fn compact_masking_with_no_mask_shows_no_overlay_chip() {
+    crate::shortcuts::set_active(crate::shortcuts::KeymapSet::Classic);
+    let mut h = demo();
+    h.app.ui.settings.compact_layout = true;
+    run(&mut h, "module.develop", json!({}));
+    h.app.ui.right = RightPanel::Masking;
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.right, RightPanel::Masking);
+    assert!(!h.app.ui.mask_overlay_pinned, "the overlay starts unpinned");
+    assert!(h.app.widgets.iter().all(|(w, _)| w != "canvas:overlayOn"), "no chip with no mask");
+    run(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2}));
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.app.widgets.iter().all(|(w, _)| w != "canvas:overlayOn"), "no chip until O pins the overlay");
+    h.app.choose_overlay_on();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "canvas:overlayOn"), "the chip shows once the overlay is pinned");
 }

@@ -613,6 +613,23 @@ impl LightTheme {
     }
 }
 
+/// What the Export popup keeps between openings.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportPopupMemory {
+    /// The loaded preset (empty: none loaded).
+    pub loaded: String,
+    /// Whether "Last export" is what was loaded.
+    pub last: bool,
+    /// The presets ticked to run together.
+    pub ticked: Vec<String>,
+    /// Whether a preset saved from the popup keeps its folder.
+    pub remember_folder: bool,
+    /// The settings on screen as `app.export` params, with `dir`; opens the popup again as it was left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<serde_json::Value>,
+}
+
 /// App-level preferences (Settings dialog). They belong to the app, not a library, and are
 /// saved with the UI state in the app's config folder (`ui.json`, key `settings`); library
 /// preferences (import defaults, XMP, cache size) live in the library's `prefs.json`.
@@ -643,6 +660,9 @@ pub struct AppSettings {
     /// Ask before photos dropped on a Folders row move there on disk (the dialog's "Don't ask
     /// again" turns it off).
     pub ask_before_move: bool,
+    /// The Export popup as it was left: the loaded preset, the ticked ones and the settings
+    /// on screen, so it opens again "like you never left", also after Cancel or a restart.
+    pub export_popup: ExportPopupMemory,
     /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
     /// never throws away a dialog's choices).
     pub close_dialogs_outside: bool,
@@ -987,6 +1007,7 @@ impl Default for AppSettings {
             startup_view: StartupView::Last,
             confirm_delete: true,
             ask_before_move: true,
+            export_popup: ExportPopupMemory::default(),
             close_dialogs_outside: false,
             external_control: false,
             external_control_port: crate::control_channel::DEFAULT_PORT,
@@ -2306,6 +2327,9 @@ pub struct UiState {
     pub status: String,
     #[serde(skip)]
     pub dialog: Option<Dialog>,
+    /// A naming box holds something the library's preferences file doesn't have yet.
+    #[serde(skip)]
+    pub naming_dirty: bool,
     /// A Settings section to bring into view once (`app.settings {section}`), e.g. `lensProfiles`.
     #[serde(skip)]
     pub settings_section: Option<String>,
@@ -3494,6 +3518,7 @@ impl Default for UiState {
             originals: Default::default(),
             status: String::new(),
             dialog: None,
+            naming_dirty: false,
             settings_section: None,
             whats_new_opens: 0,
             lens_pick_make: None,

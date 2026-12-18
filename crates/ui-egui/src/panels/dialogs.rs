@@ -56,6 +56,16 @@ pub(crate) fn rename_preview(
     ctx.data_mut(|d| d.insert_temp(id, (key, rows.clone())));
     (read(&rows), total)
 }
+/// The Export dialog's preset list column, in points.
+const EXPORT_PRESETS_W: f32 = 200.0;
+/// The Export dialog's File Naming templates (Lightroom Classic's), as `naming` templates.
+const EXPORT_NAMING_TEMPLATES: &[(&str, &str)] = &[
+    ("{name}", "Filename"),
+    ("{name}-{seq:1}", "Filename - Sequence"),
+    ("{custom}-{seq:1}", "Custom Name - Sequence"),
+    ("{custom}", "Custom Name"),
+    ("{date:%Y%m%d}-{name}", "Date - Filename"),
+];
 
 /// The Export dialog's watermark preview: the first exported photo, as wide as the dialog whatever
 /// its shape, with the watermark drawn on it as the file will have it at size `resize` (`None` =
@@ -358,6 +368,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::Watermark { .. } => "Watermark Editor",
     }
     .to_string();
+    // the windows that act on the selection say how many photos
+    let title = match &dlg {
+        Dialog::Rename { .. } | Dialog::Export { .. } => {
+            let n = app.session.selection.ids.len().max(1);
+            let verb = if matches!(dlg, Dialog::Rename { .. }) { "Rename" } else { "Export" };
+            format!("{} {n} {}", crate::i18n::tr(verb), crate::i18n::tr(if n == 1 { "Photo" } else { "Photos" }))
+        }
+        _ => title,
+    };
     // a card: rounded, a faint light edge, a soft shadow; the title inside it (below)
     // On a phone the small dialogs (not the full-window screens) are bottom sheets: the window's
     // full width, on its bottom edge, the top corners rounded, a grab handle that closes them.
@@ -1602,50 +1621,54 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                 }
                 Dialog::Rename { template, start, texts } => {
-                    let n = app.session.selected().len();
-                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
-                    let template_id = crate::text_field::id("field:renameTemplate");
-                    let tags_open = field(ui, "Template", |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let w = crate::import::tag_field_width(ui);
-                        confirm_field(ui, crate::text_field::TextField::singleline("field:renameTemplate", template).hint("{name}").label(crate::i18n::tr("Template")).width(w));
-                        crate::import::tag_toggle(ui, "renameTemplate")
-                    });
-                    if tags_open {
-                        crate::import::tag_help(ui, "renameTemplate", template, template_id, TemplateKind::Rename);
-                    }
-                    crate::import::unknown_tags_warning(ui, template, TemplateKind::Rename);
-                    naming_presets_row(app, ui, "rename", template);
-                    text_tag_fields(ui, "rename", template, texts);
-                    field(ui, "Start at", |ui| drag(ui, "field:renameStart", start, [0.0, 999_999.0], 1.0, 0, ""));
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr("Tags: see Tags beside the template. Files are renamed on disk (with their XMP sidecars); existing names get -1, -2…"))
-                            .color(t.text_dim),
-                    );
-                    let filled = lcc_engine::rename::fill_texts(template, &|l| texts.get(l).cloned());
-                    let (preview, total) = rename_preview(app, ui.ctx(), &filled, *start as usize);
-                    match &preview {
-                        Some(rows) => {
-                            egui::Grid::new("rename-preview").num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
-                                for pl in rows {
-                                    crate::dialog_frame::note(ui, egui::RichText::new(&pl.from).color(t.text_dim));
-                                    let (arrow, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                                    crate::icons::paint(ui.painter(), arrow, crate::icons::Icon::ChevronRight, t.text_dim);
-                                    ui.label(egui::RichText::new(&pl.to).color(t.text));
-                                    ui.end_row();
-                                }
-                            });
+                    if crate::look::active(ui.ctx()) {
+                        crate::naming_box::rename_body(app, ui, template, start, texts);
+                    } else {
+                        let n = app.session.selected().len();
+                        crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+                        let template_id = crate::text_field::id("field:renameTemplate");
+                        let tags_open = field(ui, "Template", |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let w = crate::import::tag_field_width(ui);
+                            confirm_field(ui, crate::text_field::TextField::singleline("field:renameTemplate", template).hint("{name}").label(crate::i18n::tr("Template")).width(w));
+                            crate::import::tag_toggle(ui, "renameTemplate")
+                        });
+                        if tags_open {
+                            crate::import::tag_help(ui, "renameTemplate", template, template_id, TemplateKind::Rename);
                         }
-                        None => {
-                            ui.horizontal(|ui| {
-                                crate::progress::spinner(ui, 12.0);
-                                crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Checking names…")).color(t.text_dim));
-                            });
+                        crate::import::unknown_tags_warning(ui, template, TemplateKind::Rename);
+                        naming_presets_row(app, ui, "rename", template);
+                        text_tag_fields(ui, "rename", template, texts);
+                        field(ui, "Start at", |ui| drag(ui, "field:renameStart", start, [0.0, 999_999.0], 1.0, 0, ""));
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Tags: see Tags beside the template. Files are renamed on disk (with their XMP sidecars); existing names get -1, -2…"))
+                                .color(t.text_dim),
+                        );
+                        let filled = lcc_engine::rename::fill_texts(template, &|l| texts.get(l).cloned());
+                        let (preview, total) = rename_preview(app, ui.ctx(), &filled, *start as usize);
+                        match &preview {
+                            Some(rows) => {
+                                egui::Grid::new("rename-preview").num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
+                                    for pl in rows {
+                                        crate::dialog_frame::note(ui, egui::RichText::new(&pl.from).color(t.text_dim));
+                                        let (arrow, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                                        crate::icons::paint(ui.painter(), arrow, crate::icons::Icon::ChevronRight, t.text_dim);
+                                        ui.label(egui::RichText::new(&pl.to).color(t.text));
+                                        ui.end_row();
+                                    }
+                                });
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    crate::progress::spinner(ui, 12.0);
+                                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Checking names…")).color(t.text_dim));
+                                });
+                            }
                         }
-                    }
-                    let more = total.saturating_sub(RENAME_PREVIEW_ROWS);
-                    if more > 0 {
-                        crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr_format!("… and {more} more", more = more)).color(t.text_dim));
+                        let more = total.saturating_sub(RENAME_PREVIEW_ROWS);
+                        if more > 0 {
+                            crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr_format!("… and {more} more", more = more)).color(t.text_dim));
+                        }
                     }
                 }
                 Dialog::RenamePerson { from, to, merge } => {
@@ -1929,7 +1952,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     );
                 }
                 Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, .. } => {
-                    export_body(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, window_id, settings_height)
+                    let form = ExportForm { opts, full_size, resize, preset_name, limit_kb, dir };
+                    if crate::look::active(ui.ctx()) {
+                        crate::export_popup::body(app, ui, form, window_id, settings_height)
+                    } else {
+                        export_body(app, ui, form, window_id, settings_height)
+                    }
                 }
                 Dialog::Merge { opts } => crate::merge::body(app, ui, opts),
                 Dialog::PixelShiftOffer { .. } => {
@@ -2436,7 +2464,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             // gives its content this frame (its default width, or its content's if wider), so it
             // reaches the edge without widening the window.
             let row_w = ui.available_width().max(ui.min_rect().width()).max(1.0);
-            let row_h = ui.spacing().interact_size.y;
+            let row_h = if export { 36.0 } else { ui.spacing().interact_size.y };
             ui.allocate_ui_with_layout(egui::vec2(row_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 // a model file the app cannot use has nothing to confirm, nor has a dialog that
                 // only shows something (one Close, no Cancel / OK)
@@ -2532,8 +2560,17 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     _ if informational => "Close",
                     // the confirm button names its action (upstream #2075)
                     Dialog::Export { .. } => {
-                        let n = export_targets(app).len().max(1);
-                        add_label = crate::i18n::tr_format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }, verb = crate::i18n::tr("Export"), n = n);
+                        add_label = if crate::look::active(ui.ctx()) {
+                            crate::export_popup::confirm_label(app)
+                        } else {
+                            let n = export_targets(app).len().max(1);
+                            crate::i18n::tr_format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }, verb = crate::i18n::tr("Export"), n = n)
+                        };
+                        add_label.as_str()
+                    }
+                    Dialog::Rename { .. } => {
+                        let n = crate::export_module::targets(app).len().max(1);
+                        add_label = format!("{} {n}", crate::i18n::tr("Rename"));
                         add_label.as_str()
                     }
                     Dialog::NewAlbum { .. } | Dialog::NewSmartAlbum { .. } | Dialog::SmartRules { id: None, .. } | Dialog::CreatePreset { .. } => "Create",
@@ -2543,7 +2580,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Republish All",
                     Dialog::RenameKeyword { from, to } if app.session.catalog.has_keyword(to) && !lcc_catalog::keywords::same(from, to) => "Merge Keywords",
-                    Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } | Dialog::RenamePerson { .. } => "Rename",
+                    Dialog::RenameAlbum { .. } | Dialog::RenameKeyword { .. } | Dialog::RenamePerson { .. } => "Rename",
                     Dialog::MergeKeywords { .. } => "Merge Keywords",
                     Dialog::AutoStack { .. } => "Create Stacks",
                     Dialog::AdvancedSearch { .. } => "Search",
@@ -2656,7 +2693,28 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         close = true;
                     }
                 }
-                ui.add_space((ui.available_width() - buttons_w).max(0.0));
+                // (the keys are each a gap apart, and so is the first from the room before it: a row a gap too wide
+                // makes the Export window, which can be widened, grow a gap with every frame)
+                let room_gap = if export && !ok.is_empty() { gap } else { 0.0 };
+                let room = (ui.available_width() - buttons_w - room_gap).max(0.0);
+                if let (true, Dialog::Export { opts, full_size, resize, limit_kb, dir, preset_name, .. }) = (crate::look::active(ui.ctx()), &dlg) {
+                    // the bottom bar says what the export will do and where
+                    let (mut o, mut fs, mut rz, mut lk, mut d, mut pn) = (opts.clone(), *full_size, *resize, *limit_kb, dir.clone(), preset_name.clone());
+                    let lines = crate::export_popup::summary(
+                        app,
+                        &ExportForm { opts: &mut o, full_size: &mut fs, resize: &mut rz, preset_name: &mut pn, limit_kb: &mut lk, dir: &mut d },
+                    );
+                    ui.allocate_ui_with_layout(egui::vec2(room, row_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.set_width(room);
+                        for (i, line) in lines.iter().enumerate().filter(|(_, l)| !l.is_empty()) {
+                            let r = ui.add(egui::Label::new(egui::RichText::new(line).size(11.5).color(t.text_dim)).truncate());
+                            crate::widgets::register(ui.ctx(), format!("label:exportSummary{i}"), r.rect);
+                        }
+                    });
+                } else {
+                    ui.add_space(room);
+                }
                 if !informational && cancel_button.show(ui).clicked() {
                     close = true;
                 }
@@ -3933,8 +3991,24 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         }
         Dialog::SyncSnapshots { groups } => app.run("version.sync", pick_params(groups)),
         Dialog::Export { opts, full_size, resize, limit_kb, dir, preset_name, ids } => {
-            let ids: Vec<lcc_catalog::PhotoId> = ids.iter().copied().map(lcc_catalog::PhotoId).collect();
-            start_export(app, &ids, opts, *full_size, resize, *limit_kb, dir, preset_name)
+            if app.compact() {
+                let (mut opts, mut full_size, mut resize, mut limit_kb, mut dir, mut preset_name) =
+                    (opts.clone(), *full_size, *resize, *limit_kb, dir.clone(), preset_name.clone());
+                let form = ExportForm {
+                    opts: &mut opts,
+                    full_size: &mut full_size,
+                    resize: &mut resize,
+                    preset_name: &mut preset_name,
+                    limit_kb: &mut limit_kb,
+                    dir: &mut dir,
+                };
+                // keep what the naming box held, then start
+                crate::export_popup::finish(app, &form);
+                crate::export_popup::start(app, &form)
+            } else {
+                let ids: Vec<lcc_catalog::PhotoId> = ids.iter().copied().map(lcc_catalog::PhotoId).collect();
+                start_export(app, &ids, opts, *full_size, resize, *limit_kb, dir, preset_name)
+            }
         }
         Dialog::Merge { opts } => {
             let r = crate::merge::start_final(app, opts);
@@ -4184,8 +4258,6 @@ pub(crate) struct ExportForm<'a> {
     pub(crate) dir: &'a mut String,
 }
 
-/// The Export dialog's preset list column, in points.
-const EXPORT_PRESETS_W: f32 = 200.0;
 /// Whether a JPEG size limit of `limit_kb` is tight for the largest of the photos (`(width, height)`
 /// in pixels) at the chosen size (`lcc_engine::export::size_limit_is_tight`).
 pub(crate) fn size_limit_is_tight_for(limit_kb: u32, full_size: bool, resize: &lcc_engine::export::Resize, photos: &[(u32, u32)]) -> bool {
@@ -4388,7 +4460,7 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
 
 /// Export dialog sections shown folded until the person opens them: the ones usually set once
 /// (where the files go, their names and format stay open).
-const EXPORT_FOLDED_AT_FIRST: &[&str] = &["Sizing", "Sharpening", "Metadata", "Watermark"];
+const EXPORT_FOLDED_AT_FIRST: &[&str] = &["FileSettings", "Sizing", "Sharpening", "Metadata", "Watermark", "Video", "PostProcessing"];
 
 /// Opens or folds an Export dialog section. Each starts open or folded
 /// ([`EXPORT_FOLDED_AT_FIRST`]); once the person flips it, that is kept in the settings
@@ -4699,7 +4771,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         // Preset: load a built-in or saved set of options into the dialog
         field(ui, "Preset", |ui| {
             let mut chosen = None;
-            let cur_picked = ui.data(|d| d.get_temp::<String>(picked_id)).unwrap_or_default();
+            let cur_picked = app.ui.settings.export_popup.loaded.clone();
             let selected = if cur_picked.is_empty() { crate::i18n::tr("Choose…").to_string() } else { cur_picked.clone() };
             let c = crate::widgets::combo_box("exportPreset").width(220.0).selected_text(selected).show_ui(ui, |ui| {
                 let mut builtin = true;
@@ -4715,12 +4787,20 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             });
             crate::widgets::register(ui.ctx(), "combo:exportPreset", c.response.rect);
             if let Some(name) = chosen {
-                load_export_preset(app, &name, opts, full_size, resize, limit_kb, dir);
-                ui.data_mut(|d| d.insert_temp(picked_id, name));
+                let mut ff = ExportForm {
+                    opts: &mut *opts,
+                    full_size: &mut *full_size,
+                    resize: &mut *resize,
+                    preset_name: &mut *preset_name,
+                    limit_kb: &mut *limit_kb,
+                    dir: &mut *dir,
+                };
+                crate::export_popup::load_preset(app, &name, &mut ff);
             }
         });
     }
-    let picked = ui.data(|d| d.get_temp::<String>(picked_id)).unwrap_or_default();
+    let picked =
+        ui.data(|d| d.get_temp::<String>(picked_id)).filter(|p| !p.is_empty()).unwrap_or_else(|| app.ui.settings.export_popup.loaded.clone());
     if let Some(p) = app.session.export_presets.iter().find(|p| p.name.eq_ignore_ascii_case(&picked)).filter(|p| !p.unmapped.is_empty()) {
         let text = crate::i18n::tr_format!("Not carried over from “{}” (configure manually): {}", p.name, p.unmapped.join(", "));
         let r = crate::dialog_frame::note(ui, egui::RichText::new(text).color(t.text_dim));
@@ -4732,7 +4812,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
     // each photo's own folder (on the web, where originals live in the browser's storage, only one
     // folder: the download)
     const PLACES: [(D, &str); 3] =
-        [(D::ChooseLater, "Choose folder later"), (D::SpecificFolder, "Specific folder"), (D::SameAsOriginal, "Same folder as original photo")];
+        [(D::ChooseLater, "Ask me each time"), (D::SpecificFolder, "This folder"), (D::SameAsOriginal, "Next to the originals")];
     let place = match opts.destination_mode {
         D::SpecificFolder if dir.trim().is_empty() => crate::i18n::tr("No folder chosen").to_string(),
         D::SpecificFolder => dir.trim().to_string(),
@@ -4740,9 +4820,9 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
     };
     let sub = opts.subfolder.trim();
     let summary = if sub.is_empty() { place } else { format!("{place} / {sub}") };
-    if !for_publish && export_section(app, ui, "Location", "Export Location", &summary) {
+    if !for_publish && export_section(app, ui, "Location", if app.compact() { "Save to" } else { "Export Location" }, &summary) {
         if !cfg!(target_arch = "wasm32") || opts.destination_mode != D::SpecificFolder {
-            field(ui, "Export to", |ui| {
+            field(ui, "Save in", |ui| {
                 let c = crate::widgets::combo_box("exportDestinationMode")
                     .width(260.0)
                     .selected_text(label_of(&PLACES, opts.destination_mode))
@@ -4781,9 +4861,17 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                         );
                     });
                 });
+                field(ui, "", |ui| {
+                    let r = crate::dialog_frame::checkbox(
+                        ui,
+                        &mut app.ui.settings.export_popup.remember_folder,
+                        crate::i18n::tr("Remember this folder in the preset"),
+                    );
+                    crate::widgets::register(ui.ctx(), "toggle:exportRememberFolder", r.rect);
+                });
             }
             D::ChooseLater => {
-                crate::dialog_frame::help(ui, "The folder is asked for when the export starts.");
+                crate::dialog_frame::help(ui, "You choose the folder when the export starts.");
             }
             D::SameAsOriginal => {}
         }
@@ -4799,9 +4887,9 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         });
         choices(
             ui,
-            "If file exists",
+            "If the file is there",
             "exportConflict",
-            &[(K::Unique, "Add number"), (K::Overwrite, "Overwrite"), (K::Skip, "Skip")],
+            &[(K::Unique, "Keep both"), (K::Overwrite, "Replace it"), (K::Skip, "Skip it")],
             &mut opts.conflict,
         );
     }
@@ -4809,7 +4897,29 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
     // ---- File Naming: the first photo's name as the summary
     let first = app.session.selection.ids.first().copied().or_else(|| app.session.active());
     let example = first.and_then(|id| app.session.catalog.photo(id)).map(|p| opts.file_name_for(p, 1)).unwrap_or_default();
-    if export_section(app, ui, "Naming", "File Naming", &example) {
+    if app.compact() && export_section(app, ui, "Naming", "File name", &example) {
+        let mut start = opts.start_number;
+        let mut texts = opts.texts.clone();
+        let mut template = opts.naming.clone();
+        let mut custom = opts.custom_text.clone();
+        crate::naming_box::show(
+            app,
+            ui,
+            crate::naming_box::Naming {
+                scope: "export",
+                preset_label: "Name preset",
+                template: &mut template,
+                start: &mut start,
+                texts: &mut texts,
+                custom: Some(&mut custom),
+                always_start: false,
+            },
+        );
+        (opts.naming, opts.start_number, opts.texts, opts.custom_text) = (template, start, texts, custom);
+        // the first real file name
+        let r = crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr_format!("First file: {name}", name = example)).color(t.text_dim));
+        crate::widgets::register(ui.ctx(), "label:exportFirstFile", r.rect);
+    } else if !app.compact() && export_section(app, ui, "Naming", "File Naming", &example) {
         // Lightroom Classic's File Naming templates; any other template is "Custom"
         let current = EXPORT_NAMING_TEMPLATES.iter().find(|(t, _)| *t == opts.naming).map_or("Custom", |(_, l)| *l);
         field(ui, "Template", |ui| {
@@ -4918,13 +5028,13 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             summary = format!("{summary} / HDR");
         }
     }
-    if export_section(app, ui, "FileSettings", "File Settings", &summary) {
+    if export_section(app, ui, "FileSettings", "File type", &summary) {
         let before = opts.format;
         // "Rendered DNG" is a DNG option (below), not a format of its own in this list
         let mut shown = if opts.format == F::RenderedDng { F::Dng } else { opts.format };
         choices(
             ui,
-            "Format",
+            "Type",
             "exportFormat",
             &[
                 (F::Jpeg, "JPEG"),
@@ -5049,7 +5159,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             use lcc_engine::export::OutputSpace as C;
             choices(
                 ui,
-                "Color space",
+                "Colour",
                 "exportColorSpace",
                 &[(C::Srgb, "sRGB"), (C::DisplayP3, "P3"), (C::AdobeRgb, "Adobe RGB"), (C::ProPhoto, "ProPhoto"), (C::Rec2020, "Rec.2020")],
                 &mut opts.color_space,
@@ -5147,44 +5257,33 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                 R::Percent => format!("{v:.0}%"),
             }
         };
-        if export_section(app, ui, "Sizing", "Image Sizing", &format!("{size}, {} ppi", opts.ppi)) {
-            export_size(ui, full_size, resize, &mut opts.ppi);
-        }
-
-        const SHARPEN: [(S, &str); 4] = [(S::None, "None"), (S::Screen, "Screen"), (S::Matte, "Matte"), (S::Glossy, "Glossy")];
-        const AMOUNTS: [(A, &str); 3] = [(A::Low, "Low"), (A::Standard, "Standard"), (A::High, "High")];
-        let summary = if opts.sharpen == S::None {
-            crate::i18n::tr("None").to_string()
+        const SHARPEN: [(S, &str); 4] = [(S::None, "Off"), (S::Screen, "Screen"), (S::Matte, "Matte paper"), (S::Glossy, "Glossy paper")];
+        const AMOUNTS: [(A, &str); 3] = [(A::Low, "Low"), (A::Standard, "Normal"), (A::High, "High")];
+        let sharp = if opts.sharpen == S::None {
+            crate::i18n::tr("no sharpening").to_string()
         } else {
-            format!("{}, {}", label_of(&SHARPEN, opts.sharpen), label_of(&AMOUNTS, opts.sharpen_amount))
+            format!(
+                "{}, {}",
+                crate::i18n::tr(&label_of(&SHARPEN, opts.sharpen)),
+                crate::i18n::tr(&label_of(&AMOUNTS, opts.sharpen_amount)).to_lowercase()
+            )
         };
-        if export_section(app, ui, "Sharpening", "Output Sharpening", &summary) {
-            choices(
-                ui,
-                "Sharpen",
-                "exportSharpen",
-                &[(S::None, "None"), (S::Screen, "Screen"), (S::Matte, "Matte"), (S::Glossy, "Glossy")],
-                &mut opts.sharpen,
-            );
+        if export_section(app, ui, "Sizing", "Size and sharpening", &format!("{size}, {sharp}, {} ppi", opts.ppi)) {
+            export_size(ui, full_size, resize, &mut opts.ppi);
+            choices(ui, "Sharpen for", "exportSharpen", &SHARPEN, &mut opts.sharpen);
             if opts.sharpen != S::None {
-                choices(
-                    ui,
-                    "Amount",
-                    "exportSharpenAmount",
-                    &[(A::Low, "Low"), (A::Standard, "Standard"), (A::High, "High")],
-                    &mut opts.sharpen_amount,
-                );
+                choices(ui, "Strength", "exportSharpenAmount", &AMOUNTS, &mut opts.sharpen_amount);
             }
         }
     }
 
     {
         const METADATA: [(M, &str); 5] = [
-            (M::All, "All"),
-            (M::AllExceptCamera, "No camera"),
-            (M::Copyright, "Copyright"),
-            (M::CopyrightContact, "Copyright & Contact"),
-            (M::None, "None"),
+            (M::All, "Everything"),
+            (M::AllExceptCamera, "No camera details"),
+            (M::Copyright, "Copyright only"),
+            (M::CopyrightContact, "Copyright and contact"),
+            (M::None, "Nothing"),
         ];
         let mut summary = label_of(&METADATA, opts.metadata);
         let all = !matches!(opts.metadata, M::None | M::Copyright | M::CopyrightContact);
@@ -5194,8 +5293,8 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         if all && opts.remove_person_info {
             summary = format!("{summary}, {}", crate::i18n::tr("Remove person info"));
         }
-        if export_section(app, ui, "Metadata", "Metadata", &summary) {
-            choices(ui, "Metadata", "exportMetadata", &METADATA, &mut opts.metadata);
+        if export_section(app, ui, "Metadata", if app.compact() { "Photo info" } else { "Metadata" }, &summary) {
+            choices(ui, if app.compact() { "Include" } else { "Metadata" }, "exportMetadata", &METADATA, &mut opts.metadata);
             if all {
                 // (keywords are written under these two choices only)
                 crate::dialog_frame::checkbox(ui, &mut opts.remove_location, crate::i18n::tr("Remove location info"));
@@ -5206,11 +5305,11 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
 
     if rendered {
         let summary = match &opts.watermark {
-            None => crate::i18n::tr("No watermark").to_string(),
+            None => crate::i18n::tr("Off").to_string(),
             Some(wm) if !wm.image.is_empty() => crate::i18n::tr("Graphic").to_string(),
             Some(wm) => wm.text.lines().next().unwrap_or_default().to_string(),
         };
-        if export_section(app, ui, "Watermark", "Watermarking", &summary) {
+        if export_section(app, ui, "Watermark", "Watermark", &summary) {
             let mut wm_on = opts.watermark.is_some();
             let wm_box = crate::dialog_frame::checkbox(ui, &mut wm_on, crate::i18n::tr("Watermark"));
             crate::widgets::register(ui.ctx(), "check:exportWatermark", wm_box.rect);
@@ -5321,7 +5420,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             (false, true) => crate::i18n::tr("Then send to").to_string(),
             (false, false) => crate::i18n::tr("Do nothing").to_string(),
         };
-        if !for_publish && export_section(app, ui, "PostProcessing", "Post-Processing", &summary) {
+        if !for_publish && export_section(app, ui, "PostProcessing", if app.compact() { "After export" } else { "Post-Processing" }, &summary) {
             // G19: a plug-in export destination the written files are handed to
             #[cfg(not(target_arch = "wasm32"))]
             crate::panels::plugins::export_destination_ui(ui);
@@ -5837,15 +5936,6 @@ fn trailing_button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// A labelled row of mutually exclusive choice buttons (ids `button:{id}-{index}`).
-/// The Export dialog's File Naming templates (Lightroom Classic's), as `naming` templates.
-const EXPORT_NAMING_TEMPLATES: &[(&str, &str)] = &[
-    ("{name}", "Filename"),
-    ("{name}-{seq:1}", "Filename - Sequence"),
-    ("{custom}-{seq:1}", "Custom Name - Sequence"),
-    ("{custom}", "Custom Name"),
-    ("{date:%Y%m%d}-{name}", "Date - Filename"),
-];
-
 fn choices<V: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str)], value: &mut V) {
     field(ui, label, |ui| {
         if crate::look::dense(ui).is_some() {

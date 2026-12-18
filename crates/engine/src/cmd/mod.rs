@@ -34,6 +34,7 @@ pub mod edit_in;
 mod enhance;
 mod expand;
 mod export;
+pub mod export_groups;
 pub mod export_preset_files;
 pub(crate) mod face_detect;
 mod face_models;
@@ -391,6 +392,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(metadata::specs());
         v.extend(metadata_files::specs());
         v.extend(export_preset_files::specs());
+        v.extend(export_groups::specs());
         v.extend(geocode::specs());
         v.extend(filters::specs());
         v.extend(denoise::specs());

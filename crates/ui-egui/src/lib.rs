@@ -66,6 +66,7 @@ pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
 pub mod export_module;
+pub mod export_popup;
 mod export_preview;
 pub mod export_task;
 pub mod eye_strip;
@@ -116,6 +117,7 @@ mod modern_sources;
 mod modern_swipe;
 pub mod module;
 pub mod motion;
+pub mod naming_box;
 mod notes_view;
 pub mod notifications;
 pub mod onboarding;
@@ -289,6 +291,8 @@ mod tests_enter_in_dialog_fields;
 mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
+#[cfg(test)]
+mod tests_export_popup;
 #[cfg(test)]
 mod tests_export_preview;
 #[cfg(test)]
@@ -2894,6 +2898,10 @@ impl LccApp {
         // the Export screen's preview (its renders, its HDR texture) goes with the screen
         if !matches!(self.ui.dialog, Some(state::Dialog::Export { .. })) {
             export_preview::forget(self, ctx);
+        }
+        // a session saved on the Export module opens on Library in the new look, where Export is a popup
+        if self.ui.module == module::ModuleId::Export && self.compact() {
+            let _ = self.run("module.library", serde_json::json!({}));
         }
         self.lap(&mut lap, "logic.display");
         self.logic_inner(ctx);

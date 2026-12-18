@@ -73,7 +73,8 @@ fn list(s: &Session) -> Value {
         s.all_export_presets()
             .into_iter()
             .map(|(p, builtin)| {
-                let mut v = json!({"name": p.name, "builtin": builtin, "params": p.params});
+                let group = if builtin { crate::export::builtin_group(&p.name).to_string() } else { p.group.clone() };
+                let mut v = json!({"name": p.name, "builtin": builtin, "params": p.params, "group": group});
                 if !p.unmapped.is_empty() {
                     v["unmapped"] = json!(p.unmapped);
                 }
@@ -116,7 +117,17 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     // `format`, its `bitDepth` is judged when it exports, against the format written then
     let format = params.get("format").and_then(Value::as_str).map(|_| crate::export::ExportOptions::export_format(&params, Default::default()));
     crate::export::ExportOptions::validate_as(ID, &params, format)?;
-    let preset = ExportPreset { name: name.to_string(), params, unmapped: Vec::new() };
+    // updating a preset keeps its group unless the call names another
+    let old = s.export_presets.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map(|x| x.group.clone());
+    let group = match p.get("group").and_then(Value::as_str) {
+        Some(g) if g.trim().eq_ignore_ascii_case(super::export_groups::MY_PRESETS) => String::new(),
+        Some(g) => g.trim().chars().take(80).collect(),
+        None => old.unwrap_or_default(),
+    };
+    if crate::export::BUILTIN_GROUPS.iter().any(|b| b.eq_ignore_ascii_case(&group)) {
+        return Err(bad(ID, "the built-in groups hold only built-in presets"));
+    }
+    let preset = ExportPreset { name: name.to_string(), params, unmapped: Vec::new(), group };
     match s.export_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(name)) {
         Some(x) => *x = preset,
         None => s.export_presets.push(preset),
@@ -240,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Export Preset",
             [],
             None,
-            "{name, params?: app.export params (default: the last export's): format, quality, limitKb, sizing, sharpening, naming, metadata, watermark, destinationMode, dir (the folder), subfolder…; ids and path are dropped}: adds or replaces a user preset, saved with the library → presets",
+            "{name, group?: keeps the preset's own, params?: app.export params (default: the last export's): format, quality, limitKb, sizing, sharpening, naming, metadata, watermark, destinationMode, dir (the folder), subfolder…; ids and path are dropped}: adds or replaces a user preset, saved with the library → presets",
             always,
             save
         ),
