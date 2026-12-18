@@ -7,11 +7,12 @@ use lcc_develop::{ControlSpec, LocalAdjustments, MaskShape, Section, Track};
 use serde_json::json;
 
 use super::edit::apply_slider_out;
+use super::look_rows;
 use crate::LccApp;
 use crate::icons::{Icon, paint};
 use crate::state::BrushPreset;
 use crate::theme::Tokens;
-use crate::widgets::{divider, flyout_row, icon_button, one_line, register, slider, text_button};
+use crate::widgets::{divider, icon_button, one_line, register, slider, text_button};
 
 const fn spec(id: &'static str, label: &'static str, min: f64, max: f64, step: f64, decimals: u8, track: Track) -> ControlSpec {
     ControlSpec { id, label, section: Section::Light, min, max, default: 0.0, step, decimals, track, shade: lcc_develop::Shade::Plain }
@@ -110,6 +111,29 @@ fn group_changed(a: &LocalAdjustments, ids: &[&str]) -> bool {
 /// A mask slider section's title row: click folds it shut and open again (`section:mask:<key>`, kept
 /// in [`crate::state::UiState::folded_sections`], so open unless folded). A dot after the title
 /// marks a section whose sliders are not all at 0, so a folded one still shows it does something.
+/// A sub-tool of a mask's section (Curve, Color Mixer, Point Color): in the new look a section bar of its own with the
+/// chevron at the left, as the sections around it; otherwise the usual flyout row. Addressable as `flyout:{id}`.
+fn mask_flyout(ui: &mut egui::Ui, id: &str, title: &str, icon: Icon, open: bool) -> egui::Response {
+    if look_rows::Lay::of(ui).is_none() {
+        return crate::widgets::flyout_row(ui, id, title, icon, open);
+    }
+    let title = crate::i18n::tr(title);
+    let h = crate::theme::COMPACT_SECTION_H;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let resp = ui.interact(r, ui.id().with(("flyout", id)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
+    register(ui.ctx(), format!("flyout:{id}"), r);
+    let state = if resp.has_focus() {
+        crate::look::State::Focused
+    } else if resp.hovered() {
+        crate::look::State::Hover
+    } else {
+        crate::look::State::Normal
+    };
+    crate::look::Draw::of(ui).header(r, title, open, state);
+    resp
+}
+
 /// An icon before the title sets the colour tools apart (issue #1305). In Solo Mode
 /// (`mask.solo`), or on an Alt-click, opening one section folds the others; the header's context
 /// menu turns Solo Mode on and off. Says whether the section is open.
@@ -126,6 +150,25 @@ fn section_header(app: &mut LccApp, ui: &mut egui::Ui, key: &str, title: &str, i
     register(ui.ctx(), format!("section:{id}"), r);
     // the section's sliders share one name column (Compact)
     crate::widgets::begin_slider_group(ui, &id);
+    if let Some(lay) = look_rows::Lay::of(ui) {
+        // the new look's raised bar, as the Develop panel's; a dot after the title marks a section that does something
+        let state = if resp.has_focus() {
+            crate::look::State::Focused
+        } else if ui.rect_contains_pointer(r) {
+            crate::look::State::Hover
+        } else {
+            crate::look::State::Normal
+        };
+        let placed = crate::look::Draw::of(ui).header(r, title, open, state);
+        if changed {
+            let x = placed.rect.right() + lay.s.grid.pad;
+            ui.painter().circle_filled(pos2(x, r.center().y), 2.5, lay.s.accent);
+        }
+        if resp.clicked() {
+            app.ui.toggle_folded(&id);
+        }
+        return open;
+    }
     let p = ui.painter();
     if dense {
         crate::widgets::paint_section_band(p, r, &t, resp.hovered());
@@ -230,7 +273,7 @@ pub(crate) const MASK_KINDS: [(&str, &str); 15] = [
 
 /// The icon of a mask kind, by its `mask.add` kind id: the one table the Create New Mask tiles and
 /// the mask list share.
-fn kind_icon(kind: &str) -> Icon {
+pub(crate) fn kind_icon(kind: &str) -> Icon {
     match kind {
         "brush" => Icon::Brush,
         "linear" => Icon::Linear,
@@ -252,7 +295,7 @@ fn kind_icon(kind: &str) -> Icon {
     }
 }
 
-fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
+pub(crate) fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
     let (kind, label) = match s {
         MaskShape::Brush { .. } => ("brush", "Brush"),
         MaskShape::Linear { .. } => ("linear", "Linear Gradient"),
@@ -328,84 +371,38 @@ fn tile_layout(width: f32, label: impl Fn(f32) -> f32) -> (usize, f32, f32) {
     (2, room(2).max(24.0), 9.5)
 }
 
+/// A mask's name as its row and pin show it: a mask from before automatic names ("Mask 1") shows what it selects.
+pub(crate) fn mask_title(m: &lcc_develop::Mask) -> String {
+    if lcc_develop::recipe::generic_name(&m.name) && !m.components.is_empty() { lcc_develop::recipe::content_name(m) } else { m.name.clone() }
+}
+
+/// Whether the Create New Mask tile of `kind` is the one at work (its tool armed, or its picker open).
+pub(crate) fn kind_active(app: &LccApp, kind: &str) -> bool {
+    app.ui.tool == kind
+        || (matches!(kind, "luminanceRange") && (app.ui.tool == "lumRange" || app.ui.tool == "luminanceRange"))
+        || (matches!(kind, "concept") && app.ui.concept_pick)
+        || (matches!(kind, "people") && app.ui.people_pick.is_some())
+        || app.ui.mask_new.as_ref().is_some_and(|(_, k)| k == kind)
+}
+
+/// A click on the tile of `kind`: a second click on the one at work puts it away; otherwise it starts a mask.
+pub(crate) fn click_kind(app: &mut LccApp, ctx: &egui::Context, kind: &str, active: bool) {
+    if active {
+        disarm(app);
+        app.ui.people_pick = None;
+        app.ui.concept_pick = false;
+        app.mask_pick_op = None;
+    } else {
+        start_new(app, ctx, kind);
+    }
+}
+
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let popup_open_at_start = egui::Popup::is_any_open(ui.ctx());
     let t = Tokens::get(ui.ctx());
     let d = app.session.develop_of(id).unwrap_or_default();
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 10 }).show(ui, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("Create New Mask")).font(t.semibold(13.0)).color(t.text_label));
-        });
-        ui.add_space(6.0);
-        let tiles = MASK_KINDS;
-        // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
-        let widest = |size: f32| {
-            let font = t.font(size);
-            tiles
-                .iter()
-                .map(|(_, l)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text_dim).size().x)
-                .fold(0.0, f32::max)
-        };
-        let (cols, tile, size) = tile_layout(ui.available_width(), widest);
-        let compact = crate::theme::compact(ui.ctx());
-        let grid_w = cols as f32 * tile + (cols as f32 - 1.0) * TILE_GAP;
-        let pad = ((ui.available_width() + 4.0 - grid_w) / 2.0).clamp(0.0, (ui.available_width() - grid_w).max(0.0));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(pad);
-            egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(ui, |ui| {
-                for (i, (kind, label)) in tiles.iter().enumerate() {
-                    // Compact: shorter tiles with a smaller icon
-                    let (tile_h, icon, icon_up, label_up) = if compact { (36.0, 14.0, 5.0, 7.0) } else { (52.0, 20.0, 7.0, 9.0) };
-                    let (r, resp) = ui.allocate_exact_size(vec2(tile, tile_h), Sense::click());
-                    crate::widgets::announce(&resp, crate::i18n::tr(label));
-                    register(ui.ctx(), format!("maskNew:{kind}"), r);
-                    let active = app.ui.tool == *kind
-                        || (matches!(*kind, "luminanceRange") && (app.ui.tool == "lumRange" || app.ui.tool == "luminanceRange"))
-                        || (matches!(*kind, "concept") && app.ui.concept_pick)
-                        || (matches!(*kind, "people") && app.ui.people_pick.is_some())
-                        || app.ui.mask_new.as_ref().is_some_and(|(_, k)| k == *kind);
-                    ui.painter().rect_filled(
-                        r,
-                        4.0,
-                        if active {
-                            t.tool_active
-                        } else if resp.hovered() {
-                            t.hover
-                        } else {
-                            t.inset
-                        },
-                    );
-                    paint(
-                        ui.painter(),
-                        Rect::from_center_size(r.center() - vec2(0.0, icon_up), vec2(icon, icon)),
-                        kind_icon(kind),
-                        if active { t.text } else { t.text_label },
-                    );
-                    // (cut short only in a panel too narrow for the label: the full name on hover)
-                    let label = crate::i18n::tr(label);
-                    let g = one_line(ui.painter(), label, t.font(size), if active { t.text } else { t.text_dim }, tile - 2.0 * TILE_PAD);
-                    let elided = g.elided;
-                    let at = pos2(r.center().x, r.bottom() - label_up) - g.size() / 2.0;
-                    register(ui.ctx(), format!("maskNewLabel:{kind}"), Rect::from_min_size(at, g.size()));
-                    ui.painter().galley(at, g, if active { t.text } else { t.text_dim });
-                    let resp = if elided { resp.on_hover_text(label) } else { resp };
-                    if resp.clicked() {
-                        if active {
-                            disarm(app);
-                            app.ui.people_pick = None;
-                            app.ui.concept_pick = false;
-                            app.mask_pick_op = None;
-                        } else {
-                            start_new(app, ui.ctx(), kind);
-                        }
-                    }
-                    if i % cols == cols - 1 {
-                        ui.end_row();
-                    }
-                }
-            });
-        });
+    let lay = look_rows::Lay::of(ui);
+    let after_tiles = |app: &mut LccApp, ui: &mut egui::Ui| {
         ui.vertical_centered(|ui| super::mask_effects::style_brush_row(app, ui));
         super::mask_pickers::people_picker(app, ui, id);
         super::mask_pickers::concept_picker(app, ui);
@@ -422,8 +419,12 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         };
         // one line kept for the status whether or not there is one: the AI masks' background work must not move the
         // controls under it (one line, cut short when narrow, so it never grows either)
-        ui.add_space(4.0);
-        let line = ui.text_style_height(&egui::TextStyle::Body);
+        // (the new look closes the strip up while there is nothing to say)
+        let strip = lay.is_none() || status.is_some();
+        if strip {
+            ui.add_space(4.0);
+        }
+        let line = if strip { ui.text_style_height(&egui::TextStyle::Body) } else { 0.0 };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), line), egui::Sense::hover());
         if let Some(status) = status {
             let label = egui::Label::new(egui::RichText::new(crate::i18n::tr(status)).color(t.text_dim)).truncate();
@@ -457,14 +458,102 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         // the active mask's Amount, right under the tiles (as Camera Raw / Lightroom Classic place it)
-        if let Some((index, m)) = d.masks.iter().enumerate().find(|(_, m)| app.session.active_mask == Some(m.id)) {
+        if lay.is_none()
+            && let Some((index, m)) = d.masks.iter().enumerate().find(|(_, m)| app.session.active_mask == Some(m.id))
+        {
             ui.add_space(6.0);
             amount_slider(app, ui, index, m);
         }
-    });
-    divider(ui);
+    };
+    if let Some(lay) = lay {
+        look_rows::card(ui, Some((crate::i18n::tr("Create New Mask"), lay.cols.margin)), |ui| {
+            super::mask_look::kinds(app, ui, lay);
+            egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }).show(ui, |ui| after_tiles(app, ui));
+        });
+        look_rows::between(ui);
+    } else {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 10 }).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr("Create New Mask")).font(t.semibold(13.0)).color(t.text_label));
+            });
+            ui.add_space(6.0);
+            let tiles = MASK_KINDS;
+            // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
+            let widest = |size: f32| {
+                let font = t.font(size);
+                tiles
+                    .iter()
+                    .map(|(_, l)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text_dim).size().x)
+                    .fold(0.0, f32::max)
+            };
+            let (cols, tile, size) = tile_layout(ui.available_width(), widest);
+            let compact = crate::theme::compact(ui.ctx());
+            let grid_w = cols as f32 * tile + (cols as f32 - 1.0) * TILE_GAP;
+            let pad = ((ui.available_width() + 4.0 - grid_w) / 2.0).clamp(0.0, (ui.available_width() - grid_w).max(0.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(pad);
+                egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(ui, |ui| {
+                    for (i, (kind, label)) in tiles.iter().enumerate() {
+                        // Compact: shorter tiles with a smaller icon
+                        let (tile_h, icon, icon_up, label_up) = if compact { (36.0, 14.0, 5.0, 7.0) } else { (52.0, 20.0, 7.0, 9.0) };
+                        let (r, resp) = ui.allocate_exact_size(vec2(tile, tile_h), Sense::click());
+                        crate::widgets::announce(&resp, crate::i18n::tr(label));
+                        register(ui.ctx(), format!("maskNew:{kind}"), r);
+                        let active = kind_active(app, kind);
+                        ui.painter().rect_filled(
+                            r,
+                            4.0,
+                            if active {
+                                t.tool_active
+                            } else if resp.hovered() {
+                                t.hover
+                            } else {
+                                t.inset
+                            },
+                        );
+                        paint(
+                            ui.painter(),
+                            Rect::from_center_size(r.center() - vec2(0.0, icon_up), vec2(icon, icon)),
+                            kind_icon(kind),
+                            if active { t.text } else { t.text_label },
+                        );
+                        // (cut short only in a panel too narrow for the label: the full name on hover)
+                        let label = crate::i18n::tr(label);
+                        let g = one_line(ui.painter(), label, t.font(size), if active { t.text } else { t.text_dim }, tile - 2.0 * TILE_PAD);
+                        let elided = g.elided;
+                        let at = pos2(r.center().x, r.bottom() - label_up) - g.size() / 2.0;
+                        register(ui.ctx(), format!("maskNewLabel:{kind}"), Rect::from_min_size(at, g.size()));
+                        ui.painter().galley(at, g, if active { t.text } else { t.text_dim });
+                        let resp = if elided { resp.on_hover_text(label) } else { resp };
+                        if resp.clicked() {
+                            click_kind(app, ui.ctx(), kind, active);
+                        }
+                        if i % cols == cols - 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+            after_tiles(app, ui);
+        });
+        divider(ui);
+    }
     let detached = app.ui.settings.masks_detached;
-    let hovered_row = if detached && !d.masks.is_empty() {
+    let hovered_row = if let Some(lay) = lay {
+        let g = lay.s.grid;
+        let active = d.masks.iter().find(|m| app.session.active_mask == Some(m.id));
+        let mut hovered = None;
+        look_rows::card(ui, Some((crate::i18n::tr("Masks"), lay.cols.margin + g.tick + g.step)), |ui| {
+            hovered = mask_rows(app, ui, id, &d, popup_open_at_start, false);
+            super::mask_look::action_row(app, ui, lay, active);
+        });
+        look_rows::between(ui);
+        if let Some(m) = active {
+            super::mask_look::refine_card(app, ui, m);
+        }
+        hovered
+    } else if detached && !d.masks.is_empty() {
         let rows = mask_list_window(app, ui.ctx(), id, &d, popup_open_at_start);
         selected_mask_settings(app, ui, id, &d);
         rows
@@ -475,40 +564,57 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             .inner
     };
     app.ui.mask_hover = hovered_row;
+    // (the new look has no lines between its cards)
+    let rule = |ui: &mut egui::Ui| {
+        if lay.is_none() {
+            divider(ui);
+        }
+    };
     let Some(mid) = app.session.active_mask else {
         if !d.masks.is_empty() {
-            divider(ui);
-            egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }).show(ui, |ui| {
-                show_overlay_row(app, ui);
-            });
+            if let Some(lay) = lay {
+                super::mask_look::overlay_card(app, ui, lay, None);
+            } else {
+                divider(ui);
+                egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }).show(ui, |ui| {
+                    show_overlay_row(app, ui);
+                });
+            }
         }
         // the brush or object tool armed for a new mask: its settings before the first stroke
         if app.ui.tool == "brush" {
-            divider(ui);
+            rule(ui);
             brush_settings(app, ui);
         }
         if app.ui.tool == "object" {
-            divider(ui);
+            rule(ui);
             object_settings(app, ui);
         }
         next_mask_settings(app, ui, !d.masks.is_empty());
         return;
     };
     let Some(m) = d.masks.iter().find(|m| m.id == mid).cloned() else { return };
-    divider(ui);
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }).show(ui, |ui| {
-        show_overlay_row(app, ui);
-    });
-    if app.ui.tool == "brush" {
+    if let Some(lay) = lay {
+        let index = d.masks.iter().position(|x| x.id == mid).unwrap_or(0);
+        super::mask_look::overlay_card(app, ui, lay, Some((index, &m)));
+    } else {
         divider(ui);
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }).show(ui, |ui| {
+            show_overlay_row(app, ui);
+        });
+    }
+    if app.ui.tool == "brush" {
+        rule(ui);
         brush_settings(app, ui);
     }
     if app.ui.tool == "object" {
-        divider(ui);
+        rule(ui);
         object_settings(app, ui);
     }
-    divider(ui);
-    super::mask_effects::effect_row(app, ui, &m, true);
+    if lay.is_none() {
+        divider(ui);
+        super::mask_effects::effect_row(app, ui, &m, true);
+    }
     // Recolor: the target colour, Color to Replace, Amount and Range (crate mask_recolor)
     for (key, title, ids) in GROUPS {
         if *key == "effects" {
@@ -518,16 +624,24 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         if !section_header(app, ui, key, title, None, group_changed(&m.adjust, ids)) {
             continue;
         }
-        for s in LOCAL.iter().filter(|s| ids.contains(&s.id)).map(|s| local_spec(s, app.ui.settings.expanded_sliders)).collect::<Vec<_>>() {
-            let s = &s;
-            let v = local_get(&m.adjust, s.id);
-            let out = slider(ui, s, v, true, None);
-            apply_slider_out(app, s, out, |app, v| app.run("mask.adjust", json!({"values": {s.id: v}})));
+        let sliders = |app: &mut LccApp, ui: &mut egui::Ui| {
+            for s in LOCAL.iter().filter(|s| ids.contains(&s.id)).map(|s| local_spec(s, app.ui.settings.expanded_sliders)).collect::<Vec<_>>() {
+                let s = &s;
+                let v = local_get(&m.adjust, s.id);
+                let out = slider(ui, s, v, true, None);
+                apply_slider_out(app, s, out, |app, v| app.run("mask.adjust", json!({"values": {s.id: v}})));
+            }
+        };
+        if lay.is_some() {
+            look_rows::card(ui, None, |ui| sliders(app, ui));
+            look_rows::between(ui);
+        } else {
+            sliders(app, ui);
         }
         if *key == "light" {
             // the mask's own point curves, after the tone sliders (the Tone Curve's editor)
             let open = app.ui.flyout_open("maskCurve");
-            if flyout_row(ui, "maskCurve", "Curve", Icon::Curve, open).clicked() {
+            if mask_flyout(ui, "maskCurve", "Curve", Icon::Curve, open).clicked() {
                 app.ui.toggle_flyout("maskCurve");
             }
             if open {
@@ -539,7 +653,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         if *key == "color" {
             // the tint swatch under Saturation; its row opens the hue and strength sliders
             let open = app.ui.flyout_open("maskTint");
-            let row = flyout_row(ui, "maskTint", "Color", Icon::Bucket, open);
+            let row = mask_flyout(ui, "maskTint", "Color", Icon::Bucket, open);
             let sw = Rect::from_center_size(pos2(row.rect.right() - 36.0, row.rect.center().y), vec2(16.0, 16.0));
             register(ui.ctx(), "maskTint:swatch", sw);
             let t = Tokens::get(ui.ctx());
@@ -568,7 +682,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             // the mask's own Color Mixer and Point Color (a colour photo's tools, as globally)
             if !crate::is_bw(&d) {
                 let open = app.ui.flyout_open("maskMixer");
-                if flyout_row(ui, "maskMixer", "Color Mixer", Icon::Palette, open).clicked() {
+                if mask_flyout(ui, "maskMixer", "Color Mixer", Icon::Palette, open).clicked() {
                     app.ui.toggle_flyout("maskMixer");
                 }
                 if open {
@@ -577,7 +691,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             if !crate::is_bw(&d) {
                 let open = app.ui.flyout_open("maskPointColor");
-                if flyout_row(ui, "maskPointColor", "Point Color", Icon::Picker, open).clicked() {
+                if mask_flyout(ui, "maskPointColor", "Point Color", Icon::Picker, open).clicked() {
                     app.ui.toggle_flyout("maskPointColor");
                 }
                 if open {
@@ -612,9 +726,22 @@ fn mask_rows(
     detached: bool,
 ) -> Option<u32> {
     let t = Tokens::get(ui.ctx());
+    let lay = look_rows::Lay::of(ui);
     let mut hovered_row = None;
     if d.masks.is_empty() {
-        ui.label(egui::RichText::new(crate::i18n::tr("No masks yet. Choose a mask type above.")).color(t.text_dim));
+        // the new look: inside the card, on the label column; wraps when the panel is narrow
+        let note = egui::RichText::new(crate::i18n::tr("Choose a mask type above to start.")).color(t.text_dim);
+        match lay {
+            Some(lay) => {
+                ui.horizontal(|ui| {
+                    ui.add_space(lay.cols.margin);
+                    ui.add(egui::Label::new(note).wrap());
+                });
+            }
+            None => {
+                ui.label(note);
+            }
+        }
     }
     let count = d.masks.len();
     for (index, m) in d.masks.iter().enumerate() {
@@ -641,160 +768,172 @@ fn mask_rows(
         }
         // only the selected mask's branch opens by itself; the chevron folds it, or opens another's
         let collapsed = !app.ui.mask_branch_open(m.id, sel);
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), lay.map_or(40.0, |l| l.s.grid.list_row)), Sense::click());
         crate::widgets::announce_selected(&resp, m.name.clone(), Some(m.id) == app.session.active_mask);
         register(ui.ctx(), format!("mask:{}", m.id), r);
-        // the mask's own row (name, eye, menu) is where its effect is judged, so the pointer on
-        // it shows no overlay; a component row under it shows the whole mask's
-        if sel || resp.hovered() {
-            ui.painter().rect_filled(r, 4.0, if sel { t.tool_active } else { t.hover.gamma_multiply(0.7) });
-        }
-
-        // Collapse / expand chevron on the left
-        let chev_r = Rect::from_center_size(pos2(r.left() + 10.0, r.center().y), vec2(14.0, 14.0));
-        register(ui.ctx(), format!("maskCollapse:{}", m.id), chev_r);
-        register(ui.ctx(), format!("button:maskCollapse:{}", m.id), chev_r);
-        let chev_resp = ui.interact(chev_r, egui::Id::new(("maskCollapse", m.id)), Sense::click());
-        paint(
-            ui.painter(),
-            chev_r.shrink(2.0),
-            if collapsed { Icon::ChevronRight } else { Icon::ChevronDown },
-            if chev_resp.hovered() { t.text } else { t.text_dim },
-        );
-        if chev_resp.clicked() {
-            app.ui.toggle_mask_branch(m.id, sel);
-        }
-
-        // the mask's thumbnail (white on black over the photo); its kind's icon until it is ready
-        let thumb_r = Rect::from_min_size(pos2(r.left() + 21.0, r.center().y - 16.0), vec2(32.0, 32.0));
-        match crate::mask_thumbs::thumb(app, ui.ctx(), id, d, m) {
-            Some(tex) => {
-                crate::mask_thumbs::paint(ui.painter(), thumb_r, Some(&tex), if sel { t.text } else { t.text_dim.gamma_multiply(0.5) });
-                register(ui.ctx(), format!("maskThumb:{}", m.id), thumb_r);
-            }
-            None => {
-                let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
-                paint(ui.painter(), Rect::from_center_size(thumb_r.center(), vec2(20.0, 20.0)), icon, t.text_label);
-            }
-        }
-        // a stale AI mask (copied, synced, a preset's): an amber badge on its icon; click to update
-        let mut badge_clicked = false;
-        if let Some(why) = mask_ai_status(m).filter(|_| !app.session.segmenter.recomputing()) {
-            let br = Rect::from_center_size(pos2(thumb_r.right() - 4.0, thumb_r.top() + 4.0), vec2(10.0, 10.0));
-            register(ui.ctx(), format!("maskStale:{}", m.id), br);
-            let badge = ui.interact(br.expand(2.0), egui::Id::new(("maskStale", m.id)), Sense::click());
-            crate::widgets::announce(&badge, crate::i18n::tr(why));
-            ui.painter().circle_filled(br.center(), 4.5, egui::Color32::from_rgb(240, 170, 40));
-            ui.painter().text(br.center(), Align2::CENTER_CENTER, "!", t.semibold(8.5), egui::Color32::BLACK);
-            let tip = if why == PICK_OBJECT {
-                crate::i18n::tr(why).to_string()
-            } else {
-                format!("{}\n{}", crate::i18n::tr(why), crate::i18n::tr("Click to update it."))
-            };
-            let badge = badge.on_hover_text(tip);
-            if badge.clicked() {
-                badge_clicked = true;
-                if why != PICK_OBJECT
-                    && let Err(e) = app.run("mask.updateAi", json!({"id": m.id}))
-                {
-                    app.ai_error(ui.ctx(), e, None);
-                }
-            }
-        }
-        // a long name is cut short (with …) before the right buttons, the full name on hover
-        let color = if m.visible { t.text } else { t.text_disabled };
-        let right_room = if sel || ui.rect_contains_pointer(r) { 92.0 } else { 28.0 };
-        // a mask from before automatic names ("Mask 1") shows what it selects
-        let shown = if lcc_develop::recipe::generic_name(&m.name) && !m.components.is_empty() {
-            lcc_develop::recipe::content_name(m)
+        let (chev_resp, badge_clicked, eye_clicked, bin_clicked, minus_clicked, plus_clicked) = if let Some(lay) = lay {
+            dense_mask_row(app, ui, lay, id, d, m, r, &resp, sel, collapsed)
         } else {
-            m.name.clone()
+            // the mask's own row (name, eye, menu) is where its effect is judged, so the pointer on
+            // it shows no overlay; a component row under it shows the whole mask's
+            if sel || resp.hovered() {
+                ui.painter().rect_filled(r, 4.0, if sel { t.tool_active } else { t.hover.gamma_multiply(0.7) });
+            }
+
+            // Collapse / expand chevron on the left
+            let chev_r = Rect::from_center_size(pos2(r.left() + 10.0, r.center().y), vec2(14.0, 14.0));
+            register(ui.ctx(), format!("maskCollapse:{}", m.id), chev_r);
+            register(ui.ctx(), format!("button:maskCollapse:{}", m.id), chev_r);
+            let chev_resp = ui.interact(chev_r, egui::Id::new(("maskCollapse", m.id)), Sense::click());
+            paint(
+                ui.painter(),
+                chev_r.shrink(2.0),
+                if collapsed { Icon::ChevronRight } else { Icon::ChevronDown },
+                if chev_resp.hovered() { t.text } else { t.text_dim },
+            );
+            if chev_resp.clicked() {
+                app.ui.toggle_mask_branch(m.id, sel);
+            }
+
+            // the mask's thumbnail (white on black over the photo); its kind's icon until it is ready
+            let thumb_r = Rect::from_min_size(pos2(r.left() + 21.0, r.center().y - 16.0), vec2(32.0, 32.0));
+            match crate::mask_thumbs::thumb(app, ui.ctx(), id, d, m) {
+                Some(tex) => {
+                    crate::mask_thumbs::paint(ui.painter(), thumb_r, Some(&tex), if sel { t.text } else { t.text_dim.gamma_multiply(0.5) });
+                    register(ui.ctx(), format!("maskThumb:{}", m.id), thumb_r);
+                }
+                None => {
+                    let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
+                    paint(ui.painter(), Rect::from_center_size(thumb_r.center(), vec2(20.0, 20.0)), icon, t.text_label);
+                }
+            }
+            // a stale AI mask (copied, synced, a preset's): an amber badge on its icon; click to update
+            let mut badge_clicked = false;
+            if let Some(why) = mask_ai_status(m).filter(|_| !app.session.segmenter.recomputing()) {
+                let br = Rect::from_center_size(pos2(thumb_r.right() - 4.0, thumb_r.top() + 4.0), vec2(10.0, 10.0));
+                register(ui.ctx(), format!("maskStale:{}", m.id), br);
+                let badge = ui.interact(br.expand(2.0), egui::Id::new(("maskStale", m.id)), Sense::click());
+                crate::widgets::announce(&badge, crate::i18n::tr(why));
+                ui.painter().circle_filled(br.center(), 4.5, egui::Color32::from_rgb(240, 170, 40));
+                ui.painter().text(br.center(), Align2::CENTER_CENTER, "!", t.semibold(8.5), egui::Color32::BLACK);
+                let tip = if why == PICK_OBJECT {
+                    crate::i18n::tr(why).to_string()
+                } else {
+                    format!("{}\n{}", crate::i18n::tr(why), crate::i18n::tr("Click to update it."))
+                };
+                let badge = badge.on_hover_text(tip);
+                if badge.clicked() {
+                    badge_clicked = true;
+                    if why != PICK_OBJECT
+                        && let Err(e) = app.run("mask.updateAi", json!({"id": m.id}))
+                    {
+                        app.ai_error(ui.ctx(), e, None);
+                    }
+                }
+            }
+            // a long name is cut short (with …) before the right buttons, the full name on hover
+            let color = if m.visible { t.text } else { t.text_disabled };
+            let right_room = if sel || ui.rect_contains_pointer(r) { 92.0 } else { 28.0 };
+            // a mask from before automatic names ("Mask 1") shows what it selects
+            let shown = if lcc_develop::recipe::generic_name(&m.name) && !m.components.is_empty() {
+                lcc_develop::recipe::content_name(m)
+            } else {
+                m.name.clone()
+            };
+            let text_x = thumb_r.right() + 6.0;
+            let g = one_line(ui.painter(), &shown, t.font(13.0), color, (r.right() - text_x - right_room).max(10.0));
+            let elided = g.elided;
+            let at = pos2(text_x, r.center().y - g.size().y / 2.0);
+            register(ui.ctx(), format!("maskName:{}", m.id), Rect::from_min_size(at, g.size()));
+            ui.painter().galley(at, g, color);
+            if elided {
+                let _ = resp.clone().on_hover_text(&shown);
+            }
+
+            let right = r.right();
+            let cy = r.center().y;
+
+            // the eye, always on the row: the mask's effect on / off, a quick before / after of
+            // that mask; O is the overlay's
+            let mut eye_clicked = false;
+            {
+                let er = Rect::from_center_size(pos2(right - 14.0, cy), vec2(22.0, 22.0));
+                register(ui.ctx(), format!("maskVisible:{}", m.id), er);
+                let eye = ui.interact(er, egui::Id::new(("maskVisible", m.id)), Sense::click());
+                crate::widgets::announce_selected(&eye, crate::i18n::tr("Show mask"), m.visible);
+                paint(
+                    ui.painter(),
+                    er.shrink(3.0),
+                    if m.visible { Icon::Eye } else { Icon::EyeOff },
+                    if eye.hovered() { t.text } else { t.text_dim },
+                );
+                let eye = eye.on_hover_text(crate::i18n::tr("The mask's effect on / off"));
+                if eye.clicked() {
+                    eye_clicked = true;
+                    let _ = app.run("mask.visible", json!({"id": m.id}));
+                }
+            }
+
+            // delete only on hover over the parent mask (issue #642, #694)
+            let mut bin_clicked = false;
+            if ui.rect_contains_pointer(r) {
+                let br = Rect::from_center_size(pos2(right - 36.0, cy), vec2(22.0, 22.0));
+                register(ui.ctx(), format!("maskDeleteRow:{}", m.id), br);
+                register(ui.ctx(), "button:maskDelete", br);
+                register(ui.ctx(), format!("button:maskDeleteRow:{}", m.id), br);
+                let bin = ui.interact(br, egui::Id::new(("maskDeleteRow", m.id)), Sense::click());
+                crate::widgets::announce(&bin, crate::i18n::tr("Delete Mask"));
+                paint(ui.painter(), br.shrink(3.0), Icon::Trash, if bin.hovered() { t.text } else { t.text_dim });
+                let bin = bin.on_hover_text(crate::i18n::tr("Delete Mask"));
+                if bin.clicked() {
+                    bin_clicked = true;
+                    let _ = app.run("mask.delete", json!({"id": m.id}));
+                }
+            }
+
+            // minus button inline with parent mask (issue #694)
+            let mut minus_clicked = false;
+            if sel || ui.rect_contains_pointer(r) {
+                let mr = Rect::from_center_size(pos2(right - 58.0, cy), vec2(20.0, 20.0));
+                register(ui.ctx(), format!("maskMinus:{}", m.id), mr);
+                register(ui.ctx(), format!("button:maskMinus:{}", m.id), mr);
+                register(ui.ctx(), format!("button:maskMinus{}", m.id), mr);
+                let minus = ui.interact(mr, egui::Id::new(("maskMinus", m.id)), Sense::click());
+                crate::widgets::announce(&minus, crate::i18n::tr("Subtract from this mask"));
+                paint(ui.painter(), mr.shrink(3.0), Icon::Minus, if minus.hovered() { t.text } else { t.text_dim });
+                let minus = minus.on_hover_text(crate::i18n::tr("Subtract from this mask"));
+                if minus.clicked() {
+                    minus_clicked = true;
+                    if !sel {
+                        let _ = app.run("mask.select", json!({"id": m.id}));
+                    }
+                    app.ui.collapsed_masks.remove(&m.id);
+                }
+                egui::Popup::menu(&minus).show(|ui| component_menu(app, ui, "subtract"));
+            }
+
+            // plus button inline with parent mask (issue #694)
+            let mut plus_clicked = false;
+            if sel || ui.rect_contains_pointer(r) {
+                let pr = Rect::from_center_size(pos2(right - 78.0, cy), vec2(20.0, 20.0));
+                register(ui.ctx(), format!("maskPlus:{}", m.id), pr);
+                register(ui.ctx(), format!("button:maskPlus:{}", m.id), pr);
+                register(ui.ctx(), format!("button:maskPlus{}", m.id), pr);
+                let plus = ui.interact(pr, egui::Id::new(("maskPlus", m.id)), Sense::click());
+                crate::widgets::announce(&plus, crate::i18n::tr("Add to this mask"));
+                paint(ui.painter(), pr.shrink(3.0), Icon::Plus, if plus.hovered() { t.text } else { t.text_dim });
+                let plus = plus.on_hover_text(crate::i18n::tr("Add to this mask"));
+                if plus.clicked() {
+                    plus_clicked = true;
+                    if !sel {
+                        let _ = app.run("mask.select", json!({"id": m.id}));
+                    }
+                    app.ui.collapsed_masks.remove(&m.id);
+                }
+                egui::Popup::menu(&plus).show(|ui| component_menu(app, ui, "add"));
+            }
+            (chev_resp, badge_clicked, eye_clicked, bin_clicked, minus_clicked, plus_clicked)
         };
-        let text_x = thumb_r.right() + 6.0;
-        let g = one_line(ui.painter(), &shown, t.font(13.0), color, (r.right() - text_x - right_room).max(10.0));
-        let elided = g.elided;
-        let at = pos2(text_x, r.center().y - g.size().y / 2.0);
-        register(ui.ctx(), format!("maskName:{}", m.id), Rect::from_min_size(at, g.size()));
-        ui.painter().galley(at, g, color);
-        let resp = if elided { resp.on_hover_text(&shown) } else { resp };
-
-        let right = r.right();
-        let cy = r.center().y;
-
-        // the eye, always on the row: the mask's effect on / off, a quick before / after of
-        // that mask; O is the overlay's
-        let mut eye_clicked = false;
-        {
-            let er = Rect::from_center_size(pos2(right - 14.0, cy), vec2(22.0, 22.0));
-            register(ui.ctx(), format!("maskVisible:{}", m.id), er);
-            let eye = ui.interact(er, egui::Id::new(("maskVisible", m.id)), Sense::click());
-            crate::widgets::announce_selected(&eye, crate::i18n::tr("Show mask"), m.visible);
-            paint(ui.painter(), er.shrink(3.0), if m.visible { Icon::Eye } else { Icon::EyeOff }, if eye.hovered() { t.text } else { t.text_dim });
-            let eye = eye.on_hover_text(crate::i18n::tr("The mask's effect on / off"));
-            if eye.clicked() {
-                eye_clicked = true;
-                let _ = app.run("mask.visible", json!({"id": m.id}));
-            }
-        }
-
-        // delete only on hover over the parent mask (issue #642, #694)
-        let mut bin_clicked = false;
-        if ui.rect_contains_pointer(r) {
-            let br = Rect::from_center_size(pos2(right - 36.0, cy), vec2(22.0, 22.0));
-            register(ui.ctx(), format!("maskDeleteRow:{}", m.id), br);
-            register(ui.ctx(), "button:maskDelete", br);
-            register(ui.ctx(), format!("button:maskDeleteRow:{}", m.id), br);
-            let bin = ui.interact(br, egui::Id::new(("maskDeleteRow", m.id)), Sense::click());
-            crate::widgets::announce(&bin, crate::i18n::tr("Delete Mask"));
-            paint(ui.painter(), br.shrink(3.0), Icon::Trash, if bin.hovered() { t.text } else { t.text_dim });
-            let bin = bin.on_hover_text(crate::i18n::tr("Delete Mask"));
-            if bin.clicked() {
-                bin_clicked = true;
-                let _ = app.run("mask.delete", json!({"id": m.id}));
-            }
-        }
-
-        // minus button inline with parent mask (issue #694)
-        let mut minus_clicked = false;
-        if sel || ui.rect_contains_pointer(r) {
-            let mr = Rect::from_center_size(pos2(right - 58.0, cy), vec2(20.0, 20.0));
-            register(ui.ctx(), format!("maskMinus:{}", m.id), mr);
-            register(ui.ctx(), format!("button:maskMinus:{}", m.id), mr);
-            register(ui.ctx(), format!("button:maskMinus{}", m.id), mr);
-            let minus = ui.interact(mr, egui::Id::new(("maskMinus", m.id)), Sense::click());
-            crate::widgets::announce(&minus, crate::i18n::tr("Subtract from this mask"));
-            paint(ui.painter(), mr.shrink(3.0), Icon::Minus, if minus.hovered() { t.text } else { t.text_dim });
-            let minus = minus.on_hover_text(crate::i18n::tr("Subtract from this mask"));
-            if minus.clicked() {
-                minus_clicked = true;
-                if !sel {
-                    let _ = app.run("mask.select", json!({"id": m.id}));
-                }
-                app.ui.collapsed_masks.remove(&m.id);
-            }
-            egui::Popup::menu(&minus).show(|ui| component_menu(app, ui, "subtract"));
-        }
-
-        // plus button inline with parent mask (issue #694)
-        let mut plus_clicked = false;
-        if sel || ui.rect_contains_pointer(r) {
-            let pr = Rect::from_center_size(pos2(right - 78.0, cy), vec2(20.0, 20.0));
-            register(ui.ctx(), format!("maskPlus:{}", m.id), pr);
-            register(ui.ctx(), format!("button:maskPlus:{}", m.id), pr);
-            register(ui.ctx(), format!("button:maskPlus{}", m.id), pr);
-            let plus = ui.interact(pr, egui::Id::new(("maskPlus", m.id)), Sense::click());
-            crate::widgets::announce(&plus, crate::i18n::tr("Add to this mask"));
-            paint(ui.painter(), pr.shrink(3.0), Icon::Plus, if plus.hovered() { t.text } else { t.text_dim });
-            let plus = plus.on_hover_text(crate::i18n::tr("Add to this mask"));
-            if plus.clicked() {
-                plus_clicked = true;
-                if !sel {
-                    let _ = app.run("mask.select", json!({"id": m.id}));
-                }
-                app.ui.collapsed_masks.remove(&m.id);
-            }
-            egui::Popup::menu(&plus).show(|ui| component_menu(app, ui, "add"));
-        }
 
         if resp.clicked()
             && !eye_clicked
@@ -823,7 +962,11 @@ fn mask_rows(
         crate::widgets::context_menu(&resp, |ui| mask_menu(app, ui, m.id, &m.name, m.visible, index, count));
 
         if sel && !detached {
-            describe_field(app, ui, false);
+            if lay.is_some() {
+                egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }).show(ui, |ui| describe_field(app, ui, false));
+            } else {
+                describe_field(app, ui, false);
+            }
         }
 
         // Sub masks (components) directly under the parent mask (issue #694)
@@ -860,111 +1003,116 @@ fn mask_rows(
                         }
                         continue;
                     }
-                    ui.add_space(2.0);
-                    let full_w = ui.available_width();
-                    let indent = 20.0;
-                    let (full_r, _) = ui.allocate_exact_size(vec2(full_w, 36.0), Sense::hover());
-                    let r = Rect::from_min_size(pos2(full_r.min.x + indent, full_r.min.y), vec2(full_w - indent, 36.0));
-                    let resp = ui.interact(r, egui::Id::new(("compRow", m.id, i)), Sense::click());
-                    crate::widgets::announce_selected(&resp, label.clone(), comp_sel);
-                    register(ui.ctx(), format!("component:{i}"), r);
-                    if ui.rect_contains_pointer(r) {
-                        hovered_row = Some(m.id);
-                    }
-                    if comp_sel || resp.hovered() {
-                        ui.painter().rect_filled(r, 4.0, if comp_sel { t.tool_active } else { t.hover.gamma_multiply(0.7) });
-                    }
+                    let (resp, comp_bin, comp_inv, more) = if let Some(lay) = lay {
+                        dense_component_row(app, ui, lay, id, &cur_d, cur_m, i, c, &label, comp_sel, &mut hovered_row)
+                    } else {
+                        ui.add_space(2.0);
+                        let full_w = ui.available_width();
+                        let indent = 20.0;
+                        let (full_r, _) = ui.allocate_exact_size(vec2(full_w, 36.0), Sense::hover());
+                        let r = Rect::from_min_size(pos2(full_r.min.x + indent, full_r.min.y), vec2(full_w - indent, 36.0));
+                        let resp = ui.interact(r, egui::Id::new(("compRow", m.id, i)), Sense::click());
+                        crate::widgets::announce_selected(&resp, label.clone(), comp_sel);
+                        register(ui.ctx(), format!("component:{i}"), r);
+                        if ui.rect_contains_pointer(r) {
+                            hovered_row = Some(m.id);
+                        }
+                        if comp_sel || resp.hovered() {
+                            ui.painter().rect_filled(r, 4.0, if comp_sel { t.tool_active } else { t.hover.gamma_multiply(0.7) });
+                        }
 
-                    // a branch of the tree: a line from the mask down to this row, then across to it
-                    let x0 = full_r.left() + 10.0;
-                    let branch = Stroke::new(1.0, t.button_border);
-                    ui.painter().line_segment([pos2(x0, full_r.top() - 2.0), pos2(x0, r.center().y)], branch);
-                    ui.painter().line_segment([pos2(x0, r.center().y), pos2(r.left(), r.center().y)], branch);
-                    // how the component combines, in a column of its own (the first one starts the mask)
-                    let opr = Rect::from_center_size(pos2(r.left() + 11.0, r.center().y), vec2(14.0, 14.0));
-                    if let Some(op) = component_op_sign(i, c.op) {
-                        register(ui.ctx(), format!("componentOp:{i}"), opr);
-                        paint(ui.painter(), opr.shrink(1.0), op, t.text_label);
-                    }
-                    let icon_r = Rect::from_min_size(pos2(opr.right() + 4.0, r.center().y - 14.0), vec2(28.0, 28.0));
-                    register(ui.ctx(), format!("componentIcon:{i}"), icon_r);
-                    // the component's own thumbnail (made into a mask of its own)
-                    let alone = lcc_develop::Mask {
-                        components: vec![lcc_develop::MaskComponent { op: lcc_develop::MaskOp::Add, ..c.clone() }],
-                        on_photo: cur_m.on_photo,
-                        ..Default::default()
-                    };
-                    match crate::mask_thumbs::thumb(app, ui.ctx(), id, &cur_d, &alone) {
-                        Some(tex) => {
-                            crate::mask_thumbs::paint(
+                        // a branch of the tree: a line from the mask down to this row, then across to it
+                        let x0 = full_r.left() + 10.0;
+                        let branch = Stroke::new(1.0, t.button_border);
+                        ui.painter().line_segment([pos2(x0, full_r.top() - 2.0), pos2(x0, r.center().y)], branch);
+                        ui.painter().line_segment([pos2(x0, r.center().y), pos2(r.left(), r.center().y)], branch);
+                        // how the component combines, in a column of its own (the first one starts the mask)
+                        let opr = Rect::from_center_size(pos2(r.left() + 11.0, r.center().y), vec2(14.0, 14.0));
+                        if let Some(op) = component_op_sign(i, c.op) {
+                            register(ui.ctx(), format!("componentOp:{i}"), opr);
+                            paint(ui.painter(), opr.shrink(1.0), op, t.text_label);
+                        }
+                        let icon_r = Rect::from_min_size(pos2(opr.right() + 4.0, r.center().y - 14.0), vec2(28.0, 28.0));
+                        register(ui.ctx(), format!("componentIcon:{i}"), icon_r);
+                        // the component's own thumbnail (made into a mask of its own)
+                        let alone = lcc_develop::Mask {
+                            components: vec![lcc_develop::MaskComponent { op: lcc_develop::MaskOp::Add, ..c.clone() }],
+                            on_photo: cur_m.on_photo,
+                            ..Default::default()
+                        };
+                        match crate::mask_thumbs::thumb(app, ui.ctx(), id, &cur_d, &alone) {
+                            Some(tex) => {
+                                crate::mask_thumbs::paint(
+                                    ui.painter(),
+                                    icon_r,
+                                    Some(&tex),
+                                    if comp_sel { t.text } else { t.text_dim.gamma_multiply(0.5) },
+                                );
+                                register(ui.ctx(), format!("componentThumb:{i}"), icon_r);
+                            }
+                            None => paint(
                                 ui.painter(),
-                                icon_r,
-                                Some(&tex),
-                                if comp_sel { t.text } else { t.text_dim.gamma_multiply(0.5) },
-                            );
-                            register(ui.ctx(), format!("componentThumb:{i}"), icon_r);
+                                Rect::from_center_size(icon_r.center(), vec2(18.0, 18.0)),
+                                icon,
+                                if comp_sel { t.text } else { t.text_label },
+                            ),
                         }
-                        None => paint(
+
+                        let text = format!("{label}{}", if c.invert { crate::i18n::tr(" (inverted)") } else { "" });
+                        let text_x = icon_r.right() + 6.0;
+                        let g = one_line(
                             ui.painter(),
-                            Rect::from_center_size(icon_r.center(), vec2(18.0, 18.0)),
-                            icon,
-                            if comp_sel { t.text } else { t.text_label },
-                        ),
-                    }
+                            &text,
+                            t.font(12.5),
+                            if comp_sel { t.text } else { t.text_dim },
+                            (r.right() - 74.0 - text_x).max(10.0),
+                        );
+                        let at = pos2(text_x, r.center().y - g.size().y / 2.0);
+                        ui.painter().galley(at, g, if comp_sel { t.text } else { t.text_dim });
 
-                    let text = format!("{label}{}", if c.invert { crate::i18n::tr(" (inverted)") } else { "" });
-                    let text_x = icon_r.right() + 6.0;
-                    let g = one_line(
-                        ui.painter(),
-                        &text,
-                        t.font(12.5),
-                        if comp_sel { t.text } else { t.text_dim },
-                        (r.right() - 74.0 - text_x).max(10.0),
-                    );
-                    let at = pos2(text_x, r.center().y - g.size().y / 2.0);
-                    ui.painter().galley(at, g, if comp_sel { t.text } else { t.text_dim });
-
-                    // Invert this component alone, lit while it is inverted
-                    let inv_r = Rect::from_center_size(pos2(r.right() - 58.0, r.center().y), vec2(20.0, 20.0));
-                    register(ui.ctx(), format!("componentInvert:{i}"), inv_r);
-                    register(ui.ctx(), format!("button:componentInvert:{i}"), inv_r);
-                    let comp_inv = ui.interact(inv_r, egui::Id::new(("componentInvert", m.id, i)), Sense::click());
-                    crate::widgets::announce_selected(&comp_inv, crate::i18n::tr("Invert"), c.invert);
-                    if c.invert {
-                        ui.painter().rect_filled(inv_r, 3.0, t.pressed);
-                    }
-                    paint(ui.painter(), inv_r.shrink(3.0), Icon::MaskInvert, if comp_inv.hovered() || c.invert { t.text } else { t.text_dim });
-                    let comp_inv = comp_inv.on_hover_text(crate::i18n::tr("Invert"));
-                    if comp_inv.clicked() {
-                        let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "invert"}));
-                    }
-
-                    // Bin icon next to the three dots
-                    let bin_r = Rect::from_center_size(pos2(r.right() - 36.0, r.center().y), vec2(20.0, 20.0));
-                    register(ui.ctx(), format!("componentDelete:{i}"), bin_r);
-                    register(ui.ctx(), format!("button:componentDelete:{i}"), bin_r);
-                    register(ui.ctx(), format!("button:componentDelete{i}"), bin_r);
-                    let comp_bin = ui.interact(bin_r, egui::Id::new(("componentDelete", m.id, i)), Sense::click());
-                    crate::widgets::announce(&comp_bin, crate::i18n::tr("Delete component"));
-                    paint(ui.painter(), bin_r.shrink(2.5), Icon::Trash, if comp_bin.hovered() { t.text } else { t.text_dim });
-                    let comp_bin = comp_bin.on_hover_text(crate::i18n::tr("Delete component"));
-                    if comp_bin.clicked() {
-                        let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "delete"}));
-                        if app.ui.active_mask_component == Some(i) {
-                            app.ui.active_mask_component = i.checked_sub(1);
+                        // Invert this component alone, lit while it is inverted
+                        let inv_r = Rect::from_center_size(pos2(r.right() - 58.0, r.center().y), vec2(20.0, 20.0));
+                        register(ui.ctx(), format!("componentInvert:{i}"), inv_r);
+                        register(ui.ctx(), format!("button:componentInvert:{i}"), inv_r);
+                        let comp_inv = ui.interact(inv_r, egui::Id::new(("componentInvert", m.id, i)), Sense::click());
+                        crate::widgets::announce_selected(&comp_inv, crate::i18n::tr("Invert"), c.invert);
+                        if c.invert {
+                            ui.painter().rect_filled(inv_r, 3.0, t.pressed);
                         }
-                    }
+                        paint(ui.painter(), inv_r.shrink(3.0), Icon::MaskInvert, if comp_inv.hovered() || c.invert { t.text } else { t.text_dim });
+                        let comp_inv = comp_inv.on_hover_text(crate::i18n::tr("Invert"));
+                        if comp_inv.clicked() {
+                            let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "invert"}));
+                        }
 
-                    // Options (three dots) button
-                    let more_r = Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(20.0, 20.0));
-                    register(ui.ctx(), format!("button:componentMenu{i}"), more_r);
-                    register(ui.ctx(), format!("button:componentMenu:{i}"), more_r);
-                    let more = ui.interact(more_r, egui::Id::new(("componentMenu", m.id, i)), Sense::click());
-                    let more = more.on_hover_text(crate::i18n::tr("Component options"));
-                    let g_dots = ui.painter().layout_no_wrap("…".to_string(), t.font(13.0), if more.hovered() { t.text } else { t.text_dim });
-                    let at_dots = pos2(more_r.center().x - g_dots.size().x / 2.0, more_r.center().y - g_dots.size().y / 2.0);
-                    ui.painter().galley(at_dots, g_dots, if more.hovered() { t.text } else { t.text_dim });
-                    egui::Popup::menu(&more).show(|ui| component_row_menu(app, ui, m.id, i, &label, cur_m.components.len()));
+                        // Bin icon next to the three dots
+                        let bin_r = Rect::from_center_size(pos2(r.right() - 36.0, r.center().y), vec2(20.0, 20.0));
+                        register(ui.ctx(), format!("componentDelete:{i}"), bin_r);
+                        register(ui.ctx(), format!("button:componentDelete:{i}"), bin_r);
+                        register(ui.ctx(), format!("button:componentDelete{i}"), bin_r);
+                        let comp_bin = ui.interact(bin_r, egui::Id::new(("componentDelete", m.id, i)), Sense::click());
+                        crate::widgets::announce(&comp_bin, crate::i18n::tr("Delete component"));
+                        paint(ui.painter(), bin_r.shrink(2.5), Icon::Trash, if comp_bin.hovered() { t.text } else { t.text_dim });
+                        let comp_bin = comp_bin.on_hover_text(crate::i18n::tr("Delete component"));
+                        if comp_bin.clicked() {
+                            let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "delete"}));
+                            if app.ui.active_mask_component == Some(i) {
+                                app.ui.active_mask_component = i.checked_sub(1);
+                            }
+                        }
+
+                        // Options (three dots) button
+                        let more_r = Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(20.0, 20.0));
+                        register(ui.ctx(), format!("button:componentMenu{i}"), more_r);
+                        register(ui.ctx(), format!("button:componentMenu:{i}"), more_r);
+                        let more = ui.interact(more_r, egui::Id::new(("componentMenu", m.id, i)), Sense::click());
+                        let more = more.on_hover_text(crate::i18n::tr("Component options"));
+                        let g_dots = ui.painter().layout_no_wrap("…".to_string(), t.font(13.0), if more.hovered() { t.text } else { t.text_dim });
+                        let at_dots = pos2(more_r.center().x - g_dots.size().x / 2.0, more_r.center().y - g_dots.size().y / 2.0);
+                        ui.painter().galley(at_dots, g_dots, if more.hovered() { t.text } else { t.text_dim });
+                        egui::Popup::menu(&more).show(|ui| component_row_menu(app, ui, m.id, i, &label, cur_m.components.len()));
+                        (resp, comp_bin, comp_inv, more)
+                    };
 
                     if resp.clicked()
                         && !comp_bin.clicked()
@@ -981,12 +1129,18 @@ fn mask_rows(
                     crate::widgets::context_menu(&resp, |ui| component_row_menu(app, ui, m.id, i, &label, cur_m.components.len()));
 
                     if !detached {
-                        component_controls(app, ui, id, m.id, i, comp_sel, &c.shape);
+                        let controls = |app: &mut LccApp, ui: &mut egui::Ui| component_controls(app, ui, id, m.id, i, comp_sel, &c.shape);
+                        if lay.is_some() {
+                            egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }).show(ui, |ui| controls(app, ui));
+                        } else {
+                            controls(app, ui);
+                        }
                     }
                 }
 
-                // Core combination action bar and refinement sliders for the active mask
-                if sel && !detached {
+                // Core combination action bar and refinement sliders for the active mask (the new look puts them
+                // under the list)
+                if sel && !detached && lay.is_none() {
                     combine_and_refine(app, ui, cur_m);
                 }
             }
@@ -1117,29 +1271,53 @@ fn selected_mask_settings(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &
 /// "No masks yet" hint above says to create one first.
 fn next_mask_settings(app: &mut LccApp, ui: &mut egui::Ui, enabled: bool) {
     let t = Tokens::get(ui.ctx());
-    divider(ui);
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 0 }).show(ui, |ui| {
-        let r = ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Settings for the next mask")).color(t.text_dim)).wrap());
-        register(ui.ctx(), "maskNextSettings", r.rect);
-        let mut on = app.session.mask_reset_new;
-        let r = ui.checkbox(&mut on, crate::i18n::tr("Reset settings on new mask"));
-        register(ui.ctx(), "maskResetNew", r.rect);
-        if r.changed() {
-            let _ = app.run("mask.next", json!({"resetNew": on}));
-        }
-    });
     // (id 0: no mask; the effect menu then sets the next mask's settings)
     let shown = lcc_develop::Mask { id: 0, adjust: app.session.mask_next, ..Default::default() };
-    super::mask_effects::effect_row(app, ui, &shown, enabled);
+    if let Some(lay) = look_rows::Lay::of(ui) {
+        // the new look: one card on the panel's columns, its name on the margin
+        look_rows::card(ui, Some((crate::i18n::tr("Settings for the next mask"), lay.cols.margin)), |ui| {
+            let line = lay.line(ui);
+            register(ui.ctx(), "maskNextSettings", line);
+            let mut on = app.session.mask_reset_new;
+            let r = lay.tick(ui, line, lay.control(line).left(), "maskResetNew", crate::i18n::tr("Reset settings on new mask"), &mut on);
+            register(ui.ctx(), "maskResetNew", r.rect);
+            if r.clicked() {
+                let _ = app.run("mask.next", json!({"resetNew": on}));
+            }
+            super::mask_effects::effect_row(app, ui, &shown, enabled);
+        });
+        look_rows::between(ui);
+    } else {
+        divider(ui);
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 0 }).show(ui, |ui| {
+            let r = ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Settings for the next mask")).color(t.text_dim)).wrap());
+            register(ui.ctx(), "maskNextSettings", r.rect);
+            let mut on = app.session.mask_reset_new;
+            let r = ui.checkbox(&mut on, crate::i18n::tr("Reset settings on new mask"));
+            register(ui.ctx(), "maskResetNew", r.rect);
+            if r.changed() {
+                let _ = app.run("mask.next", json!({"resetNew": on}));
+            }
+        });
+        super::mask_effects::effect_row(app, ui, &shown, enabled);
+    }
     for (key, title, ids) in GROUPS {
         if !section_header(app, ui, key, title, None, group_changed(&shown.adjust, ids)) {
             continue;
         }
-        for s in LOCAL.iter().filter(|s| ids.contains(&s.id)).map(|s| local_spec(s, app.ui.settings.expanded_sliders)).collect::<Vec<_>>() {
-            let s = &s;
-            let v = local_get(&shown.adjust, s.id);
-            let out = slider(ui, s, v, enabled, None);
-            apply_slider_out(app, s, out, |app, v| app.run("mask.adjust", json!({"values": {s.id: v}})));
+        let sliders = |app: &mut LccApp, ui: &mut egui::Ui| {
+            for s in LOCAL.iter().filter(|s| ids.contains(&s.id)).map(|s| local_spec(s, app.ui.settings.expanded_sliders)).collect::<Vec<_>>() {
+                let s = &s;
+                let v = local_get(&shown.adjust, s.id);
+                let out = slider(ui, s, v, enabled, None);
+                apply_slider_out(app, s, out, |app, v| app.run("mask.adjust", json!({"values": {s.id: v}})));
+            }
+        };
+        if look_rows::Lay::of(ui).is_some() {
+            look_rows::card(ui, None, |ui| sliders(app, ui));
+            look_rows::between(ui);
+        } else {
+            sliders(app, ui);
         }
     }
 }
@@ -1324,13 +1502,15 @@ fn mask_point_color(app: &mut LccApp, ui: &mut egui::Ui, m: &lcc_develop::Mask) 
 }
 
 /// The active mask's Amount slider, under a line naming the mask (its name, else "Mask N").
-fn amount_slider(app: &mut LccApp, ui: &mut egui::Ui, index: usize, m: &lcc_develop::Mask) {
+pub(crate) fn amount_slider(app: &mut LccApp, ui: &mut egui::Ui, index: usize, m: &lcc_develop::Mask) {
     let t = Tokens::get(ui.ctx());
     let name = if m.name.trim().is_empty() { format!("{} {}", crate::i18n::tr("Mask"), index + 1) } else { m.name.clone() };
-    ui.vertical_centered(|ui| {
-        let r = ui.add(egui::Label::new(egui::RichText::new(name).font(t.semibold(13.0)).color(t.text_label)).truncate());
-        register(ui.ctx(), "maskAmountName", r.rect);
-    });
+    if look_rows::Lay::of(ui).is_none() {
+        ui.vertical_centered(|ui| {
+            let r = ui.add(egui::Label::new(egui::RichText::new(name).font(t.semibold(13.0)).color(t.text_label)).truncate());
+            register(ui.ctx(), "maskAmountName", r.rect);
+        });
+    }
     let amt = ControlSpec {
         id: "amount",
         label: "Amount",
@@ -2378,7 +2558,7 @@ fn describe_field(app: &mut LccApp, ui: &mut egui::Ui, new_mask: bool) {
 /// Add / Subtract / Intersect with: every kind Create New Mask offers ([`MASK_KINDS`]), in its order and with its icons
 /// (OneSlips 1138a5edd; Background, People, Remembered and Color were missing). People and Remembered open their
 /// picker, whose selection then combines with the selected mask.
-fn component_menu(app: &mut LccApp, ui: &mut egui::Ui, op: &str) {
+pub(crate) fn component_menu(app: &mut LccApp, ui: &mut egui::Ui, op: &str) {
     let t = Tokens::get(ui.ctx());
     for (kind, label) in MASK_KINDS {
         // painting only adds or erases
@@ -2442,7 +2622,7 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
 /// Auto Mask range: how different a pixel may be from the one under the brush and still take the
 /// paint, −100 (tight) … 0 (Lightroom's limits, a double-click goes back) … 100 (wide). Each stroke
 /// keeps the range it was painted with.
-fn auto_range_slider(app: &mut LccApp, ui: &mut egui::Ui) {
+pub(crate) fn auto_range_slider(app: &mut LccApp, ui: &mut egui::Ui) {
     let max = lcc_develop::AUTO_RANGE_MAX;
     let s = ControlSpec {
         id: "ui.brushAutoRange",
@@ -2467,6 +2647,10 @@ fn brush_settings(app: &mut LccApp, ui: &mut egui::Ui) {
     // the eraser keeps its own settings: shown and changed while erasing (Erase picked, or ⌥ / Alt
     // held to switch modes)
     let erasing = app.ui.brush_erase != ui.input(|i| i.modifiers.alt);
+    if let Some(lay) = look_rows::Lay::of(ui) {
+        super::mask_look::brush_pair(app, ui, lay, erasing);
+        return;
+    }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 6, bottom: 0 }).show(ui, |ui| {
         // wraps at narrow panel widths (and long translations) rather than widening the panel
         ui.horizontal_wrapped(|ui| {
@@ -2557,6 +2741,259 @@ const BRUSH_SLIDERS: [BrushSlider; 4] = [
     BrushSlider { id: "ui.brushFlow", label: "Flow", min: 1.0, max: 100.0, get: |b| f64::from(b.flow), set: |b, v| b.flow = v },
     BrushSlider { id: "ui.brushDensity", label: "Density", min: 0.0, max: 100.0, get: |b| f64::from(b.density), set: |b, v| b.density = v },
 ];
+
+/// The new look's row of a mask: the fold, its picture, its name and the tails, painted as the look's list row. Returns
+/// the answers the row's click needs: (the fold, the stale badge, the eye, the bin, minus, plus) as clicked.
+#[allow(clippy::too_many_arguments)]
+fn dense_mask_row(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    lay: look_rows::Lay,
+    photo: PhotoId,
+    d: &lcc_develop::DevelopSettings,
+    m: &lcc_develop::Mask,
+    r: Rect,
+    resp: &egui::Response,
+    sel: bool,
+    collapsed: bool,
+) -> (egui::Response, bool, bool, bool, bool, bool) {
+    use crate::look::{self, Draw, Is, parts};
+    let (s, g) = (lay.s, lay.s.grid);
+    let painter = ui.painter().clone();
+    let dd = Draw::new(&painter, s);
+    let hovered = ui.rect_contains_pointer(r);
+    let state = parts::state_of(resp, Is { selected: sel, enabled: true });
+    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, d, m);
+    let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
+    let border = if sel { s.ink } else { s.ink_dim };
+    let picture = |p: &egui::Painter, rect: Rect| match &tex {
+        Some(t) => crate::mask_thumbs::paint(p, rect, Some(t), border),
+        None => paint(p, Rect::from_center_size(rect.center(), vec2(g.icon, g.icon)), icon, s.icon),
+    };
+    let shown = mask_title(m);
+    let tails = [
+        look::Tail { icon: if m.visible { Icon::Eye } else { Icon::EyeOff }, name: "The mask's effect on / off", on_hover: false },
+        look::Tail { icon: Icon::Trash, name: "Delete Mask", on_hover: true },
+        look::Tail { icon: Icon::Minus, name: "Subtract from this mask", on_hover: true },
+        look::Tail { icon: Icon::Plus, name: "Add to this mask", on_hover: true },
+    ];
+    let row = look::Row { fold: Some(!collapsed), picture: Some(&picture), name: &shown, tail: &tails, quiet: !m.visible, ..look::Row::default() };
+    dd.row(r, &row, state);
+    // what the row's own icons hold while the row is chosen and the pointer is not on it
+    let over = matches!(state, look::State::Hover | look::State::Pressed);
+    if !over {
+        for (i, icon) in [(2, Icon::Minus), (3, Icon::Plus)] {
+            if sel {
+                dd.icon(dd.tail_hit(r, i).center(), g.tick, icon, s.ink);
+            }
+        }
+    }
+    let room = r.width() - (g.margin + g.tick + g.step + g.thumb_w + g.step) - (g.margin + 4.0 * g.list_row);
+    if dd.wide(&shown) > room {
+        let _ = resp.clone().on_hover_text(&shown);
+    }
+
+    // the fold
+    let chev_r = Rect::from_center_size(pos2(r.left() + g.margin + g.tick / 2.0, r.center().y), vec2(g.list_row, g.list_row));
+    register(ui.ctx(), format!("maskCollapse:{}", m.id), chev_r);
+    register(ui.ctx(), format!("button:maskCollapse:{}", m.id), chev_r);
+    let chev_resp = ui.interact(chev_r, egui::Id::new(("maskCollapse", m.id)), Sense::click());
+    if chev_resp.clicked() {
+        app.ui.toggle_mask_branch(m.id, sel);
+    }
+    register(
+        ui.ctx(),
+        format!("maskThumb:{}", m.id),
+        Rect::from_min_size(pos2(chev_r.right() + g.step, r.center().y - g.number_h / 2.0), vec2(g.thumb_w, g.number_h)),
+    );
+    register(
+        ui.ctx(),
+        format!("maskName:{}", m.id),
+        Rect::from_min_max(
+            pos2(r.left() + g.margin + g.tick + g.step + g.thumb_w + g.step + 2.0 * g.line, r.top()),
+            pos2(r.right() - g.margin - 4.0 * g.list_row, r.bottom()),
+        ),
+    );
+
+    // a stale AI mask (copied, synced, a preset's): an amber badge on its picture; click to update
+    let mut badge_clicked = false;
+    if let Some(why) = mask_ai_status(m).filter(|_| !app.session.segmenter.recomputing()) {
+        let thumb_right = r.left() + g.margin + g.tick + g.step + g.thumb_w;
+        let br = Rect::from_center_size(pos2(thumb_right - 1.0, r.top() + 5.0), vec2(8.0, 8.0));
+        register(ui.ctx(), format!("maskStale:{}", m.id), br);
+        let badge = ui.interact(br.expand(2.0), egui::Id::new(("maskStale", m.id)), Sense::click());
+        crate::widgets::announce(&badge, crate::i18n::tr(why));
+        ui.painter().circle_filled(br.center(), 4.0, egui::Color32::from_rgb(240, 170, 40));
+        let tip = if why == PICK_OBJECT {
+            crate::i18n::tr(why).to_string()
+        } else {
+            format!("{}\n{}", crate::i18n::tr(why), crate::i18n::tr("Click to update it."))
+        };
+        let badge = badge.on_hover_text(tip);
+        if badge.clicked() {
+            badge_clicked = true;
+            if why != PICK_OBJECT
+                && let Err(e) = app.run("mask.updateAi", json!({"id": m.id}))
+            {
+                app.ai_error(ui.ctx(), e, None);
+            }
+        }
+    }
+
+    // the tails, from the right: the eye, the bin, minus and plus
+    let tail = |ui: &mut egui::Ui, i: usize, key: (&str, u32), ids: &[String]| -> egui::Response {
+        let rect = dd.tail_hit(r, i);
+        for id in ids {
+            register(ui.ctx(), id.clone(), rect);
+        }
+        ui.interact(rect, egui::Id::new(key), Sense::click())
+    };
+    let mut eye_clicked = false;
+    let eye = tail(ui, 0, ("maskVisible", m.id), &[format!("maskVisible:{}", m.id)]);
+    crate::widgets::announce_selected(&eye, crate::i18n::tr("Show mask"), m.visible);
+    let eye = eye.on_hover_text(crate::i18n::tr("The mask's effect on / off"));
+    if eye.clicked() {
+        eye_clicked = true;
+        let _ = app.run("mask.visible", json!({"id": m.id}));
+    }
+    let mut bin_clicked = false;
+    if hovered {
+        let ids = [format!("maskDeleteRow:{}", m.id), "button:maskDelete".to_string(), format!("button:maskDeleteRow:{}", m.id)];
+        let bin = tail(ui, 1, ("maskDeleteRow", m.id), &ids);
+        crate::widgets::announce(&bin, crate::i18n::tr("Delete Mask"));
+        let bin = bin.on_hover_text(crate::i18n::tr("Delete Mask"));
+        if bin.clicked() {
+            bin_clicked = true;
+            let _ = app.run("mask.delete", json!({"id": m.id}));
+        }
+    }
+    let mut minus_clicked = false;
+    let mut plus_clicked = false;
+    if sel || hovered {
+        for (i, op, word, key, icon) in
+            [(2, "subtract", "Subtract from this mask", "maskMinus", Icon::Minus), (3, "add", "Add to this mask", "maskPlus", Icon::Plus)]
+        {
+            let ids = [format!("{key}:{}", m.id), format!("button:{key}:{}", m.id), format!("button:{key}{}", m.id)];
+            let part = tail(ui, i, (key, m.id), &ids);
+            crate::widgets::announce(&part, crate::i18n::tr(word));
+            let part = part.on_hover_text(crate::i18n::tr(word));
+            if part.hovered() {
+                dd.icon(dd.tail_hit(r, i).center(), g.tick, icon, s.ink);
+            }
+            if part.clicked() {
+                if i == 2 {
+                    minus_clicked = true;
+                } else {
+                    plus_clicked = true;
+                }
+                if !sel {
+                    let _ = app.run("mask.select", json!({"id": m.id}));
+                }
+                app.ui.collapsed_masks.remove(&m.id);
+            }
+            egui::Popup::menu(&part).show(|ui| component_menu(app, ui, op));
+        }
+    }
+    (chev_resp, badge_clicked, eye_clicked, bin_clicked, minus_clicked, plus_clicked)
+}
+
+/// The new look's row of a mask's part: the sign and kind in its name ("Add Brush"), its picture, and its tails.
+#[allow(clippy::too_many_arguments)]
+fn dense_component_row(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    lay: look_rows::Lay,
+    photo: PhotoId,
+    cur_d: &lcc_develop::DevelopSettings,
+    cur_m: &lcc_develop::Mask,
+    i: usize,
+    c: &lcc_develop::MaskComponent,
+    label: &str,
+    comp_sel: bool,
+    hovered_row: &mut Option<u32>,
+) -> (egui::Response, egui::Response, egui::Response, egui::Response) {
+    use crate::look::{self, Draw, Is, parts};
+    let (s, g) = (lay.s, lay.s.grid);
+    let painter = ui.painter().clone();
+    let dd = Draw::new(&painter, s);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.list_row), Sense::hover());
+    let resp = ui.interact(r, egui::Id::new(("compRow", cur_m.id, i)), Sense::click());
+    crate::widgets::announce_selected(&resp, label.to_string(), comp_sel);
+    register(ui.ctx(), format!("component:{i}"), r);
+    if ui.rect_contains_pointer(r) {
+        *hovered_row = Some(cur_m.id);
+    }
+    let state = parts::state_of(&resp, Is { selected: comp_sel, enabled: true });
+    let (_, icon) = kind_label(&c.shape);
+    let alone = lcc_develop::Mask {
+        components: vec![lcc_develop::MaskComponent { op: lcc_develop::MaskOp::Add, ..c.clone() }],
+        on_photo: cur_m.on_photo,
+        ..Default::default()
+    };
+    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, cur_d, &alone);
+    let border = if comp_sel { s.ink } else { s.ink_dim };
+    let picture = |p: &egui::Painter, rect: Rect| match &tex {
+        Some(t) => crate::mask_thumbs::paint(p, rect, Some(t), border),
+        None => paint(p, Rect::from_center_size(rect.center(), vec2(g.icon, g.icon)), icon, s.icon),
+    };
+    let sign = match component_op_sign(i, c.op) {
+        Some(Icon::Plus) => "Add ",
+        Some(Icon::Minus) => "Subtract ",
+        Some(_) => "Intersect ",
+        None => "",
+    };
+    let sign = if sign.is_empty() { String::new() } else { crate::i18n::tr(sign.trim_end()).to_string() + " " };
+    let text = format!("{sign}{label}{}", if c.invert { crate::i18n::tr(" (inverted)") } else { "" });
+    let tails = [
+        look::Tail { icon: Icon::More, name: "Component options", on_hover: true },
+        look::Tail { icon: Icon::Trash, name: "Delete component", on_hover: true },
+        look::Tail { icon: Icon::MaskInvert, name: "Invert", on_hover: true },
+    ];
+    let row = look::Row { depth: 1, picture: Some(&picture), name: &text, tail: &tails, ..look::Row::default() };
+    dd.row(r, &row, state);
+    let over = matches!(state, look::State::Hover | look::State::Pressed);
+    for (k, icon) in [(0, Icon::More), (1, Icon::Trash), (2, Icon::MaskInvert)] {
+        // chosen rows keep their tails; an inverted part keeps its mark
+        if !over && (comp_sel || (k == 2 && c.invert)) {
+            dd.icon(dd.tail_hit(r, k).center(), g.tick, icon, s.ink);
+        }
+    }
+    let hit = |ui: &mut egui::Ui, k: usize, key: &str, ids: &[String], name: &str| -> egui::Response {
+        let rect = dd.tail_hit(r, k);
+        for id in ids {
+            register(ui.ctx(), id.clone(), rect);
+        }
+        ui.interact(rect, egui::Id::new((key, cur_m.id, i)), Sense::click()).on_hover_text(crate::i18n::tr(name))
+    };
+    let comp_inv = hit(ui, 2, "componentInvert", &[format!("componentInvert:{i}"), format!("button:componentInvert:{i}")], "Invert");
+    crate::widgets::announce_selected(&comp_inv, crate::i18n::tr("Invert"), c.invert);
+    if comp_inv.clicked() {
+        let _ = app.run("mask.component", json!({"id": cur_m.id, "component": i, "action": "invert"}));
+    }
+    let comp_bin = hit(
+        ui,
+        1,
+        "componentDelete",
+        &[format!("componentDelete:{i}"), format!("button:componentDelete:{i}"), format!("button:componentDelete{i}")],
+        "Delete component",
+    );
+    crate::widgets::announce(&comp_bin, crate::i18n::tr("Delete component"));
+    if comp_bin.clicked() {
+        let _ = app.run("mask.component", json!({"id": cur_m.id, "component": i, "action": "delete"}));
+        if app.ui.active_mask_component == Some(i) {
+            app.ui.active_mask_component = i.checked_sub(1);
+        }
+    }
+    let more = hit(ui, 0, "componentMenu", &[format!("button:componentMenu{i}"), format!("button:componentMenu:{i}")], "Component options");
+    egui::Popup::menu(&more).show(|ui| component_row_menu(app, ui, cur_m.id, i, label, cur_m.components.len()));
+    // tell the caller about the row's picture size for its own tests
+    register(
+        ui.ctx(),
+        format!("componentThumb:{i}"),
+        Rect::from_min_size(pos2(r.left() + g.margin + g.gutter + g.tick + g.step, r.center().y - g.number_h / 2.0), vec2(g.thumb_w, g.number_h)),
+    );
+    (resp, comp_bin, comp_inv, more)
+}
 
 /// A masks-panel icon button named `label` (translated; also its hover text), addressable as
 /// `button:{id}` like the text button it replaced, and `icon:{id}`.

@@ -306,6 +306,9 @@ fn refresh_lists(app: &mut LccApp, st: &mut WebUi) {
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {
+    if crate::dialog_look::section_head(ui, text) {
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     ui.add_space(10.0);
     ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text));

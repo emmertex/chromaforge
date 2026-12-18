@@ -9,23 +9,56 @@ use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::{register, segmented, text_button};
 
+use super::edit::look_rows;
+
+/// A card around a sub-section's body in the new look; the plain body elsewhere.
+fn body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    if crate::look::active(ui.ctx()) {
+        super::edit::plain_card(ui, add);
+    } else {
+        add(ui);
+    }
+}
+
+/// A button: a key in the new look.
+fn button(ui: &mut egui::Ui, id: &str, label: &str, on: bool) -> egui::Response {
+    if crate::look::active(ui.ctx()) { look_rows::key_row(ui, id, tr(label), on, None) } else { text_button(ui, id, label, on) }
+}
+
+/// A segmented choice: joined keys with a name in the new look.
+fn choice(ui: &mut egui::Ui, id: &str, name: &str, items: &[(&str, &str)], active: Option<usize>, per_row: usize) -> Option<usize> {
+    if crate::look::active(ui.ctx()) {
+        look_rows::choice_row(ui, id, items, active, Some(name), per_row)
+    } else {
+        super::edit::sub_title(ui, name);
+        let mut chosen = None;
+        padded(ui, |ui| chosen = segmented(ui, id, items, active, per_row));
+        chosen
+    }
+}
+
+/// The open models Retouch needs.
 const MODELS: [&str; 2] = ["people", "face"];
 
 pub fn panel(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
     if sub_header(app, ui, d, "skin", "Skin", d.skin.active(), true) {
-        smooth_skin(app, ui, d, id);
+        body(ui, |ui| smooth_skin(app, ui, d, id));
     }
     if sub_header(app, ui, d, "blemishes", "Blemishes", false, false) {
-        padded(ui, |ui| {
-            note(ui, "Heals small dark or red spots on the skin of the faces (and, if you like, of the body).");
-            ui.add_space(4.0);
-            find_blemishes(app, ui);
+        body(ui, |ui| {
+            padded(ui, |ui| {
+                note(ui, "Heals small dark or red spots on the skin of the faces (and, if you like, of the body).");
+                if !crate::look::active(ui.ctx()) {
+                    ui.add_space(4.0);
+                }
+                find_blemishes(app, ui);
+            });
         });
         ui.add_space(4.0);
     }
     for (key, title, intro, missing) in PARTS {
         if sub_header(app, ui, d, key, title, d.retouch.section_active(key), true) {
-            part_body(app, ui, d, id, key, intro, missing);
+            body(ui, |ui| part_body(app, ui, d, id, key, intro, missing));
         }
     }
     ui.add_space(4.0);
@@ -69,7 +102,7 @@ fn part_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: Photo
                 let need = missing_model(app);
                 let (label, wid) =
                     if need.is_some() { ("Download…", format!("retouchDownload-{key}")) } else { ("Find Again", format!("retouchFind-{key}")) };
-                if text_button(ui, &wid, label, false).clicked() {
+                if button(ui, &wid, label, false).clicked() {
                     if need.is_some() {
                         offer_models(app);
                     } else {
@@ -95,11 +128,9 @@ fn part_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: Photo
             offer_models(app);
         }
     }
-    super::edit::sub_title(ui, "Person");
     let people = [("All", "0"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")];
     let person = lcc_develop::controls::get(d, &lcc_develop::retouch::person_control(key)).unwrap_or(0.0).clamp(0.0, 4.0) as usize;
-    let mut chosen = None;
-    padded(ui, |ui| chosen = segmented(ui, &format!("retouchPerson-{key}"), &people, Some(person), 5));
+    let chosen = choice(ui, &format!("retouchPerson-{key}"), "Person", &people, Some(person), 5);
     if let Some(i) = chosen {
         let r = app.run_typed("retouch.set", json!({"section": key, "person": i}));
         report(app, ui.ctx(), r);
@@ -108,9 +139,7 @@ fn part_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: Photo
         note(ui, "People are counted from the left, by their face.");
         if d.retouch.section_active(key) {
             ui.add_space(4.0);
-            let r = ui.button(tr("Turn Off"));
-            register(ui.ctx(), format!("button:retouchOff-{key}"), r.rect);
-            if r.clicked() {
+            if turn_off(ui, &format!("retouchOff-{key}")) {
                 let r = app.run_typed("retouch.off", json!({"section": key}));
                 report(app, ui.ctx(), r);
             }
@@ -162,10 +191,17 @@ fn sub_header(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, key: &st
 }
 
 fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    if crate::look::active(ui.ctx()) {
+        add(ui);
+        return;
+    }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 4, bottom: 4 }).show(ui, add);
 }
 
 fn note(ui: &mut egui::Ui, text: &str) {
+    if crate::look::active(ui.ctx()) {
+        return look_rows::note(ui, tr(text));
+    }
     let t = Tokens::get(ui.ctx());
     ui.add(egui::Label::new(RichText::new(tr(text)).size(11.0).color(t.text_dim)).wrap());
 }
@@ -205,7 +241,7 @@ pub fn smooth_skin(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id:
         padded(ui, |ui| {
             note(ui, "Evens out skin tone and texture while keeping pores: the skin and faces are found by the open MediaPipe models.");
             ui.add_space(4.0);
-            if text_button(ui, "skinSmooth", "Smooth Skin", false).on_hover_text(tr("Switch Smooth Skin on with subtle settings")).clicked() {
+            if button(ui, "skinSmooth", "Smooth Skin", false).on_hover_text(tr("Switch Smooth Skin on with subtle settings")).clicked() {
                 let r = app.run_typed("skin.smooth", json!({}));
                 report(app, ui.ctx(), r);
             }
@@ -218,7 +254,7 @@ pub fn smooth_skin(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id:
             if !app.session.skin_pending(id) && lcc_engine::segment::Segmenter::AVAILABLE {
                 let missing = missing_model(app);
                 let (label, wid) = if missing.is_some() { ("Download…", "skinDownload") } else { ("Find Skin", "skinFind") };
-                if text_button(ui, wid, label, false).clicked() {
+                if button(ui, wid, label, false).clicked() {
                     if missing.is_some() {
                         offer_models(app);
                     } else {
@@ -235,21 +271,18 @@ pub fn smooth_skin(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id:
     for c in ["skin.amount", "skin.texture", "skin.evenTone", "skin.redness", "skin.shine"] {
         super::edit::control(app, ui, d, c, true);
     }
-    super::edit::sub_title(ui, "Face or Body");
     let areas = [(SkinArea::Face, "Face", "face"), (SkinArea::Body, "Body", "body"), (SkinArea::Both, "Both", "both")];
     let items: Vec<(&str, &str)> = areas.iter().map(|(_, l, k)| (*l, *k)).collect();
-    let mut chosen = None;
-    padded(ui, |ui| chosen = segmented(ui, "skinArea", &items, areas.iter().position(|(a, _, _)| *a == k.area), 3));
+    let chosen = choice(ui, "skinArea", "Area", &items, areas.iter().position(|(a, _, _)| *a == k.area), 3);
     if let Some(i) = chosen
         && let Some((_, _, name)) = areas.get(i)
     {
         let r = app.run_typed("skin.set", json!({"area": name}));
         report(app, ui.ctx(), r);
     }
-    super::edit::sub_title(ui, "Person");
+    // (All, not Everyone: the longer word overflowed its segment)
     let people = [("All", "0"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")];
-    let mut chosen = None;
-    padded(ui, |ui| chosen = segmented(ui, "skinPerson", &people, Some(k.person.min(SkinSmoothing::MAX_PERSON) as usize), 5));
+    let chosen = choice(ui, "skinPerson", "Person", &people, Some(k.person.min(SkinSmoothing::MAX_PERSON) as usize), 5);
     if let Some(i) = chosen {
         let r = app.run_typed("skin.set", json!({"person": i}));
         report(app, ui.ctx(), r);
@@ -257,9 +290,7 @@ pub fn smooth_skin(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id:
     padded(ui, |ui| {
         note(ui, "People are counted from the left, by their face.");
         ui.add_space(4.0);
-        let r = ui.button(tr("Turn Off"));
-        register(ui.ctx(), "button:skinOff", r.rect);
-        if r.clicked() {
+        if turn_off(ui, "skinOff") {
             let r = app.run_typed("skin.smooth", json!({"off": true}));
             report(app, ui.ctx(), r);
         }
@@ -268,7 +299,7 @@ pub fn smooth_skin(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id:
 }
 
 pub fn find_blemishes(app: &mut LccApp, ui: &mut egui::Ui) {
-    if text_button(ui, "findBlemishes", "Find Blemishes", false)
+    if button(ui, "findBlemishes", "Find Blemishes", false)
         .on_hover_text(tr("Heal the small dark or red spots on the faces' skin; eyes, brows, nostrils and lips are left alone"))
         .clicked()
     {
@@ -286,6 +317,14 @@ pub fn find_blemishes(app: &mut LccApp, ui: &mut egui::Ui) {
             Err(e) => report(app, ui.ctx(), Err(e)),
         }
     }
+    if crate::look::active(ui.ctx()) {
+        if let Some(on) =
+            look_rows::tick_row_tip(ui, "blemishBody", tr("Include body skin"), app.ui.blemish_body, tr("Also look on shoulders, arms and back"))
+        {
+            app.ui.blemish_body = on;
+        }
+        return;
+    }
     let mut body = app.ui.blemish_body;
     let r = ui.checkbox(&mut body, tr("Include body skin"));
     register(ui.ctx(), "check:blemishBody", r.rect);
@@ -293,4 +332,14 @@ pub fn find_blemishes(app: &mut LccApp, ui: &mut egui::Ui) {
     if r.changed() {
         app.ui.blemish_body = body;
     }
+}
+
+/// The Turn Off button of a sub-section; true when pressed.
+fn turn_off(ui: &mut egui::Ui, id: &str) -> bool {
+    if crate::look::active(ui.ctx()) {
+        return look_rows::key_row(ui, id, tr("Turn Off"), false, None).clicked();
+    }
+    let r = ui.button(tr("Turn Off"));
+    register(ui.ctx(), format!("button:{id}"), r.rect);
+    r.clicked()
 }

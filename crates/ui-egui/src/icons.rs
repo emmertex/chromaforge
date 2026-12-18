@@ -108,7 +108,22 @@ icons! {
     RotateDrag,
 
     Target,
-
+    /// The new look's pick-on-photo icon: a rectangle with a crosshair arm through the middle of each side and
+    /// the point it picks. Every tool that works on a spot of the photo (not white balance: that keeps its
+    /// eyedropper, [`Icon::Picker`]).
+    PhotoTarget,
+    /// A drive: a flat box with a light and a slot.
+    Drive,
+    /// A memory card: a card with a cut corner and two contacts.
+    Card,
+    /// A warning: a triangle with an exclamation mark.
+    Warning,
+    /// Three columns in a frame.
+    Columns,
+    /// A square frame: make the window or view as big as it can be.
+    Maximize,
+    /// Community chat : a speech bubble with three dots. Our own
+    /// generic drawing, not any service's logo.
     Chat,
 
     FaceBox,
@@ -343,6 +358,38 @@ fn star_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// The room the pick-on-photo target takes, its lines one point thick.
+pub const PHOTO_TARGET: [f32; 2] = [15.0, 13.0];
+
+/// A rectangle, a crosshair arm through the middle of each side, and the point it picks. All of it sits on
+/// whole pixels, so it looks the same on every key and every screen.
+fn photo_target(p: &Painter, centre: Pos2, color: Color32) {
+    let [w, h] = PHOTO_TARGET;
+    let px = p.pixels_per_point();
+    let at = |v: f32| (v * px + 0.01).floor() / px;
+    let (x0, y0) = (at(centre.x - w / 2.0), at(centre.y - h / 2.0));
+    let block = |x: f32, y: f32, w: f32, h: f32| p.add(crate::look::paint::block(p, Rect::from_min_size(pos2(x0 + x, y0 + y), vec2(w, h)), color));
+    let (mx, my) = ((w - 1.0) / 2.0, (h - 1.0) / 2.0);
+    let (left, right, top, bottom) = (2.0, w - 3.0, 2.0, h - 3.0);
+    // the frame, open where an arm crosses it so no pixel is drawn twice
+    for y in [top, bottom] {
+        block(left, y, mx - left, 1.0);
+        block(mx + 1.0, y, right - mx, 1.0);
+    }
+    for x in [left, right] {
+        block(x, top + 1.0, 1.0, my - top - 1.0);
+        block(x, my + 1.0, 1.0, bottom - my - 1.0);
+    }
+    for y in [0.0, h - 5.0] {
+        block(mx, y, 1.0, 5.0);
+    }
+    for x in [0.0, w - 5.0] {
+        block(x, my, 5.0, 1.0);
+    }
+    block(mx, my, 1.0, 1.0);
+}
+
+/// Paint `icon` centred in `rect` (square area used) with `color`.
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     paint_with(p, rect, icon, color, None);
 }
@@ -810,6 +857,28 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(0.8, 9.6), (3.0, 11.9), (6.1, 11.0)]);
             pen.line(&[(19.2, 9.6), (17.0, 11.9), (13.9, 11.0)]);
         }
+        PhotoTarget => photo_target(p, rect.center(), color),
+        Drive => {
+            pen.rect(2.5, 6.0, 17.5, 14.5, 1.5);
+            pen.dot(14.2, 11.8, 1.2);
+            pen.line(&[(5.5, 11.8), (9.5, 11.8)]);
+        }
+        Card => {
+            pen.closed(&[(4.5, 2.5), (12.0, 2.5), (15.5, 6.0), (15.5, 17.5), (4.5, 17.5)]);
+            pen.line(&[(7.3, 5.5), (7.3, 8.0)]);
+            pen.line(&[(10.2, 5.5), (10.2, 8.0)]);
+        }
+        Warning => {
+            pen.closed(&[(10.0, 3.0), (18.0, 17.0), (2.0, 17.0)]);
+            pen.line(&[(10.0, 8.0), (10.0, 12.0)]);
+            pen.dot(10.0, 14.3, 1.0);
+        }
+        Columns => {
+            pen.rect(3.0, 4.0, 17.0, 16.0, 1.0);
+            pen.line(&[(7.7, 4.0), (7.7, 16.0)]);
+            pen.line(&[(12.3, 4.0), (12.3, 16.0)]);
+        }
+        Maximize => pen.rect(4.5, 4.5, 15.5, 15.5, 0.5),
         Target => {
             pen.circle(10.0, 10.0, 6.0);
             pen.line(&[(10.0, 1.5), (10.0, 6.0)]);

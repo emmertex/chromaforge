@@ -55,6 +55,7 @@ pub mod creations_ui;
 mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
+pub mod dialog_look;
 pub mod display_set;
 pub mod dng_update_task;
 pub mod docking;
@@ -65,6 +66,7 @@ pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
 pub mod export_module;
+pub mod export_popup;
 mod export_preview;
 pub mod export_task;
 pub mod eye_strip;
@@ -92,6 +94,7 @@ pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
 pub mod links;
+pub mod look;
 pub mod loupe_timing;
 pub mod lrc_menus;
 pub mod machine_test;
@@ -114,6 +117,7 @@ mod modern_sources;
 mod modern_swipe;
 pub mod module;
 pub mod motion;
+pub mod naming_box;
 mod notes_view;
 pub mod notifications;
 pub mod onboarding;
@@ -288,6 +292,8 @@ mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
 #[cfg(test)]
+mod tests_export_popup;
+#[cfg(test)]
 mod tests_export_preview;
 #[cfg(test)]
 mod tests_filmstrip;
@@ -390,6 +396,8 @@ mod tests_lightroom_publish;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
+mod tests_look_perf;
+#[cfg(test)]
 mod tests_loupe_area;
 #[cfg(test)]
 mod tests_lrc_menus;
@@ -420,6 +428,8 @@ mod tests_masking;
 #[cfg(test)]
 mod tests_masking_layout;
 #[cfg(test)]
+mod tests_masks_look;
+#[cfg(test)]
 mod tests_menu_toggles;
 #[cfg(test)]
 mod tests_menubar;
@@ -436,7 +446,11 @@ mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
 #[cfg(test)]
+mod tests_new_grid;
+#[cfg(test)]
 mod tests_notes_view;
+#[cfg(test)]
+mod tests_nui_dialogs;
 #[cfg(test)]
 mod tests_offline;
 #[cfg(test)]
@@ -523,6 +537,8 @@ mod tests_scroll;
 mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
+#[cfg(test)]
+mod tests_settings_look;
 #[cfg(test)]
 mod tests_settings_profiles;
 #[cfg(test)]
@@ -2882,6 +2898,10 @@ impl LccApp {
         // the Export screen's preview (its renders, its HDR texture) goes with the screen
         if !matches!(self.ui.dialog, Some(state::Dialog::Export { .. })) {
             export_preview::forget(self, ctx);
+        }
+        // a session saved on the Export module opens on Library in the new look, where Export is a popup
+        if self.ui.module == module::ModuleId::Export && self.compact() {
+            let _ = self.run("module.library", serde_json::json!({}));
         }
         self.lap(&mut lap, "logic.display");
         self.logic_inner(ctx);
