@@ -342,6 +342,11 @@ pub enum Process {
     /// measured on each render's own pixels, where fine colour texture (foliage) counted as noise and was smoothed
     /// away, most of all in small exports. The speck brake leaves alone colour differences far beyond any noise.
     V14,
+    /// The colour noise reduction filters the sensor's noise in merges too: for a file that holds linear RGB and no mosaic (a
+    /// pixel-shift merge, the app's or the camera maker's, an HDR, a panorama) the noise is measured on the merge's own
+    /// full-size samples, with the correlation its making gives it (`lcc_pipeline::sensor_noise::LinearNoise`), and carried
+    /// to the render as V14 carries a mosaic's.
+    V16,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -351,15 +356,22 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 => {
-            1.0 - (1.0 - a).powi(3)
-        }
+        Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V10
+        | Process::V11
+        | Process::V12
+        | Process::V13
+        | Process::V14
+        | Process::V16 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 14] = [
+    pub const ALL: [Process; 15] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -374,8 +386,9 @@ impl Process {
         Process::V12,
         Process::V13,
         Process::V14,
+        Process::V16,
     ];
-    pub const LATEST: Process = Process::V14;
+    pub const LATEST: Process = Process::V16;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -393,6 +406,7 @@ impl Process {
             Process::V12 => ProcessVersion(12),
             Process::V13 => ProcessVersion(13),
             Process::V14 => ProcessVersion(14),
+            Process::V16 => ProcessVersion(16),
         }
     }
 }

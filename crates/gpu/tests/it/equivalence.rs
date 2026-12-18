@@ -547,15 +547,28 @@ fn sensor_noise_and_the_speck_ceiling_match() {
         matrix: [[1.6, -0.5, -0.1], [-0.15, 1.35, -0.2], [0.03, -0.4, 1.37]],
         steps: Vec::new(),
     };
+    // process V16: the same for a merge's own noise, measured per colour
+    let merge = lcc_pipeline::sensor_noise::LinearSourceNoise {
+        noise: lcc_pipeline::sensor_noise::LinearNoise {
+            a: [2e-5, 1e-5, 3e-5],
+            b: [2e-7; 3],
+            structure: lcc_pipeline::sensor_noise::Structure::Independent,
+        },
+        binned: 2,
+        multipliers: carried.multipliers,
+        matrix: carried.matrix,
+        steps: Vec::new(),
+    };
     let info = SourceInfo { raw: true, sensor_noise: Some(Arc::new(carried)), ..Default::default() };
-    for p in [Process::V13, Process::V14] {
+    let merged = SourceInfo { raw: true, linear_noise: Some(Arc::new(merge)), ..Default::default() };
+    for (p, info) in [(Process::V13, &info), (Process::V14, &info), (Process::V14, &merged), (Process::V16, &merged)] {
         for color in [25.0, 100.0] {
             let mut s = DevelopSettings { process: p.version(), ..Default::default() };
             s.detail.nr_color = color;
-            check(&format!("sensor noise {color} {p:?}"), &src, &info, &s, &RenderRequest::fit(w, h));
-            check(&format!("sensor noise {color} {p:?} 1/2"), &src, &info, &s, &RenderRequest::fit(w / 2, h / 2));
+            check(&format!("sensor noise {color} {p:?}"), &src, info, &s, &RenderRequest::fit(w, h));
+            check(&format!("sensor noise {color} {p:?} 1/2"), &src, info, &s, &RenderRequest::fit(w / 2, h / 2));
             let win = lcc_pipeline::PixelWindow { x: 200, y: 120, w: 240, h: 180 };
-            check(&format!("sensor noise {color} {p:?} window"), &src, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) });
+            check(&format!("sensor noise {color} {p:?} window"), &src, info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) });
         }
     }
 }

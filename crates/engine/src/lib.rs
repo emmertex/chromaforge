@@ -3376,6 +3376,8 @@ mod tests_lightroom_publish;
 #[cfg(test)]
 mod tests_linear_dng;
 #[cfg(test)]
+mod tests_linear_noise;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_marketplace;
 #[cfg(test)]

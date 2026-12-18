@@ -9,13 +9,21 @@
 //! sample the mosaic model uses ([`super::SensorNoise`], here one per colour). From there the noise is carried to a render
 //! as a mosaic's is.
 //!
+//! The operator's samples are two pixels apart ([`SPACING`]). Next neighbours would read mostly the finest noise, which is
+//! what a warp takes away, and how much depends on where between the pixels each sample landed: they read 1.4 times the
+//! mean in a frame that was not resampled (an HDR's reference) and half of it at half-pixel positions, where the quietest
+//! blocks would all be. Two pixels apart, the operator reads the same noise in a resampled frame, wherever its samples
+//! landed, as in one that was not: nothing has to be known about which frames or regions of a merge were resampled.
+//!
 //! Known limit: an HDR merge takes some areas from fewer frames than others, so its noise is not one line in the signal.
 //! The line follows the areas most of the picture's brightnesses are in; where only the shortest exposure was not clipped
 //! the noise is higher than the model says (and less of it is removed).
+//! An HDR also takes its finest brightness detail, and with it that detail's noise, from its reference frame: the level
+//! read in a colour then is up to about twice that of the merged colour differences in the areas all frames recorded.
 //!
 //! Sources: own design, with the signal-dependent model cited in [`super`].
 
-use super::{AxisKernel, Cov, LAGS, Resample, Transfer, carried, demosaic_transfer, multiplier_key};
+use super::{AxisKernel, Cov, Resample, Transfer, balanced, carried, demosaic_transfer, multiplier_key};
 use crate::local::fit_nonneg_line;
 use crate::nrc_joint::JointNoise;
 
@@ -29,22 +37,9 @@ pub enum Structure {
     DemosaicedWarped,
 }
 
-impl Structure {
-    /// The part of the true variance the quietest blocks read in noise alone. Independent samples: the mosaic estimator's
-    /// (they are as independent as its are). A warped frame's noise is weakest where the warp lands half-way between pixels
-    /// and strongest where it lands on them, and the quietest blocks are those of the first kind: 0.82 of that again, the
-    /// mean over synthetic ramps turned by 0.1 to 6 degrees or scaled by 2 % (0.72 to 0.91).
-    fn quiet_bias(self) -> f64 {
-        match self {
-            Structure::Independent => 0.67,
-            Structure::DemosaicedWarped => 0.67 * 0.82,
-        }
-    }
-}
-
 /// A merge's noise: per colour, the variance `a · x + b` of one sensor sample `x` (black 0, white 1) that gives the
 /// noise measured on the merged picture once it has gone through the merge's [`Structure`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LinearNoise {
     pub a: [f32; 3],
     pub b: [f32; 3],
@@ -64,10 +59,13 @@ pub struct LinearSamples<F> {
     pub sample: F,
 }
 
-/// Side of a block and the share of a brightness's blocks taken as its quietest: as the mosaic's estimator
-/// (`lcc_denoise_core::builtin::NoiseProbe`).
+/// Side of a block, the share of a brightness's blocks taken as its quietest, and the part of the true variance that
+/// quantile reads in noise alone: as the mosaic's estimator (`lcc_denoise_core::builtin::NoiseProbe`).
 const BLOCK: usize = 12;
 const QUIET: f64 = 0.05;
+const QUIET_BIAS: f64 = 0.67;
+/// Pixels between the operator's samples (see the module docs).
+const SPACING: usize = 2;
 /// A block with a sample from here up is left out: it may be clipped, and a clipped area looks noise-free.
 const CLIPPED: f32 = 0.9;
 /// Blocks read at most, spread evenly over the picture.
@@ -96,7 +94,7 @@ impl LinearNoise {
         let blocks = blocks(s);
         let (mut a, mut b) = ([0.0f32; 3], [0.0f32; 3]);
         for c in 0..3 {
-            let (slope, constant) = quiet_line(&blocks, c, structure.quiet_bias())?;
+            let (slope, constant) = quiet_line(&blocks, c)?;
             // a merge's grey of white-balanced value g has samples g / m: `shot` is its variance per unit of g
             let per_shot = operator_gain(&response.shot, c) * f64::from(*s.multipliers.get(c)?);
             let per_read = operator_gain(&response.read, c);
@@ -122,6 +120,45 @@ impl LinearNoise {
         let Transfer { shot, read } = transfer(self.structure, binned, multipliers)?;
         let levels = Transfer { shot: scaled(shot, self.a), read: scaled(read, self.b) };
         carried(levels, (1.0, 1.0), multipliers, matrix, resample)
+    }
+}
+
+/// What a source picture made from a merge says about its noise ([`crate::SourceInfo::linear_noise`]): the merge's own noise
+/// and the stages the decode took it through. As [`super::SourceNoise`] is for a mosaic; kept with a smart preview.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LinearSourceNoise {
+    pub noise: LinearNoise,
+    /// The side of the blocks the decode averaged the merge's samples in (1: none).
+    pub binned: usize,
+    /// The white-balance multipliers the decode applied (as shot).
+    pub multipliers: [f32; 3],
+    /// White-balanced camera RGB → linear Rec. 2020, the decode's gain included.
+    pub matrix: [[f32; 3]; 3],
+    /// The decode's resamplings after the development (a fit to the size asked for, the orientation).
+    pub steps: Vec<Resample>,
+}
+
+impl LinearSourceNoise {
+    /// The colour NR's noise model of a render of this source, as [`super::SourceNoise::joint_noise`].
+    pub fn joint_noise(&self, then: &[Resample], wb: Option<[[f32; 3]; 3]>) -> Option<JointNoise> {
+        let steps: Vec<Resample> = self.steps.iter().chain(then).copied().collect();
+        self.noise.joint_noise(self.binned, self.multipliers, balanced(self.matrix, wb), &steps)
+    }
+
+    /// What a cache key takes of it (every number exactly).
+    pub fn key(&self) -> String {
+        let bits = |v: [f32; 3]| v.map(f32::to_bits);
+        let n = &self.noise;
+        format!(
+            "{:?}{:?}{:?}{}{:?}{:?}{:?}",
+            bits(n.a),
+            bits(n.b),
+            n.structure,
+            self.binned,
+            bits(self.multipliers),
+            self.matrix.map(bits),
+            self.steps
+        )
     }
 }
 
@@ -178,38 +215,40 @@ fn operator_gain(field: &Cov, c: usize) -> f64 {
             .filter_map(|i| Some(SECOND_DIFFERENCE.get(usize::try_from(i).ok()?)? * SECOND_DIFFERENCE.get(usize::try_from(i + lag).ok()?)?))
             .sum()
     };
-    let reach = (LAGS as isize).min(2);
-    (-reach..=reach).flat_map(|dy| (-reach..=reach).map(move |dx| (dx, dy))).map(|(dx, dy)| auto(dx) * auto(dy) * field.at(dx, dy)[c][c]).sum()
+    // (its samples are `SPACING` apart, so its lags reach 2 · SPACING, which is `LAGS`)
+    let lags = || (-2..=2isize).map(|d| (auto(d), d * SPACING as isize));
+    lags().flat_map(|(wy, dy)| lags().map(move |(wx, dx)| wx * wy * field.at(dx, dy)[c][c])).sum()
 }
 
 /// The usable blocks, spread over the picture.
 fn blocks<F: Fn(usize, usize) -> [f32; 3] + Sync>(s: &LinearSamples<F>) -> Vec<Block> {
     use rayon::prelude::*;
-    // (a block's operator reads one pixel beyond it on every side)
-    let across = |n: usize| n.saturating_sub(2) / BLOCK;
+    // (a block's operator reads `SPACING` pixels beyond it on every side)
+    let across = |n: usize| n.saturating_sub(2 * SPACING) / BLOCK;
     let (nx, ny) = (across(s.width), across(s.height));
     let step = (nx.saturating_mul(ny) as f64 / MOST_BLOCKS as f64).sqrt().ceil().max(1.0) as usize;
     let rows: Vec<usize> = (0..ny).step_by(step).collect();
-    rows.into_par_iter().flat_map_iter(|y| (0..nx).step_by(step).filter_map(move |x| block(s, 1 + x * BLOCK, 1 + y * BLOCK))).collect()
+    rows.into_par_iter().flat_map_iter(|y| (0..nx).step_by(step).filter_map(move |x| block(s, SPACING + x * BLOCK, SPACING + y * BLOCK))).collect()
 }
 
 /// The block whose corner is `(x0, y0)`; `None` when it holds an empty, cut-off, clipped or non-finite sample.
 fn block<F: Fn(usize, usize) -> [f32; 3] + Sync>(s: &LinearSamples<F>, x0: usize, y0: usize) -> Option<Block> {
-    const SIDE: usize = BLOCK + 2;
+    const SIDE: usize = BLOCK + 2 * SPACING;
+    const REACH: usize = 2 * SPACING + 1;
     let mut px = [[[0.0f32; 3]; SIDE]; SIDE];
     for (dy, row) in px.iter_mut().enumerate() {
         for (dx, p) in row.iter_mut().enumerate() {
-            *p = (s.sample)(x0 - 1 + dx, y0 - 1 + dy);
+            *p = (s.sample)(x0 - SPACING + dx, y0 - SPACING + dy);
             if !p.iter().zip(&s.floor).all(|(v, floor)| v.is_finite() && v > floor && *v < CLIPPED) {
                 return None;
             }
         }
     }
     let (mut sum, mut square) = ([0.0f64; 3], [0.0f64; 3]);
-    for rows in px.windows(3) {
-        let [above, row, below] = rows else { continue };
-        for ((t, m), b) in above.windows(3).zip(row.windows(3)).zip(below.windows(3)) {
-            let ([tl, t, tr], [l, p, r], [bl, b, br]) = (t, m, b) else { continue };
+    for rows in px.windows(REACH) {
+        let (Some(above), Some(row), Some(below)) = (rows.first(), rows.get(SPACING), rows.last()) else { continue };
+        for ((t, m), b) in above.windows(REACH).zip(row.windows(REACH)).zip(below.windows(REACH)) {
+            let ([tl, _, t, _, tr], [l, _, p, _, r], [bl, _, b, _, br]) = (t, m, b) else { continue };
             for c in 0..3 {
                 let d = 4.0 * p[c] - 2.0 * (l[c] + r[c] + t[c] + b[c]) + (tl[c] + tr[c] + bl[c] + br[c]);
                 sum[c] += f64::from(p[c]);
@@ -221,9 +260,8 @@ fn block<F: Fn(usize, usize) -> [f32; 3] + Sync>(s: &LinearSamples<F>, x0: usize
     Some(Block { mean: sum.map(|v| v / n), square: square.map(|v| v / n) })
 }
 
-/// The operator's noise on channel `c` as `slope · signal + constant`, through the quietest blocks of each brightness
-/// (`bias`: [`Structure::quiet_bias`]).
-fn quiet_line(blocks: &[Block], c: usize, bias: f64) -> Option<(f64, f64)> {
+/// The operator's noise on channel `c` as `slope · signal + constant`, through the quietest blocks of each brightness.
+fn quiet_line(blocks: &[Block], c: usize) -> Option<(f64, f64)> {
     // (a constant block was filled in, not photographed)
     let mut of: Vec<(f64, f64)> =
         blocks.iter().filter_map(|b| Some((*b.mean.get(c)?, *b.square.get(c)?))).filter(|b| b.1 > 0.0 && b.1.is_finite()).collect();
@@ -238,11 +276,24 @@ fn quiet_line(blocks: &[Block], c: usize, bias: f64) -> Option<(f64, f64)> {
             let mean = group.iter().map(|b| b.0).sum::<f64>() / group.len() as f64;
             let mut squares: Vec<f64> = group.iter().map(|b| b.1).collect();
             squares.sort_by(f64::total_cmp);
-            let quiet = squares.get((squares.len() as f64 * QUIET) as usize)? / bias;
+            let quiet = squares.get((squares.len() as f64 * QUIET) as usize)? / QUIET_BIAS;
             // (each group counts by its relative error)
             Some((mean.max(0.0), quiet, 1.0 / (quiet * quiet)))
         })
         .filter(|p| p.2.is_finite())
         .collect();
     (!points.is_empty()).then(|| fit_nonneg_line(&points))
+}
+
+/// The operator's gain on green noise of one AHD frame, not resampled (`None`) or sampled with the merges' resampler at
+/// one position between the pixels (for the test of what [`SPACING`] is chosen for).
+#[cfg(test)]
+pub(crate) fn green_gain_at(m: [f32; 3], position: Option<(f64, f64)>) -> Option<f64> {
+    let frame = demosaic_transfer(lcc_raw::Method::Ahd, m)?.shot.clone();
+    let taps = |t: f64| lcc_raster::sample::lanczos3_taps(t as f32).iter().map(|&w| f64::from(w)).collect();
+    let field = match position {
+        Some((x, y)) => frame.through(&AxisKernel::phases_of(&[x], taps), &AxisKernel::phases_of(&[y], taps)),
+        None => frame,
+    };
+    Some(operator_gain(&field, 1))
 }

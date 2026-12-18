@@ -101,7 +101,7 @@ fn the_known_noise_of_a_smooth_picture_is_found() {
             for g in [0.06, 0.2, 0.4] {
                 let r = over_true(&n, level, g);
                 eprintln!("{structure:?} a {:.1e} at grey {g}: measured / true {r:.3?}", level.0);
-                assert!(r.iter().all(|v| (0.8..1.25).contains(v)), "{structure:?} {level:?} at {g}: {r:?}");
+                assert!(r.iter().all(|v| (0.75..1.25).contains(v)), "{structure:?} {level:?} at {g}: {r:?}");
             }
         }
     }
@@ -266,4 +266,81 @@ fn pictures_that_say_nothing_give_no_level() {
     assert!(LinearNoise { a: [f32::NAN; 3], ..good }.joint_noise(1, MULTIPLIERS, MATRIX, &[]).is_none());
     let warped = LinearNoise { structure: Structure::DemosaicedWarped, ..good };
     assert!(warped.joint_noise(1, MULTIPLIERS, MATRIX, &[]).is_some() && warped.joint_noise(2, MULTIPLIERS, MATRIX, &[]).is_none());
+}
+
+/// What the measurement rests on instead of a correction: whether and where the merges' own resampler sampled a frame does
+/// not change what the operator reads. Computed from the resampler's weights, so another kernel there fails here.
+#[test]
+fn the_operator_reads_a_resampled_frame_as_one_that_was_not() {
+    let whole = crate::sensor_noise::green_gain_at(MULTIPLIERS, None).unwrap();
+    let mut worst = 0.0f64;
+    for y in 0..=8 {
+        for x in 0..=8 {
+            let g = crate::sensor_noise::green_gain_at(MULTIPLIERS, Some((f64::from(x) / 8.0, f64::from(y) / 8.0))).unwrap();
+            worst = worst.max((g / whole - 1.0).abs());
+        }
+    }
+    eprintln!("largest change of the operator's reading at any position between the pixels: {:.1} %", 100.0 * worst);
+    assert!(worst < 0.05, "{worst}");
+}
+
+/// An HDR's reference frame is not resampled, and a tripod bracket's others hardly are: their noise is read as rightly as a
+/// turned frame's.
+#[test]
+fn a_frame_that_was_not_resampled_is_read_rightly_too() {
+    let mut rng = Rng(0x0dd5);
+    let (a, b) = LEVELS[1];
+    let mut n = lcc_raw::demosaic::mosaic_from_rgb(&ramp(1536, 1024), &lcc_raw::Cfa::bayer("RGGB").unwrap());
+    for v in &mut n.data {
+        *v += rng.normal() * (a * v.max(0.0) + b).sqrt();
+    }
+    let frame = lcc_raw::demosaic(&n, lcc_raw::Method::Ahd);
+    let half = Rgb32f::from_fn(1500, 1000, |x, y| frame.sample_lanczos3(x as f32 + 8.0, y as f32 + 8.0));
+    for (name, img) in [("not resampled", &frame), ("at half-pixel positions", &half)] {
+        let r = over_true(&measure(img, Structure::DemosaicedWarped).unwrap(), LEVELS[1], 0.2);
+        eprintln!("{name}: measured / true {r:.3?}");
+        assert!(r.iter().all(|v| (0.85..1.18).contains(v)), "{name}: {r:?}");
+    }
+}
+
+/// The render reads a merge's noise from V16 on, carried to its own size and under its white balance, and has another key
+/// for it; up to V14 a source that has it renders exactly as one without, so a decode made for V16 serves any edit.
+#[test]
+fn only_v16_reads_a_merges_noise() {
+    use crate::sensor_noise::LinearSourceNoise;
+    use lcc_develop::{DevelopSettings, Process};
+    let cam = shifted(&ramp(320, 240), LEVELS[1], 3);
+    let noise = measure(&shifted(&ramp(1536, 1024), LEVELS[1], 4), Structure::Independent).unwrap();
+    let source = LinearSourceNoise { noise, binned: 1, multipliers: MULTIPLIERS, matrix: MATRIX, steps: vec![] };
+    let img = cam.map(|p| {
+        let q: [f32; 3] = std::array::from_fn(|c| p[c] * MULTIPLIERS[c]);
+        std::array::from_fn(|i| MATRIX[i][0] * q[0] + MATRIX[i][1] * q[1] + MATRIX[i][2] * q[2])
+    });
+    let bare = crate::SourceInfo { raw: true, as_shot_temp: 5000.0, ..Default::default() };
+    let info = crate::SourceInfo { linear_noise: Some(std::sync::Arc::new(source.clone())), ..bare.clone() };
+    for p in Process::ALL {
+        let mut s = DevelopSettings::for_raw(5000.0, 0.0);
+        s.process = p.version();
+        let mut warm = s.clone();
+        warm.wb.mode = lcc_develop::WbMode::Custom;
+        warm.wb.temp = 6500.0;
+        for (w, h) in [(320, 240), (80, 60)] {
+            let req = crate::RenderRequest::fit(w, h);
+            let same = crate::render(&img, &info, &s, &req).image.data == crate::render(&img, &bare, &s, &req).image.data;
+            let (with, without) = (crate::plan(&img, &info, &s, &req), crate::plan(&img, &bare, &s, &req));
+            if p < Process::V16 {
+                assert!(same && with.noise_key == without.noise_key, "{p:?} at {w} × {h}");
+                assert!(!crate::carries_sensor_noise(&info, &s));
+                continue;
+            }
+            assert!(!same && with.noise_key != without.noise_key, "{p:?} at {w} × {h}");
+            for settings in [&s, &warm] {
+                let plan = crate::plan(&img, &info, settings, &req);
+                let steps = plan.whole_frame.noise_steps(img.width, img.height, plan.full_size.0, plan.full_size.1);
+                let want = source.joint_noise(&steps, crate::local::wb_matrix_for(&info, settings)).unwrap();
+                let got = crate::colour_noise(&img, &info, &plan).unwrap();
+                assert_eq!((got.model.alpha, got.model.beta, got.ymax), (want.model.alpha, want.model.beta, want.ymax), "{w} × {h}");
+            }
+        }
+    }
 }
