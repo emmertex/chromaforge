@@ -55,6 +55,7 @@ pub mod creations_ui;
 mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
+pub mod dialog_look;
 pub mod display_set;
 pub mod dng_update_task;
 pub mod docking;
@@ -526,6 +527,8 @@ mod tests_scroll;
 mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
+#[cfg(test)]
+mod tests_settings_look;
 #[cfg(test)]
 mod tests_settings_profiles;
 #[cfg(test)]

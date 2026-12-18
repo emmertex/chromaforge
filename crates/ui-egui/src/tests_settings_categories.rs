@@ -127,7 +127,9 @@ fn settings_opens_at_a_page() {
 
 fn slider_rows(layout: Layout, chosen: SliderLayout) -> (bool, bool, bool) {
     let h = open(layout, "interface", |a| a.ui.settings.slider_layout = chosen);
-    (has(&h, "button:settingsSliderLayout-0"), has(&h, "button:settingsSliderText-0"), has(&h, "button:settingsSliderControl-0"))
+    // (the new look turns a choice that does not fit one row into a drop-down)
+    let shown = |id: &str| has(&h, &format!("button:{id}-0")) || has(&h, &format!("dropdown:{id}"));
+    (shown("settingsSliderLayout"), shown("settingsSliderText"), shown("settingsSliderControl"))
 }
 
 #[test]

@@ -75,3 +75,19 @@ visuals (`theme::apply_compact`).
 Other themes: Midnight, Silver and Paper derive their faces from their tokens with the same rule (light from above:
 raised parts light on top with a shadow under, sunken parts dark on top with a light lip). Ask `style.dark` when a
 colour must differ.
+
+## Settings pages and managers (package nui-settings)
+
+- **Cards** (`panels/settings_cards.rs`): a page calls `Cards::begin`, then `card` / `card_help` once per group
+  (`card_help` adds the `?` help link), then `end`. In the look a card is a sunken tray with its rows inside, in two columns
+  from 760 points wide and one below; Classic and Modern keep the old heading and rows. Pages that are one stream of rows
+  (and those of other panels) run in one card through `settings_cards::single`, where each `settings::heading` opens the next card.
+- **Rows** inside a card use `dialog_frame::card_form`: labels right-aligned in a column that is a third of the card,
+  controls and notes in the column beside it. A choice that fits one row is a row of joined keys, any other a drop-down
+  (`dropdown:{id}`); `settings::leave_room_for_help` keeps a `?` after joined keys on their line.
+- **Window**: `settings_screen::window` draws the shell of `dialog_look` (header bar with the title and a close key, then the body
+  inside one gutter) and opens 1040 points wide; the Settings Categories choice (Left or Top) still applies.
+- **Presets Manager** and **Profile Manager** (`presets_manager/dense.rs`, `profile_manager/dense.rs`): two panes, groups on the
+  left and the items of the chosen group on the right, with the same drag and drop and the same registered ids as before.
+- Pictures of every page: `SETTINGS_LOOK_DIR=<folder> cargo test -p lcc-ui-egui --lib tests_settings_look`
+  (`SETTINGS_LOOK_LIGHT=1` for Silver).
