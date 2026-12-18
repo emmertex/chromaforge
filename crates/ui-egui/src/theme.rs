@@ -625,8 +625,12 @@ fn apply_compact(ctx: &egui::Context) {
             s.animation_time = 0.0;
             // every scroll area: a thin solid bar with a grey handle (the filmstrip's)
             let scroll = &mut s.spacing.scroll;
+            // drawn over the content, taking no room of its own (rows keep their widths), always visible
             *scroll = egui::style::ScrollStyle::solid();
+            scroll.floating = true;
             scroll.bar_width = 6.0;
+            scroll.floating_width = 6.0;
+            scroll.floating_allocated_width = 0.0;
             scroll.handle_min_length = 32.0;
             scroll.bar_inner_margin = 2.0;
             scroll.foreground_color = false;
