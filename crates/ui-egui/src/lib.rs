@@ -2071,7 +2071,7 @@ impl LccApp {
                     let left = &v["cachesLeftOut"];
                     let no_room = left["noRoom"].as_bool() == Some(true);
                     for message in backup_ui::left_out_messages(no_room, left["failed"].as_u64().unwrap_or(0)) {
-                        self.ui.show_toast(Toast::new(ToastKind::Message, message, now));
+                        self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }
             }

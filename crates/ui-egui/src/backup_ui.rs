@@ -75,7 +75,7 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, after: After, event: BackupEvent
                 && let Some(left) = manifest.caches_left_out
             {
                 for message in left_out_messages(left.no_room, left.failed) {
-                    app.toast(ctx, message);
+                    app.toast_error(ctx, message);
                 }
             }
             if after == After::Quit {

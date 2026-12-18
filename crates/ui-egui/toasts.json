@@ -38,6 +38,10 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/backup_ui.rs::ended::toast_error::<message>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/backup_ui.rs::ended::toast::Backup stopped",
    "class": "result"
   },
