@@ -308,7 +308,7 @@ fn gps(app: &mut LccApp, ui: &mut Ui, photos: &[Arc<Photo>], ids: &[u64]) {
         && !(shared.is_none() && text.trim().is_empty())
         && let Err(e) = app.run("photo.setMeta", json!({"ids": ids, "gps": text.trim()}))
     {
-        app.toast(ui.ctx(), e);
+        app.toast_error(ui.ctx(), e);
     }
     let place = if let [p] = photos { p.meta.gps } else { None };
     let (map, fill) = form::row(ui, "", g.control_h, |ui, rect| {
@@ -334,7 +334,7 @@ fn gps(app: &mut LccApp, ui: &mut Ui, photos: &[Arc<Photo>], ids: &[u64]) {
         if map {
             let url = format!("https://www.openstreetmap.org/?mlat={la:.6}&mlon={lo:.6}#map=15/{la:.6}/{lo:.6}");
             if let Err(e) = crate::links::open(app, &url) {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
         }
         if fill && let Err(e) = app.run("metadata.reverseGeocode", json!({})) {

@@ -195,7 +195,7 @@ fn show_dense(app: &mut LccApp, ui: &mut egui::Ui, n: usize) {
             r.on_hover_text(crate::i18n::tr("Reset the selected photos' edits")).clicked()
         });
         if reset && let Err(e) = app.run("develop.reset", json!({})) {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
     });
 }
@@ -251,7 +251,7 @@ fn dense_steps(app: &mut LccApp, ui: &mut egui::Ui, rows: &[(&str, &str, f64, f6
         if let Some(d) = clicked
             && let Err(e) = app.run("develop.quickAdjust", json!({"control": ctl, "delta": d}))
         {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
     }
 }

@@ -398,11 +398,19 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/import_tab.rs::sources::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/import_tab.rs::bar::toast_error::<e>",
    "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/import_tab.rs::bar::toast::Importing {n} photos…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast::Importing {n} photos…",
    "class": "progress"
   },
   {
@@ -1236,10 +1244,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_row::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/edit.rs::lens_blur_body::toast_error::<e>",
    "class": "failure"
   },
@@ -1392,11 +1396,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::settings_tab::toast::API key saved",
+   "key": "crates/ui-egui/src/panels/genfill.rs::provider_section::toast::API key saved",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::settings_tab::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/genfill.rs::provider_section::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1783,10 +1787,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/metadata.rs::toolbar::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/metadata.rs::gps::toast_error::<e>",
    "class": "failure"
   },
@@ -1995,28 +1995,32 @@
    "class": "sticky"
   },
   {
-   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast::<applied_message(&pname, &out)>",
+   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast::<applied_message(&pname, &out)>",
    "class": "result",
    "note": "preset.apply: adds skipped AI masks, which the pill does not carry"
   },
   {
-   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast_error::<e>",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast::Hidden: Manage Presets… shows it again",
+   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast::Hidden: Manage Presets… shows it again",
    "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast_error::<e>#2",
+   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast::Hidden: Manage Presets… shows it again#2",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast_error::<e>#2",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast::“{name}” has its old settings again",
+   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast::“{name}” has its old settings again",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/presets.rs::show_folder_node::toast_error::<e>#3",
+   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast_error::<e>#3",
    "class": "failure"
   },
   {
@@ -2040,11 +2044,35 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast::Built-in presets restored ({n} changes undone)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/profile_manager.rs::body::toast::Deleted. It was its camera's default: that camera's raws now start from its built-in colour.",
    "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/profile_manager.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/profile_manager/dense.rs::body::toast::Deleted. It was its camera's default: that camera's raws now start from its built-in colour.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/profile_manager/dense.rs::body::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2606,6 +2634,66 @@
   },
   {
    "key": "crates/ui-egui/src/web_module.rs::start::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::preset_dense::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/classic.rs::dense_sync_bar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata.rs::preset_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata_dense.rs::gps::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata_dense.rs::gps::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata_dense.rs::gps::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::show_dense::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::dense_steps::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit_look.rs::treatment_row::toast::Auto settings applied",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit_look.rs::wb_row::toast_error::<e>",
    "class": "failure"
   }
  ]

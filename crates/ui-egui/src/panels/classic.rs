@@ -403,7 +403,7 @@ fn dense_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, s: &'static look::Style, 
         if resp.clicked() {
             if i == 0 {
                 if let Err(e) = app.run("photo.syncMetadata", json!({})) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
             } else {
                 let _ = app.run("dialog.syncSettings", json!({}));
