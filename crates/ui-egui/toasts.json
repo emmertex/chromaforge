@@ -1392,11 +1392,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::settings_tab::toast::API key saved",
+   "key": "crates/ui-egui/src/panels/genfill.rs::provider_section::toast::API key saved",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/genfill.rs::settings_tab::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/genfill.rs::provider_section::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2040,11 +2040,35 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast::<msg>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast::Built-in presets restored ({n} changes undone)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/profile_manager.rs::body::toast::Deleted. It was its camera's default: that camera's raws now start from its built-in colour.",
    "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/profile_manager.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/profile_manager/dense.rs::body::toast::Deleted. It was its camera's default: that camera's raws now start from its built-in colour.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/profile_manager/dense.rs::body::toast_error::<e>",
    "class": "failure"
   },
   {
