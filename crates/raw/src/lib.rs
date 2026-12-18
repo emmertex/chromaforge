@@ -50,6 +50,7 @@ mod jxl;
 pub mod kelvin_builtin;
 pub mod kelvin_presets;
 pub mod lens_metadata;
+pub mod linear_source;
 pub mod ljpeg;
 pub(crate) mod llvc;
 pub mod merge_provenance;
@@ -1038,6 +1039,36 @@ pub struct Normalized {
     pub cfa: Option<Cfa>,
 }
 
+/// The linear RGB samples a raw stores ([`RawImage::linear_view`]).
+pub struct LinearView<'a> {
+    raw: &'a RawImage,
+    /// Of the view in the full data.
+    origin: (usize, usize),
+    pub width: usize,
+    pub height: usize,
+    norms: [SiteNorm; 3],
+}
+
+impl LinearView<'_> {
+    /// Camera RGB at `(x, y)`, black 0, white 1; 0 outside the view.
+    pub fn at(&self, x: usize, y: usize) -> [f32; 3] {
+        if x >= self.width || y >= self.height {
+            return [0.0; 3];
+        }
+        let i = ((self.origin.1 + y) * self.raw.width + self.origin.0 + x) * 3;
+        let mut p = [0.0; 3];
+        for (s, (v, norm)) in p.iter_mut().zip(self.norms).enumerate() {
+            *v = norm.apply(self.raw.data.get(i + s));
+        }
+        p
+    }
+
+    /// What a stored 0 reads as in each channel, the lowest a sample can be: an empty part of a merge's canvas.
+    pub fn floor(&self) -> [f32; 3] {
+        self.norms.map(|n| n.apply(0.0))
+    }
+}
+
 /// `color` as the file's headers state it: without the white extension a full decode adds
 /// ([`RawImage::extend_white_to_saturation`] needs the samples, which a header probe doesn't read), so a decode's
 /// [`RawInfo`] is its [`probe_info`]. Exact for CR3, whose decoder starts the baseline exposure at 0.
@@ -1227,6 +1258,21 @@ impl RawImage {
             // (the same per-site rule as `normalized`)
             SiteNorm::new(white, self.black.at(x, y, 0, 1)).apply(self.data.get((a.y + y) * w + a.x + x))
         })
+    }
+
+    /// The stored samples of a raw of linear RGB (three samples per pixel, no mosaic) as the camera RGB [`Self::develop`]
+    /// makes of them before `OpcodeList3`: no lens correction, no reduced size, whatever size the picture is developed
+    /// at. The part the default crop keeps. `None` for any other raw, one with an opcode list on its raw or normalised
+    /// values or a black level that varies over the picture, and one [`Self::validate`] refuses.
+    pub fn linear_view(&self) -> Option<LinearView<'_>> {
+        let varies = !self.black.delta_h.is_empty() || !self.black.delta_v.is_empty() || self.black.repeat_rows > 1 || self.black.repeat_cols > 1;
+        if self.cpp != 3 || self.cfa.is_some() || varies || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() {
+            return None;
+        }
+        self.validate().ok()?;
+        let (a, crop) = (self.active_area, self.develop_crop(self.active_area.width, self.active_area.height));
+        let norms: [SiteNorm; 3] = std::array::from_fn(|s| SiteNorm::new(self.white_at(s), self.black.at(0, 0, s, 3)));
+        Some(LinearView { raw: self, origin: (a.x + crop.x, a.y + crop.y), width: crop.width, height: crop.height, norms })
     }
 
     /// Full "raw → camera RGB" path: normalise, demosaic with `method`, apply `OpcodeList3`, then the default crop.
