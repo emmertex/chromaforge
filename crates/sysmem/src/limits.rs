@@ -86,24 +86,33 @@ fn binding(memory: Option<u64>, cgroup: CgroupMemory) -> Option<(u64, Option<u64
     memory.is_none_or(|total| limit < total).then_some((limit, cgroup.headroom))
 }
 
-/// The pressure-stall file that speaks for this process (Linux).
+/// The pressure-stall file that speaks for this process (Linux), and whether it is the process's own cgroup's.
 #[cfg(target_os = "linux")]
-pub(crate) fn pressure_file() -> Option<PathBuf> {
+pub(crate) fn pressure_file() -> Option<PressureFile> {
     pressure_file_of(binding_cgroup().is_some(), own_dirs())
+}
+
+/// A pressure-stall file, and whose stalls it counts.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PressureFile {
+    pub path: PathBuf,
+    /// The process's own cgroup v2 file (a limit applies), not the system's.
+    pub own_cgroup: bool,
 }
 
 /// Without a memory limit, the system's file. Under one, the system's says nothing about the limit: the process's own
 /// cgroup v2 file, and nothing where the limit is a v1 one (which has no such file).
 #[cfg(any(target_os = "linux", test))]
-fn pressure_file_of(limited: bool, dirs: &[CgroupDir]) -> Option<PathBuf> {
+fn pressure_file_of(limited: bool, dirs: &[CgroupDir]) -> Option<PressureFile> {
     if !limited {
-        return Some(PathBuf::from("/proc/pressure/memory"));
+        return Some(PressureFile { path: PathBuf::from("/proc/pressure/memory"), own_cgroup: false });
     }
     if dirs.iter().any(|d| d.v1) {
         return None;
     }
     // (deepest first: the first is the process's own)
-    Some(dirs.first()?.path.join("memory.pressure"))
+    Some(PressureFile { path: dirs.first()?.path.join("memory.pressure"), own_cgroup: true })
 }
 
 pub fn cgroup_memory() -> CgroupMemory {
@@ -473,11 +482,12 @@ mod tests {
     #[test]
     fn the_stall_file_is_the_systems_without_a_limit_and_the_own_cgroups_under_one() {
         let dir = |path: &str, v1| CgroupDir { path: PathBuf::from(path), v1 };
-        let system = Some(PathBuf::from("/proc/pressure/memory"));
+        let system = Some(PressureFile { path: PathBuf::from("/proc/pressure/memory"), own_cgroup: false });
         assert_eq!(pressure_file_of(false, &[]), system);
         assert_eq!(pressure_file_of(false, &[dir("/c/a", true)]), system);
         let v2 = [dir("/c/a/b", false), dir("/c/a", false)];
-        assert_eq!(pressure_file_of(true, &v2), Some(PathBuf::from("/c/a/b/memory.pressure")));
+        let own = PressureFile { path: PathBuf::from("/c/a/b/memory.pressure"), own_cgroup: true };
+        assert_eq!(pressure_file_of(true, &v2), Some(own));
         assert_eq!(pressure_file_of(true, &[dir("/c/a", true)]), None);
         assert_eq!(pressure_file_of(true, &[dir("/u/a", false), dir("/m/a", true)]), None, "hybrid: the limit is v1's");
         assert_eq!(pressure_file_of(true, &[]), None);
