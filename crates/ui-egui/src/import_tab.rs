@@ -838,7 +838,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
                 if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
                     && let Err(e) = app.run("file.addPhotos", json!({}))
                 {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
             });
             ui.add_space(16.0);
@@ -857,7 +857,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
             .clicked()
             && let Err(e) = app.run("file.addPhotos", json!({}))
         {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
     }
 }
