@@ -73,7 +73,8 @@ pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
-    let prepared = lcc_engine::timelapse::prepare(&mut app.session, params)?;
+    let prepared = lcc_engine::timelapse::prepare(&mut app.session, params)
+        .map_err(|e| e.into_message("this timelapse", lcc_engine::timelapse::TIMELAPSE_SHRINK))?;
     let total = prepared.len();
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));

@@ -259,6 +259,46 @@ struct ImageJob {
     large: bool,
     created: String,
     work: crate::export::PreparedExport,
+    /// What the encoded image is counted for while it waits to be written ([`gallery_need`]).
+    encoded: u64,
+    /// Pixels and longest side of its render.
+    pixels: u64,
+    edge: u64,
+    /// Pixels of the photo it comes from.
+    source: u64,
+}
+
+/// Bytes a pixel of a gallery's JPEG is counted for: every encoded image is held until the last is made, then
+/// written or sent together. An estimate, high for photographs at quality 80 to 95.
+const JPEG_BYTES_PER_PIXEL: u64 = 1;
+
+/// An image `long_edge` long (never larger than its photo, which is `pw` by `ph`): its pixels and longest side.
+fn image_footprint(long_edge: u32, pw: u32, ph: u32) -> (u64, u64) {
+    let longest = pw.max(ph);
+    if pw == 0 || ph == 0 {
+        // (a photo of no known size, or of one side only: counted square)
+        let edge = u64::from(long_edge);
+        return (edge.saturating_mul(edge), edge);
+    }
+    let k = (f64::from(long_edge) / f64::from(longest)).min(1.0);
+    // (a float to integer conversion saturates, and takes NaN to nothing)
+    let (w, h) = ((f64::from(pw) * k).ceil() as u64, (f64::from(ph) * k).ceil() as u64);
+    (w.saturating_mul(h), w.max(h))
+}
+
+/// What a gallery holds at its peak: its pages, every encoded image, and the one render being made.
+fn gallery_need(pages: &[(String, Vec<u8>)], images: &[ImageJob]) -> u64 {
+    let pages = pages.iter().fold(0u64, |sum, (_, b)| sum.saturating_add(b.len() as u64));
+    let encoded = images.iter().fold(0u64, |sum, i| sum.saturating_add(i.encoded));
+    let (pixels, edge) = images.iter().fold((0u64, 0u64), |(p, e), i| (p.max(i.pixels), e.max(i.edge)));
+    let source = images.iter().map(|i| i.source).max().unwrap_or(0);
+    peak(pages, encoded, pixels, edge, source)
+}
+
+/// [`gallery_need`] from its parts: `pages` and `encoded` bytes held, and the render of `pixels` pixels (longest side
+/// `edge`) made beside them from a photo of `source` pixels.
+fn peak(pages: u64, encoded: u64, pixels: u64, edge: u64, source: u64) -> u64 {
+    pages.saturating_add(encoded).saturating_add(crate::creations::render_transient_from(pixels, edge, source, crate::export::OutputDepth::U8))
 }
 
 /// A web export, upload or Immich share set up from the session ([`prepare`]); [`WebJob::run`]
@@ -268,6 +308,8 @@ pub struct WebJob {
     pages: Vec<(String, Vec<u8>)>,
     images: Vec<ImageJob>,
     photos: usize,
+    /// What the job is counted for in the shared memory pool, until it is dropped.
+    _claim: crate::job_memory::Claim,
 }
 
 /// The pages of the site for `ids` and its images, ready to render.
@@ -283,8 +325,19 @@ fn prepare_site(s: &mut Session, g: &GallerySettings, ids: &[PhotoId], c: &str) 
         let created = s.catalog.photo(id).map(|p| p.captured.clone().unwrap_or_else(|| p.imported.clone())).unwrap_or_default();
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
         let created = lcc_catalog::dates::capture_start(&created).into_owned();
+        let (pw, ph) = s.catalog.photo(id).map_or((0, 0), |p| (p.width, p.height));
+        let (pixels, edge) = image_footprint(r.long_edge, pw, ph);
         let created = if created.len() == 19 { format!("{created}.000Z") } else { created };
-        images.push(ImageJob { path: r.path.clone(), large: r.large, created, work });
+        images.push(ImageJob {
+            path: r.path.clone(),
+            large: r.large,
+            created,
+            work,
+            encoded: pixels.saturating_mul(JPEG_BYTES_PER_PIXEL),
+            pixels,
+            edge,
+            source: u64::from(pw).saturating_mul(u64::from(ph)),
+        });
     }
     Ok((pages, images))
 }
@@ -369,7 +422,9 @@ pub fn prepare(s: &mut Session, c: &str, p: &Value) -> Result<WebJob> {
         }
         Target::Sftp { .. } => {}
     }
-    Ok(WebJob { target, pages, images, photos: ids.len() })
+    let claim = crate::job_memory::claim_here(s.job_memory_override, gallery_need(&pages, &images), "web gallery")
+        .map_err(|r| crate::creations::PrepareError::Refusal(r).into_engine("this gallery", "choose fewer photos or a smaller image size"))?;
+    Ok(WebJob { target, pages, images, photos: ids.len(), _claim: claim })
 }
 
 /// The device id Immich records for photos the app shares.
@@ -385,7 +440,7 @@ impl WebJob {
     /// cancels. The result is the command's.
     pub fn run(self, progress: &mut dyn FnMut(usize, usize) -> bool) -> std::result::Result<Value, String> {
         let total = self.steps();
-        let WebJob { target, pages, images, photos } = self;
+        let WebJob { target, pages, images, photos, _claim } = self;
         // a server that can't take the upload says so now, not after every image has been rendered
         if let Target::Sftp { server, auth } = &target {
             sftp::check(server, auth.clone())?;
@@ -608,6 +663,49 @@ mod tests {
         s.remote.connections_path = Some(dir.join("connections.json"));
         s.set_secret_store(Arc::new(MemorySecrets::default()));
         (dir, s)
+    }
+
+    /// An image is as large as its photo or the long edge asks, whichever is less: the sides at, one below and one
+    /// above the photo's own.
+    #[test]
+    fn an_image_is_never_counted_larger_than_its_photo() {
+        use super::image_footprint;
+        assert_eq!(image_footprint(1600, 4000, 3000), (1600 * 1200, 1600), "scaled down, the aspect kept");
+        assert_eq!(image_footprint(1600, 3000, 4000), (1200 * 1600, 1600), "a portrait the same");
+        assert_eq!(image_footprint(1600, 1600, 1000), (1600 * 1000, 1600), "at the photo's own size");
+        assert_eq!(image_footprint(1599, 1600, 1000), (1599 * 1000, 1599), "one below it (the short side rounds up)");
+        assert_eq!(image_footprint(1601, 1600, 1000), (1600 * 1000, 1600), "one above it: not enlarged");
+        assert_eq!(image_footprint(1600, 0, 0), (1600 * 1600, 1600), "a photo of no known size is counted square");
+        assert_eq!(image_footprint(1600, 1000, 0), (1600 * 1600, 1600), "a photo with one side missing is no better known");
+        assert_eq!(image_footprint(0, 4000, 3000), (0, 0), "an image of no size holds nothing");
+    }
+
+    #[test]
+    fn a_gallery_is_counted_for_its_pages_its_images_and_one_render() {
+        use super::peak;
+        let render = crate::creations::render_transient_px(1_000_000, 1000, crate::export::OutputDepth::U8);
+        assert_eq!(peak(0, 0, 1_000_000, 1000, 0), render);
+        assert_eq!(peak(10, 20, 1_000_000, 1000, 0), render + 30);
+        assert!(peak(0, 0, 1_000_000, 1000, 45_000_000) > render, "the decode of a large source is counted");
+        assert_eq!(peak(u64::MAX, u64::MAX, 1_000_000, 1000, 0), u64::MAX, "saturates");
+    }
+
+    /// A gallery the computer cannot hold is refused as a resource limit, before anything is made or written.
+    #[test]
+    fn a_gallery_too_large_for_memory_is_refused_and_writes_nothing() {
+        let (dir, mut s) = session("memory");
+        let ids: Vec<u64> = s.visible().iter().take(2).map(|i| i.0).collect();
+        let out = dir.join("site");
+        s.job_memory_override = Some(1);
+        let r = s.execute("web.export", &json!({"dir": out.to_string_lossy(), "ids": ids, "settings": {"output": {"largeSize": 400}}}));
+        match r {
+            Err(crate::EngineError::ResourceLimit { refusal, msg }) => {
+                assert!(refusal.needed > 1 && refusal.granted == 1, "{refusal:?}");
+                assert!(msg.contains("this gallery") && msg.contains("smaller image size"), "{msg}");
+            }
+            other => panic!("not a resource limit: {other:?}"),
+        }
+        assert!(!out.exists(), "nothing is written");
     }
 
     #[test]

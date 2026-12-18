@@ -323,6 +323,12 @@ pub fn needed_mb(bytes: u64) -> u64 {
     bytes.div_ceil(1 << 20)
 }
 
+/// [`JobBudget::claim`] against this app on this computer: for a job outside the print family that is counted for its
+/// own `need` only (a slideshow, a movie, a gallery). `session_override` is the session's figure, if the person set one.
+pub fn claim_here(session_override: Option<u64>, need: u64, owner: &'static str) -> Result<Claim, Refusal> {
+    JobBudget::here(session_override, None).claim(need, owner)
+}
+
 /// What a refusal says to someone reading it: how much `what` needs, what it can have and why, and what to do
 /// (`shrink` is the job's own way to need less). A program reads the [`Refusal`] instead.
 pub fn refusal_message(what: &str, shrink: &str, refusal: &Refusal) -> String {
@@ -351,7 +357,7 @@ pub fn refusal_message(what: &str, shrink: &str, refusal: &Refusal) -> String {
         close.push_str("close other apps, ");
     }
     format!(
-        "{what} needs about {} MB of renders (this computer can give it {} MB{why}): {shrink}, {close}or set {}=<GiB> (or run \
+        "{what} needs about {} MB of memory (this computer can give it {} MB{why}): {shrink}, {close}or set {}=<GiB> (or run \
          app.jobMemoryOverride) to allow more",
         needed_mb(refusal.needed),
         mb(refusal.granted),
@@ -384,6 +390,11 @@ pub struct JobBudget {
 }
 
 impl JobBudget {
+    /// A claim of `need` bytes on behalf of `owner`, held until it is dropped; refused when the grant is smaller.
+    pub fn claim(&self, need: u64, owner: &'static str) -> Result<Claim, Refusal> {
+        self.ledger.try_claim(JobClass::Render, need, owner, &self.machine, self.override_bytes)
+    }
+
     /// This app on this computer, now; `also` names a job's own older environment variable.
     pub fn here(session_override: Option<u64>, also: Option<&str>) -> Self {
         Self { ledger: MemoryLedger::global().clone(), machine: MachineMemory::here(), override_bytes: render_override(session_override, also) }
