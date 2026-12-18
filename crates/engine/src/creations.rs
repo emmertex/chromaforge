@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::cmd::{CommandSpec, always, bad, cmd};
 use crate::export::{ExportFormat, ExportOptions, encode_image};
 use crate::job_memory::{Claim, JobBudget, JobClass};
-use crate::media::RenderJob;
+use crate::media::{RenderJob, SourceLevel};
 use crate::pressure_watch::{Gate, Halt, Watch, checkpoint};
 use crate::refusal::{Advice, Refusal};
 use crate::{EngineError, Result, Session};
@@ -278,18 +278,28 @@ const SPILL_AT_ONCE: u64 = 6;
 /// the render's own size. Measured 2026-12-18 (lab repo `tools/x4-need`, CPU path, a demo library): jobs of 8-bit
 /// renders at 12,000 px peaked at 20 to 23 bytes a pixel for each render at once and, with four photos made one at a
 /// time, at 34 (7.4 GB against 7.2 claimed at 32); at 6,000 px 30; a 16-bit job, whose held figure already includes the
-/// render's own buffer, at 14 for one render. Rounded up. Not measured: a render from a full-size raw (the source's own
-/// decode comes on top).
+/// render's own buffer, at 14 for one render. Rounded up.
 const RENDER_TRANSIENT_8: u64 = 36;
 const RENDER_TRANSIENT_16: u64 = 16;
 
+/// Bytes a pixel of the source that a render decodes whole (a render larger than a preview, [`SourceLevel::Preview`]):
+/// from the Nikon Z 9 raws of the same measurement (45.7 MP, 8-bit job, one render: 2.3 GB beyond the demo-photo
+/// figure, four at once at 6,000 px: 1.8 GB each), 40 to 51; rounded up.
+const SOURCE_BYTES: u64 = 56;
+
+/// The source size, in pixels, a render is counted as decoding: as many as it has itself, at most this (the catalog's
+/// own sizes aren't known where a job is first checked). A source larger than this is counted short.
+const SOURCE_MAX_PIXELS: u64 = 64_000_000;
+
 /// What one render in flight holds besides what the job keeps ([`RENDER_TRANSIENT_8`]), at the largest side `doc`
-/// places at `dpi`. A job is claimed for one of these at least, and for as many more as its grant has room for, which
-/// is how many renders it makes at once.
+/// places at `dpi`, and the decode of the source it comes from where that is more than a preview. A job is claimed for
+/// one of these at least, and for as many more as its grant has room for, which is how many renders it makes at once.
 pub fn render_transient(doc: &Document, dpi: f32, depth: OutputDepth) -> u64 {
     let largest = photo_sides(doc, dpi).values().copied().max().unwrap_or(0) as u64;
     let per_pixel = if depth == OutputDepth::U16 { RENDER_TRANSIENT_16 } else { RENDER_TRANSIENT_8 };
-    largest.saturating_mul(largest).saturating_mul(per_pixel)
+    let pixels = largest.saturating_mul(largest);
+    let source = if largest > SourceLevel::Preview.max_edge() as u64 { pixels.min(SOURCE_MAX_PIXELS).saturating_mul(SOURCE_BYTES) } else { 0 };
+    pixels.saturating_mul(per_pixel).saturating_add(source)
 }
 
 /// Renders made at once.
@@ -1722,6 +1732,33 @@ mod tests {
         settings.page.margins = lcc_layout::Insets::all(0.0);
         let ids: Vec<String> = (0..pages).map(|i| i.to_string()).collect();
         settings.build(&ids).unwrap()
+    }
+
+    /// A one-photo print whose photo is rendered `side` pixels on its long side at 72 dpi (a point is a pixel).
+    fn sided(side: f32) -> Document {
+        let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: side, h: side }));
+        let mut cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(0.0, 0.0, side, side));
+        if let Some(p) = cell.as_photo_mut() {
+            p.photo = Some("1".into());
+        }
+        doc.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
+        doc
+    }
+
+    /// A render larger than a preview decodes its source whole, counted as that many pixels up to a cap.
+    #[test]
+    fn a_render_beyond_a_preview_counts_the_decode_of_its_source() {
+        let transient = |side: f32, depth| render_transient(&sided(side), 72.0, depth);
+        let px = |side: u64| side * side;
+        // at a preview (2,560 px) and one pixel past it
+        assert_eq!(transient(2560.0, OutputDepth::U8), px(2560) * 36, "decoded at preview size: nothing more");
+        assert_eq!(transient(2561.0, OutputDepth::U8), px(2561) * (36 + 56));
+        assert_eq!(transient(2561.0, OutputDepth::U16), px(2561) * (16 + 56), "the same source either way");
+        // the cap: 8,000 px is 64 million pixels, one more is counted as 64 million
+        assert_eq!(transient(8000.0, OutputDepth::U8), px(8000) * 36 + 64_000_000 * 56);
+        assert_eq!(transient(8001.0, OutputDepth::U8), px(8001) * 36 + 64_000_000 * 56, "capped");
+        assert_eq!(transient(12000.0, OutputDepth::U8), px(12000) * 36 + 64_000_000 * 56);
+        assert_eq!(render_transient(&sided(1.0), f32::NAN, OutputDepth::U8), px(16) * 36, "a NaN resolution is the smallest render, not a panic");
     }
 
     #[test]
