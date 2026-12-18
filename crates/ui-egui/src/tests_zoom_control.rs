@@ -224,6 +224,13 @@ fn the_choices_survive_a_restart_and_an_old_1100_percent_loads_as_a_level() {
     let mut ui = UiState { zoom_fill: true, ..UiState::default() };
     ui.choose_zoom_level("8:1");
     ui.settings.zoom_ratio_labels = true;
+    let saved = serde_json::to_value(&ui).unwrap();
+    // the version before this one read `clickZoom` as a whole number and set the whole file aside otherwise
+    assert!(saved["clickZoom"].is_u64(), "clickZoom stays a whole number: {}", saved["clickZoom"]);
+    assert_eq!(saved["clickZoom"], 800);
+    ui.choose_zoom_level("2:3");
+    assert!(serde_json::to_value(&ui).unwrap()["clickZoom"].is_u64(), "also for a level that is not whole");
+    ui.choose_zoom_level("8:1");
     let back = serde_json::from_str::<UiState>(&serde_json::to_string(&ui).unwrap()).unwrap().sanitized();
     assert!(back.zoom_fill, "the Fit/Fill choice is saved, unlike Lightroom, which loses it");
     assert_eq!(back.click_zoom, 800.0);
@@ -233,10 +240,20 @@ fn the_choices_survive_a_restart_and_an_old_1100_percent_loads_as_a_level() {
     let old = serde_json::from_value::<UiState>(json!({"clickZoom": 1100, "zoom": {"percent": 1100.0}})).unwrap().sanitized();
     assert!(crate::state::ZOOM_LEVELS.iter().any(|l| l.1 == old.click_zoom), "{}", old.click_zoom);
     assert_eq!(old.zoom, Zoom::Percent(1100.0));
+    let older = serde_json::from_value::<UiState>(json!({"clickZoom": 300})).unwrap().sanitized();
+    assert_eq!(older.click_zoom, 300.0, "a click ratio saved by the version before is kept");
     // hostile values never leave the control without a level
-    let junk = serde_json::from_value::<UiState>(json!({"zoomList": "5:1", "clickZoom": -3.0})).unwrap().sanitized();
+    let junk = serde_json::from_value::<UiState>(json!({"zoomList": "5:1", "clickPercent": -3.0})).unwrap().sanitized();
     assert_eq!(junk.zoom_list, crate::state::DEFAULT_LIST_LEVEL);
     assert!(crate::state::ZOOM_LEVELS.iter().any(|l| l.1 == junk.click_zoom));
+}
+
+#[test]
+fn a_script_setting_the_click_percent_gets_a_level_and_the_whole_number_copy() {
+    let (mut h, _) = library_grid();
+    assert_eq!(h.request("ui.set", json!({"clickPercent": 123.0}), T)["ok"], true);
+    assert!(crate::state::ZOOM_LEVELS.iter().any(|l| l.1 == h.app.ui.click_zoom), "{}", h.app.ui.click_zoom);
+    assert_eq!(h.app.ui.click_zoom_whole, h.app.ui.click_zoom.round() as u32, "the copy an older version reads follows it");
 }
 
 #[test]

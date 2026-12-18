@@ -1572,6 +1572,11 @@ pub const MAX_TOASTS: usize = 3;
 /// The Masking panel's folding sections, top to bottom (`section:mask:<key>`).
 pub const MASK_SECTIONS: [&str; 5] = ["light", "color", "grading", "effects", "detail"];
 
+/// `UiState::click_zoom` when the file has no `clickPercent`: unsaved (see `UiState::sanitized`).
+fn unsaved_percent() -> f32 {
+    0.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -1689,8 +1694,15 @@ pub struct UiState {
     pub pan: (f32, f32),
     /// The zoom control's percentage component (percent; 100 = 1:1): what a click on the image (and
     /// Z / Space) zooms to from Fit or Fill. Either 100, the control's own button, or the level the
-    /// list remembers ([`UiState::zoom_list`]); one of [`ZOOM_LEVELS`].
+    /// list remembers ([`UiState::zoom_list`]); one of [`ZOOM_LEVELS`]. Saved as `clickPercent`; 0 there
+    /// means "not saved" (a file from before it), and [`UiState::sanitized`] then reads `clickZoom`.
+    #[serde(rename = "clickPercent", default = "unsaved_percent")]
     pub click_zoom: f32,
+    /// The same choice as the whole percent an older version saved as `clickZoom` (a `u32`): kept so a
+    /// settings file this version writes still loads in that version, which refuses a fractional number
+    /// there and sets the whole file aside.
+    #[serde(rename = "clickZoom")]
+    pub click_zoom_whole: u32,
     /// The level the control's list remembers, a name from [`ZOOM_LEVELS`]; choosing 100 % does not change it.
     pub zoom_list: String,
     /// The control's Fit/Fill component: Fill when set, Fit otherwise (what a click zooms back to).
@@ -3340,6 +3352,7 @@ impl Default for UiState {
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
             click_zoom: 100.0,
+            click_zoom_whole: 100,
             zoom_list: DEFAULT_LIST_LEVEL.to_string(),
             zoom_fill: false,
             zoom_anim: false,
@@ -3942,6 +3955,7 @@ impl UiState {
                 self.zoom_list = name.to_string();
             }
         }
+        self.click_zoom_whole = self.click_zoom.round().max(1.0) as u32;
         Some(z)
     }
 
@@ -3967,7 +3981,6 @@ impl UiState {
         }
         // the zoom control's choices: a level of the list, as Lightroom's; a click ratio saved by an older
         // version (1100 %, or any other) becomes the nearest level
-        self.click_zoom = nearest_level(self.click_zoom).1;
         if !ZOOM_LEVELS.iter().any(|l| l.0 == self.zoom_list) {
             self.zoom_list = DEFAULT_LIST_LEVEL.to_string();
         }
@@ -4032,6 +4045,13 @@ impl UiState {
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
     /// settings file ([`Self::sanitized`]) and `ui.set`, which merges values from a script.
     pub fn clamp_ranges(&mut self) {
+        // the zoom control's percentage choice is a level (a script's or an older file's value snaps to one),
+        // and its whole-number copy for the older version follows it
+        if self.click_zoom <= 0.0 {
+            self.click_zoom = self.click_zoom_whole as f32;
+        }
+        self.click_zoom = nearest_level(self.click_zoom).1;
+        self.click_zoom_whole = self.click_zoom.round().max(1.0) as u32;
         self.thumb_size = clamp_thumb_size(self.thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
