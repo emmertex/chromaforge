@@ -1946,6 +1946,8 @@ mod tests_glow;
 #[cfg(test)]
 mod tests_hdr;
 #[cfg(test)]
+mod tests_linear_noise;
+#[cfg(test)]
 mod tests_local_curve;
 #[cfg(test)]
 mod tests_mask_cap;

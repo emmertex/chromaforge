@@ -34,6 +34,9 @@ use lcc_raster::resample::{Filter, weights};
 use crate::local::NrcNoise;
 use crate::nrc_joint::{JointNoise, NOISE_FLOOR};
 
+mod linear;
+pub use linear::{LinearNoise, LinearSamples, Structure};
+
 /// The version of the sensor noise measurement a decode makes (`lcc_denoise_core::builtin::estimate_noise_by` on the
 /// repaired mosaic): stored with each measurement in the catalog, which measures a file again when its stored
 /// version is older. Raise it whenever the measurement or the decode before it changes what it reads.
@@ -309,11 +312,16 @@ impl AxisKernel {
 
     /// Bilinear samples at the phases `ts`, each a share of the outputs.
     fn phases(ts: &[f64]) -> AxisKernel {
+        AxisKernel::phases_of(ts, |t| vec![1.0 - t, t])
+    }
+
+    /// Samples at the phases `ts`, each a share of the outputs, taking the weights of the taps at a phase from `taps`.
+    fn phases_of(ts: &[f64], taps: impl Fn(f64) -> Vec<f64>) -> AxisKernel {
         let r = LAGS as isize;
         let mut k = vec![[0.0f64; SPAN]; SPAN];
         let share = 1.0 / ts.len().max(1) as f64;
         for &t in ts {
-            let w = [1.0 - t, t];
+            let w = taps(t);
             for d_out in -r..=r {
                 let Some(row) = k.get_mut((d_out + r) as usize) else { continue };
                 for (i, a) in w.iter().enumerate() {
@@ -512,8 +520,14 @@ pub fn joint_noise(noise: SensorNoise, chain: &Chain<'_>) -> Option<JointNoise> 
         Develop::Demosaic(method) => (*demosaic_transfer(method, chain.multipliers)?).clone(),
         Develop::Binned(k) => binned_transfer(k, chain.multipliers)?,
     };
+    carried(transfer, (f64::from(noise.a), f64::from(noise.b)), chain.multipliers, chain.matrix, chain.resample)
+}
+
+/// The noise model of a picture whose development passes unit noise on as `transfer`, with the sensor's noise `a · x + b`,
+/// through the colour model (`multipliers`, then `matrix`) and the resamplings ([`Chain`]).
+fn carried(transfer: Transfer, (a, b): (f64, f64), multipliers: [f32; 3], matrix: [[f32; 3]; 3], resample: &[Resample]) -> Option<JointNoise> {
     let (mut shot, mut read) = (transfer.shot, transfer.read);
-    for step in chain.resample {
+    for step in resample {
         let (kx, ky) = match *step {
             Resample::Resize { from, to, filter } => (AxisKernel::resize(from.0, to.0, filter)?, AxisKernel::resize(from.1, to.1, filter)?),
             Resample::Shift { x, y } => (AxisKernel::shift(x), AxisKernel::shift(y)),
@@ -527,8 +541,8 @@ pub fn joint_noise(noise: SensorNoise, chain: &Chain<'_>) -> Option<JointNoise> 
         shot = shot.through(&kx, &ky);
         read = read.through(&kx, &ky);
     }
-    let m = chain.matrix.map(|row| row.map(f64::from));
-    let wb = chain.multipliers.map(f64::from);
+    let m = matrix.map(|row| row.map(f64::from));
+    let wb = multipliers.map(f64::from);
     if !m.iter().flatten().all(|v| v.is_finite()) {
         return None;
     }
@@ -550,7 +564,6 @@ pub fn joint_noise(noise: SensorNoise, chain: &Chain<'_>) -> Option<JointNoise> 
         })
     };
     // a grey of luminance Y has white-balanced value Y / white: its shot noise is a · (Y / white) per unit of `shot`
-    let (a, b) = (f64::from(noise.a), f64::from(noise.b));
     let alpha = through(shot.own()).map(|v| a * v / white);
     let beta = through(read.own()).map(|v| b * v);
     if !alpha.iter().chain(beta.iter()).all(|v| v.is_finite() && *v >= 0.0) {
