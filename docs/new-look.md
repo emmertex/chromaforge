@@ -108,3 +108,9 @@ colour must differ.
 - **Activity**: a head ("Activity" and Stop All), and a Cancel key in place of the cross on each row; Pause and Settings keys stay where they were.
 - **Notices** with one button show it as the default (blue) key; keys of one height.
 
+## Library grid (package nui-grid)
+
+- **Cells** (`panels/grid_look.rs`): the grey cell of the kit with the picture on it, the file name and type in a header, and the rating, flag, edit and label marks in a foot. Classic keeps its cell (`cell_classic`); the new look picks its cell when the Compact layout is on.
+- **Compare and Survey** captions take the kit's text and marks; unnamed faces take the kit's face frame.
+- Left for later: the filter bar rows and the People and person-page cards.
+
