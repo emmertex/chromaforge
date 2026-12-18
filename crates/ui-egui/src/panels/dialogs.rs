@@ -2549,7 +2549,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 if !ok.is_empty() {
                     buttons_w += ok_button.desired_size(ui).x;
                 }
-                ui.add_space((ui.available_width() - buttons_w).max(0.0));
+                // (the keys are each a gap apart, and so is the first from the room before it: a row a gap too wide
+                // makes the Export window, which can be widened, grow a gap with every frame)
+                let room_gap = if export && !ok.is_empty() { gap } else { 0.0 };
+                ui.add_space((ui.available_width() - buttons_w - room_gap).max(0.0));
                 if !informational && cancel_button.show(ui).clicked() {
                     close = true;
                 }
