@@ -157,6 +157,9 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
                 n = from_backup,
                 m = count("replace") + aside
             ));
+            if plan.field("cachesNotRestored").field("backupIncomplete").as_bool() == Some(true) {
+                ui.label(dim("This backup does not hold all of the caches."));
+            }
             if plan.field("verified").as_bool() == Some(false) {
                 ui.label(dim("This backup has no checksums, so it is restored as it is."));
             }
@@ -283,6 +286,9 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, event: RestoreEvent) {
                 crate::i18n::tr("Catalog restored. Undo it in Catalog Settings.").to_string()
             };
             app.toast(ctx, text);
+            if done.caches_not_restored.no_room || done.caches_not_restored.skipped > 0 {
+                app.toast_error(ctx, crate::i18n::tr("Some caches were not restored from the backup.").to_string());
+            }
         }
         RestoreEvent::Cancelled => app.toast(ctx, crate::i18n::tr("Restore stopped").to_string()),
         RestoreEvent::Failed(why) => {

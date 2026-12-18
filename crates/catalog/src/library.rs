@@ -25,7 +25,8 @@ use crate::store::FsStore;
 use crate::{Catalog, CatalogError, Journal, LoadReport, Result, Store};
 
 pub use crate::library_files::{BACKUPS_DIR, Class, LIBRARY_FILES, LibraryEntry, SETTINGS_FILE, library_entry};
-use crate::library_files::{files_to_keep, marked_files, name_matches, stamped_files};
+use crate::library_files::{entry_for, files_to_keep, marked_files, name_matches, stamped_files};
+use crate::manifest::CachesLeftOut;
 use crate::manifest::{Point, Reason};
 use crate::upgrade_backup::CopyControl;
 /// What a pre-upgrade copy's folder name starts with (`before-v<N> <stamp>`): the one spelling naming, pruning and the
@@ -1048,7 +1049,7 @@ impl Journal {
         for (name, absent) in marked_files() {
             mix_file(&mut h, &dir.join(name), MAX_MARKED_FILE, absent);
         }
-        for name in stamped_files() {
+        for name in expand_names(&dir, stamped_files()).map_err(ioe)? {
             mix_stamp(&mut h, &dir.join(name));
         }
         Ok(format!("{}:{:016x}", self.seq(), h.0))
@@ -1129,6 +1130,7 @@ impl Journal {
             catalog_format,
             mark,
             keep,
+            left_out: Default::default(),
         })
     }
 
@@ -1250,6 +1252,8 @@ pub struct BackupJob {
     catalog_format: u32,
     mark: Option<String>,
     keep: usize,
+    /// What [`BackupJob::run`] left out of the caches.
+    left_out: std::sync::OnceLock<CachesLeftOut>,
 }
 
 impl BackupJob {
@@ -1261,6 +1265,11 @@ impl BackupJob {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => log::warn!("catalog: can't remove the unused backup folder {}: {e}", self.staging.display()),
         }
+    }
+
+    /// What the backup left out of the caches; `None` when it holds them all (or has not run).
+    pub fn caches_left_out(&self) -> Option<CachesLeftOut> {
+        self.left_out.get().copied()
     }
 
     /// The folder the backup is built in and, once it is whole, takes its name from.
@@ -1306,6 +1315,9 @@ impl BackupJob {
                 )
                 .map_err(|e| if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(ioe(e)) })?;
                 manifest.caches_left_out = (left_out != Default::default()).then_some(left_out);
+                if let Some(left) = manifest.caches_left_out {
+                    let _ = self.left_out.set(left);
+                }
                 crate::manifest::write(&self.staging, &manifest).map_err(|e| BackupStop::Failed(ioe(e)))?;
                 #[cfg(test)]
                 before_publish(&self.staging);
@@ -1419,10 +1431,31 @@ fn prune_backups_scanning(root: &Path, keep: usize, id: &str, own_root: bool, sc
     // oldest first: by time, then by the `-<n>` of backups made in one second (`-10` after `-9`)
     dirs.sort_by_cached_key(|p| p.file_name().and_then(|n| n.to_str()).and_then(stamp_order).map(|(t, n)| (t.to_string(), n)));
     let excess = dirs.len().saturating_sub(keep);
-    for d in dirs.into_iter().take(excess) {
+    let mut doomed: Vec<PathBuf> = dirs.drain(..excess).collect();
+    spare_the_last_with_caches(&mut doomed, &mut dirs);
+    for d in doomed {
         if let Err(e) = std::fs::remove_dir_all(&d) {
             log::warn!("catalog: can't remove old backup {}: {e}", d.display());
         }
+    }
+}
+
+/// Where the newest of the backups kept (`kept`, oldest first) left caches out and none of them holds any, the newest
+/// of those to be deleted that does hold them stays instead of the oldest kept one that lacks them. The newest backup
+/// itself always stays.
+fn spare_the_last_with_caches(doomed: &mut [PathBuf], kept: &mut [PathBuf]) {
+    let manifest = |d: &Path| crate::manifest::read(d).ok().flatten();
+    let lacks = |d: &Path| manifest(d).is_some_and(|m| m.caches_left_out.is_some());
+    let holds =
+        |d: &Path| manifest(d).is_some_and(|m| m.caches_left_out.is_none() && m.files.iter().any(|f| entry_for(&f.name).is_some_and(|e| e.remade)));
+    let Some((newest, older)) = kept.split_last_mut() else { return };
+    if !lacks(newest) || older.iter().any(|d| holds(d)) {
+        return;
+    }
+    if let Some(spared) = doomed.iter_mut().rev().find(|d| holds(d))
+        && let Some(given_up) = older.iter_mut().find(|d| lacks(d))
+    {
+        std::mem::swap(spared, given_up);
     }
 }
 
@@ -1504,10 +1537,68 @@ mod tests {
         assert_state_files_in(&report.upgrade_backup.expect("an older store is kept before it is upgraded"));
     }
 
+    /// A library that was only indexed since its last backup is one the user would be sorry to lose the index of.
+    #[test]
+    fn a_library_that_was_only_indexed_is_marked_as_changed() {
+        let (_s, dir, j, _c) = library("k3-mark-index");
+        let before = j.backup_mark().unwrap();
+        std::fs::write(dir.join("ml-embeddings-clip.bin"), b"one record").unwrap();
+        let indexed = j.backup_mark().unwrap();
+        assert_ne!(indexed, before, "the index is new");
+        std::fs::write(dir.join("ml-embeddings-clip.bin"), b"two records..").unwrap();
+        assert_ne!(j.backup_mark().unwrap(), indexed, "and changes");
+        std::fs::write(dir.join("ml-embeddings-other.bin"), b"a second model's").unwrap();
+        assert_ne!(j.backup_mark().unwrap(), indexed, "one file per model");
+    }
+
+    /// The backup says what it left out of the caches, in its manifest and to whoever asked for it.
+    #[test]
+    fn a_backup_made_without_room_for_its_caches_says_so() {
+        let (s, dir, mut j, c) = library("k3-left-out");
+        std::fs::create_dir_all(dir.join("denoise")).unwrap();
+        std::fs::write(dir.join("denoise/k.lcdn"), b"a denoised picture").unwrap();
+        let root = s.path().join("backups");
+        crate::upgrade_backup::FREE_SPACE.with(|f| f.set(Some(Some(0))));
+        let job = j.backup_prepare(&c, &root, 0, Reason::Manual).unwrap();
+        job.run(&CopyControl::NONE).map_err(|_| "the backup").unwrap();
+        crate::upgrade_backup::FREE_SPACE.with(|f| f.set(None));
+        let said = Some(CachesLeftOut { no_room: true, failed: 0 });
+        assert_eq!(job.caches_left_out(), said);
+        let made = job.finish().unwrap();
+        assert_eq!(crate::manifest::read(&made).unwrap().unwrap().caches_left_out, said);
+        assert!(!made.join("denoise").exists() && made.join(DB_FILE).is_file(), "the catalog is there, the cache is not");
+        // and one made with room says nothing
+        let whole = j.backup(&c, &root, 0).unwrap();
+        assert_eq!(crate::manifest::read(&whole).unwrap().unwrap().caches_left_out, None);
+    }
+
+    /// Backups made without their caches never push out the last one that holds them.
+    #[test]
+    fn pruning_spares_the_newest_backup_that_holds_the_caches_when_the_newer_ones_do_not() {
+        for (keep, expected_kept) in [(2usize, vec![0usize, 2]), (1, vec![2]), (3, vec![0, 1, 2])] {
+            let (s, dir, mut j, c) = library(&format!("k3-spare-{keep}"));
+            std::fs::create_dir_all(dir.join("denoise")).unwrap();
+            std::fs::write(dir.join("denoise/k.lcdn"), b"a denoised picture").unwrap();
+            let root = s.path().join("backups");
+            let made: Vec<PathBuf> = (0..3).map(|_| j.backup(&c, &root, 0).unwrap()).collect();
+            for later in &made[1..] {
+                let mut m = crate::manifest::read(later).unwrap().unwrap();
+                assert!(m.caches_left_out.is_none() && m.files.iter().any(|f| f.name == "denoise"), "made with its caches");
+                m.caches_left_out = Some(CachesLeftOut { no_room: true, failed: 0 });
+                crate::manifest::write(later, &m).unwrap();
+            }
+            let id = CatalogSettings::load(&dir).library_id.unwrap();
+            prune_backups(&root, keep, &id, false);
+            let kept: Vec<usize> = (0..3).filter(|i| made[*i].exists()).collect();
+            assert_eq!(kept, expected_kept, "keep {keep}");
+        }
+    }
+
     #[test]
     fn the_marked_files_are_among_the_files_kept() {
+        let backed_up: Vec<&str> = crate::library_files::backup_files(&Default::default()).map(|f| f.name).collect();
         for f in marked_files().map(|(f, _)| f).chain(stamped_files()) {
-            assert!(state_files().any(|k| k == f), "{f} marks a change but is not kept");
+            assert!(state_files().any(|k| k == f) || backed_up.contains(&f), "{f} marks a change but is not kept");
         }
     }
 

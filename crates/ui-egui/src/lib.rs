@@ -1048,13 +1048,19 @@ pub enum QuitPrompt {
     Backup(String),
     /// The backup the quit prompt started could not be made (the text says why): Try Again, Quit Anyway, or Cancel.
     BackupFailed(String),
+    /// The backup was made without some of its caches (the text says which): Quit Anyway, or Cancel.
+    BackupIncomplete(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::Backup(text) | QuitPrompt::BackupFailed(text) => text,
+            QuitPrompt::Unsaved(text)
+            | QuitPrompt::Tasks(text)
+            | QuitPrompt::Backup(text)
+            | QuitPrompt::BackupFailed(text)
+            | QuitPrompt::BackupIncomplete(text) => text,
         }
     }
 }
@@ -2069,9 +2075,8 @@ impl LccApp {
                 if let Ok(v) = &r
                     && id == "catalog.backup"
                 {
-                    let left = &v["cachesLeftOut"];
-                    let no_room = left["noRoom"].as_bool() == Some(true);
-                    for message in backup_ui::left_out_messages(no_room, left["failed"].as_u64().unwrap_or(0)) {
+                    let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default() {
                         self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }

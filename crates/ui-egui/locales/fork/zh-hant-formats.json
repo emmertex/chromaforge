@@ -42,7 +42,6 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "輔助篩選：精選 {select}、待審 {review}、捨棄 {reject}",
   "Built-in presets restored ({n} changes undone)": "已還原內建預設（復原了 {n} 項變更）",
   "Burst stacks updated: {n}": "已更新連拍堆疊：{n}",
-  "Cached files left out of the backup because they could not be copied: {n}": "因無法複製而未備份的快取檔案：{n}",
   "Camera Profiles · {model}": "相機描述檔 · {model}",
   "Camera profile “{name}” created": "已建立相機描述檔「{name}」",
   "Camera profile “{name}” replaced": "已取代相機描述檔「{name}」",

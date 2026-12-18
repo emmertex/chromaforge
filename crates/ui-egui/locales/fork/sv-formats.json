@@ -47,7 +47,6 @@
   "Auto ({})": "Automatiska ({})",
   "Built-in presets restored ({n} changes undone)": "Inbyggda förinställningar återställda ({n} ändringar ångrade)",
   "Burst stacks updated: {n}": "Seriestaplar uppdaterade: {n}",
-  "Cached files left out of the backup because they could not be copied: {n}": "Cachefiler som saknas i säkerhetskopian eftersom de inte kunde kopieras: {n}",
   "Camera Profiles · {model}": "Kameraprofiler · {model}",
   "Camera profile “{name}” created": "Kameraprofilen ”{name}” skapad",
   "Camera profile “{name}” replaced": "Kameraprofilen ”{name}” ersatt",

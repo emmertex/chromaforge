@@ -403,3 +403,38 @@ fn face_embeddings_take_from_the_backups_the_faces_the_librarys_lacks() {
     let (r, _) = go(d.path(), name, Some(&bk.join(name)), Some(100), &facts, scratch.path());
     assert_eq!(r.unwrap(), CacheResult::Unchanged);
 }
+
+/// A half-written last record is dropped from either file and counted for the library's; a face that the backup holds twice
+/// keeps both records in order, so that the last wins as it does when the app loads it.
+#[test]
+fn face_embeddings_with_a_half_written_last_record_or_a_face_twice_are_merged_as_loaded() {
+    let (d, scratch, bk) = (dir("faces-torn"), dir("faces-torn-out"), dir("faces-torn-bk"));
+    let name = "face-embeddings-m.bin";
+    let facts = Facts::from_photos([
+        (1, Fact { fingerprint: 11, has_face_region: true, faces: vec![arr(&rect(0.1)), arr(&rect(0.5))] }),
+        (2, Fact { fingerprint: 22, has_face_region: true, faces: vec![arr(&rect(0.1))] }),
+    ]);
+    faces_file(&d.join(name), "model@x", &[(1, rect(0.1), 1.0)]);
+    let mut torn = std::fs::read(d.join(name)).unwrap();
+    torn.extend_from_slice(&[7u8; 20]);
+    std::fs::write(d.join(name), &torn).unwrap();
+    // (the index never writes a face twice; a file that two saves appended to can hold it: the same record, once more, with
+    // another embedding)
+    faces_file(&bk.join(name), "model@x", &[(2, rect(0.1), 3.0)]);
+    faces_file(&bk.join("again.bin"), "model@x", &[(2, rect(0.1), 4.0)]);
+    let record = 40 + 4 * 4;
+    let again = std::fs::read(bk.join("again.bin")).unwrap();
+    let mut theirs = std::fs::read(bk.join(name)).unwrap();
+    theirs.extend_from_slice(&again[again.len() - record..]);
+    theirs.extend_from_slice(&[9u8; 11]);
+    std::fs::write(bk.join(name), &theirs).unwrap();
+    let (r, run) = go(d.path(), name, Some(&bk.join(name)), Some(100), &facts, scratch.path());
+    assert_eq!(
+        r.unwrap(),
+        CacheResult::Rewritten { kept: 1, dropped: 1, from_backup: 2, rescan: None },
+        "the library's torn record is the one dropped"
+    );
+    let merged = loaded(&run.out);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged.get(2, &rect(0.1)).map(|e| e[0]), Some(4.0), "the last of the backup's two records wins");
+}

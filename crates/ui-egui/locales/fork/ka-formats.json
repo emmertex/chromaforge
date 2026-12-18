@@ -53,7 +53,6 @@
   "Both charts are set to {light}; set the second to {other}.": "ორივე სამიზნის განათება: {light}; მეორისთვის აირჩიეთ {other}.",
   "Built-in presets restored ({n} changes undone)": "ჩაშენებული პრესეტები აღდგა ({n} ცვლილება გაუქმდა)",
   "Burst stacks updated: {n}": "განახლებული სერიის დასტები: {n}",
-  "Cached files left out of the backup because they could not be copied: {n}": "ქეშის ფაილები, რომლებიც ვერ დაკოპირდა და სარეზერვო ასლში არ მოხვდა: {n}",
   "Camera Profiles · {model}": "კამერის პროფილები · {model}",
   "Camera profile “{name}” created": "კამერის პროფილი „{name}“ შეიქმნა",
   "Camera profile “{name}” replaced": "კამერის პროფილი „{name}“ ჩანაცვლდა",

@@ -42,7 +42,6 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "アシストセレクト: 選択 {select}、確認 {review}、却下 {reject}",
   "Built-in presets restored ({n} changes undone)": "内蔵プリセットを復元しました（{n} 件の変更を取り消し）",
   "Burst stacks updated: {n}": "連写スタックを更新しました: {n}",
-  "Cached files left out of the backup because they could not be copied: {n}": "コピーできず、バックアップに含まれなかったキャッシュファイル：{n}",
   "Camera Profiles · {model}": "カメラプロファイル · {model}",
   "Camera profile “{name}” created": "カメラプロファイル「{name}」を作成しました",
   "Camera profile “{name}” replaced": "カメラプロファイル「{name}」を置き換えました",

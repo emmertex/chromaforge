@@ -2150,7 +2150,7 @@ impl Session {
         }
         let reason = task.status().reason;
         let event = self.backup.take().map(crate::backup_task::BackupTask::end)?;
-        if reason == lcc_catalog::manifest::Reason::Exit && matches!(event, crate::backup_task::BackupEvent::Done(_)) {
+        if reason == lcc_catalog::manifest::Reason::Exit && matches!(event, crate::backup_task::BackupEvent::Done(..)) {
             let settings = self.catalog_settings();
             // (the backup is made whatever becomes of the optimise: a failure is logged, as at the exit hook)
             if let Err(e) = self.with_catalog_journal(|j, c| j.optimize_after_backup(c, &settings)) {

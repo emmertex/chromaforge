@@ -44,7 +44,6 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Selezione assistita: {select} seleziona, {review} rivedi, {reject} scarta",
   "Built-in presets restored ({n} changes undone)": "Predefiniti integrati ripristinati ({n} modifiche annullate)",
   "Burst stacks updated: {n}": "Pile di raffiche aggiornate: {n}",
-  "Cached files left out of the backup because they could not be copied: {n}": "File di cache esclusi dal backup perché non è stato possibile copiarli: {n}",
   "Camera Profiles · {model}": "Profili fotocamera · {model}",
   "Camera profile “{name}” created": "Profilo fotocamera «{name}» creato",
   "Camera profile “{name}” replaced": "Profilo fotocamera «{name}» sostituito",

@@ -125,16 +125,16 @@ fn the_names_the_engine_declares_for_a_library_folder_are_classified() {
         crate::genfill::DIR,
         crate::focus_scan::RECORD_FILE,
         lcc_catalog::library_files::FACE_SCANNED,
+        "face-embeddings-model.bin",
+        "ml-embeddings-model.bin",
+        crate::subject_store::DIR,
+        crate::denoise::DIR,
     ] {
         assert_eq!(library_entry(kept), LibraryEntry::Kept, "{kept}");
     }
     let left_out = [
         crate::finishing::FILE,
         crate::skip_record::FILE_NAME,
-        "face-embeddings-model.bin",
-        "ml-embeddings-model.bin",
-        crate::subject_store::DIR,
-        crate::denoise::DIR,
         "thumbs",
         "Smart Previews",
         "fills",
@@ -150,6 +150,15 @@ fn the_names_the_engine_declares_for_a_library_folder_are_classified() {
     for name in left_out {
         assert!(matches!(library_entry(name), LibraryEntry::NotKept(_)), "{name}");
     }
+}
+
+/// A backup takes only the finished files of the two content-named folders, by the extension the table gives: it has to
+/// be the one the folder's writer uses, or backups and restores would pass the folder by without a word.
+#[test]
+fn the_extensions_a_backup_takes_are_the_ones_the_caches_are_written_with() {
+    use lcc_catalog::library_files::content_named_extension;
+    assert_eq!(content_named_extension(crate::denoise::DIR), Some(crate::denoise::EXT));
+    assert_eq!(content_named_extension(crate::subject_store::DIR), Some(crate::subject_store::EXT));
 }
 
 /// The check can fail: a file nobody classified is reported, whatever it is called.

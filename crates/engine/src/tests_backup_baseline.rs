@@ -143,6 +143,7 @@ fn a_backup_of_a_library_with_caches_holds_the_ones_slow_to_make_again() {
     let root = src.join("my-backups");
     let r = s.execute("catalog.backup", &json!({"dir": root.to_string_lossy()})).unwrap();
     let made = PathBuf::from(r["backup"].as_str().unwrap());
+    assert!(r.get("cachesLeftOut").is_some_and(serde_json::Value::is_null), "a backup that holds every cache says null: {r}");
     let held = names(&made);
     for name in &in_lib {
         match library_entry(name) {

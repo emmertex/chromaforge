@@ -231,6 +231,11 @@ impl LibraryFile {
     }
 }
 
+/// The extension of the files of the content-named folder `name` ([`LibraryFile::content_named`]).
+pub fn content_named_extension(name: &str) -> Option<&'static str> {
+    LIBRARY_FILES.iter().find(|f| name_matches(f.name, name)).and_then(|f| f.content_named)
+}
+
 /// The table's entry for `name`, an entry of a library's folder.
 // (the web build copies no library's folder)
 #[cfg(not(target_arch = "wasm32"))]
@@ -282,7 +287,8 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     // per model, tied to photo ids, so a restore merges them), the denoised pictures and the Subject model's selections.
     // Only a backup takes them; thumbnails, smart previews and spot fills are left out (made again as they are wanted)
     kept(FACE_EMBEDDINGS, Class::Paired, false).in_backups_only().made_again().appended_to(),
-    kept(ML_EMBEDDINGS, Class::Paired, false).in_backups_only().made_again(),
+    // (stamped: indexing changes nothing in the catalog, so without it a library that was only indexed looks unchanged)
+    kept(ML_EMBEDDINGS, Class::Paired, false).in_backups_only().made_again().stamped(),
     kept("denoise", Class::Bulky, true).in_backups_only().made_again().content_named_by("lcdn"),
     kept("subject-masks", Class::Bulky, true).in_backups_only().made_again().content_named_by("lcsm"),
     // left out on purpose
@@ -551,7 +557,7 @@ mod tests {
         let marked: Vec<_> = marked_files().collect();
         assert_eq!(marked, [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]);
         assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
-        assert_eq!(stamped_files().collect::<Vec<_>>(), ["focus-scanned.bin", "face-scanned.bin"]);
+        assert_eq!(stamped_files().collect::<Vec<_>>(), ["focus-scanned.bin", "face-scanned.bin", "ml-embeddings-*.bin"]);
         assert_eq!(
             not_kept().count(),
             26,

@@ -116,6 +116,17 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAULT: std::cell::Cell<Option<Fault>> = const { std::cell::Cell::new(None) };
+    /// (tests) What the drive has free: `Some(None)` is a drive that can't say, `None` leaves the real answer.
+    pub(crate) static FREE_SPACE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes free on the drive of `path`, `None` when it can't be told.
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(told) = FREE_SPACE.with(std::cell::Cell::get) {
+        return told;
+    }
+    lcc_sysmem::free_disk_space(path)
 }
 
 #[cfg(test)]
@@ -130,7 +141,7 @@ fn fault() -> Option<Fault> {
 
 pub(crate) fn keep_copy<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S], point: Point) -> Result<PathBuf> {
     keep_copy_inner(dir, from, to, files, point).map_err(|e| {
-        let full = e.kind() == io::ErrorKind::StorageFull || e.raw_os_error() == Some(28);
+        let full = is_full(&e) || e.raw_os_error() == Some(28);
         let fix = if full { "free some disk space" } else { "make sure the library's folder can be written to and has free space" };
         CatalogError::Io(format!(
             "can't keep a copy of the library before upgrading its catalog from format v{from} to v{to} ({e}). The library was left \
@@ -238,12 +249,17 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: 
     let mut left = CachesLeftOut::default();
     let mut cached: Vec<CopyFile> = Vec::new();
     for name in &caches {
-        if let Err(e) = list_sources(dir, to_dir, name, trees.contains(*name), &mut cached) {
-            log::warn!("backup: {e}");
-            if is_full(&e) {
-                left.no_room = true;
-            } else {
-                left.failed += 1;
+        match list_sources(dir, to_dir, name, trees.contains(*name), &mut cached) {
+            Ok(Listing::Taken) => {}
+            // (the app follows a link to a cache folder moved elsewhere, a backup does not: it must say so)
+            Ok(Listing::Linked) => left.failed += 1,
+            Err(e) => {
+                log::warn!("backup: {e}");
+                if is_full(&e) {
+                    left.no_room = true;
+                } else {
+                    left.failed += 1;
+                }
             }
         }
     }
@@ -269,7 +285,9 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: 
             return Err(io::Error::other(SimulatedCrash));
         }
     }
-    if !cached.is_empty() && lcc_sysmem::free_disk_space(to_dir).is_some_and(|free| !caches_fit(free, cache_bytes)) {
+    let required_bytes = total.saturating_sub(cache_bytes);
+    if !cached.is_empty() && free_space(to_dir).is_some_and(|free| !caches_fit(free, cache_bytes, required_bytes)) {
+        log::warn!("backup: there is not enough free space in {} for the caches, so they are left out", to_dir.display());
         left.no_room = true;
     }
     for source in cached {
@@ -288,6 +306,9 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: 
                 } else if e.kind() != io::ErrorKind::NotFound {
                     log::warn!("backup: {} is left out: {e}", source.path.display());
                     left.failed += 1;
+                } else {
+                    // (the app let it go while the backup ran)
+                    log::info!("backup: {} was gone when it was copied", source.path.display());
                 }
             }
         }
@@ -308,11 +329,18 @@ struct CopyFile {
     in_tree: bool,
 }
 
+/// What [`list_sources`] found of a name.
+enum Listing {
+    Taken,
+    /// A folder that is a link, or lies behind one: nothing of it is copied.
+    Linked,
+}
+
 /// Add to `sources` the files of `name` (a file, a folder, or with `whole` a folder at any depth) of the library in
 /// `dir`, making its folder in `to_dir`.
-fn list_sources(dir: &Path, to_dir: &Path, name: &str, whole: bool, sources: &mut Vec<CopyFile>) -> io::Result<()> {
+fn list_sources(dir: &Path, to_dir: &Path, name: &str, whole: bool, sources: &mut Vec<CopyFile>) -> io::Result<Listing> {
     if !inside_real_folders(dir, name) {
-        return Ok(());
+        return Ok(Listing::Linked);
     }
     let src = dir.join(name);
     let named = |e: io::Error| io::Error::new(e.kind(), format!("backup of {name}: {e}"));
@@ -321,11 +349,12 @@ fn list_sources(dir: &Path, to_dir: &Path, name: &str, whole: bool, sources: &mu
         if !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
             if std::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink()) {
                 log::warn!("backup: {} is a link, so it was not copied", src.display());
+                return Ok(Listing::Linked);
             }
-            return Ok(());
+            return Ok(Listing::Taken);
         }
-        std::fs::create_dir(to_dir.join(name)).map_err(named)?;
         let inside = files_in_tree(&src, MAX_TREE_ENTRIES).map_err(named)?;
+        std::fs::create_dir(to_dir.join(name)).map_err(named)?;
         // (a folder of content-named files: only the finished ones, never one still being written)
         let only = crate::library_files::entry_for(name).and_then(|f| f.content_named);
         let inside = inside.into_iter().filter(|(file, _)| only.is_none_or(|x| Path::new(file).extension().is_some_and(|e| e == x)));
@@ -333,11 +362,11 @@ fn list_sources(dir: &Path, to_dir: &Path, name: &str, whole: bool, sources: &mu
     } else if src.is_file() {
         sources.push(CopyFile { name: name.to_string(), path: src, in_tree: false });
     } else if src.is_dir() {
-        std::fs::create_dir(to_dir.join(name)).map_err(named)?;
         let inside = files_in(&src, MAX_SCAN).map_err(named)?;
+        std::fs::create_dir(to_dir.join(name)).map_err(named)?;
         sources.extend(inside.into_iter().map(|(file, path)| CopyFile { name: format!("{name}/{file}"), path, in_tree: false }));
     }
-    Ok(())
+    Ok(Listing::Taken)
 }
 
 fn copy_source(source: &CopyFile, to_dir: &Path, total: u64, written: &mut u64, ctl: &CopyControl) -> io::Result<()> {
@@ -347,10 +376,25 @@ fn copy_source(source: &CopyFile, to_dir: &Path, total: u64, written: &mut u64, 
     {
         std::fs::create_dir_all(parent)?;
     }
-    if !source.in_tree && crate::library_files::entry_for(&source.name).is_some_and(|f| f.appended) {
-        copy_verified_prefix(&source.path, &dest, Some((total, written)), ctl)
+    let entry = crate::library_files::entry_for(source.name.split('/').next().unwrap_or(&source.name));
+    if !source.in_tree && entry.is_some_and(|f| f.appended) {
+        copy_verified_prefix(&source.path, &dest, Some((total, written)), ctl)?;
     } else {
-        copy_verified(&source.path, &dest, Some((total, written)), ctl)
+        copy_verified(&source.path, &dest, Some((total, written)), ctl)?;
+    }
+    if entry.is_some_and(|f| f.content_named.is_some()) {
+        keep_modified(&source.path, &dest);
+    }
+    Ok(())
+}
+
+/// Give the copy `dst` the time `src` was last changed: the app lets go of its oldest cache files first, so a copy
+/// dated now would outlast newer ones.
+pub(crate) fn keep_modified(src: &Path, dst: &Path) {
+    let kept =
+        std::fs::metadata(src).and_then(|m| m.modified()).and_then(|time| std::fs::OpenOptions::new().write(true).open(dst)?.set_modified(time));
+    if let Err(e) = kept {
+        log::warn!("backup: {} keeps the time it was copied, not the original's: {e}", dst.display());
     }
 }
 
@@ -367,16 +411,19 @@ fn remove_if_there(path: &Path) -> io::Result<()> {
     }
 }
 
-fn is_full(e: &io::Error) -> bool {
+pub(crate) fn is_full(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
 }
 
-/// The room left for what follows the caches in a backup (its integrity test and its manifest).
-const CACHE_MARGIN: u64 = 64 << 20;
+/// What a drive keeps free beside the caches of a backup: it is by default the library's own drive, which the app
+/// goes on writing to.
+const CACHE_MARGIN: u64 = 1 << 30;
 
-/// Whether `bytes` of caches go on a drive with `free` bytes and leave [`CACHE_MARGIN`].
-fn caches_fit(free: u64, bytes: u64) -> bool {
-    free >= bytes.saturating_add(CACHE_MARGIN)
+/// Whether `bytes` of caches go on a drive with `free` bytes and leave [`CACHE_MARGIN`] and room for two more copies
+/// of the `required` bytes of this one: a backup is pruned only after a later one is whole, so caches that filled the
+/// drive would end every later backup.
+fn caches_fit(free: u64, bytes: u64, required: u64) -> bool {
+    free >= bytes.saturating_add(required.saturating_mul(2)).saturating_add(CACHE_MARGIN)
 }
 
 /// The most files, folders and links a tree taken whole may hold; one with more is an error, not a partial copy.
@@ -461,16 +508,16 @@ impl Read for Source<'_> {
     }
 }
 
-/// Copy `src` to a NEW file `dst` (never over one that is there), sync it and read it back against what was read from
-/// `src` (the file as it was opened: an app that renames a new file over its path meanwhile is no mismatch). The one
-/// copy-and-verify of the backups and of an exported catalog's originals. `progress` is `(total, running total)` over
-/// all the files of one backup (it is what the migration progress reports); `None` reports nothing.
 /// [`copy_verified`] of a file the app appends to while it runs ([`crate::library_files::LibraryFile::appended`]): the
 /// bytes it held when it was opened, and what is added during the copy is not an error.
 pub(crate) fn copy_verified_prefix(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
     copy_verified_as(src, dst, progress, ctl, true, true)
 }
 
+/// Copy `src` to a NEW file `dst` (never over one that is there), sync it and read it back against what was read from
+/// `src` (the file as it was opened: an app that renames a new file over its path meanwhile is no mismatch). The one
+/// copy-and-verify of the backups and of an exported catalog's originals. `progress` is `(total, running total)` over
+/// all the files of one backup (it is what the migration progress reports); `None` reports nothing.
 pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
     copy_verified_as(src, dst, progress, ctl, true, false)
 }
@@ -778,10 +825,94 @@ mod cache_copy_tests {
         assert!(!to.join("denoise/a.lcdn").exists() && to.join("ml-embeddings-a.bin").is_file());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_folder_that_is_a_link_is_left_out_and_counted() {
+        let (_s, dir, to) = library("linked");
+        let elsewhere = dir.parent().unwrap().join("elsewhere");
+        std::fs::rename(dir.join("denoise"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("denoise")).unwrap();
+        assert_eq!(copy(&dir, &to, None).unwrap(), CachesLeftOut { no_room: false, failed: 1 });
+        assert!(!to.join("denoise").exists() && to.join("ml-embeddings-a.bin").is_file() && to.join("people.json").is_file());
+    }
+
+    #[test]
+    fn a_cache_copy_is_dated_as_its_original_so_that_the_oldest_still_go_first() {
+        let (_s, dir, to) = library("dated");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
+        std::fs::OpenOptions::new().write(true).open(dir.join("denoise/a.lcdn")).unwrap().set_modified(old).unwrap();
+        copy(&dir, &to, None).unwrap();
+        let modified = |p: PathBuf| std::fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(modified(to.join("denoise/a.lcdn")), old);
+        assert!(modified(to.join("people.json")) > old, "a file that is not one of these is dated when copied");
+    }
+
+    /// The copy of an appended file is read back against its source: a copy that differs, or is longer, is refused.
+    #[test]
+    fn the_read_back_of_an_appended_file_refuses_a_copy_that_is_not_its_beginning() {
+        let s = crate::tests_v4::Scratch::new("starts-with");
+        let write = |name: &str, bytes: &[u8]| {
+            std::fs::write(s.0.join(name), bytes).unwrap();
+            File::open(s.0.join(name)).unwrap()
+        };
+        let mut whole = write("whole", b"what was there, and more");
+        for (copy, expected) in [
+            (&b"what was there"[..], true),
+            (b"", true),
+            (b"what was there, and more", true),
+            (b"what was thexe", false),
+            (b"what was there, and more!", false),
+            (b"Xhat was there", false),
+        ] {
+            let mut part = write("part", copy);
+            whole.seek(SeekFrom::Start(0)).unwrap();
+            assert_eq!(starts_with(&mut whole, &mut part).unwrap(), expected, "{:?}", String::from_utf8_lossy(copy));
+        }
+        // and through a whole copy: one that comes out wrong fails the backup
+        std::fs::write(s.0.join("face-embeddings-m.bin"), b"what was there").unwrap();
+        FAULT.with(|f| f.set(Some(Fault::Spoiled)));
+        let r = copy_verified_prefix(&s.0.join("face-embeddings-m.bin"), &s.0.join("copy"), None, &CopyControl::NONE);
+        FAULT.with(|f| f.set(None));
+        assert!(r.is_err());
+    }
+
+    /// What the drive has free decides whether the caches go, at the margin and with no word from the drive at all.
+    #[test]
+    fn the_caches_are_copied_by_the_room_the_drive_says_it_has() {
+        for (tag, free, copied) in [
+            ("no-room", Some(0), false),
+            ("one-short", Some(CACHE_MARGIN + 2 * 10 + 200 - 1), false),
+            ("exact", Some(CACHE_MARGIN + 2 * 10 + 200), true),
+            ("unknown", None, true),
+        ] {
+            let (_s, dir, to) = library(tag);
+            FREE_SPACE.with(|f| f.set(Some(free)));
+            let left = copy(&dir, &to, None).unwrap();
+            FREE_SPACE.with(|f| f.set(None));
+            assert_eq!(left, CachesLeftOut { no_room: !copied, failed: 0 }, "{tag}");
+            assert_eq!(to.join("denoise/a.lcdn").exists(), copied, "{tag}");
+            assert_eq!(std::fs::read(to.join("people.json")).unwrap(), [1u8; 10], "{tag}: what the copy must hold is always there");
+        }
+    }
+
+    #[test]
+    fn a_cache_folder_that_cannot_be_listed_is_left_out_and_leaves_no_empty_folder() {
+        let (_s, dir, to) = library("too-deep");
+        let mut deep = dir.join("denoise");
+        for level in 0..=MAX_TREE_DEPTH + 1 {
+            deep.push(format!("l{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(copy(&dir, &to, None).unwrap(), CachesLeftOut { no_room: false, failed: 1 });
+        assert!(!to.join("denoise").exists() && to.join("ml-embeddings-a.bin").is_file());
+    }
+
     #[test]
     fn the_caches_go_only_where_the_margin_is_left() {
-        assert!(caches_fit(CACHE_MARGIN + 100, 100), "exactly");
-        assert!(!caches_fit(CACHE_MARGIN + 99, 100), "a byte short");
-        assert!(!caches_fit(u64::MAX - 1, u64::MAX), "no overflow");
+        assert!(caches_fit(CACHE_MARGIN + 100, 100, 0), "exactly");
+        assert!(!caches_fit(CACHE_MARGIN + 99, 100, 0), "a byte short");
+        assert!(caches_fit(CACHE_MARGIN + 100 + 14, 100, 7), "with room for two more copies of the rest");
+        assert!(!caches_fit(CACHE_MARGIN + 100 + 13, 100, 7), "a byte short of that");
+        assert!(!caches_fit(u64::MAX - 1, u64::MAX, u64::MAX), "no overflow");
     }
 }

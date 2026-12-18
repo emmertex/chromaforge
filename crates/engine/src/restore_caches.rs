@@ -33,7 +33,7 @@ pub struct EngineCaches;
 
 const SKIP_RECORD: &str = "background-skipped.json";
 /// The most an ML store file is read as (the loader's own cap).
-const ML_MAX_BYTES: u64 = 1 << 30;
+const ML_MAX_BYTES: u64 = lcc_ml::store::MAX_STORE_FILE_BYTES;
 
 impl CacheOps for EngineCaches {
     fn handles(&self, name: &str) -> bool {

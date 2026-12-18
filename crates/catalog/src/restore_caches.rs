@@ -227,7 +227,7 @@ impl Plan {
             let inplace = self.dir.join(&t.path);
             let staged_file = self.staging.dir.join(&t.path);
             let out = scratch.join(t.path.replace('/', "_"));
-            let job = CacheJob {
+            let mut job = CacheJob {
                 name: &t.path,
                 library: &self.dir,
                 inplace: &inplace,
@@ -237,7 +237,15 @@ impl Plan {
                 reissued_from: self.relation.reissued_from(),
                 facts: &facts,
             };
-            let result = ops.rework(&job).unwrap_or_else(CacheResult::Unloadable);
+            let mut result = ops.rework(&job).unwrap_or_else(CacheResult::Unloadable);
+            // a merge with the backup's records is larger than what is there, and can fail where cutting the library's own
+            // down does not: a cache must not stop the restore, so the backup's records are done without
+            if matches!(result, CacheResult::NotWritten(_)) && job.backup.is_some() && crate::restore::remade(&t.path) {
+                job.backup = None;
+                result = ops.rework(&job).unwrap_or_else(CacheResult::Unloadable);
+                self.report.caches_not_restored.skipped += 1;
+                self.report.notes.push(format!("The backup's {} could not be merged in, so the library's own is kept.", t.path));
+            }
             match result {
                 CacheResult::NotWritten(why) => {
                     return Err(refused(format!("{} can't be rewritten ({why}), so nothing was changed. Free some space, then try again.", t.path)));

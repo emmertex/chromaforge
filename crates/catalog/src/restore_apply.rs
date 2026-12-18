@@ -434,10 +434,15 @@ fn run_forward(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<(), Strin
         }
     }
     ctx(fs.sync_dir(dir), || "the library's folder can't be flushed".into())?;
-    for t in journal.targets.iter().filter(|t| t.kind.installs()) {
-        if let Some(parent) = Path::new(&t.path).parent().filter(|p| !p.as_os_str().is_empty()) {
-            ctx(fs.sync_dir(&dir.join(parent)), || format!("{} can't be flushed", t.path))?;
-        }
+    // (each folder once: a restore may add many files to one)
+    let parents: std::collections::BTreeSet<&Path> = journal
+        .targets
+        .iter()
+        .filter(|t| t.kind.installs())
+        .filter_map(|t| Path::new(&t.path).parent().filter(|p| !p.as_os_str().is_empty()))
+        .collect();
+    for parent in parents {
+        ctx(fs.sync_dir(&dir.join(parent)), || format!("{} can't be flushed", parent.display()))?;
     }
     // what came in is what was staged: a rename that a power cut lost shows as a size that is not the staged one
     // (not what the app may write beside or over at any moment: it is made again if it is lost)

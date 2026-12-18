@@ -44,7 +44,6 @@
   "Assisted Culling: {select} select, {review} review, {reject} reject": "Asistovaný výběr: {select} vybrat, {review} zkontrolovat, {reject} odmítnout",
   "Built-in presets restored ({n} changes undone)": "Vestavěné předvolby obnoveny (vráceno změn: {n})",
   "Burst stacks updated: {n}": "Aktualizováno stohů sérií: {n}",
-  "Cached files left out of the backup because they could not be copied: {n}": "Soubory mezipaměti vynechané ze zálohy, protože je nešlo zkopírovat: {n}",
   "Camera Profiles · {model}": "Profily fotoaparátu · {model}",
   "Camera profile “{name}” created": "Profil fotoaparátu „{name}“ vytvořen",
   "Camera profile “{name}” replaced": "Profil fotoaparátu „{name}“ nahrazen",
