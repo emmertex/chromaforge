@@ -2418,6 +2418,22 @@ fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) 
     }
 }
 
+/// One row of the photo menu: its name, and the key the keymap gives `cmd` in a column of its own.
+fn row(app: &LccApp, ui: &mut egui::Ui, label: &str, cmd: &str, enabled: bool) -> egui::Response {
+    let mut b = egui::Button::new(crate::i18n::tr(label));
+    if let Some(sc) = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, cmd) {
+        b = b.shortcut_text(crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac));
+    }
+    ui.add_enabled(enabled, b)
+}
+
+/// [`row`] as widget `contextMenu:<name>` (control channel).
+fn item_key(app: &LccApp, ui: &mut egui::Ui, name: &str, label: &str, cmd: &str, enabled: bool) -> egui::Response {
+    let r = row(app, ui, label, cmd, enabled);
+    register(ui.ctx(), format!("contextMenu:{name}"), r.rect);
+    r
+}
+
 /// Menu item as widget `contextMenu:<name>` (control channel).
 fn item(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, enabled: bool) -> egui::Response {
     let r = ui.add_enabled(enabled, egui::Button::new(label));
@@ -2435,9 +2451,10 @@ fn submenu(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, ad
 /// Command items pass the clicked photo as `ids`/`id` when unselected; dialog items reading the selection select it
 /// first ([`MenuTargets::select_for_dialog`]); Open in Detail opens it.
 pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    crate::menubar::menu_look(ui);
     let t = MenuTargets::of(&app.session, id);
     // Open in Detail: as a double-click, the photo becomes active (a selection holding it stays)
-    if item(ui, "openInDetail", crate::i18n::tr("Open in Detail"), true).clicked() {
+    if item_key(app, ui, "openInDetail", "Open in Detail", "view.detail", true).clicked() {
         if t.explicit {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
         } else if app.session.active() != Some(id) {
@@ -2465,7 +2482,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 ("editInExternal", "photo.editInExternal", "Edit in Other Editor"),
                 ("editInDefault", "photo.editInDefault", "Edit in Default Editor"),
             ] {
-                if item(ui, name, crate::i18n::tr(label), true).clicked() {
+                if item_key(app, ui, name, label, cmd, true).clicked() {
                     t.select_for_dialog(app);
                     let _ = app.run(cmd, json!({}));
                 }
@@ -2568,7 +2585,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 if item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), true).clicked() {
                     let _ = app.run("album.removePhotos", t.ids(json!({"id": aid.0})));
                 }
-                if ui.button(crate::i18n::tr("Set as Collection Cover")).clicked() {
+                if row(app, ui, "Set as Collection Cover", "album.setCover", true).clicked() {
                     let _ = app.run("album.setCover", json!({"id": aid.0, "photo": id.0}));
                 }
             }
@@ -2615,7 +2632,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         ui.separator();
-        if ui.button(crate::i18n::tr("Auto-Stack by Capture Time…")).clicked() {
+        if row(app, ui, "Auto-Stack by Capture Time…", "dialog.autoStack", true).clicked() {
             t.select_for_dialog(app);
             let _ = app.run("dialog.autoStack", json!({}));
         }
@@ -2715,7 +2732,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         // the original moved or its drive is gone: point the photo at the file again
         // (a cached answer, checked off the UI thread)
         let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
-        if missing && ui.button(crate::i18n::tr("Locate Missing File…")).clicked() {
+        if missing && row(app, ui, "Locate Missing File…", "photo.locate", true).clicked() {
             t.select_for_dialog(app);
             let _ = app.run("photo.locate", json!({}));
         }
@@ -2729,7 +2746,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("app.showInFolders", json!({"id": id.0}));
         }
     });
-    if ui.button(crate::i18n::tr("Find Similar Photos")).clicked() {
+    if row(app, ui, "Find Similar Photos", "library.findSimilar", true).clicked() {
         match app.run("library.findSimilar", json!({"id": id.0})) {
             Ok(r) => crate::cull_scan::similar_summary(app, ui.ctx(), &r),
             Err(e) => app.toast_error(ui.ctx(), e),
