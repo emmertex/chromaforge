@@ -665,7 +665,40 @@ fn fill_model_section(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The Remove tools in the new look: Remove, Heal and Clone over Content-Aware and Generative, as joined keys.
+fn dense_mode_bar(ui: &mut egui::Ui, lay: super::look_rows::Lay, id: &str, active_key: &str) -> Option<&'static str> {
+    let g = lay.s.grid;
+    let row = lay.row(ui, 2.0 * g.form_row + g.step);
+    let area = lay.whole(row);
+    let area = Rect::from_min_size(area.min, vec2(area.width(), 2.0 * g.form_row));
+    let order: [&[&str]; 2] = [&["remove", "heal", "clone"], &["fill", "generate"]];
+    let find = |key: &str| REMOVE_MODES.iter().find(|m| m.2 == key);
+    let rows: Vec<Vec<crate::look::Mark<'_>>> = order
+        .iter()
+        .map(|keys| keys.iter().filter_map(|k| find(k)).map(|(icon, label, _, _)| crate::look::Mark::Both(*icon, crate::i18n::tr(label))).collect())
+        .collect();
+    let slices: Vec<&[crate::look::Mark<'_>]> = rows.iter().map(|r| r.as_slice()).collect();
+    let flat: Vec<&str> = order.iter().flat_map(|k| k.iter().copied()).collect();
+    let ids: Vec<String> = flat.iter().map(|k| format!("{id}-{k}")).collect();
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let chosen = flat.iter().position(|k| *k == active_key);
+    let resps = lay.keys(ui, area, &slices, &id_refs, chosen, &|_| true);
+    let mut picked = None;
+    for (i, resp) in resps.into_iter().enumerate() {
+        let Some(key) = flat.get(i) else { continue };
+        let Some((_, label, key, tip)) = find(key) else { continue };
+        let resp = resp.on_hover_text(format!("{}: {}", crate::i18n::tr(label), crate::i18n::tr(tip)));
+        if resp.clicked() {
+            picked = Some(*key);
+        }
+    }
+    picked
+}
+
 fn mode_segmented_bar(ui: &mut egui::Ui, id: &str, active_key: &str) -> Option<&'static str> {
+    if let Some(lay) = super::look_rows::Lay::of(ui) {
+        return dense_mode_bar(ui, lay, id, active_key);
+    }
     let t = Tokens::get(ui.ctx());
     let gap = 4.0;
     let n = REMOVE_MODES.len() as f32;
@@ -787,7 +820,133 @@ fn arm_remove_tool(app: &mut LccApp, tool: &str) {
 }
 
 /// Special: the removers made for one kind of thing (cables, sensor dust), and the view that makes dust stand out.
+const CABLE_DETECT_TIP: &str =
+    "Find the wires, cables and cords in the photo and rebuild each line from its surroundings, with the photo's own grain";
+const FIND_DUST_TIP: &str = "Heal the small, soft dark spots sensor dust leaves on smooth areas, and the dust this camera is known to have";
+
+/// Special > Cables > Detect.
+fn detect_cables(app: &mut LccApp, ctx: &egui::Context) {
+    match app.run("spot.cableDetect", json!({})) {
+        Ok(r) => {
+            let n = r.field("found").as_u64().unwrap_or(0);
+            app.toast(ctx, crate::i18n::tr_format!("Removing {n} cable{}", if n == 1 { "" } else { "s" }, n = n));
+        }
+        Err(e) => app.toast_error(ctx, e),
+    }
+}
+
+/// Special > Dust > Remove Dust.
+fn find_dust(app: &mut LccApp, ctx: &egui::Context) {
+    match app.run("spot.findDust", json!({})) {
+        Ok(r) if r.get("total").is_some() => {
+            let n = r.field("total").as_u64().unwrap_or(0);
+            app.toast(ctx, crate::i18n::tr_format!("Removing dust from {n} photos", n = n));
+        }
+        Ok(r) => {
+            let n = r.field("added").as_u64().unwrap_or(0);
+            app.toast(
+                ctx,
+                if n == 0 {
+                    crate::i18n::tr("No dust spots found").to_string()
+                } else {
+                    crate::i18n::tr_format!("Healed {n} dust spot{}", if n == 1 { "" } else { "s" }, n = n)
+                },
+            );
+        }
+        Err(e) => app.toast_error(ctx, e),
+    }
+}
+
+/// The new look's Special card: Cables (Detect, Brush), Dust (Remove Dust, Visualize Spots) and Threshold.
+fn special_card(app: &mut LccApp, ui: &mut egui::Ui, lay: super::look_rows::Lay, id: PhotoId, d: &lcc_develop::DevelopSettings) {
+    use crate::look::{Mark, PLAIN};
+    let g = lay.s.grid;
+    let t = Tokens::get(ui.ctx());
+    super::look_rows::card(ui, Some((crate::i18n::tr("Special"), lay.cols.control_x)), |ui| {
+        // above a slider, keys end where its track ends
+        let half = ((lay.cols.track_w - g.step) / 2.0).floor();
+        let line = lay.line(ui);
+        lay.label(ui, line, crate::i18n::tr("Cables"));
+        let ctl = lay.control(line);
+        let (a, b) = (
+            Rect::from_min_size(ctl.min, vec2(half, g.control_h)),
+            Rect::from_min_size(pos2(ctl.left() + half + g.step, ctl.top()), vec2(half, g.control_h)),
+        );
+        if lay.key(ui, a, "cableRemover", Mark::Text(crate::i18n::tr("Detect")), PLAIN).on_hover_text(crate::i18n::tr(CABLE_DETECT_TIP)).clicked() {
+            detect_cables(app, ui.ctx());
+        }
+        let on = app.ui.tool == "cable";
+        let brush = lay
+            .key(ui, b, "cableBrush", Mark::Text(crate::i18n::tr("Brush")), crate::look::Is { selected: on, enabled: true })
+            .on_hover_text(crate::i18n::tr("Brush along a cable: the stroke snaps onto the line and rebuilds it"));
+        if brush.clicked() {
+            app.ui.tool = if on { app.ui.remove_tool.clone() } else { "cable".into() };
+            let _ = app.run("spot.select", json!({"index": null}));
+        }
+
+        let line = lay.line(ui);
+        lay.label(ui, line, crate::i18n::tr("Dust"));
+        let ctl = lay.control(line);
+        let several = app.session.selection.ids.len() > 1;
+        let busy = app.session.sensor_job.as_ref().is_some_and(|j| !j.finished.load(std::sync::atomic::Ordering::Relaxed));
+        let label = if several { crate::i18n::tr("Remove Dust from Selected") } else { crate::i18n::tr("Remove Dust") };
+        let a = Rect::from_min_size(ctl.min, vec2(half, g.control_h));
+        if lay.key(ui, a, "findDust", Mark::Text(label), PLAIN).on_hover_text(crate::i18n::tr(FIND_DUST_TIP)).clicked() && !busy {
+            find_dust(app, ui.ctx());
+        }
+        let mut v = app.ui.visualize_spots;
+        let text = crate::i18n::tr("Visualize Spots (A)");
+        let beside = crate::look::Draw::of(ui).wide(text) + g.tick + g.pad <= ctl.width() - half - g.step - g.pad;
+        let (tick_row, tick_x) = if beside { (line, ctl.left() + half + g.step + g.pad) } else { (lay.line(ui), ctl.left()) };
+        let r = lay.tick(ui, tick_row, tick_x, "visualizeSpots", text, &mut v);
+        register(ui.ctx(), "checkbox:visualizeSpots", r.rect);
+        if r.clicked() {
+            app.ui.visualize_spots = v;
+        }
+
+        // the camera body's dust map, when it has one
+        let body = app.session.source_info(id).pixels.and_then(|p| p.body);
+        if let Some(m) = body.as_deref().and_then(lcc_engine::sensor_maps::get).filter(|m| m.dust.iter().any(|d| d.confirmed)) {
+            let confirmed = m.dust.iter().filter(|d| d.confirmed).count();
+            let text = crate::i18n::tr_format!("Camera {}: {} known dust spots", lcc_engine::sensor_maps::body_label(&m.body), confirmed);
+            let row = lay.row(ui, g.leading + g.step);
+            let dd = crate::look::Draw::of(ui);
+            dd.text(lay.control(row), egui::Align::Min, row.top() + g.leading / 2.0, dd.dim(), &text);
+        }
+        let auto = d.spots.iter().filter(|sp| sp.auto.is_some()).count();
+        if auto > 0 {
+            let text = crate::i18n::tr_format!("{} spot(s) from Remove Dust (outlined in amber)", auto);
+            let row = lay.row(ui, g.leading + g.step);
+            let dd = crate::look::Draw::of(ui);
+            dd.text(lay.control(row), egui::Align::Min, row.top() + g.leading / 2.0, dd.dim(), &text);
+        }
+        let _ = &t;
+
+        let spec = lcc_develop::ControlSpec {
+            id: "ui.spotsThreshold",
+            label: "Threshold",
+            section: lcc_develop::Section::Detail,
+            min: 0.0,
+            max: 100.0,
+            default: 50.0,
+            step: 1.0,
+            decimals: 0,
+            track: lcc_develop::Track::Plain,
+            shade: lcc_develop::Shade::Plain,
+        };
+        let out = slider(ui, &spec, app.ui.spots_threshold as f64, app.ui.visualize_spots, None);
+        if let Some(v) = out.value {
+            app.ui.spots_threshold = v as f32;
+        }
+    });
+    super::look_rows::between(ui);
+}
+
 fn special_removers(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_develop::DevelopSettings) {
+    if let Some(lay) = super::look_rows::Lay::of(ui) {
+        special_card(app, ui, lay, id, d);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     padded(ui, |ui| {
         super::edit::sub_title(ui, crate::i18n::tr("Special"));
@@ -803,19 +962,8 @@ fn special_removers(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_de
                     app.ui.tool = if on { app.ui.remove_tool.clone() } else { "cable".into() };
                     let _ = app.run("spot.select", json!({"index": null}));
                 }
-                if text_button(ui, "cableRemover", crate::i18n::tr("Detect"), false)
-                    .on_hover_text(crate::i18n::tr(
-                        "Find the wires, cables and cords in the photo and rebuild each line from its surroundings, with the photo's own grain",
-                    ))
-                    .clicked()
-                {
-                    match app.run("spot.cableDetect", json!({})) {
-                        Ok(r) => {
-                            let n = r.field("found").as_u64().unwrap_or(0);
-                            app.toast(ui.ctx(), crate::i18n::tr_format!("Removing {n} cable{}", if n == 1 { "" } else { "s" }, n = n));
-                        }
-                        Err(e) => app.toast_error(ui.ctx(), e),
-                    }
+                if text_button(ui, "cableRemover", crate::i18n::tr("Detect"), false).on_hover_text(crate::i18n::tr(CABLE_DETECT_TIP)).clicked() {
+                    detect_cables(app, ui.ctx());
                 }
             });
         });
@@ -824,31 +972,8 @@ fn special_removers(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_de
         let several = app.session.selection.ids.len() > 1;
         let busy = app.session.sensor_job.as_ref().is_some_and(|j| !j.finished.load(std::sync::atomic::Ordering::Relaxed));
         let label = if several { crate::i18n::tr("Remove Dust from Selected") } else { crate::i18n::tr("Remove Dust") };
-        if text_button(ui, "findDust", label, false)
-            .on_hover_text(crate::i18n::tr(
-                "Heal the small, soft dark spots sensor dust leaves on smooth areas, and the dust this camera is known to have",
-            ))
-            .clicked()
-            && !busy
-        {
-            match app.run("spot.findDust", json!({})) {
-                Ok(r) if r.get("total").is_some() => {
-                    let n = r.field("total").as_u64().unwrap_or(0);
-                    app.toast(ui.ctx(), crate::i18n::tr_format!("Removing dust from {n} photos", n = n));
-                }
-                Ok(r) => {
-                    let n = r.field("added").as_u64().unwrap_or(0);
-                    app.toast(
-                        ui.ctx(),
-                        if n == 0 {
-                            crate::i18n::tr("No dust spots found").to_string()
-                        } else {
-                            crate::i18n::tr_format!("Healed {n} dust spot{}", if n == 1 { "" } else { "s" }, n = n)
-                        },
-                    );
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
-            }
+        if text_button(ui, "findDust", label, false).on_hover_text(crate::i18n::tr(FIND_DUST_TIP)).clicked() && !busy {
+            find_dust(app, ui.ctx());
         }
         // the camera body's dust map, when it has one
         let body = app.session.source_info(id).pixels.and_then(|p| p.body);
@@ -900,7 +1025,16 @@ fn special_removers(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_de
 
 fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
-    header(ui, "Remove");
+    let lay = super::look_rows::Lay::of(ui);
+    if lay.is_none() {
+        header(ui, "Remove");
+    }
+    // (the new look has no lines between its cards)
+    let rule = |ui: &mut egui::Ui| {
+        if lay.is_none() {
+            divider(ui);
+        }
+    };
     let t = Tokens::get(ui.ctx());
     let has_infrared = app.session.source_info(id).infrared.is_some();
     if has_infrared {
@@ -934,54 +1068,67 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     }
     let armed = spot_tool.map(str::to_string).unwrap_or_else(|| app.ui.tool.clone());
-    padded(ui, |ui| {
+    let pick_mode = |app: &mut LccApp, ui: &mut egui::Ui| {
         if let Some(tool) = mode_segmented_bar(ui, "removeMode", &armed) {
             arm_remove_tool(app, tool);
             if let Some((i, _)) = picked.filter(|_| spot_tool != Some(tool)) {
                 let _ = app.run("spot.update", json!({"index": i, "mode": tool}));
             }
         }
-    });
+    };
+    if lay.is_some() {
+        pick_mode(app, ui);
+    } else {
+        padded(ui, |ui| pick_mode(app, ui));
+    }
     // The selection row (Heal and Clone have none: every stroke is a spot with its own source)
     // (Add and Subtract work on the selected spot, picked or just painted)
     let selectable = match picked.or(sel.as_ref().filter(|_| app.ui.remove_sel_refine)) {
         Some((_, sp)) => matches!(sp.mode, SpotMode::Remove | SpotMode::Fill | SpotMode::Generate),
         None => app.ui.tool != "cable" && matches!(app.ui.remove_tool.as_str(), "remove" | "fill" | "generate"),
     };
-    padded(ui, |ui| {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if selectable {
-                ui.label(egui::RichText::new(crate::i18n::tr("Selection")).strong());
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // latched like Add: while it is, every click or stroke starts a Remove of its own (Heal and Clone
-                // always do)
-                let latched = !app.ui.remove_sel_refine || !selectable;
-                let r = text_button(ui, "removeNew", crate::i18n::tr("+ New"), latched).on_hover_text(crate::i18n::tr("Start another Remove"));
-                if r.clicked() {
-                    app.ui.remove_sel_refine = false;
-                    app.ui.remove_sel_subtract = false;
-                    if let Some(tool) = spot_tool.filter(|t| *t != "flat") {
-                        arm_remove_tool(app, tool);
-                    }
-                    let _ = app.run("spot.select", json!({"index": null}));
+    if let Some(lay) = lay {
+        selection_card(app, ui, lay, selectable, spot_tool, sel.as_ref().map(|(i, sp)| (*i, sp)));
+    } else {
+        padded(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if selectable {
+                    ui.label(egui::RichText::new(crate::i18n::tr("Selection")).strong());
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // latched like Add: while it is, every click or stroke starts a Remove of its own (Heal and Clone
+                    // always do)
+                    let latched = !app.ui.remove_sel_refine || !selectable;
+                    let r = text_button(ui, "removeNew", crate::i18n::tr("+ New"), latched).on_hover_text(crate::i18n::tr("Start another Remove"));
+                    if r.clicked() {
+                        app.ui.remove_sel_refine = false;
+                        app.ui.remove_sel_subtract = false;
+                        if let Some(tool) = spot_tool.filter(|t| *t != "flat") {
+                            arm_remove_tool(app, tool);
+                        }
+                        let _ = app.run("spot.select", json!({"index": null}));
+                    }
+                });
             });
+            if selectable {
+                remove_selection_section(app, ui, sel.as_ref().map(|(i, sp)| (*i, sp)));
+            }
         });
-        if selectable {
-            remove_selection_section(app, ui, sel.as_ref().map(|(i, sp)| (*i, sp)));
-        }
-    });
+    }
 
-    padded(ui, |ui| {
-        let count_str = crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len());
-        ui.label(egui::RichText::new(count_str).size(12.0).color(t.text_dim));
-        if d.spots.is_empty() {
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(crate::i18n::tr("Paint over a distraction on the photo to remove it.")).size(11.0).color(t.text_dim));
-        }
-    });
+    if lay.is_some() {
+        // (the new look counts the spots in the footer card)
+    } else {
+        padded(ui, |ui| {
+            let count_str = crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len());
+            ui.label(egui::RichText::new(count_str).size(12.0).color(t.text_dim));
+            if d.spots.is_empty() {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(crate::i18n::tr("Paint over a distraction on the photo to remove it.")).size(11.0).color(t.text_dim));
+            }
+        });
+    }
 
     let sel = app.session.active_spot.and_then(|i| d.spots.get(i).map(|sp| (i, sp.clone())));
     let bound = sel.as_ref().is_some_and(|(i, sp)| app.session.picked_spot() == Some(*i) && sp.shown_gen().is_none());
@@ -1008,35 +1155,62 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         (plain("ui.removeFeather", "Feather", 0.0, 100.0, 50.0), "feather", cur_feather),
         (plain("ui.removeOpacity", "Opacity", 0.0, 100.0, 100.0), "opacity", cur_opacity),
     ];
-    for (spec, key, v) in sliders {
-        let out = slider(ui, &spec, v, true, None);
-        let scale = if key == "size" { 1000.0 } else { 1.0 };
-        if let Some(v) = out.value {
-            match key {
-                "size" => app.ui.remove_size = (v / scale) as f32,
-                "feather" => app.ui.remove_feather = v as f32,
-                _ => app.ui.remove_opacity = v as f32,
+    let brush_sliders = |app: &mut LccApp, ui: &mut egui::Ui| {
+        for (spec, key, v) in sliders {
+            let out = slider(ui, &spec, v, true, None);
+            let scale = if key == "size" { 1000.0 } else { 1.0 };
+            if let Some(v) = out.value {
+                match key {
+                    "size" => app.ui.remove_size = (v / scale) as f32,
+                    "feather" => app.ui.remove_feather = v as f32,
+                    _ => app.ui.remove_opacity = v as f32,
+                }
+            }
+            if let Some((i, _)) = sel.as_ref().filter(|_| bound) {
+                let i = *i;
+                super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({"index": i, key: v / scale})));
             }
         }
-        if let Some((i, _)) = sel.as_ref().filter(|_| bound) {
-            let i = *i;
-            super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({"index": i, key: v / scale})));
-        }
+    };
+    if lay.is_some() {
+        super::look_rows::card(ui, None, |ui| brush_sliders(app, ui));
+        super::look_rows::between(ui);
+    } else {
+        brush_sliders(app, ui);
     }
     let generative = sel.as_ref().is_some_and(|(_, sp)| sp.mode == lcc_develop::SpotMode::Generate);
     if generative || (sel.is_none() && app.ui.tool == "generate") {
-        divider(ui);
-        padded(ui, |ui| super::genfill::remove_section(app, ui, sel.clone().filter(|_| generative)));
+        if let Some(lay) = lay {
+            super::look_rows::card(ui, Some((crate::i18n::tr("Generative Fill"), lay.cols.control_x)), |ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 })
+                    .show(ui, |ui| super::genfill::remove_section(app, ui, sel.clone().filter(|_| generative)));
+            });
+            super::look_rows::between(ui);
+        } else {
+            divider(ui);
+            padded(ui, |ui| super::genfill::remove_section(app, ui, sel.clone().filter(|_| generative)));
+        }
     }
     // Content-Aware's model: for a Content-Aware spot, or with the Content-Aware tool
     let content_aware = sel.as_ref().map_or(app.ui.tool == "fill", |(_, sp)| sp.mode == lcc_develop::SpotMode::Fill);
     // (the web build has no fill models)
     if content_aware && cfg!(not(target_arch = "wasm32")) {
-        divider(ui);
-        padded(ui, |ui| fill_model_section(app, ui));
+        if let Some(lay) = lay {
+            super::look_rows::card(ui, Some((crate::i18n::tr("Model"), lay.cols.control_x)), |ui| {
+                egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }).show(ui, |ui| fill_model_section(app, ui));
+            });
+            super::look_rows::between(ui);
+        } else {
+            divider(ui);
+            padded(ui, |ui| fill_model_section(app, ui));
+        }
     }
 
-    if let Some((i, sp)) = sel {
+    // --- Dedicated Selected Spot Section ---
+    if let (Some(lay), Some((i, sp))) = (lay, sel.as_ref()) {
+        selected_spot_card(app, ui, lay, *i, sp, d.spots.len());
+    } else if let Some((i, sp)) = sel {
         divider(ui);
         padded(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1131,9 +1305,13 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
     }
-    divider(ui);
+    rule(ui);
     special_removers(app, ui, id, &d);
-    divider(ui);
+    if let Some(lay) = lay {
+        remove_footer_card(app, ui, lay, d.spots.len());
+        return;
+    }
+    rule(ui);
     padded(ui, |ui| {
         let mut pins = app.ui.spot_pins;
         let r = ui.checkbox(&mut pins, crate::i18n::tr("Show Spot Pins (H)"));
@@ -1187,8 +1365,72 @@ pub fn dust_pump(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
+/// The new look's Red Eye: the two kinds as joined keys, what to do in the second ink, the eye in use as a card.
+fn red_eye_dense(app: &mut LccApp, ui: &mut egui::Ui, lay: super::look_rows::Lay, d: &lcc_develop::DevelopSettings) {
+    use crate::look::{Mark, PLAIN};
+    let g = lay.s.grid;
+    let row = lay.line(ui);
+    let keys = lay.whole(row);
+    let marks = [Mark::Text(crate::i18n::tr("Red Eye")), Mark::Text(crate::i18n::tr("Pet Eye"))];
+    let resps = lay.keys(ui, keys, &[&marks], &["eyeMode-red", "eyeMode-pet"], Some(usize::from(app.ui.eye_pet)), &|_| true);
+    for (i, r) in resps.iter().enumerate() {
+        if r.clicked() {
+            app.ui.eye_pet = i == 1;
+        }
+    }
+    dense_note(ui, lay, crate::i18n::tr("Drag over an eye on the photo; the pupil inside is found automatically."));
+    let n = d.red_eye.len();
+    if n == 0 {
+        return;
+    }
+    if app.ui.eye >= n {
+        app.ui.eye = n - 1;
+    }
+    let i = app.ui.eye;
+    let Some(eye) = d.red_eye.get(i).copied() else { return };
+    let title =
+        crate::i18n::tr_format!("{label} {index} of {n}", label = crate::i18n::tr(if eye.pet { "Pet Eye" } else { "Red Eye" }), index = i + 1, n = n);
+    super::look_rows::card(ui, Some((&title, lay.cols.control_x)), |ui| {
+        for k in ["pupilSize", "darken"] {
+            let cid = format!("redEye.{i}.{k}");
+            let Some(spec) = lcc_develop::controls::find(&cid) else { continue };
+            let v = lcc_develop::controls::get(d, &cid).unwrap_or(spec.default);
+            let out = slider(ui, spec, v, true, None);
+            super::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": cid, "value": v})));
+        }
+        if eye.pet {
+            let line = lay.line(ui);
+            let mut on = eye.catchlight.is_some();
+            let r = lay.tick(ui, line, line.left() + lay.cols.control_x, "catchlight", crate::i18n::tr("Add Catchlight"), &mut on);
+            if r.clicked() {
+                let _ = app.run("redeye.catchlight", json!({"index": i, "on": on}));
+            }
+        }
+        let line = lay.line(ui);
+        let ctl = lay.control(line);
+        let half = ((lay.cols.track_w - g.step) / 2.0).floor();
+        let a = Rect::from_min_size(ctl.min, vec2(half, g.control_h));
+        if lay.key(ui, a, "eyeDelete", Mark::Text(crate::i18n::tr("Delete")), PLAIN).clicked() {
+            let _ = app.run("redeye.delete", json!({"index": i}));
+        }
+        if n > 1 {
+            let b = Rect::from_min_size(pos2(ctl.left() + half + g.step, ctl.top()), vec2(half, g.control_h));
+            if lay.key(ui, b, "eyeDeleteAll", Mark::Text(crate::i18n::tr("Delete all")), PLAIN).clicked() {
+                for k in (0..n).rev() {
+                    let _ = app.run("redeye.delete", json!({"index": k}));
+                }
+            }
+        }
+    });
+    super::look_rows::between(ui);
+}
+
 fn red_eye(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
+    if let Some(lay) = super::look_rows::Lay::of(ui) {
+        red_eye_dense(app, ui, lay, &d);
+        return;
+    }
     header(ui, "Red Eye");
     padded(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -2185,27 +2427,7 @@ fn remove_selection_section(app: &mut LccApp, ui: &mut egui::Ui, sel: Option<(us
             ("background", "removeSelBackground", "Background"),
         ] {
             if text_button(ui, id, crate::i18n::tr(label), false).clicked() {
-                // + New: a selection of its own, in the selected spot's mode
-                let mut params = json!({"kind": kind, "op": if app.ui.remove_sel_subtract { "subtract" } else { "add" }});
-                if !app.ui.remove_sel_refine && sel.is_some() {
-                    let mode = match sel.map(|(_, sp)| sp.mode) {
-                        Some(lcc_develop::SpotMode::Fill) => "fill",
-                        Some(lcc_develop::SpotMode::Generate) => "generate",
-                        _ => "remove",
-                    };
-                    let _ = app.run("spot.select", json!({"index": null}));
-                    if let Some(o) = params.as_object_mut() {
-                        o.insert("mode".into(), json!(mode));
-                    }
-                } else if let Some(o) = params.as_object_mut().filter(|_| sel.is_none()) {
-                    let mode = app.ui.remove_tool.as_str();
-                    if matches!(mode, "remove" | "fill" | "generate") {
-                        o.insert("mode".into(), json!(mode));
-                    }
-                }
-                if let Err(e) = app.run_typed("spot.selection", params) {
-                    app.ai_error(ui.ctx(), e, None);
-                }
+                one_click_selection(app, ui.ctx(), kind, sel);
             }
         }
     });
@@ -2221,6 +2443,300 @@ fn remove_selection_section(app: &mut LccApp, ui: &mut egui::Ui, sel: Option<(us
             }
         });
     }
+}
+
+/// A one-click selection (Subject, Sky, Clothing, People, Background) for Remove, in the selected spot's mode.
+fn one_click_selection(app: &mut LccApp, ctx: &egui::Context, kind: &str, sel: Option<(usize, &lcc_develop::Spot)>) {
+    // + New: a selection of its own, in the selected spot's mode
+    let mut params = json!({"kind": kind, "op": if app.ui.remove_sel_subtract { "subtract" } else { "add" }});
+    if !app.ui.remove_sel_refine && sel.is_some() {
+        let mode = match sel.map(|(_, sp)| sp.mode) {
+            Some(lcc_develop::SpotMode::Fill) => "fill",
+            Some(lcc_develop::SpotMode::Generate) => "generate",
+            _ => "remove",
+        };
+        let _ = app.run("spot.select", json!({"index": null}));
+        if let Some(o) = params.as_object_mut() {
+            o.insert("mode".into(), json!(mode));
+        }
+    } else if let Some(o) = params.as_object_mut().filter(|_| sel.is_none()) {
+        let mode = app.ui.remove_tool.as_str();
+        if matches!(mode, "remove" | "fill" | "generate") {
+            o.insert("mode".into(), json!(mode));
+        }
+    }
+    if let Err(e) = app.run_typed("spot.selection", params) {
+        app.ai_error(ctx, e, None);
+    }
+}
+
+/// "2 spots on this photo", with the plural of the count.
+fn spots_on_photo(n: usize) -> String {
+    match n {
+        1 => crate::i18n::tr("1 spot on this photo").to_string(),
+        n => crate::i18n::tr_format!("{n} spots on this photo", n = n),
+    }
+}
+
+/// The new look's last Remove card: how many spots the photo has, Show Spot Pins, Tool Overlay and Delete all spots.
+fn remove_footer_card(app: &mut LccApp, ui: &mut egui::Ui, lay: super::look_rows::Lay, spots: usize) {
+    use crate::look::{Mark, PLAIN};
+    let g = lay.s.grid;
+    super::look_rows::card(ui, None, |ui| {
+        let line = lay.line(ui);
+        let d = crate::look::Draw::of(ui);
+        d.text(lay.whole(line), egui::Align::Min, line.center().y, d.dim(), &spots_on_photo(spots));
+        if spots == 0 {
+            let line = lay.line(ui);
+            let d = crate::look::Draw::of(ui);
+            d.text(
+                lay.whole(line),
+                egui::Align::Min,
+                line.center().y,
+                d.dim(),
+                crate::i18n::tr("Paint over a distraction on the photo to remove it."),
+            );
+        }
+        let line = lay.line(ui);
+        let mut pins = app.ui.spot_pins;
+        let r = lay.tick(ui, line, lay.control(line).left(), "spotPins", crate::i18n::tr("Show Spot Pins (H)"), &mut pins);
+        register(ui.ctx(), "checkbox:spotPins", r.rect);
+        if r.clicked() {
+            let _ = app.run("view.spotPins", json!({"show": pins}));
+        }
+        // Tool Overlay: when the pins show on the photo
+        let line = lay.line(ui);
+        lay.label(ui, line, crate::i18n::tr("Tool Overlay"));
+        let current = app.ui.tool_overlay;
+        let rect = lay.track(line);
+        register(ui.ctx(), "dropdown:toolOverlay", rect);
+        let r = crate::look::parts::dropdown(ui, rect, "toolOverlay", crate::i18n::tr(current.label()), PLAIN)
+            .on_hover_text(crate::i18n::tr("When pins show on the photo (Shift+H cycles)"));
+        egui::Popup::menu(&r).show(|ui| {
+            for m in crate::state::ToolOverlay::ALL {
+                let item = ui.selectable_label(m == current, crate::i18n::tr(m.label()));
+                register(ui.ctx(), format!("toolOverlay:{}", m.name()), item.rect);
+                if item.clicked() {
+                    let _ = app.run("view.toolOverlay", json!({"mode": m.name()}));
+                }
+            }
+        });
+        if spots > 0 {
+            let line = lay.line(ui);
+            let ctl = lay.control(line);
+            let a = Rect::from_min_size(ctl.min, vec2(lay.cols.track_w.min(ctl.width()), g.control_h));
+            if lay.key(ui, a, "removeClear", Mark::Text(crate::i18n::tr("Delete all spots")), PLAIN).clicked() {
+                for i in (0..spots).rev() {
+                    let _ = app.run("spot.delete", json!({"index": i}));
+                }
+            }
+        }
+    });
+    super::look_rows::between(ui);
+}
+
+/// A line in the second ink at the margin, between cards.
+fn dense_note(ui: &mut egui::Ui, lay: super::look_rows::Lay, text: &str) {
+    let g = lay.s.grid;
+    let row = lay.row(ui, g.reading_row.min(g.form_row));
+    let d = crate::look::Draw::of(ui);
+    d.text(lay.whole(row), egui::Align::Min, row.center().y, d.dim(), text);
+}
+
+/// The new look's Remove selection: Selection (New latched, Add, Subtract), Select with, Undo Step, Clear Selection.
+/// Heal and Clone make no selection: New stays, and the rest waits.
+fn selection_card(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    lay: super::look_rows::Lay,
+    selectable: bool,
+    spot_tool: Option<&str>,
+    sel: Option<(usize, &lcc_develop::Spot)>,
+) {
+    use crate::look::Mark;
+    let g = lay.s.grid;
+    super::look_rows::card(ui, None, |ui| {
+        let line = lay.line(ui);
+        lay.label(ui, line, crate::i18n::tr("Selection"));
+        let ctl = lay.control(line);
+        // three quarters of the column, all of it when the names would not fit
+        let part = if lay.text_fits(ui, ctl.width() * 0.75 / 3.0, &[crate::i18n::tr("Subtract")]) { 0.75 } else { 1.0 };
+        let keys = Rect::from_min_size(ctl.min, vec2(ctl.width() * part, g.control_h));
+        let (refine, subtract) = (app.ui.remove_sel_refine, app.ui.remove_sel_subtract);
+        // latched like Add: while it is, every click or stroke starts a Remove of its own (Heal and Clone always do)
+        let latched = !refine || !selectable;
+        let chosen = if latched {
+            0
+        } else if subtract {
+            2
+        } else {
+            1
+        };
+        let marks = [Mark::Both(Icon::Plus, crate::i18n::tr("New")), Mark::Text(crate::i18n::tr("Add")), Mark::Text(crate::i18n::tr("Subtract"))];
+        let resps = lay.keys(ui, keys, &[&marks], &["removeNew", "removeSelAdd", "removeSelSubtract"], Some(chosen), &|i| i == 0 || selectable);
+        for (i, r) in resps.into_iter().enumerate() {
+            let r = if i == 0 { r.on_hover_text(crate::i18n::tr("Start another Remove")) } else { r };
+            if !r.clicked() {
+                continue;
+            }
+            match i {
+                0 => {
+                    app.ui.remove_sel_refine = false;
+                    app.ui.remove_sel_subtract = false;
+                    if let Some(tool) = spot_tool.filter(|t| *t != "flat") {
+                        arm_remove_tool(app, tool);
+                    }
+                    let _ = app.run("spot.select", json!({"index": null}));
+                }
+                _ => {
+                    app.ui.remove_sel_refine = true;
+                    app.ui.remove_sel_subtract = i == 2;
+                }
+            }
+        }
+        if !selectable {
+            return;
+        }
+        // what makes the selection: the brush in use, or a tool that waits for a click on the photo, or a one-click kind
+        let line = lay.line(ui);
+        lay.label(ui, line, crate::i18n::tr("Select with"));
+        let ctl = lay.control(line);
+        // two rows of four; more rows of fewer when the names would not fit
+        let longest = [crate::i18n::tr("Background"), crate::i18n::tr("Clothing"), crate::i18n::tr("Color")];
+        let per = [4_usize, 3, 2].into_iter().find(|n| lay.text_fits(ui, ctl.width() / *n as f32, &longest)).unwrap_or(2);
+        let rows_n = 8_usize.div_ceil(per);
+        let area = Rect::from_min_size(ctl.min, vec2(ctl.width(), rows_n as f32 * g.control_h));
+        ui.add_space((rows_n as f32 - 1.0) * g.control_h);
+        let ways: [(&str, &str); 8] = [
+            ("removeSelBrush", "Brush"),
+            ("removeSelObject", "Object"),
+            ("removeSelColour", "Color"),
+            ("removeSelSubject", "Subject"),
+            ("removeSelSky", "Sky"),
+            ("removeSelClothing", "Clothing"),
+            ("removeSelPeople", "People"),
+            ("removeSelBackground", "Background"),
+        ];
+        let marks: Vec<Mark<'_>> = ways.iter().map(|(_, l)| Mark::Text(crate::i18n::tr(l))).collect();
+        let ids: Vec<&str> = ways.iter().map(|(i, _)| *i).collect();
+        let chosen = match app.ui.remove_sel_tool.as_deref().filter(|t| *t != "brush") {
+            Some("object") => 1,
+            Some("colour") => 2,
+            _ => 0,
+        };
+        let rows: Vec<&[Mark<'_>]> = marks.chunks(per).collect();
+        let resps = lay.keys(ui, area, &rows, &ids, Some(chosen), &|_| true);
+        for (i, r) in resps.into_iter().enumerate() {
+            if !r.clicked() {
+                continue;
+            }
+            match i {
+                0 => app.ui.remove_sel_tool = None,
+                1 => app.ui.remove_sel_tool = Some("object".to_string()),
+                2 => app.ui.remove_sel_tool = Some("colour".to_string()),
+                _ => {
+                    if let Some((kind, _)) = ["subject", "sky", "clothing", "people", "background"].iter().zip(ways.iter().skip(3)).nth(i - 3) {
+                        one_click_selection(app, ui.ctx(), kind, sel);
+                    }
+                }
+            }
+        }
+        if app.ui.remove_sel_tool.as_deref() == Some("colour") {
+            let line = lay.line(ui);
+            lay.label(ui, line, crate::i18n::tr("Tolerance"));
+            let mut v = app.ui.remove_sel_tolerance;
+            let r = ui.put(lay.track(line), egui::Slider::new(&mut v, 0.0..=100.0).show_value(true));
+            if r.changed() {
+                app.ui.remove_sel_tolerance = v;
+            }
+        }
+        if let Some((i, sp)) = sel
+            && sp.selection.as_ref().is_some_and(|s| !s.is_empty())
+        {
+            let line = lay.line(ui);
+            let whole = lay.whole(line);
+            let half = ((whole.width() - g.step) / 2.0).floor();
+            let (a, b) = (
+                Rect::from_min_size(whole.min, vec2(half, g.control_h)),
+                Rect::from_min_size(pos2(whole.left() + half + g.step, whole.top()), vec2(half, g.control_h)),
+            );
+            if lay.key(ui, a, "removeSelUndo", Mark::Text(crate::i18n::tr("Undo Step")), crate::look::PLAIN).clicked() {
+                let _ = app.run("spot.selection.undo", json!({"index": i}));
+            }
+            if lay.key(ui, b, "removeSelClear", Mark::Text(crate::i18n::tr("Clear Selection")), crate::look::PLAIN).clicked() {
+                let _ = app.run("spot.selection.clear", json!({"index": i}));
+            }
+        }
+    });
+    super::look_rows::between(ui);
+}
+
+/// The new look's Selected row: the spot in use, and the keys that refresh its source, reset, delete and deselect it.
+fn selected_spot_card(app: &mut LccApp, ui: &mut egui::Ui, lay: super::look_rows::Lay, i: usize, sp: &lcc_develop::Spot, count: usize) {
+    use crate::look::{Is, Mark, PLAIN};
+    let g = lay.s.grid;
+    let mode_lbl = match sp.mode {
+        lcc_develop::SpotMode::Heal => "Heal",
+        lcc_develop::SpotMode::Clone => "Clone",
+        lcc_develop::SpotMode::Remove => "Remove",
+        lcc_develop::SpotMode::Fill => "Content-Aware",
+        lcc_develop::SpotMode::Generate => "Generative",
+        lcc_develop::SpotMode::Flat => "Even Out",
+        lcc_develop::SpotMode::Cable => "Cable",
+    };
+    super::look_rows::card(ui, None, |ui| {
+        let line = lay.line(ui);
+        lay.label(ui, line, crate::i18n::tr("Selected"));
+        let has_source = sp.source_offset.is_some()
+            && !matches!(
+                sp.mode,
+                lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate | lcc_develop::SpotMode::Flat | lcc_develop::SpotMode::Cable
+            );
+        // from the right: Deselect, Delete, Reset and Refresh Source (when the spot has a source)
+        let tip = |label: &str, key: Option<&str>| crate::widgets::command_tooltip(ui, label, key);
+        let mut keys: Vec<(Icon, &str, String, Is)> = Vec::new();
+        if has_source {
+            keys.push((Icon::RotateRight, "spotRefresh", tip("Refresh Source", Some("/")), PLAIN));
+        }
+        keys.push((Icon::Reset, "spotReset", tip("Reset", None), PLAIN));
+        keys.push((Icon::Trash, "spotDelete", tip("Delete Spot", Some("Backspace")), PLAIN));
+        keys.push((Icon::Close, "spotDeselect", tip("Deselect", Some("Escape")), PLAIN));
+        let ctl = lay.control(line);
+        let w = g.control_h + g.step;
+        let from = ctl.right() - w * keys.len() as f32 + g.step;
+        let text = Rect::from_min_max(ctl.min, pos2(from - g.pad, ctl.max.y));
+        let d = crate::look::Draw::of(ui);
+        let words = crate::i18n::tr_format!("{mode} spot {} of {}", i + 1, count, mode = crate::i18n::tr(mode_lbl));
+        d.text(text, egui::Align::Min, line.center().y, d.body(), &words);
+        let mut clicked = None;
+        for (n, (icon, id, tip, is)) in keys.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(from + w * n as f32, line.top()), vec2(g.control_h, g.control_h));
+            register(ui.ctx(), format!("icon:{id}"), r);
+            if lay.key(ui, r, id, Mark::Icon(*icon, tip), *is).clicked() {
+                clicked = Some(*id);
+            }
+        }
+        match clicked {
+            Some("spotRefresh") => {
+                let _ = app.run("spot.refreshSource", json!({"index": i}));
+            }
+            Some("spotReset") => {
+                let def = lcc_develop::Spot::default();
+                app.ui.remove_size = def.size as f32;
+                app.ui.remove_feather = def.feather as f32;
+                app.ui.remove_opacity = def.opacity as f32;
+                let _ = app.run("spot.update", json!({"index": i, "size": def.size, "feather": def.feather, "opacity": def.opacity}));
+            }
+            Some("spotDelete") => {
+                let _ = app.run("spot.delete", json!({"index": i}));
+            }
+            Some("spotDeselect") => {
+                let _ = app.run("spot.select", json!({"index": null}));
+            }
+            _ => {}
+        }
+    });
+    super::look_rows::between(ui);
 }
 
 #[cfg(test)]

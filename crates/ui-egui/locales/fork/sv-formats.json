@@ -433,6 +433,7 @@
   "{n} selected": "{n} markerade",
   "{n} selected photos": "{n} markerade foton",
   "{n} selected photos · {pages} pages": "{n} valda foton · {pages} sidor",
+  "{n} spots on this photo": "{n} fläckar på det här fotot",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} uppgifter kan inte stoppas och kan avbrytas om du avslutar nu: {names}.",
   "{n}-shot pixel-shift series are not supported yet": "Pixel Shift-serier med {n} bilder stöds inte ännu",
   "{path} · {count} photos": "{path} · {count} foton",

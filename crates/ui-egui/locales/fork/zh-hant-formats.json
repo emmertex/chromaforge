@@ -405,6 +405,7 @@
   "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}": "{n} 個儲存的幻燈片播放尚未能移入目錄；它們仍列在「幻燈片播放」模組中，稍後會再次嘗試：{e}",
   "{n} selected": "已選取 {n} 張",
   "{n} selected photos": "已選 {n} 張照片",
+  "{n} spots on this photo": "此照片上有 {n} 處",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "有 {n} 個工作無法停止，現在結束可能會將其中斷：{names}。",
   "{n}-shot pixel-shift series are not supported yet": "尚不支援 {n} 張的像素位移系列",
   "{path} · {count} photos": "{path} · {count} 張相片",

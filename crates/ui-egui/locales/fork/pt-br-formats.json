@@ -405,6 +405,7 @@
   "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}": "{n} apresentações salvas ainda não puderam ser movidas para o catálogo; continuam listadas no módulo Apresentação de slides e a tentativa será repetida depois: {e}",
   "{n} selected": "{n} selecionadas",
   "{n} selected photos": "{n} fotos selecionadas",
+  "{n} spots on this photo": "{n} manchas nesta foto",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tarefas não podem ser interrompidas e podem ficar incompletas se você sair agora: {names}.",
   "{n}-shot pixel-shift series are not supported yet": "Séries Pixel Shift de {n} disparos ainda não são compatíveis",
   "{path} · {count} photos": "{path} · {count} fotos",

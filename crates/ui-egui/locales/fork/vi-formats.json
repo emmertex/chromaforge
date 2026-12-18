@@ -467,6 +467,7 @@
   "{n} selected": "Đã chọn {n}",
   "{n} selected photos": "{n} ảnh đã chọn",
   "{n} selected photos · {pages} pages": "{n} ảnh đã chọn · {pages} trang",
+  "{n} spots on this photo": "{n} vết trên ảnh này",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tác vụ không thể dừng và có thể bị cắt ngang nếu bạn thoát bây giờ: {names}.",
   "{n}-shot pixel-shift series are not supported yet": "Chưa hỗ trợ chuỗi Pixel Shift {n} lần chụp",
   "{path} · {count} photos": "{path} · {count} ảnh",

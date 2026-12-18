@@ -480,6 +480,7 @@
   "{n} selected": "არჩეულია {n}",
   "{n} selected photos": "არჩეული ფოტო: {n}",
   "{n} selected photos · {pages} pages": "მონიშნული ფოტოები: {n} · გვერდები: {pages}",
+  "{n} spots on this photo": "ამ ფოტოზე {n} ლაქა",
   "{n} stars": "{n} ვარსკვლავი",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} ამოცანის შეჩერება შეუძლებელია და ახლა გასვლისას შეიძლება შეწყდეს: {names}.",
   "{n}-shot pixel-shift series are not supported yet": "{n} კადრიანი Pixel Shift სერიები ჯერ არ არის მხარდაჭერილი",

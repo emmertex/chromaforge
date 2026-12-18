@@ -406,6 +406,7 @@
   "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}": "Не удалось пока перенести в каталог сохранённые слайд-шоу ({n}); они остаются в списке модуля «Слайд-шоу», перенос будет повторён позже: {e}",
   "{n} selected": "Выбрано: {n}",
   "{n} selected photos": "Выбрано фото: {n}",
+  "{n} spots on this photo": "Пятен на этом фото: {n}",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "Задач, которые нельзя остановить и которые могут прерваться при выходе сейчас: {n}: {names}.",
   "{n}-shot pixel-shift series are not supported yet": "Серии Pixel Shift из {n} снимков пока не поддерживаются",
   "{path} · {count} photos": "{path} · фото: {count}",
