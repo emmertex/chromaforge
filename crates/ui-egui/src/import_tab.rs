@@ -838,7 +838,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
                 if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
                     && let Err(e) = app.run("file.addPhotos", json!({}))
                 {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
             });
             ui.add_space(16.0);
@@ -857,7 +857,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
             .clicked()
             && let Err(e) = app.run("file.addPhotos", json!({}))
         {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
     }
 }
@@ -1358,7 +1358,7 @@ fn preset_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
                 s.preset_name = name.trim().to_string();
                 name.clear();
             }
-            Err(e) => app.toast(ui.ctx(), e),
+            Err(e) => app.toast_error(ui.ctx(), e),
         }
     }
     ui.data_mut(|d| d.insert_temp(name_id, name));
@@ -1403,7 +1403,7 @@ fn bar_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style
                 let n = v.get("importing").and_then(|n| n.as_u64()).unwrap_or(0);
                 app.toast(ui.ctx(), crate::i18n::tr_format!("Importing {n} photos…", n = n));
             }
-            Err(e) => app.toast(ui.ctx(), e),
+            Err(e) => app.toast_error(ui.ctx(), e),
         }
     }
     let mut x = r.left() + g.margin;
@@ -1429,7 +1429,7 @@ fn bar_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style
             {
                 let show = if i == 0 { "all" } else { "notImported" };
                 if let Err(e) = app.run("library.browse", json!({"path": b.path, "subfolders": b.subfolders, "show": show})) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
             }
             x += w + g.gutter;
@@ -1443,7 +1443,7 @@ fn bar_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style
         if resp.clicked()
             && let Err(e) = app.run("library.selectAll", json!({}))
         {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
         x += each + g.step;
     }
@@ -1467,7 +1467,7 @@ fn bar_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style
             if resp.clicked()
                 && let Err(e) = app.run("library.browse", json!({"path": b.path, "subfolders": sub}))
             {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
             x = resp.rect.right() + g.gutter;
         }
