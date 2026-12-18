@@ -22,6 +22,7 @@ pub mod catalog_ui;
 #[path = "catalog_ui_web.rs"]
 pub mod catalog_ui;
 pub mod chart_profile;
+pub mod choose;
 pub mod color_readout;
 mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
@@ -219,6 +220,8 @@ mod tests_capture_time;
 mod tests_catalog_ui;
 #[cfg(test)]
 mod tests_chart_profile;
+#[cfg(test)]
+mod tests_choose_buttons;
 #[cfg(test)]
 mod tests_classic;
 #[cfg(test)]
@@ -3203,6 +3206,11 @@ impl LccApp {
         let dropped: Vec<String> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().to_string()).filter(|p| !p.is_empty()).collect());
         if dropped.is_empty() {
+            return;
+        }
+        // a file dialog is open (a Choose… waits for its answer): the drop would act behind it
+        if pick::any_open(self) {
+            self.toast(ctx, crate::i18n::tr("Close the open dialog, then drop the files again"));
             return;
         }
         // a plug-in module dropped while the Plug-in Manager is open installs, not imports

@@ -24,6 +24,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::modern::COMMANDS)
         .chain(crate::modern_library::COMMANDS)
         .chain(crate::modern_sheets::COMMANDS)
+        .chain(crate::choose::COMMANDS)
         .chain(GRADING_COMMANDS)
         .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
@@ -106,6 +107,9 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         return Some(r);
     }
     if let Some(r) = crate::modern_sheets::run(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::choose::run(app, id, p) {
         return Some(r);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -368,6 +372,7 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     }
     crate::module::enabled(app, id)
         .or_else(|| crate::catalog_ui::enabled(app, id))
+        .or_else(|| crate::choose::enabled(app, id))
         .or_else(|| crate::timelapse_ui::enabled(app, id))
         .or_else(|| crate::run_presets_ui::enabled(app, id))
         .or_else(|| crate::email_photo::enabled(app, id))

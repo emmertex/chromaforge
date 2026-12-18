@@ -1239,20 +1239,10 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
     // template files: the dialogs pick the paths, the commands do the work
     ui.horizontal(|ui| {
         if app.services.pick_slideshow_templates.is_some() && ui.button(crate::i18n::tr("Import…")).clicked() {
-            let files = app.services.pick_slideshow_templates.as_mut().map(|pick| pick()).unwrap_or_default();
-            for path in files {
-                if let Err(e) = app.run("slideshow.importTemplate", json!({"path": path})) {
-                    app.toast_error(ui.ctx(), e);
-                }
-            }
+            choose_templates_to_import(app, ui.ctx());
         }
         if app.services.save_slideshow_template.is_some() && ui.button(crate::i18n::tr("Export…")).clicked() {
-            let stem = suggested_file_stem(&current).unwrap_or_else(|| "Slideshow Template".into());
-            if let Some(path) = app.services.save_slideshow_template.as_mut().and_then(|save| save(&format!("{stem}.json")))
-                && let Err(e) = app.run("slideshow.exportTemplate", json!({"name": current, "path": path}))
-            {
-                app.toast_error(ui.ctx(), e);
-            }
+            choose_template_file(app, ui.ctx(), &current);
         }
     });
     if !app.ui.slides.legacy_report.is_empty() {
@@ -1560,6 +1550,37 @@ fn suggested_file_stem(name: &str) -> Option<String> {
     let kept: String = name.trim().chars().take(64).map(|c| if c.is_alphanumeric() || " -_()".contains(c) { c } else { '_' }).collect();
     let kept = kept.trim();
     (!kept.is_empty() && !kept.chars().all(|c| c == '_')).then(|| kept.to_string())
+}
+
+/// Template Import…: the files come back as `slideshow.importTemplate`, one at a time.
+pub(crate) fn choose_templates_to_import(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::files(
+        Some(crate::i18n::tr("Import Slideshow Templates").into()),
+        crate::i18n::tr("Slideshow Templates"),
+        &["json"],
+    );
+    // several files: `slideshow.importTemplate` takes one at a time
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let paths: Vec<String> =
+            p.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        for path in paths {
+            if let Err(e) = app.run(id, json!({"path": path})) {
+                app.toast_error(ctx, e);
+            }
+        }
+    };
+    let now = |s: &mut crate::Services| s.pick_slideshow_templates.as_mut().map(|pick| pick());
+    crate::pick::choose(app, ctx, "slideshow.importTemplate", &json!({}), "paths", req, now, Some(answer));
+}
+
+/// Template Export…: the file comes back as `slideshow.exportTemplate` of template `current`.
+pub(crate) fn choose_template_file(app: &mut LccApp, ctx: &egui::Context, current: &str) {
+    let stem = suggested_file_stem(current).unwrap_or_else(|| "Slideshow Template".into());
+    let file = format!("{stem}.json");
+    let req =
+        crate::pick::PickRequest::save(crate::i18n::tr("Export Slideshow Template"), crate::i18n::tr("Slideshow Templates"), &["json"], file.clone());
+    let now = move |s: &mut crate::Services| s.save_slideshow_template.as_mut().map(|save| save(&file).into_iter().collect());
+    crate::pick::choose(app, ctx, "slideshow.exportTemplate", &json!({"name": current}), "path", req, now, None);
 }
 
 #[cfg(test)]

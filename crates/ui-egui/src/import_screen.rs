@@ -513,11 +513,9 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
             ui.horizontal_wrapped(|ui| {
                 let shown = if d.destination.trim().is_empty() { crate::i18n::tr("Catalog Originals").to_string() } else { d.destination.clone() };
                 ui.label(egui::RichText::new(shown).color(t.text_label));
-                if app.services.pick_folder.is_some()
-                    && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
-                    && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
+                if app.services.pick_folder.is_some() && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
                 {
-                    d.destination = f;
+                    crate::import::choose_destination(app, ui.ctx(), tab);
                 }
                 if !d.destination.is_empty() && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Library"), false).clicked() {
                     d.destination.clear();

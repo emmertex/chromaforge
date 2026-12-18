@@ -2162,6 +2162,10 @@ pub struct UiState {
     /// (its Choose… button, or Settings ▸ Folders): the column takes it on its next frame.
     #[serde(skip)]
     pub export_module_folder: Option<String>,
+    /// A watermark graphic chosen for the Export module's settings column (its Graphic Choose…,
+    /// answered off the UI thread): the column takes it on its next frame.
+    #[serde(skip)]
+    pub export_module_watermark: Option<String>,
     /// Culling: after a rating, flag or colour-label key, move to the next photo.
     pub auto_advance: bool,
     /// Caps Lock is on, as last seen from a letter key: it turns Auto Advance on while it lasts
@@ -3479,6 +3483,7 @@ impl Default for UiState {
             local_roots: Vec::new(),
             local_browse_root: None,
             export_module_folder: None,
+            export_module_watermark: None,
             compare: None,
             reference: None,
             toasts: Vec::new(),

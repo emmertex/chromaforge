@@ -1612,11 +1612,8 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     pick = true;
                 }
             });
-            if pick
-                && let Some(path) = app.services.pick_display_profile.as_mut().and_then(|pick| pick().into_iter().next())
-                && let Err(e) = app.run("view.softProof", json!({"profile": path}))
-            {
-                app.toast_error(ui.ctx(), e);
+            if pick {
+                crate::panels::settings::choose_display_profile(app, ui.ctx(), "view.softProof", json!({}), "profile");
             }
         });
         if app.ui.proof_profile.is_some() {

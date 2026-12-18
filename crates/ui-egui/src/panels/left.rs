@@ -1037,17 +1037,7 @@ fn local_rows(app: &mut LccApp, ui: &mut egui::Ui, now: &LocalNow) {
     }
     if app.services.pick_folder.is_some() && row(app, ui, "local:browse", Icon::Plus, crate::i18n::tr("Browse Folder…"), None, false, 0.0).clicked()
     {
-        let picked = app.services.pick_folder.as_mut().and_then(|f| f());
-        if let Some(path) = picked {
-            match app.run("library.browse", json!({"path": path, "show": "all"})) {
-                // the picked folder stays in Local (and comes back if it was hidden)
-                Ok(r) => {
-                    let dir = r.field("path").as_str().unwrap_or(&path).to_string();
-                    let _ = app.run("local.addRoot", json!({"path": dir}));
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
-            }
-        }
+        choose_local_folder(app, ui.ctx());
     }
     // the way back for hidden places: one comes back from the row itself; several are listed, so
     // each comes back on its own, or all at once (issue #2114: the row used to bring every one back)
@@ -2800,17 +2790,7 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
                 .on_hover_text(crate::i18n::tr("The folder was moved or renamed outside the app: point its photos at the new place"));
             register(ui.ctx(), "folderUpdateLocation", r.rect);
             if r.clicked() {
-                let picked = app.services.pick_folder.as_mut().and_then(|f| f());
-                if let Some(to) = picked {
-                    match app.run("folder.relocate", json!({"path": path, "to": to})) {
-                        // the overlay says it ("Update Folder Location"); only a relink that found nothing is a toast
-                        Ok(r) if r.field("relinked").as_u64().unwrap_or(0) == 0 => {
-                            app.toast(ui.ctx(), crate::i18n::tr_format!("{n} photos relinked", n = 0))
-                        }
-                        Ok(_) => {}
-                        Err(e) => app.toast_error(ui.ctx(), e),
-                    }
-                }
+                choose_new_location(app, ui.ctx(), path);
                 ui.close();
             }
         }
@@ -3031,6 +3011,35 @@ fn keyword_row(
             let _ = app.run("keyword.delete", json!({"keyword": n.path}));
         }
     });
+}
+
+/// Local's Browse Folder…: the folder comes back as `library.browse`, and stays in Local.
+pub(crate) fn choose_local_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Browse Folder…"));
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let path = p.get("path").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+        match app.run(id, p) {
+            // the picked folder stays in Local (and comes back if it was hidden)
+            Ok(r) => {
+                let dir = r.field("path").as_str().unwrap_or(&path).to_string();
+                let _ = app.run("local.addRoot", json!({"path": dir}));
+            }
+            Err(e) => app.toast_error(ctx, e),
+        }
+    };
+    crate::pick::choose(app, ctx, "library.browse", &json!({"show": "all"}), "path", req, crate::pick::folder_now, Some(answer));
+}
+
+/// Update Folder Location…: the folder's new place comes back as `folder.relocate`.
+pub(crate) fn choose_new_location(app: &mut LccApp, ctx: &egui::Context, path: &str) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Update Folder Location…"));
+    let answer: crate::pick::Answer = |app, ctx, id, p| match app.run(id, p) {
+        // the overlay says it ("Update Folder Location"); only a relink that found nothing is a toast
+        Ok(r) if r.field("relinked").as_u64().unwrap_or(0) == 0 => app.toast(ctx, crate::i18n::tr_format!("{n} photos relinked", n = 0)),
+        Ok(_) => {}
+        Err(e) => app.toast_error(ctx, e),
+    };
+    crate::pick::choose(app, ctx, "folder.relocate", &json!({"path": path}), "to", req, crate::pick::folder_now, Some(answer));
 }
 
 #[cfg(test)]

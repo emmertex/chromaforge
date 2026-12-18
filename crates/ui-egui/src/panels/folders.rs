@@ -51,16 +51,13 @@ fn add_folder_items(app: &mut LccApp, ui: &mut egui::Ui, can_create: bool) {
             ui.close();
         }
         if can_create && ui.button(crate::i18n::tr("Create Folder…")).clicked() {
-            let picked = app.services.pick_folder.as_mut().and_then(|f| f());
-            if let Some(parent) = picked {
-                create_prompt(app, &parent);
-            }
+            choose_parent(app, ui.ctx());
             ui.close();
         }
     }
 }
 
-fn create_prompt(app: &mut LccApp, parent: &str) {
+pub(crate) fn create_prompt(app: &mut LccApp, parent: &str) {
     app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
         title: crate::i18n::tr_format!("Create Folder in “{name}”", name = lcc_catalog::folders::folder_label(parent)),
         hint: "Folder name (created on disk)".into(),
@@ -120,4 +117,10 @@ pub fn volume_bar(ui: &mut egui::Ui, n: &lcc_catalog::FolderNode, open: bool) ->
     let spoken = if open { crate::i18n::tr("Collapse") } else { crate::i18n::tr("Expand") };
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, format!("{label}, {spoken}")));
     resp.on_hover_text(crate::i18n::tr_format!("{path} · {count} photos", path = path, count = count))
+}
+
+/// Create Folder…: the folder to create it in comes back as `dialog.createFolder`, which asks for the name.
+pub(crate) fn choose_parent(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Create Folder…"));
+    crate::pick::choose(app, ctx, "dialog.createFolder", &json!({}), "parent", req, crate::pick::folder_now, None);
 }
