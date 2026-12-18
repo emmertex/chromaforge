@@ -133,3 +133,5 @@ chromaforge-cli calibrate --max 300 ~/Pictures/2026
 | `CHROMAFORGE_MCP_DENY=a.b,c.*` | Refuses listed command IDs (exact / `prefix.*`) & tool names |
 | `CHROMAFORGE_MCP_ALLOW_TOOLS=x,y` | Allowlist for `tools/list` and `tools/call` |
 | `CHROMAFORGE_MCP_EXPORT_ROOT=DIR` | Forces export `path`/`dir` to resolve inside `DIR` (blocks `..`, symlinks out, `sameAsOriginal`; checked at export start) |
+
+Safe mode does not make a person confirm a large print. The `needsConfirmation` reply is a prompt for the agent to tell its user, not a lock: an agent that read the reply can send it back as `confirmReview`, with or without `CHROMAFORGE_MCP_SAFE=1`. Safe mode does refuse `app.printConfirmArea`, so an agent cannot raise the size at which a print asks. To keep large prints from an agent, refuse the print commands with `CHROMAFORGE_MCP_DENY` (for example `print.render,export.contactSheet,printui.print,printui.printOne,app.print,app.contactSheet`) or leave the printer to the person.
