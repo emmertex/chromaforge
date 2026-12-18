@@ -106,7 +106,7 @@ pub(crate) fn wb_row(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
             app.ui.tool.clear();
         } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
             // the same as W: from Compare, Survey or the grid it opens the photo in Detail
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
     }
     look::Draw::of(ui).label(&cols, row.left(), mid, crate::i18n::tr("WB"), s.ink);

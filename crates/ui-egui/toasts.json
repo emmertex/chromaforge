@@ -1244,10 +1244,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_row::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/edit.rs::lens_blur_body::toast_error::<e>",
    "class": "failure"
   },
@@ -2686,6 +2682,18 @@
   },
   {
    "key": "crates/ui-egui/src/panels/quick_develop.rs::dense_steps::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_menu::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit_look.rs::treatment_row::toast::Auto settings applied",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit_look.rs::wb_row::toast_error::<e>",
    "class": "failure"
   }
  ]
