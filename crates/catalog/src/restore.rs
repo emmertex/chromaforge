@@ -8,8 +8,8 @@
 //! ([`crate::library_files`]) replaces the library's own, whose original is set aside in `before-restore <stamp>/` (never
 //! deleted). A name the backup lacks stays, except the catalog's files, which move as one set (a v3 copy has no
 //! `catalog.redb`: the library's would be replayed against the copy's log), and what a restore cannot keep without
-//! checking it against the restored catalog: the caches tied to a photo id, which are set aside here (a restore that
-//! trims and splices them instead is a later step). The settings are merged, not copied: this machine's backup folder,
+//! checking it against the restored catalog: the caches tied to a photo id, which are set aside here (or, by default, cut
+//! down to the photos the restored catalog holds and filled from the backup: the engine's `restore_caches`). The settings are merged, not copied: this machine's backup folder,
 //! preview settings, window layout and last backup stay, the backup's other settings come. The lineage records the fork.
 //!
 //! **Staging.** The files come from the backup into `.restore-<stamp>.partial/` through a copier that follows no link and
