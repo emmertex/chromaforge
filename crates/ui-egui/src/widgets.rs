@@ -1268,7 +1268,14 @@ pub const PAD_L: f32 = 12.0;
 pub const PAD_R: f32 = 12.0;
 
 pub fn row_margin(ui: &Ui, classic: egui::Margin, top: i8, bottom: i8) -> egui::Margin {
-    if crate::theme::compact(ui.ctx()) { egui::Margin { left: PAD_L as i8, right: PAD_R as i8, top, bottom } } else { classic }
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: the grid's margin on both sides
+        egui::Margin { left: s.grid.margin as i8, right: s.grid.margin as i8, top, bottom }
+    } else if crate::theme::compact(ui.ctx()) {
+        egui::Margin { left: PAD_L as i8, right: PAD_R as i8, top, bottom }
+    } else {
+        classic
+    }
 }
 
 pub fn row_caption(ui: &mut Ui, id: &str, text: &str) -> Response {
@@ -1320,7 +1327,20 @@ fn dense_section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled:
     if let Some(b) = badge {
         let tw = ui.painter().layout_no_wrap(title.to_string(), t.font(s.text.title), t.text).size().x;
         let x = r.left() + s.grid.margin + s.grid.tick + s.grid.pad + tw + 7.0;
-        section_badge(ui, id, pos2(x, r.center().y), b, &t);
+        // the kit's quiet badge (as a file type's), readable on the bar
+        let d = crate::look::Draw::of(ui);
+        let text = crate::i18n::tr(b);
+        let _ = id;
+        if ui.visuals().dark_mode {
+            d.badge(x - 4.0 + d.badge_w(text), r.center().y, text);
+        } else {
+            // on the light bar the dark plate takes white text, so it reads in Silver and Paper
+            let g = &s.grid;
+            let w = d.badge_w(text);
+            let plate = Rect::from_min_size(pos2(x - 4.0, r.center().y - g.badge_h / 2.0), vec2(w, g.badge_h));
+            ui.painter().rect_filled(plate, 2.0, Color32::from_gray(0x4a));
+            ui.painter().text(plate.center(), Align2::CENTER_CENTER, text, egui::FontId::proportional(s.text.body), Color32::WHITE);
+        }
     }
     let mut toggled = None;
     if let Some(on) = enabled
