@@ -2065,6 +2065,7 @@ impl LccApp {
                 // Menu clicks can arrive before the next frame updates last_time.
                 let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
                 self.ui.show_toast(Toast::new(ToastKind::Message, message, now));
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Ok(v) = &r
                     && id == "catalog.backup"
                 {

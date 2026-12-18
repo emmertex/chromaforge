@@ -232,6 +232,8 @@ impl LibraryFile {
 }
 
 /// The table's entry for `name`, an entry of a library's folder.
+// (the web build copies no library's folder)
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn entry_for(name: &str) -> Option<&'static LibraryFile> {
     LIBRARY_FILES.iter().find(|f| name_matches(f.name, name))
 }
