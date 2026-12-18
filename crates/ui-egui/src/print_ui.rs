@@ -1255,7 +1255,16 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancel.clone();
     let work = move |handle: lcc_engine::activity::TaskHandle| -> Result<Value, String> {
-        let src = lcc_engine::creations::run_jobs_until(prepared, &|| stop.load(std::sync::atomic::Ordering::Relaxed)).map_err(|e| e.to_string())?;
+        // memory running short: the row says so, and critical memory pauses it (✕ ends the pause)
+        let say = |note: lcc_engine::pressure_watch::Note| handle.detail(note.text());
+        let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+        let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
+        let src = match lcc_engine::creations::run_jobs_watched(prepared, &|_| !stopped(), &watch) {
+            Ok(src) => src,
+            // stopped for memory with nothing written: a result like any other, not an error
+            Err(lcc_engine::creations::RenderStop::Pressure(refusal)) => return Ok(json!({"stopped": "pressure", "held": refusal.needed})),
+            Err(e) => return Err(e.to_string()),
+        };
         let small = src.warning().map(str::to_string);
         let text = lcc_print::text::ShapedText::with_system_fonts();
         let progress = &mut |page: usize, pages: usize| {
@@ -1336,6 +1345,11 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
             app.print.busy = false;
             sync_trust(&mut app.print);
             match r {
+                Ok(v) if v.get("stopped").and_then(Value::as_str) == Some("pressure") => {
+                    let msg = crate::i18n::tr("Printing stopped: the computer ran short of memory. Nothing was written or sent.").to_string();
+                    app.print.last = Some(v);
+                    app.toast_error(ctx, msg);
+                }
                 Ok(v) => {
                     let mut msg = if let Some(j) = v.get("job") {
                         crate::i18n::tr_format!("Sent {n} page(s) to the printer (job {j})", n = v.field("pages"), j = j)

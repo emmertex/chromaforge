@@ -325,6 +325,14 @@ pub fn needed_mb(bytes: u64) -> u64 {
 /// (`shrink` is the job's own way to need less). A program reads the [`Refusal`] instead.
 pub fn refusal_message(what: &str, shrink: &str, refusal: &Refusal) -> String {
     let mb = |bytes: u64| bytes >> 20;
+    if refusal.basis == Basis::PressureStop {
+        // (stopped part way: `needed` is what the job held, and nothing was written)
+        return format!(
+            "{what} was stopped because the computer ran critically short of memory (it held about {} MB); nothing was written: \
+             close other apps, or {shrink}, and run it again",
+            needed_mb(refusal.needed)
+        );
+    }
     let why = match (refusal.holder, refusal.basis) {
         (Some(Holder::Render { bytes }), _) => format!(", with other jobs holding {} MB", mb(bytes)),
         (Some(Holder::CacheBudget { bytes }), _) => format!(", with the caches set to keep {} MB", mb(bytes)),

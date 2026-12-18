@@ -145,6 +145,7 @@ pub mod preset_xmp;
 pub mod presets;
 mod presets_save;
 pub mod presets_smart;
+pub mod pressure_watch;
 pub mod profile_bodies;
 pub mod profile_edits;
 pub mod profile_refs;

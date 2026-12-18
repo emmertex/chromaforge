@@ -25,7 +25,8 @@ use crate::cmd::{CommandSpec, always, bad, cmd};
 use crate::export::{ExportFormat, ExportOptions, encode_image};
 use crate::job_memory::{Claim, JobBudget, JobClass};
 use crate::media::RenderJob;
-use crate::refusal::Refusal;
+use crate::pressure_watch::{Gate, Halt, Watch, checkpoint};
+use crate::refusal::{Advice, Refusal};
 use crate::{EngineError, Result, Session};
 use lcc_print::review::{Review, ReviewInput, SelectionBasis};
 
@@ -363,7 +364,6 @@ fn precheck_print_with(
     asked: bool,
     free_space: &dyn Fn(&std::path::Path) -> Option<u64>,
 ) -> std::result::Result<bool, PrepareError> {
-    use crate::refusal::Advice;
     match precheck_job(doc, dpi, depth, output, budget) {
         Ok(()) => Ok(false),
         Err(PrepareError::Refusal(mut refusal)) => {
@@ -421,6 +421,8 @@ pub struct Prepared {
     scratch: Option<crate::spill::Scratch>,
     /// Renders made at once: as many as the claim has room for, up to this computer's own width.
     width: usize,
+    /// What the claim holds, in bytes.
+    held: u64,
 }
 
 impl Prepared {
@@ -470,6 +472,9 @@ impl PrepareError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RenderStop {
     Cancelled,
+    /// The system ran critically short of memory and the stop is on ([`crate::pressure_watch::CRITICAL_STOPS_JOB`]):
+    /// nothing was written. The refusal says what the job held.
+    Pressure(Refusal),
     Failed(String),
 }
 
@@ -477,8 +482,30 @@ impl std::fmt::Display for RenderStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => f.write_str("cancelled before every photo was rendered"),
+            Self::Pressure(_) => f.write_str("stopped because the computer ran short of memory; nothing was written"),
             Self::Failed(why) => f.write_str(why),
         }
+    }
+}
+
+impl From<RenderStop> for PrepareError {
+    /// A stop for memory is the refusal it carries; anything else is a failure with its message.
+    fn from(stop: RenderStop) -> Self {
+        match stop {
+            RenderStop::Pressure(refusal) => Self::Refusal(refusal),
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+/// The refusal of a job stopped for memory part way, which held `held` bytes.
+fn pressure_stop(held: u64) -> Refusal {
+    Refusal {
+        needed: held,
+        granted: held,
+        basis: crate::refusal::Basis::PressureStop,
+        holder: Some(crate::refusal::Holder::Pressure),
+        advice: vec![Advice::CloseOtherApps],
     }
 }
 
@@ -604,6 +631,7 @@ fn prepare(
         .try_claim_up_to(JobClass::Render, need, each, (at_once - 1) as u64, owner, &budget.machine, budget.override_bytes)
         .map_err(PrepareError::Refusal)?;
     let width = usize::try_from(more).unwrap_or(usize::MAX).saturating_add(1);
+    let held = need.saturating_add(more.saturating_mul(each));
     let scratch = spill.map(crate::spill::Scratch::create).transpose().map_err(PrepareError::Failed)?;
     let mut jobs = Vec::with_capacity(sizes.len());
     let mut infos = HashMap::new();
@@ -613,7 +641,7 @@ fn prepare(
         infos.insert(key.clone(), photo_info(photo));
         jobs.push((key, s.export_job(id, side, side, OutputSpace::Srgb, depth).map_err(PrepareError::Failed)?));
     }
-    Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, dpi), finish: None, scratch, width })
+    Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, dpi), finish: None, scratch, width, held })
 }
 
 /// Runs the jobs from [`prepare_jobs`].
@@ -628,9 +656,20 @@ pub fn run_jobs_until(prepared: Prepared, stopped: &(dyn Fn() -> bool + Sync)) -
 }
 
 /// [`run_jobs`] that calls `go(done)` with the photos rendered so far before each batch of
-/// renders and once at the end; a `false` stops it.
+/// renders and once at the end; a `false` stops it. It never pauses for memory ([`Watch::sync`]).
 pub fn run_jobs_counted(prepared: Prepared, go: &(dyn Fn(usize) -> bool + Sync)) -> std::result::Result<PreparedPhotos, RenderStop> {
-    let Prepared { jobs, infos, claim, warning, finish, scratch, width } = prepared;
+    run_jobs_watched(prepared, go, &Watch::sync())
+}
+
+/// [`run_jobs_counted`] that also looks at the system's memory pressure before each batch ([`crate::pressure_watch`]):
+/// it can pause, say so through `watch`, and stop with nothing written.
+pub fn run_jobs_watched(
+    prepared: Prepared,
+    go: &(dyn Fn(usize) -> bool + Sync),
+    watch: &Watch<'_>,
+) -> std::result::Result<PreparedPhotos, RenderStop> {
+    let Prepared { jobs, infos, claim, warning, finish, scratch, width, held } = prepared;
+    let mut gate = Gate::new(watch.policy);
     let mut disk = scratch.map(|scratch| {
         scratch.sweep_others();
         DiskPhotos { scratch, files: HashMap::new(), last: Default::default(), failed: Default::default() }
@@ -648,6 +687,10 @@ pub fn run_jobs_counted(prepared: Prepared, go: &(dyn Fn(usize) -> bool + Sync))
         if stopped(count) {
             return Err(RenderStop::Cancelled);
         }
+        checkpoint(&mut gate, watch).map_err(|halt| match halt {
+            Halt::Cancelled => RenderStop::Cancelled,
+            Halt::Pressure => RenderStop::Pressure(pressure_stop(held)),
+        })?;
         let batch: Vec<(String, RenderJob)> = jobs.by_ref().take(width).collect();
         let done: Vec<(String, Done)> = if batch.len() <= 1 || cfg!(target_arch = "wasm32") {
             batch.into_iter().map(|(k, j)| (k, run(j))).collect()
@@ -698,7 +741,7 @@ pub fn render_document(
     doc.validate().map_err(|e| failed(e.to_string()))?;
     let output = JobOutput::Raster { bleed: opt.include_bleed };
     let prepared = prepare_jobs(s, doc, opt.dpi, output, budget, "page render")?;
-    let mut photos = run_jobs(prepared).map_err(|e| failed(e.to_string()))?;
+    let mut photos = run_jobs(prepared).map_err(PrepareError::from)?;
     let n = doc.pages.len();
     let text = lcc_print::text::ShapedText::new();
     let pages = doc
@@ -824,7 +867,7 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
             None => prepare_jobs(s, &doc, settings.job.dpi, JobOutput::Pdf, &budget, "page render"),
         }
         .map_err(|e| render_refused(c, e))?;
-        let photos = run_jobs(prepared).map_err(|e| bad(c, e.to_string()))?;
+        let photos = run_jobs(prepared).map_err(|e| render_refused(c, e.into()))?;
         let mut out = lcc_print::output::to_pdf(&doc, &settings, &photos, &lcc_print::text::ShapedText::new(), &Default::default(), &mut |_, _| true)
             .map_err(|e| bad(c, e.to_string()))?;
         out.warnings.extend(photos.warning().map(str::to_string));
@@ -1276,9 +1319,15 @@ impl ContactSheetWork {
     /// (photos done so far) and before each page (`done` = [`Self::len`]); a `false` stops the run
     /// with an error and no document.
     pub fn run(self, go: &(dyn Fn(usize) -> bool + Sync)) -> std::result::Result<ContactSheetPdf, String> {
+        self.run_watched(go, &Watch::sync())
+    }
+
+    /// [`Self::run`] that pauses for critical memory and says so through `watch` ([`run_jobs_watched`]).
+    pub fn run_watched(self, go: &(dyn Fn(usize) -> bool + Sync), watch: &Watch<'_>) -> std::result::Result<ContactSheetPdf, String> {
         let total = self.len();
-        let mut photos = run_jobs_counted(self.prepared, go).map_err(|e| match e {
+        let mut photos = run_jobs_watched(self.prepared, go, watch).map_err(|e| match e {
             RenderStop::Cancelled => "Contact sheet cancelled".to_string(),
+            RenderStop::Pressure(_) => "Contact sheet stopped: the computer ran short of memory, and nothing was written".to_string(),
             RenderStop::Failed(why) => why,
         })?;
         let text = lcc_print::text::ShapedText::new();
@@ -1727,6 +1776,78 @@ mod tests {
             }
         }
         assert_eq!(width_with(u64::MAX, &mut s).ok(), Some(most), "never more than the computer makes at once or the photos there are");
+    }
+
+    /// Runs a four-photo job with `reading` as the system's pressure and `policy`, recording the row's notes.
+    fn run_under(
+        reading: Option<lcc_sysmem::PressureReading>,
+        policy: crate::pressure_watch::PressurePolicy,
+        cancel_after: Option<usize>,
+    ) -> (std::result::Result<PreparedPhotos, RenderStop>, Vec<crate::pressure_watch::Note>, usize, JobBudget) {
+        use std::sync::Mutex;
+        let mut s = Session::with_demo();
+        let (doc, _) = sheet_of(&s, 4, false);
+        let budget = roomy();
+        let prepared = prepare_jobs(&mut s, &doc, 40.0, JobOutput::Pdf, &budget, "t").unwrap();
+        let notes = Mutex::new(Vec::new());
+        let slept = Mutex::new(0usize);
+        let (get, say) = (|| reading, |n| notes.lock().unwrap().push(n));
+        let cancelled = || cancel_after.is_some_and(|n| *slept.lock().unwrap() >= n);
+        let sleep = |_| *slept.lock().unwrap() += 1;
+        let watch = Watch { policy, reading: &get, note: &say, cancelled: &cancelled, sleep: &sleep };
+        let r = run_jobs_watched(prepared, &|_| true, &watch);
+        let (notes, slept) = (notes.into_inner().unwrap(), slept.into_inner().unwrap());
+        (r, notes, slept, budget)
+    }
+
+    fn critical(trust: lcc_sysmem::Trust) -> Option<lcc_sysmem::PressureReading> {
+        Some(lcc_sysmem::PressureReading { level: lcc_sysmem::Pressure::Critical, trust })
+    }
+
+    #[test]
+    fn a_job_pauses_for_critical_memory_then_goes_on_and_a_stop_writes_nothing() {
+        use crate::pressure_watch::{Note, PressurePolicy};
+        use std::time::Duration;
+        let policy = |stops_job| PressurePolicy { pause: Duration::from_millis(300), stops_job };
+        // pause 300 ms in slices of 100, then on: every photo rendered, the claim kept with the photos
+        let (r, notes, slept, budget) = run_under(critical(lcc_sysmem::Trust::Trusted), policy(false), None);
+        let photos = r.unwrap();
+        assert_eq!((photos.images.len(), slept), (4, 3), "paused once, in all");
+        assert_eq!(notes, [Note::Paused, Note::Continuing]);
+        assert_eq!(budget.ledger.claims().len(), 1, "held while the photos are");
+        drop(photos);
+        assert!(budget.ledger.claims().is_empty());
+
+        // an advisory reading only says so
+        let (r, notes, slept, _) = run_under(critical(lcc_sysmem::Trust::Advisory), policy(true), None);
+        assert_eq!((r.unwrap().images.len(), slept, notes), (4, 0, vec![Note::Low]));
+
+        // with the stop on, memory still critical when the pause is spent ends the job with what it held, and frees it
+        let (r, notes, slept, budget) = run_under(critical(lcc_sysmem::Trust::Trusted), policy(true), None);
+        let Err(RenderStop::Pressure(refusal)) = r else { panic!("{:?}", r.map(|p| p.images.len())) };
+        assert_eq!((slept, notes), (3, vec![Note::Paused]));
+        assert_eq!((refusal.basis, refusal.holder), (crate::refusal::Basis::PressureStop, Some(crate::refusal::Holder::Pressure)));
+        assert!(refusal.needed > 0 && refusal.needed == refusal.granted);
+        assert!(budget.ledger.claims().is_empty(), "nothing is held by a stopped job");
+
+        // the stop reaches a caller as the typed error, with a message that says nothing was written
+        let e = PrepareError::from(RenderStop::Pressure(refusal)).into_engine("this render", "use fewer photos");
+        let EngineError::ResourceLimit { refusal, msg } = e else { panic!("{e:?}") };
+        assert_eq!(refusal.basis, crate::refusal::Basis::PressureStop);
+        assert!(msg.contains("stopped") && msg.contains("nothing was written") && msg.contains("close other apps"), "{msg}");
+
+        // ✕ ends a pause within a slice
+        let (r, _, slept, budget) = run_under(critical(lcc_sysmem::Trust::Trusted), policy(false), Some(1));
+        assert_eq!((r.err(), slept), (Some(RenderStop::Cancelled), 1));
+        assert!(budget.ledger.claims().is_empty());
+    }
+
+    #[test]
+    fn a_synchronous_caller_never_pauses_for_memory() {
+        use crate::pressure_watch::PressurePolicy;
+        let (r, notes, slept, _) = run_under(critical(lcc_sysmem::Trust::Trusted), PressurePolicy::here_sync(), None);
+        assert_eq!((r.is_ok(), slept), (!crate::pressure_watch::CRITICAL_STOPS_JOB, 0));
+        assert!(notes.len() <= 1);
     }
 
     #[test]

@@ -219,14 +219,23 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, Co
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c) = (progress.clone(), cancel.clone());
     let (tx, rx) = channel();
+    // (the row exists before the worker, which says on it when memory runs short and it waits)
+    let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
+    let handle = row.handle();
     let work = move || {
+        let say = |note: lcc_engine::pressure_watch::Note| handle.detail(note.text());
+        let stopped = || c.load(Ordering::Relaxed);
+        let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
         let result = prepared
-            .run(&|done| {
-                if let Ok(mut g) = p.lock() {
-                    g.0 = done;
-                }
-                !c.load(Ordering::Relaxed)
-            })
+            .run_watched(
+                &|done| {
+                    if let Ok(mut g) = p.lock() {
+                        g.0 = done;
+                    }
+                    !c.load(Ordering::Relaxed)
+                },
+                &watch,
+            )
             .and_then(|doc| {
                 if c.load(Ordering::Relaxed) {
                     return Err("Contact sheet cancelled".into());
@@ -245,7 +254,6 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, Co
     std::thread::Builder::new().name("contact-sheet".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
     app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, plugin_destination: None, limit_from: None });
     Ok(json!({"background": true, "total": total}))

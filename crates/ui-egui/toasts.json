@@ -1140,6 +1140,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Reset",
    "class": "result"
   },
@@ -1160,11 +1164,11 @@
    "class": "progress"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
    "class": "failure"
   },
   {
@@ -1176,12 +1180,8 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
    "class": "failure"
-  },
-  {
-    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
-    "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::<text>#2",
@@ -2428,6 +2428,10 @@
   },
   {
    "key": "crates/ui-egui/src/print_ui.rs::run_inner::toast_error::<e.to_string()>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::start::toast_error::<msg>",
    "class": "failure"
   },
   {
