@@ -608,7 +608,8 @@ impl Frame {
     }
 
     /// The resamplings [`Self::sample`] takes a `src_w × src_h` source through to a `w × h` output, as the colour NR's
-    /// noise model carries them ([`crate::sensor_noise`]): the orientation, the prefilter, then the bilinear sample.
+    /// noise model carries them ([`crate::sensor_noise`]): the orientation, the prefilter, then the sample (bilinear, or
+    /// Catmull-Rom from process V15: [`WarpFilter`]).
     /// The sample is a [`Resample::Shift`](crate::sensor_noise::Resample::Shift) when the mapping only moves the picture
     /// (each output pixel then reads its source at the same fraction of a pixel; a flip does too), otherwise a phase
     /// spread over the pixel (a rotation, a scale, a lens warp, whose vignetting gain is not carried).
@@ -622,6 +623,7 @@ impl Frame {
         if let Some(to) = plan.prefilter {
             steps.push(Resample::Resize { from: (plan.ow, plan.oh), to, filter: self.downscale });
         }
+        let cubic = self.filter == WarpFilter::CatmullRomClamped;
         match plan.mode {
             SampleMode::Copy => {}
             SampleMode::Affine(xf) => {
@@ -631,12 +633,13 @@ impl Frame {
                     // output pixel x (centre x + 0.5) reads the source at ±(x + 0.5) + e, whose bilinear phase is the
                     // fraction of that minus the half pixel
                     let phase = |s: f64, t: f64| ((0.5 * s + t - 0.5).rem_euclid(1.0)) as f32;
-                    steps.push(Resample::Shift { x: phase(a, e), y: phase(d, f) });
+                    let (x, y) = (phase(a, e), phase(d, f));
+                    steps.push(if cubic { Resample::ShiftCatmullRom { x, y } } else { Resample::Shift { x, y } });
                 } else {
-                    steps.push(Resample::Bilinear);
+                    steps.push(if cubic { Resample::CatmullRom } else { Resample::Bilinear });
                 }
             }
-            SampleMode::Warp(_) => steps.push(Resample::Bilinear),
+            SampleMode::Warp(_) => steps.push(if cubic { Resample::CatmullRom } else { Resample::Bilinear }),
         }
         steps
     }
