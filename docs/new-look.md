@@ -91,3 +91,14 @@ colour must differ.
   left and the items of the chosen group on the right, with the same drag and drop and the same registered ids as before.
 - Pictures of every page: `SETTINGS_LOOK_DIR=<folder> cargo test -p lcc-ui-egui --lib tests_settings_look`
   (`SETTINGS_LOOK_LIGHT=1` for Silver).
+
+## Dialogs (package nui-dialogs)
+
+- **Shell** (`dialog_look.rs`): in the look every dialog opens in `look::rows::window_frame` with a header bar (`title_bar`: the
+  title and a close key), the body inset by one gutter (`body_frame`) and the foot keys of one size (the widest name, never
+  narrower than two number boxes). Classic and Modern keep their dialog frame.
+- **Delete Photos**: three keys; Remove from Catalog is the blue default, Delete from Disk stands at the left of the row.
+- **Forms**: kit slider rows (`dialog_look::slider_row`, used by `kit_gap`, `kit_linear`), number fields, joined Capture Time keys,
+  two-column View Options, chevron sections in Advanced Search and the Copy/Paste Settings trees in a card of their own.
+- Pictures of the dialogs: `NUI_SHOTS=<folder> cargo test -p lcc-ui-egui --lib small_dialogs_draw_in_the_compact_look`.
+

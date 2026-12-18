@@ -1350,6 +1350,9 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
 }
 
 fn heading(ui: &mut egui::Ui, title: &str) {
+    if crate::dialog_look::section_head(ui, title) {
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     ui.add_space(6.0);
     ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(13.0)).color(t.text));

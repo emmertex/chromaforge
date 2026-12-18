@@ -294,13 +294,29 @@ pub fn view_options(app: &mut LccApp, ui: &mut egui::Ui) {
     let lib = &app.ui.lib;
     let (mut expanded, mut index, mut badges) = (lib.cell_style == CellStyle::Expanded, lib.cell_index, lib.cell_badges);
     let mut names = app.ui.show_filenames;
-    ui.label(egui::RichText::new(crate::i18n::tr("Grid View Style")).strong());
-    ui.horizontal(|ui| {
-        let r = ui.radio_value(&mut expanded, false, crate::i18n::tr("Compact Cells"));
-        register(ui.ctx(), "radio:viewOptions.compact", r.rect);
-        let r = ui.radio_value(&mut expanded, true, crate::i18n::tr("Expanded Cells"));
-        register(ui.ctx(), "radio:viewOptions.expanded", r.rect);
-    });
+    if crate::dialog_frame::in_form(ui) && crate::look::dense(ui).is_some() {
+        // the new look: a card, and the two cell styles as joined keys
+        crate::dialog_frame::group_begin(ui, Some("Grid View Style"));
+        let g = crate::look::style_of(ui).grid;
+        let names = [crate::i18n::tr("Compact Cells").to_string(), crate::i18n::tr("Expanded Cells").to_string()];
+        let each = names.iter().map(|n| n.chars().count() as f32 * 6.0 + 2.0 * g.pad).fold(g.number_w, f32::max);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(each * 2.0, g.control_h), egui::Sense::hover());
+        for (i, id) in ["radio:viewOptions.compact", "radio:viewOptions.expanded"].into_iter().enumerate() {
+            register(ui.ctx(), id, egui::Rect::from_min_size(rect.min + egui::vec2(each * i as f32, 0.0), egui::vec2(each, rect.height())));
+        }
+        let marks = [crate::look::parts::Mark::Text(&names[0]), crate::look::parts::Mark::Text(&names[1])];
+        if let Some(i) = crate::look::parts::segments(ui, rect, "viewOptionsCells", &marks, Some(usize::from(expanded)), true) {
+            expanded = i == 1;
+        }
+    } else {
+        ui.label(egui::RichText::new(crate::i18n::tr("Grid View Style")).strong());
+        ui.horizontal(|ui| {
+            let r = ui.radio_value(&mut expanded, false, crate::i18n::tr("Compact Cells"));
+            register(ui.ctx(), "radio:viewOptions.compact", r.rect);
+            let r = ui.radio_value(&mut expanded, true, crate::i18n::tr("Expanded Cells"));
+            register(ui.ctx(), "radio:viewOptions.expanded", r.rect);
+        });
+    }
     ui.add_space(6.0);
     let r = ui.checkbox(&mut index, crate::i18n::tr("Show Index Numbers"));
     register(ui.ctx(), "check:viewOptions.index", r.rect);
