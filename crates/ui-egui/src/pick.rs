@@ -196,7 +196,7 @@ pub fn folder_now(s: &mut Services) -> Option<Vec<String>> {
     s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
 }
 
-/// Whether a chooser is open: a drop on the window waits until it closes.
+/// Whether a chooser is open: a drag or drop on the window behind it is ignored.
 pub fn any_open(app: &LccApp) -> bool {
     !app.pending_picks.is_empty()
 }

@@ -241,10 +241,34 @@ fn a_drop_while_a_chooser_is_open_leaves_the_dialog_as_it_was() {
     h.settle(SETTLE);
     assert!(h.app.ui.dialog.is_none(), "no import review behind the chooser: {:?}", h.app.ui.dialog.as_ref().map(std::mem::discriminant));
     assert_eq!(h.app.catalog_ui.dialog, before, "New Catalog as it was");
-    assert!(toast(&mut h).contains("Close the open dialog"), "the drop is refused, and says why");
+    assert_eq!(toast(&mut h), "", "the drop does nothing behind the chooser, not even a message");
     answer(&mut h, &asked, PickKind::Folder, &["/pics"]);
     let Some(CatalogDialog::NewCatalog { parent, name }) = &h.app.catalog_ui.dialog else { panic!("New Catalog stays open") };
     assert_eq!((parent.as_str(), name.as_str()), ("/pics", "Mine"));
+    drop(dir);
+}
+
+#[test]
+fn a_drag_over_the_window_while_a_chooser_is_open_shows_no_drop_overlay() {
+    let (dir, path) = temp("lc-choose-hover");
+    let (mut h, asked) = app();
+    let shown = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w == "dropOverlay");
+    let hover = |h: &mut Headless, paths: Value| {
+        let r = h.request("ui.dropFiles", json!({"paths": paths, "hover": true}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+    };
+    hover(&mut h, json!([path]));
+    assert!(shown(&h), "with no chooser, a drag shows what a drop would do");
+    hover(&mut h, json!([]));
+    run(&mut h, "catalog.new", json!({}));
+    click(&mut h, "button:catalogParent");
+    hover(&mut h, json!([path]));
+    assert!(!shown(&h), "the chooser is modal: the window behind it offers no drop");
+    hover(&mut h, json!([]));
+    answer(&mut h, &asked, PickKind::Folder, &["/pics"]);
+    hover(&mut h, json!([path]));
+    assert!(shown(&h), "once the chooser closes, a drag shows the overlay again");
     drop(dir);
 }
 

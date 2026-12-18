@@ -3208,9 +3208,9 @@ impl LccApp {
         if dropped.is_empty() {
             return;
         }
-        // a file dialog is open (a Choose… waits for its answer): the drop would act behind it
+        // a file dialog is open (a Choose… waits for its answer): it is modal, so a drop on the
+        // window behind it does nothing (no message either: the dialog would cover it)
         if pick::any_open(self) {
-            self.toast(ctx, crate::i18n::tr("Close the open dialog, then drop the files again"));
             return;
         }
         // a plug-in module dropped while the Plug-in Manager is open installs, not imports
