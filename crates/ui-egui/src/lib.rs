@@ -2046,6 +2046,7 @@ impl LccApp {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
+                self.ui.status_refusal = (e.message.clone(), self.ui.status_refusal.1.wrapping_add(1));
                 // no detector yet: offer it (its terms first) instead of only saying so
                 if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
