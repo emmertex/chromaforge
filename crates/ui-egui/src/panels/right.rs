@@ -1481,7 +1481,7 @@ fn keywording_dense(app: &mut LccApp, ui: &mut egui::Ui, selection: &[PhotoId], 
         let toggled = if none_in_set {
             form::row(ui, "", g.number_h, |ui, rect| {
                 let d = Draw::of(ui);
-                d.text(rect, egui::Align::Min, rect.center().y, d.dim(), crate::i18n::tr("Nothing in this set yet"));
+                d.text(rect, egui::Align::Min, rect.center().y, d.dim(), crate::i18n::tr("Keywords you add to this set appear here."));
                 None
             })
         } else {
