@@ -939,7 +939,11 @@ pub(crate) fn summary(app: &mut LccApp, f: &ExportForm<'_>) -> [String; 2] {
         D::SameAsOriginal => crate::i18n::tr_format!("“{}” next to the originals", sub),
     };
     let first = crate::i18n::tr_format!("{files} × {kind} into {place}", files = files, kind = kind, place = place);
+    // the card list exists on native builds only; the web build has the one browser GPU
+    #[cfg(not(target_arch = "wasm32"))]
     let two = lcc_engine::gpu::adapters().iter().filter(|e| e.usable).count() >= 2;
+    #[cfg(target_arch = "wasm32")]
+    let two = false;
     let st = &app.ui.settings;
     let cards = if two && !st.export_cpu_only && st.export_cards == lcc_engine::export::ExportCards::Both {
         crate::i18n::tr("Using both graphics cards").to_string()
