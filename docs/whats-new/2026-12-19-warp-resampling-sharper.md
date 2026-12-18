@@ -1,0 +1,2 @@
+### Lens corrections and straightening keep more fine detail
+- Photos edited on the new process V15 keep about 92 % of their fine detail through lens corrections, straightening, perspective and colour-fringe correction, where the old filter kept about 80 %: a merged Pixel Shift photo with lens correction on is nearly as sharp as with it off. The sharper filter shows slightly more of the camera's noise at high ISO, and a hard edge gets no halo. New photos use V15; photos edited before keep their look until you choose Update to Current Process.
