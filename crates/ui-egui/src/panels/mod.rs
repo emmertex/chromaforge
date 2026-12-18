@@ -202,7 +202,7 @@ pub fn toast(app: &mut LccApp, ctx: &egui::Context) {
     for (toast, r) in shown.iter().zip(rects) {
         let Some(r) = r else { continue };
         let fade = ((toast.until - now) / 0.25).clamp(0.0, 1.0) as f32;
-        let look = crate::toast::look(&t, toast.kind, fade, &m);
+        let look = crate::toast::look(&t, toast.kind, fade, &m).dense(ctx, fade);
         // a sticky message keeps room at its right for the button that dismisses it
         let button = if toast.key.is_some() { crate::toast::DISMISS_WIDTH * m.size.clamp(0.5, 2.0) as f32 } else { 0.0 };
         let galley = painter.layout(toast.text.clone(), t.font(look.font), look.text, wrap - button);
@@ -241,7 +241,7 @@ fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
     let t = Tokens::get(ctx);
     let fade = ((a.until - now) / 0.25).clamp(0.0, 1.0) as f32;
     let m = app.ui.settings.messages.clone();
-    let look = crate::toast::look(&t, crate::ToastKind::Action, fade, &m);
+    let look = crate::toast::look(&t, crate::ToastKind::Action, fade, &m).dense(ctx, fade);
     let top = m.from_top(crate::slideshow_show::full_screen_playing(app));
     let gap = m.edge_gap();
     let (pivot, anchor) = if top {
@@ -257,8 +257,18 @@ fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&a.text).font(t.font(look.font)).color(look.text));
                 ui.add_space(8.0);
-                let b = ui.button(egui::RichText::new(&a.button).font(t.semibold(13.0)));
-                crate::widgets::register(ui.ctx(), "button:toastAction", b.rect);
+                let b = match crate::look::dense(ui) {
+                    Some(s) => crate::button::Button::new(&a.button)
+                        .widget("button:toastAction")
+                        .min_width(2.0 * s.grid.number_w)
+                        .min_height(s.grid.control_h)
+                        .show(ui),
+                    None => {
+                        let b = ui.button(egui::RichText::new(&a.button).font(t.semibold(13.0)));
+                        crate::widgets::register(ui.ctx(), "button:toastAction", b.rect);
+                        b
+                    }
+                };
                 clicked = b.clicked();
             });
         })

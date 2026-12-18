@@ -400,7 +400,15 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
                         crate::progress::spinner(ui, 16.0);
                     }
                     for (i, (bid, label, _)) in buttons.iter().enumerate() {
-                        if crate::button::Button::new(label).widget(format!("button:{bid}")).show(ui).clicked() {
+                        let mut key = crate::button::Button::new(label).widget(format!("button:{bid}"));
+                        // the new look: keys of one height; a lone key is the default (blue)
+                        if let Some(s) = crate::look::dense(ui) {
+                            key = key.min_width(2.0 * s.grid.number_w).min_height(s.grid.footer_key);
+                            if buttons.len() == 1 {
+                                key = key.primary();
+                            }
+                        }
+                        if key.show(ui).clicked() {
                             chosen = Some(i);
                         }
                     }

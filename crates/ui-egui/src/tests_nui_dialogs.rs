@@ -192,3 +192,44 @@ fn no_dialog_row_passes_its_card() {
     }
     assert!(bad.is_empty(), "rows past their card:\n{}", bad.join("\n"));
 }
+
+/// Messages, the Activity list and the quit prompt in the Compact layout: an Undo message with a kit key, and Activity
+/// rows with a Cancel key. With `NUI_SHOTS` set, writes `messages.png` and `quit-prompt.png`.
+#[test]
+fn messages_and_activity_draw_in_the_compact_look() {
+    let dir = std::env::var_os("NUI_SHOTS").map(std::path::PathBuf::from);
+    let mut h = app(true, [1100.0, 760.0]);
+    let now = h.time();
+    h.app.ui.show_toast(crate::toast::Toast::new(crate::ToastKind::Message, "12 photos added to Album Picks", now));
+    h.app.ui.toast_action = Some(crate::state::ToastAction {
+        text: "Moved 12 photos to Album Picks".into(),
+        button: "Undo".into(),
+        command: "edit.undo".into(),
+        params: json!({}),
+        until: now + 600.0,
+    });
+    let g1 = h.app.session.activity.start("export", "Exporting 412 photos", lcc_engine::activity::Cancel::Yes);
+    g1.progress(177, 412);
+    std::thread::sleep(Duration::from_millis(700));
+    h.step();
+    h.step();
+    h.app.activity_list = true;
+    h.step();
+    h.settle(Duration::from_secs(60));
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(has(&h, "button:toastAction"), "the Undo message has its key");
+    assert!(has(&h, &format!("activity:cancel:{}", g1.id())), "the task has a Cancel key");
+    if let Some(d) = &dir {
+        save(d, "messages.png", &h.paint());
+    }
+    h.app.ui.toasts.clear();
+    h.app.ui.toast_action = None;
+    h.app.activity_list = false;
+    h.app.quit_prompt = Some(crate::QuitPrompt::Tasks("1 task is still running: Exporting. Quitting stops it.".into()));
+    h.settle(Duration::from_secs(60));
+    if let Some(d) = &dir {
+        save(d, "quit-prompt.png", &h.paint());
+    }
+    h.app.quit_prompt = None;
+    h.step();
+}

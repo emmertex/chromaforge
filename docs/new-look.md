@@ -102,3 +102,9 @@ colour must differ.
   two-column View Options, chevron sections in Advanced Search and the Copy/Paste Settings trees in a card of their own.
 - Pictures of the dialogs: `NUI_SHOTS=<folder> cargo test -p lcc-ui-egui --lib small_dialogs_draw_in_the_compact_look`.
 
+## Messages and Activity (package nui-dialogs, part 2)
+
+- **Messages** take the kit's window face and list-size text (`toast::Look::dense`); sizes stay as they were, so the stack keeps its room for each. The Undo message's key is a kit key.
+- **Activity**: a head ("Activity" and Stop All), and a Cancel key in place of the cross on each row; Pause and Settings keys stay where they were.
+- **Notices** with one button show it as the default (blue) key; keys of one height.
+
