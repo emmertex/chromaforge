@@ -1063,6 +1063,9 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
 }
 
 fn filmstrip(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
+    if let Some(s) = crate::look::dense(ui) {
+        return filmstrip_dense(ui, app, r, s);
+    }
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
     register(ui.ctx(), "book:filmstrip", r);
@@ -1100,6 +1103,124 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
                     }
                 }
             });
+        });
+    });
+}
+
+/// The strip in the new look: the same cells as the other modules, dragged onto the pages from the photo.
+fn filmstrip_dense(ui: &mut egui::Ui, app: &mut LccApp, r: Rect, s: &'static crate::look::style::Style) {
+    use crate::look::film::{Cell, Size};
+    use crate::look::parts::Draw;
+    use crate::look::style::State;
+    let painter = ui.painter().clone();
+    let d = Draw::new(&painter, s);
+    d.block(r, s.canvas);
+    register(ui.ctx(), "book:filmstrip", r);
+    let ids = app.session.visible_cloned();
+    let used: HashMap<String, usize> = app.ui.book.book.photos().into_iter().fold(HashMap::new(), |mut m, p| {
+        *m.entry(p.to_string()).or_insert(0) += 1;
+        m
+    });
+    let size = Size::of(r.height(), app.ui.settings.film_names);
+    let pitch = size.pitch();
+    let thumb_px = crate::panels::detail::film_thumb_px(size.cell.x, ui.ctx().pixels_per_point());
+    let marks = app.ui.settings.film_badges;
+    let body = r.shrink2(egui::vec2(0.0, 2.0));
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * pitch, size.cell.y.min(body.height())), Sense::hover());
+            let painter = ui.painter().clone();
+            let d = Draw::new(&painter, s);
+            for (i, id) in ids.iter().enumerate().take(50_000) {
+                let cr = Rect::from_min_size(pos2(area.left() + i as f32 * pitch, area.top()), size.cell);
+                let local = Rect::from_min_size(pos2(i as f32 * pitch, 0.0), cr.size());
+                if !local.intersects(vp) {
+                    continue;
+                }
+                let resp = ui.interact(cr, egui::Id::new(("book-film", id.0)), Sense::click_and_drag());
+                crate::panels::grid::request_thumb(app, *id, thumb_px, 8);
+                register(ui.ctx(), format!("book:film:{}", id.0), cr);
+                resp.dnd_set_drag_payload(PhotoDrag(id.0));
+                if resp.clicked() {
+                    let _ = app.run("library.select", json!({"ids": [id.0]}));
+                }
+                let thumb = app.renderer.thumb(*id);
+                let failed = thumb.is_none() && app.renderer.thumb_failure(*id).is_some();
+                let Some(ph) = app.session.catalog.photo(*id) else { continue };
+                crate::access::named(&resp, egui::WidgetType::Button, &ph.file_name);
+                let stem = ph.file_name.rsplit_once('.').map_or(ph.file_name.as_str(), |(n, _)| n).to_owned();
+                let video = if ph.kind == lcc_catalog::MediaKind::Video {
+                    ph.duration.map(crate::panels::film::clock).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let copy = ph.virtual_copy_name().unwrap_or_default().to_owned();
+                let data = Cell {
+                    name: &stem,
+                    kind: &ph.format,
+                    stars: if marks { usize::from(ph.rating.min(5)) } else { 0 },
+                    flag: match ph.flag {
+                        _ if !marks => None,
+                        lcc_catalog::Flag::Pick => Some(crate::icons::Icon::FlagPickFilled),
+                        lcc_catalog::Flag::Reject => Some(crate::icons::Icon::FlagReject),
+                        lcc_catalog::Flag::None => None,
+                    },
+                    label: ph.label.filter(|_| marks).and_then(|l| lcc_catalog::ColorLabel::ALL.iter().position(|c| *c == l)),
+                    edited: false,
+                    cropped: false,
+                    exported: false,
+                    stack: "",
+                    stack_hover: false,
+                    copy: &copy,
+                    video: &video,
+                    away: false,
+                    loading: thumb.is_none() && !failed,
+                    unreadable: failed,
+                };
+                let sel = app.session.selection.state_of(*id);
+                let state = if resp.is_pointer_button_down_on() || resp.dragged() {
+                    State::Pressed
+                } else if resp.hovered() {
+                    State::Hover
+                } else {
+                    State::Normal
+                };
+                let room = size.room(cr);
+                let photo = match &thumb {
+                    Some(tex) if tex.size[0] > 0 && tex.size[1] > 0 => {
+                        let [tw, th] = tex.size;
+                        let k = (room.width() / tw as f32).min(room.height() / th as f32);
+                        Rect::from_center_size(room.center(), vec2((tw as f32 * k).round().max(1.0), (th as f32 * k).round().max(1.0)))
+                    }
+                    _ => room,
+                };
+                let picture = |p: &egui::Painter, at: Rect| match &thumb {
+                    Some(tex) => {
+                        p.image(tex.id(), at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    None => {
+                        p.rect_filled(at, 0.0, s.badge);
+                    }
+                };
+                d.film_cell(
+                    cr,
+                    &data,
+                    &size,
+                    state,
+                    sel != lcc_engine::SelectionState::NotSelected,
+                    sel == lcc_engine::SelectionState::Active,
+                    photo,
+                    &picture,
+                );
+                // how many times the photo is in the book
+                if let Some(n) = used.get(&id.0.to_string()) {
+                    let text = n.to_string();
+                    let w = d.wide(&text) + 2.0 * s.grid.step;
+                    let b = Rect::from_min_size(pos2(photo.right() - w - s.grid.step, photo.top() + s.grid.step), vec2(w, s.grid.mark + 2.0));
+                    d.block(b, s.badge);
+                    d.text(b, egui::Align::Center, b.center().y, d.body(), &text);
+                }
+            }
         });
     });
 }

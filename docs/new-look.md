@@ -75,3 +75,15 @@ visuals (`theme::apply_compact`).
 Other themes: Midnight, Silver and Paper derive their faces from their tokens with the same rule (light from above:
 raised parts light on top with a shadow under, sunken parts dark on top with a light lip). Ask `style.dark` when a
 colour must differ.
+
+## The filmstrip (package nui-filmstrip)
+
+- **Cell** (`look/film.rs`, `Draw::film_cell`): the picture with the name and file type above it and the flag, stars and
+  colour label in a strip under it; stack, virtual copy, crop, video length and "original away" marks sit on the cell.
+  `Size::of(height, names)` gives the cell and the pitch for the strip's height; the same cells draw the Book strip.
+- **Strip** (`panels/film.rs`): `film::show` replaces the old strip in the loupe and the other modules when the look is on
+  (`detail.rs` calls it behind `look::dense`). Clicks, drags (Map geotagging, Custom Order), Tab focus, stack marks and the
+  registered ids (`film:<id>`, `filmstack:<id>`, `filmmarks:<id>`, `badge:missing:<id>`) are the strip's old contract.
+- **Speed**: `tests_film_strip.rs` pins the marks and has an ignored timing test (`OLD_STRIP` switches the old strip on
+  in tests); with 1,640 photos a frame takes the same time as before (within 3 %).
+
