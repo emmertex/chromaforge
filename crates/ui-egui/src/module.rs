@@ -1363,11 +1363,12 @@ fn plate_menu(app: &mut LccApp, ui: &mut egui::Ui, plate: Rect) {
 
 pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let dense = crate::look::dense(ui);
     egui::Panel::top("module_bar")
-        .exact_size(44.0)
+        .exact_size(if dense.is_some() { crate::look::film::MODULE_BAR } else { 44.0 })
         .frame(
             egui::Frame::NONE
-                .fill(t.chrome)
+                .fill(dense.map_or(t.chrome, |s| s.panel))
                 .inner_margin(egui::Margin { left: 14, right: 14, top: 0, bottom: 0 })
                 .stroke(egui::Stroke::new(1.0, t.divider)),
         )
@@ -1405,8 +1406,11 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
             let sep = 22.0;
             let total: f32 = sizes.iter().map(|(_, w)| w).sum::<f32>() + sep * sizes.len().saturating_sub(1) as f32;
             let mut x = (full.right() - total).max(plate.right() + 40.0);
+            // the new look's keys are one group of fixed-width keys
+            let dense_w =
+                dense.map(|_| (shown.len().max(1) as f32 * crate::look::film::MODULE_W).min((full.right() - plate.right() - 40.0).max(0.0)));
 
-            let quick_zone = crate::quick_bar::zone(full, plate.right(), x);
+            let quick_zone = crate::quick_bar::zone(full, plate.right(), dense_w.map_or(x, |w| full.right() - w));
             let quick_hover = crate::quick_bar::hover(app, ui, quick_zone);
 
             if ip.show_status && !busy && !app.ui.status.is_empty() {
@@ -1435,6 +1439,57 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
             }
 
             crate::quick_bar::show(app, ui, quick_zone, quick_hover);
+            if let Some(s) = dense {
+                // the new look: one group of keys, the open module lit
+                let g = &s.grid;
+                let big = crate::look::style::Style { text: crate::look::style::Type { body: s.text.window, ..s.text }, ..*s };
+                let painter = ui.painter().clone();
+                let d = crate::look::Draw::new(&painter, &big);
+                let n = shown.len().max(1);
+                let w = dense_w.unwrap_or(0.0);
+                let row = Rect::from_min_size(pos2(full.right() - w, full.center().y - g.footer_key / 2.0), vec2(w, g.footer_key));
+                let joints = d.joined(row, &[n]);
+                let mut switch_to = None;
+                let mut states = Vec::new();
+                for (i, m) in shown.iter().enumerate() {
+                    let Some(j) = joints.get(i) else { continue };
+                    let id = format!("module:{}", m.map_or("import", |m| m.key()));
+                    register(ui.ctx(), &id, j.content);
+                    let resp = ui.interact(j.content, egui::Id::new(&id), Sense::click());
+                    let on = match m {
+                        None => importing,
+                        Some(m) => *m == app.ui.module && !importing,
+                    };
+                    crate::access::choice(&resp, label_of(m), on);
+                    if resp.clicked() && !on {
+                        switch_to = Some(*m);
+                    }
+                    resp.context_menu(|ui| picker_menu(app, ui));
+                    let st = crate::look::parts::state_of(&resp, crate::look::Is { selected: on, enabled: true });
+                    states.push((i, on, st));
+                }
+                let chosen = states.iter().find(|(_, on, _)| *on).map(|(i, ..)| *i);
+                for (i, on, st) in states.iter().filter(|(_, on, _)| !*on).chain(states.iter().filter(|(_, on, _)| *on)) {
+                    let _ = on;
+                    if let (Some(j), Some(m)) = (joints.get(*i), shown.get(*i)) {
+                        d.joint(j, crate::look::Mark::Text(crate::i18n::tr(label_of(m))), *st);
+                    }
+                }
+                let _ = chosen;
+                if let Some(m) = switch_to {
+                    let result = match m {
+                        None => app.run("view.importTab", json!({})),
+                        Some(m) => {
+                            let back = if importing { app.run("view.libraryTab", json!({})) } else { Ok(json!({})) };
+                            back.and_then(|_| app.run(m.command(), json!({})))
+                        }
+                    };
+                    if let Err(e) = result {
+                        app.ui.status = e;
+                    }
+                }
+                return;
+            }
             let mut switch_to = None;
             for (i, (m, w)) in sizes.iter().enumerate() {
                 if i > 0 {

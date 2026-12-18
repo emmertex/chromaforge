@@ -1050,8 +1050,8 @@ pub(crate) fn full_screen_show(app: &mut LccApp, ctx: &egui::Context) {
 pub fn toolbar(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::bottom("slideshow-toolbar")
-        .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 4)))
+        .exact_size(crate::look::dense(ui).map_or(t.bottom_bar_h, |s| s.grid.footer_h))
+        .frame(egui::Frame::NONE.fill(crate::look::dense(ui).map_or(t.chrome, |s| s.panel)).inner_margin(egui::Margin::symmetric(10, 4)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let n = photos(app).len();

@@ -87,3 +87,14 @@ colour must differ.
 - **Speed**: `tests_film_strip.rs` pins the marks and has an ignored timing test (`OLD_STRIP` switches the old strip on
   in tests); with 1,640 photos a frame takes the same time as before (within 3 %).
 
+## The window frame (package nui-frame)
+
+- **Menu bar and top bar** (`panels/topbar.rs`): in the look the bar is `look::film::MENU_BAR` high with the menu titles on the left,
+  the search field sunken in the middle with the AI key and the filter key beside it, and the cloud, help, share, import and
+  appearance keys as one joined group at the right.
+- **Module bar** (`module.rs`): one group of keys (`look::film::MODULE_W` each) with the open module lit; the quick bar keeps the
+  room between the plate and the keys.
+- **Bottom toolbar** (`panels/bottombar_dense.rs`): view modes, sort, stars, flags, labels, zoom and Auto Sync as keys in one
+  bar; Print and Slideshow take the same bar height. Registered ids are as before (`icon:*`, `module:*`, `star:bottom:N`,
+  `toggle:autoSync`).
+
