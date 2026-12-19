@@ -103,6 +103,7 @@ fn a_mask_pins_menu_closes_like_any_menu() {
 #[test]
 fn a_spot_pins_menu_closes_like_any_menu() {
     let mut h = develop("remove");
+    h.app.ui.spot_pins = true;
     let r = h.request("engine.execute", json!({"command": "spot.add", "params": {"mode": "heal", "points": [[0.5, 0.5]], "size": 0.02}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
