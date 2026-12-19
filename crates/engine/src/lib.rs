@@ -2279,6 +2279,10 @@ impl Session {
         let crop_changed = old.crop != new_crop;
         let adims = cmd::develop::crop_dims(self, id);
         let ainfo = self.source_info(id);
+        // (a raw file shown from its embedded preview reads as no raw in its facts, and is one)
+        let is_raw =
+            |x: PhotoId, info: &lcc_pipeline::SourceInfo| info.raw || self.catalog.photo(x).is_some_and(|p| p.kind == lcc_catalog::MediaKind::Raw);
+        let a_raw = is_raw(id, &ainfo);
         let mut compute = Vec::new();
         let ops = self
             .selection
@@ -2291,7 +2295,9 @@ impl Session {
                 if wb_changed {
                     // each photo on its own scale: Kelvin on a raw with one, relative elsewhere
                     lcc_pipeline::local::normalize_wb(&mut synced, &self.source_info(x));
-                    sync_same::synced_wb(&ainfo, old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
+                    let oinfo = self.source_info(x);
+                    let o_raw = is_raw(x, &oinfo);
+                    sync_same::synced_wb(&ainfo, old, new, &oinfo, &d, own_auto.get(&x).copied(), (a_raw, o_raw), &mut synced);
                 }
                 if crop_changed {
                     synced.crop = sync_same::synced_crop(&new_crop, adims, cmd::develop::crop_dims(self, x));
