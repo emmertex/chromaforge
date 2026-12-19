@@ -34,7 +34,9 @@ fn hostile_strings_and_sizes_never_panic() {
             }
             let dpi = [72.0, 0.0, f32::NAN, 600.0][rng.below(4)];
             let (_, r) = e.render(&block, dpi, &xforms[rng.below(xforms.len())]);
-            assert!(r.width.saturating_mul(r.height) <= 1 << 28, "{}x{}", r.width, r.height);
+            let bytes = (r.width as u64).saturating_mul(r.height as u64).saturating_mul(lcc_text::render::BYTES_PER_PIXEL);
+            assert!(bytes <= lcc_text::render::MAX_RASTER_BYTES, "{}x{}", r.width, r.height);
+            assert!(r.rgba.len() == r.width * r.height * 4 && (r.refused.is_none() || r.rgba.is_empty()), "refusal leaves nothing drawn");
         },
     );
 }

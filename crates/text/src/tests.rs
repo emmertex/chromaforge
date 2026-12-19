@@ -130,6 +130,55 @@ fn hostile_sizes_do_not_panic() {
     let _ = render(&mut e, &point("x", 12.0), f64::NAN, f64::INFINITY);
 }
 
+/// Text whose ink rectangle would need gigabytes of working memory is refused with a typed reason
+/// (not silently blank, not an allocation abort), and the clipped form draws just the wanted part.
+#[test]
+fn oversized_text_is_refused_not_blank_and_clipping_still_draws() {
+    use crate::render::{Refusal, rasterize_clipped};
+    let mut e = TextEngine::new();
+    // 30000 px glyphs: a ~30000 x 30000 px raster, 18 GB at 20 B/px
+    let huge = point("H", 30_000.0);
+    let (layout, r) = render(&mut e, &huge, 100.0, 40_000.0);
+    assert_eq!(r.refused, Some(Refusal::TooLarge));
+    assert!(r.rgba.is_empty() && r.width == 0 && r.height == 0);
+    // empty text is not a refusal
+    let (_, empty) = render(&mut e, &point("   ", 30_000.0), 0.0, 0.0);
+    assert_eq!(empty.refused, None);
+    // a window onto the huge box draws, and matches the same window of a raster that is big enough to take
+    let xf = Xform([1.0, 0.0, 0.0, 1.0, 100.0, 40_000.0]);
+    let ink = crate::render::ink_rect(&layout, &xf).expect("the H has ink");
+    let clip = [ink[0] + 500, ink[1] + 8_000, ink[0] + 564, ink[1] + 8_048];
+    let part = rasterize_clipped(&layout, &xf, crate::AntiAlias::Smooth, Some(clip));
+    assert_eq!(part.refused, None);
+    assert_eq!(rect(&part), clip);
+    assert!(alpha_sum(&part) > 1.0, "the stem of the H crosses the window");
+    // a window that misses the ink is empty, not refused
+    let miss = rasterize_clipped(&layout, &xf, crate::AntiAlias::Smooth, Some([-500, -500, -400, -400]));
+    assert_eq!((miss.refused, miss.width), (None, 0));
+}
+
+#[test]
+fn clipped_raster_equals_the_same_window_of_the_full_raster() {
+    use crate::render::rasterize_clipped;
+    let mut e = TextEngine::new();
+    let t = styled("Ink gy", CharStyle { size_pt: 40.0, underline: true, ..Default::default() });
+    let xf = Xform([1.0, 0.0, 0.0, 1.0, 10.5, 60.25]);
+    let layout = e.layout(&t, 72.0);
+    let full = crate::render::rasterize(&layout, &xf, crate::AntiAlias::Smooth);
+    let clip = [full.x0 + 7, full.y0 + 3, full.x0 + 40, full.y0 + 31];
+    let part = rasterize_clipped(&layout, &xf, crate::AntiAlias::Smooth, Some(clip));
+    assert_eq!(rect(&part), clip);
+    for y in clip[1]..clip[3] {
+        for x in clip[0]..clip[2] {
+            let a = ((y - full.y0) as usize * full.width + (x - full.x0) as usize) * 4;
+            let b = ((y - part.y0) as usize * part.width + (x - part.x0) as usize) * 4;
+            for k in 0..4 {
+                assert!((full.rgba[a + k] - part.rgba[b + k]).abs() < 1e-4, "pixel {x},{y} channel {k}");
+            }
+        }
+    }
+}
+
 #[test]
 fn bundled_fonts_cover_latin() {
     let mut e = TextEngine::new();
