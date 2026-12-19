@@ -828,7 +828,9 @@ pub fn name_editor(
     let shown = egui::Area::new(egui::Id::new("face-name-editor")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_min_width(230.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut edit.text).hint_text(crate::i18n::tr("Name")).desired_width(220.0));
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut edit.text).hint_text(crate::i18n::tr("Name")).desired_width(super::settings::combo_w(ui, 220.0)),
+            );
             register(ui.ctx(), "field:faceName", r.rect);
             if edit.fresh {
                 r.request_focus();
@@ -919,7 +921,15 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
                 crate::i18n::tr_format!("Trained prototypes from {faces} confirmed faces across {people} people.", faces = trained, people = people),
             );
         }
-    } else if maintenance.field("state").as_str() == Some("complete") {
+    }
+    // training that wasn't done or saved is said once, in the engine's words
+    if let Some(why) = maintenance.field("problem").as_str() {
+        let task_id = maintenance.field("taskId").as_u64();
+        if task_id != app.caches.faces_maintenance_notified {
+            app.caches.faces_maintenance_notified = task_id;
+            app.toast_error(ctx, why.to_string());
+        }
+    } else if maintenance.field("state").as_str() == Some("complete") && maintenance.field("trainedFaces").as_u64().is_none() {
         // a scan's summary, once (issue #2030): how many photos were scanned and how many were left out
         let task_id = maintenance.field("taskId").as_u64();
         if task_id.is_some() && task_id != app.caches.faces_maintenance_notified {

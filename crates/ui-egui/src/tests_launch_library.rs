@@ -653,6 +653,58 @@ fn closing_the_window_opens_the_catalog_list_instead_of_quitting() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With "Closing the window quits the app" on, ⌘W and the close button are a quit again, with Open Catalog never
+/// shown; the setting is saved with the others.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_quits_when_the_setting_is_on() {
+    let dir = temp("close-setting");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    assert!(!h.app.ui.settings.close_window_quits, "off by default");
+    h.app.ui.settings.close_window_quits = true;
+    // (a fresh catalog is due its exit backup, which the quit questions ask about first: answered)
+    h.app.exit_backup = Some(false);
+    close_from_host(&mut h);
+    assert!(!kept_open(&h), "the close isn't cancelled");
+    assert!(h.app.library_problem.is_none(), "and no list opens");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The setting is saved under its own key, off when a settings file doesn't have it, and read back.
+#[test]
+fn the_close_setting_is_saved_and_read_back() {
+    let mut s = crate::state::AppSettings::default();
+    assert!(!s.close_window_quits, "off by default");
+    s.close_window_quits = true;
+    let saved = serde_json::to_value(&s).unwrap();
+    assert_eq!(saved["closeWindowQuits"], true, "saved under its own key");
+    let back: crate::state::AppSettings = serde_json::from_value(saved).unwrap();
+    assert!(back.close_window_quits, "and read back");
+    let old: crate::state::AppSettings = serde_json::from_value(json!({})).unwrap();
+    assert!(!old.close_window_quits, "a file without the key reads as off");
+}
+
+/// The setting leaves Quit alone: ⌘Q quits with it on, with or without Open Catalog up.
+#[test]
+fn quit_still_quits_with_the_close_setting_on() {
+    for list in [false, true] {
+        let dir = temp("close-setting-quit");
+        let (mut h, _, _) = opened_last(&dir);
+        h.app.ui.settings.close_window_quits = true;
+        if list {
+            h.app.run("catalog.chooser", json!({})).unwrap();
+        }
+        settle(&mut h);
+        assert_eq!(h.request("app.quit", json!({}), T)["ok"], true);
+        settle(&mut h);
+        assert!(h.quit_requested(), "Quit quits (list up: {list})");
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Quit (⌘Q) is not taken over: it quits with or without Open Catalog up, and the close request the host
 /// sends back for the app's own close doesn't bring the list up.
 #[test]

@@ -16,6 +16,8 @@ const SETTLE: Duration = Duration::from_secs(60);
 /// is a "!" of its own), with every thumbnail render held until the returned gate opens, and then failed (as an
 /// unreadable file's would): the cells are loading, then unreadable, at the test's say.
 fn app_with_held_thumbnails(view: ViewMode) -> (Headless, Rc<Cell<bool>>) {
+    // (the photos have no source colour, so a background reader starts on them and `settle` waits for it)
+    lcc_engine::sched::dont_wait_for_other_screens();
     let mut s = Session::new();
     let dir = std::env::temp_dir().join(format!("lc-loading-cell-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

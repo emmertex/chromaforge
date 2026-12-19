@@ -129,7 +129,7 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     super::settings::hint(ui, t, "Off: photos are not indexed and the AI search button is hidden.");
     ml_device_selector(app, ui, t, &status);
-    if enabled && list.field("selected").is_string() {
+    if enabled && list.field("selectedEmbedder").is_string() {
         let progress = app.session.execute("ml.indexStatus", &json!({})).unwrap_or(Value::Null);
         let indexer = super::index_controls::Indexer {
             key: "ml",
@@ -175,7 +175,7 @@ pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let status = cached_orientation_status(app, &ctx);
     let classifier = status.field("classifier");
     let available = classifier.field("available").as_bool() == Some(true);
-    let model_installed = classifier.field("modelInstalled").as_bool() == Some(true) || list.field("selected").is_string();
+    let model_installed = classifier.field("modelInstalled").as_bool() == Some(true) || list.field("selectedEmbedder").is_string();
     let origin = classifier.field("origin").as_str().unwrap_or("");
     let fitting = status.get("fitting").filter(|v| v.is_object());
     let orient_running = status.get("running").is_some_and(Value::is_object);
@@ -374,7 +374,7 @@ pub fn aesthetic_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let status = cached_aesthetic_status(app, &ctx);
     let head = status.field("head");
-    let model_installed = status.field("modelInstalled") == true || list.field("selected").is_string();
+    let model_installed = status.field("modelInstalled") == true || list.field("selectedEmbedder").is_string();
     let fitting = status.field("fitting") == true;
     let fitted = head.field("origin").as_str() == Some("fitted");
     crate::dialog_frame::group_begin_help(ui, Some("AI aesthetic score"), Some("aiAesthetic"));
@@ -557,18 +557,8 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
             app.toast_error(ui.ctx(), e);
         }
     });
-    let apply_path = |app: &mut LccApp, ui: &egui::Ui, path: String| match app.run("ml.onnxRuntime.configure", json!({"path": path})) {
-        Ok(_) => {
-            app.ui.settings.onnx_runtime_library = path.clone();
-            app.onnx_runtime_library_applied = Some(path);
-        }
-        Err(e) => app.toast_error(ui.ctx(), e),
-    };
-    if choose_file && let Some(path) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next()) {
-        apply_path(app, ui, path);
-    }
-    if choose_folder && let Some(path) = app.services.pick_folder.as_mut().and_then(|pick| pick()) {
-        apply_path(app, ui, path);
+    if choose_file || choose_folder {
+        choose_runtime(app, ui.ctx(), choose_folder);
     }
     if reset {
         match app.run("ml.onnxRuntime.configure", json!({"path": ""})) {
@@ -805,4 +795,28 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
             });
         });
     });
+}
+
+/// ONNX Runtime's Choose File… / Choose Folder…: the library, or the folder holding it, comes back
+/// as `ml.onnxRuntime.configure`.
+pub(crate) fn choose_runtime(app: &mut LccApp, ctx: &egui::Context, folder: bool) {
+    // the library (a file) or the folder holding it comes back once the chooser closes
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let path = p.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        match app.run(id, p) {
+            Ok(_) => {
+                app.ui.settings.onnx_runtime_library = path.clone();
+                app.onnx_runtime_library_applied = Some(path);
+            }
+            Err(e) => app.toast_error(ctx, e),
+        }
+    };
+    if !folder {
+        let req = crate::pick::PickRequest { kind: crate::pick::PickKind::File, ..crate::pick::PickRequest::folder(tr("Choose…")) };
+        let now = |s: &mut crate::Services| s.pick_files.as_mut().map(|pick| pick().into_iter().take(1).collect());
+        crate::pick::choose(app, ctx, "ml.onnxRuntime.configure", &json!({}), "path", req, now, Some(answer));
+    } else {
+        let req = crate::pick::PickRequest::folder(tr("Choose…"));
+        crate::pick::choose(app, ctx, "ml.onnxRuntime.configure", &json!({}), "path", req, crate::pick::folder_now, Some(answer));
+    }
 }

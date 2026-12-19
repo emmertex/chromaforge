@@ -45,7 +45,9 @@ fn count(app: &LccApp, d: &ImportDialog) -> usize {
     d.selected_paths().len()
 }
 
-fn alias(ctx: &egui::Context, from: &str, to: &str) {
+/// Registers the rect registered this frame as `from` under `to` too (a segment under the id
+/// its button had in the dialog).
+pub(crate) fn alias(ctx: &egui::Context, from: &str, to: &str) {
     let r = ctx
         .data(|d| d.get_temp::<crate::widgets::Registry>(Id::new("lc-registry")))
         .and_then(|r| r.0.iter().rev().find(|(w, _)| w == from).map(|(_, r)| *r));
@@ -460,42 +462,249 @@ fn options(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     options_for(app, ui, d, false);
 }
 
-pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bool) {
-    let t = Tokens::get(ui.ctx());
-    use crate::dialog_frame::{form_row, group_begin, help};
-    group_begin(ui, Some("How"));
+/// A line of small text under a row: in the control column in the new look's form, else a label.
+pub(crate) fn note(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
+    if !crate::dialog_frame::lib_form(ui) {
+        return ui.label(text);
+    }
+    crate::panels::lib_form::flow(ui, "", |ui| ui.add(egui::Label::new(text).wrap()))
+}
 
-    let can_copy = !d.camera_roll && (app.session.library.as_ref().is_some_and(|l| l.on_disk) || app.services.pick_folder.is_some());
-    form_row(ui, "Transfer", |ui| {
-        let labels: Vec<&str> = if can_copy { vec!["Copy", "Move", "Add in place"] } else { vec!["Add in place"] };
-        let chosen = match (d.copy, d.move_files, can_copy) {
-            (_, _, false) => 0,
-            (true, false, _) => 0,
-            (true, true, _) => 1,
-            (false, _, _) => 2,
-        };
-        let pick = crate::widgets::segments(ui, "importHow", &labels, Some(chosen));
+/// True when `labels` read whole as equal keys across the form's control column.
+fn keys_fit(ui: &egui::Ui, labels: &[&str]) -> bool {
+    let f = crate::panels::lib_form::Form::of(ui);
+    let d = crate::look::Draw::of(ui);
+    let key = f.cols.control_w / labels.len().max(1) as f32;
+    labels.iter().all(|l| d.wide(crate::i18n::tr(l)) + 2.0 * f.s.grid.pad <= key)
+}
 
-        for (i, id) in if can_copy { ["importCopy", "importMove", "importAdd"].as_slice() } else { ["importAdd"].as_slice() }.iter().enumerate() {
-            alias(ui.ctx(), &format!("button:importHow-{i}"), &format!("button:{id}"));
-        }
-        match (pick, can_copy) {
-            (Some(0), true) => {
-                d.copy = true;
-                d.move_files = false;
-            }
-            (Some(1), true) => {
-                d.copy = true;
-                d.move_files = true;
-            }
-            (Some(_), _) => {
-                d.copy = false;
-                d.move_files = false;
-            }
-            _ => {}
-        }
+/// A form row of segmented keys (`id`, ids `button:{id}-{i}`) that reads whole: when the labels do not fit as equal
+/// keys across the control column, the first keys keep the row and the rest stand under them in a row of their own
+/// (`more_id`; its keys answer to `button:{id}-{i}` too). Returns the key picked.
+pub(crate) fn segs_rows(
+    ui: &mut egui::Ui,
+    label: &str,
+    id: &'static str,
+    more_id: &'static str,
+    labels: &[&str],
+    chosen: Option<usize>,
+) -> Option<usize> {
+    use crate::dialog_frame::form_row;
+    if !crate::dialog_frame::lib_form(ui) || labels.len() < 2 || keys_fit(ui, labels) {
+        return form_row(ui, label, |ui| segs(ui, id, labels, chosen));
+    }
+    let split = labels.len().div_ceil(2);
+    let (first, rest) = labels.split_at(split);
+    let mut pick = form_row(ui, label, |ui| {
+        let rect = ui.max_rect();
+        segs_in(ui, rect, id, first, chosen.filter(|c| *c < split))
     });
-    let r = ui.label(
+    let more = form_row(ui, "", |ui| {
+        let rect = ui.max_rect();
+        let r = segs_in(ui, rect, more_id, rest, chosen.and_then(|c| c.checked_sub(split)));
+        for i in 0..rest.len() {
+            alias(ui.ctx(), &format!("button:{more_id}-{i}"), &format!("button:{id}-{}", split + i));
+        }
+        r
+    });
+    if let Some(i) = more {
+        pick = Some(split + i);
+    }
+    pick
+}
+
+/// A segmented choice: across the control column in the new look's form, else [`crate::widgets::segments`].
+pub(crate) fn segs(ui: &mut egui::Ui, id: &'static str, labels: &[&str], chosen: Option<usize>) -> Option<usize> {
+    if !crate::dialog_frame::lib_form(ui) {
+        return crate::widgets::segments(ui, id, labels, chosen);
+    }
+    let rect = ui.max_rect();
+    segs_in(ui, rect, id, labels, chosen)
+}
+
+/// [`segs`] in `rect`, the new look's joined keys.
+pub(crate) fn segs_in(ui: &mut egui::Ui, rect: Rect, id: &'static str, labels: &[&str], chosen: Option<usize>) -> Option<usize> {
+    use crate::look::{Draw, Mark, parts};
+    let marks: Vec<Mark> = labels.iter().map(|l| Mark::Text(crate::i18n::tr(l))).collect();
+    for (i, j) in Draw::of(ui).joined(rect, &[labels.len()]).iter().enumerate() {
+        register(ui.ctx(), format!("button:{id}-{i}"), j.content);
+    }
+    parts::segments(ui, rect, id, &marks, chosen, ui.is_enabled())
+}
+
+/// A drop-down across the control column showing `shown`, its menu `items` (selectable rows) in a popup; the
+/// new look's form only. Registers `combo:{id}`.
+pub(crate) fn menu_button(ui: &mut egui::Ui, id: &'static str, shown: &str, items: impl FnOnce(&mut egui::Ui)) {
+    use crate::look::{PLAIN, parts};
+    let rect = ui.max_rect();
+    let r = parts::dropdown(ui, rect, id, shown, PLAIN);
+    register(ui.ctx(), format!("combo:{id}"), rect);
+    let width = rect.width();
+    egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+        ui.set_min_width(width);
+        items(ui);
+    });
+}
+
+/// A key `width` wide at the right end of `rect` (`button:{id}`); true when clicked. Returns what is left of `rect`.
+pub(crate) fn key_at_end(ui: &mut egui::Ui, rect: Rect, id: &'static str, label: &str, width: f32, enabled: bool) -> (bool, Rect) {
+    use crate::look::{Is, Mark, parts};
+    let step = crate::look::style_of(ui).grid.step;
+    let key = Rect::from_min_size(pos2(rect.right() - width, rect.top()), vec2(width, rect.height()));
+    let r = parts::key(ui, key, id, Mark::Text(crate::i18n::tr(label)), Is::when(enabled));
+    register(ui.ctx(), format!("button:{id}"), key);
+    let rest = Rect::from_min_max(rect.min, pos2((key.left() - step).max(rect.left()), rect.bottom()));
+    (r.clicked(), rest)
+}
+
+/// The edit id of the text field `widget` (the new look's form), else `plain`.
+fn template_id(plain: Id, widget: &str, ui: &egui::Ui) -> Id {
+    if crate::dialog_frame::lib_form(ui) { crate::text_field::id(widget) } else { plain }
+}
+
+/// A template field and its Tags key; true while the tag help is open.
+fn template_field(ui: &mut egui::Ui, text: &mut String, widget: &'static str, hint: &str, edit_id: Id, key: &'static str) -> bool {
+    if crate::dialog_frame::lib_form(ui) {
+        let rect = ui.max_rect();
+        let open_id = Id::new((key, "tags-open"));
+        let mut open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        let w = crate::look::style_of(ui).grid.number_w * 2.0;
+        let (clicked, field) = key_at_end(ui, rect, if key == "importRename" { "importRenameTags" } else { "importFoldersTags" }, "Tags", w, true);
+        if clicked {
+            open = !open;
+            ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+        }
+        let tf = crate::text_field::TextField::singleline(widget, text).hint(hint);
+        crate::panels::lib_form::text_in(ui, field, tf, widget, 1);
+        return open;
+    }
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - 40.0).max(80.0);
+        let r = ui.add(egui::TextEdit::singleline(text).id(edit_id).hint_text(hint).desired_width(w));
+        register(ui.ctx(), widget, r.rect);
+        crate::import::tag_toggle(ui, key)
+    })
+    .inner
+}
+
+/// What of Into shows in `ui`'s row: `Whole` (the path and both keys), `Path` (the path alone) or `Keys` (Library and
+/// Choose… alone, for a column too narrow to hold all three).
+#[derive(Clone, Copy, PartialEq)]
+enum IntoPart {
+    Whole,
+    Path,
+    Keys,
+}
+
+/// Into, in the new look's form: where the copies go, Choose… and Library at the right end. A long path keeps its drive
+/// and its end; the whole path is the hover text.
+fn into_dense(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, part: IntoPart, tab: bool) {
+    use crate::look::{PLAIN, parts};
+    let mut rect = ui.max_rect();
+    let w = crate::look::style_of(ui).grid.number_w * 2.0;
+    if part != IntoPart::Path {
+        if app.services.pick_folder.is_some() {
+            let (clicked, rest) = key_at_end(ui, rect, "importDest", "Choose…", w, true);
+            rect = rest;
+            if clicked {
+                crate::import::choose_destination(app, ui.ctx(), tab);
+            }
+        }
+        if !d.destination.is_empty() {
+            let (clicked, rest) = key_at_end(ui, rect, "importDestLibrary", "Library", w, true);
+            rect = rest;
+            if clicked {
+                d.destination.clear();
+            }
+        }
+    }
+    if part == IntoPart::Keys {
+        return;
+    }
+    let full = if d.destination.trim().is_empty() { crate::i18n::tr("Catalog Originals").to_string() } else { d.destination.clone() };
+    let dr = crate::look::Draw::of(ui);
+    let shown = crate::panels::lib_form::cut_path(&full, rect.width() - 2.0 * crate::look::style_of(ui).grid.pad, |t| dr.wide(t));
+    let r = parts::field(ui, rect, "importInto", &shown, false, PLAIN);
+    if shown != full {
+        r.on_hover_text(full);
+    }
+}
+
+/// A line of small dim text in the control column, one line: a path in it is cut in the middle (the whole line is the
+/// hover text). Registered as `id`; the new look's form only.
+fn path_line(ui: &mut egui::Ui, id: &'static str, text: &str, color: egui::Color32) {
+    let g = crate::look::style_of(ui).grid;
+    let dim = crate::look::Draw::of(ui).dim();
+    let font = egui::FontId::proportional(dim.size);
+    let rect = crate::panels::lib_form::row(ui, "", g.number_h, |ui, rect| {
+        let painter = ui.painter().clone();
+        let shown = crate::panels::lib_form::cut_path(text, rect.width(), |t| painter.layout_no_wrap(t.to_string(), font.clone(), color).size().x);
+        let r = ui.interact(rect, ui.id().with(id), egui::Sense::hover());
+        painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, &shown, font.clone(), color);
+        if shown != text {
+            r.on_hover_text(text);
+        }
+        rect
+    });
+    register(ui.ctx(), id, rect);
+}
+
+/// `d` with the first browsed photo of the Import tab as its one file, for the example line; `None` outside the tab.
+fn tab_example_dialog(app: &mut LccApp, d: &ImportDialog) -> Option<ImportDialog> {
+    if !crate::import_tab::showing(app) {
+        return None;
+    }
+    let (_, selected, all) = app.session.import_targets();
+    let id = selected.first().or(all.first()).copied()?;
+    let p = app.session.catalog.photo(id)?;
+    let lcc_catalog::Source::File { path } = &p.source else { return None };
+    let candidate = lcc_engine::import::ImportCandidate {
+        path: path.clone(),
+        name: p.file_name.clone(),
+        format: p.format.clone(),
+        captured: p.captured.clone(),
+        ..Default::default()
+    };
+    let mut probe = d.clone();
+    probe.candidates = vec![candidate];
+    probe.checked = vec![true];
+    Some(probe)
+}
+
+/// The How card's rows: Transfer and, for a copy, where to, the folders, the new names and Raws as DNG.
+pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bool) {
+    let t = Tokens::get(ui.ctx());
+    use crate::dialog_frame::form_row;
+    let can_copy = !d.camera_roll && (app.session.library.as_ref().is_some_and(|l| l.on_disk) || app.services.pick_folder.is_some());
+    let chosen = match (d.copy, d.move_files, can_copy) {
+        (_, _, false) => 0,
+        (true, false, _) => 0,
+        (true, true, _) => 1,
+        (false, _, _) => 2,
+    };
+    let labels: Vec<&str> = if can_copy { vec!["Copy", "Move", "Add in place"] } else { vec!["Add in place"] };
+    let pick = segs_rows(ui, "Transfer", "importHow", "importHowMore", &labels, Some(chosen));
+    // the dialog's buttons' ids
+    for (i, id) in if can_copy { ["importCopy", "importMove", "importAdd"].as_slice() } else { ["importAdd"].as_slice() }.iter().enumerate() {
+        alias(ui.ctx(), &format!("button:importHow-{i}"), &format!("button:{id}"));
+    }
+    match (pick, can_copy) {
+        (Some(0), true) => {
+            d.copy = true;
+            d.move_files = false;
+        }
+        (Some(1), true) => {
+            d.copy = true;
+            d.move_files = true;
+        }
+        (Some(_), _) => {
+            d.copy = false;
+            d.move_files = false;
+        }
+        _ => {}
+    }
+    let r = note(
+        ui,
         egui::RichText::new(crate::i18n::tr(match (d.copy, d.move_files) {
             (true, false) => "The files are copied; the originals are left as they are.",
             (true, true) => "Each original is removed from the source only after its copy is verified.",
@@ -509,26 +718,41 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
         camera_roll_watch(app, ui, &t);
     }
     if d.copy {
-        form_row(ui, "Into", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let shown = if d.destination.trim().is_empty() { crate::i18n::tr("Catalog Originals").to_string() } else { d.destination.clone() };
-                ui.label(egui::RichText::new(shown).color(t.text_label));
-                if app.services.pick_folder.is_some()
-                    && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
-                    && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
-                {
-                    d.destination = f;
+        // (the path gets a row to itself when Library and Choose… would leave it too little)
+        let split = crate::dialog_frame::lib_form(ui) && {
+            let f = crate::panels::lib_form::Form::of(ui);
+            let keys = 2.0 * (2.0 * f.s.grid.number_w) + 2.0 * f.s.grid.step;
+            f.cols.control_w - keys < 8.0 * f.s.grid.number_w
+        };
+        if split {
+            form_row(ui, "Into", |ui| into_dense(app, ui, d, IntoPart::Path, tab));
+            form_row(ui, "", |ui| into_dense(app, ui, d, IntoPart::Keys, tab));
+        } else {
+            form_row(ui, "Into", |ui| {
+                if crate::dialog_frame::lib_form(ui) {
+                    into_dense(app, ui, d, IntoPart::Whole, tab);
+                    return;
                 }
-                if !d.destination.is_empty() && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Library"), false).clicked() {
-                    d.destination.clear();
-                }
+                ui.horizontal_wrapped(|ui| {
+                    let shown =
+                        if d.destination.trim().is_empty() { crate::i18n::tr("Catalog Originals").to_string() } else { d.destination.clone() };
+                    ui.label(egui::RichText::new(shown).color(t.text_label));
+                    if app.services.pick_folder.is_some()
+                        && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
+                    {
+                        crate::import::choose_destination(app, ui.ctx(), tab);
+                    }
+                    if !d.destination.is_empty() && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Library"), false).clicked() {
+                        d.destination.clear();
+                    }
+                });
             });
-        });
+        }
         form_row(ui, "Folders", |ui| {
             let opts = [("date", "By day"), ("month", "By month"), ("flat", "One folder"), ("custom", "Custom…")];
             let key = if d.organize.is_empty() { "date".to_string() } else { d.organize.clone() };
             let cur = opts.iter().find(|o| o.0 == key).map_or(opts[0].1, |o| o.1);
-            let combo = crate::widgets::combo_box("import-organize").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
+            let mut choose = |ui: &mut egui::Ui| {
                 for (k, label) in opts {
                     let r = ui.pick_label(key == k, crate::i18n::tr(label));
                     register(ui.ctx(), format!("button:importOrganize-{k}"), r.rect);
@@ -539,48 +763,53 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
                         }
                     }
                 }
-            });
+            };
+            if crate::dialog_frame::lib_form(ui) {
+                menu_button(ui, "importOrganize", crate::i18n::tr(cur), choose);
+                return;
+            }
+            let combo = crate::widgets::combo_box("import-organize").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| choose(ui));
             register(ui.ctx(), "combo:importOrganize", combo.response.rect);
         });
         if d.organize == "custom" {
             let folders_id = Id::new("import-folder-template");
             let open = form_row(ui, "Template", |ui| {
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 40.0).max(80.0);
-                    let r =
-                        ui.add(egui::TextEdit::singleline(&mut d.folder_template).id(folders_id).hint_text(DEFAULT_FOLDER_TEMPLATE).desired_width(w));
-                    register(ui.ctx(), "field:importFolderTemplate", r.rect);
-                    crate::import::tag_toggle(ui, "importFolders")
-                })
-                .inner
+                template_field(ui, &mut d.folder_template, "field:importFolderTemplate", DEFAULT_FOLDER_TEMPLATE, folders_id, "importFolders")
             });
             if open {
-                crate::import::tag_help(ui, "importFolders", &mut d.folder_template, folders_id, TemplateKind::Rename);
+                crate::import::tag_help(
+                    ui,
+                    "importFolders",
+                    &mut d.folder_template,
+                    template_id(folders_id, "field:importFolderTemplate", ui),
+                    TemplateKind::Rename,
+                );
             }
             match lcc_engine::rename::folder_template_error(&d.folder_template) {
                 Some(e) => {
-                    ui.label(egui::RichText::new(e).color(t.caution));
+                    note(ui, egui::RichText::new(e).color(t.caution));
                 }
                 None => crate::import::unknown_tags_warning(ui, &d.folder_template, TemplateKind::Rename),
             }
         }
         let rename_id = Id::new("import-rename");
         let open = form_row(ui, "Rename", |ui| {
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 40.0).max(80.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut d.rename).id(rename_id).hint_text(crate::i18n::tr("keep names")).desired_width(w));
-                register(ui.ctx(), "field:importRename", r.rect);
-                crate::import::tag_toggle(ui, "importRename")
-            })
-            .inner
+            template_field(ui, &mut d.rename, "field:importRename", crate::i18n::tr("keep names"), rename_id, "importRename")
         });
         if open {
-            crate::import::tag_help(ui, "importRename", &mut d.rename, rename_id, TemplateKind::Rename);
+            crate::import::tag_help(ui, "importRename", &mut d.rename, template_id(rename_id, "field:importRename", ui), TemplateKind::Rename);
         }
         crate::import::unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
-        if let Some(example) = crate::import::example_destination(app, d) {
-            let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim).small());
-            register(ui.ctx(), "label:importExample", r.rect);
+        // (the Import tab has no scanned files: its example is the first browsed photo it would take)
+        let probe = if d.candidates.is_empty() { tab_example_dialog(app, d) } else { None };
+        if let Some(example) = crate::import::example_destination(app, probe.as_ref().unwrap_or(d)) {
+            let line = crate::i18n::tr_format!("Example: {example}", example = example);
+            if crate::dialog_frame::lib_form(ui) {
+                path_line(ui, "label:importExample", &line, t.text_dim);
+            } else {
+                let r = note(ui, egui::RichText::new(line).color(t.text_dim).small());
+                register(ui.ctx(), "label:importExample", r.rect);
+            }
         }
         if !d.move_files {
             let r = crate::dialog_frame::checkbox(ui, &mut d.dng, crate::i18n::tr("Raws as DNG"));
@@ -604,6 +833,14 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
             }
         }
     }
+}
+
+/// [`options`]; `tab`: the Import tab's settings, which have no scanned files (no duplicates or
+/// Recently Deleted rows) and no recipe (a browsed photo keeps its own adjustments).
+pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bool) {
+    use crate::dialog_frame::{form_row, group_begin, help};
+    group_begin(ui, Some("How"));
+    how_rows(app, ui, d, tab);
     if tab {
         apply_rows(app, ui, d, tab);
         return;
@@ -631,19 +868,36 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
 }
 
 fn apply_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bool) {
-    use crate::dialog_frame::{form_row, group_begin};
-    group_begin(ui, Some("Apply"));
+    crate::dialog_frame::group_begin(ui, Some("Apply"));
+    apply_card_rows(app, ui, d, tab);
+}
+
+/// [`apply_rows`] without its heading: the rows alone, for the new look's card.
+pub(crate) fn apply_card_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bool) {
+    use crate::dialog_frame::form_row;
+    let dense = crate::dialog_frame::lib_form(ui);
     crate::import::preset_stack_section(app, ui, d, true);
     crate::import::camera_profile_section(app, ui, d, true);
-
-    form_row(ui, "Metadata", |ui| crate::import::metadata_preset_picker(app, ui, d));
+    // (always there: New Preset… makes one when there are none)
+    if dense {
+        crate::import::metadata_preset_dense(app, ui, d);
+    } else {
+        form_row(ui, "Metadata", |ui| crate::import::metadata_preset_picker(app, ui, d));
+    }
     form_row(ui, "Keywords", |ui| {
+        if dense {
+            let rect = ui.max_rect();
+            let tf = crate::text_field::TextField::singleline("field:importKeywords", &mut d.keywords).hint(crate::i18n::tr("comma, separated"));
+            crate::panels::lib_form::text_in(ui, rect, tf, "field:importKeywords", 1);
+            return;
+        }
         let r = ui.add(egui::TextEdit::singleline(&mut d.keywords).hint_text(crate::i18n::tr("comma, separated")).desired_width(f32::INFINITY));
         register(ui.ctx(), "field:importKeywords", r.rect);
     });
     if d.options_skip_browsed() {
         let t = Tokens::get(ui.ctx());
-        ui.label(
+        note(
+            ui,
             egui::RichText::new(crate::i18n::tr("Keywords and presets apply to new files only, not to photos already in Local"))
                 .color(t.text_dim)
                 .small(),
@@ -655,6 +909,7 @@ fn apply_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bo
     let mut albums = crate::album_picker::entries_from(&app.session.catalog, |_| None);
     albums.retain(|a| a.folder || !a.smart);
     d.album = d.album.filter(|id| albums.iter().any(|a| a.id == *id && !a.folder));
+    let mut ask_name = false;
     form_row(ui, "Collection", |ui| {
         ui.vertical(|ui| {
             let mut chosen = d.album;
@@ -689,7 +944,9 @@ fn apply_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bo
                     d.new_album = crate::i18n::tr("Imported Photos").into();
                 }
             }
-            if d.album.is_none() && !d.new_album.is_empty() {
+            if dense {
+                ask_name = extra == Some(true);
+            } else if d.album.is_none() && !d.new_album.is_empty() {
                 let r = ui.add(egui::TextEdit::singleline(&mut d.new_album).desired_width(f32::INFINITY));
                 register(ui.ctx(), "field:importAlbumName", r.rect);
                 if extra == Some(true) {
@@ -698,4 +955,12 @@ fn apply_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bo
             }
         });
     });
+    if dense && d.album.is_none() && !d.new_album.is_empty() {
+        form_row(ui, "", |ui| {
+            let rect = ui.max_rect();
+            let tf = crate::text_field::TextField::singleline("field:importAlbumName", &mut d.new_album);
+            crate::panels::lib_form::text_in(ui, rect, tf, "field:importAlbumName", 1);
+        });
+        let _ = ask_name;
+    }
 }
