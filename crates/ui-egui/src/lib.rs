@@ -1132,7 +1132,7 @@ impl QuitPrompt {
             | QuitPrompt::Backup(text)
             | QuitPrompt::BackupFailed(text)
             | QuitPrompt::Switch { text, .. } => text,
-            | QuitPrompt::BackupIncomplete(text) => text,
+            QuitPrompt::BackupIncomplete(text) => text,
         }
     }
 }
