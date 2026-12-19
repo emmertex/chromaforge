@@ -2501,8 +2501,8 @@ fn date_and_keyword_rows_show_their_photos_from_any_source() {
     assert_eq!(rows(&h), years, "closed again");
 }
 
-/// Library's Navigator panel: its 1:1 preset opens the loupe at 1:1, a click on its picture pans
-/// there, Fit goes back; folding it hides the picture.
+/// Library's Navigator panel: its 1:1 button opens the loupe at 1:1, a click on its picture pans
+/// there, the Fit choice goes back; folding it hides the picture.
 #[test]
 fn navigator_panel_presets_and_click_to_pan() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
@@ -2521,7 +2521,7 @@ fn navigator_panel_presets_and_click_to_pan() {
     h.step();
     let (u, v) = h.app.ui.pan;
     assert!((u - 0.5).abs() < 0.05 && (v - 0.5).abs() < 0.05, "a click in the middle centres the loupe: {u},{v}");
-    let r = h.request("ui.clickWidget", json!({"id": "navigator:fit"}), T);
+    let r = h.request("ui.clickWidget", json!({"id": "navigator:fitFill"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert_eq!(h.app.ui.zoom, crate::state::Zoom::Fit);

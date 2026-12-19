@@ -32,8 +32,6 @@ use crate::focus_scan;
 pub struct EngineCaches;
 
 const SKIP_RECORD: &str = "background-skipped.json";
-/// The most an ML store file is read as (the loader's own cap).
-const ML_MAX_BYTES: u64 = lcc_ml::store::MAX_STORE_FILE_BYTES;
 
 impl CacheOps for EngineCaches {
     fn handles(&self, name: &str) -> bool {
@@ -69,15 +67,11 @@ fn below(limit: Option<u64>, photo: u64) -> bool {
     limit.is_none_or(|t| photo < t)
 }
 
-/// A search index file as the app would load it (the decoder skips a half-written last record and merges two records of one
-/// photo).
+/// A search index file as the app would load it: whatever model version made it (the merge below compares the tag
+/// and dimension), one record at a time, and bounded by the memory the app's own loader allows for it. The decoder
+/// skips a half-written last record and merges two records of one photo.
 fn read_ml(path: &Path) -> Result<lcc_ml::store::Store, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > ML_MAX_BYTES {
-        return Err("it is not a store the app reads".into());
-    }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    lcc_ml::store::Store::decode(&bytes, None, None).map_err(|e| e.to_string())
+    lcc_ml::store::Store::load_any(path, crate::ml::index_memory_limit()).map_err(|e| e.to_string())
 }
 
 fn ml(job: &CacheJob<'_>) -> Result<CacheResult, String> {

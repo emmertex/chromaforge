@@ -59,6 +59,7 @@ pub mod creations_ui;
 mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
+pub mod dialog_look;
 pub mod display_set;
 pub mod dng_update_task;
 pub mod docking;
@@ -96,6 +97,7 @@ pub mod lightroom_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
 pub mod links;
+pub mod look;
 pub mod loupe_timing;
 pub mod lrc_menus;
 pub mod machine_test;
@@ -298,6 +300,8 @@ mod tests_esc_in_fields;
 #[cfg(test)]
 mod tests_export_preview;
 #[cfg(test)]
+mod tests_film_strip;
+#[cfg(test)]
 mod tests_filmstrip;
 #[cfg(test)]
 mod tests_filmstrip_resize;
@@ -398,6 +402,8 @@ mod tests_lightroom_publish;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
+mod tests_look_perf;
+#[cfg(test)]
 mod tests_loupe_area;
 #[cfg(test)]
 mod tests_lrc_menus;
@@ -446,7 +452,11 @@ mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
 #[cfg(test)]
+mod tests_new_grid;
+#[cfg(test)]
 mod tests_notes_view;
+#[cfg(test)]
+mod tests_nui_dialogs;
 #[cfg(test)]
 mod tests_offline;
 #[cfg(test)]
@@ -540,6 +550,8 @@ mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
 #[cfg(test)]
+mod tests_settings_look;
+#[cfg(test)]
 mod tests_settings_profiles;
 #[cfg(test)]
 mod tests_settings_search;
@@ -621,6 +633,8 @@ mod tests_witchcraft;
 mod tests_wording;
 #[cfg(test)]
 mod tests_zoom;
+#[cfg(test)]
+mod tests_zoom_control;
 #[cfg(test)]
 mod tests_zoom_keys;
 

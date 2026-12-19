@@ -319,6 +319,20 @@ pub fn match_lens_with(lens_make: Option<&str>, lens_model: &str, camera: (&str,
     }
 }
 
+/// [`match_lens`] for a lens only a maker note names (`full`), the file's Exif stating at most its `range`: the same
+/// rule corrections go by ([`lookup_framed`]), a user's profile named as the range, else an exact match of the full name.
+pub fn match_maker_lens(range: &str, full: &str, camera: (&str, &str)) -> Match {
+    let Some(db) = database() else { return Match::NoDatabase };
+    let cam = db.find_camera(camera.0, camera.1);
+    match db.find_lens_named(None, range, cam) {
+        Some(p) => Match::Found(profile_name(p, range)),
+        None => match db.find_lens_strict(full, cam) {
+            Some(p) => Match::Found(profile_name(p, full)),
+            None => Match::NotFound(full.trim().chars().take(MAX_NAME).collect()),
+        },
+    }
+}
+
 /// Serialises the tests (here and elsewhere in the crate) that change the process-wide database.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -412,14 +426,20 @@ pub fn lookup_framed(
             let focal = m.focal_length.filter(|f| valid(*f))?;
             let (lens, model) = match m.lens_model.as_deref() {
                 Some(model) => (db.find_lens(m.lens_make.as_deref(), model, camera)?, model.to_string()),
-                // Nikon DSLRs record only the lens specification ("24-70mm f/2.8"); a profile must be named exactly that
-                // (a user's alias), since the specification fits other makers' lenses too. A compact's DNG records only
+                // Nikon DSLRs' Exif records only the lens specification ("24-70mm f/2.8"); a profile must be named exactly
+                // that (a user's alias), since the specification fits other makers' lenses too. Else the full name their
+                // maker note gives, matched exactly ([`lcc_lensdb::LensDb::find_lens_strict`]). A compact's DNG records only
                 // the specification of its built-in lens, which its camera's own mount pins down; some compacts record
                 // not even that (a PowerShot G7 X CR2), and the mount alone is enough (issue #3855).
                 None => {
                     let name = m.lens_spec.map(lcc_lensdb::spec_name).unwrap_or_default();
-                    let lens = db.find_lens_named(m.lens_make.as_deref(), &name, camera).or_else(|| db.find_built_in_lens(&name, camera?))?;
-                    (lens, name)
+                    match db.find_lens_named(m.lens_make.as_deref(), &name, camera) {
+                        Some(lens) => (lens, name),
+                        None => match m.maker_note_lens.as_deref().and_then(|full| Some((db.find_lens_strict(full, camera)?, full))) {
+                            Some((lens, full)) => (lens, full.to_string()),
+                            None => (db.find_built_in_lens(&name, camera?)?, name),
+                        },
+                    }
                 }
             };
             (lens, focal, m.f_number, Applied::Found(profile_name(lens, &model)))
@@ -839,9 +859,116 @@ mod tests {
         let lens = at(&aliased).unwrap();
         assert!(lens.warp.is_some() && lens.vignette.is_some());
         assert_eq!(Some(lens), lookup(&aliased, &meta(), 6000.0, 4000.0, Orientation::Normal), "same profile as by its name");
+        // a user's alias by specification wins over the maker note's name
+        let by_note = lcc_meta::Metadata { maker_note_lens: Some("AF-S DX Nikkor 18-55mm f/3.5-5.6G".into()), ..nikon.clone() };
+        assert_eq!(at(&aliased), lookup(&aliased, &by_note, 6000.0, 4000.0, Orientation::Normal));
         // a lens model, when the file has one, still decides
         let named_other = lcc_meta::Metadata { lens_model: Some("70-200mm F4".into()), ..nikon.clone() };
         assert!(lookup(&aliased, &named_other, 6000.0, 4000.0, Orientation::Normal).is_none());
+    }
+
+    /// A lens only the maker note names takes the profile of exactly that lens, in corrections and in the panel alike;
+    /// a lens model in the file still decides.
+    #[test]
+    fn a_maker_note_name_takes_its_own_profile_only() {
+        let db = || {
+            LensDb::parse(
+                r#"<lensdatabase><lens><maker>Nikon</maker><model>Nikon AF-S Nikkor 400mm f/2.8G ED</model><cropfactor>1</cropfactor>
+                <calibration><distortion model="poly3" focal="400" k1="0.01"/></calibration></lens></lensdatabase>"#,
+            )
+            .unwrap()
+        };
+        let named = |name: &str| lcc_meta::Metadata {
+            make: Some("NIKON CORPORATION".into()),
+            model: Some("NIKON D850".into()),
+            lens_spec: Some([400.0, 400.0, 2.8, 2.8]),
+            maker_note_lens: Some(name.into()),
+            focal_length: Some(400.0),
+            ..Default::default()
+        };
+        let at = |m: &lcc_meta::Metadata| lookup(&db(), m, 6000.0, 4000.0, Orientation::Normal);
+        assert!(at(&named("AF-S Nikkor 400mm f/2.8G ED")).is_some_and(|l| l.warp.is_some()));
+        assert!(at(&named("AF-S Nikkor 400mm f/2.8D IF-ED II")).is_none(), "the D lens is not the G");
+        let other_model = lcc_meta::Metadata { lens_model: Some("70-200mm F4".into()), ..named("AF-S Nikkor 400mm f/2.8G ED") };
+        assert!(at(&other_model).is_none());
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        if env_dir().is_some() {
+            return;
+        }
+        // (the folder is put back, and the temporary one removed, however the test ends)
+        struct Restore(Option<PathBuf>, PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_dir(self.0.take());
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("lens-maker-name-{}", std::process::id()));
+        let _restore = Restore(configured_dir(), dir.clone());
+        set_dir(None);
+        let camera = ("NIKON CORPORATION", "NIKON D850");
+        assert_eq!(match_maker_lens("400mm f/2.8", "AF-S Nikkor 400mm f/2.8G ED", camera), Match::NoDatabase);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("t.xml"),
+            r#"<lensdatabase><lens><maker>Nikon</maker><model>Nikon AF-S Nikkor 400mm f/2.8G ED</model><cropfactor>1</cropfactor>
+            <calibration><distortion model="poly3" focal="400" k1="0.01"/></calibration></lens></lensdatabase>"#,
+        )
+        .unwrap();
+        set_dir(Some(dir.clone()));
+        assert_eq!(match_maker_lens("400mm f/2.8", "AF-S Nikkor 400mm f/2.8G ED", camera), Match::Found("Nikon AF-S Nikkor 400mm f/2.8G ED".into()));
+        let d = "AF-S Nikkor 400mm f/2.8D IF-ED II";
+        assert_eq!(match_maker_lens("400mm f/2.8", d, camera), Match::NotFound(d.into()));
+        // a user's profile named as the range comes first, as in corrections
+        std::fs::write(
+            dir.join("alias.xml"),
+            r#"<lensdatabase><lens><maker>Mine</maker><model>My 400</model><model>400mm f/2.8</model><cropfactor>1</cropfactor>
+            <calibration><distortion model="poly3" focal="400" k1="0.02"/></calibration></lens></lensdatabase>"#,
+        )
+        .unwrap();
+        reload();
+        assert_eq!(match_maker_lens("400mm f/2.8", "AF-S Nikkor 400mm f/2.8G ED", camera), Match::Found("My 400".into()));
+        let _ = std::fs::remove_file(dir.join("alias.xml"));
+        reload();
+        // and the panel's answer for a catalogued photo goes the same way
+        let mut s = crate::Session::new();
+        let mut p = lcc_catalog::Photo::new(
+            lcc_catalog::PhotoId(1),
+            lcc_catalog::Source::File { path: "/x.nef".into() },
+            "x.nef",
+            "NEF",
+            6000,
+            4000,
+            "2026-10-06T00:00:00",
+        );
+        p.kind = lcc_catalog::MediaKind::Raw;
+        p.meta.lens = d.into();
+        p.meta.maker_lens = Some(lcc_catalog::MakerLens { name: d.into(), profile_name: "400mm f/2.8".into() });
+        p.meta.camera_model = "NIKON D850".into();
+        p.meta.camera_make = "NIKON CORPORATION".into();
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let photo = s.catalog.photo(lcc_catalog::PhotoId(1)).unwrap();
+        assert_eq!(s.lens_match(photo), Some(Match::NotFound(d.into())));
+        // the lens the database has: found, and where a record exists whose source this session never saw, it is the
+        // database's (a Nikon DSLR's raw has no correction of its own)
+        let g = "AF-S Nikkor 400mm f/2.8G ED";
+        let mut p = (**s.catalog.photo(lcc_catalog::PhotoId(1)).unwrap()).clone();
+        p.meta.lens = g.into();
+        p.meta.maker_lens = Some(lcc_catalog::MakerLens { name: g.into(), profile_name: "400mm f/2.8".into() });
+        let photo = std::sync::Arc::new(p);
+        assert_eq!(s.lens_match(&photo), Some(Match::Found("Nikon AF-S Nikkor 400mm f/2.8G ED".into())));
+        let mut with_record = (*photo).clone();
+        with_record.embedded_lens = Some(Box::new(lens_with_warp()));
+        assert_eq!(s.lens_match(&with_record), Some(Match::Found("Nikon AF-S Nikkor 400mm f/2.8G ED".into())));
+        // …but a source the session recorded (a file's own correction) wins
+        s.lens_from_file.insert(with_record.id, true);
+        assert_eq!(s.lens_match(&with_record), None);
+    }
+
+    fn lens_with_warp() -> EmbeddedLens {
+        EmbeddedLens { warp: Some(Default::default()), ..Default::default() }
     }
 
     /// A full-frame body in APS-C / Super 35 mode (an ILCE-1M2 at 70 mm records 105 mm equivalent) frames only the

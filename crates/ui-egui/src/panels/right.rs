@@ -234,6 +234,30 @@ pub(crate) fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 6, bottom: 6 }, 3, 3)).show(ui, add);
 }
 
+/// [`padded`] for lists of rows (Versions, History): in the new look the rows run to the panel's edges (the kit's
+/// rows carry their own margin), and what is not a row goes through [`inset`].
+fn padded_rows(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    if crate::look::dense(ui).is_some() {
+        add(ui);
+    } else {
+        padded(ui, add);
+    }
+}
+
+/// The margin round what is not a row in [`padded_rows`] (new look only).
+fn inset(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    if let Some(s) = crate::look::dense(ui) {
+        let m = s.grid.margin as i8;
+        egui::Frame::NONE.inner_margin(egui::Margin { left: m, right: m, top: 0, bottom: 0 }).show(ui, add);
+    } else {
+        add(ui);
+    }
+}
+
+/// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
+/// "Original" for the photo's own shape, else the name of a ratio the user saved, else a built-in
+/// ratio's name, when the ratio matches one in either orientation; otherwise the ratio as
+/// `1.37 : 1`.
 pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>, custom: &[CustomAspect]) -> String {
     let Some((w, h)) = aspect else { return "Free".into() };
     if w == 0 || h == 0 {
@@ -1513,11 +1537,21 @@ fn versions(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
 pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let Some(p) = app.session.catalog.photo(id).cloned() else { return };
     let t = Tokens::get(ui.ctx());
-    padded(ui, |ui| {
-        if text_button(ui, "versionCreate", crate::i18n::tr("Create Version"), false).clicked() {
-            let _ = app.run("version.create", json!({}));
-        }
-        ui.add_space(8.0);
+    padded_rows(ui, |ui| {
+        let dense = crate::look::dense(ui);
+        inset(ui, |ui| {
+            let clicked = if dense.is_some() {
+                // the whole width of the panel between the margins
+                crate::widgets::text_button_wide(ui, "versionCreate", "Create Version", false, ui.available_width()).clicked()
+            } else {
+                text_button(ui, "versionCreate", crate::i18n::tr("Create Version"), false).clicked()
+            };
+            if clicked {
+                let _ = app.run("version.create", json!({}));
+            }
+            ui.add_space(8.0);
+        });
+        // Named (made by you) and Auto (made by the app) versions
         let tab_id = egui::Id::new("versions-tab");
         let mut auto: bool = ui.data(|d| d.get_temp(tab_id)).unwrap_or(false);
         let named_n = p.versions.iter().filter(|v| !v.auto).count();
@@ -1525,45 +1559,98 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         let labels =
             [crate::i18n::tr_format!("Named ({named_n})", named_n = named_n), crate::i18n::tr_format!("Auto ({})", p.versions.len() - named_n)];
         let items: Vec<(&str, &str)> = items.iter().zip(&labels).map(|((_, k), l)| (l.as_str(), *k)).collect();
-        if let Some(i) = crate::widgets::segmented(ui, "versionsTab", &items, Some(auto as usize), 2) {
-            auto = i == 1;
-            ui.data_mut(|d| d.insert_temp(tab_id, auto));
+        // new look: Named and Auto are the tabs of the card the rows sit on, end to end
+        let mut card: Option<(egui::layers::ShapeIdx, f32, f32, f32)> = None;
+        if let Some(s) = dense {
+            let g = &s.grid;
+            let panel = ui.max_rect();
+            let (x0, x1) = (panel.left() + g.step, panel.right() - g.step);
+            let (strip, _) = ui.allocate_exact_size(vec2(panel.width(), g.control_h), Sense::hover());
+            let top = strip.bottom();
+            let names: Vec<&str> = items.iter().map(|(l, _)| *l).collect();
+            if let Some(i) = crate::look::parts::tabs(ui, [x0, x1], top, "versionsTab", &names, auto as usize) {
+                auto = i == 1;
+                ui.data_mut(|d| d.insert_temp(tab_id, auto));
+            }
+            let cells = crate::look::Draw::of(ui).tab_cells([x0, x1], top, 2);
+            for ((_, key), cell) in items.iter().zip(cells) {
+                register(ui.ctx(), format!("versionsTab:{key}"), cell);
+            }
+            card = Some((crate::look::parts::under(ui), x0, x1, top));
+            ui.add_space(g.step);
+        } else {
+            inset(ui, |ui| {
+                if let Some(i) = crate::widgets::segmented(ui, "versionsTab", &items, Some(auto as usize), 2) {
+                    auto = i == 1;
+                    ui.data_mut(|d| d.insert_temp(tab_id, auto));
+                }
+                ui.add_space(6.0);
+            });
         }
-        ui.add_space(6.0);
         let shown: Vec<(usize, &lcc_catalog::Version)> = p.versions.iter().enumerate().filter(|(_, v)| v.auto == auto).collect();
         if shown.is_empty() {
             let msg = if auto { "No automatic versions." } else { "No versions yet. Create one to keep this look." };
-            ui.label(egui::RichText::new(crate::i18n::tr(msg)).color(t.text_dim));
+            inset(ui, |ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr(msg)).color(t.text_dim));
+            });
         }
         for (i, v) in shown.into_iter().rev() {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), dense.map_or(58.0, |s| s.grid.list_row)), Sense::click());
             crate::widgets::announce(&resp, format!("{} {}", crate::i18n::tr("Version"), i + 1));
             register(ui.ctx(), format!("version:{i}"), r);
             let current = v.settings.same_ignoring_analyses(&p.develop);
-            if resp.hovered() {
-                ui.painter().rect_filled(r, 4.0, t.hover.gamma_multiply(0.7));
+            if let Some(s) = dense {
+                // the kit's row: a small picture of the version's look, its name, and when it was made at the right
+                // end; the version the photo has is chosen and carries a tick
+                let when = short_time(&v.created);
+                let tex = if ui.is_rect_visible(r) {
+                    app.session.variant_job(id, &v.settings, 160).and_then(|job| app.renderer.variant(job))
+                } else {
+                    None
+                };
+                let picture = |p: &egui::Painter, tr: Rect| {
+                    p.rect_filled(tr, 2.0, t.canvas);
+                    if let Some(tex) = tex {
+                        p.image(tex.id(), tr, crate::panels::presets::cover_uv(tr, tex.size), egui::Color32::WHITE);
+                    }
+                };
+                let tails = [crate::look::Tail { icon: Icon::Check, name: "Current", on_hover: false }];
+                let row = crate::look::Row {
+                    name: &v.name,
+                    end: &when,
+                    picture: Some(&picture),
+                    tail: if current { &tails } else { &[] },
+                    ..Default::default()
+                };
+                let d = crate::look::Draw::new(ui.painter(), s);
+                d.row(r, &row, crate::look::parts::state_of(&resp, crate::look::Is { selected: current, enabled: true }));
+            } else {
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, 4.0, t.hover.gamma_multiply(0.7));
+                }
+                let tr = Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(72.0, 48.0));
+                ui.painter().rect_filled(tr, 2.0, t.canvas);
+                if ui.is_rect_visible(tr)
+                    && let Some(job) = app.session.variant_job(id, &v.settings, 160)
+                    && let Some(tex) = app.renderer.variant(job)
+                {
+                    ui.painter().image(tex.id(), tr, crate::panels::presets::cover_uv(tr, tex.size), egui::Color32::WHITE);
+                }
+                let x = tr.right() + 10.0;
+                ui.painter().with_clip_rect(r.with_max_x(r.right() - 24.0)).text(
+                    pos2(x, r.top() + 18.0),
+                    Align2::LEFT_CENTER,
+                    &v.name,
+                    t.semibold(13.0),
+                    t.text,
+                );
+                let painter = ui.painter().with_clip_rect(r);
+                painter.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, short_time(&v.created), t.font(11.0), t.text_dim);
+                if current {
+                    paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Check, t.accent);
+                }
             }
-            let tr = Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(72.0, 48.0));
-            ui.painter().rect_filled(tr, 2.0, t.canvas);
-            if ui.is_rect_visible(tr)
-                && let Some(job) = app.session.variant_job(id, &v.settings, 160)
-                && let Some(tex) = app.renderer.variant(job)
-            {
-                ui.painter().image(tex.id(), tr, crate::panels::presets::cover_uv(tr, tex.size), egui::Color32::WHITE);
-            }
-            let x = tr.right() + 10.0;
-            ui.painter().with_clip_rect(r.with_max_x(r.right() - 24.0)).text(
-                pos2(x, r.top() + 18.0),
-                Align2::LEFT_CENTER,
-                &v.name,
-                t.semibold(13.0),
-                t.text,
-            );
-            let painter = ui.painter().with_clip_rect(r);
-            painter.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, short_time(&v.created), t.font(11.0), t.text_dim);
-            if current {
-                paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Check, t.accent);
-            }
+            // resting on a version shows it in the loupe (nothing is changed)
             if resp.hovered() && !current {
                 app.hover_preview =
                     Some(crate::HoverPreview { label: crate::i18n::tr_format!("Version: {}", v.name), settings: (*v.settings).clone() });
@@ -1596,6 +1683,12 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     let _ = app.run("version.delete", json!({"index": i}));
                 }
             });
+        }
+        if let (Some((place, x0, x1, top)), Some(s)) = (card, dense) {
+            let d = crate::look::Draw::of(ui);
+            let rect = Rect::from_min_max(pos2(x0, top), pos2(x1, ui.cursor().top() + s.grid.step));
+            ui.painter().set(place, crate::look::paint::face(d.p, rect, egui::CornerRadius { nw: 0, ne: 0, ..d.round() }, &s.tray));
+            ui.add_space(s.grid.step * 2.0);
         }
     });
 }
@@ -1670,15 +1763,19 @@ pub(crate) fn group_title(section: Option<&str>, step_label: &str, presets: &[lc
 pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let Some(p) = app.session.catalog.photo(id).cloned() else { return };
     let t = Tokens::get(ui.ctx());
-    padded(ui, |ui| {
-        if p.history.is_empty() {
-            ui.label(egui::RichText::new(crate::i18n::tr("No edits yet.")).color(t.text_dim));
-        }
+    padded_rows(ui, |ui| {
+        inset(ui, |ui| {
+            if p.history.is_empty() {
+                ui.label(egui::RichText::new(crate::i18n::tr("No edits yet.")).color(t.text_dim));
+            }
+        });
         let cursor = p.history_index();
-        if p.history_cursor.is_some_and(|c| c.saturating_add(1) < p.history.len())
-            && text_button(ui, "historyLatest", "Return to Latest", false).clicked()
-        {
-            let _ = app.run("history.latest", json!({}));
+        if p.history_cursor.is_some_and(|c| c.saturating_add(1) < p.history.len()) {
+            let mut back = false;
+            inset(ui, |ui| back = text_button(ui, "historyLatest", "Return to Latest", false).clicked());
+            if back {
+                let _ = app.run("history.latest", json!({}));
+            }
         }
         for g in lcc_engine::history_groups::groups(&p.history).into_iter().rev() {
             let several = g.end > g.start;
@@ -1703,7 +1800,10 @@ pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 register(ui.ctx(), format!("history:{}", g.end), r);
             }
             if resp.clicked() {
-                if several && resp.interact_pointer_pos().is_some_and(|pos| pos.x < r.left() + 20.0) {
+                // the chevron expands; the rest of the row goes to the group's newest step
+                if several
+                    && resp.interact_pointer_pos().is_some_and(|pos| pos.x < r.left() + if crate::look::dense(ui).is_some() { 44.0 } else { 20.0 })
+                {
                     ui.ctx().data_mut(|d| d.insert_temp(open_id, !open));
                 } else {
                     let _ = app.run("history.restore", json!({"index": g.end}));
@@ -1728,6 +1828,21 @@ pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 fn history_row_ui(ui: &mut egui::Ui, t: &Tokens, text: &str, icon: Icon, row: HistoryRow, indent: f32, heading: bool) -> (Rect, egui::Response) {
+    if let Some(s) = crate::look::dense(ui) {
+        // the kit's history row: the clock (or the chevron of a group) and the step; the step the photo is at is
+        // chosen, the steps after it wait in the off ink; a step inside a group sits one gutter in
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), s.grid.list_row), Sense::click());
+        crate::widgets::announce(&resp, text);
+        let depth = if indent > 0.0 { 1 } else { 0 };
+        let r_row = crate::look::Row { depth, icon: Some(icon), name: text, strong: heading, quiet: row == HistoryRow::Undone, ..Default::default() };
+        let is = match row {
+            HistoryRow::Current => crate::look::Is { selected: true, enabled: true },
+            HistoryRow::Undone => crate::look::Is { selected: false, enabled: true },
+            HistoryRow::Done => crate::look::PLAIN,
+        };
+        crate::look::Draw::new(ui.painter(), s).row(r, &r_row, crate::look::parts::state_of(&resp, is));
+        return (r, resp);
+    }
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
     crate::widgets::announce(&resp, text);
     if row == HistoryRow::Current {

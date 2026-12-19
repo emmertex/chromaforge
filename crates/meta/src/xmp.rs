@@ -1185,6 +1185,13 @@ mod tests {
             regions: Vec::new(),
             focus: None,
             fuji_recipe: None,
+            // (maker-note values XMP has no property for)
+            image_number: None,
+            mechanical_shutter_count: None,
+            maker_note_serial: None,
+            maker_note_lens: None,
+            camera_notes: None,
+            maker_note_iso: None,
             make: Some("Maker & Sons".into()),
             model: Some("X <1>".into()),
             serial_number: Some("SN1".into()),

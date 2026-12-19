@@ -7,7 +7,8 @@ use crate::theme::Tokens;
 pub fn combo_box(id: impl egui::AsIdSalt) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(id)
         .icon(|ui, rect, visuals, _| {
-            paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, visuals.fg_stroke.color);
+            let side = crate::look::dense(ui).map_or(16.0, |s| s.grid.tick);
+            paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(side, side)), Icon::ChevronDown, visuals.fg_stroke.color);
         })
         .popup_style(list_style.into())
 }
@@ -361,7 +362,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     let two_rows = form_label.is_none() && crate::theme::slider_layout(ui.ctx()) == crate::theme::SliderLayout::TwoRows;
     let font = slider_font(ui);
     let k = text_scale(&font);
-    let compact = form_label.is_none() && crate::theme::compact(ui.ctx());
+    let compact = crate::theme::compact(ui.ctx());
     let row_h = if two_rows {
         t.slider_row_h + TWO_ROW_EXTRA + TWO_ROW_TEXT_H * (k - 1.0)
     } else if compact {
@@ -373,19 +374,21 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
 
     let label_str = crate::i18n::tr(label_override.unwrap_or(spec.label)).to_string();
     let geo = match form_label {
+        // the new look: the track and the number of the kit in a form's control column
+        Some(label_w) if compact => SliderGeometry::form_kit(ui, row, label_w),
         Some(label_w) => SliderGeometry::form(row, label_w),
         None if two_rows => SliderGeometry::two_rows(row, k),
-
-        None if compact => {
-            let name_w = ui.painter().layout_no_wrap(label_str.clone(), font.clone(), t.text_label).size().x.ceil();
-            SliderGeometry::dense(row, name_column(ui, name_w).clamp(24.0_f32.min(max_label_col(w, k)), max_label_col(w, k)), k)
-        }
+        // Compact: the name column fitted to the longest name of its section or flyout
+        None if compact => SliderGeometry::kit(ui, row),
         None => SliderGeometry::new(row, label_column(ui, w, &font, k), k),
     };
     let (label_rect, track_rect, value_rect) = (geo.label, geo.track, geo.value);
     let id = ui.id().with(spec.id);
-    let resp = ui.interact(track_rect.expand2(vec2(THUMB_RING - 1.0, 0.0)), id, if enabled { Sense::click_and_drag() } else { Sense::hover() });
-
+    // the handle's half width: the Bold wheel in the new look, the small dot in Classic and Modern
+    let ring = if compact { crate::look::style_of(ui).wheel[0] / 2.0 } else { THUMB_RING };
+    let resp = ui.interact(track_rect.expand2(vec2(ring - 1.0, 0.0)), id, if enabled { Sense::click_and_drag() } else { Sense::hover() });
+    // Keyboard focus survives leaving the row; vertical wheel edits need a fresh click or drag
+    // in it (at most one slider is armed: `wheel_slider_key`).
     let wheel_id = id.with("wheel-rem");
     let mut wheel_armed = ui.data(|d| d.get_temp::<egui::Id>(wheel_slider_key())) == Some(id);
     let pointer_in_row = ui.rect_contains_pointer(row);
@@ -496,8 +499,9 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
 
     let to_x = |v: f64| track_rect.left() + spec.position(v) as f32 * track_rect.width();
     let from_x = |x: f32| spec.value_at(f64::from((x - track_rect.left()) / track_rect.width()));
-
-    let on_thumb = |p: egui::Pos2| (p.x - to_x(value)).abs() <= THUMB_RING + 1.0;
+    // the thumb: a click there doesn't move the value, and resting on it says how to reset (the rest
+    // of the track, which is clicked and dragged, gets no tooltip)
+    let on_thumb = |p: egui::Pos2| (p.x - to_x(value)).abs() <= ring + 1.0;
     if enabled && !resp.dragged() && resp.hover_pos().is_some_and(on_thumb) {
         resp.clone().on_hover_text(reset_hint.as_str());
     }
@@ -715,7 +719,21 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     }
 
     let hovered = resp.hovered() || resp.dragged();
-    let text_c = if enabled { t.text_label } else { t.text_disabled };
+    let text_c = match (compact, enabled) {
+        (true, true) => crate::look::style_of(ui).ink,
+        (true, false) => crate::look::style_of(ui).ink_off,
+        (false, true) => t.text_label,
+        (false, false) => t.text_disabled,
+    };
+    let kit_state = if !enabled {
+        crate::look::State::Disabled
+    } else if resp.dragged() || resp.is_pointer_button_down_on() {
+        crate::look::State::Pressed
+    } else if hovered || value_resp.hovered() {
+        crate::look::State::Hover
+    } else {
+        crate::look::State::Normal
+    };
     let p = ui.painter();
 
     let label_font = if form_label.is_some() { egui::TextStyle::Body.resolve(ui.style()) } else { font.clone() };
@@ -727,33 +745,47 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     let gpos = pos2(gx, label_rect.center().y - galley.size().y / 2.0);
     p.galley(gpos, galley, text_c);
     if typing.is_none() {
-        p.text(
-            value_rect.right_center(),
-            Align2::RIGHT_CENTER,
-            shown_value(spec, v),
-            if form_label.is_some() { t.font(LABEL_FONT) } else { font.clone() },
-            text_c,
-        );
-
+        if compact {
+            crate::look::Draw::new(p, crate::look::style_of(ui)).number(value_rect, &shown_value(spec, v), kit_state);
+        } else {
+            p.text(
+                value_rect.right_center(),
+                Align2::RIGHT_CENTER,
+                shown_value(spec, v),
+                if form_label.is_some() { t.font(LABEL_FONT) } else { font.clone() },
+                text_c,
+            );
+        }
+        // the scrub pointer, as over Lightroom's values: a drag here changes the value
         if enabled && (value_resp.hovered() || scrub.is_some()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
     }
-    let ring = THUMB_RING;
     let tx = to_x(v);
-
-    let shade = if compact { spec.shade } else { Shade::Plain };
-    paint_track(ui, track_rect, &spec.track, shade, &t, tx, ring);
-    let p = ui.painter();
-    let ring_c = if !enabled {
-        t.text_disabled
-    } else if hovered {
-        t.thumb_hover
+    if compact {
+        // the new look: the track with its trail from the control's default, and the Bold wheel
+        let s = crate::look::style_of(ui);
+        let [dark, mid, light] = s.track;
+        let stops = track_stops(&spec.track).unwrap_or_else(|| if spec.shade == Shade::Plain { vec![mid, mid] } else { vec![dark, light] });
+        let y = track_rect.top() + (track_rect.height() / 2.0).floor();
+        let line = Rect::from_min_size(pos2(track_rect.left(), y - s.grid.track_h / 2.0), vec2(track_rect.width(), s.grid.track_h));
+        crate::look::paint::track(ui.painter(), s, line, &stops, Some(spec.position(spec.default) as f32), spec.position(v) as f32, enabled);
+        let grip = crate::look::paint::Grip { state: kit_state, moved: (v - spec.default).abs() > 1e-9 };
+        crate::look::paint::thumb(ui.painter(), s, tx, y, grip);
     } else {
-        t.thumb
-    };
-    p.circle_filled(pos2(tx, track_rect.center().y), ring, ring_c);
-    p.circle_stroke(pos2(tx, track_rect.center().y), ring, Stroke::new(1.0, t.chrome));
+        // (Classic's tracks stay flat)
+        paint_track(ui, track_rect, &spec.track, Shade::Plain, &t, tx, ring);
+        let p = ui.painter();
+        let ring_c = if !enabled {
+            t.text_disabled
+        } else if hovered {
+            t.thumb_hover
+        } else {
+            t.thumb
+        };
+        p.circle_filled(pos2(tx, track_rect.center().y), ring, ring_c);
+        p.circle_stroke(pos2(tx, track_rect.center().y), ring, Stroke::new(1.0, t.chrome));
+    }
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
@@ -1036,10 +1068,9 @@ const TWO_ROW_TEXT_H: f32 = 12.0;
 
 const VALUE_W: f32 = 28.0;
 
-const DENSE_GAP: f32 = 6.0;
-
-const NAME_GAP: f32 = DENSE_GAP + THUMB_RING + 1.5;
-
+/// Maximum width of the slider label column: room for names such as "Vignetting Midpoint" or
+/// "Shadows Luminance" at [`LABEL_FONT`] (issue #346: names were cut off), while the track keeps
+/// more than half the panel.
 const MAX_LABEL_COL: f32 = 76.0;
 
 impl SliderGeometry {
@@ -1054,19 +1085,15 @@ impl SliderGeometry {
         Self { label, track, value }
     }
 
-    /// Compact layout row (LAYOUT-DENSE, ported from OneSlips): shared margins ([`PAD_L`], [`PAD_R`]), name right-aligned
-    /// [`NAME_GAP`] before the track so it never hits the thumb at the left end (gap shrinks in very narrow rows).
-    fn dense(row: Rect, label_col: f32, k: f32) -> Self {
-        let left = row.left() + PAD_L;
-        let right = (row.right() - PAD_R).max(left);
-        let w = right - left;
-        let label = Rect::from_min_size(pos2(left, row.top()), vec2(label_col.min(w).max(0.0), row.height()));
-        let value = Rect::from_min_max(pos2((right - VALUE_W * k).max(label.right()), row.top()), pos2(right, row.bottom()));
-        let gap = NAME_GAP.min(DENSE_GAP.max(w * 0.05));
-        let track_l = label.right() + gap;
-        let track_r = (value.left() - DENSE_GAP).max(track_l + 1.0);
-        let track = Rect::from_min_max(pos2(track_l, row.top()), pos2(track_r, row.bottom()));
-        Self { label, track, value }
+    /// The new look's row: the label column, the track and the number from the kit's fluid columns
+    /// ([`crate::look::Style::cols`]); the track takes what the label and the number leave.
+    fn kit(ui: &Ui, row: Rect) -> Self {
+        let s = crate::look::style_of(ui);
+        let cols = s.cols(row.width());
+        let g = crate::look::Draw::of(ui).slider_geometry(&cols, row);
+        let label = Rect::from_min_size(pos2(row.left() + cols.margin, row.top()), vec2(cols.label_w, row.height()));
+        let track = Rect::from_min_max(pos2(g.track.left(), row.top()), pos2(g.track.right(), row.bottom()));
+        Self { label, track, value: g.number }
     }
 
     fn two_rows(row: Rect, k: f32) -> Self {
@@ -1080,6 +1107,19 @@ impl SliderGeometry {
         let track_r = (row.right() - pad_r - THUMB_RING).max(track_l + 1.0);
         let track = Rect::from_min_max(pos2(track_l, split), pos2(track_r, row.bottom()));
         Self { label, track, value }
+    }
+
+    /// A form row: the name in the label column (`label_w`), the track from the control column
+    /// (the thumb at its minimum just inside it), the value at the right.
+    fn form_kit(ui: &Ui, row: Rect, label_w: f32) -> Self {
+        let s = crate::look::style_of(ui);
+        let g = &s.grid;
+        let label = Rect::from_min_size(row.left_top(), vec2(label_w.min(row.width()), row.height()));
+        let value = Rect::from_min_max(pos2((row.right() - g.number_w).max(label.right()), row.top()), pos2(row.right(), row.bottom()));
+        let ring = s.wheel[0] / 2.0;
+        let track_l = label.right() + g.gutter + ring;
+        let track_r = (value.left() - g.gutter - ring).max(track_l + 1.0);
+        Self { label, track: Rect::from_min_max(pos2(track_l, row.top()), pos2(track_r, row.bottom())), value }
     }
 
     fn form(row: Rect, label_w: f32) -> Self {
@@ -1141,21 +1181,9 @@ pub(crate) fn slider_group<R>(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui) 
     out
 }
 
-fn name_column(ui: &Ui, name_w: f32) -> f32 {
-    let pass = ui.ctx().cumulative_pass_nr();
-    let group = match ui.data(|d| d.get_temp::<(egui::Id, u64)>(group_slot(ui.layer_id()))) {
-        Some((g, p)) if p == pass => g,
-        _ => ui.id().with("slider-names"),
-    };
-    let name_w = if name_w.is_finite() { name_w.max(0.0) } else { 0.0 };
-    let (seen, cur, prev) = ui.data(|d| d.get_temp::<(u64, f32, f32)>(group)).unwrap_or((pass, 0.0, 0.0));
-
-    let (cur, prev) = if seen == pass { (cur, prev) } else { (0.0, cur) };
-    let cur = cur.max(name_w);
-    ui.data_mut(|d| d.insert_temp(group, (pass, cur, prev)));
-    cur.max(prev)
-}
-
+/// How far a slider moves per point of pointer travel in a frame that moved it `dx`, with
+/// acceleration: 30 % for slow movement (up to 2 points a frame), rising to one for quick movement
+/// (8 points or more).
 fn drag_gain(dx: f32) -> f32 {
     const SLOW: f32 = 2.0;
     const FAST: f32 = 8.0;
@@ -1236,7 +1264,7 @@ fn section_eye(ui: &mut Ui, id: &str, eye: Rect, on: bool) -> Option<bool> {
 }
 
 /// checkboxes line up on them (LAYOUT-DENSE, ported from OneSlips).
-pub const PAD_L: f32 = 14.0;
+pub const PAD_L: f32 = 12.0;
 pub const PAD_R: f32 = 12.0;
 
 pub fn row_margin(ui: &Ui, classic: egui::Margin, top: i8, bottom: i8) -> egui::Margin {
@@ -1254,8 +1282,8 @@ pub fn row_caption(ui: &mut Ui, id: &str, text: &str) -> Response {
     r
 }
 
-pub(crate) const SECTION_TITLE: f32 = 13.0;
-
+/// Title size of a Compact sub-tool row (Defringe, SDR Rendition…): smaller and regular weight, so
+/// it reads as part of its section.
 pub(crate) const SUB_TITLE: f32 = 12.0;
 
 pub(crate) fn section_fill(t: &Tokens, hovered: bool) -> Color32 {
@@ -1279,17 +1307,20 @@ fn dense_section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled:
     begin_slider_group(ui, id);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
     register(ui.ctx(), format!("section:{id}"), r);
-    let p = ui.painter();
-    paint_section_band(p, r, &t, ui.rect_contains_pointer(r));
-    if resp.has_focus() {
-        p.rect_stroke(r.shrink(1.0), t.radius(crate::theme::DENSE_RADIUS), Stroke::new(1.5, t.accent), StrokeKind::Inside);
-    }
-    let chev = Rect::from_center_size(pos2(r.left() + PAD_L + 5.0, r.center().y), vec2(12.0, 12.0));
-    paint(p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text);
-    let galley = p.layout_no_wrap(title.to_string(), t.semibold(SECTION_TITLE), t.text);
-    p.galley(pos2(r.left() + PAD_L + 16.0, r.center().y - galley.size().y / 2.0), galley.clone(), t.text);
+    // the new look's raised bar with its seam, chevron and title
+    let s = crate::look::style_of(ui);
+    let state = if resp.has_focus() {
+        crate::look::State::Focused
+    } else if ui.rect_contains_pointer(r) {
+        crate::look::State::Hover
+    } else {
+        crate::look::State::Normal
+    };
+    crate::look::Draw::of(ui).header(r, title, open, state);
     if let Some(b) = badge {
-        section_badge(ui, id, pos2(r.left() + PAD_L + 16.0 + galley.size().x + 7.0, r.center().y), b, &t);
+        let tw = ui.painter().layout_no_wrap(title.to_string(), t.font(s.text.title), t.text).size().x;
+        let x = r.left() + s.grid.margin + s.grid.tick + s.grid.pad + tw + 7.0;
+        section_badge(ui, id, pos2(x, r.center().y), b, &t);
     }
     let mut toggled = None;
     if let Some(on) = enabled
@@ -1326,6 +1357,30 @@ pub fn folding_section<R>(
         .data(|d| d.get_temp::<(bool, std::collections::BTreeMap<String, bool>)>(id))
         .and_then(|(_, m)| m.get(key).copied())
         .unwrap_or(default_open);
+    let title = title.into();
+    // the new look: the section bar of the panels, the body under it inset by one gutter
+    if let Some(s) = crate::look::dense(ui) {
+        let name = title.text().to_string();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), s.grid.header_h), Sense::hover());
+        let header_response = crate::look::parts::header(ui, rect, ("folding-section", key), &name, open, crate::look::PLAIN);
+        register(ui.ctx(), format!("section:{key}"), rect);
+        let mut returned = None;
+        let mut body_response = None;
+        if open {
+            let g = s.grid;
+            let framed = egui::Frame::new().inner_margin(egui::Margin::symmetric(g.margin as i8, g.step as i8)).show(ui, |ui| body(ui));
+            body_response = Some(framed.response);
+            returned = Some(framed.inner);
+        }
+        if header_response.clicked() {
+            ui.ctx().data_mut(|d| {
+                let (dirty, folds) = d.get_temp_mut_or_default::<(bool, std::collections::BTreeMap<String, bool>)>(id);
+                *dirty = true;
+                folds.insert(key.to_string(), !open);
+            });
+        }
+        return egui::CollapsingResponse { header_response, body_response, body_returned: returned, openness: if open { 1.0 } else { 0.0 } };
+    }
     let r = egui::CollapsingHeader::new(title).id_salt(("folding-section", key)).open(Some(open)).show(ui, body);
     if r.header_response.clicked() {
         ui.ctx().data_mut(|d| {
@@ -1345,12 +1400,22 @@ pub(crate) fn name_columns(ui: &Ui) -> Option<(f32, f32, f32, egui::FontId)> {
     let k = text_scale(&font);
     let w = ui.available_width();
     let col = label_column(ui, w, &font, k);
-    Some(if crate::theme::compact(ui.ctx()) { (PAD_L, col, NAME_GAP, font) } else { (12.0, col, 8.0, font) })
+    if crate::theme::compact(ui.ctx()) {
+        let cols = crate::look::style_of(ui).cols(w);
+        return Some((cols.margin, cols.label_w, cols.gutter, font));
+    }
+    Some((12.0, col, 8.0, font))
 }
 
 pub fn divider(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
+    if let Some(s) = crate::look::dense(ui) {
+        // cut in: a dark line and the light line under it
+        let (r, _) = ui.allocate_exact_size(vec2(w, 2.0 * s.grid.line), Sense::hover());
+        crate::look::paint::rule(ui.painter(), s, r.left(), r.right(), r.top());
+        return;
+    }
     let (r, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, t.divider);
 }
@@ -1454,6 +1519,11 @@ fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Op
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
     register(ui.ctx(), format!("button:{id}"), r);
+    if dense && let Some(s) = crate::look::dense(ui) {
+        let is = crate::look::Is { selected: active, enabled: ui.is_enabled() };
+        crate::look::Draw::new(ui.painter(), s).key(r, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
+        return resp;
+    }
     let fill = if active {
         t.pressed
     } else if resp.hovered() {
@@ -1477,7 +1547,7 @@ fn segment_metrics(ui: &Ui, labels: &[&str]) -> (egui::FontId, f32, f32, Vec<f32
     let (h, pad) = if finger {
         (34.0, 3.0)
     } else if t.dense {
-        (20.0, 1.0)
+        (crate::look::style_ctx(ui.ctx()).grid.control_h, 0.0)
     } else {
         (24.0, 2.0)
     };
@@ -1485,6 +1555,13 @@ fn segment_metrics(ui: &Ui, labels: &[&str]) -> (egui::FontId, f32, f32, Vec<f32
         .iter()
         .map(|l| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text).size().x + if finger { 26.0 } else { 16.0 })
         .collect();
+    // the new look's joined keys share their row equally
+    let widths = if t.dense && !finger {
+        let widest = widths.iter().copied().fold(0.0, f32::max);
+        vec![widest; widths.len()]
+    } else {
+        widths
+    };
     (font, h, pad, widths)
 }
 
@@ -1502,6 +1579,26 @@ pub fn segments(ui: &mut Ui, id: &str, labels: &[&str], chosen: Option<usize>) -
     let draw = |ui: &mut Ui, range: std::ops::Range<usize>, clicked: &mut Option<usize>| {
         let w = range.clone().map(|i| widths.get(i).copied().unwrap_or(0.0)).sum::<f32>() + 2.0 * pad;
         let (track, _) = ui.allocate_exact_size(vec2(w, h + 2.0 * pad), Sense::hover());
+        if t.dense && !crate::dialog_frame::finger_sized(ui) {
+            let n = range.len();
+            let d = crate::look::Draw::of(ui);
+            let joints = d.joined(track, &[n]);
+            let on_k = chosen.and_then(|c| c.checked_sub(range.start)).filter(|k| *k < n);
+            for k in (0..n).filter(|k| Some(*k) != on_k).chain(on_k) {
+                let (i, Some(j)) = (range.start + k, joints.get(k)) else { continue };
+                let label = crate::i18n::tr(labels.get(i).copied().unwrap_or(""));
+                let on = chosen == Some(i);
+                let resp = ui.interact(j.content, ui.id().with((id, i)), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label));
+                register(ui.ctx(), format!("button:{id}-{i}"), j.content);
+                let is = crate::look::Is { selected: on, enabled: ui.is_enabled() };
+                d.joint(j, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
+                if resp.clicked() {
+                    *clicked = Some(i);
+                }
+            }
+            return;
+        }
         ui.painter().rect_filled(track, t.radius((h + 2.0 * pad) / 2.0), t.button);
         let mut x = track.left() + pad;
         for i in range {
@@ -1592,31 +1689,24 @@ fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option
         items.iter().map(|(l, _)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text).size().x).fold(0.0_f32, f32::max);
     let n = items.len().max(1);
     let per_row = if widest + 8.0 <= w / n as f32 { n } else { per_row.clamp(1, n) };
-    let h = DENSE_ROW_H - 2.0;
+    let h = crate::look::style_of(ui).grid.control_h;
     let mut clicked = None;
     for (row_i, row) in items.chunks(per_row).enumerate() {
         let (track, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        let r = t.radius(crate::theme::DENSE_RADIUS);
-        ui.painter().rect(track, r, t.button, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-        let cell_w = track.width() / per_row as f32;
-        for (j, (label, key)) in row.iter().enumerate() {
+        // each row's keys fill it, as the kit's joined keys do
+        let n = row.len();
+        let d = crate::look::Draw::of(ui);
+        let joints = d.joined(track.with_max_x(track.left() + track.width() * n as f32 / per_row as f32), &[n]);
+        let on_k = active.and_then(|a| a.checked_sub(row_i * per_row)).filter(|k| *k < n);
+        for j in (0..n).filter(|k| Some(*k) != on_k).chain(on_k) {
+            let (Some((label, key)), Some(joint)) = (row.get(j), joints.get(j)) else { continue };
             let label = crate::i18n::tr(label);
             let i = row_i * per_row + j;
-            let cell = Rect::from_min_size(pos2(track.left() + cell_w * j as f32, track.top()), vec2(cell_w, h));
-            let resp = ui.interact(cell, ui.id().with((id, i)), Sense::click());
+            let resp = ui.interact(joint.content, ui.id().with((id, i)), Sense::click());
             crate::widgets::announce_selected(&resp, label.to_string(), active == Some(i));
-            register(ui.ctx(), format!("button:{id}-{key}"), cell);
-            let on = active == Some(i);
-            if on {
-                ui.painter().rect(cell.shrink(1.0), r, t.pressed, Stroke::new(1.0, t.text_dim.gamma_multiply(0.5)), StrokeKind::Inside);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(cell.shrink(1.0), r, t.hover);
-            }
-            if j > 0 && !on && active != Some(i - 1) {
-                ui.painter().vline(cell.left(), cell.y_range().shrink(4.0), Stroke::new(1.0, t.button_border));
-            }
-            let g = one_line_clipped(ui, label, font.clone(), if on { t.text } else { t.text_label }, cell.width() - 4.0);
-            ui.painter().galley(cell.center() - g.size() / 2.0, g, t.text);
+            register(ui.ctx(), format!("button:{id}-{key}"), joint.content);
+            let is = crate::look::Is { selected: active == Some(i), enabled: ui.is_enabled() };
+            d.joint(joint, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
             if resp.clicked() {
                 clicked = Some(i);
             }
@@ -1626,18 +1716,36 @@ fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option
     clicked
 }
 
-fn one_line_clipped(ui: &Ui, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
-    job.wrap = egui::text::TextWrapping { max_width: max_w.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    ui.painter().layout_job(job)
-}
-
+/// [`segmented`] with icons: one row of equal icon segments, each with its label as hover text and
+/// accessible name, addressable as `button:{id}-{key}`. Returns the clicked index.
 pub fn icon_segmented(ui: &mut Ui, id: &str, items: &[(Icon, &str, &str)], active: Option<usize>) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
     let gap = 4.0;
     let n = items.len().max(1) as f32;
     let seg_w = ((ui.available_width() - gap * (n - 1.0)) / n).clamp(24.0, 40.0);
     let mut clicked = None;
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: icon keys joined into one strip
+        let (track, _) = ui.allocate_exact_size(vec2(seg_w * n, s.grid.control_h), Sense::hover());
+        let d = crate::look::Draw::of(ui);
+        let joints = d.joined(track, &[items.len()]);
+        for (i, (icon, label, key)) in
+            items.iter().enumerate().filter(|(i, _)| active != Some(*i)).chain(items.iter().enumerate().filter(|(i, _)| active == Some(*i)))
+        {
+            let Some(joint) = joints.get(i) else { continue };
+            let label = crate::i18n::tr(label);
+            let on = active == Some(i);
+            let resp = ui.interact(joint.content, ui.id().with((id, i)), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label));
+            register(ui.ctx(), format!("button:{id}-{key}"), joint.content);
+            let is = crate::look::Is { selected: on, enabled: ui.is_enabled() };
+            d.joint(joint, crate::look::Mark::Icon(*icon, label), crate::look::parts::state_of(&resp, is));
+            if resp.on_hover_text(label).clicked() {
+                clicked = Some(i);
+            }
+        }
+        return clicked;
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for (i, (icon, label, key)) in items.iter().enumerate() {
@@ -1690,6 +1798,17 @@ pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, ac
     let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, active, name));
     register(ui.ctx(), format!("icon:{id}"), r);
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: an icon key
+        let side = s.grid.control_h.min(size.x).min(size.y);
+        let is = crate::look::Is { selected: active, enabled };
+        crate::look::Draw::new(ui.painter(), s).key(
+            Rect::from_center_size(r.center(), vec2(side, side)),
+            crate::look::Mark::Icon(icon, name),
+            crate::look::parts::state_of(&resp, is),
+        );
+        return if !tooltip.is_empty() { resp.on_hover_text(tooltip) } else { resp };
+    }
     let p = ui.painter();
     let sq = Rect::from_center_size(r.center(), vec2(32.0f32.min(size.x), 32.0f32.min(size.y)));
     if active {
@@ -1721,6 +1840,15 @@ pub fn dropdown(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Co
 }
 
 pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32, max: f32) -> Response {
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: the sunken drop-down (field face, chevron at its end), as wide as its words
+        let g = s.grid;
+        let d = crate::look::Draw::of(ui);
+        let want = d.wide(text) + 3.0 * g.pad + g.tick;
+        let (r, _) = ui.allocate_exact_size(vec2(want.min(max).max(g.number_w), g.control_h), Sense::hover());
+        register(ui.ctx(), format!("dropdown:{id}"), r);
+        return crate::look::parts::dropdown(ui, r, ("dropdown", id), text, crate::look::parts::PLAIN);
+    }
     let t = Tokens::get(ui.ctx());
     let galley = one_line(ui.painter(), text, font, color, max - 20.0);
     let elided = galley.elided;

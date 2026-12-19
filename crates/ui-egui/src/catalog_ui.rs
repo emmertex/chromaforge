@@ -617,6 +617,14 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, label: &str, value: &mut Stri
 pub(crate) fn buttons(ui: &mut egui::Ui, ok: &str, widget: &str, close: &mut bool) -> bool {
     let mut clicked = false;
     ui.add_space(4.0);
+    if crate::look::dense(ui).is_some() {
+        match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:catalogCancel", true), (ok, widget, true)]) {
+            Some(0) => *close = true,
+            Some(_) => clicked = true,
+            None => {}
+        }
+        return clicked;
+    }
     ui.horizontal(|ui| {
         let r = ui.button(crate::i18n::tr("Cancel"));
         crate::widgets::register(ui.ctx(), "button:catalogCancel", r.rect);

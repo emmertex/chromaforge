@@ -5,11 +5,11 @@ use serde_json::json;
 
 use crate::LccApp;
 use crate::icons::{Icon, paint};
-use crate::state::{ViewMode, Zoom};
+use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
-const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
+pub(super) const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("photoGrid", Icon::GridPhoto, ViewMode::PhotoGrid, "Photo Grid"),
     ("squareGrid", Icon::GridSquare, ViewMode::SquareGrid, "Square Grid"),
     ("detail", Icon::Single, ViewMode::Detail, "Detail"),
@@ -38,17 +38,19 @@ fn footer_switch_shown(app: &LccApp, ctx: &egui::Context) -> bool {
 }
 
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
+    if let Some(s) = crate::look::dense(ui) {
+        return super::bottombar_dense::show(app, ui, s);
+    }
     let t = Tokens::get(ui.ctx());
     egui::Panel::bottom("bottom_bar")
         .exact_size(t.bottom_bar_h)
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }))
         .show(ui, |ui| {
             let full = ui.max_rect();
-            let compact_zoom = full.width() < 360.0;
             let room_id = egui::Id::new(SWITCH_ROOM);
             let extra = auto_sync_label_extra(ui, &t);
             let labelled = auto_sync_labelled(ui.ctx().data(|d| d.get_temp::<f32>(room_id)), extra);
-            let (right_start, label_drawn) = right_side(app, ui, full, compact_zoom, labelled);
+            let (right_start, label_drawn) = right_side(app, ui, full, labelled);
             let right_start_bare = if label_drawn { right_start + extra } else { right_start };
             let left_rect = Rect::from_min_max(full.min, pos2((right_start - 12.0).max(full.left()), full.bottom()));
             let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
@@ -109,10 +111,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                             }
                             ui.separator();
                             crate::widgets::menu_button(ui, crate::i18n::tr("Sort"), |ui| sort_menu(app, ui));
-                            if compact_zoom && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-                                crate::widgets::menu_button(ui, crate::i18n::tr_format!("Click {}%", app.ui.click_zoom), |ui| {
-                                    click_zoom_menu(app, ui)
-                                });
+                            if narrow_zoom(full) && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
+                                crate::widgets::menu_button(ui, crate::i18n::tr("Zoom"), |ui| crate::panels::zoom_control::overflow_menu(app, ui));
                             }
                         });
                     }
@@ -146,11 +146,11 @@ fn centre_widths(app: &LccApp, ui: &egui::Ui) -> (f32, f32) {
 const PILL_W: f32 = 208.0;
 const LABELS_W: f32 = 6.0 + 5.0 * 12.0 + 5.0 * 3.0;
 
-fn library_grid(app: &LccApp) -> bool {
+pub(super) fn library_grid(app: &LccApp) -> bool {
     app.ui.module == crate::module::ModuleId::Library && matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid)
 }
 
-fn sort_key_label(key: lcc_catalog::SortKey) -> &'static str {
+pub(super) fn sort_key_label(key: lcc_catalog::SortKey) -> &'static str {
     use lcc_catalog::SortKey::*;
     match key {
         CaptureDate => "Capture Date",
@@ -274,7 +274,12 @@ fn centre(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
     }
 }
 
-fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: bool, labelled: bool) -> (f32, bool) {
+/// A window too narrow for the zoom control beside the view buttons: it is in the overflow menu then.
+fn narrow_zoom(full: Rect) -> bool {
+    full.width() < 360.0
+}
+
+fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -> (f32, bool) {
     let t = Tokens::get(ui.ctx());
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -341,37 +346,11 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
             let _ = app.run("panel.bottom", json!({}));
         }
         child.add_space(10.0);
-        let zoom_label = match app.ui.zoom {
-            Zoom::Fit => "Fit".to_string(),
-            Zoom::Fill => "Fill".to_string(),
-            Zoom::Percent(p) => format!("{p:.0}%"),
-        };
-        let zr = crate::widgets::dropdown(&mut child, "zoom", crate::i18n::tr(&zoom_label), t.font(13.0), t.text_label);
-        egui::Popup::menu(&zr).show(|ui| {
-            for (label, z) in [
-                ("Fit", Zoom::Fit),
-                ("Fill", Zoom::Fill),
-                ("50%", Zoom::Percent(50.0)),
-                ("100%", Zoom::Percent(100.0)),
-                ("200%", Zoom::Percent(200.0)),
-                ("400%", Zoom::Percent(400.0)),
-            ] {
-                if ui.pick_label(app.ui.zoom == z, crate::i18n::tr(label)).clicked() {
-                    app.ui.zoom = z;
-                    app.ui.pan = (0.5, 0.5);
-                }
-            }
-        });
-        if !compact_zoom {
-            child.add_space(6.0);
-            let cz = crate::widgets::dropdown(
-                &mut child,
-                "clickZoom",
-                &crate::i18n::tr_format!("Click {}%", app.ui.click_zoom),
-                t.font(13.0),
-                t.text_label,
-            );
-            egui::Popup::menu(&cz).show(|ui| click_zoom_menu(app, ui));
+        // in a narrow window the control moves into the overflow menu (`zoom_control::overflow_menu`)
+        if !narrow_zoom(full) {
+            let size = 13.0;
+            let (area, _) = child.allocate_exact_size(vec2(crate::panels::zoom_control::width(app, &child, size), 26.0), egui::Sense::hover());
+            crate::panels::zoom_control::show(app, &mut child, "zoom", area, size);
         }
     } else {
         thumb_slider(app, &mut child, &t);
@@ -478,15 +457,15 @@ fn thumb_slider(app: &mut LccApp, child: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-fn click_zoom_menu(app: &mut LccApp, ui: &mut egui::Ui) {
+pub(super) fn click_zoom_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     for pct in crate::state::CLICK_ZOOMS {
-        if ui.pick_label(app.ui.click_zoom == pct, format!("{pct}%")).clicked() {
+        if ui.pick_label(app.ui.click_zoom_whole == pct, format!("{pct}%")).clicked() {
             let _ = app.run("view.clickZoom", json!({"ratio": pct / 100}));
         }
     }
 }
 
-fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
+pub(super) fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     use lcc_catalog::GroupBy;
     use lcc_catalog::SortKey::*;
     let cur = app.session.sort;
