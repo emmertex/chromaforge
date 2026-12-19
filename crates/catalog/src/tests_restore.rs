@@ -1732,21 +1732,26 @@ fn a_merge_that_cannot_be_written_is_done_without_the_backups_records() {
     assert_eq!(read(&w.lib, "ml-embeddings-a.bin"), b"1\n");
 }
 
-/// At the limits of what is added one by one: a name 100 bytes long goes in, 101 does not, and a name the journal refuses is counted.
+/// At the limits of what is added one by one: a name 100 bytes long goes in, 101 does not, and a name the journal refuses is counted. The colon name is Unix-only: Windows file names cannot hold a colon, so the restore never meets one there.
 #[test]
 fn a_name_the_restore_cannot_record_is_counted_not_refused() {
     let s = Scratch::new("rs-names");
     let (library, backup) = (s.path().join("library"), s.path().join("backup"));
     std::fs::create_dir_all(library.join("denoise")).unwrap();
     std::fs::create_dir_all(backup.join("denoise")).unwrap();
-    let names = [format!("{}.lcdn", "a".repeat(95)), format!("{}.lcdn", "a".repeat(96)), "with:colon.lcdn".to_string(), "fine.lcdn".to_string()];
+    let mut names: Vec<String> = vec![format!("{}.lcdn", "a".repeat(95)), format!("{}.lcdn", "a".repeat(96)), "fine.lcdn".to_string()];
+    let mut refused = 1; // the 101-byte name
+    if cfg!(unix) {
+        names.push("with:colon.lcdn".to_string());
+        refused = 2;
+    }
     for n in &names {
         std::fs::write(backup.join("denoise").join(n), n).unwrap();
     }
     let (mut room, mut notes, mut skipped) = (100usize, Vec::new(), 0u64);
     let out = restore::content_named_sources_for_test(&library, &backup, "denoise", "lcdn", &mut room, &mut notes, &mut skipped);
     let taken: Vec<String> = out.iter().map(|(s, _)| s.clone()).collect();
-    assert_eq!(skipped, 2, "{notes:?}");
+    assert_eq!(skipped, refused, "{notes:?}");
     assert!(taken.contains(&format!("denoise/{}", names[0])) && taken.contains(&"denoise/fine.lcdn".to_string()), "{taken:?}");
 }
 

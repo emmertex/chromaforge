@@ -730,14 +730,37 @@ fn text_texture(ctx: &egui::Context, item: &lcc_book::render::TextItem, scale: f
     })
 }
 
-struct CatalogInfo<'a>(&'a LccApp);
+/// The book's text on screen: each photo's info from the catalog, and (when some text asks for `{Seq}`) its number in the
+/// book, numbered as the export numbers it ([`lcc_engine::creations::photo_numbers`] over the book's layout), so that the
+/// editor and the exported book say the same.
+struct CatalogInfo<'a> {
+    app: &'a LccApp,
+    numbers: Option<std::collections::HashMap<String, usize>>,
+}
+
+impl<'a> CatalogInfo<'a> {
+    fn new(app: &'a LccApp, book: &lcc_book::Book) -> Self {
+        let wants_seq = book.all_pages().into_iter().filter_map(|r| book.page(r)).any(|p| {
+            p.cells.iter().any(|c| matches!(&c.content, lcc_book::CellContent::Text { text, .. } if lcc_layout::tokens::uses_token(text, "seq")))
+        });
+        let numbers = wants_seq.then(|| {
+            let doc = lcc_book::layoutdoc::to_layout(book);
+            lcc_engine::creations::photo_numbers(&doc).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        });
+        Self { app, numbers }
+    }
+}
 
 impl lcc_layout::render::PhotoSource for CatalogInfo<'_> {
     fn image(&self, _: &str, _: usize) -> Result<lcc_raster::Rgba8, String> {
         Err("not used on screen".into())
     }
     fn info(&self, photo: &str) -> lcc_layout::tokens::PhotoInfo {
-        photo_info(self.0, photo)
+        let mut info = photo_info(self.app, photo);
+        if let Some(n) = self.numbers.as_ref().and_then(|n| n.get(photo)) {
+            info.seq = *n;
+        }
+        info
     }
 }
 
@@ -861,7 +884,7 @@ fn draw_page(ui: &mut egui::Ui, app: &mut LccApp, r: PageRef, rect: Rect, intera
     }
 
     let editor = interactive || rect.width() > 200.0;
-    let src = CatalogInfo(app);
+    let src = CatalogInfo::new(app, &book);
     let items = lcc_book::render::text_items(&book, r, &src, editor && book.guides.show);
     let ppp = ui.ctx().pixels_per_point();
     for item in items {
