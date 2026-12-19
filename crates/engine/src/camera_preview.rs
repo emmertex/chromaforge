@@ -60,10 +60,10 @@ use lcc_raw::{
 /// 25: fitted tone curves no steeper than a log-log slope of 4 between knots (upstream #1904 / #2656).
 /// 26: a Sony "12-bit uncompressed" ARW takes the 14-bit scale from its word layout, not its brightest sample, so a
 /// dark frame is no longer fitted on the wrong black and white levels (upstream #3429).
-/// 27 to 30: no fit change. Working builds of process V10 used 27; 30 (with main of 18 Nov 2026 merged in) makes every
+/// 27 to 30: no fit change. Working builds of process V15 used 27; 30 (with main of 18 Nov 2026 merged in) makes every
 /// smart preview written by an earlier build fit again.
 ///
-/// 23 to 30 are process V10's: a photo on V1 to V9 keeps the fit of 22 ([`FitGen`]), so a saved edit never changes.
+/// 23 to 30 are process V15's: a photo on V1 to V9 keeps the fit of 22 ([`FitGen`]), so a saved edit never changes.
 pub const LOOK_VERSION: u32 = 30;
 
 /// The fit of [`LOOK_VERSION`] 22, the last one processes V1 to V9 had.
@@ -71,7 +71,7 @@ pub const LOOK_VERSION_V8: u32 = 22;
 
 /// Which camera-look fit a decode makes: the one of its photo's process. Processes V1 to V9 keep the fit of
 /// [`LOOK_VERSION_V8`] (the tone curve smoothed by its slope alone, no bound on its steepness), so an edit saved under
-/// them looks as it did; V10 takes every later fit change (23 to 26).
+/// them looks as it did; V15 takes every later fit change (23 to 26).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FitGen {
     V8,
@@ -81,7 +81,7 @@ pub(crate) enum FitGen {
 impl FitGen {
     /// The fit of process number `process` (`LoadOptions::process`).
     pub(crate) fn of_process(process: u32) -> FitGen {
-        if process >= lcc_develop::Process::V10.version().0 { FitGen::Current } else { FitGen::V8 }
+        if process >= lcc_develop::Process::V15.version().0 { FitGen::Current } else { FitGen::V8 }
     }
 
     /// The [`LOOK_VERSION`] this fit writes into a smart preview.
@@ -4550,7 +4550,7 @@ mod tests {
     }
 
     /// Processes V1 to V9 keep the camera-look fit they had (LOOK 22): the two-population step of #1904 is not
-    /// bounded and the smoothed curve is not held at the fitted level, both only for V10's fit; the fit is chosen per
+    /// bounded and the smoothed curve is not held at the fitted level, both only for V15's fit; the fit is chosen per
     /// decode and put back after it.
     #[test]
     fn processes_v1_to_v9_keep_the_fit_of_look_22() {
@@ -4586,8 +4586,8 @@ mod tests {
         let old = with_fit_gen(FitGen::V8, || with_smooth_tone(fitted.clone()));
         let new = with_smooth_tone(fitted.clone());
         let d = |l: &CameraLook| (l.tone.apply(0.18) / fitted.tone.apply(0.18)).ln();
-        assert!(d(&old) < -0.02 && d(&new).abs() < 0.01, "V8 {:+.4}, V10 {:+.4} in log at grey", d(&old), d(&new));
-        // main's released V9 keeps main's camera look (LOOK 22) as V1-V8 do; the newer fit is V10's
+        assert!(d(&old) < -0.02 && d(&new).abs() < 0.01, "V8 {:+.4}, V15 {:+.4} in log at grey", d(&old), d(&new));
+        // main's released V9 keeps main's camera look (LOOK 22) as V1-V8 do; the newer fit is V15's
         assert_eq!(
             (FitGen::of_process(8), FitGen::of_process(9), FitGen::of_process(10), FitGen::of_process(1)),
             (FitGen::V8, FitGen::V8, FitGen::Current, FitGen::V8)

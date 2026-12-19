@@ -249,7 +249,7 @@ pub enum Process {
     V9,
     /// A raw's camera-profile tables (a calibration's or `.dcp`'s hue/saturation map and look table, a DNG's own)
     /// apply after the white balance, at the chosen white, in the order of the DNG specification (chapter 6): white
-    /// balance, matrix, hue/saturation map, exposure, look table. Before V10 they were applied while decoding, at the
+    /// balance, matrix, hue/saturation map, exposure, look table. Before V15 they were applied while decoding, at the
     /// as-shot white, and a white-balance change re-balanced colours the tables had already moved, so a grey picked
     /// neutral stayed tinted (up to 12 b* on a Canon EOS R6 calibration from 5500 K to 3200 K). Built on V9.
     ///
@@ -268,7 +268,7 @@ pub enum Process {
     ///
     /// Calibration moves each ProPhoto primary in CIE xy around white as Lightroom Classic does (hue turns it,
     /// Saturation scales its distance from white), measured on Lightroom Classic's charts.
-    V10,
+    V15,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -278,15 +278,15 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 => 1.0 - (1.0 - a).powi(3),
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V15 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
     pub const ALL: [Process; 10] =
-        [Process::V1, Process::V2, Process::V3, Process::V4, Process::V5, Process::V6, Process::V7, Process::V8, Process::V9, Process::V10];
-    pub const LATEST: Process = Process::V10;
+        [Process::V1, Process::V2, Process::V3, Process::V4, Process::V5, Process::V6, Process::V7, Process::V8, Process::V9, Process::V15];
+    pub const LATEST: Process = Process::V15;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -299,7 +299,7 @@ impl Process {
             Process::V7 => ProcessVersion(7),
             Process::V8 => ProcessVersion(8),
             Process::V9 => ProcessVersion(9),
-            Process::V10 => ProcessVersion(10),
+            Process::V15 => ProcessVersion(15),
         }
     }
 }
