@@ -739,6 +739,8 @@ pub struct AppSettings {
     pub default_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
+    /// Paper a print may use before it is asked about, in mm² (0 = the usual; `app.printConfirmArea`).
+    pub print_confirm_area_mm2: u64,
     /// Seconds a photo that holds only its thumbnail (device sync) is on screen before its full preview is
     /// downloaded (0 = at once; zooming in always asks at once): one of [`SYNC_PREVIEW_AFTER`].
     pub sync_preview_after_s: u32,
@@ -1017,6 +1019,7 @@ impl Default for AppSettings {
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
             default_file: EditFile::default(),
             memory_mb: 0,
+            print_confirm_area_mm2: 0,
             sync_preview_after_s: 2,
             sync_preview_keep_mb: 0,
             export_lanes: 0,
@@ -2441,6 +2444,14 @@ pub struct KeywordCategoryProposal {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// A large print or sheet waits for a yes; OK runs the command again with the review.
+    PrintReview {
+        review: lcc_print::review::Review,
+    },
+    /// A job too large for this computer: what it needs, what it could have, and what to do.
+    JobRefusal {
+        refusal: lcc_engine::refusal::Refusal,
+    },
     /// Publish Services ▸ Edit Settings… / Set Up Publish Service…: the service's own settings and the export
     /// settings of what it sends (Lightroom Classic's Publishing Manager).
     #[cfg(not(target_arch = "wasm32"))]

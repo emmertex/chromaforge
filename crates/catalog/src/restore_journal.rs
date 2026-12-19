@@ -342,6 +342,11 @@ pub fn write(dir: &Path, journal: &RestoreJournal) -> io::Result<()> {
     crate::safe_file::try_sync_dir(dir)
 }
 
+/// Whether `journal`, written as [`write`] writes it, can be read back (with room for the direction to change).
+pub(crate) fn fits(journal: &RestoreJournal) -> bool {
+    serde_json::to_vec_pretty(journal).is_ok_and(|json| (json.len() as u64) < MAX_BYTES - 1024)
+}
+
 pub(crate) fn write_file(file: &Path, journal: &RestoreJournal) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(journal).map_err(io::Error::other)?;
     crate::safe_file::write_atomic(file, &json)

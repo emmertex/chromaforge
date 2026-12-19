@@ -24,6 +24,10 @@ pub struct RestoreDone {
     pub rescan_photos: Option<u64>,
     /// The caches tied to photo ids were set aside whole rather than cut down: all of what they held is made again.
     pub caches_set_aside: bool,
+    /// What of the backup's caches did not come back.
+    pub caches_not_restored: lcc_catalog::restore::CachesNotRestored,
+    /// What the plan could not do exactly, said plainly.
+    pub notes: Vec<String>,
     /// The restore can be undone (not one of a backup that does not say where its catalog stood).
     pub undoable: bool,
 }
@@ -416,12 +420,22 @@ impl Session {
         let lock = plan.take_lock();
         let (caches, rescan_photos) = (plan.report().caches.clone(), plan.report().rescan_photos);
         let (caches_set_aside, undoable) = (plan.report().caches_set_aside, plan.restored().seq.is_some());
+        let (caches_not_restored, notes) = (plan.report().caches_not_restored, plan.report().notes.clone());
         drop(plan);
         self.reopen_after_restore(lock).map_err(|e| {
             EngineError::Other(format!("The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."))
         })?;
         self.record_restored(&dir, &applied.stamp);
-        Ok(RestoreDone { stamp: applied.stamp, targets: applied.targets, caches, rescan_photos, caches_set_aside, undoable })
+        Ok(RestoreDone {
+            stamp: applied.stamp,
+            targets: applied.targets,
+            caches,
+            rescan_photos,
+            caches_set_aside,
+            caches_not_restored,
+            notes,
+            undoable,
+        })
     }
 
     /// Say in the restore's record where the library stands now that it has been opened.

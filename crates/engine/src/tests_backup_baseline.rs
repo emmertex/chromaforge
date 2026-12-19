@@ -9,13 +9,14 @@
 //!    "scanned" records are filled by the store call the background pumps make (a detector model is not available here).
 //! 2. `NOT_POPULATED`: the caches nothing in a test can fill, each with the reason, so a gap in coverage is a line in the
 //!    source and in the skip log, not a silent absence.
-//! 3. what a backup holds: today, the catalog and the kept names and none of the caches (they are all left out by
-//!    the table). The two scanned sets, which a backup took none of until BK-2.2, are kept now:
-//!    `tests_backup_quiesce` is their test.
+//! 3. what a backup holds: the catalog, the kept names, and the caches in `HELD` (those that take hours to make
+//!    again), and none of the others. The two scanned sets, which a backup took none of until BK-2.2, are kept too:
+//!    `tests_backup_quiesce` is their test. The denoised pictures and Subject selections are kept as well; nothing
+//!    here can make one, so `lcc_catalog`'s restore tests cover their folders.
 //!
 //! It is a baseline, not a statement of what should be: when a cache starts being backed up, its line changes here, and
-//! that change is the point of the commit that makes it. Every name the table leaves out (`not_kept`) must be in exactly one of the
-//! three lists, so a store added to the registry has to be placed here too.
+//! that change is the point of the commit that makes it. Every name the table leaves out (`not_kept`) must be in exactly one of
+//! `POPULATED`, `NOT_POPULATED` and `NOT_CACHES`, so a store added to the registry has to be placed here too.
 
 use std::path::PathBuf;
 
@@ -27,12 +28,13 @@ use crate::tests_face_recognize::{region, set_regions, two_photos};
 use crate::tests_library_state_files::{names, used_library};
 
 /// Caches this test leaves in the library folder. A name, a folder, or a glob (`*` stands for the model id).
-const POPULATED: [&str; 5] = ["ml-embeddings-*.bin", "face-embeddings-*.bin", "background-skipped.json", "Smart Previews", "thumbs"];
+const POPULATED: [&str; 3] = ["background-skipped.json", "Smart Previews", "thumbs"];
+
+/// Caches this test leaves in the library folder that a backup holds.
+const HELD: [&str; 2] = ["ml-embeddings-*.bin", "face-embeddings-*.bin"];
 
 /// Caches nothing in a test fills, and why.
-const NOT_POPULATED: [(&str, &str); 6] = [
-    ("denoise", "a denoise product needs a downloaded model"),
-    ("subject-masks", "a Subject mask needs the downloaded BiRefNet model"),
+const NOT_POPULATED: [(&str, &str); 4] = [
     (
         "fills",
         "a solved spot fill goes to a process-wide folder setting (`FILL_DISK` in `lcc_pipeline::spots`), so a test that fills it races every other test in the binary",
@@ -120,7 +122,7 @@ fn every_registered_cache_is_filled_or_explained_here() {
 }
 
 #[test]
-fn a_backup_of_a_library_with_caches_holds_none_of_them_today() {
+fn a_backup_of_a_library_with_caches_holds_the_ones_slow_to_make_again() {
     let (src, lib, mut s) = library_with_caches("baseline");
     let in_lib = names(&lib);
 
@@ -133,10 +135,15 @@ fn a_backup_of_a_library_with_caches_holds_none_of_them_today() {
         }
     }
 
-    // the backup holds the catalog and the kept names, none of the caches, and nothing the library does not have
+    for pattern in HELD {
+        assert!(!hits(pattern, &in_lib).is_empty(), "{pattern} was not written by what writes it: {in_lib:?}");
+    }
+
+    // the backup holds the catalog, the kept names and the held caches, none of the others, and nothing the library lacks
     let root = src.join("my-backups");
     let r = s.execute("catalog.backup", &json!({"dir": root.to_string_lossy()})).unwrap();
     let made = PathBuf::from(r["backup"].as_str().unwrap());
+    assert!(r.get("cachesLeftOut").is_some_and(serde_json::Value::is_null), "a backup that holds every cache says null: {r}");
     let held = names(&made);
     for name in &in_lib {
         match library_entry(name) {
@@ -147,6 +154,9 @@ fn a_backup_of_a_library_with_caches_holds_none_of_them_today() {
     }
     for pattern in POPULATED {
         assert!(hits(pattern, &held).is_empty(), "{pattern} is in the backup: {held:?}");
+    }
+    for pattern in HELD {
+        assert_eq!(hits(pattern, &held), hits(pattern, &in_lib), "{pattern} is in the backup as the library has it");
     }
     // (the backup makes two files of its own: the manifest, which lives in the backup, and the lineage, which it mints in
     // the library when it has none and copies)

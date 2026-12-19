@@ -52,8 +52,8 @@ pub struct BackupStatus {
 /// How a backup task ended ([`Session::poll_backup`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackupEvent {
-    /// Made, and named as the library's latest backup: the folder.
-    Done(PathBuf),
+    /// Made, and named as the library's latest backup: the folder, and what it left out of the caches.
+    Done(PathBuf, Option<lcc_catalog::manifest::CachesLeftOut>),
     /// Stopped by the user: nothing was published and nothing is left hidden.
     Cancelled,
     /// Not made; why, for the user (the hidden folder is removed).
@@ -153,7 +153,7 @@ impl BackupTask {
         };
         match built {
             Ok(()) => match self.job.finish() {
-                Ok(folder) => BackupEvent::Done(folder),
+                Ok(folder) => BackupEvent::Done(folder, self.job.caches_left_out()),
                 Err(e) => BackupEvent::Failed(e.to_string()),
             },
             Err(BackupStop::Cancelled) => BackupEvent::Cancelled,

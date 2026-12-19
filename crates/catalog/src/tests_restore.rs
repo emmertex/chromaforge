@@ -252,7 +252,8 @@ impl CacheOps for LineOps {
 }
 
 fn the_restored_files_are_the_backups(w: &World) {
-    for name in ["people.json", "prefs.json", "face-scanned.bin", "folder-stamps.json", "Interop/lightroom-index.json", "catalog.redb"] {
+    let names = ["people.json", "prefs.json", "face-scanned.bin", "folder-stamps.json", "Interop/lightroom-index.json", "catalog.redb"];
+    for name in names.into_iter().chain(["ml-embeddings-a.bin", "face-embeddings-m.bin"]) {
         assert_eq!(read(&w.lib, name), read(&w.backup, name), "{name} is the backup's");
     }
     assert_eq!(read(&w.lib, "genfill/7/a.lcpatch"), b"patch at the backup");
@@ -279,16 +280,12 @@ fn a_restore_puts_the_backup_in_place_and_sets_the_libraries_own_aside() {
         assert_eq!(after.get(stays), before.get(stays), "{stays} stays");
         assert!(!after.contains_key(&format!("before-restore/{stays}")), "{stays} is not set aside");
     }
+    // the embeddings the backup holds came in over the library's, which are aside
+    for replaced in ["ml-embeddings-a.bin", "face-embeddings-m.bin"] {
+        assert_eq!(after.get(&format!("before-restore/{replaced}")), before.get(replaced), "{replaced} is set aside as it was");
+    }
     // the caches tied to the photo ids the catalog was lowered under are set aside, the ones the backup lacks
-    for aside in [
-        "ml-embeddings-a.bin",
-        "ml-embeddings-b.bin",
-        "face-embeddings-m.bin",
-        "background-skipped.json",
-        "sync/replica.json",
-        "Immich/link/acct.json",
-        "Immich/link/other.json",
-    ] {
+    for aside in ["ml-embeddings-b.bin", "background-skipped.json", "sync/replica.json", "Immich/link/acct.json", "Immich/link/other.json"] {
         assert!(!after.contains_key(aside), "{aside} is out of the library");
         assert_eq!(after.get(&format!("before-restore/{aside}")), before.get(aside), "{aside} is set aside as it was");
     }
@@ -1197,6 +1194,7 @@ fn ids_world(tag: &str) -> World {
     write(&w.lib, "ml-embeddings-a.bin", b"1\n2\n3\n4\n5\n999\n");
     write(&w.lib, "ml-embeddings-b.bin", b"1\n2\n");
     write(&w.lib, "ml-embeddings-c.bin", b"not an id\n");
+    write(&w.lib, "ml-embeddings-d.bin", b"1\n999\n");
     w
 }
 
@@ -1208,12 +1206,15 @@ fn a_cache_is_cut_down_to_what_the_restored_catalog_backs_spliced_with_the_backu
     let p = plan(&w);
     REWORK.with(|r| r.set(false));
     let by = |path: &str| p.report().caches.iter().find(|c| c.path == path).unwrap_or_else(|| panic!("{path}: {:?}", p.report().caches)).clone();
-    assert_eq!((by("ml-embeddings-a.bin").fate, by("ml-embeddings-a.bin").kept, by("ml-embeddings-a.bin").dropped), (CacheFate::Trimmed, 3, 3));
+    let a = by("ml-embeddings-a.bin");
+    assert_eq!((a.fate, a.kept, a.dropped, a.from_backup), (CacheFate::Spliced, 3, 3, 3));
+    let d = by("ml-embeddings-d.bin");
+    assert_eq!((d.fate, d.kept, d.dropped, d.from_backup), (CacheFate::Trimmed, 1, 1, 0), "a file the backup has none of");
     assert_eq!(by("ml-embeddings-b.bin").fate, CacheFate::Kept, "nothing to drop: it stays where it is");
     assert_eq!(by("ml-embeddings-c.bin").fate, CacheFate::Unloadable);
     let spliced = by("face-scanned.bin");
     assert_eq!((spliced.fate, spliced.kept, spliced.dropped, spliced.from_backup), (CacheFate::Spliced, 3, 2, 2));
-    assert_eq!(p.report().rescan_photos, Some(3 + 2), "what the stores dropped is what is searched again");
+    assert_eq!(p.report().rescan_photos, Some(3 + 2 + 1), "what the stores dropped is what is searched again");
     assert!(p.targets().iter().any(|t| t.path == "ml-embeddings-a.bin" && t.kind == rj::Kind::Trim));
     assert!(!p.targets().iter().any(|t| t.path == "ml-embeddings-b.bin"), "left alone: not a target");
 
@@ -1234,7 +1235,8 @@ fn caches_are_set_aside_whole_by_a_policy_for_another_librarys_backup_and_for_a_
     let mut p = plan(&w);
     p.rework_caches(&LineOps, &ReworkOptions { policy: CachePolicy::SetAside, ..Default::default() }).unwrap();
     assert!(p.report().caches.is_empty());
-    assert!(p.targets().iter().any(|t| t.path == "ml-embeddings-a.bin" && t.kind == rj::Kind::SetAside));
+    assert!(p.targets().iter().any(|t| t.path == "ml-embeddings-a.bin" && t.kind == rj::Kind::Replace), "the backup's own, whole");
+    assert!(p.targets().iter().any(|t| t.path == "ml-embeddings-b.bin" && t.kind == rj::Kind::SetAside));
     assert!(p.recompute().is_err(), "a plan whose caches were dealt with is not recomputed");
     drop(p);
     // a v3 copy has no store to read the facts from
@@ -1445,4 +1447,363 @@ fn a_restore_without_fills_sets_aside_those_of_ids_it_will_give_out_again() {
     let got = aside(&w);
     assert!(got.contains(&format!("genfill/{next}")) && got.contains(&format!("genfill/{}", next + 1)), "{got:?}");
     assert!(!got.contains(&format!("genfill/{}", next - 1)), "{got:?}");
+}
+
+// ---- the caches a backup holds ---------------------------------------------------------------------------------------
+
+/// A world whose backup holds two denoised pictures, two selections and the files that are none of them.
+fn caches_world(tag: &str) -> World {
+    world_with(
+        tag,
+        &[
+            ("denoise/k1.lcdn", b"picture one"),
+            ("denoise/k2.lcdn", b"picture two"),
+            ("denoise/k3.lcdn.tmp", b"half a picture"),
+            ("subject-masks/m1.lcsm", b"selection one"),
+            ("subject-masks/m2.lcsm.part", b"half a selection"),
+            ("Smart Previews/s.jpg", b"a smart preview"),
+            ("fills/f.bin", b"a spot fill"),
+        ],
+    )
+}
+
+fn added(p: &restore::Plan) -> Vec<&str> {
+    p.targets().iter().map(|t| t.path.as_str()).filter(|path| path.starts_with("denoise") || path.starts_with("subject-masks")).collect()
+}
+
+#[test]
+fn a_backup_takes_the_finished_caches_and_the_embeddings_but_no_previews() {
+    let w = caches_world("bk-caches");
+    let held = tree(&w.backup);
+    for name in ["denoise/k1.lcdn", "denoise/k2.lcdn", "subject-masks/m1.lcsm", "ml-embeddings-a.bin", "face-embeddings-m.bin"] {
+        assert!(held.contains_key(name), "{name} is in the backup");
+    }
+    for name in ["denoise/k3.lcdn.tmp", "subject-masks/m2.lcsm.part", "Smart Previews/s.jpg", "fills/f.bin", "thumbs/a.jpg"] {
+        assert!(!held.contains_key(name), "{name} is not in the backup");
+    }
+    let manifest = manifest::read(&w.backup).unwrap().unwrap();
+    let entry = |name: &str| manifest.files.iter().find(|f| f.name == name).and_then(|f| f.files);
+    assert_eq!((entry("denoise"), entry("subject-masks")), (Some(2), Some(1)));
+}
+
+#[test]
+fn a_restore_adds_only_the_cache_files_the_library_lacks_and_a_roll_back_takes_them_out() {
+    let w = caches_world("rs-caches");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    write(&w.lib, "denoise/k1.lcdn", b"the library's own picture one");
+    write(&w.lib, "denoise/k9.lcdn", b"made since the backup");
+    // a file of the backup's folder that is none of its kind, and a damaged one: neither stops the restore
+    write(&w.backup, "denoise/stray.txt", b"stray");
+    write(&w.backup, "subject-masks/m1.lcsm", b"damaged in the backup");
+    std::fs::remove_file(w.lib.join("subject-masks/m1.lcsm")).unwrap();
+    let before = tree(&w.lib);
+
+    let p = plan(&w);
+    assert_eq!(added(&p), ["denoise/k2.lcdn", "subject-masks/m1.lcsm"], "only what is missing");
+    let items: Vec<_> = p.report().items.iter().filter(|i| i.path.starts_with("denoise")).map(|i| (i.path.clone(), i.action)).collect();
+    assert_eq!(items, [("denoise".to_string(), Action::Add)], "one item for the folder");
+    let (stamp, restored) = (p.stamp().to_string(), p.restored());
+    let held = apply(p).unwrap().lock.unwrap();
+    assert_eq!(read(&w.lib, "denoise/k2.lcdn"), b"picture two");
+    assert_eq!(read(&w.lib, "denoise/k1.lcdn"), b"the library's own picture one");
+    assert_eq!(read(&w.lib, "denoise/k9.lcdn"), b"made since the backup");
+    assert!(!w.lib.join("denoise/stray.txt").exists());
+    every_original_survives(&before, &tree(&w.lib));
+    assert!(!tree(&w.lib).keys().any(|k| k.starts_with("before-restore/denoise")), "nothing of the folder is set aside");
+
+    undo(&w.lib, &held, &stamp, &restored).unwrap();
+    assert!(!w.lib.join("denoise/k2.lcdn").exists(), "undone, the added file is out again");
+    assert_eq!(read(&w.lib, "denoise/k9.lcdn"), b"made since the backup");
+}
+
+#[test]
+fn a_restore_into_a_library_without_the_cache_folders_brings_them_back_whole() {
+    let w = caches_world("rs-caches-whole");
+    std::fs::remove_dir_all(w.lib.join("denoise")).unwrap();
+    std::fs::remove_dir_all(w.lib.join("subject-masks")).unwrap();
+    let p = plan(&w);
+    assert_eq!(added(&p), ["denoise", "subject-masks"]);
+    apply(p).unwrap();
+    assert_eq!(read(&w.lib, "denoise/k1.lcdn"), b"picture one");
+    assert_eq!(read(&w.lib, "subject-masks/m1.lcsm"), b"selection one");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_cache_folder_is_left_alone_and_the_restore_goes_on() {
+    let w = caches_world("rs-caches-link");
+    let elsewhere = w.s.0.join("elsewhere");
+    std::fs::rename(w.lib.join("denoise"), &elsewhere).unwrap();
+    std::fs::remove_file(elsewhere.join("k2.lcdn")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, w.lib.join("denoise")).unwrap();
+    let p = plan(&w);
+    assert!(added(&p).is_empty());
+    assert!(p.report().notes.iter().any(|n| n.starts_with("denoise in the library is a link")), "{:?}", p.report().notes);
+    apply(p).unwrap();
+    assert!(!elsewhere.join("k2.lcdn").exists(), "nothing is written through the link");
+}
+
+#[test]
+fn the_preview_counts_only_what_a_restore_would_copy_of_the_cache_folders() {
+    let w = caches_world("rs-caches-preview");
+    let all_there = restore::preview(&w.lib, &w.backup, None).unwrap();
+    assert!(!all_there.items.iter().any(|i| i.path == "denoise" || i.path == "subject-masks"), "nothing is missing");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    let one_gone = restore::preview(&w.lib, &w.backup, None).unwrap();
+    assert!(one_gone.items.iter().any(|i| i.path == "denoise" && i.action == Action::Add));
+    assert_eq!(one_gone.bytes - all_there.bytes, "picture two".len() as u64);
+    assert_ne!(one_gone.digest, all_there.digest, "a different plan");
+}
+
+#[test]
+fn a_file_appended_to_while_it_is_copied_is_taken_as_it_was_when_opened() {
+    let s = Scratch::new("bk-appended");
+    let src = s.0.join("face-embeddings-m.bin");
+    std::fs::write(&src, b"what was there").unwrap();
+    // added once, after the first piece was read: a copy that read to the end would take it too
+    let once = std::sync::atomic::AtomicBool::new(false);
+    let grow = |_: crate::upgrade_backup::CopyPhase, _: u64, _: u64| {
+        if !once.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&src).unwrap();
+            std::io::Write::write_all(&mut f, b" and more").unwrap();
+        }
+    };
+    let ctl = CopyControl { cancel: None, progress: Some(&grow) };
+    let mut written = 0;
+    let dst = s.0.join("copy");
+    crate::upgrade_backup::copy_verified_prefix(&src, &dst, Some((14, &mut written)), &ctl).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), b"what was there");
+    assert_eq!(std::fs::read(&src).unwrap(), b"what was there and more");
+}
+
+/// A job the app had started before the restore writes into the cache folders after the plan was made: the restore goes
+/// through, and what the job wrote is moved out of the way.
+#[test]
+fn a_cache_file_written_while_the_restore_is_planned_does_not_stop_it() {
+    let w = caches_world("rs-caches-late");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    std::fs::remove_dir_all(w.lib.join("subject-masks")).unwrap();
+    let p = plan(&w);
+    write(&w.lib, "denoise/k2.lcdn", b"written late");
+    write(&w.lib, "subject-masks/m7.lcsm", b"a folder made late");
+    apply(p).expect("the restore goes through");
+    assert_eq!(read(&w.lib, "denoise/k2.lcdn"), b"picture two");
+    assert_eq!(read(&w.lib, "subject-masks/m1.lcsm"), b"selection one");
+    let after = tree(&w.lib);
+    assert_eq!(after.get("restore-abandoned/denoise/k2.lcdn").map(Vec::as_slice), Some(&b"written late"[..]));
+    assert_eq!(after.get("restore-abandoned/subject-masks/m7.lcsm").map(Vec::as_slice), Some(&b"a folder made late"[..]));
+}
+
+/// The same file, written after a crash, with the restore then rolled back instead: it is the app's own and stays.
+#[test]
+fn a_cache_file_written_after_a_crash_does_not_stop_a_roll_back() {
+    let mut tried = 0;
+    for n in 1..60 {
+        let w = caches_world(&format!("rs-caches-late-{n}"));
+        std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+        if !crash_at(&w, n) {
+            break;
+        }
+        if rj::state(&w.lib) != JournalState::Present(Direction::Forward) || w.lib.join("denoise/k2.lcdn").exists() {
+            continue;
+        }
+        tried += 1;
+        write(&w.lib, "denoise/k2.lcdn", b"written late");
+        roll_back(&w.lib, &lock(&w.lib)).unwrap_or_else(|e| panic!("op {n}: {e}"));
+        assert_eq!(read(&w.lib, "denoise/k2.lcdn"), b"written late", "op {n}");
+    }
+    assert!(tried > 0, "no crash point left the file to go in");
+}
+
+#[test]
+fn a_restore_that_adds_cache_files_killed_at_every_operation_can_be_finished_and_rolled_back() {
+    let w = caches_world("rs-sweep-caches");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    std::fs::remove_dir_all(w.lib.join("subject-masks")).unwrap();
+    sweep("rs-sweep-caches", &w, false);
+}
+
+/// A damaged or unreadable cache file of the backup is left out, and the catalog still comes back.
+#[cfg(unix)]
+#[test]
+fn a_damaged_cache_in_the_backup_is_left_out_of_the_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = caches_world("rs-caches-damaged");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    write(&w.backup, "ml-embeddings-a.bin", b"not what the manifest says");
+    std::fs::set_permissions(w.backup.join("denoise/k2.lcdn"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let p = plan(&w);
+    assert!(p.report().notes.iter().any(|n| n.starts_with("2 of the backup's cached files")), "{:?}", p.report().notes);
+    apply(p).unwrap();
+    assert!(!w.lib.join("denoise/k2.lcdn").exists());
+    assert!(!w.lib.join("ml-embeddings-a.bin").exists(), "the library's own is set aside, and the damaged one does not go in");
+}
+
+#[test]
+fn a_backup_made_without_its_caches_says_so_in_the_preview_and_the_plan() {
+    let w = caches_world("rs-caches-note");
+    let mut m = manifest::read(&w.backup).unwrap().unwrap();
+    assert_eq!(m.caches_left_out, None, "a whole backup says nothing");
+    m.caches_left_out = Some(manifest::CachesLeftOut { no_room: true, failed: 0 });
+    manifest::write(&w.backup, &m).unwrap();
+    let said = |notes: &[String]| notes.iter().any(|n| n.starts_with("This backup was made without all of the caches"));
+    let preview = restore::preview(&w.lib, &w.backup, None).unwrap();
+    assert!(said(&preview.notes) && preview.caches_not_restored.backup_incomplete);
+    let p = plan(&w);
+    assert!(said(&p.report().notes) && p.report().caches_not_restored.backup_incomplete);
+}
+
+#[test]
+fn a_journal_too_large_to_read_back_is_not_written() {
+    // (the longest name a restore adds, 100 bytes, in the longer of the two folders)
+    let target = |i: usize| rj::Target {
+        path: format!("subject-masks/{i:0>95}.lcsm"),
+        kind: rj::Kind::Replace,
+        original: false,
+        folder: false,
+        bytes: 1_000_000,
+        files: 1,
+    };
+    let journal = |n: usize| rj::RestoreJournal {
+        format: rj::FORMAT,
+        stamp: "2026-01-01 000000".into(),
+        backup: "b".into(),
+        direction: Direction::Forward,
+        targets: (0..n).map(target).collect(),
+        restored: None,
+    };
+    assert!(rj::fits(&journal(50_000)), "as many as are added one by one fit");
+    assert!(!rj::fits(&journal(90_000)));
+}
+
+/// A cache folder of the backup with a link in it, or one of the library with a file where its folder goes: said, not refused.
+#[cfg(unix)]
+#[test]
+fn nothing_amiss_in_a_cache_folder_refuses_the_restore_and_each_is_counted() {
+    let w = caches_world("rs-caches-amiss");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    std::os::unix::fs::symlink(w.s.path(), w.backup.join("denoise/a-link.lcdn")).unwrap();
+    let p = plan(&w);
+    assert!(p.report().caches_not_restored.skipped >= 1, "{:?}", p.report().caches_not_restored);
+    assert!(p.report().notes.iter().any(|n| n.starts_with("denoise in the backup can't be read")), "{:?}", p.report().notes);
+    apply(p).unwrap();
+    assert!(!w.lib.join("denoise/k2.lcdn").exists(), "nothing of the folder came back");
+    // (a file where the backup's folder should be, too)
+    let w = caches_world("rs-caches-amiss-3");
+    std::fs::remove_dir_all(w.backup.join("denoise")).unwrap();
+    write(&w.backup, "denoise", b"a file, not a folder");
+    let p = plan(&w);
+    assert!(p.report().ignored.iter().any(|i| i.starts_with("denoise:")), "{:?}", p.report().ignored);
+    apply(p).unwrap();
+    // (a name that is a link, in the backup's own folder, is ignored by name, not refused)
+    let w = caches_world("rs-caches-amiss-2");
+    std::fs::remove_dir_all(w.backup.join("subject-masks")).unwrap();
+    std::os::unix::fs::symlink(w.s.path(), w.backup.join("subject-masks")).unwrap();
+    let p = plan(&w);
+    assert!(p.report().ignored.iter().any(|i| i.starts_with("subject-masks:")), "{:?}", p.report().ignored);
+    apply(p).unwrap();
+}
+
+/// A merge with the backup's records is larger than what the library holds: where it cannot be written the library's own are kept.
+#[test]
+fn a_merge_that_cannot_be_written_is_done_without_the_backups_records() {
+    struct NoRoomForTheMerge;
+    impl CacheOps for NoRoomForTheMerge {
+        fn handles(&self, name: &str) -> bool {
+            name == "ml-embeddings-a.bin"
+        }
+        fn fingerprint(&self, p: &crate::db::PhotoFacts) -> u64 {
+            p.id.0
+        }
+        fn rework(&self, job: &CacheJob<'_>) -> std::result::Result<CacheResult, String> {
+            if job.backup.is_some() {
+                return Ok(CacheResult::NotWritten("no room".into()));
+            }
+            std::fs::write(job.out, b"1\n").map_err(|e| e.to_string())?;
+            Ok(CacheResult::Rewritten { kept: 1, dropped: 0, from_backup: 0, rescan: None })
+        }
+    }
+    let w = ids_world("rs-merge-room");
+    let mut p = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+    p.rework_caches(&NoRoomForTheMerge, &ReworkOptions::default()).expect("the restore goes on");
+    assert_eq!(p.report().caches_not_restored.skipped, 1);
+    assert!(p.report().notes.iter().any(|n| n.contains("could not be merged in")), "{:?}", p.report().notes);
+    apply(p).unwrap();
+    assert_eq!(read(&w.lib, "ml-embeddings-a.bin"), b"1\n");
+}
+
+/// At the limits of what is added one by one: a name 100 bytes long goes in, 101 does not, and a name the journal refuses is counted.
+#[test]
+fn a_name_the_restore_cannot_record_is_counted_not_refused() {
+    let s = Scratch::new("rs-names");
+    let (library, backup) = (s.path().join("library"), s.path().join("backup"));
+    std::fs::create_dir_all(library.join("denoise")).unwrap();
+    std::fs::create_dir_all(backup.join("denoise")).unwrap();
+    let names = [format!("{}.lcdn", "a".repeat(95)), format!("{}.lcdn", "a".repeat(96)), "with:colon.lcdn".to_string(), "fine.lcdn".to_string()];
+    for n in &names {
+        std::fs::write(backup.join("denoise").join(n), n).unwrap();
+    }
+    let (mut room, mut notes, mut skipped) = (100usize, Vec::new(), 0u64);
+    let out = restore::content_named_sources_for_test(&library, &backup, "denoise", "lcdn", &mut room, &mut notes, &mut skipped);
+    let taken: Vec<String> = out.iter().map(|(s, _)| s.clone()).collect();
+    assert_eq!(skipped, 2, "{notes:?}");
+    assert!(taken.contains(&format!("denoise/{}", names[0])) && taken.contains(&"denoise/fine.lcdn".to_string()), "{taken:?}");
+}
+
+/// What a preview lists of the cache folders is what the plan stages, so the digest a user confirmed is the restore's.
+#[test]
+fn a_preview_and_the_plan_agree_on_the_cache_folders() {
+    let w = caches_world("rs-caches-parity");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    std::fs::remove_dir_all(w.lib.join("subject-masks")).unwrap();
+    let preview = restore::preview(&w.lib, &w.backup, None).unwrap();
+    let p = plan(&w);
+    assert_eq!(what_it_does(&preview.items), what_it_does(&p.report().items));
+    assert_eq!(preview.digest.len(), 16);
+}
+
+/// A drive without room for the caches: the restore brings back the rest, and says which it left out.
+#[test]
+fn a_restore_without_room_for_the_caches_brings_back_the_rest() {
+    let w = caches_world("rs-caches-room");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    let whole = plan(&w);
+    let all = whole.report().staged_bytes;
+    drop(whole);
+    let catalog = std::fs::metadata(w.backup.join("catalog.redb")).unwrap().len();
+    let need = restore::SPACE_MARGIN + all + catalog;
+    for (free, no_room) in [(need, false), (need - 1, true)] {
+        crate::upgrade_backup::FREE_SPACE.with(|f| f.set(Some(Some(free))));
+        let p = plan(&w);
+        crate::upgrade_backup::FREE_SPACE.with(|f| f.set(None));
+        assert_eq!(p.report().caches_not_restored.no_room, no_room, "free {free}");
+        assert_eq!(added(&p).is_empty(), no_room, "free {free}: {:?}", added(&p));
+        assert!(p.targets().iter().any(|t| t.path == "people.json"), "the rest is restored");
+        // (too little for even the catalog is refused)
+    }
+    crate::upgrade_backup::FREE_SPACE.with(|f| f.set(Some(Some(restore::SPACE_MARGIN))));
+    assert!(plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).is_err());
+    crate::upgrade_backup::FREE_SPACE.with(|f| f.set(None));
+}
+
+/// A disk that fills while the caches are staged: they are left out and the restore goes on.
+#[test]
+fn a_disk_that_fills_while_the_caches_are_staged_does_not_stop_the_restore() {
+    let w = caches_world("rs-caches-fills");
+    std::fs::remove_file(w.lib.join("denoise/k2.lcdn")).unwrap();
+    let plain = plan(&w);
+    let all = plain.report().staged_bytes;
+    drop(plain);
+    // (what the plan stages of the caches: the file the library lacks, and the two embedding files it replaces)
+    let caches: u64 = ["denoise/k2.lcdn", "ml-embeddings-a.bin", "face-embeddings-m.bin"]
+        .iter()
+        .map(|n| std::fs::metadata(w.backup.join(n)).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    crate::upgrade_backup::FAULT.with(|f| f.set(Some(crate::upgrade_backup::Fault::DiskFull { after: all - caches + 1 })));
+    let p = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE);
+    crate::upgrade_backup::FAULT.with(|f| f.set(None));
+    let p = p.expect("the catalog still comes back");
+    assert!(p.report().caches_not_restored.no_room, "{:?}", p.report());
+    apply(p).unwrap();
+    assert!(!w.lib.join("denoise/k2.lcdn").exists());
 }

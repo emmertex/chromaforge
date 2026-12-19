@@ -190,8 +190,9 @@ fn ml_store(entries: &[(u64, u64)]) -> Vec<u8> {
     s.encode()
 }
 
-/// The invariant of the spec, through a whole restore: what the library kept of its caches is what the restored catalog backs,
-/// the photos made after the backup have nothing left in them, and the original is set aside whole.
+/// The invariant of the spec, through a whole restore: what the library has of its caches afterwards is what the restored
+/// catalog backs, the photos made after the backup have nothing left in them, the backup's own record stands in for a stale
+/// one, and the original is set aside whole.
 #[test]
 fn a_restore_keeps_the_cache_entries_the_restored_catalog_backs_and_nothing_else() {
     let (src, lib, mut s) = used_library("rsess-caches");
@@ -223,8 +224,9 @@ fn a_restore_keeps_the_cache_entries_the_restored_catalog_backs_and_nothing_else
 
     let done = s.restore_library(&made, &lcc_catalog::upgrade_backup::CopyControl::NONE).unwrap();
     let ids = |path: &std::path::Path| lcc_ml::store::Store::decode(&std::fs::read(path).unwrap(), None, None).unwrap().ids().collect::<Vec<_>>();
-    let kept: Vec<u64> = photos.iter().skip(1).map(|p| p.0).collect();
-    assert_eq!(ids(&lib.join("ml-embeddings-clip.bin")), kept, "the photo made since and the replaced file's record are gone");
+    assert_eq!(ids(&lib.join("ml-embeddings-clip.bin")), backed, "the photo made since is gone");
+    let store = lcc_ml::store::Store::decode(&std::fs::read(lib.join("ml-embeddings-clip.bin")).unwrap(), None, None).unwrap();
+    assert!(store.has(photos[0].0, photos[0].1), "the replaced file's record gave way to the backup's");
     let aside = std::fs::read_dir(&lib)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -248,4 +250,25 @@ fn a_restore_keeps_the_cache_entries_the_restored_catalog_backs_and_nothing_else
     let next = s.catalog.next_photo_id();
     assert!(ids(&lib.join("ml-embeddings-clip.bin")).iter().all(|id| *id < next));
     assert!(marks_now.iter().all(|id| *id < next));
+}
+
+/// What the face scan and the indexing still hold in memory is saved before a backup copies their files.
+#[test]
+fn a_backup_holds_the_face_embeddings_and_search_index_not_yet_saved() {
+    let (src, lib, mut s) = used_library("rsess-unsaved");
+    let faces = lib.join("face-embeddings-m.bin");
+    let rect = lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 };
+    s.faces.index.reset("model@x", 4, Some(faces.clone()));
+    s.faces.index.insert(1, &rect, vec![1.0; 4]);
+    let mut store = lcc_ml::store::Store::new("clip@abc", 4).unwrap();
+    store.insert(1, 11, vec![1.0, 0.5, 0.25, 0.125]).unwrap();
+    s.ml.store = Some(store);
+    s.ml.store_path = Some(lib.join("ml-embeddings-clip.bin"));
+    assert!(!faces.exists() && !lib.join("ml-embeddings-clip.bin").exists(), "neither is on disk yet");
+
+    let made = s.backup_catalog(Some(&src.join("my-backups"))).unwrap();
+    assert!(made.join("ml-embeddings-clip.bin").is_file());
+    let mut held = crate::faces_index::Index::default();
+    held.reset("model@x", 4, Some(made.join("face-embeddings-m.bin")));
+    assert!(held.get(1, &rect).is_some());
 }

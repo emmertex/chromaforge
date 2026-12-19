@@ -24,16 +24,16 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `focus-scanned.bin` | tied to the catalog | **yes** |  |
 | `face-scanned.bin` | tied to the catalog | **yes** |  |
 | `genfill/` | your own work | a backup only (the whole folder; you can switch it off) | the copy kept before an upgrade leaves it out |
+| `face-embeddings-*.bin` | tied to the catalog | a backup only | the copy kept before an upgrade leaves it out |
+| `ml-embeddings-*.bin` | tied to the catalog | a backup only | the copy kept before an upgrade leaves it out |
+| `denoise/` | large, built again on demand | a backup only (the whole folder) | the copy kept before an upgrade leaves it out |
+| `subject-masks/` | large, built again on demand | a backup only (the whole folder) | the copy kept before an upgrade leaves it out |
 | `view.json` | where you left off | no | where the user left off (source, sort, selection), not something set up; rewritten at every close |
 | `import-finishing.json` | where you left off | no | the plan of an import not yet finished, bound to this moment's photo ids; removed when it is done |
 | `background-skipped.json` | tied to the catalog | no | which photos the background jobs found nothing to do for; they are tried again if it is lost |
-| `face-embeddings-*.bin` | tied to the catalog | no | a cache: face embeddings per model; rebuilt by the face scan |
-| `ml-embeddings-*.bin` | tied to the catalog | no | a cache: the search index's embeddings per model; rebuilt by indexing |
 | `thumbs/` | large, built again on demand | no | a cache: thumbnails |
 | `Smart Previews/` | large, built again on demand | no | a cache: smart previews, built again from the originals |
 | `fills/` | large, built again on demand | no | a cache: spot-removal fills, computed again |
-| `denoise/` | large, built again on demand | no | a cache: denoised products, safe to delete, made again |
-| `subject-masks/` | large, built again on demand | no | a cache: the Subject model's selections, found again |
 | `Originals/` | photos and other programs' files | no | the photo files the library copied in: the photos themselves, backed up as files, not with the catalog |
 | `Synced/` | photos and other programs' files | no | copies of photos synced from other devices, which still have them |
 | `Immich/` | photos and other programs' files | no | files downloaded from the Immich server, which still has them |
