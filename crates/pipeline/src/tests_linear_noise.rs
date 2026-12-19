@@ -92,6 +92,8 @@ fn over_true(n: &LinearNoise, (a, b): (f32, f32), g: f32) -> [f32; 3] {
     })
 }
 
+/// At every tone, the darkest included: each brightness group's noise belongs to the signal of its quietest blocks, which are
+/// its darker ones (put at the group's mean, a warped merge's darkest tone read 0.74 to 0.83).
 #[test]
 fn the_known_noise_of_a_smooth_picture_is_found() {
     let scene = ramp(1536, 1024);
@@ -101,7 +103,7 @@ fn the_known_noise_of_a_smooth_picture_is_found() {
             for g in [0.06, 0.2, 0.4] {
                 let r = over_true(&n, level, g);
                 eprintln!("{structure:?} a {:.1e} at grey {g}: measured / true {r:.3?}", level.0);
-                assert!(r.iter().all(|v| (0.75..1.25).contains(v)), "{structure:?} {level:?} at {g}: {r:?}");
+                assert!(r.iter().all(|v| (0.85..1.2).contains(v)), "{structure:?} {level:?} at {g}: {r:?}");
             }
         }
     }
@@ -300,6 +302,44 @@ fn a_frame_that_was_not_resampled_is_read_rightly_too() {
         let r = over_true(&measure(img, Structure::DemosaicedWarped).unwrap(), LEVELS[1], 0.2);
         eprintln!("{name}: measured / true {r:.3?}");
         assert!(r.iter().all(|v| (0.85..1.18).contains(v)), "{name}: {r:?}");
+    }
+}
+
+/// A scene whose colour changes with its brightness (neutral in the dark, red in the light, as under a lamp at night): the
+/// sensor's level is still found, the same in every colour, though red's noise is not a line in red's own signal there.
+#[test]
+fn a_scene_that_turns_red_where_it_is_bright_does_not_bend_the_level() {
+    let (w, h) = (1536, 1024);
+    let scene = Rgb32f::from_fn(w, h, |x, _| {
+        let t = x as f32 / w as f32;
+        let g = 0.004 * 50.0f32.powf(t);
+        let red = 1.0 + 2.0 * t;
+        [g * red / MULTIPLIERS[0], g / MULTIPLIERS[1], g / MULTIPLIERS[2]]
+    });
+    let level = (4e-4, 4e-8);
+    let n = measure(&warped(&scene, level, 0x0c01), Structure::DemosaicedWarped).unwrap();
+    for x in [0.005f32, 0.02, 0.08] {
+        let r: [f32; 3] = std::array::from_fn(|c| (n.a[c] * x + n.b[c]) / (level.0 * x + level.1));
+        eprintln!("sample {x}: measured / true {r:.2?}");
+        assert!(r.iter().all(|v| (0.75..1.4).contains(v)), "{x}: {r:?}");
+    }
+}
+
+/// A dark picture at high ISO, its negative samples stored as 0: most blocks of its darker half hold one, and the level is
+/// the line the noise has, not a constant read from the few that do not.
+#[test]
+fn a_dark_noisy_picture_stored_from_zero_is_measured() {
+    let (a, b) = (4e-3, 2e-6);
+    let scene = Rgb32f::from_fn(1536, 1024, |x, _| MULTIPLIERS.map(|m| (0.003 + 0.06 * x as f32 / 1536.0) / m));
+    for structure in STRUCTURES {
+        let img = made(structure, &scene, (a, b), 0xdac4).map(|p| p.map(|v| v.max(0.0)));
+        let touched = img.data.iter().filter(|p| p.contains(&0.0)).count() as f32 / img.data.len() as f32;
+        let n = measure_from(&img, structure, 0.0).unwrap();
+        for g in [0.015, 0.03, 0.06] {
+            let r = over_true(&n, (a, b), g);
+            eprintln!("{structure:?} dark, {:.0} % of the pixels at 0, grey {g}: measured / true {r:.2?}", 100.0 * touched);
+            assert!(r.iter().all(|v| (0.7..1.25).contains(v)), "{structure:?} {g}: {r:?}");
+        }
     }
 }
 

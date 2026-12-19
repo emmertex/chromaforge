@@ -322,7 +322,7 @@ fn new_photo_merges_say_what_they_are() {
     let of_linear = run(hdr(), &linear, None);
     marked(&of_linear, "lcmg:Sources=\"other\"");
     assert_eq!(linear_source(&of_linear), None);
-    let stack = run(MergeKind::FocusStack { focus: lcc_merge::FocusOptions { align: false, ..Default::default() } }, &bayer, None);
+    let stack = run(MergeKind::FocusStack { focus: lcc_merge::FocusOptions { align: false } }, &bayer, None);
     marked(&stack, "lcmg:Result=\"focusStack\" lcmg:Sources=\"bayer\"");
     assert_eq!(linear_source(&stack), None);
 }

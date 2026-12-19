@@ -6,8 +6,13 @@
 //! the level has to be measured ([`LinearNoise::measure`]): the merged full-size samples go through a second-difference
 //! operator that cancels the picture where it is smooth, the quietest blocks of each brightness give the operator's
 //! noise as a line in the signal, and the structure's own response to that operator turns it into the level per sensor
-//! sample the mosaic model uses ([`super::SensorNoise`], here one per colour). From there the noise is carried to a render
-//! as a mosaic's is.
+//! sample the mosaic model uses ([`super::SensorNoise`]). From there the noise is carried to a render as a mosaic's is.
+//!
+//! A pixel-shift merge's samples are measurements of their own in each colour, so each colour has its own line. In a
+//! demosaiced merge the fine noise of red and blue is mostly that of the green samples around them: fitted against red's own
+//! signal it bends wherever a scene's colour changes with its brightness (a night scene under a red lamp read 14 times the
+//! noise in its dark tones and a quarter of it in its bright ones). A sensor has one noise level for all its photosites, so
+//! there the level is green's, the colour half of them measure, for all three.
 //!
 //! The operator's samples are two pixels apart ([`SPACING`]). Next neighbours would read mostly the finest noise, which is
 //! what a warp takes away, and how much depends on where between the pixels each sample landed: they read 1.4 times the
@@ -37,7 +42,8 @@ pub enum Structure {
     DemosaicedWarped,
 }
 
-/// A merge's noise: per colour, the variance `a · x + b` of one sensor sample `x` (black 0, white 1) that gives the
+/// A merge's noise: per colour (the same in all three for [`Structure::DemosaicedWarped`]), the variance `a · x + b` of one
+/// sensor sample `x` (black 0, white 1) that gives the
 /// noise measured on the merged picture once it has gone through the merge's [`Structure`].
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LinearNoise {
@@ -92,16 +98,18 @@ impl LinearNoise {
     pub fn measure<F: Fn(usize, usize) -> [f32; 3] + Sync>(s: &LinearSamples<F>, structure: Structure) -> Option<LinearNoise> {
         let response = transfer(structure, 1, s.multipliers)?;
         let blocks = blocks(s);
-        let (mut a, mut b) = ([0.0f32; 3], [0.0f32; 3]);
-        for c in 0..3 {
+        let level = |c: usize| -> Option<(f32, f32)> {
             let (slope, constant) = quiet_line(&blocks, c)?;
             // a merge's grey of white-balanced value g has samples g / m: `shot` is its variance per unit of g
             let per_shot = operator_gain(&response.shot, c) * f64::from(*s.multipliers.get(c)?);
             let per_read = operator_gain(&response.read, c);
-            *a.get_mut(c)? = (slope / per_shot) as f32;
-            *b.get_mut(c)? = (constant / per_read) as f32;
-        }
-        let noise = LinearNoise { a, b, structure };
+            Some(((slope / per_shot) as f32, (constant / per_read) as f32))
+        };
+        let [red, green, blue] = match structure {
+            Structure::Independent => [level(0)?, level(1)?, level(2)?],
+            Structure::DemosaicedWarped => [level(1)?; 3],
+        };
+        let noise = LinearNoise { a: [red.0, green.0, blue.0], b: [red.1, green.1, blue.1], structure };
         noise.usable().then_some(noise)
     }
 
@@ -231,18 +239,28 @@ fn blocks<F: Fn(usize, usize) -> [f32; 3] + Sync>(s: &LinearSamples<F>) -> Vec<B
     rows.into_par_iter().flat_map_iter(|y| (0..nx).step_by(step).filter_map(move |x| block(s, SPACING + x * BLOCK, SPACING + y * BLOCK))).collect()
 }
 
-/// The block whose corner is `(x0, y0)`; `None` when it holds an empty, cut-off, clipped or non-finite sample.
+/// The block whose corner is `(x0, y0)`; `None` when it holds a clipped or non-finite sample, or when most of a colour's
+/// samples are at the floor: an empty part of a panorama's canvas, or a signal below black. Single samples there are the
+/// noise of a dark area, which is as it is in the merge: leaving every such block out would keep only a dark picture's
+/// least noisy ones.
 fn block<F: Fn(usize, usize) -> [f32; 3] + Sync>(s: &LinearSamples<F>, x0: usize, y0: usize) -> Option<Block> {
     const SIDE: usize = BLOCK + 2 * SPACING;
     const REACH: usize = 2 * SPACING + 1;
     let mut px = [[[0.0f32; 3]; SIDE]; SIDE];
+    let mut empty = [0usize; 3];
     for (dy, row) in px.iter_mut().enumerate() {
         for (dx, p) in row.iter_mut().enumerate() {
             *p = (s.sample)(x0 - SPACING + dx, y0 - SPACING + dy);
-            if !p.iter().zip(&s.floor).all(|(v, floor)| v.is_finite() && v > floor && *v < CLIPPED) {
+            if !p.iter().all(|v| v.is_finite() && *v < CLIPPED) {
                 return None;
             }
+            for ((n, v), floor) in empty.iter_mut().zip(p.iter()).zip(&s.floor) {
+                *n += usize::from(v <= floor);
+            }
         }
+    }
+    if empty.iter().any(|&n| 2 * n > SIDE * SIDE) {
+        return None;
     }
     let (mut sum, mut square) = ([0.0f64; 3], [0.0f64; 3]);
     for rows in px.windows(REACH) {
@@ -272,11 +290,14 @@ fn quiet_line(blocks: &[Block], c: usize) -> Option<(f64, f64)> {
     let groups = (of.len() / GROUP_BLOCKS).clamp(1, MOST_GROUPS);
     let points: Vec<(f64, f64, f64)> = (0..groups)
         .filter_map(|g| {
-            let group = of.get(g * of.len() / groups..(g + 1) * of.len() / groups)?;
-            let mean = group.iter().map(|b| b.0).sum::<f64>() / group.len() as f64;
-            let mut squares: Vec<f64> = group.iter().map(|b| b.1).collect();
-            squares.sort_by(f64::total_cmp);
-            let quiet = squares.get((squares.len() as f64 * QUIET) as usize)? / QUIET_BIAS;
+            let mut group = of.get(g * of.len() / groups..(g + 1) * of.len() / groups)?.to_vec();
+            group.sort_by(|p, q| p.1.total_cmp(&q.1));
+            let at = (group.len() as f64 * QUIET) as usize;
+            let quiet = group.get(at)?.1 / QUIET_BIAS;
+            // (the signal of the quietest blocks themselves, about as many on both sides of that one: they are the group's
+            // darker ones, and the group's mean would put their noise at too bright a signal)
+            let quietest = group.get(..=2 * at)?;
+            let mean = quietest.iter().map(|b| b.0).sum::<f64>() / quietest.len() as f64;
             // (each group counts by its relative error)
             Some((mean.max(0.0), quiet, 1.0 / (quiet * quiet)))
         })
