@@ -19,11 +19,13 @@ struct Clip {
     color: ColorConfig,
     /// VUI sample aspect ratio.
     sar: (u16, u16),
+    /// Frames the track's edit list cuts off the start (the clip is not re-encoded).
+    skip: i64,
 }
 
 impl Clip {
     fn new(w: u32, h: u32, frames: usize) -> Self {
-        Clip { w, h, frames, fps: (30, 1), bframes: 0, keyint: 250, color: ColorConfig::default(), sar: (1, 1) }
+        Clip { w, h, frames, fps: (30, 1), bframes: 0, keyint: 250, color: ColorConfig::default(), sar: (1, 1), skip: 0 }
     }
 }
 
@@ -57,8 +59,8 @@ fn write_clip(clip: &Clip, pic: impl Fn(usize) -> (Vec<u8>, Vec<u8>, Vec<u8>)) -
     let mut mux = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).expect("writer");
     let shift = clip.bframes as i64 * den;
     let mut tc = TrackConfig::new(entry, clip.fps.0);
-    if shift > 0 {
-        tc.media_start = Some(shift);
+    if shift > 0 || clip.skip > 0 {
+        tc.media_start = Some(shift + clip.skip * den);
     }
     let t = mux.add_track(tc).expect("track");
     for (k, p) in packets.iter().enumerate() {
@@ -160,6 +162,39 @@ fn gradient_is_monotonic_and_scaled_decode_bounds_the_side() {
     assert_eq!(small.image.width, 64);
     let p = poster(&path, None, 32).expect("poster");
     assert!(p.image.width <= 32);
+}
+
+/// A clip trimmed by edit list without re-encoding: the samples before the edit's start stay in
+/// the file as decoding references but are not shown. Frame times, the first frame, the
+/// duration and seeking all start at the edit.
+#[test]
+fn edit_list_trim_hides_the_lead_in() {
+    for (bframes, keyint) in [(0u8, 10u32), (2, 10), (2, 250)] {
+        let clip = Clip { bframes, keyint, skip: 3, ..Clip::new(64, 48, 30) };
+        let path = save(&format!("edit{bframes}-{keyint}.mp4"), &write_clip(&clip, |k| flat(&clip, 30 + 6 * k as u8, 128, 128)));
+        let info = probe(&path).expect("probe");
+        // duration on the axis of the frame times: 27 frames shown
+        assert!((info.duration - 27.0 / 30.0).abs() < 1e-6, "bframes {bframes}: duration {}", info.duration);
+        let mut rd = FrameReader::open(&path).expect("open");
+        let times = rd.frame_times();
+        assert_eq!(times.len(), 27, "bframes {bframes}");
+        assert!(times[0].abs() < 1e-9 && (times[26] - 26.0 / 30.0).abs() < 1e-6, "{times:?}");
+        // the first shown frame is the 4th coded one; the last frame ends exactly at the duration
+        assert_eq!(which(&rd.frame_at(0.0, None).expect("first").image), 3, "bframes {bframes}");
+        assert_eq!(which(&rd.frame_at(-1.0, None).expect("before").image), 3);
+        assert_eq!(which(&rd.frame_at(26.0 / 30.0 + 0.01, None).expect("last").image), 29);
+        assert!((times[26] + 1.0 / 30.0 - info.duration).abs() < 1e-6);
+        // playback from the start walks the 27 shown frames in order
+        let got: Vec<usize> = rd.frames_from(0.0, Some(32)).map(|f| which(&f.expect("frame").image)).collect();
+        assert_eq!(got, (3..30).collect::<Vec<_>>(), "bframes {bframes}");
+        // a mid-clip seek counts from the edit start too
+        assert_eq!(which(&rd.frame_at(10.0 / 30.0 + 0.01, None).expect("mid").image), 13);
+    }
+    // no edit: untouched
+    let clip = Clip::new(64, 48, 30);
+    let path = save("edit-none.mp4", &write_clip(&clip, |k| flat(&clip, 30 + 6 * k as u8, 128, 128)));
+    assert!((probe(&path).expect("probe").duration - 1.0).abs() < 1e-6);
+    assert_eq!(FrameReader::open(&path).expect("open").frame_times().len(), 30);
 }
 
 /// `max_side` is where the frame ends up, not just an upper bound: 256 px at 192 used to come back

@@ -433,16 +433,22 @@ fn open_mp4(src: FileSource) -> Result<Clip, VideoError> {
         (w, h) = (t.width, t.height);
     }
     let rotation = t.display_rotation().unwrap_or(0);
-    let duration = if file.timescale > 0 && file.duration > 0 {
-        file.duration as f64 / f64::from(file.timescale)
-    } else if t.timescale > 0 {
-        t.duration as f64 / f64::from(t.timescale)
-    } else {
-        0.0
-    };
     let pts: Vec<i64> = (0..t.samples.len()).map(|i| t.presentation_pts(i).or_else(|| t.samples.get(i).map(|s| s.pts)).unwrap_or(0)).collect();
     let key: Vec<bool> = t.samples.iter().map(|s| s.is_sync).collect();
-    let table = Table::new(pts, key, (1, u64::from(t.timescale)), |_| true);
+    let shown = edit_shown(t, file.timescale);
+    let table = Table::new(pts, key, (1, u64::from(t.timescale)), |i| shown.get(i).copied().unwrap_or(true));
+    // the duration on the axis of the frame times (which count from the first shown frame): to the
+    // end of the last shown frame, not the movie header's, which also spans a longer audio track
+    // and the empty edit a late-starting video begins after
+    let duration = mp4_frames_span(t, &table).unwrap_or_else(|| {
+        if file.timescale > 0 && file.duration > 0 {
+            file.duration as f64 / f64::from(file.timescale)
+        } else if t.timescale > 0 {
+            t.duration as f64 / f64::from(t.timescale)
+        } else {
+            0.0
+        }
+    });
     let fps = mp4_rate(t);
     let md = &file.metadata;
     let created = md
@@ -456,6 +462,32 @@ fn open_mp4(src: FileSource) -> Result<Clip, VideoError> {
     let (codec, unsupported) = split(codec, table.len());
     let info = info(duration, fps, (w, h), rotation, name, has_audio, created, gps, hdr_of(w, h, colr), codec.is_some());
     Ok(Clip { src, container: Container::Mp4 { file: Box::new(file), track }, info, colr, codec, unsupported, table })
+}
+
+/// Which samples the track's edit list shows. Samples wholly before the first non-empty edit's
+/// `media_time` (the lead-in of a clip trimmed by edit list without re-encoding: mid-GOP starts,
+/// QuickTime passthrough trims) are not shown, and neither are those starting at or after that
+/// edit's end; they stay in the table as decoding references. Several non-empty edits (a spliced
+/// track), no edit list or one that would hide every sample leave all samples shown.
+fn edit_shown(t: &filmcraft_isobmff::Track, movie_timescale: u32) -> Vec<bool> {
+    let all = vec![true; t.samples.len()];
+    let mut edits = t.edits.iter().filter(|e| e.media_time >= 0);
+    let (Some(edit), None) = (edits.next(), edits.next()) else { return all };
+    let end = (movie_timescale > 0 && edit.segment_duration > 0)
+        .then(|| i128::from(edit.segment_duration) * i128::from(t.timescale) / i128::from(movie_timescale))
+        .and_then(|d| i64::try_from(i128::from(edit.media_time).saturating_add(d)).ok());
+    let shown: Vec<bool> =
+        t.samples.iter().map(|s| s.pts.saturating_add(i64::from(s.duration)) > edit.media_time && end.is_none_or(|e| s.pts < e)).collect();
+    if shown.iter().any(|&v| v) { shown } else { all }
+}
+
+/// Seconds from the first shown frame to the end of the last shown one (the later of their
+/// ends, in presentation order), or None for a track without shown frames.
+fn mp4_frames_span(t: &filmcraft_isobmff::Track, table: &Table) -> Option<f64> {
+    let first = table.pts(*table.order.first()?)?;
+    let end = table.order.iter().filter_map(|&i| Some(table.pts(i)?.saturating_add(i64::from(t.samples.get(i)?.duration)))).max()?;
+    let span = table.seconds(end.saturating_sub(first));
+    (span.is_finite() && span > 0.0).then_some(span)
 }
 
 /// A box header at `at`: (type, header length, box length); a length of 0 runs to `end`.
