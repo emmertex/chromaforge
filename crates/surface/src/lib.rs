@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod context;
 pub mod defaults;
 pub mod devices;
+pub mod feedback;
 pub mod icons;
 pub mod layout;
 pub mod loupedeck;
