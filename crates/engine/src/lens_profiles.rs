@@ -475,7 +475,12 @@ pub fn resolve_raw(
     meta: impl FnOnce() -> lcc_meta::Metadata,
     given: Option<&GivenLens>,
 ) -> Option<(EmbeddedLens, Applied)> {
-    resolve(crate::files::embedded_lens(raw), || {
+    let file = crate::files::embedded_lens(raw).map(|mut lens| {
+        // a smaller image area (DX on a full-frame body) was never checked against the camera's JPEG: not on by default
+        lens.on_by_default &= window.is_none_or(|w| w.is_full());
+        lens
+    });
+    resolve(file, || {
         let db = database()?;
         let (w, h) = raw.developed_size();
         lookup_framed(&db, &meta(), given, w as f64, h as f64, raw.orientation, ImageArea::of(raw, window).as_ref())
@@ -834,6 +839,9 @@ mod tests {
         let lens = at(&aliased).unwrap();
         assert!(lens.warp.is_some() && lens.vignette.is_some());
         assert_eq!(Some(lens), lookup(&aliased, &meta(), 6000.0, 4000.0, Orientation::Normal), "same profile as by its name");
+        // a name only the maker note gives takes no part: the alias by specification still applies
+        let by_note = lcc_meta::Metadata { maker_note_lens: Some("AF-S DX Nikkor 18-55mm f/3.5-5.6G".into()), ..nikon.clone() };
+        assert_eq!(at(&aliased), lookup(&aliased, &by_note, 6000.0, 4000.0, Orientation::Normal));
         // a lens model, when the file has one, still decides
         let named_other = lcc_meta::Metadata { lens_model: Some("70-200mm F4".into()), ..nikon.clone() };
         assert!(lookup(&aliased, &named_other, 6000.0, 4000.0, Orientation::Normal).is_none());

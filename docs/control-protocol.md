@@ -9,6 +9,24 @@ Loopback JSON-lines TCP server (`127.0.0.1:PORT`, default `7980`): `chromaforge 
 ← {"id": 1, "ok": true, "result": {"changed": 1}}
 ```
 
+## Error replies
+
+A failed request is `{"id", "ok": false, "error": "<message>"}`. The message is for people and gets reworded: don't decide on it.
+
+For some errors a caller acts on, `engine.execute` and `command` also send `errorKind` and, for some kinds, `errorData`. Every other error has neither, and neither does a `ui.menu.invoke` reply: it stands for a person's click, so a job refused for its size opens the dialog a person would see and replies `ok: true` with `{"asked": true, "dialog": "jobRefusal"}` (`"printReview"` for a large job that waits for a yes; the refusal dialog's button is **Use the Disk** where that would do, and `ui.dialog.confirm` presses it). Not every cancel or missing model is typed yet, so a reply without `errorKind` may still be either.
+
+| `errorKind` | `errorData` | Meaning |
+|---|---|---|
+| `cancelled` | — | The work was cancelled: not a failure. Sent by semantic search and by fitting the orientation classifier; a cancelled export, contact sheet or book is a plain error |
+| `modelMissing` | `{model}`: `faceDetector`, `people`, `sam3`, `sam2`, `describe`, `scene`, `depth`, `clip`, `orientationClassifier` or `captioner` | The command needs a model that isn't installed. Sent by face detection, masks, Retouch, captions, keywords, orientation and the aesthetic score; semantic search, indexing, face recognition and generative fill send a plain error |
+| `resourceLimit` | `{needed, granted, basis, holder, advice}`: bytes; `basis` `poolShare`, `poolReducedByPressure`, `cgroupHeadroom`, `freeMemoryVeto`, `minimumGrant`, `assumedTotal`, `override` or `pressureStop`; `holder` `null` or `{kind: render\|cacheBudget, bytes}` or `{kind: pressure}`; `advice` a list of `{kind}`: `fewerPhotos`, `smallerOutput`, `useDisk` (with `scratchBytes`, `freeBytes`), `freeDiskSpace` (with `neededBytes`, `freeBytes`: `spill: true` was asked for and the disk hasn't the room), `raiseOverride`, `smallerCache`, `closeOtherApps` | The job needs more than this computer can give it. Where `advice` holds `useDisk`, the same call with `spill: true` keeps the renders on disk and runs. Sent by the contact sheet, printing (`printui.print`, `app.print`), `print.render`, `book.render` and `book.export` |
+| `needsConfirmation` | `{destination, photos, pages, sheets, paperAreaMm2, wholeLibrary, reduced, triggers}` | A large job waits for a yes; nothing ran. Run the command again with `confirmReview` set to the whole of `errorData` (a figure that has changed asks again; `true` is refused). Sent by printing, `print.render` and the contact sheet |
+
+```text
+→ {"id": 2, "method": "engine.execute", "params": {"command": "faces.detect", "params": {}}}
+← {"id": 2, "ok": false, "error": "…", "errorKind": "modelMissing", "errorData": {"model": "faceDetector"}}
+```
+
 ## Embedded JPEG XMP import (partial)
 
 `engine.execute` can first run `photo.previewEmbeddedJpegMetadata` with `{ "ids": [<photo id>], "onlyChanged": true }` to list catalog fields that an import would change. This is not a complete mismatch check: unstated fields are not compared and the newer side is unknown. Preview does not lock the file or the catalog, so they may change before import.
@@ -69,6 +87,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
 
 ### Key command notes
 
+- **Job memory** (`app.jobMemory`, also `jobs` in `library.memory`): the pool large jobs share, in bytes: `total` (`totalAssumed` when the platform didn't say), `pool`, `standing` (the photo caches), `claims` (`{class, bytes, owner}`), `renderGrant` and `renderBasis` (what a render could have now, and why), `renderOverride`, `memAvailable` and `container` (Linux/Android), `pressure` (`[level, acted on]`), `lastRefusal`, and `exportBytes` (held by exports, outside the pool). `export.timelapse`, `web.export`, `web.upload` and `web.shareImmich` are counted against the same pool (owners `timelapse` and `web gallery`) and are refused as `resourceLimit` with the same figures; the classic slideshow export is counted too (owner `slideshow export`). In the app, `slideshow.export`, `slideshow.exportJpeg`, `.exportPdf`, `.exportVideo`, `app.timelapse` and `webui.export`, `webui.upload`, `webui.shareImmich` return it as `resourceLimit` to `engine.execute` and open the Not Enough Memory dialog for a person; the MCP `slideshow.export` tool gives the message. A job on a worker (`printui.print`, the contact sheet and book menu paths) looks at `pressure` before each batch of renders: a `warn`, or a `critical` of a reading not acted on, puts "Low memory on this computer" on its activity row; critical memory that is acted on pauses it, up to 30 s in all and ✕ ends the pause, and then it goes on. The commands that run on the caller's thread never pause. The stop that follows a pause is off (`CRITICAL_STOPS_JOB`); where it is on a stopped job writes nothing, `printui.state.last` is `{stopped: "pressure", held}` and the commands reply `resourceLimit` with basis `pressureStop`. `app.jobMemoryOverride {class: "render", gib}` sets what a render is granted for the session (`gib: null` goes back); the `CHROMAFORGE_RENDER_MEMORY` environment variable does the same from launch.
 - **White balance** (`develop.set`, `develop.wb`, `develop.wbPick`): Kelvin (`"scale": "kelvin"`) on DNGs, `lcc_raw::spectral`, `lcc_raw::kelvin_presets`, and `dcraw` camdb bodies; relative (`6500/0` = As Shot) elsewhere. Partial `develop.merge` / `preset.apply` without `scale` resolves relative vs photo's scale (`#2910`).
 - **Navigation & metadata**: `view.navigate {zoom, pan}` (`percent` ≤1600), `view.zoomLevel` (`fit`, `fill`, `1:16`..`16:1`; the zoom control's choice: Fit/Fill, 100%, or the list's level, which is also what a click zooms to), `view.clickZoom {ratio?, level?}` (the percentage choice), `view.zoomLabels {format?: percent|ratio}`, `view.focusPoint`, `view.zoomToFocus`, `photo.readFocusPoints`, `photo.readSourceColour`, `view.appearance` (`auto`/`light`/`dark`), `view.theme` (`charcoal`/`midnight`/`silver`/`paper`), `tool.brush {new?, op?: add|subtract}`.
 - **Collection aliases**: `collection.*` → `album.*`, `collections.list` → `albums.list`, `dialog.*Collection` → `dialog.*Album` (journal/scripts keep `album.*`).
@@ -78,6 +97,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
   - Failed journal fsync → `ok: false` (in-memory change kept & retried), `ui.inspect` → `unsaved`, `indicator:unsaved`.
   - Unopenable library → in-memory empty session, `libraryProblem` (`button:libraryRetry|Choose|Temporary|Quit`), `pendingImport`. Opening runs async (`libraryProblem.opening`/`upgrading`).
   - Launch chooser (`atLaunch: "ask"` or Alt at startup) → `libraryProblem.chooser` (`libraryRecent:<idx>`, `app.recentLibraries`).
+  - **Catalog switch while tasks run**: `app.openLibrary`, `app.newLibrary`, `app.renameLibrary`, `file.importLightroom` into a new catalog and the restore commands that replace the open catalog (`catalog.restoreStart`, `catalog.restore` with `confirm`, `catalog.restoreUndo`, `catalog.restoreFinish`, `catalog.restoreRollback`) reply `{opened: false, asking: true, tasks}` and raise the question (`button:switchAnyway|switchCancel`); after Switch Anyway the command runs once the tasks have stopped. While it waits, requests get `the app is switching catalogs`, and a second switch is refused.
   - `app.openLibrary` on `.lrcat` / `.lrdata` refuses (`EngineError::LightroomCatalog`) and offers `file.importLightroom {path?, into?: open|new, name?, location?}` (`settings.lightroomImport`: `"ask"` | `"alwaysMerge"`).
 
 ## External controller polling pattern

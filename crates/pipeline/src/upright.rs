@@ -820,7 +820,9 @@ pub fn analyze_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> A
 pub fn analysis_basis(info: &SourceInfo, s: &DevelopSettings) -> u64 {
     let framing = lcc_develop::DevelopSettings { optics: s.optics.clone(), orientation: s.orientation, ..Default::default() };
     let gain = crate::vignetting_calibration::field_for(info, s, s.orientation).map(|f| (f.key, f.amount.to_bits()));
-    crate::hash_of((framing.hash64(), s.section_enabled("optics"), format!("{:?}", info.lens), gain, crate::source_stage::aux_key(info, s)))
+    // (`on_by_default` is the record's default, not the frame's: a catalog's copy and the decode's may differ in it)
+    let lens = info.lens.map(|l| lcc_develop::EmbeddedLens { on_by_default: false, ..l });
+    crate::hash_of((framing.hash64(), s.section_enabled("optics"), format!("{lens:?}"), gain, crate::source_stage::aux_key(info, s)))
 }
 
 /// The most Auto straighten turns a photo (degrees). Measured on 68 photos straightened by hand
@@ -1084,6 +1086,8 @@ mod tests {
         let base = DevelopSettings::default();
         let b = analysis_basis(&info, &base);
         assert_eq!(analysis_basis(&info, &base.clone()), b, "deterministic");
+        let marked = SourceInfo { lens: Some(lcc_develop::EmbeddedLens { on_by_default: true, ..barrel_lens() }), ..Default::default() };
+        assert_eq!(analysis_basis(&marked, &base), b, "a record's default is not part of the frame");
         let changes = |edit: &dyn Fn(&mut DevelopSettings)| {
             let mut s = base.clone();
             edit(&mut s);
