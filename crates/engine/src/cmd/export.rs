@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(query "export.contactSheet", "Export Contact Sheet PDF", [], None,
-            "{path, ids?: photo ids (default selection), paper?: a Print module paper (a4 default, letter, a3, 4x6, l…), landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes, warnings: [text] (a photo the PDF couldn't draw is a grey slot)}: the Print module's Single Image / Contact Sheet layout as a PDF (print.render's renderer); path must end in .pdf (as given); at most 1000 photos, 100 pages, as much memory for photo renders as this computer has to spare (half of the free memory where the system reports it (Linux, Android), otherwise a quarter of the computer's memory (macOS, Windows), at least 512 MB; `<PREFIX>_CONTACT_SHEET_MEMORY=<GiB>` sets it), each refused with advice to select fewer photos or use a bigger grid; other parameters are refused (lay the sheet out in the Print module); replaces an existing output, never an original; one activity row (✕ stops it between renders, and then no file is written); refused while another export is running",
+            "{path, ids?: photo ids (default selection), paper?: a Print module paper (a4 default, letter, a3, 4x6, l…), landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes, warnings: [text] (a photo the PDF couldn't draw is a grey slot)}: the Print module's Single Image / Contact Sheet layout as a PDF (print.render's renderer); path must end in .pdf (as given); more than 1000 distinct photos or 200 pages is `needsConfirmation` (run again with `confirmReview` set to the review it carries), and a layout holds at most 2000 pages; its photo renders must fit the shared job memory (`app.jobMemory`; `<PREFIX>_RENDER_MEMORY=<GiB>`, `<PREFIX>_CONTACT_SHEET_MEMORY=<GiB>` or `app.jobMemoryOverride` set it), else the error is `resourceLimit` with the figures (`spill?: true` keeps the renders on disk, where the refusal offers `useDisk`); other parameters are refused (lay the sheet out in the Print module); replaces an existing output, never an original; one activity row (✕ stops it between renders, and then no file is written); refused while another export is running",
             always, crate::creations::contact_sheet_cmd
         ),
         cmd!(
@@ -291,7 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
         None,
         "{path, ids?: photo ids (default: the selection in the shown order, Custom Order in an album), fps?: 1..120 (24), size?: \"WxH\" | [w, h] (1920x1080; even, 16..8192), fit?: fit|fill (fit = letterbox), hold?: frames per photo 1..1000 (1), crossfade?: extra frames blending each photo into the next 0..1000 (0), format?: h264|prores (from the extension, else h264), quality?: 1..100 (80)} → {path, frames, photos, skipped (video clips), width, height, duration, bytes}; frames = photos × hold + (photos − 1) × crossfade; each photo rendered with its own edits; no audio; written to path.partial and renamed, a cancel (activity ✕) leaves no file",
         always,
-        |s, p| crate::timelapse::run_command(s, p).map_err(|e| bad("export.timelapse", e))
+        |s, p| crate::timelapse::run_command(s, p)
     ));
     // Apple Events to Photos' import command (macOS); not in the web build. Not journaled: a
     // replay must not import again.

@@ -10,17 +10,21 @@ pub fn footer(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let target = app.session.target_album.and_then(|a| app.session.catalog.album(a)).map(|a| a.name.clone());
     let name = target.clone().unwrap_or_else(|| crate::i18n::tr("Quick Collection").to_string());
-    ui.add_space(4.0);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let dense = crate::look::dense(ui);
+    ui.add_space(dense.map_or(4.0, |s| s.grid.step));
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), dense.map_or(22.0, |s| s.grid.list_row)), Sense::hover());
     register(ui.ctx(), "collectionsTarget", r);
     let edge = ui.clip_rect().right().min(r.right());
-    ui.painter().text(
-        pos2(r.left() + 18.0, r.center().y),
-        Align2::LEFT_CENTER,
-        crate::i18n::tr_format!("Target: {name}", name = name),
-        t.font(11.5),
-        t.text_dim,
-    );
+    let text = crate::i18n::tr_format!("Target: {name}", name = name);
+    if let Some(s) = dense {
+        // on the kit's columns, in the second ink; a long name is cut before the clear key
+        let g = &s.grid;
+        let d = crate::look::Draw::of(ui);
+        let room = egui::Rect::from_min_max(pos2(r.left() + g.margin + g.tick + g.step, r.top()), pos2(edge - g.margin - g.list_row, r.bottom()));
+        d.text(room, egui::Align::Min, r.center().y, d.dim(), &text);
+    } else {
+        ui.painter().text(pos2(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, text, t.font(11.5), t.text_dim);
+    }
     resp.on_hover_text(crate::i18n::tr("B adds the selected photos to the target collection (set it from a collection's menu)"));
     if target.is_some() {
         let x = egui::Rect::from_center_size(pos2(edge - 20.0, r.center().y), vec2(18.0, 18.0));

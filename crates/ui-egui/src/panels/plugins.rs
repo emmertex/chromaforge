@@ -159,12 +159,14 @@ struct Page {
     id: String,
     fields: Vec<Value>,
     values: Value,
-    /// The plug-in couldn't fill its own options, or saving failed.
+    /// The plug-in couldn't fill its own options, or a value it refused (shown beside the settings).
     error: Option<String>,
     /// The module and settings it was read from ([`revision`]): when either changes (an update, a
     /// value set by the plug-in), the page is read again.
     revision: Value,
-    /// The fields the user changed and hasn't saved: kept when the page is read again.
+    /// The key whose refused value `error` explains (one at a time: a later refusal replaces it).
+    refused: Option<String>,
+    /// The fields the user changed and hasn't saved yet (text being typed, a drag, a refused value): kept when the page is read again.
     edited: std::collections::BTreeSet<String>,
     /// What the user is typing into a host or secret setting, by key: applied by its own button
     /// (choosing a host grants it; a secret goes to the secret store), never by Save.
@@ -361,7 +363,10 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
                 return Some(Err("plugins.runItem needs `plugin` and `command`".into()));
             };
             let r = start_command(app, &mut s, plugin, command);
-            if let Some(m) = r.as_ref().ok().and_then(|v| v.get("message")).and_then(Value::as_str) {
+            if let Ok(v) = &r
+                && !say_left_out(app, &ctx, v)
+                && let Some(m) = v.get("message").and_then(Value::as_str)
+            {
                 app.toast(&ctx, m.to_string());
             }
             r
@@ -589,8 +594,8 @@ fn start_command(app: &mut LccApp, s: &mut State, plugin: &str, command: &str) -
     let prepared = app.session.execute("plugin.prepare", &json!({"plugin": plugin, "command": command}));
     app.session.plugin_ask_user = false;
     let prepared = prepared.map_err(|e| e.to_string())?;
-    if let Some(m) = prepared.get("message").and_then(Value::as_str) {
-        return Ok(json!({"message": m}));
+    if prepared.get("message").and_then(Value::as_str).is_some() {
+        return Ok(prepared);
     }
     let fields = prepared.field("dialog").as_array().cloned().unwrap_or_default();
     if let (true, Some(e)) = (fields.is_empty(), prepared.field("error").as_str()) {
@@ -629,6 +634,7 @@ fn settings_page(app: &mut LccApp, id: &str) -> Result<Option<Page>, String> {
         values: v.field("values").clone(),
         error: v.field("error").as_str().map(str::to_string),
         revision,
+        refused: None,
         edited: Default::default(),
         typed: Default::default(),
     }))
@@ -662,6 +668,7 @@ fn build_page(app: &mut LccApp, e: &Entry) -> Option<Page> {
             values: Value::Object(values),
             error: Some(err),
             revision: revision(e),
+            refused: None,
             edited: Default::default(),
             typed: Default::default(),
         })
@@ -689,6 +696,9 @@ fn refresh_page(app: &mut LccApp, s: &mut State, e: &Entry) {
             let value = old.values.get(&k).cloned().unwrap_or(Value::Null);
             if still_fits(&was, &now, &value) {
                 *new.values.field_mut(&k) = value;
+                if old.refused.as_ref() == Some(&k) {
+                    (new.refused, new.error) = (old.refused.clone(), old.error.clone());
+                }
                 new.edited.insert(k);
             }
         }
@@ -931,10 +941,23 @@ fn report(app: &mut LccApp, ctx: &egui::Context, results: &[Value]) {
         .iter()
         .filter_map(|r| r.get("error").map(|e| format!("{}: {}", r["plugin"].as_str().unwrap_or(""), e.as_str().unwrap_or(""))))
         .collect();
-    if let Some(first) = failed.first() {
-        app.toast_error(ctx, format!("{} {first}", tr("Plug-in export hook failed:")));
-    } else if let Some(m) = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r.field("ok").field("message").as_str()) {
-        app.toast(ctx, m.to_string());
+    let left_out = results.iter().find_map(|r| r.get("filesLeftOut").and_then(Value::as_u64)).map(|left| {
+        tr_format!(
+            "Plug-ins were given only the first {given} exported files; {left} were not.",
+            given = lcc_engine::cmd::plugins::MAX_BATCH,
+            left = left
+        )
+    });
+    let failed = failed.first().map(|first| format!("{} {first}", tr("Plug-in export hook failed:")));
+    // else what the destination has to say (where the upload went, say)
+    let message = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r.field("ok").field("message").as_str());
+    let outcome = failed.clone().or_else(|| message.map(str::to_string));
+    if let Some(text) = left_out {
+        app.toast_error(ctx, outcome.map_or_else(|| text.clone(), |o| format!("{text} · {o}")));
+    } else if let Some(failed) = failed {
+        app.toast_error(ctx, failed);
+    } else if let Some(m) = outcome {
+        app.toast(ctx, m);
     }
 }
 
@@ -1378,20 +1401,21 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     s.message = e;
                 }
             }
-            "plugins.revertSettings" => match settings_page(app, p.field("id").as_str().unwrap_or("")) {
-                Ok(page) => s.page = page,
-                Err(e) => s.message = e,
-            },
             "plugin.setSettings" => match app.session.execute(id, &p) {
-                // filled again as the plug-in keeps them
-                Ok(_) => match settings_page(app, p.field("id").as_str().unwrap_or("")) {
-                    Ok(page) => s.page = page,
-                    Err(e) => s.message = e,
-                },
+                // what was saved is no longer pending; the rest the user is still typing stays
+                Ok(_) => {
+                    if let Some(pg) = s.page.as_mut() {
+                        for k in p.field("values").as_object().into_iter().flatten().map(|(k, _)| k) {
+                            pg.edited.remove(k);
+                        }
+                    }
+                    reread_page(app, &mut s);
+                }
                 Err(e) => {
                     // the tab keeps the user's values and says why they weren't saved
                     if let Some(pg) = s.page.as_mut() {
                         pg.error = Some(e.to_string());
+                        pg.refused = p.field("values").as_object().and_then(|o| o.keys().next().cloned());
                     }
                 }
             },
@@ -1629,7 +1653,29 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
     }
 }
 
+/// Say that a command's plug-in wasn't given the whole selection, with the command's own message; `false` when it
+/// was (nothing said). For a job too: said when it starts.
+fn say_left_out(app: &mut LccApp, ctx: &egui::Context, v: &Value) -> bool {
+    let Some(left) = v.get("selectionLeftOut").and_then(Value::as_u64) else { return false };
+    let mut text = tr_format!(
+        "The plug-in was given only the first {given} selected photos; {left} were not.",
+        given = lcc_engine::cmd::plugins::MAX_BATCH,
+        left = left
+    );
+    // the command's message, or what it answered when that was no object
+    let own = v.get("message").and_then(Value::as_str).map(str::to_string);
+    let own = own.or_else(|| v.get("result").map(|r| r.as_str().map_or_else(|| r.to_string(), str::to_string)));
+    if let Some(own) = own {
+        text = format!("{text} · {own}");
+    }
+    app.toast_error(ctx, text);
+    true
+}
+
 fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
+    if say_left_out(app, ctx, v) {
+        return;
+    }
     // a job started: its row shows it, and its message comes when it ends
     if v["running"] == true && v["job"].is_u64() {
         return;
@@ -1755,6 +1801,18 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
             });
             layout.footer(ui, |ui| {
                 ui.separator();
+                if crate::look::dense(ui).is_some() {
+                    let label = if downgrade { "Install Older Version" } else { "Install" };
+                    match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginInstallCancel", true), (label, "button:pluginInstall", !blocked)]) {
+                        Some(0) => keep = false,
+                        Some(_) => {
+                            actions.push(("plugins.userInstall", json!({"path": pending.path, "allowDowngrade": downgrade})));
+                            keep = false;
+                        }
+                        None => {}
+                    }
+                    return;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     use crate::button::{Button, Kind};
                     let label = if signer_changed {
@@ -1949,20 +2007,39 @@ fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str
                 ui.colored_label(ui.visuals().warn_fg_color, e);
             }
             let scope = format!("{}:{}", d.plugin, d.command);
-            for f in &d.fields {
-                field_ui(ui, &scope, f, &mut d.values);
+            if crate::look::dense(ui).is_some() {
+                crate::dialog_frame::form(ui, 140.0, |ui| {
+                    for f in &d.fields {
+                        field_ui(ui, &scope, f, &mut d.values);
+                    }
+                });
+            } else {
+                for f in &d.fields {
+                    field_ui(ui, &scope, f, &mut d.values);
+                }
             }
             ui.add_space(6.0);
-            button_row(ui, |ui| {
-                use crate::button::{Button, Kind};
-                if Button::new("Run").kind(Kind::Primary).widget("button:pluginRun").show(ui).clicked() {
-                    actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
-                    keep = false;
+            if crate::look::dense(ui).is_some() {
+                match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginRunCancel", true), ("Run", "button:pluginRun", true)]) {
+                    Some(0) => keep = false,
+                    Some(_) => {
+                        actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
+                        keep = false;
+                    }
+                    None => {}
                 }
-                if Button::new("Cancel").widget("button:pluginRunCancel").show(ui).clicked() {
-                    keep = false;
-                }
-            });
+            } else {
+                button_row(ui, |ui| {
+                    use crate::button::{Button, Kind};
+                    if Button::new("Run").kind(Kind::Primary).widget("button:pluginRun").show(ui).clicked() {
+                        actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
+                        keep = false;
+                    }
+                    if Button::new("Cancel").widget("button:pluginRunCancel").show(ui).clicked() {
+                        keep = false;
+                    }
+                });
+            }
         });
     // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
     if let Some(w) = &shown {
@@ -2302,9 +2379,10 @@ fn background_ui(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, 
     }
 }
 
-/// The plug-in's settings, saved together with Save (`plugin.setSettings`, checked by the host).
+/// The plug-in's settings, each saved as it is changed (`plugin.setSettings` with that one key,
+/// checked by the host): a choice or box at once, text when the field loses focus, a number when its
+/// drag ends. A value the host refuses stays on the tab with the reason.
 fn settings_tab(ui: &mut egui::Ui, page: Option<&mut Page>, actions: &mut Vec<(&'static str, Value)>) {
-    use crate::button::{Button, Kind};
     let Some(pg) = page else { return };
     if let Some(e) = &pg.error {
         ui.colored_label(ui.visuals().warn_fg_color, e);
@@ -2315,24 +2393,22 @@ fn settings_tab(ui: &mut egui::Ui, page: Option<&mut Page>, actions: &mut Vec<(&
             chosen_field_ui(ui, &scope, &pg.id, f, &pg.values, &mut pg.typed, actions);
             continue;
         }
-        if field_ui(ui, &scope, f, &mut pg.values)
-            && let Some(k) = f["key"].as_str()
-        {
-            pg.edited.insert(k.to_string());
+        let Some(k) = f["key"].as_str() else { continue };
+        let pending = pg.edited.contains(k);
+        match field_ui(ui, &scope, f, &mut pg.values) {
+            Edit::None => {}
+            Edit::Moving => {
+                pg.edited.insert(k.to_string());
+            }
+            // focus passed through a text field, or a slider was let go, with no change
+            Edit::Settled if !pending => {}
+            Edit::Done | Edit::Settled => {
+                pg.edited.insert(k.to_string());
+                let value = pg.values.get(k).cloned().unwrap_or(Value::Null);
+                actions.push(("plugin.setSettings", json!({"id": pg.id, "values": {k: value}})));
+            }
         }
     }
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if Button::new("Save").kind(Kind::Primary).widget("button:pluginSettingsSave").show(ui).clicked() {
-            // only what the user changed: a value set meanwhile by the plug-in stays
-            let changed: serde_json::Map<String, Value> =
-                pg.edited.iter().map(|k| (k.clone(), pg.values.get(k).cloned().unwrap_or(Value::Null))).collect();
-            actions.push(("plugin.setSettings", json!({"id": pg.id, "values": changed})));
-        }
-        if Button::new("Revert").widget("button:pluginSettingsRevert").show(ui).clicked() {
-            actions.push(("plugins.revertSettings", json!({"id": pg.id})));
-        }
-    });
 }
 
 /// A `folder`, `host` or `secret` setting: what is chosen (a secret: only whether one is kept)
@@ -2421,6 +2497,10 @@ fn reread_page(app: &mut LccApp, s: &mut State) {
                 if let (Some(v), Some(values)) = (old.values.get(k), page.values.as_object_mut()) {
                     values.insert(k.clone(), v.clone());
                 }
+            }
+            // the reason a value was refused stays while that value is still waiting
+            if old.refused.as_ref().is_some_and(|k| old.edited.contains(k)) {
+                (page.refused, page.error) = (old.refused, old.error);
             }
             page.edited = old.edited;
             page.typed = old.typed;
@@ -3146,60 +3226,122 @@ fn contributions(p: &Value) -> Vec<String> {
     v
 }
 
-/// One dialog or settings field; `scope` (the plug-in and its dialog) keeps widget ids apart. True
-/// when the user changed it.
-fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> bool {
-    let Some(k) = f["key"].as_str() else { return false };
+/// What the user did to a field this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Edit {
+    /// Nothing.
+    None,
+    /// The value moved but isn't final: a text field being typed in, a slider being dragged.
+    Moving,
+    /// The value is final: a choice made, a box ticked, a text or number changed as the interaction ended.
+    Done,
+    /// The interaction ended (focus left a text field, a drag was let go) with no change in that frame:
+    /// final only if the value moved earlier.
+    Settled,
+}
+
+/// One dialog or settings field; `scope` (the plug-in and its dialog) keeps widget ids apart. Says
+/// what the user did to it, so a settings page can save when an edit is final (as the app's own
+/// Settings dialog does: text on focus loss, a slider when its drag ends).
+fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> Edit {
+    let Some(k) = f["key"].as_str() else { return Edit::None };
     let label = f["label"].as_str().unwrap_or(k);
     let v = &mut values[k];
-    ui.horizontal(|ui| {
-        ui.label(label);
-        match f["type"].as_str() {
-            Some("number") => {
-                let (min, max) = (f["min"].as_f64().unwrap_or(0.0), f["max"].as_f64().unwrap_or(1.0));
-                let mut x = v.as_f64().unwrap_or(min);
-                let r = ui.add(egui::Slider::new(&mut x, min..=max));
-                crate::access::label(&r, label);
-                *v = json!(x);
-                r.changed()
-            }
-            Some("bool") => {
-                let mut b = v.as_bool().unwrap_or(false);
-                let r = ui.checkbox(&mut b, "");
-                crate::access::label(&r, label);
-                *v = json!(b);
-                r.changed()
-            }
-            Some("choice") => {
-                let was = v.as_str().unwrap_or("").to_string();
-                let mut cur = was.clone();
-                let r = egui::ComboBox::from_id_salt(("plugin-field", scope, k)).selected_text(cur.clone()).show_ui(ui, |ui| {
-                    for o in f["options"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        ui.pick_value(&mut cur, o.to_string(), o);
-                    }
-                });
-                crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}"), r.response.rect);
-                crate::access::label(&r.response, label);
-                *v = json!(cur);
-                cur != was
-            }
-            _ => {
-                let was = v.as_str().unwrap_or("").to_string();
-                let mut t = was.clone();
-                let widget = format!("pluginText:{scope}:{k}");
-                let r = crate::text_field::TextField::singleline(&widget, &mut t).width(ui.available_width().min(240.0)).show(ui);
-                crate::access::label(&r.response, label);
-                *v = json!(t);
-                t != was
+    // (the new look in a form: the name right-aligned in the label column, the control beside it)
+    let formed = crate::look::dense(ui).is_some() && crate::dialog_frame::in_form(ui);
+    let mut row = |ui: &mut egui::Ui| match f["type"].as_str() {
+        Some("number") => {
+            let (min, max) = (f["min"].as_f64().unwrap_or(0.0), f["max"].as_f64().unwrap_or(1.0));
+            let mut x = v.as_f64().unwrap_or(min);
+            let r = ui.add(egui::Slider::new(&mut x, min..=max));
+            crate::widgets::register(ui.ctx(), format!("pluginNumber:{scope}:{k}"), r.rect);
+            crate::access::label(&r, label);
+            *v = json!(x);
+            if r.changed() && !r.dragged() {
+                Edit::Done
+            } else if r.drag_stopped() {
+                Edit::Settled
+            } else if r.changed() {
+                Edit::Moving
+            } else {
+                Edit::None
             }
         }
-    })
-    .inner
+        Some("bool") => {
+            let mut b = v.as_bool().unwrap_or(false);
+            let r = ui.checkbox(&mut b, "");
+            crate::widgets::register(ui.ctx(), format!("pluginBool:{scope}:{k}"), r.rect);
+            crate::access::label(&r, label);
+            *v = json!(b);
+            if r.changed() { Edit::Done } else { Edit::None }
+        }
+        Some("choice") => {
+            let was = v.as_str().unwrap_or("").to_string();
+            let mut cur = was.clone();
+            let r = egui::ComboBox::from_id_salt(("plugin-field", scope, k)).selected_text(cur.clone()).show_ui(ui, |ui| {
+                for o in f["options"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    let item = ui.pick_value(&mut cur, o.to_string(), o);
+                    crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}:{o}"), item.rect);
+                }
+            });
+            crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}"), r.response.rect);
+            crate::access::label(&r.response, label);
+            *v = json!(cur);
+            if cur != was { Edit::Done } else { Edit::None }
+        }
+        _ => {
+            let was = v.as_str().unwrap_or("").to_string();
+            let mut t = was.clone();
+            let widget = format!("pluginText:{scope}:{k}");
+            let r = crate::text_field::TextField::singleline(&widget, &mut t).width(ui.available_width().min(240.0)).show(ui);
+            crate::access::label(&r.response, label);
+            *v = json!(t);
+            if r.response.lost_focus() {
+                if t != was { Edit::Done } else { Edit::Settled }
+            } else if t != was {
+                Edit::Moving
+            } else {
+                Edit::None
+            }
+        }
+    };
+    if formed {
+        crate::dialog_frame::form_row(ui, label, row)
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            row(ui)
+        })
+        .inner
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plug-in that wasn't given everything is said, after an export and after a command, with whatever else
+    /// there was to say.
+    #[test]
+    fn what_a_plug_in_was_not_given_is_said() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let toast = |app: &mut LccApp| app.ui.take_toast().map(|t| t.text).unwrap_or_default();
+        report(&mut app, &ctx, &[json!({"plugin": "a", "ok": {}, "filesLeftOut": 3})]);
+        assert_eq!(toast(&mut app), "Plug-ins were given only the first 10000 exported files; 3 were not.");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "error": "no", "filesLeftOut": 3})]);
+        let t = toast(&mut app);
+        assert!(t.contains("3 were not") && t.ends_with("a: no"), "{t}");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "destination": "d", "ok": {"message": "Sent"}, "filesLeftOut": 3})]);
+        let t = toast(&mut app);
+        assert!(t.contains("3 were not") && t.ends_with("· Sent"), "{t}");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "ok": {}})]);
+        assert_eq!(toast(&mut app), "");
+        toast_result(&mut app, &ctx, &json!({"message": "Done", "selectionLeftOut": 2}));
+        assert_eq!(toast(&mut app), "The plug-in was given only the first 10000 selected photos; 2 were not. · Done");
+        toast_result(&mut app, &ctx, &json!({"running": true, "job": 1, "selectionLeftOut": 2}));
+        assert!(toast(&mut app).contains("2 were not"), "a job says it when it starts");
+    }
 
     /// The update check runs under a row the user can stop (✕, Quit): the row carries the flag the
     /// check reads between feeds (`check_updates_until`, tested in the engine), and a stopped check ends.
@@ -3222,7 +3364,7 @@ mod tests {
     }
 
     /// Folder, host and secret settings draw what is chosen (a secret: only whether one is kept),
-    /// never the secret, and leave Save alone; odd values from the host draw without trouble.
+    /// never the secret, and send nothing; odd values from the host draw without trouble.
     #[test]
     fn chosen_settings_draw_without_their_secret() {
         let ctx = egui::Context::default();
@@ -3241,6 +3383,7 @@ mod tests {
             fields,
             values,
             error: None,
+            refused: None,
             revision: Value::Null,
             edited: Default::default(),
             typed: [("token".to_string(), "typed-secret".to_string())].into_iter().collect(),
@@ -3251,9 +3394,109 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| settings_tab(ui, Some(&mut page), &mut actions));
             out.textures_delta.clear();
         }
-        assert!(page.edited.is_empty(), "nothing for Save");
+        assert!(page.edited.is_empty(), "nothing pending");
         assert!(actions.is_empty(), "nothing clicked: {actions:?}");
         assert_eq!(page.typed.get("server").map(String::as_str), Some("api.example.com"), "a host field starts with the host chosen");
+    }
+
+    /// A frame of the Settings tab with these events; what it asked the app to do.
+    fn settings_frame(ctx: &egui::Context, page: &mut Page, events: Vec<egui::Event>) -> Vec<(&'static str, Value)> {
+        let mut actions = Vec::new();
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| settings_tab(ui, Some(&mut *page), &mut actions));
+        out.textures_delta.clear();
+        actions
+    }
+
+    fn settings_page_of(fields: Vec<Value>, values: Value) -> Page {
+        Page {
+            id: "p".into(),
+            fields,
+            values,
+            error: None,
+            refused: None,
+            revision: Value::Null,
+            edited: Default::default(),
+            typed: Default::default(),
+        }
+    }
+
+    fn widget_centre(ctx: &egui::Context, id: &str) -> egui::Pos2 {
+        let rects = crate::widgets::take_registry(ctx);
+        rects.iter().rev().find(|(w, _)| w == id).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("{id} not drawn: {rects:?}"))
+    }
+
+    fn click_at(ctx: &egui::Context, page: &mut Page, at: egui::Pos2) -> Vec<(&'static str, Value)> {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut all = settings_frame(ctx, page, vec![egui::Event::PointerMoved(at)]);
+        all.extend(settings_frame(ctx, page, vec![button(true)]));
+        all.extend(settings_frame(ctx, page, vec![button(false)]));
+        all.extend(settings_frame(ctx, page, vec![]));
+        all
+    }
+
+    /// A box ticked on the Settings tab saves that one value at once, with no button.
+    #[test]
+    fn a_ticked_box_is_saved_at_once() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut page = settings_page_of(vec![json!({"key": "on", "label": "On", "type": "bool"})], json!({"on": false}));
+        for _ in 0..2 {
+            settings_frame(&ctx, &mut page, vec![]);
+        }
+        let at = widget_centre(&ctx, "pluginBool:settings:p:on");
+        let actions = click_at(&ctx, &mut page, at);
+        assert_eq!(actions, vec![("plugin.setSettings", json!({"id": "p", "values": {"on": true}}))], "one save of the one key");
+    }
+
+    /// A choice made on the Settings tab saves that one value at once: open the list, pick an option.
+    #[test]
+    fn a_picked_choice_is_saved_at_once() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let field = json!({"key": "mode", "label": "Mode", "type": "choice", "options": ["fast", "slow"]});
+        let mut page = settings_page_of(vec![field], json!({"mode": "fast"}));
+        for _ in 0..2 {
+            settings_frame(&ctx, &mut page, vec![]);
+        }
+        let list = widget_centre(&ctx, "pluginChoice:settings:p:mode");
+        let mut actions = click_at(&ctx, &mut page, list);
+        for _ in 0..3 {
+            actions.extend(settings_frame(&ctx, &mut page, vec![]));
+        }
+        assert!(actions.is_empty(), "opening the list saves nothing: {actions:?}");
+        let option = widget_centre(&ctx, "pluginChoice:settings:p:mode:slow");
+        let actions = click_at(&ctx, &mut page, option);
+        assert_eq!(actions, vec![("plugin.setSettings", json!({"id": "p", "values": {"mode": "slow"}}))], "one save of the one key");
+    }
+
+    /// A slider saves when the drag ends, once: nothing is sent on the steps in between.
+    #[test]
+    fn a_dragged_slider_saves_once_at_the_end() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let fields = vec![json!({"key": "n", "label": "N", "type": "number", "min": 0, "max": 100})];
+        let mut page = settings_page_of(fields, json!({"n": 0}));
+        for _ in 0..2 {
+            settings_frame(&ctx, &mut page, vec![]);
+        }
+        let from = widget_centre(&ctx, "pluginNumber:settings:p:n");
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        settings_frame(&ctx, &mut page, vec![egui::Event::PointerMoved(from)]);
+        let mut during = settings_frame(&ctx, &mut page, vec![button(from, true)]);
+        for step in 1..=4 {
+            let to = from + egui::vec2(12.0 * step as f32, 0.0);
+            during.extend(settings_frame(&ctx, &mut page, vec![egui::Event::PointerMoved(to)]));
+        }
+        let end = from + egui::vec2(48.0, 0.0);
+        assert!(during.is_empty(), "nothing is saved while dragging: {during:?}");
+        assert!(page.edited.contains("n"), "the move is pending");
+        let mut after = settings_frame(&ctx, &mut page, vec![button(end, false)]);
+        after.extend(settings_frame(&ctx, &mut page, vec![]));
+        assert_eq!(after.len(), 1, "one save when the drag ends: {after:?}");
+        assert_eq!(after[0].0, "plugin.setSettings");
+        assert!(after[0].1["values"]["n"].as_f64().unwrap_or(0.0) > 0.0, "the dragged value: {after:?}");
     }
 
     /// Each of the plug-ins' windows keeps the keys from the photos while it is up: the manager, an

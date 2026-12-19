@@ -375,9 +375,18 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             if let Err(e) = lcc_engine::cmd::edit_in::refuse_program_choice(&mut app.session, id, &params) {
                 return err(e);
             }
-            let r = app.run(id, params);
+            // a menu click is a person's: it gets what the person would see, a dialog included. An agent or a
+            // script gets the kind and figures, to decide on without reading the words, and no dialog
+            let r = if req.method == "ui.menu.invoke" {
+                wrap(app.run(id, params))
+            } else {
+                match app.run_typed(id, params) {
+                    Ok(v) => ok(v),
+                    Err(e) => Outcome::Done(e.reply()),
+                }
+            };
             ctx.request_repaint();
-            wrap(r)
+            r
         }
         "engine.commands" => ok(brand_filled(all_commands(app))),
         "ui.menu.list" => ok(brand_filled(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default())),

@@ -69,7 +69,9 @@ fn the_plugin_page_saves_settings_and_dialogs_remember() {
     let dir = lcc_testkit::TempDir::new("plugin-settings-ui");
     std::fs::create_dir_all(&dir).unwrap();
     let settings = json!({"id": "test.uiset", "name": "Set", "version": "1.0.0",
-        "settings": [{"key": "name", "label": "Name", "type": "text", "default": "first"}],
+        "settings": [{"key": "name", "label": "Name", "type": "text", "default": "first"},
+            {"key": "flag", "label": "Flag", "type": "bool", "default": false},
+            {"key": "level", "label": "Level", "type": "number", "min": 0, "max": 100, "default": 0}],
         "commands": [{"id": "go", "label": "Go", "dialog": [{"key": "who", "label": "Who", "type": "text", "default": "me"}]}]});
     let asks = json!({"id": "test.uiask", "name": "Ask", "version": "1.0.0",
         "commands": [{"id": "ask", "label": "Ask", "prepare": true, "dialog": [{"key": "v", "label": "V", "type": "choice", "options": []}]}]});
@@ -87,9 +89,16 @@ fn the_plugin_page_saves_settings_and_dialogs_remember() {
     ask(&mut h, "ui.clickWidget", json!({"id": "pluginText:settings:test.uiset:name"}));
     ask(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
     ask(&mut h, "ui.text", json!({"text": "second"}));
-    ask(&mut h, "ui.clickWidget", json!({"id": "button:pluginSettingsSave"}));
-    assert_eq!(exec(&mut h, "plugin.settings", json!({"id": "test.uiset"}))["values"], json!({"name": "second"}));
-    assert!(has_widget(&mut h, "button:pluginSettingsSave"), "saved; the page stays");
+    assert_ne!(exec(&mut h, "plugin.settings", json!({"id": "test.uiset"}))["values"]["name"], "second", "typing alone saves nothing");
+    ask(&mut h, "ui.clickWidget", json!({"id": "button:pluginPage-settings"}));
+    assert_eq!(exec(&mut h, "plugin.settings", json!({"id": "test.uiset"}))["values"]["name"], "second", "saved when the field lost focus");
+    assert!(!has_widget(&mut h, "button:pluginSettingsSave") && !has_widget(&mut h, "button:pluginSettingsRevert"), "no Save or Revert");
+
+    ask(&mut h, "ui.clickWidget", json!({"id": "pluginBool:settings:test.uiset:flag"}));
+    assert_eq!(exec(&mut h, "plugin.settings", json!({"id": "test.uiset"}))["values"]["flag"], true, "a ticked box is saved at once");
+    ask(&mut h, "ui.dragWidget", json!({"id": "pluginNumber:settings:test.uiset:level", "dx": 40, "dy": 0, "steps": 6}));
+    let level = exec(&mut h, "plugin.settings", json!({"id": "test.uiset"}))["values"]["level"].as_f64().unwrap_or(0.0);
+    assert!(level > 0.0, "a dragged slider is saved when let go: {level}");
 
     ui_cmd(&mut h, "plugins.manager", json!({"open": false}));
     ui_cmd(&mut h, "plugins.page", json!({"id": "test.uiset"}));

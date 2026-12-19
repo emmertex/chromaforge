@@ -13,7 +13,16 @@ const MODULE_ONLY: &str = "shortcuts-module-only";
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     capture(app, ui.ctx());
-    ui.set_min_width(560.0);
+    let dense = crate::look::active(ui.ctx());
+    if !dense {
+        ui.set_min_width(560.0);
+    }
+    // the new look: one table over the width, its columns the same in every list
+    let name_w = if dense { ((ui.available_width() - 40.0) * 0.4).floor().max(120.0) } else { 0.0 };
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("keymap-name-w"), name_w));
+    if dense {
+        ui.spacing_mut().interact_size.y = crate::look::style_of(ui).grid.control_h;
+    }
     let (search_id, all_id) = (egui::Id::new(SEARCH), egui::Id::new(SHOW_ALL));
     let mut search: String = ui.data(|d| d.get_temp(search_id)).unwrap_or_default();
     let mut show_all: bool = ui.data(|d| d.get_temp(all_id)).unwrap_or(false);
@@ -21,7 +30,11 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut module_only: bool = ui.data(|d| d.get_temp(module_id)).unwrap_or(true);
     let module = app.ui.module;
     ui.horizontal_wrapped(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut search).hint_text(crate::i18n::tr("Search commands or keys")).desired_width(220.0));
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut search)
+                .hint_text(crate::i18n::tr("Search commands or keys"))
+                .desired_width(super::settings::combo_w(ui, 220.0)),
+        );
         register(ui.ctx(), "field:shortcutsSearch", r.rect);
         let r = ui.checkbox(&mut show_all, crate::i18n::tr("Show commands without a shortcut"));
         register(ui.ctx(), "check:shortcuts.showAll", r.rect);
@@ -66,15 +79,18 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let h = if crate::dialog_frame::plain(ui) { (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(h) } else { h };
     egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).auto_shrink([false, false]).id_salt("shortcuts-list").show(ui, |ui| {
         module_keys(app, ui, t, mac, &needle);
-        egui::Grid::new("shortcuts").striped(true).num_columns(4).spacing([12.0, 4.0]).show(ui, |ui| {
-            for (b, sc) in &rows {
-                row(app, ui, t, b, sc.as_deref(), mac);
-            }
-            if rows.is_empty() {
-                ui.label(RichText::new(crate::i18n::tr("No matching commands")).color(t.text_dim));
-                ui.end_row();
-            }
-        });
+        egui::Grid::new("shortcuts").striped(true).num_columns(if dense { 3 } else { 4 }).spacing([12.0, if dense { 0.0 } else { 4.0 }]).show(
+            ui,
+            |ui| {
+                for (b, sc) in &rows {
+                    row(app, ui, t, b, sc.as_deref(), mac);
+                }
+                if rows.is_empty() {
+                    ui.label(RichText::new(crate::i18n::tr("No matching commands")).color(t.text_dim));
+                    ui.end_row();
+                }
+            },
+        );
         fixed_keys(app, ui, t, mac, &needle);
         speed_keys(app, ui, t, mac, &needle);
     });
@@ -189,10 +205,28 @@ fn module_keys(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, needle: &
         return;
     }
     ui.label(RichText::new(crate::i18n::tr_format!("{} keys", crate::i18n::tr(module.label()))).font(t.semibold(12.5)).color(t.text));
-    egui::Grid::new("shortcuts-module").striped(true).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+    let row_gap = if crate::look::active(ui.ctx()) { 0.0 } else { 4.0 };
+    egui::Grid::new("shortcuts-module").striped(true).num_columns(2).spacing([12.0, row_gap]).show(ui, |ui| {
+        let name_w = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("keymap-name-w"))).unwrap_or(0.0);
         for (sc, label) in keys {
-            ui.label(RichText::new(crate::i18n::tr(label)).color(t.text_label));
-            ui.label(RichText::new(menu_text(sc, mac)).color(t.text));
+            if name_w > 0.0 {
+                ui.allocate_ui_with_layout(egui::vec2(name_w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_size(egui::vec2(name_w, 20.0));
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tr(label)).color(t.text_label)).truncate())
+                });
+            } else {
+                ui.label(RichText::new(crate::i18n::tr(label)).color(t.text_label));
+            }
+            if name_w > 0.0 {
+                // one row height and the same columns as the list below
+                ui.allocate_ui_with_layout(egui::vec2(150.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_size(egui::vec2(150.0, 20.0));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(menu_text(sc, mac)).color(t.text))
+                });
+            } else {
+                ui.label(RichText::new(menu_text(sc, mac)).color(t.text));
+            }
             ui.end_row();
         }
     });
@@ -213,7 +247,18 @@ fn row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option
         "view.softProof" => format!("{}: {}", b.id, crate::i18n::tr("In Photo Grid and Square Grid: expand or collapse the stack")),
         _ => b.id.to_string(),
     };
-    ui.label(name).on_hover_text(hover);
+    let name_w = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("keymap-name-w"))).unwrap_or(0.0);
+    let dense = name_w > 0.0;
+    if dense {
+        ui.allocate_ui_with_layout(egui::vec2(name_w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_size(egui::vec2(name_w, 20.0));
+            ui.add(egui::Label::new(name).truncate())
+        })
+        .inner
+        .on_hover_text(hover);
+    } else {
+        ui.label(name).on_hover_text(hover);
+    }
     let recording = app.recording_shortcut.as_deref() == Some(b.id);
     let text = if recording {
         RichText::new(crate::i18n::tr("Press keys…")).color(egui::Color32::WHITE)
@@ -223,7 +268,8 @@ fn row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option
             None => RichText::new(crate::i18n::tr("None")).color(t.text_dim),
         }
     };
-    let r = ui.add(egui::Button::new(text).min_size(egui::vec2(110.0, 0.0)).selected(recording));
+    let r =
+        ui.add(egui::Button::new(text).min_size(egui::vec2(if dense { 150.0 } else { 110.0 }, if dense { 20.0 } else { 0.0 })).selected(recording));
     register(ui.ctx(), format!("button:shortcut-{}", b.id), r.rect);
     if r.clicked() {
         app.recording_shortcut = if recording { None } else { Some(b.id.to_string()) };
@@ -244,7 +290,9 @@ fn row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option
             apply(app, ui.ctx(), serde_json::json!({"id": b.id, "reset": true}));
         }
     });
-    ui.label(RichText::new(b.id).size(10.5).color(t.text_dim));
+    if !dense {
+        ui.label(RichText::new(b.id).size(10.5).color(t.text_dim));
+    }
     ui.end_row();
 }
 

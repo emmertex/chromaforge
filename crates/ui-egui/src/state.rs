@@ -646,6 +646,9 @@ pub struct AppSettings {
     /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
     /// never throws away a dialog's choices).
     pub close_dialogs_outside: bool,
+    /// macOS: ⌘W and the window's close button quit the app, as the close button does elsewhere (off: they open
+    /// Open Catalog over the current catalog and leave the app running).
+    pub close_window_quits: bool,
     /// Settings ▸ Connections ▸ External Control: other programs on this machine may control the app through the
     /// control port (a token in the settings folder lets them find and use it). Off by default; `--control` and
     /// `<PREFIX>_CONTROL_PORT` take precedence ([`crate::control_channel`]).
@@ -656,9 +659,9 @@ pub struct AppSettings {
     /// window are added at once with the library's import settings (Settings ▸ Import) instead of
     /// opening the import review. Off by default: a drop opens the review, as Lightroom does.
     pub import_dropped_directly: bool,
-    /// Settings ▸ Import ▸ "Import as a tab" (OneSlips, LR-IMP-WINDOW): Import is a workspace tab
-    /// beside Library, where a browsed folder or card is culled and then imported. On by default;
-    /// off, Import… opens the import review (the dialog) as before.
+    /// Settings ▸ Import ▸ "Cull before import" (OneSlips, LR-IMP-WINDOW): Import is a workspace tab
+    /// beside Library, where a browsed folder or card is culled and then imported. Off by default,
+    /// when Import… opens the import review (the dialog). A settings file that holds a value keeps it.
     pub import_as_tab: bool,
     /// The Import tab's settings, kept between sessions ([`crate::import_tab::ImportSettings`]).
     pub import_tab: crate::import_tab::ImportSettings,
@@ -739,6 +742,8 @@ pub struct AppSettings {
     pub default_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
+    /// Paper a print may use before it is asked about, in mm² (0 = the usual; `app.printConfirmArea`).
+    pub print_confirm_area_mm2: u64,
     /// Seconds a photo that holds only its thumbnail (device sync) is on screen before its full preview is
     /// downloaded (0 = at once; zooming in always asks at once): one of [`SYNC_PREVIEW_AFTER`].
     pub sync_preview_after_s: u32,
@@ -818,7 +823,7 @@ pub struct AppSettings {
     pub ui_font_size: UiFontSize,
     /// Panel sliders on one row or two (Settings ▸ Interface).
     pub slider_layout: crate::theme::SliderLayout,
-    /// The Compact layout (Settings ▸ General ▸ Layout, `view.compactLayout`): Classic's panels
+    /// The Compact layout (Settings ▸ Interface ▸ Layout, `view.compactLayout`): Classic's panels
     /// drawn denser (one-line slider rows, short section headers, sharper corners). Off: Classic
     /// as it always was. The Modern layout overrides it.
     pub compact_layout: bool,
@@ -859,6 +864,9 @@ pub struct AppSettings {
     /// View ▸ Zoom to Focus Point: Toggle Zoom (Z) centres the zoomed view on the camera's focus point
     /// when the photo has one (`view.zoomToFocus`).
     pub zoom_to_focus: bool,
+    /// The zoom control names its levels as ratios (`1:1`) instead of percentages (`100%`)
+    /// (`view.zoomLabels`).
+    pub zoom_ratio_labels: bool,
     /// View ▸ Space Zooms To: where Toggle Zoom (Space / Z) centres the zoomed photo while Zoom to
     /// Focus Point is on (`view.spaceZoomsTo`).
     #[serde(deserialize_with = "lenient")]
@@ -988,10 +996,11 @@ impl Default for AppSettings {
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,
+            close_window_quits: false,
             external_control: false,
             external_control_port: crate::control_channel::DEFAULT_PORT,
             import_dropped_directly: false,
-            import_as_tab: true,
+            import_as_tab: false,
             import_tab: Default::default(),
             settings_tab: String::new(),
             settings_size: None,
@@ -1017,6 +1026,7 @@ impl Default for AppSettings {
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
             default_file: EditFile::default(),
             memory_mb: 0,
+            print_confirm_area_mm2: 0,
             sync_preview_after_s: 2,
             sync_preview_keep_mb: 0,
             export_lanes: 0,
@@ -1061,6 +1071,7 @@ impl Default for AppSettings {
             keyword_chips: KeywordChips::default(),
             focus_point: false,
             zoom_to_focus: true,
+            zoom_ratio_labels: false,
             space_zoom: SpaceZoom::default(),
             double_click_develop: false,
             hide_filter_in_develop: false,
@@ -1223,25 +1234,100 @@ impl AppSettings {
     }
 }
 
-/// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1, 11:1.
-pub const CLICK_ZOOMS: [u32; 6] = [100, 200, 300, 400, 800, 1100];
+/// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1, 16:1 — the levels of [`ZOOM_LEVELS`] at or
+/// above 100 %. The Classic bottom bar's zoom control shows the same levels; this list is what the Compact
+/// layout's bottom bar offers.
+pub const CLICK_ZOOMS: [u32; 6] = [100, 200, 300, 400, 800, 1600];
 
-/// The deepest zoom (percent): 11:1.
-pub const MAX_ZOOM: f32 = 1100.0;
+/// The deepest zoom (percent): 16:1.
+pub const MAX_ZOOM: f32 = 1600.0;
 
-/// The fixed zoom levels below Fit and Fill, as (name, percent): what Zoom In / Out step through
+/// The fixed zoom levels below Fit and Fill, as (name, percent): the same twelve Lightroom Classic's
+/// level list has. What Zoom In / Out step through, the Navigator's and the footer's level lists show,
 /// and `view.zoomLevel` names.
-pub const ZOOM_LEVELS: [(&str, f32); 9] = [
+pub const ZOOM_LEVELS: [(&str, f32); 12] = [
+    ("1:16", 6.25),
+    ("1:8", 12.5),
     ("1:4", 25.0),
     ("1:3", 100.0 / 3.0),
     ("1:2", 50.0),
+    ("2:3", 200.0 / 3.0),
     ("1:1", 100.0),
     ("2:1", 200.0),
     ("3:1", 300.0),
     ("4:1", 400.0),
     ("8:1", 800.0),
-    ("11:1", 1100.0),
+    ("16:1", 1600.0),
 ];
+
+/// The level `ZOOM_LEVELS` holds for 100 %: the control's own button, outside its list.
+pub const HUNDRED_LEVEL: &str = "1:1";
+
+/// The level the list remembers until one is chosen.
+pub const DEFAULT_LIST_LEVEL: &str = "3:1";
+
+/// The level of [`ZOOM_LEVELS`] nearest to `percent` (not a number: 100 %).
+pub fn nearest_level(percent: f32) -> (&'static str, f32) {
+    if !percent.is_finite() {
+        return (HUNDRED_LEVEL, 100.0);
+    }
+    ZOOM_LEVELS.iter().copied().min_by(|a, b| (a.1 - percent).abs().total_cmp(&(b.1 - percent).abs())).unwrap_or((HUNDRED_LEVEL, 100.0))
+}
+
+/// How the zoom control names a level: as percentages (`100%`) or as ratios (`1:1`), the setting
+/// `view.zoomLabels`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZoomLabels {
+    #[default]
+    Percent,
+    Ratio,
+}
+
+impl ZoomLabels {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "percent" => Some(Self::Percent),
+            "ratio" => Some(Self::Ratio),
+            _ => None,
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Percent => "percent",
+            Self::Ratio => "ratio",
+        }
+    }
+}
+
+/// A level of [`ZOOM_LEVELS`] named for a list: a ratio (`1:3`), or a whole percentage (`33%`, 66%
+/// where the level is two thirds, as Lightroom's list reads).
+pub fn level_name(name: &str, labels: ZoomLabels) -> String {
+    match labels {
+        ZoomLabels::Ratio => name.to_string(),
+        ZoomLabels::Percent => match ZOOM_LEVELS.iter().find(|l| l.0 == name) {
+            Some((_, p)) if *p == 100.0 => crate::i18n::tr("100%").to_string(),
+            Some((_, p)) => format!("{}%", p.floor()),
+            None => name.to_string(),
+        },
+    }
+}
+
+/// A zoom as a value beside a control: the exact percentage (`66.7%`), or the nearest level's ratio
+/// when `labels` is [`ZoomLabels::Ratio`] and `percent` is a level (otherwise the percentage).
+pub fn zoom_text(percent: f32, labels: ZoomLabels) -> String {
+    if labels == ZoomLabels::Ratio
+        && let Some((name, _)) = ZOOM_LEVELS.iter().find(|l| (l.1 - percent).abs() < 0.01)
+    {
+        return (*name).to_string();
+    }
+    if percent == 100.0 {
+        crate::i18n::tr("100%").to_string()
+    } else if (percent - percent.round()).abs() < 0.05 {
+        format!("{percent:.0}%")
+    } else {
+        format!("{percent:.1}%")
+    }
+}
 
 /// The zoom a level name stands for: `fit`, `fill` or one of [`ZOOM_LEVELS`].
 pub fn zoom_level(name: &str) -> Option<Zoom> {
@@ -1498,6 +1584,11 @@ pub const MAX_TOASTS: usize = 3;
 /// The Masking panel's folding sections, top to bottom (`section:mask:<key>`).
 pub const MASK_SECTIONS: [&str; 5] = ["light", "color", "grading", "effects", "detail"];
 
+/// `UiState::click_zoom` when the file has no `clickPercent`: unsaved (see `UiState::sanitized`).
+fn unsaved_percent() -> f32 {
+    0.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -1546,7 +1637,7 @@ pub struct UiState {
     /// The Modern layout (fork-owned; see [`crate::modern`]). Saved as `touch` before it replaced the touch layout.
     #[serde(alias = "touch")]
     pub modern: crate::modern::ModernUi,
-    /// The workspace tab on show, Import or Library (with Settings ▸ Import ▸ Import as a tab).
+    /// The workspace tab on show, Import or Library (with Settings ▸ Import ▸ Cull before import).
     #[serde(skip)]
     pub tab: crate::import_tab::Tab,
     /// The library view the Library tab goes back to when the Import tab browsed a folder.
@@ -1613,12 +1704,28 @@ pub struct UiState {
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
-    /// Zoom applied by a click on the image (and Z / Space), in percent (100 = 1:1, 200 = 2:1);
-    /// one of [`CLICK_ZOOMS`].
-    pub click_zoom: u32,
+    /// The zoom control's percentage component (percent; 100 = 1:1): what a click on the image (and
+    /// Z / Space) zooms to from Fit or Fill. Either 100, the control's own button, or the level the
+    /// list remembers ([`UiState::zoom_list`]); one of [`ZOOM_LEVELS`]. Saved as `clickPercent`; 0 there
+    /// means "not saved" (a file from before it), and [`UiState::sanitized`] then reads `clickZoom`.
+    #[serde(rename = "clickPercent", default = "unsaved_percent")]
+    pub click_zoom: f32,
+    /// The same choice as the whole percent an older version saved as `clickZoom` (a `u32`): kept so a
+    /// settings file this version writes still loads in that version, which refuses a fractional number
+    /// there and sets the whole file aside.
+    #[serde(rename = "clickZoom")]
+    pub click_zoom_whole: u32,
+    /// The level the control's list remembers, a name from [`ZOOM_LEVELS`]; choosing 100 % does not change it.
+    pub zoom_list: String,
+    /// The control's Fit/Fill component: Fill when set, Fit otherwise (what a click zooms back to).
+    pub zoom_fill: bool,
     /// Animate the loupe rect toward its target (set by a click-zoom).
     #[serde(skip)]
     pub zoom_anim: bool,
+    /// The loupe was opened from a grid by Z (`view.zoomToggle`): the next Z goes back to the grid, as in
+    /// Lightroom, instead of toggling the zoom. Cleared when the loupe is left.
+    #[serde(skip)]
+    pub z_opened: bool,
     /// A momentary before/after layout (`\`, the Original Photo box): a view mode, not a
     /// workspace, so it never comes back after a restart looking like edits not showing (#1110).
     #[serde(skip)]
@@ -2173,7 +2280,7 @@ pub struct UiState {
     pub alternatives_same_edit: bool,
     /// Full-screen preview (F): the photo alone on black, no chrome.
     pub fullscreen: bool,
-    /// Window ▸ Second Window.
+    /// Window ▸ Show Secondary Display.
     pub second_window: bool,
     /// The Classic module on screen, the one before it (⌘⌥↑), and every other module's saved
     /// panel layout (see [`crate::module`]).
@@ -2210,12 +2317,12 @@ pub struct UiState {
     pub identity_plate: crate::module::IdentityPlate,
     /// The Book module's book and view (Phase 3, `crate::book`).
     pub book: crate::book::BookUi,
-    /// What the secondary window shows, and the photo a locked loupe holds.
+    /// What the Secondary Display shows, and the photo a locked loupe holds.
     pub second_mode: crate::module::SecondMode,
     pub second_locked: Option<u64>,
-    /// The secondary window's filmstrip.
+    /// The Secondary Display's filmstrip.
     pub second_filmstrip: bool,
-    /// The grid cell under the pointer (the secondary window's Live loupe).
+    /// The grid cell under the pointer (the Secondary Display's Live loupe).
     #[serde(skip)]
     pub hovered_photo: Option<u64>,
     /// Painter, grid cell style, Metadata panel preset ([`crate::libtools`]).
@@ -2441,6 +2548,14 @@ pub struct KeywordCategoryProposal {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// A large print or sheet waits for a yes; OK runs the command again with the review.
+    PrintReview {
+        review: lcc_print::review::Review,
+    },
+    /// A job too large for this computer: what it needs, what it could have, and what to do.
+    JobRefusal {
+        refusal: lcc_engine::refusal::Refusal,
+    },
     /// Publish Services ▸ Edit Settings… / Set Up Publish Service…: the service's own settings and the export
     /// settings of what it sends (Lightroom Classic's Publishing Manager).
     #[cfg(not(target_arch = "wasm32"))]
@@ -3256,8 +3371,12 @@ impl Default for UiState {
             shot_info: true,
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
-            click_zoom: 100,
+            click_zoom: 100.0,
+            click_zoom_whole: 100,
+            zoom_list: DEFAULT_LIST_LEVEL.to_string(),
+            zoom_fill: false,
             zoom_anim: false,
+            z_opened: false,
             before_after: BeforeAfter::Off,
             thumb_size: 220.0,
             // "primaries" (the Witchcraft palette) opens with the app: in Eboda the section never
@@ -3821,6 +3940,45 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// The zoom a click on the photo (and Z / Space) goes to from Fit or Fill: the control's percentage component.
+    pub fn click_zoom_target(&self) -> Zoom {
+        Zoom::Percent(self.click_zoom)
+    }
+
+    /// The zoom a click goes to from a zoomed photo: the control's Fit/Fill component.
+    pub fn fit_fill_target(&self) -> Zoom {
+        if self.zoom_fill { Zoom::Fill } else { Zoom::Fit }
+    }
+
+    /// Where a click on the photo (and Z / Space) zooms next: from Fit or Fill to the percentage
+    /// component, from a percentage to the Fit/Fill component (Lightroom's toggle).
+    pub fn click_zoom_next(&self) -> Zoom {
+        if matches!(self.zoom, Zoom::Fit | Zoom::Fill) { self.click_zoom_target() } else { self.fit_fill_target() }
+    }
+
+    /// The level names the control's choices stand for now (for `view.zoomLevel` results).
+    pub fn zoom_labels(&self) -> ZoomLabels {
+        if self.settings.zoom_ratio_labels { ZoomLabels::Ratio } else { ZoomLabels::Percent }
+    }
+
+    /// Choose a level in the zoom control, as its dropdown and buttons do: `fit` / `fill` set the Fit/Fill
+    /// component, the 100 % level the control's 100 % button, any other level the list's remembered
+    /// level (the percentage component). Returns the zoom chosen; `None` for a name that is no level.
+    pub fn choose_zoom_level(&mut self, name: &str) -> Option<Zoom> {
+        let z = zoom_level(name)?;
+        match z {
+            Zoom::Fit => self.zoom_fill = false,
+            Zoom::Fill => self.zoom_fill = true,
+            Zoom::Percent(p) if name == HUNDRED_LEVEL => self.click_zoom = p,
+            Zoom::Percent(p) => {
+                self.click_zoom = p;
+                self.zoom_list = name.to_string();
+            }
+        }
+        self.click_zoom_whole = self.click_zoom.round().max(1.0) as u32;
+        Some(z)
+    }
+
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
         self.clamp_ranges();
@@ -3840,6 +3998,11 @@ impl UiState {
             for layout in self.layouts.values_mut() {
                 hide(&mut layout.hidden);
             }
+        }
+        // the zoom control's choices: a level of the list, as Lightroom's; a click ratio saved by an older
+        // version (1100 %, or any other) becomes the nearest level
+        if !ZOOM_LEVELS.iter().any(|l| l.0 == self.zoom_list) {
+            self.zoom_list = DEFAULT_LIST_LEVEL.to_string();
         }
         self.dialog = None;
         self.fullscreen = false;
@@ -3894,14 +4057,29 @@ impl UiState {
         FILM_HEIGHT.clamp(self.film_height)
     }
 
-    /// Store a drag of the left or right side column's edge: the column takes the width.
+    /// Store a drag of the left or right side column's edge: the column takes the width, and so does the other one
+    /// while Shift is held and it is shown too. Releasing Shift leaves both at the last width they reached.
     pub fn set_side_width(&mut self, left: bool, drag: crate::panels::SideDrag) {
-        if left { self.left_width = drag.width } else { self.right_width = drag.width }
+        if drag.shift && drag.both {
+            self.left_width = LEFT_WIDTH.clamp(drag.width);
+            self.right_width = RIGHT_WIDTH.clamp(drag.width);
+        } else if left {
+            self.left_width = drag.width;
+        } else {
+            self.right_width = drag.width;
+        }
     }
 
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
     /// settings file ([`Self::sanitized`]) and `ui.set`, which merges values from a script.
     pub fn clamp_ranges(&mut self) {
+        // the zoom control's percentage choice is a level (a script's or an older file's value snaps to one),
+        // and its whole-number copy for the older version follows it
+        if self.click_zoom <= 0.0 {
+            self.click_zoom = self.click_zoom_whole as f32;
+        }
+        self.click_zoom = nearest_level(self.click_zoom).1;
+        self.click_zoom_whole = self.click_zoom.round().max(1.0) as u32;
         self.thumb_size = clamp_thumb_size(self.thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);

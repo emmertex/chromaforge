@@ -128,6 +128,14 @@ fn set_section_open(ctx: &egui::Context, id: &str, open: bool) {
 }
 
 fn section<T: Default>(ui: &mut egui::Ui, id: &str, title: &str, value: &mut Option<T>, add: impl FnOnce(&mut egui::Ui, &mut T)) {
+    if crate::look::dense(ui).is_some() {
+        // the new look: the kit's header with its chevron
+        crate::widgets::folding_section(ui, id, tr(title).to_string(), value.is_some(), |ui| {
+            ui.add_space(2.0);
+            add(ui, value.get_or_insert_with(T::default));
+        });
+        return;
+    }
     let open = section_open(ui.ctx(), id, value.is_some());
     let shown = egui::CollapsingHeader::new(RichText::new(tr(title)).strong()).id_salt(id).open(Some(open)).show(ui, |ui| {
         ui.add_space(2.0);

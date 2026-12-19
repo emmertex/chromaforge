@@ -1,5 +1,5 @@
-//! The Import tab (OneSlips LR-IMP-WINDOW), the default with Settings ▸ Import ▸ Import as a tab,
-//! and the import review when that is off: both paths, in the Classic, Compact and Modern layouts.
+//! The Import tab (OneSlips LR-IMP-WINDOW), with Settings ▸ Import ▸ Cull before import on,
+//! and the import review when that is off (the default): both paths, in the Classic, Compact and Modern layouts.
 
 use std::time::Duration;
 
@@ -13,9 +13,15 @@ use crate::state::{Dialog, ViewMode};
 const T: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(120);
 
+/// An app with Settings ▸ Import ▸ Cull before import on: Import is a tab.
 fn app(size: [f32; 2], layout: &str) -> Headless {
+    app_with(size, layout, true)
+}
+
+fn app_with(size: [f32; 2], layout: &str, cull_before_import: bool) -> Headless {
     let services = crate::Services { png: None, ..Default::default() };
     let mut app = LccApp::new(lcc_engine::Session::new(), services);
+    app.ui.settings.import_as_tab = cull_before_import;
     app.ui.view = ViewMode::PhotoGrid;
     match layout {
         "compact" => app.ui.settings.compact_layout = true,
@@ -59,9 +65,8 @@ fn has_widget(h: &mut Headless, name: &str) -> bool {
 }
 
 #[test]
-fn import_is_a_tab_by_default_and_browsing_shows_it() {
+fn import_is_a_tab_with_cull_before_import_on_and_browsing_shows_it() {
     let mut h = app([1400.0, 900.0], "classic");
-    assert!(h.app.ui.settings.import_as_tab, "the default");
     h.settle(SETTLE);
     assert!(has_widget(&mut h, "module:import"), "Import is in the module bar with Library, Develop…");
     exec(&mut h, "dialog.import", json!({}));
@@ -331,7 +336,7 @@ fn the_tab_imports_with_a_preset_stack_in_the_order_shown() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The import review (Import as a tab off) shows the same stack, starts with the one used last,
+/// The import review (Cull before import off) shows the same stack, starts with the one used last,
 /// imports with it in order and keeps what it ran with for the next import.
 #[test]
 fn the_review_imports_with_the_preset_stack_used_last_and_keeps_it() {
@@ -546,16 +551,28 @@ fn the_import_bar_keeps_the_folder_name_whole_and_stays_inside_its_row() {
             .widgets
             .iter()
             .filter(|(w, r)| {
-                (w.starts_with("button:browse")
-                    || w.starts_with("button:importTake-")
+                ((w.starts_with("button:browse") && !w.starts_with("button:browseShow"))
                     || w.starts_with("importCrumb:")
-                    || w.contains("importGo")
                     || w.contains("importDevelop"))
                     && r.width() > 0.0
             })
             .cloned()
             .collect();
-        assert!(items.iter().any(|(w, _)| w.contains("importGo")), "{size:?}: the Import button is on the bar");
+        // (the new look's Import key is in the bar under the photos)
+        let go = widget_rect(&h, "importGo").expect("the Import button");
+        let bottom = widget_rect(&h, "importBottomBar").expect("the bottom bar");
+        assert!(bottom.expand(0.5).contains_rect(go), "{size:?}: the Import button {go:?} is in the bottom bar {bottom:?}");
+        // what the Import key takes is chosen in the same bar, its keys clear of the folder bar above
+        for i in 0..3 {
+            let take = widget_rect(&h, &format!("button:importTake-{i}"));
+            if let Some(take) = take {
+                assert!(bottom.expand(0.5).contains_rect(take), "{size:?}: Take key {i} {take:?} is in the bottom bar {bottom:?}");
+                assert!(take.right() <= go.left() + 0.5, "{size:?}: Take key {i} {take:?} clears the Import button {go:?}");
+            } else {
+                // no room in the bar: the settings card has it
+                assert!(widget_rect(&h, &format!("button:importTakeSettings-{i}")).is_some() || size[0] < 1200.0, "{size:?}: Take is somewhere");
+            }
+        }
         for (w, r) in &items {
             assert!(bar.expand(0.5).contains_rect(*r), "{size:?}: {w} {r:?} stays inside the bar {bar:?}");
             if let Some(label) = label.filter(|_| !w.starts_with("importCrumb:")) {
@@ -588,7 +605,8 @@ fn the_import_bar_keeps_its_controls_and_the_breadcrumb_gives_way() {
         (1800.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
     ];
     for (width, controls) in cases {
-        let mut h = app([width, 800.0], "compact");
+        // (Compact moves these controls to its bottom bar; the bar tested here is the one Classic and Modern draw)
+        let mut h = app([width, 800.0], "classic");
         exec(&mut h, "library.browse", json!({"path": deep.to_string_lossy()}));
         assert!(has_widget(&mut h, "importGo"), "{width}: the bar is up");
         for id in controls {
@@ -652,7 +670,8 @@ fn the_import_bar_only_loses_things_as_the_window_narrows() {
     let mut width = 2400.0;
     // (below 900 the layout changes: the side columns fold away and the bar really does get more room)
     while width >= 900.0 {
-        let mut h = app([width, 800.0], "compact");
+        // (Compact moves these controls to its bottom bar; the bar tested here is the one Classic and Modern draw)
+        let mut h = app([width, 800.0], "classic");
         exec(&mut h, "library.browse", json!({"path": deep.to_string_lossy()}));
         assert!(has_widget(&mut h, "importGo"), "{width}: the bar is up");
         for (i, item) in ITEMS.iter().enumerate() {
@@ -687,7 +706,9 @@ fn the_preset_picker_is_as_wide_as_its_longest_name_within_the_screen() {
         many_presets(&mut h, 20, 3, true, long);
         open_add_preset(&mut h);
         let row = widget_rect(&h, "presetPick:import-preset:user.synthetic.0").expect("the long preset's row");
-        assert!(row.width() >= text_width(&h, long), "{layout}: row {row:?} for a {} pt name", text_width(&h, long));
+        // (the new look's body text is 10.5 pt, Classic's 12 pt measures its names)
+        let name_w = text_width(&h, long) * if layout == "compact" { 10.5 / 12.0 } else { 1.0 };
+        assert!(row.width() >= name_w, "{layout}: row {row:?} for a {name_w} pt name");
         assert!(has_widget(&mut h, "button:importPresetsManage"), "{layout}: Manage Presets… beside the list");
     }
     // a name wider than the screen: the list stops at the screen's edge
@@ -1091,4 +1112,228 @@ fn the_import_columns_in_a_narrow_window_leave_the_photos_their_minimum() {
     let (l, r) = (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
     assert!(r.left() - l.right() >= crate::state::MIN_PHOTO_WIDTH - 1.0, "the photos are {} wide ({l:?} {r:?})", r.left() - l.right());
     assert!(l.width() >= crate::state::LEFT_WIDTH.min - 0.5 && r.width() >= crate::state::RIGHT_WIDTH.min - 0.5, "{l:?} {r:?}");
+}
+
+#[test]
+fn import_opens_the_review_and_shows_no_tab_by_default() {
+    for layout in ["classic", "compact", "modern"] {
+        // a fresh app, with the setting left as it comes
+        let services = crate::Services { png: None, ..Default::default() };
+        let mut fresh = LccApp::new(lcc_engine::Session::new(), services);
+        fresh.ui.view = ViewMode::PhotoGrid;
+        assert!(!fresh.ui.settings.import_as_tab, "Cull before import starts off ({layout})");
+        let mut h = app_with([1400.0, 900.0], layout, fresh.ui.settings.import_as_tab);
+        h.settle(SETTLE);
+        assert!(!has_widget(&mut h, "module:import"), "no Import tab ({layout})");
+        exec(&mut h, "dialog.import", json!({}));
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::Import { .. })), "Import… opens the review ({layout})");
+        assert_eq!(h.app.ui.tab, Tab::Library, "{layout}");
+        assert!(!has_widget(&mut h, "panel:importTab"), "no Browse tab ({layout})");
+    }
+}
+
+#[test]
+fn a_saved_cull_before_import_choice_is_kept_and_a_missing_one_is_off() {
+    use crate::state::AppSettings;
+    let load = |j: Value| -> AppSettings { serde_json::from_value(j).unwrap() };
+    assert!(load(json!({"importAsTab": true})).import_as_tab, "on stays on");
+    assert!(!load(json!({"importAsTab": false})).import_as_tab, "off stays off");
+    assert!(!load(json!({})).import_as_tab, "a file saved before the setting existed takes the new default");
+    assert!(!AppSettings::default().import_as_tab, "a fresh file starts off");
+    let saved = serde_json::to_value(AppSettings { import_as_tab: true, ..Default::default() }).unwrap();
+    assert!(load(saved).import_as_tab, "a saved on survives a round trip");
+}
+
+#[test]
+fn settings_import_starts_with_how_an_import_begins() {
+    let mut h = app_with([1400.0, 1000.0], "classic", false);
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "import".into() });
+    h.settle(SETTLE);
+    for _ in 0..3 {
+        h.step();
+    }
+    // each section by a widget it holds, in the order the page is meant to read
+    let order = [
+        "check:settings.importAsTab",
+        "check:settings.importOnCard",
+        "check:settings.importDropped",
+        "section:autoImport",
+        "check:settings.folderPoll",
+        "combo:settingsRawPreset",
+        "combo:settingsCameraDefaultGlobal",
+        "combo:settingsOtherPreset",
+        "field:settings.copyright",
+        "check:settings.autoWriteXmp",
+    ];
+    let mut last = f32::MIN;
+    for id in order {
+        let r = h.app.widgets.iter().find(|(n, _)| n == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} is on the page"));
+        assert!(r.min.y > last, "{id} comes after the section before it (y {} vs {last})", r.min.y);
+        last = r.min.y;
+    }
+}
+
+/// Narrow Import settings in Compact (318 and 450 px wide): Copy / Move / Add in place read whole (two rows when the
+/// keys do not fit), and no key or label there ends in "…" unless that is its own text (the full text of a cut one is
+/// its hover text, which is not painted until the pointer is over it).
+#[test]
+fn narrow_import_settings_cut_no_key_or_label_in_compact() {
+    let dir = folder("narrow", 2);
+    // (every text these panels draw that ends in … by itself)
+    let own = [
+        "Choose…",
+        "Manage Presets…",
+        "Add a preset…",
+        "Add another preset…",
+        "Custom…",
+        "Import Collection…",
+        "Browse Folder…",
+        "Import Individual Files…",
+        "Save as Smart Collection…",
+    ];
+    for width in [318.0_f32, 450.0] {
+        let services =
+            crate::Services { png: None, pick_folder: Some(Box::new(|| Some("E:/Photos/2026/Weddings".to_string()))), ..Default::default() };
+        let mut app = LccApp::new(lcc_engine::Session::new(), services);
+        app.ui.view = ViewMode::PhotoGrid;
+        app.ui.settings.compact_layout = true;
+        app.ui.settings.import_as_tab = true;
+        let mut h = Headless::new(app, [1920.0, 1080.0], 1.0);
+        exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
+        exec(&mut h, "library.selectAll", json!({}));
+        h.app.ui.import_settings_width = width;
+        let ids: Vec<String> = h.app.session.presets.iter().take(2).map(|p| p.id.clone()).collect();
+        let o = &mut h.app.ui.settings.import_tab.opts;
+        o.copy = true;
+        o.move_files = false;
+        o.destination = "E:/Photos/2026/Weddings/Harbour Wedding/Originals/Day One".into();
+        o.organize = "date".into();
+        o.rename = "HW_{seq:4}".into();
+        o.presets = ids;
+        h.settle(SETTLE);
+        for id in ["button:importHow-0", "button:importHow-1", "button:importHow-2"] {
+            let r = widget_rect(&h, id).unwrap_or_else(|| panic!("{width}: {id} is drawn"));
+            assert!(r.width() >= 40.0, "{width}: {id} {r:?} has room for its name");
+        }
+        let column = widget_rect(&h, "importSettings").or_else(|| widget_rect(&h, "panel:importTab")).expect("the settings column");
+        for id in ["button:importHow-0", "button:importHow-1", "button:importHow-2", "label:importExample", "button:importDest"] {
+            let r = widget_rect(&h, id).unwrap_or_else(|| panic!("{width}: {id} is drawn"));
+            assert!(column.expand(1.0).contains_rect(r), "{width}: {id} {r:?} stays inside {column:?}");
+        }
+        if let Ok(out) = std::env::var("LCC_SNAP_DIR") {
+            let img = h.snapshot(SETTLE);
+            let rgba = lcc_raster::Rgba8::from_fn(img.size[0], img.size[1], |x, y| {
+                img.pixels.get(y * img.size[0] + x).map_or([0, 0, 0, 255], |c| c.to_array())
+            });
+            let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+            let _ = std::fs::write(
+                std::path::Path::new(&out).join(format!("import-narrow-{width}.png")),
+                lcc_engine::export::encode_image(&rgba, &o).unwrap_or_default(),
+            );
+        }
+        let cut: Vec<String> = h
+            .painted_text()
+            .into_iter()
+            .filter(|t| t.ends_with('…') && !own.contains(&t.as_str()) && t != "…" && !t.starts_with("lc-ui-importtab"))
+            .collect();
+        assert!(cut.is_empty(), "{width}: texts cut with … and no hover of their own: {cut:?}");
+        assert!(!h.painted_text().iter().any(|t| t.starts_with('…') && t != "…"), "{width}: no text is cut at its front");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Import settings in Compact with a folder service: Copy and Move draw the whole How card (Into, Folders, Rename
+/// with Tags, Example, Raws as DNG) and the Apply card holds two presets, every row inside the settings column. With
+/// `LCC_SNAP_DIR` set the pictures are written there.
+#[test]
+fn the_how_and_apply_cards_draw_for_copy_and_move_in_compact() {
+    let dir = folder("cards", 2);
+    for (name, mv) in [("copy", false), ("move", true)] {
+        let services =
+            crate::Services { png: None, pick_folder: Some(Box::new(|| Some("E:/Photos/2026/Weddings".to_string()))), ..Default::default() };
+        let mut app = LccApp::new(lcc_engine::Session::new(), services);
+        app.ui.view = ViewMode::PhotoGrid;
+        app.ui.settings.compact_layout = true;
+        app.ui.settings.import_as_tab = true;
+        let mut h = Headless::new(app, [1920.0, 1080.0], 1.0);
+        exec(&mut h, "library.browse", json!({"path": dir.to_string_lossy()}));
+        exec(&mut h, "library.selectAll", json!({}));
+        let ids: Vec<String> = h.app.session.presets.iter().take(2).map(|p| p.id.clone()).collect();
+        let o = &mut h.app.ui.settings.import_tab.opts;
+        o.copy = true;
+        o.move_files = mv;
+        o.destination = "E:/Photos/2026/Weddings".into();
+        o.organize = "date".into();
+        o.rename = "HW_{seq:4}".into();
+        o.presets = ids;
+        h.settle(SETTLE);
+        for id in [
+            "field:importRename",
+            "button:importRenameTags",
+            "combo:importOrganize",
+            "button:importDest",
+            "label:importExample",
+            "button:importPresetsManage",
+        ] {
+            assert!(has_widget(&mut h, id), "{name}: {id} is drawn");
+        }
+        assert_eq!(has_widget(&mut h, "check:importDng"), !mv, "{name}: Raws as DNG is a copy's choice");
+        let column = widget_rect(&h, "importSettings").or_else(|| widget_rect(&h, "panel:importTab")).expect("the settings column");
+        for (w, r) in h
+            .app
+            .widgets
+            .iter()
+            .filter(|(w, _)| w.starts_with("field:import") || w.starts_with("button:importPreset") || w.starts_with("check:import"))
+        {
+            assert!(column.expand(1.0).contains_rect(*r), "{name}: {w} {r:?} stays inside {column:?}");
+        }
+        if let Ok(out) = std::env::var("LCC_SNAP_DIR") {
+            let img = h.snapshot(SETTLE);
+            let rgba = lcc_raster::Rgba8::from_fn(img.size[0], img.size[1], |x, y| {
+                img.pixels.get(y * img.size[0] + x).map_or([0, 0, 0, 255], |c| c.to_array())
+            });
+            let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+            let _ = std::fs::write(
+                std::path::Path::new(&out).join(format!("import-{name}.png")),
+                lcc_engine::export::encode_image(&rgba, &o).unwrap_or_default(),
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Import tab's columns end at the one maximum width when both are saved wider (a window 1000 wide: 320 each).
+#[test]
+fn the_import_columns_have_one_maximum_width() {
+    for (sources, settings) in [(520.0, 520.0), (520.0, 250.0)] {
+        let mut h = app([1000.0, 800.0], "classic");
+        h.settle(SETTLE);
+        exec(&mut h, "dialog.import", json!({}));
+        h.app.ui.import_sources_width = sources;
+        h.app.ui.import_settings_width = settings;
+        h.settle(SETTLE);
+        let (l, r) =
+            (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+        let (want_l, want_r) = (f32::min(sources, 320.0), f32::min(settings, 320.0));
+        assert!((l.width() - want_l).abs() <= 1.0 && (r.width() - want_r).abs() <= 1.0, "{want_l} and {want_r}: {l:?} {r:?}");
+    }
+}
+
+/// Holding Shift while dragging either Import column's inner edge gives both the width.
+#[test]
+fn shift_dragging_an_import_column_sets_both_columns_to_one_width() {
+    let mut h = app([1400.0, 800.0], "classic");
+    h.settle(SETTLE);
+    exec(&mut h, "dialog.import", json!({}));
+    h.app.ui.import_sources_width = 260.0;
+    h.app.ui.import_settings_width = 340.0;
+    h.settle(SETTLE);
+    let r = widget_rect(&h, "panel:importSettings").expect("the settings");
+    let x = r.left() + 1.0;
+    let ok = h.request("ui.drag", json!({"x": x, "y": 400.0, "toX": x - 40.0, "toY": 400.0, "steps": 12, "shift": true}), SETTLE);
+    assert_eq!(ok["ok"], true, "{ok}");
+    h.step();
+    let (l, r) = (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+    assert!((l.width() - r.width()).abs() <= 1.0 && (r.width() - 380.0).abs() <= 3.0, "{l:?} {r:?}");
+    assert_eq!(h.app.ui.import_sources_width, h.app.ui.import_settings_width);
 }

@@ -47,7 +47,7 @@ fn kept_thumbs() -> usize {
 /// Thumbnail render size (pixels, long edge) for a cell of `pts` points at `ppp` pixels to the point: the
 /// smallest of 256, 384 and 512 px that covers the cell's pixels, on a desktop. A phone stretches a thumbnail
 /// up to [`PHONE_STRETCH`] times and never asks below 384 px ([`phone_thumb_px`]).
-fn thumb_px(pts: f32, ppp: f32) -> usize {
+pub(crate) fn thumb_px(pts: f32, ppp: f32) -> usize {
     if cfg!(target_os = "android") { phone_thumb_px(pts, ppp) } else { cell_bucket(pts * ppp) }
 }
 
@@ -699,7 +699,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     };
     let runs_key = (generation, group_key, by);
     // Compact: the culling marks sit in a strip under each picture, which grows every cell
-    let footer = if app.compact() { BADGE_STRIP } else { 0.0 };
+    let footer = if app.compact() { super::grid_look::foot_height(crate::look::style_ctx(ui.ctx()), target) } else { 0.0 };
     let stats = &mut app.caches.grid_stats;
     // (read even for a published collection: the cell shapes the layout uses come with the runs)
     let date_runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
@@ -1175,7 +1175,8 @@ pub fn layout_with_footer(aspects: &[f32], groups: &[(usize, usize)], avail_w: f
     let n = aspects.len();
     let whole = [(0, n)];
     let (groups, headed) = if groups.is_empty() { (&whole[..], false) } else { (groups, true) };
-    let gap = if square { 1.0 } else { 6.0 };
+    // square cells with a foot (the new look) stand 4 apart, so the greys of neighbours read as separate cells
+    let gap = if square { if footer > 0.0 { 4.0 } else { 1.0 } } else { 6.0 };
     let mut out = GridLayout { cells: vec![Rect::NOTHING; n], headers: Vec::with_capacity(groups.len()), rows: Vec::new(), height: 0.0 };
     let mut y = 4.0f32;
     for &(start, count) in groups {
@@ -1427,6 +1428,11 @@ pub const SCROLL_BAR_W: f32 = 7.5;
 /// A scroll bar that can be seen and grabbed: solid, [`SCROLL_BAR_W`] wide, its handle drawn in the
 /// theme's text colour (egui's default floats thin over the photos and fades out).
 pub(crate) fn visible_scroll_bar(ui: &mut egui::Ui) {
+    if crate::look::dense(ui).is_some() {
+        // the new look: every scroll bar is the filmstrip's
+        crate::look::scroll_bars(ui);
+        return;
+    }
     let s = &mut ui.style_mut().spacing.scroll;
     *s = egui::style::ScrollStyle::solid();
     s.bar_width = SCROLL_BAR_W;
@@ -1572,11 +1578,10 @@ pub(crate) fn paint_loading_cue(p: &egui::Painter, t: &Tokens, tile: Rect, rect:
 }
 
 fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool, onscreen: bool, ppp: f32, index: usize) {
-    let t = Tokens::get(ui.ctx());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let resp = ui.interact(r, egui::Id::new(("cell", id.0)), Sense::click_and_drag());
     if resp.hovered() {
-        // the secondary window's Live loupe follows the pointer
+        // the Secondary Display's Live loupe follows the pointer
         app.ui.hovered_photo = Some(id.0);
     }
     register(ui.ctx(), format!("thumb:{}", id.0), r);
@@ -1597,28 +1602,134 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
     }
     spoken.push_str(&crate::video_ui::spoken_suffix(&photo));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &spoken));
-    let p = ui.painter();
-    // Compact: ratings, flags and labels in a strip under the picture (they cover nothing), the
-    // cell's level telling unselected, picked, rejected, selected and active apart
     let under = app.compact();
-    let strip = if under { BADGE_STRIP.min(r.height() * 0.4) } else { 0.0 };
-    let pic = Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - strip));
-    let bar = Rect::from_min_max(pos2(r.left(), pic.bottom()), r.max);
-    if under {
-        let base = if square { t.cell } else { t.canvas };
-        let fill = crate::theme::label_background(cell_fill(&t, state, photo.flag, resp.hovered(), base), photo.label, selected);
-        p.rect_filled(if square { r } else { bar }, 0.0, fill);
-        // the flag's glow behind the picture: it shows around and under it, never over it
-        flag_glow(p, &t, r, photo.flag);
-    }
-    let img_rect = if square {
-        if !under {
-            let base = if selected { t.cell_selected } else { t.cell };
-            p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
-        }
-        super::cells::image_rect(app, pic)
+    let img_rect = if under {
+        super::grid_look::cell_look(app, ui, &photo, &resp, CellGeo { r, square, onscreen, ppp, index }, state)
     } else {
-        pic
+        cell_classic(app, ui, &photo, &resp, CellGeo { r, square, onscreen, ppp, index }, state)
+    };
+    // interaction
+    // painting: a click or a drag sprays the painter's value instead of selecting
+    if crate::libtools::paint_cell(app, ui, &resp, id) {
+        return;
+    }
+    if resp.clicked() {
+        let m = ui.input(|i| i.modifiers);
+        // on the picture: this photo becomes the active one and a selection stays; on the frame: this photo alone
+        let on_picture = resp.interact_pointer_pos().is_none_or(|at| img_rect.contains(at));
+        let _ = app.run("library.select", json!({"ids": [id.0], "mode": click_mode(m, on_picture)}));
+    }
+    if resp.double_clicked() {
+        open_photo(app, id);
+    }
+    // drag the selection (this photo joins it, or replaces it when it wasn't selected)
+    if resp.drag_started() {
+        if !app.session.selection.contains(id) {
+            let _ = app.run("library.select", json!({"ids": [id.0]}));
+        }
+        app.ui.dragging_photos = Some(app.session.selection.ids.iter().map(|p| p.0).collect());
+    } else if let Some(dragged) = app.ui.dragging_photos.clone() {
+        reorder_drop(app, ui, id, r, &dragged);
+    }
+    crate::widgets::context_menu(&resp, |ui| context_menu(app, ui, id));
+}
+
+/// The Import tab: what each frame was shot at, in a strip over the photo's top edge (the cull of a
+/// card reads shutter, aperture, ISO and focal length at a glance).
+pub(crate) fn import_strip(app: &LccApp, ui: &egui::Ui, photo: &lcc_catalog::Photo, img_rect: Rect, square: bool) {
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter();
+    let id = photo.id;
+    if crate::import_tab::showing(app)
+        && !(square && app.ui.show_filenames && app.ui.grid_info == "exposure")
+        && let Some(line) = exposure_line(&photo.meta)
+    {
+        let strip = Rect::from_min_max(img_rect.left_top(), pos2(img_rect.right(), (img_rect.top() + 17.0).min(img_rect.bottom())));
+        if strip.width() >= 60.0 {
+            p.rect_filled(strip, 0.0, Color32::from_black_alpha(140));
+            let g = crate::widgets::one_line(p, &line, t.font(10.5), Color32::from_gray(225), strip.width() - 10.0);
+            p.galley(pos2(strip.left() + 5.0, strip.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
+            register(ui.ctx(), format!("cellInfo:{}", id.0), strip);
+        }
+    }
+}
+
+/// What sits on a cell's picture, drawn the same in every layout.
+#[derive(Clone, Copy)]
+pub(crate) struct Overlays {
+    /// Draw the virtual copy's tag on the picture (the new look puts it in the cell's header).
+    pub copy_tag: bool,
+    /// Points from the picture's bottom edge to the "Preview" pill's bottom.
+    pub lift: f32,
+}
+
+/// The virtual-copy tag and the "Preview" pill on a cell's picture.
+pub(crate) fn photo_overlays(ui: &egui::Ui, photo: &lcc_catalog::Photo, img_rect: Rect, square: bool, o: Overlays) {
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter();
+    let id = photo.id;
+    if let Some(name) = photo.virtual_copy_name().filter(|_| o.copy_tag) {
+        // virtual copy: a folded-corner tag at the top right
+        let g = p.layout_no_wrap(name.to_string(), t.semibold(10.5), Color32::WHITE);
+        let tr = if square { img_rect.right_top() + vec2(-6.0, 6.0) } else { img_rect.right_top() + vec2(-5.0, 5.0) };
+        let br = Rect::from_min_max(pos2(tr.x - g.size().x - 26.0, tr.y), pos2(tr.x, tr.y + 20.0));
+        p.rect_filled(br, 10.0, Color32::from_black_alpha(165));
+        let c = pos2(br.left() + 13.0, br.center().y);
+        let s = 5.0;
+        p.add(egui::Shape::convex_polygon(
+            vec![c + vec2(-s, -s), c + vec2(s * 0.3, -s), c + vec2(s, -s * 0.3), c + vec2(s, s), c + vec2(-s, s)],
+            Color32::TRANSPARENT,
+            Stroke::new(1.2, Color32::WHITE),
+        ));
+        p.line_segment([c + vec2(s * 0.3, -s), c + vec2(s * 0.3, -s * 0.3)], Stroke::new(1.2, Color32::WHITE));
+        p.line_segment([c + vec2(s * 0.3, -s * 0.3), c + vec2(s, -s * 0.3)], Stroke::new(1.2, Color32::WHITE));
+        p.galley(pos2(br.left() + 22.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    }
+    if let Some(why) = &photo.preview_only {
+        // a raw shown from its embedded JPEG: a small amber "Preview" pill at the image's bottom
+        // left, above the badge bar (always shown: it changes what editing does)
+        let g = p.layout_no_wrap(crate::i18n::tr("Preview").into(), t.semibold(9.5), Color32::WHITE);
+        let at = pos2(img_rect.left() + 6.0, img_rect.bottom() - o.lift - 16.0);
+        let br = Rect::from_min_size(at, vec2(g.size().x + 24.0, 16.0));
+        p.rect_filled(br, 8.0, Color32::from_black_alpha(170));
+        paint(p, Rect::from_center_size(pos2(br.left() + 9.0, br.center().y), vec2(12.0, 12.0)), Icon::Info, t.caution);
+        p.galley(pos2(br.left() + 17.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        register(ui.ctx(), format!("badge:previewOnly:{}", id.0), br);
+        ui.interact(br, egui::Id::new(("preview-only-badge", id.0)), Sense::hover())
+            .on_hover_text(crate::i18n::tr_format!("Preview only: {}", crate::widgets::preview_only_explanation(why)));
+    }
+}
+
+/// Where a cell is and how it is drawn.
+#[derive(Clone, Copy)]
+pub(crate) struct CellGeo {
+    pub r: Rect,
+    pub square: bool,
+    pub onscreen: bool,
+    pub ppp: f32,
+    pub index: usize,
+}
+
+/// Classic's cell: marks over the picture's bottom edge. Returns the picture's rectangle.
+fn cell_classic(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    photo: &lcc_catalog::Photo,
+    resp: &egui::Response,
+    geo: CellGeo,
+    state: lcc_engine::SelectionState,
+) -> Rect {
+    let CellGeo { r, square, onscreen, ppp, index } = geo;
+    let id = photo.id;
+    let t = Tokens::get(ui.ctx());
+    let selected = state != lcc_engine::SelectionState::NotSelected;
+    let p = ui.painter();
+    let img_rect = if square {
+        let base = if selected { t.cell_selected } else { t.cell };
+        p.rect_filled(r, 0.0, crate::theme::label_background(base, photo.label, selected));
+        super::cells::image_rect(app, r)
+    } else {
+        r
     };
     // thumbnail
     let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
@@ -1644,10 +1755,10 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
             paint_loading_cue(p, &t, img_rect, ph, "badge:loading:", id.0);
         }
     }
-    crate::video_ui::grid_badge(ui, img_rect, &photo);
+    crate::video_ui::grid_badge(ui, img_rect, photo);
     // labels and badges
     if square && app.ui.lib.cell_style == crate::libtools::CellStyle::Expanded {
-        super::cells::expanded_header(app, ui, &photo, r, index);
+        super::cells::expanded_header(app, ui, photo, r, index);
     } else if square && app.ui.show_filenames {
         let m = &photo.meta;
         let name = match app.ui.grid_info.as_str() {
@@ -1662,20 +1773,7 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
         p.rect_filled(br, 2.0, Color32::from_gray(26));
         p.galley(br.min + vec2(4.0, 1.5), g, t.text_label);
     }
-    // the Import tab: what each frame was shot at, in a strip over the photo's top edge (the
-    // cull of a card reads shutter, aperture, ISO and focal length at a glance)
-    if crate::import_tab::showing(app)
-        && !(square && app.ui.show_filenames && app.ui.grid_info == "exposure")
-        && let Some(line) = exposure_line(&photo.meta)
-    {
-        let strip = Rect::from_min_max(img_rect.left_top(), pos2(img_rect.right(), (img_rect.top() + 17.0).min(img_rect.bottom())));
-        if strip.width() >= 60.0 {
-            p.rect_filled(strip, 0.0, Color32::from_black_alpha(140));
-            let g = crate::widgets::one_line(p, &line, t.font(10.5), Color32::from_gray(225), strip.width() - 10.0);
-            p.galley(pos2(strip.left() + 5.0, strip.center().y - g.size().y / 2.0), g, Color32::from_gray(225));
-            register(ui.ctx(), format!("cellInfo:{}", id.0), strip);
-        }
-    }
+    import_strip(app, ui, photo, img_rect, square);
     let expanded = square && app.ui.lib.cell_style == crate::libtools::CellStyle::Expanded;
     let show_badges = expanded
         || match app.ui.settings.grid_badges {
@@ -1683,20 +1781,13 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
             crate::state::GridBadges::Always => true,
             crate::state::GridBadges::Never => false,
         };
-    if under {
-        let marks = bar.shrink2(vec2(if square { 8.0 } else { 3.0 }, 1.0));
-        register(ui.ctx(), format!("cellmarks:{}", id.0), marks);
-        if show_badges || photo.label.is_some() {
-            paint_badges(p, &t, marks, &photo, false, app.session.catalog.is_vignetting_reference(photo.id), false);
-        }
-    }
     let badge_bar = Rect::from_min_max(pos2(img_rect.left(), img_rect.bottom() - 24.0), img_rect.right_bottom());
-    if !under && !square && photo.label.is_some() {
+    if !square && photo.label.is_some() {
         // Justified photos fill the whole cell, so the label shows as a translucent tinted footer
         // over the photo's bottom edge (opaque, it would hide 24 px of every labelled photo).
         p.rect_filled(badge_bar, 0.0, crate::theme::label_background(t.cell, photo.label, selected).gamma_multiply(0.7));
     }
-    if show_badges && !under {
+    if show_badges {
         let bar = badge_bar;
         if (resp.hovered() || selected) && (square || photo.label.is_none()) {
             p.rect_filled(bar, 0.0, Color32::from_black_alpha(120));
@@ -1721,36 +1812,7 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
             p.circle(pos2(right - 12.0, bar.center().y), 5.0, label_color(l), Stroke::new(1.0, Color32::from_black_alpha(120)));
         }
     }
-    if let Some(name) = photo.virtual_copy_name() {
-        // virtual copy: a folded-corner tag at the top right
-        let g = p.layout_no_wrap(name.to_string(), t.semibold(10.5), Color32::WHITE);
-        let tr = if square { img_rect.right_top() + vec2(-6.0, 6.0) } else { img_rect.right_top() + vec2(-5.0, 5.0) };
-        let br = Rect::from_min_max(pos2(tr.x - g.size().x - 26.0, tr.y), pos2(tr.x, tr.y + 20.0));
-        p.rect_filled(br, 10.0, Color32::from_black_alpha(165));
-        let c = pos2(br.left() + 13.0, br.center().y);
-        let s = 5.0;
-        p.add(egui::Shape::convex_polygon(
-            vec![c + vec2(-s, -s), c + vec2(s * 0.3, -s), c + vec2(s, -s * 0.3), c + vec2(s, s), c + vec2(-s, s)],
-            Color32::TRANSPARENT,
-            Stroke::new(1.2, Color32::WHITE),
-        ));
-        p.line_segment([c + vec2(s * 0.3, -s), c + vec2(s * 0.3, -s * 0.3)], Stroke::new(1.2, Color32::WHITE));
-        p.line_segment([c + vec2(s * 0.3, -s * 0.3), c + vec2(s, -s * 0.3)], Stroke::new(1.2, Color32::WHITE));
-        p.galley(pos2(br.left() + 22.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
-    }
-    if let Some(why) = &photo.preview_only {
-        // a raw shown from its embedded JPEG: a small amber "Preview" pill at the image's bottom
-        // left, above the badge bar (always shown: it changes what editing does)
-        let g = p.layout_no_wrap(crate::i18n::tr("Preview").into(), t.semibold(9.5), Color32::WHITE);
-        let at = pos2(img_rect.left() + 6.0, img_rect.bottom() - 30.0 - 16.0);
-        let br = Rect::from_min_size(at, vec2(g.size().x + 24.0, 16.0));
-        p.rect_filled(br, 8.0, Color32::from_black_alpha(170));
-        paint(p, Rect::from_center_size(pos2(br.left() + 9.0, br.center().y), vec2(12.0, 12.0)), Icon::Info, t.caution);
-        p.galley(pos2(br.left() + 17.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
-        register(ui.ctx(), format!("badge:previewOnly:{}", id.0), br);
-        ui.interact(br, egui::Id::new(("preview-only-badge", id.0)), Sense::hover())
-            .on_hover_text(crate::i18n::tr_format!("Preview only: {}", crate::widgets::preview_only_explanation(why)));
-    }
+    photo_overlays(ui, photo, img_rect, square, Overlays { copy_tag: true, lift: 30.0 });
     // the device-sync pill: bottom right, above the badge bar, with the other badges
     #[cfg(not(target_arch = "wasm32"))]
     if show_badges && let Some(pill) = app.session.sync_pill(id) {
@@ -1760,33 +1822,10 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
             super::sync_pill::paint(ui, at, &pill, &format!("badge:sync:{}", id.0));
         }
     }
-    if photo.flag == Flag::Reject && !under {
+    if photo.flag == Flag::Reject {
         p.rect_filled(img_rect, 0.0, Color32::from_black_alpha(110));
     }
-    // interaction
-    // painting: a click or a drag sprays the painter's value instead of selecting
-    if crate::libtools::paint_cell(app, ui, &resp, id) {
-        return;
-    }
-    if resp.clicked() {
-        let m = ui.input(|i| i.modifiers);
-        // on the picture: this photo becomes the active one and a selection stays; on the frame: this photo alone
-        let on_picture = resp.interact_pointer_pos().is_none_or(|at| img_rect.contains(at));
-        let _ = app.run("library.select", json!({"ids": [id.0], "mode": click_mode(m, on_picture)}));
-    }
-    if resp.double_clicked() {
-        open_photo(app, id);
-    }
-    // drag the selection (this photo joins it, or replaces it when it wasn't selected)
-    if resp.drag_started() {
-        if !app.session.selection.contains(id) {
-            let _ = app.run("library.select", json!({"ids": [id.0]}));
-        }
-        app.ui.dragging_photos = Some(app.session.selection.ids.iter().map(|p| p.0).collect());
-    } else if let Some(dragged) = app.ui.dragging_photos.clone() {
-        reorder_drop(app, ui, id, r, &dragged);
-    }
-    crate::widgets::context_menu(&resp, |ui| context_menu(app, ui, id));
+    img_rect
 }
 
 /// Height (points) of the strip under each thumbnail that holds its rating, flag and label in the
@@ -2245,6 +2284,28 @@ pub fn stack_badge(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, sid: lcc_ca
     let n = st.photos.len();
     let collapsed = st.collapsed;
     let text = if collapsed { n.to_string() } else { format!("{}/{n}", pos + 1) };
+    // the new look: a badge in the cell's header, left of the type
+    if app.compact()
+        && let Some((right, y)) = super::grid_look::head_left(ui.ctx(), id.0)
+    {
+        let d = crate::look::Draw::of(ui);
+        let step = d.s.grid.step;
+        let w = d.badge_w(&text) + d.s.grid.mark + step;
+        let hit = Rect::from_min_size(pos2(right - step - w, y - d.s.grid.badge_h / 2.0), vec2(w, d.s.grid.badge_h));
+        let resp = ui.interact(hit, egui::Id::new(("stack-badge", id.0)), Sense::click()).on_hover_text(if collapsed {
+            "Stack: click to expand (S)"
+        } else {
+            "Stack: click to collapse (S)"
+        });
+        crate::widgets::announce(&resp, crate::i18n::tr(if collapsed { "Expand Stack" } else { "Collapse Stack" }));
+        register(ui.ctx(), format!("stack:{}", id.0), hit);
+        super::grid_look::stack_chip(&d, hit.right(), y, &text, pos == 0 && !collapsed, resp.hovered());
+        // a double-click (Lightroom's way) toggles once: its second click would undo the first
+        if resp.clicked() && !resp.double_clicked() {
+            toggle_stack(app, ui.ctx(), id);
+        }
+        return;
+    }
     let p = ui.painter();
     let g = p.layout_no_wrap(text, t.semibold(11.0), Color32::WHITE);
     let origin = if square { r.min + vec2(10.0, 26.0) } else { r.min + vec2(5.0, 5.0) };
@@ -2357,6 +2418,22 @@ fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) 
     }
 }
 
+/// One row of the photo menu: its name, and the key the keymap gives `cmd` in a column of its own.
+fn row(app: &LccApp, ui: &mut egui::Ui, label: &str, cmd: &str, enabled: bool) -> egui::Response {
+    let mut b = egui::Button::new(crate::i18n::tr(label));
+    if let Some(sc) = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, cmd) {
+        b = b.shortcut_text(crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac));
+    }
+    ui.add_enabled(enabled, b)
+}
+
+/// [`row`] as widget `contextMenu:<name>` (control channel).
+fn item_key(app: &LccApp, ui: &mut egui::Ui, name: &str, label: &str, cmd: &str, enabled: bool) -> egui::Response {
+    let r = row(app, ui, label, cmd, enabled);
+    register(ui.ctx(), format!("contextMenu:{name}"), r.rect);
+    r
+}
+
 /// Menu item as widget `contextMenu:<name>` (control channel).
 fn item(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, enabled: bool) -> egui::Response {
     let r = ui.add_enabled(enabled, egui::Button::new(label));
@@ -2374,9 +2451,10 @@ fn submenu(ui: &mut egui::Ui, name: &str, label: impl Into<egui::WidgetText>, ad
 /// Command items pass the clicked photo as `ids`/`id` when unselected; dialog items reading the selection select it
 /// first ([`MenuTargets::select_for_dialog`]); Open in Detail opens it.
 pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    crate::menubar::menu_look(ui);
     let t = MenuTargets::of(&app.session, id);
     // Open in Detail: as a double-click, the photo becomes active (a selection holding it stays)
-    if item(ui, "openInDetail", crate::i18n::tr("Open in Detail"), true).clicked() {
+    if item_key(app, ui, "openInDetail", "Open in Detail", "view.detail", true).clicked() {
         if t.explicit {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
         } else if app.session.active() != Some(id) {
@@ -2404,7 +2482,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 ("editInExternal", "photo.editInExternal", "Edit in Other Editor"),
                 ("editInDefault", "photo.editInDefault", "Edit in Default Editor"),
             ] {
-                if item(ui, name, crate::i18n::tr(label), true).clicked() {
+                if item_key(app, ui, name, label, cmd, true).clicked() {
                     t.select_for_dialog(app);
                     let _ = app.run(cmd, json!({}));
                 }
@@ -2507,7 +2585,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 if item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), true).clicked() {
                     let _ = app.run("album.removePhotos", t.ids(json!({"id": aid.0})));
                 }
-                if ui.button(crate::i18n::tr("Set as Collection Cover")).clicked() {
+                if row(app, ui, "Set as Collection Cover", "album.setCover", true).clicked() {
                     let _ = app.run("album.setCover", json!({"id": aid.0, "photo": id.0}));
                 }
             }
@@ -2554,7 +2632,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         ui.separator();
-        if ui.button(crate::i18n::tr("Auto-Stack by Capture Time…")).clicked() {
+        if row(app, ui, "Auto-Stack by Capture Time…", "dialog.autoStack", true).clicked() {
             t.select_for_dialog(app);
             let _ = app.run("dialog.autoStack", json!({}));
         }
@@ -2654,7 +2732,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         // the original moved or its drive is gone: point the photo at the file again
         // (a cached answer, checked off the UI thread)
         let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
-        if missing && ui.button(crate::i18n::tr("Locate Missing File…")).clicked() {
+        if missing && row(app, ui, "Locate Missing File…", "photo.locate", true).clicked() {
             t.select_for_dialog(app);
             let _ = app.run("photo.locate", json!({}));
         }
@@ -2668,7 +2746,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("app.showInFolders", json!({"id": id.0}));
         }
     });
-    if ui.button(crate::i18n::tr("Find Similar Photos")).clicked() {
+    if row(app, ui, "Find Similar Photos", "library.findSimilar", true).clicked() {
         match app.run("library.findSimilar", json!({"id": id.0})) {
             Ok(r) => crate::cull_scan::similar_summary(app, ui.ctx(), &r),
             Err(e) => app.toast_error(ui.ctx(), e),
@@ -3095,8 +3173,15 @@ mod tests {
             let plain = layout(&aspects, &[], 600.0, 150.0, square);
             let under = layout_with_footer(&aspects, &[], 600.0, 150.0, square, BADGE_STRIP);
             for (a, b) in plain.cells.iter().zip(&under.cells) {
-                assert!((b.width() - a.width()).abs() < 1e-3);
-                assert!((b.height() - a.height() - BADGE_STRIP).abs() < 1e-3);
+                // (square cells with a foot stand 4 apart instead of 1, so their columns are a touch narrower)
+                assert!(square || (b.width() - a.width()).abs() < 1e-3);
+                assert!(!square || (b.width() - a.width()).abs() < 3.0);
+                if square {
+                    // the picture stays square and the foot is added under it
+                    assert!((b.height() - b.width() - BADGE_STRIP).abs() < 1e-3);
+                } else {
+                    assert!((b.height() - a.height() - BADGE_STRIP).abs() < 1e-3);
+                }
             }
             for w in under.rows.windows(2) {
                 assert!(w[1].top >= w[0].bottom, "rows don't overlap");
@@ -3124,11 +3209,9 @@ mod tests {
         }
     }
 
-    /// A cell too small for a glow gets none; any other gets one inside it.
-    /// A rejected photo's mark sat red on its red-glowing strip and hardly showed: it is a lighter
-    /// red with a dark outline now, at least 3:1 against the strip, with the outline darker still.
+    /// A rejected photo's foot is black and its flag mark white, at least 3:1 against the foot.
     #[test]
-    fn a_rejected_photos_mark_reads_on_its_red_strip() {
+    fn a_rejected_photos_mark_reads_on_its_black_foot() {
         use serde_json::json;
         let t = std::time::Duration::from_secs(20);
         let app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
@@ -3168,23 +3251,21 @@ mod tests {
             };
             0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
         };
-        let hgt = marks.height().clamp(10.0, 40.0);
-        let flag = (hgt * 0.8).round().max(10.0);
-        let (x0, y) = (marks.left() + 2.0, marks.center().y);
-        let bg = lum(px(x0 + flag + 2.5, y));
-        let (mut bright, mut dark) = (0.0f32, 1.0f32);
-        for yy in (y - flag / 2.0).round() as i32..(y + flag / 2.0).round() as i32 {
-            for xx in (x0 - 1.0).round() as i32..(x0 + flag + 1.0).round() as i32 {
-                let l = lum(px(xx as f32, yy as f32));
-                bright = bright.max(l);
-                dark = dark.min(l);
+        // the new look: a reject stands on a black foot, its mark white (flag style A)
+        let (x0, y) = (marks.left(), marks.center().y);
+        let foot = lum(px(x0 - 3.0, y));
+        let mut bright = 0.0f32;
+        for yy in (y - 6.0).round() as i32..(y + 6.0).round() as i32 {
+            for xx in x0.round() as i32..(x0 + 12.0).round() as i32 {
+                bright = bright.max(lum(px(xx as f32, yy as f32)));
             }
         }
-        let contrast = (bright + 0.05) / (bg + 0.05);
-        assert!(contrast >= 3.0, "the reject mark stands out from its strip ({contrast:.2}:1)");
-        assert!(dark < bg * 0.6, "a dark outline round it ({dark:.3} vs strip {bg:.3})");
+        let contrast = (bright + 0.05) / (foot + 0.05);
+        assert!(foot < 0.02, "the foot of a rejected photo is black ({foot:.3})");
+        assert!(contrast >= 3.0, "the reject mark stands out from its foot ({contrast:.2}:1)");
     }
 
+    /// A cell too small for a glow gets none; any other gets one inside it.
     #[test]
     fn the_flag_glow_stays_inside_its_cell() {
         let cell = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 90.0));

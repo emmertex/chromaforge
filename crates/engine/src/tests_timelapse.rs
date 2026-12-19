@@ -182,3 +182,62 @@ fn hostile_params_are_errors() {
     assert!(!Path::new(&out).exists() && !Path::new(&format!("{out}.partial")).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A movie is counted for its frames and one render: refused one byte under, run at the figure, and counted while it runs.
+#[test]
+fn a_timelapse_is_held_to_the_memory_budget() {
+    let dir = scratch("memory");
+    let mut s = Session::new().with_fs();
+    let ids = six(&mut s, &dir);
+    let out = dir.join("tl.mp4");
+    // (a size no other test uses, so that a claim of this figure is this test's own)
+    let params = json!({"path": out, "ids": ids_json(&ids), "size": "38x34"});
+    // (fit: the render box is the frame)
+    let need = crate::timelapse::movie_need(38 * 34, 38 * 34, 38, 64 * 48);
+    s.job_memory_override = Some(need - 1);
+    match s.execute("export.timelapse", &params) {
+        Err(crate::EngineError::ResourceLimit { refusal, msg }) => {
+            assert_eq!((refusal.needed, refusal.granted), (need, need - 1));
+            assert!(msg.contains("this timelapse") && msg.contains("smaller frame size"), "{msg}");
+        }
+        other => panic!("not a resource limit: {other:?}"),
+    }
+    assert!(!out.exists(), "nothing is written");
+    s.job_memory_override = Some(need);
+    let p = crate::timelapse::prepare(&mut s, &params).unwrap();
+    let mut counted = false;
+    p.run(&AtomicBool::new(false), &mut |_, _| {
+        counted |= crate::job_memory::MemoryLedger::global().claims().iter().any(|c| c.owner == "timelapse" && c.bytes == need);
+    })
+    .unwrap();
+    assert!(counted, "the movie is counted for {need} bytes while it runs");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bigger_frame_or_render_box_needs_more() {
+    use crate::timelapse::movie_need;
+    let base = movie_need(1920 * 1080, 1920 * 1080, 1920, 0);
+    assert!(movie_need(3840 * 2160, 1920 * 1080, 1920, 0) > base, "a bigger frame");
+    assert!(movie_need(1920 * 1080, 4000 * 2250, 4000, 0) > base, "a bigger render box (fill, from a wide photo)");
+    assert!(movie_need(1920 * 1080, 1920 * 1080, 1920, 45_000_000) > base + 45_000_000 * 10, "the decode of a large source");
+    assert_eq!(movie_need(0, 0, 0, 0), 0, "nothing to hold");
+    assert_eq!(movie_need(u64::MAX, u64::MAX, u64::MAX, u64::MAX), u64::MAX, "saturates");
+}
+
+/// A bad request is still `badParams`, as it was before the memory check was added to `prepare`.
+#[test]
+fn a_bad_timelapse_request_is_still_bad_params() {
+    let dir = scratch("badparams");
+    let mut s = Session::new().with_fs();
+    let ids = six(&mut s, &dir);
+    for params in [
+        json!({"ids": ids_json(&ids), "size": "32x32"}),
+        json!({"path": dir.join("a.mp4"), "ids": ids_json(&ids), "size": "7x7"}),
+        json!({"path": dir.join("a.mp4"), "ids": [], "size": "32x32"}),
+    ] {
+        let e = s.execute("export.timelapse", &params).unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::BadParams, "{params}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

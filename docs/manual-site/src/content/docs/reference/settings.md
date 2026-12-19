@@ -8,6 +8,7 @@ sidebar:
 - **Edit ▸ Settings…** (`Cmd/Ctrl+,`). Changes apply at once; there is no OK or Cancel.
 - **Esc** with the cursor in a text box (the search field or a setting's box) leaves the box, and in most of them also takes back what you typed since you entered it; Settings stays open. Esc again closes Settings. With a list open, Esc closes the list first. In the Modern layout, Back does the same.
 - The **?** beside a group or a setting opens this manual at the part about it.
+- In the **Compact** layout each page is a set of cards, one group of settings to a card, in two columns when the window is wide and one when it is narrow. The Presets Manager and the Profile Manager show their groups on the left and the items of the chosen group on the right.
 - **App settings** (layout, theme, GPU, shortcuts…) are this computer's. **Catalog settings** (import defaults, XMP
   sidecars, thumbnail cache) travel with the catalog. Slideshow settings are in the
   [Slideshow module](../../output/slideshow/).
@@ -20,7 +21,7 @@ sidebar:
 ## General
 
 ### Layout and settings categories
-- **Layout**: **Classic** (the Lightroom Classic layout), **Compact** (the same, drawn denser) or **Modern** (Library
+- **Layout** (the first row of **Interface**): **Classic** (the Lightroom Classic layout), **Compact** (the same, drawn denser) or **Modern** (Library
   and Develop on screen, the rest in the ☰ menu). See [Layouts](../../start/layouts/).
 - **Settings Categories** (Classic and Compact): the Settings window lists its pages down its **Left** side (Classic's
   default) or in a row along the **Top** (Compact's default). Each layout keeps its own choice; Modern always lists them
@@ -43,6 +44,7 @@ sidebar:
 - **Auto Advance**: move to the next photo after rating or flagging.
 - Confirm before moving photos to **Recently Deleted**, and before moving them to another folder on disk.
 - **Close a dialog by clicking outside it**.
+- **Closing the window quits the app** (macOS only; off by default). Off: **⌘W** and the window's close button open Open Catalog and leave the app running. On: they quit the app, after the usual questions about unsaved changes and running tasks, as closing the window does on Windows and Linux. **⌘Q** quits either way.
 
 ### External editing
 Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, in one list.

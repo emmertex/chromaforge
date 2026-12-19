@@ -33,6 +33,7 @@ mod control_server;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod dialog_filter;
+mod displays;
 mod editors;
 mod hdr_display;
 mod hdr_probe;
@@ -224,6 +225,7 @@ impl eframe::App for App {
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
         // and with the catalog (every quit comes here: menu, system, closed window)
         lcc_ui_egui::window_config::flush(&mut self.0);
+        lcc_ui_egui::panel_widths::flush(&mut self.0);
         if let Err(e) = self.1.save(&self.0) {
             log::error!("{e}");
         }
@@ -416,30 +418,16 @@ fn config_dir() -> Option<std::path::PathBuf> {
     lcc_engine::config::config_dir()
 }
 
-/// The window at the size it was last used at, zoomed if it was (`window`), or at the usual size
-/// when nothing is remembered, where it was left if that is known (issue #153). A zoomed window is
-/// given the size and place it goes back to.
-///
-/// Windows: a window built maximized could open covering half the screen while
-/// the system took it for maximized, so there (`maximize_later`) it is built at its size and
-/// maximized once it shows ([`lcc_ui_egui::window_place::StartPlace`]).
-fn as_remembered(
-    builder: egui::ViewportBuilder,
-    window: Option<lcc_ui_egui::window_place::WindowPlace>,
-    maximize_later: bool,
-) -> egui::ViewportBuilder {
+/// The window at the frame it was last used at (`window`), or at the usual size when nothing is remembered, where it
+/// was left if that is known (issue #153). Never built maximized: a window that was zoomed was remembered as the
+/// frame it filled.
+fn as_remembered(builder: egui::ViewportBuilder, window: Option<lcc_ui_egui::window_place::WindowPlace>) -> egui::ViewportBuilder {
     let builder = builder.with_inner_size(window.map_or(lcc_ui_egui::window_place::DEFAULT_SIZE, |w| w.size));
-    let builder = match window.and_then(|w| w.position) {
+    match window.and_then(|w| w.position) {
         Some(at) => builder.with_position(at),
         None => builder,
-    };
-    // (only ever asked to zoom: asked not to, macOS un-zooms a window whose size fills the screen
-    // to a size of its own choosing)
-    if window.is_some_and(|w| w.zoomed) && !maximize_later { builder.with_maximized(true) } else { builder }
+    }
 }
-
-/// Windows maximizes a remembered maximized window once it shows (see [`as_remembered`]).
-const MAXIMIZE_LATER: bool = cfg!(target_os = "windows");
 
 /// `<config>/ui.json`, the saved UI state and app settings — `None` when nothing is read or
 /// written: `<PREFIX>_NO_PREFS` (tests, scripts) or no home folder.
@@ -611,6 +599,8 @@ struct PrefsWriter {
     /// Until when (watch clock) the window is not looked at: just sent to another catalog's place; a pre-move frame
     /// must not be saved with that catalog.
     hold_until: Option<f64>,
+    /// When the last frame was drawn (the wall clock, which runs through sleep), to tell a wake.
+    last_frame: Option<std::time::SystemTime>,
     /// Another catalog's frame the window is still to be sent to: it is (or is leaving) full screen, where a sent frame
     /// is lost and leaving restores the earlier one.
     move_to: Option<lcc_ui_egui::window_place::WindowPlace>,
@@ -618,6 +608,12 @@ struct PrefsWriter {
     /// front (any sooner, macOS takes the screen's frame as the one to return to, and leaving keeps covering it).
     full_screen_at_start: bool,
 }
+
+/// A gap this long between two frames of an app that looks at its displays every few seconds means it slept.
+const WAKE_GAP_SECONDS: u64 = 8;
+
+/// How often an idle app looks at the connected displays.
+const DISPLAY_LOOK_SECONDS: u64 = 2;
 
 /// Time the window shows at its frame before going full screen at launch.
 const FULL_SCREEN_AFTER_SECONDS: f64 = 0.5;
@@ -670,6 +666,19 @@ impl PrefsWriter {
         // the settings hold is checked first: a script may have set it (`ui.set`)
         let remembered = app.ui.window.and_then(lcc_ui_egui::window_place::WindowPlace::checked);
         let at = self.window_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+        // the displays as they are now (a change is acted on once they have stayed so: `window_config`)
+        // (a long gap between frames, with the app polling every few seconds, is the machine having slept)
+        let wall = std::time::SystemTime::now();
+        if let Some(before) = self.last_frame.replace(wall)
+            && wall.duration_since(before).is_ok_and(|gap| gap.as_secs() >= WAKE_GAP_SECONDS)
+        {
+            app.catalog_windows.woke(now);
+        }
+        if let Some(list) = displays::list() {
+            app.catalog_windows.set_displays(list);
+            // (an idle app draws nothing by itself: look again now and then for a display coming or going)
+            ctx.request_repaint_after(std::time::Duration::from_secs(DISPLAY_LOOK_SECONDS));
+        }
         // another catalog opened with windows of its own: the window goes where it had them
         if let Some(place) = app.catalog_windows.take_pending().and_then(|applied| applied.primary) {
             self.move_to = Some(place);
@@ -680,7 +689,7 @@ impl PrefsWriter {
             && !app.window_is_fullscreen
             && let Some(place) = self.move_to.take()
         {
-            for command in lcc_ui_egui::window_place::moved_to(place, seen.zoomed, zoom) {
+            for command in lcc_ui_egui::window_place::moved_to(place, zoom) {
                 ctx.send_viewport_cmd(command);
             }
             // its frame is not the new catalog's: what it was seen at starts over
@@ -1575,6 +1584,8 @@ fn main() -> std::process::ExitCode {
     if let Some(cli_args) = cli_args(argv0.as_deref(), args) {
         return lcc_cli::main_with(cli_args);
     }
+    // (so that a pressure level is already known when a job first asks)
+    lcc_sysmem::watch_pressure();
     let code = match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // what returning the error from `main` printed
@@ -1827,13 +1838,13 @@ fn run() -> eframe::Result {
     let came_up_app = came_up.clone();
     // the opening catalog has windows of its own (maybe not the last used): they open like that
     if !in_memory && let (Some(ui), Some(dir)) = (prefs.as_mut(), library_dir.as_deref()) {
-        lcc_ui_egui::window_config::apply_at_launch(ui, dir);
+        lcc_ui_egui::window_config::apply_at_launch(ui, dir, displays::list().as_deref());
     }
     // how the window was when the app was last used (checked: the settings file is a file)
     let opens_as = prefs.as_ref().and_then(|ui| ui.window).and_then(lcc_ui_egui::window_place::WindowPlace::checked);
     let options = eframe::NativeOptions {
         renderer,
-        viewport: as_remembered(egui::ViewportBuilder::default().with_title(lcc_brand::DISPLAY_NAME), opens_as, MAXIMIZE_LATER)
+        viewport: as_remembered(egui::ViewportBuilder::default().with_title(lcc_brand::DISPLAY_NAME), opens_as)
             .with_min_inner_size(lcc_ui_egui::window_place::MIN_SIZE)
             .with_drag_and_drop(true)
             .with_transparent(window_gpu::composes_window(compose_window, window_renderer))
@@ -1919,6 +1930,12 @@ fn run() -> eframe::Result {
                     let activity = app.session.activity.clone();
                     app.session.lens_db.fetch_on_first_run(&activity);
                 }
+                // scratch files of a print that was cut off by closing the app (they are rendered photos)
+                if let Some(root) = lcc_engine::spill::default_root()
+                    && let Err(e) = std::thread::Builder::new().name("scratch-sweep".into()).spawn(move || lcc_engine::spill::sweep(&root))
+                {
+                    log::warn!("could not clear old scratch files: {e}");
+                }
                 // the window and the app are up: a zip update that put this version here worked
                 lcc_engine::update::confirm_update();
                 app.hdr_display_sdr = !display.is_hdr();
@@ -1957,7 +1974,11 @@ fn run() -> eframe::Result {
                 if problem.is_none() && files.is_empty() && upgrade.is_none() && open_dir.is_none() {
                     lcc_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
                 }
-                // the catalog's windows are saved with it from now on (this host has real ones)
+                // the catalog's windows are saved with it from now on (this host has real ones), one configuration
+                // for each set of displays where the platform lists them
+                if let Some(list) = displays::list() {
+                    app.catalog_windows.set_displays(list);
+                }
                 lcc_ui_egui::window_config::CatalogWindows::watch(&mut app);
                 // what's on disk now: only changes are written
                 let writer = PrefsWriter {
@@ -1965,7 +1986,7 @@ fn run() -> eframe::Result {
                     written: ui_file_bytes(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
                     keep_file: keep_prefs_file,
-                    start: Some(lcc_ui_egui::window_place::StartPlace::new(MAXIMIZE_LATER && opens_as.is_some_and(|w| w.zoomed))),
+                    start: Some(lcc_ui_egui::window_place::StartPlace::new()),
                     full_screen_at_start: app.ui.screen_mode.window_fullscreen(),
                     ..Default::default()
                 };
@@ -1988,9 +2009,9 @@ fn run() -> eframe::Result {
                     app.ui.settings.gpu = false;
                     app.notices.push(notice);
                 }
-                let (midi_actions, midi_reload, midi_problem, midi_raw, midi_ports) = midi::start(cc.egui_ctx.clone());
+                let (midi_actions, midi_reload, midi_problem, midi_raw, midi_ports, midi_out) = midi::start(cc.egui_ctx.clone());
                 app.notices.extend(midi_problem);
-                app = app.with_midi(midi_actions, midi_reload).with_midi_surface(midi_raw, midi_ports);
+                app = app.with_midi(midi_actions, midi_reload).with_midi_surface(midi_raw, midi_ports, midi_out);
                 // requests from --control and from the control-surface listener
                 let (control_tx, control_rx) = std::sync::mpsc::channel();
                 let mut control_started = false;
@@ -2976,27 +2997,16 @@ mod tests {
     }
 
     /// Given what the settings remember of the window, when the app's window is built, then it
-    /// opens at that size, zoomed if it was, where the system puts it; with nothing remembered it
-    /// opens at the usual size.
+    /// opens at that frame, never maximized; with nothing remembered it opens at the usual size.
     #[test]
     fn the_window_opens_as_it_was() {
         use lcc_ui_egui::window_place::{DEFAULT_SIZE, WindowPlace};
-        let fresh = as_remembered(egui::ViewportBuilder::default(), None, false);
+        let fresh = as_remembered(egui::ViewportBuilder::default(), None);
         assert_eq!((fresh.inner_size, fresh.position, fresh.maximized), (Some(egui::Vec2::from(DEFAULT_SIZE)), None, None));
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None }), false);
-        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, Some(true)));
-        // Windows: built at its size, maximized once it shows
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None }), true);
-        assert_eq!((b.inner_size, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None));
-        // (not asked to un-zoom: macOS would then resize a window that fills its screen)
-        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None }), false);
-        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(1300.0, 800.0)), None, None));
+        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [2560.0, 1335.0], position: None }));
+        assert_eq!((b.inner_size, b.position, b.maximized), (Some(egui::vec2(2560.0, 1335.0)), None, None));
         // where it was left (issue #153)
-        let b = as_remembered(
-            egui::ViewportBuilder::default(),
-            Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: Some([-900.0, 40.0]) }),
-            false,
-        );
+        let b = as_remembered(egui::ViewportBuilder::default(), Some(WindowPlace { size: [1300.0, 800.0], position: Some([-900.0, 40.0]) }));
         assert_eq!((b.inner_size, b.position), (Some(egui::vec2(1300.0, 800.0)), Some(egui::pos2(-900.0, 40.0))));
     }
 
@@ -3015,7 +3025,7 @@ mod tests {
         writer.save(&app).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(saved["window"].get("size").is_none(), "no frame to remember yet (only the screen mode): {saved}");
-        let window = WindowPlace { size: [1300.0, 800.0], zoomed: true, position: None };
+        let window = WindowPlace { size: [1300.0, 800.0], position: None };
         app.ui.window = Some(window);
         writer.save(&app).unwrap();
         let (restored, warning, _) = load_prefs_at(&path, false);
@@ -3034,11 +3044,11 @@ mod tests {
 
         // resized, and the app quits a moment later: the new size is what is written
         let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
-        let rest = Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None });
+        let rest = Some(WindowPlace { size: [1300.0, 800.0], position: None });
         writer.window.note(rest, &Seen { size: Some([1500.0, 900.0]), ..Default::default() }, 0.0);
         writer.window_since = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(400));
         assert!(writer.window_since.is_some());
-        assert_eq!(writer.window_at_exit(rest), Some(WindowPlace { size: [1500.0, 900.0], zoomed: false, position: None }));
+        assert_eq!(writer.window_at_exit(rest), Some(WindowPlace { size: [1500.0, 900.0], position: None }));
         assert_eq!(PrefsWriter::default().window_at_exit(rest), rest, "a window that was never seen");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -3064,14 +3074,14 @@ mod tests {
         for _ in 0..3 {
             pass(&mut |_| {});
         }
-        app.ui.window = Some(WindowPlace { size: [f32::NAN, 800.0], zoomed: true, position: None });
+        app.ui.window = Some(WindowPlace { size: [f32::NAN, 800.0], position: None });
         let asked = pass(&mut |ctx| writer.tick(&mut app, ctx));
         assert_eq!(app.ui.window, None, "no window, and not yet at rest");
         assert!(asked.is_some_and(|wait| wait <= std::time::Duration::from_secs(1)), "{asked:?}");
         // a second later
         writer.window_since = writer.window_since.and_then(|since| since.checked_sub(std::time::Duration::from_secs(1)));
         pass(&mut |ctx| writer.tick(&mut app, ctx));
-        assert_eq!(app.ui.window, Some(WindowPlace { size: [1300.0, 800.0], zoomed: false, position: None }));
+        assert_eq!(app.ui.window, Some(WindowPlace { size: [1300.0, 800.0], position: None }));
         let asked = pass(&mut |ctx| writer.tick(&mut app, ctx));
         assert!(asked.is_none_or(|wait| wait > std::time::Duration::from_secs(3600)), "at rest and remembered: {asked:?}");
     }

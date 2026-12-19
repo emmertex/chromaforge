@@ -296,7 +296,7 @@ fn the_automatic_pass_installs_only_what_asks_for_nothing_new() {
     assert_eq!(entry(&l, id).unwrap()["waiting"]["version"], "1.2.0", "{l}");
     assert_eq!(
         s.execute("marketplace.autoUpdate", &json!({})).unwrap(),
-        json!({"updated": [], "waiting": [], "refreshed": true, "refreshError": null}),
+        json!({"updated": [], "waiting": [], "busy": [], "refreshed": true, "refreshError": null}),
         "not tried again"
     );
     // another signer waits too
@@ -316,6 +316,87 @@ fn the_automatic_pass_installs_only_what_asks_for_nothing_new() {
     assert!(s.execute("plugin.setAutoUpdate", &json!({"id": id})).is_err() && s.execute("marketplace.setCommunity", &json!({"on": "yes"})).is_err());
     assert!(matches!(s.execute("marketplace.setAutoUpdate", &json!({"on": true})), Err(crate::EngineError::UnknownCommand(_))));
     assert!(s.commands().iter().all(|c| c.id != "marketplace.setAutoUpdate"));
+}
+
+/// A plug-in installed from the marketplace at 1.0.0 (signed, same key throughout), automatic updates on.
+fn auto_plugin(s: &mut Session, m: &mut Market, id: &str) -> String {
+    let (v1, fp) = signed(&plugin(id, "1.0.0", json!({})), 7);
+    m.list(id, "1.0.0", "plugin", "community", &v1, json!({"signer": fp}));
+    s.execute("marketplace.refresh", &json!({})).unwrap();
+    s.execute("marketplace.install", &json!({"id": id})).unwrap();
+    s.execute("plugin.setAutoUpdate", &json!({"id": id, "on": true})).unwrap();
+    fp
+}
+
+fn list_version(m: &mut Market, id: &str, version: &str, fp: &str) {
+    m.list(id, version, "plugin", "community", &signed(&plugin(id, version, json!({})), 7).0, json!({"signer": fp}));
+}
+
+/// An automatic install says so in the plug-in's log and names the version it replaced; going back
+/// from it (`plugin.rollback`) is remembered: that version stays on offer to the user but the
+/// automatic pass never installs it again, and the next one after it goes in.
+#[test]
+fn the_automatic_pass_never_reinstalls_a_version_the_user_went_back_from() {
+    let _turn = turn();
+    let mut s = Session::with_demo();
+    let dir = crate::tests_plugin_installs::folder("auto-declined");
+    let mut m = Market::new();
+    let mut with_folder = lcc_plugins::Manager::open(&dir).unwrap();
+    with_folder.set_fetcher(m.served.clone());
+    *crate::cmd::plugins::manager() = Some(with_folder);
+    let id = "test.market.declined";
+    let fp = auto_plugin(&mut s, &mut m, id);
+
+    list_version(&mut m, id, "1.1.0", &fp);
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!((&r["updated"][0]["version"], &r["updated"][0]["was"]), (&json!("1.1.0"), &json!("1.0.0")), "{r}");
+    let log = s.execute("plugin.log", &json!({"id": id})).unwrap().to_string();
+    assert!(log.contains("updated automatically from 1.0.0 to 1.1.0"), "{log}");
+
+    s.execute("plugin.rollback", &json!({"id": id})).unwrap();
+    assert_eq!(listed(&mut s, id).unwrap()["version"], "1.0.0");
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!((&r["updated"], &r["waiting"], &r["busy"]), (&json!([]), &json!([]), &json!([])), "{r}");
+    assert_eq!(listed(&mut s, id).unwrap()["version"], "1.0.0", "the version the user went back from stays off");
+    let l = s.execute("marketplace.list", &json!({"community": true})).unwrap();
+    assert_eq!(entry(&l, id).unwrap()["update"], true, "it is still on offer to the user: {l}");
+
+    // the record outlives a restart of the manager
+    *crate::cmd::plugins::manager() = Some(lcc_plugins::Manager::open(&dir).unwrap());
+    crate::cmd::plugins::manager().as_mut().unwrap().set_fetcher(m.served.clone());
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!(r["updated"], json!([]), "{r}");
+    assert_eq!(listed(&mut s, id).unwrap()["version"], "1.0.0");
+
+    // a later version is not the one declined
+    list_version(&mut m, id, "1.2.0", &fp);
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!(r["updated"][0]["version"], "1.2.0", "{r}");
+}
+
+/// A plug-in with a call running is not updated under it, and is not left "waiting" for another
+/// version either: the next pass after the call ends installs it.
+#[test]
+fn the_automatic_pass_leaves_a_busy_plug_in_for_the_next_pass() {
+    let _turn = turn();
+    let mut s = Session::with_demo();
+    let mut m = Market::new();
+    let id = "test.market.busy";
+    let fp = auto_plugin(&mut s, &mut m, id);
+    crate::cmd::plugins::manager().as_mut().unwrap().set_enabled(id, true).unwrap();
+    let held = crate::cmd::plugins::manager().as_mut().unwrap().begin(id, json!({}), Vec::new()).unwrap();
+
+    list_version(&mut m, id, "1.1.0", &fp);
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!((&r["updated"], &r["waiting"]), (&json!([]), &json!([])), "{r}");
+    assert_eq!(r["busy"][0]["id"], id, "{r}");
+    assert_eq!(listed(&mut s, id).unwrap()["version"], "1.0.0");
+    let l = s.execute("marketplace.list", &json!({"community": true})).unwrap();
+    assert_eq!(entry(&l, id).unwrap()["waiting"], Value::Null, "busy is not a reason to wait for another version: {l}");
+
+    let _ = crate::cmd::plugins::manager().as_mut().unwrap().end(held, None);
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!(r["updated"][0]["version"], "1.1.0", "{r}");
 }
 
 /// A signed, stamped plug-in `id` at `version` whose manifest names the feed `https://feed.test/<id>.json`,

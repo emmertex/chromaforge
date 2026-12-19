@@ -456,7 +456,7 @@ pub fn reorient_lens(lens: &EmbeddedLens, o: Orientation, w: f64, h: f64) -> Emb
             EmbeddedWarpStage { planes, center: map_pt(st.center), radius: st.radius * long_ratio, reciprocal: st.reciprocal }
         })
     });
-    EmbeddedLens { warp, vignette, stages }
+    EmbeddedLens { warp, vignette, stages, on_by_default: lens.on_by_default }
 }
 
 /// Re-express lens data computed for a `from` frame (`[w, h]` px) for a `to` frame (`[w, h]` px) of the same pixels
@@ -502,7 +502,7 @@ pub fn reframe_lens(lens: &EmbeddedLens, from: [f64; 2], to: [f64; 2], origin: [
             EmbeddedWarpStage { planes, center: centre(st.center), radius: to_radius, reciprocal: st.reciprocal }
         })
     });
-    EmbeddedLens { warp, vignette, stages }
+    EmbeddedLens { warp, vignette, stages, on_by_default: lens.on_by_default }
 }
 
 // ------------------------------------------------------------------------------------------ lateral CA
@@ -1599,7 +1599,7 @@ mod tests {
         (k[15], k[16], k[17], k[18]) = (0.0003, -0.0001, 0.05, 0.9);
         let stage = EmbeddedWarpStage { planes: [k; 3], center: Point::new(0.5, 0.5), radius: 0.6, reciprocal: false };
         let vignette = EmbeddedVignette { k: [-0.6, 0.2, -0.05, 0.01, 0.0], center: Point::new(0.51, 0.49), radius: 0.6 };
-        let lens = EmbeddedLens { warp: Some(warp), vignette: Some(vignette), stages: [Some(stage), None, None] };
+        let lens = EmbeddedLens { warp: Some(warp), vignette: Some(vignette), stages: [Some(stage), None, None], on_by_default: false };
         let re = reframe_lens(&lens, from, to, origin);
         let (rw, rst, rv) = (re.warp.unwrap(), re.stages[0].unwrap(), re.vignette.unwrap());
         for j in 0..=8 {
@@ -1632,7 +1632,8 @@ mod tests {
         (k[0], k[1], k[2], k[15], k[16], k[18]) = (1.0, 0.03, -0.01, 0.0003, -0.0001, 0.9);
         let stage = EmbeddedWarpStage { planes: [k; 3], center: Point::new(0.5, 0.5), radius: 0.6, reciprocal: false };
         let vignette = EmbeddedVignette { k: [-0.6, 0.2, -0.05, 0.01, 0.0], center: Point::new(0.51, 0.49), radius: 0.6 };
-        let re = reframe_lens(&EmbeddedLens { warp: Some(warp), vignette: Some(vignette), stages: [Some(stage), None, None] }, from, to, origin);
+        let lens = EmbeddedLens { warp: Some(warp), vignette: Some(vignette), stages: [Some(stage), None, None], on_by_default: false };
+        let re = reframe_lens(&lens, from, to, origin);
         let (rw, rst, rv) = (re.warp.unwrap(), re.stages[0].unwrap(), re.vignette.unwrap());
         // another radius, `s` times the one reframe_lens chose
         let s = 1.37;

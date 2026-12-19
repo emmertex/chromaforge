@@ -8,7 +8,7 @@ use lcc_engine::catalog::PhotoId;
 use lcc_raster::Rgba8;
 use serde_json::{Value, json};
 
-use crate::backend::{Backend, ProgressHook};
+use crate::backend::{Backend, BackendError, ProgressHook};
 
 /// Headless backend: a [`Session`] with filesystem hooks.
 pub struct Headless {
@@ -192,6 +192,10 @@ impl Backend for Headless {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_typed(method, params).map_err(String::from)
+    }
+
+    fn call_typed(&mut self, method: &str, params: Value) -> Result<Value, BackendError> {
         let p = if params.is_null() { json!({}) } else { params };
         match method {
             "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -202,12 +206,13 @@ impl Backend for Headless {
                     lcc_engine::cmd::edit_in::refuse_program_choice(&mut self.session, id, &params)?;
                 }
                 if id == "app.export" {
-                    return self.export(&params);
+                    return self.export(&params).map_err(BackendError::from);
                 }
                 if let Some(r) = crate::slideshow::run(self, id, &params) {
-                    return r;
+                    return r.map_err(BackendError::from);
                 }
-                self.session.execute(id, &params).map_err(|e| e.to_string())
+                // as the app's control server: a menu click's reply is the message alone
+                self.session.execute(id, &params).map_err(|e| if method == "ui.menu.invoke" { e.to_string().into() } else { e.into() })
             }
             "engine.commands" => {
                 let mut v: Vec<Value> = self.session.commands().into_iter().map(|c| serde_json::to_value(c).unwrap_or_default()).collect();
@@ -234,11 +239,12 @@ impl Backend for Headless {
                     None => Ok(json!({"width": img.width, "height": img.height})),
                 }
             }
-            "app.export" => self.export(&p),
+            "app.export" => self.export(&p).map_err(BackendError::from),
             m if m.starts_with("ui.") || m == "app.quit" => {
-                Err(format!("`{m}` needs the desktop app: start `{} --control 7980` and run the MCP server with `--connect`", lcc_brand::BINARY))
+                Err(format!("`{m}` needs the desktop app: start `{} --control 7980` and run the MCP server with `--connect`", lcc_brand::BINARY)
+                    .into())
             }
-            other => Err(format!("unknown method `{other}`")),
+            other => Err(format!("unknown method `{other}`").into()),
         }
     }
 

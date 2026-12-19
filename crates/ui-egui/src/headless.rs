@@ -332,6 +332,11 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        // tests only: LCC_TEST_DENSE=1 runs a suite in the new look (Compact), to prove behaviour does not depend on it
+        #[cfg(test)]
+        if std::env::var_os("LCC_TEST_DENSE").is_some() {
+            app.ui.settings.compact_layout = true;
+        }
         // a headless run never opens the file manager or starts other programs
         app.session.desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
         Headless {
@@ -6143,7 +6148,7 @@ mod tests {
     }
 
     /// A slider drag of an HDR edit on an HDR display: the views that show the edit (the After
-    /// of a Before / After split, the second window) stay HDR and update live; what the drag
+    /// of a Before / After split, the Secondary Display) stay HDR and update live; what the drag
     /// does not change (another photo's Compare tile) is not rendered again at its start or end.
     #[test]
     fn hdr_drags_update_the_views_of_the_edit_and_leave_the_rest() {
@@ -6202,7 +6207,7 @@ mod tests {
         drag(&mut h, HDR_LOUPE, &after_hdr, "Before / After");
         assert_eq!(count(HDR_BEFORE), 0);
         h.request("ui.set", json!({"beforeAfter": "off"}), t);
-        // the second window: its HDR frame is up on every frame of the drag
+        // the Secondary Display: its HDR frame is up on every frame of the drag
         h.app.run("second.live", json!({})).unwrap();
         let second_hdr = |h: &Headless| {
             let wanted = h.app.renderer.wanted(Slot::HdrView(HDR_SECOND));
@@ -6212,9 +6217,9 @@ mod tests {
                 .get(&HDR_SECOND)
                 .is_some_and(|v| v.photo == id && wanted.is_none_or(|k| h.app.renderer.hdr_frame(HDR_SECOND, id, k).is_some()))
         };
-        assert!(h.step_until(SETTLE, |h| count(HDR_SECOND) > 0 && second_hdr(h)), "the second window shows the HDR edit");
+        assert!(h.step_until(SETTLE, |h| count(HDR_SECOND) > 0 && second_hdr(h)), "the Secondary Display shows the HDR edit");
         h.settle(SETTLE);
-        drag(&mut h, HDR_SECOND, &second_hdr, "second window");
+        drag(&mut h, HDR_SECOND, &second_hdr, "Secondary Display");
         h.app.run("view.secondWindow", json!({"show": false})).unwrap();
         // Compare: the select (not being edited) keeps its HDR render through a drag of the candidate
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0].0, vis[1].0]}}), t);
@@ -6860,7 +6865,7 @@ mod tests {
         let t = Duration::from_secs(10);
         h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.click_zoom, 100, "1:1 by default");
+        assert_eq!(h.app.ui.click_zoom, 100.0, "1:1 by default");
         let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 3}}), t);
         assert_eq!(r["result"]["ratio"], 3, "{r}");
         let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 5}}), t);

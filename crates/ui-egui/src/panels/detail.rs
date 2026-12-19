@@ -4146,20 +4146,29 @@ pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {
 }
 
 /// The loupe's own click and drag (also Space's hand over a tool, `space_hand`): a click toggles
-/// Fit ↔ the chosen click-zoom ratio at the clicked point, a drag pans when zoomed.
+/// Fit or Fill → the zoom control's percentage at the clicked point and back to its Fit/Fill choice, a
+/// drag pans when zoomed.
 pub(crate) fn click_zoom_and_pan(app: &mut LccApp, resp: &egui::Response, img: Rect, canvas: Rect) {
     let zoomed = zoomed(img, canvas);
-    if resp.double_clicked() || (resp.clicked() && !zoomed) {
-        if let Some(q) = resp.interact_pointer_pos() {
+    // a double-click on the Library loupe's photo returns to the grid, as in Lightroom; its first click
+    // toggled the zoom, and this one toggles it back (below) before leaving, so the zoom is as it was
+    let to_grid = resp.double_clicked() && app.ui.view == crate::state::ViewMode::Detail && app.ui.module == crate::module::ModuleId::Library;
+    if resp.double_clicked() || resp.clicked() {
+        // from Fit or Fill the click zooms to the control's percentage, centred where it landed; from a
+        // percentage it goes back to the control's Fit/Fill choice
+        if matches!(app.ui.zoom, Zoom::Fit | Zoom::Fill)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
             let u = ((q.x - img.left()) / img.width()).clamp(0.0, 1.0);
             let v = ((q.y - img.top()) / img.height()).clamp(0.0, 1.0);
             app.ui.pan = (u, v);
         }
-        app.ui.zoom = if matches!(app.ui.zoom, Zoom::Fit) { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
+        app.ui.zoom = app.ui.click_zoom_next();
         app.ui.zoom_anim = true;
-    } else if resp.clicked() && zoomed {
-        app.ui.zoom = Zoom::Fit;
-        app.ui.zoom_anim = true;
+        if to_grid {
+            crate::menus::loupe_to_grid(app);
+            return;
+        }
     }
     if zoomed && resp.dragged() {
         pan_image(app, canvas, img, resp.drag_delta());
@@ -5264,6 +5273,8 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if mode == ToolOverlay::Auto && matches!(app.gesture, Some(Gesture::Brush { .. })) {
         pins.set_invisible();
     }
+    // the new look: thin crisp lines with a dark edge, square handles, round pins with the kind's icon
+    let dense = crate::look::active(ui.ctx());
     for m in &d.masks {
         let sel = Some(m.id) == active;
         // (its coordinates on the photo, or an old mask's on the corrected frame)
@@ -5285,21 +5296,33 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                             map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1))
                         })
                         .collect();
-                    p.add(egui::Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(stroke_a))));
+                    if dense {
+                        let mut closed = pts;
+                        closed.extend(closed.first().copied());
+                        super::mask_look::guide(p, &closed, false, f32::from(stroke_a) / 255.0);
+                    } else {
+                        p.add(egui::Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(stroke_a))));
+                    }
 
                     if sel {
                         // inside the edge, the feather ring (where the effect is full), with a
                         // handle that sets the feather
                         let inner = radial_inner(*feather);
-                        p.add(egui::Shape::dashed_line(
-                            &radial_ring(map, *center, *rx, *ry, *angle, inner),
-                            Stroke::new(1.0, Color32::from_white_alpha(170)),
-                            4.0,
-                            3.0,
-                        ));
+                        let ring = radial_ring(map, *center, *rx, *ry, *angle, inner);
+                        if dense {
+                            let mut closed = ring;
+                            closed.extend(closed.first().copied());
+                            super::mask_look::guide(p, &closed, true, 0.9);
+                        } else {
+                            p.add(egui::Shape::dashed_line(&ring, Stroke::new(1.0, Color32::from_white_alpha(170)), 4.0, 3.0));
+                        }
                         let fq = radial_point(map, *center, *rx, *ry, *angle, inner, FEATHER_HANDLE_DEG);
-                        p.circle_filled(fq, 4.0, Color32::from_black_alpha(90));
-                        p.circle_stroke(fq, 4.0, Stroke::new(1.5, Color32::WHITE));
+                        if dense {
+                            super::mask_look::handle(p, fq);
+                        } else {
+                            p.circle_filled(fq, 4.0, Color32::from_black_alpha(90));
+                            p.circle_stroke(fq, 4.0, Stroke::new(1.5, Color32::WHITE));
+                        }
                         register(ui.ctx(), format!("maskHandle:{}:{ci}:6", m.id), Rect::from_center_size(fq, vec2(14.0, 14.0)));
                         grips.push((m.id, ci, 6, fq));
                         let l = frame_long_norm(map);
@@ -5308,7 +5331,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                             let (s, co) = angle.to_radians().sin_cos();
                             let (x, y) = (rx * a_local.cos(), ry * a_local.sin());
                             let q = map.screen(Point::new(center.x + (x * co - y * s) * l.0, center.y + (x * s + y * co) * l.1));
-                            p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                            if dense {
+                                super::mask_look::handle(p, q);
+                            } else {
+                                p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                            }
                             register(ui.ctx(), format!("maskHandle:{}:{ci}:{}", m.id, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
                             grips.push((m.id, ci, i as u8 + 1, q));
                         }
@@ -5317,8 +5344,13 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         let rot_r = rx + 0.08;
                         let rot_q = map.screen(Point::new(center.x + (rot_r * co) * l.0, center.y + (rot_r * s) * l.1));
                         let h1_q = map.screen(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
-                        p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
-                        p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
+                        if dense {
+                            super::mask_look::guide(p, &[h1_q, rot_q], false, 0.8);
+                            super::mask_look::handle(p, rot_q);
+                        } else {
+                            p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
+                            p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
+                        }
                         register(ui.ctx(), format!("maskHandle:{}:{ci}:5", m.id), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
                         grips.push((m.id, ci, 5, rot_q));
                     }
@@ -5329,14 +5361,23 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                     let (a1, a2): (u8, u8) = if sel { (230, 110) } else { (170, 80) };
                     // start (full effect), the middle (50 %, with the pin) and the end (no effect)
                     let middle = Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0);
-                    for (at, alpha) in [(*start, a1), (middle, a1.saturating_sub(70).max(80)), (*end, a2)] {
+                    for (n, (at, alpha)) in [(*start, a1), (middle, a1.saturating_sub(70).max(80)), (*end, a2)].into_iter().enumerate() {
                         for run in linear_guide(map, *start, *end, at) {
-                            p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
+                            if dense {
+                                // the middle line (half the effect) is dashed
+                                super::mask_look::guide(p, &run, n == 1, if n == 1 { 1.0 } else { f32::from(alpha.max(150)) / 255.0 });
+                            } else {
+                                p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
+                            }
                         }
                     }
                     if sel {
                         for (i, q) in [a, b].iter().enumerate() {
-                            p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                            if dense {
+                                super::mask_look::handle(p, *q);
+                            } else {
+                                p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                            }
                             register(ui.ctx(), format!("maskHandle:{}:{ci}:{i}", m.id), Rect::from_center_size(*q, vec2(14.0, 14.0)));
                             grips.push((m.id, ci, i as u8 + 1, *q));
                         }
@@ -5351,7 +5392,12 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 && let Some(at) = component_pin(&c.shape)
             {
                 let q = map.screen(at);
-                pin(&pins, q, sel);
+                if dense {
+                    let icon = super::masking::kind_label(&c.shape).1;
+                    super::mask_look::pin(&pins, q, icon, sel, app.ui.mask_pin_hover == Some(m.id), None);
+                } else {
+                    pin(&pins, q, sel);
+                }
                 register(ui.ctx(), format!("maskPin:{}:{ci}", m.id), Rect::from_center_size(q, vec2(14.0, 14.0)));
                 grips.push((m.id, ci, 0, q));
             }
@@ -5365,6 +5411,15 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if app.ui.mask_pin_hover != pin_hover {
         app.ui.mask_pin_hover = pin_hover;
         ui.ctx().request_repaint();
+    }
+    // its name, in a tag by the pin
+    if dense
+        && pins.is_visible()
+        && let Some(hovered) = pin_hover
+        && let Some(m) = d.masks.iter().find(|m| m.id == hovered)
+        && let Some(g) = grips.iter().find(|g| g.0 == hovered && g.2 == 0)
+    {
+        super::mask_look::name_tag(p, g.3, &super::masking::mask_title(m));
     }
     // a right-click on a pin: the photo's menu is that mask's (`masking::photo_mask_menu`)
     if resp.secondary_clicked() {
@@ -6312,12 +6367,26 @@ fn spot_at(d: &DevelopSettings, map: &CanvasMap, long: f64, h: Pos2) -> Option<u
 }
 
 fn pin(p: &egui::Painter, c: Pos2, sel: bool) {
+    if crate::look::active(p.ctx()) {
+        super::mask_look::pin(p, c, crate::icons::Icon::Stamp, sel, false, None);
+        return;
+    }
     p.circle_filled(c, 6.0, if sel { Color32::from_rgb(1, 101, 221) } else { Color32::from_gray(200) });
     p.circle_stroke(c, 6.0, Stroke::new(1.5, Color32::WHITE));
 }
 
 /// A spot's pin; `tint` replaces its background (Remove Dust's spots).
 fn spot_pin(p: &egui::Painter, c: Pos2, sel: bool, mode: lcc_develop::SpotMode, tint: Option<Color32>) {
+    if crate::look::active(p.ctx()) {
+        let icon = match mode {
+            lcc_develop::SpotMode::Heal | lcc_develop::SpotMode::Flat => crate::icons::Icon::Bandage,
+            lcc_develop::SpotMode::Clone => crate::icons::Icon::Stamp,
+            lcc_develop::SpotMode::Remove | lcc_develop::SpotMode::Cable => crate::icons::Icon::Eraser,
+            lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate => crate::icons::Icon::Sparkle,
+        };
+        super::mask_look::pin(p, c, icon, sel, false, tint);
+        return;
+    }
     let pin_r = 9.0;
     let bg = tint.unwrap_or(if sel { Color32::from_rgb(1, 101, 221) } else { Color32::from_rgba_unmultiplied(35, 35, 38, 225) });
     p.circle_filled(c, pin_r, bg);
@@ -7499,7 +7568,7 @@ pub(crate) fn film_rescroll(old_off: f32, old_w: f32, new_w: f32, at: Option<usi
 /// The filmstrip's top edge: dragged up or down, it resizes the strip (and its thumbnails) within
 /// [`crate::state::FILM_HEIGHT`]; a double click puts it back. The height is kept with the UI
 /// settings (widget `filmstrip:resize`; `film:` ids are the photos).
-fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+pub(crate) fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) -> egui::Response {
     let edge = Rect::from_min_size(r.min - vec2(0.0, 2.0), vec2(r.width(), 7.0));
     let resp = ui.interact(edge, egui::Id::new("filmstrip-resize"), Sense::click_and_drag());
     // a screen reader names the edge after what it resizes
@@ -7519,6 +7588,7 @@ fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     if resp.double_clicked() {
         app.ui.film_height = crate::state::FILM_HEIGHT.default;
     }
+    resp
 }
 
 fn film_label(name: &str) -> String {
@@ -7530,6 +7600,10 @@ pub(crate) fn filmstrip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
 }
 
 fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+    // the new look draws its own strip (`panels/film.rs`)
+    if crate::look::dense(ui).is_some() && !super::film::old_strip() {
+        return super::film::strip(app, ui, r);
+    }
     let t = Tokens::get(ui.ctx());
     // Settings ▸ Interface ▸ Filmstrip Background (`view.filmstripBackground`)
     let strip_bg = crate::theme::filmstrip_shade(ui.ctx()).color(t.canvas);
