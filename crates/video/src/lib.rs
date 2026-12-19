@@ -134,9 +134,33 @@ pub fn probe(path: &Path) -> Result<VideoInfo, VideoError> {
     }
 }
 
-/// The time [`poster`] uses when none is given: 10 % of the duration.
+/// The default poster frame sits this far into the clip, as a fraction of its duration.
+pub const DEFAULT_POSTER_FRACTION: f64 = 0.1;
+
+/// The time [`poster`] uses when none is given: 10 % of the duration ([`DEFAULT_POSTER_FRACTION`]),
+/// 0 for a duration that is not a positive number. The one definition of the default: the
+/// catalog, the engine's video commands, the grid thumbnail and the UI all ask for it here (or
+/// through [`poster_time`], which also keeps it inside a trim).
 pub fn default_poster_time(duration: f64) -> f64 {
-    if duration.is_finite() && duration > 0.0 { duration * 0.1 } else { 0.0 }
+    if duration.is_finite() && duration > 0.0 { duration * DEFAULT_POSTER_FRACTION } else { 0.0 }
+}
+
+/// The trimmed range `(in, out)` of a clip of `duration` seconds, `0 <= in <= out <= duration`:
+/// `trim_out` None is the end, values that are not numbers fall back to the clip's ends and an
+/// `in` after `out` is pulled back to it.
+pub fn trim_bounds(duration: f64, trim_in: f64, trim_out: Option<f64>) -> (f64, f64) {
+    let d = if duration.is_finite() { duration.max(0.0) } else { 0.0 };
+    let out = trim_out.filter(|t| t.is_finite()).unwrap_or(d).clamp(0.0, d);
+    let tin = if trim_in.is_finite() { trim_in.clamp(0.0, out) } else { 0.0 };
+    (tin, out)
+}
+
+/// The poster frame's time for a clip: the `chosen` time (when it is a number), else
+/// [`default_poster_time`], either way inside the trimmed range ([`trim_bounds`]). A trimmed clip
+/// without a chosen poster therefore shows the same frame wherever the poster is asked for.
+pub fn poster_time(duration: f64, trim_in: f64, trim_out: Option<f64>, chosen: Option<f64>) -> f64 {
+    let (lo, hi) = trim_bounds(duration, trim_in, trim_out);
+    chosen.filter(|t| t.is_finite()).unwrap_or_else(|| default_poster_time(duration)).clamp(lo, hi)
 }
 
 /// A poster frame at `t` seconds (None = [`default_poster_time`]), at most `max_side` pixels.
@@ -278,6 +302,54 @@ pub fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_poster_is_a_tenth_in_and_never_not_a_number() {
+        assert_eq!(default_poster_time(10.0), 1.0);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(default_poster_time(bad), 0.0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn trim_bounds_are_ordered_and_inside_the_clip() {
+        assert_eq!(trim_bounds(10.0, 0.0, None), (0.0, 10.0));
+        assert_eq!(trim_bounds(10.0, 2.0, Some(8.0)), (2.0, 8.0));
+        // out past the end, in before the start, in after out, not numbers
+        assert_eq!(trim_bounds(10.0, -1.0, Some(12.0)), (0.0, 10.0));
+        assert_eq!(trim_bounds(10.0, 9.0, Some(4.0)), (4.0, 4.0));
+        assert_eq!(trim_bounds(10.0, f64::NAN, Some(f64::NAN)), (0.0, 10.0));
+        assert_eq!(trim_bounds(f64::NAN, 1.0, None), (0.0, 0.0));
+        assert_eq!(trim_bounds(-3.0, 1.0, Some(2.0)), (0.0, 0.0));
+    }
+
+    /// The poster of a trimmed clip without a chosen one is the default frame pulled into the
+    /// trim: 10 % of 10 s is 1 s, which a trim starting at 5 s does not contain.
+    #[test]
+    fn poster_time_stays_inside_the_trim() {
+        // nothing chosen: 10 % of the duration, clamped to the trim at and around each edge
+        assert_eq!(poster_time(10.0, 0.0, None, None), 1.0);
+        assert_eq!(poster_time(10.0, 5.0, Some(8.0), None), 5.0);
+        assert_eq!(poster_time(10.0, 1.0, Some(8.0), None), 1.0);
+        assert_eq!(poster_time(10.0, 0.0, Some(0.5), None), 0.5);
+        assert_eq!(poster_time(10.0, 0.0, Some(1.0), None), 1.0);
+        // chosen: kept inside the trim too, edges inclusive
+        assert_eq!(poster_time(10.0, 2.0, Some(8.0), Some(4.0)), 4.0);
+        assert_eq!(poster_time(10.0, 2.0, Some(8.0), Some(2.0)), 2.0);
+        assert_eq!(poster_time(10.0, 2.0, Some(8.0), Some(8.0)), 8.0);
+        assert_eq!(poster_time(10.0, 2.0, Some(8.0), Some(1.999)), 2.0);
+        assert_eq!(poster_time(10.0, 2.0, Some(8.0), Some(8.001)), 8.0);
+        // a chosen time that is not a number is the default, not NaN
+        assert_eq!(poster_time(10.0, 0.0, None, Some(f64::NAN)), 1.0);
+        assert_eq!(poster_time(10.0, 0.0, None, Some(f64::INFINITY)), 1.0);
+        // hostile numbers never panic or escape the clip
+        for (d, i, o, c) in
+            [(f64::NAN, f64::NAN, Some(f64::NAN), Some(f64::NAN)), (-1.0, 5.0, Some(1.0), None), (f64::INFINITY, 0.0, None, Some(-5.0))]
+        {
+            let t = poster_time(d, i, o, c);
+            assert!(t.is_finite() && t >= 0.0, "{t}");
+        }
+    }
 
     #[test]
     fn iso6709() {
