@@ -69,7 +69,20 @@ pub struct FontDb {
     fallbacks: Vec<String>,
     face_cache: HashMap<String, Vec<FaceInfo>>,
     face_aliases: HashMap<(String, usize), String>,
+    /// Bytes the face aliases may still copy (see [`MAX_ALIAS_BYTES`]).
+    pub(crate) alias_budget: u64,
+    /// Whether `ps_cache` holds every PostScript name of every installed face (a walk of all families
+    /// finished without a hit since the last change to the font set), so a name not in it does not exist.
+    ps_names_complete: bool,
 }
+
+/// Most bytes all the isolated-face copies of one [`FontDb`] may hold together. A face of a TrueType
+/// collection is made addressable alone by copying the whole collection once per face, so a book that
+/// names many faces of a large CJK collection would otherwise hold that many full copies. Past the
+/// budget a face is not isolated: the family-level choice (weight and style) is used instead.
+pub const MAX_ALIAS_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest collection [`isolated_face`] copies.
+const MAX_COLLECTION_COPY: usize = 256 * 1024 * 1024;
 
 impl Default for FontDb {
     fn default() -> Self {
@@ -87,6 +100,8 @@ impl FontDb {
             fallbacks: Vec::new(),
             face_cache: HashMap::new(),
             face_aliases: HashMap::new(),
+            alias_budget: MAX_ALIAS_BYTES,
+            ps_names_complete: false,
         };
         for (_, bytes) in BUNDLED {
             db.register_font_data(bytes.to_vec());
@@ -121,8 +136,7 @@ impl FontDb {
             for f in files {
                 self.fcx.collection.load_fonts_from_paths([f]);
             }
-            self.ps_cache.clear();
-            self.face_cache.clear();
+            self.forget_names();
             self.refresh_generics();
         }
     }
@@ -146,11 +160,17 @@ impl FontDb {
             }
         }
         names.sort_by_key(|n| (is_hidden_family(n), n.to_lowercase()));
-        self.ps_cache.clear();
-        self.face_cache.clear();
+        self.forget_names();
         self.refresh_generics();
         GENERATION.fetch_add(1, Ordering::Relaxed);
         names
+    }
+
+    /// Drop every cached name lookup; the font set changed.
+    fn forget_names(&mut self) {
+        self.ps_cache.clear();
+        self.face_cache.clear();
+        self.ps_names_complete = false;
     }
 
     fn refresh_generics(&mut self) {
@@ -258,7 +278,12 @@ impl FontDb {
             let Some(info) = self.fcx.collection.family_by_name(&family) else { return };
             let Some(font) = info.fonts().get(index) else { return };
             let Some(blob) = font.load(Some(&mut self.fcx.source_cache)) else { return };
+            let cost = isolation_cost(blob.as_ref());
+            if cost > self.alias_budget {
+                return;
+            }
             let Some(blob) = isolated_face(blob, font.index()) else { return };
+            self.alias_budget -= cost;
             let alias = format!(".lcc-face-{}-{index}", info.id().to_u64());
             self.fcx.collection.register_fonts(blob, Some(FontInfoOverride { family_name: Some(&alias), ..Default::default() }));
             self.face_aliases.insert(key, alias.clone());
@@ -289,6 +314,11 @@ impl FontDb {
     }
 
     fn find_exact(&mut self, ps: &str, family_guess: &str) -> Option<ResolvedFont> {
+        // A completed walk put every name of every face in `ps_cache`, and the caller found `ps` missing
+        // from it: walking again (loading every face file) cannot find it.
+        if self.ps_names_complete {
+            return None;
+        }
         let first_word = family_guess.split(' ').next().unwrap_or(family_guess).to_lowercase();
         let mut candidates = self.families();
         candidates.sort_by_key(|f| !f.to_lowercase().replace(' ', "").starts_with(&first_word));
@@ -302,16 +332,36 @@ impl FontDb {
                 }
             }
         }
+        self.ps_names_complete = true;
         None
+    }
+
+    /// Whether every installed face's PostScript name is known (test hook for the lookup cache).
+    #[cfg(test)]
+    pub(crate) fn ps_names_complete(&self) -> bool {
+        self.ps_names_complete
+    }
+}
+
+/// The bytes [`isolated_face`] copies for a face of `data`: the whole file for a collection, nothing for a single font.
+fn isolation_cost(data: &[u8]) -> u64 {
+    match FileRef::new(data) {
+        Ok(FileRef::Collection(_)) => data.len() as u64,
+        _ => 0,
     }
 }
 
 fn isolated_face(blob: Blob<u8>, index: u32) -> Option<Blob<u8>> {
+    isolated_face_limited(blob, index, MAX_COLLECTION_COPY)
+}
+
+/// [`isolated_face`] refusing a collection longer than `max_copy` bytes.
+fn isolated_face_limited(blob: Blob<u8>, index: u32, max_copy: usize) -> Option<Blob<u8>> {
     match FileRef::new(blob.as_ref()).ok()? {
         FileRef::Font(_) => (index == 0).then_some(blob),
         FileRef::Collection(collection) => {
             collection.get(index).ok()?;
-            if blob.as_ref().len() > 256 * 1024 * 1024 {
+            if blob.as_ref().len() > max_copy {
                 return None;
             }
             let offset = 12usize.checked_add(usize::try_from(index).ok()?.checked_mul(4)?)?;
