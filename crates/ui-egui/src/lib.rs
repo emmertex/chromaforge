@@ -565,8 +565,8 @@ mod tests_tallies;
 mod tests_temp_slider;
 #[cfg(test)]
 mod tests_thumb_churn;
-mod tests_sync_renders;
 #[cfg(test)]
+mod tests_sync_renders;
 #[cfg(test)]
 mod tests_titlebar;
 #[cfg(test)]
