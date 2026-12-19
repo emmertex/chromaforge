@@ -703,8 +703,12 @@ pub fn prepare_jobs_on_disk(
 }
 
 /// [`prepare_jobs_depth`], or [`prepare_jobs_on_disk`] under the session's scratch folder when `spill` is true (the answer
-/// of [`precheck_print`]) and the session has one: the one place a print, a page render and a contact sheet choose how
-/// their renders are held.
+/// of [`precheck_print`]) and the session has one: the one place a print, a page render to PDF and a contact sheet choose
+/// how their renders are held (a JPEG or PNG page render and a book export hold theirs in memory, by design).
+///
+/// `spill` is only ever offered for 8-bit output ([`precheck_print`] says `NoUse` otherwise), and renders kept on disk are
+/// 8-bit: `depth` is not used when they are. A `spill` with no scratch folder to spill to is a job held in memory (the
+/// precheck is what refuses a job the computer cannot hold in memory).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_jobs_spilling(
     s: &mut Session,
@@ -780,7 +784,9 @@ pub fn run_jobs_counted(prepared: Prepared, go: &(dyn Fn(usize) -> bool + Sync))
 }
 
 /// [`run_jobs_watched`] for a run that shows itself on an activity row: it goes on until `watch.cancelled` says stop, and
-/// when the renders are done it clears the note the last look at memory may have left on the row (it is stale then).
+/// when the renders are done it clears the note the last look at memory may have left on the row (it is stale then). A
+/// contact sheet's own run ([`ContactSheetWork::run_watched`]) goes on to make the PDF before the note is stale, and
+/// clears it itself ([`Watch::clear`]).
 pub fn run_jobs_on_row(prepared: Prepared, watch: &Watch<'_>) -> std::result::Result<PreparedPhotos, RenderStop> {
     let photos = run_jobs_watched(prepared, &|_| !(watch.cancelled)(), watch)?;
     watch.clear();
@@ -2052,6 +2058,26 @@ mod tests {
         let (stopped, notes) = run(true);
         assert_eq!(stopped.err(), Some(RenderStop::Cancelled));
         assert!(notes.is_empty(), "a stopped run says nothing more: {notes:?}");
+    }
+
+    /// Renders are held on disk only when asked for, offered and a scratch folder exists; in every other combination they are
+    /// held in memory (and a job asked to spill with nowhere to spill to is not an error here: the precheck decides that).
+    #[test]
+    fn a_job_is_held_on_disk_only_when_it_is_asked_to_and_has_a_folder() {
+        let dir = lcc_testkit::TempDir::new("lc-spilling-choice");
+        for (spill, folder, on_disk) in [(false, false, false), (false, true, false), (true, false, false), (true, true, true)] {
+            let mut s = Session::with_demo();
+            s.scratch_dir = folder.then(|| dir.join("scratch"));
+            let (doc, _) = sheet_of(&s, 3, false);
+            let prepared = prepare_jobs_spilling(&mut s, &doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &roomy(), "t", spill).unwrap();
+            assert_eq!(prepared.scratch.is_some(), on_disk, "spill {spill}, scratch folder {folder}");
+            let photos = run_jobs(prepared).unwrap();
+            assert_eq!(
+                photos.images.len(),
+                if on_disk { 0 } else { 3 },
+                "memory holds the images unless they are on disk (spill {spill}, folder {folder})"
+            );
+        }
     }
 
     fn critical(trust: lcc_sysmem::Trust) -> Option<lcc_sysmem::PressureReading> {
