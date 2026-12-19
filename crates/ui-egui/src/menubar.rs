@@ -1316,6 +1316,13 @@ pub fn forward_to_text_field(app: &mut LccApp, ctx: &egui::Context, shortcut: Op
     true
 }
 
+/// Whether `id` starts a print, contact sheet or book export. Their refusals ("no photos to print", "choose a
+/// printer") are shown wherever they were run from: the menu bar, a shortcut and the system's own menu otherwise
+/// drop an error.
+pub fn is_print_job(id: &str) -> bool {
+    matches!(id, "printui.print" | "printui.printOne" | "app.print" | "dialog.print" | "app.contactSheet" | "book.export")
+}
+
 pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, String> {
     let mut params = if params.is_null() { json!({}) } else { params };
     let culling_cmd = matches!(
@@ -1505,7 +1512,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary")
+            && (matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary") || is_print_job(&id))
         {
             app.toast_error(ui.ctx(), e);
         }

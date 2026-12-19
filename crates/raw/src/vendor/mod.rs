@@ -24,6 +24,7 @@ pub mod mef;
 pub mod mrw;
 pub mod nef;
 mod nef_lens;
+pub use nef_lens::corrects_in_camera;
 pub mod nefc;
 mod nefhe;
 mod nefx;

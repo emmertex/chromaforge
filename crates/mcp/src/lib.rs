@@ -25,7 +25,7 @@ mod server;
 mod slideshow;
 mod tools;
 
-pub use backend::{Backend, ProgressHook, Remote};
+pub use backend::{Backend, BackendError, ProgressHook, Remote};
 pub use base64::{base64_decode, base64_encode};
 pub use headless::{Headless, encode_image, expand_paths, write_image};
 pub use policy::{Policy, SAFE_DENY, SAFE_DENY_TOOLS};

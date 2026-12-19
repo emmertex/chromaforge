@@ -1,8 +1,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod limits;
+pub mod pressure;
 
-pub use limits::{available, effective_total};
+pub use limits::{available, effective_total, mem_available};
+pub use pressure::{Pressure, PressureReading, Trust, pressure, watch_pressure};
 
 /// The memory this computer has (bytes), read once per process without native calls: physical RAM, held on Linux and
 /// Android to the memory limit of the process's cgroup when that is smaller (a container, a Flatpak, a systemd scope).
