@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 /// Frozen history keeps the old wording: released notes and changelogs, and the upstream review ledger.
-const FROZEN: &[&str] = &["docs/changelog", "docs/whats-new.md", "docs/upstream-pr-reviews", "target/", "node_modules", "dist/", ".astro"];
+/// `docs/whats-new` (the frozen file and the per-change entries) is free text anyone adds to, so it is not read.
+const FROZEN: &[&str] = &["docs/changelog", "docs/whats-new", "docs/upstream-pr-reviews", "target/", "node_modules", "dist/", ".astro"];
 
 /// Catalog keys that translate a line of frozen history (`docs/whats-new.md`), so the old wording stays in them.
 const FROZEN_KEYS: &[&str] = &["Slideshow, second window, All Metadata, System Info."];

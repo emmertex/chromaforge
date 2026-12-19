@@ -104,6 +104,14 @@ fn text_of(t: &lcc_layout::TextCell, infos: &[Option<PhotoInfo>], page: usize, p
     expand(&t.text, &info)
 }
 
+/// Stops an output whose photo source lost something ([`PhotoSource::failure`]).
+pub(crate) fn source_ok(photos: &dyn PhotoSource) -> Result<()> {
+    match photos.failure() {
+        Some(why) => Err(PrintError::Output(why)),
+        None => Ok(()),
+    }
+}
+
 /// Writes `doc` as a PDF. Photos are requested at `settings.job.dpi`.
 pub fn to_pdf(
     doc: &Document,
@@ -238,6 +246,7 @@ pub fn to_pdf(
         if crop_marks {
             out.crop_marks(trim, MARK_OFFSET.max(bleed), MARK_LENGTH, MARK_WIDTH);
         }
+        source_ok(photos)?;
         pdf.push_page(out).map_err(|e| PrintError::Output(e.to_string()))?;
     }
     let bytes = pdf.to_bytes().map_err(|e| PrintError::Output(e.to_string()))?;
@@ -349,6 +358,7 @@ pub fn to_jpeg_icc(
         }
         let opt = RenderOptions { dpi: settings.job.dpi, include_bleed: false, show_guides: false, page: i + 1, pages: n };
         let r = render_page(&doc.page, p, photos, text, &opt)?;
+        source_ok(photos)?;
         out.warnings.extend(r.warnings.into_iter().map(|w| format!("page {}: {w}", i + 1)));
         out.files.push(jpeg_icc(&r.image, settings.job.jpeg_quality, Some(ppi), icc)?);
     }

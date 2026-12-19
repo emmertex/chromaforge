@@ -213,7 +213,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             if !compact_zoom {
                 right -= g.step;
                 let r = place(list, &mut right);
-                let text = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100);
+                let text = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom_whole / 100);
                 let resp = ui.interact(r, egui::Id::new("bar-click-zoom"), Sense::click());
                 register(ui.ctx(), "dropdown:clickZoom".to_owned(), r);
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &text));

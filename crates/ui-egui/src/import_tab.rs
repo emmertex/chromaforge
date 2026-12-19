@@ -514,14 +514,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let limits = crate::state::LEFT_WIDTH;
     let (sources_r, rest) = if wide {
         let mut rest = area;
-        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, crate::state::RIGHT_WIDTH.min);
+        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, Some(area.width()));
         (Some((r, max)), rest)
     } else {
         (None, area)
     };
     let (middle, settings_r) = if wide {
         let mut middle = rest;
-        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, 0.0);
+        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, Some(area.width()));
         (middle, Some((r, max)))
     } else {
         (rest, None)
@@ -546,14 +546,20 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // the handles after the contents, so a row reaching a column's edge doesn't take the drag
     if let Some((r, max)) = sources_r
-        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max)
+        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max, true)
     {
         app.ui.import_sources_width = d.width;
+        if d.shift {
+            app.ui.import_settings_width = d.width;
+        }
     }
     if let Some((r, max)) = settings_r
-        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max)
+        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max, true)
     {
         app.ui.import_settings_width = d.width;
+        if d.shift {
+            app.ui.import_sources_width = d.width;
+        }
     }
     // Library's toolbar under the browsed photos (View ▸ Show Toolbar): view modes, sort, flags,
     // rating, colour labels and thumbnail size, for culling the card in place

@@ -570,30 +570,6 @@ fn shortcuts_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
 // ------------------------------------------------------------------------------------- General
 
 fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    // Classic, Compact (Classic drawn denser) or Modern (Android's default), Classic and its denser
-    // twin first; on each, this row switches back (`button:settingsLayout-{0,1,2}`)
-    row(ui, t, crate::i18n::tr("Layout"), |ui| {
-        let now = if app.ui.modern.enabled {
-            2
-        } else if app.compact() {
-            1
-        } else {
-            0
-        };
-        let mut layout = now;
-        let changed = choices(ui, "settingsLayout", &[(0, "Classic – Advanced"), (1, "Compact – Dense"), (2, "Modern – Simple")], &mut layout);
-        crate::help_link::icon(ui, "layout");
-        if changed {
-            let _ = match layout {
-                2 => app.run("view.modernLayout", json!({"on": true})),
-                1 => app.run("view.compactLayout", json!({"on": true})),
-                _ => {
-                    let _ = app.run("view.modernLayout", json!({"on": false}));
-                    app.run("view.compactLayout", json!({"on": false}))
-                }
-            };
-        }
-    });
     // where the Settings window lists its categories: Classic and Compact each keep their own
     // (Modern always lists them down the left of its full-window sheet: no choice there)
     if let Some(mut now) = crate::settings_screen::categories(app) {
@@ -2109,6 +2085,30 @@ fn background_clicks_row(ui: &mut egui::Ui, t: &Tokens, s: &mut crate::state::Ap
 }
 
 fn interface_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    // Classic, Compact (Classic drawn denser) or Modern (Android's default), Classic and its denser
+    // twin first; on each, this row switches back (`button:settingsLayout-{0,1,2}`)
+    row(ui, t, crate::i18n::tr("Layout"), |ui| {
+        let now = if app.ui.modern.enabled {
+            2
+        } else if app.compact() {
+            1
+        } else {
+            0
+        };
+        let mut layout = now;
+        let changed = choices(ui, "settingsLayout", &[(0, "Classic – Advanced"), (1, "Compact – Dense"), (2, "Modern – Simple")], &mut layout);
+        crate::help_link::icon(ui, "layout");
+        if changed {
+            let _ = match layout {
+                2 => app.run("view.modernLayout", json!({"on": true})),
+                1 => app.run("view.compactLayout", json!({"on": true})),
+                _ => {
+                    let _ = app.run("view.modernLayout", json!({"on": false}));
+                    app.run("view.compactLayout", json!({"on": false}))
+                }
+            };
+        }
+    });
     let system = app.system_theme(ui.ctx());
     let forced = forced_slider_layout(app);
     appearance(ui, t, &mut app.ui.settings, system, forced);
@@ -2507,15 +2507,46 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
 // ------------------------------------------------------------------------------- Open Library…
 
 /// Switching libraries is refused while an import (or the folder scan before one) is running: its
-/// remaining batches would be committed into the new library (issue #1509).
+/// remaining batches would be committed into the new library (issue #1509). Also while the app waits for tasks to stop
+/// (a switch already under way, or a quit), and while a quit or switch question waits for its answer: a second request
+/// neither restarts the wait nor asks again.
 pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
+    if let Some(drain) = &app.task_drain {
+        return Err(drain.refusal().into());
+    }
+    match &app.quit_prompt {
+        Some(crate::QuitPrompt::Switch { .. }) => {
+            return Err("another catalog is waiting to open: answer the question about the running tasks first".into());
+        }
+        Some(_) => return Err("the app is asking about quitting: answer that question first".into()),
+        None => {}
+    }
     if crate::lightroom_import::is_running(app) {
         return Err("wait for Lightroom catalog import to finish before switching catalogs".into());
     }
     if app.import.is_some() || app.scan.is_some() {
         return Err("wait for the import to finish before switching catalogs".into());
     }
+    if app.session.restore_running() {
+        return Err("wait for the restore to finish before switching catalogs".into());
+    }
+    if app.session.backup_running() {
+        return Err("wait for the backup to finish, or cancel it, before switching catalogs".into());
+    }
     Ok(())
+}
+
+/// Before a command closes the catalog open (a switch, a rename): `Ok(None)` when it goes on now, `Ok(Some(reply))`
+/// when tasks that closing would cut short are running. Then the question is asked first (Switch Anyway or Cancel,
+/// `panels::notices`), and `command` runs again with `params` (everything already chosen) once they have stopped. Not
+/// asked again for that run ([`LccApp::switch_answered`]).
+pub(crate) fn ask_before_switch(app: &mut LccApp, command: &'static str, params: Value) -> Option<Value> {
+    if app.switch_answered {
+        return None;
+    }
+    let text = crate::panels::notices::switch_question(&app.session.activity)?;
+    app.quit_prompt = Some(crate::QuitPrompt::Switch { text: text.clone(), then: crate::PendingSwitch { command, params } });
+    Some(json!({"opened": false, "asking": true, "tasks": text}))
 }
 
 /// `app.openLibrary {path?}`: close the current library and open (or create) the one at `path`,
@@ -2560,6 +2591,9 @@ pub fn open_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     }
     // `demo`: a newly created library starts with the procedural demo photos (the welcome dialog's choice)
     let demo = p.get("demo").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(asking) = ask_before_switch(app, "app.openLibrary", json!({"path": path, "demo": demo})) {
+        return Ok(asking);
+    }
     switch_library(app, &path, demo)
 }
 
@@ -2576,6 +2610,7 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
     // window layout goes with the catalog being left (the next one's is applied once open)
     crate::window_config::flush(app);
+    crate::panel_widths::flush(app);
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;
@@ -2670,6 +2705,10 @@ pub fn new_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: the folder isn't empty; choose an empty folder or a new name", dir.display()));
     }
+    // (before the folder is made: Cancel leaves nothing behind)
+    if let Some(asking) = ask_before_switch(app, "app.newLibrary", json!({"path": dir.to_string_lossy()})) {
+        return Ok(asking);
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the catalog folder: {e}", dir.display()))?;
     switch_library(app, &dir.to_string_lossy(), false)
 }
@@ -2709,6 +2748,9 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let same_folder = matches!((std::fs::canonicalize(&old), std::fs::canonicalize(&new)), (Ok(a), Ok(b)) if a == b);
     if new.exists() && !same_folder {
         return Err(format!("{C}: {} exists already; choose another name", new.display()));
+    }
+    if let Some(asking) = ask_before_switch(app, C, json!({"name": name})) {
+        return Ok(asking);
     }
     let _task = app.session.activity.start(
         "renameCatalog",
