@@ -4935,6 +4935,7 @@ dependencies = [
  "half",
  "lcc-brand",
  "lcc-raster",
+ "lcc-zipread",
  "miniz_oxide 0.8.9",
  "proptest",
  "rayon",
@@ -5165,6 +5166,7 @@ dependencies = [
  "lcc-fuzzkit",
  "lcc-meta",
  "lcc-net",
+ "lcc-zipread",
  "log",
  "serde",
  "serde_json",
@@ -5651,7 +5653,7 @@ name = "lcc-surface"
 version = "26.50.2"
 dependencies = [
  "lcc-develop",
- "miniz_oxide 0.8.9",
+ "lcc-zipread",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5709,6 +5711,7 @@ dependencies = [
  "lcc-brand",
  "lcc-faces",
  "lcc-testkit",
+ "lcc-zipread",
  "log",
  "rayon",
  "thiserror 2.0.21",
@@ -5908,6 +5911,14 @@ version = "26.50.2"
 dependencies = [
  "lcc-testkit",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lcc-zipread"
+version = "26.50.2"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
