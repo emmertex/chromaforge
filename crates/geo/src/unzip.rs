@@ -169,9 +169,9 @@ mod tests {
         let big = vec![b'a'; 4096];
         let z = build(&[E { claimed: 10, ..deflated("c.txt", &big) }], b"");
         assert!(err(extract(&z, "c.txt", 100)).contains("longer than the list of files says"), "bounded read, not 4096 bytes kept");
-        // a stored entry whose packed size exceeds both the claim and max is refused before the copy
+        // a stored entry whose packed size is not the size it claims is refused before the copy
         let z = build(&[E { claimed: 5, ..stored("c.txt", &big) }], b"");
-        assert!(err(extract(&z, "c.txt", 100)).contains("larger than allowed (100 bytes)"));
+        assert!(err(extract(&z, "c.txt", 100)).contains("damaged"));
         // an overstated size is refused up front
         let z = build(&[E { claimed: 101, ..deflated("c.txt", data) }], b"");
         assert!(err(extract(&z, "c.txt", 100)).contains("larger than allowed (100 bytes)"));

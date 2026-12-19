@@ -350,9 +350,9 @@ fn locate(f: &mut (impl Read + Seek), dir: &Directory, e: &Entry, max_bytes: u64
     if e.zip64 {
         return format("zip64 files are not supported");
     }
-    // (a deflated file's packed size is bounded by the archive itself, and what it unpacks to by the size it claims:
-    // only the unpacked size is the caller's to limit)
-    if e.size > max_bytes || (e.method == 0 && e.compressed > max_bytes) {
+    // (only the unpacked size is the caller's to limit: a deflated file's packed size is bounded by the archive itself, a
+    // stored file's is its size or the file is damaged)
+    if e.size > max_bytes {
         return format(&format!("the file in the archive is larger than allowed ({max_bytes} bytes)"));
     }
     if !matches!(e.method, 0 | 8) {

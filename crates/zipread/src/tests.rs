@@ -149,6 +149,12 @@ fn multi_disk_encrypted_and_zip64_archives_are_refused_by_name() {
         let why = format_err(try_extract(&bad));
         assert!(why.contains("zip64"), "{what}: {why}");
     }
+    // the end record's own zip64 markers: the directory's size and offset
+    for (what, at) in [("the directory's size", eocd + 12), ("the directory's offset", eocd + 16)] {
+        let mut bad = z.clone();
+        set32(&mut bad, at, u32::MAX);
+        assert!(format_err(try_extract(&bad)).contains("zip64"), "{what}");
+    }
     // a file the caller does not ask for may be any of those: only the one asked for is judged
     let mut two = zip(&[("other.bin", b"abc", false), ("model.onnx", &[1u8; 10], false)]);
     let (cd, _) = places(&two);
