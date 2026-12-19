@@ -2835,6 +2835,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The preview paints a page with the egui painter and the export with the book renderer; for the page colour and
+    /// the graphic they must agree (the shapes come from one function, the colours and opacity are each painter's own).
+    /// Compared by what is at the middle of the page and of the graphic's band (a band wide enough for either to cover whole pixels).
+    #[test]
+    fn the_preview_and_the_export_paint_a_page_background_alike() {
+        let _turn = exports_one_at_a_time();
+        let mut h = demo();
+        run(&mut h, "module.book", json!({}));
+        small_book(&mut h);
+        run(&mut h, "book.addPage", json!({"blank": true}));
+        run(&mut h, "book.view", json!({"mode": "single"}));
+        run(&mut h, "book.background", json!({"color": [240, 230, 210], "graphic": "band", "graphicColor": [20, 60, 140], "graphicOpacity": 0.5}));
+        let img = h.snapshot(Duration::from_secs(60));
+        let page = h.app.widgets.iter().find(|(w, _)| w == "book:page:1").map(|(_, r)| *r).expect("the page is on screen");
+        let book = h.app.ui.book.book.clone();
+        let trim = book.trim();
+        let (k, ppp) = (page.width() / trim.w, 1.0);
+        // the export's page at the size the preview drew it
+        let dpi = k * 72.0 * ppp;
+        let mut engine = lcc_text::TextEngine::new();
+        let opt = lcc_book::render::Options { dpi, ..Default::default() };
+        let exported = lcc_book::render::render_page(&book, PageRef::Page(0), &CatalogInfo(&h.app), &mut engine, &opt).unwrap().image;
+        let shown = |x: f32, y: f32| {
+            let c = img.pixels[(y.round() as usize) * img.size[0] + x.round() as usize];
+            [c.r(), c.g(), c.b()]
+        };
+        let made = |x: f32, y: f32| {
+            let p = exported.get((x * dpi / 72.0).round() as usize, (y * dpi / 72.0).round() as usize);
+            [p[0], p[1], p[2]]
+        };
+        let mut probes = vec![(trim.w / 2.0, trim.h / 2.0)];
+        probes.extend(lcc_book::render::graphic_rects(book.background.graphic, trim.w, trim.h).iter().map(|g| (g.x + g.w / 2.0, g.y + g.h / 2.0)));
+        assert_eq!(probes.len(), 2, "the premise: the page has a band");
+        for (x, y) in probes {
+            let (a, b) = (shown(page.min.x + x * k, page.min.y + y * k), made(x, y));
+            assert!(a.iter().zip(&b).all(|(p, q)| p.abs_diff(*q) <= 3), "at ({x:.0}, {y:.0}) pt the preview shows {a:?}, the export {b:?}");
+        }
+        // the premise: a graphic point is not the page colour, so the probes tell the two apart
+        assert_ne!(made(trim.w / 2.0, trim.h / 2.0), made(probes_first_graphic(&book, trim).0, probes_first_graphic(&book, trim).1));
+    }
+
+    /// The middle of the first graphic rectangle of `book`'s background.
+    fn probes_first_graphic(book: &Book, trim: lcc_layout::Size) -> (f32, f32) {
+        let g = lcc_book::render::graphic_rects(book.background.graphic, trim.w, trim.h)[0];
+        (g.x + g.w / 2.0, g.y + g.h / 2.0)
+    }
+
     #[test]
     fn saved_book_names_follow_the_apps_one_file_name_rule() {
         // separators and characters Windows forbids become `_` (they used to be deleted: `a/b` and `ab` were one name)
