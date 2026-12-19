@@ -173,8 +173,12 @@ struct MlSettings {
     paused: Option<bool>,
 }
 
+/// Most bytes the settings file may have.
+const MAX_SETTINGS_BYTES: u64 = 1 << 20;
+
 fn read_settings(dir: &Path) -> MlSettings {
-    std::fs::read(dir.join(SETTINGS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    // (a FIFO or a device named for the file is not opened, and a file past the limit is not read)
+    lcc_readcap::read(&dir.join(SETTINGS_FILE), MAX_SETTINGS_BYTES).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 fn write_settings(dir: &Path, settings: &MlSettings) -> Result<(), String> {

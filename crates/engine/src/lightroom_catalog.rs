@@ -7886,13 +7886,16 @@ mod tests_hostile_reads {
         let file = dir.join("lightroom-index.json");
         assert!(load_index(Some(&file)).unwrap().photos.is_empty(), "missing: an empty index");
         assert!(load_index(None).unwrap().photos.is_empty());
-        // (a sparse file: it reports a length past the limit without holding the bytes)
-        let f = std::fs::File::create(&file).unwrap();
-        f.set_len(MAX_INDEX_BYTES + 1).unwrap();
-        drop(f);
-        let err = load_index(Some(&file)).err().unwrap();
-        assert!(err.to_string().contains("exceeds 1 GiB"), "{err}");
-        std::fs::remove_file(&file).unwrap();
+        // (a sparse file: it reports a length past the limit without holding the bytes; elsewhere than Unix it would)
+        #[cfg(unix)]
+        {
+            let f = std::fs::File::create(&file).unwrap();
+            f.set_len(MAX_INDEX_BYTES + 1).unwrap();
+            drop(f);
+            let err = load_index(Some(&file)).err().unwrap();
+            assert!(err.to_string().contains("exceeds 1 GiB"), "{err}");
+            std::fs::remove_file(&file).unwrap();
+        }
         std::fs::write(&file, "{\"photos\":{\"a\":1},\"collections\":{}}").unwrap();
         assert_eq!(load_index(Some(&file)).unwrap().photos.get("a"), Some(&1));
         std::fs::remove_file(&file).unwrap();

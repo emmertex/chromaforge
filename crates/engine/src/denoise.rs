@@ -1461,7 +1461,7 @@ pub(crate) fn product_path(dir: &Path, key: &str) -> PathBuf {
 }
 
 /// Most entries of the cache folder that are looked at (the cache is kept to a size, so it holds far fewer).
-const MAX_CACHE_ENTRIES: usize = 1_000_000;
+const MAX_CACHE_ENTRIES: usize = 100_000;
 
 /// The `.lcdn` files in `dir`: path, size, last change.
 fn products_in(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {

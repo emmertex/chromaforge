@@ -196,6 +196,7 @@ fn a_fifo_or_a_folder_is_no_model_and_is_not_opened() {
     assert!(Model::load(&dir).is_err(), "a folder");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_model_file_past_the_size_a_model_may_have_is_refused_without_being_read_whole() {
     let dir = lcc_testkit::TempDir::new("lc-inpaint-nn-size");
@@ -205,5 +206,5 @@ fn a_model_file_past_the_size_a_model_may_have_is_refused_without_being_read_who
     f.set_len(proto::MAX_BYTES as u64 + 1).unwrap();
     drop(f);
     let err = Model::load(&file).map(|_| ()).unwrap_err();
-    assert!(err.to_string().contains("too large") || err.to_string().contains("cannot read"), "{err}");
+    assert!(err.to_string().contains("bytes is too large"), "refused for its size, not for what is in it: {err}");
 }

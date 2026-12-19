@@ -685,7 +685,8 @@ fn snapshot_version(snapshot: &Path) -> u32 {
     match crate::safe_file::open_regular(snapshot, std::fs::OpenOptions::new().read(true)) {
         Ok(Some(file)) => {
             let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
-            Header::deserialize(&mut de).ok().map_or(0, |h| h.version)
+            // (the whole document must be one value, as when it was parsed from the bytes: `{"version":9}garbage` has none)
+            Header::deserialize(&mut de).and_then(|h| de.end().map(|()| h)).ok().map_or(0, |h| h.version)
         }
         _ => 0,
     }
@@ -2345,6 +2346,13 @@ mod tests {
         let body = format!("{{\"catalog\":{{\"photos\":[{}0]}},\"version\":4}}", "0,".repeat(4 << 20));
         std::fs::write(&snap, body).unwrap();
         assert_eq!(snapshot_version(&snap), 4);
+        // anything after the document makes it no snapshot, as before it was read as a stream; blanks after it do not
+        std::fs::write(&snap, "{\"version\":9}garbage").unwrap();
+        assert_eq!(snapshot_version(&snap), 0, "trailing bytes");
+        std::fs::write(&snap, "{\"version\":9} \n\n").unwrap();
+        assert_eq!(snapshot_version(&snap), 9, "trailing blanks");
+        std::fs::write(&snap, "{\"version\":9").unwrap();
+        assert_eq!(snapshot_version(&snap), 0, "cut short");
     }
 
     #[cfg(unix)]

@@ -1534,12 +1534,12 @@ mod migrate_tests {
         assert_eq!(got, (true, true));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_record_at_the_size_limit_is_read_as_far_as_the_limit_and_one_over_is_none() {
+    fn a_record_or_patch_past_the_size_limit_is_refused_without_being_read() {
         let dir = lcc_testkit::TempDir::new("lc-genfill-record-size");
         let file = dir.join("r.json");
-        // (blanks are no record: none either way, but the over-limit file must not be read at all, so a sparse file past the limit
-        // stays sparse)
+        // (sparse files past the limits: refused for their size before any byte of them is read)
         let f = std::fs::File::create(&file).unwrap();
         f.set_len(MAX_RECORD_BYTES + 1).unwrap();
         drop(f);

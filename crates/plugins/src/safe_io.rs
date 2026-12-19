@@ -106,15 +106,15 @@ pub(crate) fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 /// length. Public for the host's `fs.copy` ([`crate::HostApi::copy_file`]), which must open its
 /// source the same way.
 pub fn open_checked(path: &Path) -> std::io::Result<(File, u64)> {
-    let moved = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the file changed while opening it (a symbolic link?)");
+    fn moved(_: &Path) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the file changed while opening it (a symbolic link?)")
+    }
     // the name must be a plain file, not a link, before it is opened (a FIFO or a device named for a file in a folder a
     // plug-in may read would block the host thread at the open), and the file opened must be that very file
-    let (f, len) = lcc_readcap::open_read(path, lcc_readcap::Follow::Never).map_err(|e| match e {
-        lcc_readcap::ReadError::Io(e) => e,
-        _ => moved(),
-    })?;
+    let f = lcc_readcap::open_plain(path, std::fs::OpenOptions::new().read(true), lcc_readcap::Follow::Never, moved, moved)?;
+    let len = f.metadata()?.len();
     if path.canonicalize()? != path {
-        return Err(moved());
+        return Err(moved(path));
     }
     Ok((f, len))
 }
@@ -321,9 +321,35 @@ mod tests {
         // (a plugins.json that is a FIFO is a state file that can't be used: opened, nothing loaded, nothing hung)
         let dir = tmp("fifo-state");
         assert!(lcc_testkit::make_fifo(&dir.join("plugins.json")));
-        let m = lcc_testkit::within(10, move || crate::Manager::open_with_features(&dir, &[]).map(|_| ())).expect("a FIFO must not be opened");
+        let again = dir.clone();
+        let m = lcc_testkit::within(10, move || crate::Manager::open_with_features(&again, &[]).map(|_| ())).expect("a FIFO must not be opened");
         assert!(m.is_ok());
+        assert!(std::fs::symlink_metadata(dir.join("plugins.json")).is_ok_and(|m| !m.is_file()), "left where it was");
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_plugins_list_past_its_cap_is_left_alone_and_one_at_it_is_read() {
+        let dir = tmp("state-cap");
+        let file = dir.join("plugins.json");
+        let padded = |len: u64| {
+            let mut text = String::from("{}");
+            text.push_str(&" ".repeat(usize::try_from(len).unwrap() - text.len()));
+            text
+        };
+        std::fs::write(&file, padded(crate::manager::MAX_STATE_BYTES)).unwrap();
+        crate::Manager::open_with_features(&dir, &[]).unwrap();
+        // (read, so a later save may replace it)
+        let at = std::fs::read(&file).unwrap();
+        crate::Manager::open_with_features(&dir, &[]).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), at);
+        // too large: not read, so never replaced by what the pins set would write
+        std::fs::write(&file, padded(crate::manager::MAX_STATE_BYTES + 1)).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        crate::Manager::open_with_features(&dir, &[]).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before, "left as it was");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

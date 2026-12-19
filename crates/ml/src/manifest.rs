@@ -203,8 +203,9 @@ fn valid_sha256(s: &str) -> bool {
 
 /// Compute `(size_bytes, lowercase_hex_sha256)` of `path` using a bounded 64 KiB streaming buffer.
 pub fn sha256_file(path: &Path, max_bytes: u64) -> Result<(u64, String), VerifyError> {
-    let file = std::fs::File::open(path).map_err(|e| VerifyError::Io { path: path.display().to_string(), message: e.to_string() })?;
-    let meta_len = file.metadata().map_err(|e| VerifyError::Io { path: path.display().to_string(), message: e.to_string() })?.len();
+    // (a FIFO or a device named for a model file is not opened; the file is streamed, never held)
+    let (file, meta_len) = lcc_readcap::open_read(path, lcc_readcap::Follow::Links)
+        .map_err(|e| VerifyError::Io { path: path.display().to_string(), message: e.to_string() })?;
     if meta_len > max_bytes {
         return Err(VerifyError::FileTooLarge { name: path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string(), max: max_bytes });
     }

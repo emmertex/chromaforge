@@ -24,7 +24,7 @@ use crate::{Error, Result};
 const MAX_LOG: usize = 500;
 const MAX_PLUGINS: usize = 256;
 /// Most bytes `plugins.json` may have.
-const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Most entries of the plug-ins folder that are looked at (the `.wasm` files among them are then limited to [`MAX_PLUGINS`]).
 const MAX_FOLDER_ENTRIES: usize = 100_000;
 /// The most files, photos or selected ids one plug-in call is given. A caller with more says so (or refuses): the

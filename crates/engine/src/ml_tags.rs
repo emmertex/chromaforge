@@ -639,4 +639,19 @@ mod tests {
         let got = lcc_testkit::within(10, move || serde_json::to_value(read_settings(&d)).unwrap()).expect("a FIFO must not be opened");
         assert_eq!(got, serde_json::to_value(KeywordSettings::default()).unwrap());
     }
+
+    #[test]
+    fn a_settings_file_of_exactly_the_cap_is_used_and_one_byte_more_is_not() {
+        let dir = lcc_testkit::TempDir::new("lc-mltags-cap");
+        let file = settings_path(&dir);
+        let padded = |len: u64| {
+            let mut text = String::from("{\"parent\":\"Zebra\"}");
+            text.push_str(&" ".repeat(usize::try_from(len).unwrap() - text.len()));
+            text
+        };
+        for (len, used) in [(MAX_SETTINGS_BYTES - 1, true), (MAX_SETTINGS_BYTES, true), (MAX_SETTINGS_BYTES + 1, false)] {
+            std::fs::write(&file, padded(len)).unwrap();
+            assert_eq!(read_settings(&dir).parent == "Zebra", used, "{len} bytes");
+        }
+    }
 }
