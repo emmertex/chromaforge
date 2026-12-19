@@ -75,6 +75,9 @@ pub struct Stack {
     /// `prefixes[k]`: the key of the stack's first `k` filters (`prefixes[len] == key`), so a
     /// native run can start from what an earlier stack with those first filters made.
     prefixes: Vec<u64>,
+    /// Per entry, the coverage its output is blended by (#1397): `None` for an entry on the whole frame, the reason
+    /// for one whose mask could not be had (it then runs on the whole frame). Set by [`Self::set_masks`].
+    masks: Vec<Option<Result<Arc<lcc_raster::Plane>, String>>>,
 }
 
 impl Stack {
@@ -96,23 +99,41 @@ impl Stack {
             .map(|(f, r)| {
                 let build = r.as_ref().map(|x| x.module_hash().to_string()).unwrap_or_default();
                 let analysis = f.analysis.as_ref().map(Value::to_string).unwrap_or_default();
-                (f.plugin.clone(), build, Value::Object(f.params.clone()).to_string(), analysis)
+                (f.plugin.clone(), build, Value::Object(f.params.clone()).to_string(), analysis, f.mask)
             })
             .collect();
-        // the stack runs on the source with its film dust filled in: a change there is a new input
-        let film = info
-            .infrared
-            .as_ref()
-            .filter(|_| s.film_dust.on())
-            .map(|ir| (ir.width, ir.height, s.film_dust.sensitivity.to_bits(), s.film_dust.expand.to_bits()));
+        // the stack runs on the source with its film dust filled in: a change there is a new input, and what makes
+        // it one is what the render's own caches key on ([`crate::film_dust_key`], which asks `film_dust::active`)
+        let film = crate::film_dust_key(info, s);
         let prefixes: Vec<u64> = (0..=descs.len()).map(|k| crate::hash_of((descs.get(..k).unwrap_or_default().to_vec(), film))).collect();
         let key = prefixes.last().copied().unwrap_or_default();
-        Stack { entries, key, prefixes }
+        let masks =
+            entries.iter().map(|(f, _)| f.mask.map(|_| Err("masks apply only after the develop adjustments (Display stage)".to_string()))).collect();
+        Stack { entries, key, prefixes, masks }
     }
 
     /// No filters.
     pub fn empty() -> Stack {
-        Stack { entries: Vec::new(), key: 0, prefixes: vec![0] }
+        Stack { entries: Vec::new(), key: 0, prefixes: vec![0], masks: Vec::new() }
+    }
+
+    /// Gives each entry with a [`PluginFilter::mask`] its coverage: `plane` of the entry's mask, the size of the image
+    /// the stack will run on, or why there is none.
+    pub fn set_masks(&mut self, mut plane: impl FnMut(&lcc_develop::FilterMask) -> Result<lcc_raster::Plane, String>) {
+        self.masks = self
+            .entries
+            .iter()
+            .map(|(f, _)| {
+                f.mask.as_ref().map(|m| {
+                    plane(m).map(|mut p| {
+                        if m.invert {
+                            p.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+                        }
+                        Arc::new(p)
+                    })
+                })
+            })
+            .collect();
     }
 
     /// Number of filters.
@@ -197,10 +218,27 @@ impl Stack {
                 warnings.push(format!("{}skipped: image too large", warning_prefix(f)));
                 continue;
             };
+            // a masked entry: its input, to blend its output with by the mask's coverage (#1397)
+            let mask = match self.masks.get(i).cloned().flatten() {
+                Some(Ok(p)) if p.width == w && p.height == h => Some(p),
+                Some(Ok(_)) => {
+                    warnings.push(format!("{}its mask doesn't fit the picture: applied to the whole frame", warning_prefix(f)));
+                    None
+                }
+                Some(Err(e)) => {
+                    warnings.push(format!("{}{e}: applied to the whole frame", warning_prefix(f)));
+                    None
+                }
+                None => None,
+            };
+            let before = mask.as_ref().map(|_| img.to_vec());
             let params = filter_params(f, encoding);
             let r = crate::timed(&format!("plug-in {}", f.plugin), || {
-                filter.apply_rgb_until(img.as_flattened_mut(), w32, h32, frame, &params, &[&cancel, give_way])
+                filter.apply_rgb_until(img.as_flattened_mut(), w32, h32, frame.clone(), &params, &[&cancel, give_way])
             });
+            if let (Some(m), Some(before), Ok(())) = (&mask, &before, &r) {
+                blend_by(img, before, &m.data);
+            }
             match r {
                 Err(lcc_filters::Error::Cancelled) if gave_way() => {
                     ran.gave_way = true;
@@ -215,6 +253,16 @@ impl Stack {
             }
         }
         ran
+    }
+}
+
+/// `out` (a filter's output) blended with its input `before` by `alpha` per pixel: 1 keeps the output, 0 the input.
+fn blend_by(out: &mut [[f32; 3]], before: &[[f32; 3]], alpha: &[f32]) {
+    for ((o, b), a) in out.iter_mut().zip(before).zip(alpha) {
+        let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+        for (oc, bc) in o.iter_mut().zip(b) {
+            *oc = *bc + (*oc - *bc) * a;
+        }
     }
 }
 
@@ -267,6 +315,13 @@ fn mul(m: &[[f32; 3]; 3], c: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2])
 }
 
+/// Source provenance metadata for `_image.source`, when the origin and bit depth are known.
+pub fn image_source(info: &crate::SourceInfo) -> Option<lcc_filters::ImageSource> {
+    let origin = info.space_origin.as_ref()?.clone();
+    let bits_per_sample = info.bits_per_sample?;
+    Some(lcc_filters::ImageSource { origin, bits_per_sample, float: info.float })
+}
+
 /// Most pixels a draft runs Source filters on when it can't reuse a cached result: a drag of a
 /// filter's own parameter stays interactive, the full render after it is exact.
 pub const DRAFT_SOURCE_PIXELS: usize = 500_000;
@@ -274,7 +329,7 @@ pub const DRAFT_SOURCE_PIXELS: usize = 500_000;
 /// The Source stack on `img` (linear Rec.2020, in place): converted to linear sRGB primaries,
 /// filtered with `"encoding":"linear"`, converted back. `draft`: run on a reduced copy (at most
 /// [`DRAFT_SOURCE_PIXELS`]) and scale the result back up.
-pub fn apply_source(stack: &Stack, img: &mut Rgb32f, frame: lcc_filters::FrameInfo, draft: bool, warnings: &mut Vec<String>) {
+pub fn apply_source(stack: &Stack, img: &mut Rgb32f, mut frame: lcc_filters::FrameInfo, draft: bool, warnings: &mut Vec<String>) {
     if stack.is_empty() {
         return;
     }
@@ -290,6 +345,16 @@ pub fn apply_source(stack: &Stack, img: &mut Rgb32f, frame: lcc_filters::FrameIn
         small.data.iter_mut().for_each(|c| *c = mul(&to_2020, *c));
         *img = lcc_raster::resample::resize(&small, img.width, img.height, lcc_raster::resample::Filter::Bilinear);
         return;
+    }
+    frame.draft = draft;
+    if draft {
+        frame.draft_scale = Some(1.0);
+        frame.native_canvas_w = Some(frame.full_w);
+        frame.native_canvas_h = Some(frame.full_h);
+    } else {
+        frame.draft_scale = None;
+        frame.native_canvas_w = None;
+        frame.native_canvas_h = None;
     }
     crate::for_rows(&mut img.data, img.width.max(1), |_, row| row.iter_mut().for_each(|c| *c = mul(&to_srgb, *c)));
     let (w, h) = (img.width, img.height);
@@ -318,7 +383,17 @@ pub(crate) fn apply_native(stack: &Stack, img: &mut Rgb32f, frame: lcc_filters::
 
 fn scale_frame(f: lcc_filters::FrameInfo, k: f64) -> lcc_filters::FrameInfo {
     let s = |v: u32| ((v as f64 * k).round() as u32).max(1);
-    lcc_filters::FrameInfo { x: (f.x as f64 * k).round() as u32, y: (f.y as f64 * k).round() as u32, full_w: s(f.full_w), full_h: s(f.full_h) }
+    lcc_filters::FrameInfo {
+        x: (f.x as f64 * k).round() as u32,
+        y: (f.y as f64 * k).round() as u32,
+        full_w: s(f.full_w),
+        full_h: s(f.full_h),
+        draft: true,
+        draft_scale: Some(k as f32),
+        native_canvas_w: Some(f.full_w),
+        native_canvas_h: Some(f.full_h),
+        source: f.source,
+    }
 }
 
 /// The Display stack on finished samples (`linear`: an HDR render's linear values; otherwise
@@ -346,7 +421,8 @@ pub fn filtered_source<'a>(src: &'a Rgb32f, info: &crate::SourceInfo, s: &Develo
         return Cow::Borrowed(src);
     }
     let mut img = lcc_raster::resample::fit(src, max_edge.max(1), max_edge.max(1), lcc_raster::resample::Filter::Box);
-    let frame = lcc_filters::FrameInfo::whole(img.width as u32, img.height as u32);
+    let mut frame = lcc_filters::FrameInfo::whole(img.width as u32, img.height as u32);
+    frame.source = image_source(info);
     let mut warnings = Vec::new();
     apply_source(&stack, &mut img, frame, false, &mut warnings);
     Cow::Owned(img)
@@ -442,5 +518,32 @@ mod tests_analysis_input {
         s.orientation = lcc_geom::Orientation::Rotate90;
         let (_, w, h) = uncropped_input(&src, &s, 1024);
         assert_eq!((w, h), (200, 400));
+    }
+
+    /// The stack's key follows film dust removal as the render's other caches see it ([`crate::film_dust::active`]): dust on
+    /// without an infrared pass is no change, dust off with one is no change, and with both the key follows the pass itself
+    /// (not only its size) and the sensitivity.
+    #[test]
+    fn the_stacks_key_follows_when_film_dust_is_active() {
+        let key = |info: &crate::SourceInfo, s: &DevelopSettings| Stack::resolve(info, s, FilterStage::Source).key;
+        let plane = |v: f32| Some(Arc::new(lcc_raster::Plane::from_fn(8, 8, |_, _| v)));
+        let ir = plane(0.9);
+        let dust = |on: bool, sensitivity: f64| {
+            let mut s = DevelopSettings::default();
+            s.film_dust.remove = if on { 1.0 } else { 0.0 };
+            s.film_dust.sensitivity = sensitivity;
+            s
+        };
+        let without = crate::SourceInfo::default();
+        let with = crate::SourceInfo { infrared: ir.clone(), ..Default::default() };
+        let off = key(&without, &dust(false, 50.0));
+        assert_eq!(key(&without, &dust(true, 50.0)), off, "dust on, no infrared pass: nothing is filled");
+        assert_eq!(key(&with, &dust(false, 50.0)), off, "an infrared pass, dust off: nothing is filled");
+        let active = key(&with, &dust(true, 50.0));
+        assert_ne!(active, off, "dust on over an infrared pass changes the input");
+        assert_ne!(key(&with, &dust(true, 60.0)), active, "its sensitivity too");
+        assert_eq!(key(&with, &dust(true, 50.0)), active, "the same input, the same key");
+        let other = crate::SourceInfo { infrared: plane(0.2), ..Default::default() };
+        assert_ne!(key(&other, &dust(true, 50.0)), active, "another pass of the same size is another input");
     }
 }

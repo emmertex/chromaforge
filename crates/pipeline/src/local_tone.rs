@@ -44,20 +44,13 @@ pub fn apply_frame(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, fra
     let (w, h) = (img.width, img.height);
     let (ow, oh) = (frame.ow.max(1e-9), frame.oh.max(1e-9));
     let o2t = frame.out_to_oriented(w, h);
-    let user = frame.orient.inverse();
     let to_prophoto = PROPHOTO.from_xyz().mul(&bradford(D65, D50)).mul(&REC2020.to_xyz()).to_f32();
     crate::for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
-            // output pixel → user-oriented source px → EXIF-oriented source (0..1) → active area
-            let s = match &frame.warp {
-                Some(wp) => match wp.frame(&o2t, x, y) {
-                    Some((_, s)) => s,
-                    None => continue,
-                },
-                None => o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)),
-            };
-            let (u, v) = user.map(s.x / ow, s.y / oh, 1.0, 1.0);
-            let (ax, ay) = lt.placement.active(u, v);
+            // output pixel → oriented photo px → EXIF-oriented source (0..1) → active area (blank canvas is left alone)
+            let Some((s, _)) = frame.out_pixel_to_photo(&o2t, x, y, false) else { continue };
+            let u = frame.photo_to_source(Point::new(s.x / ow, s.y / oh));
+            let (ax, ay) = lt.placement.active(u.x, u.y);
             let m = &to_prophoto;
             let q: [f32; 3] = std::array::from_fn(|i| m[i][0] * px[0] + m[i][1] * px[1] + m[i][2] * px[2]);
             let g = eval.gain(q, ax, ay);

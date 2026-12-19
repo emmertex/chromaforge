@@ -40,7 +40,7 @@ fn a_map_round_trips_and_quantises_to_a_4096th_ev() {
         assert!((m.ev_of(i) - 1.3 * i as f64 / 11.0).abs() <= 0.5 / VIGNETTING_CALIBRATION_EV_STEP, "{i}");
     }
     assert_eq!(m.ev_of(99), 0.0);
-    // out-of-range gains are held to what a code can hold, never wrap
+    // out-of-range gains clamp to a code, never wrap
     let e = EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[-1.0, f64::NAN, 99.0, f64::INFINITY]).unwrap();
     assert_eq!(e.ev.0, vec![0, 0, u16::MAX, 0]);
     assert!(EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 3]).is_none());
@@ -120,7 +120,7 @@ fn a_damaged_map_is_no_map() {
     ];
     for (i, m) in cases.iter().enumerate() {
         assert!(map_from_json(m).is_none(), "case {i}");
-        // in a portable partial, a damaged map is dropped and the id left as it was
+        // damaged map in a portable partial: dropped, id kept
         let mut v = json!({"optics": {"vignetting_calibration": id(2.0).as_str(), PORTABLE_MAP_KEY: m}});
         assert!(absorb_portable(&mut v).is_none(), "case {i}");
         assert_eq!(v, json!({"optics": {"vignetting_calibration": id(2.0).as_str()}}), "case {i}");
@@ -170,8 +170,8 @@ fn the_amount_is_kept_in_range() {
     assert_eq!(crate::controls::get(&with_map(None, 42.0), "optics.vignettingCalibrationAmount"), Some(42.0));
 }
 
-/// Design notes §10 *Storage*: named without an amount, a map comes at 100; `null` removes it and keeps the amount;
-/// the amount alone sets only the amount.
+/// Design notes §10 *Storage*: map with no amount comes at 100; `null` removes it, keeps the amount; amount alone sets
+/// only the amount.
 #[test]
 fn partial_settings_follow_the_vignetting_calibration_rule_in_both_merge_paths() {
     let (old, new) = (id(2.0), id(0.5));

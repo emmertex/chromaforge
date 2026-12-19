@@ -1,0 +1,3 @@
+### Alchemy tool profile and bundled base curves
+- A third built-in tool profile, **Alchemy**, is for editing from a base curve: it shows the Base curve row, switches the Tone Equalizer off and leaves everything else on. Default and Witchcraft now hide the Base curve row (a photo that has a curve set always shows it).
+- Two base curves come with the app: **Linear** (flat and dark, a plain starting point) and **Soft shoulder** (a gentle toe, mid-grey where the default rendering puts it, and a soft shoulder with headroom, so pushing Exposure keeps rolling off). Files in your base-curves folder with the same names replace them.

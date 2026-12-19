@@ -103,10 +103,12 @@ pub(crate) fn embeds_location(bytes: &[u8]) -> Option<bool> {
         budget = budget.saturating_sub(item.len());
         let located = match it.kind {
             Kind::Exif => match exif_tiff(&item) {
-                Some(tiff) => crate::try_read_exif(tiff).map_or(true, |m| crate::has_location(&m)),
+                Some(tiff) => crate::try_read_exif(tiff).map_or(true, |m| m.has_location()),
                 None => !item.is_empty(),
             },
-            Kind::Xmp => crate::parse_xmp(&String::from_utf8_lossy(&item)).map_or(true, |x| crate::has_location(&x.metadata)),
+            Kind::Xmp => {
+                crate::parse_xmp(&String::from_utf8_lossy(&item)).map_or(true, |x| x.metadata.has_location() || x.states(crate::is_location_property))
+            }
             Kind::EncodedXmp => true,
         };
         if located {
@@ -625,7 +627,7 @@ mod tests {
     }
 
     fn tiff_with(model: &str) -> Vec<u8> {
-        crate::write_exif(&crate::Metadata { model: Some(model.into()), ..Default::default() })
+        crate::write_exif(&crate::Metadata { model: Some(model.into()), ..Default::default() }).unwrap()
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -830,7 +832,7 @@ mod tests {
     #[test]
     fn a_heic_location_is_seen() {
         let gps = crate::Gps { latitude: 38.7, longitude: -9.1, altitude: None };
-        let tiff = crate::write_exif(&crate::Metadata { gps: Some(gps), ..Default::default() });
+        let tiff = crate::write_exif(&crate::Metadata { gps: Some(gps), ..Default::default() }).unwrap();
         let f = Heif::new().item(2, b"Exif", exif_item(b"Exif\0\0", &tiff), Store::File, 1).cdsc(2, &[1]).build();
         let back = crate::extract(&f).gps.expect("the location");
         assert!((back.latitude - 38.7).abs() < 1e-6 && (back.longitude + 9.1).abs() < 1e-6, "{back:?}");
@@ -853,7 +855,6 @@ mod tests {
         assert_eq!(exif_tiff(&exif_item(&[], b"not a TIFF stream")), None);
         assert_eq!(exif_tiff(&[0, 0]), None);
         assert_eq!(exif_tiff(&[]), None);
-        // and through a whole file, the iPhone way
         let f = Heif::new().item(2, b"Exif", exif_item(b"Exif\0\0", t), Store::File, 1).cdsc(2, &[1]).build();
         assert_eq!(crate::extract(&f).model.as_deref(), Some("Issue sweep camera"));
     }
@@ -972,7 +973,6 @@ mod tests {
             .cdsc(23, &[1])
             .build();
         assert_eq!(crate::extract(&f).title.as_deref(), Some("Primary"));
-        // 32-bit ids in `pitm`, `iinf` and `iref`
         let mut h = Heif::new().item(70_000, b"Exif", exif_item(&[], &tiff_with("Wide")), Store::File, 1).cdsc(70_000, &[70_001]);
         (h.primary, h.items[0].id, h.wide, h.iloc.0) = (70_001, 70_001, true, 2);
         assert_eq!(crate::extract(&h.build()).model.as_deref(), Some("Wide"));
@@ -998,7 +998,6 @@ mod tests {
         }
         assert!(!is_heif(b"\0\0\0\x0cftyp"), "no brand");
         assert!(!is_heif(&[0xff, 0xd8, 0xff, 0xe0, 0, 0x10, b'J', b'F', b'I', b'F', 0, 1]), "JPEG");
-        // a HEIF file without a `meta` box has no metadata
         assert_eq!(crate::embedded(&bx(b"ftyp", b"heic\0\0\0\0mif1heic")), Embedded::default());
     }
 
@@ -1007,13 +1006,11 @@ mod tests {
     #[test]
     fn malformed_bounds_are_refused() {
         let good = Heif::new().item(2, b"Exif", exif_item(&[], &SWEEP_TIFF), Store::File, 1).cdsc(2, &[1]).build();
-        // the `meta` box says it is longer than the file: nothing is read
         let mut f = good.clone();
         let at = u32::from_be_bytes(f[0..4].try_into().unwrap()) as usize; // `meta` follows `ftyp`
         assert_eq!(&f[at + 4..at + 8], b"meta");
         f[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(crate::embedded(&f), Embedded::default());
-        // an extent past the end of the file
         let mut f = good.clone();
         f.truncate(f.len() - 1);
         assert_eq!(crate::embedded(&f).exif, None);
@@ -1081,7 +1078,7 @@ mod tests {
     }
 
     fn tiff_at(latitude: f64) -> Vec<u8> {
-        crate::write_exif(&crate::Metadata { gps: Some(crate::Gps { latitude, longitude: 2.0, altitude: None }), ..Default::default() })
+        crate::write_exif(&crate::Metadata { gps: Some(crate::Gps { latitude, longitude: 2.0, altitude: None }), ..Default::default() }).unwrap()
     }
 
     /// Export's "remove location" check sees GPS anywhere in a HEIF's metadata, not only in the
@@ -1101,7 +1098,6 @@ mod tests {
             .build();
         assert_eq!(crate::extract(&f).gps, None, "the photo's own EXIF has none");
         assert!(crate::embeds_location(&f), "thumbnail");
-        // the primary image's second EXIF item has it
         let f = Heif::new()
             .item(10, b"Exif", exif_item(&[], &plain), Store::File, 1)
             .item(11, b"Exif", exif_item(&[], &tiff_at(1.0)), Store::File, 1)
@@ -1110,7 +1106,6 @@ mod tests {
             .build();
         assert_eq!(crate::extract(&f).gps, None);
         assert!(crate::embeds_location(&f), "second EXIF item");
-        // a thumbnail's XMP has it
         let rdf = ("application/rdf+xml", "");
         let xmp = crate::write_xmp(
             &crate::Metadata { gps: Some(crate::Gps { latitude: 1.0, longitude: 2.0, altitude: None }), ..Default::default() },
@@ -1123,7 +1118,6 @@ mod tests {
             .cdsc(20, &[2])
             .build();
         assert!(crate::embeds_location(&f), "thumbnail XMP");
-        // no location anywhere
         let f = thumb(Heif::new())
             .item(10, b"Exif", exif_item(&[], &plain), Store::File, 1)
             .item(11, b"Exif", exif_item(&[], &tiff_with("Thumbnail")), Store::File, 1)

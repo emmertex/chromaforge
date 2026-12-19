@@ -1,24 +1,16 @@
-//! A network lowered to a flat list of steps over numbered values, for an [`Accelerator`] that keeps every activation
-//! on its device between layers (one upload, one read-back per run instead of one per convolution).
-//!
-//! Shapes are resolved for one input shape; every step names the values it reads and the one it writes, and which
-//! values nothing reads after it. Shape-only operators (`Reshape`, `Flatten`, `Identity`, `Dropout`) make no step: their
-//! output is the same value under another name. Anything this cannot express (a broadcast past four dimensions, a
-//! transposed or batched `Gemm`, a slope that is not per channel) makes the whole lowering `None`, and the net runs
-//! the CPU path instead.
+//! Lowers a `Net` for a fixed input shape into flat steps over numbered values for [`Accelerator`].
+//! Shape-only ops (`Reshape`, `Flatten`, `Identity`, `Dropout`) alias values; unsupported ops/shapes return `None` (falls back to CPU).
 
 use std::borrow::Cow;
 
 use super::*;
 
-/// Value 0 is the network's input.
 pub const INPUT: usize = 0;
 
-/// An operand: a value computed on the device, or a constant (uploaded once and kept, by `id`).
 #[derive(Clone, Debug)]
 pub enum Arg<'a> {
     Value(usize),
-    /// `id` is the same for every run of the same net, so the device can keep the data.
+    /// Stable `id` per net so the device can cache constants across runs.
     Const {
         id: usize,
         data: Cow<'a, [f32]>,
@@ -82,6 +74,148 @@ pub struct Program<'a> {
     pub steps: Vec<Step<'a>>,
     /// Each graph output: its name, the value that holds it and its shape.
     pub outputs: Vec<(String, usize, Vec<usize>)>,
+}
+
+impl Program<'_> {
+    /// Deterministic structural + weight-sample 64-bit fingerprint for persistent plan caching across sessions.
+    /// Intentionally ignores process-local `ConvJob::layer` and `Arg::Const::id` counters.
+    pub fn fingerprint(&self) -> u64 {
+        struct Fnv(u64);
+        impl Fnv {
+            fn u64(&mut self, v: u64) {
+                for b in v.to_le_bytes() {
+                    self.0 ^= u64::from(b);
+                    self.0 = self.0.wrapping_mul(0x100000001b3);
+                }
+            }
+            fn usize(&mut self, v: usize) {
+                self.u64(v as u64);
+            }
+            fn f32(&mut self, v: f32) {
+                self.u64(u64::from(v.to_bits()));
+            }
+            fn slice_sample(&mut self, s: &[f32]) {
+                self.usize(s.len());
+                if !s.is_empty() {
+                    for idx in [0, s.len() / 4, s.len() / 2, (s.len() * 3) / 4, s.len() - 1] {
+                        if let Some(v) = s.get(idx) {
+                            self.f32(*v);
+                        }
+                    }
+                }
+            }
+        }
+        let mut h = Fnv(0xcbf29ce484222325);
+        h.usize(self.lens.len());
+        for &l in &self.lens {
+            h.usize(l);
+        }
+        h.usize(self.steps.len());
+        for step in &self.steps {
+            h.usize(step.out);
+            h.usize(step.free.len());
+            for &f in &step.free {
+                h.usize(f);
+            }
+            match &step.op {
+                Op::Conv(j) => {
+                    h.u64(1);
+                    for v in [j.cin, j.h, j.w, j.cout, j.groups, j.kh, j.kw, j.sh, j.sw, j.pt, j.pl, j.oh, j.ow] {
+                        h.usize(v);
+                    }
+                    h.slice_sample(j.weights);
+                    match j.bias {
+                        Some(b) => {
+                            h.u64(1);
+                            h.slice_sample(b);
+                        }
+                        None => h.u64(0),
+                    }
+                }
+                Op::Unary(u) => {
+                    h.u64(2);
+                    h.u64(u64::from(*u == Unary::Sigmoid));
+                }
+                Op::ChannelAffine { channels, plane } => {
+                    h.u64(3);
+                    h.usize(*channels);
+                    h.usize(*plane);
+                }
+                Op::ChannelPrelu { channels, plane } => {
+                    h.u64(4);
+                    h.usize(*channels);
+                    h.usize(*plane);
+                }
+                Op::Binary { op, dims, a, b } => {
+                    h.u64(5);
+                    h.u64(match op {
+                        Binary::Add => 0,
+                        Binary::Sub => 1,
+                        Binary::Mul => 2,
+                    });
+                    for v in dims.iter().chain(a.iter()).chain(b.iter()) {
+                        h.usize(*v);
+                    }
+                }
+                Op::Gemv { k, n, trans_b, alpha } => {
+                    h.u64(6);
+                    h.usize(*k);
+                    h.usize(*n);
+                    h.u64(u64::from(*trans_b));
+                    h.f32(*alpha);
+                }
+                Op::GlobalAverage { channels, plane } => {
+                    h.u64(7);
+                    h.usize(*channels);
+                    h.usize(*plane);
+                }
+                Op::MaxPool { c, h: ih, w, kh, kw, sh, sw, oh, ow } => {
+                    h.u64(8);
+                    for v in [*c, *ih, *w, *kh, *kw, *sh, *sw, *oh, *ow] {
+                        h.usize(v);
+                    }
+                }
+                Op::Resize { c, h: ih, w, sh, sw } => {
+                    h.u64(9);
+                    for v in [*c, *ih, *w, *sh, *sw] {
+                        h.usize(v);
+                    }
+                }
+                Op::Transpose { dims, strides } => {
+                    h.u64(10);
+                    for v in dims.iter().chain(strides.iter()) {
+                        h.usize(*v);
+                    }
+                }
+            }
+            h.usize(step.args.len());
+            for arg in &step.args {
+                match arg {
+                    Arg::Value(v) => {
+                        h.u64(0);
+                        h.usize(*v);
+                    }
+                    Arg::Const { data, .. } => {
+                        h.u64(1);
+                        h.slice_sample(data);
+                    }
+                }
+            }
+        }
+        h.usize(self.outputs.len());
+        for (name, val, shape) in &self.outputs {
+            h.usize(name.len());
+            for b in name.as_bytes() {
+                h.u64(u64::from(*b));
+            }
+            h.usize(*val);
+            h.usize(shape.len());
+            for &d in shape {
+                h.usize(d);
+            }
+        }
+        h.0
+    }
 }
 
 /// Leading ones up to rank four, or `None` past four.

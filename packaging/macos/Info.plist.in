@@ -72,27 +72,84 @@
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © {{vendor}}. MIT.</string>
 
-  <!-- The app's own format. -->
+  <!-- The photos the app imports (EXTENSIONS in crates/engine/src/import.rs), so Finder's Open
+       With, a drop on the Dock icon and other apps can hand them over; they arrive through
+       crates/opendocs (adapted from upstream #1204). Alternate: offered, never made the default
+       app for these types. public.camera-raw-image covers the raw formats macOS knows, DNG
+       included. -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Camera Raw Image</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.camera-raw-image</string>
+      </array>
+    </dict>
+    <!-- A library's catalog file: Owner, so the app is offered first and, with no other claimant, is the
+         default; it is never set as the default by the app itself. -->
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>{{display_name}} Catalog</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>{{app_id}}.catalog</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Image</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.jpeg</string>
+        <string>public.heic</string>
+        <string>public.heif</string>
+        <string>public.avif</string>
+        <string>public.tiff</string>
+        <string>public.png</string>
+        <string>org.webmproject.webp</string>
+        <string>public.jpeg-xl</string>
+        <string>com.adobe.photoshop-image</string>
+        <string>com.compuserve.gif</string>
+        <string>com.microsoft.bmp</string>
+      </array>
+    </dict>
+  </array>
+
+  <!-- The app's own format: a library's catalog file, `<library name>.<catalog_ext>` (JSON). -->
   <key>UTExportedTypeDeclarations</key>
   <array>
     <dict>
       <key>UTTypeIdentifier</key>
-      <string>{{app_id}}.document</string>
+      <string>{{app_id}}.catalog</string>
       <key>UTTypeDescription</key>
-      <string>{{display_name}} Document</string>
+      <string>{{display_name}} Catalog</string>
       <key>UTTypeConformsTo</key>
       <array>
+        <string>public.json</string>
         <string>public.data</string>
-        <string>public.image</string>
       </array>
       <key>UTTypeIconFile</key>
       <string>{{display_name}}</string>
       <key>UTTypeTagSpecification</key>
       <dict>
         <key>public.filename-extension</key>
-        <array><string>pcraft</string></array>
+        <array><string>{{catalog_ext}}</string></array>
         <key>public.mime-type</key>
-        <array><string>application/x-{{binary}}</string></array>
+        <array><string>application/x-{{binary}}-catalog</string></array>
       </dict>
     </dict>
   </array>

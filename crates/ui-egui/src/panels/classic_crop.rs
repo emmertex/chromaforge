@@ -1,10 +1,3 @@
-//! The crop tool laid out as Lightroom Classic's Crop & Straighten drawer (fork-owned): Aspect and
-//! its lock, Angle with the straighten tool and Auto, Constrain to Image, and Reset / Close. The
-//! rotate and flip buttons (also in the Photo menu, issue #705). The rest of what upstream's Crop
-//! panel holds lives where Lightroom Classic keeps it: the guide overlays in View ▸ Tool Overlay (cycled with ⇧O), and Upright with
-//! the transform sliders in the Edit panel's Transform section ([`transform_body`]). A child module
-//! of `right`, so it uses that file's helpers; upstream's `crop` stays as it is for merges.
-
 use lcc_catalog::PhotoId;
 use serde_json::json;
 
@@ -27,7 +20,6 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.label(crate::i18n::tr("Aspect"));
             let cur = aspect_label(app.crop_tool_aspect(), original, &app.session.crop_aspects.custom);
             let t = Tokens::get(ui.ctx());
-            // a saved ratio's name is the user's own words: not looked up for a translation
             let saved = app.session.crop_aspects.custom.iter().any(|a| a.name == cur);
             let text = if saved { cur.as_str() } else { crate::i18n::tr(&cur) };
             let r = crate::widgets::dropdown(ui, "cropAspect", text, t.font(12.5), t.text);
@@ -42,9 +34,10 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
         ui.add_space(6.0);
-        // rotate and flip, here as well as in Photo ▸ Rotate & Flip (issue #705)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            let row_w = 5.0 * 28.0 + 4.0 * 2.0;
+            ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
             let row = [
                 ("cropRotateLeft", Icon::RotateLeft, "Rotate Left", "photo.rotateLeft", false),
                 ("cropRotateRight", Icon::RotateRight, "Rotate Right", "photo.rotateRight", false),
@@ -59,7 +52,6 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
     });
-    // Angle: the slider (its value can be typed), then the straighten tool and Auto under it
     if let Some(spec) = lcc_develop::controls::find("crop.angle").copied() {
         let out = slider(ui, &spec, d.crop.geometry.angle, true, Some("Angle"));
         super::super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("crop.straighten", json!({"angle": v})));
@@ -82,9 +74,9 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         if ui.checkbox(&mut c, crate::i18n::tr("Constrain to Image")).changed() {
             let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain to Image"}));
         }
+        extend_controls(app, ui, &d);
     });
     padded(ui, |ui| {
-        // one row at the right edge, as the drawer's buttons sit in Lightroom Classic
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if text_button(ui, "cropClose", crate::i18n::tr("Close"), false).clicked() {
                 app.ui.right = RightPanel::Edit;
@@ -95,78 +87,147 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
     });
+    // Transform lives here as well as in the Edit panel (issues #1603, #1684): crop and perspective are one
+    // geometry job. It sits under Close and Reset so the crop's own controls stay in view, and Constrain to
+    // Image above is Transform's Constrain Crop, so it is not repeated.
+    if super::fold_header(app, ui, "cropTransform", "Transform") {
+        transform_controls(app, ui, &d, false);
+    }
 }
 
-/// The Edit panel's Transform section, as Lightroom Classic's Transform panel: Upright, Constrain
-/// Crop and the transform sliders. A clip takes the crop, straighten and flips only.
+fn extend_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings) {
+    let mut e = d.crop.extend;
+    let r = ui.checkbox(&mut e, crate::i18n::tr("Extend Past the Edge"));
+    crate::widgets::register(ui.ctx(), "check:cropExtend", r.rect);
+    if r.changed() {
+        let _ = app.run("crop.extend", json!({"on": e}));
+    }
+    if !d.crop.extend {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    if app.session.edge_fill.running() {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(12.0));
+            ui.label(egui::RichText::new(crate::i18n::tr("Filling edges…")).size(11.0).color(t.text_label));
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        return;
+    }
+    ui.label(egui::RichText::new(crate::i18n::tr("Fill Edges")).size(11.0).color(t.text_label));
+    ui.horizontal_wrapped(|ui| {
+        if text_button(ui, "fillEdgesContentAware", crate::i18n::tr("Content-Aware"), false)
+            .on_hover_text(crate::i18n::tr("Fill the area past the photo from the photo itself, on this computer"))
+            .clicked()
+            && let Err(e) = app.run("crop.fillEdges", json!({"mode": "contentAware"}))
+        {
+            app.toast_error(ui.ctx(), crate::i18n::tr_format!("Fill Edges failed: {e}", e = e));
+        }
+        if text_button(ui, "fillEdgesGenerative", crate::i18n::tr("Generative"), false)
+            .on_hover_text(crate::i18n::tr("Fill the area past the photo with your generative fill service (Settings → Generative Fill)"))
+            .clicked()
+        {
+            super::super::genfill::fill_edges(app, ui.ctx());
+        }
+        if d.edge_fill.is_some() && text_button(ui, "fillEdgesClear", crate::i18n::tr("Clear Fill"), false).clicked() {
+            let _ = app.run("crop.clearFill", json!({}));
+        }
+    });
+}
+
 pub(crate) fn transform_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
-    let video = crate::video_ui::photo_is_video(app, id);
-    crate::video_ui::video_gate(ui, video, |ui| {
+    transform_controls(app, ui, &d, true);
+}
+
+/// Upright and the Transform sliders, for the Edit panel's Transform section and the Crop & Straighten
+/// drawer. `constrain` adds Constrain Crop, which the drawer already shows as Constrain to Image.
+fn transform_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings, constrain: bool) {
+    crate::video_ui::video_gate(ui, false, |ui| {
         padded(ui, |ui| {
-            crate::widgets::row_caption(ui, "upright", "Upright");
-            {
-                use lcc_develop::Upright;
-                let modes = [
-                    ("Off", Upright::Off, "off"),
-                    ("Auto", Upright::Auto, "auto"),
-                    ("Guided", Upright::Guided, "guided"),
-                    ("Level", Upright::Level, "level"),
-                    ("Vertical", Upright::Vertical, "vertical"),
-                    ("Full", Upright::Full, "full"),
-                ];
-                let items: Vec<(&str, &str)> = modes.iter().map(|(l, _, k)| (*l, *k)).collect();
-                let active = modes.iter().position(|(_, m, _)| *m == d.geometry.upright);
-                if let Some(i) = crate::widgets::segmented(ui, "upright", &items, active, 3)
-                    && let Some((_, mode, key)) = modes.get(i)
-                {
-                    let _ = app.run("geometry.upright", json!({"mode": key, "again": Some(i) == active}));
-                    app.ui.tool = if *mode == Upright::Guided { "guidedUpright".into() } else { String::new() };
+            upright_controls(app, ui, d);
+            if constrain {
+                ui.add_space(6.0);
+                let mut c = d.geometry.constrain_crop;
+                if ui.checkbox(&mut c, crate::i18n::tr("Constrain Crop")).changed() {
+                    let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
                 }
-            }
-            let guided = d.geometry.upright == lcc_develop::Upright::Guided;
-            ui.horizontal_wrapped(|ui| {
-                if !guided
-                    && d.geometry.upright != lcc_develop::Upright::Off
-                    && text_button(ui, "uprightUpdate", crate::i18n::tr("Update"), false).clicked()
-                {
-                    let mode = serde_json::to_value(d.geometry.upright).unwrap_or_default();
-                    let _ = app.run("geometry.upright", json!({"mode": mode}));
-                }
-                if guided {
-                    let drawing = app.ui.tool == "guidedUpright";
-                    if text_button(ui, "uprightDraw", crate::i18n::tr("Draw Guides"), drawing).clicked() {
-                        app.ui.tool = if drawing { String::new() } else { "guidedUpright".into() };
-                    }
-                    if !d.geometry.guides.is_empty() && text_button(ui, "uprightClear", crate::i18n::tr("Clear Guides"), false).clicked() {
-                        let _ = app.run("geometry.guides", json!({"guides": []}));
-                    }
-                }
-            });
-            if guided {
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr_format!(
-                        "{} of 4 guides. Drag along lines that should be vertical or horizontal.",
-                        d.geometry.guides.len()
-                    ))
-                    .size(11.0)
-                    .color(Tokens::get(ui.ctx()).text_dim),
-                );
-            }
-            ui.add_space(4.0);
-            let mut c = d.geometry.constrain_crop;
-            if ui.checkbox(&mut c, crate::i18n::tr("Constrain Crop")).changed() {
-                let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
             }
         });
         for spec in lcc_develop::controls::in_section(lcc_develop::Section::Geometry).filter(|c| c.id != "crop.angle") {
-            // (in the Edit panel's Transform: the tool profile in use may hide it)
             if !super::super::edit::shown_here(app, ui, spec.id) {
                 continue;
             }
-            let v = lcc_develop::controls::get(&d, spec.id).unwrap_or(spec.default);
+            let v = lcc_develop::controls::get(d, spec.id).unwrap_or(spec.default);
             let out = slider(ui, spec, v, true, None);
             super::super::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
         }
     });
+}
+
+pub(crate) fn upright_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings) {
+    use lcc_develop::Upright;
+    let modes = [
+        ("Off", Upright::Off, "off"),
+        ("Auto", Upright::Auto, "auto"),
+        ("Guided", Upright::Guided, "guided"),
+        ("Level", Upright::Level, "level"),
+        ("Vertical", Upright::Vertical, "vertical"),
+        ("Full", Upright::Full, "full"),
+    ];
+    let mode = d.geometry.upright;
+    let guided = mode == Upright::Guided;
+    let drawing = app.ui.tool == "guidedUpright";
+    let t = Tokens::get(ui.ctx());
+    let row_h = 26.0;
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.set_min_height(row_h);
+        if cmd_icon(app, ui, "uprightGuidedTool", Icon::GuidedUpright, "Guided Upright", Some("tool.guidedUpright"), drawing).clicked() {
+            if drawing {
+                app.ui.tool = String::new();
+            } else {
+                if !guided {
+                    let r = app.run("geometry.upright", json!({"mode": "guided"}));
+                    super::upright_note(app, ui.ctx(), r.as_ref().ok());
+                }
+                app.ui.tool = "guidedUpright".into();
+            }
+        }
+        if guided {
+            if !d.geometry.guides.is_empty() && text_button(ui, "uprightClear", crate::i18n::tr("Clear Guides"), false).clicked() {
+                let _ = app.run("geometry.guides", json!({"guides": []}));
+            }
+        } else if mode != Upright::Off && text_button(ui, "uprightUpdate", crate::i18n::tr("Update"), false).clicked() {
+            let key = serde_json::to_value(mode).unwrap_or_default();
+            let r = app.run("geometry.upright", json!({"mode": key}));
+            super::upright_note(app, ui.ctx(), r.as_ref().ok());
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let name = modes.iter().find(|(_, m, _)| *m == mode).map_or("Off", |(l, ..)| *l);
+            let color = if mode == Upright::Off { t.text_dim } else { t.text };
+            let r = ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(name)).font(t.semibold(12.0)).color(color)).truncate());
+            crate::widgets::register(ui.ctx(), "label:uprightMode".to_string(), r.rect);
+        });
+    });
+    ui.add_space(4.0);
+    let items: Vec<(&str, &str)> = modes.iter().map(|(l, _, k)| (*l, *k)).collect();
+    let active = modes.iter().position(|(_, m, _)| *m == mode);
+    if let Some(i) = crate::widgets::segmented(ui, "upright", &items, active, 3)
+        && let Some(&(_, picked, key)) = modes.get(i)
+    {
+        let r = app.run("geometry.upright", json!({"mode": key, "again": Some(i) == active}));
+        super::upright_note(app, ui.ctx(), r.as_ref().ok());
+        app.ui.tool = if picked == Upright::Guided { "guidedUpright".into() } else { String::new() };
+    }
+    if guided {
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(crate::i18n::tr_format!(
+                "{} of 4 guides. Drag along lines that should be vertical or horizontal.",
+                d.geometry.guides.len()
+            ))
+            .size(11.0)
+            .color(t.text_dim),
+        );
+    }
 }

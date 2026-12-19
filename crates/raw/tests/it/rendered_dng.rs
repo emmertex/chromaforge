@@ -1,7 +1,7 @@
 //! Render to DNG: a linear DNG of a rendered image reads back as the same pixels and colours.
 
 use lcc_color::{Mat3, PROPHOTO, REC2020, SRGB};
-use lcc_raw::{Method, color, write_rendered_dng};
+use lcc_raw::{Method, RawData, color, write_rendered_dng};
 
 fn image(w: usize, h: usize) -> Vec<f32> {
     (0..w * h).flat_map(|i| [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.25 + (i % 7) as f32 * 0.25]).collect()
@@ -47,4 +47,17 @@ fn rendered_dng_rejects_bad_input_without_panicking() {
     let raw = lcc_raw::decode(&write_rendered_dng(2, 1, &odd, &SRGB, &m, None).unwrap()).unwrap();
     let dev = raw.develop(Method::Bilinear).unwrap();
     assert!(dev.data.iter().flatten().all(|v| v.is_finite() && *v >= 0.0));
+}
+
+/// The shared finite rule (`lcc_raster::finite_sample`, the table in `lcc_codecs`'s docs) then the half range: +infinity is
+/// the brightest a half float holds, 65504 (it used to come out black, where merges and the other readers of float data say
+/// white), NaN and -infinity are black, a negative value is black (a rendered picture has none), and a finite value past the
+/// range is held to its top.
+#[test]
+fn a_rendered_dng_reads_infinity_as_the_brightest_value_not_black() {
+    let m = lcc_meta::Metadata::default();
+    let rgb = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 70000.0, -2.0, 0.5];
+    let raw = lcc_raw::decode(&write_rendered_dng(2, 1, &rgb, &SRGB, &m, None).unwrap()).unwrap();
+    let RawData::F32(got) = &raw.data else { panic!("float data expected") };
+    assert_eq!(got, &vec![0.0, 65504.0, 0.0, 65504.0, 0.0, 0.5]);
 }

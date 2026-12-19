@@ -9,7 +9,8 @@ description = "Background ML inference (L3): device selection with CPU fallback,
 workspace = true
 
 [dependencies]
-lcc-brand = { workspace = true }
+# writes CLIP's vision tower as an ONNX model and runs it through ONNX Runtime where the build has it (desktop)
+lcc-onnxrt = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -17,11 +18,10 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 web-time = { workspace = true }
 
-# native ML inference (candle on the CPU; the GPU runner comes from lcc-gpu through the engine) and checkpoint downloads
+# native ML inference (candle on the CPU; the GPU runner comes from lcc-gpu through the engine)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 candle-core = { workspace = true }
-candle-nn = { workspace = true }
-lcc-fetch = { workspace = true }
 
 [dev-dependencies]
+lcc-brand = { workspace = true }
 lcc-testkit = { workspace = true }

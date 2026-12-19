@@ -5,7 +5,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-/// Lowercase hex SHA-256 of everything `r` yields.
+/// Lowercase hex SHA-256 of `r`.
 pub fn sha256_reader<R: Read>(mut r: R) -> io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -19,12 +19,10 @@ pub fn sha256_reader<R: Read>(mut r: R) -> io::Result<String> {
     Ok(hex(&h.finalize()))
 }
 
-/// Lowercase hex SHA-256 of a file.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     sha256_reader(io::BufReader::new(std::fs::File::open(path)?))
 }
 
-/// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }

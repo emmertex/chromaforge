@@ -10,8 +10,14 @@ use super::{CommandSpec, always, bad, cmd, has_active};
 use crate::{LibrarySource, Session};
 
 pub fn photo_summary(p: &Photo) -> Value {
+    // where the original is, so a script can act on the file a result names (null for a demo photo)
+    let path = match &p.source {
+        lcc_catalog::Source::File { path } => Some(path.as_str()),
+        lcc_catalog::Source::Demo { .. } => None,
+    };
     json!({
         "id": p.id.0,
+        "path": path,
         "fileName": p.file_name,
         "format": p.format,
         "kind": p.kind,
@@ -81,7 +87,8 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
         "id": a.id.0,
         "name": a.name,
         "folder": a.folder,
-        "count": counts.get(&a.id).copied().unwrap_or(0),
+        // (the sidebar's counts leave collection sets out: a set is counted here, from the collections in it)
+        "count": if a.folder { cat.album_count(a.id) } else { counts.get(&a.id).copied().unwrap_or(0) },
         "cover": a.cover.map(|c| c.0),
         "children": children,
     });
@@ -150,6 +157,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "source": s.source,
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
                 "sourceLabel": label,
+                "memoriesDay": (s.source == LibrarySource::Memories).then(|| s.memories_day().to_string()),
                 "filter": s.filter,
                 "sort": s.sort,
                 "selection": s.selection,
@@ -300,7 +308,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(Value::Array(set.into_iter().map(Value::String).collect()))
         }),
-        cmd!(query "profiles.list", "List Profiles", [], None, "{all?: bool (also the profiles the Profile Manager hides)}: every profile (built-in, then imported LUTs marked `imported`) with its group and favourite flag", always, |s, p| {
+        cmd!(query "profiles.list", "List Profiles", [], None, "{all?: bool (also the profiles the Profile Manager hides)}: every profile (built-in, then imported LUTs marked `imported`, plus `unloaded: why` when its table did not load) with its group and favourite flag", always, |s, p| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
             // the user's names, groups and order; imported LUT profiles marked as in `profiles.menu` (#618)
@@ -312,6 +320,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         let mut v = json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(&p.id)});
                         if p.kind == "lut" {
                             v["imported"] = json!(true);
+                            if let Some(why) = s.lut_unloaded_reason(&p.id) {
+                                v["unloaded"] = json!(why);
+                            }
                         }
                         v
                     })
@@ -343,7 +354,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .collect();
             Ok(json!({"groups": groups, "cursor": ph.history_index(), "latest": ph.history_cursor.is_none()}))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, card?: string, helper?: string}: allow/forbid GPU rendering (CPU fallback; `{ENV_PREFIX}_GPU=0` forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why), recoveries (lost devices replaced), events [{seq, kind: lost|recovered|gaveUp, text}] (what happened to the graphics card, in plain words), batch {jobs, bytes, waiting, limitBytes, limitJobs, waits, waitedMs, pauses, pausedMs (running batch renders that paused for the interface), cards (cards taking batch work now), rate {editing, helper} (each card's measured batch speed, bytes/s, null before any), renders {editingInteractive, editingBatch, helperInteractive, helperBatch} (GPU renders so far by card), interfaceBusy} (exports' and preview builds' turns at the cards), card {choice, inUse, switching} (the graphics card for editing: `card` takes a card's key or \"\" for Automatic), helper {state: off|starting|ready|failed|lost, detail, jobs, bytes, waiting} (the second graphics card: `helper` takes \"\" Automatic, \"off\" or a key), adapters [{key, name, kind, memory, backend, drivesScreen, usable, whyNot}]}", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, card?: string, helper?: string}: allow/forbid GPU rendering (CPU fallback; `{ENV_PREFIX}_GPU=0` forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why), recoveries (lost devices replaced in the current run of losses: five, with failed attempts counted, stop the GPU until the app is started again; a replacement that worked for ten minutes is forgiven at the next loss, which starts the count again), events [{seq, kind: lost|recovered|gaveUp, text}] (what happened to the graphics card, in plain words), batch {jobs, bytes, waiting, limitBytes, limitJobs, waits, waitedMs, pauses, pausedMs (running batch renders that paused for the interface), cards (cards taking batch work now), rate {editing, helper} (each card's measured batch speed, bytes/s, null before any), renders {editingInteractive, editingBatch, helperInteractive, helperBatch} (GPU renders so far by card), interfaceBusy} (exports' and preview builds' turns at the cards), card {choice, inUse, switching} (the graphics card for editing: `card` takes a card's key or \"\" for Automatic), helper {state: off|starting|ready|failed|lost, detail, jobs, bytes, waiting} (the second graphics card: `helper` takes \"\" Automatic, \"off\" or a key), adapters [{key, name, kind, memory, backend, drivesScreen, usable, whyNot}]}", always, |_, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
                 lcc_gpu::set_enabled(on);
             }

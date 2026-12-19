@@ -14,11 +14,7 @@ use crate::output::{DeepImage, DeepSamples, OutputDepth, OutputSpace, OutputTrc}
 use crate::tone::ToneMap;
 use crate::{Prepared, SourceInfo, for_rows};
 
-#[inline]
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// Gain of the sharpening detail term (per unit of `Amount / 150`), in stops of luminance per stop of detail.
 pub const SHARPEN_GAIN: f32 = 7.0;
@@ -35,8 +31,14 @@ pub fn sharpen_limit(detail: f64) -> f32 {
 /// mask (`mask` = Masking / 100) so flat areas and noise can be left alone.
 #[inline]
 pub fn sharpen_term(det: f32, limit: f32, mask: f32) -> f32 {
-    let m = if mask > 0.0 { smooth(mask * 0.1, mask * 0.1 + 0.06, det.abs()) } else { 1.0 };
-    SHARPEN_GAIN * m * det / (1.0 + det.abs() / limit)
+    SHARPEN_GAIN * sharpen_gate(det, mask) * det / (1.0 + det.abs() / limit)
+}
+
+/// The Masking edge mask (`mask` = Masking / 100) at band detail `det`: 1 where the photo is
+/// sharpened, 0 in the flat areas Masking leaves alone.
+#[inline]
+pub fn sharpen_gate(det: f32, mask: f32) -> f32 {
+    if mask > 0.0 { smooth(mask * 0.1, mask * 0.1 + 0.06, det.abs()) } else { 1.0 }
 }
 
 /// Whether `s` sharpens with process V4's unsharp mask (older processes boost the Texture band).
@@ -46,6 +48,11 @@ pub fn sharpen_v4(s: &DevelopSettings) -> bool {
 
 /// Entries per tone-curve table ([`curve_luts`], [`local_curve_luts`]; the GPU kernel reads tables of this size).
 pub const CURVE_LUT_N: usize = 1024;
+
+// The tables the GPU kernel reads are all this size; a parametric table (`curve::PARAM_LUT`) goes to the
+// kernel as it is when no point curve is composed over it, and the RGB Contrast tables are sized to match.
+const _: () = assert!(crate::curve::PARAM_LUT == CURVE_LUT_N, "the parametric curve's table must be CURVE_LUT_N long");
+const _: () = assert!(crate::tone::RGB_CONTRAST_N == CURVE_LUT_N, "the RGB Contrast tables are CURVE_LUT_N long");
 
 /// A point curve as a table over `0..1`.
 fn point_lut(p: &[Point]) -> Lut1 {
@@ -81,8 +88,56 @@ fn eval_curves(l: &[Lut1; 3], e: [f32; 3], hdr: bool) -> [f32; 3] {
     }
 }
 
+/// Gamma of the wide curve space (process V10, [`CurveSpace`]): ProPhoto RGB's own encoding.
+pub const CURVE_SPACE_GAMMA: f32 = 1.8;
+
+/// Process V10's space for the Tone Curve (fork issue #1142): linear Rec.2020 → linear ProPhoto RGB
+/// (Bradford D65 → D50) and back. The curves run on those values encoded with gamma
+/// [`CURVE_SPACE_GAMMA`], before the gamut map to the output space, as Lightroom applies its point
+/// curves in its ProPhoto-primaries working space; the result then no longer depends on the export space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurveSpace {
+    pub to_wide: [[f32; 3]; 3],
+    pub from_wide: [[f32; 3]; 3],
+}
+
+impl CurveSpace {
+    pub fn new() -> CurveSpace {
+        CurveSpace {
+            to_wide: lcc_color::REC2020.to_space(&lcc_color::PROPHOTO).to_f32(),
+            from_wide: lcc_color::PROPHOTO.to_space(&lcc_color::REC2020).to_f32(),
+        }
+    }
+
+    /// `stages` (Brightness, Levels, the curve tables and Refine Saturation) on linear Rec.2020 `d`, through the
+    /// wide space. Each channel's non-negative part is encoded and handed over; a negative part (outside ProPhoto)
+    /// passes through. Nothing is clipped here (the gamut map does that).
+    pub fn apply(&self, d: [f32; 3], stages: impl FnOnce([f32; 3]) -> [f32; 3]) -> [f32; 3] {
+        let q = mul3(&self.to_wide, d);
+        let pos = q.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        let e = stages(pos.map(|v| v.powf(1.0 / CURVE_SPACE_GAMMA)));
+        let out: [f32; 3] = std::array::from_fn(|k| q[k] - pos[k] + e[k].max(0.0).powf(CURVE_SPACE_GAMMA));
+        mul3(&self.from_wide, out)
+    }
+
+    /// The curve tables `l` and Refine Saturation `refine` (0..1) in the wide space; above 1 a curve continues with
+    /// slope 1 from its end point.
+    pub fn apply_curves(&self, l: &[Lut1; 3], d: [f32; 3], refine: f32) -> [f32; 3] {
+        self.apply(d, |e0| {
+            let e = eval_curves(l, e0, true);
+            if refine < 1.0 { refine_saturation(e0, e, refine) } else { e }
+        })
+    }
+}
+
+impl Default for CurveSpace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Parametric region curve (encoded domain) composed with the master point curve.
-fn curve_luts(c: &ToneCurve, process: Process) -> Option<[Lut1; 3]> {
+fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     let parametric = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
     let master = !ToneCurve::point_curve_is_identity(&c.master);
     let chans = [&c.red, &c.green, &c.blue].map(|p| !ToneCurve::point_curve_is_identity(p));
@@ -90,7 +145,7 @@ fn curve_luts(c: &ToneCurve, process: Process) -> Option<[Lut1; 3]> {
         return None;
     }
     const N: usize = CURVE_LUT_N;
-    let mut base = crate::curve::ParametricCurve::for_process(c, process).to_lut();
+    let mut base = crate::curve::ParametricCurve::new(c).to_lut();
     let to_pts = |p: &[Point]| p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>();
     if master {
         base = MonotoneCurve::new(&to_pts(&c.master)).to_lut(N).compose(&base);
@@ -165,12 +220,22 @@ fn hue_keeping(l: &Lut1, e: [f32; 3], hdr: bool) -> [f32; 3] {
 /// keeping hue, each channel's curve, Refine Saturation, and back. Lightroom Classic's curves measure in this space
 /// (round 18: ΔE76 ≤ 0.07 on one-channel curves, against 0.8–2.4 in ProPhoto's own gamma 1.8).
 ///
-/// `levels` (process V15's Levels, [`FinishParams::levels_pp`]) run first, on the same encoded ProPhoto values, so Levels
-/// stays before the Tone Curve as it is before the output-space curves of earlier processes.
-pub fn curves_in_prophoto(l: Option<&[Lut1; 4]>, levels: Option<&crate::levels::LevelsK>, d: [f32; 3], hdr: bool, refine_sat: f32) -> [f32; 3] {
+/// `brightness` and `levels` (process V15's, [`FinishParams::levels_pp`]) run first, on the same encoded ProPhoto
+/// values, so they stay before the Tone Curve as they are before the output-space curves of earlier processes.
+pub fn curves_in_prophoto(
+    l: Option<&[Lut1; 4]>,
+    brightness: Option<&crate::brightness::BrightnessK>,
+    levels: Option<&crate::levels::LevelsK>,
+    d: [f32; 3],
+    hdr: bool,
+    refine_sat: f32,
+) -> [f32; 3] {
     let (to_pp, from_pp) = prophoto_matrices();
     let enc = |v: f32| if hdr && v > 1.0 { linear_to_srgb(v) } else { linear_to_srgb(v.clamp(0.0, 1.0)) };
     let mut e0 = mul3(to_pp, d).map(enc);
+    if let Some(b) = brightness {
+        e0 = b.apply(e0, hdr);
+    }
     if let Some(lv) = levels {
         e0 = lv.apply(e0, hdr);
     }
@@ -251,7 +316,12 @@ pub const LOCAL_BLACKS: (f32, f32) = (-5.5, 1.0);
 pub const LOCAL_WB_EV: f32 = 1.5;
 
 /// Number of per-mask terms in [`mask_terms`].
-pub const MASK_TERMS: usize = MASK_SUMS + 8;
+pub const MASK_TERMS: usize = MASK_SUMS + 18;
+
+/// Where a mask's Recolor terms start in its [`mask_terms`] ([`crate::recolor::TERMS`] of them:
+/// [`crate::recolor::terms`], patched per mask from the measured main colours by
+/// [`crate::recolor::with_recolor`]; zeros while off).
+pub const MASK_RECOLOR: usize = MASK_SUMS + 8;
 
 /// Where a mask's own tone range starts in its [`mask_terms`]: Whites from nothing to full, then Blacks
 /// from full to nothing (log2 luminance over middle grey; [`crate::mask_tone`] fits them to the tones
@@ -272,13 +342,24 @@ pub const MASK_SUMS: usize = 17 + crate::colorops::LOCAL_GRADE_TERMS;
 /// pixel is pushed to black (V1 clipped shadows next to bright sky from +10). The GPU mirrors it in
 /// `finish.wgsl`. Sources: He, Sun, Tang, "Single Image Haze Removal Using Dark Channel Prior"
 /// (CVPR 2009), with own easing and veil limit.
+/// A channel is never pushed below where it started or 0 ([`dehaze_floor`]).
 #[inline]
 pub fn dehaze_v3_pixel(c: [f32; 3], dz: f32, d: f32, air: f32) -> [f32; 3] {
     let k = dz.clamp(0.0, 1.0);
     let k = k * (0.4 + 0.6 * k);
     let t = (1.0 - 0.95 * k * d).max(0.3);
     let veil = (air * (1.0 - t)).min(0.9 * c[0].min(c[1]).min(c[2]).max(0.0));
-    c.map(|v| ((v - veil) / t).max(0.0))
+    c.map(|v| dehaze_floor((v - veil) / t, v))
+}
+
+/// Positive dehaze's lower bound for a channel that was `before`: 0, or `before` itself when it was already negative.
+/// Process V13 keeps negative values through the white balance (#1718); flooring them at 0 made the smallest
+/// Dehaze (the soft edge of a mask) jump the pixel, and the GPU, whose mask alpha can be 0 where the CPU's is a
+/// hair above, rendered those pixels up to 11 levels apart. With non-negative input (every earlier process) this is
+/// the plain floor at 0.
+#[inline]
+pub fn dehaze_floor(v: f32, before: f32) -> f32 {
+    v.max(before.min(0.0))
 }
 
 /// A mask's local adjustments as the per-pixel stage uses them (alpha-weighted sums), in order:
@@ -334,6 +415,17 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
         DEFAULT_MASK_TONE[1],
         DEFAULT_MASK_TONE[2],
         DEFAULT_MASK_TONE[3],
+        // Recolor: patched per mask from the measured main colour (crate::recolor::with_recolor)
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
     ]
 }
 
@@ -367,6 +459,9 @@ pub struct FinishParams {
     /// Calibration: primaries matrix (row-major, linear Rec.2020) and shadows tint (−1..1).
     pub calib: Option<[[f32; 3]; 3]>,
     pub shadow_tint: f32,
+    /// Brightness on the encoded values, right after the encode and before the Tone Curve; `None` while 0. See
+    /// [`crate::brightness`].
+    pub brightness: Option<crate::brightness::BrightnessK>,
     /// Tone curves (parametric ∘ point, per channel) on encoded values, 1024 entries each. Before
     /// process V15 only: they run on the output space's sRGB-encoded values, after the output transform.
     pub curves: Option<[Lut1; 3]>,
@@ -377,12 +472,18 @@ pub struct FinishParams {
     /// Levels (beyond Lightroom) on encoded values, after Exposure and right before the Tone Curve; `None` while
     /// neutral. See [`crate::levels`].
     pub levels: Option<crate::levels::LevelsK>,
-    /// Process V15 and later: [`FinishParams::levels`] run in the Tone Curve's stage before the output transform
+    /// Process V15 and later: [`FinishParams::brightness`] and [`FinishParams::levels`] run in the Tone Curve's stage before the output transform
     /// ([`curves_in_prophoto`]), still just before the curves, instead of on the encoded output values.
     pub levels_pp: bool,
     /// Refine Saturation as 0..1 (1 = the curves' own saturation).
     pub refine_sat: f32,
+    /// Process V10: Brightness, Levels and `curves` run in this wide space on linear values before the gamut map
+    /// instead of on the output's encoded values ([`CurveSpace`]); `None` before V10 or while all three are neutral.
+    pub curve_space: Option<CurveSpace>,
     pub vig: Option<Vig>,
+    /// Glow (beyond Lightroom), as a post-pass on the finished encoded window (see
+    /// [`crate::glow`]); `None` while off.
+    pub glow: Option<crate::glow::Params>,
     /// Linear Rec.2020 → linear output RGB, the output's luminance weights (gamut mapping) and its
     /// encoding curve (see [`crate::output`]).
     pub to_out: [[f32; 3]; 3],
@@ -464,6 +565,7 @@ impl FinishParams {
         px_per_long: f64,
         air_pre: f32,
         space: OutputSpace,
+        mask_cap: usize,
     ) -> FinishParams {
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
@@ -487,7 +589,7 @@ impl FinishParams {
             && out_to_norm.0.iter().all(|v| v.is_finite());
         let v7 = match s.process.process() {
             Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6 => false,
-            Process::V7 | Process::V8 | Process::V9 | Process::V15 => true,
+            Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 | Process::V15 => true,
         };
         let particles = if effects && finite_frame && v7 { crate::grain::GrainParams::new(&s.grain, px_per_long) } else { None };
         let grain = (s.grain.amount > 0.0 && effects && finite_frame && !v7).then(|| {
@@ -515,6 +617,13 @@ impl FinishParams {
         } else {
             (full, None)
         };
+        let pp = curves_before_output(s.process.process());
+        let curves = if pp { None } else { curve_luts(&s.curve) };
+        let curves_pp = if pp { curve_luts_pp(&s.curve, s.process.process()) } else { None };
+        let brightness = crate::brightness::BrightnessK::for_peak(s.light.brightness, peak);
+        let levels = crate::levels::LevelsK::new(&s.levels);
+        let curve_space = (!pp && s.process.process() >= lcc_develop::Process::V10 && (curves.is_some() || brightness.is_some() || levels.is_some()))
+            .then(CurveSpace::new);
         FinishParams {
             // a render toned per channel already has the shoulder this step adds
             top_shoulder: per_channel.is_none() && s.process.process() >= lcc_develop::Process::V15 && tones_as_raw(s, info),
@@ -526,14 +635,17 @@ impl FinishParams {
             rgb_contrast,
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             ops: ColorOps::new(s),
-            local_points: crate::colorops::mask_point_ks(s),
-            local_mixers: crate::colorops::mask_mixer_ks(s),
-            curves: if curves_before_output(s.process.process()) { None } else { curve_luts(&s.curve, s.process.process()) },
-            curves_pp: if curves_before_output(s.process.process()) { curve_luts_pp(&s.curve, s.process.process()) } else { None },
-            levels: crate::levels::LevelsK::new(&s.levels),
+            local_points: crate::colorops::mask_point_ks(s, mask_cap),
+            local_mixers: crate::colorops::mask_mixer_ks(s, mask_cap),
+            brightness,
+            curve_space,
+            curves,
+            curves_pp,
+            levels,
             levels_pp: curves_before_output(s.process.process()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
             vig: if effects { vignette(s) } else { None },
+            glow: if effects { crate::glow::Params::of(&s.glow) } else { None },
             to_out: space.from_working(),
             out_luma: space.luma(),
             out_trc: space.trc(),
@@ -589,6 +701,22 @@ impl FinishParams {
 /// lifts its highlights past white ([`ToneMap::camera_hdr`]), so it matches the SDR render below them.
 pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
     base_tone_with_contrast_blacks(s, info, peak, s.light.contrast, s.light.blacks)
+}
+
+/// Why the base curve a raw photo selected (`profile.base_curve`) is not used, for the panel and an export's
+/// warnings: its file is not installed (the photo keeps the id and renders with the default base tone until it is back),
+/// or this build cannot render it. `None`: no curve selected, not a raw (a base curve only replaces a raw's base tone),
+/// or the curve is in use.
+pub fn base_curve_problem(s: &DevelopSettings, raw: bool) -> Option<String> {
+    let id = &s.profile.base_curve;
+    if id.is_empty() || !raw {
+        return None;
+    }
+    let shown = id.strip_prefix(lcc_develop::base_curve::ID_PREFIX).unwrap_or(id);
+    match lcc_develop::base_curve::get(id) {
+        None => Some(format!("The base curve \"{shown}\" was not found; the default base tone is used.")),
+        Some(e) => e.curve.unsupported().map(|why| format!("The base curve \"{shown}\" is not used: {why}; the default base tone is used.")),
+    }
 }
 
 pub fn base_tone_with_contrast_blacks(s: &DevelopSettings, info: &SourceInfo, peak: f32, contrast: f64, blacks: f64) -> ToneMap {
@@ -656,6 +784,13 @@ pub(crate) fn prophoto_floor(s: &DevelopSettings, info: &SourceInfo) -> Option<[
 fn base_tone_at(s: &DevelopSettings, info: &SourceInfo, peak: f32, lrc_hdr: bool, contrast: f64, blacks: f64) -> ToneMap {
     let l = &s.light;
     let raw = tones_as_raw(s, info);
+    // A raw photo that selects a base curve (`profile.base_curve`) takes its base tone from that curve file instead of
+    // the camera look or the generic curve: it replaces them, nothing of `info.camera_tone` is applied. A curve that is
+    // not installed (its file is missing) or that this build cannot render falls through to the default base tone
+    // below, and `base_curve_problem` tells the panel and the export why.
+    if raw && let Some(e) = lcc_develop::base_curve::get(&s.profile.base_curve).filter(|e| e.curve.unsupported().is_none()) {
+        return ToneMap::film(&e.curve, crate::local::film_white_scale(info, s), contrast, l.whites, blacks, peak);
+    }
     // V15's tone at `peak`: V8's roll-off curves with Lightroom Classic's Whites on a raw and kept camera-JPEG tone
     let v9 = |peak: f32| {
         // a raw's Whites up is drawn by the Highlights / Shadows curve ([`crate::tone_lift::whites_on_raw`])
@@ -680,11 +815,13 @@ fn base_tone_at(s: &DevelopSettings, info: &SourceInfo, peak: f32, lrc_hdr: bool
         }
         // a raw's tone curve rolls off into white in stops: a camera curve past its last knot, the
         // generic curve from half a stop below its white point instead of clipping (upstream #3783)
-        Process::V8 | Process::V9 => match info.camera_tone.as_ref().filter(|_| raw) {
-            Some(curve) => ToneMap::camera_rolloff_hdr(curve, contrast, l.whites, blacks, peak),
-            None if raw => ToneMap::rolloff_hdr(contrast, l.whites, blacks, peak),
-            None => ToneMap::display_hdr(contrast, l.whites, blacks, peak),
-        },
+        Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 => {
+            match info.camera_tone.as_ref().filter(|_| raw) {
+                Some(curve) => ToneMap::camera_rolloff_hdr(curve, contrast, l.whites, blacks, peak),
+                None if raw => ToneMap::rolloff_hdr(contrast, l.whites, blacks, peak),
+                None => ToneMap::display_hdr(contrast, l.whites, blacks, peak),
+            }
+        }
         // V15: an SDR display-referred source's Exposure up, Whites and Blacks follow Lightroom Classic's
         Process::V15 if !raw && peak <= 1.0 => ToneMap::display_lrc(contrast, l.whites, blacks, l.exposure),
         // an HDR render of a raw unrolls the SDR curve's shoulder up to the headroom. Display-referred sources
@@ -712,18 +849,31 @@ fn finish_post<T: Copy + Default + Send>(
     linear: bool,
     store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
 ) -> Vec<T> {
-    if post.stack.is_empty() {
+    if post.stack.is_empty() && fp.glow.is_none() {
         return finish_with(p, fp, exact, store);
     }
     let (w, h) = (p.img.width, p.img.height);
-    let mut v = if linear { finish_with(p, fp, true, |_, _, e| e.map(srgb_to_linear_ext)) } else { finish_with(p, fp, exact, |_, _, e| e) };
-    crate::plugin_filters::apply_display(post.stack, &mut v, w, h, post.frame, linear, &mut post.warnings.borrow_mut());
+    // the whole window in its encoded values: Glow (see [`crate::glow`]) runs there, and the
+    // Display-stage plug-ins take it in their own domain
+    let mut v = finish_with(p, fp, if linear { true } else { exact }, |_, _, e| e);
+    if let Some(g) = fp.glow {
+        crate::glow::apply(&mut v, w, h, &g, fp.px_per_long);
+    }
+    if !post.stack.is_empty() {
+        if linear {
+            v.iter_mut().for_each(|e| *e = e.map(srgb_to_linear_ext));
+        }
+        crate::plugin_filters::apply_display(post.stack, &mut v, w, h, post.frame.clone(), linear, &mut post.warnings.borrow_mut());
+        if linear {
+            v.iter_mut().for_each(|e| *e = e.map(linear_to_srgb_ext));
+        }
+    }
     let (ox, oy) = view_origin(fp.view);
     let mut out = vec![T::default(); v.len()];
     for_rows(&mut out, w.max(1), |y, row| {
         for (x, o) in row.iter_mut().enumerate() {
             let e = v.get(y * w + x).copied().unwrap_or_default();
-            *o = store(ox.wrapping_add(x), oy.wrapping_add(y), if linear { e.map(linear_to_srgb_ext) } else { e });
+            *o = store(ox.wrapping_add(x), oy.wrapping_add(y), e);
         }
     });
     out
@@ -757,7 +907,7 @@ pub(crate) fn finish(
     post: &Post<'_, '_>,
 ) -> Rgba8 {
     let (w, h) = (p.img.width, p.img.height);
-    let mut fp = FinishParams::new(s, frame, info, w, h, p.px_per_long, p.air, space);
+    let mut fp = FinishParams::new(s, frame, info, w, h, p.px_per_long, p.air, space, p.mask_cap);
     fp.lift = p.tone_lift.clone();
     fp.edge_pull = p.edge_pull.clone();
     fp.proof = proof.map(|pr| pr.params(space));
@@ -793,7 +943,7 @@ pub(crate) fn finish_deep(
 ) -> DeepImage {
     use lcc_color::transfer::srgb_to_linear;
     let (w, h) = (p.img.width, p.img.height);
-    let mut fp = FinishParams::new(s, frame, info, w, h, p.px_per_long, p.air, space);
+    let mut fp = FinishParams::new(s, frame, info, w, h, p.px_per_long, p.air, space, p.mask_cap);
     fp.lift = p.tone_lift.clone();
     fp.edge_pull = p.edge_pull.clone();
     fp.proof = proof.map(|pr| pr.params(space));
@@ -872,6 +1022,11 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     let rgb_contrast = rgb_contrast.as_ref();
     let mut terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
     with_tone(&mut terms, &p.mask_tone);
+    {
+        let ids: Vec<u32> = p.masks.iter().map(|m| m.id).collect();
+        let adjusts: Vec<lcc_develop::LocalAdjustments> = p.masks.iter().map(|m| m.adjust).collect();
+        crate::recolor::with_recolor(&mut terms, &ids, &adjusts, &p.recolor);
+    }
     // (only when it lines up with the evaluated masks, which it does unless a caller mixed settings)
     let local_points: &[Vec<crate::colorops::PointK>] = if fp.local_points.len() == p.masks.len() { &fp.local_points } else { &[] };
     let local_mixers: &[Option<crate::colorops::Mixer>] = if fp.local_mixers.len() == p.masks.len() { &fp.local_mixers } else { &[] };
@@ -972,7 +1127,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     c = dehaze_v3_pixel(c, dz, d, air);
                 } else if dz > 0.0 {
                     let t = (1.0 - 0.95 * dz.min(1.0) * d).max(0.12);
-                    c = c.map(|v| ((v - air * (1.0 - t)) / t).max(0.0));
+                    c = c.map(|v| dehaze_floor((v - air * (1.0 - t)) / t, v));
                 } else {
                     let k = (-dz).min(1.0) * 0.7 * (0.35 + 0.65 * d);
                     c = c.map(|v| v + (air * 0.9 - v) * k);
@@ -1089,8 +1244,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     }
                     None => {
                         let yl = luminance_2020(c);
-                        let o = tone.apply(yl);
-                        let mut d = if yl > 1e-9 { c.map(|v| v * o / yl) } else { [0.0; 3] };
+                        let (o, mut d) = tone.colour(c, yl);
                         let k = tone.chroma_scale(o);
                         if k != 1.0 {
                             d = d.map(|v| o + (v - o) * k);
@@ -1120,6 +1274,11 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 d = crate::negev_lift::keep_colour(d, tone_map(c.map(|v| v * lift.exp2())));
             }
 
+            // --- a base curve's post-tone colour map (OkLab chroma gain and hue shift; the same in finish.wgsl)
+            if let Some(cm) = tone.colour_map() {
+                d = cm.apply(d);
+            }
+
             // --- primaries (the colourist wheels: lift/gamma/gain/offset, balance before the look)
             if let Some(p) = &ops.primaries {
                 d = p.apply(d);
@@ -1136,6 +1295,42 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             }
             d = crate::colorops::local_grade(d, &l_grade);
 
+            // --- Recolor: each mask's main colour takes its target, keeping shading (crate::recolor)
+            for (m, t) in p.masks.iter().zip(&terms) {
+                if t[MASK_RECOLOR] <= 0.0 {
+                    continue;
+                }
+                let a = m.alpha.data[i];
+                if a <= 0.0 {
+                    continue;
+                }
+                let lab = lcc_color::perceptual::oklab_from_2020(d);
+                // (the recolor block is the fixed tail of the terms: always in range)
+                let out = crate::recolor::apply_terms(lab, &t[MASK_RECOLOR..MASK_RECOLOR + crate::recolor::TERMS], a);
+                d = lcc_color::perceptual::oklab_to_2020(out);
+            }
+
+            // --- process V10: the Tone Curve in its wide space, before the vignette and the gamut map
+            // (with Brightness and Levels before it, in the same order as the older processes run them on output values)
+            if let Some(cs) = &fp.curve_space {
+                d = cs.apply(d, |mut e| {
+                    if let Some(b) = &fp.brightness {
+                        e = b.apply(e, hdr);
+                    }
+                    if let Some(lv) = &fp.levels {
+                        e = lv.apply(e, hdr);
+                    }
+                    if let Some(l) = curves {
+                        let e0 = e;
+                        e = eval_curves(l, e, true);
+                        if fp.refine_sat < 1.0 {
+                            e = refine_saturation(e0, e, fp.refine_sat);
+                        }
+                    }
+                    e
+                });
+            }
+
             // --- vignette (display linear, post-crop)
             if let Some(v) = vig {
                 let u = (vx + x as f32 + 0.5) / vw * 2.0 - 1.0;
@@ -1147,16 +1342,25 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 let t = smooth(v.start, v.start + v.width, dist);
                 if t > 0.0 {
                     let lum = luminance_2020(d).clamp(0.0, 1.0);
-                    if v.amount < 0.0 {
+                    if v.style == VignetteStyle::PaintOverlay {
+                        // Paint is a flat overlay toward black (negative) or white (positive); Color and
+                        // Highlight Priority stay a multiply or a lift, so the style tabs differ once Amount
+                        // leaves 0. Adapted from upstream #1261. (finish.wgsl does the same.)
+                        let w = v.amount.abs() * t;
+                        if v.amount < 0.0 {
+                            d = d.map(|c| c * (1.0 - w));
+                        } else if hdr {
+                            // towards SDR white; never pull HDR highlights down to it
+                            d = d.map(|c| c.max(c * (1.0 - w) + w));
+                        } else {
+                            d = d.map(|c| c * (1.0 - w) + w);
+                        }
+                    } else if v.amount < 0.0 {
                         let mut f = 1.0 + v.amount * t;
                         if v.style == VignetteStyle::HighlightPriority {
                             f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
                         }
-                        if v.style == VignetteStyle::PaintOverlay {
-                            d = d.map(|c| c * (1.0 - (-v.amount) * t) + 0.0);
-                        } else {
-                            d = d.map(|c| c * f);
-                        }
+                        d = d.map(|c| c * f);
                     } else if hdr {
                         // lighten towards SDR white; never pull HDR highlights down to it
                         d = d.map(|c| c + (1.0 - c).max(0.0) * v.amount * t * 0.85);
@@ -1167,9 +1371,9 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             }
 
             // --- process V15's Tone Curve, before the output transform (the same picture in every export space)
-            let levels_pp = fp.levels.as_ref().filter(|_| fp.levels_pp);
-            if curves_pp.is_some() || levels_pp.is_some() {
-                d = curves_in_prophoto(curves_pp.as_ref(), levels_pp, d, hdr, fp.refine_sat);
+            let (brightness_pp, levels_pp) = (fp.brightness.as_ref().filter(|_| fp.levels_pp), fp.levels.as_ref().filter(|_| fp.levels_pp));
+            if curves_pp.is_some() || levels_pp.is_some() || brightness_pp.is_some() {
+                d = curves_in_prophoto(curves_pp.as_ref(), brightness_pp, levels_pp, d, hdr, fp.refine_sat);
             }
 
             // --- gamut map to the output space (desaturate towards luminance until in range);
@@ -1220,12 +1424,17 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             } else {
                 r.map(|v| encode_srgb(srgb, v))
             };
+            // --- Brightness: the one call site of the stage (see `crate::brightness`): on the final in-gamut display
+            // values, right after the encode and before the Tone Curve
+            if let Some(b) = fp.brightness.as_ref().filter(|_| fp.curve_space.is_none() && !fp.levels_pp) {
+                e = b.apply(e, hdr);
+            }
             // --- Levels: the one call site of the stage (see `crate::levels`): after the gamut map and the encode above, so
             // on the final in-gamut display values, and before the Tone Curve (process V15: with its Tone Curve, above).
-            if let Some(lv) = fp.levels.as_ref().filter(|_| !fp.levels_pp) {
+            if let Some(lv) = fp.levels.as_ref().filter(|_| fp.curve_space.is_none() && !fp.levels_pp) {
                 e = lv.apply(e, hdr);
             }
-            if let Some(l) = curves {
+            if let Some(l) = curves.as_ref().filter(|_| fp.curve_space.is_none()) {
                 let e0 = e;
                 e = eval_curves(l, e, hdr);
                 if fp.refine_sat < 1.0 {

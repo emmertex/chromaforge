@@ -1,7 +1,5 @@
-//! Geometry: points, rectangles, affine and projective transforms, and the crop model.
-//!
-//! Conventions: image coordinates are y-down. *Normalized* coordinates map the full (uncropped,
-//! oriented) image to `0..1` on both axes, so tools and settings are resolution independent.
+//! Geometry: points, rects, affine/projective transforms, crop model.
+//! Conventions: y-down; normalized coords map full uncropped oriented image to `0..1`.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -10,8 +8,8 @@ mod crop_drag;
 mod homography;
 mod real;
 
-pub use crop::{CropGeometry, crop_fit_angle, max_inscribed_scale};
-pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, drag_crop};
+pub use crop::{CropGeometry, MAX_EXTEND, crop_fit_angle, max_inscribed_scale};
+pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, drag_crop, drag_crop_extended};
 pub use homography::Homography;
 pub use real::{Interval, Real};
 

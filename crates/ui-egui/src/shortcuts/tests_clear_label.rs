@@ -1,4 +1,3 @@
-//! Clear Color Label (`photo.clearLabel`) is a command of its own, so the keyboard shortcuts editor can give it a key (#2980).
 use egui::{Key, Modifiers};
 use lcc_catalog::{ColorLabel, Op, Photo, PhotoId, Source};
 use serde_json::json;
@@ -26,6 +25,7 @@ fn app() -> lcc_engine::Result<LccApp> {
     }
     s.execute("library.sort", &json!({"key": "fileName", "ascending": true}))?;
     s.execute("library.select", &json!({"ids": [2]}))?;
+    s.undo.clear();
     let mut app = LccApp::new(s, crate::Services { png: None, ..Default::default() });
     super::assign(&mut app.ui.settings.keymap, "photo.clearLabel", Some(KEY)).unwrap();
     Ok(app)
@@ -61,7 +61,6 @@ fn clearing_a_label_has_no_key_until_one_is_given() {
     assert!(super::find_bindable("photo.clearLabel").is_some(), "the shortcuts editor lists it");
     let mut app = app().unwrap();
     assert_eq!(super::shortcut_of(&app.ui.settings.keymap, "photo.clearLabel"), Some(KEY));
-    // the number keys keep Lightroom's meaning: 6-9 set a label, nothing is taken from them
     app.ui.view = ViewMode::PhotoGrid;
     let ctx = egui::Context::default();
     frame(&mut app, &ctx, Some((Key::Num6, Modifiers::NONE)), None);
@@ -77,7 +76,7 @@ fn the_key_clears_the_selected_photos_label_in_grid_and_loupe() {
         press(&mut app, &ctx);
         assert_eq!(labels(&app), [Some(ColorLabel::Green), None, Some(ColorLabel::Green)], "{view:?}");
         assert_eq!(app.session.undo.len(), 1);
-        assert_eq!(app.ui.toast().map(|t| t.0.as_str()), Some("Color label cleared"));
+        assert!(app.ui.toast().is_none(), "the overlay says it, not a toast");
         app.session.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(labels(&app)[1], Some(ColorLabel::Green));
     }
@@ -130,7 +129,6 @@ fn the_menus_none_row_is_the_command_and_shows_its_key() {
     };
     assert_eq!(label, "None");
     assert_eq!(shortcut.as_deref(), Some(KEY));
-    // and the row behaves like the key: Compare clears only the active photo
     app.ui.view = ViewMode::Compare;
     app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
     crate::menubar::run_item(&mut app, "photo.clearLabel", serde_json::Value::Null).unwrap();

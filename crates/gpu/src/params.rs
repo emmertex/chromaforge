@@ -1,5 +1,4 @@
-//! Parameter blocks: the per-pixel stage's [`FinishParams`] packed into the 32-bit words the
-//! `finish` kernel reads (`F_*` constants, generated from [`FIELDS`]), plus its auxiliary tables.
+//! Packs `FinishParams` into 32-bit uniform words (`F_*` from `FIELDS`) + auxiliary tables for the `finish` kernel.
 
 use lcc_color::spline::Lut1;
 use lcc_develop::VignetteStyle;
@@ -8,16 +7,14 @@ use lcc_pipeline::finish::{CURVE_LUT_N, FinishParams, MASK_TERMS, srgb_lut};
 
 use crate::ctx::{FailKind, fail};
 
-/// Entries per tone-curve table (`lcc_pipeline::finish` builds them at this size).
+const _: () =
+    assert!(lcc_develop::MAX_POINT_COLORS == 8, "the GPU's Point Color block holds 8 samples: grow `PC` and `LOCAL_POINT_WORDS` with the limit");
 pub const CURVE_N: u32 = CURVE_LUT_N as u32;
 
-/// Words per mask in the local colour records: the number of Point Color samples, whether the mask
-/// has a Color Mixer, the mixer's [`MIXER_WORDS`], then up to 8 samples of [`POINT_WORDS`].
+/// Words per mask in local color records: `[count, has_mixer, mixer.., 8 * POINT_WORDS]`.
 pub const LOCAL_POINT_WORDS: usize = 2 + MIXER_WORDS + 8 * POINT_WORDS;
-/// Offset of the first Point Color sample in a local colour record.
 pub const LOCAL_POINT_SAMPLES: usize = 2 + MIXER_WORDS;
 
-/// Field name and number of 32-bit words.
 const FIELDS: &[(&str, usize)] = &[
     ("W", 1),
     ("H", 1),
@@ -26,6 +23,10 @@ const FIELDS: &[(&str, usize)] = &[
     ("SRGB_OFF", 1),
     ("CURVE_OFF", 1),
     ("CURVES", 1),
+    // process V10: the curves in the wide space before the gamut map (`finish::CurveSpace`): flag, to/from matrices
+    ("CURVE_WIDE", 1),
+    ("CURVE_TO_WIDE", 9),
+    ("CURVE_FROM_WIDE", 9),
     // process V15's Tone Curve before the output transform (`FinishParams::curves_pp`): four tables at PPCURVE_OFF
     // (parametric ∘ master, red, green, blue) and the working ↔ ProPhoto matrices
     ("PPCURVES", 1),
@@ -248,12 +249,28 @@ const FIELDS: &[(&str, usize)] = &[
     ("RGB_CONTRAST", 1),
     ("RGB_CONTRAST_OFF", 1),
     ("RGB_CONTRAST_ZERO", 1),
+    // Brightness (`FinishParams::brightness`): on/off, `E = e^phi`, the saturation weight and the HDR headroom (encoded peak, 1 for SDR)
+    ("BRIGHTNESS", 1),
+    ("BRIGHTNESS_E", 1),
+    ("BRIGHTNESS_W", 1),
+    ("BRIGHTNESS_H", 1),
     // first row of a band dispatch (the kernel runs over rows Y0.., see `render`)
     ("Y0", 1),
     // the mask planes' stride (0: the whole image's, `w × h`) and the band's first pixel in them
     // (planes too big for one buffer reach the kernel band by band, see `render`)
     ("MASK_N", 1),
     ("MASK_I0", 1),
+    // New fields go here, at the end, so the fields before keep their offsets: with the base curve's six inserted
+    // after HUE_CLIP instead, WARP (DX12's software adapter, the Nightly's GPU equivalence job) rendered every
+    // equivalence scene 7-11 LSB off the CPU while hardware GPUs and lavapipe still matched (cause not found).
+    // a base curve file's channel share (`lcc_pipeline::tone::ToneMap::channel_share`)
+    ("TONE_SHARE", 1),
+    // a base curve's post-tone colour map (`lcc_pipeline::colour_map`): flag, table offset in `aux`, knot counts (hues, lightness, chroma)
+    ("COLOUR_MAP", 1),
+    ("CM_OFF", 1),
+    ("CM_NH", 1),
+    ("CM_NL", 1),
+    ("CM_NC", 1),
 ];
 
 /// `(name, index)` of every field (for the WGSL constants).
@@ -323,7 +340,7 @@ pub struct Present {
 /// mask terms | local-curve slots | local-curve LUTs) for `fp` with `masks` (their local adjustments' terms) and
 /// `curves` (their local Curves, [`lcc_pipeline::finish::local_curve_luts`], in the same order).
 ///
-/// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
+/// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Caller`]: the host got it wrong, the device is fine) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
 pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Option<[Lut1; 3]>], present: &Present) -> (Vec<u32>, Vec<f32>) {
     let mut aux: Vec<f32> = fp.tone.lut().to_vec();
@@ -337,7 +354,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
                 // a wrong-length curve would shift every later aux offset and make the kernel read
                 // the wrong data. `fail()` records the failure on this thread so the render falls
                 // back to the CPU; the empty block returned here is never bound to a pipeline.
-                fail(FailKind::Fatal, format!("curve table has {} entries, expected {}", l.v.len(), CURVE_N));
+                fail(FailKind::Caller, format!("curve table has {} entries, expected {}", l.v.len(), CURVE_N));
                 return (Vec::new(), aux);
             }
             aux.extend_from_slice(&l.v);
@@ -417,10 +434,14 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     let rgb_contrast_off = aux.len();
     if let Some(rc) = &fp.rgb_contrast {
         if rc.lut().len() != lcc_pipeline::tone::RGB_CONTRAST_N {
-            fail(FailKind::Fatal, format!("rgb_contrast table has {} entries, expected {}", rc.lut().len(), lcc_pipeline::tone::RGB_CONTRAST_N));
+            fail(FailKind::Caller, format!("rgb_contrast table has {} entries, expected {}", rc.lut().len(), lcc_pipeline::tone::RGB_CONTRAST_N));
             return (Vec::new(), aux);
         }
         aux.extend_from_slice(rc.lut());
+    }
+    let colour_map_off = aux.len();
+    if let Some(cm) = fp.tone.colour_map() {
+        aux.extend(cm.table());
     }
     // local Color Mixer and Point Color: one record per mask (each list used only when it lines up
     // with the masks, as on the CPU)
@@ -447,7 +468,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
         for m in 0..masks.len() {
             let mut rec = [0.0f32; LOCAL_POINT_WORDS];
             let points: &[lcc_pipeline::colorops::PointK] = if points_ok { fp.local_points.get(m).map_or(&[], Vec::as_slice) } else { &[] };
-            rec[0] = points.len().min(8) as f32;
+            rec[0] = points.len().min(lcc_develop::MAX_POINT_COLORS) as f32;
             match fp.local_mixers.get(m).and_then(Option::as_ref).filter(|_| mixers_ok) {
                 Some(Mixer::Bands(mk)) => {
                     rec[1] = 1.0;
@@ -464,7 +485,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
                 }
                 None => {}
             }
-            for (slot, v) in rec.iter_mut().skip(LOCAL_POINT_SAMPLES).zip(points.iter().take(8).flat_map(|k| k.words())) {
+            for (slot, v) in rec.iter_mut().skip(LOCAL_POINT_SAMPLES).zip(points.iter().take(lcc_develop::MAX_POINT_COLORS).flat_map(|k| k.words())) {
                 *slot = v;
             }
             aux.extend_from_slice(&rec);
@@ -492,7 +513,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     p.u("SRGB_OFF", srgb_off as u32);
     p.u("CURVE_OFF", curve_off as u32);
     p.b("CURVES", fp.curves.is_some());
-    let levels_pp = fp.levels_pp && fp.levels.is_some();
+    let levels_pp = fp.levels_pp && (fp.levels.is_some() || fp.brightness.is_some());
     if fp.curves_pp.is_some() || levels_pp {
         let (to_pp, from_pp) = lcc_pipeline::finish::prophoto_matrices();
         p.b("PPCURVES", fp.curves_pp.is_some());
@@ -500,6 +521,11 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
         p.u("PPCURVE_OFF", ppcurve_off as u32);
         p.fs("PP_M", to_pp.as_flattened());
         p.fs("PP_INV", from_pp.as_flattened());
+    }
+    if let Some(cs) = &fp.curve_space {
+        p.b("CURVE_WIDE", true);
+        p.fs("CURVE_TO_WIDE", cs.to_wide.as_flattened());
+        p.fs("CURVE_FROM_WIDE", cs.from_wide.as_flattened());
     }
     p.u("LCURVE_OFF", lcurve_off as u32);
     p.b("LCURVES", next > 0.0);
@@ -518,6 +544,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     p.b("DEHAZE_V3", fp.dehaze_v3);
     p.b("SHARPEN_V4", fp.sharpen_v4);
     p.b("HUE_CLIP", fp.hue_clip);
+    p.f("TONE_SHARE", fp.tone.channel_share());
     p.b("DITHER", fp.dither);
     p.b("TOP_SHOULDER", fp.top_shoulder);
     p.f("SHARPEN", fp.sharpen);
@@ -541,8 +568,8 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     p.fs("MIX_LUM", &ops.lum);
     p.b("MIXT", mixt_off.is_some());
     p.u("MIXT_OFF", mixt_off.and_then(|o| u32::try_from(o).ok()).unwrap_or(0));
-    p.u("NPC", ops.points.len().min(8) as u32);
-    let pc: Vec<f32> = ops.points.iter().take(8).flat_map(|k| k.words()).collect();
+    p.u("NPC", ops.points.len().min(lcc_develop::MAX_POINT_COLORS) as u32);
+    let pc: Vec<f32> = ops.points.iter().take(lcc_develop::MAX_POINT_COLORS).flat_map(|k| k.words()).collect();
     p.fs("PC", &pc);
     p.b("BW", ops.bw.is_some());
     p.fs("BW_MIX", &ops.bw.unwrap_or([0.0; 8]));
@@ -638,7 +665,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     p.fs("OUT_Y", &fp.out_luma);
     let (trc, gamma) = fp.out_trc.code();
     p.u("OUT_TRC", trc);
-    p.f("PEAK", if fp.peak.is_finite() { fp.peak.max(1.0) } else { 1.0 });
+    p.f("PEAK", lcc_pipeline::tone::sane_peak(fp.peak));
     p.f("OUT_GAMMA", gamma);
     if let Some(pp) = fp.proof.as_ref().filter(|pp| pp.table.is_none()) {
         p.b("PROOF", true);
@@ -698,6 +725,19 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
         p.b("RGB_CONTRAST", true);
         p.u("RGB_CONTRAST_OFF", rgb_contrast_off as u32);
         p.f("RGB_CONTRAST_ZERO", rc.zero());
+    }
+    if let Some(cm) = fp.tone.colour_map() {
+        p.b("COLOUR_MAP", true);
+        p.u("CM_OFF", colour_map_off as u32);
+        p.u("CM_NH", cm.hues() as u32);
+        p.u("CM_NL", cm.lightness_knots() as u32);
+        p.u("CM_NC", cm.chroma_knots() as u32);
+    }
+    if let Some(b) = &fp.brightness {
+        p.b("BRIGHTNESS", true);
+        p.f("BRIGHTNESS_E", b.e);
+        p.f("BRIGHTNESS_W", b.sat_weight());
+        p.f("BRIGHTNESS_H", b.h);
     }
     let grain_on = fp.grain.is_some() || fp.particles.is_some();
     if let Some((amt, cell, rough, seed)) = fp.grain {

@@ -1,0 +1,3 @@
+### Automatic masks follow a flipped photo
+- Sky, Landscape, People, Subject and Background masks came out mirrored on a photo with Flip Horizontal or Vertical on, because the models saw the flipped photo and their selections were then flipped a second time. They now see the photo as it was shot, and turning a flip on or off no longer runs the models again.
+- A mask drawn under an automatic Upright (Auto, Level, Vertical, Full) that has not been analysed yet, for a photo whose settings came from an XMP, the command line or a hand-written edit, is no longer moved by the whole correction. It stays where it was drawn until the analysis is stored.

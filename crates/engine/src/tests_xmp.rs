@@ -68,7 +68,7 @@ pub(crate) fn write_png(path: &Path, seed: u8) {
 }
 
 pub(crate) fn synthetic_psd_with_metadata(metadata: &lcc_meta::Metadata) -> Vec<u8> {
-    let exif = lcc_meta::write_exif(metadata);
+    let exif = lcc_meta::write_exif(metadata).unwrap();
     let xmp = lcc_meta::write_xmp(metadata, None);
     let pixels = [40, 80, 120];
     let image = lcc_codecs::EncodeImage::new(1, 1, 3, lcc_codecs::Samples::U8(&pixels));
@@ -77,7 +77,7 @@ pub(crate) fn synthetic_psd_with_metadata(metadata: &lcc_meta::Metadata) -> Vec<
 }
 
 pub(crate) fn synthetic_psb_with_metadata(metadata: &lcc_meta::Metadata) -> Vec<u8> {
-    let exif = lcc_meta::write_exif(metadata);
+    let exif = lcc_meta::write_exif(metadata).unwrap();
     let xmp = lcc_meta::write_xmp(metadata, None);
     let pixels = [1024u16, 2048, 3072];
     let image = lcc_codecs::EncodeImage::new(1, 1, 3, lcc_codecs::Samples::U16(&pixels));
@@ -161,7 +161,7 @@ fn auto_write_and_naming_preference() {
     assert!(!src.join("a.xmp").exists(), "auto-write is off by default");
 
     let v = s.execute("library.xmpPreferences", &json!({"autoWrite": true, "naming": "full", "autoRead": true})).unwrap();
-    assert_eq!(v, json!({"autoWrite": true, "naming": "full", "autoRead": true, "writeBrowsed": false}));
+    assert_eq!(v, json!({"autoWrite": true, "naming": "full", "autoRead": true, "writeBrowsed": false, "writeAnalysis": false}));
     s.execute("photo.rate", &json!({"rating": 5})).unwrap();
     let sidecar = src.join("a.png.xmp");
     assert!(sidecar.is_file());
@@ -606,7 +606,7 @@ const STORED_FRAME_REGIONS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
 /// A JPEG of 32 × 24 pixels stored sideways (Exif orientation 6, shown 24 × 32), with `packet` embedded when given.
 fn write_turned_jpeg(path: &Path, packet: Option<&str>) {
     let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
-    let exif = lcc_meta::write_exif(&lcc_meta::Metadata { orientation: Some(lcc_meta::Orientation::Rotate90), ..Default::default() });
+    let exif = lcc_meta::write_exif(&lcc_meta::Metadata { orientation: Some(lcc_meta::Orientation::Rotate90), ..Default::default() }).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), xmp: packet, ..Default::default() };
     let bytes = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -670,8 +670,99 @@ fn regions_drawn_on_the_photo_as_stored_land_on_the_upright_photo() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// A hand-drawn face region is a normal face region: undoable, catalog-only (the sidecar is untouched), listed
-/// with the rest, and refused when it is not a real box.
+/// Upstream #4378 review: a photo whose Exif states a size of the wrong shape (24 × 32, left from before an edit) while its
+/// pixels are 32 × 24, no orientation, and boxes drawn on 32 × 24: the pixels, not the stale Exif size, decide at import,
+/// so the boxes stay as written (and agree with Read Metadata from File).
+#[test]
+fn a_stale_exif_size_does_not_turn_faces_drawn_on_the_pixels_shape() {
+    let src = temp_dir("regions-stale-exif-size");
+    let file = src.join("p.jpg");
+    let exif = {
+        use lcc_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+        let mut sub = IfdBuilder::new();
+        sub.set(t::PIXEL_X_DIMENSION, Value::Long(vec![24]));
+        sub.set(t::PIXEL_Y_DIMENSION, Value::Long(vec![32]));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set_child(t::EXIF_IFD, sub);
+        [b"Exif\0\0".as_slice(), &TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()].concat()
+    };
+    let img = lcc_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), xmp: Some(STORED_FRAME_REGIONS), ..Default::default() };
+    std::fs::write(&file, lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let check = |s: &Session, when: &str| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((p.width, p.height), (32, 24), "{when}");
+        assert_eq!(p.meta.regions.len(), 1, "{when}");
+        let r = p.meta.regions[0].rect;
+        let got = [r.x0, r.y0, r.x1, r.y1];
+        assert!(got.iter().zip([0.2, 0.325, 0.3, 0.475]).all(|(g, w)| (g - w).abs() < 1e-9), "{when}: turned by the stale Exif size: {got:?}");
+    };
+    check(&s, "imported");
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "{read}");
+    check(&s, "read again");
+}
+
+/// Upstream #4378: an iPhone photo saved upright: its pixels were turned (24 × 32 here) and its Exif orientation dropped, but its face
+/// regions are still those the camera drew on the sideways frame it shot (`AppliedToDimensions` 32 × 24), each with
+/// Apple's `AngleInfoRoll`. The boxes are turned onto the pixels: by Exif orientation 6 for a roll near 270 (the
+/// phone held the usual way), by 8 for one near 90. With and without an Exif that states the size.
+#[test]
+fn faces_drawn_before_the_pixels_were_turned_land_on_the_faces() {
+    let src = temp_dir("regions-turned-pixels");
+    let packet = |roll: u32| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"
+                xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:apple-fi="http://ns.apple.com/faceinfo/1.0/"
+                xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#">
+             <mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Seq><rdf:li><rdf:Description mwg-rs:Type="Face">
+              <mwg-rs:Area stArea:y="0.4" stArea:w="0.1" stArea:x="0.25" stArea:h="0.15" stArea:unit="normalized"/>
+              <mwg-rs:Extensions apple-fi:AngleInfoYaw="3" apple-fi:AngleInfoRoll="{roll}" apple-fi:ConfidenceLevel="703" apple-fi:FaceID="1"/>
+             </rdf:Description></rdf:li></rdf:Seq></mwg-rs:RegionList>
+             <mwg-rs:AppliedToDimensions stDim:h="24" stDim:w="32" stDim:unit="pixel"/></mwg-rs:Regions>
+            </rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let size_exif = {
+        use lcc_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+        let mut sub = IfdBuilder::new();
+        sub.set(t::PIXEL_X_DIMENSION, Value::Long(vec![24]));
+        sub.set(t::PIXEL_Y_DIMENSION, Value::Long(vec![32]));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set_child(t::EXIF_IFD, sub);
+        [b"Exif\0\0".as_slice(), &TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()].concat()
+    };
+    let img = lcc_raster::Rgba8::from_fn(24, 32, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    for (roll, want) in [(261, [0.525, 0.2, 0.675, 0.3]), (88, [0.325, 0.7, 0.475, 0.8])] {
+        for exif in [None, Some(size_exif.as_slice())] {
+            let file = src.join(format!("roll{roll}-{}.jpg", exif.is_some()));
+            let xmp = packet(roll);
+            let meta = lcc_codecs::EncodeMeta { exif, xmp: Some(&xmp), ..Default::default() };
+            std::fs::write(&file, lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap()).unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |s: &Session, when: &str| {
+                let p = s.catalog.photo(id).unwrap();
+                assert_eq!((p.width, p.height), (24, 32), "{when}");
+                assert_eq!(p.meta.regions.len(), 1, "{when}");
+                let r = p.meta.regions[0].rect;
+                let got = [r.x0, r.y0, r.x1, r.y1];
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "roll {roll}, Exif size {}, {when}: {got:?}", exif.is_some());
+            };
+            check(&s, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s, "read again");
+        }
+    }
+}
+
+/// A hand-drawn face region is a normal face region: undoable, listed with the rest, and refused when it is not a real box.
 #[test]
 fn adding_a_region_draws_a_face_and_refuses_bad_boxes() {
     let src = temp_dir("region-add");
@@ -708,10 +799,10 @@ fn adding_a_region_draws_a_face_and_refuses_bad_boxes() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Removing a face box is a catalog-only, undoable edit: it never rewrites the sidecar (Lightroom's
-/// regions and everything else in it stay byte for byte), even with auto-write on.
+/// Removing a face box is an undoable edit that reaches the sidecar like any other (issue #1799): with auto-write on,
+/// the sidecar no longer states the box, so reading it again doesn't bring the box back.
 #[test]
-fn removing_a_region_is_undoable_and_leaves_the_sidecar_alone() {
+fn removing_a_region_is_undoable_and_reaches_the_sidecar() {
     let src = temp_dir("region-remove");
     write_png(&src.join("portrait.png"), 9);
     std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
@@ -727,21 +818,21 @@ fn removing_a_region_is_undoable_and_leaves_the_sidecar_alone() {
     let r = s.execute("photo.removeRegion", &json!({"index": 0})).unwrap();
     assert_eq!(r["removed"], "Jane Doe");
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), n - 1);
-    assert_eq!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "the sidecar is untouched");
-    // an ordinary edit still auto-writes (the guard is per command)
-    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
-    assert_ne!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "auto-write still works for other edits");
-    // undo brings the region back
+    let after = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    assert_ne!(after.as_bytes(), before.as_slice(), "the sidecar was written");
+    assert!(lcc_meta::parse_xmp(&after).unwrap().metadata.regions.is_empty(), "{after}");
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), n - 1, "reading it again doesn't bring the box back");
     s.execute("edit.undo", &json!({})).unwrap();
+    // undo brings the region back
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), n);
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Resizing a face box is a catalog-only, undoable edit with strict input handling; it leaves the
-/// sidecar alone like removal does.
+/// Resizing a face box is an undoable edit with strict input handling; like removal, it reaches the sidecar.
 #[test]
-fn resizing_a_region_validates_clamps_undoes_and_leaves_the_sidecar_alone() {
+fn resizing_a_region_validates_clamps_undoes_and_reaches_the_sidecar() {
     let src = temp_dir("region-resize");
     write_png(&src.join("portrait.png"), 9);
     std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
@@ -749,7 +840,6 @@ fn resizing_a_region_validates_clamps_undoes_and_leaves_the_sidecar_alone() {
     s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     let id = s.active().unwrap();
     s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
-    let before = std::fs::read(src.join("portrait.xmp")).unwrap();
     let original = s.catalog.photo(id).unwrap().meta.regions[0].rect;
     let set = |s: &mut Session, rect: serde_json::Value| s.execute("photo.setRegion", &json!({"index": 0, "rect": rect}));
     // hostile input is an error and changes nothing
@@ -770,7 +860,11 @@ fn resizing_a_region_validates_clamps_undoes_and_leaves_the_sidecar_alone() {
     assert_eq!(r["rect"], json!({"x0": 0.0, "y0": 0.2, "x1": 0.6, "y1": 1.0}));
     let now = s.catalog.photo(id).unwrap().meta.regions[0].rect;
     assert_eq!((now.x0, now.y0, now.x1, now.y1), (0.0, 0.2, 0.6, 1.0));
-    assert_eq!(std::fs::read(src.join("portrait.xmp")).unwrap(), before, "the sidecar is untouched");
+    let written = lcc_meta::parse_xmp(&std::fs::read_to_string(src.join("portrait.xmp")).unwrap()).unwrap().metadata.regions;
+    assert_eq!(written.len(), 1);
+    let w = written[0].rect;
+    assert!([w.x0, w.y0 - 0.2, w.x1 - 0.6, w.y1 - 1.0].iter().all(|d| d.abs() < 1e-5), "the sidecar has the new box: {w:?}");
+    assert_eq!(written[0].name.as_deref(), Some("Jane Doe"));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().meta.regions[0].rect, original);
     let _ = std::fs::remove_dir_all(&src);
@@ -819,6 +913,88 @@ fn rereading_a_sidecar_clears_regions_only_when_it_states_them() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Named and ignored faces go into the sidecar (issue #1799) as MWG regions, an ignored one as `IgnoredFace`; the
+/// unnamed boxes Detect Faces found don't. A library that has lost its catalog gets them all back from the sidecar.
+#[test]
+fn faces_named_and_ignored_are_written_to_the_sidecar_and_read_back() {
+    let src = temp_dir("region-write");
+    write_png(&src.join("portrait.png"), 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.execute("photo.addRegion", &json!({"rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.4}, "name": "Ann <&> Bo"})).unwrap();
+    s.execute("photo.addRegion", &json!({"rect": {"x0": 0.6, "y0": 0.1, "x1": 0.8, "y1": 0.4}})).unwrap();
+    s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 1}]})).unwrap();
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    let detected = format!("{}{}", crate::cmd::face_detect::MARK, crate::cmd::face_detect::LABEL);
+    meta.regions.push(lcc_meta::Region {
+        rect: lcc_geom::Rect::new(0.4, 0.6, 0.5, 0.8),
+        kind: lcc_meta::RegionKind::Face,
+        name: None,
+        description: Some(detected),
+    });
+    s.apply_system(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let xmp = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    let regions = lcc_meta::parse_xmp(&xmp).unwrap().metadata.regions;
+    assert_eq!(regions.len(), 2, "the detection is not written: {xmp}");
+    assert_eq!((regions[0].kind.clone(), regions[0].name.as_deref()), (lcc_meta::RegionKind::Face, Some("Ann <&> Bo")));
+    assert_eq!(regions[1].kind, lcc_meta::RegionKind::IgnoredFace);
+    assert!(xmp.contains("<mwg-rs:Type>IgnoredFace</mwg-rs:Type>"), "{xmp}");
+    // a new library, from the files alone
+    let mut fresh = Session::new().with_fs();
+    fresh.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let p = fresh.catalog.photos().next().unwrap().clone();
+    let kinds: Vec<_> = p.meta.regions.iter().map(|r| (r.kind.clone(), r.name.clone())).collect();
+    assert_eq!(kinds, vec![(lcc_meta::RegionKind::Face, Some("Ann <&> Bo".to_string())), (lcc_meta::RegionKind::IgnoredFace, None)]);
+    let a = p.meta.regions[0].rect;
+    assert!([a.x0 - 0.1, a.y0 - 0.1, a.x1 - 0.3, a.y1 - 0.4].iter().all(|d| d.abs() < 1e-5), "{a:?}");
+    // saving again what the sidecar already says leaves its list as it is: one list, the same regions
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let again = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    assert_eq!(again.matches("<mwg-rs:Regions").count(), 1, "{again}");
+    assert_eq!(lcc_meta::parse_xmp(&again).unwrap().metadata.regions, regions);
+}
+
+/// Another app's region list that says what the photo has is kept as that app wrote it (its own form, extensions
+/// and all) when the app writes the sidecar.
+#[test]
+fn an_unchanged_region_list_from_another_app_is_kept_byte_for_byte() {
+    let src = temp_dir("region-keep");
+    write_png(&src.join("portrait.png"), 9);
+    std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let after = std::fs::read_to_string(src.join("portrait.xmp")).unwrap();
+    let start = MWG_REGIONS.find("   <mwg-rs:Regions>").unwrap();
+    let end = MWG_REGIONS.find("</mwg-rs:Regions>").unwrap();
+    assert!(after.contains(&MWG_REGIONS[start..end]), "{after}");
+    assert_eq!(after.matches("mwg-rs:Regions>").count(), 2, "one list: {after}");
+}
+
+/// Reading a sidecar whose region list leaves out faces ignored here (one another tool wrote, issue #1799) keeps
+/// them, so they aren't detected again; one the list has a region for at the same place is the list's.
+#[test]
+fn reading_a_sidecar_keeps_faces_ignored_here() {
+    let src = temp_dir("region-ignored");
+    write_png(&src.join("portrait.png"), 9);
+    std::fs::write(src.join("portrait.xmp"), MWG_REGIONS).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    // Jane Doe's box is 0.35..0.65 × 0.3..0.7: one ignored face elsewhere, one on her
+    s.execute("photo.addRegion", &json!({"rect": {"x0": 0.0, "y0": 0.0, "x1": 0.1, "y1": 0.1}})).unwrap();
+    s.execute("photo.addRegion", &json!({"rect": {"x0": 0.36, "y0": 0.31, "x1": 0.64, "y1": 0.69}})).unwrap();
+    s.execute("faces.ignore", &json!({"faces": [{"photo": id.0, "index": 1}, {"photo": id.0, "index": 2}]})).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    let regions = s.catalog.photo(id).unwrap().meta.regions.clone();
+    let kinds: Vec<_> = regions.iter().map(|r| r.kind.clone()).collect();
+    assert_eq!(kinds, vec![lcc_meta::RegionKind::Face, lcc_meta::RegionKind::IgnoredFace], "{regions:?}");
+    assert!(regions[1].rect.x1 <= 0.1 + 1e-9, "the ignored face away from the list's is kept: {regions:?}");
+}
+
 fn synthetic_dng(xmp: &str) -> Vec<u8> {
     synthetic_dng_with(Some(xmp), lcc_meta::Metadata::default())
 }
@@ -830,10 +1006,50 @@ pub(crate) fn synthetic_dng_with(xmp: Option<&str>, metadata: lcc_meta::Metadata
     synthetic_dng_of(w, h, "RGGB", data, xmp, metadata)
 }
 
+/// [`synthetic_dng_with`] carrying a gain table map (Apple ProRAW's local tone mapping, a DNG 1.6 file's) on its whole active area;
+/// returns the file and the map as the reader reads it back.
+pub(crate) fn synthetic_dng_with_gain_table_map() -> (Vec<u8>, lcc_raw::gaintable::GainTableMap) {
+    let mut raw = lcc_raw::decode(&synthetic_dng_with(None, Default::default())).unwrap();
+    raw.color.profile.gain_table_map = Some(lcc_raw::gaintable::GainTableMap {
+        points_v: 1,
+        points_h: 1,
+        points_n: 2,
+        spacing_v: 1.0,
+        spacing_h: 1.0,
+        origin_v: 0.0,
+        origin_h: 0.0,
+        weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+        gamma: 1.0,
+        gains: vec![1.0, 2.0],
+    });
+    let bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    let map = lcc_raw::decode(&bytes).unwrap().color.profile.gain_table_map.expect("the fixture's map is written");
+    (bytes, map)
+}
+
+/// `dng` with `OpcodeList3` holding `ops` optional opcodes of an id nobody knows (they change no pixel), whose list header
+/// declares `declared` of them when it is given (more than `ops`: a truncated list), else exactly `ops`. A list of more than
+/// `lcc_raw::opcodes::MAX_LIST_OPCODES` is written whole, and read back cut at that cap.
+pub(crate) fn with_opcode_list3(dng: &[u8], ops: usize, declared: Option<u32>) -> Vec<u8> {
+    let mut raw = lcc_raw::decode(dng).unwrap();
+    raw.opcodes.list3 = (0..ops).map(|_| lcc_raw::Opcode::Unknown { id: 0x7f00, params: vec![], header: lcc_raw::OpcodeHeader::OPTIONAL }).collect();
+    let mut bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    if let Some(declared) = declared {
+        let blob = lcc_raw::opcodes::write_list(&raw.opcodes.list3);
+        let at = bytes.windows(blob.len()).position(|w| w == blob.as_slice()).expect("the writer stores the list whole");
+        bytes[at..at + 4].copy_from_slice(&declared.to_be_bytes());
+    }
+    bytes
+}
+
 /// A synthetic Bayer DNG for denoise and cache tests.
 pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xmp: Option<&str>, metadata: lcc_meta::Metadata) -> Vec<u8> {
+    synthetic_dng_cfa(w, h, lcc_raw::Cfa::bayer(cfa).unwrap(), data, xmp, metadata)
+}
+
+/// [`synthetic_dng_of`] for any colour filter array, Bayer or not (X-Trans).
+pub(crate) fn synthetic_dng_cfa(w: usize, h: usize, cfa: lcc_raw::Cfa, data: Vec<u16>, xmp: Option<&str>, metadata: lcc_meta::Metadata) -> Vec<u8> {
     use lcc_raw::*;
-    let cfa = Cfa::bayer(cfa).unwrap();
     let raw = RawImage {
         format: RawFormat::Dng,
         width: w,
@@ -925,6 +1141,44 @@ fn write_jpeg_xmp(path: &Path, packet: &str) -> Vec<u8> {
     assert_eq!(lcc_meta::embedded(&bytes).xmp.as_deref(), Some(packet), "the procedural JPEG carries the requested packet");
     std::fs::write(path, &bytes).unwrap();
     bytes
+}
+
+#[test]
+fn explicit_embedded_jpeg_read_ignores_sidecar_and_is_undoable() {
+    let src = temp_dir("embedded-jpeg-explicit");
+    let file = src.join("photo.jpg");
+    let original = write_jpeg_xmp(&file, &jpeg_xmp_packet(1, "Embedded title"));
+    let sidecar = src.join("photo.xmp");
+    let sidecar_bytes = jpeg_xmp_packet(5, "Sidecar title");
+    std::fs::write(&sidecar, &sidecar_bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    s.execute("photo.setMeta", &json!({"title": "Catalog title"})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let preview = s.execute("photo.previewEmbeddedJpegMetadata", &json!({"ids": [id.0], "onlyChanged": true})).unwrap();
+    assert_eq!(preview["failed"], json!([]), "{preview}");
+    assert_eq!(preview["photos"][0]["newer"], "unknown");
+    let changes = preview["photos"][0]["changes"].as_array().unwrap();
+    assert!(changes.iter().any(|c| c["field"] == "rating" && c["catalog"] == 3 && c["imported"] == 1), "{preview}");
+    assert!(changes.iter().any(|c| c["field"] == "title" && c["catalog"] == "Catalog title" && c["imported"] == "Embedded title"), "{preview}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "preview is read-only");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), sidecar_bytes);
+    assert!(s.execute("photo.readEmbeddedJpegMetadata", &json!({"ids": [id.0]})).is_err());
+    let out = s.execute("photo.readEmbeddedJpegMetadata", &json!({"ids": [id.0], "confirm": true})).unwrap();
+    assert_eq!(out["failed"], json!([]), "{out}");
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.photo(id).unwrap().meta.title.as_str()), (1, "Embedded title"));
+    let no_changes = s.execute("photo.previewEmbeddedJpegMetadata", &json!({"ids": [id.0], "onlyChanged": true})).unwrap();
+    assert_eq!(no_changes["photos"], json!([]), "{no_changes}");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), sidecar_bytes);
+    // Disable automatic sidecar writing before undo; this test is about the explicit read.
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.photo(id).unwrap().meta.title.as_str()), (3, "Catalog title"));
 }
 
 #[test]
@@ -1136,7 +1390,7 @@ fn all_metadata_lists_exif_and_xmp() {
     let dir = temp_dir("allmeta");
     let path = dir.join("tagged.jpg");
     let img = lcc_raster::Rgba8 { width: 16, height: 8, data: vec![[90, 120, 200, 255]; 128] };
-    let exif = lcc_meta::write_exif(&lcc_meta::Metadata { make: Some("Maker".into()), iso: Some(800), ..Default::default() });
+    let exif = lcc_meta::write_exif(&lcc_meta::Metadata { make: Some("Maker".into()), iso: Some(800), ..Default::default() }).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
     let jpg = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(&path, jpg).unwrap();
@@ -1149,6 +1403,36 @@ fn all_metadata_lists_exif_and_xmp() {
     assert!(exif.iter().any(|e| e["name"] == "Make" && e["value"] == "Maker"), "{r}");
     assert!(exif.iter().any(|e| e["name"] == "ISO Speed" && e["value"] == "800"));
     assert!(r["xmp"].as_array().unwrap().iter().any(|x| x["name"] == "dc:title" && x["value"] == "A title"), "the sidecar's fields: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Convert to DNG of a raw whose opcode list the reader could not read whole (past its cap, or truncated): the command skips
+/// the photo with the reason (the message that says the list is damaged or too long, how many opcodes were not read, and that
+/// the original is untouched), writes no file, leaves the photo linked to its original, and still converts the others of the
+/// same selection.
+#[test]
+fn convert_to_dng_skips_a_raw_whose_opcode_list_was_not_read_whole() {
+    let mut s = Session::new().with_fs();
+    let dir = temp_dir("todng-unread");
+    let base = synthetic_dng_with(None, Default::default());
+    let (damaged, whole) = (dir.join("damaged.nef"), dir.join("whole.nef"));
+    std::fs::write(&damaged, crate::tests_xmp::with_opcode_list3(&base, 5000, None)).unwrap();
+    std::fs::write(&whole, crate::tests_xmp::with_opcode_list3(&base, 4096, None)).unwrap();
+    s.execute("library.import", &json!({"paths": [damaged.to_string_lossy(), whole.to_string_lossy()]})).unwrap();
+    let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.id.0).unwrap();
+    let ids = [id_of(&s, "damaged.nef"), id_of(&s, "whole.nef")];
+    let r = s.execute("photo.convertToDng", &json!({"ids": ids})).unwrap();
+    let converted: Vec<&str> = r["converted"].as_array().unwrap().iter().filter_map(|c| c["original"].as_str()).collect();
+    assert_eq!(converted, [whole.to_string_lossy().as_ref()], "the list read whole converts: {r}");
+    let [skip] = r["skipped"].as_array().unwrap().as_slice() else { panic!("one photo skipped: {r}") };
+    assert_eq!(skip[0], ids[0], "{r}");
+    let why = skip[1].as_str().unwrap();
+    assert!(why.starts_with(&format!("{}: ", damaged.display())), "names the file: {why}");
+    assert!(why.contains("904 of its opcodes could not be read, so a copy would silently lose them"), "{why}");
+    assert!(why.contains("The original file is untouched"), "{why}");
+    assert!(!dir.join("damaged.dng").exists() && dir.join("whole.dng").exists(), "no copy of the damaged one, one of the other");
+    let kept = s.catalog.photo(lcc_catalog::PhotoId(ids[0])).unwrap();
+    assert_eq!(kept.file_name, "damaged.nef", "the photo stays linked to its original");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1278,7 +1562,7 @@ fn external_edit_copy_is_stacked() {
     let new = lcc_catalog::PhotoId(r["id"].as_u64().unwrap());
     assert_eq!(s.active(), Some(new));
     let st = s.catalog.stack_of(new).expect("stacked");
-    assert_eq!((st.top(), st.photos.contains(&orig)), (new, true));
+    assert_eq!((st.top(), st.photos.contains(&orig)), (Some(new), true));
     let r2 = s.execute("photo.editExternal", &json!({"colorSpace": "proPhoto"})).unwrap();
     assert!(r2["path"].as_str().unwrap().ends_with("beach-Edit-Edit.tif") || r2["path"].as_str().unwrap().contains("-2"), "{r2}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1334,7 +1618,7 @@ fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_co
     assert_eq!(photo.source, lcc_catalog::Source::File { path: path.to_string() }, "and its file is there");
     // it left the stack when it was deleted: it is stacked on the original again
     let st = s.catalog.stack_of(id).expect("restacked");
-    assert_eq!((st.top(), st.photos.contains(&orig)), (id, true));
+    assert_eq!((st.top(), st.photos.contains(&orig)), (Some(id), true));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1353,12 +1637,12 @@ fn external_edit_again_puts_a_hidden_copy_back_on_top_of_its_stack() {
     // the original on top, the stack collapsed: the copy is hidden under it
     s.execute("stack.group", &json!({"ids": [orig.0, copy.0], "top": orig.0, "collapsed": true})).unwrap();
     let hidden = s.catalog.stack_of(copy).expect("stacked");
-    assert_eq!((hidden.top(), hidden.collapsed), (orig, true));
+    assert_eq!((hidden.top(), hidden.collapsed), (Some(orig), true));
     s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
     let again = s.execute("photo.editExternal", &json!({})).unwrap();
     assert_eq!(again["id"].as_u64(), Some(copy.0), "the same copy");
     let st = s.catalog.stack_of(copy).expect("still stacked");
-    assert_eq!((st.top(), st.collapsed, st.photos.contains(&orig)), (copy, false, true));
+    assert_eq!((st.top(), st.collapsed, st.photos.contains(&orig)), (Some(copy), false, true));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1440,7 +1724,7 @@ fn external_edit_copies_every_selected_photo() {
         assert!(copy["path"].as_str().unwrap().ends_with("-Edit.tif"), "{copy}");
         let new = lcc_catalog::PhotoId(copy["id"].as_u64().unwrap());
         let st = s.catalog.stack_of(new).expect("stacked");
-        assert_eq!((st.top(), st.photos.contains(&lcc_catalog::PhotoId(*orig))), (new, true));
+        assert_eq!((st.top(), st.photos.contains(&lcc_catalog::PhotoId(*orig))), (Some(new), true));
         assert!(s.selection.contains(new), "the copies are selected");
     }
     assert_eq!(r["path"], copies[0]["path"], "the single-copy fields name the first copy");
@@ -1459,7 +1743,7 @@ fn external_edit_copy_as_psd_round_trips() {
     let src = dir.join("pier.png");
     let capture = lcc_meta::DateTime::parse_iso("2023-05-14T14:40:39").unwrap();
     let source_meta = lcc_meta::Metadata { capture_time: Some(capture), title: Some("Dated original".into()), ..Default::default() };
-    let exif = lcc_meta::write_exif(&source_meta);
+    let exif = lcc_meta::write_exif(&source_meta).unwrap();
     let xmp = lcc_meta::write_xmp(&source_meta, None);
     let rgba = lcc_raster::Rgba8::from_fn(40, 24, |x, y| [(x * 6) as u8, (y * 9) as u8, 40, 255]);
     let png = lcc_codecs::encode_png(
@@ -1487,7 +1771,7 @@ fn external_edit_copy_as_psd_round_trips() {
         all_metadata["xmp"].as_array().unwrap().iter().any(|row| row["name"] == "dc:title" && row["value"] == "Dated original"),
         "{all_metadata}"
     );
-    assert_eq!(s.catalog.stack_of(new).map(|st| (st.top(), st.photos.contains(&orig))), Some((new, true)));
+    assert_eq!(s.catalog.stack_of(new).map(|st| (st.top(), st.photos.contains(&orig))), Some((Some(new), true)));
     // the editor saves the document back over the same file: Reload shows its pixels
     let before = s.render_now(new, 16, 16).unwrap().image.data;
     let (w, h) = (d.width as u32, d.height as u32);
@@ -1551,6 +1835,13 @@ fn reload_picks_up_changed_files() {
     assert_eq!(r["reloaded"], json!([id.0]));
     assert_ne!(s.thumb_job(id, 128).unwrap().key, key0, "the UI sees a new render key");
     assert_ne!(s.render_now(id, 32, 32).unwrap().image.data, before, "renders the new pixels");
+    assert_eq!(r["failed"], json!([]));
+    // a file that can't be read is listed with its reason, not dropped silently
+    std::fs::remove_file(&f).unwrap();
+    let r = s.execute("photo.reload", &json!({})).unwrap();
+    assert_eq!(r["reloaded"], json!([]), "{r}");
+    assert_eq!(r["failed"][0]["id"], json!(id.0), "{r}");
+    assert!(r["failed"][0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1598,7 +1889,7 @@ fn gps_typed_in_is_saved_to_xmp() {
 fn write_png_at(path: &Path, lat: f64, lon: f64) {
     let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 120, 150, 255]; 64] };
     let gps = lcc_meta::Metadata { gps: Some(lcc_meta::Gps { latitude: lat, longitude: lon, altitude: None }), ..Default::default() };
-    let exif = lcc_meta::write_exif(&gps);
+    let exif = lcc_meta::write_exif(&gps).unwrap();
     let meta = lcc_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() };
     std::fs::write(path, lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &meta).unwrap()).unwrap();
 }
@@ -1772,7 +2063,15 @@ fn dng_export_compression_choices() {
             out = b.to_vec();
             Ok(())
         };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
+        crate::export::export_batch(
+            &mut s,
+            &[id],
+            &o,
+            &crate::export::Destination { dir: "x".into(), exact: None, ..Default::default() },
+            &mut write,
+            &|_| false,
+        )
+        .unwrap();
         let raw = lcc_raw::decode(&out).unwrap_or_else(|e| panic!("{c}: {e}"));
         assert!(raw.width > 1000, "{c}");
         sizes.push((c, out.len()));
@@ -1793,7 +2092,8 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
     let render = |t: &lcc_raw::color::CameraTransform, c: [f64; 3]| {
         t.matrix.apply(std::array::from_fn(|i| c[i] * t.wb[i] as f64)).map(|v| v * t.baseline_exposure.exp2())
     };
-    for (model, measured) in [("NIKON Z f", true), ("NIKON Z 9", false)] {
+    for (model, measured) in [("NIKON Z f", true), ("NIKON Z 99", false)] {
+        assert_eq!(lcc_camdb::has_matrices_camera(&format!("NIKON CORPORATION {model}")), measured, "{model}: pick a body the tables do/don't know");
         let metadata = lcc_meta::Metadata { make: Some("NIKON CORPORATION".into()), model: Some(model.into()), ..Default::default() };
         let mut raw = lcc_raw::decode(&synthetic_dng_with(None, metadata)).unwrap();
         // a vendor raw's colour: a white balance, no matrices
@@ -1815,7 +2115,15 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
             exported = b.to_vec();
             Ok(())
         };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
+        crate::export::export_batch(
+            &mut s,
+            &[id],
+            &o,
+            &crate::export::Destination { dir: "x".into(), exact: None, ..Default::default() },
+            &mut write,
+            &|_| false,
+        )
+        .unwrap();
         let converted = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), String::new()).unwrap();
         for (how, dng) in [("export", exported), ("convert", std::fs::read(&converted).unwrap())] {
             let back = lcc_raw::decode(&dng).unwrap();
@@ -1835,7 +2143,8 @@ fn write_jpeg(path: &Path, capture: Option<&str>) {
     let (w, h) = (32usize, 24usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, (i / w * 9) as u8, 90, 255]).collect();
     let img = lcc_raster::Rgba8 { width: w, height: h, data };
-    let exif = capture.map(|c| lcc_meta::write_exif(&lcc_meta::Metadata { capture_time: lcc_meta::DateTime::parse_iso(c), ..Default::default() }));
+    let exif =
+        capture.map(|c| lcc_meta::write_exif(&lcc_meta::Metadata { capture_time: lcc_meta::DateTime::parse_iso(c), ..Default::default() }).unwrap());
     let meta = lcc_codecs::EncodeMeta { exif: exif.as_deref(), ..Default::default() };
     let bytes = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -2253,7 +2562,15 @@ fn lossy_dng_export_scales_and_shrinks() {
             out = b.to_vec();
             Ok(())
         };
-        crate::export::export_batch(&mut s, &[id], &o, &crate::export::Destination { dir: "x".into(), exact: None }, &mut write, &|_| false).unwrap();
+        crate::export::export_batch(
+            &mut s,
+            &[id],
+            &o,
+            &crate::export::Destination { dir: "x".into(), exact: None, ..Default::default() },
+            &mut write,
+            &|_| false,
+        )
+        .unwrap();
         out
     };
     let lossless = export(json!({"format": "dng"}));
@@ -2575,4 +2892,173 @@ fn all_metadata_gives_the_catalog_values_even_without_the_file() {
     let r = s.execute("photo.allMetadata", &json!({"id": id.0})).unwrap();
     assert!(r["note"].as_str().is_some_and(|n| n.contains("can't be read")), "{r}");
     assert!(rows(&r).iter().any(|(n, v)| n == "\"City\"" && v == "\"Paris\""), "{r}");
+}
+
+/// Every field the app edits (photo.setMeta, metadata presets: `cmd::metadata::FIELDS`) reaches a sidecar that already
+/// exists, not only a new one, and Read Metadata from File then keeps the edit. The second save is the one that
+/// merges into an existing file, so each field is saved twice with different values. A field the writer writes but
+/// the merge doesn't own (`sidecar::OWNED`) kept its first value, and the next read put it back over the edit.
+#[test]
+fn a_second_edit_of_every_metadata_field_reaches_an_existing_sidecar() {
+    let src = temp_dir("owned-src");
+    let lib = temp_dir("owned-lib");
+    write_png(&src.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let lists = ["keywords", "supplementalCategories", "subjectCode"];
+    let edit = |round: &str| {
+        let mut fields = serde_json::Map::new();
+        for &f in crate::cmd::metadata::FIELDS {
+            let v = match f {
+                "copyrightStatus" => json!(if round == "first" { "copyrighted" } else { "publicDomain" }),
+                // subject codes are IPTC's eight-digit numbers
+                "subjectCode" => json!([if round == "first" { "01001000" } else { "02002000" }]),
+                f if lists.contains(&f) => json!([format!("{round}-{f}")]),
+                f => json!(format!("{round}-{f}")),
+            };
+            fields.insert(f.to_string(), v);
+        }
+        serde_json::Value::Object(fields)
+    };
+    for round in ["first", "second"] {
+        s.execute("photo.setMeta", &edit(round)).unwrap();
+        let r = s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["written"].as_array().map(Vec::len), Some(1), "{round} save: {r}");
+    }
+    let xmp = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    for &f in crate::cmd::metadata::FIELDS {
+        match f {
+            "copyrightStatus" => assert!(!xmp.contains("<xmpRights:Marked>True"), "copyrightStatus kept its first value:\n{xmp}"),
+            "subjectCode" => assert!(xmp.contains("02002000") && !xmp.contains("01001000"), "subjectCode kept its first value:\n{xmp}"),
+            f => {
+                assert!(xmp.contains(&format!("second-{f}")), "{f}: the second edit never reached the sidecar:\n{xmp}");
+                assert!(!xmp.contains(&format!("first-{f}")), "{f}: the sidecar still holds the first value:\n{xmp}");
+            }
+        }
+    }
+    // and reading the file back keeps the edits
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    let meta = &s.catalog.photo(id).unwrap().meta;
+    assert_eq!(meta.headline, "second-headline");
+    assert_eq!(meta.category, "second-category");
+    assert_eq!(meta.description_writer, "second-descriptionWriter");
+    assert_eq!(meta.country_code, "second-countryCode");
+    assert_eq!(meta.supplemental_categories, ["second-supplementalCategories"]);
+    assert_eq!(meta.subject_code, ["02002000"]);
+}
+
+/// Plug-in custom metadata fields (`lcpf:fields`) are the app's: a save replaces the ones an existing sidecar holds.
+#[test]
+fn a_save_replaces_the_plugin_fields_in_an_existing_sidecar() {
+    let meta = lcc_meta::Metadata::default();
+    let old = lcc_meta::write_xmp_filters(&meta, &[], &[("plug", "k", "old-value")], &[], &[]);
+    let new = lcc_meta::write_xmp_filters(&meta, &[], &[("plug", "k", "new-value")], &[], &[]);
+    let merged = crate::sidecar::SavePacket::plain(&new).merge_into(&old).unwrap();
+    assert!(merged.contains("new-value") && !merged.contains("old-value"), "{merged}");
+    // and a field the app no longer has is removed
+    let none = lcc_meta::write_xmp_filters(&meta, &[], &[], &[], &[]);
+    let cleared = crate::sidecar::SavePacket::plain(&none).merge_into(&old).unwrap();
+    assert!(!cleared.contains("old-value"), "{cleared}");
+}
+
+/// Another app (Lightroom with its own XMP writing on) changes a sidecar the library was in step with, and before it
+/// is read the photo is edited here: the automatic write leaves that sidecar as it is and marks the photo as a
+/// conflict, in a write made in the command and on the writer thread alike, and later edits leave it too until the
+/// person settles it; Read Metadata from File does, and writes go on after (issue #1589).
+#[test]
+fn an_automatic_write_leaves_a_sidecar_another_app_changed() {
+    for background in [false, true] {
+        let src = temp_dir(&format!("auto-unread-{background}"));
+        write_png(&src.join("a.png"), 4);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.set_background_sidecar_writes(background);
+        let id = s.catalog.photos().next().unwrap().id;
+        s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+        s.flush_sidecar_writes();
+        assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync, "background {background}");
+        // the other app's edit: a caption, written as a whole new packet
+        let sidecar = src.join("a.xmp");
+        let theirs = std::fs::read_to_string(&sidecar)
+            .unwrap()
+            .replace("<xmp:Rating>5</xmp:Rating>", "<xmp:Rating>5</xmp:Rating><dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Sunset at the pier</rdf:li></rdf:Alt></dc:description>");
+        assert!(theirs.contains("Sunset"), "the packet took the caption");
+        std::fs::write(&sidecar, &theirs).unwrap();
+        for rating in [3, 2] {
+            s.execute("photo.rate", &json!({"rating": rating})).unwrap();
+            s.flush_sidecar_writes();
+            assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), theirs, "background {background}: the other app's edit stays");
+            assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::Conflict, "background {background}");
+            assert_eq!(s.unsaved_sidecars(), 0, "nothing waits to overwrite it");
+        }
+        // settled by reading it: the caption comes in, and the next edit is written over it again
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.caption, "Sunset at the pier");
+        s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+        s.flush_sidecar_writes();
+        let now = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(now.contains("<xmp:Rating>1</xmp:Rating>") && now.contains("Sunset at the pier"), "background {background}: {now}");
+        assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync, "background {background}");
+        s.set_background_sidecar_writes(false);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+}
+
+/// A sidecar written by a retry (the folder was read-only, as a share that dropped out) records the photo in step
+/// with it, as a first write does, so it doesn't show a false conflict when another edit follows (issue #1589).
+#[cfg(unix)]
+#[test]
+fn a_retried_write_records_the_photo_in_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = temp_dir("auto-retry-stamp");
+    write_png(&src.join("a.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(src.join(".probe"), b"x").is_ok() {
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 1);
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(r, json!({"written": 1, "waiting": 0}));
+    assert_eq!(s.xmp_status(id), lcc_catalog::XmpStatus::InSync);
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    assert!(std::fs::read_to_string(src.join("a.xmp")).unwrap().contains("<xmp:Rating>2</xmp:Rating>"), "the next edit is written");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A sidecar that isn't UTF-8 (a UTF-16 XMP packet, which the XMP spec allows and some Windows tools write) is read as
+/// "no packet", and a save replaces it: the original bytes are kept first, byte for byte, as the backup. Pins the
+/// reader/writer asymmetry (whether such a file should be refused instead is a decision, not an accident of this test).
+#[test]
+fn a_sidecar_that_is_not_utf8_is_kept_byte_for_byte_as_the_backup_before_it_is_replaced() {
+    let src = temp_dir("utf16-sidecar");
+    write_png(&src.join("a.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"2\"/></rdf:RDF></x:xmpmeta>".encode_utf16() {
+        utf16.extend(u.to_le_bytes());
+    }
+    std::fs::write(src.join("a.xmp"), &utf16).unwrap();
+    let path = s.catalog.photo(id).and_then(|p| crate::sidecar::file_path(p)).unwrap().to_string();
+    assert_eq!(crate::sidecar::read_packet(&path, lcc_catalog::MediaKind::Image, crate::sidecar::SidecarNaming::Stem), None, "read as no packet");
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let r = s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let backup = r["backups"][0]["backup"].as_str().unwrap().to_string();
+    assert!(backup.contains("a.xmp.bak-"), "{r}");
+    assert_eq!(std::fs::read(&backup).unwrap(), utf16, "the backup holds the original bytes");
+    assert_eq!(lcc_meta::parse_xmp(&std::fs::read_to_string(src.join("a.xmp")).unwrap()).unwrap().metadata.rating, Some(4));
+    let _ = std::fs::remove_dir_all(&src);
 }

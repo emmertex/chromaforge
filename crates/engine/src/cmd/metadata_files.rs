@@ -5,7 +5,7 @@
 //!
 //! Read from the formats' public structure (Lua's table syntax, the XMP and IPTC Core
 //! specifications) and black-box observation of files the person exported; no other program's code.
-//! Fields with no counterpart here are reported by name, never a reason to refuse the file.
+//! Fields with no counterpart here are reported by name (a file whose fields all lack one is refused, with them listed).
 
 use lcc_catalog::CopyrightStatus;
 use lcc_meta::CreatorContact;
@@ -21,10 +21,17 @@ use crate::{Result, Session};
 pub const META_EXT: &str = "lcmeta";
 /// `format` tag of an exported metadata-preset file.
 const FILE_FORMAT: &str = "photo.metadataPresets";
+/// The `version` this app writes to an exported metadata-preset file and the newest it reads: a file of a later one
+/// may mean other things by its fields, so it is refused, as the catalog refuses a newer format.
+const FILE_VERSION: u32 = 1;
 /// The Lua `type` of a Lightroom Classic metadata preset.
 const LR_METADATA_TYPE: &str = "Metadata";
-/// More presets than this in one file are not read.
+/// One import adds at most this many presets in all (each is indexed and named); the rest are left out and counted.
 const MAX_PRESETS: usize = 10_000;
+/// Most refused files or zip entries one file's report lists by name; the rest are counted in one line.
+const MAX_REFUSED_LISTED: usize = 100;
+/// `code` of the warning an import returns when it left presets out because of [`MAX_PRESETS`].
+pub const CAP_WARNING_CODE: &str = "metadataPresetCapReached";
 
 #[derive(Serialize, Deserialize)]
 struct PresetFile {
@@ -39,6 +46,105 @@ pub struct Found {
     pub preset: MetadataPreset,
     pub unmapped: Vec<String>,
     pub file: String,
+}
+
+/// What reading one file gave: the presets in it (at most the `room` the read was given), the presets past that room
+/// (counted, not built), and the files or zip entries that were refused, each with its reason.
+#[derive(Clone, Debug, Default)]
+pub struct Parsed {
+    pub found: Vec<Found>,
+    /// Presets that did not fit in the room.
+    pub left_out: usize,
+    /// `(file or zip entry, reason)`, at most [`MAX_REFUSED_LISTED`].
+    pub refused: Vec<(String, String)>,
+    /// Refusals past the limit, not listed.
+    pub refused_more: usize,
+}
+
+impl Parsed {
+    /// One preset (a template holds exactly one), or none when there is no room for it.
+    fn one(f: Found, room: usize) -> Self {
+        if room > 0 { Self { found: vec![f], ..Self::default() } } else { Self { left_out: 1, ..Self::default() } }
+    }
+
+    fn refuse(&mut self, what: String, why: String) {
+        if self.refused.len() < MAX_REFUSED_LISTED {
+            self.refused.push((what, why));
+        } else {
+            self.refused_more = self.refused_more.saturating_add(1);
+        }
+    }
+
+    fn absorb(&mut self, other: Parsed) {
+        self.found.extend(other.found);
+        self.left_out = self.left_out.saturating_add(other.left_out);
+        self.refused_more = self.refused_more.saturating_add(other.refused_more);
+        for (what, why) in other.refused {
+            self.refuse(what, why);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.found.is_empty() && self.left_out == 0 && self.refused.is_empty() && self.refused_more == 0
+    }
+
+    /// The `failed` rows `[file or entry, reason]`; `file` is named on the line that counts the rest.
+    fn refused_rows(&self, file: &str) -> Vec<Value> {
+        let more =
+            (self.refused_more > 0).then(|| json!([file, format!("and {} more files or entries were refused (not listed)", self.refused_more)]));
+        self.refused.iter().map(|(what, why)| json!([what, why])).chain(more).collect()
+    }
+}
+
+/// The presets of one import, in the order its files are read: ONE cap ([`MAX_PRESETS`]) over the whole import, and one
+/// count of what it left out. `metadata.importPresets` and `preset.import` both read their files through this, so they
+/// agree.
+#[derive(Debug, Default)]
+pub(crate) struct Gathered {
+    found: Vec<Found>,
+    left_out: usize,
+}
+
+impl Gathered {
+    /// Read file `file` (`bytes`) into the import. Whatever was refused, empty or left out of it is a row in `failed`
+    /// (`[file or zip entry, reason]`). `false`: it is not a metadata preset file at all (nothing is added to `failed`).
+    pub(crate) fn read(&mut self, file: &str, bytes: &[u8], failed: &mut Vec<Value>) -> bool {
+        let room = MAX_PRESETS.saturating_sub(self.found.len());
+        match parse_bytes(file, bytes, room) {
+            Some(Ok(p)) => {
+                failed.extend(p.refused_rows(file));
+                let Parsed { found, left_out, .. } = p;
+                if left_out > 0 {
+                    failed.push(json!([
+                        file,
+                        format!("one import adds at most {MAX_PRESETS} metadata presets: the rest of this file's were not imported")
+                    ]));
+                }
+                self.left_out = self.left_out.saturating_add(left_out);
+                self.found.extend(found);
+                true
+            }
+            Some(Err(e)) => {
+                failed.push(json!([file, e]));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The presets to add, and how many the cap left out.
+    pub(crate) fn finish(self) -> (Vec<Found>, usize) {
+        (self.found, self.left_out)
+    }
+}
+
+/// The typed warnings of an import that left `left_out` presets out (none when it left none out): `code` is
+/// [`CAP_WARNING_CODE`], `limit` the cap, `leftOut` the count.
+pub(crate) fn cap_warnings(left_out: usize) -> Vec<Value> {
+    if left_out == 0 {
+        return Vec::new();
+    }
+    vec![json!({"code": CAP_WARNING_CODE, "limit": MAX_PRESETS, "leftOut": left_out})]
 }
 
 pub(crate) fn ext_of(name: &str) -> String {
@@ -269,6 +375,7 @@ fn from_xmp(file: &str, text: &str) -> Option<std::result::Result<Found, String>
         "photoshop:City",
         "photoshop:State",
         "photoshop:Country",
+        "Iptc4xmpCore:CountryCode",
         "photoshop:AuthorsPosition",
     ];
     let mut unmapped: Vec<String> = props
@@ -288,54 +395,119 @@ fn from_xmp(file: &str, text: &str) -> Option<std::result::Result<Found, String>
     }))
 }
 
-/// Our own `.lcmeta` file.
-fn from_native(file: &str, text: &str) -> Option<std::result::Result<Vec<Found>, String>> {
+/// Our own `.lcmeta` file: at most `room` presets are built, the others that have a name are counted in `left_out`.
+fn from_native(file: &str, text: &str, room: usize) -> Option<std::result::Result<Parsed, String>> {
     let v: Value = serde_json::from_str(text).ok()?;
     if v.get("format").and_then(Value::as_str) != Some(FILE_FORMAT) {
         return None;
     }
+    // (a file with no `version` is read as the first)
+    match v.get("version") {
+        None | Some(Value::Null) => {}
+        Some(version) => match version.as_u64() {
+            Some(n) if n <= u64::from(FILE_VERSION) => {}
+            Some(n) => return Some(Err(format!("written by a newer version of the app (file format {n}, this one reads up to {FILE_VERSION})"))),
+            None => return Some(Err(format!("unreadable `version` ({version})"))),
+        },
+    }
     let Some(list) = v.get("presets").and_then(Value::as_array) else { return Some(Err("no `presets` list".into())) };
-    let mut out = Vec::new();
+    let mut out = Parsed::default();
     let empty = Map::new();
-    for p in list.iter().take(MAX_PRESETS) {
-        let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else { continue };
+    let mut nameless = 0usize;
+    for p in list {
+        let Some(name) = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
+            nameless += 1;
+            continue;
+        };
+        if out.found.len() >= room {
+            out.left_out = out.left_out.saturating_add(1);
+            continue;
+        }
         let (fields, unmapped) = clean_fields(p.get("fields").and_then(Value::as_object).unwrap_or(&empty));
-        out.push(Found {
+        out.found.push(Found {
             preset: MetadataPreset { name: name.chars().take(256).collect(), fields: Value::Object(fields) },
             unmapped,
             file: file.to_string(),
         });
     }
+    if nameless > 0 {
+        out.refuse(file.to_string(), format!("{nameless} presets without a name were not imported"));
+    }
+    if list.is_empty() {
+        out.refuse(file.to_string(), "the file lists no metadata presets".into());
+    }
     Some(Ok(out))
 }
 
-/// The metadata presets in file `file` (`bytes`), or `None` when it holds none (another kind of
-/// preset, or not a preset at all). Zips are looked into (one level).
-pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Vec<Found>, String>> {
+/// The metadata presets in file `file` (`bytes`), at most `room` of them (the others are counted in
+/// [`Parsed::left_out`], not built, so a hostile file or bundle cannot make the read allocate past the import's cap), and
+/// what was refused or empty; `None` when it holds none of that (another kind of preset, or not a preset at all). Zips
+/// are looked into (one level): each file of one that was refused is a row of its own, not a silent gap.
+pub fn parse_bytes(file: &str, bytes: &[u8], room: usize) -> Option<std::result::Result<Parsed, String>> {
     let text = || String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string();
     match ext_of(file).as_str() {
-        "lrtemplate" => from_lrtemplate(file, &text()).map(|r| r.map(|f| vec![f])),
-        "xmp" => from_xmp(file, &text()).map(|r| r.map(|f| vec![f])),
+        "lrtemplate" => from_lrtemplate(file, &text()).map(|r| r.map(|f| Parsed::one(f, room))),
+        "xmp" => from_xmp(file, &text()).map(|r| r.map(|f| Parsed::one(f, room))),
         "zip" => {
             let entries = read_zip(bytes).ok()?;
-            let mut out = Vec::new();
+            let mut out = Parsed::default();
             for (inner, data) in entries {
+                let at = format!("{file}/{inner}");
                 if ext_of(&inner) == "zip" {
+                    out.refuse(at, "a zip inside a zip: metadata presets in it are not read".into());
                     continue;
                 }
-                if let Some(Ok(list)) = parse_bytes(&format!("{file}/{inner}"), &data) {
-                    out.extend(list);
+                match parse_bytes(&at, &data, room.saturating_sub(out.found.len())) {
+                    Some(Ok(p)) => out.absorb(p),
+                    Some(Err(e)) => out.refuse(at, e),
+                    // not a metadata preset: a develop preset or another file of the bundle
+                    None => {}
                 }
             }
             (!out.is_empty()).then_some(Ok(out))
         }
-        e if e == META_EXT || e == "json" => from_native(file, &text()),
+        e if e == META_EXT || e == "json" => from_native(file, &text(), room),
         _ => None,
     }
 }
 
-/// `name`, or `name (2)`, `name (3)`… — the first `taken` doesn't know.
-pub(crate) fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+/// [`free_name`] for many names in a row: the names in use (compared ignoring ASCII case) are kept
+/// in a set, each name given out is added to it, and the next number to try is remembered per
+/// name, so naming thousands of presets that share a name stays linear.
+pub(crate) struct FreeNames {
+    taken: std::collections::HashSet<String>,
+    next: std::collections::HashMap<String, u32>,
+}
+
+impl FreeNames {
+    pub(crate) fn new<'a>(in_use: impl IntoIterator<Item = &'a str>) -> Self {
+        Self { taken: in_use.into_iter().map(str::to_ascii_lowercase).collect(), next: std::collections::HashMap::new() }
+    }
+
+    /// `name`, or `name (2)`, `name (3)`… — the first not in use, as [`free_name`] gives it; it is
+    /// in use from now on.
+    pub(crate) fn claim(&mut self, name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        let out = if self.taken.contains(&key) {
+            let start = self.next.get(&key).copied().unwrap_or(2);
+            let taken = &self.taken;
+            let found = (start..100_000).find(|i| !taken.contains(&format!("{key} ({i})")));
+            if let Some(i) = found {
+                self.next.insert(key, i.saturating_add(1));
+            }
+            found.map_or_else(|| format!("{name} (copy)"), |i| format!("{name} ({i})"))
+        } else {
+            name.to_string()
+        };
+        self.taken.insert(out.to_ascii_lowercase());
+        out
+    }
+}
+
+/// `name`, or `name (2)`, `name (3)`… — the first `taken` doesn't know. (Public: the Slideshow module names its templates
+/// and saved slideshows the same way.) The plain rule [`FreeNames`] is pinned to by a test (the import itself names through
+/// [`FreeNames`], which stays linear for many presets).
+pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(name) {
         return name.to_string();
     }
@@ -343,18 +515,24 @@ pub(crate) fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// Add what was found: an identical preset (same name and fields) is skipped, a different one of
-/// a name in use is added as `name (2)`. Saves the library prefs once → the report rows.
+/// a name in use is added as `name (2)`. Saves the library prefs once → the report rows. The names and fields in use
+/// are indexed once ([`FreeNames`]), so the time grows with the number of presets, not its square or cube.
 pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Value>> {
+    let mut names = FreeNames::new(s.metadata_presets.iter().map(|m| m.name.as_str()));
+    // a preset as (lower-case name, fields as JSON text: object keys sorted, so equal fields give equal text)
+    let key = |name: &str, fields: &Value| (name.to_ascii_lowercase(), fields.to_string());
+    let mut have: std::collections::HashSet<(String, String)> = s.metadata_presets.iter().map(|m| key(&m.name, &m.fields)).collect();
     let mut rows = Vec::new();
     let mut changed = false;
     for f in found {
-        let same = s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(&f.preset.name) && m.fields == f.preset.fields);
-        if same {
+        if have.contains(&key(&f.preset.name, &f.preset.fields)) {
             rows.push(json!({"name": f.preset.name, "file": f.file, "unmapped": f.unmapped, "skipped": true}));
             continue;
         }
-        let name = free_name(&f.preset.name, |n| s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(n)));
+        let name = names.claim(&f.preset.name);
         rows.push(json!({"name": name, "file": f.file, "unmapped": f.unmapped, "fields": f.preset.fields}));
+        // (a dry run names the presets as the import would, each after the ones before it)
+        have.insert(key(&name, &f.preset.fields));
         if !dry {
             s.metadata_presets.push(MetadataPreset { name, fields: f.preset.fields });
             changed = true;
@@ -374,7 +552,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "metadata.importPresets";
     let paths = strings(p, "paths").filter(|v| !v.is_empty()).ok_or_else(|| bad(C, "missing `paths`"))?;
     let dry = p.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
-    let mut found = Vec::new();
+    let mut gathered = Gathered::default();
     let mut failed = Vec::new();
     for f in crate::presets::expand_preset_paths(&paths) {
         let bytes = match super::mask_effect_files::read_capped(&f) {
@@ -384,14 +562,14 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        match parse_bytes(&f, &bytes) {
-            Some(Ok(list)) => found.extend(list),
-            Some(Err(e)) => failed.push(json!([f, e])),
-            None => failed.push(json!([f, "not a metadata preset"])),
+        // one import adds at most MAX_PRESETS in all (each preset is indexed and named), and says so
+        if !gathered.read(&f, &bytes, &mut failed) {
+            failed.push(json!([f, "not a metadata preset"]));
         }
     }
+    let (found, left_out) = gathered.finish();
     let imported = add_found(s, found, dry)?;
-    Ok(json!({"imported": imported, "failed": failed}))
+    Ok(json!({"imported": imported, "failed": failed, "leftOut": left_out, "warnings": cap_warnings(left_out)}))
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -408,8 +586,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "no metadata presets to export (save one first, or check `names`)"));
     }
     let count = chosen.len();
-    let text =
-        serde_json::to_string_pretty(&PresetFile { format: FILE_FORMAT.into(), version: 1, presets: chosen }).map_err(|e| bad(C, e.to_string()))?;
+    let text = serde_json::to_string_pretty(&PresetFile { format: FILE_FORMAT.into(), version: FILE_VERSION, presets: chosen })
+        .map_err(|e| bad(C, e.to_string()))?;
     let target = path.to_string_lossy().to_string();
     s.check_write_target(&target).map_err(|e| bad(C, e))?;
     crate::export::write_file_durable(&target, text.as_bytes()).map_err(crate::EngineError::Other)?;
@@ -440,7 +618,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Metadata Presets",
             [],
             None,
-            "{paths: [file or folder], dryRun?}: .lcmeta, Lightroom Classic metadata presets (.lrtemplate), XMP metadata templates and .zip bundles of these; a preset whose name is taken by a different one is added as `name (2)`, an identical one skipped; preset.import (Import Profiles & Presets…) routes these files here too → {imported: [{name, file, unmapped: [fields not carried over], fields?, skipped?}], failed: [[file, reason]]}",
+            "{paths: [file or folder], dryRun?}: .lcmeta, Lightroom Classic metadata presets (.lrtemplate), XMP metadata templates and .zip bundles of these; a preset whose name is taken by a different one is added as `name (2)`, an identical one skipped; preset.import (Import Profiles & Presets…) routes these files here too; one import adds at most 10000 presets in all (over every file and zip entry): the rest are counted, not imported → {imported: [{name, file, unmapped: [fields not carried over], fields?, skipped?}], failed: [[file or zip entry, reason]] (a file or bundled entry that was refused or empty, and a file the cap cut), leftOut: presets the cap left out, warnings: [{code: \"metadataPresetCapReached\", limit, leftOut}] (none when nothing was left out)}",
             always,
             import
         ),
@@ -455,4 +633,22 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("metadata.renamePreset", "Rename Metadata Preset", [], None, "{name, newName} → presets", always, rename),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The preset field table, the contact keys of `lcc_meta` and the Lightroom field map are three copies of one
+    /// list of names: every contact key is a preset field, and each preset field is what Lightroom's field of that name
+    /// maps to (so a field added to one table and not the others shows here).
+    #[test]
+    fn the_preset_field_tables_agree() {
+        for k in CreatorContact::KEYS {
+            assert!(FIELDS.contains(k), "{k} is a contact key but not a preset field");
+        }
+        for f in FIELDS {
+            assert_eq!(lr_field(&f.to_ascii_lowercase()), Some(*f), "{f}: Lightroom's field of that name");
+        }
+    }
 }

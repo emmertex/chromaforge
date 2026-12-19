@@ -63,19 +63,42 @@ pub fn work_image(img: &Rgb32f, gain: f32, max_edge: usize) -> (Plane, f64) {
 /// Median luminance of the (unsaturated, non-black) pixels: a brightness estimate for frames
 /// without EXIF.
 pub fn median_luma(img: &Rgb32f, clip: f32) -> f32 {
-    let step = (img.data.len() / 100_000).max(1);
-    let mut v: Vec<f32> = img.data.iter().step_by(step).filter(|p| p[0].max(p[1]).max(p[2]) < clip * 0.98).map(|c| luma(*c)).collect();
+    median_luma_of(img.data.len(), |i| img.data.get(i).copied().unwrap_or_default(), clip)
+}
+
+/// [`median_luma`] of `len` pixels read through `get` (an image held at another precision), the one
+/// definition of which pixels count and how the middle is taken.
+pub(crate) fn median_luma_of(len: usize, get: impl Fn(usize) -> [f32; 3], clip: f32) -> f32 {
+    let step = (len / 100_000).max(1);
+    let mut v: Vec<f32> = (0..len).step_by(step).map(get).filter(|p| p[0].max(p[1]).max(p[2]) < clip * 0.98).map(luma).collect();
     if v.is_empty() {
         return clip;
     }
     v.sort_by(|a, b| a.total_cmp(b));
-    v[v.len() / 2].max(1e-6)
+    v.get(v.len() / 2).copied().unwrap_or(clip).max(1e-6)
+}
+
+/// The values [`Alignment::model`] takes: one definition, so a producer and the code that branches on it cannot
+/// drift apart. [`model_name::IDENTITY`] means "no motion was found" and is the one the merges act on.
+pub mod model_name {
+    /// No fit: the frame is taken as it lies (also the starting value of every alignment).
+    pub const IDENTITY: &str = "identity";
+    pub const TRANSLATION: &str = "translation";
+    pub const SIMILARITY: &str = "similarity";
+    pub const HOMOGRAPHY: &str = "homography";
+    /// The frame everything is aligned to ([`crate::focus`]).
+    pub const REFERENCE: &str = "reference";
+    /// Auto Align was off ([`crate::focus`]).
+    pub const NONE: &str = "none";
+    /// A frame left out because it could not be aligned ([`crate::focus`]).
+    pub const FAILED: &str = "failed";
 }
 
 #[derive(Clone, Debug)]
 pub struct Alignment {
     /// Maps reference pixel coordinates to this frame's coordinates (full resolution).
     pub h: Homography,
+    /// One of [`model_name`].
     pub model: &'static str,
     pub inliers: usize,
     pub rms: f64,
@@ -83,7 +106,12 @@ pub struct Alignment {
 
 impl Alignment {
     pub fn identity() -> Alignment {
-        Alignment { h: Homography::IDENTITY, model: "identity", inliers: 0, rms: 0.0 }
+        Alignment { h: Homography::IDENTITY, model: model_name::IDENTITY, inliers: 0, rms: 0.0 }
+    }
+
+    /// Whether no motion was found (the frame was left as it lies).
+    pub fn is_identity(&self) -> bool {
+        self.model == model_name::IDENTITY
     }
 }
 
@@ -117,7 +145,11 @@ pub fn plausible(h: &Homography, w: f64, ht: f64, max_frac: f64) -> bool {
 /// Align `frame` to `reference` (both as work images with features already detected).
 pub fn align_pair(ref_feat: &Features, feat: &Features, scale: f64, full_w: usize, full_h: usize, seed: u64) -> Alignment {
     align_pair_with(
-        &[(Model::Translation, "translation", 5), (Model::Similarity, "similarity", 8), (Model::Homography, "homography", 16)],
+        &[
+            (Model::Translation, model_name::TRANSLATION, 5),
+            (Model::Similarity, model_name::SIMILARITY, 8),
+            (Model::Homography, model_name::HOMOGRAPHY, 16),
+        ],
         ref_feat,
         feat,
         scale,
@@ -169,5 +201,21 @@ mod tests {
         assert!((f.x * s - w.x).abs() < 1e-9 && (f.y * s - w.y).abs() < 1e-9);
         assert!(plausible(&Homography::IDENTITY, 100.0, 100.0, 0.1));
         assert!(!plausible(&Homography([1.0, 0.0, 50.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]), 100.0, 100.0, 0.1));
+    }
+
+    #[test]
+    fn a_pair_with_nothing_to_match_is_the_identity_the_merges_skip_refining_on() {
+        // hdr.rs recovers (searches wider) and then skips resampling for exactly this answer; if the
+        // producer's name and the consumers' test ever disagree, every unmatched frame is warped by it.
+        let none = Features::default();
+        let a = align_pair(&none, &none, 0.5, 100, 100, 1);
+        assert!(a.is_identity());
+        assert_eq!(a.h, Homography::IDENTITY);
+        let found = Alignment { model: model_name::SIMILARITY, ..Alignment::identity() };
+        assert!(!found.is_identity());
+        // every other name a fit can carry is "not the identity", including focus's left-as-is ones
+        for name in [model_name::TRANSLATION, model_name::HOMOGRAPHY, model_name::REFERENCE, model_name::NONE, model_name::FAILED] {
+            assert!(!Alignment { model: name, ..Alignment::identity() }.is_identity(), "{name}");
+        }
     }
 }

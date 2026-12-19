@@ -188,10 +188,30 @@
     "method": "ui.scroll",
     "params": {
      "dx": 0,
-     "dy": -900
+     "dy": -6000
     },
     "only": [
      "classic",
+     "compact"
+    ]
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dx": 0,
+     "dy": 330
+    },
+    "only": [
+     "classic"
+    ]
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dx": 0,
+     "dy": 390
+    },
+    "only": [
      "compact"
     ]
    }
@@ -278,6 +298,72 @@
     "only": [
      "classic",
      "compact"
+    ]
+   },
+   {
+    "method": "ui.clickWidget",
+    "params": {
+     "id": "modern:group:effects"
+    },
+    "only": [
+     "modern"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "glow-section",
+  "steps": [
+   {
+    "method": "ui.move",
+    "params": {
+     "x": 1450,
+     "y": 650
+    },
+    "only": [
+     "classic",
+     "compact"
+    ]
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dx": 0,
+     "dy": -100000
+    },
+    "only": [
+     "classic",
+     "compact"
+    ]
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dx": 0,
+     "dy": 420
+    },
+    "only": [
+     "classic",
+     "compact"
+    ]
+   },
+   {
+    "method": "ui.clickWidget",
+    "params": {
+     "id": "modern:group:optics"
+    },
+    "only": [
+     "modern"
+    ]
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dx": 0,
+     "dy": -400
+    },
+    "only": [
+     "modern"
     ]
    },
    {
@@ -584,6 +670,27 @@
     "only": [
      "modern"
     ]
+   }
+  ]
+ },
+ {
+  "name": "soft-proof",
+  "steps": [
+   {
+    "method": "engine.execute",
+    "params": {
+     "command": "module.develop"
+    }
+   },
+   {
+    "method": "engine.execute",
+    "params": {
+     "command": "view.softProof",
+     "params": {
+      "on": true,
+      "destWarning": true
+     }
+    }
    }
   ]
  }

@@ -68,10 +68,12 @@ pub fn parse(bytes: &[u8]) -> Result<Dcp, String> {
     color.as_shot_white_xy = None;
     color.analog_balance = None;
     color.camera_calibration = [None, None];
-    color.profile.gain_table_map = None;
+    color.profile = color.profile.for_picture(crate::profile::PictureFraming::Other);
     if !crate::color::has_matrix(&color) {
         return Err("the profile has no colour matrix".into());
     }
+    color.raw_baseline_exposure = baseline_tag(ifd, RAW_BASELINE_EXPOSURE).unwrap_or(0.0);
+    color.dng_baseline_exposure = baseline_tag(ifd, DNG_BASELINE_EXPOSURE);
     let finite = |m: &Option<crate::Mat3>| m.as_ref().is_none_or(|m| m.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 64.0));
     if !color.color_matrix.iter().all(finite) || !color.forward_matrix.iter().all(finite) {
         return Err("the profile's colour matrices are out of range".into());
@@ -87,13 +89,38 @@ pub fn parse(bytes: &[u8]) -> Result<Dcp, String> {
 /// `ProfileCopyright` (DNG 1.2).
 const PROFILE_COPYRIGHT: u16 = 50942;
 
+/// Private tags (the TIFF range 65000-65535 is free for private use, and other readers skip unknown tags) that
+/// carry a calibration's raw and DNG baselines ([`ColorData::raw_baseline_exposure`],
+/// [`ColorData::dng_baseline_exposure`]) through a `.dcp`, so a fitted profile used as a file renders raws and
+/// converted DNGs alike as its calibration does (issue #1485). One SRATIONAL each.
+const RAW_BASELINE_EXPOSURE: u16 = 65101;
+const DNG_BASELINE_EXPOSURE: u16 = 65102;
+
+/// Largest raw or DNG baseline (EV either way) a profile's private tags may state; anything else is ignored.
+const MAX_BASELINE: f64 = 2.0;
+
+/// The first value of a private baseline tag if it is finite and at most [`MAX_BASELINE`] either way.
+fn baseline_tag(ifd: &lcc_tiff::Ifd, tag: u16) -> Option<f64> {
+    ifd.f64s(tag)?.first().copied().filter(|v| v.is_finite() && v.abs() <= MAX_BASELINE)
+}
+
 impl Dcp {
     /// Replace a raw's colour model with this profile's: matrices, illuminants, baseline exposure
     /// offset, hue/saturation map, look table and tone curve. The file's own white balance
     /// (`AsShotNeutral`, vendor multipliers, analog balance) is kept; its per-unit
-    /// `CameraCalibration` is dropped, as it belongs to the file's own profile.
+    /// `CameraCalibration` is dropped, as it belongs to the file's own profile. A raw without colour tags of its own
+    /// (no `BaselineExposure` either) gets the profile's per-camera raw baseline ([`ColorData::raw_baseline_exposure`]),
+    /// so it renders as bright as a converted DNG of the same photo; a file with them gets the profile's DNG baseline
+    /// ([`ColorData::dng_baseline_exposure`]) in place of its own where the profile has one (issue #1485).
     pub fn apply(&self, color: &mut ColorData) {
         let p = &self.color;
+        if crate::color::has_matrix(color) {
+            if let Some(b) = p.dng_baseline_exposure.filter(|b| b.is_finite() && b.abs() <= MAX_BASELINE) {
+                color.baseline_exposure = b;
+            }
+        } else if p.raw_baseline_exposure.is_finite() && p.raw_baseline_exposure.abs() <= MAX_BASELINE {
+            color.baseline_exposure += p.raw_baseline_exposure;
+        }
         color.illuminant = p.illuminant;
         color.color_matrix = p.color_matrix;
         color.forward_matrix = p.forward_matrix;
@@ -169,6 +196,10 @@ pub struct Calibrated {
     /// The look photos of the camera start from when they choose none (a Lightroom calibration's first look);
     /// `None`: the looks are only there to be chosen (calibrations matched to other editors).
     pub default: Option<String>,
+    /// The default look serves only files with colour matrices of their own (converted DNGs), which get no per-photo
+    /// fit to their camera JPEG: the calibration lost to that fit on the camera's raws (issue #1119,
+    /// [`ColourSource`]). A look chosen per photo (`cal:<id>`) serves every file.
+    pub own_matrix_only: bool,
 }
 
 fn registry() -> &'static RwLock<Vec<Arc<Dcp>>> {
@@ -368,17 +399,23 @@ fn choice_direct(choice: &str, make: Option<&str>, model: &str, lens: Option<&st
     }
 }
 
-/// A camera's default profile: the person's choice ([`user_default_for`]) when one is set, else
-/// the person's own `.dcp` ([`for_camera`]), else its calibration's default look.
-fn default_for(make: Option<&str>, model: &str, lens: Option<&str>) -> Option<Arc<Dcp>> {
-    if let Some(choice) = user_default_for(make, model) {
-        return choice_direct(&choice, make, model, lens);
-    }
-    for_camera(make, model).or_else(|| {
-        let c = calibrated_for_lens(make, model, lens)?;
-        let id = c.default.as_ref()?;
-        c.looks.iter().find(|(i, _)| i == id).map(|(_, d)| d.clone())
-    })
+/// A camera's default profile: the first available of the profile sources ([`ColourSource::is_profile`]) in
+/// precedence order: the person's choice ([`user_default_for`]) when one is set, else the person's own `.dcp`
+/// ([`for_camera`]), else its calibration's default look when it serves this file ([`calibration_serves`]).
+fn default_for(make: Option<&str>, model: &str, lens: Option<&str>, own_matrix: bool) -> Option<Arc<Dcp>> {
+    let source = |s: ColourSource| -> Option<Option<Arc<Dcp>>> {
+        match s {
+            ColourSource::UserDefault => user_default_for(make, model).map(|choice| choice_direct(&choice, make, model, lens)),
+            ColourSource::OwnDcp => for_camera(make, model).map(Some),
+            ColourSource::Calibration => {
+                let c = calibrated_for_lens(make, model, lens).filter(|c| calibration_serves(c, own_matrix))?;
+                let id = c.default.as_ref()?;
+                c.looks.iter().find(|(i, _)| i == id).map(|(_, d)| Some(d.clone()))
+            }
+            _ => None,
+        }
+    };
+    ColourSource::ALL.into_iter().filter(|s| s.is_profile()).find_map(source).flatten()
 }
 
 /// The profile a photo's camera-profile choice (`profile.camera`) gives a camera (Exif make and
@@ -393,12 +430,21 @@ pub fn resolve(choice: &str, make: Option<&str>, model: &str) -> Option<Arc<Dcp>
 
 /// [`resolve`] for a photo taken with `lens` (its Exif lens model): calibrated looks come from that lens's
 /// calibration when there is one, else the camera's lens-less one (issue #1015).
+/// A file of unknown colour tags counts as one without matrices of its own, so a calibration that serves only files
+/// with their own ([`Calibrated::own_matrix_only`]) is not offered; [`resolve_file`] when the tags are known.
 pub fn resolve_lens(choice: &str, make: Option<&str>, model: &str, lens: Option<&str>) -> Option<Arc<Dcp>> {
+    resolve_file(choice, make, model, lens, false)
+}
+
+/// [`resolve_lens`] for a file whose colour tags are known: `own_matrix` whether it carries colour matrices of its own
+/// (a converted DNG), so it gets no per-photo fit to its camera JPEG ([`ColourSource`]).
+pub fn resolve_file(choice: &str, make: Option<&str>, model: &str, lens: Option<&str>, own_matrix: bool) -> Option<Arc<Dcp>> {
+    let default = || default_for(make, model, lens, own_matrix);
     match choice {
         "lc" => None,
-        c if c.starts_with("dcp:") => library_get(c).filter(|d| matches(&d.model, make, model)).or_else(|| default_for(make, model, lens)),
-        c if c.starts_with("cal:") => look_of(calibrated_for_lens(make, model, lens), c).or_else(|| default_for(make, model, lens)),
-        _ => default_for(make, model, lens),
+        c if c.starts_with("dcp:") => library_get(c).filter(|d| matches(&d.model, make, model)).or_else(default),
+        c if c.starts_with("cal:") => look_of(calibrated_for_lens(make, model, lens), c).or_else(default),
+        _ => default(),
     }
 }
 
@@ -407,11 +453,84 @@ pub fn resolve_lens(choice: &str, make: Option<&str>, model: &str, lens: Option<
 /// up to `process`; otherwise what [`resolve_lens`] picks. With no gated entries installed this is [`resolve_lens`]
 /// exactly.
 pub fn resolve_at(choice: &str, make: Option<&str>, model: &str, lens: Option<&str>, process: u32) -> Option<Arc<Dcp>> {
-    let picked = resolve_lens(choice, make, model, lens)?;
+    resolve_file_at(choice, make, model, lens, false, process)
+}
+
+/// [`resolve_at`] for a file whose colour tags are known ([`resolve_file`]'s `own_matrix`).
+pub fn resolve_file_at(
+    choice: &str,
+    make: Option<&str>,
+    model: &str,
+    lens: Option<&str>,
+    own_matrix: bool,
+    process: u32,
+) -> Option<Arc<Dcp>> {
+    let picked = resolve_file(choice, make, model, lens, own_matrix)?;
     let Some(cal) = calibrated_for_lens(make, model, lens).filter(|c| !c.gated.is_empty()) else { return Some(picked) };
     let Some(id) = cal.looks.iter().find(|(_, d)| Arc::ptr_eq(d, &picked)).map(|(i, _)| i.clone()) else { return Some(picked) };
     let newer = cal.gated.iter().filter(|(i, since, _)| *i == id && *since <= process).max_by_key(|(_, since, _)| *since);
     Some(newer.map_or(picked, |(_, _, d)| d.clone()))
+}
+
+/// Where a raw's starting colour comes from, highest precedence first: the one place the order is written down.
+/// The photo's own choice (`profile.camera`) is above all of them; [`default_for`] walks the first three, and the
+/// engine's starting colour (`camera_preview::starting_colour`) the rest, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColourSource {
+    /// The person's default camera-profile choice for the camera (a library preference).
+    UserDefault,
+    /// The person's own imported `.dcp` for the camera.
+    OwnDcp,
+    /// A Lightroom calibration's default look ([`Calibrated`]); one that lost to the per-photo JPEG fit on the
+    /// camera's raws serves only files with matrices of their own ([`Calibrated::own_matrix_only`], issue #1119).
+    Calibration,
+    /// The file's own colour matrices (DNG tags, or matrices its decoder has for it).
+    FileMatrix,
+    /// The camera database's measured matrices.
+    MeasuredDatabase,
+    /// A look fitted to the file's camera JPEG.
+    CameraJpegFit,
+    /// The camera profile pooled for the model, when the photo's own fit failed.
+    CameraProfile,
+    /// The camera database's other matrices (spectral sensitivities, dcraw's table).
+    Database,
+    /// Another sensor's spectral matrices standing in (Sony bodies without their own).
+    SpectralStandIn,
+    /// The neutral fallback.
+    NeutralFallback,
+}
+
+impl ColourSource {
+    /// Every source, highest precedence first.
+    pub const ALL: [ColourSource; 10] = [
+        Self::UserDefault,
+        Self::OwnDcp,
+        Self::Calibration,
+        Self::FileMatrix,
+        Self::MeasuredDatabase,
+        Self::CameraJpegFit,
+        Self::CameraProfile,
+        Self::Database,
+        Self::SpectralStandIn,
+        Self::NeutralFallback,
+    ];
+
+    /// Whether a source replaces the raw's colour with a camera profile (`.dcp` form) before decoding; the rest are
+    /// the app's own colour (`lc`).
+    pub fn is_profile(self) -> bool {
+        matches!(self, Self::UserDefault | Self::OwnDcp | Self::Calibration)
+    }
+}
+
+/// The source a raw starts from among those `available`: the one of highest precedence ([`ColourSource`]).
+pub fn first_colour_source(available: impl IntoIterator<Item = ColourSource>) -> Option<ColourSource> {
+    available.into_iter().min()
+}
+
+/// Whether a calibration's default look serves a file: every file, or only one with matrices of its own when the
+/// calibration lost to the per-photo JPEG fit on raws (issue #1119).
+pub fn calibration_serves(cal: &Calibrated, own_matrix: bool) -> bool {
+    !cal.own_matrix_only || own_matrix
 }
 
 /// The look with id `id` of a calibration.
@@ -421,19 +540,26 @@ fn look_of(cal: Option<Arc<Calibrated>>, id: &str) -> Option<Arc<Dcp>> {
 
 /// [`resolve`] for a camera written as one string (see [`covers_camera`]).
 pub fn resolve_camera(choice: &str, camera: &str) -> Option<Arc<Dcp>> {
+    resolve_camera_file(choice, camera, false)
+}
+
+/// [`resolve_camera`] for a file that does (`own_matrix`) or doesn't carry colour matrices of its own
+/// ([`resolve_file`]).
+pub fn resolve_camera_file(choice: &str, camera: &str, own_matrix: bool) -> Option<Arc<Dcp>> {
     let words: Vec<&str> = camera.split_whitespace().collect();
     if words.is_empty() {
         return None;
     }
     (1..words.len())
         .filter_map(|i| words.split_at_checked(i))
-        .find_map(|(make, model)| resolve(choice, Some(&make.join(" ")), &model.join(" ")))
-        .or_else(|| resolve(choice, None, camera))
+        .find_map(|(make, model)| resolve_file(choice, Some(&make.join(" ")), &model.join(" "), None, own_matrix))
+        .or_else(|| resolve_file(choice, None, camera, None, own_matrix))
 }
 
 /// Write `dcp` as a `.dcp` file (little-endian, `IIRC`): `UniqueCameraModel`, the colour and forward matrices with
 /// their illuminants, `ProfileName`, the hue/saturation maps, look table and tone curve, `ProfileEmbedPolicy` (no
-/// restrictions), `ProfileCopyright` and `BaselineExposureOffset` (the colour's `baseline_exposure`). [`parse`] reads
+/// restrictions), `ProfileCopyright`, `BaselineExposureOffset` (the colour's `baseline_exposure`) and the private
+/// raw/DNG baseline tags of a calibration ([`RAW_BASELINE_EXPOSURE`], [`DNG_BASELINE_EXPOSURE`]). [`parse`] reads
 /// it back. Sources: DNG specification 1.7 chapter 6 (camera profile tags).
 pub fn write(dcp: &Dcp) -> Result<Vec<u8>, String> {
     let (model, name, copyright, color) = (dcp.model.as_str(), dcp.name.as_str(), dcp.copyright.as_str(), &dcp.color);
@@ -501,6 +627,13 @@ pub fn write(dcp: &Dcp) -> Result<Vec<u8>, String> {
     }
     if color.baseline_exposure != 0.0 && color.baseline_exposure.is_finite() {
         tags.push((51109, V::SRational(vec![color.baseline_exposure])));
+    }
+    let usable = |b: f64| b.is_finite() && b.abs() <= MAX_BASELINE;
+    if color.raw_baseline_exposure != 0.0 && usable(color.raw_baseline_exposure) {
+        tags.push((RAW_BASELINE_EXPOSURE, V::SRational(vec![color.raw_baseline_exposure])));
+    }
+    if let Some(b) = color.dng_baseline_exposure.filter(|b| usable(*b)) {
+        tags.push((DNG_BASELINE_EXPOSURE, V::SRational(vec![b])));
     }
     tags.sort_by_key(|(t, _)| *t);
 
@@ -609,6 +742,127 @@ mod tests {
         assert!(d.color.color_matrix[0].is_some());
     }
 
+    /// A profile is no picture: a file read as one (a `.dcp`, or a DNG holding profile tags) drops the gain table map it
+    /// carries, which is positioned on a picture's active area, and keeps the rest of its look. Applying such a profile to a
+    /// raw leaves that raw's own map (the raw is the picture it is positioned on).
+    #[test]
+    fn a_profile_read_from_a_file_with_a_gain_table_map_carries_none() {
+        let map = |gain: f32| crate::gaintable::GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+            gamma: 1.0,
+            gains: vec![1.0, gain],
+        };
+        let dng = |gain: f32| {
+            let full = crate::Rect::new(0, 0, 8, 8);
+            let mut color = crate::ColorData { illuminant: [21, 0], ..Default::default() };
+            color.color_matrix = [Some(crate::Mat3([[0.8, -0.2, -0.05], [-0.45, 1.3, 0.15], [-0.08, 0.22, 0.62]])), None];
+            color.profile.gain_table_map = Some(map(gain));
+            color.profile.tone_curve = crate::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.6, 1.0, 1.0]);
+            let raw = crate::RawImage {
+                format: crate::RawFormat::Dng,
+                width: 8,
+                height: 8,
+                cpp: 1,
+                data: crate::RawData::U16(vec![1000; 64]),
+                cfa: None,
+                bits: 12,
+                black: crate::BlackLevel::uniform(0.0),
+                white: vec![4095.0],
+                active_area: full,
+                crop: full,
+                orientation: crate::Orientation::Normal,
+                color,
+                wb_multipliers: None,
+                linearized: false,
+                pixel_aspect: 1.0,
+                opcodes: Default::default(),
+                metadata: Default::default(),
+                lens_metadata: Default::default(),
+            };
+            crate::write_dng(&raw, &Default::default()).unwrap()
+        };
+        let bytes = dng(2.0);
+        assert!(crate::decode(&bytes).unwrap().color.profile.gain_table_map.is_some(), "fixture: the file carries a map");
+        let d = parse(&bytes).unwrap();
+        assert!(d.color.profile.gain_table_map.is_none(), "a profile has no active area to position a map on");
+        assert!(d.color.profile.tone_curve.is_some(), "the rest of its look is kept");
+        assert!(d.color.color_matrix[0].is_some());
+        let mut raw_color = crate::decode(&dng(3.0)).unwrap().color;
+        let own = raw_color.profile.gain_table_map.clone();
+        assert!(own.is_some());
+        d.apply(&mut raw_color);
+        assert_eq!(raw_color.profile.gain_table_map, own, "the raw keeps its own map under a profile's look");
+        assert_eq!(raw_color.profile.tone_curve, d.color.profile.tone_curve);
+    }
+
+    /// Issue #1485: a profile's raw baseline brightens a raw without colour tags of its own (a CR2) and leaves a file
+    /// that has them (a converted DNG, whose own `BaselineExposure` stands) as it was; the look's offset adds to both.
+    #[test]
+    fn raw_baseline_reaches_only_raws_without_colour_tags() {
+        let mut d = parse(&tiny_dcp("Canon EOS 6D")).unwrap();
+        d.color.baseline_exposure = 0.1;
+        d.color.raw_baseline_exposure = 0.25;
+        let mut cr2 = ColorData::default();
+        d.apply(&mut cr2);
+        assert!((cr2.baseline_exposure - 0.35).abs() < 1e-12, "{}", cr2.baseline_exposure);
+        assert_eq!(cr2.raw_baseline_exposure, 0.0, "the decoded file carries none");
+        let mut dng = ColorData { color_matrix: [Some(lcc_color::Mat3::IDENTITY), None], baseline_exposure: 0.25, ..Default::default() };
+        d.apply(&mut dng);
+        assert!((dng.baseline_exposure - 0.35).abs() < 1e-12, "{}", dng.baseline_exposure);
+        // a hostile value adds nothing
+        for hostile in [f64::NAN, f64::INFINITY, 1e9] {
+            d.color.raw_baseline_exposure = hostile;
+            let mut cr2 = ColorData::default();
+            d.apply(&mut cr2);
+            assert!((cr2.baseline_exposure - 0.1).abs() < 1e-12);
+        }
+    }
+
+    /// Issue #1485: a profile fitted on raws alone (DNG baseline 0) has a converted DNG drop its own `BaselineExposure`,
+    /// which its tone already holds, so the DNG renders as its CR2 does; a raw is left as it was. A hostile value
+    /// leaves the DNG's own.
+    #[test]
+    fn dng_baseline_replaces_only_a_converted_dngs_own() {
+        let mut d = parse(&tiny_dcp("Canon EOS 6D")).unwrap();
+        d.color.dng_baseline_exposure = Some(0.0);
+        let dng = || ColorData { color_matrix: [Some(lcc_color::Mat3::IDENTITY), None], baseline_exposure: 0.25, ..Default::default() };
+        let (mut cr2, mut converted) = (ColorData::default(), dng());
+        d.apply(&mut cr2);
+        d.apply(&mut converted);
+        assert_eq!(cr2.baseline_exposure, 0.0);
+        assert_eq!(converted.baseline_exposure, 0.0, "the DNG's 0.25 is dropped");
+        for hostile in [f64::NAN, f64::NEG_INFINITY, -1e9] {
+            d.color.dng_baseline_exposure = Some(hostile);
+            let mut converted = dng();
+            d.apply(&mut converted);
+            assert!((converted.baseline_exposure - 0.25).abs() < 1e-12, "{hostile}: {}", converted.baseline_exposure);
+        }
+    }
+
+    /// A calibration's raw and DNG baselines survive a `.dcp` written by [`write`], and hostile tag values read as none.
+    #[test]
+    fn baselines_round_trip_through_a_dcp_file() {
+        let mut d = parse(&tiny_dcp("Canon EOS 6D")).unwrap();
+        let back = parse(&write(&d).unwrap()).unwrap();
+        assert_eq!((back.color.raw_baseline_exposure, back.color.dng_baseline_exposure), (0.0, None), "none written");
+        d.color.raw_baseline_exposure = 0.3;
+        d.color.dng_baseline_exposure = Some(0.0);
+        let back = parse(&write(&d).unwrap()).unwrap();
+        assert!((back.color.raw_baseline_exposure - 0.3).abs() < 1e-4);
+        assert_eq!(back.color.dng_baseline_exposure, Some(0.0));
+        d.color.raw_baseline_exposure = 7.0;
+        d.color.dng_baseline_exposure = Some(f64::NAN);
+        let back = parse(&write(&d).unwrap()).unwrap();
+        assert_eq!((back.color.raw_baseline_exposure, back.color.dng_baseline_exposure), (0.0, None), "out of range");
+    }
+
     #[test]
     fn rejects_damaged_files_without_panicking() {
         let good = tiny_dcp("NIKON Z 50");
@@ -620,6 +874,29 @@ mod tests {
         let mut no_model = good.clone();
         no_model[10..12].copy_from_slice(&1u16.to_le_bytes()); // tag 50708 → 1: ignored entry
         assert!(parse(&no_model).is_err());
+    }
+
+    /// Every pair of colour sources: the one of higher precedence wins whichever order they are offered in, the
+    /// profile sources outrank the app's own colour, and a Lightroom calibration outranks the per-photo JPEG fit.
+    #[test]
+    fn colour_sources_rank_pairwise() {
+        for (i, &a) in ColourSource::ALL.iter().enumerate() {
+            assert_eq!(first_colour_source([a]), Some(a));
+            for &b in &ColourSource::ALL[i + 1..] {
+                assert_eq!(first_colour_source([a, b]), Some(a), "{a:?} over {b:?}");
+                assert_eq!(first_colour_source([b, a]), Some(a), "{a:?} over {b:?}, offered second");
+                if a.is_profile() || b.is_profile() {
+                    assert!(a.is_profile(), "a camera profile outranks the app's own colour: {a:?} {b:?}");
+                }
+            }
+        }
+        assert_eq!(first_colour_source([]), None);
+        assert_eq!(first_colour_source([ColourSource::CameraJpegFit, ColourSource::Calibration]), Some(ColourSource::Calibration));
+        assert_eq!(first_colour_source([ColourSource::Calibration, ColourSource::OwnDcp]), Some(ColourSource::OwnDcp));
+        assert_eq!(first_colour_source([ColourSource::Database, ColourSource::CameraJpegFit]), Some(ColourSource::CameraJpegFit));
+        let cal = |own_matrix_only| Calibrated { make: "X".into(), names: vec![], lens: None, looks: vec![], gated: vec![], default: None, own_matrix_only };
+        assert!(calibration_serves(&cal(false), false) && calibration_serves(&cal(false), true));
+        assert!(!calibration_serves(&cal(true), false) && calibration_serves(&cal(true), true));
     }
 
     #[test]
@@ -658,6 +935,7 @@ mod tests {
             looks: vec![("cal:a".into(), look("A")), ("cal:b".into(), look("B"))],
             gated: Vec::new(),
             default: Some("cal:a".into()),
+            own_matrix_only: false,
         }]);
         let cam = "CALCAM CORP CALCAM ONE";
         assert!(covers_camera(cam) && covers_camera("CALCAM CORP ONE II"));
@@ -685,6 +963,7 @@ mod tests {
             looks: vec![(id.into(), look(name))],
             gated: Vec::new(),
             default: None,
+            own_matrix_only: false,
         };
         install_calibrated(vec![
             Calibrated {
@@ -694,6 +973,7 @@ mod tests {
                 looks: vec![("cal:a".into(), look("A"))],
                 gated: Vec::new(),
                 default: Some("cal:a".into()),
+                own_matrix_only: false,
             },
             other(vec!["CALCAM ONE".into(), "CALCAM ONE X".into()], "cal:capture-one-standard", "C1"),
             other(vec!["CALCAM TWO".into()], "cal:darktable-default", "DT"),
@@ -715,6 +995,7 @@ mod tests {
             looks: vec![("cal:a".into(), look("A")), ("cal:b".into(), look("B"))],
             gated: vec![("cal:a".into(), 8, look("A8")), ("cal:a".into(), 10, look("A10")), ("cal:b".into(), 9, look("B9"))],
             default: Some("cal:a".into()),
+            own_matrix_only: false,
         }]);
         assert_eq!(resolve("", make, model).unwrap().name, "A", "without a process the look is as every process has it");
         assert_eq!(resolve_at("", make, model, None, 7).unwrap().name, "A");
@@ -738,6 +1019,7 @@ mod tests {
             looks: vec![("cal:adobe-color".into(), look(name))],
             gated: Vec::new(),
             default: Some("cal:adobe-color".into()),
+            own_matrix_only: false,
         };
         install_calibrated(vec![lensed(Some("Wide 24mm"), "Wide"), lensed(None, "Any"), lensed(Some("Ultra 14mm"), "Ultra")]);
         let (mk, md) = (Some("LENSCAM CORP"), "ONE");
@@ -761,6 +1043,17 @@ mod tests {
         assert_eq!(at(None, 9).as_deref(), Some("Any"), "the lens-less calibration has no such entry");
         install_calibrated(vec![lensed(Some("Wide 24mm"), "Wide")]);
         assert!(!same_lens("", "") && same_lens("A  b", "a B"));
+        install_calibrated(Vec::new());
+
+        // issue #1119: a calibration that lost to the per-photo JPEG fit on raws is the default only for files with
+        // matrices of their own (converted DNGs); a look chosen per photo still serves every file
+        install_calibrated(vec![Calibrated { own_matrix_only: true, ..lensed(None, "DNG only") }]);
+        let file = |choice: &str, own: bool| resolve_file(choice, mk, md, None, own).map(|d| d.name.clone());
+        assert_eq!(file("", true).as_deref(), Some("DNG only"));
+        assert!(file("", false).is_none(), "a raw keeps its per-photo JPEG fit");
+        assert!(name("", None).is_none(), "unknown colour tags count as a raw");
+        assert_eq!(file("cal:adobe-color", false).as_deref(), Some("DNG only"), "an explicit choice serves");
+        assert_eq!(resolve_camera_file("", "LENSCAM CORP ONE", true).map(|d| d.name.clone()).as_deref(), Some("DNG only"));
         install_calibrated(Vec::new());
 
         // the person's default choice (issue #723) outranks the camera's active `.dcp` and its

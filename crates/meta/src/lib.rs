@@ -8,14 +8,18 @@
 //! - [`parse_iptc`] — IPTC-IIM record 2 datasets.
 //! - [`parse_gpx`] — GPS track logs (GPX) for geotagging by capture time.
 //! - [`extract`] — all of the above for a whole file (JPEG, PNG, WebP, TIFF/DNG/raw, PSD/PSB, Canon CR3, HEIF/HEIC/AVIF).
+//! - [`fits`] — FITS headers (astrophotography cameras and software): the cards that state the capture time,
+//!   exposure, camera and target, and where the image's data is.
 //! - [`cr3`] — the Canon CR3 container (metadata blocks, XMP, the JPEG and raw tracks).
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod colour_source;
 mod container;
 pub mod cr3;
 mod datetime;
 mod exif;
+pub mod fits;
 pub mod focus;
 mod focus_canon;
 mod focus_read;
@@ -23,6 +27,7 @@ mod fuji;
 mod gpx;
 mod heif;
 mod iptc;
+mod jpeg_xmp_write;
 pub mod jxl;
 mod legacy;
 pub mod mrw;
@@ -31,20 +36,26 @@ pub mod tags;
 mod xmp;
 mod xmp_merge;
 
+pub use colour_source::{ColourModel, READER_VERSION, SourceColour, icc_description};
 pub use container::{Embedded, embedded, jpeg_segments, jpeg_segments_with_all_xmp, png_chunks, webp_chunks};
 pub use datetime::{DatePrecision, DateTime};
-pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
+pub use exif::{exif_has_gps_coordinates, from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
 pub use focus::FocusPoint;
 pub use fuji::{FujiRecipe, FujiRow, read_recipe_file, recipe_from_bytes, recipe_from_exif};
 pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
+pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
 pub use tags::{TagRow, file_tag_rows, tag_rows};
 pub use xmp::{
-    CRS_NS, FILTERS_PREFIX, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp, plugin_fields,
-    plugin_fields_ns, plugin_filters, plugin_filters_ns, video_ns, write_xmp, write_xmp_ext, write_xmp_filters, write_xmp_lc, write_xmp_video,
+    CRS_NS, FILTERS_PREFIX, IGNORED_FACE_TYPE, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp,
+    plugin_fields, plugin_fields_ns, plugin_filters, plugin_filters_ns, regions_element, video_ns, write_xmp, write_xmp_ext, write_xmp_filters,
+    write_xmp_lc, write_xmp_video,
 };
 pub use xmp_merge::{MergeRules, merge_xmp};
+
+mod exif_carry;
+pub use exif_carry::{exif_leaves_out, exr_carries, exr_leaves_out, metadata_fields};
 
 use serde::{Deserialize, Serialize};
 
@@ -84,8 +95,8 @@ pub struct Region {
 pub enum RegionKind {
     Face,
     /// A face the user chose to ignore (a blurry crop, a false detection): kept in the catalog so it is not
-    /// detected again and can be restored, left out of people, matching and the face gallery. Catalog-only:
-    /// regions are never written to XMP.
+    /// detected again and can be restored, left out of people, matching and the face gallery. Written to
+    /// sidecars as `mwg-rs:Type` [`IGNORED_FACE_TYPE`] and read back from it (issue #1799).
     IgnoredFace,
     Pet,
     Focus,
@@ -267,7 +278,24 @@ macro_rules! overlay {
 }
 
 impl Metadata {
-    /// Fill every empty field of `self` from `other`.
+    /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]).
+    fn place_names(&self) -> [&Option<String>; 5] {
+        [&self.sublocation, &self.city, &self.state, &self.country, &self.country_code]
+    }
+
+    /// Whether this states where the photo was taken: GPS coordinates or any place name (the
+    /// sublocation, city, state, country or country code). What [`Self::clear_location`] removes.
+    pub fn has_location(&self) -> bool {
+        self.gps.is_some() || self.place_names().into_iter().flatten().any(|value| !value.trim().is_empty())
+    }
+
+    /// Remove the location: GPS coordinates and every place name [`Self::has_location`] looks at.
+    pub fn clear_location(&mut self) {
+        self.gps = None;
+        // (the fields of `place_names`; a test sets each one alone and clears it)
+        (self.sublocation, self.city, self.state, self.country, self.country_code) = (None, None, None, None, None);
+    }
+
     pub fn fill_missing(&mut self, other: &Metadata) {
         fill!(
             self,
@@ -311,6 +339,8 @@ impl Metadata {
             city,
             state,
             country,
+            // (with the other place names: a country code only in XMP or IPTC-IIM was dropped, FX-138)
+            country_code,
             rating,
             label
         );
@@ -447,7 +477,11 @@ pub fn exposure_display_of(t: f64) -> Option<String> {
 
 /// Read everything we understand from a whole file (JPEG, PNG, WebP, TIFF-based incl. DNG/raw).
 /// Precedence: EXIF, then IPTC fills gaps, then XMP overrides user fields and fills the rest.
+/// A FITS file (astrophotography) has no Exif: its header cards are read directly ([`fits::metadata`]).
 pub fn extract(bytes: &[u8]) -> Metadata {
+    if let Some(m) = fits::metadata(bytes) {
+        return m;
+    }
     let e = embedded(bytes);
     let exif = with_cr3_focus(bytes, e.exif.as_deref().map(read_exif).unwrap_or_default());
     let xmp = e.xmp.as_deref().and_then(|xmp| parse_xmp(xmp).ok());
@@ -457,6 +491,9 @@ pub fn extract(bytes: &[u8]) -> Metadata {
 /// Read metadata while reporting malformed PSD/PSB containers, embedded EXIF, or embedded XMP instead of treating
 /// them as empty. Other container formats retain [`extract`]'s best-effort behavior.
 pub fn try_extract(bytes: &[u8]) -> Result<Metadata, ExtractError> {
+    if fits::is_fits(bytes) {
+        return Ok(fits::metadata(bytes).unwrap_or_default());
+    }
     let e = container::try_embedded(bytes)?;
     let is_psd = bytes.starts_with(b"8BPS");
     let exif = match e.exif.as_deref() {
@@ -495,8 +532,17 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metad
             m.fill_missing(&ext.metadata);
         }
         // boxes another app drew on the photo as stored go where the upright photo has them (#2674)
-        if let (Some(drawn_on), Some(orientation), Some(w), Some(h)) = (xmp.regions_drawn_on(), m.orientation, m.width, m.height) {
-            upright_regions(&mut m.regions, drawn_on, orientation, (w, h));
+        if let (Some(drawn_on), Some(w), Some(h)) = (xmp.regions_drawn_on(), m.width, m.height) {
+            match m.orientation {
+                Some(orientation) if orientation.swaps_axes() => {
+                    upright_regions(&mut m.regions, drawn_on, orientation, (w, h));
+                }
+                // no quarter turn stated, yet the boxes were drawn on a frame of the other shape: the pixels themselves
+                // were turned after the boxes were drawn (an iPhone photo saved upright, its faces left as shot)
+                _ => {
+                    regions_onto_turned_pixels(&mut m.regions, drawn_on, (w, h), xmp.regions_turn());
+                }
+            }
         }
     }
     if let Some(exif) = e.exif.as_deref() {
@@ -510,16 +556,63 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metad
 /// item, whichever image it describes (a thumbnail's too), and an item that can't be read counts
 /// as a location; for other files, what [`extract`] reads.
 pub fn embeds_location(bytes: &[u8]) -> bool {
-    heif::embeds_location(bytes).unwrap_or_else(|| has_location(&extract(bytes)))
+    heif::embeds_location(bytes).unwrap_or_else(|| extract(bytes).has_location())
 }
 
-/// Location includes the place names removed by export, as well as GPS coordinates.
-fn has_location(metadata: &Metadata) -> bool {
-    metadata.gps.is_some()
-        || [metadata.sublocation.as_deref(), metadata.city.as_deref(), metadata.state.as_deref(), metadata.country.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|value| !value.trim().is_empty())
+/// The XMP properties that say where a photo was taken: GPS coordinates and place names, the
+/// IPTC Core ones and the IPTC Extension's structures (`Iptc4xmpExt:LocationCreated`,
+/// `…:LocationShown`). With [`Metadata::has_location`] / [`Metadata::clear_location`], the one
+/// definition of "a location" that export's Remove Location uses for the files it writes and for
+/// the originals it copies.
+pub const LOCATION_XMP_PROPERTIES: &[&str] = &[
+    // GPS_XMP_PROPERTIES, repeated so this list is whole (a test checks it holds them)
+    "exif:GPSLatitude",
+    "exif:GPSLongitude",
+    "exif:GPSAltitude",
+    "exif:GPSDestLatitude",
+    "exif:GPSDestLongitude",
+    "exif:GPSAreaInformation",
+    "Iptc4xmpCore:Location",
+    "photoshop:City",
+    "photoshop:State",
+    "photoshop:Country",
+    "Iptc4xmpCore:CountryCode",
+    "Iptc4xmpExt:LocationCreated",
+    "Iptc4xmpExt:LocationShown",
+];
+
+impl XmpData {
+    /// Whether this packet holds non-blank text in a property `is` picks ([`is_location_property`],
+    /// [`is_gps_property`]): flattened ([`XmpData::properties`]), or anywhere inside its structure
+    /// ([`XmpData::values`]), since a bag of structures such as the IPTC Extension's
+    /// `LocationCreated` flattens to an empty item.
+    pub fn states(&self, is: fn(&str) -> bool) -> bool {
+        fn text_in(v: &XmpValue) -> bool {
+            match v {
+                XmpValue::Text(t) => !t.trim().is_empty(),
+                XmpValue::Array(a) => a.iter().any(text_in),
+                XmpValue::Struct(m) => m.values().any(text_in),
+            }
+        }
+        self.properties.iter().any(|(k, v)| is(k) && v.iter().any(|v| !v.trim().is_empty())) || self.values.iter().any(|(k, v)| is(k) && text_in(v))
+    }
+}
+
+/// The XMP properties of a GPS position, part of [`LOCATION_XMP_PROPERTIES`]: what a position
+/// cleared in the library ([`Metadata::gps`] alone) means.
+pub const GPS_XMP_PROPERTIES: &[&str] =
+    &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSDestLatitude", "exif:GPSDestLongitude", "exif:GPSAreaInformation"];
+
+/// Whether the flattened XMP property `key` is part of a GPS position ([`GPS_XMP_PROPERTIES`]).
+pub fn is_gps_property(key: &str) -> bool {
+    GPS_XMP_PROPERTIES.contains(&key.split('/').next().unwrap_or(key))
+}
+
+/// Whether the flattened XMP property `key` ([`XmpData::properties`]) is a location: one of
+/// [`LOCATION_XMP_PROPERTIES`], or a field of one (`Iptc4xmpExt:LocationCreated/Iptc4xmpExt:City`).
+pub fn is_location_property(key: &str) -> bool {
+    let top = key.split('/').next().unwrap_or(key);
+    LOCATION_XMP_PROPERTIES.contains(&top)
 }
 
 /// Turn regions drawn on a photo as it is stored onto the upright photo. MWG gives each box as a fraction of
@@ -536,6 +629,22 @@ pub fn upright_regions(regions: &mut [Region], drawn_on: (f64, f64), orientation
     }
     for r in regions.iter_mut() {
         r.rect = orientation.map_norm_rect(r.rect);
+    }
+    true
+}
+
+/// Turn regions drawn on a photo before its pixels were turned a quarter turn (by an app that saved it upright and
+/// dropped the Exif orientation, keeping the boxes as they were drawn) onto the pixels as they are now. `drawn_on` is
+/// `AppliedToDimensions`, `shown` the size of the pixels, which no orientation turns; when the two have opposite
+/// shapes the boxes are turned by `turn` ([`XmpData::regions_turn`]). Returns whether they were. Square sizes say
+/// nothing, and boxes on a frame of the photo's own shape are left as they are. Adapted from upstream #4378.
+pub fn regions_onto_turned_pixels(regions: &mut [Region], drawn_on: (f64, f64), shown: (u32, u32), turn: Orientation) -> bool {
+    let ((dw, dh), (sw, sh)) = (drawn_on, shown);
+    if regions.is_empty() || !turn.swaps_axes() || sw == sh || dw == dh || (dw > dh) == (sw > sh) {
+        return false;
+    }
+    for r in regions.iter_mut() {
+        r.rect = turn.map_norm_rect(r.rect);
     }
     true
 }
@@ -645,7 +754,6 @@ mod tests {
         ] {
             assert_eq!(format_exposure_time(t).as_deref(), Some(want), "{t}");
         }
-        // extremes format without panicking
         assert!(format_exposure_time(f64::MIN_POSITIVE).is_some() && format_exposure_time(f64::MAX).is_some());
         for t in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(format_exposure_time(t), None, "{t}");
@@ -665,6 +773,47 @@ mod tests {
             assert_ne!(format_exposure_time(1.0 / n * (1.0 + outside)).as_deref(), Some(want.as_str()), "{n} +outside");
             assert_ne!(format_exposure_time(1.0 / n * (1.0 - outside)).as_deref(), Some(want.as_str()), "{n} -outside");
         }
+    }
+
+    /// FX-138: `has_location` and `clear_location` agree field by field (the country code too), and
+    /// the XMP property list covers the same fields as written, plus the IPTC Extension structures.
+    #[test]
+    fn has_location_and_clear_location_agree() {
+        let gps = Some(Gps { latitude: 1.0, longitude: 2.0, altitude: None });
+        let one = |f: &dyn Fn(&mut Metadata)| {
+            let mut m = Metadata::default();
+            f(&mut m);
+            m
+        };
+        let cases: [(&str, Metadata); 6] = [
+            ("gps", one(&|m| m.gps = gps)),
+            ("sublocation", one(&|m| m.sublocation = Some("x".into()))),
+            ("city", one(&|m| m.city = Some("x".into()))),
+            ("state", one(&|m| m.state = Some("x".into()))),
+            ("country", one(&|m| m.country = Some("x".into()))),
+            ("country code", one(&|m| m.country_code = Some("NZ".into()))),
+        ];
+        for (field, mut m) in cases {
+            assert!(m.has_location(), "{field} is a location");
+            let xmp = parse_xmp(&write_xmp(&m, None)).unwrap();
+            assert!(xmp.states(is_location_property), "{field}: {:?}", xmp.properties);
+            m.title = Some("kept".into());
+            m.clear_location();
+            assert!(!m.has_location(), "{field} is cleared");
+            assert_eq!(m.title.as_deref(), Some("kept"), "nothing else is");
+        }
+        assert!(!one(&|m| m.city = Some(" \t".into())).has_location(), "a blank name is none");
+        assert!(is_location_property("Iptc4xmpExt:LocationCreated/Iptc4xmpExt:City"));
+        // a bag of them, as an IPTC Extension writer stores LocationShown
+        let shown = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"><Iptc4xmpExt:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><Iptc4xmpExt:City>Lyon</Iptc4xmpExt:City></rdf:li></rdf:Bag></Iptc4xmpExt:LocationShown></rdf:Description></rdf:RDF>"#;
+        let xmp = parse_xmp(shown).unwrap();
+        assert!(xmp.states(is_location_property), "{:?}", xmp.values);
+        assert!(!xmp.states(is_gps_property));
+        let empty = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"><Iptc4xmpExt:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><Iptc4xmpExt:City> </Iptc4xmpExt:City></rdf:li></rdf:Bag></Iptc4xmpExt:LocationShown></rdf:Description></rdf:RDF>"#;
+        assert!(!parse_xmp(empty).unwrap().states(is_location_property), "blank fields state nothing");
+        assert!(!is_location_property("photoshop:CityX") && !is_location_property("dc:title"));
+        assert!(GPS_XMP_PROPERTIES.iter().all(|k| LOCATION_XMP_PROPERTIES.contains(k) && is_gps_property(k)), "a position is a location");
+        assert!(!is_gps_property("photoshop:City"));
     }
 
     #[test]
@@ -733,7 +882,6 @@ mod tests {
             let did = upright_regions(&mut regions, drawn_on, o, stored);
             (did, regions[0].rect)
         };
-        // drawn on the 6000 × 4000 photo as stored: every quarter turn and its mirror image land elsewhere
         for (o, want) in [
             (Orientation::Rotate90, TURNED_6),
             (Orientation::Rotate270, [0.325, 0.7, 0.475, 0.8]),
@@ -771,7 +919,6 @@ mod tests {
                 j.extend(u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
                 j.extend(payload);
             };
-            // orientation 6, 6000 × 4000 as stored
             seg([b"Exif\0\0".as_slice(), &crate::exif::tests::sample_exif(lcc_tiff::ByteOrder::Little)].concat());
             seg([b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet.as_bytes()].concat());
             j.extend([0xff, 0xd9]);

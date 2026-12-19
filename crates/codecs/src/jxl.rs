@@ -1,17 +1,9 @@
-//! JPEG XL decode via `jxl-oxide` (pure Rust). Enum-encoded images are rendered straight into linear
-//! Rec.2020; ICC-tagged ones are rendered in their own space and interpreted with our ICC path.
-//! XYB (lossy) images are rendered to linear sRGB primaries and converted to Rec.2020 here:
-//! jxl-oxide 0.12 desaturates colours outside sRGB when it renders XYB to wider primaries.
-//! jxl-oxide applies the codestream orientation itself, so `orientation` is reported as 1.
+//! JPEG XL decode via `jxl-oxide`.
 //!
-//! Alpha is the extra channel typed Alpha, wherever it sits among the extra channels. With associated
-//! (premultiplied) alpha the colour is divided by alpha in the space it was coded in, before any curve or
-//! matrix: non-XYB images are rendered in their own encoding (enum or ICC) for that and converted here.
-//! Two cases still divide after linearizing, an approximation at partial alpha: XYB (lossy) images,
-//! whose colour jxl-oxide hands back already converted, and enum encodings with a PQ, HLG or unknown
-//! curve, which only jxl-oxide converts.
-//!
-//! CMYK JPEG XL (a Black extra channel) isn't supported: such files are refused.
+//! - Enum-encoded → linear Rec.2020; ICC-tagged → rendered in own space + ICC path; XYB (lossy) → linear sRGB → Rec.2020 (jxl-oxide 0.12 desaturates out-of-sRGB XYB).
+//! - Codestream orientation is applied by jxl-oxide, so `orientation` is reported as 1.
+//! - Associated alpha is unpremultiplied in coded space before curve/matrix (except XYB and PQ/HLG/unknown enum curves, which divide after linearizing).
+//! - CMYK (Black extra channel) is unsupported.
 
 use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::space::{NamedSpace, SourceSpace, SpaceOrigin, Trc, rgb_to_xyz_d50};
@@ -25,25 +17,20 @@ fn err(e: impl std::fmt::Display) -> Error {
     Error::Malformed(F, e.to_string())
 }
 
-/// Tracked allocation budget per allowed pixel for frames, extra channels and modular trees.
-/// This bounds allocations covered by `AllocTracker`, not every allocation made by the decoder (#1517).
+/// Tracked allocation budget per allowed pixel (bounds `AllocTracker` allocations only, #1517).
 const TRACKED_BYTES_PER_PIXEL: u64 = 4 * 4 * 8;
 
-/// The allocation budget never drops below this, so small images keep the decoder's fixed
-/// overhead (group buffers, entropy tables) whatever `max_pixels` is.
+/// Floor for decoder fixed overhead (group buffers, entropy tables) regardless of `max_pixels`.
 const MIN_TRACKED_BYTES: u64 = 64 << 20;
 
-/// Bytes handed to the decoder at a time (the size `JxlImageBuilder::read` reads in).
 const INPUT_CHUNK: usize = 4096;
 
-/// Initializes from bounded input, checks dimensions before rendering, then loads remaining frames
-/// within a tracked allocation budget.
+/// Initializes from bounded input, checks dimensions, then loads remaining frames under `AllocTracker`.
 fn open(bytes: &[u8], opts: &DecodeOptions) -> Result<JxlImage> {
     let budget = opts.max_pixels.saturating_mul(TRACKED_BYTES_PER_PIXEL).max(MIN_TRACKED_BYTES);
     let tracker = AllocTracker::with_limit(usize::try_from(budget).unwrap_or(usize::MAX));
     let mut uninit = JxlImage::builder().alloc_tracker(tracker).build_uninit();
-    // Initialization can load already-buffered frame data, so small feeds limit work before
-    // dimension checking.
+    // Small feeds limit work before dimension check.
     let mut rest = bytes;
     let mut window = INPUT_CHUNK;
     let mut img = loop {
@@ -54,7 +41,6 @@ fn open(bytes: &[u8], opts: &DecodeOptions) -> Result<JxlImage> {
             InitializeResult::NeedMoreData(more) => uninit = more,
         }
         if consumed == 0 {
-            // the parser wants more than the window holds at once
             if window >= rest.len() {
                 return Err(err("truncated JPEG XL header"));
             }
@@ -62,9 +48,7 @@ fn open(bytes: &[u8], opts: &DecodeOptions) -> Result<JxlImage> {
         }
     };
     check_size(F, img.width() as u64, img.height() as u64, opts)?;
-    // Match `JxlImageBuilder::read`: bounded feeds until the final frame, not merely the first
-    // keyframe. `feed_bytes` copies codestream data into an untracked Vec, including any tail
-    // after the last frame; feeding the remaining file at once bypasses the allocation budget.
+    // Bounded feeds until final frame; feeding the rest at once copies trailing bytes into an untracked Vec.
     while !img.is_loading_done() && !rest.is_empty() {
         let consumed = img.feed_bytes(rest.get(..INPUT_CHUNK).unwrap_or(rest)).map_err(err)?;
         if consumed == 0 {
@@ -76,15 +60,65 @@ fn open(bytes: &[u8], opts: &DecodeOptions) -> Result<JxlImage> {
     Ok(img)
 }
 
-/// Dimensions from the codestream (orientation already applied by jxl-oxide, so 1, as a decode
-/// reports it) without rendering a frame: the frames are parsed within the decode's allocation
-/// budget, and a file without a complete first keyframe (truncated) is refused, as a decode would.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceColourFacts {
+    pub bits: u8,
+    pub gray: bool,
+    pub icc: Option<Vec<u8>>,
+}
+
+/// Header-only colour metadata (no frames loaded, minimal alloc budget). `None` if header unreadable.
+pub fn source_colour(bytes: &[u8]) -> Option<SourceColourFacts> {
+    std::panic::catch_unwind(|| source_colour_unguarded(bytes)).ok().flatten()
+}
+
+fn source_colour_unguarded(bytes: &[u8]) -> Option<SourceColourFacts> {
+    let tracker = AllocTracker::with_limit(usize::try_from(MIN_TRACKED_BYTES).unwrap_or(usize::MAX));
+    let mut uninit = JxlImage::builder().alloc_tracker(tracker).build_uninit();
+    let mut rest = bytes;
+    let mut window = INPUT_CHUNK;
+    let img = loop {
+        let consumed = uninit.feed_bytes(rest.get(..window).unwrap_or(rest)).ok()?;
+        rest = rest.get(consumed..).unwrap_or_default();
+        match uninit.try_init().ok()? {
+            InitializeResult::Initialized(img) => break img,
+            InitializeResult::NeedMoreData(more) => uninit = more,
+        }
+        if consumed == 0 {
+            if window >= rest.len() {
+                return None;
+            }
+            window = window.saturating_mul(2);
+        }
+    };
+    let header = img.image_header();
+    Some(SourceColourFacts {
+        bits: u8::try_from(header.metadata.bit_depth.bits_per_sample()).unwrap_or(u8::MAX),
+        gray: header.metadata.grayscale(),
+        icc: img.original_icc().map(<[u8]>::to_vec),
+    })
+}
+
+/// Codestream dimensions with orientation already applied (`orientation = 1`); rejects truncated first keyframe.
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let img = open(bytes, &DecodeOptions::default())?;
     if img.num_loaded_keyframes() == 0 {
         return Err(err("truncated: no complete frame"));
     }
     Ok((img.width(), img.height(), 1))
+}
+
+/// The container's Exif and XMP, read whole by `lcc-meta` (native builds; the web build has no `lcc-meta` and keeps
+/// jxl-oxide's boxes).
+#[cfg(not(target_arch = "wasm32"))]
+fn container_metadata(bytes: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
+    let boxed = lcc_meta::jxl::metadata(bytes);
+    (boxed.exif, boxed.xmp)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn container_metadata(_: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
+    (None, None)
 }
 
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
@@ -130,11 +164,18 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     } else {
         meta.icc = icc;
     }
-    if let Ok(AuxBoxData::Data(ex)) = img.aux_boxes().first_exif() {
+    // The container's own boxes, read whole (plain or `brob`) by the same reader import uses: jxl-oxide's
+    // `xml ` box came back cut short for files our encoder writes (#1800). Its boxes stay the fallback.
+    (meta.exif, meta.xmp) = container_metadata(bytes);
+    if meta.exif.is_none()
+        && let Ok(AuxBoxData::Data(ex)) = img.aux_boxes().first_exif()
+    {
         // The box declares where the TIFF header starts inside its payload; skip any prefix before it.
         meta.exif = usize::try_from(ex.tiff_header_offset()).ok().and_then(|offset| ex.payload().get(offset..)).map(<[u8]>::to_vec);
     }
-    if let AuxBoxData::Data(x) = img.aux_boxes().first_xml() {
+    if meta.xmp.is_none()
+        && let AuxBoxData::Data(x) = img.aux_boxes().first_xml()
+    {
         meta.xmp = Some(String::from_utf8_lossy(x).trim_end_matches('\0').to_string());
     }
     let render = img.render_frame(0).map_err(err)?;
@@ -180,6 +221,89 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let mut d = finish(F, raw, meta, (w, h), opts)?;
     d.float = float;
     Ok(d)
+}
+
+/// Largest gain map we read (far above any real one; bounds hostile files).
+const MAX_GAIN_MAP_PIXELS: u64 = 1 << 27;
+
+/// The top-level boxes of a JPEG XL container: (type, payload). A bare codestream has none.
+fn container_boxes(bytes: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    const SIGNATURE: &[u8] = b"\0\0\0\x0cJXL \x0d\x0a\x87\x0a";
+    let mut out = Vec::new();
+    if !bytes.starts_with(SIGNATURE) {
+        return out;
+    }
+    let mut rest = bytes.get(SIGNATURE.len()..).unwrap_or(&[]);
+    while rest.len() >= 8 {
+        let size = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+        let ty = [rest[4], rest[5], rest[6], rest[7]];
+        let (hdr, size) = match size {
+            0 => (8usize, rest.len() as u64),
+            1 if rest.len() >= 16 => (
+                16usize,
+                u64::from(u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]])) << 32
+                    | u64::from(u32::from_be_bytes([rest[12], rest[13], rest[14], rest[15]])),
+            ),
+            1 => break,
+            s => (8usize, u64::from(s)),
+        };
+        let Some(len) = usize::try_from(size).ok().and_then(|n| n.checked_sub(hdr)) else { break };
+        let Some((payload, tail)) = rest.get(hdr..).and_then(|r| r.split_at_checked(len)) else { break };
+        out.push((ty, payload));
+        rest = tail;
+        if out.len() > 64 {
+            break;
+        }
+    }
+    out
+}
+
+/// The gain map bundle of a JPEG XL file: the payload of its first `jhgm` box (as libjxl defines
+/// it: `jhgm_version` (u8), `gain_map_metadata_size` (u16), the metadata, a colour encoding size
+/// (u8) and bytes, `alt_icc_size` (u32) and bytes, then the codestream to the end of the box).
+pub(crate) fn gain_map_bundle(bytes: &[u8]) -> Option<&[u8]> {
+    container_boxes(bytes).into_iter().find(|(ty, _)| ty == b"jhgm").map(|(_, p)| p)
+}
+
+/// The ISO 21496-1 metadata inside the gain map bundle.
+pub(crate) fn gain_map_metadata(bundle: &[u8]) -> Option<&[u8]> {
+    if bundle.first() != Some(&0) {
+        return None; // an unknown bundle version
+    }
+    let n = usize::from(u16::from_be_bytes(bundle.get(1..3)?.try_into().ok()?));
+    bundle.get(3..3 + n)
+}
+
+/// The gain map codestream inside the bundle.
+pub(crate) fn gain_map_codestream(p: &[u8]) -> Option<&[u8]> {
+    // unsigned big-endian integer of `n` bytes at `at`
+    let num =
+        |at: usize, n: usize| -> Option<usize> { p.get(at..at.checked_add(n)?).map(|b| b.iter().fold(0usize, |a, &x| a << 8 | usize::from(x))) };
+    let meta = num(1, 2)?;
+    let colour = usize::from(*p.get(3 + meta)?);
+    let icc = num(4 + meta + colour, 4)?;
+    let start = 4 + meta + colour + 4 + icc;
+    p.get(start..).filter(|c| !c.is_empty())
+}
+
+/// The gain map codestream's samples (`None` when it does not decode or is too large): width, height, channels, linear 0..1 floats.
+pub(crate) fn gain_map_samples(codestream: &[u8]) -> Option<(usize, usize, usize, Vec<f32>)> {
+    let opts = DecodeOptions { max_pixels: MAX_GAIN_MAP_PIXELS, ..DecodeOptions::default() };
+    let img = open(codestream, &opts).ok()?;
+    if img.num_loaded_keyframes() == 0 {
+        return None;
+    }
+    let gray = img.image_header().metadata.grayscale();
+    if img.pixel_format().has_black() {
+        return None;
+    }
+    // rendered in the codestream's own colour encoding: the codes it was written with
+    let fb = img.render_frame(0).ok()?.image_all_channels();
+    let (w, h, ch) = (fb.width(), fb.height(), fb.channels());
+    let keep = if gray { 1 } else { 3 };
+    let n = w.checked_mul(h)?;
+    let data: Vec<f32> = fb.buf().chunks_exact(ch).filter(|px| px.len() >= keep).flat_map(|px| px[..keep].iter().copied()).collect();
+    (data.len() == n * keep).then_some((w, h, keep, data))
 }
 
 /// The space of an enum colour encoding whose curve this crate models (not PQ, HLG or unknown), with

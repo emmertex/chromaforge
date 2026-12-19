@@ -7,7 +7,7 @@
 //!    neighbourhood, with `w_q = 1 / (d²(p, q) · (ε + |G(q) − G(p)|))` — spatially close samples on the same
 //!    side of an edge dominate.
 
-use super::Mosaic;
+use super::{Mosaic, Plane};
 use crate::Rgb32f;
 use lcc_raster::par_rows;
 
@@ -27,36 +27,18 @@ struct Offsets {
 impl Offsets {
     fn new(m: &Mosaic) -> Offsets {
         let (pw, ph) = (m.cfa.width.max(1), m.cfa.height.max(1));
-        // phases are evaluated far from the borders (pattern coordinates wrap)
-        let col = |x: isize, y: isize| m.cfa.color_at(x.rem_euclid(pw as isize) as usize, y.rem_euclid(ph as isize) as usize);
+        // phases are evaluated far from the borders (pattern coordinates wrap); the windows are the shared scan, in scan
+        // order, for any colour and without a cap (NOT `same_colour_offsets`: that is the position's own colour, nearest
+        // first, at most 8; the sums here run in scan order)
+        let window = |px: usize, py: usize, colour: u8, radius: usize, with_origin: bool| {
+            crate::cfa_offsets::colour_offsets(m.cfa, px, py, colour, radius, with_origin)
+        };
         let mut green = Vec::new();
         let mut rb = Vec::new();
-        for py in 0..ph as isize {
-            for px in 0..pw as isize {
-                let ring = |r: isize| {
-                    let mut v = Vec::new();
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            if (dx != 0 || dy != 0) && col(px + dx, py + dy) == 1 {
-                                v.push((dx, dy));
-                            }
-                        }
-                    }
-                    v
-                };
-                green.push((ring(1), ring(2)));
-                let of = |c: u8| {
-                    let mut v = Vec::new();
-                    for dy in -2isize..=2 {
-                        for dx in -2isize..=2 {
-                            if col(px + dx, py + dy) == c {
-                                v.push((dx, dy));
-                            }
-                        }
-                    }
-                    v
-                };
-                rb.push([of(0), of(2)]);
+        for py in 0..ph {
+            for px in 0..pw {
+                green.push((window(px, py, 1, 1, false), window(px, py, 1, 2, false)));
+                rb.push([window(px, py, 0, 2, true), window(px, py, 2, 2, true)]);
             }
         }
         Offsets { pw, ph, green, rb }
@@ -71,10 +53,11 @@ impl Offsets {
 #[inline]
 fn robust_mean(vals: &[f32]) -> f32 {
     let mut sorted = [0f32; 24];
-    let sorted = &mut sorted[..vals.len()];
+    let Some(sorted) = sorted.get_mut(..vals.len()) else { return 0.0 };
     sorted.copy_from_slice(vals);
     sorted.sort_unstable_by(|a, b| a.total_cmp(b));
-    let med = sorted[sorted.len() / 2];
+    // (the upper middle, `crate::robust`'s convention for a robust centre; nothing to average reads 0)
+    let Some(med) = crate::robust::median_upper_sorted(sorted) else { return 0.0 };
     let (mut s, mut ws) = (0.0f32, 0.0f32);
     for &v in vals {
         let wt = 1.0 / (EPS + (v - med).abs());
@@ -139,11 +122,49 @@ fn green(m: &Mosaic, off: &Offsets) -> Vec<f32> {
     g
 }
 
+/// Step 2 at an interior pixel `i` with green `gp`: green plus the edge-weighted mean colour difference of
+/// the same-colour samples at `list` (precomputed offsets, no reflection).
+#[inline]
+fn colour_inside(m: &Mosaic, g: &[f32], i: usize, gp: f32, list: &[(isize, isize)]) -> f32 {
+    let w = m.w as isize;
+    let (mut s, mut ws) = (0.0f32, 0.0f32);
+    for &(dx, dy) in list {
+        let j = (i as isize + dy * w + dx) as usize;
+        let gq = g[j];
+        let d2 = (dx * dx + dy * dy) as f32;
+        let wt = 1.0 / (d2 * (EPS + (gq - gp).abs()));
+        s += wt * (m.data[j] - gq);
+        ws += wt;
+    }
+    if ws > 0.0 { gp + s / ws } else { gp }
+}
+
+/// Step 2 near the border, for colour `c` (0 red, 2 blue) at `(x, y)` with green `gp`: the 5×5
+/// neighbourhood read with reflection.
+#[inline]
+fn colour_at_border(m: &Mosaic, g: &[f32], x: isize, y: isize, gp: f32, c: usize) -> f32 {
+    let gg = |x: isize, y: isize| Plane::new(m.w, m.h, g).get(x, y);
+    let (mut s, mut ws) = (0.0f32, 0.0f32);
+    for dy in -2isize..=2 {
+        for dx in -2isize..=2 {
+            if m.color(x + dx, y + dy) as usize != c {
+                continue;
+            }
+            let gq = gg(x + dx, y + dy);
+            let d2 = (dx * dx + dy * dy) as f32;
+            let wt = 1.0 / (d2 * (EPS + (gq - gp).abs()));
+            s += wt * (m.get(x + dx, y + dy) - gq);
+            ws += wt;
+        }
+    }
+    if ws > 0.0 { gp + s / ws } else { gp }
+}
+
 pub(crate) fn directional(m: &Mosaic) -> Rgb32f {
     let (w, h) = (m.w, m.h);
     let off = Offsets::new(m);
     let g = green(m, &off);
-    let gg = |x: isize, y: isize| g[super::reflect(y, h) * w + super::reflect(x, w)];
+    let gg = |x: isize, y: isize| Plane::new(w, h, &g).get(x, y);
     let mut out = Rgb32f::new(w, h);
     par_rows(&mut out.data, w, |y, row| {
         let interior_y = y >= 2 && y + 2 < h;
@@ -153,50 +174,50 @@ pub(crate) fn directional(m: &Mosaic) -> Rgb32f {
                 let i = y * w + x;
                 let own = m.cfa.color_at(x, y) as usize;
                 let gp = g[i];
-                px[1] = gp;
                 let lists = &off.rb[off.phase(x, y)];
-                for (li, c) in [0usize, 2].into_iter().enumerate() {
-                    if c == own {
-                        px[c] = m.data[i];
-                        continue;
-                    }
-                    let (mut s, mut ws) = (0.0f32, 0.0f32);
-                    for &(dx, dy) in &lists[li] {
-                        let j = (i as isize + dy * w as isize + dx) as usize;
-                        let gq = g[j];
-                        let d2 = (dx * dx + dy * dy) as f32;
-                        let wt = 1.0 / (d2 * (EPS + (gq - gp).abs()));
-                        s += wt * (m.data[j] - gq);
-                        ws += wt;
-                    }
-                    px[c] = if ws > 0.0 { gp + s / ws } else { gp };
-                }
+                px[1] = gp;
+                px[0] = if own == 0 { m.data[i] } else { colour_inside(m, &g, i, gp, &lists[0]) };
+                px[2] = if own == 2 { m.data[i] } else { colour_inside(m, &g, i, gp, &lists[1]) };
                 continue;
             }
             let x = x as isize;
             let own = m.color(x, yi) as usize;
             let gp = gg(x, yi);
             px[1] = gp;
-            for c in [0usize, 2] {
-                if c == own {
-                    px[c] = m.get(x, yi);
+            px[0] = if own == 0 { m.get(x, yi) } else { colour_at_border(m, &g, x, yi, gp, 0) };
+            px[2] = if own == 2 { m.get(x, yi) } else { colour_at_border(m, &g, x, yi, gp, 2) };
+        }
+    });
+    out
+}
+
+/// The mosaic interpolated and read back as RGGB: sample for sample what [`directional`] followed by
+/// keeping the RGGB colour of each site gives, without the full RGB picture in between — a third of the
+/// memory, and one colour interpolated only at the sites that want red or blue.
+pub(crate) fn rggb(m: &Mosaic) -> Vec<f32> {
+    let (w, h) = (m.w, m.h);
+    let off = Offsets::new(m);
+    let g = green(m, &off);
+    let mut out = vec![0f32; w * h];
+    par_rows(&mut out, w, |y, row| {
+        let interior_y = y >= 2 && y + 2 < h;
+        let yi = y as isize;
+        for (x, o) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let c = match (y % 2, x % 2) {
+                (0, 0) => 0,
+                (1, 1) => 2,
+                _ => {
+                    *o = g[i];
                     continue;
                 }
-                let (mut s, mut ws) = (0.0f32, 0.0f32);
-                for dy in -2isize..=2 {
-                    for dx in -2isize..=2 {
-                        if m.color(x + dx, yi + dy) as usize != c {
-                            continue;
-                        }
-                        let gq = gg(x + dx, yi + dy);
-                        let d2 = (dx * dx + dy * dy) as f32;
-                        let wt = 1.0 / (d2 * (EPS + (gq - gp).abs()));
-                        s += wt * (m.get(x + dx, yi + dy) - gq);
-                        ws += wt;
-                    }
-                }
-                px[c] = if ws > 0.0 { gp + s / ws } else { gp };
+            };
+            if interior_y && x >= 2 && x + 2 < w {
+                *o = if m.cfa.color_at(x, y) as usize == c { m.data[i] } else { colour_inside(m, &g, i, g[i], &off.rb[off.phase(x, y)][c / 2]) };
+                continue;
             }
+            let x = x as isize;
+            *o = if m.color(x, yi) as usize == c { m.get(x, yi) } else { colour_at_border(m, &g, x, yi, g[i], c) };
         }
     });
     out
@@ -261,6 +282,22 @@ mod tests {
             }
             px
         })
+    }
+
+    /// The robust mean of nothing is 0 (it used to index an empty slice), of one sample that sample, and the centre is the
+    /// upper middle sample.
+    #[test]
+    fn the_robust_mean_has_a_value_for_every_count() {
+        assert_eq!(robust_mean(&[]), 0.0);
+        assert_eq!(robust_mean(&[0.25]), 0.25);
+        // three samples: the outlier is far from the median, so it hardly counts
+        let m = robust_mean(&[0.5, 0.5, 100.0]);
+        assert!((m - 0.5).abs() < 0.1, "{m}");
+        // two samples: the upper one is the centre (the upper-middle convention), so the lower one is the one weighted down
+        let two = robust_mean(&[0.0, 1.0]);
+        assert!((two - 1.0).abs() < 0.01, "{two}");
+        // more than the table of 24 holds: nothing to average (and no panic)
+        assert_eq!(robust_mean(&[0.5; 25]), 0.0);
     }
 
     #[test]

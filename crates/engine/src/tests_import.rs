@@ -281,13 +281,13 @@ fn local_twin_import_matches_the_library_photo_before_promoting() {
     let r = s.execute("library.import", &json!({"paths": [twin]})).unwrap();
     assert_eq!(ids(&r, "imported"), 0);
     assert_eq!(r["duplicates"][0]["existing"], id);
+    // the library photo in Recently Deleted, its file still where it was: the twin is a file of
+    // its own (issue #2016), so it joins as itself and the trashed photo stays there
     s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
     let r = s.execute("library.import", &json!({"paths": [twin], "onDeleted": "skip"})).unwrap();
-    assert_eq!(ids(&r, "imported"), 0, "skip must not promote the local twin: {r}");
-    assert_eq!(r["duplicates"][0]["existingDeleted"], true);
-    let r = s.execute("library.import", &json!({"paths": [twin]})).unwrap();
-    assert_eq!(r["restored"], json!([id]));
-    assert!(s.catalog.photo(local).unwrap().local);
+    assert_eq!(r["imported"], json!([local.0]), "{r}");
+    assert!(!s.catalog.photo(local).unwrap().local);
+    assert!(s.catalog.photo(PhotoId(id)).unwrap().deleted);
     assert_eq!(s.catalog.photo(PhotoId(id)).unwrap().rating, 5);
     let _ = std::fs::remove_dir_all(src);
 }
@@ -332,7 +332,7 @@ fn local_twin_promotion_counts_across_background_import_batches() {
     let id = r["imported"][0].as_u64().unwrap();
     s.execute("photo.rate", &json!({"ids": [id], "rating": 4})).unwrap();
     let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let first = job.prepare(&[a.to_string_lossy().to_string()], &cancel);
     let report = commit_prepared(&mut s, &job.opts, job.now(), first).unwrap();
     assert_eq!(report.imported, [id], "promote the existing record with its edits");
@@ -1267,7 +1267,7 @@ fn import_rename_sequence_exhaustion_persists_across_batches() {
         ..Default::default()
     };
     let mut job = crate::import::ImportJob::new(&mut s, opts).unwrap();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let prepared = job.prepare(std::slice::from_ref(&first.to_string_lossy().to_string()), &cancel);
     let first_result = crate::import::commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
@@ -1432,6 +1432,37 @@ fn smart_previews_stand_in_for_offline_originals() {
     s.media.forget(id);
     assert!(s.render_now(id, 48, 32).is_err());
     let _ = std::fs::remove_dir_all(src.with_extension("offline"));
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Has Smart Preview follows the smart previews folder: a photo matches once its proxy is built and stops matching
+/// when the proxies are discarded; a library opened again lists its folder (on a worker thread) and matches again.
+#[test]
+fn has_smart_preview_rule_follows_the_smart_previews_folder() {
+    let src = temp_dir("smartrulesrc");
+    let lib = temp_dir("smartrulelib");
+    write_png(&src.join("a.png"), 7);
+    write_png(&src.join("b.png"), 9);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let a = import_png(&mut s, &src.join("a.png"));
+    let b = import_png(&mut s, &src.join("b.png"));
+    let rule: lcc_catalog::rules::RuleSet = serde_json::from_value(json!({"rules": [{"field": "smartPreview", "op": "is", "value": true}]})).unwrap();
+    let matching = |s: &Session| [a, b].map(|id| rule.matches(s.catalog.photo(id).unwrap(), &s.catalog));
+    assert_eq!(matching(&s), [false, false], "none built yet");
+    s.execute("library.smartPreviews", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(matching(&s), [true, false], "only the photo that has a proxy");
+    // opened again: the folder is listed off the UI thread and applied by the next tick
+    s.open_library(&lib, false).unwrap();
+    let t = std::time::Instant::now();
+    while !matching(&s)[0] && t.elapsed() < std::time::Duration::from_secs(30) {
+        s.finishing_tick();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(matching(&s), [true, false], "listed again at open");
+    s.execute("library.smartPreviews", &json!({"ids": [a.0], "discard": true})).unwrap();
+    assert_eq!(matching(&s), [false, false], "discarded");
+    let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
 
@@ -1938,6 +1969,49 @@ fn cube_luts_become_profiles() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A library's own copy that the reader now refuses (it was imported before a stricter reader) is
+/// reported as unloaded with the reason in the profile menu and `profiles.list`, not only logged;
+/// a copy that loads carries no such field.
+#[test]
+fn an_imported_cube_the_reader_now_refuses_is_reported_unloaded() {
+    let src = temp_dir("cubeunl-src");
+    let lib = temp_dir("cubeunl-lib");
+    let body = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    std::fs::write(src.join("good.cube"), format!("LUT_3D_SIZE 2\n{body}")).unwrap();
+    std::fs::write(src.join("later.cube"), format!("LUT_3D_SIZE 2\n{body}")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().unwrap().len(), 2, "{r}");
+    let id_of =
+        |r: &Value, name: &str| r["imported"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()["id"].as_str().unwrap().to_string();
+    let (good, later) = (id_of(&r, "good"), id_of(&r, "later"));
+    // the copy of `later` is one a stricter reader refuses (a range keyword that changes the mapping)
+    let copy = s.lut_profiles.iter().find(|p| p.id == later).map(|p| p.file.clone()).unwrap();
+    std::fs::write(&copy, format!("LUT_3D_SIZE 2\nLUT_IN_VIDEO_RANGE 16 235\n{body}")).unwrap();
+    drop(s);
+    for id in [&good, &later] {
+        lcc_pipeline::lut::unregister(id);
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(lcc_pipeline::lut::get(&good).is_some() && lcc_pipeline::lut::get(&later).is_none());
+    let listed = s.execute("profiles.list", &json!({})).unwrap();
+    let find = |id: &str| listed.as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap();
+    assert!(find(&later)["unloaded"].as_str().is_some_and(|w| !w.is_empty()), "{}", find(&later));
+    assert!(find(&good).get("unloaded").is_none(), "{}", find(&good));
+    let menu = s.profile_menu();
+    let in_groups =
+        |id: &str| menu["groups"].as_array().unwrap().iter().flat_map(|g| g["profiles"].as_array().unwrap().clone()).find(|p| p["id"] == id).unwrap();
+    assert!(in_groups(&later).get("unloaded").is_some() && in_groups(&good).get("unloaded").is_none());
+    // deleting it clears the record
+    s.execute("profile.deleteImported", &json!({"id": later})).unwrap();
+    assert_eq!(s.lut_unloaded_reason(&later), None);
+    lcc_pipeline::lut::unregister(&good);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Without a library on disk an imported LUT lives only in this session: no copy of it is
 /// left in the temp folder (#1952).
 #[test]
@@ -2158,7 +2232,7 @@ fn assisted_culling_groups_bursts_and_scores_focus() {
     }
     let other = by_name(&s, "d_other.png");
     s.commit("t", lcc_catalog::Op::SetCaptured { id: other, captured: Some("2026-05-01T10:00:04".into()) }).unwrap();
-    let r = s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": 0.0, "pickBest": true})).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": 0.0, "pickBest": true, "wait": true})).unwrap();
     assert_eq!(r["groups"], 1, "{r}");
     let a = |s: &Session, n: &str| s.catalog.photo(by_name(s, n)).unwrap().analysis.unwrap();
     let (soft, sharp, softer, odd) = (a(&s, "a_soft.png"), a(&s, "b_sharp.png"), a(&s, "c_softer.png"), a(&s, "d_other.png"));
@@ -2169,7 +2243,7 @@ fn assisted_culling_groups_bursts_and_scores_focus() {
     assert_eq!(s.catalog.photo(by_name(&s, "b_sharp.png")).unwrap().flag, lcc_catalog::Flag::Pick);
     // reject the blurry ones (by score), as a rule too
     let cut = (soft.sharpness + sharp.sharpness) / 2.0;
-    s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": cut})).unwrap();
+    s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": cut, "wait": true})).unwrap();
     assert_eq!(s.catalog.photo(by_name(&s, "c_softer.png")).unwrap().flag, lcc_catalog::Flag::Reject);
     s.execute("library.filter", &json!({"ruleSet": {"rules": [{"field": "bestOfGroup", "op": "is", "value": true}]}})).unwrap();
     let vis = s.visible_cloned();
@@ -2184,7 +2258,7 @@ fn assisted_culling_scores_a_photo_once_and_persists_aesthetic_and_cull_score() 
     let mut s = Session::with_demo();
     let id = s.visible_cloned()[0];
     // a photo listed twice is analysed once and is not a burst with itself
-    let r = s.execute("photo.analyze", &json!({"ids": [id.0, id.0]})).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": [id.0, id.0], "wait": true})).unwrap();
     assert_eq!(r["groups"], 0, "a photo listed twice is not a burst of two: {r}");
     assert_eq!(r["photos"].as_array().map(Vec::len), Some(1), "{r}");
     let row = &r["photos"][0];
@@ -2237,7 +2311,7 @@ fn assisted_culling_groups_bursts_across_month_end_and_within_adjustable_limits(
     ] {
         s.commit("t", lcc_catalog::Op::SetCaptured { id: a, captured: Some(before.into()) }).unwrap();
         s.commit("t", lcc_catalog::Op::SetCaptured { id: b, captured: Some(after.into()) }).unwrap();
-        let r = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+        let r = s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap();
         assert_eq!(r["groups"], 1, "shots 1 s apart ({before} / {after}) must form a burst: {r}");
     }
     // `burstGap` and `similarity` move the burst limits (#2275), and values out of range are refused before
@@ -2245,10 +2319,10 @@ fn assisted_culling_groups_bursts_across_month_end_and_within_adjustable_limits(
     s.commit("t", lcc_catalog::Op::SetCaptured { id: a, captured: Some("2026-05-01T10:00:00".into()) }).unwrap();
     s.commit("t", lcc_catalog::Op::SetCaptured { id: b, captured: Some("2026-05-01T10:00:15".into()) }).unwrap();
     // 15 s apart: past the default 10 s, inside a 20 s gap
-    assert_eq!(s.execute("photo.analyze", &json!({"ids": ids})).unwrap()["groups"], 0);
-    assert_eq!(s.execute("photo.analyze", &json!({"ids": ids, "burstGap": 20})).unwrap()["groups"], 1);
+    assert_eq!(s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap()["groups"], 0);
+    assert_eq!(s.execute("photo.analyze", &json!({"ids": ids, "burstGap": 20, "wait": true})).unwrap()["groups"], 1);
     // the look-alike pair is a burst at the default similarity, not when it must be identical
-    let strict = s.execute("photo.analyze", &json!({"ids": ids, "burstGap": 20, "similarity": 1.0})).unwrap();
+    let strict = s.execute("photo.analyze", &json!({"ids": ids, "burstGap": 20, "similarity": 1.0, "wait": true})).unwrap();
     assert_eq!(strict["groups"], 0, "{strict}");
     let undo_before = s.commits();
     for bad in
@@ -2672,6 +2746,28 @@ fn fresh_import_of_two_trashed_photos_in_one_album_and_stack_works() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A library's `<name>.<catalog_ext>` entry file, given at launch or dropped, names its library: it is opened, never
+/// imported as a photo. A file with that extension that is not there, or any other file, is not a library.
+#[test]
+fn a_catalog_entry_file_names_its_library() {
+    use crate::import::{LaunchPath, is_catalog_entry, launch_path, library_dir_of};
+    let dir = std::env::temp_dir().join(format!("lc-launch-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lib = dir.join("Trip LC");
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.close_library().unwrap();
+    let entry = lcc_catalog::library::find_entry(&lib).expect("entry file");
+    let given = entry.to_string_lossy().to_string();
+    assert!(is_catalog_entry(&given));
+    assert!(is_catalog_entry(&format!("{}/Old.{}", dir.display(), lcc_brand::catalog_exts().last().unwrap())), "legacy extensions too");
+    assert!(!is_catalog_entry("a.jpg") && !is_catalog_entry("catalog.snap") && !is_catalog_entry("chromacat"));
+    assert_eq!(library_dir_of(&entry), Some(lib.clone()));
+    assert_eq!(launch_path(&given, None, None, |_| None), Some(LaunchPath::Library(lib.to_string_lossy().to_string())));
+    assert_eq!(library_dir_of(&dir.join(format!("Gone.{}", lcc_brand::CATALOG_EXT))), None, "no such file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #374: launch arguments never turn into a walk of a whole drive or home folder. An empty
 /// argument is ignored; `.`, `..` and (on Windows) `/` are resolved against the working folder a
 /// launcher picked, which is often a drive root; a root is replaced by its memory card's DCIM
@@ -2949,7 +3045,6 @@ fn smart_look_refresh_for(format: &str) {
     assert_eq!((r["refreshed"].as_u64(), calls.load(Ordering::SeqCst)), (Some(0), 1), "{r}");
     assert!(std::fs::read(&file).unwrap() == rebuilt);
 
-    // Build Smart Previews refreshes a stale one the same way
     edit_smart_header(&file, |h| h["look_version"] = json!(0));
     s.media.file_loader = Some(plain);
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
@@ -3104,7 +3199,8 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
         assert!(!crate::smart::look_checked(&dir), "no marker");
         let cur = crate::camera_preview::LOOK_VERSION;
         let enc = crate::smart::ENCODE_VERSION;
-        let v8 = crate::camera_preview::LOOK_VERSION_V8;
+        let v14 = crate::camera_preview::LOOK_VERSION_V14;
+        let linear = crate::linear_dng::VERSION;
         for (text, checked) in [
             (String::new(), false),
             ("banana".into(), false),
@@ -3116,11 +3212,15 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
             (format!("{cur}\n"), false),
             (format!("{cur} {}\n", enc.saturating_sub(1)), false),
             (format!("{cur} banana\n"), false),
-            // written before the fit of processes V1 to V8 was recorded: scanned once more, for their photos' proxies
+            // Written before linear DNGs were checked, or damaged there: scanned once more too.
             (format!("{cur} {enc}\n"), false),
-            (format!("{cur} {enc} {}\n", v8 + 1), false),
-            (format!("{cur} {enc} {v8}\n"), true),
-            (format!(" {} {} {v8}\n", cur + 1, enc + 1), true),
+            (format!("{cur} {enc} {} {v14}\n", linear - 1), false),
+            (format!("{cur} {enc} banana {v14}\n"), false),
+            // written before the fit of processes V1 to V14 was recorded: scanned once more, for their photos' proxies
+            (format!("{cur} {enc} {linear}\n"), false),
+            (format!("{cur} {enc} {linear} {}\n", v14 + 1), false),
+            (format!("{cur} {enc} {linear} {v14}\n"), true),
+            (format!(" {} {} {} {v14}\n", cur + 1, enc + 1, linear + 1), true),
         ] {
             std::fs::write(dir.join("look-version"), &text).unwrap();
             assert_eq!(crate::smart::look_checked(&dir), checked, "{text:?}");
@@ -4044,6 +4144,30 @@ fn import_preview_reports_what_the_scan_skipped() {
     let _ = std::fs::remove_dir_all(&deep);
 }
 
+/// Upstream issue #4319: `library.import` says what its folder walk left out, as `library.importPreview` does, so a
+/// script that imports a folder directly can tell a file that was skipped from one that is missing. A file named on its
+/// own is tried (and fails), never counted as skipped; XMP sidecars aren't counted.
+#[test]
+fn import_reports_what_the_folder_walk_skipped() {
+    let src = temp_dir("import-skipped");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("sub/b.png"), 2);
+    std::fs::write(src.join("a.xmp"), b"x").unwrap();
+    std::fs::write(src.join("notes.txt"), b"not a photo").unwrap();
+    std::fs::write(src.join("sub/readme.md"), b"x").unwrap();
+    let mut s = Session::new().with_fs();
+    let preview = s.execute("library.importPreview", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()], "mode": "add"})).unwrap();
+    assert_eq!(ids(&r, "imported"), 2, "{r}");
+    assert_eq!(r["skipped"], json!({"unreadable": 0, "unsupported": 2}), "notes.txt and readme.md are reported: {r}");
+    assert_eq!(r["skipped"], preview["skipped"], "the import and its preview agree");
+
+    let r = s.execute("library.import", &json!({"paths": [src.join("notes.txt").to_string_lossy()], "mode": "add"})).unwrap();
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "a file named on its own is tried: {r}");
+    assert_eq!(r["skipped"], json!({"unreadable": 0, "unsupported": 0}), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// XMP sidecars are read with their photos, so they are not "skipped": the expansion, the scan and
 /// `library.importPreview` count them (in any letter case, in subfolders too) as nothing, and still
 /// count every other file that is not a photo.
@@ -4487,7 +4611,7 @@ fn reload_copy_family_metadata(select_sibling: bool) {
     assert_eq!(items[0].id, copy, "keep the explicit metadata target");
     let mut info = reload::file_probe(&s).unwrap()(&path.to_string_lossy()).unwrap();
     info.meta.camera = "new camera metadata".into();
-    let changed = reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
+    let changed = reload::apply(&mut s, items, vec![Ok(info)]).unwrap().reloaded;
     assert_eq!(changed.len(), 3);
     for old in &before {
         let new = s.catalog.photo(old.id).unwrap();
@@ -4495,7 +4619,10 @@ fn reload_copy_family_metadata(select_sibling: bool) {
         assert_eq!(new.develop, old.develop);
         assert_eq!(new.meta.camera, if old.id == copy || (select_sibling && old.id == sibling) { "new camera metadata" } else { "" });
     }
-    assert!(reload::apply(&mut s, old_items, vec![Ok(old_info)]).unwrap().is_empty(), "the newer copy reload supersedes its original's old result");
+    assert!(
+        reload::apply(&mut s, old_items, vec![Ok(old_info)]).unwrap().reloaded.is_empty(),
+        "the newer copy reload supersedes its original's old result"
+    );
     s.execute("edit.undo", &json!({})).unwrap();
     for old in &before {
         assert_eq!(s.catalog.photo(old.id).unwrap(), old);
@@ -4575,4 +4702,66 @@ fn corpus_panasonic_format_5_and_6_raws_import() {
         let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
         assert_eq!(ids(&r, "imported"), 1, "{name}: {r}");
     }
+}
+
+/// `library.import` with a rename template numbers from `renameStart` and reports the number the next file
+/// would get (`renameNext`): the highest number it gave out, plus one. A file skipped as a duplicate takes none.
+#[test]
+fn import_reports_the_next_rename_number_after_the_ones_it_gave_out() {
+    let base = temp_dir("rename-next");
+    let (src, dest, lib) = (base.join("source"), base.join("destination"), base.join("library"));
+    let (known, dup, a, b) = (src.join("known.png"), src.join("dup.png"), src.join("a.png"), src.join("b.png"));
+    write_png(&known, 1);
+    write_png(&dup, 1); // the same picture as `known`, which the library has
+    write_png(&a, 2);
+    write_png(&b, 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [known.to_string_lossy()], "mode": "add"})).unwrap();
+
+    let r = s
+        .execute(
+            "library.import",
+            &json!({
+                "paths": [a.to_string_lossy(), dup.to_string_lossy(), b.to_string_lossy()], "mode": "copy",
+                "destination": dest.to_string_lossy(), "organize": "flat", "rename": "Shot-{seq:3}", "renameStart": 7
+            }),
+        )
+        .unwrap();
+    assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (2, 1), "{r}");
+    let mut names: Vec<String> = std::fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["Shot-007.png", "Shot-008.png"], "the duplicate took no number");
+    assert_eq!(r["renameNext"], 9, "{r}");
+
+    // nothing renamed: no number to report (added in place, or no template)
+    let c = src.join("c.png");
+    write_png(&c, 4);
+    let r =
+        s.execute("library.import", &json!({"paths": [c.to_string_lossy()], "mode": "add", "rename": "Ignored-{seq}", "renameStart": 5})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+    let d = src.join("d.png");
+    write_png(&d, 5);
+    let r = s
+        .execute(
+            "library.import",
+            &json!({"paths": [d.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat"}),
+        )
+        .unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+
+    // an import where every file fails before it is named: no number either
+    let broken = src.join("broken.png");
+    std::fs::write(&broken, b"not a picture").unwrap();
+    let r = s
+        .execute(
+            "library.import",
+            &json!({"paths": [broken.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "rename": "Z-{seq}", "renameStart": 50}),
+        )
+        .unwrap();
+    assert_eq!(ids(&r, "imported"), 0, "{r}");
+    assert!(r.get("renameNext").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(base);
 }

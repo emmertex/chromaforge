@@ -2,7 +2,7 @@
 //! the library opened (and host warnings such as a damaged `ui.json`), and quitting while changes
 //! are only in memory or while tasks that would be cut short are running (issue #345).
 
-use egui::{Align2, RichText, vec2};
+use egui::{Align2, vec2};
 
 use crate::theme::Tokens;
 use crate::{LccApp, QuitPrompt};
@@ -12,6 +12,8 @@ use crate::{LccApp, QuitPrompt};
 pub fn logic(app: &mut LccApp) {
     let new = app.session.take_library_warnings();
     app.notices.extend(new);
+    let notices = app.session.take_notices();
+    app.notices.extend(notices.iter().map(notice_text));
     if let Some(problems) = app.font_problems.take() {
         app.notices.extend(font_notice(problems));
     }
@@ -19,9 +21,40 @@ pub fn logic(app: &mut LccApp) {
     if app.gpu_notice && app.gpu_applied == Some(true) && gpu::ready() {
         app.gpu_notice = false;
         if !gpu::available() {
-            app.notices.extend(gpu_notice(gpu::unavailable_reason().as_deref(), app.ui.settings.gpu));
+            app.notices.extend(gpu_notice(gpu::unavailable().as_ref(), app.ui.settings.gpu));
         }
     }
+}
+
+/// An engine notice in the user's language.
+pub fn notice_text(n: &lcc_engine::notice::Notice) -> String {
+    use lcc_engine::notice::Notice;
+    match n {
+        Notice::SettingsSetAside { file, kept } => crate::i18n::tr_format!(
+            "{file} was damaged. It was moved aside as {kept}, and the settings of a new library are used.",
+            file = file,
+            kept = kept
+        ),
+        Notice::SettingsUnreadable { file, reason } => crate::i18n::tr_format!(
+            "{file} couldn't be read ({reason}). The settings of a new library are used for now, and the file is not overwritten.",
+            file = file,
+            reason = reason
+        ),
+        Notice::SyncHeldFuture { device, minutes } => crate::i18n::tr_format!(
+            "Changes from {device} are dated {minutes} minutes in the future, so they are held back until then. Set the clock on {device} to the right time.",
+            device = device,
+            minutes = minutes
+        ),
+    }
+}
+
+/// What to tell the user when the recent list of older versions (`recent-catalogs.json`) couldn't
+/// be carried over (`why`, also in the log).
+pub fn recent_catalogs_notice(why: &str) -> String {
+    crate::i18n::tr_format!(
+        "The recent library list of an older version couldn't be carried over ({why}). Open those libraries with File → Open Catalog…",
+        why = why
+    )
 }
 
 /// What to tell the user when fonts the package carries could not be read (`problems`, also in the log): which ones,
@@ -39,11 +72,13 @@ pub fn font_notice(problems: &[lcc_engine::fonts::FontProblem]) -> Option<String
 }
 
 /// What to tell the user when GPU rendering is on (`enabled`) but the GPU could not be used for `reason`: only when no
-/// graphics adapter was found at all ("no GPU adapter among …", e.g. no Vulkan loader on Linux), which makes every
-/// render much slower without saying so. Nothing when it was turned off (preference, `<PREFIX>_GPU`), a software
-/// adapter was skipped, or it failed later; Settings ▸ Performance and Help ▸ System Info show those.
-pub fn gpu_notice(reason: Option<&str>, enabled: bool) -> Option<String> {
-    if !enabled || !reason?.starts_with("no GPU adapter") {
+/// graphics adapter was found at all ([`lcc_engine::gpu::Unavailable::NoAdapter`], e.g. no Vulkan loader on Linux),
+/// which makes every render much slower without saying so. Nothing when it was turned off (preference,
+/// `<PREFIX>_GPU`), a software adapter was skipped, or it failed later; Settings ▸ Performance and Help ▸ System Info
+/// show those.
+pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) -> Option<String> {
+    use lcc_engine::gpu::Unavailable;
+    if !enabled || !matches!(reason, Some(Unavailable::NoAdapter(_))) {
         return None;
     }
     let mut text =
@@ -56,21 +91,23 @@ pub fn gpu_notice(reason: Option<&str>, enabled: bool) -> Option<String> {
 }
 
 /// The window may close now (`true`), or the quit prompt is shown (`false`). Running tasks that
-/// can be cancelled (an import, an export…) are asked about first; then changes that couldn't be
-/// written are retried — the log, then a snapshot of everything in memory.
+/// can be cancelled (an import, an export…) and those that can't be stopped but must finish (moving photos, Photos
+/// importing) are asked about first; then changes that couldn't be written are retried — the log, then a snapshot of
+/// everything in memory. Tasks that lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop))
+/// are not asked about; the log names any still running as the window closes.
 pub fn may_close(app: &mut LccApp) -> bool {
     if app.quit_confirmed {
-        return true;
+        return closing(app);
+    }
+    // a second quit request while the tasks stop doesn't restart the wait
+    if app.quit_drain.is_some() {
+        return false;
     }
     // before the library is touched: a Cancel here keeps working with it
-    let running = app.session.activity.running_cancellable();
-    if !running.is_empty() {
-        let names = running.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
-        app.quit_prompt = Some(QuitPrompt::Tasks(if running.len() == 1 {
-            crate::i18n::tr_format!("1 task is still running: {names}. Quitting stops it.", names = names)
-        } else {
-            crate::i18n::tr_format!("{n} tasks are still running: {names}. Quitting stops them.", n = running.len(), names = names)
-        }));
+    if !app.quit_tasks_answered
+        && let Some(text) = tasks_question(&app.session.activity)
+    {
+        app.quit_prompt = Some(QuitPrompt::Tasks(text));
         return false;
     }
     // a catalog backup due: asked once, as Lightroom Classic asks when it closes (the web keeps no catalog folder);
@@ -82,7 +119,7 @@ pub fn may_close(app: &mut LccApp) -> bool {
         return false;
     }
     if app.session.unsaved().is_none() {
-        return true;
+        return closing(app);
     }
     let _ = app.session.persist();
     if app.session.unsaved().is_some()
@@ -91,7 +128,7 @@ pub fn may_close(app: &mut LccApp) -> bool {
         log::error!("quit: catalog not saved: {e}");
     }
     match app.session.unsaved() {
-        None => true,
+        None => closing(app),
         Some((n, e)) => {
             app.quit_prompt = Some(QuitPrompt::Unsaved(crate::i18n::tr_format!(
                 "{n} change{} couldn't be written to disk: {e}\nIf you quit now, {} lost.",
@@ -103,6 +140,148 @@ pub fn may_close(app: &mut LccApp) -> bool {
             false
         }
     }
+}
+
+/// Plug-in work rows the quit prompt names apart: a job or queued-work item, a wait for a program a plug-in opened, a
+/// background hook (watch folder, timer).
+fn is_plugin_work(t: &lcc_engine::activity::TaskInfo) -> bool {
+    matches!(t.kind, "pluginJob" | "pluginProgram" | "pluginBackground")
+}
+
+/// Plug-in whose queued work (`job.spawn`) row `t` is, if it is one.
+fn queue_of(t: &lcc_engine::activity::TaskInfo) -> Option<&str> {
+    t.templates.as_ref()?.names.iter().find(|(k, _)| *k == "queued").map(|(_, v)| v.as_str())
+}
+
+/// Quit-prompt names for plug-in rows: each label, but a plug-in's queued work once however many items; and whether a
+/// queue has items waiting (more than the running one).
+fn plugin_work_names(plugins: &[lcc_engine::activity::TaskInfo]) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut queues: Vec<&str> = Vec::new();
+    let mut waiting = false;
+    for t in plugins {
+        match queue_of(t) {
+            Some(q) if queues.contains(&q) => waiting = true,
+            Some(q) => {
+                queues.push(q);
+                names.push(crate::i18n::tr_format!("queued work of {plugin}", plugin = q));
+            }
+            None => names.push(crate::panels::activity::label_text(t)),
+        }
+    }
+    (names, waiting)
+}
+
+/// What the quit prompt says about running tasks: the ones quitting stops, the plug-ins it tells to wind down, and the
+/// ones it can't stop and may cut off; `None` when none is running.
+pub(crate) fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
+    let names = |tasks: &[lcc_engine::activity::TaskInfo]| tasks.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
+    let (running, must) = (activity.running_cancellable(), activity.running_must_finish());
+    let (plugins, running): (Vec<_>, Vec<_>) = running.into_iter().partition(is_plugin_work);
+    let stops = match running.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!("1 task is still running: {names}. Quitting stops it.", names = names(&running))),
+        n => Some(crate::i18n::tr_format!("{n} tasks are still running: {names}. Quitting stops them.", n = n, names = names(&running))),
+    };
+    let (work, queued) = plugin_work_names(&plugins);
+    let told = match work.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!(
+            "1 plug-in is still working: {names}. Quitting tells it the app is shutting down and gives it a few seconds to finish; what it hasn't saved by then is lost.",
+            names = work.join(", ")
+        )),
+        n => Some(crate::i18n::tr_format!(
+            "{n} plug-ins are still working: {names}. Quitting tells them the app is shutting down and gives them a few seconds to finish; what they haven't saved by then is lost.",
+            n = n,
+            names = work.join(", ")
+        )),
+    };
+    // the items not started yet never run
+    let lost = queued.then(|| crate::i18n::tr("Queued work that hasn't started yet is lost.").to_string());
+    // the app never ends a program a plug-in opened (it may hold the user's work)
+    let keeps = plugins
+        .iter()
+        .any(|t| t.kind == "pluginProgram")
+        .then(|| crate::i18n::tr("A program a plug-in opened keeps running after the app quits.").to_string());
+    let cut = match must.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!("1 task can't be stopped and may be cut off if you quit now: {names}.", names = names(&must))),
+        n => Some(crate::i18n::tr_format!("{n} tasks can't be stopped and may be cut off if you quit now: {names}.", n = n, names = names(&must))),
+    };
+    let parts: Vec<String> = [stops, told, lost, keeps, cut].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// What the host does about the system's quit request ([`system_quit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemQuit {
+    /// Nothing yet: a quit question is up (or nothing was asked).
+    Wait,
+    /// Save as Cmd-Q does and end the app, then tell the system it may terminate.
+    Terminate,
+    /// Tell the system the app stays: the user cancelled, or a quit is already under way.
+    Cancel,
+}
+
+/// The system asks the app to quit (`requested`: Dock ▸ Quit, logout, shutdown) or is still waiting for the answer
+/// to an earlier request; call once a frame. A request runs the questions Cmd-Q runs ([`may_close`]); while one is
+/// up the system waits, and once the app ends ([`SystemQuit::Terminate`]) or the user cancels
+/// ([`SystemQuit::Cancel`]) the host answers it. A request that arrives while Quit Anyway is draining doesn't
+/// restart the wait: it is refused at once. A request that has to ask brings the window forward first.
+pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> SystemQuit {
+    if requested && !app.system_quit_owed {
+        if app.quit_drain.is_some() {
+            return SystemQuit::Cancel;
+        }
+        app.system_quit_owed = true;
+        if may_close(app) {
+            app.system_quit_owed = false;
+            return SystemQuit::Terminate;
+        }
+        // the question is asked in the window: a minimized or hidden one would leave the system waiting behind a
+        // prompt nobody sees
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        return SystemQuit::Wait;
+    }
+    if !app.system_quit_owed {
+        return SystemQuit::Wait;
+    }
+    // a question's answer ended the quit (Quit Anyway, Try Saving Again…)
+    if app.ui.quit || app.quit_closing || app.app_closing {
+        app.system_quit_owed = false;
+        return SystemQuit::Terminate;
+    }
+    // no question left and no wait: the user cancelled
+    if app.quit_prompt.is_none() && app.quit_drain.is_none() {
+        app.system_quit_owed = false;
+        return SystemQuit::Cancel;
+    }
+    SystemQuit::Wait
+}
+
+/// The window closes now: the log names the tasks still running, which end with the process (once, and
+/// saying so when they outlasted the wait after Quit Anyway).
+fn closing(app: &mut LccApp) -> bool {
+    let when = match app.quit_wait_timed_out.take() {
+        Some(t) => format!("when the {t:?} wait ended"),
+        None => "as the window closed".to_string(),
+    };
+    log_still_running(&app.session.activity, &when);
+    app.quit_closing = true;
+    true
+}
+
+/// Names every task still running in the log (`when`: at what point), whether or not it can be cancelled.
+pub(crate) fn log_still_running(activity: &lcc_engine::activity::Activity, when: &str) {
+    for line in still_running(activity, when) {
+        log::warn!("{line}");
+    }
+}
+
+/// [`log_still_running`]'s lines.
+pub(crate) fn still_running(activity: &lcc_engine::activity::Activity, when: &str) -> Vec<String> {
+    activity.list().iter().map(|t| format!("quit: {} was still running {when}", t.label)).collect()
 }
 
 enum Choice {
@@ -123,8 +302,56 @@ fn backup_hint() -> Option<String> {
     Some(crate::i18n::tr_format!("Disable backups in {path}", path = path.join(" ▸ ")))
 }
 
-/// A modal card: `text`, then `hint` (dimmer) when given, then the buttons.
-fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&str>, buttons: &[(&str, &str, Choice)]) -> Option<usize> {
+/// One frame of the wait after Quit Anyway: the prompt stays up (it takes every click and key), swaps its buttons for
+/// a spinner once the wait is noticeable, and quits when the tasks have stopped or the app's timer ends.
+fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
+    // a plug-in past its window is given up on (its log says so), and no longer waited for
+    for t in app.session.activity.abandon_lapsed() {
+        log::warn!("quit: stopped waiting for {} after the plug-in's window", t.label);
+    }
+    let left = app.session.activity.quit_waits_for();
+    let elapsed = std::time::Duration::try_from_secs_f64((ctx.input(|i| i.time) - drain.started).max(0.0)).unwrap_or(std::time::Duration::ZERO);
+    let timed_out = elapsed >= drain.timeout;
+    if left.is_empty() || timed_out {
+        drain.finish();
+        // a task that started during the wait is asked to stop too: the app ends right after, and it would be cut off
+        app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
+        // (logged once, as the window closes)
+        if timed_out {
+            app.quit_wait_timed_out = Some(drain.timeout);
+        }
+        app.quit_drain = None;
+        // the drain ends here: the unsaved-changes question still comes first, and a later quit request goes through
+        // as usual (the timer never restarts the wait)
+        app.quit_prompt = None;
+        // Quit Anyway answered the question about tasks: one that started during the wait doesn't raise it again
+        app.quit_tasks_answered = true;
+        let closes = may_close(app);
+        app.quit_tasks_answered = false;
+        if closes {
+            app.ui.quit = true;
+        }
+        return;
+    }
+    // frames keep coming while it waits, so the window still answers the OS
+    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    // the card stays up from the first frame (so the dim layer doesn't flicker); the spinner joins it once the wait is noticeable
+    let busy = elapsed >= lcc_engine::activity::QUIT_SPINNER_AFTER;
+    let names = left.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
+    let text = crate::i18n::tr_format!("Waiting for {names} to stop…", names = names);
+    window(ctx, "quit-draining", "Quit while tasks are running?", &text, None, &[], busy);
+}
+
+/// The card's content width, and what its frame takes either side of that (`card_frame`'s side margins).
+const CARD_WIDTH: f32 = 420.0;
+const CARD_MARGINS: f32 = 36.0;
+
+fn plain_window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&str>, buttons: &[(&str, &str, Choice)]) -> Option<usize> {
+    window(ctx, id, title, text, hint, buttons, false)
+}
+
+/// A modal card: `text`, then `hint` (dimmer) when given, then the buttons; `busy` puts a spinner where they would be.
+fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&str>, buttons: &[(&str, &str, Choice)], busy: bool) -> Option<usize> {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new((id, "dim"))).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
@@ -144,15 +371,24 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_width(440.0)
         .show(ctx, |ui| {
-            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
-            ui.set_width(420.0);
+            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame; on a
+            // narrow screen (a phone) the card's width less its margins, so it isn't wider than the screen
+            ui.set_width(CARD_WIDTH.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN - CARD_MARGINS));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr(title), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
+                // (a long path has no spaces: it breaks anywhere)
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let wrapped = |text: &str, color| {
+                    let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font.clone(), color));
+                    job.wrap.break_anywhere = true;
+                    egui::Label::new(job).wrap()
+                };
+                let r = ui.add(wrapped(text, t.text_label));
+                crate::widgets::register(ui.ctx(), "dialog:body", r.rect);
                 if let Some(hint) = hint {
-                    ui.add(egui::Label::new(RichText::new(hint).color(t.text_dim)).wrap());
+                    ui.add(wrapped(hint, t.text_dim));
                 }
             });
             layout.footer(ui, |ui| {
@@ -160,6 +396,9 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
                 // (wrapping on a narrow window)
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if busy {
+                        crate::progress::spinner(ui, 16.0);
+                    }
                     for (i, (bid, label, _)) in buttons.iter().enumerate() {
                         if crate::button::Button::new(label).widget(format!("button:{bid}")).show(ui).clicked() {
                             chosen = Some(i);
@@ -173,12 +412,39 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
-    if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
-        let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
-        let Some(i) = window(ctx, "quit-tasks", "Quit while tasks are running?", &text, None, &buttons) else { return };
+    if let Some(drain) = app.quit_drain.clone() {
+        drain_step(app, ctx, &drain);
+        return;
+    }
+    if let Some(QuitPrompt::Tasks(asked)) = &app.quit_prompt {
+        // the prompt is about the work still running when the user answers: a task that ends while it is open leaves
+        // its text at once, and with none left Quit still quits. One stopped with ✕ meanwhile is still at work until it
+        // ends, so the text stays as it was rather than say the tasks have finished.
+        let stopping = !app.session.activity.stopping().is_empty();
+        let question = tasks_question(&app.session.activity).or_else(|| stopping.then(|| asked.clone()));
+        let quit = if question.is_some() { "Quit Anyway" } else { "Quit" };
+        let text = question.unwrap_or_else(|| crate::i18n::tr("The tasks have finished. Quit now?").to_string());
+        app.quit_prompt = Some(QuitPrompt::Tasks(text.clone()));
+        // a task ending draws no frame of its own; with none left, nothing changes until the user answers
+        if !app.session.activity.list().is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let buttons = [("quitAnyway", quit, Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
+        let Some((_, _, choice)) =
+            plain_window(ctx, "quit-tasks", "Quit while tasks are running?", &text, None, &buttons).and_then(|i| buttons.get(i))
+        else {
+            return;
+        };
         app.quit_prompt = None;
-        if matches!(buttons[i].2, Choice::QuitAnyway) {
-            app.session.activity.cancel_all();
+        if matches!(choice, Choice::QuitAnyway) {
+            // plug-ins learn it is a quit, not the user's ✕, and get their window to wind down
+            app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
+            // the tasks get a short time to stop (or, those that can't, to finish) before the library closes under them
+            if !app.session.activity.quit_waits_for().is_empty() {
+                app.quit_drain = Some(crate::QuitDrain::start(ctx.input(|i| i.time), ctx, &app.session.activity));
+                ctx.request_repaint();
+                return;
+            }
             // unsaved changes still get their own question
             if may_close(app) {
                 app.ui.quit = true;
@@ -192,12 +458,22 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             ("quitSkipBackup", "Skip This Time", Choice::QuitAnyway),
             ("quitCancel", "Cancel", Choice::Cancel),
         ];
-        let Some(i) = window(ctx, "quit-backup", "Back up the catalog?", &text, backup_hint().as_deref(), &buttons) else { return };
+        let Some((_, _, choice)) =
+            plain_window(ctx, "quit-backup", "Back up the catalog?", &text, backup_hint().as_deref(), &buttons).and_then(|i| buttons.get(i))
+        else {
+            return;
+        };
         app.quit_prompt = None;
-        match buttons[i].2 {
+        match choice {
             Choice::Retry => app.exit_backup = Some(true),
             Choice::QuitAnyway => app.exit_backup = Some(false),
-            Choice::Cancel | Choice::Ok => return,
+            Choice::Cancel | Choice::Ok => {
+                // this quit is over: a later one doesn't log its tasks outlasting this one's wait; plug-in background
+                // work restarts
+                app.quit_wait_timed_out = None;
+                app.session.activity.quit_called_off();
+                return;
+            }
         }
         if may_close(app) {
             app.ui.quit = true;
@@ -210,8 +486,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             ("quitAnyway", "Quit Anyway", Choice::QuitAnyway),
             ("quitCancel", "Cancel", Choice::Cancel),
         ];
-        let Some(i) = window(ctx, "quit-unsaved", "Quit with unsaved changes?", &text, None, &buttons) else { return };
-        match buttons[i].2 {
+        let Some((_, _, choice)) =
+            plain_window(ctx, "quit-unsaved", "Quit with unsaved changes?", &text, None, &buttons).and_then(|i| buttons.get(i))
+        else {
+            return;
+        };
+        match choice {
             Choice::Retry => {
                 app.quit_prompt = None;
                 if may_close(app) {
@@ -223,7 +503,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 app.quit_confirmed = true;
                 app.ui.quit = true;
             }
-            Choice::Cancel | Choice::Ok => app.quit_prompt = None,
+            Choice::Cancel | Choice::Ok => {
+                app.quit_prompt = None;
+                app.quit_wait_timed_out = None;
+                app.session.activity.quit_called_off();
+            }
         }
         return;
     }
@@ -231,7 +515,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         let buttons = [("noticeOk", "OK", Choice::Ok)];
         // an upgrade is news, not a problem: don't title it like one
         let title = if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) { "Catalog upgraded" } else { "Settings file problem" };
-        if window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
+        if plain_window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
             app.notices.remove(0);
         }
     }
@@ -257,17 +541,25 @@ mod tests {
 
     #[test]
     fn the_gpu_notice_is_only_for_a_missing_adapter() {
-        let none = "no GPU adapter among Backends(VULKAN | GL) (No suitable graphics adapter found)";
-        let text = gpu_notice(Some(none), true).expect("no adapter: say so");
+        use lcc_engine::gpu::Unavailable;
+        let none = Unavailable::NoAdapter("no GPU adapter among Backends(VULKAN | GL) (No suitable graphics adapter found)".into());
+        let text = gpu_notice(Some(&none), true).expect("no adapter: say so");
         assert!(text.starts_with("No graphics processor found") && text.contains("System Info"), "{text}");
         assert_eq!(text.contains("nix develop"), cfg!(target_os = "linux"), "{text}");
-        assert_eq!(gpu_notice(Some(none), false), None, "the preference is off");
+        assert_eq!(gpu_notice(Some(&none), false), None, "the preference is off");
+        // the kind decides, not the words: the same text under any other kind says nothing, and a reworded
+        // no-adapter reason still says it
+        assert!(gpu_notice(Some(&Unavailable::NoAdapter("the graphics stack is missing".into())), true).is_some(), "a reworded reason");
         for reason in [
-            format!("disabled by {}=0", lcc_brand::env_var("GPU")),
-            format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND")),
-            "disabled by the GPU rendering preference (app.gpu)".to_string(),
-            "software adapter (llvmpipe (LLVM 19.1.7, 256 bits)) skipped: the CPU pipeline is faster".to_string(),
-            "stopped after a GPU failure: device lost".to_string(),
+            Unavailable::SwitchedOffByEnvironment(format!("disabled by {}=0", lcc_brand::env_var("GPU"))),
+            Unavailable::SwitchedOffByEnvironment(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))),
+            Unavailable::SwitchedOffByPreference,
+            Unavailable::Closing,
+            Unavailable::CouldNotStart("software adapter (llvmpipe (LLVM 19.1.7, 256 bits)) skipped: the CPU pipeline is faster".into()),
+            Unavailable::CouldNotStart("no GPU adapter among Backends(VULKAN) (the text, under another kind)".into()),
+            Unavailable::Stopped("device lost".into()),
+            Unavailable::Paused("device lost".into()),
+            Unavailable::NoBrowserPath,
         ] {
             assert_eq!(gpu_notice(Some(&reason), true), None, "{reason}");
         }

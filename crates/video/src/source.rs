@@ -33,7 +33,7 @@ impl FileSource {
     }
 }
 
-/// Every FilmCraft demuxer has its own (identical) byte-source trait.
+/// The FilmCraft demuxers' byte-source traits (Matroska shares the ISO-BMFF one).
 macro_rules! byte_source {
     ($($t:path),*) => {$(
         impl $t for FileSource {
@@ -47,4 +47,4 @@ macro_rules! byte_source {
     )*};
 }
 
-byte_source!(filmcraft_isobmff::ByteSource, filmcraft_matroska::ByteSource, filmcraft_mpegts::ByteSource, filmcraft_mxf::ByteSource);
+byte_source!(filmcraft_isobmff::ByteSource, filmcraft_mpegts::ByteSource, filmcraft_mxf::ByteSource);

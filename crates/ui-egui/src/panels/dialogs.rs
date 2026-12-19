@@ -1,6 +1,9 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use lcc_develop::{ControlSpec, Section, SettingsGroup, SettingsPick, Track};
+use lcc_engine::rename::TemplateKind;
 use serde_json::json;
 
 use crate::LccApp;
@@ -191,13 +194,14 @@ pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md
 pub(crate) fn window_id(dialog: &Dialog) -> egui::Id {
     let own = match dialog {
         Dialog::Import { .. } => "app-import-dialog",
-        Dialog::Print => "app-print-dialog",
         Dialog::Export { .. } => "app-export-dialog",
         // (its own id: the size the user gives it doesn't carry over to the other dialogs)
         Dialog::PresetsManager { .. } => crate::panels::presets_manager::WINDOW,
         Dialog::ProfileManager { .. } => crate::panels::profile_manager::WINDOW,
         // (the Settings screen's own layer: `settings_screen::LAYER`)
         Dialog::Settings { .. } => crate::settings_screen::LAYER,
+        Dialog::QualityScanner { .. } => "app-quality-scan-dialog",
+        Dialog::FaceMaintenance { .. } => "app-face-maintenance-dialog",
         _ => return egui::Id::new("app-dialog").with(std::mem::discriminant(dialog)),
     };
     egui::Id::new(own)
@@ -206,7 +210,17 @@ pub(crate) fn window_id(dialog: &Dialog) -> egui::Id {
 /// Block the underlying panels from the first frame, before the window establishes its modal
 /// layer. Close background menus on entry; popups subsequently opened inside the dialog stay usable.
 pub(crate) fn prepare(app: &LccApp, ui: &mut egui::Ui) {
-    let Some(dialog) = &app.ui.dialog else { return };
+    let Some(dialog) = &app.ui.dialog else {
+        // the other windows that wait over the app (Find Duplicates, a catalog dialog, a plug-in's
+        // question…) block them too; the ⌘/ key list takes its own clicks
+        if crate::keyboard::modal_open(app) && !app.help.open {
+            ui.disable();
+            if ui.ctx().memory(|m| m.top_modal_layer()).is_none() {
+                egui::Popup::close_all(ui.ctx());
+            }
+        }
+        return;
+    };
     ui.disable();
     let layer = egui::LayerId::new(egui::Order::Middle, window_id(dialog));
     if ui.ctx().memory(|m| m.top_modal_layer()) != Some(layer) {
@@ -264,6 +278,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::DeleteKeyword { .. } => "Delete Keyword",
         Dialog::MoveKeyword { .. } => "Merge Keywords",
         Dialog::KeywordSet { .. } => "Edit Keyword Set",
+        Dialog::KeywordCategories { .. } => "Review Keyword Categories",
         Dialog::MergeKeywords { .. } => "Merge Keywords",
         Dialog::NewSmartAlbum { .. } => "Create Smart Collection",
         Dialog::AllMetadata { .. } => "All Metadata",
@@ -274,6 +289,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::FaceModel { .. } => "Add Face Model",
         Dialog::WhatsNew => "What's New",
         Dialog::Cull { .. } => "Assisted Culling",
+        Dialog::FaceMaintenance { mode, .. } if mode == "reset" => "Reset Face Data",
+        Dialog::FaceMaintenance { .. } => "Face Maintenance",
+        Dialog::QualityScanner { .. } => "Image Quality Scanner",
+        Dialog::SmartRules { id: None, publish: Some(_), .. } => "Create Smart Published Collection",
         Dialog::SmartRules { id: None, .. } => "Create Smart Collection",
         Dialog::SmartRules { .. } => "Edit Smart Collection",
         Dialog::AutoStack { .. } => "Auto-Stack by Capture Time",
@@ -289,18 +308,25 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::Export { .. } => "Export",
         Dialog::ContactSheet { .. } => "Contact Sheet PDF",
         Dialog::Timelapse { .. } => "Timelapse Video",
+        Dialog::RunPresets { .. } => "Export with Several Presets",
         Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
         Dialog::BookPrefs { .. } => "Book Preferences",
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishService { form, .. } => crate::panels::publish::dialog_title(form),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishRepublish { .. } => "Republish Photos?",
         Dialog::EmailPhoto { .. } => "Email Photo",
-        Dialog::SlideshowExport { .. } => "Export Slideshow",
-        Dialog::Print => "Print",
         Dialog::Merge { opts } => opts.title(),
+        Dialog::PixelShiftOffer { .. } => "Pixel Shift Merge",
+        Dialog::ConfirmDeleteSources { .. } => "Delete Merge Sources",
         Dialog::Enhance { .. } => "Enhance Preview",
         Dialog::Settings { .. } => "Settings",
         Dialog::ConfirmDelete { .. } => "Delete Photos",
         Dialog::ConfirmPurge { all: true, .. } => "Empty Recently Deleted",
         Dialog::ConfirmPurge { .. } => "Delete Permanently",
+        Dialog::ConfirmRemoval { .. } => "Remove Masked Area",
         Dialog::MovePhotos { .. } => "Move Photos",
+        Dialog::MoveFolder { .. } => "Move Folder",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { catalog, .. } if crate::lightroom_import::is_capture_one(std::path::Path::new(catalog)) => {
             "Import Capture One Catalog"
@@ -346,8 +372,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     // own so the size it is given doesn't carry over to the other dialogs. Its content scrolls
     // rather than growing the window when the options below the grid get taller (e.g. Copy).
     let import = matches!(dlg, Dialog::Import { .. });
-    // The Print dialog sizes itself to the window and scrolls its settings column on its own.
-    let print = matches!(dlg, Dialog::Print);
     // Export lays out its own columns (presets beside the settings, which scroll) and can be made
     // wider (a large UI font); its height follows its content, capped to the window.
     let export = matches!(dlg, Dialog::Export { .. });
@@ -424,7 +448,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::Update => 500.0,
             Dialog::About => 480.0,
             Dialog::WhatsNew => whats_new_width(screen.width()),
-            Dialog::Print => 1100.0,
             Dialog::FaceModel { .. } => 460.0,
             Dialog::LightroomCatalog { .. } => 440.0,
             Dialog::LightroomDestination { .. } => 480.0,
@@ -432,8 +455,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => presets_size.x,
             // (the preset column beside a form: its label column, then the controls)
             Dialog::Export { .. } => 900.0_f32.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN),
-            Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::SlideshowExport { .. } | Dialog::EmailPhoto { .. } => 480.0,
+            Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::RunPresets { .. } | Dialog::EmailPhoto { .. } => 480.0,
             Dialog::CaptureTime { .. } | Dialog::LabelNames { .. } | Dialog::CreatePreset { .. } | Dialog::CreatePresetFolder { .. } => 440.0,
+            // (a wider column than most: the weight sliders sit beside their labels)
+            Dialog::QualityScanner { .. } | Dialog::Cull { .. } => 540.0,
+            Dialog::FaceMaintenance { .. } => 580.0,
+            // (the Export dialog's sections, in a column of their own)
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::PublishService { .. } => 620.0,
             _ => DIALOG_W,
         } })
         .show(ctx, |ui| {
@@ -466,11 +495,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     | Dialog::CaptureTime { .. }
                     | Dialog::LabelNames { .. }
                     | Dialog::Watermark { .. }
-                    | Dialog::SlideshowExport { .. }
             );
+            let search_choices =
+                if matches!(dlg, Dialog::AdvancedSearch { .. }) { crate::advanced_search::choices(app) } else { Default::default() };
             let mut body = |ui: &mut egui::Ui| match &mut dlg {
-                Dialog::AdvancedSearch { search } => crate::advanced_search::body(ui, search, app),
-                Dialog::AutoStack { gap } => {
+                Dialog::AdvancedSearch { search } => crate::advanced_search::body(ui, search, app, &search_choices),
+                Dialog::AutoStack { gap, top } => {
                     ui.label(egui::RichText::new(crate::i18n::tr("Stack photos taken within this time of each other:")).color(t.text_label));
                     let r = ui.add(
                         egui::Slider::new(gap, 0.0..=86400.0)
@@ -480,20 +510,99 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             .custom_parser(crate::panels::dialogs::parse_gap),
                     );
                     crate::widgets::named(r, crate::i18n::tr("Stack photos taken within this time of each other:"));
-                    let preview = app.session.execute("stack.auto", &json!({"gap": *gap, "preview": true})).unwrap_or_default();
+                    // which file type each new stack shows (a stack without one keeps its first photo)
+                    let h = ui.label(egui::RichText::new(crate::i18n::tr("Put on top of each stack:")).color(t.text_label));
+                    crate::widgets::register(ui.ctx(), "label:autoStackTop", h.rect);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (i, (value, label)) in [
+                            (lcc_catalog::StackTop::First, "First photo in time"),
+                            (lcc_catalog::StackTop::Raw, "Raw file"),
+                            (lcc_catalog::StackTop::Jpeg, "JPEG file"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if crate::widgets::text_button(ui, &format!("autoStackTop-{i}"), label, *top == value).clicked() {
+                                *top = value;
+                            }
+                        }
+                    });
+                    if *top != lcc_catalog::StackTop::First {
+                        crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Stacks without one keep their first photo in time.")).color(t.text_dim));
+                    }
+                    let preview = app.session.execute("stack.auto", &json!({"gap": *gap, "top": *top, "preview": true})).unwrap_or_default();
                     let scope = if app.session.selection.ids.len() > 1 { "the selected photos" } else { "the photos in view" };
                     crate::dialog_frame::note(ui,
                         egui::RichText::new({
-                            let (stacks, photos) = (preview["stacks"].as_u64().unwrap_or(0), preview["photos"].as_u64().unwrap_or(0));
+                            let (stacks, photos) = (preview.field("stacks").as_u64().unwrap_or(0), preview.field("photos").as_u64().unwrap_or(0));
                             crate::i18n::tr_format!("Creates {stacks} stack{} from {photos} of {scope}", if stacks == 1 { "" } else { "s" }, stacks = stacks, photos = photos, scope = crate::i18n::tr(scope))
                         }).color(t.text_dim),
                     );
                 }
-                Dialog::Cull { reject_below, pick_best, suggest_stars, suggest_flags, burst_gap, similarity, closed_eyes, blurry_eyes, soft_eyes, everyone } => {
+                Dialog::Cull {
+                    reject_below,
+                    pick_best,
+                    suggest_stars,
+                    suggest_flags,
+                    burst_gap,
+                    similarity,
+                    closed_eyes,
+                    blurry_eyes,
+                    soft_eyes,
+                    everyone,
+                    scope: cull_scope,
+                    collection,
+                    thresholds,
+                    stack_bursts,
+                    ignore_timestamp,
+                    rescan,
+                    select_label,
+                    review_label,
+                    reject_label,
+                    select_collection,
+                    reject_collection,
+                    document_collection,
+                    move_from_collection,
+                } => {
+                    let regular_albums: Vec<(u64, String)> = {
+                        let mut v: Vec<(u64, String)> = app
+                            .session
+                            .catalog
+                            .albums()
+                            .filter(|a| !a.folder && a.smart.is_none())
+                            .map(|a| (a.id.0, a.name.clone()))
+                            .collect();
+                        v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                        v
+                    };
                     let n = app.session.selection.ids.len();
                     let scope = if n > 1 { crate::i18n::tr_format!("the {n} selected photos", n = n) } else { crate::i18n::tr_format!("the {} photos in view", app.session.visible_cloned().len()) };
                     ui.label(egui::RichText::new(crate::i18n::tr_format!("Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).", scope = scope)).color(t.text_label));
                     ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(crate::i18n::tr("Scope")).color(t.text_label));
+                        let scope_label = cull_scope_label(cull_scope.as_str());
+                        let combo = egui::ComboBox::from_id_salt("cullScopeCombo")
+                            .selected_text(crate::i18n::tr(scope_label))
+                            .show_ui(ui, |ui| {
+                                for (id, lbl) in [
+                                    ("auto", "Selection or view"),
+                                    ("selection", "Selected photos"),
+                                    ("view", "Photos in view"),
+                                    ("folder", "Current folder"),
+                                    ("collection", "Collection"),
+                                    ("catalog", "Entire catalog"),
+                                ] {
+                                    ui.selectable_value(cull_scope, id.to_string(), crate::i18n::tr(lbl));
+                                }
+                            });
+                        crate::widgets::register(ui.ctx(), "combo:cullScope", combo.response.rect);
+                        if cull_scope == "collection" {
+                            cull_album_combo(ui, "cullScopeAlbum", "combo:cullScopeAlbum", collection, &regular_albums, "Choose collection");
+                        }
+                    });
+                    ui.add_space(4.0);
                     let r = ui.add(egui::Slider::new(reject_below, 0.0..=80.0).text(crate::i18n::tr("Reject below focus")).step_by(1.0));
                     crate::widgets::register(ui.ctx(), "field:cullReject", r.rect);
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(if *reject_below > 0.0 { "Blurry photos below the score are flagged as rejects." } else { "0: nothing is rejected." })).color(t.text_dim));
@@ -527,10 +636,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         });
                     }
                     if *closed_eyes || *blurry_eyes {
-                        let mut main_only = !*everyone;
-                        let r = crate::dialog_frame::checkbox(ui, &mut main_only, crate::i18n::tr("Main subjects only (the largest faces), not the people behind them"));
-                        crate::widgets::register(ui.ctx(), "check:cullMainOnly", r.rect);
-                        *everyone = !main_only;
                         crate::dialog_frame::note(
                             ui,
                             egui::RichText::new(crate::i18n::tr(
@@ -539,6 +644,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             .color(t.text_dim),
                         );
                     }
+                    // One shared setting for both cull badge scoring and eye-strip Reject flagging.
+                    let mut main_only = !*everyone;
+                    let r = crate::dialog_frame::checkbox(ui, &mut main_only, crate::i18n::tr("Main subjects only (the largest faces), not the people behind them"));
+                    crate::widgets::register(ui.ctx(), "check:cullMainOnly", r.rect);
+                    *everyone = !main_only;
+                    thresholds.main_subjects_only = main_only;
                     ui.add_space(6.0);
                     // the sliders drag over the usual range; their value fields take whatever
                     // `photo.analyze` accepts (a gap of 0 s to a day, a similarity of 0 to 1)
@@ -563,27 +674,592 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     );
                     crate::widgets::register(ui.ctx(), "field:cullSimilar", r.rect);
                     clamp_cull_burst(burst_gap, similarity);
-                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Lower it when a panning or moving burst splits into several groups.")).color(t.text_dim));
-                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Scores stay on the photos: filter or make smart collections with Focus, Eyes Open, Aesthetic and Cull Score.")).color(t.text_dim));
+                    let r = crate::dialog_frame::checkbox(ui, stack_bursts, crate::i18n::tr("Group bursts into catalog stacks"));
+                    crate::widgets::register(ui.ctx(), "check:cullStackBursts", r.rect);
+                    let r = crate::dialog_frame::checkbox(
+                        ui,
+                        ignore_timestamp,
+                        crate::i18n::tr("Group similar shots regardless of capture time"),
+                    );
+                    crate::widgets::register(ui.ctx(), "check:cullIgnoreTimestamp", r.rect);
+                    let r = crate::dialog_frame::checkbox(ui, rescan, crate::i18n::tr("Re-scan photos (ignore cached scores)"));
+                    crate::widgets::register(ui.ctx(), "check:cullRescan", r.rect);
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(crate::i18n::tr("Cull Badge Thresholds"))
+                        .id_salt("cullThresholdsHeader")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            crate::dialog_frame::note(
+                                ui,
+                                egui::RichText::new(crate::i18n::tr(
+                                    "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.",
+                                ))
+                                .color(t.text_dim),
+                            );
+                            let r = ui.add(
+                                egui::Slider::new(&mut thresholds.subject_focus, 0.0..=100.0)
+                                    .step_by(1.0)
+                                    .text(crate::i18n::tr("Subject focus (badge cutoff)")),
+                            );
+                            crate::widgets::register(ui.ctx(), "field:cullSubjectFocus", r.rect);
+                            let r = ui.add(
+                                egui::Slider::new(&mut thresholds.eye_focus, 0.0..=100.0)
+                                    .step_by(1.0)
+                                    .text(crate::i18n::tr("Eye focus (badge cutoff)")),
+                            );
+                            crate::widgets::register(ui.ctx(), "field:cullEyeFocus", r.rect);
+                            let r = ui.add(
+                                egui::Slider::new(&mut thresholds.select_min, 0.0..=100.0)
+                                    .step_by(1.0)
+                                    .text(crate::i18n::tr("Minimum overall score for Select badge")),
+                            );
+                            crate::widgets::register(ui.ctx(), "field:cullSelectMin", r.rect);
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.require_eyes_open,
+                                crate::i18n::tr("Require eyes open for Select badge"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullRequireEyesOpen", r.rect);
+                            crate::dialog_frame::note(
+                                ui,
+                                egui::RichText::new(crate::i18n::tr(
+                                    "Demotes closed-eye shots from the Select badge without setting a Reject (X) flag.",
+                                ))
+                                .color(t.text_dim),
+                            );
+                        });
+
+                    egui::CollapsingHeader::new(crate::i18n::tr("Reject Criteria"))
+                        .id_salt("cullRejectCriteriaHeader")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.detect_misfires,
+                                crate::i18n::tr("Flag misfires (pocket / lens-cap / accidental shots)"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullDetectMisfires", r.rect);
+                            if thresholds.detect_misfires {
+                                let r = ui.add(
+                                    egui::Slider::new(&mut thresholds.misfire_sensitivity, 0.0..=100.0)
+                                        .step_by(1.0)
+                                        .text(crate::i18n::tr("Misfire sensitivity")),
+                                );
+                                crate::widgets::register(ui.ctx(), "field:cullMisfireSensitivity", r.rect);
+                            }
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.detect_exposure,
+                                crate::i18n::tr("Flag severe exposure issues (clipped / dark)"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullDetectExposure", r.rect);
+                            if thresholds.detect_exposure {
+                                let r = ui.add(
+                                    egui::Slider::new(&mut thresholds.exposure_sensitivity, 0.0..=100.0)
+                                        .step_by(1.0)
+                                        .text(crate::i18n::tr("Exposure sensitivity")),
+                                );
+                                crate::widgets::register(ui.ctx(), "field:cullExposureSensitivity", r.rect);
+                            }
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.detect_documents,
+                                crate::i18n::tr("Flag documents, screens, and receipts"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullDetectDocuments", r.rect);
+                            if thresholds.detect_documents {
+                                let r = ui.add(
+                                    egui::Slider::new(&mut thresholds.document_sensitivity, 0.0..=100.0)
+                                        .step_by(1.0)
+                                        .text(crate::i18n::tr("Document sensitivity")),
+                                );
+                                crate::widgets::register(ui.ctx(), "field:cullDocumentSensitivity", r.rect);
+                            }
+                        });
+
+                    egui::CollapsingHeader::new(crate::i18n::tr("Batch Apply Labels & Collections"))
+                        .id_salt("cullBatchApplyHeader")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("cullBatchApplyGrid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                                ui.label(egui::RichText::new(crate::i18n::tr("Select color label")).color(t.text_label));
+                                cull_label_combo(ui, "cullSelectLabel", "combo:cullSelectLabel", select_label);
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Review color label")).color(t.text_label));
+                                cull_label_combo(ui, "cullReviewLabel", "combo:cullReviewLabel", review_label);
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Reject color label")).color(t.text_label));
+                                cull_label_combo(ui, "cullRejectLabel", "combo:cullRejectLabel", reject_label);
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Add Selects to collection")).color(t.text_label));
+                                cull_album_combo(ui, "cullSelectAlbum", "combo:cullSelectAlbum", select_collection, &regular_albums, "None");
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Add Rejects to collection")).color(t.text_label));
+                                cull_album_combo(ui, "cullRejectAlbum", "combo:cullRejectAlbum", reject_collection, &regular_albums, "None");
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Add Documents to collection")).color(t.text_label));
+                                cull_album_combo(ui, "cullDocAlbum", "combo:cullDocAlbum", document_collection, &regular_albums, "None");
+                                ui.end_row();
+                            });
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                move_from_collection,
+                                crate::i18n::tr("Move out of active collection when routing"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullMoveFromCollection", r.rect);
+                        });
+
+                    if app.session.catalog.any_cull_scanned() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let active_col = match app.session.source {
+                                lcc_engine::LibrarySource::Album(id) => Some(id.0),
+                                _ => None,
+                            };
+                            let b_reeval = crate::widgets::text_button(ui, "cullReevalNow", crate::i18n::tr("Re-evaluate Cached"), false);
+                            crate::widgets::register(ui.ctx(), "button:cullReevalNow", b_reeval.rect);
+                            if b_reeval.clicked() {
+                                let p = cull_scope_and_thresholds(cull_scope, *collection, thresholds);
+                                if let Ok(v) = app.run("cull.reevaluate", p) {
+                                    let cnt = v.field("updated").as_u64().unwrap_or(0);
+                                    app.toast(ui.ctx(), crate::i18n::tr_format!("Re-evaluated cached scores: {n}", n = cnt));
+                                }
+                            }
+                            let b_stack = crate::widgets::text_button(ui, "cullStackNow", crate::i18n::tr("Stack Bursts Now"), false);
+                            crate::widgets::register(ui.ctx(), "button:cullStackNow", b_stack.rect);
+                            if b_stack.clicked() {
+                                let mut p = json!({
+                                    "burstGap": *burst_gap,
+                                    "similarity": *similarity,
+                                    "ignoreTimestamp": *ignore_timestamp,
+                                });
+                                attach_cull_scope(&mut p, cull_scope, *collection);
+                                if let Ok(v) = app.run("cull.stackBursts", p)
+                                    && v.field("done") == true
+                                {
+                                    let cnt = v.field("stacks").as_u64().unwrap_or(0);
+                                    app.toast(ui.ctx(), crate::i18n::tr_format!("Burst stacks updated: {n}", n = cnt));
+                                }
+                            }
+                            let b_apply = crate::widgets::text_button(ui, "cullApplyNow", crate::i18n::tr("Apply Badges"), false);
+                            crate::widgets::register(ui.ctx(), "button:cullApplyNow", b_apply.rect);
+                            if b_apply.clicked() {
+                                let mut p = json!({
+                                    "applyFlags": *suggest_flags,
+                                    "applyRatings": *suggest_stars,
+                                });
+                                attach_cull_scope(&mut p, cull_scope, *collection);
+                                attach_cull_apply_targets(
+                                    &mut p,
+                                    select_label,
+                                    review_label,
+                                    reject_label,
+                                    *select_collection,
+                                    *reject_collection,
+                                    *document_collection,
+                                    *move_from_collection,
+                                    collection.or(active_col),
+                                );
+                                if let Ok(v) = app.run("cull.apply", p) {
+                                    let cnt = v.field("flagged").as_u64().unwrap_or(0)
+                                        + v.field("rated").as_u64().unwrap_or(0)
+                                        + v.field("labeled").as_u64().unwrap_or(0)
+                                        + v.field("addedToCollections").as_u64().unwrap_or(0);
+                                    app.toast(ui.ctx(), crate::i18n::tr_format!("Applied culling badges: {n}", n = cnt));
+                                }
+                            }
+                        });
+                    }
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(
+                            "Scores stay cached on each photo for instant re-evaluation, Filter Bar queries, and smart collections.",
+                        ))
+                        .color(t.text_dim),
+                    );
                 }
-                Dialog::WhatsNew => {
-                    ui.scope(|ui| {
-                        for line in WHATS_NEW.lines() {
-                            let l = line.trim_end();
-                            if let Some(h) = l.strip_prefix("### ") {
-                                ui.add_space(6.0);
-                                ui.label(egui::RichText::new(crate::i18n::tr(h)).font(t.semibold(12.5)).color(t.text));
-                            } else if let Some(h) = l.strip_prefix("## ") {
-                                ui.add_space(8.0);
-                                ui.label(egui::RichText::new(crate::i18n::tr(h)).font(t.semibold(14.0)).color(t.text));
-                            } else if l.starts_with("# ") || l.is_empty() {
-                            } else if let Some(b) = l.strip_prefix("- ") {
-                                ui.label(egui::RichText::new(format!("•  {}", crate::i18n::tr(b).replace('`', ""))).color(t.text_label));
-                            } else {
-                                ui.label(egui::RichText::new(crate::i18n::tr(l.trim()).replace('`', "")).color(t.text_label));
+                Dialog::FaceMaintenance {
+                    mode,
+                    scope,
+                    folders,
+                    album_ids,
+                    album_choice,
+                    include_subfolders,
+                    min_score,
+                    behavior,
+                    confirm_reset,
+                    confirmed_faces,
+                    people,
+                    confirmed_count,
+                    max_per_person,
+                    rebuild_embeddings,
+                    recognize_after,
+                    skip_unlikely,
+                } => {
+                    ui.label(egui::RichText::new(crate::i18n::tr("Named, ignored, and manually drawn face regions are preserved by scans.")).color(t.text_label));
+                    ui.add_space(4.0);
+                    let has_confirmed_selection = !confirmed_faces.is_empty() || !people.is_empty();
+                    let mode_label = match mode.as_str() {
+                        "recognize" => "Recognize Existing Faces",
+                        "clear" => "Clear Selected Face Data",
+                        "new" => "Scan New Items",
+                        "rebuild" => "Rebuild All Embeddings",
+                        "rebuildNamed" => "Rebuild Named Faces",
+                        "trainPrototypes" => "Train Face Prototypes",
+                        "rescan" => "Rescan and Merge",
+                        "reset" => "Reset All Face Data",
+                        _ => "Detect and Recognize",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(crate::i18n::tr("Action")).color(t.text_label));
+                        let combo = crate::widgets::combo_box("faceMaintenanceMode")
+                            .selected_text(crate::i18n::tr(mode_label))
+                            .width(320.0)
+                            .show_ui(ui, |ui| {
+                                for (value, label) in [
+                                    ("detect", "Detect and Recognize"),
+                                    ("recognize", "Recognize Existing Faces"),
+                                    ("clear", "Clear Selected Face Data"),
+                                    ("new", "Scan New Items"),
+                                    ("rebuild", "Rebuild All Embeddings"),
+                                    ("rebuildNamed", "Rebuild Named Faces"),
+                                    ("trainPrototypes", "Train Face Prototypes"),
+                                    ("rescan", "Rescan and Merge"),
+                                    ("reset", "Reset All Face Data"),
+                                ] {
+                                    let disabled = (scope == "people" && matches!(value, "rebuildNamed" | "trainPrototypes"))
+                                        || (scope != "people" && value == "clear");
+                                    let r = ui
+                                        .add_enabled_ui(!disabled, |ui| ui.pick_value(mode, value.to_string(), crate::i18n::tr(label)))
+                                        .inner;
+                                    if r.clicked() && scope == "confirmed" && !matches!(value, "trainPrototypes" | "rebuildNamed" | "reset") {
+                                        *scope = "all".to_string();
+                                    }
+                                    crate::widgets::register(ui.ctx(), format!("faceMaintenance:mode:{value}"), r.rect);
+                                }
+                            });
+                        crate::widgets::register(ui.ctx(), "combo:faceMaintenanceMode", combo.response.rect);
+                    });
+                    if mode == "rebuildNamed" {
+                        ui.add_space(6.0);
+                        let why = crate::i18n::tr("Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.");
+                        crate::dialog_frame::note(ui, egui::RichText::new(why).color(t.text_dim));
+                    }
+                    if mode == "reset" {
+                        ui.add_space(6.0);
+                        crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Reset removes every face region, name, recognition example, and decision across the catalog, then pauses the face scan.")).color(t.caution));
+                        let r = crate::dialog_frame::checkbox(
+                            ui,
+                            confirm_reset,
+                            crate::i18n::tr("I understand this removes all face data from the catalog"),
+                        );
+                        crate::widgets::register(ui.ctx(), "check:faceMaintenanceConfirmReset", r.rect);
+                    } else {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(crate::i18n::tr("Face scan")).font(t.semibold(12.5)).color(t.text));
+                        let selected_count = app.session.selected().len();
+                        let confirmed_mode = matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed");
+                        ui.horizontal_wrapped(|ui| {
+                            // a choice that does not fit at the end of a row starts the next one whole, instead of
+                            // wrapping its label into the sliver left over, a letter per line (issue #1994)
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            for (value, label) in [
+                                ("visible", "the photos in view"),
+                                ("selected", "the selected photos"),
+                                ("people", "selected faces in People"),
+                                ("confirmed", "selected confirmed faces in People"),
+                                ("all", "the whole catalog"),
+                                ("folder", "Folder"),
+                                ("album", "Collection"),
+                            ] {
+                                let enabled = match value {
+                                    "selected" => selected_count > 0,
+                                    "people" => !app.ui.unnamed_selected.is_empty() && !confirmed_mode,
+                                    "confirmed" => has_confirmed_selection && confirmed_mode,
+                                    _ => true,
+                                };
+                                let r = ui
+                                    .add_enabled_ui(enabled, |ui| ui.radio_value(scope, value.to_string(), crate::i18n::tr(label)))
+                                    .inner;
+                                crate::widgets::register(ui.ctx(), format!("faceMaintenance:scope:{value}"), r.rect);
+                            }
+                        });
+                        match scope.as_str() {
+                            "confirmed" => {
+                                let summary = if !confirmed_faces.is_empty() {
+                                    crate::i18n::tr_format!(
+                                        "{count} confirmed faces selected for prototype training.",
+                                        count = confirmed_faces.len()
+                                    )
+                                } else {
+                                    crate::i18n::tr_format!(
+                                        "{people} people selected ({faces} confirmed faces).",
+                                        people = people.len(),
+                                        faces = *confirmed_count
+                                    )
+                                };
+                                crate::dialog_frame::note(ui, egui::RichText::new(summary).color(t.text_dim));
+                            }
+                            "people" => {
+                                if matches!(mode.as_str(), "detect" | "new" | "rescan") {
+                                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Detection runs on the entire photos containing the selected faces, including other faces in those photos.")).color(t.caution));
+                                } else if mode == "clear" {
+                                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Clears cached embeddings and suggestions for selected faces. Background indexing may recreate them. Names and decisions are kept.")).color(t.caution));
+                                } else {
+                                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Only the selected faces are processed.")).color(t.text_dim));
+                                }
+                            }
+                            "folder" => {
+                                ui.label(egui::RichText::new(crate::i18n::tr("Enter folders, one path per line. Only catalog photos in those folders are scanned.")).color(t.text_dim));
+                                let r = ui.add(egui::TextEdit::multiline(folders).desired_rows(2).hint_text(crate::i18n::tr("Folder")));
+                                crate::widgets::register(ui.ctx(), "field:faceMaintenanceFolders", r.rect);
+                                let r = crate::dialog_frame::checkbox(ui, include_subfolders, crate::i18n::tr("Include subfolders"));
+                                crate::widgets::register(ui.ctx(), "check:faceMaintenanceSubfolders", r.rect);
+                            }
+                            "album" => {
+                                let entries = crate::album_picker::entries_from(&app.session.catalog, |_| None);
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::i18n::tr("Collection"));
+                                    let picked = crate::album_picker::AlbumPicker::new("faceMaintenanceAlbum", album_choice, &entries)
+                                        .width(300.0)
+                                        .show(ui);
+                                    if picked.changed()
+                                        && let Some(id) = album_choice.take()
+                                        && !album_ids.contains(&id)
+                                    {
+                                        album_ids.push(id);
+                                    }
+                                });
+                                let mut remove = Vec::new();
+                                for id in album_ids.clone() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(crate::album_picker::path_label(&entries, id));
+                                        let r = ui.button(crate::i18n::tr("Remove"));
+                                        crate::widgets::register(ui.ctx(), format!("button:faceMaintenanceAlbumRemove:{id}"), r.rect);
+                                        if r.clicked() {
+                                            remove.push(id);
+                                        }
+                                    });
+                                }
+                                if !remove.is_empty() {
+                                    album_ids.retain(|id| !remove.contains(id));
+                                }
+                            }
+                            _ => {}
+                        }
+                        if confirmed_mode {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(crate::i18n::tr("Max faces per person")).color(t.text_label));
+                                for (cap, label) in [(0usize, "All"), (25, "25"), (50, "50"), (100, "100"), (250, "250")] {
+                                    let text = if cap == 0 { crate::i18n::tr(label).to_string() } else { label.to_string() };
+                                    let r = ui.selectable_label(*max_per_person == cap, text);
+                                    if r.clicked() {
+                                        *max_per_person = cap;
+                                    }
+                                    crate::widgets::register(ui.ctx(), format!("faceMaintenance:maxPerPerson:{cap}"), r.rect);
+                                }
+                            });
+                            if mode == "trainPrototypes" {
+                                let r = crate::dialog_frame::checkbox(
+                                    ui,
+                                    rebuild_embeddings,
+                                    crate::i18n::tr("Rebuild embeddings for selected confirmed faces"),
+                                );
+                                crate::widgets::register(ui.ctx(), "check:faceMaintenanceRebuildEmbeddings", r.rect);
+                            }
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                recognize_after,
+                                crate::i18n::tr("Run recognition on unconfirmed faces afterward"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:faceMaintenanceRecognizeAfter", r.rect);
+                            crate::dialog_frame::note(
+                                ui,
+                                egui::RichText::new(crate::i18n::tr(
+                                    "Updated prototypes are saved for the active model and used immediately in People and face suggestions.",
+                                ))
+                                .color(t.text_dim),
+                            );
+                        }
+                        if matches!(mode.as_str(), "detect" | "new" | "rescan") {
+                            ui.add_space(6.0);
+                            let r = ui.add(
+                                egui::Slider::new(min_score, 0.6..=1.0)
+                                    .text(crate::i18n::tr("Detection"))
+                                    .step_by(0.01)
+                                    .fixed_decimals(2),
+                            );
+                            crate::widgets::register(ui.ctx(), "field:faceMaintenanceMinScore", r.rect);
+                        }
+                        if matches!(mode.as_str(), "detect" | "new") {
+                            ui.add_space(4.0);
+                            let r = crate::dialog_frame::checkbox(ui, skip_unlikely, crate::i18n::tr("Skip photos unlikely to have faces"));
+                            crate::widgets::register(ui.ctx(), "check:faceMaintenanceSkipUnlikely", r.rect);
+                            if *skip_unlikely {
+                                crate::dialog_frame::note(
+                                    ui,
+                                    egui::RichText::new(crate::i18n::tr(
+                                        "Each photo is looked at whole first; where that finds no face, the slower search for small faces is left out. Rescan and Merge searches them in full.",
+                                    ))
+                                    .color(t.text_dim),
+                                );
                             }
                         }
-                    });
+                        if mode == "rescan" {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(crate::i18n::tr("Detection")).color(t.text_label));
+                            ui.horizontal_wrapped(|ui| {
+                                for (value, label) in [("merge", "Merge"), ("replace", "Replace")] {
+                                    let r = ui.radio_value(behavior, value.to_string(), crate::i18n::tr(label));
+                                    crate::widgets::register(ui.ctx(), format!("faceMaintenance:behavior:{value}"), r.rect);
+                                }
+                            });
+                            crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Replace removes only earlier automatic detections; named, ignored, and manual regions are preserved.")).color(t.text_dim));
+                        }
+                    }
+                }
+                Dialog::QualityScanner {
+                    scope,
+                    accepted,
+                    rejected,
+                    apply_flags,
+                    rescan,
+                    weights,
+                    face_aware,
+                    auto_rate,
+                    overwrite_metadata,
+                    star_breaks,
+                } => {
+
+                    // what a scan measures, and how far it reaches
+                    let selected = app.session.selection.ids.len();
+                    // a folder is "shown" when one is open: the Folders panel's choice, or Browse's
+                    let folder_shown = app.session.library_folder.is_some() || app.session.browse.is_some();
+                    let scopes: [(&str, &str); 3] = [
+                        ("selection", if selected > 1 { "the selected photos" } else { "the photos in view" }),
+                        ("folder", if folder_shown { "the folder shown" } else { "the folder shown (no folder is: pick one first)" }),
+                        ("catalog", "the whole catalog"),
+                    ];
+                    ui.label(
+                        egui::RichText::new(crate::i18n::tr(
+                            "Scores photos for technical quality (sharpness, noise, exposure and JPEG artifacts) and keeps each score on the photo so the Library can filter and sort by it.",
+                        ))
+                        .color(t.text_label),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(crate::i18n::tr("Scan")).font(t.semibold(12.5)).color(t.text));
+                    for (value, what) in scopes {
+                        let mut on = scope == value;
+                        let r = ui.radio_value(&mut on, true, crate::i18n::tr(what));
+                        crate::widgets::register(ui.ctx(), format!("radio:qualityScope:{value}"), r.rect);
+                        if r.clicked() {
+                            *scope = value.to_string();
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let r = crate::dialog_frame::checkbox(ui, rescan, crate::i18n::tr("Scan photos that have a score already (rescan all)"));
+                    crate::widgets::register(ui.ctx(), "check:qualityRescan", r.rect);
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(
+                            "Unscanned photos only by default; a rescan measures every photo again and overwrites its score.",
+                        ))
+                        .color(t.text_dim),
+                    );
+                    ui.add_space(8.0);
+                    // the two cutoffs, and what they do
+                    ui.label(egui::RichText::new(crate::i18n::tr("Pick Flags")).font(t.semibold(12.5)).color(t.text));
+                    let r = ui.add(egui::Slider::new(accepted, 0.0..=100.0).text(crate::i18n::tr("Accepted at or above")).fixed_decimals(0));
+                    crate::widgets::register(ui.ctx(), "field:qualityAccepted", r.rect);
+                    let r = ui.add(egui::Slider::new(rejected, 0.0..=100.0).text(crate::i18n::tr("Rejected at or below")).fixed_decimals(0));
+                    crate::widgets::register(ui.ctx(), "field:qualityRejected", r.rect);
+                    // (the two can't cross: a drag past the other stops at it)
+                    if *rejected > *accepted {
+                        *rejected = *accepted;
+                    }
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr("Between the two, a photo keeps its flag (unflagged stays unflagged).")).color(t.text_dim),
+                    );
+                    let r = crate::dialog_frame::checkbox(ui, apply_flags, crate::i18n::tr("Write the flags onto photos you have not flagged"));
+                    crate::widgets::register(ui.ctx(), "check:qualityApplyFlags", r.rect);
+                    if !*apply_flags {
+                        crate::dialog_frame::note(
+                            ui,
+                            egui::RichText::new(crate::i18n::tr("Off: the scan only scores; the verdict is there to filter on.")).color(t.text_dim),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    // auto-assign the ratings and flags the scores ask for, with the protection spelled out
+                    ui.label(egui::RichText::new(crate::i18n::tr("Auto-Assign Metadata")).font(t.semibold(12.5)).color(t.text));
+                    let r = crate::dialog_frame::checkbox(ui, auto_rate, crate::i18n::tr("Write star ratings onto photos the scan can rate"));
+                    crate::widgets::register(ui.ctx(), "check:qualityAutoRate", r.rect);
+                    if *auto_rate {
+                        for (i, brk) in star_breaks.iter_mut().enumerate() {
+                            let r = ui.add(
+                                egui::Slider::new(brk, 0.0..=100.0)
+                                    .text(crate::i18n::tr_format!("★{n} at or above", n = i + 1))
+                                    .fixed_decimals(0),
+                            );
+                            crate::widgets::register(ui.ctx(), format!("field:qualityStarBreak:{i}"), r.rect);
+                        }
+                        // (a breakpoint dragged below the one before it is held at it)
+                        let mut held = 0.0f32;
+                        for brk in star_breaks.iter_mut() {
+                            if *brk < held {
+                                *brk = held;
+                            }
+                            held = *brk;
+                        }
+                        let note = crate::i18n::tr("Below the first break stays 0★; the defaults are 20, 40, 55, 70 and 85.");
+                        crate::dialog_frame::note(ui, egui::RichText::new(note).color(t.text_dim));
+                    }
+                    let r = crate::dialog_frame::checkbox(ui, overwrite_metadata, crate::i18n::tr("Overwrite existing"));
+                    crate::widgets::register(ui.ctx(), "check:qualityOverwrite", r.rect);
+                    let kept = crate::i18n::tr("Ratings and flags you set are kept unless \"Overwrite existing\" is on.");
+                    crate::dialog_frame::note(ui, egui::RichText::new(kept).color(t.text_dim));
+                    ui.add_space(8.0);
+                    // the factors and their weights (0 switches one off)
+                    ui.label(egui::RichText::new(crate::i18n::tr("Basic Factors")).font(t.semibold(12.5)).color(t.text));
+                    for (i, (label, weight)) in ["Blur (sharpness)", "Noise", "Exposure", "Compression artifacts"].iter().zip(weights.iter_mut()).enumerate() {
+                        let r = ui.add(
+                            egui::Slider::new(weight, 0.0..=10.0).text(crate::i18n::tr(label)).fixed_decimals(1).show_value(true),
+                        );
+                        crate::widgets::register(ui.ctx(), format!("field:qualityWeight:{i}"), r.rect);
+                    }
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(
+                            "The score is the factors' weighted mean; 0 leaves one out of it (it is still measured).",
+                        ))
+                        .color(t.text_dim),
+                    );
+                    // face-aware sharpness (issue #1857): read the blur measure inside detected
+                    // faces so a deliberately soft background (Portrait Mode / bokeh) is not penalized
+                    let r = crate::dialog_frame::checkbox(ui, face_aware, crate::i18n::tr("Face-aware sharpness (ignore background bokeh)"));
+                    crate::widgets::register(ui.ctx(), "check:qualityFaceAware", r.rect);
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(
+                            "Sharpness is measured inside detected faces; photos without faces use the whole frame.",
+                        ))
+                        .color(t.text_dim),
+                    );
+                    ui.add_space(8.0);
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(
+                            "Runs in the background; the Activity stack shows how far it is and can stop it. Scores stay on the photos: sort or filter by Quality in the Library.",
+                        ))
+                        .color(t.text_dim),
+                    );
+                }
+                Dialog::WhatsNew => {
+                    if let Some(url) = crate::notes_view::whats_new(ui, &t, app.ui.whats_new_opens) {
+                        crate::notes_view::open_link(app, ui.ctx(), &url);
+                    }
                 }
                 Dialog::DenoiseModel { info, accepted } => crate::panels::denoise::model_dialog(app, ui, &t, info, accepted),
                 Dialog::FaceModel { info, accepted, .. } => crate::panels::faces::model_dialog(app, ui, &t, info, accepted),
@@ -601,8 +1277,20 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     } else {
                         ui.label(crate::i18n::tr("These photos are only in memory. Open a catalog on disk and import again to save them."));
                     }
-                    for detail in details.iter() {
-                        ui.add(egui::Label::new(detail).wrap().selectable(true));
+                    if !details.is_empty() {
+                        ui.add_space(8.0);
+                        // every warning, scrolled and copyable (#1309)
+                        egui::ScrollArea::vertical().id_salt("lightroom_result_details").max_height(320.0).show(ui, |ui| {
+                            for detail in details.iter() {
+                                ui.add(egui::Label::new(detail).wrap().selectable(true));
+                            }
+                        });
+                        if ui.button(crate::i18n::tr("Copy")).clicked() {
+                            let mut text = vec![summary.clone()];
+                            text.extend(library.iter().cloned());
+                            text.extend(details.iter().cloned());
+                            ui.ctx().copy_text(text.join("\n"));
+                        }
                     }
                 }
                 Dialog::DngValidation { summary, damaged, unverifiable } => {
@@ -678,8 +1366,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     });
                 }
                 Dialog::SmartRules { id, name, rules, .. } => {
-                    let r = crate::widgets::named(ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::tr("Name")).desired_width(f32::INFINITY)), crate::i18n::tr("Name"));
-                    crate::widgets::register(ui.ctx(), "field:smartName", r.rect);
+                    let r = confirm_field(ui, crate::text_field::TextField::singleline("field:smartName", name).hint(crate::i18n::tr("Name")).width(f32::INFINITY));
+                    // the name has the focus once, when the dialog opens: Tab then carries it on to the rules
+                    if just_opened(ui, "field:smartName") {
+                        r.response.request_focus();
+                    }
                     ui.add_space(6.0);
                     // the folder an album made from a folder view carries is not in the editor, but it counts
                     let folder = id.and_then(|id| app.session.catalog.album(lcc_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
@@ -732,8 +1423,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let params = match mode.as_str() {
                         "set" => {
                             field(ui, "New time", |ui| {
-                                let r = ui.add(egui::TextEdit::singleline(time).hint_text("2026-09-30 14:05:00 · 1983-04 · 1983").desired_width(f32::INFINITY));
-                                crate::widgets::register(ui.ctx(), "field:captureTime", r.rect);
+                                confirm_field(ui, crate::text_field::TextField::singleline("field:captureTime", time).hint("2026-09-30 14:05:00 · 1983-04 · 1983").label(crate::i18n::tr("New time")).width(f32::INFINITY));
                             });
                             // several photos: give them all this time, rather than move them by the active photo's change
                             if n > 1 {
@@ -775,7 +1465,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         let delta = match mode.as_str() {
                             "set" => lcc_catalog::dates::normalize_iso(time)
                                 .and_then(|t| Some(lcc_catalog::dates::iso_seconds(&t)? - lcc_catalog::dates::iso_seconds(&cur)?)),
-                            "shift" => params["shift"].as_i64(),
+                            "shift" => params.field("shift").as_i64(),
                             "file" | "name" => None,
                             _ => Some((*zone as f64 * 3600.0).round() as i64),
                         };
@@ -822,7 +1512,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let sets = lcc_engine::cmd::manage::label_sets_json(&app.session);
                     field(ui, "Set", |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        for set in sets["sets"].as_array().into_iter().flatten() {
+                        for set in sets.field("sets").as_array().into_iter().flatten() {
                             let name = set["name"].as_str().unwrap_or_default();
                             let shown = crate::i18n::builtin_label(name, set["builtin"].as_bool() == Some(true));
                             if crate::widgets::text_button(ui, &format!("labelSet-{name}"), shown, false).clicked() {
@@ -830,18 +1520,20 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             }
                         }
                     });
-                    for (i, l) in lcc_catalog::ColorLabel::ALL.iter().enumerate() {
+                    if names.len() < lcc_catalog::ColorLabel::ALL.len() {
+                        names.resize(lcc_catalog::ColorLabel::ALL.len(), String::new());
+                    }
+                    for (l, name) in lcc_catalog::ColorLabel::ALL.iter().zip(names.iter_mut()) {
                         let colour = format!("{l:?}");
                         field(ui, &colour, |ui| {
                             let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                             ui.painter().circle_filled(r.center(), 6.0, crate::panels::grid::label_color(*l));
-                            let te = crate::widgets::named(ui.add(egui::TextEdit::singleline(&mut names[i]).hint_text(crate::i18n::tr(&colour)).desired_width(f32::INFINITY)), crate::i18n::tr(&colour));
-                            crate::widgets::register(ui.ctx(), format!("field:labelName-{}", colour.to_lowercase()), te.rect);
+                            let widget = format!("field:labelName-{}", colour.to_lowercase());
+                            confirm_field(ui, crate::text_field::TextField::singleline(&widget, name).hint(crate::i18n::tr(&colour)).label(crate::i18n::tr(&colour)).width(f32::INFINITY));
                         });
                     }
                     field(ui, "Save as set", |ui| {
-                        let te = crate::widgets::named(ui.add(egui::TextEdit::singleline(save_as).hint_text(crate::i18n::tr("Optional name")).desired_width(f32::INFINITY)), crate::i18n::tr("Save as set"));
-                        crate::widgets::register(ui.ctx(), "field:labelSetName", te.rect);
+                        confirm_field(ui, crate::text_field::TextField::singleline("field:labelSetName", save_as).hint(crate::i18n::tr("Optional name")).label(crate::i18n::tr("Save as set")).width(f32::INFINITY));
                     });
                     crate::dialog_frame::note(ui,
                         egui::RichText::new(crate::i18n::tr("Names appear in the label menu, the filter bar and the Info panel, and are written to XMP. Empty = the colour's name."))
@@ -856,18 +1548,17 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::Rename { template, start, texts } => {
                     let n = app.session.selected().len();
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
-                    let template_id = egui::Id::new("rename-template");
+                    let template_id = crate::text_field::id("field:renameTemplate");
                     let tags_open = field(ui, "Template", |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let w = crate::import::tag_field_width(ui);
-                        let r = crate::widgets::named(ui.add(egui::TextEdit::singleline(template).id(template_id).hint_text("{name}").desired_width(w)), crate::i18n::tr("Template"));
-                        crate::widgets::register(ui.ctx(), "field:renameTemplate", r.rect);
+                        confirm_field(ui, crate::text_field::TextField::singleline("field:renameTemplate", template).hint("{name}").label(crate::i18n::tr("Template")).width(w));
                         crate::import::tag_toggle(ui, "renameTemplate")
                     });
                     if tags_open {
-                        crate::import::tag_help(ui, "renameTemplate", template, template_id);
+                        crate::import::tag_help(ui, "renameTemplate", template, template_id, TemplateKind::Rename);
                     }
-                    crate::import::unknown_tags_warning(ui, template);
+                    crate::import::unknown_tags_warning(ui, template, TemplateKind::Rename);
                     naming_presets_row(app, ui, "rename", template);
                     text_tag_fields(ui, "rename", template, texts);
                     field(ui, "Start at", |ui| ui.add(egui::DragValue::new(start).range(0..=999_999)));
@@ -987,7 +1678,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 Dialog::CreatePreset { name, group, groups } => {
                     field(ui, "Preset name", |ui| {
-                        crate::widgets::named(ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::tr("Preset name")).desired_width(f32::INFINITY)), crate::i18n::tr("Preset name"));
+                        confirm_field(ui, crate::text_field::TextField::singleline("field:presetName", name).hint(crate::i18n::tr("Preset name")).width(f32::INFINITY));
                     });
                     // the user's groups in a list, and New Group… for a name typed in (LR-PRE-CREATE)
                     let mut known_groups: Vec<String> =
@@ -995,22 +1686,20 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     if !known_groups.iter().any(|g| g == lcc_engine::app_store::DEFAULT_PRESET_GROUP) {
                         known_groups.push(lcc_engine::app_store::DEFAULT_PRESET_GROUP.to_string());
                     }
-                    known_groups.sort_by_key(|g| g.to_lowercase());
+                    known_groups.sort_by_cached_key(|g| lcc_catalog::names::name_key(g));
                     known_groups.dedup();
                     // (an empty or new name is typed; one of the list's is picked from it)
                     let typing = !known_groups.iter().any(|g| g == group.trim());
                     field(ui, "Group", |ui| {
                         if typing {
-                            let r = ui.add(egui::TextEdit::singleline(group).hint_text(crate::i18n::tr("New group name")).desired_width(f32::INFINITY));
-                            crate::widgets::register(ui.ctx(), "field:presetNewGroup", r.rect);
-                            crate::widgets::named(r, crate::i18n::tr("Group"));
+                            confirm_field(ui, crate::text_field::TextField::singleline("field:presetNewGroup", group).hint(crate::i18n::tr("New group name")).label(crate::i18n::tr("Group")).width(f32::INFINITY));
                         } else {
                             let combo = egui::ComboBox::from_id_salt("presetGroupCombo").selected_text(group.as_str()).width(ui.available_width()).show_ui(ui, |ui| {
                                 for g in &known_groups {
-                                    ui.selectable_value(group, g.clone(), g.as_str());
+                                    ui.pick_value(group, g.clone(), g.as_str());
                                 }
                                 ui.separator();
-                                if ui.selectable_label(false, crate::i18n::tr("New Group…")).clicked() {
+                                if ui.pick_label(false, crate::i18n::tr("New Group…")).clicked() {
                                     group.clear();
                                 }
                             });
@@ -1037,12 +1726,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         });
                     }
                     field(ui, "Folder name", |ui| {
-                        let r = ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::tr("Folder name")).desired_width(f32::INFINITY));
-                        crate::widgets::named(r, crate::i18n::tr("Folder name"));
+                        confirm_field(ui, crate::text_field::TextField::singleline("field:presetFolderName", name).hint(crate::i18n::tr("Folder name")).width(f32::INFINITY));
                     });
                 }
-                Dialog::CopySettings { groups } => {
-                    let _ = group_checklist(ui, "copyGroup", groups, None);
+                Dialog::CopySettings { groups, masks_off } => {
+                    let rows = copy_mask_rows(&app.session);
+                    let mask_rows = MaskRows { rows: &rows, off: masks_off };
+                    let _ = group_checklist_with(ui, "copyGroup", groups, None, Some(mask_rows));
                 }
                 Dialog::SyncSettings { groups, controls } => {
                     let n = app.session.selection.ids.len().saturating_sub(1);
@@ -1073,24 +1763,45 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::PasteSettings { groups } => {
                     let n = app.session.selected().len();
                     crate::dialog_frame::note(ui,
-                        egui::RichText::new(crate::i18n::tr_format!("Paste into {n} photo{}. Only settings that were copied are pasted", if n == 1 { "" } else { "s" }, n = n))
+                        egui::RichText::new(crate::i18n::tr_format!("Paste into {n} photo{}", if n == 1 { "" } else { "s" }, n = n))
                             .color(t.text_dim),
                     );
-                    let copied = app.session.dialogs.copy.clone();
-                    let _ = group_checklist(ui, "pasteGroup", groups, Some(&copied));
+                    // any setting of the copied photo, also one the copy left out (upstream #3148)
+                    let _ = group_checklist(ui, "pasteGroup", groups, None);
                 }
-                Dialog::SlideshowExport { settings } => slideshow_export_body(app, ui, settings),
                 Dialog::CropOverlays { picked } => crop_overlays_body(ui, picked),
                 Dialog::BookPrefs { prefs } => book_prefs_body(ui, prefs),
+                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(target_arch = "wasm32"))]
+                Dialog::PublishRepublish { name, photos, .. } => {
+                    ui.label(crate::i18n::tr_format!(
+                        "The export settings of “{name}” changed. Send its {photos} published photo{} again with them?",
+                        if *photos == 1 { "" } else { "s" },
+                        name = name,
+                        photos = photos
+                    ));
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr("Leave As-Is keeps what was published; new and modified photos use the new settings."))
+                            .color(t.text_dim),
+                    );
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Dialog::PublishService { form, opts, full_size, resize, limit_kb, .. } => {
+                    let (mut preset_name, mut dir) = (String::new(), String::new());
+                    let export = ExportForm { opts, full_size, resize, preset_name: &mut preset_name, limit_kb, dir: &mut dir };
+                    crate::panels::publish::dialog_body(app, ui, form, export)
+                }
                 Dialog::ContactSheet { options } => {
                     options.columns = options.columns.clamp(1, 8);
                     options.rows = options.rows.clamp(1, 10);
                     let n = app.session.selected().len();
                     ui.label(crate::i18n::tr_format!("{n} selected photos · {pages} pages", n = n, pages = n.div_ceil(options.columns * options.rows)));
                     field(ui, "Paper", |ui| {
-                        crate::widgets::combo_box("contactSheetPaper").selected_text(&options.paper).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut options.paper, "a4".into(), "A4");
-                            ui.selectable_value(&mut options.paper, "letter".into(), crate::i18n::tr("Letter"));
+                        let shown = if options.paper == "letter" { crate::i18n::tr("Letter") } else { "A4" };
+                        crate::widgets::combo_box("contactSheetPaper").selected_text(shown).show_ui(ui, |ui| {
+                            ui.pick_value(&mut options.paper, "a4".into(), "A4");
+                            ui.pick_value(&mut options.paper, "letter".into(), crate::i18n::tr("Letter"));
                         });
                     });
                     crate::dialog_frame::checkbox(ui, &mut options.landscape, crate::i18n::tr("Landscape"));
@@ -1117,7 +1828,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         let shown = crate::timelapse_ui::SIZES.iter().find(|s| s.0 == size.as_str()).map_or(size.as_str(), |s| s.1).to_string();
                         let c = egui::ComboBox::from_id_salt("timelapseSize").selected_text(shown).show_ui(ui, |ui| {
                             for (v, l) in crate::timelapse_ui::SIZES {
-                                ui.selectable_value(size, v.to_string(), *l);
+                                ui.pick_value(size, v.to_string(), *l);
                             }
                         });
                         crate::widgets::register(ui.ctx(), "combo:timelapseSize", c.response.rect);
@@ -1129,6 +1840,23 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     choices(ui, "Format", "timelapseFormat", &[(false, "H.264 (MP4)"), (true, "ProRes 422 (MOV)")], prores);
                     field(ui, "Quality", |ui| { ui.add(egui::Slider::new(quality, 1..=100)); });
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Each photo with its own edits, in the order shown. No audio.")).color(t.text_dim));
+                }
+                Dialog::RunPresets { picked } => {
+                    let n = app.session.selected().len();
+                    ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photos", n = n)).color(t.text_dim));
+                    for (p, _) in app.session.all_export_presets() {
+                        let mut on = picked.iter().any(|x| x.eq_ignore_ascii_case(&p.name));
+                        if crate::dialog_frame::checkbox(ui, &mut on, p.name.clone()).changed() {
+                            picked.retain(|x| !x.eq_ignore_ascii_case(&p.name));
+                            if on {
+                                picked.push(p.name.clone());
+                            }
+                        }
+                    }
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr("Each photo is read once and exported with every preset ticked, each to its own folder.")).color(t.text_dim),
+                    );
                 }
                 Dialog::EmailPhoto { long_edge, quality } => {
                     let n = app.session.selected().len();
@@ -1143,17 +1871,27 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             .color(t.text_dim),
                     );
                 }
-                Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir } => {
+                Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, .. } => {
                     export_body(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, window_id, settings_height)
                 }
                 Dialog::Merge { opts } => crate::merge::body(app, ui, opts),
+                Dialog::PixelShiftOffer { .. } => {
+                    ui.label(crate::i18n::tr("This selection is a complete pixel-shift series. Merge as Pixel Shift instead?"));
+                }
+                Dialog::ConfirmDeleteSources { count, .. } => {
+                    let what = if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
+                    ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
+                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
+                }
                 Dialog::Enhance { opts } => crate::enhance_ui::body(app, ui, opts),
                 Dialog::Import { opts } => crate::import::body(app, ui, opts),
                 Dialog::Settings { tab } => crate::panels::settings::body(app, ui, tab, 0.0),
                 Dialog::ChartProfile { opts } => crate::chart_profile::body(app, ui, opts),
                 Dialog::SamModel { error, .. } => sam_model_body(app, ui, error.as_deref()),
                 Dialog::AiModels { error } => crate::panels::ai_models::body(app, ui, error),
-                Dialog::GenfillConsent { provider, index, prompt, variations } => crate::panels::genfill::consent_body(app, ui, provider, *index, prompt, *variations),
+                Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
+                    crate::panels::genfill::consent_body(app, ui, provider, *index, prompt, *fill, *variations)
+                }
                 Dialog::KeywordTag {
                     editing,
                     name,
@@ -1212,6 +1950,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         crate::widgets::register(ui.ctx(), id, r.rect);
                     }
                 }
+                Dialog::KeywordCategories { groups } => crate::panels::keyword_list::categorize_review(ui, groups),
                 Dialog::KeywordSet { replaces, name, slots, as_new } => {
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Set name")).color(t.text_dim));
                     let r = crate::text_field::TextField::singleline("field:keywordSetName", name)
@@ -1296,7 +2035,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     ui.label(what);
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
                 }
-                Dialog::ConfirmDelete { count, disk_files } => {
+                Dialog::ConfirmDelete { count, disk_files, .. } => {
                     let what = if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
                     if *disk_files > 0 && app.session.trash.is_some() {
                         ui.label(if *count == 1 {
@@ -1326,10 +2065,25 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             .color(t.text_dim),
                     );
                 }
+                Dialog::ConfirmRemoval { question, .. } => {
+                    ui.label(question.as_str());
+                }
                 Dialog::MovePhotos { ids, name, dont_ask, .. } => {
                     let n = ids.len();
                     ui.label(crate::i18n::tr_format!("Move {n} photo{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Their files and XMP sidecars move on disk. Edit → Undo moves them back.")).color(t.text_dim));
+                    ui.add_space(4.0);
+                    let c = crate::dialog_frame::checkbox(ui, dont_ask, crate::i18n::tr("Don't ask again"));
+                    crate::widgets::register(ui.ctx(), "check:moveDontAsk", c.rect);
+                    c.on_hover_text(crate::i18n::tr("Settings → Confirm before moving photos to another folder on disk turns it back on"));
+                }
+                Dialog::MoveFolder { name, into_name, dont_ask, .. } => {
+                    ui.label(crate::i18n::tr_format!("Move the folder “{}” into “{}”?", name, into_name));
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr("Everything in it moves on disk and its photos follow. Edit → Undo moves it back."))
+                            .color(t.text_dim),
+                    );
                     ui.add_space(4.0);
                     let c = crate::dialog_frame::checkbox(ui, dont_ask, crate::i18n::tr("Don't ask again"));
                     crate::widgets::register(ui.ctx(), "check:moveDontAsk", c.rect);
@@ -1464,7 +2218,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             for (p, b) in app.session.all_export_presets() {
                                 let o = lcc_engine::export::ExportOptions::from_json(&p.params);
                                 if let Some(w) = o.watermark
-                                    && ui.selectable_label(preset_name == &p.name, crate::i18n::builtin_label(&p.name, b)).clicked()
+                                    && ui.pick_label(preset_name == &p.name, crate::i18n::builtin_label(&p.name, b)).clicked()
                                 {
                                     chosen_wm = Some(w);
                                     chosen_name = Some(p.name);
@@ -1498,7 +2252,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                 {
                                     wm.image = f;
                                 }
-                                crate::widgets::named(ui.add(egui::TextEdit::singleline(&mut wm.image).hint_text("logo.png").desired_width(ui.available_width())), crate::i18n::tr("Image"));
+                                confirm_field(ui, crate::text_field::TextField::singleline("field:watermarkImage", &mut wm.image).hint("logo.png").label(crate::i18n::tr("Image")).width(ui.available_width()));
                             });
                         });
                         let mut width = wm.image_width as f64 * 100.0;
@@ -1508,10 +2262,28 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     } else {
                         choices(ui, app.ui.language.tr("Text direction"), "watermarkDialogOrientation", &[(false, app.ui.language.tr("Horizontal text")), (true, app.ui.language.tr("Vertical text"))], &mut wm.vertical);
                         field(ui, "Text", |ui| {
-                            crate::widgets::named(ui.add(egui::TextEdit::multiline(&mut wm.text).desired_rows(2).hint_text(crate::i18n::tr("© Your Name")).desired_width(f32::INFINITY)), crate::i18n::tr("Text"))
+                            let r = crate::widgets::named(ui.add(egui::TextEdit::multiline(&mut wm.text).desired_rows(2).hint_text(crate::i18n::tr("© Your Name")).desired_width(f32::INFINITY)), crate::i18n::tr("Text"));
+                            crate::widgets::register(ui.ctx(), "field:watermarkText", r.rect);
+                            r
                         });
                     }
-                    choices(ui, "Position", "watermarkDialogAnchor", &WM_POSITIONS, &mut wm.anchor);
+                    // a 3 × 3 grid laid out like the corners, edges and centre it picks (ids as before:
+                    // `button:watermarkDialogAnchor-{0..8}`; adapted from upstream #4720)
+                    field(ui, "Position", |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                            for (r, row) in WM_POSITIONS.chunks(3).enumerate() {
+                                ui.horizontal(|ui| {
+                                    for (c, (v, l)) in row.iter().enumerate() {
+                                        let i = r * 3 + c;
+                                        if crate::widgets::text_button(ui, &format!("watermarkDialogAnchor-{i}"), l, wm.anchor == *v).clicked() {
+                                            wm.anchor = *v;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
                     choices(ui, "Rotate", "watermarkDialogRotation", &[(0u16, "0°"), (90, "90°"), (180, "180°"), (270, "270°")], &mut wm.rotation);
                     let mut size = wm.size as f64 * 100.0;
                     if !graphic && num(ui, &WM_SIZE, &mut size) {
@@ -1539,22 +2311,21 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             let named = !preset_name.trim().is_empty();
                             if crate::widgets::text_button(ui, "watermarkDialogSavePreset", crate::i18n::tr("Save"), false).clicked() && named {
                                 let mut params = app.session.last_export.clone().unwrap_or_default();
-                                params["watermark"] = serde_json::to_value(&wm).unwrap_or_default();
+                                *params.field_mut("watermark") = serde_json::to_value(&wm).unwrap_or_default();
                                 match app.run("export.savePreset", json!({"name": preset_name.trim(), "params": params})) {
                                     Ok(_) => {
                                         app.toast(ui.ctx(), format!("Saved watermark preset “{}”", preset_name.trim()));
                                     }
-                                    Err(e) => app.toast(ui.ctx(), e),
+                                    Err(e) => app.toast_error(ui.ctx(), e),
                                 }
                             }
                             crate::widgets::named(ui.add(egui::TextEdit::singleline(preset_name).hint_text(crate::i18n::tr("Preset name")).desired_width(ui.available_width())), crate::i18n::tr("Preset name"));
                         });
                     });
                 }
-                Dialog::Print => crate::print_view::body(app, ui, &t),
             };
-            // the import review and Print size and scroll themselves
-            if import || print || export || presets {
+            // the import review sizes and scrolls itself
+            if import || export || presets {
                 body(ui);
             } else if formed {
                 // labels right-aligned in a column, controls, checkboxes and notes beside them
@@ -1592,18 +2363,42 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
                     Dialog::LightroomResult { .. } => "Close",
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Dialog::PublishRepublish { .. } => "Leave As-Is",
                     _ => "Cancel",
                 };
-                if let Dialog::ConfirmDelete { disk_files, .. } = &dlg
+                if let Dialog::ConfirmDelete { disk_files, ids, .. } = &dlg
                     && *disk_files > 0
                     && app.session.trash.is_some()
                 {
                     // (on the left of the row: Cancel and the confirm sit on the right)
                     if crate::button::Button::new("Delete from Disk").widget("button:dialogDeleteFromDisk").show(ui).clicked() {
-                        if let Err(e) = app.run("photo.deleteFromDisk", json!({"confirm": true})) {
-                            app.toast_error(ui.ctx(), e);
+                        // the photos the dialog asked about, not the selection now (issue #1588)
+                        match app.run("photo.deleteFromDisk", json!({"confirm": true, "ids": ids})) {
+                            // some files stayed (a locked file, a share): say so (issue #1588)
+                            Ok(r) => {
+                                if let Some(partial) = r.get("message").and_then(serde_json::Value::as_str).map(str::to_string) {
+                                    app.toast_error(ui.ctx(), partial);
+                                }
+                            }
+                            Err(e) => app.toast_error(ui.ctx(), e),
                         }
                         close = true;
+                    }
+                }
+                if let Dialog::PixelShiftOffer { command } = &dlg {
+                    let mode = crate::i18n::tr(match command.as_str() {
+                        "merge.panorama" => "Panorama",
+                        "merge.hdrPanorama" => "HDR panorama",
+                        "merge.focusStack" => "Focus stack",
+                        _ => "HDR",
+                    });
+                    let label = crate::i18n::tr_format!("Continue with {mode}", mode = mode);
+                    if crate::button::Button::new(&label).widget("button:dialogContinueMerge").show(ui).clicked() {
+                        let r = crate::merge::answer_offer(app, command, crate::merge::OfferChoice::Continue);
+                        let _ = crate::merge::reported(app, r);
+                        // (the dialog it opens takes this one's place)
+                        return;
                     }
                 }
                 let add_label;
@@ -1620,10 +2415,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
                     Dialog::ContactSheet { .. } => "Choose PDF…",
                     Dialog::Timelapse { .. } => "Choose File…",
+                    Dialog::RunPresets { .. } => "Export",
                     Dialog::EmailPhoto { .. } => "Export",
-                    Dialog::SlideshowExport { .. } => "Export…",
-                    Dialog::Print => "Print to PDF…",
                     Dialog::Merge { .. } => "Merge",
+                    Dialog::PixelShiftOffer { .. } => "Pixel Shift",
+                    Dialog::ConfirmDeleteSources { .. } => "Delete",
                     Dialog::Enhance { .. } => "Enhance",
                     Dialog::DenoiseModel { info, .. } if info["download"].is_string() => "Accept & Download",
                     Dialog::DenoiseModel { .. } => "Install",
@@ -1633,11 +2429,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
                     Dialog::ConfirmPurge { all: true, .. } => "Empty",
                     Dialog::ConfirmPurge { .. } => "Delete Permanently",
+                    Dialog::ConfirmRemoval { .. } => "Remove",
                     Dialog::SaveEffect { .. } => "Create",
-                    Dialog::MovePhotos { .. } => "Move",
+                    Dialog::MovePhotos { .. } | Dialog::MoveFolder { .. } => "Move",
                     // (not "Merge": that is photo merging, HDR / panorama, in some languages)
                     Dialog::MoveKeyword { .. } => "Merge Keywords",
                     Dialog::KeywordSet { .. } => "Save",
+                    Dialog::KeywordCategories { .. } => "Create",
                     Dialog::NewPhotoDefault { .. } => "Save",
                     Dialog::KeywordTag { editing: None, .. } => "Create",
                     Dialog::KeywordTag { .. } => "Save",
@@ -1659,17 +2457,22 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::SamModel { .. } if sam_installed || sam_running || sam_nowhere => "",
                     Dialog::SamModel { error, .. } if error.is_some() || sam_failed => "Try Again",
                     Dialog::SamModel { .. } => "Download",
-                    Dialog::GenfillConsent { .. } => "Generate",
+                    Dialog::GenfillConsent { fill: true, .. } => "Generate",
+                    Dialog::GenfillConsent { .. } => "Remove",
                     Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
                     _ if informational => "Close",
                     // the confirm button names its action (upstream #2075)
                     Dialog::Export { .. } => {
-                        let n = app.session.selection.ids.len().max(1);
+                        let n = export_targets(app).len().max(1);
                         add_label = crate::i18n::tr_format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }, verb = crate::i18n::tr("Export"), n = n);
                         add_label.as_str()
                     }
                     Dialog::NewAlbum { .. } | Dialog::NewSmartAlbum { .. } | Dialog::SmartRules { id: None, .. } | Dialog::CreatePreset { .. } => "Create",
                     Dialog::SmartRules { .. } | Dialog::LabelNames { .. } => "Save",
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Dialog::PublishService { form, .. } => crate::panels::publish::dialog_ok(form),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Dialog::PublishRepublish { .. } => "Republish All",
                     Dialog::RenameKeyword { from, to } if app.session.catalog.has_keyword(to) && !lcc_catalog::keywords::same(from, to) => "Merge Keywords",
                     Dialog::RenameAlbum { .. } | Dialog::Rename { .. } | Dialog::RenameKeyword { .. } | Dialog::RenamePerson { .. } => "Rename",
                     Dialog::MergeKeywords { .. } => "Merge Keywords",
@@ -1677,6 +2480,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::AdvancedSearch { .. } => "Search",
                     Dialog::CaptureTime { .. } => "Change Time",
                     Dialog::Cull { .. } => "Cull",
+                    Dialog::QualityScanner { .. } => "Scan",
+                    Dialog::FaceMaintenance { mode, .. } if mode == "reset" => "Reset Face Data",
+                    Dialog::FaceMaintenance { mode, .. } if mode == "trainPrototypes" => "Train Prototypes",
+                    Dialog::FaceMaintenance { .. } => "Scan",
                     Dialog::CopySettings { .. } => "Copy",
                     Dialog::PasteSettings { .. } => "Paste",
                     Dialog::TextPrompt { command, .. } => prompt_verb(command),
@@ -1692,7 +2499,19 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                     _ => false,
                 };
+                let face_maintenance_blocked = matches!(
+                    &dlg,
+                    Dialog::FaceMaintenance { mode, scope, folders, album_ids, album_choice, confirm_reset, confirmed_faces, people, .. }
+                        if (mode == "reset" && !*confirm_reset)
+                            || (scope == "folder" && folders.trim().is_empty())
+                            || (scope == "album" && album_ids.is_empty() && album_choice.is_none())
+                            || (scope == "selected" && app.session.selected().is_empty())
+                            || (mode != "reset" && scope == "people" && (app.ui.unnamed_selected.is_empty() || matches!(mode.as_str(), "rebuildNamed" | "trainPrototypes")))
+                            || (mode != "reset" && scope == "confirmed" && ((confirmed_faces.is_empty() && people.is_empty()) || !matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed")))
+                            || (mode == "clear" && scope != "people")
+                );
                 let can_confirm = !rename_blocked
+                    && !face_maintenance_blocked
                     && (informational
                         || !matches!(
                             &dlg,
@@ -1702,6 +2521,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             && !matches!(&dlg, Dialog::SmartRules { id, rules, .. } if !rules.check_for(&app.session.catalog, id.map(lcc_catalog::AlbumId)).is_empty())
                             // a camera profile waits for its chart photos and their corners
                             && !matches!(&dlg, Dialog::ChartProfile { opts } if !crate::chart_profile::can_build(app, opts)));
+                // Return in a field of a dialog with several: the same as its button, when it's enabled
+                if !informational && can_confirm && field_returned(ctx) {
+                    confirm = true;
+                }
                 let primary = !informational && can_confirm && confirm_style(&dlg) == ConfirmStyle::Primary;
                 use crate::button::{Button, Kind};
                 // (each kind of dialog its own buttons: the keyboard's place doesn't carry from a
@@ -1788,27 +2611,71 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         | Dialog::Export { .. }
                         | Dialog::ContactSheet { .. }
                         | Dialog::Timelapse { .. }
+                        | Dialog::RunPresets { .. }
                         | Dialog::EmailPhoto { .. }
-                        | Dialog::SlideshowExport { .. }
-                        | Dialog::Print
                         | Dialog::NewAlbum { .. }
                         | Dialog::NewSmartAlbum { .. }
                         | Dialog::SmartRules { .. }
                         | Dialog::KeywordTag { .. }
                         | Dialog::KeywordSet { .. }
+                        | Dialog::KeywordCategories { .. }
                         | Dialog::SynchronizeFolder { .. }
                         | Dialog::SaveEffect { .. }
                         | Dialog::CaptureTime { .. }
                         | Dialog::AdvancedSearch { .. }
                 ) =>
             {
-                app.toast(ctx, e)
+                app.toast_error(ctx, e)
             }
+            // the Publish Service dialog stays open on an error (a folder that isn't absolute, an SFTP port that
+            // isn't a number) so the choices aren't lost
+            Err(e) if keeps_open_on_error(&dlg) => app.toast_error(ctx, e),
             // the SAM 3 dialog stays open to show the download (or why it can't start)
             Err(e) if matches!(dlg, Dialog::SamModel { .. }) => {
                 if let Dialog::SamModel { error, .. } = &mut dlg {
                     *error = Some(e);
                 }
+            }
+            // Face Maintenance stays open on a missing model, invalid scope or active scan, so the choices are not lost.
+            Err(e) if matches!(dlg, Dialog::FaceMaintenance { .. }) => app.toast_error(ctx, e),
+            Ok(_) if matches!(&dlg, Dialog::FaceMaintenance { mode, .. } if mode == "reset") => {
+                app.toast(ctx, crate::i18n::tr("Reset"));
+                close = true;
+            }
+            Ok(r) if matches!(dlg, Dialog::FaceMaintenance { .. }) => {
+                if let (Some(trained), Some(people)) = (r.field("trainedFaces").as_u64(), r.field("peopleUpdated").as_u64())
+                    && r.field("state").as_str() == Some("complete")
+                {
+                    app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                    app.toast(
+                        ctx,
+                        crate::i18n::tr_format!(
+                            "Trained prototypes from {faces} confirmed faces across {people} people.",
+                            faces = trained,
+                            people = people
+                        ),
+                    );
+                } else if matches!(&dlg, Dialog::FaceMaintenance { mode, .. } if mode == "trainPrototypes")
+                    && r.field("state").as_str() == Some("scanning")
+                {
+                    let total = r.field("total").as_u64().unwrap_or(0);
+                    app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));
+                } else if r.field("state").as_str() == Some("complete") {
+                    // nothing in scope needed work: say so now, the background pump has no run to report
+                    app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                    app.toast(ctx, crate::panels::faces::scan_summary(&r));
+                } else if r.field("state").as_str() == Some("scanning") {
+                    let (total, skipped) = (r.field("total").as_u64().unwrap_or(0), r.field("skipped").as_u64().unwrap_or(0));
+                    app.toast(
+                        ctx,
+                        crate::i18n::tr_format!(
+                            "Face scan started: {photos} photos to scan, {skipped} skipped as already scanned.",
+                            photos = total,
+                            skipped = skipped
+                        ),
+                    );
+                }
+                close = true;
             }
             Ok(r) if matches!(dlg, Dialog::NewAlbum { .. }) && r.get("skipped").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0) => {
                 // albums hold library photos (issue #684): say which part of the selection stayed out
@@ -1818,32 +2685,38 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             // a move says how it went, or why nothing moved
             Ok(r) if matches!(dlg, Dialog::MovePhotos { .. }) => {
                 if let Dialog::MovePhotos { name, .. } = &dlg {
-                    let text = crate::panels::left::moved_text(r["moved"].as_u64().unwrap_or(0), name);
-                    app.toast(ctx, text);
+                    crate::panels::left::say_nothing_moved(app, ctx, r.field("moved").as_u64().unwrap_or(0), name);
+                }
+                close = true;
+            }
+            // a folder made or renamed is shown in Folders, in its place (issue #2000)
+            Ok(r) if matches!(&dlg, Dialog::TextPrompt { command, .. } if command == "folder.create" || command == "folder.rename") => {
+                if let Some(path) = r.field("path").as_str() {
+                    crate::panels::left::show_folder(app, path);
                 }
                 close = true;
             }
             // a prompt (Rename Folder, …) that is refused closes and says why
-            Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::TextPrompt { .. }) => {
-                app.toast(ctx, e);
+            Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::MoveFolder { .. } | Dialog::TextPrompt { .. }) => {
+                app.toast_error(ctx, e);
                 close = true;
             }
             Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => {
-                app.toast(ctx, e);
+                app.toast_error(ctx, e);
                 close = true;
             }
             // photos dated to a year or a month alone have no time to shift: say so (and, in the same
             // toast, about any whose time can't be read)
-            Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["noTime"].as_u64().is_some_and(|n| n > 0) => {
+            Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r.field("noTime").as_u64().is_some_and(|n| n > 0) => {
                 let mut text = crate::i18n::tr("Photos dated to a year or month alone have no time to shift and were left as they were").to_string();
-                if r["unreadable"].as_u64().is_some_and(|n| n > 0) {
+                if r.field("unreadable").as_u64().is_some_and(|n| n > 0) {
                     text = format!("{text}. {}", crate::i18n::tr("Photos whose capture time can't be read were left as they were"));
                 }
                 app.toast(ctx, text);
                 close = true;
             }
             // photos whose capture time doesn't read are left as they were: say so
-            Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
+            Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r.field("unreadable").as_u64().is_some_and(|n| n > 0) => {
                 app.toast(ctx, crate::i18n::tr("Photos whose capture time can't be read were left as they were"));
                 close = true;
             }
@@ -1851,7 +2724,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             // empty), unless the library it names has gone
             Err(e) if matches!(dlg, Dialog::LightroomDestination { .. }) => {
                 close = !crate::lightroom_destination::keeps_open_on_error(app, &dlg);
-                app.toast(ctx, e);
+                app.toast_error(ctx, e);
+            }
+            // Assisted Culling says when eyes-open could not be scored (no face model, or it failed), instead of leaving
+            // scores without an eyes term unexplained
+            Ok(r) if matches!(dlg, Dialog::Cull { .. }) && cull_eyes_gap_text(&r).is_some() => {
+                if let Some(text) = cull_eyes_gap_text(&r) {
+                    app.toast(ctx, text);
+                }
+                close = true;
             }
             Ok(_) if keeps_open(app, &dlg) => {
                 if let Dialog::SamModel { error, .. } = &mut dlg {
@@ -1966,6 +2847,130 @@ pub fn parse_gap(text: &str) -> Option<f64> {
 /// The longest burst gap `photo.analyze` accepts: a day.
 pub const MAX_BURST_GAP: f32 = 86_400.0;
 
+/// The Image Quality Scanner's settings as last confirmed (`UiState::quality_scan_settings`), so the
+/// dialog opens as it was left: the scope, the two cutoffs, whether flags and ratings are written
+/// and whether everything is measured again, the four factors' weights and the star breakpoints.
+/// Remembered across restarts through `dialog.remember` under `"qualityScan"`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QualityScanSettings {
+    pub scope: String,
+    pub accepted: f32,
+    pub rejected: f32,
+    pub apply_flags: bool,
+    pub rescan: bool,
+    /// Blur, noise, exposure, compression.
+    pub weights: [f32; 4],
+    /// Measure sharpness inside detected faces so background bokeh doesn't lower the score
+    /// (on by default; photos without faces use the whole frame).
+    pub face_aware: bool,
+    /// Write the star ratings the scores ask for.
+    pub auto_rate: bool,
+    /// "Overwrite existing": write ratings and flags even onto photos the user set.
+    pub overwrite_metadata: bool,
+    /// The scores at which a star steps up (0★→1★ … 4★→5★).
+    pub star_breaks: [f32; 5],
+}
+
+impl Default for QualityScanSettings {
+    fn default() -> Self {
+        QualityScanSettings {
+            scope: "selection".into(),
+            accepted: 70.0,
+            rejected: 25.0,
+            apply_flags: false,
+            rescan: false,
+            weights: [1.0; 4],
+            face_aware: true,
+            auto_rate: false,
+            overwrite_metadata: false,
+            star_breaks: [20.0, 40.0, 55.0, 70.0, 85.0],
+        }
+    }
+}
+
+impl QualityScanSettings {
+    /// The dialog's id in what the dialogs remember (`dialog.remember`).
+    const REMEMBER: &'static str = "qualityScan";
+
+    /// The settings remembered from the last session, or the defaults when there are none (or none
+    /// readable). The in-memory `quality_scan_settings` wins while it is there.
+    pub fn remembered(app: &crate::LccApp) -> QualityScanSettings {
+        if let Some(kept) = app.ui.quality_scan_settings.clone() {
+            return kept;
+        }
+        let d = QualityScanSettings::default();
+        let r = app.session.dialogs.other.get(Self::REMEMBER).cloned().unwrap_or(serde_json::Value::Null);
+        if !r.is_object() {
+            return d;
+        }
+        let num = |v: &serde_json::Value, key: &str, fallback: f32| {
+            v.get(key).and_then(serde_json::Value::as_f64).map(|x| x as f32).filter(|x| x.is_finite()).unwrap_or(fallback)
+        };
+        let flag = |v: &serde_json::Value, key: &str| v.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let clamp_cutoff = |x: f32| x.clamp(0.0, 100.0);
+        let mut weights = d.weights;
+        if let Some(list) = r.get("weights").and_then(serde_json::Value::as_array) {
+            for (i, w) in weights.iter_mut().enumerate() {
+                if let Some(x) = list.get(i).and_then(serde_json::Value::as_f64).filter(|x| x.is_finite() && (0.0..=10.0).contains(x)) {
+                    *w = x as f32;
+                }
+            }
+        }
+        let mut star_breaks = d.star_breaks;
+        if let Some(list) = r.get("starBreaks").and_then(serde_json::Value::as_array).filter(|list| list.len() == 5) {
+            // (the five are a threshold each: a score 0..=100, and none below the one before it)
+            let five: Vec<f32> =
+                list.iter().filter_map(|item| item.as_f64().filter(|x| x.is_finite() && (0.0..=100.0).contains(x)).map(|x| x as f32)).collect();
+            if let Ok(parsed) = <[f32; 5]>::try_from(five) {
+                let mut rising = true;
+                let mut prev = 0.0f32;
+                for x in parsed {
+                    if x < prev {
+                        rising = false;
+                    }
+                    prev = x;
+                }
+                if rising {
+                    star_breaks = parsed;
+                }
+            }
+        }
+        QualityScanSettings {
+            scope: match r.get("scope").and_then(serde_json::Value::as_str) {
+                // (the value just matched, not a second index into the map: `indexing_slicing` is denied)
+                Some(v @ ("folder" | "catalog")) => v.to_string(),
+                _ => d.scope,
+            },
+            accepted: clamp_cutoff(num(&r, "accepted", d.accepted)),
+            rejected: clamp_cutoff(num(&r, "rejected", d.rejected)),
+            apply_flags: flag(&r, "applyFlags"),
+            rescan: flag(&r, "rescan"),
+            weights,
+            // (on by default: a choice file from before the toggle existed keeps it on)
+            face_aware: r.get("faceAware").and_then(serde_json::Value::as_bool).unwrap_or(d.face_aware),
+            auto_rate: flag(&r, "autoRate"),
+            overwrite_metadata: flag(&r, "overwriteMetadata"),
+            star_breaks,
+        }
+    }
+
+    /// What `dialog.remember` keeps of these.
+    pub fn choices(&self) -> serde_json::Value {
+        json!({
+            "scope": self.scope,
+            "accepted": self.accepted,
+            "rejected": self.rejected,
+            "applyFlags": self.apply_flags,
+            "rescan": self.rescan,
+            "weights": self.weights,
+            "faceAware": self.face_aware,
+            "autoRate": self.auto_rate,
+            "overwriteMetadata": self.overwrite_metadata,
+            "starBreaks": self.star_breaks,
+        })
+    }
+}
+
 /// Keep what was typed in the Assisted Culling value fields within what `photo.analyze` accepts
 /// (a gap of 0 s to a day, a similarity of 0 to 1), not within the sliders' drag range.
 pub fn clamp_cull_burst(gap: &mut f32, similarity: &mut f32) {
@@ -1984,15 +2989,139 @@ pub fn cull_params(
 ) -> serde_json::Value {
     let mut p = json!({"pickBest": pick_best, "burstGap": burst_gap, "similarity": similarity});
     if reject_below > 0.0 {
-        p["rejectBelow"] = json!(reject_below);
+        *p.field_mut("rejectBelow") = json!(reject_below);
     }
     if suggest_stars {
-        p["applyRatings"] = json!(true);
+        *p.field_mut("applyRatings") = json!(true);
     }
     if suggest_flags {
-        p["applyFlags"] = json!(true);
+        *p.field_mut("applyFlags") = json!(true);
     }
     p
+}
+
+fn cull_scope_label(scope: &str) -> &'static str {
+    match scope {
+        "selection" => "Selected photos",
+        "view" => "Photos in view",
+        "folder" => "Current folder",
+        "collection" => "Collection",
+        "catalog" => "Entire catalog",
+        _ => "Selection or view",
+    }
+}
+
+fn attach_cull_scope(p: &mut serde_json::Value, scope: &str, collection: Option<u64>) {
+    if !scope.is_empty() && scope != "auto" {
+        *p.field_mut("scope") = json!(scope);
+    }
+    if scope == "collection"
+        && let Some(id) = collection
+    {
+        *p.field_mut("collection") = json!(id);
+    }
+}
+
+fn attach_cull_thresholds(p: &mut serde_json::Value, th: &lcc_catalog::CullThresholds) {
+    *p.field_mut("subjectFocus") = json!(th.subject_focus);
+    *p.field_mut("eyeFocus") = json!(th.eye_focus);
+    *p.field_mut("requireEyesOpen") = json!(th.require_eyes_open);
+    *p.field_mut("mainOnly") = json!(th.main_subjects_only);
+    *p.field_mut("detectMisfires") = json!(th.detect_misfires);
+    *p.field_mut("misfireSensitivity") = json!(th.misfire_sensitivity);
+    *p.field_mut("detectExposure") = json!(th.detect_exposure);
+    *p.field_mut("exposureSensitivity") = json!(th.exposure_sensitivity);
+    *p.field_mut("detectDocuments") = json!(th.detect_documents);
+    *p.field_mut("documentSensitivity") = json!(th.document_sensitivity);
+    *p.field_mut("selectMin") = json!(th.select_min);
+}
+
+fn cull_scope_and_thresholds(scope: &str, collection: Option<u64>, th: &lcc_catalog::CullThresholds) -> serde_json::Value {
+    let mut p = json!({});
+    attach_cull_scope(&mut p, scope, collection);
+    attach_cull_thresholds(&mut p, th);
+    p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_cull_apply_targets(
+    p: &mut serde_json::Value,
+    select_label: &str,
+    review_label: &str,
+    reject_label: &str,
+    select_collection: Option<u64>,
+    reject_collection: Option<u64>,
+    document_collection: Option<u64>,
+    move_from_collection: bool,
+    source_collection: Option<u64>,
+) {
+    if !select_label.is_empty() {
+        *p.field_mut("selectLabel") = json!(select_label);
+    }
+    if !review_label.is_empty() {
+        *p.field_mut("reviewLabel") = json!(review_label);
+    }
+    if !reject_label.is_empty() {
+        *p.field_mut("rejectLabel") = json!(reject_label);
+    }
+    if let Some(id) = select_collection {
+        *p.field_mut("selectCollection") = json!(id);
+    }
+    if let Some(id) = reject_collection {
+        *p.field_mut("rejectCollection") = json!(id);
+    }
+    if let Some(id) = document_collection {
+        *p.field_mut("documentCollection") = json!(id);
+    }
+    if move_from_collection && let Some(src) = source_collection {
+        *p.field_mut("moveFromCollection") = json!(src);
+    }
+}
+
+fn cull_label_combo(ui: &mut egui::Ui, salt: &str, widget_id: &str, value: &mut String) {
+    let shown = match value.as_str() {
+        "red" => "Red",
+        "yellow" => "Yellow",
+        "green" => "Green",
+        "blue" => "Blue",
+        "purple" => "Purple",
+        _ => "Leave alone",
+    };
+    let c = egui::ComboBox::from_id_salt(salt).selected_text(crate::i18n::tr(shown)).show_ui(ui, |ui| {
+        for (v, lbl) in [("", "Leave alone"), ("red", "Red"), ("yellow", "Yellow"), ("green", "Green"), ("blue", "Blue"), ("purple", "Purple")] {
+            ui.selectable_value(value, v.to_string(), crate::i18n::tr(lbl));
+        }
+    });
+    crate::widgets::register(ui.ctx(), widget_id, c.response.rect);
+}
+
+fn cull_album_combo(ui: &mut egui::Ui, salt: &str, widget_id: &str, value: &mut Option<u64>, albums: &[(u64, String)], empty_label: &'static str) {
+    let shown = value.and_then(|id| albums.iter().find(|(a, _)| *a == id).map(|(_, n)| n.as_str())).unwrap_or_else(|| crate::i18n::tr(empty_label));
+    let c = egui::ComboBox::from_id_salt(salt).selected_text(shown).show_ui(ui, |ui| {
+        ui.selectable_value(value, None, crate::i18n::tr(empty_label));
+        for (id, name) in albums {
+            ui.selectable_value(value, Some(*id), name.as_str());
+        }
+    });
+    crate::widgets::register(ui.ctx(), widget_id, c.response.rect);
+}
+
+/// What the Assisted Culling answer (`photo.analyze`) says about eyes-open when it could not be scored: the toast text for
+/// its `eyesUnavailable.reason` (`None`: it was scored, or no photo had a face to score). The reasons are a closed list
+/// of the engine's; one this build does not know still gets a message, from the model's own words.
+pub fn cull_eyes_gap_text(answer: &serde_json::Value) -> Option<String> {
+    let gap = answer.get("eyesUnavailable").filter(|g| g.is_object())?;
+    Some(match gap.field("reason").as_str() {
+        Some("modelNotInstalled") => {
+            crate::i18n::tr("Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).").to_string()
+        }
+        Some("modelUnusable") => crate::i18n::tr("Eyes Open was not scored: the face model can't be used here.").to_string(),
+        Some("detectFailed") => crate::i18n::tr_format!(
+            "Eyes Open could not be scored for some photos ({photos}): the face model failed.",
+            photos = gap.field("photos").as_u64().unwrap_or(0)
+        ),
+        _ => crate::i18n::tr("Eyes Open was not scored: the face model can't be used here.").to_string(),
+    })
 }
 
 /// `90` → `1 min 30 s`.
@@ -2041,7 +3170,7 @@ pub(crate) fn show_model_folder(app: &mut LccApp) -> Result<serde_json::Value, S
         crate::tasks::spawn(
             app,
             "Show in File Manager",
-            Some("openModelFolder"),
+            crate::tasks::Row::Show("openModelFolder", lcc_engine::activity::Cancel::Drop("asks the OS to show a folder")),
             move || open_folder(&folder),
             |app, ctx, result| {
                 if let Err(e) = result {
@@ -2125,7 +3254,7 @@ fn sam_model_body(app: &mut LccApp, ui: &mut egui::Ui, error: Option<&str>) {
             if r.clicked()
                 && let Err(e) = crate::links::open(app, SAM_HELP)
             {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
         });
     }
@@ -2154,18 +3283,18 @@ pub(crate) fn album_entries(cat: &lcc_catalog::Catalog, editing: Option<u64>) ->
 
 pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
-        Dialog::GenfillConsent { provider, index, prompt, variations } => {
+        Dialog::GenfillConsent { provider, index, prompt, fill, variations } => {
             app.run("genfill.consent", json!({"provider": provider, "accept": true}))?;
-            crate::panels::genfill::send(app, provider, *index, prompt, *variations)
+            crate::panels::genfill::send(app, provider, *index, prompt, *fill, *variations)
         }
         Dialog::LightroomResult { first, .. } => {
             if let Some(first) = first {
                 app.run("library.source", json!({"kind": "all"}))?;
                 let mut filter = serde_json::to_value(lcc_catalog::Filter::default()).map_err(|e| e.to_string())?;
                 // The filter command merges a patch; these defaults are omitted by serde.
-                filter["only"] = json!([]);
-                filter["labels"] = json!([]);
-                filter["ruleSet"] = serde_json::Value::Null;
+                *filter.field_mut("only") = json!([]);
+                *filter.field_mut("labels") = json!([]);
+                *filter.field_mut("ruleSet") = serde_json::Value::Null;
                 app.run("library.filter", filter)?;
                 app.run("library.select", json!({"ids": [first]}))?;
                 app.ui.view = crate::state::ViewMode::PhotoGrid;
@@ -2194,7 +3323,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
         Dialog::TextPrompt { value, command, params, key, .. } => {
             let mut p = params.clone();
-            p[key.as_str()] = json!(value.trim());
+            *p.field_mut(key.as_str()) = json!(value.trim());
             app.run(command, p)
         }
         Dialog::CaptureTime { mode, time, days, hours, minutes, zone, each } => app.run(
@@ -2267,8 +3396,8 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             });
             match editing {
                 Some(keyword) => {
-                    params["keyword"] = json!(keyword);
-                    params["name"] = json!(name);
+                    *params.field_mut("keyword") = json!(keyword);
+                    *params.field_mut("name") = json!(name);
                     let r = app.run("keyword.edit", params);
                     if r.is_ok() {
                         let to = match keyword.rsplit_once('|') {
@@ -2280,9 +3409,9 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                     r
                 }
                 None => {
-                    params["name"] = json!(name);
-                    params["parent"] = if *inside { json!(parent) } else { serde_json::Value::Null };
-                    params["addToSelected"] = json!(add_to_selected);
+                    *params.field_mut("name") = json!(name);
+                    *params.field_mut("parent") = if *inside { json!(parent) } else { serde_json::Value::Null };
+                    *params.field_mut("addToSelected") = json!(add_to_selected);
                     let r = app.run("keyword.create", params);
                     if *reveal && let Ok(made) = &r {
                         app.ui.reveal_keyword = made["keyword"].as_str().map(str::to_string);
@@ -2292,6 +3421,31 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
         }
         Dialog::DeleteKeyword { keyword, .. } => app.run("keyword.delete", json!({"keyword": keyword})),
+        Dialog::KeywordCategories { groups } => {
+            let selected: Vec<_> = groups
+                .iter()
+                .filter(|group| group.included)
+                .filter_map(|group| {
+                    let keywords: Vec<&str> = group.keywords.iter().filter(|member| member.included).map(|member| member.path.as_str()).collect();
+                    (keywords.len() >= 2 && !group.name.trim().is_empty()).then_some(json!({"name": group.name.trim(), "keywords": keywords}))
+                })
+                .collect();
+            if selected.is_empty() {
+                return Err(crate::i18n::tr("Choose a category with at least two keywords").to_string());
+            }
+            let result = app.run("keyword.categorize", json!({"groups": selected}));
+            if result.is_ok() {
+                for group in groups.iter().filter(|group| {
+                    group.included && !group.name.trim().is_empty() && group.keywords.iter().filter(|member| member.included).count() >= 2
+                }) {
+                    for member in group.keywords.iter().filter(|member| member.included) {
+                        let leaf = member.path.rsplit('|').next().unwrap_or(&member.path);
+                        crate::panels::keyword_list::follow(app, &member.path, &format!("{}|{leaf}", group.name.trim()));
+                    }
+                }
+            }
+            result
+        }
         Dialog::KeywordSet { replaces, name, slots, as_new } => {
             use lcc_catalog::keywords::same;
             let name = name.trim();
@@ -2310,8 +3464,8 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             let mut params = json!({"name": name, "keywords": slots});
             match renames {
-                Some(old) => params["replace"] = json!(old),
-                None => params["new"] = json!(true),
+                Some(old) => *params.field_mut("replace") = json!(old),
+                None => *params.field_mut("new") = json!(true),
             }
             app.run("keyword.saveSet", params)
         }
@@ -2325,7 +3479,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             r
         }
         Dialog::MergeKeywords { from, into } => app.run("keyword.merge", json!({"from": from, "into": into})),
-        Dialog::AutoStack { gap } => app.run("stack.auto", json!({"gap": gap})),
+        Dialog::AutoStack { gap, top } => app.run("stack.auto", json!({"gap": gap, "top": top})),
         Dialog::AdvancedSearch { search } => {
             // a half-typed number or an unsupported condition keeps the panel open on the problem
             crate::advanced_search::draft_query(search).and_then(|query| app.run("library.advancedSearch", json!({"query": query})))
@@ -2346,25 +3500,214 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             blurry_eyes,
             soft_eyes,
             everyone,
+            scope,
+            collection,
+            thresholds,
+            stack_bursts,
+            ignore_timestamp,
+            rescan,
+            select_label,
+            review_label,
+            reject_label,
+            select_collection,
+            reject_collection,
+            document_collection,
+            move_from_collection,
         } => {
             app.ui.cull_burst = Some((*burst_gap, *similarity));
-            let r = app.run("photo.analyze", cull_params(*reject_below, *pick_best, *suggest_stars, *suggest_flags, *burst_gap, *similarity));
+            let mut synced_thresholds = *thresholds;
+            synced_thresholds.main_subjects_only = !*everyone;
+            let mut params = cull_params(*reject_below, *pick_best, *suggest_stars, *suggest_flags, *burst_gap, *similarity);
+            attach_cull_scope(&mut params, scope, *collection);
+            attach_cull_thresholds(&mut params, &synced_thresholds);
+            if *stack_bursts {
+                *params.field_mut("stackBursts") = json!(true);
+            }
+            if *ignore_timestamp {
+                *params.field_mut("ignoreTimestamp") = json!(true);
+            }
+            if *rescan {
+                *params.field_mut("rescan") = json!(true);
+            }
+            let active_col = match app.session.source {
+                lcc_engine::LibrarySource::Album(id) => Some(id.0),
+                _ => None,
+            };
+            attach_cull_apply_targets(
+                &mut params,
+                select_label,
+                review_label,
+                reject_label,
+                *select_collection,
+                *reject_collection,
+                *document_collection,
+                *move_from_collection,
+                collection.or(active_col),
+            );
+            let r = app.run("photo.analyze", params);
             if r.is_ok() && (*closed_eyes || *blurry_eyes) {
                 // the eyes take longer: judged in the background, the rejects come as one step
                 app.run("photo.rejectEyes", json!({"closed": closed_eyes, "blurry": blurry_eyes, "soft": soft_eyes, "mainOnly": !everyone}))?;
             }
             r
         }
-        Dialog::SmartRules { id, name, rules, parent } => {
+        Dialog::FaceMaintenance {
+            mode,
+            scope,
+            folders,
+            album_ids,
+            album_choice,
+            include_subfolders,
+            min_score,
+            behavior,
+            confirm_reset,
+            confirmed_faces,
+            people,
+            confirmed_count: _,
+            max_per_person,
+            rebuild_embeddings,
+            recognize_after,
+            skip_unlikely,
+        } => {
+            if mode == "reset" {
+                let result = app.run("faces.reset", json!({"confirmed": confirm_reset}))?;
+                app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
+                app.caches.person_page = None;
+                app.caches.unnamed = None;
+                app.caches.face_hints = None;
+                app.caches.faces_next_pump = 0.0;
+                return Ok(result);
+            }
+            let mut params = json!({"mode": mode, "minScore": min_score});
+            match scope.as_str() {
+                "all" | "visible" | "selected" => *params.field_mut("scope") = json!(scope),
+                "people" => {
+                    let selected: Vec<_> = app.ui.unnamed_selected.iter().copied().collect();
+                    *params.field_mut("faces") = json!(super::unnamed::selection_snapshot(app, &selected)?);
+                }
+                "confirmed" => {
+                    if !confirmed_faces.is_empty() {
+                        *params.field_mut("faces") = json!(confirmed_faces);
+                    } else if !people.is_empty() {
+                        *params.field_mut("people") = json!(people);
+                    } else {
+                        return Err(crate::i18n::tr("Select at least one confirmed face or person").to_string());
+                    }
+                }
+                "folder" => {
+                    let paths: Vec<&str> = folders.lines().map(str::trim).filter(|path| !path.is_empty()).collect();
+                    if paths.is_empty() {
+                        return Err(crate::i18n::tr("Enter at least one folder path").to_string());
+                    }
+                    *params.field_mut("scope") = json!("all");
+                    *params.field_mut("folders") = json!(paths);
+                    *params.field_mut("includeSubfolders") = json!(include_subfolders);
+                }
+                "album" => {
+                    let mut ids = album_ids.clone();
+                    if let Some(id) = album_choice {
+                        ids.push(*id);
+                    }
+                    ids.sort_unstable();
+                    ids.dedup();
+                    if ids.is_empty() {
+                        return Err(crate::i18n::tr("Choose at least one collection").to_string());
+                    }
+                    *params.field_mut("scope") = json!("all");
+                    *params.field_mut("albums") = json!(ids);
+                }
+                _ => return Err(crate::i18n::tr("Choose a valid face-maintenance scope").to_string()),
+            }
+            if matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed") {
+                if *max_per_person > 0 {
+                    *params.field_mut("maxPerPerson") = json!(*max_per_person);
+                }
+                if mode == "trainPrototypes" {
+                    *params.field_mut("rebuildEmbeddings") = json!(*rebuild_embeddings);
+                }
+                *params.field_mut("recognizeAfter") = json!(*recognize_after);
+            }
+            if mode == "rescan" {
+                *params.field_mut("behavior") = json!(behavior);
+            }
+            if matches!(mode.as_str(), "detect" | "new") && *skip_unlikely {
+                *params.field_mut("skipUnlikely") = json!(true);
+            }
+            let result = app.run("faces.maintain", params)?;
+            app.caches.faces_epoch = app.caches.faces_epoch.wrapping_add(1);
+            app.caches.person_page = None;
+            app.caches.unnamed = None;
+            app.caches.face_hints = None;
+            app.caches.faces_next_pump = 0.0;
+            Ok(result)
+        }
+        Dialog::QualityScanner {
+            scope,
+            accepted,
+            rejected,
+            apply_flags,
+            rescan,
+            weights,
+            face_aware,
+            auto_rate,
+            overwrite_metadata,
+            star_breaks,
+        } => {
+            let settings = QualityScanSettings {
+                scope: scope.clone(),
+                accepted: *accepted,
+                rejected: *rejected,
+                apply_flags: *apply_flags,
+                rescan: *rescan,
+                weights: *weights,
+                face_aware: *face_aware,
+                auto_rate: *auto_rate,
+                overwrite_metadata: *overwrite_metadata,
+                star_breaks: *star_breaks,
+            };
+            // (the settings are kept for the next time the dialog opens, confirmed or not, and
+            // remembered across restarts as the dialogs' choices are)
+            let choices = settings.choices();
+            app.ui.quality_scan_settings = Some(settings);
+            if let Err(e) = app.run("dialog.remember", json!({"dialog": QualityScanSettings::REMEMBER, "choices": choices})) {
+                log::warn!("dialog.remember {}: {e}", QualityScanSettings::REMEMBER);
+            }
+            let scope = match scope.as_str() {
+                "folder" => "folder",
+                "catalog" => "catalog",
+                _ => "selected",
+            };
+            let p = json!({
+                "scope": scope,
+                "accepted": *accepted,
+                "rejected": *rejected,
+                "applyFlags": *apply_flags,
+                "rescan": *rescan,
+                "weights": {
+                    "blur": weights[0],
+                    "noise": weights[1],
+                    "exposure": weights[2],
+                    "compression": weights[3],
+                },
+                "faceAware": *face_aware,
+                "autoRate": *auto_rate,
+                "overwriteMetadata": *overwrite_metadata,
+                "starBreaks": star_breaks,
+            });
+            app.run("photo.qualityScan", p)
+        }
+        Dialog::SmartRules { id, name, rules, parent, publish } => {
             // refused before anything changes (not even the name)
             if let Some(problem) = rules.check_for(&app.session.catalog, id.map(lcc_catalog::AlbumId)).first() {
                 return Err(problem.to_string());
             }
             let name = if name.trim().is_empty() { "Smart Collection".to_string() } else { name.trim().to_string() };
-            match id {
+            match (id, publish) {
                 // the name and the rules together: one undo step, both or neither
-                Some(id) => app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": {"ruleSet": rules}})),
-                None => created_in(app, "album.createSmart", json!({"name": name, "rules": {"ruleSet": rules}, "parent": parent})),
+                (Some(id), _) => app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": {"ruleSet": rules}})),
+                // a smart published collection: in the service's collection set, published by it
+                (None, Some(service)) => app.run("publish.createCollection", json!({"service": service, "name": name, "rules": {"ruleSet": rules}})),
+                (None, None) => created_in(app, "album.createSmart", json!({"name": name, "rules": {"ruleSet": rules}, "parent": parent})),
             }
         }
         Dialog::NewSmartAlbum { name, parent } => {
@@ -2372,19 +3715,19 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         }
         Dialog::CreatePreset { name, group, groups } => {
             let mut p = pick_params(groups);
-            p["name"] = json!(if name.trim().is_empty() { "My Preset" } else { name.trim() });
-            p["group"] = json!(if group.trim().is_empty() { "User Presets" } else { group.trim() });
+            *p.field_mut("name") = json!(if name.trim().is_empty() { "My Preset" } else { name.trim() });
+            *p.field_mut("group") = json!(if group.trim().is_empty() { "User Presets" } else { group.trim() });
             app.run("preset.create", p)
         }
         Dialog::UpdatePreset { id, name, groups } => {
             let mut p = pick_params(groups);
-            p["id"] = json!(id);
+            *p.field_mut("id") = json!(id);
             let r = app.run("preset.update", p);
             if r.is_ok()
                 && let Some(ctx) = app.tasks.repaint.clone()
             {
                 let text = crate::i18n::tr_format!("Updated “{name}”", name = name);
-                app.toast_with_action(&ctx, text, crate::i18n::tr("Undo"), "preset.undoUpdate", json!({}), 10.0);
+                app.toast_with_action(&ctx, text, crate::i18n::tr("Undo"), "preset.undoUpdate", json!({}));
             }
             r
         }
@@ -2394,12 +3737,20 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         }
         Dialog::ContactSheet { options } => app.run("app.contactSheet", json!(options)),
         Dialog::Timelapse { .. } => app.run("app.timelapse", crate::timelapse_ui::dialog_params(dlg).unwrap_or_default()),
+        Dialog::RunPresets { .. } => app.run("app.runPresets", crate::run_presets_ui::dialog_params(dlg).unwrap_or_default()),
         Dialog::EmailPhoto { .. } => app.run("app.emailPhoto", crate::email_photo::dialog_params(dlg).unwrap_or_default()),
-        Dialog::SlideshowExport { settings } => app.run("app.slideshowExport", json!(settings)),
-        Dialog::Print => app.run("app.print", json!({})),
         Dialog::CropOverlays { picked } => app.run("view.cropOverlays", json!({"overlays": picked})),
         Dialog::BookPrefs { prefs } => app.run("book.preferences", json!(prefs)),
-        Dialog::CopySettings { groups } => app.run("develop.copy", pick_params(groups)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishService { form, opts, full_size, resize, limit_kb, was } => {
+            crate::panels::publish::dialog_confirm(app, form, export_dialog_params(opts, *full_size, resize, *limit_kb), was)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishRepublish { service, .. } => crate::panels::publish::republish_all(app, service),
+        Dialog::CopySettings { groups, masks_off } => {
+            let params = copy_params(&app.session, groups, masks_off);
+            app.run("develop.copy", params)
+        }
         Dialog::PasteSettings { groups } => app.run("develop.paste", pick_params(groups)),
         Dialog::SyncSettings { groups, .. } => app.run("develop.sync", pick_params(groups)),
         Dialog::SyncCopies { groups } => {
@@ -2410,15 +3761,25 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             app.run("develop.sync", params)
         }
         Dialog::SyncSnapshots { groups } => app.run("version.sync", pick_params(groups)),
-        Dialog::Export { opts, full_size, resize, limit_kb, dir, preset_name } => {
-            start_export(app, opts, *full_size, resize, *limit_kb, dir, preset_name)
+        Dialog::Export { opts, full_size, resize, limit_kb, dir, preset_name, ids } => {
+            let ids: Vec<lcc_catalog::PhotoId> = ids.iter().copied().map(lcc_catalog::PhotoId).collect();
+            start_export(app, &ids, opts, *full_size, resize, *limit_kb, dir, preset_name)
         }
-        Dialog::Merge { opts } => crate::merge::start_final(app, opts),
+        Dialog::Merge { opts } => {
+            let r = crate::merge::start_final(app, opts);
+            crate::merge::reported(app, r)
+        }
+        Dialog::PixelShiftOffer { command } => crate::merge::answer_offer(app, command, crate::merge::OfferChoice::PixelShift),
+        Dialog::ConfirmDeleteSources { id, .. } => crate::merge::delete_sources(app, *id),
         Dialog::Enhance { opts } => crate::enhance_ui::confirm(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
+        // the photos the dialog asked about, not the selection now (issue #1588); a dialog restored
+        // from an older state file has none and falls back to the selection
+        Dialog::ConfirmDelete { ids, .. } if !ids.is_empty() => app.run("photo.delete", json!({"ids": ids})),
         Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
         Dialog::ConfirmPurge { all: true, .. } => app.run("library.emptyRecentlyDeleted", json!({})),
         Dialog::ConfirmPurge { .. } => app.run("photo.deletePermanently", json!({})),
+        Dialog::ConfirmRemoval { mask, mode, .. } => app.run("spot.fromMask", json!({"mask": mask, "mode": mode, "confirm": true})),
         Dialog::MovePhotos { ids, folder, dont_ask, library, .. } => {
             // another library opened meanwhile (from the menu bar, an agent): these numbers are
             // other photos there
@@ -2432,6 +3793,14 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 app.ui.settings.ask_before_move = false;
             }
             Ok(json!({"moved": moved}))
+        }
+        Dialog::MoveFolder { path, into, dont_ask, .. } => {
+            let r = crate::panels::left::move_folder(app, path, into)?;
+            // only a move that happened turns the question off
+            if *dont_ask {
+                app.ui.settings.ask_before_move = false;
+            }
+            Ok(r)
         }
         // the catalog found: no file dialog; none: File ▸ Import Lightroom or Capture One Catalog… asks for it
         Dialog::LightroomCatalog { catalog, .. } => {
@@ -2469,7 +3838,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::NewPhotoDefault { name } => app.run("library.setImportDefault", json!({"name": name.trim()})),
         Dialog::Watermark { wm, preset_name } => {
             let mut params = app.session.last_export.clone().unwrap_or_default();
-            params["watermark"] = serde_json::to_value(wm).unwrap_or_default();
+            *params.field_mut("watermark") = serde_json::to_value(wm).unwrap_or_default();
             app.session.last_export = Some(params.clone());
             if !preset_name.trim().is_empty() {
                 let _ = app.run("export.savePreset", json!({"name": preset_name.trim(), "params": params}));
@@ -2504,15 +3873,13 @@ fn prompt_verb(command: &str) -> &'static str {
         | "mask.renameEffect"
         | "printui.renameTemplateFolder"
         | "slideshow.renameTemplateFolder"
-        | "app.renameLibrary"
-        | "print.template.folder.rename" => "Rename",
+        | "app.renameLibrary" => "Rename",
         "folder.create"
         | "mask.setEffectGroup"
         | "app.newLibrary"
         | "preset.createGroup"
         | "printui.createTemplateFolder"
-        | "slideshow.createTemplateFolder"
-        | "print.template.folder.create" => "Create",
+        | "slideshow.createTemplateFolder" => "Create",
         "preset.move" => "Move",
         "keyword.saveSet"
         | "printui.saveCreation"
@@ -2534,10 +3901,21 @@ pub fn prompt(app: &mut LccApp, title: &str, hint: &str, value: &str, command: &
         Some(Dialog::TextPrompt { title: title.into(), hint: hint.into(), value: value.into(), command: command.into(), params, key: key.into() });
 }
 
-/// Starts the export the Export dialog (or the Export module) is set up for: saves a preset name
-/// typed in the name field, then runs `app.export` in the background.
+/// The photos the Export dialog writes: the ones it was opened for while it is open (the selection may have changed
+/// since), else the selection as the Export module shows it.
+pub(crate) fn export_targets(app: &mut LccApp) -> Vec<lcc_catalog::PhotoId> {
+    match &app.ui.dialog {
+        Some(Dialog::Export { ids, .. }) if !ids.is_empty() => ids.iter().copied().map(lcc_catalog::PhotoId).collect(),
+        _ => crate::export_module::targets(app),
+    }
+}
+
+/// Starts the export the Export dialog (or the Export module) is set up for, of `ids` (none: the selection): saves a
+/// preset name typed in the name field, then runs `app.export` in the background.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_export(
     app: &mut LccApp,
+    ids: &[lcc_catalog::PhotoId],
     opts: &lcc_engine::export::ExportOptions,
     full_size: bool,
     resize: &lcc_engine::export::Resize,
@@ -2552,21 +3930,65 @@ pub(crate) fn start_export(
         if let Some(ctx) = app.tasks.repaint.clone() {
             match saved {
                 Ok(_) => app.toast(&ctx, crate::i18n::tr_format!("Saved export preset “{}”", preset_name.trim())),
-                Err(e) => app.toast(&ctx, e),
+                Err(e) => app.toast_error(&ctx, e),
             }
         }
     }
     let mut p = export_dialog_params(opts, full_size, resize, limit_kb);
     // (Choose folder later: `app.export` asks for it)
     if opts.destination_mode != lcc_engine::export::DestinationMode::ChooseLater {
-        p["dir"] = json!(dir);
+        *p.field_mut("dir") = json!(dir);
     }
-    p["background"] = json!(true);
+    *p.field_mut("background") = json!(true);
+    if !ids.is_empty() {
+        *p.field_mut("ids") = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(d) = crate::panels::plugins::chosen_destination() {
-        p["pluginDestination"] = d;
+        *p.field_mut("pluginDestination") = d;
     }
     app.run("app.export", p)
+}
+
+/// `app.exportDialogFolder {dir?}`: put `dir` in the open Export dialog's Folder field; without
+/// `dir`, ask for one (off the UI thread where the host can) and come back with it.
+pub(crate) fn export_dialog_folder(app: &mut LccApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let Some(d) = p.get("dir").and_then(serde_json::Value::as_str) else {
+        let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Export Folder"));
+        return match crate::pick::ask(app, "app.exportDialogFolder", p, "dir", req, |s| s.pick_folder.as_mut().map(|f| f().into_iter().collect())) {
+            crate::pick::Picked::Now(v) => match v.into_iter().next() {
+                Some(d) => export_dialog_folder(app, &json!({"dir": d})),
+                None => Ok(serde_json::Value::Null),
+            },
+            crate::pick::Picked::Later => Ok(serde_json::Value::Null),
+            crate::pick::Picked::Unavailable => Err("no folder dialog here: pass `dir`".into()),
+        };
+    };
+    let module_column = app.ui.module == crate::module::ModuleId::Export && !crate::modern::on(app);
+    match app.ui.dialog.as_mut() {
+        Some(Dialog::Export { dir, .. }) => {
+            *dir = d.to_string();
+            Ok(json!({"dir": d}))
+        }
+        // the Export module's settings column (no dialog: the module keeps its own form)
+        _ if module_column => {
+            app.ui.export_module_folder = Some(d.to_string());
+            Ok(json!({"dir": d}))
+        }
+        // the dialog was closed while the chooser was up: nothing to fill
+        _ => Ok(serde_json::Value::Null),
+    }
+}
+
+/// Dialogs (desktop only) that stay open when their confirm fails.
+pub(crate) fn keeps_open_on_error(dlg: &Dialog) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return matches!(dlg, Dialog::PublishService { .. });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dlg;
+        false
+    }
 }
 
 /// The Export dialog's choices as `app.export` params (without the folder).
@@ -2638,7 +4060,7 @@ fn export_body(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, id: egui:
     }
     cols.right(ui, |ui| {
         crate::dialog_frame::form(ui, if two_columns { EXPORT_LABEL_W } else { FORM_LABEL_W + 28.0 }, |ui| {
-            export_settings(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, !two_columns);
+            export_settings(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, !two_columns, false);
         });
     });
 }
@@ -2671,9 +4093,9 @@ pub(crate) fn load_export_preset(
 
 /// If the Export dialog is open, select and load the export preset `name` into it.
 pub(crate) fn apply_export_preset_to_open_dialog(app: &mut LccApp, ctx: &egui::Context, name: &str) {
-    let Some(Dialog::Export { mut opts, mut full_size, mut resize, preset_name, mut limit_kb, mut dir }) = app.ui.dialog.clone() else { return };
+    let Some(Dialog::Export { mut opts, mut full_size, mut resize, preset_name, mut limit_kb, mut dir, ids }) = app.ui.dialog.clone() else { return };
     load_export_preset(app, name, &mut opts, &mut full_size, &mut resize, &mut limit_kb, &mut dir);
-    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir });
+    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, ids });
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("export-preset-picked"), name.to_string()));
 }
 
@@ -2688,7 +4110,7 @@ fn preset_params(
 ) -> serde_json::Value {
     let mut params = export_dialog_params(opts, full_size, resize, limit_kb);
     if opts.destination_mode == lcc_engine::export::DestinationMode::SpecificFolder && !dir.trim().is_empty() {
-        params["dir"] = json!(dir.trim());
+        *params.field_mut("dir") = json!(dir.trim());
     }
     params
 }
@@ -2702,7 +4124,7 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
     let t = Tokens::get(ui.ctx());
     let picked_id = egui::Id::new("export-preset-picked");
     let mut picked = ui.data(|d| d.get_temp::<String>(picked_id)).unwrap_or_default();
-    let n = app.session.selection.ids.len().max(1);
+    let n = export_targets(app).len().max(1);
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_label));
     ui.add_space(2.0);
     ui.label(egui::RichText::new(crate::i18n::tr("Preset")).color(t.text_dim));
@@ -2752,7 +4174,7 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
                     picked = preset_name.trim().to_string();
                     preset_name.clear();
                 }
-                Err(e) => app.toast(ui.ctx(), e),
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
         let user = presets.iter().any(|(p, b)| !*b && p.name.eq_ignore_ascii_case(&picked));
@@ -2760,7 +4182,7 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
         if r.clicked() && user {
             match app.run("export.deletePreset", json!({"name": picked})) {
                 Ok(_) => picked.clear(),
-                Err(e) => app.toast(ui.ctx(), e),
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
         let can_rename = user && named;
@@ -2771,14 +4193,15 @@ pub(crate) fn export_presets(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<
                     picked = preset_name.trim().to_string();
                     preset_name.clear();
                 }
-                Err(e) => app.toast(ui.ctx(), e),
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
     });
     ui.horizontal(|ui| {
         if crate::widgets::text_button(ui, "exportImportPresets", crate::i18n::tr("Import…"), false).clicked()
             && let Ok(v) = app.run("file.importPresets", json!({}))
-            && let Some(first) = v["exportPresets"].as_array().and_then(|a| a.iter().find(|r| r["skipped"] != true)).and_then(|r| r["name"].as_str())
+            && let Some(first) =
+                v.field("exportPresets").as_array().and_then(|a| a.iter().find(|r| r.field("skipped") != true)).and_then(|r| r.field("name").as_str())
         {
             load_export_preset(app, first, opts, full_size, resize, limit_kb, dir);
             picked = first.to_string();
@@ -2834,7 +4257,8 @@ const EXPORT_TOPS: &str = "export-screen-tops";
 const EXPORT_JUMP: &str = "export-screen-jump";
 
 /// The Export screen's rail: its groups (name, the section keys it covers).
-const EXPORT_GROUPS: [(&str, &[&str]); 7] = [
+const EXPORT_GROUPS: [(&str, &[&str]); 8] = [
+    ("Preview", &["Preview"]),
     ("Where", &["Location", "Naming"]),
     ("Video", &["Video"]),
     ("File", &["FileSettings"]),
@@ -2850,15 +4274,15 @@ const EXPORT_GROUPS: [(&str, &[&str]); 7] = [
 /// what will be written, with Export. Back, Esc and Cancel close it. Own design.
 pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
     use lcc_engine::export::DestinationMode as D;
-    let Some(Dialog::Export { mut opts, mut full_size, mut resize, mut preset_name, mut limit_kb, mut dir }) = app.ui.dialog.clone() else { return };
+    let Some(Dialog::Export { mut opts, mut full_size, mut resize, mut preset_name, mut limit_kb, mut dir, ids }) = app.ui.dialog.clone() else {
+        return;
+    };
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let roomy = screen.width() >= crate::settings_screen::ROOMY;
-    let mut cancel = !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut cancel = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
     let mut go = false;
-    let n = app.session.selection.ids.len().max(1);
+    let n = export_targets(app).len().max(1);
     // last frame's section tops, for the rail's highlight
     let tops: Vec<(String, f32, String)> = ctx.data_mut(|d| d.remove_temp(egui::Id::new(EXPORT_TOPS))).unwrap_or_default();
     // the dialog's own id and the modal layer: popups opened in it (dropdowns) stay open
@@ -2975,12 +4399,20 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
             let h = r.available_height();
             export_presets(app, &mut r, f, h);
         }
-        // every setting, one scrolling page
-        let w = content.width().min(860.0);
-        let column = egui::Rect::from_min_size(
-            egui::pos2(content.left() + ((content.width() - w) / 2.0).max(0.0), content.top()),
-            egui::vec2(w, content.height()),
-        );
+        // every setting, one scrolling page; with room to spare, the preview of the first photo
+        // sits beside it (a card of its own); in a narrow window it is the page's last section
+        const MIN_SETTINGS: f32 = 640.0;
+        let gap = crate::export_preview::WIDTH + 24.0;
+        let beside = content.width() >= MIN_SETTINGS + gap;
+        let w = if beside { content.width() - gap } else { content.width().min(860.0) };
+        let column = if beside {
+            egui::Rect::from_min_size(content.min, egui::vec2(w, content.height()))
+        } else {
+            egui::Rect::from_min_size(
+                egui::pos2(content.left() + ((content.width() - w) / 2.0).max(0.0), content.top()),
+                egui::vec2(w, content.height()),
+            )
+        };
         let mut page = ui.new_child(egui::UiBuilder::new().max_rect(column.shrink2(egui::vec2(16.0, 0.0))));
         page.ctx().data_mut(|d| d.insert_temp(egui::Id::new(EXPORT_SCREEN), true));
         egui::ScrollArea::vertical().id_salt("export-page").auto_shrink([false, false]).show(&mut page, |ui| {
@@ -2995,28 +4427,69 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
                 limit_kb: &mut limit_kb,
                 dir: &mut dir,
             };
-            let body = |ui: &mut egui::Ui| export_settings(app, ui, f, !roomy);
+            let body = |ui: &mut egui::Ui| export_settings(app, ui, f, !roomy, false);
             if stacked {
                 crate::dialog_frame::stacked_form(ui, 120.0, body);
             } else {
                 crate::dialog_frame::form(ui, EXPORT_LABEL_W, body);
             }
+            // (a narrow window: the preview closes the page)
+            if !beside && export_section(app, ui, "Preview", "Preview", "") {
+                let cap = (column.height() * 0.45).clamp(160.0, 460.0);
+                crate::export_preview::draw(
+                    app,
+                    ui,
+                    ExportForm {
+                        opts: &mut opts,
+                        full_size: &mut full_size,
+                        resize: &mut resize,
+                        preset_name: &mut preset_name,
+                        limit_kb: &mut limit_kb,
+                        dir: &mut dir,
+                    },
+                    false,
+                    Some(cap - 44.0),
+                );
+            }
             ui.add_space(40.0);
         });
         page.ctx().data_mut(|d| d.remove::<bool>(egui::Id::new(EXPORT_SCREEN)));
+        if beside {
+            let pane = egui::Rect::from_min_max(egui::pos2(column.right() + 16.0, content.top() + 12.0), content.max);
+            let mut card = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+            crate::dialog_frame::card_frame(ctx).show(&mut card, |ui| {
+                crate::export_preview::draw(
+                    app,
+                    ui,
+                    ExportForm {
+                        opts: &mut opts,
+                        full_size: &mut full_size,
+                        resize: &mut resize,
+                        preset_name: &mut preset_name,
+                        limit_kb: &mut limit_kb,
+                        dir: &mut dir,
+                    },
+                    true,
+                    None,
+                );
+            });
+        }
     });
     ctx.memory_mut(|m| m.set_modal_layer(shown.response.layer_id));
     // the rows may have closed Export or opened another dialog (a folder picker, Watermark…)
     if !matches!(app.ui.dialog, Some(Dialog::Export { .. })) {
         return;
     }
-    let now = Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir });
+    let now = Some(Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, ids });
     app.ui.dialog = now.clone();
     if cancel {
         app.ui.dialog = None;
         return;
     }
-    if go && let Some(dlg) = now {
+    // Return in one of the settings' text fields presses Export too
+    if (go || field_returned(ctx))
+        && let Some(dlg) = now
+    {
         match confirm_dialog(app, &dlg) {
             Ok(_) => {
                 if app.ui.dialog.as_ref() == Some(&dlg) {
@@ -3035,7 +4508,9 @@ fn label_of<V: PartialEq + Copy>(options: &[(V, &str)], value: V) -> String {
 
 /// The Export dialog's settings, in Lightroom Classic's order (see [`export_body`]). `presets_here`:
 /// no preset column beside them (a narrow window), so the Preset menu and the save row are here.
-pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, presets_here: bool) {
+/// `for_publish`: a publish service's settings (the Publish Service dialog), without Export Location (the service
+/// decides where) and Post-Processing (a publish has none).
+pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, presets_here: bool, for_publish: bool) {
     use lcc_engine::export::{
         Conflict as K, DestinationMode as D, ExportFormat as F, MetadataPolicy as M, OutputSpace as C, ResizeMode as R, SharpenAmount as A,
         SharpenFor as S,
@@ -3044,7 +4519,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
     let ExportForm { opts, full_size, resize, preset_name, limit_kb, dir } = f;
     let picked_id = egui::Id::new("export-preset-picked");
     if presets_here {
-        let n = app.session.selection.ids.len().max(1);
+        let n = export_targets(app).len().max(1);
         crate::dialog_frame::group_begin(ui, None);
         crate::dialog_frame::note(
             ui,
@@ -3062,7 +4537,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                         ui.separator();
                     }
                     builtin = b;
-                    if ui.selectable_label(cur_picked.eq_ignore_ascii_case(&p.name), crate::i18n::builtin_label(&p.name, b)).clicked() {
+                    if ui.pick_label(cur_picked.eq_ignore_ascii_case(&p.name), crate::i18n::builtin_label(&p.name, b)).clicked() {
                         chosen = Some(p.name);
                     }
                 }
@@ -3094,7 +4569,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
     };
     let sub = opts.subfolder.trim();
     let summary = if sub.is_empty() { place } else { format!("{place} / {sub}") };
-    if export_section(app, ui, "Location", "Export Location", &summary) {
+    if !for_publish && export_section(app, ui, "Location", "Export Location", &summary) {
         if !cfg!(target_arch = "wasm32") || opts.destination_mode != D::SpecificFolder {
             field(ui, "Export to", |ui| {
                 let c = crate::widgets::combo_box("exportDestinationMode")
@@ -3102,7 +4577,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                     .selected_text(label_of(&PLACES, opts.destination_mode))
                     .show_ui(ui, |ui| {
                         for (m, l) in PLACES {
-                            ui.selectable_value(&mut opts.destination_mode, m, crate::i18n::tr(l));
+                            ui.pick_value(&mut opts.destination_mode, m, crate::i18n::tr(l));
                         }
                     });
                 crate::widgets::register(ui.ctx(), "combo:exportDestinationMode", c.response.rect);
@@ -3112,14 +4587,27 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             D::SpecificFolder => {
                 field(ui, "Folder", |ui| {
                     trailing_button_row(ui, |ui| {
-                        if app.services.pick_folder.is_some()
+                        if (app.services.pick_folder.is_some() || app.services.picker.is_some())
                             && crate::widgets::text_button(ui, "exportChooseFolder", crate::i18n::tr("Choose…"), false).clicked()
-                            && let Some(pick) = app.services.pick_folder.as_mut()
-                            && let Some(d) = pick()
                         {
-                            *dir = d;
+                            // off the UI thread where the host can (a modal chooser inside the frame crashed
+                            // the macOS app); the field is filled when it closes (`app.exportDialogFolder`)
+                            let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Export Folder"));
+                            let picked = crate::pick::ask(app, "app.exportDialogFolder", &json!({}), "dir", req, |s| {
+                                s.pick_folder.as_mut().map(|f| f().into_iter().collect())
+                            });
+                            if let crate::pick::Picked::Now(v) = picked
+                                && let Some(d) = v.into_iter().next()
+                            {
+                                *dir = d;
+                            }
                         }
-                        crate::widgets::named(ui.add(egui::TextEdit::singleline(dir).desired_width(ui.available_width())), crate::i18n::tr("Folder"));
+                        confirm_field(
+                            ui,
+                            crate::text_field::TextField::singleline("field:exportFolder", dir)
+                                .label(crate::i18n::tr("Folder"))
+                                .width(ui.available_width()),
+                        );
                     });
                 });
             }
@@ -3129,10 +4617,14 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             D::SameAsOriginal => {}
         }
         field(ui, "Subfolder", |ui| {
-            crate::widgets::named(
-                ui.add(egui::TextEdit::singleline(&mut opts.subfolder).hint_text(crate::i18n::tr("none")).desired_width(f32::INFINITY)),
-                crate::i18n::tr("Subfolder"),
+            confirm_field(
+                ui,
+                crate::text_field::TextField::singleline("field:exportSubfolder", &mut opts.subfolder)
+                    .hint(crate::i18n::tr("none"))
+                    .label(crate::i18n::tr("Subfolder"))
+                    .width(f32::INFINITY),
             )
+            .response
         });
         choices(
             ui,
@@ -3152,7 +4644,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         field(ui, "Template", |ui| {
             egui::ComboBox::from_id_salt("exportNamingTemplate").selected_text(crate::i18n::tr(current)).show_ui(ui, |ui| {
                 for (t, l) in EXPORT_NAMING_TEMPLATES {
-                    if ui.selectable_label(opts.naming == *t, crate::i18n::tr(l)).clicked() {
+                    if ui.pick_label(opts.naming == *t, crate::i18n::tr(l)).clicked() {
                         opts.naming = (*t).to_string();
                     }
                 }
@@ -3160,31 +4652,32 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         });
         if opts.naming.contains("{custom}") {
             field(ui, "Custom text", |ui| {
-                crate::widgets::named(
-                    ui.add(egui::TextEdit::singleline(&mut opts.custom_text).desired_width(f32::INFINITY)),
-                    crate::i18n::tr("Custom text"),
+                confirm_field(
+                    ui,
+                    crate::text_field::TextField::singleline("field:exportCustomText", &mut opts.custom_text)
+                        .label(crate::i18n::tr("Custom text"))
+                        .width(f32::INFINITY),
                 )
+                .response
             });
         }
-        let naming_id = egui::Id::new("export-naming");
+        let naming_id = crate::text_field::id("field:exportNaming");
         let tags_open = field(ui, "File name", |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let w = crate::import::tag_field_width(ui);
-            crate::widgets::named(
-                ui.add(
-                    egui::TextEdit::singleline(&mut opts.naming)
-                        .id(naming_id)
-                        .hint_text("{name}-{seq}  ·  {date}  ·  {title}  ·  {folder}")
-                        .desired_width(w),
-                ),
-                crate::i18n::tr("File name"),
+            confirm_field(
+                ui,
+                crate::text_field::TextField::singleline("field:exportNaming", &mut opts.naming)
+                    .hint("{name}-{seq}  ·  {date}  ·  {title}  ·  {folder}")
+                    .label(crate::i18n::tr("File name"))
+                    .width(w),
             );
             crate::import::tag_toggle(ui, "exportNaming")
         });
         if tags_open {
-            crate::import::tag_help(ui, "exportNaming", &mut opts.naming, naming_id);
+            crate::import::tag_help(ui, "exportNaming", &mut opts.naming, naming_id, TemplateKind::Export);
         }
-        crate::import::unknown_tags_warning(ui, &opts.naming);
+        crate::import::unknown_tags_warning(ui, &opts.naming, TemplateKind::Export);
         naming_presets_row(app, ui, "export", &mut opts.naming);
         let naming = opts.naming.clone();
         text_tag_fields(ui, "export", &naming, &mut opts.texts);
@@ -3218,7 +4711,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
     }
 
     // ---- File Settings: format (quality) / color space / bit depth
-    const FORMATS: [(F, &str); 10] = [
+    const FORMATS: [(F, &str); 11] = [
         (F::Jpeg, "JPEG"),
         (F::Png, "PNG"),
         (F::Tiff, "TIFF"),
@@ -3228,16 +4721,21 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         (F::Jxl, "JPEG XL"),
         (F::Dng, "DNG"),
         (F::RenderedDng, "DNG"),
+        (F::Exr, "OpenEXR"),
         (F::Original, "Original files"),
     ];
+    use lcc_engine::export::ExrPrimaries as P;
+    const EXR_PRIMARIES: [(P, &str); 2] = [(P::Rec2020, "Linear Rec. 2020"), (P::AcesCg, "ACEScg")];
     const SPACES: [(C, &str); 5] =
         [(C::Srgb, "sRGB"), (C::DisplayP3, "P3"), (C::AdobeRgb, "Adobe RGB"), (C::ProPhoto, "ProPhoto"), (C::Rec2020, "Rec.2020")];
     let mut summary = label_of(&FORMATS, opts.format);
-    if matches!(opts.format, F::Jpeg | F::Avif) || (opts.format == F::Jxl && !opts.jxl_lossless) {
+    if matches!(opts.format, F::Jpeg | F::Avif) || (opts.format == F::Jxl && !opts.jxl_lossless) || (opts.format == F::Webp && opts.webp_lossy()) {
         summary = format!("{summary} ({}%)", opts.quality);
     }
     if rendered {
-        if !(opts.hdr && matches!(opts.format, F::Avif | F::Png | F::Jxl)) && opts.format != F::Avif {
+        if opts.format == F::Exr {
+            summary = format!("{summary} / {}", label_of(&EXR_PRIMARIES, opts.exr_primaries));
+        } else if !(opts.hdr && matches!(opts.format, F::Avif | F::Png | F::Jxl)) && opts.format != F::Avif {
             summary = format!("{summary} / {}", label_of(&SPACES, opts.effective_space()));
         }
         let depths = lcc_engine::export::ExportOptions::bit_depths(opts.format);
@@ -3265,6 +4763,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                 (F::Webp, "WebP"),
                 (F::Avif, "AVIF"),
                 (F::Jxl, "JPEG XL"),
+                (F::Exr, "OpenEXR"),
                 (F::Dng, "DNG"),
                 (F::Original, "Original files"),
             ],
@@ -3290,8 +4789,16 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         }
         let rendered = opts.format.is_rendered();
         let depths = lcc_engine::export::ExportOptions::bit_depths(opts.format);
-        if rendered && depths.len() > 1 {
-            let mut bd = opts.bit_depth.filter(|b| depths.iter().any(|d| d.0 == *b)).unwrap_or(depths[0].0);
+        // HDR AVIF and JPEG XL fix their own depth (10- or 16-bit PQ/HLG, or an 8-bit base with a gain map)
+        if opts.hdr && matches!(opts.format, F::Avif | F::Jxl) {
+            opts.bit_depth = None;
+        }
+        if rendered
+            && depths.len() > 1
+            && !(opts.hdr && matches!(opts.format, F::Avif | F::Jxl))
+            && let Some(first) = depths.first()
+        {
+            let mut bd = opts.bit_depth.filter(|b| depths.iter().any(|d| d.0 == *b)).unwrap_or(first.0);
             choices(ui, "Bit depth", "exportBitDepth", depths, &mut bd);
             opts.bit_depth = Some(bd);
         }
@@ -3324,20 +4831,31 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                 &mut opts.dng_compression,
             );
         }
-        if matches!(opts.format, F::Jpeg | F::Tiff | F::Avif | F::Png | F::Jxl) {
+        if matches!(opts.format, F::Jpeg | F::Tiff | F::Avif | F::Png | F::Jxl | F::Exr) {
             let tip = crate::i18n::tr(
                 "Photos edited in HDR: JPEG with an HDR gain map (looks right everywhere, brighter highlights on HDR displays), AVIF as 10-bit, PNG and JPEG XL as 16-bit Rec. 2020 PQ; TIFF needs 32-bit float",
             );
-            crate::dialog_frame::checkbox(ui, &mut opts.hdr, crate::i18n::tr("HDR output")).on_hover_text(tip);
+            let hdr_box = crate::dialog_frame::checkbox(ui, &mut opts.hdr, crate::i18n::tr("HDR output")).on_hover_text(tip);
+            crate::widgets::register(ui.ctx(), "check:exportHdr", hdr_box.rect);
             if opts.hdr && !opts.hdr_output() {
                 crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("HDR TIFF needs 32-bit float.")).color(t.text_dim));
             }
-            if opts.hdr && opts.format == F::Avif {
+            // AVIF and JPEG XL can store one HDR image, or an SDR image with a gain map
+            if opts.hdr && opts.hdr_output() && matches!(opts.format, F::Avif | F::Jxl) {
+                use lcc_engine::export::HdrMode as M;
+                choices(ui, "HDR mode", "exportHdrMode", &[(M::GainMap, "Gain map"), (M::SingleLayer, "HDR image")], &mut opts.hdr_mode);
+            }
+            if opts.hdr && opts.format == F::Avif && !opts.gain_map() {
                 use lcc_engine::export::HdrCurve as H;
                 choices(ui, "HDR curve", "exportHdrCurve", &[(H::Pq, "PQ"), (H::Hlg, "HLG")], &mut opts.hdr_transfer);
             }
         }
         if !rendered {
+        } else if opts.hdr && opts.gain_map() && opts.format == F::Avif {
+            crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Color space: sRGB with an HDR gain map (AVIF)")).color(t.text_dim))
+                .on_hover_text(crate::i18n::tr(
+                    "Gain map: looks right everywhere, and shows HDR on viewers that read gain maps. Other viewers show the SDR image.",
+                ));
         } else if opts.format == F::Avif && opts.hdr {
             let label = if opts.hdr_transfer == lcc_engine::export::HdrCurve::Hlg {
                 crate::i18n::tr("Color space: Rec. 2020 HLG (HDR AVIF)")
@@ -3348,10 +4866,14 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         } else if opts.format == F::Png && opts.hdr {
             crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Color space: Rec. 2020 PQ, 16-bit (HDR PNG)")).color(t.text_dim))
                 .on_hover_text(crate::i18n::tr("Viewers that don't read the PNG cICP chunk show PQ values as sRGB: flat and washed out. For a picture that looks right everywhere, use JPEG (gain map)."));
-        } else if opts.format == F::Jxl && opts.hdr {
+        } else if opts.format == F::Jxl && opts.hdr && !opts.gain_map() {
             crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Color space: Rec. 2020 PQ (HDR JPEG XL)")).color(t.text_dim));
         } else if opts.format == F::Avif {
             crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Color space: sRGB (AVIF)")).color(t.text_dim));
+        } else if opts.format == F::Exr {
+            choices(ui, "Primaries", "exportExrPrimaries", &EXR_PRIMARIES, &mut opts.exr_primaries);
+            let note = "Scene-linear, lossless ZIP; the primaries are written into the file. Values above white are kept for photos edited in HDR.";
+            crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
         } else {
             use lcc_engine::export::OutputSpace as C;
             choices(
@@ -3365,12 +4887,40 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                 let note = "Lossy JPEG XL writes Adobe RGB and ProPhoto as Rec. 2020; choose Lossless to keep them.";
                 crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
             }
+            if opts.hdr && opts.gain_map() {
+                crate::dialog_frame::note(
+                    ui,
+                    egui::RichText::new(crate::i18n::tr(
+                        "HDR gain map: looks right everywhere; few viewers read JPEG XL gain maps yet, so most show the SDR image.",
+                    ))
+                    .color(t.text_dim),
+                );
+            }
         }
         if opts.format == F::Jxl {
             let tip = "Mathematically lossless: every pixel is kept exactly (larger files)";
             crate::dialog_frame::checkbox(ui, &mut opts.jxl_lossless, crate::i18n::tr("Lossless")).on_hover_text(crate::i18n::tr(tip));
         }
-        if matches!(opts.format, F::Jpeg | F::Avif) || (opts.format == F::Jxl && !opts.jxl_lossless) {
+        if opts.format == F::Webp {
+            // lossy WebP needs libwebp, which the web and Android builds don't carry (#1482)
+            let tip = if lcc_engine::export::WEBP_LOSSY {
+                "Every pixel kept exactly (larger files); off: smaller files at the Quality below"
+            } else {
+                "This version writes lossless WebP only: lossy WebP is in the desktop app"
+            };
+            let mut on = opts.webp_lossless || !lcc_engine::export::WEBP_LOSSY;
+            ui.add_enabled_ui(lcc_engine::export::WEBP_LOSSY, |ui| {
+                if crate::dialog_frame::checkbox(ui, &mut on, crate::i18n::tr("Lossless"))
+                    .on_hover_text(crate::i18n::tr(tip))
+                    .on_disabled_hover_text(crate::i18n::tr(tip))
+                    .changed()
+                {
+                    opts.webp_lossless = on;
+                }
+            });
+        }
+        if matches!(opts.format, F::Jpeg | F::Avif) || (opts.format == F::Jxl && !opts.jxl_lossless) || (opts.format == F::Webp && opts.webp_lossy())
+        {
             let mut q = opts.quality as f64;
             if num(ui, &QUALITY, &mut q) {
                 opts.quality = q as u8;
@@ -3408,7 +4958,8 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         }
     }
 
-    // ---- Image Sizing, Output Sharpening, Metadata, Watermarking: rendered formats only
+    // ---- Image Sizing, Output Sharpening, Watermarking: rendered formats only; Metadata: every
+    // format (an Original's sidecar and a DNG's XMP follow it too)
     let rendered = opts.format.is_rendered();
     if rendered {
         let size = if *full_size {
@@ -3454,7 +5005,9 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                 );
             }
         }
+    }
 
+    {
         const METADATA: [(M, &str); 5] = [
             (M::All, "All"),
             (M::AllExceptCamera, "No camera"),
@@ -3463,16 +5016,24 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             (M::None, "None"),
         ];
         let mut summary = label_of(&METADATA, opts.metadata);
-        if opts.remove_location && !matches!(opts.metadata, M::None | M::Copyright | M::CopyrightContact) {
+        let all = !matches!(opts.metadata, M::None | M::Copyright | M::CopyrightContact);
+        if all && opts.remove_location {
             summary = format!("{summary}, {}", crate::i18n::tr("Remove location info"));
+        }
+        if all && opts.remove_person_info {
+            summary = format!("{summary}, {}", crate::i18n::tr("Remove person info"));
         }
         if export_section(app, ui, "Metadata", "Metadata", &summary) {
             choices(ui, "Metadata", "exportMetadata", &METADATA, &mut opts.metadata);
-            if !matches!(opts.metadata, M::None | M::Copyright | M::CopyrightContact) {
+            if all {
+                // (keywords are written under these two choices only)
                 crate::dialog_frame::checkbox(ui, &mut opts.remove_location, crate::i18n::tr("Remove location info"));
+                crate::dialog_frame::checkbox(ui, &mut opts.remove_person_info, crate::i18n::tr("Remove person info"));
             }
         }
+    }
 
+    if rendered {
         let summary = match &opts.watermark {
             None => crate::i18n::tr("No watermark").to_string(),
             Some(wm) if !wm.image.is_empty() => crate::i18n::tr("Graphic").to_string(),
@@ -3480,7 +5041,9 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
         };
         if export_section(app, ui, "Watermark", "Watermarking", &summary) {
             let mut wm_on = opts.watermark.is_some();
-            if crate::dialog_frame::checkbox(ui, &mut wm_on, crate::i18n::tr("Watermark")).changed() {
+            let wm_box = crate::dialog_frame::checkbox(ui, &mut wm_on, crate::i18n::tr("Watermark"));
+            crate::widgets::register(ui.ctx(), "check:exportWatermark", wm_box.rect);
+            if wm_box.changed() {
                 opts.watermark = wm_on.then(|| lcc_engine::export::Watermark { text: "© ".into(), ..Default::default() });
             }
             let wm_shown = opts.watermark.clone();
@@ -3507,9 +5070,12 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                             {
                                 wm.image = f;
                             }
-                            crate::widgets::named(
-                                ui.add(egui::TextEdit::singleline(&mut wm.image).hint_text("logo.png").desired_width(ui.available_width())),
-                                crate::i18n::tr("Image"),
+                            confirm_field(
+                                ui,
+                                crate::text_field::TextField::singleline("field:exportWatermarkImage", &mut wm.image)
+                                    .hint("logo.png")
+                                    .label(crate::i18n::tr("Image"))
+                                    .width(ui.available_width()),
                             );
                         });
                     });
@@ -3584,7 +5150,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             (false, true) => crate::i18n::tr("Then send to").to_string(),
             (false, false) => crate::i18n::tr("Do nothing").to_string(),
         };
-        if export_section(app, ui, "PostProcessing", "Post-Processing", &summary) {
+        if !for_publish && export_section(app, ui, "PostProcessing", "Post-Processing", &summary) {
             // G19: a plug-in export destination the written files are handed to
             #[cfg(not(target_arch = "wasm32"))]
             crate::panels::plugins::export_destination_ui(ui);
@@ -3595,12 +5161,14 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                 crate::widgets::register(ui.ctx(), "exportAddToPhotos", r.rect);
                 if opts.add_to_photos {
                     field(ui, "Collection", |ui| {
-                        crate::widgets::named(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut opts.photos_album).hint_text(crate::i18n::tr("none")).desired_width(f32::INFINITY),
-                            ),
-                            crate::i18n::tr("Collection"),
+                        confirm_field(
+                            ui,
+                            crate::text_field::TextField::singleline("field:exportPhotosAlbum", &mut opts.photos_album)
+                                .hint(crate::i18n::tr("none"))
+                                .label(crate::i18n::tr("Collection"))
+                                .width(f32::INFINITY),
                         )
+                        .response
                     });
                     crate::dialog_frame::note(
                         ui,
@@ -3630,7 +5198,7 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                             app.toast(ui.ctx(), crate::i18n::tr_format!("Saved export preset “{}”", preset_name.trim()));
                             preset_name.clear();
                         }
-                        Err(e) => app.toast(ui.ctx(), e),
+                        Err(e) => app.toast_error(ui.ctx(), e),
                     }
                 }
                 crate::widgets::named(
@@ -3652,6 +5220,124 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
 /// `<tag>:<setting>`, `<tag>:open:<group>`, `<tag>:all`, `<tag>:none`. → `Some(true/false)` when
 /// Check All / Check None was pressed.
 fn group_checklist(ui: &mut egui::Ui, tag: &str, ids: &mut Vec<String>, offered: Option<&SettingsPick>) -> Option<bool> {
+    group_checklist_with(ui, tag, ids, offered, None)
+}
+
+/// The masks of the active photo under Masking in Copy Settings (issue #1268): a box per mask, its
+/// name and what it is made of. `off` holds the masks left unticked while Masking is ticked.
+struct MaskRows<'a> {
+    rows: &'a [(u32, String)],
+    off: &'a mut Vec<u32>,
+}
+
+/// Each mask of the active photo with its row text: its name and what it is made of ("Mask 2:
+/// Radial Gradient, Brush"); an automatic name that already says it is shown alone.
+pub(crate) fn copy_mask_rows(session: &lcc_engine::Session) -> Vec<(u32, String)> {
+    let Some(d) = session.active().and_then(|id| session.develop_of(id)) else { return Vec::new() };
+    d.masks
+        .iter()
+        .map(|m| {
+            let comp = lcc_develop::recipe::composition(m);
+            let name = m.name.trim();
+            let text = if name.is_empty() {
+                lcc_develop::recipe::content_name(m)
+            } else if comp.is_empty() || lcc_develop::recipe::numbered_name(name, &lcc_develop::recipe::content_name(m)) || name == comp {
+                name.to_string()
+            } else {
+                format!("{name}: {comp}")
+            };
+            (m.id, text)
+        })
+        .collect()
+}
+
+/// Copy Settings' parameters: the ticked settings, and the masks ticked when some are left out.
+fn copy_params(session: &lcc_engine::Session, ids: &[String], masks_off: &[u32]) -> serde_json::Value {
+    let mut p = pick_params(ids);
+    let masks_ticked = SettingsPick::from_ids(ids).has(SettingsGroup::Masks.id());
+    if masks_ticked && !masks_off.is_empty() {
+        let on: Vec<u32> = copy_mask_rows(session).iter().map(|(id, _)| *id).filter(|id| !masks_off.contains(id)).collect();
+        if let Some(o) = p.as_object_mut() {
+            o.insert("masks".into(), json!(on));
+        }
+    }
+    p
+}
+
+/// The Masking group with a box per mask under it (opened with the arrow, as a group's single
+/// settings). Widget ids: `<tag>:masks`, `<tag>:open:masks`, `<tag>:mask:<id>`.
+fn mask_group(ui: &mut egui::Ui, tag: &str, ids: &mut Vec<String>, m: &mut MaskRows<'_>, t: &Tokens) {
+    let gid = SettingsGroup::Masks.id();
+    let rows = m.rows;
+    // (a mask deleted since is forgotten; none ticked is Masking unticked)
+    m.off.retain(|x| rows.iter().any(|(id, _)| id == x));
+    if m.off.len() >= rows.len() {
+        ids.retain(|x| x != gid);
+        m.off.clear();
+    }
+    let copied = ids.iter().any(|x| x == gid);
+    let open_id = egui::Id::new(("settings-tree-open", tag, gid));
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let (rect, arrow) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+        let colour = if arrow.hovered() { t.text } else { t.text_dim };
+        let icon = if open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ChevronRight };
+        crate::icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)), icon, colour);
+        let arrow = arrow.on_hover_text(crate::i18n::tr(if open { "Hide the single settings" } else { "Show the single settings" }));
+        crate::access::button(&arrow, if open { "Hide the single settings" } else { "Show the single settings" });
+        crate::widgets::register(ui.ctx(), format!("{tag}:open:{gid}"), arrow.rect);
+        if arrow.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(open_id, open));
+        }
+        let mut on = copied && m.off.is_empty();
+        let partial = copied && !m.off.is_empty();
+        let r = ui.add(egui::Checkbox::new(&mut on, crate::i18n::tr(SettingsGroup::Masks.label())).indeterminate(partial));
+        crate::widgets::register(ui.ctx(), format!("{tag}:{gid}"), r.rect);
+        if r.changed() {
+            // a partly ticked group ticks all of it, as the other groups do
+            let on = partial || on;
+            m.off.clear();
+            ids.retain(|x| x != gid);
+            if on {
+                ids.push(gid.to_string());
+            }
+        }
+    });
+    if !open {
+        return;
+    }
+    for (mid, text) in rows {
+        ui.horizontal(|ui| {
+            ui.add_space(38.0);
+            let mut on = copied && !m.off.contains(mid);
+            let r = ui.checkbox(&mut on, text.as_str());
+            crate::widgets::register(ui.ctx(), format!("{tag}:mask:{mid}"), r.rect);
+            if !r.changed() {
+                return;
+            }
+            if on && !ids.iter().any(|x| x == gid) {
+                // the first mask ticked: Masking with just this one
+                ids.push(gid.to_string());
+                *m.off = rows.iter().map(|(id, _)| *id).filter(|id| id != mid).collect();
+            } else if on {
+                m.off.retain(|x| x != mid);
+            } else if !m.off.contains(mid) {
+                m.off.push(*mid);
+            }
+        });
+    }
+}
+
+/// [`group_checklist`] with the masks of the photo under Masking (Copy Settings).
+fn group_checklist_with(
+    ui: &mut egui::Ui,
+    tag: &str,
+    ids: &mut Vec<String>,
+    offered: Option<&SettingsPick>,
+    mut masks: Option<MaskRows<'_>>,
+) -> Option<bool> {
     // (ids from an older ui.json may name whole groups: one tick per setting from here on)
     let normal = SettingsPick::from_ids(ids).to_ids();
     if normal != *ids {
@@ -3675,6 +5361,14 @@ fn group_checklist(ui: &mut egui::Ui, tag: &str, ids: &mut Vec<String>, offered:
         let half = SettingsGroup::ALL.len().div_ceil(2);
         for (i, g) in SettingsGroup::ALL.into_iter().enumerate() {
             let Some(ui) = cols.get_mut(usize::from(i >= half)) else { continue };
+            if g == SettingsGroup::Masks
+                && can(g.id())
+                && let Some(m) = masks.as_mut()
+                && !m.rows.is_empty()
+            {
+                mask_group(ui, tag, ids, m, &t);
+                continue;
+            }
             let mine: Vec<&str> = leaves(g).into_iter().filter(|id| can(id)).collect();
             let ticked = mine.iter().filter(|id| ids.iter().any(|x| x == *id)).count();
             let open_id = egui::Id::new(("settings-tree-open", tag, g.id()));
@@ -3728,12 +5422,18 @@ fn group_checklist(ui: &mut egui::Ui, tag: &str, ids: &mut Vec<String>, offered:
         crate::widgets::register(ui.ctx(), format!("{tag}:all"), all.rect);
         if all.clicked() {
             *ids = SettingsGroup::ALL.into_iter().flat_map(leaves).filter(|id| can(id)).map(str::to_string).collect();
+            if let Some(m) = masks.as_mut() {
+                m.off.clear();
+            }
             return Some(true);
         }
         let none = ui.small_button(crate::i18n::tr("Check None"));
         crate::widgets::register(ui.ctx(), format!("{tag}:none"), none.rect);
         if none.clicked() {
             ids.clear();
+            if let Some(m) = masks.as_mut() {
+                m.off.clear();
+            }
             return Some(false);
         }
         ui.label(egui::RichText::new(crate::i18n::tr("Open a group with its arrow to pick single settings.")).small().color(t.text_dim));
@@ -3765,7 +5465,18 @@ const SIZE_W: ControlSpec = spec("export.sizeW", "Width (px)", 16.0, 20_000.0, 2
 const SIZE_H: ControlSpec = spec("export.sizeH", "Height (px)", 16.0, 20_000.0, 2048.0, 1.0);
 const SIZE_MP: ControlSpec = ControlSpec { decimals: 1, ..spec("export.sizeMp", "Megapixels", 0.1, 100.0, 12.0, 0.1) };
 const SIZE_PCT: ControlSpec = spec("export.sizePercent", "Percent", 1.0, 400.0, 50.0, 1.0);
-const START_NUMBER: ControlSpec = spec("export.startNumber", "Start number", 1.0, 9999.0, 1.0, 1.0);
+// the accepted ranges are the engine's (`lcc_engine::export::*_RANGE`, FX-238): the start number takes all of them (typed;
+// 0 names from 1 as 1 does), the sliders of the other options span the part of theirs a drag can use (a test keeps
+// them inside, so the dialog never writes what `app.export` refuses); a value typed in ppi, file-size limit or pixels
+// may go past its slider up to the accepted range (`widgets::typed_range`, #1817)
+const START_NUMBER: ControlSpec = spec(
+    "export.startNumber",
+    "Start number",
+    lcc_engine::export::START_NUMBER_RANGE.0 as f64,
+    lcc_engine::export::START_NUMBER_RANGE.1 as f64,
+    1.0,
+    1.0,
+);
 const PPI: ControlSpec = spec("export.ppi", "Resolution (ppi)", 1.0, 1200.0, 240.0, 1.0);
 
 /// Image Sizing: full size, or a resize mode and its value(s), don't enlarge, ppi.
@@ -3789,7 +5500,7 @@ fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lcc_engine::export::R
             let before = r.mode;
             let c = crate::widgets::combo_box("exportResizeMode").width(150.0).selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (m, l) in MODES {
-                    ui.selectable_value(&mut r.mode, m, crate::i18n::tr(l));
+                    ui.pick_value(&mut r.mode, m, crate::i18n::tr(l));
                 }
             });
             crate::widgets::register(ui.ctx(), "combo:exportResizeMode", c.response.rect);
@@ -3904,59 +5615,6 @@ fn book_prefs_body(ui: &mut egui::Ui, prefs: &mut crate::book::BookPrefs) {
         let r = crate::dialog_frame::checkbox(ui, value, crate::i18n::tr(label));
         crate::widgets::register(ui.ctx(), format!("check:{id}"), r.rect);
     }
-}
-
-fn slideshow_export_body(app: &mut LccApp, ui: &mut egui::Ui, settings: &mut lcc_engine::slideshow_export::ExportSettings) {
-    use lcc_engine::slideshow_export::{ExportSettings, Format};
-    let t = Tokens::get(ui.ctx());
-    let photos = app.session.visible_cloned().len();
-    let slide = app.session.slideshow.slide_duration;
-    let (intro, ending) = app.session.slide_titles.durations(slide);
-    let titles = usize::from(intro.is_some()) + usize::from(ending.is_some());
-    let seconds = photos as f64 * slide + intro.unwrap_or(0.0) + ending.unwrap_or(0.0);
-    let summary = crate::i18n::tr_format!(
-        "{n} photos in view · {slides} slides · {time}",
-        n = photos,
-        slides = photos + titles,
-        time = format!("{}:{:02}", (seconds / 60.0).floor() as u64, (seconds % 60.0).round() as u64)
-    );
-    crate::dialog_frame::note(ui, egui::RichText::new(summary).color(t.text_dim));
-    let before = settings.format;
-    choices(ui, "Format", "slideshowExportFormat", &[(Format::Pdf, "PDF"), (Format::Jpeg, "JPEG"), (Format::Video, "Video")], &mut settings.format);
-    if settings.format != before {
-        *settings = ExportSettings { full_screen: settings.full_screen, ..ExportSettings::for_format(settings.format) };
-    }
-    match settings.format {
-        Format::Video => {
-            choices(ui, "Size", "slideshowExportSize", &[(720, "720p"), (1080, "1080p")], &mut settings.size);
-            choices(ui, "Frame rate", "slideshowExportFps", &[(24, "24 fps"), (30, "30 fps")], &mut settings.fps);
-            let mut webm = settings.container == "webm";
-            choices(ui, "Container", "slideshowExportContainer", &[(false, "MP4"), (true, "WebM")], &mut webm);
-            settings.container = if webm { "webm".into() } else { "mp4".into() };
-        }
-        _ => {
-            choices(ui, "Size", "slideshowExportSize", &[(1024, "1024 px"), (1920, "1920 px"), (3840, "3840 px")], &mut settings.size);
-        }
-    }
-    field(ui, "Quality", |ui| {
-        let r = ui.add(egui::Slider::new(&mut settings.quality, 1..=100));
-        crate::widgets::register(ui.ctx(), "slider:slideshowExportQuality", r.rect);
-    });
-    let note = match settings.format {
-        Format::Pdf => {
-            let r = crate::dialog_frame::checkbox(ui, &mut settings.full_screen, crate::i18n::tr("Automatically show full screen"));
-            crate::widgets::register(ui.ctx(), "check:slideshowExportFullScreen", r.rect);
-            "One page per slide (the long side in pixels = points), with the slide duration and fade for the viewer's presentation mode."
-        }
-        Format::Jpeg => "Numbered JPEG files (name-001.jpg…) in a new folder named in the next step.",
-        Format::Video => "AV1 video, each slide held for its duration with its fades. No sound: music is not exported yet.",
-    };
-    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
-    crate::dialog_frame::note(
-        ui,
-        egui::RichText::new(crate::i18n::tr("Slides use the slideshow's layout, overlays and intro and ending screens, in view order."))
-            .color(t.text_dim),
-    );
 }
 
 fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -4116,7 +5774,7 @@ fn naming_presets_row(app: &mut LccApp, ui: &mut egui::Ui, tag: &str, template: 
     if let Some(name) = delete
         && let Err(e) = app.run("naming.deletePreset", json!({"name": name}))
     {
-        app.toast(ui.ctx(), e);
+        app.toast_error(ui.ctx(), e);
     }
     if let Some(name) = save_as.as_mut() {
         let mut save = false;
@@ -4136,7 +5794,7 @@ fn naming_presets_row(app: &mut LccApp, ui: &mut egui::Ui, tag: &str, template: 
         if save {
             match app.run("naming.savePreset", json!({"name": name.trim(), "template": template.trim()})) {
                 Ok(_) => save_as = None,
-                Err(e) => app.toast(ui.ctx(), e),
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
     }
@@ -4172,6 +5830,25 @@ fn dialog_field(ui: &mut egui::Ui, widget: &str, text: &mut String, hint: &str) 
         r.response.request_focus();
     }
     r.ending == Some(crate::text_field::Ending::Return)
+}
+
+/// Draws a one-line field of a dialog that has other fields too, and notes a Return in it for
+/// the dialog to confirm on (`field_returned`). The field keeps the focus, so a dialog that
+/// refuses (rules that don't check, a time that isn't a date) leaves the typing where it was.
+pub(crate) fn confirm_field(ui: &mut egui::Ui, field: crate::text_field::TextField<'_>) -> crate::text_field::TextFieldResponse {
+    let r = field.show(ui);
+    if r.ending == Some(crate::text_field::Ending::Return) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("dialog-field-returned"), pass));
+        r.response.request_focus();
+    }
+    r
+}
+
+/// A `confirm_field` took Return on this pass.
+pub(crate) fn field_returned(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(egui::Id::new("dialog-field-returned"))) == Some(pass)
 }
 
 /// The dialog part `key` is drawn this frame but wasn't the frame before: the dialog has just
@@ -4221,7 +5898,9 @@ pub enum ConfirmStyle {
 pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
     match dlg {
         Dialog::ConfirmDelete { .. }
+        | Dialog::ConfirmDeleteSources { .. }
         | Dialog::ConfirmPurge { .. }
+        | Dialog::ConfirmRemoval { .. }
         | Dialog::DeleteKeyword { .. }
         | Dialog::DeleteEffects { .. }
         | Dialog::RemoveFolder { .. }
@@ -4229,6 +5908,7 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
         | Dialog::StopWaiting { .. }
         | Dialog::VignettingCreateAnyway { .. }
         | Dialog::VignettingReplace { .. } => ConfirmStyle::Plain,
+        Dialog::FaceMaintenance { mode, .. } if mode == "reset" => ConfirmStyle::Plain,
         _ if only_shows(dlg) => ConfirmStyle::Plain,
         _ => ConfirmStyle::Primary,
     }
@@ -4263,6 +5943,10 @@ mod gap_tests {
 
     #[test]
     fn gap_text_reads_back_what_it_shows() {
+        if lcc_engine::fonts::BUILD_LANGUAGE.is_some() {
+            lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
+            return;
+        }
         for v in [0.0, 1.0, 12.0, 59.0, 60.0, 90.0, 600.0, 3599.0, 3600.0, 3601.0, 3661.0, 3900.0, 7325.0, 86340.0, 86399.0] {
             assert_eq!(parse_gap(&fmt_gap(v)), Some(v), "{}", fmt_gap(v));
         }
@@ -4279,6 +5963,28 @@ mod gap_tests {
         let back = parse_gap(&shown);
         crate::i18n::set_language(crate::i18n::Locale::En);
         assert_eq!((shown.as_str(), back), ("1 Tag", Some(86400.0)));
+    }
+
+    /// Each reason the engine gives for a missing eyes-open has its own text, a count where it has one, and an answer that
+    /// measured the eyes (or had no face to measure) has none.
+    #[test]
+    fn the_cull_toast_names_why_the_eyes_were_not_scored() {
+        use super::cull_eyes_gap_text;
+        use serde_json::json;
+        let gap = |reason: &str, photos: u64| json!({"photos": [], "eyesUnavailable": {"reason": reason, "message": "m", "photos": photos}});
+        assert_eq!(cull_eyes_gap_text(&json!({"photos": [], "eyesUnavailable": null})), None);
+        assert_eq!(cull_eyes_gap_text(&json!({"photos": []})), None);
+        let (missing, unusable, failed) = (
+            cull_eyes_gap_text(&gap("modelNotInstalled", 5)),
+            cull_eyes_gap_text(&gap("modelUnusable", 5)),
+            cull_eyes_gap_text(&gap("detectFailed", 7)),
+        );
+        let (missing, unusable, failed) = (missing.unwrap(), unusable.unwrap(), failed.unwrap());
+        assert!(missing.contains("not downloaded"), "{missing}");
+        assert!(failed.contains('7'), "the number of photos it failed on: {failed}");
+        assert!(missing != unusable && unusable != failed && missing != failed, "a text each");
+        // a reason from a newer engine still gets a message
+        assert!(cull_eyes_gap_text(&gap("somethingNew", 1)).is_some());
     }
 
     #[test]
@@ -4387,6 +6093,262 @@ mod cull_dialog_tests {
         h.step();
         h.step();
         assert_eq!(burst(&h), (1800.0, 1.0));
+        // stop the background scan started by confirm so nothing lingers after the test
+        let _ = h.app.run("photo.analyze", json!({"cancel": true}));
+        for _ in 0..400 {
+            h.step();
+            if h.app.session.cull_analyze.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+#[cfg(test)]
+mod quality_scanner_dialog_tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::headless::Headless;
+    use crate::state::Dialog;
+    use crate::{LccApp, Services};
+
+    const T: Duration = Duration::from_secs(20);
+
+    /// What the dialog shows: scope, cutoffs, the flags switch and the four weights.
+    fn quality_settings(h: &Headless) -> (String, f32, f32, bool, [f32; 4]) {
+        match &h.app.ui.dialog {
+            Some(Dialog::QualityScanner { scope, accepted, rejected, apply_flags, weights, .. }) => {
+                (scope.clone(), *accepted, *rejected, *apply_flags, *weights)
+            }
+            d => panic!("{d:?}"),
+        }
+    }
+
+    /// Click the value field right of a slider registered as `id`, type `text`, Enter.
+    fn type_value(h: &mut Headless, id: &str, text: &str) {
+        let r = h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} not on screen"));
+        let spacing = h.view.ctx.global_style().spacing.clone();
+        let x = r.left() + spacing.slider_width + spacing.item_spacing.x + 6.0;
+        assert_eq!(h.request("ui.click", json!({"x": x, "y": r.center().y}), T)["ok"], true);
+        h.step();
+        for key in ["a", "Backspace"] {
+            assert_eq!(h.request("ui.key", json!({"key": key, "cmd": key == "a"}), T)["ok"], true);
+        }
+        assert_eq!(h.request("ui.text", json!({"text": text}), T)["ok"], true);
+        assert_eq!(h.request("ui.key", json!({"key": "Enter"}), T)["ok"], true);
+        h.step();
+        h.step();
+    }
+
+    /// The Image Quality Scanner's dialog (issues #1313 and #1362): it opens as it was left, the
+    /// cutoffs can't cross, the star thresholds appear with their switch and can't cross either, and
+    /// Scan hands what it shows to `photo.qualityScan` (which runs it in the background).
+    #[test]
+    fn the_quality_scanner_dialog_opens_as_left_and_scans() {
+        // (a tall window: all of a dialog this long is on screen, so a control can be clicked)
+        let app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+        let mut h = Headless::new(app, [1400.0, 1800.0], 1.0);
+        h.step();
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        for _ in 0..4 {
+            h.step();
+        }
+        let (scope, accepted, rejected, apply_flags, weights) = quality_settings(&h);
+        assert_eq!((scope.as_str(), accepted, rejected, apply_flags, weights), ("selection", 70.0, 25.0, false, [1.0; 4]));
+        // the tree of controls is drawn: the cutoffs, the rescan and flag boxes, a weight a factor,
+        // and the auto-assign controls (the star breaks once their switch is on)
+        for id in [
+            "field:qualityAccepted",
+            "field:qualityRejected",
+            "check:qualityRescan",
+            "check:qualityApplyFlags",
+            "field:qualityWeight:0",
+            "check:qualityFaceAware",
+            "check:qualityAutoRate",
+            "check:qualityOverwrite",
+        ] {
+            assert!(h.app.widgets.iter().any(|(w, _)| w == id), "{id} is not drawn");
+        }
+        // face-aware sharpness is on by default (issue #1857)
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: true, .. })), "face-aware sharpness starts on");
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == "field:qualityStarBreak:0"), "the star breaks show once their switch is on");
+        // the ratings switch: the five thresholds appear under it
+        let r = h.request("ui.clickWidget", json!({"id": "check:qualityAutoRate"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        for i in 0..5 {
+            let id = format!("field:qualityStarBreak:{i}");
+            assert!(h.app.widgets.iter().any(|(w, _)| w.as_str() == id), "{id} is not drawn");
+        }
+        // a threshold typed above the one before it stops at it
+        type_value(&mut h, "field:qualityStarBreak:4", "10");
+        let star_breaks = match &h.app.ui.dialog {
+            Some(Dialog::QualityScanner { star_breaks, .. }) => *star_breaks,
+            d => panic!("{d:?}"),
+        };
+        assert_eq!(star_breaks, [20.0, 40.0, 55.0, 70.0, 70.0], "the last threshold stops at the fourth");
+        // a rejected cutoff typed above the accepted one stops at it
+        type_value(&mut h, "field:qualityAccepted", "40");
+        type_value(&mut h, "field:qualityRejected", "60");
+        let (_, accepted, rejected, ..) = quality_settings(&h);
+        assert_eq!((accepted, rejected), (40.0, 40.0));
+        // Scan: the settings are kept for the next opening, the dialog closes, and the scan starts
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
+        let kept = h.app.ui.quality_scan_settings.clone().expect("the settings are kept");
+        assert_eq!((kept.accepted, kept.rejected), (40.0, 40.0));
+        assert!(kept.auto_rate, "the switch the test turned on is kept");
+        assert_eq!(kept.star_breaks, [20.0, 40.0, 55.0, 70.0, 70.0]);
+        // (the rest still starts off: no overwrite, no ratings)
+        assert!(!kept.overwrite_metadata);
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        h.step();
+        h.step();
+        let (_, accepted, ..) = quality_settings(&h);
+        assert_eq!(accepted, 40.0, "the next opening starts from what was confirmed");
+        // the frames pump the scan the dialog started: it finishes (the demo photos are small) or
+        // is stopped here, so nothing is left running when the test ends
+        for _ in 0..400 {
+            h.step();
+            if h.app.session.quality_scan.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let _ = h.app.run("photo.qualityScan", json!({"cancel": true}));
+        for _ in 0..10 {
+            h.step();
+        }
+    }
+
+    /// The face-aware sharpness toggle (issue #1857) starts on, can be switched off, and what is
+    /// confirmed is kept for the next opening (and handed to `photo.qualityScan` as `faceAware`).
+    #[test]
+    fn the_face_aware_toggle_is_kept_and_reopens() {
+        let app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+        let mut h = Headless::new(app, [1400.0, 1800.0], 1.0);
+        h.step();
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: true, .. })), "starts on");
+        assert!(h.app.widgets.iter().any(|(w, _)| w == "check:qualityFaceAware"), "the toggle is drawn");
+        // switch it off and confirm: the choice is kept
+        let r = h.request("ui.clickWidget", json!({"id": "check:qualityFaceAware"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: false, .. })), "the click switched it off");
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let kept = h.app.ui.quality_scan_settings.clone().expect("the settings are kept");
+        assert!(!kept.face_aware, "the off choice is kept");
+        assert_eq!(kept.choices()["faceAware"], json!(false), "it is remembered as faceAware");
+        // the next opening starts from what was confirmed
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        h.step();
+        h.step();
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::QualityScanner { face_aware: false, .. })), "reopens off");
+        // stop the scan the confirm started, so nothing is left running when the test ends
+        let _ = h.app.run("photo.qualityScan", json!({"cancel": true}));
+        for _ in 0..400 {
+            h.step();
+            if h.app.session.quality_scan.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..10 {
+            h.step();
+        }
+    }
+
+    /// What the dialog remembered comes back with the next opening — across restarts, through the
+    /// choices `dialog.remember` kept — and a value that isn't one (out of range, crossing
+    /// breakpoints) falls back to the default.
+    #[test]
+    fn the_quality_scanner_opens_from_what_it_remembered() {
+        use super::QualityScanSettings;
+        // the dialog as it opened
+        let opened = |h: &Headless| -> QualityScanSettings {
+            match &h.app.ui.dialog {
+                Some(Dialog::QualityScanner {
+                    scope,
+                    accepted,
+                    rejected,
+                    apply_flags,
+                    rescan,
+                    weights,
+                    face_aware,
+                    auto_rate,
+                    overwrite_metadata,
+                    star_breaks,
+                }) => QualityScanSettings {
+                    scope: scope.clone(),
+                    accepted: *accepted,
+                    rejected: *rejected,
+                    apply_flags: *apply_flags,
+                    rescan: *rescan,
+                    weights: *weights,
+                    face_aware: *face_aware,
+                    auto_rate: *auto_rate,
+                    overwrite_metadata: *overwrite_metadata,
+                    star_breaks: *star_breaks,
+                },
+                d => panic!("{d:?}"),
+            }
+        };
+        let app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
+        let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
+        h.step();
+        let kept = json!({
+            "scope": "catalog",
+            "accepted": 88.0,
+            "rejected": 12.0,
+            "applyFlags": true,
+            "rescan": true,
+            "weights": [1.0, 0.5, 2.0, 0.0],
+            "faceAware": false,
+            "autoRate": true,
+            "overwriteMetadata": true,
+            "starBreaks": [10.0, 30.0, 50.0, 75.0, 95.0],
+        });
+        h.app.run("dialog.remember", json!({"dialog": "qualityScan", "choices": kept})).unwrap();
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        h.step();
+        // (nothing is confirmed yet: the dialog itself holds what was remembered)
+        let s = opened(&h);
+        assert_eq!((s.scope.as_str(), s.accepted, s.rejected, s.apply_flags, s.rescan), ("catalog", 88.0, 12.0, true, true));
+        assert_eq!(s.weights, [1.0, 0.5, 2.0, 0.0]);
+        assert_eq!(s.star_breaks, [10.0, 30.0, 50.0, 75.0, 95.0]);
+        assert!(s.auto_rate && s.overwrite_metadata);
+        assert!(!s.face_aware, "the remembered face-aware choice (off) comes back");
+        // nothing remembered: the defaults
+        h.app.ui.dialog = None;
+        h.app.run("dialog.remember", json!({"dialog": "qualityScan", "choices": {}})).unwrap();
+        h.app.run("dialog.qualityScan", json!({})).unwrap();
+        h.step();
+        assert_eq!(opened(&h), QualityScanSettings::default());
+        // a choice file the user edited by hand: the numbers are kept to what a scan takes, and
+        // what is not one of them falls back to its default
+        let bad = json!({
+            "scope": "somewhere",
+            "accepted": 400.0,
+            "rejected": -3.0,
+            "weights": [1.0, 99.0, 2.0, 0.0],
+            "starBreaks": [50.0, 40.0, 55.0, 70.0, 85.0],
+        });
+        h.app.run("dialog.remember", json!({"dialog": "qualityScan", "choices": bad})).unwrap();
+        h.app.ui.dialog = None;
+        let s = QualityScanSettings::remembered(&h.app);
+        assert_eq!((s.accepted, s.rejected), (100.0, 0.0), "clamped to 0..100");
+        assert_eq!(s.scope, "selection", "a scope no radio offers falls back");
+        assert_eq!(s.weights, [1.0, 1.0, 2.0, 0.0], "a weight past 10 keeps the default");
+        assert_eq!(s.star_breaks, [20.0, 40.0, 55.0, 70.0, 85.0], "crossing breakpoints are refused");
     }
 }
 
@@ -4404,5 +6366,61 @@ mod size_limit_note_tests {
         assert!(!size_limit_is_tight_for(0, true, &Resize::default(), &photos));
         assert!(!size_limit_is_tight_for(1000, true, &Resize::default(), &[]));
         assert!(!size_limit_is_tight_for(1000, false, &Resize { value: f32::NAN, ..Resize::default() }, &[(0, 0)]));
+    }
+}
+
+#[cfg(test)]
+mod export_range_tests {
+    use super::*;
+    use lcc_engine::export::{LIMIT_KB_RANGE, PPI_RANGE, RESIZE_VALUE_RANGE, START_NUMBER_RANGE};
+
+    /// The Export dialog's numeric sliders stay inside the ranges `app.export` accepts, and the start number is the
+    /// whole accepted range (FX-238): a value the dialog writes is never refused when the preset is run again.
+    #[test]
+    fn the_export_dialog_ranges_sit_inside_the_accepted_ones() {
+        assert_eq!((START_NUMBER.min, START_NUMBER.max), (f64::from(START_NUMBER_RANGE.0), f64::from(START_NUMBER_RANGE.1)));
+        let inside = |s: &ControlSpec, lo: f64, hi: f64| {
+            assert!(s.min >= lo && s.max <= hi && s.min <= s.default && s.default <= s.max, "{}: {}..{} (default {})", s.id, s.min, s.max, s.default);
+        };
+        inside(&PPI, f64::from(PPI_RANGE.0), f64::from(PPI_RANGE.1));
+        inside(&LIMIT_KB, f64::from(LIMIT_KB_RANGE.0), f64::from(LIMIT_KB_RANGE.1));
+        for s in [&SIZE_PX, &SIZE_W, &SIZE_H, &SIZE_MP, &SIZE_PCT] {
+            inside(s, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1);
+        }
+        // a value typed in a field may go past the slider, as far as the export accepts (#1817), and still passes
+        for (key, spec, typed, want) in
+            [("ppi", &PPI, "2400", 2400.0), ("ppi", &PPI, "99999", f64::from(PPI_RANGE.1)), ("limitKb", &LIMIT_KB, "50000", 50_000.0)]
+        {
+            let got = crate::widgets::typed_value(spec, typed);
+            assert_eq!(got, Some(want), "{key} typed {typed}");
+            let params = serde_json::json!({ key: want as u64 });
+            assert!(lcc_engine::export::ExportOptions::validate("app.export", &params).is_ok(), "{key} {want}");
+        }
+        assert_eq!(crate::widgets::typed_value(&SIZE_PX, "40000"), Some(40_000.0));
+        assert_eq!(crate::widgets::typed_value(&SIZE_PX, "3"), Some(16.0), "never below the slider's least");
+        assert_eq!(crate::widgets::typed_value(&QUALITY, "150"), Some(100.0), "other fields keep their sliders' range");
+        // and what the dialog can write at either end passes the validator
+        for (key, spec) in [("ppi", &PPI), ("limitKb", &LIMIT_KB), ("startNumber", &START_NUMBER)] {
+            for v in [spec.min, spec.default, spec.max] {
+                let params = serde_json::json!({ key: v as u64 });
+                assert!(lcc_engine::export::ExportOptions::validate("app.export", &params).is_ok(), "{key} {v}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod export_naming_help_tests {
+    use super::*;
+
+    /// None of the Export dialog's own naming templates (the Template menu) shows an "Unknown tag" warning, `{custom}`
+    /// ones included (FX-225), and the help for them lists `{custom}`.
+    #[test]
+    fn the_export_naming_templates_have_no_unknown_tags() {
+        for (template, label) in EXPORT_NAMING_TEMPLATES {
+            assert!(TemplateKind::Export.unknown_tokens(template).is_empty(), "{label}: {template}");
+        }
+        assert!(TemplateKind::Export.tokens().iter().any(|t| t.tag == "{custom}"));
+        assert!(EXPORT_NAMING_TEMPLATES.iter().any(|(t, _)| t.contains("{custom}")), "the menu has Custom Name templates");
     }
 }

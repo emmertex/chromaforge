@@ -466,3 +466,28 @@ fn a_file_imported_while_a_background_save_waits_is_named_as_the_photo_command_w
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// A folder save or read leaves its photos in step with the files it wrote or read, as the photo commands do: the
+/// status is in sync (not changed on disk, which would read our own file back), and a photo outside the folder is
+/// untouched.
+#[test]
+fn a_folder_save_or_read_leaves_its_photos_in_step_with_their_files() {
+    use lcc_catalog::XmpStatus;
+    let mut f = Fixture::new("stamps");
+    f.rate_all(3);
+    let in_a = ["one.png", "two.png", "three.png"];
+    f.s.execute("folder.saveMetadata", &json!({"path": f.folder("a")})).unwrap();
+    for n in in_a {
+        assert_eq!(f.s.xmp_status(f.id(n)), XmpStatus::InSync, "saved: {n}");
+    }
+    assert_eq!(f.s.xmp_status(f.id("four.png")), XmpStatus::Unknown, "outside the folder");
+    // the files change after the save (another app's edit, here: the file's bytes), then the folder is read
+    f.rate_all(1);
+    f.s.execute("folder.saveMetadata", &json!({"path": f.folder("a")})).unwrap();
+    f.rate_all(5);
+    let r = f.s.execute("folder.readMetadata", &json!({"path": f.folder("a")})).unwrap();
+    assert_eq!(count(&r, "read"), 3, "{r}");
+    for n in in_a {
+        assert_eq!((f.rating(n), f.s.xmp_status(f.id(n))), (1, XmpStatus::InSync), "read: {n}");
+    }
+}

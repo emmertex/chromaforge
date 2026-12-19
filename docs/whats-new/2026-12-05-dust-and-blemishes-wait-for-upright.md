@@ -1,0 +1,3 @@
+### Remove Dust and Find Blemishes wait for an automatic Upright
+- While a photo's automatic Upright (Auto, Level, Vertical, Full) is still being analysed, Remove Dust and Find Blemishes now say so and leave the photo alone, instead of placing their spots displaced by the whole correction (and, for dust, teaching the camera body's dust map positions that were wrong). Run them again once the analysis has finished.
+- An Object click on a mask from an older version of the app, made while that analysis is running, is refused with the same reason instead of being stored where it would draw displaced.

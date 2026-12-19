@@ -281,6 +281,49 @@ fn crop_marks_stay_on_the_page_with_large_bleed() {
     assert!(mw >= w + 2.0 * (40.0 + crate::output::MARK_LENGTH), "{mw} vs {w}");
 }
 
+/// The content stream of page 1 and how many lines it strokes (crop marks are stroked; the
+/// guides, photos and text are not).
+fn page_content(pdf: &lopdf::Document) -> (Vec<u8>, usize) {
+    let bytes = pdf.get_page_content(*pdf.get_pages().get(&1).unwrap());
+    let ops = lopdf::content::Content::decode(&bytes).unwrap().operations;
+    let strokes = ops.iter().filter(|o| matches!(o.operator.as_str(), "S" | "s")).count();
+    (bytes, strokes)
+}
+
+/// A package has Cut Guides, not page crop marks: a `crop_marks` flag left on it (saved before
+/// Cut Guides, or set on a Single Image and kept when the layout changed) neither draws marks nor
+/// enlarges the PDF page.
+#[test]
+fn a_package_ignores_page_crop_marks() {
+    let media_width = |s: &PrintSettings| {
+        let (pdf, _, _) = pdf_of(s, &ids(1));
+        let first = pdf.get_object(*pdf.get_pages().get(&1).unwrap()).unwrap().as_dict().unwrap();
+        let media = first.get(b"MediaBox").unwrap().as_array().unwrap();
+        let mw = media[2].as_float().map(f64::from).unwrap_or_else(|_| media[2].as_i64().unwrap() as f64);
+        (mw, first.has(b"TrimBox"))
+    };
+    for name in ["(2) 5×7", "(1) 4×6, (6) 2×3", "Custom Centered"] {
+        let mut s = template(name);
+        s.options.crop_marks = false;
+        let (without, _, _) = pdf_of(&s, &ids(1));
+        let (plain, plain_strokes) = page_content(&without);
+        s.options.crop_marks = true;
+        assert_eq!(media_width(&s).0, 612.0, "{name}: no marks, no extra margin");
+        // and no mark strokes: the page's content is the same with the flag as without it
+        let (with, _, _) = pdf_of(&s, &ids(1));
+        let (marked, marked_strokes) = page_content(&with);
+        assert_eq!(marked_strokes, plain_strokes, "{name}: no mark strokes");
+        assert!(marked == plain, "{name}: the flag changed what the package page draws");
+    }
+    let mut single = template("2×2 Cells");
+    let (plain, plain_strokes) = page_content(&pdf_of(&single, &ids(1)).0);
+    single.options.crop_marks = true;
+    assert!(media_width(&single).0 > 612.0 + 40.0, "a Single Image still gets its marks");
+    let (marked, marked_strokes) = page_content(&pdf_of(&single, &ids(1)).0);
+    assert_eq!(marked_strokes, plain_strokes + 8, "two strokes at each of the four corners");
+    assert!(marked != plain);
+}
+
 #[test]
 fn rgb16_rotation_matches_rgba8() {
     let d = lcc_layout::render::Rgb16 { width: 3, height: 2, data: (0..18).collect() };
@@ -296,6 +339,125 @@ fn rgb16_rotation_matches_rgba8() {
     }
     let bad = lcc_layout::render::Rgb16 { width: 3, height: 2, data: vec![1] };
     assert_eq!(bad.rotated(1), bad);
+}
+
+fn number(o: &lopdf::Object) -> f64 {
+    o.as_float().map(f64::from).or_else(|_| o.as_i64().map(|i| i as f64)).unwrap_or(f64::NAN)
+}
+
+/// The filled rectangles of a PDF page as (width, height) of their outline.
+fn filled_rects(pdf: &lopdf::Document, page: u32) -> Vec<(f64, f64)> {
+    let ops = lopdf::content::Content::decode(&pdf.get_page_content(*pdf.get_pages().get(&page).unwrap())).unwrap().operations;
+    let (mut pts, mut out): (Vec<(f64, f64)>, Vec<(f64, f64)>) = (Vec::new(), Vec::new());
+    for op in ops {
+        match op.operator.as_str() {
+            "m" => pts = vec![(number(&op.operands[0]), number(&op.operands[1]))],
+            "l" => pts.push((number(&op.operands[0]), number(&op.operands[1]))),
+            "f" | "f*" => {
+                let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
+                let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+                out.push((x1 - x0, y1 - y0));
+                pts.clear();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Cut Guides parity: the guide cells `build` makes are drawn by the PDF as vector rectangles and
+/// by the JPEG path as at least one dark pixel wide, in the margin where nothing covers them, at
+/// resolutions where a 0.5 pt line would round away.
+#[test]
+fn cut_guides_are_drawn_by_the_pdf_and_the_jpeg() {
+    for guides in [crate::job::CutGuides::Lines, crate::job::CutGuides::CropMarks] {
+        let mut s = template("(2) 5×7");
+        s.options.cut_guides = guides;
+        s.job.dpi = 72.0;
+        let doc = s.build(&ids(1)).unwrap();
+        let cells: Vec<lcc_layout::Rect> =
+            doc.pages[0].cells.iter().filter(|c| matches!(c.kind, lcc_layout::CellKind::Graphic(_))).map(|c| c.rect).collect();
+        assert!(!cells.is_empty(), "{guides:?}");
+        // PDF: one thin filled rectangle per guide cell
+        let (pdf, _, warnings) = pdf_of(&s, &ids(1));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let thin = filled_rects(&pdf, 1).into_iter().filter(|(w, h)| (w.min(*h) - 0.5).abs() < 1e-3).count();
+        assert_eq!(thin, cells.len(), "{guides:?}: the PDF draws every guide");
+        // JPEG at 72 ppi: every guide that lies in the page margin leaves a dark pixel
+        let out = to_jpeg(&doc, &s, &Gradient, &ShapedText::new(), &mut |_, _| true).unwrap();
+        let img = lcc_codecs::decode(&out.files[0], Default::default()).unwrap().to_srgb8();
+        let dark = |x: f32, y: f32| {
+            let (cx, cy) = (x.floor() as i32, y.floor() as i32);
+            (-1..=1).any(|dy: i32| {
+                (-1..=1).any(|dx: i32| {
+                    let (px, py) = ((cx + dx).clamp(0, img.width as i32 - 1) as usize, (cy + dy).clamp(0, img.height as i32 - 1) as usize);
+                    img.get(px, py)[1] < 170
+                })
+            })
+        };
+        let photos: Vec<lcc_layout::Rect> = doc.pages[0].cells.iter().filter(|c| c.as_photo().is_some()).map(|c| c.rect).collect();
+        let near_photo = |x: f32, y: f32| photos.iter().any(|r| x > r.x - 3.0 && x < r.right() + 3.0 && y > r.y - 3.0 && y < r.bottom() + 3.0);
+        let mut checked = 0;
+        for r in &cells {
+            for t in 0..=40 {
+                let f = t as f32 / 40.0;
+                let (x, y) = if r.w > r.h { (r.x + r.w * f, r.y + r.h / 2.0) } else { (r.x + r.w / 2.0, r.y + r.h * f) };
+                if near_photo(x, y) || x < 1.0 || y < 1.0 || x > 611.0 || y > 791.0 {
+                    continue;
+                }
+                checked += 1;
+                assert!(dark(x, y), "{guides:?}: guide {r:?} is missing from the JPEG at ({x}, {y})");
+            }
+        }
+        assert!(checked > 20, "{guides:?}: only {checked} points of the guides lie clear of the photos");
+    }
+}
+
+/// A photo with transparency prints over the paper's white: in the composite itself, in a JPEG
+/// (`jpeg`, which pages and the PDF's photos go through) and in the PDF's embedded photo.
+#[test]
+fn transparent_pixels_print_as_paper_white() {
+    use crate::output::rgb_over_white;
+    let img = Rgba8::from_fn(5, 1, |x, _| [[255, 0, 0, 0], [255, 0, 0, 255], [0, 0, 0, 128], [200, 200, 200, 200], [0, 0, 0, 1]][x]);
+    let rgb = rgb_over_white(&img);
+    assert_eq!(&rgb[0..3], &[255, 255, 255], "fully transparent");
+    assert_eq!(&rgb[3..6], &[255, 0, 0], "opaque");
+    assert_eq!(&rgb[6..9], &[127, 127, 127], "half-transparent black over white: 255 · 127 / 255");
+    // 54025 / 255 = 211.86: rounded to nearest, not down
+    assert_eq!(&rgb[9..12], &[212, 212, 212], "mostly opaque grey");
+    assert_eq!(&rgb[12..15], &[254, 254, 254], "almost transparent black");
+
+    // page JPEGs and the PDF's photos: a transparent image comes out white, an opaque one keeps its colour
+    let mean = |j: &[u8]| {
+        let d = lcc_codecs::decode(j, Default::default()).unwrap().to_srgb8();
+        let n = d.data.len() as u32;
+        let sum = d.data.iter().fold([0u32; 3], |a, p| [a[0] + u32::from(p[0]), a[1] + u32::from(p[1]), a[2] + u32::from(p[2])]);
+        sum.map(|v| v / n)
+    };
+    let clear = Rgba8::from_fn(16, 16, |_, _| [255, 0, 0, 0]);
+    let solid = Rgba8::from_fn(16, 16, |_, _| [255, 0, 0, 255]);
+    let white = mean(&crate::output::jpeg(&clear, 95, None).unwrap());
+    assert!(white.iter().all(|c| *c >= 250), "{white:?}");
+    let red = mean(&crate::output::jpeg(&solid, 95, None).unwrap());
+    assert!(red[0] > 240 && red[1] < 15 && red[2] < 15, "{red:?}");
+    struct Clear;
+    impl PhotoSource for Clear {
+        fn image(&self, _photo: &str, _long: usize) -> Result<Rgba8, String> {
+            Ok(Rgba8::from_fn(16, 16, |_, _| [255, 0, 0, 0]))
+        }
+        fn info(&self, _photo: &str) -> PhotoInfo {
+            PhotoInfo::default()
+        }
+    }
+    let s = template("1 Large with Stroke");
+    let doc = s.build(&ids(1)).unwrap();
+    let out = to_pdf(&doc, &s, &Clear, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+    let bytes = &out.files[0];
+    let start = bytes.windows(2).position(|v| v == [0xff, 0xd8]).unwrap();
+    let end = bytes[start..].windows(2).position(|v| v == [0xff, 0xd9]).unwrap() + start + 2;
+    assert!(mean(&bytes[start..end]).iter().all(|c| *c >= 250), "the PDF's photo is white where the source is transparent");
+    let pages = to_jpeg(&doc, &s, &Clear, &ShapedText::new(), &mut |_, _| true).unwrap();
+    assert!(mean(&pages.files[0]).iter().all(|c| *c >= 250), "the page JPEG too");
 }
 
 #[test]

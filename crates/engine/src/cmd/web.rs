@@ -159,7 +159,9 @@ fn fields(s: &Session, id: PhotoId) -> BTreeMap<String, String> {
     put("lens", m.lens.clone());
     put("copyright", m.copyright.clone());
     put("creator", m.creator.clone());
-    put("keywords", m.keywords.join(", "));
+    // what an exported file lists: keywords marked "don't include on export" stay out of the page
+    // the gallery uploads (FX-141)
+    put("keywords", s.catalog.export_keywords(&m.keywords).flat.join(", "));
     put("rating", if p.rating > 0 { "★".repeat(usize::from(p.rating.min(5))) } else { String::new() });
     put("iso", m.iso.map(|i| format!("ISO {i}")).unwrap_or_default());
     put("aperture", m.aperture.filter(|a| a.is_finite()).map(|a| format!("f/{a:.1}")).unwrap_or_default());
@@ -276,7 +278,8 @@ fn prepare_site(s: &mut Session, g: &GallerySettings, ids: &[PhotoId], c: &str) 
     for (seq, r) in site.images.iter().enumerate() {
         let id = ids.get(r.photo).copied().ok_or_else(|| bad(c, "internal: image for an unknown photo"))?;
         let o = image_options(g, r.long_edge, r.large);
-        let work = crate::export::prepare_export(s, id, &o, seq).map_err(|e| bad(c, format!("{}: {e}", r.path)))?;
+        // a video clip shows as its poster frame (the page's image), not a movie under the image's name
+        let work = crate::export::prepare_still(s, id, &o, seq).map_err(|e| bad(c, format!("{}: {e}", r.path)))?;
         let created = s.catalog.photo(id).map(|p| p.captured.clone().unwrap_or_else(|| p.imported.clone())).unwrap_or_default();
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
         let created = lcc_catalog::dates::capture_start(&created).into_owned();
@@ -692,6 +695,34 @@ mod tests {
             assert!(r.unwrap_err().to_string().contains("no Immich account"));
             assert!(s.execute("web.shareImmich", &json!({"ids": ids, "expiresDays": 0})).is_err());
             assert!(super::prepare(&mut s, "web.nope", &json!({})).is_err());
+        }
+    }
+
+    /// A gallery's images carry the metadata export's own policy gives their setting (FX-241): thumbnails none, large
+    /// images everything under "All", and under "Copyright only" the copyright alone with the location removed.
+    #[test]
+    fn gallery_images_follow_the_export_metadata_policy() {
+        use lcc_webgallery::{GallerySettings, MetadataMode};
+        let (_dir, mut s) = session("metadata-policy");
+        let id = s.visible()[0];
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.copyright = "GalleryCopyright".into();
+        meta.title = "GalleryTitle".into();
+        meta.gps = Some((48.8566, 2.3522));
+        meta.city = "GalleryCity".into();
+        s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        let photo = s.catalog.photo(id).unwrap().clone();
+        for mode in [MetadataMode::All, MetadataMode::CopyrightOnly] {
+            let mut g = GallerySettings::default();
+            g.output.metadata = mode;
+            let all = mode == MetadataMode::All;
+            // thumbnails carry none, whatever the setting
+            let thumb = crate::export::export_metadata(&photo, &s.catalog, &super::image_options(&g, 100, false));
+            assert!(thumb.is_none(), "{mode:?}: a thumbnail carries metadata");
+            let large = crate::export::export_metadata(&photo, &s.catalog, &super::image_options(&g, 400, true)).expect("the large image's metadata");
+            assert_eq!(large.copyright.as_deref(), Some("GalleryCopyright"), "{mode:?}");
+            assert_eq!(large.title.is_some(), all, "{mode:?}: the title");
+            assert_eq!((large.gps.is_some(), large.city.is_some()), (all, all), "{mode:?}: the position and place");
         }
     }
 

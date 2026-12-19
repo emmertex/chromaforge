@@ -6,6 +6,9 @@ license.workspace = true
 publish = false
 description = "Command-line tool: headless render, command listing and the MCP server"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "app-cli"
 path = "src/main.rs"
@@ -27,7 +30,10 @@ lcc-pipeline = { workspace = true }
 lcc-develop = { workspace = true }
 chrono = { workspace = true }
 lcc-sysmem = { workspace = true }
+lcc-diag = { workspace = true }
 lcc-mcp = { workspace = true }
+# marking this process as the CLI, so it never installs an update over the app (`main_with`)
+lcc-updater = { workspace = true }
 log = { workspace = true }
 lcc-ui-egui = { workspace = true }
 lcc-codecs = { workspace = true }
@@ -39,15 +45,22 @@ serde_json = { workspace = true }
 dhat = { workspace = true, optional = true }
 
 [features]
-default = ["denoise", "heif"]
+default = ["denoise", "heif", "libraw", "dnglab"]
 denoise = ["lcc-engine/denoise"]
 rawnind-model = ["denoise", "lcc-engine/rawnind-model"]
 realesrgan-model = ["denoise", "lcc-engine/realesrgan-model"]
 own-model = ["denoise", "lcc-engine/own-model"]
+# ONNX Runtime for the AI features on the graphics card (docs/onnxruntime.md); the app turns it on
+onnxruntime = ["lcc-engine/onnxruntime"]
 # Heap profiling: `cargo run --release -p lcc-cli --features dhat-heap -- snapshot …` counts
 # every allocation (live/peak bytes in `library.memory` / `ui.inspect`) and writes dhat-heap.json
 # (open it in DHAT's viewer: allocation sites by bytes at the peak). Slows allocation-heavy work.
 dhat-heap = ["dep:dhat"]
+# LibRaw as a per-camera raw decoder (C++; linked only when LIBRAW_DIR or LIBRAW_SYSTEM=1 is set, see
+# crates/libraw/build.rs, otherwise the choice is shown as unavailable).
+libraw = ["lcc-engine/libraw"]
+# dnglab's decoder (rawler, pure Rust) as a per-camera raw decoder.
+dnglab = ["lcc-engine/dnglab"]
 
 # Open HEIC/HEIF photos (the lcc-heif crate, pure Rust). On by default, as in the app;
 # `--no-default-features --features denoise` leaves HEVC out.
@@ -59,6 +72,8 @@ lcc-testkit = { workspace = true }
 lcc-scenes = { workspace = true }
 # (the flat-field scenario writes Bayer DNGs)
 lcc-color = { workspace = true }
+# (tests/slideshow_parity.rs reads the command listing's rows the two hosts share)
+lcc-classic-slideshow = { workspace = true }
 
 # P4.7 end-to-end session (tests/session_e2e.rs): an in-process SFTP server, SHA-1s for a fake Immich.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

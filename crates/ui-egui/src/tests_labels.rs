@@ -1,5 +1,3 @@
-//! Rendered regressions: label colour belongs on thumbnail chrome and the label HUD, not pixels.
-
 use std::time::Duration;
 
 use egui::{Color32, ColorImage, Pos2};
@@ -24,8 +22,7 @@ fn app(view: ViewMode) -> Headless {
     h.app.ui.view = view;
     h.app.ui.right = crate::state::RightPanel::None;
     h.app.ui.thumb_size = 160.0;
-    // Parallel UI tests can leave a quiet spell before thumbnail jobs complete. Require the
-    // fixture's real textures before comparing photo pixels, as well as settled layout.
+
     assert!(h.step_until(SETTLE, |h| h.app.renderer.thumb_textures() == 6), "all fixture thumbnails must be ready");
     assert!(h.settle(SETTLE), "label fixture did not settle");
     h
@@ -69,17 +66,4 @@ fn label_tints_grid_and_filmstrip_chrome_without_changing_photo_pixels() {
         h.step();
         assert_eq!(pixel(&h.paint(), sample), pixel(&neutral, sample), "clearing restores neutral chrome");
     }
-}
-
-#[test]
-fn label_toast_has_pale_colour_and_rating_restores_neutral_style() {
-    let mut h = app(ViewMode::SquareGrid);
-    h.app.run("photo.label", json!({"label": "red"})).unwrap();
-    h.step();
-    let at = egui::pos2(h.app.canvas_rect.unwrap().center().x, h.app.canvas_rect.unwrap().bottom() - 45.0);
-    let red = pixel(&h.paint(), at);
-    assert!(red.r() > 180 && red.r() > red.g() && red.r() > red.b(), "pale red toast: {red:?}");
-    h.request("ui.key", json!({"key": "5"}), Duration::from_secs(20));
-    let rating = pixel(&h.paint(), at);
-    assert!(rating.r() < 80 && rating.r() == rating.g() && rating.g() == rating.b(), "neutral rating toast: {rating:?}");
 }

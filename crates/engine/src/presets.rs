@@ -15,6 +15,12 @@ use crate::Session;
 pub const LCPRESET_EXT: &str = lcc_brand::PRESET_EXT;
 /// The `format` tag of a `.lcpreset` file.
 pub const LCPRESET_FORMAT: &str = crate::legacy::PRESET_FORMAT;
+/// The newest `.lcpreset` version this build reads and writes. Version 2 marks files whose presets
+/// carry adaptive mask recipes (AI selections computed again on each photo); a file with only plain
+/// settings is still written as version 1, which every older build reads.
+pub const LCPRESET_VERSION: u32 = 2;
+/// The most masks one preset may bring (a hostile file can't make every apply build thousands).
+pub const MAX_PRESET_MASKS: usize = 64;
 
 /// A `.lcpreset` file: one or more presets with their groups.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,7 +67,6 @@ impl PresetList {
         self.generation
     }
 
-    /// Mark the list as changed (bumps the generation).
     pub fn bump(&mut self) {
         self.generation = next_generation();
     }
@@ -104,6 +109,31 @@ impl<'a> IntoIterator for &'a mut PresetList {
     }
 }
 
+/// Add the user presets `user`, read from a settings file, to `list` (the built-ins, or what is listed already). One
+/// with the id of a preset already in `list` is left out (count returned, for the caller to report: the next save
+/// no longer writes them). Two of `user` under one id (older builds could reuse an id after a delete) are both kept:
+/// the later gets an id unused in `list` and `user`. A user entry marked built-in (hand edit) is treated as a user
+/// preset (the writer skips built-in ones; it would be lost at next save). Idea from upstream #4924.
+pub(crate) fn add_user_presets(list: &mut Vec<Preset>, user: Vec<Preset>) -> usize {
+    let mut left_out = 0;
+    let listed: std::collections::HashSet<String> = list.iter().map(|p| p.id.clone()).collect();
+    let mut taken: std::collections::HashSet<String> = listed.iter().cloned().chain(user.iter().map(|u| u.id.clone())).collect();
+    let mut seen = std::collections::HashSet::new();
+    for mut u in user {
+        if listed.contains(&u.id) {
+            left_out += 1;
+            continue;
+        }
+        if !seen.insert(u.id.clone()) {
+            u.id = crate::app_store::free_id(&u.id, |id| taken.contains(id));
+            taken.insert(u.id.clone());
+        }
+        u.builtin = false;
+        list.push(u);
+    }
+    left_out
+}
+
 /// Lower-case ASCII slug for ids (`"Warm & Soft"` → `warm-soft`).
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
@@ -120,8 +150,9 @@ pub fn slug(s: &str) -> String {
 
 /// Serialise presets as a `.lcpreset` file (favourite/built-in flags are not exported).
 pub fn to_lcpreset(presets: &[Preset]) -> String {
-    let presets = presets.iter().map(|p| Preset { favorite: false, builtin: false, ..p.clone() }).collect();
-    serde_json::to_string_pretty(&PresetFile { format: LCPRESET_FORMAT.into(), version: 1, presets }).unwrap_or_default()
+    let presets: Vec<Preset> = presets.iter().map(|p| Preset { favorite: false, builtin: false, ..p.clone() }).collect();
+    let version = if presets.iter().any(|p| p.settings.get("masks").is_some()) { LCPRESET_VERSION } else { 1 };
+    serde_json::to_string_pretty(&PresetFile { format: LCPRESET_FORMAT.into(), version, presets }).unwrap_or_default()
 }
 
 /// Read a preset file by name: `.lcpreset` (a [`PresetFile`], a bare preset object or an array of
@@ -141,6 +172,12 @@ pub fn parse_preset_file(name: &str, bytes: &[u8]) -> Result<Vec<Preset>, String
             if f.format != LCPRESET_FORMAT {
                 return Err(format!("unknown preset format `{}`", f.format));
             }
+            if f.version == 0 || f.version > LCPRESET_VERSION {
+                return Err(format!(
+                    "preset file version {} is not supported (this build reads 1 to {LCPRESET_VERSION}); a newer version made it",
+                    f.version
+                ));
+            }
             f.presets
         }
         Value::Array(_) => serde_json::from_value(v).map_err(|e| e.to_string())?,
@@ -151,6 +188,7 @@ pub fn parse_preset_file(name: &str, bytes: &[u8]) -> Result<Vec<Preset>, String
         if !p.settings.is_object() {
             return Err(format!("preset `{}` has no settings object", p.name));
         }
+        checked_masks(&mut p)?;
         p.builtin = false;
         p.favorite = false;
         if p.name.trim().is_empty() {
@@ -164,9 +202,98 @@ pub fn parse_preset_file(name: &str, bytes: &[u8]) -> Result<Vec<Preset>, String
     Ok(out)
 }
 
+/// Check a read preset's masks: an array of at most [`MAX_PRESET_MASKS`] mask recipes, each one a
+/// mask this build understands; what a model computed for the photo it was made on is dropped (the
+/// recipe is computed again on each photo it is applied to).
+fn checked_masks(p: &mut Preset) -> Result<(), String> {
+    let Some(masks) = p.settings.get("masks") else { return Ok(()) };
+    let list = masks.as_array().ok_or_else(|| format!("preset `{}`: `masks` is not a list", p.name))?;
+    if list.len() > MAX_PRESET_MASKS {
+        return Err(format!("preset `{}` has {} masks; at most {MAX_PRESET_MASKS} are read", p.name, list.len()));
+    }
+    for (k, m) in list.iter().enumerate() {
+        serde_json::from_value::<lcc_develop::Mask>(m.clone())
+            .map_err(|e| format!("preset `{}`: mask {} is not a mask recipe: {e}", p.name, k + 1))?;
+    }
+    lcc_develop::presets::to_recipes(&mut p.settings);
+    Ok(())
+}
+
+/// Whether mask `m` needs the AI model (SAM) to be computed: Object, Describe, People and Concept
+/// selections. Subject, Sky, Background and Landscape come from the built-in scene masks.
+fn needs_model(m: &lcc_develop::Mask) -> bool {
+    m.components.iter().any(|c| c.shape.stores_seg())
+}
+
+/// Whether this build computes AI masks that need the model (the `sam` feature).
+pub fn model_masks_in_build() -> bool {
+    cfg!(feature = "sam")
+}
+
+/// `preset` without the masks a build without model masks can't compute (`available` false), and
+/// those masks' names: the preset's other settings and its other masks apply as they are.
+pub fn without_unavailable_masks(preset: &Preset, available: bool) -> (Preset, Vec<String>) {
+    let mut out = preset.clone();
+    let mut skipped = Vec::new();
+    if available {
+        return (out, skipped);
+    }
+    if let Some(list) = out.settings.get_mut("masks").and_then(Value::as_array_mut) {
+        list.retain(|m| match serde_json::from_value::<lcc_develop::Mask>(m.clone()) {
+            Ok(mask) if needs_model(&mask) => {
+                skipped.push(if mask.name.trim().is_empty() { lcc_develop::recipe::content_name(&mask) } else { mask.name.clone() });
+                false
+            }
+            _ => true,
+        });
+        let empty = list.is_empty();
+        if empty && let Some(o) = out.settings.as_object_mut() {
+            o.remove("masks");
+        }
+    }
+    (out, skipped)
+}
+
 /// Expand files/folders (recursively, bounded: see [`crate::walk`]) into preset files
 /// (`.lcpreset`, `.xmp`).
 pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
+    expand_preset_paths_with_seen(paths, &mut std::collections::HashSet::new())
+}
+
+/// [`expand_preset_paths`] sharing the canonical folders and files already expanded in `seen`, so
+/// overlapping roots of one import (an alias, a folder inside another) yield each preset once, under
+/// the first path that reached it (adapted from upstream #1638).
+pub(crate) fn expand_preset_paths_with_seen(paths: &[String], seen: &mut std::collections::HashSet<std::path::PathBuf>) -> Vec<String> {
+    expand_preset_paths_reporting(paths, seen, crate::walk::Limits::default()).files
+}
+
+/// What the walk of one folder named in an import left out, kept by [`expand_preset_paths_reporting`]
+/// (only a folder with something to say gets one; files that are not presets are not a failure and are not counted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FolderWalk {
+    /// The folder as it was named.
+    pub folder: String,
+    /// The walk stopped at its depth or entry limit: there may be more preset files below.
+    pub truncated: bool,
+    /// Folders inside it whose contents couldn't be listed (permissions, gone offline).
+    pub unreadable: usize,
+}
+
+/// The files [`expand_preset_paths_with_seen`] gives, and for each folder whether its walk was cut
+/// or could not list a folder inside it. `limits` bounds each folder's walk.
+#[derive(Debug, Default)]
+pub(crate) struct Expanded {
+    pub files: Vec<String>,
+    pub folders: Vec<FolderWalk>,
+}
+
+/// [`expand_preset_paths_with_seen`] that also says what each folder's walk left out, for the
+/// importers that report it.
+pub(crate) fn expand_preset_paths_reporting(
+    paths: &[String],
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    limits: crate::walk::Limits,
+) -> Expanded {
     let preset_file = |p: &Path| {
         let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         lcc_brand::preset_exts().any(|e| e == ext)
@@ -183,16 +310,55 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
             .contains(&ext.as_str())
     };
     let mut out = Vec::new();
+    let mut folders = Vec::new();
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            let w = crate::walk::files_in(path, None, crate::walk::Limits::default(), preset_file);
+            let w = crate::walk::files_in_with_seen(path, None, limits, preset_file, None, seen);
+            if w.truncated || w.unreadable > 0 {
+                folders.push(FolderWalk { folder: p.clone(), truncated: w.truncated, unreadable: w.unreadable });
+            }
             out.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {
             out.push(p.clone());
         }
     }
-    out
+    out.retain(|p| std::fs::canonicalize(p).map_or(true, |real| seen.insert(real)));
+    Expanded { files: out, folders }
+}
+
+/// `preset` applied to a photo's settings `current` at `amount` (1.0 = 100 %), each setting it names
+/// blended from `original` (the photo's import look; `None`: `current` itself, see
+/// [`Preset::apply_on`]). The one path every caller that puts a preset on a photo takes: the
+/// `preset.apply` command and the Presets panel's previews ([`Session::preset_applied`]), importing
+/// with a preset and the import default preset, so all of them store the same result.
+///
+/// `info` is the photo's source, needed only when the preset names one white balance number (`None`
+/// otherwise): such a preset means what a one-field partial means (issue #2910), so the photo and
+/// its original are brought onto the preset's scale with the photo's own as-shot white first, and
+/// the result is put back on the scale the photo is edited on, the preparation `develop.merge`
+/// uses. Without an original, a zero (or negative) amount returns `current` exactly, before any
+/// preparation, so a preview at nothing never turns As Shot into Custom; a NaN amount changes
+/// nothing. Adapted from upstream #2896 (`apply_preset_to_photo`).
+pub(crate) fn apply_preset_to_photo(
+    preset: &Preset,
+    current: &DevelopSettings,
+    original: Option<&DevelopSettings>,
+    amount: f64,
+    info: Option<&lcc_pipeline::SourceInfo>,
+) -> DevelopSettings {
+    if amount.is_nan() || (amount <= 0.0 && original.is_none()) {
+        return current.clone();
+    }
+    let prepare = |d: &DevelopSettings| info.and_then(|info| crate::cmd::develop::prepare_photo_for_wb_partial(d, &preset.settings, info));
+    let prepared = prepare(current);
+    let base: &DevelopSettings = prepared.as_ref().unwrap_or(current);
+    let original = original.map(|d| prepare(d).unwrap_or_else(|| d.clone()));
+    let mut next = preset.apply_on(base, original.as_ref().unwrap_or(base), amount);
+    if let Some(info) = info.filter(|i| prepared.is_some() && i.raw && !i.relative_wb) {
+        lcc_pipeline::local::normalize_wb(&mut next, info);
+    }
+    next
 }
 
 impl Session {
@@ -208,25 +374,12 @@ impl Session {
     pub fn preset_applied(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
         let current = self.develop_of(id)?;
         let photo = self.catalog.photo(id)?;
-        // a hand-written preset may name one white balance number only, and then it means the same as
-        // a partial: bring the photo onto that scale first, with its own as-shot white, and put the
-        // result back on the scale the photo is edited on (issue #2910) — the merge `develop.merge` uses.
-        // (The source's facts are read only then: the panel asks for every visible row on every frame.)
-        let info = crate::cmd::develop::wb_partial_names_one_number(&preset.settings).then(|| self.source_info(id));
-        let prepare =
-            |d: &DevelopSettings| info.as_ref().and_then(|info| crate::cmd::develop::prepare_photo_for_wb_partial(d, &preset.settings, info));
-        let prepared = prepare(&current);
-        let base: &DevelopSettings = prepared.as_ref().unwrap_or(&current);
         // the import look is read only below or above 100 %: at 100 % the preset's values apply as they are
-        let imported = (photo.import_look.is_some() && (amount - 1.0).abs() >= 1e-9).then(|| {
-            let d = photo.import_defaults();
-            prepare(&d).unwrap_or(d)
-        });
-        let mut next = preset.apply_on(base, imported.as_ref().unwrap_or(base), amount);
-        if let Some(info) = info.as_ref().filter(|i| prepared.is_some() && i.raw && !i.relative_wb) {
-            lcc_pipeline::local::normalize_wb(&mut next, info);
-        }
-        Some(next)
+        let imported = (photo.import_look.is_some() && (amount - 1.0).abs() >= 1e-9).then(|| photo.import_defaults());
+        // (the source's facts are read only for a preset naming one white balance number: the panel
+        // asks for every visible row on every frame)
+        let info = crate::cmd::develop::wb_partial_names_one_number(&preset.settings).then(|| self.source_info(id));
+        Some(apply_preset_to_photo(preset, &current, imported.as_ref(), amount, info.as_ref()))
     }
 
     /// Add imported presets. Identical presets (same name, group and settings) already present are
@@ -395,7 +548,6 @@ pub fn builtin() -> Vec<Preset> {
             "Cinematic",
             json!({"treatment": "color", "curve": {"shadows": 20.0, "highlights": -10.0}, "grading": {"shadows": {"hue": 190.0, "sat": 25.0, "lum": 0.0}, "highlights": {"hue": 30.0, "sat": 18.0, "lum": 0.0}}, "light": {"contrast": 15.0}, "vignette": {"amount": -20.0}}),
         ),
-        // ---- Portrait
         p(
             "Portrait",
             "moody-portrait",
@@ -414,7 +566,6 @@ pub fn builtin() -> Vec<Preset> {
             "Clean Studio",
             json!({"treatment": "color", "light": {"contrast": 10.0, "whites": 15.0, "blacks": -8.0}, "effects": {"texture": -10.0}, "color": {"vibrance": 5.0}}),
         ),
-        // ---- Landscape
         p(
             "Landscape",
             "crisp-vista",
@@ -445,7 +596,6 @@ pub fn builtin() -> Vec<Preset> {
             "Misty Morning",
             json!({"treatment": "color", "effects": {"dehaze": -18.0, "clarity": -12.0}, "light": {"contrast": -18.0, "highlights": -10.0}, "grading": {"shadows": {"hue": 210.0, "sat": 10.0, "lum": 0.0}}, "color": {"saturation": -10.0}}),
         ),
-        // ---- Urban
         p(
             "Urban",
             "gritty-street",
@@ -470,7 +620,6 @@ pub fn builtin() -> Vec<Preset> {
             "Faded Urban",
             json!({"treatment": "color", "curve": {"shadows": 30.0}, "color": {"saturation": -22.0}, "light": {"contrast": -8.0}, "grain": {"amount": 12.0, "size": 25.0, "roughness": 45.0}}),
         ),
-        // ---- Food
         p(
             "Food",
             "fresh-bright",
@@ -489,7 +638,6 @@ pub fn builtin() -> Vec<Preset> {
             "Dark & Moody",
             json!({"treatment": "color", "light": {"exposure": -0.3, "contrast": 22.0, "highlights": -20.0, "blacks": -15.0}, "effects": {"texture": 18.0}, "vignette": {"amount": -22.0}}),
         ),
-        // ---- Seasons
         p(
             "Seasons",
             "autumn-gold",
@@ -514,7 +662,6 @@ pub fn builtin() -> Vec<Preset> {
             "Summer Haze",
             json!({"treatment": "color", "effects": {"dehaze": -12.0}, "curve": {"shadows": 18.0}, "grading": {"highlights": {"hue": 45.0, "sat": 14.0, "lum": 0.0}}, "light": {"contrast": -10.0}}),
         ),
-        // ---- Vintage
         p(
             "Vintage",
             "instant-70s",
@@ -533,7 +680,6 @@ pub fn builtin() -> Vec<Preset> {
             "Bleach Bypass",
             json!({"treatment": "color", "color": {"saturation": -40.0}, "light": {"contrast": 35.0, "highlights": -15.0}, "effects": {"clarity": 15.0}}),
         ),
-        // ---- B&W toners
         p(
             "B&W",
             "bw-sepia",
@@ -544,6 +690,8 @@ pub fn builtin() -> Vec<Preset> {
     .into_iter()
     // AI-mask recipes: Sun Kissed, Recover Blue Suit, Bring Sky Down…
     .chain(crate::presets_smart::smart())
+    // adaptive presets: a look plus subject / sky / background masks computed on each photo
+    .chain(crate::presets_smart::adaptive())
     .collect()
 }
 
@@ -581,7 +729,6 @@ pub const PROFILES: &[ProfileInfo] = &[
     ProfileInfo { id: "lc.bw.sepia", name: "Sepia Tone", group: "B&W" },
 ];
 
-/// Profile groups in menu/browser order.
 pub fn profile_groups() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for p in PROFILES {
@@ -592,7 +739,6 @@ pub fn profile_groups() -> Vec<&'static str> {
     out
 }
 
-/// A profile by id.
 pub fn profile(id: &str) -> Option<&'static ProfileInfo> {
     PROFILES.iter().find(|p| p.id == id)
 }
@@ -613,6 +759,12 @@ impl Session {
         Some((name, group))
     }
 
+    /// Why the imported profile `id` is listed but its table is not loaded (so applying it does
+    /// nothing), or `None` when it loaded or is not an imported profile.
+    pub fn lut_unloaded_reason(&self, id: &str) -> Option<&str> {
+        self.lut_profiles_unloaded.iter().find(|u| u.id == id).map(|u| u.reason.as_str())
+    }
+
     /// Remember `id` as the most recently applied profile.
     pub fn note_profile_used(&mut self, id: &str) {
         self.profile_recent.retain(|p| p != id);
@@ -625,10 +777,14 @@ impl Session {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
         let lut_item = |id: &str| {
-            self.lut_profiles
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.contains(&p.id), "imported": true}))
+            self.lut_profiles.iter().find(|p| p.id == id).map(|p| {
+                let mut v =
+                    json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.contains(&p.id), "imported": true});
+                if let Some(why) = self.lut_unloaded_reason(&p.id) {
+                    v["unloaded"] = json!(why);
+                }
+                v
+            })
         };
         let shown = |id: &str| !self.profile_hidden.iter().any(|h| h == id) && !self.profile_edits.removed.iter().any(|r| r == id);
         let renamed = |mut v: Value| {
@@ -653,6 +809,9 @@ impl Session {
                             json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == &p.id)});
                         if p.kind == "lut" {
                             v["imported"] = json!(true);
+                            if let Some(why) = self.lut_unloaded_reason(&p.id) {
+                                v["unloaded"] = json!(why);
+                            }
                         }
                         v
                     })
@@ -675,6 +834,103 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn object_and_sky() -> Preset {
+        let masks = json!([
+            {"id": 1, "name": "Pick", "components": [{"op": "add", "shape": {"kind": "object", "hint": [{"x": 0.4, "y": 0.5}]}}], "adjust": {"exposure": 0.5, "amount": 100.0}},
+            {"id": 2, "name": "Sky", "components": [{"op": "add", "shape": {"kind": "sky"}}], "adjust": {"exposure": -0.5, "amount": 100.0}}
+        ]);
+        Preset {
+            id: "user.a".into(),
+            name: "A".into(),
+            group: "G".into(),
+            settings: json!({"light": {"exposure": 0.3}, "masks": masks}),
+            favorite: false,
+            builtin: false,
+        }
+    }
+
+    #[test]
+    fn adaptive_presets_round_trip_as_version_2_with_their_recipes() {
+        let pr = object_and_sky();
+        let text = to_lcpreset(std::slice::from_ref(&pr));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["version"], json!(LCPRESET_VERSION));
+        let back = parse_preset_file("a.lcpreset", text.as_bytes()).unwrap();
+        assert_eq!(back.len(), 1);
+        assert!(back[0].has_ai_masks());
+        // the Object pick pointed at the other photo's pixels: picked again on each photo
+        let m: lcc_develop::Mask = serde_json::from_value(back[0].settings["masks"][0].clone()).unwrap();
+        assert!(matches!(&m.components[0].shape, lcc_develop::MaskShape::Object { hint, .. } if hint.is_empty()));
+        // a plain preset is still written as version 1, which older builds read
+        let plain = Preset { settings: json!({"light": {"exposure": 0.3}}), ..pr };
+        let v: Value = serde_json::from_str(&to_lcpreset(&[plain])).unwrap();
+        assert_eq!(v["version"], json!(1));
+    }
+
+    #[test]
+    fn hostile_preset_files_are_errors_not_panics() {
+        let f = |presets: Value, version: Value| json!({"format": LCPRESET_FORMAT, "version": version, "presets": presets}).to_string();
+        let one = |settings: Value| json!([{"id": "x", "name": "X", "group": "G", "settings": settings}]);
+        let many: Vec<Value> = (0..=MAX_PRESET_MASKS).map(|k| json!({"id": k, "components": [], "adjust": {}})).collect();
+        let deep = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        let cases: Vec<(String, &str)> = vec![
+            (f(one(json!({})), json!(LCPRESET_VERSION + 1)), "newer version"),
+            (f(one(json!({})), json!(0)), "version 0"),
+            (f(one(json!({})), json!(u64::MAX)), "huge version"),
+            (f(one(json!({})), json!(-1)), "negative version"),
+            (f(one(json!({"masks": {"a": 1}})), json!(2)), "masks not a list"),
+            (f(one(json!({"masks": [42]})), json!(2)), "mask not an object"),
+            (f(one(json!({"masks": [{"components": [{"shape": {"kind": "nope"}}]}]})), json!(2)), "unknown shape"),
+            (f(one(json!({"masks": many})), json!(2)), "too many masks"),
+            (f(one(json!({"masks": [{"adjust": {"exposure": "lots"}}]})), json!(2)), "wrong type"),
+            (deep.clone(), "deep nesting"),
+            (format!("{{\"format\": \"{LCPRESET_FORMAT}\", \"version\": 2, \"presets\": {deep}}}"), "deep presets"),
+            ("\u{feff}".to_string(), "BOM only"),
+        ];
+        for (text, why) in cases {
+            assert!(parse_preset_file("x.lcpreset", text.as_bytes()).is_err(), "{why} was accepted");
+        }
+        // version 1 files still read
+        assert!(parse_preset_file("x.lcpreset", f(one(json!({"light": {"exposure": 1.0}})), json!(1)).as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn without_model_masks_the_rest_of_an_adaptive_preset_applies() {
+        let pr = object_and_sky();
+        let (same, none) = without_unavailable_masks(&pr, true);
+        assert!(none.is_empty() && same == pr);
+        let (rest, skipped) = without_unavailable_masks(&pr, false);
+        assert_eq!(skipped, ["Pick"]);
+        let out = rest.apply(&lcc_develop::DevelopSettings::default(), 1.0);
+        assert!((out.light.exposure - 0.3).abs() < 1e-9, "the look applies");
+        assert_eq!(out.masks.len(), 1, "the sky mask needs no model");
+        assert!(matches!(out.masks[0].components[0].shape, lcc_develop::MaskShape::Sky));
+        // every mask needing the model: no `masks` left at all
+        let only = Preset { settings: json!({"masks": [pr.settings["masks"][0].clone()]}), ..pr };
+        let (rest, skipped) = without_unavailable_masks(&only, false);
+        assert_eq!(skipped.len(), 1);
+        assert!(rest.settings.get("masks").is_none());
+    }
+
+    #[test]
+    fn applying_an_adaptive_preset_reports_the_masks_this_build_skips() {
+        let mut s = crate::Session::with_demo();
+        let pr = object_and_sky();
+        s.presets.push(pr.clone());
+        let id = s.active().unwrap();
+        let out = s.execute("preset.apply", &json!({"id": pr.id, "ids": [id]})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert!((d.light.exposure - 0.3).abs() < 1e-9);
+        let skipped = out["skipped"].as_array().unwrap();
+        if model_masks_in_build() {
+            assert!(skipped.is_empty());
+            assert_eq!(d.masks.len(), 2);
+        } else {
+            assert_eq!(skipped, &[json!("Pick")]);
+            assert_eq!(d.masks.len(), 1);
+        }
+    }
 
     #[test]
     fn builtin_presets_parse_and_apply() {

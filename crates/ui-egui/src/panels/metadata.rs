@@ -1,8 +1,4 @@
-//! The Metadata panel (Window ▸ Info): field presets (Default, EXIF, IPTC, IPTC Extension,
-//! Location, Large Caption, Minimal), metadata presets (apply / save / delete), copy and paste,
-//! and editing many photos at once — a field whose value differs across the selection shows
-//! `<mixed>` and typing into it sets every selected photo.
-
+use crate::popup_typeahead::PopupItems;
 use std::sync::Arc;
 
 use egui::{Sense, vec2};
@@ -14,7 +10,6 @@ use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::widgets::{divider, register, text_button};
 
-/// The panel's field presets: (id, menu label).
 pub const PRESETS: [(&str, &str); 7] = [
     ("default", "Default"),
     ("exif", "EXIF"),
@@ -29,17 +24,12 @@ pub fn preset_ids() -> Vec<&'static str> {
     PRESETS.iter().map(|(k, _)| *k).collect()
 }
 
-/// What `<mixed>` reads as.
 pub const MIXED: &str = "< mixed >";
 
-/// One row of the panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    /// An editable text field: photo.setMeta key, label, lines.
     Text(&'static str, &'static str, usize),
-    /// A read-only value: key of [`value`], label.
     Info(&'static str, &'static str),
-    /// A section title inside the panel.
     Section(&'static str),
     CopyrightStatus,
     FileName,
@@ -48,14 +38,10 @@ pub enum Row {
     Gps,
     Rating,
     Label,
-    /// Where the camera focused, and how (View ▸ Show Focus Point draws it): only shown when the
-    /// active photo's file records it.
     Focus,
-    /// Camera card details for one photo: virtual copy, focus analysis, offline state, All Metadata….
     Extras,
 }
 
-/// The rows of a field preset (unknown ids fall back to Default).
 pub fn rows(preset: &str) -> Vec<Row> {
     use Row::*;
     let place = [
@@ -170,7 +156,6 @@ pub fn rows(preset: &str) -> Vec<Row> {
     v
 }
 
-/// A field of a photo as text (editable keys are photo.setMeta's; the others read-only).
 pub fn value(p: &Photo, key: &str) -> String {
     let m = &p.meta;
     match key {
@@ -225,7 +210,6 @@ pub fn value(p: &Photo, key: &str) -> String {
     }
 }
 
-/// The rows of a clip's Video section (shown under any preset when the active photo is a video).
 pub const VIDEO_ROWS: [(&str, &str); 6] = [
     ("videoDuration", "Duration"),
     ("frameRate", "Frame Rate"),
@@ -235,8 +219,6 @@ pub const VIDEO_ROWS: [(&str, &str); 6] = [
     ("trim", "Trim"),
 ];
 
-/// A clip's video field; empty for a still, and for a clip not yet probed (no `VideoMeta`) beyond
-/// what the catalog row knows (duration, size).
 fn video_value(p: &Photo, key: &str) -> String {
     if !crate::video_ui::is_video(p) {
         return String::new();
@@ -261,7 +243,6 @@ fn video_value(p: &Photo, key: &str) -> String {
     }
 }
 
-/// The shared value of a field across photos; `None` = mixed.
 pub fn common(photos: &[Arc<Photo>], key: &str) -> Option<String> {
     let mut it = photos.iter().map(|p| value(p, key));
     let first = it.next().unwrap_or_default();
@@ -280,12 +261,10 @@ fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 6, bottom: 6 }).show(ui, add);
 }
 
-/// The photos the panel shows and edits: the selection, or (Show Metadata for Target Photo Only) the active photo `id` alone.
 fn shown_ids(selected: Vec<PhotoId>, id: PhotoId, target_only: bool) -> Vec<PhotoId> {
     if target_only { vec![id] } else { selected }
 }
 
-/// The panel. `id` is the active photo; the fields show (and edit) every selected photo.
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let targets = shown_ids(app.session.selected(), id, app.ui.settings.metadata_target_only);
@@ -317,8 +296,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             );
         }
     });
-    // a raw shown from its embedded preview says so first, where it is seen without scrolling; its
-    // Reload button tries the full decode again (a newer build may read the file now)
     if let Some(why) = &active.preview_only {
         padded(ui, |ui| {
             if crate::widgets::preview_only_notice(ui, "info", why) {
@@ -357,13 +334,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 info_row(ui, label, common(&photos, key).as_deref());
             }
         }
-        // G19: custom fields of metadata-provider plug-ins, on every photo shown
         #[cfg(not(target_arch = "wasm32"))]
         super::plugins::metadata_section(app, ui, active.id.0, &photos, &ids);
     });
 }
 
-/// Panel preset · metadata preset · copy / paste.
 fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
@@ -371,7 +346,7 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
         let current = PRESETS.iter().find(|(k, _)| *k == app.ui.lib.metadata_preset).map_or("Default", |(_, l)| *l);
         let r = egui::ComboBox::from_id_salt("metadata-panel-preset").selected_text(crate::i18n::tr(current)).show_ui(ui, |ui| {
             for (k, l) in PRESETS {
-                if ui.selectable_label(k == app.ui.lib.metadata_preset, crate::i18n::tr(l)).clicked() {
+                if ui.pick_label(k == app.ui.lib.metadata_preset, crate::i18n::tr(l)).clicked() {
                     let _ = app.run("metadata.panelPreset", json!({"preset": k}));
                 }
             }
@@ -387,7 +362,7 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
                 if ui.button(n).clicked()
                     && let Err(e) = app.run("metadata.applyPreset", json!({"name": n, "ids": ids}))
                 {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
             }
             if !names.is_empty() {
@@ -421,8 +396,6 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
                 }
             }
             ui.separator();
-            // Lightroom Classic metadata presets, XMP metadata templates, .lcmeta (and anything else
-            // Import Profiles & Presets… takes)
             if ui.button(crate::i18n::tr("Import Presets…")).clicked() {
                 let _ = app.run("file.importPresets", json!({}));
             }
@@ -470,18 +443,12 @@ fn info_row(ui: &mut egui::Ui, label: &str, v: Option<&str>) {
     ui.add_space(2.0);
 }
 
-/// A labelled text field: the typed text lives in egui memory while focused and is saved
-/// (photo.setMeta `key`, on every photo shown) when the field loses focus. A mixed field is empty
-/// with a `<mixed>` hint; leaving it empty changes nothing. Shared with the Map module's side
-/// panel (fork #784).
 pub(crate) fn text_field(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>], ids: &[u64], label: &str, key: &str, lines: usize) {
     small(ui, label);
     let shared = common(photos, key);
     let shown = shared.clone().unwrap_or_default();
     let id = egui::Id::new(("info-field", key));
     let mut text: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| shown.clone());
-    // the shared text field (upstream's Info panel): Return (one line) or leaving saves, Esc gives the
-    // edit up, right-click has the edit menu
     let widget = format!("field:{key}");
     let field = if lines > 1 {
         crate::text_field::TextField::multiline(&widget, &mut text).rows(lines)
@@ -491,8 +458,6 @@ pub(crate) fn text_field(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Phot
     let field = if shared.is_none() { field.hint(MIXED) } else { field };
     let r = field.width(f32::INFINITY).show(ui);
     crate::access::label(&r.response, label);
-    // the photos an edit saves to are the ones shown when it began (issue #281): a selection that
-    // changes while the field is still being edited (Select All from the menu bar) gains nothing
     let targets_id = id.with("targets");
     let targets: Vec<u64> = ui.data(|d| d.get_temp(targets_id)).unwrap_or_else(|| ids.to_vec());
     if r.editing {
@@ -512,7 +477,6 @@ pub(crate) fn text_field(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Phot
     ui.add_space(6.0);
 }
 
-/// Copyright Status: Unknown / Copyrighted / Public Domain (`xmpRights:Marked`).
 fn copyright_status(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     small(ui, "Copyright Status");
     let current = photos.first().map(|p| p.meta.copyright_status).unwrap_or_default();
@@ -520,7 +484,7 @@ fn copyright_status(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) 
     let text = if mixed { MIXED.to_string() } else { crate::i18n::tr(current.label()).to_string() };
     let r = egui::ComboBox::from_id_salt("info-copyright-status").selected_text(text).show_ui(ui, |ui| {
         for st in lcc_catalog::CopyrightStatus::ALL {
-            if ui.selectable_label(!mixed && st == current, crate::i18n::tr(st.label())).clicked() && (mixed || st != current) {
+            if ui.pick_label(!mixed && st == current, crate::i18n::tr(st.label())).clicked() && (mixed || st != current) {
                 let _ = app.run("photo.setMeta", json!({"copyrightStatus": st.id()}));
             }
         }
@@ -545,6 +509,27 @@ fn file_name(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
         && let Some(n) = &p.copy_name
     {
         ui.label(egui::RichText::new(format!("{} {n}", crate::i18n::tr("Copy Name:"))).size(11.5).color(t.text_label));
+    }
+    if let [p] = photos
+        && let Some(c) = &p.companion_jpeg
+    {
+        ui.horizontal(|ui| {
+            let name = std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| c.clone());
+            let r = ui
+                .label(egui::RichText::new(format!("{} {name}", crate::i18n::tr("Companion JPEG:"))).size(11.5).color(t.text_label))
+                .on_hover_text(crate::i18n::tr("The JPEG beside this raw's file, kept with it: not a photo of its own."));
+            if app.services.reveal.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if crate::widgets::icon_button(ui, "infoCompanion", Icon::Folder, vec2(20.0, 20.0), false, true, crate::menus::reveal_label())
+                        .clicked()
+                        && let Some(reveal) = app.services.reveal.as_mut()
+                    {
+                        let _ = reveal(c);
+                    }
+                });
+            }
+            r
+        });
     }
     ui.add_space(4.0);
 }
@@ -586,8 +571,6 @@ fn captured(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     ui.add_space(6.0);
 }
 
-/// GPS: typed as "lat, lon" (or degrees / minutes / seconds); empty clears it. Shared with the Map
-/// module's side panel (fork #784).
 pub(crate) fn gps(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>], ids: &[u64]) {
     let t = Tokens::get(ui.ctx());
     let shared = common(photos, "gps");
@@ -609,7 +592,7 @@ pub(crate) fn gps(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>], id
         && !(shared.is_none() && text.trim().is_empty())
         && let Err(e) = app.run("photo.setMeta", json!({"ids": ids, "gps": text.trim()}))
     {
-        app.toast(ui.ctx(), e);
+        app.toast_error(ui.ctx(), e);
     }
     if let [p] = photos
         && let Some((la, lo)) = p.meta.gps
@@ -623,7 +606,7 @@ pub(crate) fn gps(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>], id
             {
                 let url = format!("https://www.openstreetmap.org/?mlat={la:.6}&mlon={lo:.6}#map=15/{la:.6}/{lo:.6}");
                 if let Err(e) = crate::links::open(app, &url) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
             }
         });
@@ -649,7 +632,6 @@ pub(crate) fn rating(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>])
     let current = shared.as_deref().and_then(|r| r.parse::<u8>().ok()).unwrap_or(0);
     ui.horizontal(|ui| {
         if let Some(r) = crate::rating::Rating::new("info", current).show(ui) {
-            // in Compare / Survey only the active photo, as the rating keys and the bottom pill do
             let mut params = json!({"rating": r});
             crate::panels::compare::target_active(app, &mut params);
             let _ = app.run("photo.rate", params);
@@ -661,7 +643,6 @@ pub(crate) fn rating(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>])
     ui.add_space(6.0);
 }
 
-/// Colour label: one swatch per label (hover shows its name); clicking the current one clears it.
 pub(crate) fn label(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) {
     let t = Tokens::get(ui.ctx());
     small(ui, "Label");
@@ -699,12 +680,9 @@ pub(crate) fn label(app: &mut LccApp, ui: &mut egui::Ui, photos: &[Arc<Photo>]) 
     ui.add_space(6.0);
 }
 
-/// The Focus row: the camera's focus mode, AF area and tracking of the active photo; nothing when
-/// its file records no focus point.
 fn focus(ui: &mut egui::Ui, p: &Photo) {
     let Some(text) = focus_text(p.meta.focus.as_ref()) else { return };
     let t = Tokens::get(ui.ctx());
-    // the panel's width, so "AF-C · Expanded Flexible Spot · Face tracking" wraps instead of being cut
     let r = ui.horizontal_wrapped(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(110.0, 18.0), Sense::hover());
         ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, crate::i18n::tr("Focus"), t.font(11.5), t.text_dim);
@@ -714,18 +692,13 @@ fn focus(ui: &mut egui::Ui, p: &Photo) {
     ui.add_space(2.0);
 }
 
-/// The camera's focus mode, AF area and tracking in the interface language ("AF-C · Wide · Animal Eye
-/// Tracking"), or `None` when the photo has no focus point.
 pub(crate) fn focus_text(f: Option<&lcc_meta::FocusPoint>) -> Option<String> {
     let f = f?;
-    // (the AF area `Tracking`, not the book's letter spacing: its own context)
     let words: Vec<&str> =
         f.words().into_iter().map(|w| if w == "Tracking" { crate::i18n::tr("focus|Tracking") } else { crate::i18n::tr(w) }).collect();
     Some(if words.is_empty() { crate::i18n::tr("Focus point").to_string() } else { words.join(" · ") })
 }
 
-/// The active photo's extras: virtual copy, analysis, offline original / smart preview, All Metadata…
-/// (the preview-only notice heads the panel, see [`show`]).
 fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
     let t = Tokens::get(ui.ctx());
     recipe_card(app, ui, p.id);
@@ -737,7 +710,9 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
             .unwrap_or_else(|| crate::i18n::tr("a removed photo").into());
         ui.label(egui::RichText::new(crate::i18n::tr_format!("Virtual copy “{name}” of {of}", name = name, of = of)).color(t.text_label));
     }
-    if let Some(a) = p.analysis {
+    if let Some(report) = p.cull_report.as_deref() {
+        cull_card(app, ui, p.id, report, p.analysis.as_ref());
+    } else if let Some(a) = p.analysis.filter(has_cull_measures) {
         let mut line = crate::i18n::tr_format!("Focus {:.0}", a.sharpness);
         if a.clipped > 0.02 {
             line.push_str(&crate::i18n::tr_format!(" · {:.0}% clipped", a.clipped * 100.0));
@@ -748,14 +723,25 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
         if let Some(eyes) = a.eyes_open {
             line.push_str(&crate::i18n::tr_format!(" · eyes {:.0}%", eyes * 100.0));
         }
-        if let Some(aest) = a.aesthetic {
-            line.push_str(&crate::i18n::tr_format!(" · aesthetic {:.1}", aest));
-        }
         ui.add_space(4.0);
         ui.label(egui::RichText::new(line).color(t.text_dim));
+        ui.add_space(2.0);
+        suggestion_rows(ui, &t, &a);
     }
-    // offline originals / smart previews (cached answers, checked off the UI thread: unknown
-    // counts as online / no smart preview)
+    if let Some(q) = p.analysis.and_then(|a| a.quality) {
+        quality_card(ui, &q);
+    }
+    if has_scan_results(p) {
+        let clear = text_button(ui, "clearAnalysis", crate::i18n::tr("Clear Analysis Results"), false);
+        register(ui.ctx(), "button:clearAnalysis", clear.rect);
+        if clear.clicked() {
+            let _ = app.run("photo.clearAnalysis", json!({"ids": [p.id.0]}));
+        }
+    }
+    // the AI aesthetic score (#488) stands on its own: it comes from the index, not a culling run
+    if let Some(score) = p.analysis.and_then(|a| a.ai_aesthetic) {
+        ui.label(egui::RichText::new(crate::i18n::tr_format!("AI aesthetic {:.1} / 10", score)).color(t.text_dim));
+    }
     if let lcc_catalog::Source::File { path } = &p.source {
         let avail = &app.session.media.availability;
         let online = !avail.is_offline(path);
@@ -777,6 +763,13 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
     ui.add_space(10.0);
     #[cfg(not(target_arch = "wasm32"))]
     super::connections::metadata_rows(app, ui, p.id);
+    // where the photo is published: open each copy (an Immich page, a Hard Drive file)
+    #[cfg(not(target_arch = "wasm32"))]
+    for (i, d) in super::cells::destinations(app, ui.ctx(), p.id).iter().enumerate().filter(|(_, d)| d.url.is_some() || d.file.is_some()) {
+        if text_button(ui, &format!("openPublished-{i}"), &super::cells::destination_label(d), false).clicked() {
+            super::cells::open_destination(app, d);
+        }
+    }
     if text_button(ui, "allMetadata", crate::i18n::tr("All Metadata…"), false)
         .on_hover_text(crate::i18n::tr("Every EXIF, GPS and XMP field in the file"))
         .clicked()
@@ -785,8 +778,6 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
     }
 }
 
-/// In-camera Fujifilm film settings. Loaded once per photo from `photo.fujiRecipe`
-/// (a RAF reads its embedded JPEG, not the sensor data) and cached for this panel.
 #[derive(Clone)]
 struct RecipeCache {
     id: u64,
@@ -817,7 +808,6 @@ fn load_recipe(app: &mut LccApp, id: PhotoId) -> RecipeCache {
     RecipeCache { id: id.0, text, lines }
 }
 
-/// The Fujifilm film recipe card (only for photos whose MakerNote carries one).
 fn recipe_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let key = egui::Id::new("info-fuji-recipe");
     let cached: Option<RecipeCache> = ui.data(|d| d.get_temp(key));
@@ -850,6 +840,421 @@ fn recipe_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.ctx().copy_text(cache.text.clone());
         }
     });
+    ui.add_space(6.0);
+}
+
+/// Display label for an Assisted Culling badge (`Select`, `Review`, `Reject`).
+pub(crate) fn cull_badge_label(badge: lcc_catalog::CullBadge) -> &'static str {
+    match badge {
+        lcc_catalog::CullBadge::Select => "Select",
+        lcc_catalog::CullBadge::Review => "Review",
+        lcc_catalog::CullBadge::Reject => "Reject",
+    }
+}
+
+/// Display label for an eye-openness state.
+pub(crate) fn cull_eyes_label(eyes: lcc_catalog::EyesState) -> &'static str {
+    match eyes {
+        lcc_catalog::EyesState::Open => "Open",
+        lcc_catalog::EyesState::Closed => "Closed",
+        lcc_catalog::EyesState::Uncertain => "Can't Tell",
+        lcc_catalog::EyesState::None => "No Faces",
+    }
+}
+
+/// Translated list of active Assisted Culling criteria/reasons for `r`.
+pub(crate) fn cull_reason_labels(r: &lcc_catalog::CullReasons) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if r.soft_subject {
+        out.push(crate::i18n::tr("Soft subject"));
+    }
+    if r.soft_eyes {
+        out.push(crate::i18n::tr("Soft eyes"));
+    }
+    if r.closed_eyes {
+        out.push(crate::i18n::tr("Closed eyes"));
+    }
+    if r.eyes_uncertain {
+        out.push(crate::i18n::tr("Eyes uncertain"));
+    }
+    if r.misfire {
+        out.push(crate::i18n::tr("Misfire"));
+    }
+    if r.underexposed {
+        out.push(crate::i18n::tr("Underexposed"));
+    }
+    if r.overexposed {
+        out.push(crate::i18n::tr("Overexposed"));
+    }
+    if r.document {
+        out.push(crate::i18n::tr("Document / receipt"));
+    }
+    if r.burst_duplicate {
+        out.push(crate::i18n::tr("Burst duplicate"));
+    }
+    out
+}
+
+/// Hover tooltip summarizing a photo's Assisted Culling report for grid cells and Loupe badges.
+pub(crate) fn cull_tooltip(r: &lcc_catalog::CullReport) -> String {
+    let badge_text = match r.effective_badge() {
+        Some(b) => crate::i18n::tr(cull_badge_label(b)),
+        None => crate::i18n::tr("Cleared"),
+    };
+    let mut tip = if r.is_measured() {
+        format!("{}: {} ({:.0}/100)", crate::i18n::tr("Assisted Culling"), badge_text, r.overall)
+    } else {
+        format!("{}: {}", crate::i18n::tr("Assisted Culling"), badge_text)
+    };
+    let reasons = cull_reason_labels(&r.reasons);
+    if !reasons.is_empty() {
+        tip.push_str(" · ");
+        tip.push_str(&reasons.join(", "));
+    }
+    if r.burst_group.is_some() && r.burst_best {
+        tip.push_str(" · ");
+        tip.push_str(crate::i18n::tr("Top candidate in burst"));
+    }
+    if r.manual.is_some() {
+        tip.push_str(" · ");
+        tip.push_str(crate::i18n::tr("Manual override"));
+    }
+    tip
+}
+
+fn cull_bar_row(ui: &mut egui::Ui, t: &Tokens, label: &str, value_text: &str, frac: f32, color: egui::Color32, warn: bool) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(11.5).color(if warn { color } else { t.text_label }));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(value_text).size(11.5).color(if warn { color } else { t.text }));
+        });
+    });
+    let w = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 4.0), Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, egui::Color32::from_white_alpha(20));
+    let fill_w = (w * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { 2.0 } else { 0.0 });
+    let fill_rect = egui::Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+    ui.painter().rect_filled(fill_rect, 2.0, color);
+    ui.add_space(4.0);
+}
+
+/// Whether an analysis holds Assisted Culling's measures (not only an Image Quality Scanner result, whose sharpness the
+/// quality card already shows).
+fn has_cull_measures(a: &lcc_catalog::Analysis) -> bool {
+    a.cull_score.is_some()
+        || a.suggested.is_some()
+        || a.aesthetic.is_some()
+        || a.group.is_some()
+        || a.eyes_open.is_some()
+        || (a.quality.is_none() && (a.sharpness > 0.0 || a.clipped > 0.0))
+}
+
+/// Whether a photo holds results Clear Analysis Results removes (not only the AI aesthetic score, which it keeps).
+fn has_scan_results(p: &Photo) -> bool {
+    p.cull_report.is_some() || p.analysis.is_some_and(|a| a.quality.is_some() || has_cull_measures(&a))
+}
+
+/// The stars a culling run suggested as text, ★ filled and ☆ empty.
+pub(crate) fn stars_text(stars: u8) -> String {
+    let n = usize::from(stars.min(5));
+    format!("{}{}", "★".repeat(n), "☆".repeat(5 - n))
+}
+
+/// The Pick Flag a suggested star rating stands for (the cull ladder's cuts: five is a pick, one a reject).
+fn suggested_flag_label(stars: u8) -> &'static str {
+    match stars {
+        5 => "Pick",
+        1 => "Reject",
+        _ => "Unflagged",
+    }
+}
+
+/// Assisted Culling's combined score, suggested stars and flag, and aesthetic (1..10) as Info rows (issue #1769).
+fn suggestion_rows(ui: &mut egui::Ui, t: &Tokens, a: &lcc_catalog::Analysis) {
+    if let Some(cs) = a.cull_score.filter(|v| v.is_finite()) {
+        let pct = (cs * 100.0).clamp(0.0, 100.0);
+        cull_bar_row(ui, t, crate::i18n::tr("Cull Score"), &format!("{pct:.0}/100"), pct / 100.0, t.accent, false);
+    }
+    if let Some(stars) = a.suggested {
+        let flag = crate::i18n::tr(suggested_flag_label(stars));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("Suggested")).size(11.5).color(t.text_label));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(format!("{} · {flag}", stars_text(stars))).size(11.5).color(t.text));
+            });
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(aes) = a.aesthetic.filter(|v| v.is_finite()) {
+        let aes = aes.clamp(0.0, 10.0);
+        cull_bar_row(ui, t, crate::i18n::tr("Aesthetic"), &format!("{aes:.1}/10"), aes / 10.0, t.text_dim, false);
+    }
+}
+
+/// The Image Quality Scanner's result in the Info panel (issue #1769): the score out of 100, its verdict, and the four
+/// factors it was made of (compression is not measured on a raw).
+fn quality_card(ui: &mut egui::Ui, q: &lcc_catalog::QualityScan) {
+    let t = Tokens::get(ui.ctx());
+    let (verdict, color) = match q.verdict {
+        lcc_catalog::QualityVerdict::Accepted => ("Accepted", t.pick),
+        lcc_catalog::QualityVerdict::Rejected => ("Rejected", t.reject),
+        lcc_catalog::QualityVerdict::Pending => ("Pending", t.caution),
+    };
+    ui.add_space(6.0);
+    let card = egui::Frame::NONE
+        .fill(t.canvas)
+        .corner_radius(6.0)
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.35)))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr("Image Quality")).font(t.semibold(12.0)).color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let score = if q.has_score() && q.score.is_finite() { format!("{:.1}/100", q.score.clamp(0.0, 100.0)) } else { "–".into() };
+                    ui.label(egui::RichText::new(score).font(t.semibold(11.5)).color(t.text));
+                    egui::Frame::NONE.fill(color.gamma_multiply(0.22)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(7, 1)).show(
+                        ui,
+                        |ui| {
+                            ui.label(egui::RichText::new(crate::i18n::tr(verdict)).font(t.semibold(10.5)).color(color));
+                        },
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            let factors =
+                [("Sharpness", Some(q.sharpness)), ("Noise", Some(q.noise)), ("Exposure", Some(q.exposure)), ("Compression", q.compression)];
+            for (label, value) in factors {
+                match value.filter(|v| v.is_finite()) {
+                    Some(v) => {
+                        let v = v.clamp(0.0, 100.0);
+                        cull_bar_row(ui, &t, crate::i18n::tr(label), &format!("{v:.0}"), v / 100.0, t.text_dim, false);
+                    }
+                    None => cull_bar_row(ui, &t, crate::i18n::tr(label), "–", 0.0, t.text_dim, false),
+                }
+            }
+        });
+    register(ui.ctx(), "panel:qualityScan", card.response.rect);
+    ui.add_space(6.0);
+}
+
+/// Assisted Culling score & per-face breakdown card inside the Info / Metadata panel (issue #1996).
+fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::CullReport, analysis: Option<&lcc_catalog::Analysis>) {
+    let t = Tokens::get(ui.ctx());
+    let (badge_label, badge_color) = match r.effective_badge() {
+        Some(lcc_catalog::CullBadge::Select) => (crate::i18n::tr("Select"), t.pick),
+        Some(lcc_catalog::CullBadge::Review) => (crate::i18n::tr("Review"), t.caution),
+        Some(lcc_catalog::CullBadge::Reject) => (crate::i18n::tr("Reject"), t.reject),
+        None => (crate::i18n::tr("Cleared"), t.text_dim),
+    };
+    ui.add_space(6.0);
+    let card = egui::Frame::NONE
+        .fill(t.canvas)
+        .corner_radius(6.0)
+        .stroke(egui::Stroke::new(1.0, badge_color.gamma_multiply(0.35)))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr("Assisted Culling")).font(t.semibold(12.0)).color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if r.is_measured() {
+                        ui.label(egui::RichText::new(format!("{:.0}/100", r.overall)).font(t.semibold(11.5)).color(t.text));
+                    }
+                    egui::Frame::NONE.fill(badge_color.gamma_multiply(0.22)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(7, 1)).show(
+                        ui,
+                        |ui| {
+                            ui.label(egui::RichText::new(badge_label).font(t.semibold(10.5)).color(badge_color));
+                        },
+                    );
+                    if r.manual.is_some() {
+                        ui.label(egui::RichText::new(crate::i18n::tr("Manual")).size(10.5).color(t.text_dim));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if !r.is_measured() {
+                ui.label(egui::RichText::new(crate::i18n::tr("Manual badge (not yet scored)")).size(11.5).color(t.text_dim));
+            } else {
+                let subj_label = if r.face_aware {
+                    format!("{} ({})", crate::i18n::tr("Subject Focus"), crate::i18n::tr("face"))
+                } else {
+                    crate::i18n::tr("Subject Focus").to_string()
+                };
+                let subj_color = if r.reasons.soft_subject { t.reject } else { t.pick };
+                cull_bar_row(ui, &t, &subj_label, &format!("{:.0}", r.subject_focus), r.subject_focus / 100.0, subj_color, r.reasons.soft_subject);
+
+                if r.face_aware {
+                    cull_bar_row(ui, &t, crate::i18n::tr("Frame Focus"), &format!("{:.0}", r.frame_focus), r.frame_focus / 100.0, t.text_dim, false);
+                }
+                if let Some(ef) = r.eye_focus {
+                    let ef_color = if r.reasons.soft_eyes { t.reject } else { t.pick };
+                    cull_bar_row(ui, &t, crate::i18n::tr("Eye Focus"), &format!("{ef:.0}"), ef / 100.0, ef_color, r.reasons.soft_eyes);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(crate::i18n::tr("Eyes")).size(11.5).color(t.text_label));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let eyes_color = match r.eyes {
+                            lcc_catalog::EyesState::Open => t.pick,
+                            lcc_catalog::EyesState::Closed => t.reject,
+                            lcc_catalog::EyesState::Uncertain => t.caution,
+                            lcc_catalog::EyesState::None => t.text_dim,
+                        };
+                        ui.label(egui::RichText::new(crate::i18n::tr(cull_eyes_label(r.eyes))).size(11.5).color(eyes_color));
+                    });
+                });
+                ui.add_space(4.0);
+
+                let mis_color = if r.reasons.misfire { t.reject } else { t.text_dim };
+                cull_bar_row(ui, &t, crate::i18n::tr("Misfire"), &format!("{:.0}", r.misfire), r.misfire / 100.0, mis_color, r.reasons.misfire);
+
+                let exp_warn = r.reasons.underexposed || r.reasons.overexposed;
+                let exp_worst = r.underexposed.max(r.overexposed);
+                let exp_color = if exp_warn { t.reject } else { t.text_dim };
+                let exp_val = format!("{:.0} / {:.0}", r.underexposed, r.overexposed);
+                let exp_lbl = format!("{} ({}/{})", crate::i18n::tr("Exposure"), crate::i18n::tr("Underexposed"), crate::i18n::tr("Overexposed"));
+                cull_bar_row(ui, &t, &exp_lbl, &exp_val, exp_worst / 100.0, exp_color, exp_warn);
+
+                let doc_color = if r.reasons.document { t.caution } else { t.text_dim };
+                cull_bar_row(
+                    ui,
+                    &t,
+                    crate::i18n::tr("Document / receipt"),
+                    &format!("{:.0}", r.document),
+                    r.document / 100.0,
+                    doc_color,
+                    r.reasons.document,
+                );
+
+                let reasons = cull_reason_labels(&r.reasons);
+                if !reasons.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!("{}: {}", crate::i18n::tr("Criteria"), reasons.join(" · ")))
+                            .size(11.0)
+                            .color(if r.reasons.has_hard_reject() { t.reject } else { t.caution }),
+                    );
+                }
+
+                if let Some(a) = analysis {
+                    ui.add_space(4.0);
+                    suggestion_rows(ui, &t, a);
+                }
+
+                if let Some(gid) = r.burst_group {
+                    ui.add_space(4.0);
+                    let status = if r.burst_best { crate::i18n::tr("Top candidate in burst") } else { crate::i18n::tr("Candidate") };
+                    ui.label(egui::RichText::new(format!("{} #{gid} · {status}", crate::i18n::tr("Burst"))).size(11.0).color(t.text_label));
+                    if let Some(stack_ids) = app.session.catalog.stack_of(id).map(|st| st.photos.iter().map(|pid| pid.0).collect::<Vec<_>>())
+                        && stack_ids.len() >= 2
+                    {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            let cmp = text_button(ui, "cullCompareBurst", crate::i18n::tr("Compare"), false);
+                            register(ui.ctx(), "button:cullCompareBurst", cmp.rect);
+                            if cmp.clicked() {
+                                let _ = app.run("library.select", json!({"ids": stack_ids}));
+                                let _ = app.run("view.compare", json!({}));
+                            }
+                            let surv = text_button(ui, "cullSurveyBurst", crate::i18n::tr("Survey"), false);
+                            register(ui.ctx(), "button:cullSurveyBurst", surv.rect);
+                            if surv.clicked() {
+                                let _ = app.run("library.select", json!({"ids": stack_ids}));
+                                let _ = app.run("view.survey", json!({}));
+                            }
+                        });
+                    }
+                }
+
+                if !r.faces.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} ({})", crate::i18n::tr("Faces"), r.faces.len()))
+                                .font(t.semibold(11.0))
+                                .color(t.text_label),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let strip = text_button(ui, "cullEyeStrip", crate::i18n::tr("Eye Focus Strip"), app.eye_focus_on());
+                            register(ui.ctx(), "button:cullEyeStrip", strip.rect);
+                            if strip.clicked() {
+                                let _ = app.run("view.eyeFocus", json!({}));
+                            }
+                        });
+                    });
+                    for (idx, face) in r.faces.iter().enumerate() {
+                        let who = face
+                            .person
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("{} {}", crate::i18n::tr("Face"), idx + 1));
+                        let main_tag = if face.main_subject { format!(" [{}]", crate::i18n::tr("Main")) } else { String::new() };
+                        let eye_part = match face.eye_sharpness {
+                            Some(es) => {
+                                format!("{} {:.0} · {} {:.0}", crate::i18n::tr("face"), face.face_sharpness, crate::i18n::tr("Eye Focus"), es)
+                            }
+                            None => format!("{} {:.0}", crate::i18n::tr("face"), face.face_sharpness),
+                        };
+                        let state_text = if face.sunglasses {
+                            format!("{} ({})", crate::i18n::tr(cull_eyes_label(face.eyes)), crate::i18n::tr("Sunglasses"))
+                        } else {
+                            crate::i18n::tr(cull_eyes_label(face.eyes)).to_string()
+                        };
+                        let row_color = match face.eyes {
+                            lcc_catalog::EyesState::Open => t.pick,
+                            lcc_catalog::EyesState::Closed => t.reject,
+                            lcc_catalog::EyesState::Uncertain => t.caution,
+                            lcc_catalog::EyesState::None => t.text_dim,
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("{who}{main_tag}")).size(11.0).color(t.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(state_text).size(11.0).color(row_color));
+                                ui.label(egui::RichText::new(eye_part).size(10.5).color(t.text_dim));
+                            });
+                        });
+                    }
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let is_sel = r.manual == Some(lcc_catalog::CullOverride::Select);
+                let is_rej = r.manual == Some(lcc_catalog::CullOverride::Reject);
+                let is_clr = r.manual == Some(lcc_catalog::CullOverride::Cleared);
+                let b_sel = text_button(ui, "cullOverrideSelect", crate::i18n::tr("Select"), is_sel);
+                register(ui.ctx(), "button:cullOverrideSelect", b_sel.rect);
+                if b_sel.clicked() {
+                    let _ = app.run("cull.setBadge", json!({"ids": [id.0], "badge": "select"}));
+                }
+                let b_rej = text_button(ui, "cullOverrideReject", crate::i18n::tr("Reject"), is_rej);
+                register(ui.ctx(), "button:cullOverrideReject", b_rej.rect);
+                if b_rej.clicked() {
+                    let _ = app.run("cull.setBadge", json!({"ids": [id.0], "badge": "reject"}));
+                }
+                let b_clr = text_button(ui, "cullOverrideClear", crate::i18n::tr("Clear"), is_clr);
+                register(ui.ctx(), "button:cullOverrideClear", b_clr.rect);
+                if b_clr.clicked() {
+                    let _ = app.run("cull.setBadge", json!({"ids": [id.0], "badge": "clear"}));
+                }
+                if r.manual.is_some() {
+                    let b_auto = text_button(ui, "cullOverrideAuto", crate::i18n::tr("Auto"), false);
+                    register(ui.ctx(), "button:cullOverrideAuto", b_auto.rect);
+                    if b_auto.clicked() {
+                        let _ = app.run("cull.setBadge", json!({"ids": [id.0], "badge": "auto"}));
+                    }
+                }
+                let b_dlg = text_button(ui, "cullOpenDialog", crate::i18n::tr("Assisted Culling…"), false);
+                register(ui.ctx(), "button:cullOpenDialog", b_dlg.rect);
+                if b_dlg.clicked() {
+                    let _ = app.run("dialog.cull", json!({}));
+                }
+            });
+        });
+    register(ui.ctx(), "panel:cullReport", card.response.rect);
     ui.add_space(6.0);
 }
 

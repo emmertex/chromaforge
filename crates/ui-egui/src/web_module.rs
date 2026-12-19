@@ -1,13 +1,5 @@
-//! The Web module (P3.6): a live preview of the gallery on the left of the centre and the
-//! settings column on its right (Layout Style, Site Info, Colour Palette, Appearance, Image Info,
-//! Output Settings, Upload Settings, Saved Galleries). Everything it does goes through the
-//! engine's `web.*` commands, so agents and the CLI get the same galleries.
-//!
-//! The preview is drawn by egui from the same settings (palette, columns, thumbnail size, cell
-//! numbers, borders, captions); the exported HTML is the reference (`web.preview` returns it).
-//!
-//! Export, upload and Share via Immich run on a worker thread ([`run`]: `webui.*`).
-
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_webgallery::Server;
 use lcc_webgallery::{GallerySettings, MetadataMode, Template};
@@ -19,7 +11,6 @@ use crate::text_field::TextField;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// The Web module's live state (kept for the session; saved galleries persist).
 #[derive(Clone, Default)]
 pub struct WebUi {
     pub settings: GallerySettings,
@@ -29,17 +20,17 @@ pub struct WebUi {
     pub status: String,
     pub galleries: Vec<String>,
     pub servers: Vec<Server>,
-    /// A host key fingerprint the server showed (`web.hostKey`), waiting for the user to confirm it.
+
     pub host_key_seen: String,
     pub loaded: bool,
-    /// Share via Immich (IMM-SHARELINK).
+
     pub share_account: String,
     pub share_album: String,
     pub share_days: u32,
     pub share_password: String,
     pub share_no_download: bool,
     pub share_hide_metadata: bool,
-    /// The last shared link.
+
     pub share_url: String,
 }
 
@@ -48,29 +39,25 @@ fn state_id() -> egui::Id {
 }
 
 thread_local! {
-    /// A saved gallery (collection id) to load into the module on its next frame (`creation.open`).
+
     static PENDING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// `webui.reload`: re-read the saved galleries and servers and redraw the preview on the next frame.
+
     static RELOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The settings the module shows (for `webui.previewInBrowser` from a command).
+
     static SHOWN: std::cell::RefCell<Option<GallerySettings>> = const { std::cell::RefCell::new(None) };
-    /// Settings a template command wants shown; the module takes them on its next frame.
+
     static QUEUED: std::cell::RefCell<Option<GallerySettings>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The settings the module shows now (the defaults before it was first drawn).
 pub fn shown_settings() -> GallerySettings {
     SHOWN.with(|s| s.borrow().clone()).unwrap_or_default()
 }
 
-/// Makes the module show `s` from its next frame (applying a template).
 pub fn queue_settings(s: GallerySettings) {
     SHOWN.with(|x| *x.borrow_mut() = Some(s.clone()));
     QUEUED.with(|q| *q.borrow_mut() = Some(s));
 }
 
-/// Opens a saved web gallery (a saved creation of kind `web`): its settings load into the module
-/// on the next frame; its photos are the collection's (the caller shows that collection).
 pub fn open_creation(app: &mut LccApp, id: u64) -> Result<Value, String> {
     let c = lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Web))
         .into_iter()
@@ -80,7 +67,6 @@ pub fn open_creation(app: &mut LccApp, id: u64) -> Result<Value, String> {
     Ok(json!({"opened": c.name, "id": id, "photos": c.photos.len()}))
 }
 
-/// Loads a pending saved gallery into `st`.
 fn take_pending(app: &mut LccApp, st: &mut WebUi) {
     let Some(id) = PENDING.with(std::cell::Cell::take) else { return };
     if let Some(c) = lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Web)).into_iter().find(|c| c.id.0 == id) {
@@ -102,7 +88,6 @@ pub struct WebModule;
 
 pub static WEB: WebModule = WebModule;
 
-/// Most thumbnails the preview draws.
 const PREVIEW_MAX: usize = 60;
 
 impl Module for WebModule {
@@ -114,6 +99,9 @@ impl Module for WebModule {
     }
     fn right_panels(&self) -> &'static [PanelId] {
         &[]
+    }
+    fn single_panel(&self) -> bool {
+        true
     }
     fn toolbar(&self, _ui: &mut egui::Ui, _app: &mut LccApp) {}
     fn center(&self, ui: &mut egui::Ui, app: &mut LccApp) {
@@ -133,7 +121,7 @@ impl Module for WebModule {
         }
         if RELOAD.with(std::cell::Cell::take) {
             st.loaded = false;
-            // thumbnails are drawn from the cache: ask for them again
+
             ui.ctx().forget_all_images();
         }
         SHOWN.with(|s| *s.borrow_mut() = Some(st.settings.clone()));
@@ -141,8 +129,14 @@ impl Module for WebModule {
             refresh_lists(app, &mut st);
             st.loaded = true;
         }
+        if !crate::module::edge_visible(app, Edge::Right) {
+            preview(ui, app, &st.settings, area);
+            ui.allocate_rect(area, Sense::hover());
+            store(ui.ctx(), st);
+            return;
+        }
         let mut preview_rect = area;
-        let col_rect = crate::panels::split_side(ui, &mut preview_rect, false, "web:settings", &mut app.ui.right_width, crate::state::RIGHT_WIDTH);
+        let (col_rect, col_max) = crate::panels::side_rect(&mut preview_rect, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
         ui.painter().rect_filled(col_rect, 0.0, t.chrome);
         ui.painter().vline(col_rect.left(), col_rect.y_range(), egui::Stroke::new(1.0, t.divider));
         preview(ui, app, &st.settings, preview_rect);
@@ -150,6 +144,9 @@ impl Module for WebModule {
         egui::ScrollArea::vertical().id_salt("web-settings-scroll").auto_shrink([false, false]).show(&mut col, |ui| {
             settings_column(ui, app, &mut st);
         });
+        if let Some(d) = crate::panels::side_handle(ui, col_rect, false, "web:settings", crate::state::RIGHT_WIDTH, col_max) {
+            app.ui.set_side_width(false, d);
+        }
         ui.allocate_rect(area, Sense::hover());
         store(ui.ctx(), st);
     }
@@ -161,8 +158,6 @@ impl Module for WebModule {
     }
 }
 
-/// Lightroom Classic's Web module keys: ⌘R reloads the preview, ⌘⌥P previews the gallery in the
-/// browser (over the global ⌘R Show in Finder while the Web module is shown).
 const WEB_KEYS: &[ModuleKey] = &[("Cmd+R", "webui.reload", "{}"), ("Cmd+Alt+P", "webui.previewInBrowser", "{}"), crate::help_overlay::KEY];
 
 fn c32(hex: &str) -> Color32 {
@@ -174,7 +169,6 @@ fn to_hex(c: [u8; 3]) -> String {
     format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
 }
 
-/// The gallery as it will look: palette, header, cells with thumbnails.
 fn preview(ui: &mut egui::Ui, app: &mut LccApp, s: &GallerySettings, rect: Rect) {
     let s = s.sanitized();
     let t = Tokens::get(ui.ctx());
@@ -208,12 +202,11 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, s: &GallerySettings, rect: Rect)
     let ids: Vec<_> = ids.into_iter().take(PREVIEW_MAX).collect();
     let inner_w = (rect.width() - 2.0 * pad).max(40.0);
     let gap = 8.0;
-    let scale = 0.6; // the preview is a scaled-down page
+    let scale = 0.6;
     let border = if s.appearance.photo_borders { s.appearance.border_width as f32 * scale } else { 0.0 };
     let border_c = c32(&s.palette.border);
     let mut cells: Vec<Rect> = Vec::new();
     if s.template == Template::Track || s.template == Template::Single {
-        // large image area, then a strip
         let stage_h = (rect.bottom() - y - pad - 90.0).max(60.0);
         let stage = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(inner_w, stage_h));
         cells.push(stage);
@@ -278,7 +271,6 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, s: &GallerySettings, rect: Rect)
     }
 }
 
-/// View ▸ Show Guides: the page margin and every cell outlined, over the preview.
 fn draw_guides(p: &egui::Painter, page: Rect, margin: f32, cells: &[Rect]) {
     let margin_c = Color32::from_rgb(0x2e, 0xa0, 0xff);
     let cell_c = Color32::from_rgb(0xff, 0x4d, 0xc4);
@@ -288,8 +280,6 @@ fn draw_guides(p: &egui::Painter, page: Rect, margin: f32, cells: &[Rect]) {
     }
 }
 
-/// The photo's thumbnail fitted into `r` (a placeholder until it is rendered). A photo whose
-/// thumbnail was never made (not yet seen in the Library grid) has it asked for here.
 fn draw_photo(p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, r: Rect, border: f32, border_c: Color32) {
     crate::panels::grid::request_thumb(app, id, 256, 8);
     let Some(tex) = app.renderer.thumb(id) else {
@@ -343,7 +333,7 @@ fn color_row(ui: &mut egui::Ui, label: &str, hex: &mut String) {
 fn settings_column(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
     let s = &mut st.settings;
     heading(ui, "Template Browser");
-    // templates apply through their command (queued, taken on the next frame); keep what is typed
+
     SHOWN.with(|x| *x.borrow_mut() = Some(s.clone()));
     crate::web_templates::browser(ui, app);
     let s = &mut st.settings;
@@ -383,8 +373,8 @@ fn settings_column(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
     ui.add(egui::Slider::new(&mut s.output.quality, 1..=100).text(crate::i18n::tr("Quality")));
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Metadata"));
-        ui.selectable_value(&mut s.output.metadata, MetadataMode::All, crate::i18n::tr("All"));
-        ui.selectable_value(&mut s.output.metadata, MetadataMode::CopyrightOnly, crate::i18n::tr("Copyright only"));
+        ui.pick_value(&mut s.output.metadata, MetadataMode::All, crate::i18n::tr("All"));
+        ui.pick_value(&mut s.output.metadata, MetadataMode::CopyrightOnly, crate::i18n::tr("Copyright only"));
     });
     field(ui, "watermark", "Watermark text", &mut s.output.watermark);
     ui.checkbox(&mut s.output.sharpen, crate::i18n::tr("Sharpen for screen"));
@@ -411,7 +401,7 @@ fn settings_column(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
         if ui.button(crate::i18n::tr("Save Server")).clicked() {
             let mut p = json!({"server": st.server});
             if !st.password.is_empty() {
-                p["password"] = json!(st.password);
+                *p.field_mut("password") = json!(st.password);
             }
             st.status = match app.session.execute("web.saveServer", &p) {
                 Ok(_) => crate::i18n::tr("Server saved").to_string(),
@@ -470,10 +460,6 @@ fn settings_column(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
     }
 }
 
-/// The Web module's background commands: `webui.export`, `webui.upload`, `webui.shareImmich`
-/// take the params of `web.export` / `web.upload` / `web.shareImmich` (the folder dialog opens
-/// when `webui.export` has no `dir`), set the job up on the UI thread and render, write, upload or
-/// share on a worker thread (Activity "export"). The result lands in the module's status line.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     match id {
         "webui.reload" => {
@@ -492,11 +478,9 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(start(app, id, engine_id, p))
 }
 
-/// `webui.previewInBrowser`: the gallery as shown (or `settings`) exported to a temporary folder in
-/// the background, then opened in the system browser.
 fn preview_in_browser(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let dir = crate::links::web_preview_dir();
-    // a previous preview's files go first, so the browser shows only this one
+
     let _ = std::fs::remove_dir_all(&dir);
     let mut q = p.clone();
     if !q.is_object() {
@@ -505,10 +489,10 @@ fn preview_in_browser(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if q.get("settings").is_none()
         && let Some(s) = SHOWN.with(|s| s.borrow().clone())
     {
-        q["settings"] = json!(s);
+        *q.field_mut("settings") = json!(s);
     }
-    q["dir"] = json!(dir.display().to_string());
-    q["openInBrowser"] = json!(true);
+    *q.field_mut("dir") = json!(dir.display().to_string());
+    *q.field_mut("openInBrowser") = json!(true);
     start(app, "webui.export", "web.export", &q)
 }
 
@@ -540,11 +524,23 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
         "web.shareImmich" => "Sharing via Immich",
         _ => "Exporting web gallery",
     };
-    crate::tasks::spawn(
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancel.clone();
+    crate::tasks::spawn_tracked(
         app,
         label,
-        Some("export"),
-        move || job.run(&mut |_, _| true),
+        "export",
+        cancel,
+        // the row's ✕ and Quit stop it between images, before anything is written or sent; the
+        // writing, upload or share that follows the last image can't stop, and the row says so
+        move |handle| {
+            job.run(&mut |done, total| {
+                if done.saturating_add(1) >= total {
+                    handle.set_cancellable(false);
+                }
+                !stop.load(std::sync::atomic::Ordering::Relaxed)
+            })
+        },
         move |app, ctx, r: Result<Value, String>| {
             let mut st = state(ctx);
             if let Ok(v) = &r
@@ -558,7 +554,7 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
                 Ok(_) => app.toast(ctx, st.status.clone()),
                 Err(e) => app.toast_error(ctx, e),
             }
-            // Preview in Browser: show the exported index page
+
             if let Some(index) = open_index.as_ref().filter(|_| ok) {
                 let path = index.display().to_string().replace('\\', "/");
                 let url = if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") };
@@ -572,7 +568,6 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
     Ok(json!({"background": true, "steps": steps}))
 }
 
-/// The server's host key: uploads refuse until the user has checked and confirmed its fingerprint.
 fn host_key_row(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
     let pinned = st.server.known_fingerprint.trim().to_string();
     if pinned.is_empty() {
@@ -582,7 +577,7 @@ fn host_key_row(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
     }
     if ui.small_button(crate::i18n::tr("Check Host Key")).clicked() {
         match app.session.execute("web.hostKey", &json!({"server": st.server})) {
-            Ok(v) => st.host_key_seen = v["fingerprint"].as_str().unwrap_or_default().to_string(),
+            Ok(v) => st.host_key_seen = v.field("fingerprint").as_str().unwrap_or_default().to_string(),
             Err(e) => st.status = e.to_string(),
         }
     }
@@ -610,10 +605,10 @@ fn export(app: &mut LccApp, st: &mut WebUi) {
 fn upload(app: &mut LccApp, st: &mut WebUi) {
     let mut p = json!({"server": st.server, "settings": st.settings});
     if !st.server.name.is_empty() && st.servers.iter().any(|x| x.name == st.server.name) && st.password.is_empty() {
-        p["server"] = json!(st.server.name);
+        *p.field_mut("server") = json!(st.server.name);
     }
     if !st.password.is_empty() {
-        p["password"] = json!(st.password);
+        *p.field_mut("password") = json!(st.password);
     }
     st.status = background_text(app.run("webui.upload", p));
 }
@@ -622,11 +617,11 @@ fn share(app: &mut LccApp, st: &mut WebUi) {
     let mut p = json!({"settings": st.settings, "allowDownload": !st.share_no_download, "showMetadata": !st.share_hide_metadata});
     for (k, v) in [("account", &st.share_account), ("album", &st.share_album), ("password", &st.share_password)] {
         if !v.trim().is_empty() {
-            p[k] = json!(v.trim());
+            *p.field_mut(k) = json!(v.trim());
         }
     }
     if st.share_days > 0 {
-        p["expiresDays"] = json!(st.share_days);
+        *p.field_mut("expiresDays") = json!(st.share_days);
     }
     st.share_url.clear();
     st.status = background_text(app.run("webui.shareImmich", p));
@@ -643,7 +638,7 @@ fn background_text(r: Result<Value, String>) -> String {
 fn result_text(r: Result<Value, String>) -> String {
     match r {
         Ok(v) => match (v.get("url"), v.get("files"), v.get("photos")) {
-            (Some(Value::String(u)), _, _) => crate::i18n::tr_format!("{n} photos shared: {u}", n = v["uploaded"], u = u),
+            (Some(Value::String(u)), _, _) => crate::i18n::tr_format!("{n} photos shared: {u}", n = v.field("uploaded"), u = u),
             (_, Some(f), Some(p)) => crate::i18n::tr_format!("{p} photos, {f} files", p = p, f = f),
             _ => v.to_string(),
         },
@@ -651,7 +646,6 @@ fn result_text(r: Result<Value, String>) -> String {
     }
 }
 
-/// "Share via Immich" (IMM-SHARELINK): album, expiry, password, download and metadata switches.
 fn share_section(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
     heading(ui, "Share via Immich");
     field(ui, "shareAccount", "Account (blank: the connected one)", &mut st.share_account);
@@ -706,10 +700,10 @@ mod tests {
         assert!(h.app.tasks.is_empty(), "export did not finish");
         assert!(dir.join("index.html").is_file());
         assert!(super::state(&h.view.ctx).status.contains("1 photos"), "{}", super::state(&h.view.ctx).status);
-        // G28: Preview in Browser exports the gallery shown to a temporary folder and opens its index
+
         let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let o = opened.clone();
-        // the same allow-policy the desktop host's open_url applies
+
         h.app.services.open_url = Some(Box::new(move |u: &str| {
             crate::links::check_browser_url(u)?;
             o.lock().unwrap().push(u.to_string());
@@ -725,13 +719,13 @@ mod tests {
         let urls = opened.lock().unwrap().clone();
         assert_eq!(urls.len(), 1, "{urls:?}");
         assert!(urls[0].starts_with("file://") && urls[0].ends_with("index.html"));
-        // `file:///tmp/…` on Unix, `file:///C:/…` on Windows
+
         let local = urls[0].trim_start_matches("file://");
         let local = if cfg!(windows) { local.trim_start_matches('/') } else { local };
         assert!(std::path::Path::new(local).is_file(), "{local}");
         let _ = std::fs::remove_dir_all(std::path::Path::new(local).parent().unwrap());
         assert_eq!(h.app.run("webui.reload", json!({})).unwrap()["reload"], true);
-        // set-up errors come back at once
+
         assert!(h.app.run("webui.shareImmich", json!({"ids": [id]})).is_err(), "no Immich account");
         let _ = std::fs::remove_dir_all(dir);
     }

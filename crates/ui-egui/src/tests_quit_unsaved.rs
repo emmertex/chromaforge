@@ -1,6 +1,3 @@
-//! Issue #103: quitting with changes that couldn't be saved asks first (after one more try), and
-//! settings-file problems found when the library opened are shown, not swallowed.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,7 +11,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 
-/// Every write fails while `fail` is set (an unplugged drive).
 #[derive(Clone, Default)]
 struct Unplugged {
     files: MemStore,
@@ -51,9 +47,7 @@ fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
-/// Click a widget and let the synthetic events (move, press, release) play out.
 fn click(h: &mut Headless, id: &str) {
-    // a window that just appeared is placed on its second frame
     h.step();
     h.step();
     assert_eq!(h.request("ui.clickWidget", json!({"id": id}), T)["ok"], true, "{id}");
@@ -71,7 +65,7 @@ fn quitting_with_unsaved_changes_asks_first() {
     let app = LccApp::new(s, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.step();
-    // nothing unsaved: closing is fine
+
     assert!(crate::panels::notices::may_close(&mut h.app));
 
     store.fail.store(true, Ordering::SeqCst);
@@ -85,11 +79,10 @@ fn quitting_with_unsaved_changes_asks_first() {
         assert!(has(&h, b), "{b}");
     }
     assert_eq!(h.request("ui.inspect", json!({}), T)["result"]["quitPrompt"], json!(prompt));
-    // Cancel: back to work, nothing quit
+
     click(&mut h, "button:quitCancel");
     assert!(h.app.quit_prompt.is_none() && !h.app.quit_confirmed);
 
-    // the drive is back: Try Saving Again saves and quits
     assert!(!crate::panels::notices::may_close(&mut h.app));
     h.step();
     store.fail.store(false, Ordering::SeqCst);
@@ -97,7 +90,6 @@ fn quitting_with_unsaved_changes_asks_first() {
     assert!(h.app.session.unsaved().is_none(), "saved");
     assert!(h.app.quit_prompt.is_none() && !h.app.quit_confirmed);
 
-    // Quit Anyway is a deliberate choice
     store.fail.store(true, Ordering::SeqCst);
     let _ = h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Lost"}}), T);
     assert!(!crate::panels::notices::may_close(&mut h.app));
@@ -107,7 +99,7 @@ fn quitting_with_unsaved_changes_asks_first() {
 }
 
 /// Fonts the app's package was missing are shown once, by name, in the notice window (the desktop app sets
-/// `font_problems` from what the font loader found).
+
 #[test]
 fn missing_package_fonts_are_shown_once() {
     let problems = vec![lcc_engine::fonts::FontProblem { what: "NanumGothic Regular".into(), detail: "damaged".into() }];
@@ -144,4 +136,31 @@ fn damaged_settings_file_is_shown() {
     assert!(h.app.notices.is_empty(), "{:?}", h.app.notices);
     h.step();
     assert!(!has(&h, "button:noticeOk"));
+}
+
+#[test]
+fn the_save_failed_message_stays_until_saving_works_again() {
+    let store = Unplugged::default();
+    let mut s = lcc_engine::Session::new();
+    let stores = LibraryStores { dir: "unplugged".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, false).unwrap();
+    let mut h = Headless::new(LccApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.step();
+    let save_failed = |h: &Headless| h.app.ui.toasts.iter().find(|t| t.key.as_deref() == Some("save-failed")).cloned();
+
+    store.fail.store(true, Ordering::SeqCst);
+    let r = h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Kept"}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    h.step();
+    let t = save_failed(&h).expect("a message that says so");
+    assert!(t.text.contains("drive unplugged") && t.kind == crate::ToastKind::Sticky, "{t:?}");
+    for _ in 0..1500 {
+        h.step();
+    }
+    assert!(save_failed(&h).is_some(), "still failing: still said");
+
+    store.fail.store(false, Ordering::SeqCst);
+    h.step_until(T, |h| h.app.session.unsaved().is_none());
+    h.step();
+    assert!(save_failed(&h).is_none(), "{:?}", h.app.ui.toasts);
 }

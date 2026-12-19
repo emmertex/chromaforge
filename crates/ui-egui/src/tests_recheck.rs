@@ -1,5 +1,3 @@
-//! Issue #662: opening a library rechecks its preview-only raws in the background.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,8 +14,6 @@ impl Drop for Dir {
     }
 }
 
-/// An app on a library at `dir/lib` with one photo whose preview-only flag an older version set.
-/// Its file (a PNG) reads fine, as a raw a newer decoder handles would.
 fn app_with_stale_photo(dir: &Path) -> (LccApp, PhotoId) {
     let (app, photos) = app_with_stale_photos(dir, 1);
     (app, photos[0].0)
@@ -64,15 +60,15 @@ fn opening_a_library_rechecks_stale_preview_only_raws_in_the_background() {
     let (mut app, id) = app_with_stale_photo(&dir.0);
     let ctx = egui::Context::default();
     crate::recheck::tick(&mut app);
-    // it shows in the activity stack while it runs
+
     let rows = app.session.activity.list();
     assert!(rows.iter().any(|r| r.kind == "recheck" && r.label == crate::recheck::LABEL), "{rows:?}");
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
     assert!(app.session.activity.list().iter().all(|r| r.kind != "recheck"), "the row goes with the task");
     let p = app.session.catalog.photo(id).unwrap();
     assert_eq!(p.preview_only, None);
-    assert!(app.ui.toast().is_some_and(|(t, _, _)| t == "1 raw can now be developed from its raw data"), "{:?}", app.ui.toasts);
-    // once per opened library
+    assert!(app.ui.toast().is_some_and(|t| t.text == "1 raw can now be developed from its raw data"), "{:?}", app.ui.toasts);
+
     app.ui.toasts.clear();
     crate::recheck::tick(&mut app);
     assert!(app.tasks.is_empty());
@@ -150,7 +146,6 @@ fn automatic_recheck_activity_reports_progress_and_can_be_cancelled() {
     assert!(app.tasks.is_empty(), "a cancelled recheck is not restarted on the next frame");
 }
 
-/// A result for a library that was closed meanwhile is dropped, not applied to the new one.
 #[test]
 fn recheck_result_is_dropped_after_switching_libraries() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-recheck-switch-{}", std::process::id())));
@@ -164,7 +159,7 @@ fn recheck_result_is_dropped_after_switching_libraries() {
 }
 
 /// The notice's Reload from Disk re-reads the file in the background (a row in the activity stack,
-/// the window not waiting for the decode) and says what came of it.
+
 #[test]
 fn notice_reload_button_rereads_the_file() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-recheck-reload-{}", std::process::id())));
@@ -178,13 +173,11 @@ fn notice_reload_button_rereads_the_file() {
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
     assert!(app.session.activity.list().iter().all(|r| r.kind != "reload"), "the row goes with the task");
     assert_eq!(app.session.catalog.photo(id).unwrap().preview_only, None);
-    assert!(app.ui.toast().is_some_and(|(t, _, _)| t == "This raw is now developed from its raw data"), "{:?}", app.ui.toasts);
-    // one undo step
+    assert!(app.ui.toast().is_some_and(|t| t.text == "This raw is now developed from its raw data"), "{:?}", app.ui.toasts);
+
     assert_eq!(app.session.undo.last().map(|u| u.label.as_str()), Some("Reload Changed Files"));
 }
 
-/// Reload from Disk on a selection returns at once and reads the files on a worker thread; `wait`
-/// runs it in place; a cancelled reload changes nothing it didn't read.
 #[test]
 fn reload_of_a_selection_runs_in_the_background() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-reload-sel-{}", std::process::id())));
@@ -198,12 +191,10 @@ fn reload_of_a_selection_runs_in_the_background() {
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
     assert_eq!(app.session.catalog.photo(id).unwrap().preview_only, None);
 
-    // agents can wait for the result: the engine's reply, nothing left running
     let r = app.run("photo.reload", json!({"ids": [id.0], "wait": true})).unwrap();
     assert!(r.get("reloaded").is_some(), "{r}");
     assert!(app.tasks.is_empty());
 
-    // cancelled before any file is read: nothing changes
     let p = app.session.catalog.photo(id).unwrap().clone();
     app.session
         .catalog
@@ -219,13 +210,27 @@ fn reload_of_a_selection_runs_in_the_background() {
         .unwrap();
     let items = lcc_engine::cmd::reload::plan(&mut app.session, &json!({"ids": [id.0]})).unwrap();
     let probe = lcc_engine::cmd::reload::file_probe(&app.session);
-    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let results = lcc_engine::cmd::reload::probe(probe.as_ref(), &items, &cancelled, &|_| {});
-    assert!(lcc_engine::cmd::reload::apply(&mut app.session, items, results).unwrap().is_empty());
+    let applied = lcc_engine::cmd::reload::apply(&mut app.session, items, results).unwrap();
+    assert!(applied.reloaded.is_empty());
+    assert_eq!(applied.failed.len(), 1, "the file not reached is listed, left unchanged");
     assert!(app.session.catalog.photo(id).unwrap().preview_only.is_some());
 }
 
-/// With no photo selected the command is refused at once, as before (no task, no row).
+#[test]
+fn reload_says_which_files_could_not_be_read() {
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-reload-gone-{}", std::process::id())));
+    let (mut app, id) = app_with_stale_photo(&dir.0);
+    let ctx = egui::Context::default();
+    let Some(lcc_catalog::Source::File { path }) = app.session.catalog.photo(id).map(|p| p.source.clone()) else { panic!("a file photo") };
+    std::fs::remove_file(&path).unwrap();
+    app.session.selection = lcc_engine::Selection { ids: vec![id], active: Some(id) };
+    app.run("photo.reload", json!({})).unwrap();
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
+    assert!(app.ui.toast().is_some_and(|t| t.text.contains("1 could not be read")), "{:?}", app.ui.toasts);
+}
+
 #[test]
 fn reload_with_nothing_selected_starts_nothing() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-reload-none-{}", std::process::id())));
@@ -236,9 +241,6 @@ fn reload_with_nothing_selected_starts_nothing() {
     assert!(app.session.activity.list().iter().all(|r| r.kind != "reload"));
 }
 
-/// Two Reloads of the same photo overlap: the first is held after reading the original file, the
-/// file is replaced and a second Reload finishes. The first one finishing afterwards must not put
-/// back the old dimensions and content hash.
 #[test]
 fn an_older_reload_does_not_replace_a_newer_one() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -248,7 +250,7 @@ fn an_older_reload_does_not_replace_a_newer_one() {
     let ctx = egui::Context::default();
     let native = app.session.media.file_probe.clone().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    // (the first probe has read its file, the first probe may return)
+
     let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
     let (worker_gate, worker_calls) = (gate.clone(), calls.clone());
     app.session.media.file_probe = Some(Arc::new(move |path| {
@@ -266,7 +268,6 @@ fn an_older_reload_does_not_replace_a_newer_one() {
     assert!(state.0, "the first reload read the original file");
     drop(state);
 
-    // an external editor saves new pixels and the user reloads again
     let image = lcc_raster::Rgba8::from_fn(40, 20, |x, y| [(x * 3) as u8, (y * 5) as u8, 90, 255]);
     let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
     std::fs::write(dir.0.join("files/one.png"), lcc_engine::export::encode_image(&image, &o).unwrap()).unwrap();
@@ -279,7 +280,6 @@ fn an_older_reload_does_not_replace_a_newer_one() {
     }
     let newer_hash = app.session.catalog.photo(id).unwrap().content_hash.clone();
 
-    // the first reload finishes last
     gate.0.lock().unwrap().1 = true;
     gate.1.notify_all();
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
@@ -288,8 +288,6 @@ fn an_older_reload_does_not_replace_a_newer_one() {
     assert_eq!(after.content_hash, newer_hash);
 }
 
-/// A background Reload commits like the command: with automatic XMP writing on, metadata the file
-/// newly gives (here GPS) reaches the sidecar too.
 #[test]
 fn a_background_reload_writes_the_sidecar_with_auto_write_on() {
     use std::sync::Arc;
@@ -303,7 +301,7 @@ fn a_background_reload_writes_the_sidecar_with_auto_write_on() {
     let native = app.session.media.file_probe.clone().unwrap();
     app.session.media.file_probe = Some(Arc::new(move |path| {
         let mut info = native(path)?;
-        // GPS the catalog doesn't have yet (as for a photo catalogued by an older version)
+
         info.meta.gps = Some((41.0, 2.0));
         Ok(info)
     }));
@@ -314,7 +312,6 @@ fn a_background_reload_writes_the_sidecar_with_auto_write_on() {
     assert!(std::fs::read_to_string(&sidecar).unwrap().contains("GPSLatitude"), "the sidecar was not written");
 }
 
-/// Bad `ids` are refused naming the command once, as the engine's own reply does (`wait: true`).
 #[test]
 fn reload_with_bad_ids_names_the_command() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-reload-bad-{}", std::process::id())));
@@ -326,8 +323,6 @@ fn reload_with_bad_ids_names_the_command() {
     assert!(!background.contains("``") && !background.starts_with("photo.reload:"), "{background}");
 }
 
-/// A Reload stopped from the activity stack before its file was read says nothing (the raw wasn't
-/// tried again); one stopped after the file was read still says what came of it.
 #[test]
 fn a_cancelled_reload_reports_only_what_it_did() {
     use std::sync::{Arc, Condvar, Mutex};
@@ -336,7 +331,6 @@ fn a_cancelled_reload_reports_only_what_it_did() {
     let ctx = egui::Context::default();
     let native = app.session.media.file_probe.clone().unwrap();
     for read in [false, true] {
-        // (the probe has started, the probe may return)
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let worker_gate = gate.clone();
         let native = native.clone();
@@ -345,7 +339,7 @@ fn a_cancelled_reload_reports_only_what_it_did() {
             state.0 = true;
             worker_gate.1.notify_all();
             let _ = worker_gate.1.wait_timeout_while(state, Duration::from_secs(10), |s| !s.1).unwrap();
-            // a read the cancel stopped comes back as an error, as a file not reached does
+
             if read { native(path) } else { Err(format!("{path}: cancelled")) }
         }));
         app.ui.toasts.clear();
@@ -360,7 +354,7 @@ fn a_cancelled_reload_reports_only_what_it_did() {
         assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
         if read {
             assert_eq!(app.session.catalog.photo(id).unwrap().preview_only, None);
-            assert!(app.ui.toast().is_some_and(|(t, _, _)| t == "This raw is now developed from its raw data"), "{:?}", app.ui.toasts);
+            assert!(app.ui.toast().is_some_and(|t| t.text == "This raw is now developed from its raw data"), "{:?}", app.ui.toasts);
         } else {
             assert!(app.session.catalog.photo(id).unwrap().preview_only.is_some());
             assert!(app.ui.toast().is_none(), "a cancelled reload reported {:?}", app.ui.toasts);

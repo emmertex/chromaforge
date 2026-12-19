@@ -13,6 +13,8 @@
 //! every face is cut from the same kind of box (the detector's, once the scan has looked at it), so faces are shown
 //! equally close. Only the rows on screen ask for a face render (the engine caches them, memory and disk).
 
+use crate::popup_typeahead::PopupItems;
+use std::ops::Range;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
@@ -68,7 +70,11 @@ pub(super) fn fit(painter: &egui::Painter, text: &str, font: egui::FontId, max_w
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
-    (1..chars.len()).rev().map(|n| chars[..n].iter().collect::<String>() + "…").find(|s| width(s) <= max_w).unwrap_or_else(|| "…".to_string())
+    (1..chars.len())
+        .rev()
+        .map(|n| chars.get(..n).unwrap_or_default().iter().collect::<String>() + "…")
+        .find(|s| width(s) <= max_w)
+        .unwrap_or_else(|| "…".to_string())
 }
 
 /// The People view: its categories' picker, then whichever category is on screen (issue #1050).
@@ -88,7 +94,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
 /// shows that category (each a `button:peopleCategory-<id>`).
 fn category_header(app: &mut LccApp, ui: &mut egui::Ui) {
     let people = app.caches.people(&app.session.catalog, &app.session.people_filter());
-    let counts = category_counts(&categories(app, ui.input(|i| i.time)), people.len());
+    let list = super::unnamed::faces(app, ui.input(|i| i.time));
+    // the engine is still judging the library's faces for suggestions: keep asking, so they fill in while the view is
+    // open rather than waiting for the next catalog change
+    super::unnamed::keep_scanning(ui, &list);
+    let counts = category_counts_of(&list, &app.ui.rejected_suggestions, &app.ui.confirmed_suggestions, people.len());
     let labels: Vec<(String, String)> =
         [(PeopleCategory::Unknown, counts[0]), (PeopleCategory::Suggested, counts[1]), (PeopleCategory::Confirmed, counts[2])]
             .into_iter()
@@ -103,7 +113,9 @@ fn category_header(app: &mut LccApp, ui: &mut egui::Ui) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), CATEGORY_H), Sense::hover());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(PAD, 6.0))));
     if let Some(i) = crate::widgets::segmented(&mut child, "peopleCategory", &items, active, 3) {
-        app.ui.people_category = [PeopleCategory::Unknown, PeopleCategory::Suggested, PeopleCategory::Confirmed][i.min(2)];
+        if let Some(category) = [PeopleCategory::Unknown, PeopleCategory::Suggested, PeopleCategory::Confirmed].into_iter().nth(i.min(2)) {
+            app.ui.people_category = category;
+        }
         app.ui.person_page = None;
     }
 }
@@ -116,7 +128,9 @@ pub fn category_counts(faces: &CategoryFaces, people: usize) -> [usize; 3] {
 
 /// The unnamed faces of each category (issue #1050): one listing (`faces.unnamed {bySuggestion: true}`) split by what
 /// the named faces suggest for each face, with the session's own decisions applied on top, so a confirmation or a
-/// rejection shows at once rather than when the engine's next answer arrives.
+/// rejection shows at once rather than when the engine's next answer arrives. The Suggested faces are the listing's
+/// `groups`, which hold every suggestion in the library (within the sidebar's filter), not only the listed page's
+/// (issue #1365); Unknown is the listed page, since that is what it can show at a time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CategoryFaces {
     /// Faces with no name and no suggestion.
@@ -141,29 +155,102 @@ pub fn category_faces(
     rejected: &std::collections::HashSet<(u64, usize)>,
     confirmed: &std::collections::HashSet<(u64, usize)>,
 ) -> CategoryFaces {
-    let mut unknown = Vec::new();
+    // the session's decisions over one of the engine's groups: what is left, and whether anything is
+    let decided = |g: &SuggestionGroup| -> Vec<UnnamedFace> {
+        g.faces.iter().filter(|f| !confirmed.contains(&(f.photo, f.index)) && !rejected.contains(&(f.photo, f.index))).cloned().collect()
+    };
     let mut suggested: Vec<SuggestionGroup> = Vec::new();
-    for face in &list.faces {
-        let key = (face.photo, face.index);
-        if confirmed.contains(&key) {
-            continue;
-        }
-        let name = face.suggestion.as_deref().map(str::trim).filter(|n| !n.is_empty()).filter(|_| !rejected.contains(&key));
-        match name {
-            Some(name) => match suggested.iter_mut().find(|g| g.name.eq_ignore_ascii_case(name)) {
+    if list.groups.is_empty() {
+        // a listing asked for without `bySuggestion` has no groups: its own faces are all it can offer
+        for face in &list.faces {
+            let key = (face.photo, face.index);
+            if confirmed.contains(&key) {
+                continue;
+            }
+            let name = face.suggestion.as_deref().map(str::trim).filter(|n| !n.is_empty()).filter(|_| !rejected.contains(&key));
+            let Some(name) = name else { continue };
+            match suggested.iter_mut().find(|g| g.name.eq_ignore_ascii_case(name)) {
                 Some(group) => {
                     group.faces.push(face.clone());
                     group.total = group.faces.len();
                 }
                 None => suggested.push(SuggestionGroup { name: name.to_string(), total: 1, faces: vec![face.clone()] }),
-            },
-            None => unknown.push(face.clone()),
+            }
         }
+    } else {
+        // every suggestion the library has within the filter, not only the faces on the listed page (issue #1365)
+        suggested = list
+            .groups
+            .iter()
+            .filter_map(|g| {
+                let faces = decided(g);
+                (!faces.is_empty()).then(|| SuggestionGroup { name: g.name.clone(), total: faces.len(), faces })
+            })
+            .collect();
     }
+    let unknown = unknown_faces(list, rejected, confirmed);
     // the most suggested faces first, then by name, as the engine orders the groups (a listing cached before a decision
     // must not move about)
-    suggested.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    suggested.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| lcc_catalog::names::name_order(&a.name, &b.name)));
     CategoryFaces { unknown, suggested, list: Arc::new(list.clone()) }
+}
+
+/// The Unknown faces of a listing: the listed faces no person is suggested for, or whose suggestion was rejected, with
+/// this session's decisions applied, so a face confirmed in the session is not one of them any more.
+pub fn unknown_faces(
+    list: &Unnamed,
+    rejected: &std::collections::HashSet<(u64, usize)>,
+    confirmed: &std::collections::HashSet<(u64, usize)>,
+) -> Vec<UnnamedFace> {
+    list.faces.iter().filter(|f| !confirmed.contains(&(f.photo, f.index)) && !is_suggested(f, rejected)).cloned().collect()
+}
+
+/// The counts the categories' picker shows, worked out from the listing alone: the picker shows them every frame, and
+/// the Suggested category holds every suggestion the library has within the filter (issue #1365), so they are counted
+/// rather than split into the faces themselves.
+pub fn category_counts_of(
+    list: &Unnamed,
+    rejected: &std::collections::HashSet<(u64, usize)>,
+    confirmed: &std::collections::HashSet<(u64, usize)>,
+    people: usize,
+) -> [usize; 3] {
+    let named = |f: &&UnnamedFace| confirmed.contains(&(f.photo, f.index));
+    let suggested = if list.groups.is_empty() {
+        // a listing asked for without `bySuggestion`: its own faces, less those already named in the session
+        list.faces.iter().filter(|f| !named(f) && is_suggested(f, rejected)).count()
+    } else {
+        // the engine's groups hold every suggestion, already without what the session decided about
+        list.groups.iter().flat_map(|g| g.faces.iter()).filter(|f| !named(f) && !rejected.contains(&(f.photo, f.index))).count()
+    };
+    // a rejected face is not gone: it is back in Unknown, with no name suggested for it
+    let unknown = list.faces.iter().filter(|f| !named(f) && !is_suggested(f, rejected)).count();
+    [unknown, suggested, people]
+}
+
+/// Whether a listed face is under some person in Suggested: it carries a suggestion and the user has not rejected that
+/// person for it.
+fn is_suggested(face: &UnnamedFace, rejected: &std::collections::HashSet<(u64, usize)>) -> bool {
+    let key = (face.photo, face.index);
+    face.suggestion.as_deref().map(str::trim).is_some_and(|n| !n.is_empty()) && !rejected.contains(&key)
+}
+
+/// Consecutive look-alike groups in the listed order. Faces with no embedding/group remain their own singleton, and
+/// filtering Suggested faces out of the list cannot pull separate clusters together.
+pub fn unknown_clusters(faces: &[UnnamedFace]) -> Vec<Range<usize>> {
+    let mut clusters = Vec::new();
+    let mut start = 0;
+    while start < faces.len() {
+        let group = faces.get(start).and_then(|face| face.group);
+        let mut end = start + 1;
+        if let Some(group) = group {
+            while faces.get(end).is_some_and(|face| face.group == Some(group)) {
+                end += 1;
+            }
+        }
+        clusters.push(start..end);
+        start = end;
+    }
+    clusters
 }
 
 /// The view's categories now: the unnamed faces (asked for again only when they change) split up.
@@ -210,28 +297,97 @@ pub(super) fn heading_row(ui: &mut egui::Ui) -> Rect {
     ui.allocate_exact_size(vec2(ui.available_width(), SECTION_H), Sense::hover()).0
 }
 
-/// The faces a grid draws, in the order it draws them: the tiles only (their pictures, a click selecting them), the way
-/// the Unnamed faces section has always drawn them.
-pub(super) fn face_grid(app: &mut LccApp, ui: &mut egui::Ui, list: &Unnamed, visible: &[UnnamedFace], top: f32, viewport: egui::Rect, ppp: f32) {
+/// A section contains one similarity group, or the faces without a displayed match. Indices refer to
+/// the original Unknown list so tile selection and Shift-click continue to use the category's ordering.
+#[derive(Debug, PartialEq, Eq)]
+struct UnknownSection {
+    grouped: bool,
+    indices: Vec<usize>,
+}
+
+fn unknown_sections(faces: &[UnnamedFace]) -> Vec<UnknownSection> {
+    let mut sections: Vec<UnknownSection> = Vec::new();
+    for range in unknown_clusters(faces) {
+        if faces.get(range.start).is_some_and(|face| face.group.is_some()) {
+            sections.push(UnknownSection { grouped: true, indices: range.collect() });
+        } else if let Some(last) = sections.last_mut().filter(|section| !section.grouped) {
+            last.indices.extend(range);
+        } else {
+            sections.push(UnknownSection { grouped: false, indices: range.collect() });
+        }
+    }
+    sections
+}
+
+/// Draw each similarity group as its own section, like the Suggested category. Only tiles in the
+/// viewport request previews; unmatched and not-yet-embedded faces appear in a separate section.
+pub(super) fn clustered_face_grid(app: &mut LccApp, ui: &mut egui::Ui, visible: &[UnnamedFace], viewport: egui::Rect, ppp: f32) {
+    let sections = unknown_sections(visible);
     let tile = tile_edge(app.ui.thumb_size);
     let width = ui.available_width();
     let cols = columns(width, tile);
-    let rows = visible.len().div_ceil(cols);
-    let row_h = tile + GAP;
-    let (area, _) = ui.allocate_exact_size(vec2(width, top + rows as f32 * row_h + PAD), Sense::hover());
-    let first = ((viewport.top() - top) / row_h).floor().max(0.0) as usize;
-    let last = ((((viewport.bottom() - top) / row_h).ceil().max(0.0) as usize).min(rows)).max(first.min(rows));
-    for row in first..last {
-        for col in 0..cols {
-            let Some(i) = row.checked_mul(cols).and_then(|n| n.checked_add(col)) else { break };
-            if i >= visible.len() {
-                break;
+    let step = tile + GAP;
+    let mut tops = Vec::with_capacity(sections.len());
+    let mut height = 0.0;
+    for section in &sections {
+        tops.push(height);
+        height += SECTION_H + section.indices.len().div_ceil(cols) as f32 * step + PAD;
+    }
+    let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let mut shown = 0usize;
+    let mut group_number = 0usize;
+    for (number, section) in sections.iter().enumerate() {
+        if section.grouped {
+            group_number += 1;
+        }
+        let top = tops.get(number).copied().unwrap_or_default();
+        let rows = section.indices.len().div_ceil(cols);
+        if top + SECTION_H + rows as f32 * step + PAD < viewport.top() || top > viewport.bottom() {
+            continue;
+        }
+        let keys = if section.grouped {
+            section.indices.first().and_then(|i| visible.get(*i)).map(|face| super::unnamed::group_keys(app, visible, face)).unwrap_or_default()
+        } else {
+            section.indices.iter().filter_map(|i| visible.get(*i)).map(|face| (face.photo, face.index)).collect()
+        };
+        let selected = !keys.is_empty() && keys.iter().all(|key| app.ui.unnamed_selected.contains(key));
+        let title = if section.grouped {
+            crate::i18n::tr_format!("Unknown group {group_number}", group_number = group_number).to_string()
+        } else {
+            crate::i18n::tr("Other unknown faces").to_string()
+        };
+        let label = crate::i18n::tr(if selected { "Deselect group" } else { "Select group" }).to_string();
+        let note = if section.grouped {
+            crate::i18n::tr("Review these similar faces before naming or ignoring them.").to_string()
+        } else {
+            crate::i18n::tr("Faces without a displayed look-alike group.").to_string()
+        };
+        let rect = Rect::from_min_size(pos2(area.left(), area.top() + top), vec2(width, SECTION_H));
+        let action = Some((label, format!("unnamed:selectGroup:{number}")));
+        if heading(ui, rect, &Heading { title: &title, count: keys.len(), note, action }).is_some() {
+            for key in keys {
+                if selected {
+                    app.ui.unnamed_selected.remove(&key);
+                } else {
+                    app.ui.unnamed_selected.insert(key);
+                }
             }
-            let min = area.min + vec2(PAD + col as f32 * row_h, top + row as f32 * row_h);
-            super::unnamed::tile_at(app, ui, list, visible, i, Rect::from_min_size(min, vec2(tile, tile)), ppp);
+            app.ui.unnamed_anchor = None;
+            app.ui.unnamed_focus = !selected;
+        }
+        let grid_top = top + SECTION_H;
+        let first = ((viewport.top() - grid_top) / step).floor().max(0.0) as usize;
+        let last = ((viewport.bottom() - grid_top) / step).ceil().max(0.0) as usize;
+        for row in first.min(rows)..last.min(rows) {
+            for col in 0..cols {
+                let Some(index) = row.checked_mul(cols).and_then(|n| n.checked_add(col)).and_then(|n| section.indices.get(n)) else { break };
+                let min = pos2(area.left() + PAD + col as f32 * step, area.top() + grid_top + row as f32 * step);
+                super::unnamed::tile_at(app, ui, visible, *index, Rect::from_min_size(min, vec2(tile, tile)), ppp);
+                shown = shown.saturating_add(1);
+            }
         }
     }
-    app.renderer.want_variants(visible.len().min(rows * cols));
+    app.renderer.want_variants(shown);
 }
 
 /// The Confirmed category: a card per named person (their face, the number of photos they are in, their name), with the
@@ -245,7 +401,10 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
     // the search box, at the right of the header: the cards below keep only the names that hold what is typed
     // (case aside); emptied, every person is back
     let query = app.ui.people_search.trim().to_lowercase();
-    let listed: Vec<&Person> = people.iter().filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query)).collect();
+    let mut listed: Vec<&Person> = people.iter().filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query)).collect();
+    // in the order the bar's sort picker asks for (issue #1691)
+    let sort = app.ui.people_sort;
+    listed.sort_by(|a, b| sort.order(a, b));
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let search = Rect::from_min_size(pos2(head.right() - PAD - SEARCH_W, head.center().y - 13.0), vec2(SEARCH_W, 26.0));
     let title_x = head.left() + PAD;
@@ -319,7 +478,15 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let ppp = ui.ctx().pixels_per_point();
     let active = app.session.filter.person.clone();
+    let known_keys: std::collections::HashSet<String> = people.iter().map(|p| p.name.trim().to_lowercase()).collect();
+    app.ui.people_confirmed_selected.retain(|k| known_keys.contains(k));
+    if app.ui.people_confirmed_selected.is_empty() {
+        app.ui.people_confirmed_anchor = None;
+    }
+    confirmed_people_bar(app, ui, &people, &listed, !chips.is_empty());
+    let selecting_people = !app.ui.people_confirmed_selected.is_empty();
     let edge = card_edge(thumb);
+    let mut card_hit: Option<(CardHit, usize)> = None;
     egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = columns(width, edge);
@@ -331,11 +498,16 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
         let mut shown = 0;
         for row in first..last {
             for col in 0..cols {
-                let Some(&person) = listed.get(row * cols + col) else { break };
+                let i = row * cols + col;
+                let Some(&person) = listed.get(i) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (edge + GAP), PAD + row as f32 * row_h);
-                let selected = active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&person.name));
-                card(app, ui, person, Rect::from_min_size(min, vec2(edge, edge + NAME_H)), edge, ppp, selected);
+                let picked = app.ui.people_confirmed_selected.contains(&person.name.trim().to_lowercase());
+                let selected = picked || active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&person.name));
+                let h = card(app, ui, person, Rect::from_min_size(min, vec2(edge, edge + NAME_H)), edge, ppp, selected, picked, selecting_people);
+                if h != CardHit::Nothing {
+                    card_hit = Some((h, i));
+                }
             }
         }
         if listed.is_empty() {
@@ -351,6 +523,167 @@ fn confirmed(app: &mut LccApp, ui: &mut egui::Ui) {
         // the picture cache keeps all of them (a fixed budget would evict and re-request the same few every frame)
         app.renderer.want_variants(shown);
     });
+    if let Some((hit, i)) = card_hit
+        && let Some(&person) = listed.get(i)
+    {
+        match hit {
+            CardHit::Open => {
+                super::person::clear_confirmed_selection(app);
+                let _ = app.run("view.person", json!({"name": person.name}));
+            }
+            CardHit::Select(range) => select_confirmed_person(app, &listed, i, range),
+            CardHit::TrainOne => {
+                super::person::run_prototype_training(
+                    app,
+                    ui.ctx(),
+                    json!({"mode": "trainPrototypes", "people": [person.name], "recognizeAfter": true}),
+                );
+            }
+            CardHit::MaintainOne => {
+                let _ =
+                    app.run("dialog.faceMaintenance", json!({"mode": "trainPrototypes", "people": [person.name], "confirmedCount": person.count}));
+            }
+            CardHit::Nothing => {}
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum CardHit {
+    Nothing,
+    Open,
+    Select(bool),
+    TrainOne,
+    MaintainOne,
+}
+
+/// Toggle confirmed person `i` in `listed`, or with `range` select every person from the anchor
+/// through `i` (Shift-click).
+pub(crate) fn select_confirmed_person(app: &mut LccApp, listed: &[&Person], i: usize, range: bool) {
+    let Some(person) = listed.get(i) else { return };
+    match app.ui.people_confirmed_anchor.filter(|_| range) {
+        Some(a) => {
+            for p in listed.get(a.min(i)..=a.max(i)).unwrap_or_default() {
+                app.ui.people_confirmed_selected.insert(p.name.trim().to_lowercase());
+            }
+        }
+        None => {
+            let key = person.name.trim().to_lowercase();
+            if !app.ui.people_confirmed_selected.remove(&key) {
+                app.ui.people_confirmed_selected.insert(key);
+            }
+            app.ui.people_confirmed_anchor = Some(i);
+        }
+    }
+}
+
+/// Select the top `count` highest-count confirmed people (by confirmed face count, descending).
+pub(crate) fn select_top_people(app: &mut LccApp, listed: &[&Person], count: usize) {
+    let mut ranked: Vec<(usize, String)> = listed.iter().map(|p| (p.count, p.name.trim().to_lowercase())).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    app.ui.people_confirmed_selected.clear();
+    for (_, key) in ranked.into_iter().take(count) {
+        app.ui.people_confirmed_selected.insert(key);
+    }
+    app.ui.people_confirmed_anchor = None;
+}
+
+/// Selected people's canonical names and their combined confirmed face count.
+pub(crate) fn selected_people_summary(people: &[Person], selected: &std::collections::HashSet<String>) -> (Vec<String>, usize) {
+    let mut names = Vec::new();
+    let mut faces = 0usize;
+    for person in people {
+        if selected.contains(&person.name.trim().to_lowercase()) {
+            names.push(person.name.clone());
+            faces = faces.saturating_add(person.count);
+        }
+    }
+    (names, faces)
+}
+
+/// Action bar above the Confirmed people grid: multi-select helpers (Select All, Top-N highest-count),
+/// live selected people & confirmed-face count indicator, one-click Train Prototypes, and Face Maintenance.
+fn confirmed_people_bar(app: &mut LccApp, ui: &mut egui::Ui, people: &[Person], listed: &[&Person], has_filter: bool) {
+    if listed.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let (selected_names, selected_faces) = selected_people_summary(people, &app.ui.people_confirmed_selected);
+    let total_confirmed_faces: usize = listed.iter().map(|p| p.count).sum();
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(PAD - 4.0);
+        // the cards' order (issue #1691): most photos first, by name, or the most recently photographed first
+        let combo =
+            crate::widgets::combo_box("people:sort").selected_text(crate::i18n::tr(app.ui.people_sort.title())).width(120.0).show_ui(ui, |ui| {
+                for s in crate::state::PeopleSort::ALL {
+                    let r = ui.pick_value(&mut app.ui.people_sort, s, crate::i18n::tr(s.title()));
+                    register(ui.ctx(), format!("people:sort:{}", s.id()), r.rect);
+                }
+            });
+        register(ui.ctx(), "combo:peopleSort", combo.response.rect);
+        if selected_names.is_empty() {
+            let text = crate::i18n::tr_format!("{count} confirmed faces ready for prototype training", count = total_confirmed_faces);
+            ui.label(RichText::new(text).color(t.text_dim));
+        } else {
+            let text =
+                crate::i18n::tr_format!("{people} people selected ({faces} confirmed faces)", people = selected_names.len(), faces = selected_faces);
+            ui.label(RichText::new(text).font(t.semibold(12.5)).color(t.text));
+        }
+        let all_picked = listed.iter().all(|p| app.ui.people_confirmed_selected.contains(&p.name.trim().to_lowercase()));
+        let all_btn = ui.add_enabled(!all_picked, egui::Button::new(crate::i18n::tr("Select All")));
+        register(ui.ctx(), "people:selectAllConfirmed", all_btn.rect);
+        if all_btn.clicked() {
+            app.ui.people_confirmed_selected = listed.iter().map(|p| p.name.trim().to_lowercase()).collect();
+            app.ui.people_confirmed_anchor = None;
+        }
+        let top_tip = crate::i18n::tr("Select the people with the most confirmed faces");
+        for cap in [10usize, 25] {
+            if listed.len() > cap {
+                let top_btn = ui.button(crate::i18n::tr_format!("Top {count}", count = cap)).on_hover_text(top_tip);
+                register(ui.ctx(), format!("people:selectTopConfirmed:{cap}"), top_btn.rect);
+                if top_btn.clicked() {
+                    select_top_people(app, listed, cap);
+                }
+            }
+        }
+        if selected_names.is_empty() {
+            let all_tip = crate::i18n::tr("Train recognition prototypes from all confirmed faces in this view");
+            let train_btn = ui.button(crate::i18n::tr("Train Prototypes")).on_hover_text(all_tip);
+            register(ui.ctx(), "people:trainAllConfirmed", train_btn.rect);
+            if train_btn.clicked() {
+                let scope = if has_filter { "filter" } else { "all" };
+                super::person::run_prototype_training(app, ui.ctx(), json!({"mode": "trainPrototypes", "scope": scope}));
+            }
+            let maint_tip = crate::i18n::tr("Open Face Maintenance to train prototypes or rebuild named faces");
+            let maint_btn = ui.button(crate::i18n::tr("Face Maintenance…")).on_hover_text(maint_tip);
+            register(ui.ctx(), "people:maintenanceAllConfirmed", maint_btn.rect);
+            if maint_btn.clicked() {
+                let _ = app.run("dialog.faceMaintenance", json!({"mode": "trainPrototypes"}));
+            }
+            return;
+        }
+        let train_tip = crate::i18n::tr("Train recognition prototypes from the selected people's confirmed faces");
+        let train_btn = ui.button(crate::i18n::tr("Train Prototypes")).on_hover_text(train_tip);
+        register(ui.ctx(), "people:trainSelectedConfirmed", train_btn.rect);
+        let names = json!(selected_names);
+        if train_btn.clicked() {
+            let params = json!({"mode": "trainPrototypes", "people": names.clone(), "recognizeAfter": true});
+            super::person::run_prototype_training(app, ui.ctx(), params);
+        }
+        let maint_tip = crate::i18n::tr("Open Face Maintenance scoped to the selected people");
+        let maint_btn = ui.button(crate::i18n::tr("Face Maintenance…")).on_hover_text(maint_tip);
+        register(ui.ctx(), "people:maintenanceSelectedConfirmed", maint_btn.rect);
+        if maint_btn.clicked() {
+            let params = json!({"mode": "trainPrototypes", "people": names, "confirmedCount": selected_faces});
+            let _ = app.run("dialog.faceMaintenance", params);
+        }
+        let clear_btn = ui.button(crate::i18n::tr("Clear"));
+        register(ui.ctx(), "people:clearConfirmedSelection", clear_btn.rect);
+        if clear_btn.clicked() {
+            app.ui.people_confirmed_selected.clear();
+            app.ui.people_confirmed_anchor = None;
+        }
+    });
 }
 
 /// The Unknown category: the faces nobody has named, which no name is suggested for, as cropped pictures, to be named a
@@ -363,21 +696,59 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
     // the filters narrowing the list (a date, a keyword…), removable here
     let chips = lcc_engine::filter_chips(&app.session.filter, &app.session.catalog);
     super::chips::show(app, ui, &chips);
+    ui.horizontal(|ui| {
+        ui.add_space(PAD - 4.0);
+        ui.label(crate::i18n::tr("Grouping"));
+        for (value, label) in [(-10, "Loose"), (0, "Balanced"), (10, "Strict")] {
+            let response = ui.selectable_value(&mut app.ui.unnamed_cluster_offset, value, crate::i18n::tr(label));
+            register(ui.ctx(), format!("unnamed:grouping:{value}"), response.rect);
+            if response.changed() {
+                super::unnamed::invalidate(app);
+                app.ui.unnamed_anchor = None;
+            }
+        }
+    });
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
-    let cats = categories(app, now);
-    let faces = cats.unknown.clone();
+    let list = super::unnamed::faces(app, now);
+    let faces = unknown_faces(&list, &app.ui.rejected_suggestions, &app.ui.confirmed_suggestions);
+    if list.total > super::unnamed::PEOPLE_FACE_LIMIT || list.offset > 0 {
+        ui.horizontal_wrapped(|ui| {
+            let first = if list.faces.is_empty() { 0 } else { list.offset.saturating_add(1) };
+            let last = list.offset.saturating_add(list.faces.len()).min(list.total);
+            ui.label(crate::i18n::tr_format!("Faces {first}–{last} of {total}", first = first, last = last, total = list.total));
+            let previous = ui.add_enabled(list.offset > 0, egui::Button::new(crate::i18n::tr("Previous")));
+            register(ui.ctx(), "unnamed:previousPage", previous.rect);
+            let next = ui.add_enabled(last < list.total, egui::Button::new(crate::i18n::tr("Next")));
+            register(ui.ctx(), "unnamed:nextPage", next.rect);
+            let target = if previous.clicked() {
+                Some(list.offset.saturating_sub(super::unnamed::PEOPLE_FACE_LIMIT))
+            } else if next.clicked() {
+                Some(list.offset.saturating_add(super::unnamed::PEOPLE_FACE_LIMIT))
+            } else {
+                None
+            };
+            if let Some(offset) = target {
+                app.ui.unnamed_page_offset = offset;
+                app.ui.unnamed_anchor = None;
+                super::unnamed::invalidate(app);
+                ui.ctx().request_repaint();
+            }
+        });
+        ui.label(crate::i18n::tr("Groups use faces across the current library filter; selecting a group includes its faces on other pages."));
+    }
     // what this category is (and why it is empty), in the UI's language
     let tr = crate::i18n::tr;
-    let note = if !cats.list.ready && cats.list.faces.is_empty() {
+    let note = if list.clustering {
+        tr("Grouping faces across the library in the background…").to_string()
+    } else if !list.ready && list.faces.is_empty() {
         tr("Turn on face recognition in Settings ▸ Faces to find the faces in your photos.").to_string()
-    } else if faces.is_empty() && cats.list.total > 0 {
+    } else if faces.is_empty() && list.total > 0 {
         tr("No face here is unknown: the rest are named or suggested as someone (see Suggested).").to_string()
     } else if faces.is_empty() {
         tr("No unknown faces. Faces found in your photos appear here until you name them.").to_string()
-    } else if cats.list.ordered {
-        tr("No name and no suggestion. Faces that look alike are next to each other: click to select, Shift-click for a range, then type a name.")
-            .to_string()
+    } else if list.ordered {
+        tr("Similar unknown faces are grouped below. Select a group, review its faces, then name or ignore them.").to_string()
     } else {
         tr("No name and no suggestion. Click faces to select them, Shift-click for a range, then type a name.").to_string()
     };
@@ -409,7 +780,7 @@ fn unknown(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     }
     egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
-        face_grid(app, ui, &cats.list, &faces, 0.0, viewport, ppp);
+        clustered_face_grid(app, ui, &faces, viewport, ppp);
     });
 }
 
@@ -464,9 +835,23 @@ fn face_card(
     resp.on_hover_text(tooltip)
 }
 
-/// A person's card in the Confirmed category: their face, the number of photos they are in, their name. A click opens
-/// their page; the context menu renames them.
-pub(super) fn card(app: &mut LccApp, ui: &mut egui::Ui, person: &Person, r: Rect, edge: f32, ppp: f32, selected: bool) {
+/// A person's card in the Confirmed category: their face, the number of photos they are in, their name.
+/// A click opens their page (or toggles selection while multi-selecting); Ctrl/⌘-click, Shift-click, or
+/// the corner tick selects people for bulk prototype training and Face Maintenance; the context menu
+/// selects, trains, opens Face Maintenance, or renames them.
+#[allow(clippy::too_many_arguments)]
+fn card(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    person: &Person,
+    r: Rect,
+    edge: f32,
+    ppp: f32,
+    selected: bool,
+    picked: bool,
+    selecting: bool,
+) -> CardHit {
+    let t = Tokens::get(ui.ctx());
     let tooltip = crate::i18n::tr_format!("{}: show their photos", person.name);
     let resp = face_card(
         app,
@@ -482,17 +867,51 @@ pub(super) fn card(app: &mut LccApp, ui: &mut egui::Ui, person: &Person, r: Rect
         ("person", egui::Id::new(("person-card", &person.name))),
         selected,
     );
+    let face = Rect::from_min_size(r.min, vec2(edge, edge));
+    let tick_rect = Rect::from_min_size(pos2(face.left() + 4.0, face.bottom() - 26.0), vec2(22.0, 22.0));
+    let tick_resp = ui.interact(tick_rect, egui::Id::new(("person-card-tick", &person.name)), Sense::click());
+    register(ui.ctx(), format!("person-card-tick:{}", person.name), tick_rect);
+    let hovered = resp.hovered() || tick_resp.hovered();
+    if hovered || picked || selecting {
+        let p = ui.painter();
+        let c = tick_rect.center();
+        let fill = if picked { t.accent } else { Color32::from_rgba_unmultiplied(30, 30, 30, 200) };
+        p.circle_filled(c, 10.0, fill);
+        p.circle_stroke(c, 10.0, Stroke::new(1.2, Color32::WHITE));
+        if picked {
+            p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(1.8, Color32::WHITE));
+            p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)], Stroke::new(1.8, Color32::WHITE));
+        }
+    }
     let full = person.name.clone();
+    let mut hit = CardHit::Nothing;
     crate::widgets::context_menu(&resp, |ui| {
+        let pick_label = if picked { crate::i18n::tr("Deselect Person") } else { crate::i18n::tr("Select Person") };
+        if ui.button(pick_label).clicked() {
+            hit = CardHit::Select(false);
+        }
+        if ui.button(crate::i18n::tr("Train Prototype")).clicked() {
+            hit = CardHit::TrainOne;
+        }
+        if ui.button(crate::i18n::tr("Face Maintenance…")).clicked() {
+            hit = CardHit::MaintainOne;
+        }
+        ui.separator();
         let r = ui.button(crate::i18n::tr("Rename Person…"));
         register(ui.ctx(), "personMenu:rename", r.rect);
         if r.clicked() {
             open_rename(app, &full);
         }
     });
-    if resp.clicked() {
-        let _ = app.run("view.person", json!({"name": person.name}));
+    let modifiers = ui.input(|i| i.modifiers);
+    if hit != CardHit::Nothing {
+        // chosen from context menu
+    } else if tick_resp.clicked() || (resp.clicked() && (modifiers.command || modifiers.shift)) {
+        hit = CardHit::Select(modifiers.shift);
+    } else if resp.clicked() {
+        hit = if selecting { CardHit::Select(false) } else { CardHit::Open };
     }
+    hit
 }
 
 /// The Rename Person dialog, prefilled with the name the card shows.
@@ -511,12 +930,58 @@ mod tests {
             rect: lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 },
             view: lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 },
             suggestion: suggestion.map(str::to_string),
+            similarity: None,
+            suggestion_similarity: None,
             group: None,
+            split: false,
         }
     }
 
     fn listing(faces: Vec<UnnamedFace>) -> Unnamed {
-        Unnamed { total: faces.len(), faces, ordered: true, ready: true, groups: Vec::new(), rejected: 0 }
+        Unnamed {
+            total: faces.len(),
+            offset: 0,
+            clustering: false,
+            cluster_members: Vec::new(),
+            faces,
+            ordered: true,
+            ready: true,
+            groups: Vec::new(),
+            rejected: 0,
+            scan: None,
+        }
+    }
+
+    #[test]
+    fn unknown_faces_are_partitioned_by_adjacent_similarity_group() {
+        let mut faces = vec![face(1, 0, None), face(2, 0, None), face(3, 0, None), face(4, 0, None), face(5, 0, None)];
+        faces[0].group = Some(0);
+        faces[1].group = Some(0);
+        faces[2].group = Some(1);
+        // A face without an embedding is kept on its own; same-id entries separated in the order stay separate.
+        faces[4].group = Some(0);
+        assert_eq!(unknown_clusters(&faces), vec![0..2, 2..3, 3..4, 4..5]);
+        assert!(unknown_clusters(&[]).is_empty());
+    }
+
+    #[test]
+    fn unknown_sections_put_each_cluster_under_a_heading_and_keep_unmatched_faces() {
+        let mut faces: Vec<_> = (1..=8).map(|id| face(id, 0, None)).collect();
+        faces[0].group = Some(4);
+        faces[1].group = Some(4);
+        faces[4].group = Some(7);
+        faces[5].group = Some(7);
+        faces[6].group = Some(7);
+        assert_eq!(
+            unknown_sections(&faces),
+            vec![
+                UnknownSection { grouped: true, indices: vec![0, 1] },
+                UnknownSection { grouped: false, indices: vec![2, 3] },
+                UnknownSection { grouped: true, indices: vec![4, 5, 6] },
+                UnknownSection { grouped: false, indices: vec![7] },
+            ]
+        );
+        assert!(unknown_sections(&[]).is_empty());
     }
 
     #[test]
@@ -579,6 +1044,51 @@ mod tests {
         assert_eq!(category_counts(&cats, 12), [0, 0, 12]);
     }
 
+    /// Issue #1365: the Suggested category is the engine's `groups`, which hold every suggestion in the library within
+    /// the filter, so a person's face that is not on the listed page is still counted and shown under Suggested.
+    #[test]
+    fn the_suggested_category_holds_faces_beyond_the_listed_page() {
+        // the page lists one Unknown face; the Suggested faces are the engine's groups
+        let mut l = listing(vec![face(1, 0, None)]);
+        l.total = 5000;
+        let mut beyond = face(900, 2, Some("Jane Doe"));
+        beyond.suggestion_similarity = Some(0.61);
+        l.groups = vec![SuggestionGroup { name: "Jane Doe".into(), total: 1, faces: vec![beyond] }];
+        let cats = category_faces(&l, &Default::default(), &Default::default());
+        assert_eq!((cats.unknown.len(), cats.suggested.len(), cats.list.total), (1, 1, 5000));
+        assert_eq!(category_counts(&cats, 3), [1, 1, 3]);
+        assert_eq!((cats.suggested[0].faces[0].photo, cats.suggested[0].faces[0].index), (900, 2));
+        // confirming it this session takes it out, and the page's Unknown face is untouched
+        let confirmed: std::collections::HashSet<(u64, usize)> = [(900, 2)].into_iter().collect();
+        let cats = category_faces(&l, &Default::default(), &confirmed);
+        assert!(cats.suggested.is_empty() && cats.unknown.len() == 1, "{cats:?}");
+        assert_eq!(category_counts(&cats, 3), [1, 0, 3], "the confirmed face is named by now");
+    }
+
+    /// Issue #1365: the picker's counts come from the listing alone (the header shows them every frame, while Suggested
+    /// can hold a library's worth of faces), and they are the numbers the split categories give.
+    #[test]
+    fn the_pickers_counts_are_the_categories_counts_without_splitting_the_faces() {
+        let mut l = listing(vec![face(1, 0, None), face(1, 1, Some("Jane Doe")), face(2, 0, Some("John Roe")), face(2, 1, Some("  "))]);
+        l.total = 5000;
+        let none: std::collections::HashSet<(u64, usize)> = Default::default();
+        let rejected: std::collections::HashSet<(u64, usize)> = [(2, 0)].into_iter().collect();
+        let confirmed: std::collections::HashSet<(u64, usize)> = [(1, 1)].into_iter().collect();
+        // the listing's own faces, as a listing asked for without `bySuggestion` has
+        for (r, c) in [(&none, &none), (&rejected, &none), (&none, &confirmed), (&rejected, &confirmed)] {
+            let cats = category_faces(&l, r, c);
+            assert_eq!(category_counts_of(&l, r, c, 4), category_counts(&cats, 4), "{r:?} {c:?}");
+        }
+        // the engine's groups, which hold the faces the listed page does not
+        let mut beyond = face(900, 2, Some("Jane Doe"));
+        beyond.suggestion_similarity = Some(0.61);
+        l.groups = vec![SuggestionGroup { name: "Jane Doe".into(), total: 1, faces: vec![beyond] }];
+        for (r, c) in [(&none, &none), (&none, &confirmed), (&rejected, &confirmed)] {
+            let cats = category_faces(&l, r, c);
+            assert_eq!(category_counts_of(&l, r, c, 4), category_counts(&cats, 4), "{r:?} {c:?}");
+        }
+    }
+
     /// Issue #1050: the category row names the three categories, in the UI's language, with their counts; the ids the
     /// control channel and the widget names use are the ones `PeopleCategory` parses.
     #[test]
@@ -613,5 +1123,61 @@ mod tests {
                 assert!(rows * cols >= n, "every face has a cell: {n} faces, {cols} x {rows}");
             }
         }
+    }
+
+    /// The Confirmed cards' sorts (issue #1691): most photos first, by name (case aside), or the most recently
+    /// photographed first with the undated last; ties always fall back to the name.
+    #[test]
+    fn people_sorts_order_the_cards() {
+        use crate::state::PeopleSort;
+        let make = |name: &str, count: usize, latest: Option<&str>| Person {
+            name: name.to_string(),
+            count,
+            photo: lcc_catalog::PhotoId(1),
+            face: lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 },
+            latest: latest.map(str::to_string),
+        };
+        let people = [
+            make("carol", 5, None),
+            make("Bob", 140, Some("2020-01-01T00:00:00")),
+            make("Dave", 5, Some("2024-03-01T12:00:00")),
+            make("alice", 12, Some("2024-03-01T12:00:00")),
+        ];
+        let order = |sort: PeopleSort| {
+            let mut v: Vec<&Person> = people.iter().collect();
+            v.sort_by(|a, b| sort.order(a, b));
+            v.into_iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(PeopleSort::Count), vec!["Bob", "alice", "carol", "Dave"]);
+        assert_eq!(order(PeopleSort::Name), vec!["alice", "Bob", "carol", "Dave"]);
+        assert_eq!(order(PeopleSort::Recent), vec!["alice", "Dave", "Bob", "carol"], "same day: more photos first; undated last");
+        for s in PeopleSort::ALL {
+            assert_eq!(PeopleSort::parse(s.id()), Some(s));
+        }
+        assert_eq!(PeopleSort::parse("sharpness"), None);
+    }
+
+    #[test]
+    fn confirmed_people_multi_select_supports_range_top_n_and_face_count_summary() {
+        let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let make = |name: &str, count: usize, photo: u64| Person {
+            name: name.to_string(),
+            count,
+            photo: lcc_catalog::PhotoId(photo),
+            face: lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 },
+            latest: None,
+        };
+        let people = [make("Alice", 12, 1), make("Bob", 140, 2), make("Carol", 5, 3), make("Dave", 85, 4)];
+        let listed: Vec<&Person> = people.iter().collect();
+        select_confirmed_person(&mut app, &listed, 0, false);
+        select_confirmed_person(&mut app, &listed, 2, true);
+        let (names, total) = selected_people_summary(&people, &app.ui.people_confirmed_selected);
+        assert_eq!(names, vec!["Alice", "Bob", "Carol"]);
+        assert_eq!(total, 157);
+        // Top-N selects highest-count confirmed people first.
+        select_top_people(&mut app, &listed, 2);
+        let (top_names, top_total) = selected_people_summary(&people, &app.ui.people_confirmed_selected);
+        assert_eq!(top_names, vec!["Bob", "Dave"]);
+        assert_eq!(top_total, 225);
     }
 }

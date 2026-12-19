@@ -1,53 +1,41 @@
-//! Images for PDF pages: JPEG passthrough (DCTDecode, the file's bytes unchanged) and raw 8- or
-//! 16-bit samples compressed with Flate, optional 8-bit alpha as a soft mask.
+//! PDF images: JPEG passthrough (DCTDecode) and Flate-compressed 8/16-bit samples with optional 8-bit soft mask.
 
 use std::sync::Arc;
 
 use crate::{ColorSpace, PdfError};
 
-/// Pixel data of an [`Image`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ImageData {
-    /// A baseline or progressive JPEG file, embedded unchanged. Its size and component count are
-    /// read from the file's frame header.
+    /// Baseline or progressive JPEG, embedded unchanged.
     Jpeg(Arc<Vec<u8>>),
-    /// Interleaved samples, row-major, no padding: `bits` is 8 or 16 (16-bit samples big-endian,
-    /// as PDF stores them).
+    /// Row-major interleaved samples, no padding; 16-bit stored big-endian.
     Samples { width: u32, height: u32, bits: u8, data: Vec<u8> },
 }
 
-/// An image to place on pages (added once with [`crate::Document::add_image`], drawn any number of
-/// times).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     pub data: ImageData,
-    /// Colour space of the samples. Its component count must match the data.
     pub color: ColorSpace,
-    /// Optional 8-bit alpha (`width * height` bytes), written as a soft mask.
+    /// Optional 8-bit alpha (`width * height`).
     pub alpha: Option<Vec<u8>>,
-    /// Ask viewers to smooth the image when it is scaled up.
     pub interpolate: bool,
 }
 
 impl Image {
-    /// A JPEG file in `color` (use [`ColorSpace::Icc`] with the file's embedded profile to keep it
-    /// colour-managed).
     pub fn jpeg(bytes: impl Into<Arc<Vec<u8>>>, color: ColorSpace) -> Self {
         Self { data: ImageData::Jpeg(bytes.into()), color, alpha: None, interpolate: false }
     }
 
-    /// 8-bit samples.
     pub fn samples8(width: u32, height: u32, color: ColorSpace, data: Vec<u8>) -> Self {
         Self { data: ImageData::Samples { width, height, bits: 8, data }, color, alpha: None, interpolate: false }
     }
 
-    /// 16-bit samples (native `u16` values, written big-endian).
+    /// 16-bit native `u16` samples, converted to big-endian.
     pub fn samples16(width: u32, height: u32, color: ColorSpace, data: &[u16]) -> Self {
         let bytes = data.iter().flat_map(|v| v.to_be_bytes()).collect();
         Self { data: ImageData::Samples { width, height, bits: 16, data: bytes }, color, alpha: None, interpolate: false }
     }
 
-    /// Size in pixels.
     pub fn size(&self) -> Result<(u32, u32), PdfError> {
         match &self.data {
             ImageData::Jpeg(b) => jpeg_info(b).map(|i| (i.width, i.height)),
@@ -55,11 +43,9 @@ impl Image {
         }
     }
 
-    /// Checks sizes, depth and component counts; returns what the writer needs.
     pub(crate) fn validate(&self) -> Result<Checked, PdfError> {
         let n = self.color.components();
-        // an ICC profile has 1 (gray), 3 (RGB/Lab) or 4 (CMYK) channels: anything else can't be
-        // written (and the PDF writer asserts on it)
+        // PDF/writer supports only 1 (gray), 3 (RGB/Lab), or 4 (CMYK) channels.
         if !matches!(n, 1 | 3 | 4) {
             return Err(PdfError::Image(format!("an ICC colour space with {n} components (1, 3 or 4 supported)")));
         }
@@ -98,21 +84,19 @@ pub(crate) struct Checked {
     pub width: u32,
     pub height: u32,
     pub bits: u8,
-    /// Adobe-style CMYK JPEG (APP14): stored inverted, needs a `/Decode [1 0 …]`.
+    /// Adobe APP14 CMYK JPEGs are stored inverted; require `/Decode [1 0 …]`.
     pub adobe_inverted: bool,
 }
 
-/// What a JPEG frame header says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JpegInfo {
     pub width: u32,
     pub height: u32,
     pub components: usize,
-    /// An Adobe APP14 marker is present (CMYK data is then stored inverted).
+    /// Adobe APP14 marker present (CMYK stored inverted).
     pub adobe: bool,
 }
 
-/// Reads size and component count from a JPEG's SOFn marker.
 pub fn jpeg_info(b: &[u8]) -> Result<JpegInfo, PdfError> {
     let bad = |m: &str| PdfError::Image(format!("not a usable JPEG: {m}"));
     if b.get(0..2) != Some(&[0xFF, 0xD8]) {
@@ -169,7 +153,7 @@ pub fn jpeg_info(b: &[u8]) -> Result<JpegInfo, PdfError> {
 mod tests {
     use super::*;
 
-    /// A minimal JPEG header: SOI, APP14 Adobe (optional), SOF0.
+    /// Minimal JPEG: SOI, optional APP14 Adobe, SOF0.
     pub(crate) fn fake_jpeg(w: u16, h: u16, n: u8, adobe: bool) -> Vec<u8> {
         let mut v = vec![0xFF, 0xD8];
         if adobe {

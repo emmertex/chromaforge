@@ -1,6 +1,3 @@
-//! LR-PRE-MANAGE / LR-PRE-ONIMPORT / LR-PRESET-PICKER: the Presets Manager marks presets At
-//! Import and hides them; hidden presets leave the Presets panel, At Import ones get their group.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -34,7 +31,7 @@ fn the_manager_marks_at_import_hides_renames_groups_and_restores() {
     h.step();
     h.step();
     assert!(h.app.session.preset_hidden.contains(&p.id));
-    // the Presets panel leaves a hidden preset out, the At Import group too
+
     h.app.ui.dialog = None;
     h.app.session.execute("preset.hide", &json!({"id": p.id, "hidden": false})).unwrap();
     h.app.run("panel.presets", json!({})).unwrap();
@@ -46,8 +43,6 @@ fn the_manager_marks_at_import_hides_renames_groups_and_restores() {
     h.step();
     assert!(!widget(&mut h, "presetAtImport"), "a hidden preset leaves the panel");
 
-    // renaming a built-in preset in place, hiding a whole group, a new group, a preset moved onto
-    // it, and Restore Built-ins
     h.app.session.execute("preset.hide", &json!({"id": p.id, "hidden": false})).unwrap();
     let p = h.app.session.presets.iter().find(|p| p.builtin).unwrap().clone();
     assert_eq!(h.request("engine.execute", json!({"command": "dialog.presetsManager", "params": {"query": p.name}}), T)["ok"], true);
@@ -62,7 +57,7 @@ fn the_manager_marks_at_import_hides_renames_groups_and_restores() {
     h.step();
     let now = h.app.session.presets.iter().find(|q| q.id == p.id).unwrap().clone();
     assert!(now.name.ends_with("Renamed") && now.builtin, "a built-in renamed: {}", now.name);
-    // hide the group whole (the search for the old name finds nothing now)
+
     if let Some(crate::state::Dialog::PresetsManager { query, .. }) = h.app.ui.dialog.as_mut() {
         query.clear();
     }
@@ -70,7 +65,7 @@ fn the_manager_marks_at_import_hides_renames_groups_and_restores() {
     h.step();
     click(&mut h, &format!("icon:presetsManagerGroupHide:{}", now.group));
     assert!(h.app.session.preset_hidden.contains(&p.id));
-    // a new group, and the preset dragged onto it
+
     h.app.session.execute("preset.createGroup", &json!({"name": "Dropped Here"})).unwrap();
     if let Some(crate::state::Dialog::PresetsManager { query, .. }) = h.app.ui.dialog.as_mut() {
         query.clear();
@@ -96,8 +91,6 @@ fn click(h: &mut Headless, id: &str) {
     h.step();
 }
 
-/// LR-PRESET-PICKER: the picker's groups fold (the user's own first), a star toggles a favourite
-/// in place, and resting on a preset shows it beside the list without waiting for the render.
 #[test]
 fn the_picker_folds_stars_and_previews() {
     let mut h = crate::tests_classic::demo();
@@ -122,14 +115,13 @@ fn the_picker_folds_stars_and_previews() {
     assert!(widget(&mut h, "presetPick:qd-preset:user.mine"), "an opened group shows its presets");
     click(&mut h, "presetPickStar:qd-preset:user.mine");
     assert!(h.app.session.presets.iter().any(|p| p.id == "user.mine" && p.favorite), "the star toggles in place");
-    // (the picker stays open: Favorites now lists it too)
+
     assert!(widget(&mut h, "presetPick:qd-preset:user.mine"), "the picker stays open");
     assert_eq!(h.request("ui.hoverWidget", json!({"id": "presetPick:qd-preset:user.mine"}), T)["ok"], true);
     h.step();
     assert!(widget(&mut h, "presetPickerPreview"), "resting on a preset shows it");
 }
 
-/// LR-PRE-CREATE: Update Preset's toast carries an Undo button that puts the old settings back.
 #[test]
 fn update_preset_toast_undoes() {
     let mut h = crate::tests_classic::demo();
@@ -150,7 +142,6 @@ fn update_preset_toast_undoes() {
     assert!(h.app.ui.toast_action.is_none());
 }
 
-/// A user preset `user.{i}` named `name` in `group`.
 fn preset(i: usize, name: &str, group: &str) -> lcc_develop::Preset {
     lcc_develop::Preset {
         id: format!("user.{i}"),
@@ -190,8 +181,6 @@ fn drag(h: &mut Headless, from: egui::Pos2, to: egui::Pos2) {
     }
 }
 
-/// LR-PRE-MANAGE: the window opens inside the screen and keeps its size: frame after frame, and
-/// after drags in its list (the manager used to widen itself past a 4K screen).
 #[test]
 fn the_manager_fits_the_screen_and_keeps_its_size() {
     let mut list: Vec<lcc_develop::Preset> =
@@ -212,7 +201,7 @@ fn the_manager_fits_the_screen_and_keeps_its_size() {
             h.step();
         }
         assert_eq!(window(&h).size(), first.size(), "no growth frame after frame");
-        // stray drags over the list and its headers
+
         let row = rect(&h, "presetsManagerRow:user.0").center();
         for d in [egui::vec2(300.0, 0.0), egui::vec2(-200.0, 40.0), egui::vec2(600.0, -30.0)] {
             drag(&mut h, row, row + d);
@@ -226,7 +215,6 @@ fn the_manager_fits_the_screen_and_keeps_its_size() {
     }
 }
 
-/// LR-PRE-MANAGE: the size the user leaves the window at is the size it opens at next time.
 #[test]
 fn the_manager_opens_at_the_size_it_was_left_at() {
     let mut session = lcc_engine::Session::with_demo();
@@ -240,19 +228,16 @@ fn the_manager_opens_at_the_size_it_was_left_at() {
         h.step();
     }
     let w = window(&h);
-    // (the window as it was left)
+
     assert!((w.width() - 700.0).abs() < 2.0 && w.height() > 440.0 && w.height() <= 500.5, "{w:?}");
     assert_eq!(h.app.ui.presets_manager_size, Some([700.0, 500.0]));
 }
 
-/// LR-PRE-MANAGE: a group's eye hides every preset in it and shows them again; dragging a preset
-/// onto a group's header moves it into that group, several selected presets together; a group's
-/// Delete asks at the group, and Cancel keeps it.
 #[test]
 fn a_group_hides_takes_dragged_presets_and_asks_before_deleting() {
     let mut h =
         manager([1600.0, 1000.0], vec![preset(1, "One", "Alpha"), preset(2, "Two", "Alpha"), preset(3, "Three", "Beta"), preset(4, "Four", "Gamma")]);
-    // a group's eye hides every preset in it, and shows them again
+
     {
         click(&mut h, "icon:presetsManagerGroupHide:Alpha");
         let hidden = |h: &Headless| ["user.1", "user.2", "user.3"].map(|id| h.app.session.preset_hidden.iter().any(|x| x == id));
@@ -260,8 +245,7 @@ fn a_group_hides_takes_dragged_presets_and_asks_before_deleting() {
         click(&mut h, "icon:presetsManagerGroupHide:Alpha");
         assert_eq!(hidden(&h), [false, false, false], "and shown again");
     }
-    // dragging a preset onto a group's header moves it into that group; several selected presets go
-    // together
+
     h.app.ui.group_open.insert("presetsManager:Alpha".into(), true);
     h.step();
     h.step();
@@ -271,7 +255,7 @@ fn a_group_hides_takes_dragged_presets_and_asks_before_deleting() {
     let group = |h: &Headless, id: &str| h.app.session.presets.iter().find(|p| p.id == id).map(|p| p.group.clone());
     assert_eq!(group(&h, "user.1").as_deref(), Some("Beta"), "dropped on Beta's header");
     assert_eq!(group(&h, "user.2").as_deref(), Some("Alpha"), "the others stay");
-    // Ctrl-click picks a second one; both go together
+
     h.app.ui.group_open.insert("presetsManager:Beta".into(), true);
     h.step();
     h.step();
@@ -283,7 +267,7 @@ fn a_group_hides_takes_dragged_presets_and_asks_before_deleting() {
     let to = rect(&h, "presetsManagerGroup:Alpha").center();
     drag(&mut h, from, to);
     assert_eq!((group(&h, "user.1").as_deref(), group(&h, "user.3").as_deref()), (Some("Alpha"), Some("Alpha")), "both selected presets moved");
-    // a group's Delete asks at the group, and Cancel keeps it (all three are in Alpha by now)
+
     click(&mut h, "icon:presetsManagerGroupDelete:Alpha");
     let ask = rect(&h, "label:presetsManagerGroupDeleteAsk:Alpha");
     let head = rect(&h, "presetsManagerGroup:Alpha");
@@ -297,8 +281,6 @@ fn a_group_hides_takes_dragged_presets_and_asks_before_deleting() {
     assert!(h.app.session.presets.iter().any(|p| p.id == "user.4"), "another group's preset stays");
 }
 
-/// LR-PRE-MANAGE: with 10 000 presets in 40 groups, all open, a frame lays out only the rows in
-/// view, and stays quick.
 #[test]
 fn ten_thousand_presets_lay_out_only_the_rows_in_view() {
     let list: Vec<lcc_develop::Preset> = (0..10_000).map(|i| preset(i, &format!("Look {i}"), &format!("Collection {}", i % 40))).collect();
@@ -313,14 +295,14 @@ fn ten_thousand_presets_lay_out_only_the_rows_in_view() {
     assert!(end > first && end - first < 80, "only the rows in view: {first}..{end}");
     let rows = h.app.widgets.iter().filter(|(w, _)| w.starts_with("presetsManagerRow:")).count();
     assert!(rows > 5 && rows < 80, "{rows} preset rows laid out");
-    // frames with nothing changed reuse the rows
+
     let t0 = std::time::Instant::now();
     for _ in 0..20 {
         h.step();
     }
     let per = t0.elapsed() / 20;
     eprintln!("presets manager, 10 000 presets: {per:?} a frame (headless, the whole app)");
-    // scrolled to the end, still only the rows in view
+
     let at = rect(&h, "presetsManagerGroup:Collection 0").center() + egui::vec2(0.0, 200.0);
     h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
     h.step();
@@ -332,8 +314,6 @@ fn ten_thousand_presets_lay_out_only_the_rows_in_view() {
     assert!(first > 9_000 && end - first < 80, "scrolled: {first}..{end}");
 }
 
-/// Pictures of the manager for a review (`PRESETS_MANAGER_SNAPSHOTS=<folder>`, run with
-/// `--ignored`): 10 000 presets in 40 groups, folded and opened, and a group's Delete asking.
 #[test]
 #[ignore = "writes pictures for a review"]
 fn presets_manager_snapshots() {
@@ -361,4 +341,136 @@ fn presets_manager_snapshots() {
     save(&mut h, "02-open.png");
     click(&mut h, "icon:presetsManagerGroupDelete:Collection_0");
     save(&mut h, "03-group-delete.png");
+}
+
+/// The group headers' names, top to bottom, as the Manager shows them now.
+fn group_rows(h: &Headless) -> Vec<String> {
+    let mut rows: Vec<(f32, String)> =
+        h.app.widgets.iter().filter_map(|(w, r)| w.strip_prefix("presetsManagerGroup:").map(|g| (r.top(), g.to_string()))).collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.dedup_by(|a, b| a.1 == b.1);
+    rows.into_iter().map(|(_, g)| g).collect()
+}
+
+fn user_groups(h: &Headless) -> Vec<String> {
+    group_rows(h).into_iter().filter(|g| ["Alpha", "Beta", "Gamma", "Studio", "Studio/Enhance AI", "Enhance AI"].contains(&g.as_str())).collect()
+}
+
+/// Dragging a group in the Manager reorders the groups, above or below the header it is dropped
+/// on; it never puts a group inside another. The order is the Presets panel's too.
+#[test]
+fn dragging_a_group_reorders_and_never_nests() {
+    let mut h = manager(
+        [1600.0, 1000.0],
+        vec![
+            preset(1, "One", "Alpha"),
+            preset(2, "Two", "Beta"),
+            preset(3, "Three", "Gamma"),
+            preset(4, "Four", "Studio"),
+            preset(5, "Five", "Studio/Enhance AI"),
+        ],
+    );
+    assert_eq!(user_groups(&h), ["Alpha", "Beta", "Gamma", "Studio", "Studio/Enhance AI"], "A–Z at first, a group's own groups under it");
+    // Gamma onto the top half of Alpha's header: Gamma first
+    let from = rect(&h, "presetsManagerGroup:Gamma").center();
+    let alpha = rect(&h, "presetsManagerGroup:Alpha");
+    drag(&mut h, from, egui::pos2(alpha.center().x, alpha.top() + 5.0));
+    assert_eq!(user_groups(&h), ["Gamma", "Alpha", "Beta", "Studio", "Studio/Enhance AI"]);
+    let group = |h: &Headless, id: &str| h.app.session.presets.iter().find(|p| p.id == id).map(|p| p.group.clone());
+    assert_eq!(group(&h, "user.3").as_deref(), Some("Gamma"), "a reorder, not a move inside Alpha");
+    // Alpha onto the lower half of Beta's header: after Beta
+    let from = rect(&h, "presetsManagerGroup:Alpha").center();
+    let beta = rect(&h, "presetsManagerGroup:Beta");
+    drag(&mut h, from, egui::pos2(beta.center().x, beta.bottom() - 5.0));
+    assert_eq!(user_groups(&h), ["Gamma", "Beta", "Alpha", "Studio", "Studio/Enhance AI"]);
+    assert_eq!(group(&h, "user.1").as_deref(), Some("Alpha"));
+    // a top-level group onto a group inside another: next to the outer one, never inside
+    let from = rect(&h, "presetsManagerGroup:Gamma").center();
+    let inner = rect(&h, "presetsManagerGroup:Studio/Enhance AI");
+    drag(&mut h, from, egui::pos2(inner.center().x, inner.bottom() - 5.0));
+    assert_eq!(group(&h, "user.3").as_deref(), Some("Gamma"), "still top level");
+    // the group inside Studio dragged next to Beta comes out to the top level
+    let from = rect(&h, "presetsManagerGroup:Studio/Enhance AI").center();
+    let beta = rect(&h, "presetsManagerGroup:Beta");
+    drag(&mut h, from, egui::pos2(beta.center().x, beta.top() + 5.0));
+    assert_eq!(group(&h, "user.5").as_deref(), Some("Enhance AI"), "out of Studio");
+    let rows = user_groups(&h);
+    let at = |g: &str| rows.iter().position(|x| x == g).unwrap();
+    assert_eq!(at("Enhance AI") + 1, at("Beta"), "{rows:?}");
+    // the order is kept with the settings, for the Presets panel too
+    assert!(h.app.ui.settings.preset_group_order.iter().any(|g| g == "Enhance AI"), "{:?}", h.app.ui.settings.preset_group_order);
+}
+
+/// The list scrolls while a group or preset is dragged near its bottom edge (egui's own scrolling stops during a drag).
+#[test]
+fn the_list_scrolls_while_dragging_near_its_edge() {
+    let list: Vec<lcc_develop::Preset> = (0..80).map(|i| preset(i, &format!("P{i}"), &format!("Group {i:02}"))).collect();
+    let mut h = manager([1200.0, 700.0], list);
+    let first = crate::panels::presets_manager::drawn_rows(&h.view.ctx).map(|r| r.0);
+    let from = rect(&h, "presetsManagerGroup:Group 00").center();
+    let win = window(&h);
+    h.events.push(egui::Event::PointerMoved(from));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    // down to the list's bottom edge (just above the window's footer), and hold there
+    let near_bottom = egui::pos2(from.x, win.bottom() - 70.0);
+    for i in 1..=10 {
+        h.events.push(egui::Event::PointerMoved(from + (near_bottom - from) * (i as f32 / 10.0)));
+        h.step();
+    }
+    for _ in 0..40 {
+        h.events.push(egui::Event::PointerMoved(near_bottom));
+        h.step();
+    }
+    let later = crate::panels::presets_manager::drawn_rows(&h.view.ctx).map(|r| r.0);
+    h.events.push(egui::Event::PointerButton {
+        pos: near_bottom,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    h.step();
+    assert!(later > first, "the list scrolled down while dragging: {first:?} → {later:?}");
+}
+
+/// A group's eye in the Manager hides that group's own presets, never the groups inside it; Rename edits the whole path.
+#[test]
+fn the_eye_keeps_to_its_group_and_rename_shows_the_whole_path() {
+    let mut h = manager([1600.0, 1000.0], vec![preset(4, "Four", "Studio"), preset(5, "Five", "Studio/Enhance AI")]);
+    click(&mut h, "icon:presetsManagerGroupHide:Studio");
+    let hidden = |h: &Headless, id: &str| h.app.session.preset_hidden.iter().any(|x| x == id);
+    assert!(hidden(&h, "user.4") && !hidden(&h, "user.5"), "only Studio's own");
+    click(&mut h, "icon:presetsManagerGroupRename:Studio/Enhance AI");
+    match &h.app.ui.dialog {
+        Some(crate::state::Dialog::PresetsManager { rename: Some((k, text)), .. }) => {
+            assert_eq!((k.as_str(), text.as_str()), ("group:Studio/Enhance AI", "Studio/Enhance AI"));
+        }
+        other => panic!("renaming: {other:?}"),
+    }
+    // out of Studio by its path
+    if let Some(crate::state::Dialog::PresetsManager { rename: Some((_, text)), .. }) = h.app.ui.dialog.as_mut() {
+        *text = "Enhance AI".into();
+    }
+    h.step();
+    h.request("ui.key", json!({"key": "Enter"}), T);
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.presets.iter().find(|p| p.id == "user.5").map(|p| p.group.clone()).as_deref(), Some("Enhance AI"));
+}
+
+/// The Presets panel's ⋯ menu opens the Presets Manager.
+#[test]
+fn the_presets_menu_opens_the_manager() {
+    let mut h = crate::tests_classic::demo();
+    let id = h.app.session.visible_cloned()[0];
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), T);
+    h.app.run("module.develop", json!({})).unwrap();
+    h.app.run("panel.presets", json!({})).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    click(&mut h, "icon:presetMore");
+    click(&mut h, "presetMenu:manage");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::PresetsManager { .. })), "{:?}", h.app.ui.dialog.is_some());
 }

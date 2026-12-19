@@ -15,8 +15,10 @@ pub struct Headless {
     pub session: Session,
     progress: Option<ProgressHook>,
     /// The caller is the user at a shell (`run`), not an agent (`mcp`): it may choose the program
-    /// Edit In starts. Off unless set.
+    /// Edit In starts, and a quality scan it left running is measured to its end at exit. Off unless set.
     pub trusted: bool,
+    /// The last `slideshow.export`'s status ([`crate::slideshow`]).
+    pub(crate) slideshow_last: Option<Value>,
 }
 
 impl Drop for Headless {
@@ -26,6 +28,9 @@ impl Drop for Headless {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.session.wait_for_photos_imports();
+        // nothing pumps a background quality scan without a window: end it with its scores written (#1768) — the
+        // user's `run` measures the rest, an agent's server stops it between batches
+        let _ = self.session.finish_quality_scan_before_exit(self.trusted);
         let _ = self.session.close_library();
     }
 }
@@ -42,15 +47,14 @@ impl Default for Headless {
                 .with_default_face_models()
                 .with_default_ml_models()
                 .with_default_lens_profiles()
-                .with_default_sam3_model()
-                .with_default_slide_templates(),
+                .with_default_sam3_model(),
         )
     }
 }
 
 impl Headless {
     pub fn new(session: Session) -> Self {
-        Self { session, progress: None, trusted: false }
+        Self { session, progress: None, trusted: false, slideshow_last: None }
     }
 
     /// A headless session with the procedurally generated demo library.
@@ -65,8 +69,7 @@ impl Headless {
                 .with_default_face_models()
                 .with_default_ml_models()
                 .with_default_lens_profiles()
-                .with_default_sam3_model()
-                .with_default_slide_templates(),
+                .with_default_sam3_model(),
         )
     }
 
@@ -89,7 +92,7 @@ impl Headless {
     /// (see `lcc_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
     /// With `path` and no `format`, the format follows the path's extension.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lcc_engine::export::{Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch};
+        use lcc_engine::export::{BatchStop, Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch_outcome};
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
         // PNG for a `path` that names no format; `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
@@ -133,30 +136,41 @@ impl Headless {
             lcc_engine::export::set_video_hooks(&mut items, &lcc_engine::export_video::VideoHooks { cancel, progress: Some(progress) });
             row
         });
+        // a batch goes on past a photo that fails (a missing original) and lists it in `files`;
+        // a single-photo export that fails is an error (upstream #4737)
+        let stop_on_error = total == 1;
         let mut hook = self.progress.take();
         let mut cancelled = false;
-        let files = run_batch(
+        let outcome = run_batch_outcome(
             items,
             &opts,
-            &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
+            &Destination::on_disk(dir.to_string(), exact.map(str::to_string)),
             write,
             &|path| Path::new(path).exists(),
-            true,
+            stop_on_error,
             &mut |done, name| {
                 cancelled = hook.as_mut().is_some_and(|h| !h(done, total, name));
                 !cancelled
             },
-        )?;
+        );
+        // a single photo that failed is an error (it wrote nothing); a batch stopped by a cancel still reports, marks
+        // and hands on the files it wrote, saying it stopped (FX-187)
+        if let Some(BatchStop::Failed(e)) = &outcome.stopped
+            && !outcome.wrote_any()
+        {
+            return Err(e.clone());
+        }
         if !cancelled && let Some(hook) = hook.as_mut() {
             cancelled = !hook(total, total, "");
         }
-        if cancelled {
-            return Err("cancelled".into());
-        }
+        let stopped = outcome.stopped.as_ref().map(BatchStop::name);
+        let files = outcome.files;
         lcc_engine::export::mark_exported(&mut self.session, &files);
-        // Single-photo exports also report path/width/height at the top level (back-compat).
-        let mut out = files.first().cloned().unwrap_or_else(|| json!({}));
-        if let Some(photos) = after.run(&files, false) {
+        // Single-photo exports also report path/width/height at the top level (back-compat); a
+        // per-file error is never promoted to the top level.
+        let mut out = files.first().filter(|file| file.get("error").is_none()).cloned().unwrap_or_else(|| json!({}));
+        // (a cancelled export adds nothing to Photos, as in the app)
+        if let Some(photos) = after.run(&files, cancelled) {
             out["applePhotos"] = photos;
         }
         // plug-in export hooks, then the plug-in destination the export named (if any)
@@ -165,6 +179,9 @@ impl Headless {
             out["plugins"] = json!(r);
         }
         out["files"] = json!(files);
+        if let Some(stopped) = stopped {
+            out["stopped"] = json!(stopped);
+        }
         Ok(out)
     }
 }
@@ -187,13 +204,19 @@ impl Backend for Headless {
                 if id == "app.export" {
                     return self.export(&params);
                 }
+                if let Some(r) = crate::slideshow::run(self, id, &params) {
+                    return r;
+                }
                 self.session.execute(id, &params).map_err(|e| e.to_string())
             }
             "engine.commands" => {
                 let mut v: Vec<Value> = self.session.commands().into_iter().map(|c| serde_json::to_value(c).unwrap_or_default()).collect();
                 v.push(json!({"id": "app.export", "label": "Export Now", "menu": [], "shortcut": null,
-                    "params": "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|psd|dng|original, longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, jxlEffort?: fast|normal, jxlProgressive?, videoFormat?: h264|prores (video clips export as movies: trim + video edits), videoQuality?: 1..100, videoMaxSide?: px (0 = clip size), limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|copyrightContact|none, removeLocation?, naming?, startNumber?, customText? (the {custom} token), destinationMode?: specificFolder|sameAsOriginal|chooseLater (sameAsOriginal = each photo into its original's folder, `dir` unused; chooseLater = the desktop app asks for the folder when the export starts, elsewhere `dir` as specificFolder), subfolder? (one folder name), conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip, dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), watermark?: text | {text?, vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}: an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default",
+                    "params": "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.exr/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|exr|psd|dng|original, exrPrimaries?: rec2020|acescg, longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, webpLossless?, jxlEffort?: fast|normal, jxlProgressive?, videoFormat?: h264|prores (video clips export as movies: trim + video edits), videoQuality?: 1..100, videoMaxSide?: px (0 = clip size), limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), hdrMode?: hdr|gainMap (AVIF and JPEG XL: one HDR image, the default, or an SDR image with a gain map), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|copyrightContact|none, removeLocation?, removePersonInfo? (leave out person keywords), naming?, startNumber?, customText? (the {custom} token), destinationMode?: specificFolder|sameAsOriginal|chooseLater (sameAsOriginal = each photo into its original's folder, `dir` unused; chooseLater = the desktop app asks for the folder when the export starts, elsewhere `dir` as specificFolder), subfolder? (one folder name), conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip, dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), watermark?: text | {text?, vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}: an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default",
                     "enabled": self.session.active().is_some()}));
+                for (id, label, params) in crate::slideshow::commands() {
+                    v.push(json!({"id": id, "label": label, "menu": [], "shortcut": null, "params": params, "enabled": true}));
+                }
                 Ok(Value::Array(v))
             }
             "ui.render" => {
@@ -303,7 +326,6 @@ mod tests {
         session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(Some(dir.join("settings")));
         let desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
         session.desktop = desktop.clone();
-        // the user's own preset, from the dialog or the command line
         session.execute("editIn.savePreset", &json!({"name": "Mine", "app": "/opt/ed"})).unwrap();
         let mut h = Headless::new(session);
         h.call("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}})).unwrap();
@@ -321,7 +343,6 @@ mod tests {
         assert!(desktop.requests().is_empty(), "nothing started: {:?}", desktop.requests());
         assert_eq!(files(), before, "no copy written");
         assert_eq!(std::fs::read(dir.join("settings/editors.json")).unwrap(), presets, "presets unchanged");
-        // the saved preset opens its program
         h.call("engine.execute", json!({"command": "photo.editIn", "params": {"preset": "Mine", "launch": true}})).unwrap();
         let calls = desktop.requests();
         assert!(
@@ -387,13 +408,71 @@ mod tests {
             .call("engine.execute", json!({"command": "app.export", "params": {"dir": dir.to_string_lossy(), "longEdge": 64, "format": "png"}}))
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(3), "{r}");
-        // one photo selected: that one
         h.call("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}})).unwrap();
         let r = h
             .call("engine.execute", json!({"command": "app.export", "params": {"dir": dir.to_string_lossy(), "longEdge": 64, "format": "png"}}))
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FX-187: a headless batch cancelled part-way (the client's cancel) still reports the files it wrote, marks
+    /// their photos exported and says it stopped, rather than ending in an error that drops them. A cancel that
+    /// comes only once every photo is written leaves the batch complete.
+    #[test]
+    fn a_cancelled_headless_batch_reports_and_marks_what_it_wrote() {
+        for cancel_at in [1, 2, 3] {
+            let out = std::env::temp_dir().join(format!("lc-mcp-cancel-export-{}-{cancel_at}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&out);
+            let mut h = Headless::demo();
+            let ids: Vec<u64> = h.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+            // (the hook is called before each photo with the photos done, then once with the total)
+            h.set_progress(Some(Box::new(move |done, _, _| done < cancel_at)));
+            let r = h.call("app.export", json!({"ids": ids, "dir": out.to_string_lossy(), "longEdge": 32, "format": "png"})).unwrap();
+            let files = r["files"].as_array().unwrap();
+            assert_eq!(files.len(), cancel_at, "{cancel_at}: {r}");
+            assert_eq!(r.get("stopped").and_then(Value::as_str), (cancel_at < ids.len()).then_some("cancelled"), "{cancel_at}: {r}");
+            for (i, id) in ids.iter().enumerate() {
+                let exported = h.session.catalog.photo(PhotoId(*id)).unwrap().exported.is_some();
+                assert_eq!(exported, i < cancel_at, "{cancel_at}: photo {i} marked exported only when written: {r}");
+            }
+            for f in files {
+                assert!(Path::new(f["path"].as_str().unwrap()).is_file(), "{cancel_at}: {r}");
+            }
+            let _ = std::fs::remove_dir_all(&out);
+        }
+    }
+
+    /// Upstream #4737 (issue #4714): a missing original in a headless export is reported per file, and later photos still export.
+    #[test]
+    fn a_missing_original_does_not_stop_a_headless_batch_export() {
+        let base = std::env::temp_dir().join(format!("lc-mcp-missing-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (source, output) = (base.join("source"), base.join("output"));
+        std::fs::create_dir_all(&source).unwrap();
+
+        let mut h = Headless::demo();
+        let mut ids = Vec::new();
+        for (i, name) in ["missing.png", "before.png", "after.png"].into_iter().enumerate() {
+            let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[20 + i as u8, 3, 9, 255]; 64] };
+            let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+            let path = source.join(name);
+            std::fs::write(&path, &png).unwrap();
+            let r = crate::call_tool(&mut h, "import", &json!({"paths": [path.to_string_lossy()]}));
+            assert!(!r.is_error, "{r:?}");
+            ids.push(h.session.catalog.photos().find(|p| p.file_name == name).unwrap().id.0);
+        }
+        std::fs::remove_file(source.join("missing.png")).unwrap();
+
+        let r = h.call("app.export", json!({"ids": ids, "dir": output.to_string_lossy(), "longEdge": 32, "format": "png"})).unwrap();
+        let files = r["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3, "{r}");
+        assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("missing.png")), "{r}");
+        assert!(r.get("error").is_none(), "{r}");
+        assert!(output.join("before.png").is_file(), "{r}");
+        assert!(output.join("after.png").is_file(), "{r}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The export file-name template takes the Rename Photos tokens.

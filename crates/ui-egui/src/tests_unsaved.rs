@@ -1,6 +1,3 @@
-//! A failed save is visible: the command reports the error, a toast says the change is only in
-//! memory, and the top bar shows a warning until a later save succeeds.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,7 +11,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 
-/// Appends fail while `fail` is set.
 #[derive(Clone, Default)]
 struct Flaky {
     files: MemStore,
@@ -64,18 +60,17 @@ fn failed_save_is_reported_and_shown_until_a_save_succeeds() {
     assert_eq!(h.app.session.catalog.albums().count(), 1, "the change is applied");
     h.step();
     h.step();
-    let toast = h.app.ui.toast().cloned().map(|t| t.0).unwrap_or_default();
+    let toast = h.app.ui.toast().cloned().map(|t| t.text).unwrap_or_default();
     assert!(toast.contains("not written to disk"), "{toast}");
     assert!(has_indicator(&h));
     let inspect = h.request("ui.inspect", json!({}), T);
     assert_eq!(inspect["result"]["unsaved"]["ops"], 1, "{inspect}");
 
-    // the disk comes back: the next command writes the queue, the warning goes away
     store.fail.store(false, Ordering::SeqCst);
     let r = h.request("engine.execute", json!({"command": "library.info"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
     assert!(!has_indicator(&h));
-    assert_eq!(h.app.ui.toast().cloned().map(|t| t.0).as_deref(), Some("Catalog saved"));
+    assert_eq!(h.app.ui.toast().cloned().map(|t| t.text).as_deref(), Some("Catalog saved"));
 }

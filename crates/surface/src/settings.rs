@@ -1,44 +1,21 @@
-//! Everything the user tunes about control surfaces, saved as `control-surfaces.json` in
-//! the app's settings folder (format: `docs/control-surfaces.md` → Settings file).
-//!
-//! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT: the tuning model, its
-//! defaults, ranges and the workflow presets come from TactileBridge's `TactileBridgeSettings`.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::profile::Profile;
 
-/// The settings file's format version.
-/// 2: `dial` / `roller` name the Dialpad's encoders as they are (format 1 had them the wrong
-/// way round: the Logi device's encoder 0 is the roller); format 1 files are swapped on load, so
-/// every encoder keeps doing what it did.
-/// 3: the brush's Erase key is the momentary `brush.erase` (format 2 had a subtracting new brush,
-/// `tool.brush {op: subtract}`, from TactileBridge's Erase Mask Tool).
-/// 4: the Masks panel has one page, "Masks" (format 3 had "Masking" for no mask selected and "Mask" for a mask
-/// selected); format 3 profiles are merged on load, keeping the user's changes ([`crate::defaults::merge_mask_pages`]).
 pub const FORMAT_VERSION: u32 = 4;
-/// The port surfaces connect to by default.
 pub const DEFAULT_PORT: u16 = 7981;
 
-/// Per-value dial feel (TactileBridge's `AdjustmentTuning`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Tuning {
-    /// Multiplies the step per tick (0.01–5).
     pub speed: f64,
-    /// Multiplies the acceleration ceiling (0.1–4).
     pub acceleration: f64,
-    /// Acceleration when turning slowly (0.1–10).
     pub acceleration_min: f64,
-    /// Acceleration when turning fast (≥ the floor, ≤ 15).
     pub acceleration_max: f64,
-    /// Ticks closer together than this (ms) get the full ceiling (5–250).
     pub fast_ms: u32,
-    /// Ticks further apart than this (ms) get the floor (fast + 10 – 1200).
     pub slow_ms: u32,
-    /// Turn the other way for this value (combines with the global invert).
     pub invert: bool,
 }
 
@@ -53,7 +30,6 @@ fn clamp(v: f64, lo: f64, hi: f64, default: f64) -> f64 {
 }
 
 impl Tuning {
-    /// The tuning within TactileBridge's ranges (a hand-edited or imported file can say anything).
     pub fn sanitized(&self) -> Tuning {
         let d = Tuning::default();
         let fast = self.fast_ms.clamp(5, 250);
@@ -70,8 +46,6 @@ impl Tuning {
     }
 }
 
-/// TactileBridge's workflow presets, applied to every value at once (Settings ▸ Controls ▸ Dial
-/// feel). Name, English description, tuning.
 pub fn tuning_presets() -> Vec<(&'static str, &'static str, Tuning)> {
     let t = |speed, acceleration, acceleration_max, fast_ms, slow_ms| Tuning {
         speed,
@@ -86,50 +60,32 @@ pub fn tuning_presets() -> Vec<(&'static str, &'static str, Tuning)> {
         ("Wedding", "Soft, smooth and precise: gentle acceleration for delicate, controlled colour work.", t(0.7, 0.8, 4.0, 40, 280)),
         ("Real Estate", "Balanced: a standard dial feel with responsive mid-range acceleration.", t(1.0, 1.0, 10.0, 20, 180)),
         ("Fashion", "Bold and expressive: faster response with strong acceleration for dynamic edits.", t(1.3, 1.2, 14.0, 16, 150)),
-        // TactileBridge asked for an 18× ceiling; its own clamp made it 15×
         ("Landscape", "Wide range: slow base speed with a very high peak for sweeping adjustments.", t(0.6, 1.5, 15.0, 12, 200)),
     ]
 }
 
-/// How dials turn values.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MotionSettings {
-    /// Multiplies every step (0.01–5).
     pub speed: f64,
-    /// Multiplies every acceleration ceiling (0.1–4).
     pub acceleration: f64,
-    /// Turn every dial the other way.
     pub invert: bool,
-    /// Step factor while a Fine modifier is held.
     pub fine: f64,
-    /// Step factor while a Coarse modifier is held.
     pub coarse: f64,
 }
 
 impl Default for MotionSettings {
-    /// The shipped dial feel: speed 0.3, the TactileBridge author's working setting (with the
-    /// shipped profiles, `defaults`), slower and finer than a 1:1 step, and acceleration 0.2, so a
-    /// fast spin moves at most 2× (the 10× ceiling made a quick eighth of a turn cross a whole
-    /// slider on a high-resolution dial).
     fn default() -> Self {
         MotionSettings { speed: 0.3, acceleration: 0.2, invert: false, fine: 0.25, coarse: 4.0 }
     }
 }
 
-/// Timing of the pipe from dial to photo.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TransportSettings {
-    /// Dial movement is gathered and applied at most this often (ms, 8–100).
     pub flush_ms: u32,
-    /// While turning, values sent back to the surface are held until every tick so far has been
-    /// applied, so the readout never jumps back.
     pub echo_suppression: bool,
-    /// How long after the last tick the readout counts as "turning" (ms, 0–1000).
     pub echo_suppression_ms: u32,
-    /// A dial gesture ends (one undo step; Apply to Selected copies it over) after this long
-    /// without ticks (ms, 200–10000).
     pub gesture_end_ms: u32,
 }
 
@@ -139,61 +95,102 @@ impl Default for TransportSettings {
     }
 }
 
-/// Where the on-screen readout appears.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OsdPosition {
-    /// Above the bottom edge.
     #[default]
     Bottom,
-    /// At the bottom edge.
     BottomEdge,
-    /// Below the top edge.
     Top,
-    /// At the top edge.
     TopEdge,
 }
 
-/// What the on-screen overlay reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OsdMode {
-    /// Nothing.
     Off,
-    /// Only what a control surface does (TactileBridge's OSD).
     Surface,
-    /// Every change, from the keyboard, mouse, menus, sliders and control surfaces alike (as
-    /// Lightroom's overlay).
     #[default]
     Always,
 }
 
-/// The on-screen readout in the the app window (TactileBridge's OSD), and the overlay that
-/// reports every change: one look for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsdArea {
+    Develop,
+    Elsewhere,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "OsdFile")]
 pub struct OsdSettings {
-    /// Off switches the overlay off whatever `mode` says (older files have only this).
-    pub enabled: bool,
     pub mode: OsdMode,
-    /// Its size: 0.5–2 times the standard size.
+    pub in_develop: bool,
+    pub elsewhere: bool,
     pub size: f64,
-    /// 0.1–1.
     pub opacity: f64,
-    /// `#RRGGBB`.
     pub background: String,
-    /// How long it stays (ms, 500–10000), then fades.
     pub display_ms: u32,
     pub position: OsdPosition,
-    /// Also show commands (key presses), not only dial values.
     pub show_commands: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct OsdFile {
+    enabled: Option<bool>,
+    mode: OsdMode,
+    in_develop: bool,
+    elsewhere: bool,
+    size: f64,
+    opacity: f64,
+    background: String,
+    display_ms: u32,
+    position: OsdPosition,
+    show_commands: bool,
+}
+
+impl Default for OsdFile {
+    fn default() -> Self {
+        let d = OsdSettings::default();
+        OsdFile {
+            enabled: None,
+            mode: d.mode,
+            in_develop: d.in_develop,
+            elsewhere: d.elsewhere,
+            size: d.size,
+            opacity: d.opacity,
+            background: d.background,
+            display_ms: d.display_ms,
+            position: d.position,
+            show_commands: d.show_commands,
+        }
+    }
+}
+
+impl From<OsdFile> for OsdSettings {
+    fn from(f: OsdFile) -> Self {
+        let mut s = OsdSettings {
+            mode: if f.enabled == Some(false) { OsdMode::Off } else { f.mode },
+            in_develop: true,
+            elsewhere: true,
+            size: f.size,
+            opacity: f.opacity,
+            background: f.background,
+            display_ms: f.display_ms,
+            position: f.position,
+            show_commands: f.show_commands,
+        };
+        s.set_areas(f.in_develop, f.elsewhere);
+        s
+    }
 }
 
 impl Default for OsdSettings {
     fn default() -> Self {
         OsdSettings {
-            enabled: true,
             mode: OsdMode::Always,
+            in_develop: true,
+            elsewhere: true,
             size: 1.0,
             opacity: 0.9,
             background: "#202020".into(),
@@ -205,29 +202,36 @@ impl Default for OsdSettings {
 }
 
 impl OsdSettings {
-    /// The mode in effect (`enabled` off is Off).
-    pub fn effective_mode(&self) -> OsdMode {
-        if self.enabled { self.mode } else { OsdMode::Off }
-    }
-
-    /// Choose a mode (Off also clears `enabled`, so older the app reads it as off).
     pub fn set_mode(&mut self, mode: OsdMode) {
         self.mode = mode;
-        self.enabled = mode != OsdMode::Off;
+    }
+
+    pub fn set_areas(&mut self, in_develop: bool, elsewhere: bool) {
+        let both_off = !in_develop && !elsewhere;
+        self.in_develop = in_develop || both_off;
+        self.elsewhere = elsewhere || both_off;
+    }
+
+    pub fn allows(&self, area: OsdArea, from_surface: bool) -> bool {
+        let area_on = match area {
+            OsdArea::Develop => self.in_develop,
+            OsdArea::Elsewhere => self.elsewhere,
+        };
+        let mode_on = match self.mode {
+            OsdMode::Off => false,
+            OsdMode::Surface => from_surface,
+            OsdMode::Always => true,
+        };
+        mode_on && area_on
     }
 }
 
-/// What the surface itself shows (TactileBridge's plugin colours and hardware switches).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DeviceLook {
-    /// Key background, `#RRGGBB`.
     pub background: String,
-    /// Text, value and accent colour, `#RRGGBB`.
     pub foreground: String,
-    /// Show live values on keys and the dial display.
     pub show_values: bool,
-    /// Haptic feedback where the device supports it.
     pub haptics: bool,
 }
 
@@ -237,56 +241,38 @@ impl Default for DeviceLook {
     }
 }
 
-/// A surface client the user approved (Settings ▸ Controls ▸ Paired surfaces).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PairedClient {
-    /// The client's own id (`logi-plugin`).
     pub client: String,
-    /// Its display name.
     pub name: String,
-    /// SHA-256 of the token it was given (hex). The token itself is never stored here.
     pub token_sha256: String,
-    /// When it was approved (Unix seconds).
     pub approved_at: u64,
 }
 
-/// The whole settings file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SurfaceSettings {
     pub version: u32,
-    /// Surfaces may connect and drive the app. Off by default; turned on by itself when a
-    /// surface plugin is installed (the Logi Options+ plugin), unless the user turned it off.
     pub enabled: bool,
-    /// The user switched control surfaces off: never turn them on by themselves again.
     pub off_by_user: bool,
-    /// Dialogs put their own page on the keys (OK / Cancel…). Off by default: the keys keep the
-    /// page you work with while a dialog is open.
     pub dialog_pages: bool,
-    /// The loopback port surfaces connect to while enabled (the surfaces-only listener).
     pub port: u16,
-    /// The profile in use (by name).
     pub profile: String,
-    /// Pages follow what the app shows (TactileBridge's automatic tool switching).
     pub follow_context: bool,
-    /// Dials change every selected photo, one undo step per gesture (TactileBridge's Auto Sync).
     pub apply_to_selected: bool,
     pub motion: MotionSettings,
-    /// Target id → its own tuning; values not listed use the default tuning.
     pub tuning: BTreeMap<String, Tuning>,
     pub transport: TransportSettings,
     pub osd: OsdSettings,
     pub look: DeviceLook,
     pub profiles: Vec<Profile>,
     pub paired: Vec<PairedClient>,
-    /// What loading an older file merged (the Masks pages, format 4), for the app to say once. Not saved.
+    pub midi: crate::midi::MidiSettings,
     #[serde(skip)]
     pub merged_mask_pages: Vec<crate::defaults::MaskPagesMerged>,
 }
 
-/// The shipped per-value tuning (with [`MotionSettings::default`]'s speed): white balance
-/// temperature turns slowly, with little acceleration, so a dial sets Kelvin precisely.
 pub fn default_tuning() -> BTreeMap<String, Tuning> {
     BTreeMap::from([("wb.temp".to_string(), Tuning { speed: 0.1, acceleration_max: 2.0, ..Tuning::default() })])
 }
@@ -309,18 +295,17 @@ impl Default for SurfaceSettings {
             look: DeviceLook::default(),
             profiles: crate::defaults::profiles(),
             paired: Vec::new(),
+            midi: crate::midi::MidiSettings::default(),
             merged_mask_pages: Vec::new(),
         }
     }
 }
 
-/// `#RRGGBB` (or `RRGGBB`), else `fallback`.
 pub fn hex_color(s: &str, fallback: &str) -> String {
     let t = s.trim().trim_start_matches('#');
     if t.len() == 6 && t.chars().all(|c| c.is_ascii_hexdigit()) { format!("#{}", t.to_ascii_uppercase()) } else { fallback.to_string() }
 }
 
-/// `#RRGGBB` → (r, g, b).
 pub fn rgb(s: &str) -> Option<(u8, u8, u8)> {
     let t = s.trim().trim_start_matches('#');
     if t.len() != 6 || !t.is_ascii() {
@@ -331,8 +316,6 @@ pub fn rgb(s: &str) -> Option<(u8, u8, u8)> {
 }
 
 impl SurfaceSettings {
-    /// Parse a settings file. A damaged or newer file is an error the caller shows (it keeps the
-    /// file and runs on defaults); values out of range are clamped.
     pub fn from_json(text: &str) -> Result<SurfaceSettings, String> {
         if !text.trim_start().starts_with('{') {
             return Err("control-surfaces.json can't be read: it is not a settings object".into());
@@ -370,7 +353,6 @@ impl SurfaceSettings {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
     }
 
-    /// Clamp every value into range and repair references, whatever the file said.
     pub fn sanitize(&mut self) {
         let d = MotionSettings::default();
         self.version = FORMAT_VERSION;
@@ -384,6 +366,7 @@ impl SurfaceSettings {
         for t in self.tuning.values_mut() {
             *t = t.sanitized();
         }
+        self.midi.sanitize();
         let tr = &mut self.transport;
         tr.flush_ms = tr.flush_ms.clamp(8, 100);
         tr.echo_suppression_ms = tr.echo_suppression_ms.min(1000);
@@ -398,8 +381,6 @@ impl SurfaceSettings {
         if self.profiles.is_empty() {
             self.profiles = crate::defaults::profiles();
         }
-        // the Actions Ring came later: profiles saved before it get its default slots (once: a
-        // ring set up anywhere is the user's own)
         if !self.profiles.iter().any(|p| p.base.keys().any(|c| c.starts_with("ring."))) {
             for p in &mut self.profiles {
                 for (c, b) in crate::defaults::ring() {
@@ -430,13 +411,11 @@ impl SurfaceSettings {
         self.profiles.iter().find(|p| p.name == self.profile).or(self.profiles.first())
     }
 
-    /// The tuning of a target (its own, else the default).
     pub fn tuning_of(&self, target: &str) -> Tuning {
         self.tuning.get(target).map(Tuning::sanitized).unwrap_or_default()
     }
 }
 
-/// Exchange the dial's and the roller's bindings (format 1 → 2).
 fn swap_encoders(map: &mut BTreeMap<String, crate::binding::Binding>) {
     for (a, b) in [("dial", "roller"), ("dial.press", "roller.press")] {
         let x = map.remove(a);
@@ -453,10 +432,35 @@ fn swap_encoders(map: &mut BTreeMap<String, crate::binding::Binding>) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_overlay_reads_older_files_and_never_has_both_areas_off() {
+        use super::{OsdArea, OsdMode, OsdSettings};
+        let read = |j: &str| serde_json::from_str::<OsdSettings>(j).unwrap();
+        assert_eq!(read(r#"{"enabled": false}"#).mode, OsdMode::Off);
+        assert_eq!(read(r#"{"enabled": true}"#).mode, OsdMode::Always);
+        assert_eq!(read(r#"{"enabled": false, "mode": "always"}"#).mode, OsdMode::Off, "as the older app read it");
+        assert_eq!(read(r#"{"mode": "surface"}"#).mode, OsdMode::Surface);
+        let o = read("{}");
+        assert!(o.in_develop && o.elsewhere);
+        let o = read(r#"{"inDevelop": false, "elsewhere": false}"#);
+        assert!(o.in_develop && o.elsewhere);
+        let o = read(r#"{"inDevelop": false}"#);
+        assert!(!o.in_develop && o.elsewhere);
+        assert!(!serde_json::to_string(&o).unwrap().contains("enabled"));
+        let mut o = OsdSettings::default();
+        o.set_areas(false, true);
+        assert!(!o.allows(OsdArea::Develop, false) && o.allows(OsdArea::Elsewhere, false));
+        o.set_areas(true, false);
+        assert!(o.allows(OsdArea::Develop, false) && !o.allows(OsdArea::Elsewhere, true));
+        o.set_areas(false, false);
+        assert!(o.in_develop && o.elsewhere, "both off is both on");
+        o.set_mode(OsdMode::Surface);
+        assert!(!o.allows(OsdArea::Develop, false) && o.allows(OsdArea::Develop, true), "the surface's own readout only");
+        o.set_mode(OsdMode::Off);
+        assert!(!o.allows(OsdArea::Develop, true) && !o.allows(OsdArea::Elsewhere, true));
+    }
+
+    #[test]
     fn older_formats_migrate() {
-        // format 3 files merge the masks pages
-        // Test notes 2026-10-24 note 24: a format 3 file's "Masking" and "Mask" pages load as one "Masks" page, the
-        // user's changes kept and reported once; the file saved again needs nothing more.
         {
             let mut s = SurfaceSettings::default();
             let mut wedding = crate::defaults::tests::format_3("Wedding");
@@ -474,7 +478,6 @@ mod tests {
             assert!(again.merged_mask_pages.is_empty(), "format 4: nothing to merge");
             assert_eq!(again.profiles, s.profiles);
         }
-        // format 2 files get the momentary erase
         {
             let mut v = serde_json::to_value(SurfaceSettings::default()).unwrap();
             v["version"] = serde_json::json!(2);
@@ -482,7 +485,6 @@ mod tests {
             let s = SurfaceSettings::from_json(&v.to_string()).unwrap();
             assert_eq!(s.profiles[0].base["key.2"], crate::Binding::command("brush.erase"));
         }
-        // format 1 files swap the dial and the roller
         {
             let mut v = serde_json::to_value(SurfaceSettings::default()).unwrap();
             v["version"] = serde_json::json!(1);
@@ -494,7 +496,6 @@ mod tests {
             assert_eq!(pg.bindings["roller"], crate::Binding::value("light.exposure"), "what encoder 0 did, it still does");
             assert_eq!(pg.bindings["dial"], crate::Binding::value("wb.temp"));
             assert_eq!(s.version, FORMAT_VERSION);
-            // a format 2 file is left alone
             let again = SurfaceSettings::from_json(&s.to_json()).unwrap();
             assert_eq!(again.profiles[0].page("Dial Page").unwrap().bindings["roller"], crate::Binding::value("light.exposure"));
         }
@@ -512,7 +513,6 @@ mod tests {
             "profile": "missing",
             "profiles": [{"name": ""}, {"name": ""}],
             "paired": [{"client": "x", "tokenSha256": "short"}]}"##;
-        // "NaN" is not a number: the file is rejected rather than half-read
         assert!(SurfaceSettings::from_json(text).is_err());
         let text = text.replace("\"NaN\"", "1e9");
         let s = SurfaceSettings::from_json(&text).unwrap();

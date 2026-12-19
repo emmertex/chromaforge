@@ -18,7 +18,8 @@ pub struct HalfImage {
 }
 
 impl HalfImage {
-    /// `img` rounded to half floats. Values past the half range (65504) saturate at it, NaN becomes 0.
+    /// `img` rounded to half floats by the shared rule ([`lcc_raster::half_range_sample`]): values past the half range (65504)
+    /// saturate at it, NaN and -infinity become 0 (as everywhere else a float sample is made finite), +infinity is 65504.
     pub fn from_rgb32f(img: &Rgb32f) -> HalfImage {
         let data = img.data.par_iter().map(|p| p.map(to_half)).collect();
         HalfImage { width: img.width, height: img.height, data }
@@ -86,7 +87,7 @@ impl HalfPlane {
 
 #[inline]
 fn to_half(v: f32) -> f16 {
-    if v.is_nan() { f16::ZERO } else { f16::from_f32(v.clamp(-65504.0, 65504.0)) }
+    f16::from_f32(lcc_raster::half_range_sample(v))
 }
 
 #[cfg(test)]
@@ -110,6 +111,10 @@ mod tests {
         assert_eq!(h.get(0), [0.0, 65504.0, 65504.0]);
         assert_eq!(h.get(1)[0], -65504.0);
         assert_eq!(h.get(99), [0.0; 3]);
+        // the same rule as the DNG writers and the frame reader: -infinity is 0, not -65504; the half range is the f16's own
+        let inf = Rgb32f::from_fn(1, 1, |_, _| [f32::NEG_INFINITY, f32::INFINITY, f32::NAN]);
+        assert_eq!(HalfImage::from_rgb32f(&inf).get(0), [0.0, 65504.0, 0.0]);
+        assert_eq!(lcc_raster::HALF_MAX, f16::MAX.to_f32());
         assert_eq!(HalfPlane::from_f32(&[f32::NAN]).get(0), 0.0);
     }
 }

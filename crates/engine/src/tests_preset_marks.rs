@@ -55,7 +55,30 @@ fn builtin_edits_group_hiding_and_restore() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Presets Manager's eye on a group hides only that group's own presets (a group inside it
+/// keeps its own), and a rename by the whole path can take a group out of the one it sits in.
+#[test]
+fn the_managers_eye_hides_only_its_own_group_and_a_path_rename_moves_it_out() {
+    let mut s = Session::with_demo();
+    let ids: Vec<String> = s.presets.iter().take(2).map(|p| p.id.clone()).collect();
+    s.execute("preset.move", &json!({"id": ids[0], "group": "Studio"})).unwrap();
+    s.execute("preset.move", &json!({"id": ids[1], "group": "Studio/Enhance AI"})).unwrap();
+    let r = s.execute("preset.hideGroup", &json!({"group": "Studio", "hidden": true, "own": true})).unwrap();
+    assert_eq!(r, json!({"hidden": true, "count": 1}));
+    assert!(s.preset_hidden.contains(&ids[0]) && !s.preset_hidden.contains(&ids[1]), "the group inside keeps its own eye");
+    // (without `own`, the whole branch, as the panel's folder menu does)
+    s.execute("preset.hideGroup", &json!({"group": "Studio", "hidden": false})).unwrap();
+    assert!(s.preset_hidden.is_empty());
+    // out of Studio by its whole path
+    let r = s.execute("preset.renameGroup", &json!({"group": "Studio/Enhance AI", "path": "Enhance AI"})).unwrap();
+    assert_eq!(r, json!({"group": "Enhance AI"}));
+    assert_eq!(s.presets.iter().find(|p| p.id == ids[1]).unwrap().group, "Enhance AI");
+    assert!(s.execute("preset.renameGroup", &json!({"group": "Studio", "path": "Studio/inner"})).is_err(), "never inside itself");
+    assert!(s.execute("preset.renameGroup", &json!({"group": "Studio", "path": "a//b"})).is_err());
+}
+
 /// Hostile parameters: never a panic, always an error.
+
 #[test]
 fn manager_commands_refuse_bad_parameters() {
     let mut s = Session::with_demo();

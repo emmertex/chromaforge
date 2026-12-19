@@ -3,7 +3,9 @@
 //! Clean-room. The layout comes from SMPTE RDD 34 (Picture_info in word 0) and from Phase 0 black-box
 //! inspection of real ILCE-7RM6 files (tile table, group size words, stream headers and index entries), each rule
 //! checked by re-serialising parsed tiles byte-for-byte. The format is described in `docs/arw6-compression.md`; section
-//! names in italics below refer to it. No other raw decoder's source was consulted.
+//! names in italics below refer to it. The decoder was written without any other raw decoder's source. For the 12-bit
+//! mode only, LibRaw's `src/decoders/sony_arw6.cpp` (snapshot 202611, commit `4d9bd21a`, LGPL-2.1 / CDDL-1.0) was
+//! read as a reference: it decodes ARW6 regardless of BitsPerSample, gated on the stream header alone; no code copied.
 
 use crate::llvc::{Bands3, Plane, band_rows, dequant, reconstruct3, vld_decode_line};
 use crate::vendor::arw6_curve::curve;
@@ -47,6 +49,25 @@ pub(crate) struct TileEntry {
 
 /// Most tiles a strip may hold (real files have 1 or 4).
 const MAX_TILES: usize = 16;
+/// Most samples an ARW6 image may have (the biggest Sony sensors are about 100 MP): the shared `MAX_SAMPLES` of 2^30
+/// would let a 1 MB file ask for about 10 GB (retained lines, i32 band planes, three reconstructed planes and the
+/// output) because an all-zero residual line costs a few bits per thousand samples. The cap in force is the lower of
+/// this and `MAX_SAMPLES` (2^27 on a 32-bit target).
+const MAX_ARW6_SAMPLES: usize = 200_000_000;
+/// Most samples a tile may claim per byte of its data, and the samples it may claim whatever its size. A hostile-input
+/// bound, not a measured one: a real stream spends over a bit a sample (8 samples a byte at most), so this is 30 times
+/// looser than that. A perfectly flat or clipped picture (every residual line zero) costs far less and can exceed it;
+/// no camera writes one, and refusing it is the price of not sizing a decode from a header alone.
+const MAX_SAMPLES_PER_TILE_BYTE: usize = 256;
+const FREE_TILE_SAMPLES: usize = 1 << 20;
+
+/// Refuses a tile of `samples` whose `data_len` bytes cannot be the picture it claims (see
+/// [`MAX_SAMPLES_PER_TILE_BYTE`]).
+fn check_plausible(samples: usize, data_len: usize) -> Result<()> {
+    crate::check_samples_fit_bytes(samples as u64, data_len as u64, MAX_SAMPLES_PER_TILE_BYTE as u64, FREE_TILE_SAMPLES as u64, || {
+        corrupt("tile data is too short for its size")
+    })
+}
 
 /// Parse the tile table at the start of the strip (file structure, *Container*): `u32` count, `u32` 0, then
 /// 24-byte entries `u64` offset (relative to the strip), `u32` x, y, width, height, all little-endian.
@@ -217,8 +238,6 @@ pub(crate) fn stream_halves(tile: &[u8], s: &StreamRef, ntu: usize) -> Result<Ve
     }
     Ok(halves)
 }
-
-// ---- sensor-anchored frame geometry and tile reconstruction (*Frame geometry*) ----
 
 /// Halves of `vs` plane rows are anchored to the sensor: half `n` covers plane rows `8n - 6 + s .. 8n + 1 + s`, so
 /// `ceil((vs - 2 - s) / 8) + 1` halves are needed, two per TU (*Container*).
@@ -512,6 +531,13 @@ pub(crate) fn decode_tile(tile: &[u8], tw: usize, th: usize) -> Result<Vec<u16>>
 pub(crate) fn decode(strip: &[u8], width: usize, height: usize, mode: crate::Mode) -> Result<Vec<u16>> {
     let tiles = parse_tile_table(strip, width, height)?;
     let bytes = |i: usize| tile_bytes(strip, &tiles, i).ok_or_else(|| corrupt("tile outside strip"));
+    // before anything is sized from the tile table: the claimed sizes must be plausible for the data present
+    if width.saturating_mul(height) > crate::MAX_SAMPLES.min(MAX_ARW6_SAMPLES) {
+        return Err(RawError::Limit("ARW6 image too large"));
+    }
+    for (i, t) in tiles.iter().enumerate() {
+        check_plausible(t.width.saturating_mul(t.height), bytes(i)?.len())?;
+    }
     if mode == crate::Mode::Header {
         for (i, t) in tiles.iter().enumerate() {
             let tile = bytes(i)?;
@@ -552,6 +578,69 @@ mod tests {
     use lcc_tiff::Tiff;
     use lcc_tiff::image::chunk_bytes;
     use lcc_tiff::tags as t;
+
+    /// A strip holding only a one-tile table (so `width x height` is one tile) and `data` bytes after it.
+    fn table_only_strip(width: u32, height: u32, data: usize) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.extend(1u32.to_le_bytes());
+        s.extend(0u32.to_le_bytes());
+        s.extend(32u64.to_le_bytes());
+        for v in [0, 0, width, height] {
+            s.extend(v.to_le_bytes());
+        }
+        s.extend(vec![0u8; data]);
+        s
+    }
+
+    /// A strip of a few dozen bytes whose table names 8192 x 131070 samples (about 2^30) is refused before the
+    /// tile is decoded: it used to be taken for a picture and force about 10 GB of planes.
+    #[test]
+    fn a_tile_table_naming_far_more_samples_than_the_data_holds_is_refused() {
+        let strip = table_only_strip(8192, 131_070, 64);
+        for mode in [crate::Mode::Header, crate::Mode::Full] {
+            let e = decode(&strip, 8192, 131_070, mode).unwrap_err();
+            assert!(matches!(&e, RawError::Limit(_)), "{mode:?}: {e:?}");
+        }
+        // under the sample cap but with no data to hold them
+        let strip = table_only_strip(16384, 8192, 64);
+        for mode in [crate::Mode::Header, crate::Mode::Full] {
+            let e = decode(&strip, 16384, 8192, mode).unwrap_err();
+            assert!(matches!(&e, RawError::Corrupt(m) if m.contains("too short for its size")), "{mode:?}: {e:?}");
+        }
+    }
+
+    /// The image cap, at the cap and either side of it, with data enough for the plausibility rule so that only the cap
+    /// decides: the cap in force (the lower of `MAX_ARW6_SAMPLES` and `MAX_SAMPLES`) is allowed, 32 more
+    /// samples is a `Limit`. (A tile of that size is refused later, in `Header` mode, as the garbage it is.)
+    #[test]
+    fn the_arw6_sample_cap_is_exact() {
+        let cap = crate::MAX_SAMPLES.min(MAX_ARW6_SAMPLES);
+        assert_eq!(cap % 32, 0, "a 16-sample-wide tile of an even height");
+        // bytes the plausibility rule needs for `cap` samples, plus one: it must not be what refuses these
+        let data = (cap - FREE_TILE_SAMPLES) / MAX_SAMPLES_PER_TILE_BYTE + 1;
+        // which check refuses the sample over the cap depends on which cap is in force: ARW6's own, the image check after
+        // the tile table (64-bit: 200 M < 2^30), or, where `MAX_SAMPLES` is the lower cap (32-bit: 2^27), the tile table's
+        // own bound on one tile, which it meets first
+        let refusal = if MAX_ARW6_SAMPLES < crate::MAX_SAMPLES { "ARW6 image too large" } else { "ARW6 tile too large" };
+        for (samples, over) in [(cap - 32, false), (cap, false), (cap + 32, true)] {
+            let (w, h) = (16usize, samples / 16);
+            let strip = table_only_strip(w as u32, h as u32, data);
+            let e = decode(&strip, w, h, crate::Mode::Header).unwrap_err();
+            assert_eq!(matches!(&e, RawError::Limit(m) if *m == refusal), over, "{samples} samples: {e:?}");
+            assert!(!matches!(&e, RawError::Corrupt(m) if m.contains("too short for its size")), "{samples} samples: {e:?}");
+        }
+    }
+
+    /// The boundary of the rule: 256 samples a byte plus 2^20 are allowed, one more is not.
+    #[test]
+    fn the_plausibility_allowance_is_exact() {
+        // literals: 256 samples a byte on top of 1,048,576 for any tile
+        for (data, allowed) in [(0usize, 1_048_576usize), (1, 1_048_832), (100, 1_074_176), (4096, 2_097_152)] {
+            assert!(check_plausible(allowed, data).is_ok(), "{data} bytes allow {allowed}");
+            assert!(check_plausible(allowed + 1, data).is_err(), "{data} bytes, one over {allowed}");
+        }
+        assert!(check_plausible(usize::MAX, 1).is_err());
+    }
 
     fn planes(w2: usize, h2: usize, seed: u64) -> (Plane, Plane, Plane, Plane) {
         let mut x = seed.max(1);
@@ -601,7 +690,6 @@ mod tests {
         let two = arw6_file(&[(0, 0, 64, 48, tile.clone()), (0, 0, 64, 48, tile.clone())], 128, 48);
         assert!(parse_tile_table(strip_of(&two), 128, 48).is_err()); // overlapping
         assert!(parse_tile_table(&strip[..7], 64, 48).is_err()); // truncated table
-        // tile table validation cases
         {
             let (tile, _) = one_tile(64, 48, 0, Qis::ZERO);
             let many = |n: usize| {
@@ -634,7 +722,6 @@ mod tests {
             put32(&mut huge, 28, 1 << 20);
             assert!(matches!(parse_tile_table(&huge, 1 << 20, 1 << 20), Err(RawError::Limit(_))));
         }
-        // tile table round trips
         {
             let (tile, _) = one_tile(64, 48, 0, Qis::ZERO);
             let file = arw6_file(&[(0, 0, 64, 48, tile.clone())], 64, 48);
@@ -666,7 +753,6 @@ mod tests {
         bad[13] = 0xff; // corrupts word 0's BBD bits: any picture-header deviation is Unsupported
         assert!(matches!(parse_tile_header(&bad, 64, 48), Err(RawError::Unsupported(_))));
         assert!(parse_tile_header(&tile, 64, 50).is_err()); // VS != th / 2
-        // tile header and stream validation cases
         {
             let (tile, _) = one_tile(64, 48, 0, Qis::REAL);
             let h = parse_tile_header(&tile, 64, 48).unwrap();
@@ -933,12 +1019,24 @@ mod tests {
         let (m, c1, c2, res) = planes(w2, h2, 7);
         let tile = encode_tile(&TileSpec { s: 6, qi: Qis::ZERO, m, c1, c2, res });
         assert!(matches!(decode_tile_planes(&tile, 64, 48), Err(RawError::Unsupported(_))));
-        // twelve bit mode is unsupported
-        {
-            let (tile, _) = one_tile(64, 48, 0, Qis::ZERO);
-            let file = arw6_file_bits(&[(0, 0, 64, 48, tile)], 64, 48, 12);
-            assert!(matches!(crate::decode(&file), Err(RawError::Unsupported(_))));
+    }
+
+    #[test]
+    fn twelve_bit_mode_decodes_like_fourteen() {
+        let (tile, _) = one_tile(64, 48, 0, Qis::ZERO);
+        let d14 = crate::decode(&arw6_file_bits(&[(0, 0, 64, 48, tile.clone())], 64, 48, 14)).unwrap();
+        let d12 = crate::decode(&arw6_file_bits(&[(0, 0, 64, 48, tile.clone())], 64, 48, 12)).unwrap();
+        assert_eq!(d12.data, d14.data); // the streams describe their own depth
+        assert!(d12.white[0] > d12.black.values[0]);
+        // other depths, and a 12-bit file whose tile header deviates, stay unsupported
+        for bits in [8u16, 10, 16, 0, 65535] {
+            let file = arw6_file_bits(&[(0, 0, 64, 48, tile.clone())], 64, 48, bits);
+            assert!(crate::decode(&file).is_err(), "bits {bits}");
         }
+        let mut bad = tile;
+        bad[13] = 0xff;
+        let file = arw6_file_bits(&[(0, 0, 64, 48, bad)], 64, 48, 12);
+        assert!(matches!(crate::decode(&file), Err(RawError::Unsupported(_))));
     }
 
     #[test]
@@ -953,7 +1051,6 @@ mod tests {
         let strip = strip_of(&arw6_file(&[(0, 0, 64, 48, tile)], 64, 48)).to_vec();
         assert!(decode(&strip, 64, 48, crate::Mode::Header).is_ok());
         assert!(matches!(decode(&strip, 64, 48, crate::Mode::Full), Err(RawError::Corrupt(_))));
-        // garbage streams import then fail
         {
             let (mut tile, _) = one_tile(64, 48, 0, Qis::REAL);
             let h = parse_tile_header(&tile, 64, 48).unwrap();

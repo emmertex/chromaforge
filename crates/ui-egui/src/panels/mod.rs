@@ -20,6 +20,7 @@ pub mod edit;
 pub mod empty_library;
 pub mod face_preview;
 pub mod faces;
+pub mod film_filter;
 pub mod filterbar;
 pub mod folders;
 pub mod genfill;
@@ -31,16 +32,23 @@ pub mod keyword_list;
 pub mod keywording;
 pub mod layout_overlay;
 pub mod left;
+pub mod lens_blur;
 pub mod levels;
 pub mod library_problem;
 pub mod manager_table;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod marketplace;
 pub mod mask_effects;
 pub mod mask_pickers;
+pub mod mask_recolor;
 pub mod masking;
 pub mod metadata;
 pub mod ml_models;
 pub mod navigator;
 pub mod notices;
+pub mod notifications;
+pub mod pane_size;
+pub mod path_tool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod peer_sync;
 pub mod people;
@@ -65,13 +73,9 @@ pub mod rules_move;
 pub mod second;
 pub mod settings;
 pub mod settings_develop;
+pub mod settings_external;
 pub mod settings_folders;
 pub mod settings_profiles;
-pub mod slide_layout;
-pub mod slide_overlays;
-pub mod slide_templates;
-pub mod slide_titles;
-pub mod slideshow;
 pub mod strip;
 pub mod suggested;
 pub mod surface_osd;
@@ -90,12 +94,19 @@ use egui::{Align2, Rect, pos2, vec2};
 use crate::LccApp;
 use crate::theme::Tokens;
 
-/// Show a side panel the user resizes by dragging its inner edge. `width` (in [`crate::UiState`],
-/// so it survives navigation and restarts) is the source of truth: egui's own remembered size is
-/// dropped every frame, and a drag of the edge returns the new width to store. The panel never
-/// takes more than `available − reserve − MIN_PHOTO_WIDTH` (its minimum permitting), so the photo
-/// stays usable; a narrower window shrinks it without forgetting the chosen width.
-pub fn resizable_side(
+/// A drag of a side column's inner edge: the width it asks for (within the limits and leaving the photo area), and
+/// whether Shift was held (nothing acts on it yet: [`crate::UiState::set_side_width`] stores only the dragged column).
+#[derive(Clone, Copy, Debug)]
+pub struct SideDrag {
+    pub width: f32,
+    pub shift: bool,
+}
+
+/// Show a side column of `width` (in [`crate::UiState`], which survives navigation and restarts) taking the `left` or
+/// right edge of `ui`: the contents are `add`'s, in egui's panel (fixed size, no resize of its own), and the drag of its
+/// inner edge is [`side_handle`]'s, drawn after the contents so a widget reaching the edge doesn't take the drag.
+/// `reserve` is the room a column laid out later still needs on the other side. Returns the drag, if any.
+pub fn side_column(
     ui: &mut egui::Ui,
     left: bool,
     id: &str,
@@ -104,37 +115,33 @@ pub fn resizable_side(
     limits: crate::state::PanelWidth,
     reserve: f32,
     add: impl FnOnce(&mut egui::Ui),
-) -> Option<f32> {
+) -> Option<SideDrag> {
+    let mut area = ui.available_rect_before_wrap();
+    let (col, max) = side_rect(&mut area, left, width, limits, reserve);
     let pid = egui::Id::new(id);
-    ui.ctx().data_mut(|d| d.remove::<egui::containers::panel::PanelState>(pid));
-    let avail = ui.available_rect_before_wrap();
-    let max = (avail.width() - reserve - crate::state::MIN_PHOTO_WIDTH).clamp(limits.min, limits.max);
     let panel = if left { egui::Panel::left(pid) } else { egui::Panel::right(pid) };
-    let r = panel.frame(frame).resizable(true).size_range(limits.min..=max).default_size(limits.clamp(width).min(max)).show(ui, add);
-    crate::widgets::register(ui.ctx(), format!("panel:{id}"), r.response.rect);
-    // the edge egui draws for resizing takes the pointer: screen readers get its name
-    let edge = if left { "Resize the left panel" } else { "Resize the right panel" };
-    crate::widgets::screen_reader_name(ui.ctx(), pid.with("__resize"), crate::i18n::tr(edge));
-    // egui names the edge's drag widget `<panel id>.with("__resize")`; the width is measured from
-    // the panel's fixed edge to the pointer (contents wider than the panel don't count)
-    if !ui.ctx().is_being_dragged(pid.with("__resize")) {
-        return None;
-    }
-    let x = ui.ctx().pointer_interact_pos()?.x;
-    let w = if left { x - avail.left() } else { avail.right() - x };
-    Some(w.round().clamp(limits.min, max))
+    // The contents get a child `Ui` of the panel's inner size, clipped to it: a widget row wider than the column
+    // (a minimum width) is cut off at the edge, and doesn't stretch egui's frame, which would trim the excess from the
+    // column's outer edge and slide it over the photo area.
+    panel.frame(frame).resizable(false).exact_size(col.width()).show(ui, |ui| {
+        let inner = ui.max_rect();
+        let mut content = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+        content.set_clip_rect(inner.intersect(ui.clip_rect()));
+        add(&mut content);
+        ui.allocate_rect(inner, egui::Sense::hover());
+    });
+    side_handle(ui, col, left, id, limits, max)
 }
 
-/// Split a side column off `area` for a module that lays out its own sides (Map, Book, Print,
-/// Web, the Import tab): the column takes `width` (clamped to `limits`, and leaving the photo area
-/// [`crate::state::MIN_PHOTO_WIDTH`] where it can) from the left or right of `area`, which shrinks
-/// to the rest. Its inner edge is dragged to resize it, as the Library and Develop panels are; a
-/// drag writes the new width back to `width` (the shared [`crate::UiState`] width, so the column
-/// keeps its size across modules and restarts). Returns the column.
-pub fn split_side(ui: &mut egui::Ui, area: &mut Rect, left: bool, id: &str, width: &mut f32, limits: crate::state::PanelWidth) -> Rect {
-    let room = area.width().max(0.0);
+/// Cut a side column of `width` (within `limits`, leaving the photo area its minimum) off `area` for a module that lays
+/// out its own sides (Map, Book, Print, Web, the Import tab), taking the left or right edge. Returns the column and the
+/// widest it may be dragged to ([`side_handle`]). `reserve` is the room a column cut off later still needs (its minimum
+/// width, when the module has one on the other side): the first column leaves it, so both fit and the photo area keeps
+/// its minimum.
+pub fn side_rect(area: &mut Rect, left: bool, width: f32, limits: crate::state::PanelWidth, reserve: f32) -> (Rect, f32) {
+    let room = (area.width() - reserve).max(0.0);
     let max = (room - crate::state::MIN_PHOTO_WIDTH).clamp(limits.min, limits.max).min(room * 0.5).max(0.0);
-    let w = limits.clamp(*width).min(max);
+    let w = limits.clamp(width).min(max);
     let col = if left {
         Rect::from_min_max(area.min, pos2(area.left() + w, area.bottom()))
     } else {
@@ -145,6 +152,12 @@ pub fn split_side(ui: &mut egui::Ui, area: &mut Rect, left: bool, id: &str, widt
     } else {
         area.max.x = col.left();
     }
+    (col, max)
+}
+
+/// The drag of a side column's inner edge, `col` from [`side_rect`]: a module whose contents reach the column's inner
+/// edge calls it after drawing them, so the handle is the later widget and takes the drag.
+pub fn side_handle(ui: &mut egui::Ui, col: Rect, left: bool, id: &str, limits: crate::state::PanelWidth, max: f32) -> Option<SideDrag> {
     let edge_x = if left { col.right() } else { col.left() };
     let handle = Rect::from_min_max(pos2(edge_x - 3.0, col.top()), pos2(edge_x + 3.0, col.bottom()));
     let pid = egui::Id::new(id).with("__resize");
@@ -157,15 +170,12 @@ pub fn split_side(ui: &mut egui::Ui, area: &mut Rect, left: bool, id: &str, widt
         let t = Tokens::get(ui.ctx());
         ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, pid)).vline(edge_x, col.y_range(), egui::Stroke::new(2.0, t.accent));
     }
-    if r.dragged()
-        && let Some(x) = ui.ctx().pointer_interact_pos()
-    {
-        let outer = if left { x.x - col.left() } else { col.right() - x.x };
-        if outer.is_finite() {
-            *width = outer.round().clamp(limits.min, max.max(limits.min));
-        }
+    if !r.dragged() {
+        return None;
     }
-    col
+    let x = ui.ctx().pointer_interact_pos()?;
+    let outer = if left { x.x - col.left() } else { col.right() - x.x };
+    outer.is_finite().then(|| SideDrag { width: outer.round().clamp(limits.min, max.max(limits.min)), shift: ui.input(|i| i.modifiers.shift) })
 }
 
 /// The HUD toasts at the bottom centre of the canvas: the newest where a single toast always was, the older ones
@@ -173,83 +183,97 @@ pub fn split_side(ui: &mut egui::Ui, area: &mut Rect, left: bool, id: &str, widt
 pub fn toast(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     app.ui.expire_toasts(now);
-    let action_h = toast_action(app, ctx, now);
+    toast_action(app, ctx, now);
     if app.ui.toasts.is_empty() {
         return;
     }
     let Some(canvas) = app.canvas_rect else { return };
     let t = Tokens::get(ctx);
+    let m = app.ui.settings.messages.clone();
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("toast")));
     // long messages (a save warning, the web build's notices) wrap within the canvas
     let wrap = (canvas.width() - 80.0).clamp(200.0, 720.0);
-    // a slideshow's playback controls sit at the bottom: the toasts go to the top there, clear of them
-    let top = app.ui.slideshow.is_some();
-    let mut edge = if top { canvas.top() + 40.0 + action_h } else { canvas.bottom() - 40.0 - action_h };
-    for (text, until, label) in app.ui.toasts.iter().rev() {
-        let fade = ((until - now) / 0.25).clamp(0.0, 1.0) as f32;
-        let (background, foreground) = label.map(crate::theme::label_toast_colors).unwrap_or((egui::Color32::from_black_alpha(200), t.text));
-        let foreground = foreground.gamma_multiply(fade);
-        let galley = painter.layout(text.clone(), t.font(14.0), foreground, wrap);
-        let size = vec2(galley.size().x + 40.0, (galley.size().y + 22.0).max(40.0));
-        let r = if top {
-            Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, edge), size)
-        } else {
-            Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, edge - size.y), size)
-        };
-        // never past the view
-        if r.top() < canvas.top() || r.bottom() > canvas.bottom() {
-            break;
+    let mut dismissed = None;
+    // where each sits is the stack's to say (a slideshow's messages go to the top there, clear of its controls; the
+    // pill and the message with a button share the window with them)
+    let rects = crate::stack::layout(app, ctx).messages();
+    let shown: Vec<_> = app.ui.toasts_shown().into_iter().filter(|t| t.until >= now).cloned().collect();
+    for (toast, r) in shown.iter().zip(rects) {
+        let Some(r) = r else { continue };
+        let fade = ((toast.until - now) / 0.25).clamp(0.0, 1.0) as f32;
+        let look = crate::toast::look(&t, toast.kind, fade, &m);
+        // a sticky message keeps room at its right for the button that dismisses it
+        let button = if toast.key.is_some() { crate::toast::DISMISS_WIDTH * m.size.clamp(0.5, 2.0) as f32 } else { 0.0 };
+        let galley = painter.layout(toast.text.clone(), t.font(look.font), look.text, wrap - button);
+        look.paint(&painter, r);
+        crate::widgets::register(ctx, format!("toast:{}", toast.kind.id()), r);
+        painter.galley(pos2(r.left() + look.pad_x, r.center().y - galley.size().y / 2.0), galley, look.text);
+        if let Some(key) = &toast.key {
+            let b = Rect::from_center_size(pos2(r.right() - look.pad_x / 2.0 - button / 2.0, r.center().y), vec2(button, button));
+            let click = egui::Area::new(egui::Id::new(("toast-dismiss", key))).order(egui::Order::Foreground).fixed_pos(b.min).show(ctx, |ui| {
+                let r = ui.add_sized(b.size(), egui::Button::new(egui::RichText::new("✕").color(look.text)).frame(false));
+                crate::widgets::register(ui.ctx(), format!("button:toastDismiss:{key}"), r.rect);
+                r.clicked()
+            });
+            if click.inner {
+                dismissed = Some(key.clone());
+            }
         }
-        painter.rect_filled(r, 6.0, background.gamma_multiply(fade));
-        painter.galley(r.center() - galley.size() / 2.0, galley, foreground);
-        edge = if top { r.bottom() + 8.0 } else { r.top() - 8.0 };
+    }
+    if let Some(key) = dismissed {
+        app.ui.dismiss_toast(&key);
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
 }
 
 /// The toast with a button ([`crate::state::ToastAction`]), in the toasts' look, at the bottom
 /// centre of the canvas (top during a slideshow) with the others stacked past it. A click runs its
-/// command once. Returns the room it takes (0 without one).
-fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) -> f32 {
+/// command once. Its height is kept for the stack (`UiState::toast_action_h`), which makes room for it.
+fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
     if app.ui.toast_action.as_ref().is_some_and(|a| a.until < now) {
         app.ui.toast_action = None;
     }
-    let (Some(a), Some(canvas)) = (app.ui.toast_action.clone(), app.canvas_rect) else { return 0.0 };
+    let (Some(a), Some(canvas)) = (app.ui.toast_action.clone(), app.canvas_rect) else {
+        app.ui.toast_action_h = 0.0;
+        return;
+    };
     let t = Tokens::get(ctx);
     let fade = ((a.until - now) / 0.25).clamp(0.0, 1.0) as f32;
-    let top = app.ui.slideshow.is_some();
+    let m = app.ui.settings.messages.clone();
+    let look = crate::toast::look(&t, crate::ToastKind::Action, fade, &m);
+    let top = m.from_top(crate::slideshow_show::full_screen_playing(app));
+    let gap = m.edge_gap();
     let (pivot, anchor) = if top {
-        (egui::Align2::CENTER_TOP, pos2(canvas.center().x, canvas.top() + 40.0))
+        (egui::Align2::CENTER_TOP, pos2(canvas.center().x, canvas.top() + gap))
     } else {
-        (egui::Align2::CENTER_BOTTOM, pos2(canvas.center().x, canvas.bottom() - 40.0))
+        (egui::Align2::CENTER_BOTTOM, pos2(canvas.center().x, canvas.bottom() - gap))
     };
     let mut clicked = false;
     let shown = egui::Area::new(egui::Id::new("toast-action")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(anchor).show(ctx, |ui| {
-        egui::Frame::NONE
-            .fill(egui::Color32::from_black_alpha(200).gamma_multiply(fade))
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin::symmetric(20, 9))
-            .show(ui, |ui| {
-                ui.set_max_width((canvas.width() - 80.0).clamp(200.0, 720.0));
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(&a.text).font(t.font(14.0)).color(t.text.gamma_multiply(fade)));
-                    ui.add_space(8.0);
-                    let b = ui.button(egui::RichText::new(&a.button).font(t.semibold(13.0)));
-                    crate::widgets::register(ui.ctx(), "button:toastAction", b.rect);
-                    clicked = b.clicked();
-                });
-            })
+        look.frame().show(ui, |ui| {
+            ui.set_max_width((canvas.width() - 80.0).clamp(200.0, 720.0));
+            ui.set_min_height(look.min_height - 2.0 * look.pad_y);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&a.text).font(t.font(look.font)).color(look.text));
+                ui.add_space(8.0);
+                let b = ui.button(egui::RichText::new(&a.button).font(t.semibold(13.0)));
+                crate::widgets::register(ui.ctx(), "button:toastAction", b.rect);
+                clicked = b.clicked();
+            });
+        })
     });
+    crate::widgets::register(ctx, "toast:action", shown.response.rect);
     if clicked {
         app.ui.toast_action = None;
         match app.run(&a.command, a.params.clone()) {
             Ok(_) => {}
             Err(e) => app.toast_error(ctx, e),
         }
-        return 0.0;
+        app.ui.toast_action_h = 0.0;
+        return;
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
-    shown.response.rect.height() + 8.0
+    app.ui.toast_action_h = shown.response.rect.height();
 }
 
 /// Paint a centred, dimmed message (empty states).

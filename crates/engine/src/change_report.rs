@@ -33,7 +33,6 @@ pub enum ChangeKind {
 pub struct ChangeReport {
     /// Goes up with every report (the overlay shows a report once).
     pub seq: u64,
-    /// The command's id.
     pub command: String,
     /// Its parameters.
     pub params: Value,
@@ -104,8 +103,10 @@ fn walk(op: &Op, into: &mut BTreeSet<PhotoId>, kind: &mut Option<ChangeKind>, de
         | Op::PushHistory { .. }
         | Op::SetHistoryCursor { .. }
         | Op::SetAnalysis { .. }
+        | Op::SetCullReport { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetAsShotWb { .. }
+        | Op::SetSensorNoise { .. }
         | Op::SetBrowsed { .. }
         | Op::SetFolderRecord { .. } => {}
         _ => merge(kind, ChangeKind::Other),

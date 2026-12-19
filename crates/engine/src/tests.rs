@@ -489,6 +489,11 @@ fn command_sweep() {
         if c.id == "app.testMachine" {
             continue;
         }
+        // empty params scan the photos in view, a real scan of the demo library on a thread of
+        // its own (its own tests run it, and cancel it)
+        if matches!(c.id, "photo.qualityScan" | "photo.analyze" | "cull.stackBursts") {
+            continue;
+        }
         let _ = s.execute(c.id, &Value::Null);
     }
     // empty params must never start a download from the internet
@@ -953,6 +958,35 @@ fn paste_from_previous_and_copy_paste_and_sync_metadata() {
     }
 }
 
+/// Paste from Previous carries every setting (Calibration, Smooth Skin…) whatever
+/// Copy Settings has ticked; Copy / Paste keeps to the ticked groups.
+#[test]
+fn paste_from_previous_takes_every_group_and_copy_paste_the_ticked_ones() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    s.execute(
+        "develop.set",
+        &json!({"values": {"light.exposure": 0.6, "calibration.redHue": 30.0, "calibration.blueSat": -22.0, "skin.amount": 50.0, "skin.evenTone": 20.0}}),
+    )
+    .unwrap();
+    // the Copy choice leaves Calibration and Smooth Skin out (as the user's saved one did)
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    s.execute("develop.pastePrevious", &json!({})).unwrap();
+    let d = active_dev(&s);
+    assert_eq!(d.light.exposure, 0.6);
+    assert_eq!((d.calibration.red_hue, d.calibration.blue_sat), (30.0, -22.0), "Calibration comes along");
+    assert_eq!((d.skin.amount, d.skin.even_tone), (50.0, 20.0), "Smooth Skin comes along");
+    // Copy / Paste: only the ticked Light group
+    s.execute("library.select", &json!({"ids": [ids[2].0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let d = active_dev(&s);
+    assert_eq!(d.light.exposure, 0.6);
+    assert_eq!(d.calibration.red_hue, 0.0, "Copy / Paste keeps to the ticked groups");
+    assert_eq!(d.skin.amount, 0.0);
+}
+
 #[test]
 fn stacks_move_and_split() {
     {
@@ -1300,7 +1334,7 @@ fn leaving_an_edited_photo_keeps_an_auto_version() {
     let v = s.catalog.photo(PhotoId(ids[0])).unwrap().versions.clone();
     assert_eq!(v.len(), before + 1);
     assert!(v.last().unwrap().auto && v.last().unwrap().settings.light.exposure == 0.4);
-    assert_eq!(s.undo.len(), undo, "not an undo step");
+    assert_eq!(s.undo.len(), undo + 1, "only the selection is a step: the auto version is not");
     // back and away again without changes: nothing new
     s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
     s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
@@ -1344,6 +1378,43 @@ fn match_total_exposures() {
     assert_eq!(r["changed"].as_u64(), Some(1), "{r}");
     let e = s.develop_of(PhotoId(ids[1])).unwrap().light.exposure;
     assert_eq!(e, 5.0, "1.3 s against 1/100 s is 7.0 stops, clamped: {e}");
+}
+
+/// Match Look moves another demo photo's lightness, contrast and colour cast toward the active photo's, as one
+/// undo step, and touches nothing else.
+#[test]
+fn match_look_brings_photos_toward_the_reference() {
+    use crate::cmd::match_look::look_stats;
+    use lcc_catalog::PhotoId;
+    let mut s = demo();
+    // the reference is a virtual copy of the target, darker and warm-graded: the look to match is reachable
+    let t0 = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [t0.0]})).unwrap();
+    let made = s.execute("photo.virtualCopy", &json!({})).unwrap();
+    let r = PhotoId(made["ids"][0].as_u64().unwrap());
+    let t = t0;
+    let ids = vec![r.0, t.0];
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0, "ids": [r.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "grading.global.hue", "value": 40.0, "ids": [r.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "grading.global.sat", "value": 30.0, "ids": [r.0]})).unwrap();
+    let look = |s: &mut Session, id| look_stats(&s.render_now(id, 160, 160).unwrap().image).unwrap();
+    let goal = look(&mut s, r);
+    let before = look(&mut s, t);
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    s.selection.active = Some(r);
+    let res = s.execute("develop.matchLook", &json!({})).unwrap();
+    assert_eq!(res["changed"].as_u64(), Some(1), "{res}");
+    let after = look(&mut s, t);
+    let dist = |x: &[f64; 4]| ((x[0] - goal[0]).powi(2) + (x[2] - goal[2]).powi(2) + (x[3] - goal[3]).powi(2)).sqrt();
+    assert!(dist(&after) < 0.3 * dist(&before), "closer to the reference: {before:?} → {after:?} (goal {goal:?})");
+    let d = s.develop_of(t).unwrap();
+    assert!(d.light.exposure < 0.0, "darker like the reference: {}", d.light.exposure);
+    assert!(d.grading.global.sat > 0.0, "a cast was added");
+    assert_eq!(d.light.highlights, 0.0, "only exposure, contrast and the global tint move");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(t).unwrap().light.exposure, 0.0, "one undo step takes it back");
+    // nothing to match is refused, not a no-op
+    assert!(s.execute("develop.matchLook", &json!({"tone": false, "color": false})).is_err());
 }
 
 /// One test: the first Find Similar makes a signature of every demo photo, which is the cost.
@@ -1394,6 +1465,13 @@ fn find_similar_decodes_the_library_in_parallel_once_per_file() {
     use lcc_catalog::{Photo, PhotoId, Source};
     use std::sync::{Arc, Mutex};
     let mut s = Session::new();
+    let dir = std::env::temp_dir().join(format!(
+        "similar-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let cache = || Arc::new(lcc_preview::PreviewCache::with_disk(1024, &dir, 1 << 20));
+    s.media.rendered = cache();
     for i in 1..=16u64 {
         let name = format!("sim{i}.jpg");
         s.catalog
@@ -1430,6 +1508,22 @@ fn find_similar_decodes_the_library_in_parallel_once_per_file() {
     }
     s.execute("library.findSimilar", &json!({"id": 2})).unwrap();
     assert_eq!(seen.lock().unwrap().len(), 16, "signatures are cached: a second Find Similar decodes nothing");
+    let mut reopened = Session::new();
+    reopened.catalog = s.catalog.clone();
+    reopened.media.file_loader = s.media.file_loader.clone();
+    drop(s);
+    reopened.media.rendered = cache();
+    assert_eq!(reopened.execute("library.findSimilar", &json!({"id":1})).unwrap(), r);
+    assert_eq!(seen.lock().unwrap().len(), 16, "reopening the cache avoids every decode");
+    // An invalid disk entry should cost one decode, not poison matching.
+    let stamp = crate::media::content_key(reopened.catalog.photo(PhotoId(1)).unwrap());
+    let key = lcc_preview::Hasher128::new().str("find-similar-v1").str(&stamp).finish();
+    reopened.media.rendered.put_data(key, &[255; 256]);
+    reopened.signatures.clear();
+    assert_eq!(reopened.execute("library.findSimilar", &json!({"id":1})).unwrap(), r);
+    assert_eq!(seen.lock().unwrap().len(), 17);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// "exactly" or "at most" no stars in the filter bar shows the unrated photos, as in Lightroom,
@@ -1619,10 +1713,12 @@ fn ai_masks_without_the_model_explain_themselves() {
     assert!(e.contains("SAM 3") || e.contains("not available"), "{e}");
     let e = s.execute("mask.add", &json!({"kind": "prompt", "text": "sky"})).unwrap_err().to_string();
     assert!(e.contains("SAM 3") || e.contains("not available"), "{e}");
-    let empty = std::env::temp_dir().join(format!("lc-no-sam3-{}", std::process::id()));
-    s.segmenter.dir = Some(empty.clone());
+    let root = std::env::temp_dir().join(format!("lc-no-sam-{}", std::process::id()));
+    s.segmenter.dir = Some(root.join("sam3"));
     let e = s.execute("mask.objectPoint", &json!({"x": 0.5, "y": 0.5})).unwrap_err().to_string();
-    assert!(e.contains(&empty.display().to_string()) || e.contains("not available"), "names the folder: {e}");
+    // Automatic is SAM 2.1, the open model, whose folder sits beside SAM 3's
+    let named = e.contains("SAM 2.1") && e.contains(&root.display().to_string());
+    assert!(named || e.contains("not available"), "names the folder: {e}");
     assert_eq!(s.develop_of(id).unwrap().masks.len(), 1);
     // bad input is an error, not a crash
     assert!(s.execute("mask.objectPoint", &json!({"x": 1.5, "y": 0.5})).is_err());
@@ -1783,8 +1879,8 @@ fn saved_presets_with_unknown_keys_still_export() {
 }
 
 /// Undo and redo bring the photo they change on screen (issue #293): after editing one photo and
-/// moving on, Undo makes it the active photo again; a step that changes several photos leaves the
-/// selection alone.
+/// moving on, Undo makes it the active photo again; a step that changes several photos puts back the
+/// selection it was made on.
 #[test]
 fn undo_and_redo_show_the_photo_they_change() {
     {
@@ -1794,26 +1890,30 @@ fn undo_and_redo_show_the_photo_they_change() {
         s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
         s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
         s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+        // the move to b is a step of its own: Undo takes it back first, then the edit
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.active(), Some(a), "undoing the move shows the photo again");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.active(), Some(a), "undo shows the photo it changed");
         assert_eq!(s.selection.ids, vec![a]);
-        s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+        // (a change of selection that isn't a step: the fallback when its step is gone from the history)
+        s.selection = crate::Selection::single(b);
         s.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(s.active(), Some(a), "so does redo");
-        // rating both selected photos is one step over two photos: undoing it leaves the selection
+        // rating both selected photos is one step over two photos: undoing it puts the selection it was made on back
         s.execute("library.select", &json!({"ids": [a.0, b.0], "active": b.0})).unwrap();
+        let made_on = s.selection.clone();
         s.execute("photo.rate", &json!({"rating": 3})).unwrap();
-        s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
-        let before = s.selection.clone();
+        s.selection = crate::Selection { ids: vec![a, b], active: Some(a) };
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.selection, before, "a step over several photos keeps the selection");
+        assert_eq!(s.selection, made_on, "a step over several photos shows the selection it was made on");
     }
     // Undoing a step that created photos (here a virtual copy) never leaves them in the selection.
     {
         let mut s = demo();
         let r = s.execute("photo.virtualCopy", &json!({})).unwrap();
         let copy = r["ids"][0].as_u64().unwrap();
-        s.execute("library.select", &json!({"ids": [copy]})).unwrap();
+        s.selection = crate::Selection::single(lcc_catalog::PhotoId(copy));
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(s.selection.ids.iter().all(|&id| s.catalog.photo(id).is_some()), "{:?}", s.selection);
         assert!(s.selection.active.is_none_or(|a| s.selection.ids.contains(&a)));
@@ -1892,12 +1992,12 @@ fn develop_group_lists_are_validated_and_limit_what_is_carried() {
     ];
     refused(&mut s, "develop.sync", json!({}), &sync_bad);
 
-    // Paste: only the chosen groups, and of those only what was copied (`detail` was not)
+    // Paste: only the chosen groups, also one the copy left out (`detail`; upstream #3148)
     s.execute("develop.paste", &json!({"ids": [b.0], "groups": ["light", "detail"]})).unwrap();
     let d = (*s.develop_of(b).unwrap()).clone();
     assert_eq!(d.light.exposure, 1.0);
     assert_eq!(d.color.vibrance, before.color.vibrance, "`color` was not asked for");
-    assert_ne!(d.detail.sharpen_amount, 90.0, "`detail` was not copied");
+    assert_eq!(d.detail.sharpen_amount, 90.0, "`detail` was asked for");
     // `b` back to its defaults, selected alone; returns its vibrance there
     let reset_b = |s: &mut Session| {
         s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
@@ -1906,12 +2006,13 @@ fn develop_group_lists_are_validated_and_limit_what_is_carried() {
         assert_eq!(d.light.exposure, 0.0);
         d.color.vibrance
     };
-    // no groups, or null: everything copied
+    // no groups, or null: what was copied, and nothing the copy left out
     for params in [json!({"ids": [b.0]}), json!({"ids": [b.0], "groups": null})] {
         reset_b(&mut s);
         s.execute("develop.paste", &params).unwrap();
         let d = s.develop_of(b).unwrap();
         assert_eq!((d.light.exposure, d.color.vibrance), (1.0, 30.0), "paste {params}");
+        assert_eq!(d.detail.sharpen_amount, before.detail.sharpen_amount, "paste {params}: `detail` was not copied");
     }
     // Paste from Previous (`a`, left for `b`) with a valid group
     reset_b(&mut s);
@@ -1997,14 +2098,22 @@ fn presets_validate_groups_on_create_and_update() {
 
 /// A Heal or Remove spot whose size (from a sidecar, which isn't held to the slider's range) is far past the photo
 /// made the render's radius infinite: its heal blur and the source it reads went with it, overflowing the blur's box
-/// radii and the bilinear sampler (issue #1519). Such spots render, quickly, as a spot over the whole frame.
+/// radii and the bilinear sampler (issue #1519). Such spots render, quickly, as a spot over the whole frame. A size
+/// that isn't a finite number can't be stored at all (the catalog refuses the edit; the renderer's own handling of
+/// one is tested in `lcc_pipeline::spots`).
 #[test]
 fn oversized_spots_render() {
     use lcc_develop::{Spot, SpotMode};
     let mut s = demo();
     let id = s.active().unwrap();
     let base = (*s.develop_of(id).unwrap_or_default()).clone();
-    for size in [10.0, 1e30, f64::MAX, f64::INFINITY, f64::NAN] {
+    for size in [f64::INFINITY, f64::NAN] {
+        let mut dd = base.clone();
+        dd.spots.push(Spot { mode: SpotMode::Heal, points: vec![lcc_geom::Point::new(0.5, 0.5)], size, ..Default::default() });
+        assert!(s.set_develop(id, dd, "Remove").is_err(), "{size}");
+        assert_eq!(*s.develop_of(id).unwrap_or_default(), base, "{size}: the photo is as it was");
+    }
+    for size in [10.0, 1e30, f64::MAX] {
         for mode in [SpotMode::Heal, SpotMode::Remove, SpotMode::Clone] {
             let mut dd = base.clone();
             dd.spots.push(Spot { mode, points: vec![lcc_geom::Point::new(0.5, 0.5)], size, ..Default::default() });
@@ -2366,4 +2475,292 @@ fn masks_get_automatic_names_until_renamed() {
         assert!(names.iter().any(|n| n == "Warmth"), "the given name is kept: {names:?}");
         assert!(names.iter().any(|n| n.starts_with("Glow")), "the automatic one is named after the preset: {names:?}");
     }
+}
+
+// refitted to the target's shape as Sync and Auto Sync refit it (`sync_same::synced_crop`)
+
+/// Two demo photos of the same shape and one of the other (landscape / portrait).
+fn photos_by_shape(s: &mut Session) -> (lcc_catalog::PhotoId, lcc_catalog::PhotoId, lcc_catalog::PhotoId) {
+    let vis = s.visible_cloned();
+    let portrait = |id: &lcc_catalog::PhotoId| s.catalog.photo(*id).is_some_and(|p| p.height > p.width);
+    let land: Vec<_> = vis.iter().copied().filter(|id| !portrait(id)).take(2).collect();
+    let tall = vis.iter().copied().find(portrait).expect("the demo library has a portrait photo");
+    (land[0], land[1], tall)
+}
+
+/// The crop of `id` in pixels of its oriented frame.
+fn crop_px(s: &Session, id: lcc_catalog::PhotoId) -> lcc_geom::Rect {
+    let p = s.catalog.photo(id).unwrap();
+    let (w, h) = if p.develop.orientation.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
+    p.develop.crop.geometry.rect_px(w as f64, h as f64)
+}
+
+/// Copy leaves crop and Remove out by default, as Lightroom does, so a plain paste doesn't carry
+/// them; ticking them in Paste Selected Settings pastes them onto every target, in one undo step.
+#[test]
+fn paste_selected_settings_pastes_crop_and_remove_left_out_of_the_copy() {
+    let mut s = demo();
+    let (a, b, c) = photos_by_shape(&mut s);
+    let c2 = s.visible_cloned().into_iter().find(|id| ![a, b, c].contains(id) && s.catalog.photo(*id).is_some_and(|p| p.width > p.height)).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.2, 0.7, 0.8]})).unwrap();
+    s.execute("spot.add", &json!({"points": [[0.4, 0.5]], "size": 0.05, "mode": "heal"})).unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 0.5}})).unwrap();
+    let src = (*s.develop_of(a).unwrap()).clone();
+    assert!(!src.spots.is_empty());
+    s.execute("develop.copy", &json!({})).unwrap();
+
+    s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
+    let d = s.develop_of(b).unwrap();
+    assert_eq!(d.light.exposure, 0.5);
+    assert!(d.crop.geometry.is_identity() && d.spots.is_empty(), "a plain paste carries no crop or Remove: {:?}", d.crop);
+
+    let before: Vec<_> = [b, c2].iter().map(|id| (*s.develop_of(*id).unwrap()).clone()).collect();
+    let r = s.execute("develop.paste", &json!({"ids": [b.0, c2.0], "groups": ["crop", "spots"]})).unwrap();
+    assert_eq!(r["changed"], 2);
+    for id in [b, c2] {
+        let d = s.develop_of(id).unwrap();
+        assert_eq!(d.crop.geometry, src.crop.geometry, "same shape: the same crop");
+        assert_eq!(d.spots.len(), src.spots.len());
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (id, was) in [b, c2].iter().zip(&before) {
+        assert_eq!(*s.develop_of(*id).unwrap(), *was, "one undo step takes back the whole paste");
+    }
+}
+
+/// A crop pasted (or synced) onto a photo of another shape keeps its aspect ratio instead of its
+/// normalized rectangle (which would stretch it).
+#[test]
+fn pasted_crop_keeps_its_aspect_on_a_photo_of_another_shape() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.3 + 0.6 * 4.0 / 6.0, 0.8]})).unwrap();
+    let src = crop_px(&s, a);
+    assert!((src.aspect() - 1.0).abs() < 1e-3, "{src:?}");
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+    let r = crop_px(&s, tall);
+    assert!((r.aspect() - 1.0).abs() < 1e-3, "the square stays square on the portrait photo: {r:?}");
+    let d = s.develop_of(tall).unwrap();
+    let (w, h) = (s.catalog.photo(tall).unwrap().width as f64, s.catalog.photo(tall).unwrap().height as f64);
+    assert!(d.crop.geometry.is_within_image(w, h));
+
+    // Sync Settings with the crop does the same
+    s.execute("develop.reset", &json!({"ids": [tall.0]})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+    s.execute("develop.sync", &json!({"groups": ["crop"]})).unwrap();
+    let synced = crop_px(&s, tall);
+    assert!((synced.aspect() - 1.0).abs() < 1e-3, "sync: {synced:?}");
+    assert_eq!(synced, r, "Paste and Sync refit a crop the same way");
+}
+
+/// An "Original" lock pasted onto a photo of another shape takes that photo's own shape (and becomes its
+/// Original lock).
+#[test]
+fn pasted_original_lock_takes_the_targets_shape() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "original"})).unwrap();
+    let p = s.catalog.photo(a).unwrap();
+    assert_eq!(s.develop_of(a).unwrap().crop.aspect, Some(lcc_develop::Crop::original_aspect(p.width as f64, p.height as f64)));
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [tall.0], "groups": ["crop"]})).unwrap();
+    let d = s.develop_of(tall).unwrap();
+    let p = s.catalog.photo(tall).unwrap();
+    assert_eq!(d.crop.aspect, Some(lcc_develop::Crop::original_aspect(p.width as f64, p.height as f64)));
+    assert!(d.crop.geometry.is_identity(), "Original: the whole portrait: {:?}", d.crop);
+}
+
+/// The Crop group carries the orientation: the target's shape is the one it has after the paste.
+#[test]
+fn pasted_crop_refits_to_the_orientation_it_carries() {
+    let mut s = demo();
+    let (a, b, _) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("photo.rotateRight", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.2, 0.1, 0.8, 0.5]})).unwrap();
+    let src = s.develop_of(a).unwrap();
+    assert!(src.orientation.swaps_axes());
+    s.execute("develop.copy", &json!({})).unwrap();
+    s.execute("develop.paste", &json!({"ids": [b.0], "groups": ["crop"]})).unwrap();
+    let d = s.develop_of(b).unwrap();
+    assert_eq!(d.orientation, src.orientation);
+    assert_eq!(d.crop, src.crop, "same shape once turned: the crop as it is");
+}
+
+/// Paste Settings from Previous refits a crop as Paste does.
+#[test]
+fn paste_from_previous_refits_the_crop() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.3 + 0.6 * 4.0 / 6.0, 0.8]})).unwrap();
+    s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+    s.execute("develop.pastePrevious", &json!({"groups": ["crop"]})).unwrap();
+    let r = crop_px(&s, tall);
+    assert!((r.aspect() - 1.0).abs() < 1e-3, "the square stays square: {r:?}");
+}
+
+/// Auto Sync carries a crop as Sync Settings (and Paste) does: one refit.
+#[test]
+fn auto_sync_refits_a_crop_like_sync() {
+    let crop_of_tall = |auto: bool| {
+        let mut s = demo();
+        let (a, _, tall) = photos_by_shape(&mut s);
+        s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+        if auto {
+            s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        }
+        s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.7, 0.8]})).unwrap();
+        if !auto {
+            s.execute("develop.sync", &json!({"groups": ["crop"]})).unwrap();
+        }
+        s.develop_of(tall).unwrap().crop
+    };
+    assert_eq!(crop_of_tall(true), crop_of_tall(false));
+}
+
+/// A command given `ids`/`id` (the right-clicked photo) acts on those photos whatever is selected (even nothing, or a
+/// selection its menu check would refuse, e.g. stack command with no stack); selection and active photo untouched.
+#[test]
+fn commands_given_their_photos_act_on_them_whatever_is_selected() {
+    use lcc_catalog::{AlbumId, Flag, PhotoId};
+    // b, c, e are a stack (b on top), d is in Recently Deleted, b has an edit (copied) and is in album `al`
+    let setup = || {
+        let mut s = demo();
+        let ids = s.visible();
+        let (a, b, c, d, e) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+        s.execute("stack.group", &json!({"ids": [b.0, c.0, e.0], "top": b.0, "collapsed": false})).unwrap();
+        s.execute("photo.delete", &json!({"ids": [d.0]})).unwrap();
+        s.selection = Selection::single(b);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let al = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("album.addPhotos", &json!({"id": al, "ids": [b.0]})).unwrap();
+        s.execute("develop.copy", &json!({"id": b.0})).unwrap();
+        (s, [a, b, c, d], AlbumId(al))
+    };
+    // each check gets the session after the call and the as-set-up one (`was`)
+    type Check = fn(&Session, &Session, [PhotoId; 4], AlbumId) -> bool;
+    let (_, [a, b, c, d], al) = setup();
+    let calls: [(&str, Value, Check); 23] = [
+        ("photo.flag", json!({"ids": [b.0], "flag": "pick"}), |s, was, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().flag == Flag::Pick && s.catalog.photo(a).unwrap().flag == was.catalog.photo(a).unwrap().flag
+        }),
+        ("photo.rate", json!({"ids": [b.0], "rating": 5}), |s, was, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().rating == 5 && s.catalog.photo(a).unwrap().rating == was.catalog.photo(a).unwrap().rating
+        }),
+        ("photo.label", json!({"ids": [b.0], "label": "red"}), |s, was, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().label != was.catalog.photo(b).unwrap().label
+                && s.catalog.photo(a).unwrap().label == was.catalog.photo(a).unwrap().label
+        }),
+        ("photo.setMeta", json!({"ids": [b.0], "addKeywords": ["harbour"]}), |s, _, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().meta.keywords.iter().any(|k| k == "harbour")
+                && !s.catalog.photo(a).unwrap().meta.keywords.iter().any(|k| k == "harbour")
+        }),
+        ("album.toggleTarget", json!({"ids": [b.0]}), |s, _, [a, b, ..], _| {
+            s.catalog.quick_collection().and_then(|q| s.catalog.album(q)).is_some_and(|q| q.photos.contains(&b) && !q.photos.contains(&a))
+        }),
+        ("album.addPhotos", json!({"id": al.0, "ids": [c.0]}), |s, _, [a, _, c, _], al| {
+            s.catalog.album(al).is_some_and(|x| x.photos.contains(&c) && !x.photos.contains(&a))
+        }),
+        ("album.removePhotos", json!({"id": al.0, "ids": [b.0]}), |s, _, [_, b, ..], al| s.catalog.album(al).is_some_and(|x| !x.photos.contains(&b))),
+        ("album.setCover", json!({"id": al.0, "photo": b.0}), |s, _, [_, b, ..], al| s.catalog.album(al).is_some_and(|x| x.cover == Some(b))),
+        ("photo.rotateLeft", json!({"ids": [b.0]}), |s, _, [a, b, ..], _| {
+            s.develop_of(b).unwrap_or_default().orientation != Default::default()
+                && s.develop_of(a).unwrap_or_default().orientation == Default::default()
+        }),
+        ("photo.rotateRight", json!({"ids": [b.0]}), |s, _, [_, b, ..], _| s.develop_of(b).unwrap_or_default().orientation != Default::default()),
+        ("photo.restore", json!({"ids": [d.0]}), |s, _, [.., d], _| !s.catalog.photo(d).unwrap().deleted),
+        ("develop.reset", json!({"ids": [b.0]}), |s, _, [_, b, ..], _| s.develop_of(b).unwrap_or_default().light.exposure == 0.0),
+        ("version.create", json!({"id": b.0}), |s, _, [a, b, ..], _| {
+            s.catalog.photo(b).unwrap().versions.len() == 1 && s.catalog.photo(a).unwrap().versions.is_empty()
+        }),
+        ("develop.copy", json!({"id": c.0}), |s, _, [_, _, c, _], _| s.clipboard_from == Some(c)),
+        ("develop.paste", json!({"ids": [c.0]}), |s, _, [a, _, c, _], _| {
+            s.develop_of(c).unwrap_or_default().light.exposure == 1.0 && s.develop_of(a).unwrap_or_default().light.exposure == 0.0
+        }),
+        ("stack.setTop", json!({"id": c.0}), |s, _, [_, _, c, _], _| s.catalog.stack_of(c).and_then(|st| st.photos.first().copied()) == Some(c)),
+        ("stack.moveDown", json!({"id": c.0}), |s, _, [_, _, c, _], _| s.catalog.stack_of(c).and_then(|st| st.position(c)) == Some(2)),
+        ("stack.moveUp", json!({"id": c.0}), |s, _, [_, _, c, _], _| s.catalog.stack_of(c).and_then(|st| st.position(c)) == Some(0)),
+        ("stack.split", json!({"id": c.0}), |s, _, [_, b, c, _], _| s.catalog.stack_of(b).is_none_or(|st| !st.photos.contains(&c))),
+        ("stack.remove", json!({"ids": [c.0]}), |s, _, [_, _, c, _], _| s.catalog.stack_of(c).is_none()),
+        ("stack.ungroup", json!({"ids": [b.0]}), |s, _, [_, b, ..], _| s.catalog.stack_of(b).is_none()),
+        ("photo.virtualCopy", json!({"ids": [b.0]}), |s, _, [_, b, ..], _| s.catalog.photos().any(|p| p.copy_of == Some(b))),
+        ("photo.reload", json!({"ids": [b.0], "wait": true}), |_, _, _, _| true),
+    ];
+    for selection in [Selection::default(), Selection::single(a)] {
+        for (cmd, p, check) in &calls {
+            let (mut s, ..) = setup();
+            let (was, ..) = setup();
+            s.selection = selection.clone();
+            let r = s.execute(cmd, p);
+            assert!(r.is_ok(), "{cmd} {p} with selection {:?}: {r:?}", selection.ids);
+            assert!(check(&s, &was, [a, b, c, d], al), "{cmd} {p} with selection {:?} acted on the photos it names", selection.ids);
+            if *cmd != "photo.virtualCopy" {
+                assert_eq!(s.selection, selection, "{cmd} leaves the selection and the active photo alone");
+            }
+        }
+    }
+    // without `ids`, the album commands still judge the selection
+    let (mut s, ..) = setup();
+    s.selection = Selection::default();
+    assert!(s.execute("album.addPhotos", &json!({"id": al.0})).is_err(), "nothing selected and no `ids`: refused as before");
+    assert!(s.execute("album.removePhotos", &json!({"id": al.0})).is_err(), "nothing selected and no `ids`: refused as before");
+    assert!(s.execute("album.setCover", &json!({"id": al.0})).is_err(), "no active photo and no `photo`: refused as before");
+}
+
+/// Create Version and Copy Edit Settings take the photo as `id` (default: active photo); an unknown photo errors.
+#[test]
+fn create_version_and_copy_settings_take_the_photo_as_id() {
+    let mut s = demo();
+    let ids = s.visible();
+    let (a, b) = (ids[0], ids[1]);
+    s.selection = Selection::single(a);
+    s.execute("version.create", &json!({"id": b.0})).unwrap();
+    assert_eq!(s.catalog.photo(b).unwrap().versions.len(), 1, "the version is of the photo named");
+    assert!(s.catalog.photo(a).unwrap().versions.is_empty(), "not of the active photo");
+    s.execute("version.create", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().versions.len(), 1, "without `id`: the active photo");
+
+    s.execute("develop.copy", &json!({"id": b.0})).unwrap();
+    assert_eq!(s.clipboard_from, Some(b), "the settings copied are the named photo's");
+    s.execute("develop.copy", &json!({})).unwrap();
+    assert_eq!(s.clipboard_from, Some(a), "without `id`: the active photo's");
+
+    for cmd in ["version.create", "develop.copy"] {
+        assert!(s.execute(cmd, &json!({"id": 999_999})).is_err(), "{cmd}: a photo the library doesn't have is an error");
+        assert!(s.execute(cmd, &json!({"id": "two"})).is_err(), "{cmd}: an id that isn't one is an error");
+    }
+}
+
+#[test]
+fn find_similar_background_cancel_preserves_filter_and_success_matches_sync() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let before = s.filter.clone();
+    let params = json!({"id":id.0,"wait":false});
+    let pump = |s: &mut Session| {
+        let start = std::time::Instant::now();
+        loop {
+            let r = s.execute("library.findSimilar", &json!({"pump":true})).unwrap();
+            if r["active"] != true {
+                return r;
+            }
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    assert_eq!(s.execute("library.findSimilar", &params).unwrap()["active"], true);
+    assert_eq!(s.filter, before);
+    s.activity.cancel_all();
+    assert_eq!(pump(&mut s)["cancelled"], true);
+    assert_eq!(s.filter, before);
+    s.signatures.clear();
+    assert_eq!(s.execute("library.findSimilar", &params).unwrap()["active"], true);
+    let found = pump(&mut s);
+    assert!(!s.filter.only.is_empty());
+    assert_eq!(found, s.execute("library.findSimilar", &params).unwrap());
 }

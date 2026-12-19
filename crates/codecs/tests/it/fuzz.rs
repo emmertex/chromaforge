@@ -20,6 +20,7 @@ const MAGICS: &[&[u8]] = &[
     b"8BPS\0\x01",
     b"\xFF\x0A",
     b"\0\0\0\x0CJXL \x0D\x0A\x87\x0A",
+    b"\0\0\0\x14ftypavif\0\0\0\0avifmif1",
 ];
 
 fn small_opts() -> DecodeOptions {
@@ -37,16 +38,30 @@ fn try_all(bytes: &[u8]) {
     let _ = decode_thumbnail_with(bytes, &ThumbnailOptions { max_pixels: small_opts().max_pixels, ..ThumbnailOptions::new(16) });
     let _ = lcc_codecs::icc::parse(bytes);
     let _ = lcc_codecs::gainmap::read_jpeg(bytes);
+    let _ = lcc_codecs::gainmap::read_avif(bytes);
     let _ = lcc_codecs::gainmap::is_gain_map_jpeg(bytes);
 }
 
-fn gain_map_jpeg(meta: &EncodeMeta) -> Vec<u8> {
-    use lcc_codecs::gainmap::{GainMapOptions, compute, encode_jpeg};
+/// An 8-bit SDR base and its gain map and metadata, 24 × 16.
+fn gain_map_parts() -> (Vec<u8>, lcc_codecs::gainmap::GainImage, lcc_codecs::gainmap::GainMapMeta) {
+    use lcc_codecs::gainmap::{GainMapOptions, compute};
     let hdr: Vec<[f32; 3]> = (0..24 * 16).map(|i| [i as f32 * 0.02; 3]).collect();
     let sdr: Vec<[f32; 3]> = hdr.iter().map(|p| p.map(|v| v / (1.0 + v))).collect();
     let (g, m) = compute(&sdr, &hdr, 24, 16, [0.2126, 0.7152, 0.0722], &GainMapOptions::default()).unwrap();
     let base: Vec<u8> = sdr.iter().flat_map(|p| p.map(|v| (v * 255.0) as u8)).collect();
-    encode_jpeg(&EncodeImage::new(24, 16, 3, Samples::U8(&base)), &g, &m, 80, ChromaSubsampling::S420, meta).unwrap()
+    (base, g, m)
+}
+
+fn gain_map_jpeg(meta: &EncodeMeta) -> Vec<u8> {
+    let (base, g, m) = gain_map_parts();
+    lcc_codecs::gainmap::encode_jpeg(&EncodeImage::new(24, 16, 3, Samples::U8(&base)), &g, &m, 80, ChromaSubsampling::S420, meta).unwrap()
+}
+
+/// A gain-map AVIF: the base item, the hidden gain map item and the `tmap` item.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn gain_map_avif(meta: &EncodeMeta) -> Vec<u8> {
+    let (base, g, m) = gain_map_parts();
+    encode_avif_gain_map(&EncodeImage::new(24, 16, 3, Samples::U8(&base)), &g, &m, 80, 10, meta).unwrap()
 }
 
 #[test]
@@ -332,7 +347,8 @@ fn seeds() -> &'static Vec<Vec<u8>> {
         let e = EncodeImage::rgba8(&img);
         let u16s: Vec<u16> = (0..24 * 16 * 3).map(|i| (i * 331) as u16).collect();
         let f32s: Vec<f32> = (0..24 * 16 * 3).map(|i| i as f32 * 0.01).collect();
-        vec![
+        #[allow(unused_mut)]
+        let mut seeds = vec![
             encode_jpeg(&e, 80, ChromaSubsampling::S420, &meta).unwrap(),
             encode_png(&e, &meta).unwrap(),
             encode_png(&EncodeImage::new(24, 16, 3, Samples::U16(&u16s)), &meta).unwrap(),
@@ -340,7 +356,14 @@ fn seeds() -> &'static Vec<Vec<u8>> {
             encode_tiff(&EncodeImage::new(24, 16, 3, Samples::F32(&f32s)), TiffCompression::Deflate, &meta).unwrap(),
             encode_webp_lossless(&e, &meta).unwrap(),
             gain_map_jpeg(&meta),
-        ]
+        ];
+        // AVIF, native builds with the encoder: a plain file (the picture's EXIF and ICC profile in it), and a gain-map file
+        #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+        {
+            seeds.push(encode_avif(&e, 80, 10, &meta).unwrap());
+            seeds.push(gain_map_avif(&meta));
+        }
+        seeds
     })
 }
 
@@ -355,7 +378,7 @@ proptest! {
     }
 
     #[test]
-    fn mutated_valid_files(which in 0usize..7, flips in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..12), cut in any::<prop::sample::Index>()) {
+    fn mutated_valid_files(which in 0usize..seeds().len(), flips in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..12), cut in any::<prop::sample::Index>()) {
         let mut b = seeds()[which].clone();
         for (i, v) in flips {
             let i = i.index(b.len());

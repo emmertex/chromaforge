@@ -1,17 +1,12 @@
-//! The Show Alternatives bar: over the frames around a photo that didn't work (from its folder on
-//! disk, imported or not), what this view is, Apply the same edit, Import Selected and Back.
-
+use crate::json_ext::JsonExt as _;
 use serde_json::json;
 
 use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Height of the bar.
 const BAR_H: f32 = 44.0;
 
-/// The bar, while alternatives are shown (Photo ▸ Show Alternatives). Leaving the folder view any
-/// other way ends them.
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let Some(original) = app.session.alternatives.as_ref().map(|a| a.original) else { return };
     if app.session.source != lcc_engine::LibrarySource::Folder {
@@ -19,8 +14,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         return;
     }
     let t = Tokens::get(ui.ctx());
-    // a strip at the top of the view's own area (the view below gets what is left), drawn on its own layer so
-    // a view that senses its whole area never takes the bar's clicks
     let (strip, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), BAR_H), egui::Sense::hover());
     let area = egui::Area::new(egui::Id::new("alternatives-bar")).order(egui::Order::Middle).fixed_pos(strip.min).interactable(true);
     area.show(ui.ctx(), |ui| {
@@ -55,10 +48,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         let same = app.ui.alternatives_same_edit;
                         match app.run("photo.importAlternatives", json!({"sameEdit": same})) {
                             Ok(v) => {
-                                let n = v["chosen"].as_array().map_or(0, Vec::len);
+                                let n = v.field("chosen").as_array().map_or(0, Vec::len);
                                 app.toast(ui.ctx(), crate::i18n::tr_format!("{n} alternatives in the catalog", n = n));
                             }
-                            Err(e) => app.toast(ui.ctx(), e),
+                            Err(e) => app.toast_error(ui.ctx(), e),
                         }
                     }
                     let same = ui.checkbox(&mut app.ui.alternatives_same_edit, crate::i18n::tr("Apply the same edit"));

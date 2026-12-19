@@ -1,8 +1,6 @@
-//! Photoshop PSD/PSB merged-composite reader (clean-room, from the public file-format description):
-//! 8/16/32-bit gray, RGB, CMYK, indexed, duotone (as gray); raw or PackBits/RLE image data;
-//! ICC (resource 1039), EXIF (1058), XMP (1060); transparency when the layer count is negative.
-//! Also a flat-file writer ([`encode`]): the merged image of an 8- or 16-bit gray/RGB document
-//! with no layers, so an image editor opens it as one background layer and saves back to it.
+//! PSD/PSB merged-composite reader (8/16/32-bit gray, RGB, CMYK, indexed, duotone-as-gray;
+//! raw or PackBits RLE; ICC 1039, EXIF 1058, XMP 1060; merged transparency when layer count < 0)
+//! and flat-file writer ([`encode`], 8/16-bit gray/RGB).
 
 use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::encode::{EncodeImage, EncodeMeta, Samples};
@@ -62,16 +60,14 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         return Err(err("bad channel count"));
     }
 
-    // Colour mode data (palette for indexed).
     let cm_len = r.u32()? as usize;
     let color_mode_data = r.take(cm_len)?;
 
-    // Image resources.
     let res_len = r.u32()? as usize;
     let res = r.take(res_len)?;
     let (icc, exif, xmp) = resources(res);
 
-    // Layer and mask information: only the layer count sign matters (merged transparency).
+    // Negative layer count indicates merged-image transparency.
     let lm_len = if psb { r.u64()? } else { u64::from(r.u32()?) };
     let lm = r.take(usize::try_from(lm_len).map_err(|_| err("truncated"))?)?;
     let merged_transparency = if lm.len() >= if psb { 10 } else { 6 } {
@@ -82,7 +78,6 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         false
     };
 
-    // Image data.
     let compression = r.u16()?;
     let bpc = match depth {
         8 => 1usize,
@@ -104,8 +99,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         return Err(err("too few channels"));
     }
     let alpha = merged_transparency && channels > n_color && mode != 2;
-    // Only the colour (+ alpha) planes are decoded; extra channels (spot colours, masks) are
-    // stored after them and never touched.
+    // Decode colour (+ alpha) planes only; skip trailing spot/mask channels.
     let used = n_color + alpha as usize;
     let too_large = || Error::TooLarge(width as u64, height as u64);
     let n = width.checked_mul(height).ok_or_else(too_large)?;
@@ -133,10 +127,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
                     _ => 0,
                 }
             };
-            // PackBits expands at most 64× (a 2-byte repeat run yields 128 bytes), so a row needs
-            // at least this many encoded bytes. Requiring it (and the data being present) before
-            // allocating bounds the decoded planes by the file size: a tiny file can no longer
-            // declare gigabytes of zero-padded or repeat-run rows.
+            // PackBits expands <=64x (2-byte run -> 128 bytes); validate min_row and total data_len
+            // before allocating to bound decoded planes by file size.
             let min_row = row_bytes.div_ceil(128).saturating_mul(2);
             let mut data_len = 0usize;
             for i in 0..used.saturating_mul(height) {
@@ -245,7 +237,7 @@ pub(crate) fn encode(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
     b.extend_from_slice(&depth.to_be_bytes());
     b.extend_from_slice(&(if color == 1 { 1u16 } else { 3 }).to_be_bytes());
     b.extend_from_slice(&0u32.to_be_bytes()); // colour mode data
-    let res = resource_section(meta);
+    let res = resource_section(meta)?;
     b.extend_from_slice(&u32::try_from(res.len()).map_err(|_| Error::Encode("metadata too large for PSD".into()))?.to_be_bytes());
     b.extend_from_slice(&res);
     b.extend_from_slice(&0u32.to_be_bytes()); // layer and mask information: none
@@ -283,34 +275,41 @@ pub(crate) fn encode(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
 }
 
 /// The image resources section for `meta`.
-fn resource_section(meta: &EncodeMeta) -> Vec<u8> {
+fn resource_section(meta: &EncodeMeta) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut add = |id: u16, data: &[u8]| {
+    let mut add = |id: u16, data: &[u8]| -> Result<()> {
+        let len = resource_len(data.len())?;
         out.extend_from_slice(b"8BIM");
         out.extend_from_slice(&id.to_be_bytes());
         out.extend_from_slice(&[0, 0]); // empty Pascal name, padded to even
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(data);
         if data.len() % 2 == 1 {
             out.push(0);
         }
+        Ok(())
     };
     if let Some(ppi) = meta.ppi.filter(|p| *p > 0) {
         // ResolutionInfo: 16.16 fixed pixels per inch, unit 1 (ppi), display unit 1 (inches), twice
         let fixed = (u32::from(ppi) << 16).to_be_bytes();
         let one = 1u16.to_be_bytes();
-        add(1005, &[&fixed[..], &one, &one, &fixed, &one, &one].concat());
+        add(1005, &[&fixed[..], &one, &one, &fixed, &one, &one].concat())?;
     }
     if let Some(icc) = meta.icc {
-        add(1039, icc);
+        add(1039, icc)?;
     }
     if let Some(exif) = meta.exif {
-        add(1058, exif);
+        add(1058, exif)?;
     }
     if let Some(xmp) = meta.xmp {
-        add(1060, xmp.as_bytes());
+        add(1060, xmp.as_bytes())?;
     }
-    out
+    Ok(out)
+}
+
+/// One image resource's length field (a `u32`); a block too large for it is refused, never truncated.
+fn resource_len(len: usize) -> Result<u32> {
+    u32::try_from(len).map_err(|_| Error::Encode("metadata block too large for PSD (4 GiB limit): drop it or use TIFF".into()))
 }
 
 /// PackBits: append one encoded row of `src` to `out` (runs of 2+ equal bytes as repeats, the
@@ -472,6 +471,24 @@ fn resources(mut b: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resource length at `u32::MAX` fits its field; one more is an error, never a truncated length.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn resource_length_is_checked_not_truncated() {
+        assert_eq!(resource_len(0).unwrap(), 0);
+        assert_eq!(resource_len(u32::MAX as usize).unwrap(), u32::MAX);
+        for len in [u32::MAX as usize + 1, u32::MAX as usize + 2, usize::MAX] {
+            let e = resource_len(len).unwrap_err();
+            assert!(matches!(e, Error::Encode(ref m) if m.contains("too large")), "{len}: {e:?}");
+        }
+        // an ordinary section still carries its resources
+        let icc = [1u8, 2, 3];
+        let meta = EncodeMeta { icc: Some(&icc), ..Default::default() };
+        let out = resource_section(&meta).unwrap();
+        assert_eq!(&out[..4], b"8BIM");
+        assert_eq!(out[8..12], 3u32.to_be_bytes());
+    }
 
     #[test]
     fn packbits() {

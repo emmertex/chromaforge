@@ -1,0 +1,2 @@
+### Smooth Skin changes smoothly as a small face grows
+- On faces between about 58 and 82 px between the eyes (a group photo, a draft preview), Smooth Skin's finest detail band used to jump to about twice the blur it should have as the face grew past 58 px, so zooming a group photo changed how soft a face looked in a step. The blur now grows smoothly with the face and lands on the blur wanted at about 82 px; larger faces render as before.

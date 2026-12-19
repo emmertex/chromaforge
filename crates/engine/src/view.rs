@@ -15,6 +15,8 @@ pub enum LibrarySource {
     RecentlyDeleted,
     /// Photos with picks.
     Picks,
+    /// Photos captured on the selected month/day in earlier years (`Session::memories_day`).
+    Memories,
     /// A folder on disk ([`crate::Session::browse`]): its files, added to the library or not.
     Folder,
     /// Photos whose original file can't be found (`library.missing`).
@@ -52,6 +54,7 @@ impl SourceHistory {
             LibrarySource::RecentlyAdded => Some(json!({"kind": "recentlyAdded"})),
             LibrarySource::RecentlyDeleted => Some(json!({"kind": "recentlyDeleted"})),
             LibrarySource::Picks => Some(json!({"kind": "picks"})),
+            LibrarySource::Memories => Some(json!({"kind": "memories", "day": &s.memories_day})),
             LibrarySource::Missing => Some(json!({"kind": "missing"})),
             LibrarySource::PreviousImport => Some(json!({"kind": "previousImport"})),
             LibrarySource::QuickCollection => Some(json!({"kind": "quickCollection"})),
@@ -116,6 +119,28 @@ pub struct Browse {
     pub not_imported: bool,
 }
 
+/// What the library shows whose photos can be put in Custom Order (issue #1583): a regular
+/// album, or one folder of the Folders panel shown as its own photos: without the photos of the
+/// folders inside it, or holding none below it. With the photos of several folders shown there is
+/// no one order to go by. What `library.sort {key: custom}` sorts by and what a drag in the grid
+/// rearranges; see [`crate::Session::custom_order_source`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CustomOrderSource {
+    Album(AlbumId),
+    /// The folder, spelled as [`crate::Session::library_folder`] spells it.
+    Folder(String),
+}
+
+impl CustomOrderSource {
+    /// What a message calls it: "collection" or "folder".
+    pub(crate) fn noun(&self) -> &'static str {
+        match self {
+            CustomOrderSource::Album(_) => "collection",
+            CustomOrderSource::Folder(_) => "folder",
+        }
+    }
+}
+
 /// How far back Recently Added reaches from the latest import.
 pub const RECENT_DAYS: i64 = 30;
 
@@ -141,6 +166,8 @@ impl LibrarySource {
             LibrarySource::QuickCollection => f.album = Some(cat.quick_collection().unwrap_or(AlbumId(u64::MAX))),
             LibrarySource::RecentlyDeleted => f.deleted = true,
             LibrarySource::Picks => f.flag = Some(lcc_catalog::Flag::Pick),
+            // the date and cutoff year are filled in by Session::view_filter
+            LibrarySource::Memories => f.in_library = Some(true),
             // the folder itself is filled in by the session (it holds the path)
             LibrarySource::Folder | LibrarySource::Missing | LibrarySource::LibraryFolder | LibrarySource::PreviousExport => {}
         }
@@ -154,6 +181,7 @@ impl LibrarySource {
             LibrarySource::Album(a) => cat.album(*a).map(|a| a.name.clone()).unwrap_or_else(|| "Collection".into()),
             LibrarySource::RecentlyDeleted => "Recently Deleted".into(),
             LibrarySource::Picks => "Picks".into(),
+            LibrarySource::Memories => "On This Day".into(),
             LibrarySource::Folder => "Folder".into(),
             LibrarySource::LibraryFolder => "Folder".into(),
             LibrarySource::Missing => "Missing Photos".into(),
@@ -245,7 +273,6 @@ impl Selection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterChip {
     pub label: String,
-    /// `library.filter` patch that clears just this filter.
     pub clear: serde_json::Value,
 }
 
@@ -302,6 +329,37 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         };
         add(format!("Type: {n}"), json!({"merged": Null}));
     }
+    // several Rating, Type or Date values chosen in a Metadata column (or the Type menu): one chip, "Date: 1995 or
+    // March 1996"; its × takes that entry out of `Filter::facets` and keeps the others
+    for pk in f.facets.iter().filter(|p| matches!(p.field.as_str(), "rating" | "kind" | "year") && !p.is_empty()) {
+        let mut names: Vec<String> = pk
+            .values
+            .iter()
+            .map(|v| match (pk.field.as_str(), v.as_str()) {
+                ("rating", "0") => "Unrated".to_string(),
+                ("rating", n) => format!("{n}★"),
+                ("kind", "image") => "Photos".to_string(),
+                ("kind", "raw") => "Raw".to_string(),
+                ("kind", "video") => "Videos".to_string(),
+                ("kind", "hdr") => "HDR".to_string(),
+                ("kind", "panorama") => "Panoramas".to_string(),
+                ("kind", "hdrPanorama") => "HDR panoramas".to_string(),
+                ("kind", "focusStack") => "Focus stacks".to_string(),
+                ("year", d) => date_label(d),
+                (_, other) => other.to_string(),
+            })
+            .collect();
+        if pk.none {
+            names.push("Unknown".to_string());
+        }
+        let name = match pk.field.as_str() {
+            "rating" => "Rating =",
+            "kind" => "Type:",
+            _ => "Date:",
+        };
+        let rest: Vec<&lcc_catalog::FacetPick> = f.facets.iter().filter(|p| p.field != pk.field).collect();
+        add(format!("{name} {}", names.join(" or ")), json!({"facets": rest}));
+    }
     if let Some(e) = f.edited {
         add(if e { "Edited".into() } else { "Unedited".into() }, json!({"edited": Null}));
     }
@@ -323,6 +381,47 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     if let Some(x) = &f.faces {
         add(format!("Faces: {x}"), json!({"faces": Null}));
     }
+    // the Image Quality Scanner's verdict and score floor (issue #1313): the verdict chip's label
+    // is one the catalogs translate as it stands (the filter bar's own options)
+    if let Some(q) = f.quality.as_deref() {
+        let shown = match q {
+            "pending" => "to review",
+            "unscanned" => "not scanned",
+            other => other,
+        };
+        add(format!("Quality: {shown}"), json!({"quality": Null}));
+    }
+    if let Some(a) = f.quality_min {
+        add(format!("Quality score at least: {a:.0}"), json!({"qualityMin": Null}));
+    }
+    if let Some(b) = f.quality_max {
+        add(format!("Quality score at most: {b:.0}"), json!({"qualityMax": Null}));
+    }
+    // Assisted Culling badge and issue chips (issue #1996): the whole label matches a catalog
+    // entry (the filter bar's own options) so `panels/chips.rs` translates it with `tr(&chip.label)`.
+    if let Some(b) = f.cull_badge.as_deref() {
+        let shown = match b {
+            "unscanned" => "not scanned",
+            other => other,
+        };
+        add(format!("Cull: {shown}"), json!({"cullBadge": Null}));
+    }
+    if let Some(r) = f.cull_reason.as_deref() {
+        let shown = match r {
+            "softSubject" => "soft subject",
+            "softEyes" => "soft eyes",
+            "closedEyes" => "closed eyes",
+            "eyesUncertain" => "eyes uncertain",
+            "misfire" => "misfire",
+            "underexposed" => "underexposed",
+            "overexposed" => "overexposed",
+            "exposure" => "exposure issue",
+            "document" => "document or receipt",
+            "burstDuplicate" => "burst duplicate",
+            other => other,
+        };
+        add(format!("Cull issue: {shown}"), json!({"cullReason": Null}));
+    }
     if let Some(d) = &f.date {
         add(format!("Date: {}", date_label(d)), json!({"date": Null}));
     }
@@ -339,6 +438,14 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         (Some(a), None) => add(format!("Captured from {a}"), json!({"dateFrom": Null})),
         (None, Some(b)) => add(format!("Captured until {b}"), json!({"dateTo": Null})),
         _ => {}
+    }
+    // the Memories filter (a command's `library.filter`, or a smart collection from such a view)
+    if let Some(day) = &f.capture_month_day {
+        let label = match f.capture_before_year {
+            Some(year) => format!("Captured on {day} before {year}"),
+            None => format!("Captured on {day}"),
+        };
+        add(label, json!({"captureMonthDay": Null, "captureBeforeYear": Null}));
     }
     if let Some(rs) = f.rule_set.as_ref().filter(|r| !r.rules.is_empty()) {
         add(format!("Rules: {}", rs.describe_with(cat)), json!({"ruleSet": Null}));

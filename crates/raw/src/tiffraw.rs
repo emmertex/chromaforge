@@ -26,13 +26,41 @@ pub(crate) enum ChunkPx {
     F32(Vec<f32>),
 }
 
+/// Most samples one unique byte of image data may stand for, whatever the coding, at 8 bits a sample: Deflate of constant
+/// data is the extreme, 1032 a byte (258-byte matches, 4 matches a byte of code), so 2048 is about twice that (twice is 2064; a
+/// round power of two a hair under it: see `check_image`). Samples of fewer bits pack more of them in a byte: see [`max_samples_per_byte`].
+const MAX_SAMPLES_PER_BYTE: u64 = 2048;
+/// What a byte of lossless JPEG in the file may stand for, over what a byte of its entropy data may
+/// ([`ljpeg::ENTROPY_SAMPLES_PER_BYTE`], the per-frame bound of `ljpeg::check_entropy_holds`): 2 because the frame's own
+/// headers (over 32 bytes with a Huffman table) cover the 64 bytes' worth of its slack ([`ljpeg::ENTROPY_FREE_SAMPLES`]),
+/// so a frame holds at most that rate per byte of file, and 2 again because a 4:2:0 YCbCr tile's 3 samples a pixel are
+/// 1.5 coded, so the tag-counted samples `check_image` sees are twice the coded ones and it cannot tell the sampling
+/// from the TIFF tags. Stated once, here.
+const LOSSLESS_FILE_HEADROOM: u64 = 2 * 2;
+/// Most samples one referenced byte of lossless JPEG may stand for: 32 today (8 x 4), derived from ljpeg's own rate, so
+/// widening ljpeg's allowance widens this one with it and `check_image` never refuses a file the frame reader accepts
+/// (`lossless_bound_never_refuses_what_ljpeg_accepts` holds the two together). A bound meant to refuse a hostile header
+/// need not be tight.
+const MAX_LOSSLESS_SAMPLES_PER_BYTE: u64 = ljpeg::ENTROPY_SAMPLES_PER_BYTE * LOSSLESS_FILE_HEADROOM;
+
+/// [`MAX_SAMPLES_PER_BYTE`] for samples of `bits` bits: the constant is for 8-bit samples (one byte each once inflated),
+/// and a sample of fewer bits is `8 / bits` times as many to the byte (a blank 1-bit Deflate strip reaches 8256 a byte),
+/// so the allowance grows by that whole number; 16-bit and float samples keep the constant (they are fewer to the byte,
+/// which only makes the bound looser for them).
+fn max_samples_per_byte(bits: u32) -> u64 {
+    MAX_SAMPLES_PER_BYTE.saturating_mul(u64::from((8 / bits.max(1)).max(1)))
+}
+
 /// The checks [`read_image`] makes before decoding anything (sample format, size limits, data
 /// present); returns the number of samples.
 pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     let (w, h) = (info.width as usize, info.height as usize);
     let cpp = info.samples_per_pixel as usize;
     let total = w.checked_mul(h).and_then(|v| v.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
-    if total > MAX_SAMPLES || total == 0 {
+    if total == 0 {
+        return Err(crate::no_samples());
+    }
+    if total > MAX_SAMPLES {
         return Err(RawError::Limit("image too large"));
     }
     let bits = info.bits() as u32;
@@ -59,11 +87,11 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     // its samples (or one tile of more than TILE_SAMPLES_FLOOR on a tiny image) is no picture (issue #2554).
     let ccpp = if info.planar == 2 { 1 } else { cpp as u64 };
     let nominal = chunks.iter().fold(0u64, |sum, c| sum.saturating_add(u64::from(c.width).saturating_mul(u64::from(c.height)).saturating_mul(ccpp)));
-    if nominal > (total as u64).saturating_mul(4).max(TILE_SAMPLES_FLOOR) {
+    if nominal > grid_budget(total as u64) {
         return Err(RawError::Limit("image data chunks far larger than the image"));
     }
-    // Plausibility bound before allocating: no supported coding stores more than ~2000 samples per byte
-    // (Deflate of constant data is the extreme), so tiny files cannot trigger huge allocations. The
+    // Plausibility bound before allocating: no supported coding stores more than MAX_SAMPLES_PER_BYTE (2048) samples per byte (8-bit samples;
+    // see `max_samples_per_byte`; Deflate of constant data is the extreme), so tiny files cannot trigger huge allocations. The
     // bytes are counted once however many chunks point at them: a grid of tiles sharing one small
     // payload holds that payload's samples, not the grid's.
     let mut spans: Vec<(u64, u64)> =
@@ -77,20 +105,44 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
             end = b;
         }
     }
-    if available.saturating_mul(2048) < total as u64 {
-        return Err(RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples")));
-    }
-    // Lossless JPEG codes every sample in a bit at least: ljpeg's per-frame check allows 8 samples per entropy byte plus
-    // 64 bytes of slack, which a frame's own headers (over 32 bytes with its Huffman table) cover twice over, so 16
-    // coded samples per byte, and twice that for 4:2:0 YCbCr (half the samples it fills are coded) (issue #2554). The
+    crate::check_samples_fit_bytes(total as u64, available, max_samples_per_byte(bits), 0, || {
+        RawError::Corrupt(format!("{available} bytes of image data cannot hold {total} samples of {bits} bits"))
+    })?;
+    // Lossless JPEG codes every sample in a bit at least: the bound is MAX_LOSSLESS_SAMPLES_PER_BYTE (derived from ljpeg's
+    // per-frame allowance, see there) for every such image, 4:2:0 YCbCr included (issue #2554). The
     // bytes are counted once per chunk that points at them here: tiles may legitimately share one payload (identical
     // tiles written once), and each copy is decoded in full, so every reference brings its payload's samples. The
     // unique-byte bound above still caps what a small payload shared by a large grid can make the output reserve.
     let referenced = chunks.iter().fold(0u64, |sum, c| sum.saturating_add(chunk_bytes(data, c).map_or(0, |b| b.len() as u64)));
-    if info.compression == 7 && referenced.saturating_mul(32) < total as u64 {
-        return Err(RawError::Corrupt(format!("{referenced} bytes of lossless JPEG data cannot hold {total} samples")));
+    if info.compression == 7 {
+        crate::check_samples_fit_bytes(total as u64, referenced, MAX_LOSSLESS_SAMPLES_PER_BYTE, 0, || {
+            RawError::Corrupt(format!("{referenced} bytes of lossless JPEG data cannot hold {total} samples"))
+        })?;
     }
     Ok(total)
+}
+
+/// How the chunks of a compression-7 (JPEG) image are coded: lossless (the DNG and TIFF raw codings) or DCT (Blackmagic's
+/// lossy CinemaDNG tiles). The one place that tells them apart: the decoder, the header probe, the plain-TIFF gate, the
+/// `OtherTiff` reason and the DNG digest check all ask here, so a new JPEG flavour is one edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JpegCoding {
+    Lossless,
+    Dct,
+}
+
+/// The coding of the JPEG stream `src` ([`JpegCoding`]).
+pub(crate) fn jpeg_coding(src: &[u8]) -> JpegCoding {
+    if dctjpeg::is_dct(src) { JpegCoding::Dct } else { JpegCoding::Lossless }
+}
+
+/// Header-only check that the decoder takes the frame of the JPEG stream `src`, whichever way it is coded.
+pub(crate) fn check_jpeg_frame(src: &[u8]) -> Result<()> {
+    match jpeg_coding(src) {
+        JpegCoding::Dct => dctjpeg::frame_info(src),
+        JpegCoding::Lossless => ljpeg::frame_info(src),
+    }
+    .map(|_| ())
 }
 
 /// Read the samples of `info` in `mode`: [`Mode::Header`] only checks them ([`check_image`]) and
@@ -100,6 +152,9 @@ pub(crate) fn read_image_in(mode: crate::Mode, data: &[u8], info: &ImageInfo, or
         crate::Mode::Full => read_image(data, info, order, packing),
         crate::Mode::Header => {
             check_image(data, info)?;
+            if !compression_supported(info.compression) {
+                return Err(unsupported_compression(info.compression));
+            }
             // a lossless-JPEG layout the decoder rejects (subsampled components, e.g. Sony's
             // lossless M/S sizes) must fail here too, as the full decode will; likewise a JPEG XL
             // chunk whose headers don't match the IFD
@@ -108,13 +163,7 @@ pub(crate) fn read_image_in(mode: crate::Mode, data: &[u8], info: &ImageInfo, or
                 && let Some(src) = chunk_bytes(data, &c)
             {
                 match info.compression {
-                    7 => {
-                        if dctjpeg::is_dct(src) {
-                            dctjpeg::frame_info(src)?;
-                        } else {
-                            ljpeg::frame_info(src)?;
-                        }
-                    }
+                    7 => check_jpeg_frame(src)?,
                     comp::JPEG_XL => {
                         let planar = info.planar == 2 && info.samples_per_pixel > 1;
                         let cpp = if planar { 1 } else { info.samples_per_pixel as usize };
@@ -131,6 +180,34 @@ pub(crate) fn read_image_in(mode: crate::Mode, data: &[u8], info: &ImageInfo, or
 
 /// The nominal samples of all chunks [`check_image`] allows whatever the image size: one 2048 × 2048 tile.
 const TILE_SAMPLES_FLOOR: u64 = 1 << 22;
+
+/// The most nominal samples all the chunks of an image of `total` samples may add up to ([`check_image`]): four times the
+/// image, or [`TILE_SAMPLES_FLOOR`] where that is more.
+fn grid_budget(total: u64) -> u64 {
+    total.saturating_mul(4).max(TILE_SAMPLES_FLOOR)
+}
+
+/// The most nominal samples a deflated chunk may have for `visible` samples of it inside the image: [`MAX_PADDING_FACTOR`]
+/// times that, plus 1 Mi samples of slack.
+fn padding_limit(visible: usize) -> usize {
+    visible.saturating_mul(MAX_PADDING_FACTOR).saturating_add(1 << 20)
+}
+
+/// Whether the reader accepts a grid of square tiles of `edge` pixels over a `w × h` raster of `cpp` samples a pixel: the
+/// grid's nominal samples within [`grid_budget`], and the smallest tile (the corner one, mostly padding when the edge is far
+/// past the image) within [`padding_limit`]. The writer holds its tile edge to this, so what it writes reads back whatever
+/// edge a caller asked for: the same two rules, not a copy of them.
+pub(crate) fn tile_edge_is_readable(w: usize, h: usize, cpp: usize, edge: usize) -> bool {
+    if edge == 0 || w == 0 || h == 0 {
+        return false;
+    }
+    let (across, down) = (w.div_ceil(edge), h.div_ceil(edge));
+    let nominal_each = (edge as u64).saturating_mul(edge as u64).saturating_mul(cpp as u64);
+    let nominal = nominal_each.saturating_mul(across as u64).saturating_mul(down as u64);
+    let total = (w as u64).saturating_mul(h as u64).saturating_mul(cpp as u64);
+    let (corner_w, corner_h) = (w - (across - 1) * edge, h - (down - 1) * edge);
+    nominal <= grid_budget(total) && nominal_each <= padding_limit(corner_w.saturating_mul(corner_h).saturating_mul(cpp)) as u64
+}
 
 /// Decode all chunks of `info` into one buffer of `width × height × cpp` samples.
 pub fn read_image(data: &[u8], info: &ImageInfo, order: ByteOrder, packing: Packing) -> Result<RawData> {
@@ -297,9 +374,38 @@ pub(crate) fn decode_groups(chunks: &[Chunk], ccpp: usize, total: usize) -> Vec<
     groups
 }
 
+/// A chunk (a strip of uncompressed or packed data) that needs more than this many bytes must hold at least a
+/// quarter of them ([`MIN_PRESENT_DIVISOR`]) to be decoded with its missing rows left black. Up to it the packed-NEF
+/// reader salvages any truncation (a card pulled mid-write is still a picture); above it a few kilobytes naming
+/// gigabytes of samples is not one: 256 MiB covers a 100 MP, 16-bit sensor. An uncompressed chunk of [`decode_chunk`]
+/// has a floor of its own at every size: it must also hold one [`MIN_UNCOMPRESSED_DIVISOR`]th of what it needs.
+pub(crate) const SALVAGE_FREE_BYTES: u64 = 256 << 20;
+pub(crate) const MIN_PRESENT_DIVISOR: u64 = 4;
+/// An uncompressed chunk of any size must hold at least this fraction of the bytes its samples need (issue #1512).
+pub(crate) const MIN_UNCOMPRESSED_DIVISOR: u64 = 64;
+
+/// Whether `present` bytes are too few of the `need`ed ones to salvage (see [`SALVAGE_FREE_BYTES`]).
+pub(crate) fn truncated_beyond_salvage(present: u64, need: u64) -> bool {
+    need > SALVAGE_FREE_BYTES && present.saturating_mul(MIN_PRESENT_DIVISOR) < need
+}
+
+/// Whether an uncompressed chunk holding `present` of the `need`ed bytes is too sparse to decode: under a
+/// [`MIN_UNCOMPRESSED_DIVISOR`]th of them at any size, or (above [`SALVAGE_FREE_BYTES`]) under a quarter.
+fn uncompressed_chunk_too_sparse(present: u64, need: u64) -> bool {
+    present.saturating_mul(MIN_UNCOMPRESSED_DIVISOR) < need || truncated_beyond_salvage(present, need)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, packing: Packing, cpp: usize, bits: u32, float: bool) -> Result<ChunkPx> {
-    let src = chunk_bytes(data, c).ok_or_else(|| RawError::Corrupt("chunk offset past end of file".into()))?;
+    let src = chunk_bytes(data, c).ok_or_else(|| {
+        RawError::Corrupt(format!(
+            "image data chunk {} (at byte {}, {} long) lies past the end of the {}-byte file",
+            c.index,
+            c.offset,
+            c.len,
+            data.len()
+        ))
+    })?;
     let (cw, ch, vw, vh) = chunk_dims(info, c);
     let n = cw.checked_mul(ch).and_then(|v| v.checked_mul(cpp)).ok_or(RawError::Limit("chunk too large"))?;
     if n > MAX_SAMPLES {
@@ -308,17 +414,27 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
     match info.compression {
         comp::NONE => {
             // uncompressed: missing rows are filled with zeros, but a chunk holding a small fraction of what its
-            // samples need is no picture: refused before the nominal chunk is allocated (issue #1512)
-            let need = (n as u64).saturating_mul(u64::from(bits)) / 8;
-            if (src.len() as u64).saturating_mul(64) < need {
-                return Err(RawError::Corrupt(format!("an uncompressed chunk of {n} samples has only {} bytes", src.len())));
+            // samples need is no picture: refused before the nominal chunk is allocated (issue #1512). A big one
+            // must hold a quarter: a sixty-fourth let a 32 MB file claim 2^30 samples and open as a black 2 GiB image.
+            // what the decoder reads: whole rows in the file's own packing (16-bit words for 12-bit samples stored so)
+            let need = packed_row_bytes(cw as u64 * cpp as u64, bits, packing, float).saturating_mul(ch as u64);
+            if uncompressed_chunk_too_sparse(src.len() as u64, need) {
+                return Err(RawError::Corrupt(format!(
+                    "an uncompressed chunk of {n} samples needs {need} bytes and only {} are in the file",
+                    src.len()
+                )));
             }
             unpack_chunk(src, order, packing, cw, ch, cpp, bits, float, 1)
         }
         comp::JPEG => {
             // Blackmagic's lossy CinemaDNG DCT-codes (SOF0/SOF1, 12-bit) its tiles under this compression code too
-            let limit = n.saturating_mul(2).max(1 << 16);
-            let f = if dctjpeg::is_dct(src) { dctjpeg::decode(src, limit)? } else { ljpeg::decode(src, limit)? };
+            // A lossless frame may hold at most twice the tile's samples, with no floor: a 65,536-sample floor let each
+            // of many tiny tiles decode (and keep) a frame far larger than the tile budget counts (adapted from
+            // craft-libs #2232). DCT tiles keep the floor: they are padded to whole MCUs.
+            let f = match jpeg_coding(src) {
+                JpegCoding::Dct => dctjpeg::decode(src, n.saturating_mul(2).max(1 << 16))?,
+                JpegCoding::Lossless => ljpeg::decode(src, n.saturating_mul(2))?,
+            };
             if f.data.len() < n {
                 // Some writers encode edge tiles smaller than nominal: accept a frame that covers the rows inside the image.
                 if f.data.is_empty() || f.data.len() % (cw * cpp) != 0 || f.data.len() / (cw * cpp) < vh {
@@ -327,15 +443,19 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
             }
             let mut v = f.data;
             v.resize(n, 0);
+            // a larger frame's surplus is not kept: the tile holds what the decode budget counts for it
+            v.shrink_to_fit();
             Ok(ChunkPx::U16(v))
         }
         comp::LOSSY_JPEG => {
             // lossy DNG: each chunk is a baseline (DCT) JPEG of 8-bit samples. Its frame is refused from the header
             // when it holds more than a few times the chunk rounded up to whole 16-pixel MCUs (a last strip may be
             // coded at the full RowsPerStrip, an image's only strip at a RowsPerStrip taller than the image), before
-            // the output it declares is allocated (upstream issue #2560).
+            // the output it declares is allocated (upstream issue #2560). The bound is the chunk's own rows, never the
+            // whole image's: every strip of a tall image could otherwise declare a frame of about four images, and
+            // many strips sharing one payload decode it each in parallel (adapted from craft-libs #1884).
             let mcu = |v: usize| v.div_ceil(16).saturating_mul(16);
-            let rows = mcu(ch.max(info.chunk_size().1.min(info.height) as usize).max(info.height as usize));
+            let rows = mcu(ch.max(info.chunk_size().1.min(info.height) as usize));
             let cap = mcu(cw).saturating_mul(rows).saturating_mul(LOSSY_FRAME_SLACK).saturating_mul(cpp.max(1));
             let (px, jw, jh, jc) = lossy_jpeg_limited(src, cpp, 1 << 16, Some(cap))?;
             let mut v = vec![0u16; n];
@@ -359,7 +479,7 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
             // inflated and predicted, which padding-only work would make gigabytes.
             // Nor may the nominal chunk be mostly padding outside the image (a tile far larger than the picture):
             // its allocation and predictor pass would be spent on samples nobody reads.
-            if n > vw.saturating_mul(vh).saturating_mul(cpp).saturating_mul(MAX_PADDING_FACTOR).saturating_add(1 << 20) {
+            if n > padding_limit(vw.saturating_mul(vh).saturating_mul(cpp)) {
                 return Err(RawError::Limit("deflated chunk is mostly padding outside the image"));
             }
             if (src.len() as u64).saturating_mul(2048) < inflate_len {
@@ -379,8 +499,20 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
             unpack_chunk(&raw, order, packing, cw, ch, cpp, bits, float, info.predictor)
         }
         comp::JPEG_XL => jxl_chunk(src, cw, ch, vw, vh, cpp, bits, float),
-        other => Err(RawError::Unsupported(format!("TIFF compression {other}"))),
+        other => Err(unsupported_compression(other)),
     }
+}
+
+/// The compression codes [`decode_chunk`] reads. The header probe ([`read_image_in`]) refuses every other code with the same
+/// error the decode gives, so a file the decoder cannot read never probes as an editable raw. The list and `decode_chunk`'s
+/// match are two statements of one fact: `every_listed_compression_has_a_decoder_and_no_other_does` runs every code through the
+/// decoder and fails when they disagree either way.
+pub(crate) fn compression_supported(compression: u16) -> bool {
+    matches!(compression, comp::NONE | comp::JPEG | comp::LOSSY_JPEG | comp::ADOBE_DEFLATE | comp::DEFLATE | comp::JPEG_XL)
+}
+
+fn unsupported_compression(compression: u16) -> RawError {
+    RawError::Unsupported(format!("TIFF compression {compression}"))
 }
 
 /// How many times a lossy chunk, rounded up to whole MCUs, its JPEG frame may hold.
@@ -512,10 +644,14 @@ fn unpack_chunk(
         (_, Packing::Lsb) => ((row_n * bits as usize).div_ceil(8), 3),
         (_, Packing::Words32Msb) => ((row_n * bits as usize).div_ceil(32) * 4, 4),
     };
-    for y in 0..ch {
-        let s = src.get(y * row_bytes..).unwrap_or(&[]);
+    if row_n == 0 {
+        return Ok(ChunkPx::U16(out));
+    }
+    // rows are independent (the predictor runs along a row), so a single big chunk, a phone's or a Nikon's whole-image
+    // strip, still unpacks on every core
+    out.par_chunks_mut(row_n).enumerate().for_each(|(y, row)| {
+        let s = y.checked_mul(row_bytes).and_then(|at| src.get(at..)).unwrap_or(&[]);
         let s = &s[..s.len().min(row_bytes)];
-        let row = &mut out[y * row_n..(y + 1) * row_n];
         match kind {
             0 => row.iter_mut().zip(s).for_each(|(o, &b)| *o = b as u16),
             1 => read_u16s(s, order, row),
@@ -530,9 +666,16 @@ fn unpack_chunk(
                 }
             } else {
                 undo_diff_u16(row, cpp * factor);
+                // packed samples store each difference modulo 2^bits: the sum wraps there too, not at 2^16, or a
+                // negative step comes back 2^bits too high (adapted from craft-libs #1300). Samples in 16-bit words
+                // keep the 16-bit wrap: their values may exceed the declared depth.
+                if kind >= 2 && bits < 16 {
+                    let mask = ((1u32 << bits) - 1) as u16;
+                    row.iter_mut().for_each(|v| *v &= mask);
+                }
             }
         }
-    }
+    });
     Ok(ChunkPx::U16(out))
 }
 
@@ -644,6 +787,46 @@ mod lossy_tests {
         assert!(matches!(r, Err(RawError::Limit(_))), "{:?}", r.map(|_| ()));
     }
 
+    /// craft-libs #1884: a 64×64 RGB image in four 16-row lossy strips that all point at one JPEG of 64×200. Each
+    /// strip's frame may hold a few times its own MCU-rounded rows, not a few times the whole image; the same layout
+    /// with real 64×16 strips decodes.
+    #[test]
+    fn lossy_strips_are_bounded_by_their_own_rows() {
+        let jpeg = |w: u16, h: u16| {
+            let px: Vec<u8> = (0..usize::from(w) * usize::from(h)).flat_map(|i| [40u8, (i % 64 * 3) as u8, 200]).collect();
+            let mut out = Vec::new();
+            jpeg_encoder::Encoder::new(&mut out, 90).encode(&px, w, h, jpeg_encoder::ColorType::Rgb).unwrap();
+            out
+        };
+        let info = |offsets: Vec<u64>, counts: Vec<u64>| ImageInfo {
+            width: 64,
+            height: 64,
+            bits_per_sample: vec![8, 8, 8],
+            samples_per_pixel: 3,
+            compression: comp::LOSSY_JPEG,
+            photometric: 34892,
+            planar: 1,
+            predictor: 1,
+            sample_format: 1,
+            new_subfile_type: 0,
+            layout: Layout::Strips { rows_per_strip: 16 },
+            offsets,
+            byte_counts: counts,
+        };
+        let tall = jpeg(64, 200);
+        let r = read_image(&tall, &info(vec![0; 4], vec![tall.len() as u64; 4]), ByteOrder::Little, Packing::Msb);
+        assert!(matches!(r, Err(RawError::Limit(_))), "{:?}", r.map(|_| ()));
+        let strip = jpeg(64, 16);
+        let mut file = Vec::new();
+        let mut offsets = Vec::new();
+        for _ in 0..4 {
+            offsets.push(file.len() as u64);
+            file.extend_from_slice(&strip);
+        }
+        let ok = read_image(&file, &info(offsets, vec![strip.len() as u64; 4]), ByteOrder::Little, Packing::Msb);
+        assert!(matches!(ok, Ok(RawData::U16(ref v)) if v.len() == 64 * 64 * 3), "{:?}", ok.map(|_| ()));
+    }
+
     fn strip_info(compression: u16, offsets: Vec<u64>, byte_counts: Vec<u64>) -> ImageInfo {
         ImageInfo {
             width: 4,
@@ -663,6 +846,23 @@ mod lossy_tests {
     }
 
     /// A missing strip or a strip that fails to decode is an error, not a black band in a "successful" image.
+    /// A zero-sample `ImageInfo` (not reachable from a parsed TIFF) is "no samples", not "too large"; the cap itself is
+    /// exact: `MAX_SAMPLES` passes the size check (and is then refused for missing data), one more is "too large".
+    #[test]
+    fn zero_samples_are_not_too_large() {
+        let data = [0u8; 8];
+        for (w, h, cpp) in [(0u32, 4u32, 1u16), (4, 0, 1), (4, 4, 0)] {
+            let mut info = strip_info(comp::NONE, vec![0], vec![8]);
+            (info.width, info.height, info.samples_per_pixel) = (w, h, cpp);
+            assert!(matches!(check_image(&data, &info), Err(RawError::Corrupt(ref m)) if m.contains("no samples")), "{w}x{h}x{cpp}");
+        }
+        let mut info = strip_info(comp::NONE, vec![0], vec![8]);
+        (info.width, info.height, info.samples_per_pixel) = (MAX_SAMPLES as u32 / 2, 2, 1);
+        assert!(!matches!(check_image(&data, &info), Err(RawError::Limit(_))), "exactly the cap is not 'too large'");
+        info.height = 3;
+        assert_eq!(check_image(&data, &info), Err(RawError::Limit("image too large")), "one row over the cap");
+    }
+
     #[test]
     fn missing_or_failed_chunks_are_errors() {
         let file = vec![9u8; 8 + 8];
@@ -676,7 +876,9 @@ mod lossy_tests {
         assert!(read_image_in(crate::Mode::Header, &file, &missing, ByteOrder::Little, Packing::Msb).is_err());
         // the second strip starts past the end of the file
         let past_end = strip_info(comp::NONE, vec![0, 100], vec![8, 8]);
-        assert!(read_image(&file, &past_end, ByteOrder::Little, Packing::Msb).is_err());
+        let err = read_image(&file, &past_end, ByteOrder::Little, Packing::Msb).unwrap_err();
+        // ...and the error names where the strip starts and how long the file is (the wording is free)
+        assert!(matches!(&err, RawError::Corrupt(m) if m.contains("100") && m.contains("16")), "{err:?}");
     }
 
     /// A small image whose uncompressed tile claims to be enormous (2048 x 2048 nominal, a few bytes of data) is
@@ -703,6 +905,70 @@ mod lossy_tests {
         assert!(read_image(&small, &info(16, small.len() as u64), ByteOrder::Little, Packing::Msb).is_ok());
         let data = vec![1u8; 4096];
         assert!(matches!(read_image(&data, &info(2048, data.len() as u64), ByteOrder::Little, Packing::Msb), Err(RawError::Corrupt(_))));
+    }
+
+    /// One uncompressed strip that is the whole `w` × `h` image, `bits` deep, with `present` bytes of data.
+    fn one_strip(w: u32, h: u32, bits: u16, present: usize) -> (Vec<u8>, ImageInfo) {
+        let info = ImageInfo {
+            width: w,
+            height: h,
+            bits_per_sample: vec![bits],
+            samples_per_pixel: 1,
+            compression: comp::NONE,
+            photometric: 32803,
+            planar: 1,
+            predictor: 1,
+            sample_format: 1,
+            new_subfile_type: 0,
+            layout: Layout::Strips { rows_per_strip: h },
+            offsets: vec![0],
+            byte_counts: vec![present as u64],
+        };
+        (vec![0u8; present], info)
+    }
+
+    /// The boundaries of [`uncompressed_chunk_too_sparse`]: a sixty-fourth at any size, a quarter above 256 MiB.
+    #[test]
+    fn the_uncompressed_sparseness_rule_is_exact_at_both_thresholds() {
+        let free = SALVAGE_FREE_BYTES;
+        // small chunks: only the sixty-fourth applies
+        assert!(!uncompressed_chunk_too_sparse(1000 / 64 + 1, 1000), "just over a sixty-fourth");
+        assert!(!uncompressed_chunk_too_sparse(15, 960), "exactly a sixty-fourth");
+        assert!(uncompressed_chunk_too_sparse(14, 960), "one byte short of a sixty-fourth");
+        // at the salvage ceiling a quarter is not needed, one byte over it is
+        assert!(!uncompressed_chunk_too_sparse(free / 64, free), "256 MiB claimed, a sixty-fourth present");
+        assert!(uncompressed_chunk_too_sparse(free / 64, free + 1), "one byte over the ceiling needs a quarter");
+        // exactly a quarter above the ceiling is enough, one byte less is not
+        let need = free + 4;
+        assert!(!uncompressed_chunk_too_sparse(need / 4, need));
+        assert!(uncompressed_chunk_too_sparse(need / 4 - 1, need));
+    }
+
+    /// Through the uncompressed decode (not only the pure rule): a strip claiming over 256 MiB that holds more than a
+    /// sixty-fourth but under a quarter of it is refused before its samples are allocated. 16384 × 8200 16-bit samples
+    /// are 268,697,600 bytes (256 MiB + 256 KiB); 8 MiB is over a sixty-fourth (4 MiB) and under a quarter (64 MiB).
+    #[test]
+    fn a_big_uncompressed_strip_that_is_mostly_missing_is_refused() {
+        let (data, info) = one_strip(16384, 8200, 16, 8 << 20);
+        let need = 16384u64 * 8200 * 2;
+        assert!(need > SALVAGE_FREE_BYTES && (data.len() as u64) * MIN_UNCOMPRESSED_DIVISOR >= need, "fixture sits between the two rules");
+        for packing in [Packing::Msb, Packing::Word16] {
+            let e = read_image(&data, &info, ByteOrder::Little, packing);
+            assert!(matches!(&e, Err(RawError::Corrupt(m)) if m.contains("an uncompressed chunk")), "{packing:?}: {:?}", e.map(|_| ()));
+        }
+        // the message gives the bytes the rule compared (what the samples need, what is there), not the sample count alone
+        let e = read_image(&data, &info, ByteOrder::Little, Packing::Msb).unwrap_err().to_string();
+        assert!(e.contains("needs 268697600 bytes") && e.contains("only 8388608 are in the file"), "{e}");
+    }
+
+    /// The quarter test counts the bytes the decoder reads: 12-bit samples stored in 16-bit words take two bytes each,
+    /// not one and a half (V05). 16000 × 10000 of them are 305 MiB, but only 229 MiB by the packed-bit count, which is
+    /// under the 256 MiB where the quarter rule starts; 10 MB present is over a sixty-fourth and under a quarter.
+    #[test]
+    fn the_quarter_rule_counts_sixteen_bit_words_for_twelve_bit_samples() {
+        let (data, info) = one_strip(16000, 10000, 12, 10_000_000);
+        let e = read_image(&data, &info, ByteOrder::Little, Packing::Word16);
+        assert!(matches!(&e, Err(RawError::Corrupt(m)) if m.contains("an uncompressed chunk")), "{:?}", e.map(|_| ()));
     }
 
     /// A 16 × 16 image whose lossless-JPEG tile claims to be 16384 × 16384 (coded only as tall as the image, so the
@@ -816,9 +1082,87 @@ mod lossy_tests {
         assert!(px(3, 12).iter().all(|&s| s == 0), "rows below the JPEG stay zero: {:?}", px(3, 12));
     }
 
+    /// A whole-image strip unpacks on every core (its rows are independent), and gives what a row-by-row read would:
+    /// each row at its own offset, predictor sums per row, the rows a cut-off file lacks left zero.
+    #[test]
+    fn a_single_uncompressed_strip_unpacks_row_by_row_in_parallel() {
+        let (w, h) = (40usize, 300usize);
+        let sample = |x: usize, y: usize| ((y * 131 + x * 17 + x * y * 7) & 0xfff) as u16;
+        let rows: Vec<Vec<u16>> = (0..h).map(|y| (0..w).map(|x| sample(x, y)).collect()).collect();
+        let pack_row = |vals: &[u16]| -> Vec<u8> {
+            vals.chunks(2).flat_map(|p| [(p[0] >> 4) as u8, (((p[0] & 0xf) << 4) | (p[1] >> 8)) as u8, p[1] as u8]).collect()
+        };
+        let info = |predictor: u16, bytes: usize| ImageInfo {
+            width: w as u32,
+            height: h as u32,
+            bits_per_sample: vec![12],
+            samples_per_pixel: 1,
+            compression: 1,
+            photometric: 32803,
+            planar: 1,
+            predictor,
+            sample_format: 1,
+            new_subfile_type: 0,
+            layout: Layout::Strips { rows_per_strip: h as u32 },
+            offsets: vec![0],
+            byte_counts: vec![bytes as u64],
+        };
+        let flat: Vec<u16> = rows.concat();
+        let plain: Vec<u8> = rows.iter().flat_map(|r| pack_row(r)).collect();
+        let read = |data: &[u8], predictor| read_image(data, &info(predictor, data.len()), ByteOrder::Little, Packing::Msb).unwrap();
+        assert_eq!(read(&plain, 1), RawData::U16(flat.clone()));
+        // horizontal differencing: each row stores its steps modulo 4096, starting again at every row
+        let diffed: Vec<u8> = rows
+            .iter()
+            .flat_map(|r| {
+                pack_row(&r.iter().enumerate().map(|(i, &v)| if i == 0 { v } else { v.wrapping_sub(r[i - 1]) & 0xfff }).collect::<Vec<_>>())
+            })
+            .collect();
+        // (the predictor belongs to compressed data: a deflated strip, which is one chunk through the same row unpacker)
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&diffed, 6);
+        let deflated = ImageInfo { compression: comp::ADOBE_DEFLATE, byte_counts: vec![zlib.len() as u64], ..info(2, 0) };
+        assert_eq!(read_image(&zlib, &deflated, ByteOrder::Little, Packing::Msb).unwrap(), RawData::U16(flat.clone()));
+        // a file cut inside row 150: the rows before it are whole, the rest are zero
+        let row_bytes = plain.len() / h;
+        let cut = &plain[..row_bytes * 150 + row_bytes / 2];
+        let RawData::U16(got) = read_image(cut, &info(1, plain.len()), ByteOrder::Little, Packing::Msb).unwrap() else { panic!() };
+        assert_eq!(&got[..w * 150], &flat[..w * 150]);
+        assert!(got[w * 151..].iter().all(|&v| v == 0));
+    }
+
     /// A deflated tile is refused when its packed bytes are too few for deflate to have produced
     /// the nominal chunk, or when the stream stops short of the rows inside the image; a fully
     /// covered flat tile still decodes.
+    #[test]
+    fn predictor_two_wraps_at_the_packed_bit_depth() {
+        // craft-libs #1300: a 12-bit Msb-packed deflated strip with horizontal differencing; a falling row stores
+        // its negative steps modulo 4096
+        let row = [4000u16, 10, 3000, 5, 4095, 0, 1, 2];
+        let diffs: Vec<u16> = row.iter().enumerate().map(|(i, &v)| if i == 0 { v } else { v.wrapping_sub(row[i - 1]) & 0xfff }).collect();
+        let mut packed = Vec::new();
+        for pair in diffs.chunks(2) {
+            let (a, b) = (pair[0], pair[1]);
+            packed.extend([(a >> 4) as u8, (((a & 0xf) << 4) | (b >> 8)) as u8, b as u8]);
+        }
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&packed, 6);
+        let info = ImageInfo {
+            width: 8,
+            height: 1,
+            bits_per_sample: vec![12],
+            samples_per_pixel: 1,
+            compression: comp::ADOBE_DEFLATE,
+            photometric: 32803,
+            planar: 1,
+            predictor: 2,
+            sample_format: 1,
+            new_subfile_type: 0,
+            layout: Layout::Strips { rows_per_strip: 1 },
+            offsets: vec![0],
+            byte_counts: vec![zlib.len() as u64],
+        };
+        assert_eq!(read_image(&zlib, &info, ByteOrder::Little, Packing::Msb).unwrap(), RawData::U16(row.to_vec()));
+    }
+
     #[test]
     fn a_short_or_undercovering_deflated_tile_is_refused() {
         let info = |byte_counts: u64| ImageInfo {
@@ -857,6 +1201,20 @@ mod budget_tests {
     use super::*;
     use lcc_tiff::image::Layout;
     use lcc_tiff::tags::photometric;
+
+    /// craft-libs #2232: 1,024 tiles of 2×2 all pointing at one lossless JPEG of 128×128×4 samples. With a
+    /// 65,536-sample floor on the decode limit each tile decoded and kept a frame of 65,536 samples that the decode
+    /// grouping counted as 8 bytes; a tile may now decode at most twice its own samples.
+    #[test]
+    fn tiny_tiles_with_a_large_frame_are_refused() {
+        let tile = ljpeg::encode(&vec![300u16; 128 * 128 * 4], 128, 128, 4, 12, 1, 0);
+        let info = ImageInfo { bits_per_sample: vec![12], byte_counts: vec![tile.len() as u64; 1024], ..aliased(64, 64, 2, 0) };
+        assert!(read_image(&tile, &info, ByteOrder::Little, Packing::Msb).is_err());
+        // a frame of the tile's own size still decodes
+        let fits = ljpeg::encode(&[300u16; 4], 2, 2, 1, 12, 1, 0);
+        let info = ImageInfo { bits_per_sample: vec![12], byte_counts: vec![fits.len() as u64; 4], ..aliased(4, 4, 2, 0) };
+        assert_eq!(read_image(&fits, &info, ByteOrder::Little, Packing::Msb).unwrap(), RawData::U16(vec![300; 4 * 4]));
+    }
 
     /// `w`×`h` CFA image in `tile`×`tile` lossless-JPEG tiles that all point at the same `payload` bytes at offset 0.
     fn aliased(w: u32, h: u32, tile: u32, payload: u64) -> ImageInfo {
@@ -933,5 +1291,222 @@ mod budget_tests {
         // a tile larger than the budget is still a group of its own
         let big = aliased(8192, 8192, 8192, 64);
         assert_eq!(decode_groups(&big.chunks(64), 1, 1 << 20), vec![0..1]);
+    }
+}
+
+/// The per-byte plausibility numbers, pinned as literals (not through the constants, which a mutation would move with
+/// them): what `check_image` allows a strip of `len` bytes to claim, and that real data fits under it.
+#[cfg(test)]
+mod per_byte_bound_tests {
+    use super::*;
+    use lcc_tiff::image::Layout;
+
+    /// A one-row `total`-sample image of `bits`-bit samples in `compression`, holding `len` bytes of data (the checks
+    /// count bytes: what is in them does not matter to them).
+    fn strip(total: u32, bits: u16, compression: u16, len: usize) -> (Vec<u8>, ImageInfo) {
+        let info = ImageInfo {
+            width: total,
+            height: 1,
+            bits_per_sample: vec![bits],
+            samples_per_pixel: 1,
+            compression,
+            photometric: 32803,
+            planar: 1,
+            predictor: 1,
+            sample_format: 1,
+            new_subfile_type: 0,
+            layout: Layout::Strips { rows_per_strip: 1 },
+            offsets: vec![0],
+            byte_counts: vec![len as u64],
+        };
+        (vec![0u8; len], info)
+    }
+
+    fn refused(total: u32, bits: u16, compression: u16, len: usize, what: &str) -> bool {
+        let (data, info) = strip(total, bits, compression, len);
+        matches!(check_image(&data, &info), Err(RawError::Corrupt(m)) if m.contains(what))
+    }
+
+    fn accepted(total: u32, bits: u16, compression: u16, len: usize) -> bool {
+        let (data, info) = strip(total, bits, compression, len);
+        check_image(&data, &info).is_ok_and(|n| n == total as usize)
+    }
+
+    /// 2048 samples a byte of 8-bit data, whatever the coding (here Deflate): 1000 bytes hold 2,048,000, not one more.
+    #[test]
+    fn eight_bit_samples_may_be_2048_a_byte() {
+        for compression in [comp::ADOBE_DEFLATE, comp::DEFLATE, comp::NONE] {
+            assert!(accepted(2_048_000, 8, compression, 1000), "{compression}: at the bound");
+            assert!(accepted(2_047_999, 8, compression, 1000), "{compression}: under it");
+            assert!(refused(2_048_001, 8, compression, 1000, "bytes of image data cannot hold"), "{compression}: one over");
+            assert!(refused(2_048_001 + 2048, 8, compression, 1000, "bytes of image data cannot hold"), "{compression}: a byte's worth over");
+        }
+        // 16-bit samples keep the constant (and a different byte count moves the bound in whole 2048s)
+        assert!(accepted(2_048_000, 16, comp::ADOBE_DEFLATE, 1000) && refused(2_048_001, 16, comp::ADOBE_DEFLATE, 1000, "cannot hold"));
+        assert!(accepted(2048 * 7, 8, comp::ADOBE_DEFLATE, 7) && refused(2048 * 7 + 1, 8, comp::ADOBE_DEFLATE, 7, "cannot hold"));
+    }
+
+    /// Samples of fewer bits are 8 / bits times as many to the byte: 1000 bytes hold 8 x 2048 1-bit samples, 4 x 2048 of
+    /// 2 bits, 2 x 2048 of 3 or 4, and a whole 2048 for 5 to 8 bits.
+    #[test]
+    fn samples_of_fewer_bits_come_more_to_the_byte() {
+        for (bits, per_byte) in [(1u16, 16_384u32), (2, 8192), (3, 4096), (4, 4096), (5, 2048), (7, 2048), (8, 2048), (12, 2048)] {
+            let at = per_byte * 1000;
+            assert!(accepted(at, bits, comp::ADOBE_DEFLATE, 1000), "{bits} bits: {per_byte} a byte");
+            assert!(refused(at + 1, bits, comp::ADOBE_DEFLATE, 1000, "bytes of image data cannot hold"), "{bits} bits: one over");
+        }
+    }
+
+    /// The bound refuses a hostile header, not a genuine strip: a blank 8-bit Deflate strip is about 1030 samples a byte
+    /// (over 1024, so a bound of 1024 refuses it) and a blank 1-bit one about 8200 (over 2048, which refused it before
+    /// the bound followed the bits).
+    #[test]
+    fn genuine_flat_deflate_strips_are_accepted() {
+        let flat = |bits: u16, packed_bytes: usize, width: u32| {
+            let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; packed_bytes], 6);
+            let samples = packed_bytes as u64 * 8 / u64::from(bits);
+            let (_, mut info) = strip(width, bits, comp::ADOBE_DEFLATE, zlib.len());
+            info.height = (samples / u64::from(width)) as u32;
+            info.layout = Layout::Strips { rows_per_strip: info.height };
+            (zlib, info, samples)
+        };
+        // 4 MiB of zeros: 4,194,304 samples of 8 bits in a few thousand bytes
+        let (zlib, info, samples) = flat(8, 4 << 20, 2048);
+        let per_byte = samples / zlib.len() as u64;
+        assert!((1025..2048).contains(&per_byte), "premise: {per_byte} samples a byte");
+        assert_eq!(check_image(&zlib, &info), Ok(samples as usize));
+        assert!(
+            matches!(read_image(&zlib, &info, ByteOrder::Little, Packing::Msb), Ok(RawData::U16(v)) if v.len() == samples as usize && v.iter().all(|&s| s == 0))
+        );
+        // 1 bit a sample: 8 times as many
+        let (zlib, info, samples) = flat(1, 4 << 20, 8192);
+        let per_byte = samples / zlib.len() as u64;
+        assert!((2049..16_384).contains(&per_byte), "premise: {per_byte} samples a byte");
+        assert_eq!(check_image(&zlib, &info), Ok(samples as usize));
+    }
+
+    /// The whole-file bound never refuses what the frame reader accepts: whatever `ljpeg::check_entropy_holds` lets a
+    /// frame of `e` entropy bytes claim, a file of those bytes plus the 33 a real frame's headers take at least (SOI,
+    /// SOF, a Huffman table over 32 bytes by itself, SOS) holds in `check_image`, even as 4:2:0 YCbCr, whose tag-counted
+    /// samples are twice the coded ones. Both sides are read from ljpeg's own constants and function, so changing
+    /// ljpeg's allowance (or this file's headroom) alone fails here; the old literals stay pinned by
+    /// `lossless_jpeg_may_be_32_samples_a_byte`.
+    #[test]
+    fn lossless_bound_never_refuses_what_ljpeg_accepts() {
+        const HEADERS: usize = 33;
+        // the premise: the largest claim ljpeg takes for `e` entropy bytes, found through the function itself
+        let widest = |e: usize| {
+            let entropy = vec![0u8; e];
+            let claim = (ljpeg::ENTROPY_SAMPLES_PER_BYTE * e as u64 + ljpeg::ENTROPY_FREE_SAMPLES) as usize;
+            assert!(ljpeg::check_entropy_holds(claim, &entropy).is_ok(), "{e}: ljpeg takes its own bound");
+            assert!(ljpeg::check_entropy_holds(claim + 1, &entropy).is_err(), "{e}: and not one more");
+            claim
+        };
+        for e in (0..=4096usize).chain([65_536, 1 << 20]) {
+            let (file, coded) = ((e + HEADERS) as u64, widest(e) as u64);
+            for (what, tag_samples) in [("coded samples", coded), ("4:2:0, twice as many tag-counted", coded * 2)] {
+                assert!(
+                    !crate::implausible_for_bytes(tag_samples, file, MAX_LOSSLESS_SAMPLES_PER_BYTE, 0),
+                    "{e} entropy bytes, {what}: {tag_samples} samples refused in a file of {file} bytes"
+                );
+            }
+        }
+        // through `check_image` itself, at a few sizes
+        for e in [0usize, 1, 31, 100, 5000] {
+            let total = widest(e) * 2;
+            assert!(accepted(total as u32, 14, 7, e + HEADERS), "{e} entropy bytes through check_image");
+        }
+    }
+
+    /// 32 samples a referenced byte of lossless JPEG (compression 7): 1000 bytes hold 32,000, not one more, and the
+    /// unique-byte bound (2048) is not what decides it.
+    #[test]
+    fn lossless_jpeg_may_be_32_samples_a_byte() {
+        assert!(accepted(32_000, 14, 7, 1000), "at the bound");
+        assert!(accepted(31_999, 14, 7, 1000), "under it");
+        assert!(refused(32_001, 14, 7, 1000, "bytes of lossless JPEG data cannot hold"), "one over");
+        assert!(accepted(32 * 3, 14, 7, 3) && refused(32 * 3 + 1, 14, 7, 3, "lossless JPEG"));
+        // a genuine flat tile (one bit a sample, headers on top: 7 a byte) is far inside it
+        let tile = ljpeg::encode(&vec![300u16; 256 * 256], 256, 256, 1, 14, 1, 0);
+        let (_, mut info) = strip(256 * 256, 14, 7, tile.len());
+        (info.width, info.height, info.layout) = (256, 256, Layout::Tiles { tile_width: 256, tile_height: 256 });
+        assert_eq!(check_image(&tile, &info), Ok(256 * 256));
+        assert!((6..=8).contains(&((256 * 256) / tile.len())), "premise: a flat tile is {} a byte", (256 * 256) / tile.len());
+    }
+}
+
+/// The one lossless-or-DCT rule for a compression-7 chunk ([`jpeg_coding`], [`check_jpeg_frame`]).
+#[cfg(test)]
+mod jpeg_coding_tests {
+    use super::*;
+
+    /// SOI + one SOF segment (`marker`: 0xC0 = baseline DCT, 0xC3 = lossless) of a 8 x 8 image with one component
+    /// sampled `sampling` (0x11 = full resolution) at `precision` bits; no scan, no tables.
+    fn frame(marker: u8, precision: u8, sampling: u8) -> Vec<u8> {
+        vec![0xff, 0xd8, 0xff, marker, 0, 11, precision, 0, 8, 0, 8, 1, 1, sampling, 0]
+    }
+
+    #[test]
+    fn a_dct_frame_and_a_lossless_one_are_told_apart() {
+        assert_eq!(jpeg_coding(&frame(0xc0, 8, 0x11)), JpegCoding::Dct, "baseline DCT");
+        assert_eq!(jpeg_coding(&frame(0xc1, 12, 0x11)), JpegCoding::Dct, "extended sequential DCT");
+        assert_eq!(jpeg_coding(&frame(0xc3, 16, 0x11)), JpegCoding::Lossless, "lossless");
+        assert_eq!(jpeg_coding(&ljpeg::encode(&[300u16; 16], 4, 4, 1, 14, 1, 0)), JpegCoding::Lossless);
+        assert_eq!(jpeg_coding(b"not a jpeg"), JpegCoding::Lossless, "no frame at all is left to the lossless decoder to refuse");
+    }
+
+    /// The frame check is the DCT reader's for a DCT stream and the lossless reader's for the rest: a layout only one of
+    /// them rejects is rejected through this function whichever way it is reached.
+    #[test]
+    fn the_frame_check_asks_the_reader_of_that_coding() {
+        assert!(check_jpeg_frame(&frame(0xc0, 8, 0x11)).is_ok());
+        assert!(matches!(check_jpeg_frame(&frame(0xc0, 8, 0x22)), Err(RawError::Unsupported(_))), "subsampled DCT");
+        assert!(matches!(check_jpeg_frame(&frame(0xc0, 10, 0x11)), Err(RawError::Unsupported(_))), "10-bit DCT");
+        assert!(check_jpeg_frame(&ljpeg::encode(&[300u16; 16], 4, 4, 1, 14, 1, 0)).is_ok());
+        assert!(check_jpeg_frame(b"not a jpeg").is_err());
+    }
+}
+
+/// The compression list the header probe and the decoder share ([`compression_supported`]).
+#[cfg(test)]
+mod compression_list_tests {
+    use super::*;
+    use lcc_tiff::image::Layout;
+    use lcc_tiff::tags::photometric;
+
+    /// Every one of the 65,536 compression codes goes through `decode_chunk`: it answers "unsupported compression" for a
+    /// code exactly when the list says unsupported, so a listed code without a decoder, or a decoder arm without a list
+    /// entry, fails here. The list itself is pinned as literals.
+    #[test]
+    fn every_listed_compression_has_a_decoder_and_no_other_does() {
+        let data = vec![0u8; 64];
+        let mut listed = Vec::new();
+        for c in 0..=u16::MAX {
+            let info = ImageInfo {
+                width: 4,
+                height: 4,
+                bits_per_sample: vec![16],
+                samples_per_pixel: 1,
+                compression: c,
+                photometric: photometric::CFA,
+                planar: 1,
+                predictor: 1,
+                sample_format: 1,
+                new_subfile_type: 0,
+                layout: Layout::Strips { rows_per_strip: 4 },
+                offsets: vec![0],
+                byte_counts: vec![32],
+            };
+            let chunk = info.chunks(data.len() as u64)[0];
+            let refused = matches!(
+                decode_chunk(&data, &info, &chunk, ByteOrder::Little, Packing::Msb, 1, 16, false),
+                Err(e) if e.to_string() == unsupported_compression(c).to_string()
+            );
+            assert_eq!(refused, !compression_supported(c), "compression {c}");
+            if compression_supported(c) {
+                listed.push(c);
+            }
+        }
+        assert_eq!(listed, vec![1, 7, 8, 32946, 34892, 52546], "none, JPEG, Adobe Deflate, Deflate, lossy JPEG, JPEG XL");
     }
 }

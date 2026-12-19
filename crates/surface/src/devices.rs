@@ -1,26 +1,13 @@
-//! The controls of each supported device.
-//!
-//! A control is addressed by a stable string id (`key.1`, `dial`, …) in profiles, in the surface
-//! protocol and in the editor. Unknown ids are accepted everywhere (a MIDI or Tangent device adds
-//! its own); [`find_control`] only knows the built-in devices.
-
 use serde::{Deserialize, Serialize};
 
-/// What kind of physical control it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ControlKind {
-    /// An endless rotary encoder (dial, roller, knob).
     Encoder,
-    /// A plain button.
     Button,
-    /// A button with its own display (an LCD key): it shows an icon, a label and a value.
     Key,
 }
 
-/// Which page cursor resolves a control: keys follow the key page, dials (and the buttons around
-/// them) the dial page, so the two can be paged separately, as the MX Creative Keypad and Dialpad
-/// are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PageGroup {
@@ -37,14 +24,12 @@ impl PageGroup {
 pub struct ControlDef {
     pub id: &'static str,
     pub kind: ControlKind,
-    /// English label (the editor translates it).
     pub label: &'static str,
     pub group: PageGroup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceDef {
-    /// Stable id used in the protocol (`surface.subscribe {device}`).
     pub id: &'static str,
     pub name: &'static str,
     pub controls: &'static [ControlDef],
@@ -56,7 +41,6 @@ const fn key(id: &'static str, label: &'static str) -> ControlDef {
 const fn pad(id: &'static str, label: &'static str) -> ControlDef {
     ControlDef { id, kind: ControlKind::Button, label, group: PageGroup::Dials }
 }
-/// A slot of the Actions Ring (the on-screen ring of Logi Options+): pressed like a key.
 const fn ring(id: &'static str, label: &'static str) -> ControlDef {
     ControlDef { id, kind: ControlKind::Button, label, group: PageGroup::Keys }
 }
@@ -64,9 +48,6 @@ const fn enc(id: &'static str, label: &'static str) -> ControlDef {
     ControlDef { id, kind: ControlKind::Encoder, label, group: PageGroup::Dials }
 }
 
-/// Logitech MX Creative Console: the Keypad (3 × 3 LCD keys; Logi device type `Loupedeck70`) and
-/// the Dialpad (a dial, a roller and four buttons; `Loupedeck71`), and the on-screen Actions Ring
-/// (eight slots, `ring.1`–`ring.8`; `Loupedeck72`), set on All pages (the ring has no pages).
 pub static MX_CREATIVE_CONSOLE: DeviceDef = DeviceDef {
     id: "mx-creative-console",
     name: "Logitech MX Creative Console",
@@ -97,11 +78,8 @@ pub static MX_CREATIVE_CONSOLE: DeviceDef = DeviceDef {
     ],
 };
 
-/// Loupedeck+: knobs, the Control Dial and buttons, without displays (`Loupedeck15`). Its controls
-/// are Loupedeck's own numbers ([`crate::loupedeck`]).
 pub static LOUPEDECK_PLUS: DeviceDef = DeviceDef { id: "loupedeck-plus", name: "Loupedeck+", controls: crate::loupedeck::CONTROLS };
 
-/// Every built-in device.
 pub fn devices() -> &'static [&'static DeviceDef] {
     static ALL: [&DeviceDef; 2] = [&MX_CREATIVE_CONSOLE, &LOUPEDECK_PLUS];
     &ALL
@@ -111,25 +89,25 @@ pub fn find_device(id: &str) -> Option<&'static DeviceDef> {
     devices().iter().copied().find(|d| d.id == id)
 }
 
-/// A built-in control by id.
 pub fn find_control(id: &str) -> Option<&'static ControlDef> {
     devices().iter().flat_map(|d| d.controls.iter()).find(|c| c.id == id)
 }
 
-/// The page group of a control; unknown controls page with the keys unless they turn.
 pub fn group_of(id: &str) -> PageGroup {
     match find_control(id) {
         Some(c) => c.group,
+        // a MIDI controller's knobs and faders page with the dials, its notes with the keys
+        None if id.starts_with("midi.cc.") || id.starts_with("midi.pb.") => PageGroup::Dials,
         None if id.starts_with("dial") || id.starts_with("roller") || id.starts_with("enc") || id.starts_with("knob") => PageGroup::Dials,
         None => PageGroup::Keys,
     }
 }
 
-/// Does the control turn (an encoder)?
 pub fn is_encoder(id: &str) -> bool {
     match find_control(id) {
         Some(c) => c.kind == ControlKind::Encoder,
-        None => group_of(id) == PageGroup::Dials && !id.starts_with("pad"),
+        // a MIDI control's binding says what it does (a CC may be a button)
+        None => group_of(id) == PageGroup::Dials && !id.starts_with("pad") && !crate::midi::is_midi(id),
     }
 }
 
@@ -155,6 +133,9 @@ mod tests {
         assert_eq!(group_of("pad.2"), PageGroup::Dials);
         assert_eq!(group_of("knob.7"), PageGroup::Dials);
         assert_eq!(group_of("midi.note.36"), PageGroup::Keys);
+        assert_eq!(group_of("midi.cc.1.16"), PageGroup::Dials);
+        assert_eq!(group_of("midi.pb.1"), PageGroup::Dials);
+        assert!(!is_encoder("midi.cc.1.16"), "a CC's binding says whether it turns or presses");
         assert!(is_encoder("dial") && is_encoder("roller") && is_encoder("knob.3"));
         assert!(!is_encoder("key.1") && !is_encoder("pad.1"));
     }

@@ -1,0 +1,3 @@
+### Exports keep track of their own files
+- A scripted or MCP export that is cancelled part-way, or a script's export that stops at a photo that fails, still lists the files it wrote before stopping, marks those photos exported and hands them to plug-ins, and says it stopped (`stopped`). Before, the result was only an error and the files already written went unrecorded.
+- With **If file exists: Skip**, two photos of one export that get the same name (a RAW and JPEG pair, virtual copies, two presets of Export with Several Presets sharing a folder and naming) are no longer exported as one: the second gets a number, as with Overwrite. Only a file from before the export makes Skip skip a photo.

@@ -83,14 +83,6 @@ fn id_of(r: &Row, k: &str) -> Option<i64> {
     // (2^63 is the first value past i64::MAX; a cast would saturate onto a real id)
     (f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0).then_some(f as i64)
 }
-/// `rows` of `table` with the photo each belongs to ([`image_of`]). Rows that name no photo are left out, with one
-/// warning for the table.
-fn by_image(table: &str, rows: Vec<Row>, warnings: &mut Vec<String>) -> Vec<(i64, Row)> {
-    let total = rows.len();
-    let keyed: Vec<_> = rows.into_iter().filter_map(|r| Some((image_of(&r)?, r))).collect();
-    warn_unkeyed(table, total - keyed.len(), "skipped", warnings);
-    keyed
-}
 /// One warning for the `count` rows of `table` whose `image` names no photo; `outcome` says what became of them.
 fn warn_unkeyed(table: &str, count: usize, outcome: &str, warnings: &mut Vec<String>) {
     match count {
@@ -99,30 +91,235 @@ fn warn_unkeyed(table: &str, count: usize, outcome: &str, warnings: &mut Vec<Str
         n => warnings.push(format!("{table}: {n} records {outcome}; their image is not a photo id")),
     }
 }
-fn key(path: &str) -> String {
+pub(crate) fn key(path: &str) -> String {
     let p = path.replace('\\', "/");
     if cfg!(windows) { p.to_lowercase() } else { p }
 }
-fn source_path(p: &Photo) -> Option<&str> {
+pub(crate) fn source_path(p: &Photo) -> Option<&str> {
     match &p.source {
         Source::File { path } => Some(path),
         _ => None,
     }
 }
 
+/// Tables that hold what a user made in Lightroom and that the import doesn't read, with what they hold: one that
+/// has rows is named in the import's warnings ([`Reader::report_unread_tables`]). The names are as other catalog
+/// readers describe them, not checked against every Lightroom version (issue #1591, entry 6).
+const UNREAD_TABLES: [(&str, &str); 5] = [
+    ("AgLibraryFace", "face regions and people"),
+    ("AgLibraryKeywordSynonym", "keyword synonyms"),
+    ("AgLibraryPublishedCollection", "publish services (Import Lightroom Publish Services brings in Immich ones)"),
+    ("AgPhotoProperty", "plug-in metadata"),
+    ("AgPhotoComment", "comments from publish services"),
+];
+
+/// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 14 define them: one
+/// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
+const READ_COLUMNS: [(&str, &[&str]); 10] = [
+    (
+        "Adobe_images",
+        &["id_local", "rootFile", "masterImage", "copyName", "rating", "pick", "colorLabels", "captureTime", "orientation", "fileFormat"],
+    ),
+    ("AgLibraryFile", &["id_local", "folder", "idx_filename"]),
+    ("AgLibraryFolder", &["id_local", "rootFolder", "pathFromRoot"]),
+    ("AgLibraryRootFolder", &["id_local", "absolutePath"]),
+    ("Adobe_imageDevelopSettings", &["image", "text"]),
+    ("Adobe_AdditionalMetadata", &["image", "xmp"]),
+    ("AgLibraryIPTC", &["image", "caption"]),
+    ("AgLibraryKeyword", &["id_local", "name", "parent"]),
+    ("AgLibraryKeywordImage", &["image", "tag"]),
+    ("Adobe_libraryImageDevelopHistoryStep", &["image", "text"]),
+];
+
+/// The Lightroom versions whose catalogs the import has been checked against: Lightroom 3 to Lightroom Classic 14.
+/// A catalog's `Adobe_DBVersion` starts with its major version in two digits (`0600008` is Lightroom 6, `1300025`
+/// Lightroom Classic 13), as other catalog readers parse it.
+const CHECKED_MAJOR_VERSIONS: std::ops::RangeInclusive<u32> = 3..=14;
+
+/// The warning for a catalog whose `Adobe_DBVersion` is outside [`CHECKED_MAJOR_VERSIONS`] or can't be read; none
+/// for a checked one, or a catalog without the variable (a test's, or a tool's).
+fn version_note(version: Option<&str>) -> Option<String> {
+    let version = version?.trim();
+    let shown: String = version.chars().take(32).collect();
+    let major = version.get(..2).filter(|d| d.bytes().all(|b| b.is_ascii_digit())).and_then(|d| d.parse::<u32>().ok());
+    match major {
+        Some(n) if CHECKED_MAJOR_VERSIONS.contains(&n) => None,
+        Some(_) => Some(format!(
+            "this catalog's Lightroom version ({shown}) is one this import hasn't been checked against (Lightroom 3 to Lightroom Classic 14): check the imported photos"
+        )),
+        None => Some(format!("this catalog's Lightroom version ({shown}) can't be read: check the imported photos")),
+    }
+}
+
 pub(crate) struct Reader {
     db: Database,
+    /// Bytes of history-step or snapshot settings one table may decode ([`settings_budget`]).
+    settings_budget: usize,
+    /// The memory the whole read may keep ([`import_memory_budget`]), and how much of it is spent.
+    memory: MemoryBudget,
+    /// What table walks left out record by record (see [`crate::lightroom_sqlite::WalkStats`]), for the warnings.
+    notes: std::sync::Mutex<Vec<String>>,
 }
 /// The longest XMP packet kept for one image (what a compressed one may expand to). The bound is per
 /// image, never a running total, so the size of a catalog alone cannot drop a packet (upstream #3674).
 const MAX_XMP_PACKET: usize = 16 << 20;
-/// Keyword paths kept for the photos of one catalog, all together (a million photos at ~1 KB of paths each still fit).
-const MAX_KEYWORD_BYTES: usize = 1 << 30;
-/// Most bytes of history-step or snapshot settings decoded from one table. They are archived, and an archive holds at
-/// most [`crate::lightroom_archive::MAX_ARCHIVE_BYTES`] of JSON, so this keeps all a catalog can archive while a
-/// hostile one can't make the reader allocate without bound (each row alone may decode to 16 MiB).
-const MAX_DECODED_SETTINGS: usize = crate::lightroom_archive::MAX_ARCHIVE_BYTES as usize;
-/// Set (to `true`) on a history-step or snapshot row read past [`MAX_DECODED_SETTINGS`], whose settings were left
+/// The least memory a catalog read may keep, on any machine (a catalog of tens of thousands of photos fits).
+const MIN_IMPORT_MEMORY: u64 = 1 << 30;
+/// The memory a catalog read may keep when the platform says nothing about its memory.
+const IMPORT_MEMORY_UNKNOWN: u64 = 8 << 30;
+/// The setting (an environment variable, `<PREFIX>_LIGHTROOM_IMPORT_MEMORY`, in GiB) that sets the memory a
+/// catalog read may keep, past or below [`import_memory_budget`]'s choice.
+pub(crate) const IMPORT_MEMORY_ENV: &str = "LIGHTROOM_IMPORT_MEMORY";
+
+/// The memory a Lightroom catalog read may keep (issue #1361), in place of the fixed row count it had: three quarters
+/// of what is free now (`free_memory`), or half the machine (`total_memory`) when that isn't known, and never less
+/// than [`MIN_IMPORT_MEMORY`]. `override_gib` (from [`IMPORT_MEMORY_ENV`]) replaces it. What the read keeps grows
+/// with the catalog's rows and what they hold, not their number, so a count suited one machine and failed the rest.
+pub(crate) fn import_memory_budget(total_memory: Option<u64>, free_memory: Option<u64>, override_gib: Option<f64>) -> usize {
+    if let Some(gib) = override_gib.filter(|g| g.is_finite() && *g > 0.0) {
+        // saturating float to int: a huge figure is "all of it"
+        return ((gib * f64::from(1u32 << 30)) as u64).try_into().unwrap_or(usize::MAX);
+    }
+    let bytes = match (free_memory, total_memory) {
+        (Some(free), _) => free / 4 * 3,
+        (None, Some(total)) => total / 2,
+        (None, None) => IMPORT_MEMORY_UNKNOWN,
+    };
+    usize::try_from(bytes.max(MIN_IMPORT_MEMORY)).unwrap_or(usize::MAX)
+}
+
+/// [`import_memory_budget`] on this machine, with the [`IMPORT_MEMORY_ENV`] override.
+fn import_memory_budget_here() -> usize {
+    let total = crate::memory::total_ram().map(|m| m as u64);
+    let override_gib = lcc_brand::env(IMPORT_MEMORY_ENV).and_then(|v| v.trim().parse::<f64>().ok());
+    import_memory_budget(total, lcc_sysmem::available(), override_gib)
+}
+
+/// What a catalog read keeps in memory, charged as it is kept, against one budget for the whole read.
+pub(crate) struct MemoryBudget {
+    limit: usize,
+    used: std::sync::atomic::AtomicUsize,
+    /// Set once a charge passed the limit: the read can't finish, so no table is skipped for it.
+    exceeded: AtomicBool,
+}
+
+impl MemoryBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { limit, used: std::sync::atomic::AtomicUsize::new(0), exceeded: AtomicBool::new(false) }
+    }
+
+    /// Charge `bytes` that are kept; past the budget, an error that says what was kept, what may be, and how to
+    /// allow more.
+    fn charge(&self, bytes: usize) -> Result<(), String> {
+        let before = self.used.fetch_add(bytes, Ordering::Relaxed);
+        let now = before.saturating_add(bytes);
+        if now <= self.limit {
+            return Ok(());
+        }
+        self.exceeded.store(true, Ordering::Relaxed);
+        let gib = |b: usize| b as f64 / f64::from(1u32 << 30);
+        Err(format!(
+            "the catalog needs more memory than the import may use on this computer ({:.1} GiB read when the \
+             limit of {:.1} GiB was reached); close other apps and retry, or set {}=<GiB> to allow more",
+            gib(now),
+            gib(self.limit),
+            lcc_brand::env_var(IMPORT_MEMORY_ENV)
+        ))
+    }
+}
+
+/// About what `row` takes in memory: each column's name and value, and the map's share per entry.
+fn row_bytes(row: &Row) -> usize {
+    row.iter().fold(0usize, |sum, (k, v)| sum.saturating_add(72).saturating_add(k.len()).saturating_add(value_bytes(v)))
+}
+
+/// About what `v`'s own allocations take (the [`Value`] itself is counted by its holder).
+fn value_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().fold(a.len().saturating_mul(32), |sum, v| sum.saturating_add(value_bytes(v))),
+        Value::Object(o) => o.iter().fold(0usize, |sum, (k, v)| sum.saturating_add(72).saturating_add(k.len()).saturating_add(value_bytes(v))),
+        _ => 0,
+    }
+}
+/// The fewest bytes of history-step or snapshot settings one table may decode, on any machine: the fixed budget
+/// every catalog had before the budget was derived from the catalog and the machine (issue #1312).
+const MIN_DECODED_SETTINGS: usize = 32 << 20;
+/// How many times its share of the catalog file a table's settings may decode to. Lightroom's settings text
+/// compresses about 10:1, so a real catalog's settings always fit; a hostile file whose BLOBs claim more than this
+/// can't make the reader allocate past it.
+const SETTINGS_EXPANSION: u64 = 32;
+/// The memory one table's settings may take when the platform doesn't say how much it has.
+const SETTINGS_MEMORY_UNKNOWN: u64 = 1 << 30;
+
+/// Bytes of history-step or snapshot settings one table may decode (issue #1312): no more than the catalog's
+/// `source_bytes` can hold ([`SETTINGS_EXPANSION`] times them), no more than a quarter of the machine's memory
+/// (`total_memory`) or half of what is free now (`free_memory`), and never less than [`MIN_DECODED_SETTINGS`]. A
+/// bigger catalog or a bigger machine gets proportionally more, and a table past it still keeps every photo's
+/// newest settings first ([`admit_newest_first`]).
+pub(crate) fn settings_budget(source_bytes: u64, total_memory: Option<u64>, free_memory: Option<u64>) -> usize {
+    let from_file = source_bytes.saturating_mul(SETTINGS_EXPANSION);
+    let from_memory = match (total_memory.map(|m| m / 4), free_memory.map(|m| m / 2)) {
+        (Some(total), Some(free)) => total.min(free),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => SETTINGS_MEMORY_UNKNOWN,
+    };
+    usize::try_from(from_file.min(from_memory)).unwrap_or(usize::MAX).max(MIN_DECODED_SETTINGS)
+}
+
+/// [`settings_budget`] for a catalog of `source_bytes` on this machine.
+fn settings_budget_here(source_bytes: u64) -> usize {
+    let total = crate::memory::total_ram().map(|m| m as u64);
+    settings_budget(source_bytes, total, lcc_sysmem::available())
+}
+
+/// A compressed settings value [`Reader::grouped_within`] met, kept so the budget can be spent again, newest first,
+/// when the table holds more than it.
+struct Charged {
+    image: i64,
+    /// Where its row is in its image's rows.
+    slot: usize,
+    /// Its row's `dateCreated` (0 without one) and `id_local`: the newest of an image is the largest.
+    when: f64,
+    id: i64,
+    declared: usize,
+    decoded: bool,
+}
+
+/// Which of `charged` fit `budget` when it is spent on every image's newest value first, then every image's second
+/// newest, and so on: a table past its budget leaves each photo its latest steps rather than spending all of it on
+/// the photos that come first in the table (issue #1312). Ties go in table order.
+fn admit_newest_first(charged: &[Charged], budget: usize) -> Vec<bool> {
+    let mut by_image: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (i, c) in charged.iter().enumerate() {
+        by_image.entry(c.image).or_default().push(i);
+    }
+    let mut rank = vec![0usize; charged.len()];
+    for list in by_image.values_mut() {
+        list.sort_by(|&a, &b| match (charged.get(a), charged.get(b)) {
+            (Some(a), Some(b)) => b.when.total_cmp(&a.when).then(b.id.cmp(&a.id)),
+            _ => std::cmp::Ordering::Equal,
+        });
+        for (r, &i) in list.iter().enumerate() {
+            if let Some(slot) = rank.get_mut(i) {
+                *slot = r;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..charged.len()).collect();
+    order.sort_by_key(|&i| (rank.get(i).copied().unwrap_or(usize::MAX), i));
+    let mut admitted = vec![false; charged.len()];
+    let mut left = budget;
+    for i in order {
+        let (Some(c), Some(yes)) = (charged.get(i), admitted.get_mut(i)) else { continue };
+        if c.declared <= left {
+            left -= c.declared;
+            *yes = true;
+        }
+    }
+    admitted
+}
+/// Set (to `true`) on a history-step or snapshot row left past its table's settings budget ([`settings_budget`]), whose settings were left
 /// undecoded. Not a Lightroom column: it tells the archive's reader why the row has no `text`, and keeps the row out
 /// of the per-image "could not be read" count, since the table's one warning already covers it.
 const OVER_DECODE_BUDGET: &str = "_overDecodeBudget";
@@ -138,20 +335,93 @@ fn compressed_settings(name: &str) -> Option<(&'static str, &'static str, &'stat
 }
 
 impl Reader {
+    /// A reader of `db`, a catalog of `source_bytes` (its file and committed WAL together).
+    pub(crate) fn new(db: Database, source_bytes: u64) -> Self {
+        Self::with_memory(db, source_bytes, import_memory_budget_here())
+    }
+
+    /// [`Reader::new`] that may keep `memory` bytes in all.
+    pub(crate) fn with_memory(db: Database, source_bytes: u64, memory: usize) -> Self {
+        Self { db, settings_budget: settings_budget_here(source_bytes), memory: MemoryBudget::new(memory), notes: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    /// Charge `bytes` that the read keeps for `what` to its memory budget ([`import_memory_budget`]).
+    fn charge(&self, what: &str, bytes: usize) -> Result<(), String> {
+        self.memory.charge(bytes).map_err(|e| format!("{what}: {e}"))
+    }
+
+    /// Whether the read has needed more memory than its budget: it fails then, rather than skipping a table and
+    /// importing every photo without what that table holds.
+    fn out_of_memory(&self) -> bool {
+        self.memory.exceeded.load(Ordering::Relaxed)
+    }
+
+    /// The notes table walks have left so far, taken (each is reported once).
+    pub(crate) fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// Stream `name`'s rows to `f`, one at a time: the table is never collected whole, so a catalog's large develop,
     /// history and metadata tables cost only what `f` keeps, and its pages are read from the file one at a time. A
     /// missing table yields no rows unless `required`. `Blob` columns never become JSON; they reach `f` separately,
-    /// as (column, bytes), and are dropped after it. `kept` says that `f` keeps every row, which bounds the walk to a
-    /// million rows and the reader's table payload budget.
+    /// as (column, bytes), and are dropped after it. `kept` says that `f` keeps every row: each is charged to the
+    /// read's memory budget ([`import_memory_budget`]), which stops the walk once the catalog needs more than it.
     pub(crate) fn each_row(
         &self,
         name: &str,
         required: bool,
         kept: bool,
         cancel: &AtomicBool,
+        f: impl FnMut(Row, Vec<(&str, Vec<u8>)>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.each_row_with(name, required, kept, None, cancel, f)
+    }
+
+    /// [`Self::each_row`] that, given `large`, also reads records past the reader's size limit, their large values
+    /// through `large`'s filter for the column (named) they are in (issue #1311).
+    pub(crate) fn each_row_with(
+        &self,
+        name: &str,
+        required: bool,
+        kept: bool,
+        large: Option<&dyn Fn(&str, bool) -> Option<Box<dyn crate::lightroom_sqlite::ValueFilter>>>,
+        cancel: &AtomicBool,
+        mut f: impl FnMut(Row, Vec<(&str, Vec<u8>)>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // one step per table (issue #1363): a read that hangs or is killed names the table and how many rows it had
+        // read; table names are the catalog's schema, never a user's text
+        let mut span = lcc_diag::span(lcc_diag::Subsystem::Reader, "read_table", lcc_diag::Class::Top, &[("table", lcc_diag::Val::text(name))]);
+        let mut rows = 0u64;
+        let read = self.walk_rows(name, required, kept, large, cancel, |row, blobs| {
+            rows = rows.saturating_add(1);
+            span.note("rows", lcc_diag::Val::U64(rows));
+            f(row, blobs)
+        });
+        span.set("rows", lcc_diag::Val::U64(rows));
+        span.finish(match &read {
+            Ok(()) => lcc_diag::Outcome::Ok,
+            Err(_) if cancel.load(Ordering::Relaxed) => lcc_diag::Outcome::Cancelled,
+            Err(_) => lcc_diag::Outcome::Failed,
+        });
+        read
+    }
+
+    /// [`Self::each_row_with`]'s walk, without its diagnostics step.
+    fn walk_rows(
+        &self,
+        name: &str,
+        required: bool,
+        kept: bool,
+        large: Option<&dyn Fn(&str, bool) -> Option<Box<dyn crate::lightroom_sqlite::ValueFilter>>>,
+        cancel: &AtomicBool,
         mut f: impl FnMut(Row, Vec<(&str, Vec<u8>)>) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(t) = self.db.live_table(name, cancel)? else {
+            // a table the schema defines in a way this reader can't use is not an absent one: say so, rather than
+            // import every photo without what it holds (issue #1590)
+            if self.db.is_unreadable_table(name) {
+                return Err(format!("Lightroom table {name} is defined in a way this reader can't read (for example WITHOUT ROWID)"));
+            }
             return if required { Err(format!("unsupported Lightroom catalog: missing {name}")) } else { Ok(()) };
         };
         let columns = t.column_names.as_ref().ok_or_else(|| format!("cannot read {name} columns"))?;
@@ -172,14 +442,28 @@ impl Reader {
                 };
                 row.insert(column.clone(), value);
             }
+            if kept {
+                self.memory.charge(row_bytes(&row))?;
+            }
             f(row, blobs)
         };
-        let walked = if kept {
-            self.db.for_each_kept_row_with_cancel(t.rootpage, columns.len(), cancel, &mut sink)
+        let by_index = large.map(|large| move |i: usize, text: bool| columns.get(i).and_then(|c| large(c, text)));
+        // no row cap: what a kept row holds is charged against the read's memory budget above (#1361)
+        let walked = if let Some(by_index) = &by_index {
+            self.db.for_each_row_with_large(t.rootpage, columns.len(), cancel, by_index, &mut sink)
         } else {
             self.db.for_each_row_with_cancel(t.rootpage, columns.len(), cancel, &mut sink)
         };
-        walked.map_err(|e| format!("{name}: {e}"))
+        let stats = walked.map_err(|e| format!("{name}: {e}"))?;
+        let mut notes = stats.notes(name);
+        if required && stats.skipped > 0 {
+            // a required table's lost record is a photo, folder or file that can't come in: say so plainly
+            notes.push(format!("Lightroom table {name} is required: the photos its unreadable records describe may be missing from the import"));
+        }
+        if !notes.is_empty() {
+            self.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(notes);
+        }
+        Ok(())
     }
 
     pub(crate) fn table(&self, name: &str, required: bool, cancel: &AtomicBool) -> Result<Vec<Row>, String> {
@@ -196,10 +480,93 @@ impl Reader {
     /// read of a catalog that is being written must not import); anything else skips the table with a warning.
     fn skip_optional(&self, name: &str, error: String, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<(), String> {
         ensure_read_active(cancel)?;
-        if self.db.has_observed_source_failure() {
+        if self.db.has_observed_source_failure() || self.out_of_memory() {
             return Err(error);
         }
         warnings.push(format!("skipping optional Lightroom table {name}: {error}"));
+        Ok(())
+    }
+
+    /// Each image's creator, from the IPTC values Lightroom harvests into `AgHarvestedIptcMetadata.creatorDataRef`,
+    /// which points into `AgInternedIptcCreator.value` (issue #1591, entry 6). These names are as other catalog
+    /// readers describe them, not checked against every Lightroom version: a catalog without both tables, or
+    /// without those columns, gives no creators (the cached packet's stays).
+    fn creators(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<Vec<(i64, String)>, String> {
+        let names: HashMap<i64, String> = self
+            .optional_table("AgInternedIptcCreator", warnings, cancel)?
+            .into_iter()
+            .filter(|r| !text(r, "value").trim().is_empty())
+            .map(|r| (number(&r, "id_local"), text(&r, "value").trim().to_string()))
+            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for r in self.optional_table("AgHarvestedIptcMetadata", warnings, cancel)? {
+            let (Some(image), Some(name)) = (image_of(&r), names.get(&number(&r, "creatorDataRef"))) else { continue };
+            out.try_reserve(1).map_err(|_| "AgHarvestedIptcMetadata: unable to reserve creators".to_string())?;
+            out.push((image, name.clone()));
+        }
+        Ok(out)
+    }
+
+    /// A warning for each table of [`UNREAD_TABLES`] that holds rows: what it keeps doesn't come across, and the
+    /// import report says so instead of leaving it out unseen (issue #1591, entry 6). Only the first row is read.
+    fn report_unread_tables(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<(), String> {
+        for (table, what) in UNREAD_TABLES {
+            ensure_read_active(cancel)?;
+            if self.db.live_table(table, cancel)?.is_none() {
+                continue;
+            }
+            // the walk stops at its first row; a table that can't be read is left unnamed, as it isn't imported anyway
+            let mut found = false;
+            let _stopped = self.each_row(table, false, false, cancel, |_, _| {
+                found = true;
+                Err("stop at the first row".to_string())
+            });
+            ensure_read_active(cancel)?;
+            if found {
+                warnings.push(format!("the catalog has {what} (Lightroom table {table}), which this import doesn't bring in"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A warning when the catalog's `Adobe_DBVersion` is outside the versions the import has been checked against,
+    /// or can't be read, and one per table the import reads that lacks a column it reads (issue #1590, entry 4): a
+    /// column renamed or dropped in another Lightroom version would otherwise read as blank or 0 unannounced.
+    fn report_schema(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<(), String> {
+        let mut version = None;
+        if self.db.live_table("Adobe_variablesTable", cancel)?.is_some() {
+            let read = self.each_row("Adobe_variablesTable", false, false, cancel, |r, _| {
+                if text(&r, "name") == "Adobe_DBVersion" {
+                    version = Some(r.get("value").map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default());
+                }
+                Ok(())
+            });
+            if let Err(e) = read {
+                ensure_read_active(cancel)?;
+                warnings.push(format!("the catalog's Lightroom version could not be read: {e}"));
+            }
+        }
+        if let Some(note) = version_note(version.as_deref()) {
+            warnings.push(note);
+        }
+        // only a catalog Lightroom wrote (one that carries its version) is held to Lightroom's columns
+        if version.is_none() {
+            return Ok(());
+        }
+        for (table, columns) in READ_COLUMNS {
+            let Some(t) = self.db.live_table(table, cancel)? else { continue };
+            let Some(have) = t.column_names.as_ref() else { continue };
+            let missing: Vec<&str> = columns.iter().copied().filter(|c| !have.iter().any(|h| h.eq_ignore_ascii_case(c))).collect();
+            if !missing.is_empty() {
+                warnings.push(format!(
+                    "Lightroom table {table} has no {} column: what it holds imports as blank (perhaps a Lightroom release this import wasn't checked against)",
+                    missing.join(", ")
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -215,17 +582,20 @@ impl Reader {
 
     /// An optional per-image table (history steps, snapshots), streamed into rows grouped by their `image` column.
     fn grouped(&self, name: &str, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<HashMap<i64, Vec<Row>>, String> {
-        self.grouped_within(name, MAX_DECODED_SETTINGS, warnings, cancel)
+        self.grouped_within(name, self.settings_budget, warnings, cancel)
     }
 
     /// [`Self::grouped`], with the table's compressed settings column ([`compressed_settings`]) decoded within
     /// `budget` bytes for the whole table: each value is charged its declared length before it is inflated, even one
-    /// that then fails to decode. A value that can't be decoded is left out of its row with a warning naming the
-    /// image, and those past the budget with one warning for all. Other BLOB columns are always left out.
+    /// that then fails to decode. When the table holds more than `budget`, it is spent again newest first
+    /// ([`admit_newest_first`]) and the table read a second time for the values that now fit, so every photo keeps
+    /// its latest settings; the rest get [`OVER_DECODE_BUDGET`], with one warning for all. A value that can't be
+    /// decoded is left out of its row with a warning naming the image. Other BLOB columns are always left out.
     fn grouped_within(&self, name: &str, budget: usize, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<HashMap<i64, Vec<Row>>, String> {
         let compressed = compressed_settings(name);
         let mut out: HashMap<i64, Vec<Row>> = HashMap::new();
         let mut decoding = Vec::new();
+        let mut charged: Vec<Charged> = Vec::new();
         let mut left = budget;
         let mut over_budget = 0usize;
         let mut unkeyed = 0usize;
@@ -235,15 +605,22 @@ impl Reader {
                 unkeyed += 1;
                 return Ok(());
             };
+            let rows = out.entry(image).or_default();
             if let Some((settings, what, _)) = compressed {
                 for (column, bytes) in blobs.into_iter().filter(|(column, _)| *column == settings) {
                     // charged at its declared length before it is inflated (which never goes past that length), so
-                    // a row that then fails to decode counts too; past the budget, the rest aren't inflated at all
+                    // a row that then fails to decode counts too; past the budget, the rest aren't inflated now
                     let declared = compressed_len(&bytes);
-                    if declared.is_some_and(|n| over_budget > 0 || n > left) {
-                        over_budget += 1;
-                        r.insert(OVER_DECODE_BUDGET.to_string(), Value::Bool(true));
-                        continue;
+                    if let Some(declared) = declared {
+                        charged.try_reserve(1).map_err(|_| format!("{name}: unable to reserve bounded rows"))?;
+                        let when = r.get("dateCreated").and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.0);
+                        let decoded = over_budget == 0 && declared <= left;
+                        charged.push(Charged { image, slot: rows.len(), when, id: number(&r, "id_local"), declared, decoded });
+                        if !decoded {
+                            over_budget += 1;
+                            r.insert(OVER_DECODE_BUDGET.to_string(), Value::Bool(true));
+                            continue;
+                        }
                     }
                     left -= declared.unwrap_or(0);
                     match decode_compressed(&bytes, "settings") {
@@ -254,7 +631,8 @@ impl Reader {
                     }
                 }
             }
-            out.entry(image).or_default().push(r);
+            self.memory.charge(row_bytes(&r))?;
+            rows.push(r);
             Ok(())
         });
         if let Err(error) = read {
@@ -262,13 +640,85 @@ impl Reader {
             out.clear();
             return Ok(out);
         }
+        if over_budget > 0
+            && let Some((settings, what, _)) = compressed
+        {
+            over_budget = self.respend_newest_first(name, settings, what, budget, &charged, &mut out, &mut decoding, cancel).or_else(|error| {
+                self.skip_optional(name, error, warnings, cancel)?;
+                out.clear();
+                Ok::<_, String>(0)
+            })?;
+        }
         warn_unkeyed(name, unkeyed, "skipped", warnings);
         warnings.extend(decoding);
         if let (Some((_, one, many)), 1..) = (compressed, over_budget) {
             let what = if over_budget == 1 { one } else { many };
-            warnings.push(format!("{over_budget} {what} read without their settings: more than {} MiB of settings in {name}", budget >> 20));
+            warnings.push(format!(
+                "{over_budget} {what} read without their settings: more than {} MiB of settings in {name}, so each photo kept its newest ones",
+                budget >> 20
+            ));
         }
         Ok(out)
+    }
+
+    /// The second pass of [`Self::grouped_within`] for a table past its budget: settings decoded the first time that
+    /// [`admit_newest_first`] leaves out are dropped, and the table is walked again (in the same order) to decode the
+    /// ones it now lets in. Returns how many are still left out.
+    #[allow(clippy::too_many_arguments)]
+    fn respend_newest_first(
+        &self,
+        name: &str,
+        settings: &str,
+        what: &str,
+        budget: usize,
+        charged: &[Charged],
+        out: &mut HashMap<i64, Vec<Row>>,
+        decoding: &mut Vec<String>,
+        cancel: &AtomicBool,
+    ) -> Result<usize, String> {
+        let admitted = admit_newest_first(charged, budget);
+        let mut wanted = 0usize;
+        for (c, &yes) in charged.iter().zip(&admitted) {
+            let Some(row) = out.get_mut(&c.image).and_then(|rows| rows.get_mut(c.slot)) else { continue };
+            match (c.decoded, yes) {
+                // frees its memory before the second pass decodes what replaces it (one that failed to decode has
+                // nothing to free, and its warning already says what happened to it)
+                (true, false) if row.contains_key(settings) => {
+                    row.remove(settings);
+                    row.insert(OVER_DECODE_BUDGET.to_string(), Value::Bool(true));
+                }
+                (false, true) => wanted += 1,
+                _ => {}
+            }
+        }
+        if wanted > 0 {
+            let mut seen = 0usize;
+            self.each_row(name, false, false, cancel, |r, blobs| {
+                let Some(image) = image_of(&r) else { return Ok(()) };
+                for (_, bytes) in blobs.into_iter().filter(|(column, _)| *column == settings) {
+                    if compressed_len(&bytes).is_none() {
+                        continue;
+                    }
+                    let index = seen;
+                    seen += 1;
+                    let (Some(c), Some(true)) = (charged.get(index), admitted.get(index).copied()) else { continue };
+                    // the file is checked for changes after the read; a walk that disagrees decodes nothing more
+                    if c.decoded || c.image != image || c.id != number(&r, "id_local") {
+                        continue;
+                    }
+                    let Some(row) = out.get_mut(&image).and_then(|rows| rows.get_mut(c.slot)) else { continue };
+                    row.remove(OVER_DECODE_BUDGET);
+                    match decode_compressed(&bytes, "settings") {
+                        Ok(text) => {
+                            row.insert(settings.to_string(), Value::String(text));
+                        }
+                        Err(why) => decoding.push(format!("image {image}: {what} {}: {why}", c.id)),
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out.values().flatten().filter(|r| r.contains_key(OVER_DECODE_BUDGET)).count())
     }
 
     /// Fill `out` with the as-shot white of each image in `wanted`, from the last of its history steps that has one.
@@ -302,6 +752,7 @@ impl Reader {
             };
             let settings = text(&r, "text");
             if !settings.is_empty() {
+                self.memory.charge(settings.len().saturating_add(64))?;
                 out.insert(image, settings.to_string());
             }
             Ok(())
@@ -317,19 +768,26 @@ impl Reader {
         Ok(out)
     }
 
-    /// `Adobe_AdditionalMetadata`, streamed into image id -> row with its (decompressed) `xmp` packet.
-    fn xmp_table(&self, cancel: &AtomicBool) -> Result<(HashMap<i64, Row>, Vec<String>), String> {
+    /// `Adobe_AdditionalMetadata`, streamed into image id -> its (decompressed) `xmp` packet. Only the packet is kept:
+    /// it is all the import reads of the table, and at about 10 KB a photo it is most of what a large catalog's read
+    /// keeps (issue #1361).
+    fn xmp_table(&self, cancel: &AtomicBool) -> Result<(HashMap<i64, Value>, Vec<String>), String> {
         self.xmp_table_within(cancel, MAX_XMP_PACKET)
     }
 
     /// [`Self::xmp_table`] with each packet held to `max_packet` decoded bytes: a packet past it is left off
     /// its row and named in the warnings; the bound is per image, so the size of the catalog alone never
     /// drops a packet (upstream #3674).
-    fn xmp_table_within(&self, cancel: &AtomicBool, max_packet: usize) -> Result<(HashMap<i64, Row>, Vec<String>), String> {
+    fn xmp_table_within(&self, cancel: &AtomicBool, max_packet: usize) -> Result<(HashMap<i64, Value>, Vec<String>), String> {
         let mut warnings = Vec::new();
         let mut out = HashMap::new();
         let mut unkeyed = 0usize;
-        let read = self.each_row("Adobe_AdditionalMetadata", false, false, cancel, |mut r, blobs| {
+        // a record past the reader's limit (a packet carrying a camera profile's table data) is read in pieces, its
+        // `xmp` without those tables (issue #1311)
+        let large = |column: &str, text: bool| -> Option<Box<dyn crate::lightroom_sqlite::ValueFilter>> {
+            (column == "xmp").then(|| Box::new(XmpPacketFilter::new(!text, max_packet)) as Box<dyn crate::lightroom_sqlite::ValueFilter>)
+        };
+        let read = self.each_row_with("Adobe_AdditionalMetadata", false, false, Some(&large), cancel, |mut r, blobs| {
             let Some(image) = image_of(&r) else {
                 unkeyed += 1;
                 return Ok(());
@@ -342,7 +800,9 @@ impl Reader {
                 // the declared size (the decode checks it) against what is left, before inflating
                 let declared = bytes.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, |s| u32::from_be_bytes(s) as usize);
                 let over = |n: usize| n > max_packet;
-                let decoded = if over(declared) { Ok(None) } else { decode_compressed(&bytes, "XMP").map(Some) };
+                // a packet declared past the bound is read without its camera-profile tables, which are most of it
+                let decoded =
+                    if over(declared) { strip_packet(&bytes, true, max_packet).map(Some) } else { decode_compressed(&bytes, "XMP").map(Some) };
                 match decoded {
                     Ok(Some(packet)) if !over(packet.len()) => {
                         r.insert(column.to_string(), Value::String(packet));
@@ -351,21 +811,38 @@ impl Reader {
                     Err(error) => warnings.push(format!("image {image}: {error}")),
                 }
             }
-            // a text packet is held to the same bound as a decoded one
+            // a text packet is held to the same bound as a decoded one (its tables taken out first)
             if let Some(len) = r.get("xmp").and_then(Value::as_str).map(str::len)
                 && !blobs_had_xmp
                 && len > max_packet
             {
-                r.remove("xmp");
-                warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20));
+                let text = r.remove("xmp");
+                match text.as_ref().and_then(Value::as_str).map(|t| strip_packet(t.as_bytes(), false, max_packet)) {
+                    Some(Ok(packet)) => {
+                        r.insert("xmp".into(), Value::String(packet));
+                    }
+                    _ => warnings.push(format!("image {image}: the XMP packet exceeds {} MiB; it is left out", max_packet >> 20)),
+                }
             }
-            out.insert(image, r);
+            if let Some(packet) = r.remove("xmp").filter(|v| !v.is_null()) {
+                self.memory.charge(value_bytes(&packet).saturating_add(64))?;
+                out.insert(image, packet);
+            }
             Ok(())
         });
         warn_unkeyed("Adobe_AdditionalMetadata", unkeyed, "skipped", &mut warnings);
         read?;
         Ok((out, warnings))
     }
+}
+
+/// A catalog photo's copyright notice and creator ([`CatalogPhoto::rights`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogRights {
+    #[serde(default)]
+    pub copyright: String,
+    #[serde(default)]
+    pub creator: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -379,6 +856,14 @@ pub struct CatalogPhoto {
     pub keywords: Vec<String>,
     pub history: Vec<Row>,
     pub snapshots: Vec<Row>,
+    /// The caption Lightroom shows, from its `AgLibraryIPTC` table: the cached XMP packet ([`CatalogPhoto::xmp`]) can
+    /// lack it (upstream #4293, issue #4043). Empty when the table has none.
+    #[serde(default)]
+    pub caption: String,
+    /// The copyright notice and creator Lightroom shows, from its IPTC tables, which win over the cached packet's
+    /// as the caption does (issue #1591, entry 6). Empty where the catalog has none.
+    #[serde(default)]
+    pub rights: CatalogRights,
     /// Whether `path` may be looked at (derived when the catalog is read; not archived).
     #[serde(skip)]
     pub original: Original,
@@ -460,6 +945,12 @@ pub(crate) struct ImportIndex {
     pub(crate) collections: BTreeMap<String, u64>,
 }
 
+/// Largest import index read or written (`Interop/lightroom-index.json`). It grows with the catalog, about 45 bytes
+/// a photo plus its albums; 16 MiB was reached near 370,000 photos and a re-import then duplicated virtual copies and
+/// albums (issue #1312). This bound is over twenty times what the largest catalog the reader accepts needs, and the file's own length
+/// is checked before reading, so a hostile index still can't make the import allocate without bound.
+pub(crate) const MAX_INDEX_BYTES: u64 = 1 << 30;
+
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
     match path {
         Some(path) => {
@@ -468,14 +959,17 @@ pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ImportIndex::default()),
                 Err(e) => return Err(error(e.to_string())),
             };
-            if file.metadata().map_err(|e| error(e.to_string()))?.len() > 16 * 1024 * 1024 {
-                return Err(error("Lightroom import index exceeds 16 MiB"));
+            let too_big = || error("Lightroom import index exceeds 1 GiB");
+            let len = file.metadata().map_err(|e| error(e.to_string()))?.len();
+            if len > MAX_INDEX_BYTES {
+                return Err(too_big());
             }
             let mut bytes = Vec::new();
+            bytes.try_reserve_exact(usize::try_from(len).map_err(|_| too_big())?).map_err(|_| too_big())?;
             use std::io::Read;
-            file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| error(e.to_string()))?;
-            if bytes.len() > 16 * 1024 * 1024 {
-                return Err(error("Lightroom import index exceeds 16 MiB"));
+            file.take(MAX_INDEX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| error(e.to_string()))?;
+            if bytes.len() as u64 > MAX_INDEX_BYTES {
+                return Err(too_big());
             }
             serde_json::from_slice(&bytes).map_err(|e| error(format!("invalid Lightroom import index: {e}")))
         }
@@ -488,7 +982,7 @@ pub(crate) struct AppliedImport {
     pub(crate) index: ImportIndex,
 }
 
-fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
+pub(crate) fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
     if photo.uuid.is_empty() { format!("{}:{}", key(&data.source), photo.source_id) } else { photo.uuid.clone() }
 }
 
@@ -528,9 +1022,9 @@ pub(crate) fn validate_for_job(data: &CatalogImport) -> Result<(), String> {
     validate(data)
 }
 
-fn xmp(v: Option<&Value>) -> Result<String, String> {
+fn xmp(v: Option<Value>) -> Result<String, String> {
     match v {
-        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::String(s)) => Ok(s),
         Some(Value::Array(a)) if !a.is_empty() => {
             let b: Vec<u8> = a.iter().filter_map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok())).collect();
             let size = b.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(u32::from_be_bytes).ok_or("truncated XMP header")?;
@@ -557,6 +1051,170 @@ fn compressed_len(bytes: &[u8]) -> Option<usize> {
 /// Lightroom's compressed text (`Adobe_AdditionalMetadata.xmp`, and history-step and snapshot settings since Lightroom
 /// Classic 13): the decoded length as 4 big-endian bytes, then a zlib stream, at most 16 MiB decoded. Errors name it
 /// `what`.
+/// The name Lightroom gives the attributes carrying a camera profile's table data in a photo's cached XMP
+/// (`crs:Table_<digest>="…"`, up to about 120 MB each): nothing the import reads, and nearly all of such a packet.
+const XMP_TABLE_ATTRIBUTE: &[u8] = b"crs:Table_";
+
+/// A photo's cached XMP packet read a piece at a time (issue #1311): zlib-compressed after a 4-byte length (`blob`) or
+/// plain text, with every `crs:Table_<digest>` attribute left out, held to `max` bytes. Constant memory beyond what
+/// it keeps.
+struct XmpPacketFilter {
+    blob: bool,
+    max: usize,
+    /// The compressed stream's 4-byte length prefix, while it is read.
+    prefix: usize,
+    inflate: Option<Box<miniz_oxide::inflate::stream::InflateState>>,
+    strip: TableStripper,
+}
+
+impl XmpPacketFilter {
+    fn new(blob: bool, max: usize) -> Self {
+        let inflate = blob.then(|| miniz_oxide::inflate::stream::InflateState::new_boxed(miniz_oxide::DataFormat::Zlib));
+        XmpPacketFilter { blob, max, prefix: 0, inflate, strip: TableStripper::default() }
+    }
+
+    fn text(&mut self, text: &[u8]) -> Result<(), String> {
+        self.strip.feed(text);
+        if self.strip.out.len() > self.max {
+            return Err(format!("the XMP packet exceeds {} MiB even without its camera-profile tables", self.max >> 20));
+        }
+        Ok(())
+    }
+}
+
+impl crate::lightroom_sqlite::ValueFilter for XmpPacketFilter {
+    fn feed(&mut self, mut piece: &[u8]) -> Result<(), String> {
+        if !self.blob {
+            return self.text(piece);
+        }
+        if self.prefix < 4 {
+            let skip = (4 - self.prefix).min(piece.len());
+            self.prefix += skip;
+            piece = piece.get(skip..).unwrap_or_default();
+        }
+        let mut out = [0u8; 64 * 1024];
+        while !piece.is_empty() {
+            let Some(state) = self.inflate.as_mut() else { return Ok(()) };
+            let r = miniz_oxide::inflate::stream::inflate(state, piece, &mut out, miniz_oxide::MZFlush::None);
+            let written = out.get(..r.bytes_written).unwrap_or_default().to_vec();
+            self.text(&written)?;
+            piece = piece.get(r.bytes_consumed..).unwrap_or_default();
+            match r.status {
+                Ok(miniz_oxide::MZStatus::StreamEnd) => {
+                    self.inflate = None;
+                }
+                Ok(_) if r.bytes_consumed == 0 && r.bytes_written == 0 => return Err("invalid compressed XMP".into()),
+                Ok(_) => {}
+                Err(_) => return Err("invalid compressed XMP".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<crate::lightroom_sqlite::Value, String> {
+        // what the inflater still holds
+        if let Some(mut state) = self.inflate.take() {
+            let mut out = [0u8; 64 * 1024];
+            loop {
+                let r = miniz_oxide::inflate::stream::inflate(&mut state, &[], &mut out, miniz_oxide::MZFlush::Finish);
+                let written = out.get(..r.bytes_written).unwrap_or_default().to_vec();
+                self.text(&written)?;
+                match r.status {
+                    Ok(miniz_oxide::MZStatus::StreamEnd) => break,
+                    Ok(_) if r.bytes_written > 0 => {}
+                    _ => return Err("truncated compressed XMP".into()),
+                }
+            }
+        }
+        let text = self.strip.finish();
+        String::from_utf8(text).map(crate::lightroom_sqlite::Value::Text).map_err(|e| format!("XMP not UTF-8: {e}"))
+    }
+}
+
+/// A packet already in memory read as [`XmpPacketFilter`] reads one in pieces.
+fn strip_packet(bytes: &[u8], blob: bool, max: usize) -> Result<String, String> {
+    use crate::lightroom_sqlite::ValueFilter;
+    let mut f = Box::new(XmpPacketFilter::new(blob, max));
+    for piece in bytes.chunks(1 << 20) {
+        f.feed(piece)?;
+    }
+    match f.finish()? {
+        crate::lightroom_sqlite::Value::Text(t) => Ok(t),
+        _ => Err("XMP is not text".into()),
+    }
+}
+
+/// Copies XML text, leaving out each `crs:Table_<digest>="…"` attribute (name, `=` and quoted value), fed in pieces
+/// that may split anywhere.
+#[derive(Default)]
+struct TableStripper {
+    out: Vec<u8>,
+    /// How much of [`XMP_TABLE_ATTRIBUTE`] the latest bytes matched (held back until it is known).
+    matched: usize,
+    state: StripState,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum StripState {
+    #[default]
+    Text,
+    /// In a table attribute's name, until `=`.
+    Name,
+    /// After its `=`, before the quote.
+    Equals,
+    /// In its value, until this quote.
+    Value(u8),
+}
+
+impl TableStripper {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.state {
+                StripState::Text => {
+                    if XMP_TABLE_ATTRIBUTE.get(self.matched) == Some(&b) {
+                        self.matched += 1;
+                        if self.matched == XMP_TABLE_ATTRIBUTE.len() {
+                            self.matched = 0;
+                            self.state = StripState::Name;
+                        }
+                        continue;
+                    }
+                    // a partial match that failed is text after all
+                    self.out.extend_from_slice(XMP_TABLE_ATTRIBUTE.get(..self.matched).unwrap_or_default());
+                    self.matched = 0;
+                    if XMP_TABLE_ATTRIBUTE.first() == Some(&b) {
+                        self.matched = 1;
+                    } else {
+                        self.out.push(b);
+                    }
+                }
+                StripState::Name => {
+                    if b == b'=' {
+                        self.state = StripState::Equals;
+                    }
+                }
+                StripState::Equals => {
+                    if b == b'"' || b == b'\'' {
+                        self.state = StripState::Value(b);
+                    }
+                }
+                StripState::Value(q) => {
+                    if b == q {
+                        self.state = StripState::Text;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.state == StripState::Text {
+            self.out.extend_from_slice(XMP_TABLE_ATTRIBUTE.get(..self.matched).unwrap_or_default());
+        }
+        self.out
+    }
+}
+
 fn decode_compressed(bytes: &[u8], what: &str) -> Result<String, String> {
     if bytes.len() < 4 {
         return Err(format!("truncated {what} header"));
@@ -780,8 +1438,20 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     // 14 catalog tables plus one validation stage; ImportJob adds one unit per original path.
     total.store(15, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
-    let (reader, source_guard) = open_catalog(path, cancel)?;
-    read_lightroom(path, reader, source_guard, cancel, done)
+    // the whole read, its tables as steps inside it (issue #1363)
+    lcc_diag::traced(
+        lcc_diag::Level::Normal,
+        lcc_diag::Subsystem::Reader,
+        "read_catalog",
+        &[],
+        |_| if cancel.load(Ordering::Relaxed) { lcc_diag::Outcome::Cancelled } else { lcc_diag::Outcome::Failed },
+        |span| {
+            let (reader, source_guard) = open_catalog(path, cancel)?;
+            let read = read_lightroom(path, reader, source_guard, cancel, done)?;
+            span.note("photos", lcc_diag::Val::U64(read.photos.len() as u64));
+            Ok(read)
+        },
+    )
 }
 
 /// Open a catalog's SQLite file (and its committed `-wal` pages) read-only, with a guard that tells
@@ -813,11 +1483,41 @@ pub(crate) fn open_catalog(path: &Path, cancel: &AtomicBool) -> Result<(Reader, 
             hook(path);
         }
     }
-    Ok((Reader { db }, source_guard))
+    let source_bytes = main_len.saturating_add(source_guard.wal_len().unwrap_or(0));
+    Ok((Reader::new(db, source_bytes), source_guard))
 }
 
-fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel: &AtomicBool, done: &AtomicUsize) -> Result<CatalogImport, String> {
+/// What the import reads of an `AgLibraryFile` row: its folder (read strictly, as [`id_of`]) and file name. A catalog
+/// holds one per original, millions in a working archive, and the whole row took about 2.5 KB of memory where these
+/// take tens of bytes (issue #1361).
+struct FileRecord {
+    folder: Option<i64>,
+    name: String,
+}
+
+/// `AgLibraryFile`, streamed into file id -> [`FileRecord`], each charged to the read's memory budget.
+fn file_records(reader: &Reader, cancel: &AtomicBool) -> Result<HashMap<i64, FileRecord>, String> {
+    ensure_read_active(cancel)?;
+    let mut out = HashMap::new();
+    reader.each_row("AgLibraryFile", true, false, cancel, |r, _| {
+        let record = FileRecord { folder: id_of(&r, "folder"), name: text(&r, "idx_filename").to_string() };
+        reader.memory.charge(record.name.len().saturating_add(64))?;
+        out.try_reserve(1).map_err(|_| "AgLibraryFile: unable to reserve file records".to_string())?;
+        out.insert(number(&r, "id_local"), record);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+pub(crate) fn read_lightroom(
+    path: &Path,
+    reader: Reader,
+    source_guard: SourceGuard,
+    cancel: &AtomicBool,
+    done: &AtomicUsize,
+) -> Result<CatalogImport, String> {
     let mut warnings = Vec::new();
+    reader.report_schema(&mut warnings, cancel)?;
     let table = |name: &str, required: bool| -> Result<Vec<Row>, String> {
         ensure_read_active(cancel)?;
         let rows = reader.table(name, required, cancel)?;
@@ -832,16 +1532,17 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
     };
     let roots: HashMap<_, _> = table("AgLibraryRootFolder", true)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let folders: HashMap<_, _> = table("AgLibraryFolder", true)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
-    let files: HashMap<_, _> = table("AgLibraryFile", true)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
-    ensure_read_active(cancel)?;
-    let develops = reader.develop_settings(cancel, &mut warnings)?;
+    let files = file_records(&reader, cancel)?;
     done.fetch_add(1, Ordering::Relaxed);
     ensure_read_active(cancel)?;
-    let (metadata, metadata_warnings) = match reader.xmp_table(cancel) {
+    let mut develops = reader.develop_settings(cancel, &mut warnings)?;
+    done.fetch_add(1, Ordering::Relaxed);
+    ensure_read_active(cancel)?;
+    let (mut metadata, metadata_warnings) = match reader.xmp_table(cancel) {
         Ok(result) => result,
         Err(error) => {
             ensure_read_active(cancel)?;
-            if reader.db.has_observed_source_failure() {
+            if reader.db.has_observed_source_failure() || reader.out_of_memory() {
                 return Err(error);
             }
             warnings.push(format!("skipping optional Lightroom table Adobe_AdditionalMetadata: {error}"));
@@ -850,45 +1551,77 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
     };
     warnings.extend(metadata_warnings);
     done.fetch_add(1, Ordering::Relaxed);
+    // the caption each image has in Lightroom's own IPTC table (the cached XMP may not restate it)
+    // (a row whose image is not a photo id goes to no photo, as in the other side tables: issue #4090)
+    // and its copyright notice (issue #1591, entry 6)
+    let mut unkeyed_captions = 0usize;
+    let mut captions: HashMap<i64, String> = HashMap::new();
+    let mut rights: HashMap<i64, CatalogRights> = HashMap::new();
+    for r in optional_table("AgLibraryIPTC", &mut warnings)? {
+        let (caption, copyright) = (text(&r, "caption"), text(&r, "copyright"));
+        if caption.trim().is_empty() && copyright.trim().is_empty() {
+            continue;
+        }
+        let Some(image) = image_of(&r) else {
+            unkeyed_captions += 1;
+            continue;
+        };
+        if !caption.trim().is_empty() {
+            captions.insert(image, caption.to_string());
+        }
+        if !copyright.trim().is_empty() {
+            rights.entry(image).or_default().copyright = copyright.trim().to_string();
+        }
+    }
+    warn_unkeyed("AgLibraryIPTC", unkeyed_captions, "skipped", &mut warnings);
+    for (image, creator) in reader.creators(&mut warnings, cancel)? {
+        rights.entry(image).or_default().creator = creator;
+    }
+    reader.report_unread_tables(&mut warnings, cancel)?;
     let keyword_rows: HashMap<_, _> = optional_table("AgLibraryKeyword", &mut warnings)?.into_iter().map(|r| (number(&r, "id_local"), r)).collect();
     let mut keywords: HashMap<i64, Vec<String>> = HashMap::new();
     // each keyword's path is resolved once, however many photos carry it
     let mut paths: HashMap<i64, Option<String>> = HashMap::new();
-    let mut keyword_bytes = 0usize;
-    let keyword_images = optional_table("AgLibraryKeywordImage", &mut warnings)?;
-    for (image, r) in by_image("AgLibraryKeywordImage", keyword_images, &mut warnings) {
+    // Keyword assignments are streamed into (image, tag) pairs, 16 bytes each, never kept as rows: a working
+    // archive holds millions of them, past any whole-table cap (issue #1312).
+    let mut keyword_images: Vec<(i64, i64)> = Vec::new();
+    let mut unkeyed_keywords = 0usize;
+    ensure_read_active(cancel)?;
+    let streamed = reader.each_row("AgLibraryKeywordImage", false, false, cancel, |r, _| {
+        match image_of(&r) {
+            Some(image) => {
+                keyword_images.try_reserve(1).map_err(|_| "AgLibraryKeywordImage: unable to reserve keyword assignments".to_string())?;
+                reader.memory.charge(std::mem::size_of::<(i64, i64)>())?;
+                keyword_images.push((image, number(&r, "tag")));
+            }
+            None => unkeyed_keywords += 1,
+        }
+        Ok(())
+    });
+    done.fetch_add(1, Ordering::Relaxed);
+    if let Err(error) = streamed {
+        keyword_images.clear();
+        unkeyed_keywords = 0;
+        reader.skip_optional("AgLibraryKeywordImage", error, &mut warnings, cancel)?;
+    }
+    warn_unkeyed("AgLibraryKeywordImage", unkeyed_keywords, "skipped", &mut warnings);
+    for (image, tag) in keyword_images {
         ensure_read_active(cancel)?;
-        let tag = number(&r, "tag");
         let path = match paths.get(&tag) {
             Some(p) => p.clone(),
             None => {
-                let mut parts = Vec::new();
-                let mut at = tag;
-                let mut seen = HashSet::new();
-                while at != 0 {
-                    // every ancestor visited counts towards the depth, named or not
-                    if seen.len() >= 64 || !seen.insert(at) {
-                        return Err("cyclic or overly deep keyword hierarchy".into());
-                    }
-                    let Some(k) = keyword_rows.get(&at) else { break };
-                    let name = text(k, "name");
-                    if !name.is_empty() {
-                        parts.push(name.to_string());
-                    }
-                    at = number(k, "parent");
-                }
-                parts.reverse();
-                let p = (!parts.is_empty()).then(|| parts.join("|"));
+                let p = keyword_path(tag, &keyword_rows, &mut warnings);
                 paths.insert(tag, p.clone());
                 p
             }
         };
         if let Some(p) = path {
-            keyword_bytes = keyword_bytes.saturating_add(p.len());
-            if keyword_bytes > MAX_KEYWORD_BYTES {
-                return Err("the catalog's keyword assignments together exceed 1 GiB".into());
+            let on_photo = keywords.entry(image).or_default();
+            // (" Paris" and "Paris" are one keyword, as everywhere else in the app)
+            if !on_photo.iter().any(|k| lcc_catalog::keywords::same(k, &p)) {
+                reader.charge("keyword assignments", p.len().saturating_add(24))?;
+                on_photo.push(p);
             }
-            keywords.entry(image).or_default().push(p);
         }
     }
     let mut root_paths = HashMap::new();
@@ -956,7 +1689,7 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
         // read strictly: a NULL, text or fractional reference names no record, not record 0 (or 1 for 1.5), whose
         // path would merge this image into another photo
         let record = id_of(&image, "rootFile").and_then(|f| files.get(&f)).ok_or(SkipReason::MissingFile).and_then(|file| {
-            let folder = id_of(file, "folder").and_then(|f| folders.get(&f)).ok_or(SkipReason::MissingFolder)?;
+            let folder = file.folder.and_then(|f| folders.get(&f)).ok_or(SkipReason::MissingFolder)?;
             let root = id_of(folder, "rootFolder").and_then(|r| roots.get(&r)).ok_or(SkipReason::MissingRoot)?;
             Ok((file, folder, root))
         });
@@ -977,7 +1710,7 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
         let root_id = number(root, "id_local");
         let root_path = root_paths.get(&root_id).map_or("", String::as_str);
         let folder_path = text(folder, "pathFromRoot");
-        let name = text(file, "idx_filename");
+        let name = file.name.as_str();
         if root_path.is_empty() || name.is_empty() {
             leave_out(&mut out.warnings, format!("image {id}: incomplete original path"));
             out.skipped.push(SkippedImage { image: id, reason: SkipReason::IncompletePath });
@@ -990,7 +1723,8 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
         {
             out.warnings.push(format!("image {id}: {photo_path} is not opened: {why}; listed as missing and not added"));
         }
-        let packet = match xmp(metadata.get(&id).and_then(|r| r.get("xmp"))) {
+        // taken, not copied: the photo keeps the packet, and the map no longer needs it
+        let packet = match xmp(metadata.remove(&id)) {
             Ok(s) => s,
             Err(e) => {
                 out.warnings.push(format!("image {id}: {e}"));
@@ -1002,11 +1736,13 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
             uuid: text(&image, "id_global").into(),
             path: photo_path,
             image,
-            settings: develops.get(&id).cloned().unwrap_or_default(),
+            settings: develops.remove(&id).unwrap_or_default(),
             xmp: packet,
             keywords: keywords.remove(&id).unwrap_or_default(),
             history: history.remove(&id).unwrap_or_default(),
             snapshots: snapshots.remove(&id).unwrap_or_default(),
+            caption: captions.remove(&id).unwrap_or_default(),
+            rights: rights.remove(&id).unwrap_or_default(),
             original,
             as_shot_white: as_shot_whites.get(&id).copied(),
             capture_one: None,
@@ -1019,7 +1755,17 @@ fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel
     refuse_non_media(&mut out);
     ensure_read_active(cancel)?;
     source_guard.verify()?;
+    // collected after the last table read, so every table's left-out records reach the warnings
+    out.warnings.extend(reader.take_notes());
     Ok(out)
+}
+
+/// A video the catalog lists with the format `VIDEO` and a video extension. It becomes a video record
+/// by reference, so the import never runs an image probe on it (adapted from upstream #4741).
+pub(crate) fn is_catalog_video(p: &CatalogPhoto) -> bool {
+    const EXTENSIONS: [&str; 12] = ["mp4", "mov", "m4v", "avi", "mts", "m2ts", "3gp", "mkv", "webm", "wmv", "mpg", "mpeg"];
+    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO")
+        && Path::new(&p.path).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// How many of the images left out of an import (no file, folder or root record) the warnings name one by one.
@@ -1094,13 +1840,15 @@ pub(crate) fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {
 /// mapped onto `base` like the photo's current settings. A step that can't be read is skipped and
 /// counted. When the newest step doesn't match `current` (Lightroom records the state after the
 /// last step separately), a final "Lightroom catalog" entry holds it, so History ends where the
-/// photo is.
+/// photo is. A step whose settings the develop engine rejects is skipped and counted the same way.
+/// Past [`lcc_catalog::HISTORY_LIMIT`] the oldest entries are left out; the third value counts them,
+/// so the caller can say so (the report's `historySteps` counts only what was kept).
 fn history_steps(
     rows: &[Row],
     base: &Arc<lcc_develop::DevelopSettings>,
     current: &Arc<lcc_develop::DevelopSettings>,
     map: impl Fn(&str) -> Result<(Value, Vec<String>), String>,
-) -> (Vec<lcc_catalog::HistoryStep>, usize) {
+) -> (Vec<lcc_catalog::HistoryStep>, usize, usize) {
     let rows: Vec<&Row> = rows.iter().filter(|r| !r.contains_key(OVER_DECODE_BUDGET)).collect();
     let mut ordered: Vec<&Row> = rows.iter().copied().filter(|r| !text(r, "text").is_empty()).collect();
     let skipped_empty = rows.len() - ordered.len();
@@ -1117,23 +1865,25 @@ fn history_steps(
             "" => "Lightroom step".to_string(),
             n => n.chars().take(120).collect(),
         };
-        let mut settings = lcc_develop::apply_partial(base, &partial, 1.0);
+        let Ok(mut settings) = lcc_develop::try_apply_partial(base, &partial, 1.0) else {
+            skipped += 1;
+            continue;
+        };
         crate::crs::keep_chosen_dcp(base, &mut settings);
         steps.push(lcc_catalog::HistoryStep { label, settings: Arc::new(settings), batch: None });
     }
     if !steps.is_empty() && steps.last().is_some_and(|l| l.settings != *current) {
         steps.push(lcc_catalog::HistoryStep { label: "Lightroom catalog".into(), settings: current.clone(), batch: None });
     }
-    if steps.len() > lcc_catalog::HISTORY_LIMIT {
-        let n = steps.len() - lcc_catalog::HISTORY_LIMIT;
-        steps.drain(..n);
-    }
-    (steps, skipped)
+    let left_out = steps.len().saturating_sub(lcc_catalog::HISTORY_LIMIT);
+    steps.drain(..left_out);
+    (steps, skipped, left_out)
 }
 
 /// Lightroom's snapshots (named full settings tables) → Versions, in Lightroom's order (by
 /// `id_local`), each mapped onto `base` like the photo's current settings. A snapshot that can't
-/// be read is skipped and counted; an unnamed one is called "Lightroom snapshot".
+/// be read, or whose settings the develop engine rejects, is skipped and counted; an unnamed one is
+/// called "Lightroom snapshot".
 fn snapshot_versions(
     rows: &[Row],
     base: &Arc<lcc_develop::DevelopSettings>,
@@ -1154,11 +1904,28 @@ fn snapshot_versions(
             "" => "Lightroom snapshot".to_string(),
             n => n.chars().take(120).collect(),
         };
-        let mut settings = lcc_develop::apply_partial(base, &partial, 1.0);
+        let Ok(mut settings) = lcc_develop::try_apply_partial(base, &partial, 1.0) else {
+            skipped += 1;
+            continue;
+        };
         crate::crs::keep_chosen_dcp(base, &mut settings);
         versions.push(lcc_catalog::Version { name, created: now.to_string(), settings: Arc::new(settings), auto: false });
     }
     (versions, skipped)
+}
+
+/// A photo's mapped Lightroom settings (`mapped`, with the keys that didn't map) applied onto `base`. A partial the
+/// develop engine rejects is an error like one that couldn't be mapped, so the photo is neither changed nor marked
+/// edited, and the caller warns.
+fn apply_mapped(
+    base: &Arc<lcc_develop::DevelopSettings>,
+    mapped: Result<(Value, Vec<String>), String>,
+) -> Result<(lcc_develop::DevelopSettings, Vec<String>), String> {
+    let (partial, unknown) = mapped?;
+    let mut develop = lcc_develop::try_apply_partial(base, &partial, 1.0)
+        .map_err(|e| format!("the develop engine rejected them ({e}); imported without its edits"))?;
+    crate::crs::keep_chosen_dcp(base, &mut develop);
+    Ok((develop, unknown))
 }
 
 fn mapped_settings(
@@ -1237,6 +2004,26 @@ fn custom_as_shot(reader: &Reader, develops: &HashMap<i64, String>, cancel: &Ato
     found
 }
 
+/// The id of the installed base curve whose file stem is `stem` (a Capture One film curve's file name), or `None`
+/// when no such curve file is installed. The folder is read when nothing is installed yet, and once more per import
+/// when a curve is missing but its file is in the folder (it was added since the last scan).
+fn capture_one_curve_installed(stem: &str, rescanned: &mut bool) -> Option<String> {
+    use lcc_develop::base_curve;
+    if base_curve::library().is_empty() {
+        crate::base_curves::install_once();
+    }
+    let id = base_curve::id_for(stem);
+    if base_curve::get(&id).is_some() {
+        return Some(id);
+    }
+    if !*rescanned && crate::base_curves::dir().is_some_and(|d| d.join(format!("{stem}.json")).is_file()) {
+        *rescanned = true;
+        crate::base_curves::refresh();
+        return base_curve::get(&id).map(|_| id);
+    }
+    None
+}
+
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
@@ -1309,6 +2096,14 @@ fn strip_lua_sentinels(value: &mut crate::preset_import::Lua) -> usize {
     }
 }
 
+/// Remove the `crs:` fields of a parsed packet whose value is Lightroom's "not set" (-999999), from both the flat and
+/// the structured properties, so they read as absent.
+fn strip_unset_crs_fields(d: &mut lcc_meta::XmpData) {
+    let unset = |s: &str| s.trim().parse::<f64>().is_ok_and(|v| v == -999999.0);
+    d.properties.retain(|k, v| !(k.starts_with("crs:") && v.len() == 1 && v.iter().all(|s| unset(s))));
+    d.values.retain(|k, v| !(k.starts_with("crs:") && matches!(v, lcc_meta::XmpValue::Text(s) if unset(s))));
+}
+
 fn strip_xmp_sentinels(value: &mut Value) {
     match value {
         Value::Object(fields) => fields.retain(|_, value| {
@@ -1334,8 +2129,14 @@ fn strip_xmp_sentinels(value: &mut Value) {
 /// Import into the current library. Existing edited records are preserved unless explicitly
 /// requested; missing originals remain catalogued for later relinking. The source catalog is read-only.
 pub fn import(s: &mut crate::Session, path: &Path, update_existing: bool) -> crate::Result<Value> {
-    let mut job = crate::lightroom_job::LightroomJob::new(s, path.to_path_buf(), update_existing)?;
-    let cancel = AtomicBool::new(false);
+    import_with(s, path, update_existing, false)
+}
+
+/// [`import`], committing the catalog's photos before their originals are read when `read_originals_later`
+/// ([`crate::lightroom_job::LightroomJob::read_originals_later`]); `library.readOriginals` reads them afterwards.
+pub fn import_with(s: &mut crate::Session, path: &Path, update_existing: bool, read_originals_later: bool) -> crate::Result<Value> {
+    let mut job = crate::lightroom_job::LightroomJob::new(s, path.to_path_buf(), update_existing)?.read_originals_later(read_originals_later);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let prepared = job.prepare(&cancel)?;
     let completion = crate::lightroom_job::commit_prepared(s, prepared)?;
     if s.library.as_ref().is_some_and(|library| library.on_disk) {
@@ -1347,7 +2148,7 @@ pub fn import(s: &mut crate::Session, path: &Path, update_existing: bool) -> cra
 
 #[cfg(test)]
 fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> crate::Result<Value> {
-    let archive_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop"));
+    let archive_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(lcc_catalog::library_files::INTEROP_DIR));
     let index_path = archive_dir.as_ref().map(|p| p.join("lightroom-index.json"));
     let mut index = load_index(index_path.as_deref())?;
     let archive_path = archive_dir
@@ -1365,15 +2166,56 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
         .collect();
     let missing_sources: HashSet<String> =
         data.photos.iter().filter(|p| number(&p.image, "masterImage") == 0).filter(|p| !p.original_is_file()).map(|p| key(&p.path)).collect();
-    let files = crate::import::import(s, &paths, crate::import::ImportMode::Add)?;
-    let applied =
-        apply_prepared(s, data, ApplyPrepared { update_existing, files, index: &mut index, archive_path, missing_sources: &missing_sources, undo0 })?;
+    let opts = crate::import::ImportOptions {
+        mode: crate::import::ImportMode::Add,
+        keep_sidecars: true,
+        ignore_xmp: crate::capture_one_catalog::is_capture_one(Path::new(&data.source)),
+        ..Default::default()
+    };
+    let files = crate::import::import_with(s, &paths, &opts)?;
+    let applied = match apply_prepared(
+        s,
+        data,
+        ApplyPrepared { update_existing, files, index: &mut index, archive_path, missing_sources: &missing_sources, undo0 },
+    ) {
+        Ok(applied) => applied,
+        // what it committed (the files added, and the parts of a large import) goes back, as the job's import does
+        Err(e) => {
+            return Err(match crate::lightroom_job::undo_since(s, undo0) {
+                Ok(()) => e,
+                Err(back) => error(format!("{e}; the photos it added could not be taken back: {back}")),
+            });
+        }
+    };
     if let Some(path) = index_path {
         s.persist()?;
         let bytes = serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))?;
         lcc_catalog::safe_file::write_atomic(&path, &bytes).map_err(|e| error(e.to_string()))?;
     }
     Ok(applied.report)
+}
+
+/// The ops a catalog import commits at a time (issue #1361). Each part is committed, folded into the import's one undo
+/// step, and saved before the next is built, so the session holds one part's ops and their log copy, not the whole
+/// catalog's: a commit keeps a copy of its op until it is saved, about 10 KB a photo.
+#[cfg(not(test))]
+const COMMIT_PART_OPS: usize = 20_000;
+/// Small in tests, so every import test commits in several parts.
+#[cfg(test)]
+const COMMIT_PART_OPS: usize = 3;
+
+/// Commit `ops` as one part of the import named `step`, fold it into the steps the import committed since the undo
+/// stack was `undo0` long, and save it when the library is on disk. A failed save leaves the part queued, to be saved
+/// with the rest (and reported then); a later failure of the import takes every part back.
+fn commit_part(s: &mut crate::Session, step: &str, ops: &mut Vec<Op>, undo0: usize) -> crate::Result<()> {
+    s.commit(step, Op::Batch { ops: std::mem::take(ops) })?;
+    s.merge_undo(s.undo.len().saturating_sub(undo0), step);
+    if s.library.as_ref().is_some_and(|l| l.on_disk)
+        && let Err(e) = s.persist()
+    {
+        log::warn!("Lightroom import: a part could not be saved yet ({e}); it stays queued");
+    }
+    Ok(())
 }
 
 /// Apply prepared normal-file results and Lightroom metadata in one owner-thread operation.
@@ -1419,11 +2261,20 @@ fn first_of_each_collection<'a>(data: &'a CatalogImport, warnings: &mut Vec<Stri
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
-    let ApplyPrepared { update_existing, files, index, archive_path, missing_sources, undo0 } = context;
+    let ApplyPrepared { update_existing, mut files, index, archive_path, missing_sources, undo0 } = context;
+    let sidecars_read = std::mem::take(&mut files.sidecars_read);
     // nothing but a file type the app reads becomes a record, whichever route got here (#2135)
     refuse_non_media(&mut data);
     validate(&data).map_err(error)?;
+    // the undo step names the program the catalog comes from
+    let step =
+        if crate::capture_one_catalog::is_capture_one(Path::new(&data.source)) { "Import Capture One Catalog" } else { "Import Lightroom Catalog" };
+    // photos this import makes records for: once a part of the import is committed they are in the catalog, and a
+    // later image with the same original must still get its own record, as when the import was one commit
+    let mut created: HashSet<PhotoId> = HashSet::new();
     let mut warnings = data.warnings.clone();
+    // the typed form of the warnings about a cached packet's saved develop settings that could not be read whole
+    let mut settings_warnings: Vec<crate::import::ImportWarning> = Vec::new();
     // Records this import has just added, or promoted from Local untouched since browsing, hold
     // no edits of the library's own, even when adding or browsing read develop settings from the
     // file's XMP: the catalog's settings apply to them.
@@ -1443,6 +2294,25 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut unmapped = BTreeMap::new();
     // Capture One white balances applied on the relative scale (`crate::capture_one_develop`): approximate
     let mut capture_one_wb_approximate = 0usize;
+    // Capture One exposures on rendered files above its highlight shoulder's start (`crate::capture_one_develop`): approximate
+    let mut capture_one_exposure_approximate = 0usize;
+    // Capture One tone settings that are only approximate (`crate::capture_one_develop::approximate`): a negative
+    // Highlight, a positive Shadow, a positive Saturation on a raw (as Vibrance), a negative Saturation on a rendered file
+    let mut capture_one_highlight_approximate = 0usize;
+    let mut capture_one_shadow_approximate = 0usize;
+    let mut capture_one_saturation_as_vibrance = 0usize;
+    let mut capture_one_saturation_rendered = 0usize;
+    // a positive Saturation on a rendered file, which isn't imported
+    let mut capture_one_saturation_unimported = 0usize;
+    // Capture One film curves whose base curve file isn't installed, by file stem, with the photos using each
+    let mut capture_one_missing_curves: BTreeMap<String, usize> = BTreeMap::new();
+    // (the curve folder is scanned again once per import, when a curve is missing but its file is in the folder)
+    let mut capture_one_rescanned = false;
+    // Capture One photos with a film curve that weren't developed as raws (a file the app can't develop, or not read)
+    let mut capture_one_not_raw = 0usize;
+    // Capture One images that share their original with an earlier image of the import, and so its record
+    let mut capture_one_shared_originals = 0usize;
+    let mut records_seen: HashSet<PhotoId> = HashSet::new();
     let mut preserved = 0;
     let mut history_imported = 0usize;
     let mut snapshots_imported = 0usize;
@@ -1454,7 +2324,23 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
-    for src in photos {
+    // A Capture One variant is its own photo: a further variant of an image (a virtual copy) starts from its master's
+    // record as it was before the master's catalog data was applied, and with no develop settings, import look or edit
+    // date of the master's. (A Lightroom virtual copy's own settings replace its master's, so it keeps starting from
+    // the master as it is.)
+    let is_capture_one = crate::capture_one_catalog::is_capture_one(Path::new(&data.source));
+    // (for the lines of the result window that name the program the catalog came from)
+    let source_name = if is_capture_one { "Capture One" } else { "Lightroom" };
+    let mut unmerged_masters: HashMap<PhotoId, Photo> = HashMap::new();
+    // diagnostics (issue #1363): the per-photo loop as one step, how far it has got, and each photo's time in aggregate
+    // `done` counts the photos finished before the current one (a hang in photo k shows done=k-1); an error passed up
+    // with `?` ends the stage `abandoned`, and the enclosing `lightroom_commit` records the error
+    let photos_total = photos.len() as u64;
+    let mut photos_span =
+        lcc_diag::span(lcc_diag::Subsystem::Commit, "apply_photos", lcc_diag::Class::Top, &[("photos", lcc_diag::Val::U64(photos_total))]);
+    for (finished, src) in photos.into_iter().enumerate() {
+        let _photo_timer = lcc_diag::item_timer(lcc_diag::Subsystem::Commit, "apply_photo");
+        photos_span.note("done", lcc_diag::Val::U64(finished as u64));
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) {
             missing.push(src.path.clone());
@@ -1470,19 +2356,43 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             .get(&identity(&data, src))
             .copied()
             .map(PhotoId)
-            .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))));
-        let existing_id = indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None });
+            .filter(|id| s.catalog.photo(*id).is_some_and(|p| source_path(p).is_some_and(|path| key(path) == key(&src.path))))
+            .filter(|id| !created.contains(id));
+        let existing_id =
+            indexed.or_else(|| if master == 0 { by_path.get(&key(&src.path)).copied() } else { None }).filter(|id| !created.contains(id));
+        // (a Capture One image whose original another image of this import already has: the two share one record)
+        if is_capture_one
+            && master == 0
+            && let Some(id) = existing_id
+            && !records_seen.insert(id)
+        {
+            capture_one_shared_originals = capture_one_shared_originals.saturating_add(1);
+        }
+        // a record made here from the catalog alone: an original that is missing, or not read yet (issue #1303)
+        let mut catalog_only = false;
         let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             (**id).clone()
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
-            let mut p = planned
-                .get(&master_id)
+            let from = if is_capture_one { unmerged_masters.get(&master_id) } else { planned.get(&master_id) };
+            let mut p = from
                 .cloned()
                 .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
                 .ok_or_else(|| error("virtual copy master is unavailable"))?;
             p.id = s.catalog.alloc_photo_id();
             p.copy_of = Some(master_id);
+            if is_capture_one {
+                // nothing of the master's own edits comes along: the copy has the camera's defaults, and only its own
+                // variant's settings go on top
+                p.develop = Arc::new(p.camera_defaults());
+                p.import_look = None;
+                p.import_state = None;
+                p.before = None;
+                p.edited = None;
+                p.history.clear();
+                p.history_cursor = None;
+                p.versions.clear();
+            }
             p
         } else if let Some(duplicate) = duplicates.get(&key(&src.path)).and_then(|id| s.catalog.photo(*id)) {
             // Catalogs can contain distinct originals with identical bytes and independent edits.
@@ -1494,18 +2404,19 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         } else {
             let id = s.catalog.alloc_photo_id();
             let name = Path::new(&src.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| src.path.clone());
-            let mut p = Photo::new(
-                id,
-                Source::File { path: src.path.clone() },
-                &name,
-                text(&src.image, "fileFormat"),
-                number(&src.image, "fileWidth").max(0) as u32,
-                number(&src.image, "fileHeight").max(0) as u32,
-                &now,
-            );
-            if ["RAW", "DNG", "ARW", "CR2", "CR3", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
+            // Lightroom stores the file's stored size; a record's size is upright, as a probe of the file gives it (a
+            // turned photo's crop is oriented against it below, and reading the original later must not turn it)
+            let side = |k: &str| number(&src.image, k).clamp(0, i64::from(u32::MAX)) as u32;
+            let (w, h) = (side("fileWidth"), side("fileHeight"));
+            let turned = lightroom_orientation(text(&src.image, "orientation")).is_some_and(|o| o.swaps_axes());
+            let (upright_w, upright_h) = if turned { (h, w) } else { (w, h) };
+            let mut p = Photo::new(id, Source::File { path: src.path.clone() }, &name, text(&src.image, "fileFormat"), upright_w, upright_h, &now);
+            // (a Capture One variant with a camera model and a film curve of a raw is one, whatever its extension)
+            let c1_raw = src.capture_one.as_deref().is_some_and(|c| c.film_curve.is_some());
+            if c1_raw || ["RAW", "DNG", "ARW", "CR2", "CR3", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
                 p.kind = lcc_catalog::MediaKind::Raw;
             }
+            catalog_only = true;
             p
         };
         // Lightroom gives any photo a Copy Name, not only a virtual copy (some use it as a short title).
@@ -1515,22 +2426,36 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
             p.kind = lcc_catalog::MediaKind::Video;
         }
+        // it starts as a photo the add step makes would: its camera (from the catalog, as a probe gives it), then the
+        // import defaults (Constrain Crop, a default preset, copyright), so reading its original later changes nothing
+        if catalog_only {
+            fill_camera(&mut p.meta, &src.image);
+            crate::import::apply_import_defaults(s, &mut p);
+        }
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
+        if is_capture_one && copy_masters.contains(&src.source_id) {
+            unmerged_masters.insert(p.id, p.clone());
+        }
         // A record this import added, or a Local one untouched since browsing (an offline original
         // never reaches the add step, so it is judged here), holds no edits of the library's own.
-        let fresh = existing_id.is_some_and(|id| added.contains(&id) || s.catalog.photo(id).is_some_and(|q| q.untouched_local()));
+        let new_variant_copy = is_capture_one && master != 0 && existing_id.is_none();
+        let fresh = catalog_only
+            || new_variant_copy
+            || existing_id.is_some_and(|id| added.contains(&id) || s.catalog.photo(id).is_some_and(|q| q.untouched_local()));
         // Every photo Lightroom has carries its edit date (below), so a date alone doesn't say the library edited it:
         // its settings or its History do.
         let library_edits = existing_id.is_some() && !fresh && p.edited.is_some() && (p.is_edited() || !p.history.is_empty());
         let keep_develop = library_edits && !update_existing;
+        // A photo the library already had keeps its own rating, flag, label, keywords and caption unless Update
+        // Existing is on: changes made in Lightroom since come in only when asked (issue #1591, entry 1; Andrew's
+        // decision 2026-12-11). Counted as kept only where they differ from the catalog's.
+        let kept_marks = (existing_id.is_some() && !fresh && !update_existing)
+            .then(|| (p.rating, p.flag, p.label, p.meta.keywords.clone(), p.meta.caption.clone()));
         let touched = touch_time(&src.image);
         // dated from the catalog's develop settings (below); otherwise from `touched` alone
         let mut dated = false;
         let previous_develop = (p.develop.clone(), p.edited.clone());
-        if keep_develop {
-            preserved += 1;
-        }
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         // Lightroom leaves some settings at zero (Clarity, Texture) out of its develop text, so the
@@ -1550,13 +2475,47 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         {
             p.develop = Arc::new(p.camera_defaults());
         }
+        // a raw's Capture One film curve becomes the base curve of the same name when that file is installed, and the
+        // raw is then developed with the app's own colour; otherwise it keeps the default base tone and colour, and the
+        // curve is reported (a photo that isn't developed as a raw is reported on its own line)
+        let curve = match src.capture_one.as_deref() {
+            Some(c1) if src.settings.is_empty() && !keep_develop && !p.develops_raw() && c1.film_curve.is_some() => {
+                capture_one_not_raw = capture_one_not_raw.saturating_add(1);
+                None
+            }
+            Some(c1) if src.settings.is_empty() && !keep_develop && p.develops_raw() => c1.film_curve.as_deref().and_then(|stem| {
+                let found = capture_one_curve_installed(stem, &mut capture_one_rescanned);
+                if found.is_none() {
+                    let count = capture_one_missing_curves.entry(stem.to_string()).or_default();
+                    *count = count.saturating_add(1);
+                }
+                found
+            }),
+            _ => None,
+        };
         // a Capture One variant's settings (partial: what it uses) start from the camera's defaults too
         if fresh && src.settings.is_empty() && src.capture_one.as_deref().is_some_and(|c| !c.is_empty()) {
-            p.develop = Arc::new(p.camera_defaults());
+            let relative =
+                curve.is_none() && p.relative_wb() || curve.is_some() && lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
+            p.develop = Arc::new(p.camera_defaults_as(relative));
         }
         if !src.xmp.is_empty() {
-            match crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(&p)) {
+            match lcc_meta::parse_xmp(&src.xmp).map(|mut d| {
+                // Lightroom's "not set" value (-999999) in the cached packet means no value, as in the develop text:
+                // removed before the settings are read, because an old process version's field (Shadows) is
+                // converted on reading and would no longer be recognisable afterwards (Blacks +100)
+                strip_unset_crs_fields(&mut d);
+                crate::sidecar::sidecar_from_xmp(&d, crate::crs::Target::for_photo(&p))
+            }) {
                 Ok(mut sc) => {
+                    // (the cached packet's own saved settings that could not be read: the typed warning in the report's
+                    // `settingsWarnings` and the plain line among its `warnings`)
+                    if let Some(mut w) = sc.settings_warning(|| format!("Lightroom catalog image {}", src.source_id)) {
+                        w.path = format!("image {}", src.source_id);
+                        w.photo = Some(p.id.0);
+                        settings_warnings.push(w);
+                        warnings.extend(sc.settings_problem(&format!("image {} XMP", src.source_id)));
+                    }
                     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
                         strip_xmp_sentinels(partial);
                         // its crop, spots and masks are on the stored image, as in the develop text
@@ -1567,6 +2526,17 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
+        }
+        // Lightroom's own caption, over the cached packet's (which can lack it or be older)
+        if !src.caption.is_empty() {
+            p.meta.caption = src.caption.clone();
+        }
+        // and its copyright notice and creator (issue #1591, entry 6)
+        if !src.rights.copyright.is_empty() {
+            p.meta.copyright = src.rights.copyright.clone();
+        }
+        if !src.rights.creator.is_empty() {
+            p.meta.creator = src.rights.creator.clone();
         }
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
         p.flag = match number(&src.image, "pick") {
@@ -1596,14 +2566,21 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if !src.keywords.is_empty() {
             p.meta.keywords = src.keywords.clone();
         }
+        // (develop settings count as kept when the library edited them since the catalog's last edit time it took)
+        let mut kept_any = keep_develop && p.edited != touched;
+        if let Some((rating, flag, label, keywords, caption)) = kept_marks {
+            kept_any |= p.rating != rating || p.flag != flag || p.label != label || p.meta.keywords != keywords || p.meta.caption != caption;
+            (p.rating, p.flag, p.label, p.meta.keywords, p.meta.caption) = (rating, flag, label, keywords, caption);
+        }
+        if kept_any {
+            preserved += 1;
+        }
         if !src.settings.is_empty() && !keep_develop {
             let target = crate::crs::Target::for_photo(&p);
             let aspect = p.width.max(1) as f64 / p.height.max(1) as f64;
             let base = p.develop.clone();
-            match mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect) {
-                Ok((partial, unknown)) => {
-                    let mut develop = lcc_develop::apply_partial(&base, &partial, 1.0);
-                    crate::crs::keep_chosen_dcp(&base, &mut develop);
+            match apply_mapped(&base, mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect)) {
+                Ok((develop, unknown)) => {
                     p.develop = Arc::new(develop);
                     if touched.is_none() {
                         untimed.push(src.source_id);
@@ -1616,9 +2593,18 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 }
                 Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
             }
-            let (steps, skipped) = history_steps(&src.history, &base, &p.develop, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
+            let (steps, skipped, left_out) =
+                history_steps(&src.history, &base, &p.develop, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
             if skipped > 0 {
-                warnings.push(format!("image {}: {skipped} Lightroom history step(s) could not be read; left out of History", src.source_id));
+                warnings
+                    .push(format!("image {}: {skipped} Lightroom history step(s) could not be read or applied; left out of History", src.source_id));
+            }
+            if left_out > 0 {
+                warnings.push(format!(
+                    "image {}: History keeps the newest {} steps; the oldest {left_out} Lightroom step(s) were left out",
+                    src.source_id,
+                    lcc_catalog::HISTORY_LIMIT
+                ));
             }
             if !steps.is_empty() {
                 history_imported += steps.len();
@@ -1627,7 +2613,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             let (versions, skipped) =
                 snapshot_versions(&src.snapshots, &base, &now, |t| mapped_settings(t, target, aspect, orientation, stored_aspect));
             if skipped > 0 {
-                warnings.push(format!("image {}: {skipped} Lightroom snapshot(s) could not be read; left out of Versions", src.source_id));
+                warnings.push(format!("image {}: {skipped} Lightroom snapshot(s) could not be read or applied; left out of Versions", src.source_id));
             }
             if !versions.is_empty() {
                 snapshots_imported += versions.len();
@@ -1637,8 +2623,57 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             && !keep_develop
         {
             // what the variant uses that isn't imported is reported for it, settings applied or not
-            let target = crate::crs::Target::for_photo(&p);
-            let (partial, unknown) = crate::capture_one_develop::partial(c1, target, p.as_shot_wb);
+            let target = if curve.is_some() { crate::crs::Target::for_photo_as(&p, "lc") } else { crate::crs::Target::for_photo(&p) };
+            // (a rendered file's exposure is converted: Capture One's acts on its encoded values; a raw's, even one shown from
+            // its preview, is taken as it is)
+            let rendered = p.kind == lcc_catalog::MediaKind::Image;
+            // (a photo that gets a curve is developed as the app's own colour, not through a profile of the user's: its
+            // white balance is converted through the camera database alone, not measured against an as-shot white the
+            // app may have read under such a profile)
+            let as_shot = if curve.is_some() { None } else { p.as_shot_wb };
+            let (mut partial, unknown) = crate::capture_one_develop::partial_for(c1, target, as_shot, rendered);
+            if rendered && c1.exposure.is_some_and(crate::capture_one_develop::exposure_is_approximate) {
+                capture_one_exposure_approximate = capture_one_exposure_approximate.saturating_add(1);
+            }
+            let approximate = crate::capture_one_develop::approximate(c1, rendered);
+            capture_one_highlight_approximate = capture_one_highlight_approximate.saturating_add(usize::from(approximate.highlight));
+            capture_one_shadow_approximate = capture_one_shadow_approximate.saturating_add(usize::from(approximate.shadow));
+            capture_one_saturation_as_vibrance = capture_one_saturation_as_vibrance.saturating_add(usize::from(approximate.saturation_as_vibrance));
+            capture_one_saturation_rendered = capture_one_saturation_rendered.saturating_add(usize::from(approximate.saturation_rendered));
+            if unknown.iter().any(|u| u == crate::capture_one_develop::SATURATION_POSITIVE_RENDERED) {
+                capture_one_saturation_unimported = capture_one_saturation_unimported.saturating_add(1);
+            }
+            if let Some(id) = &curve {
+                let profile = serde_json::json!({"profile": {"camera": "lc", "base_curve": id}});
+                if fresh || !p.is_edited() {
+                    // Capture One's base look for a raw, the camera's own curve with the app's colour (and the as-shot
+                    // white balance that goes with it), is the photo's baseline, not an edit: Reset returns to it, and
+                    // a photo with nothing else imported stays unedited. A curve the variant chose itself goes on top
+                    // of it as an edit; when the camera's own curve isn't installed the baseline has the colour only.
+                    let baseline = if c1.film_curve_own {
+                        c1.film_curve_default.as_deref().and_then(|stem| capture_one_curve_installed(stem, &mut capture_one_rescanned))
+                    } else {
+                        Some(id.clone())
+                    };
+                    let mut base_profile = serde_json::json!({"camera": "lc"});
+                    if let (Some(base), Some(m)) = (&baseline, base_profile.as_object_mut()) {
+                        m.insert("base_curve".into(), base.clone().into());
+                    }
+                    let relative = lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
+                    let look =
+                        Arc::new(lcc_develop::apply_partial(&p.camera_defaults_as(relative), &serde_json::json!({"profile": base_profile}), 1.0));
+                    p.import_look = Some(look.clone());
+                    p.develop = look;
+                    if baseline.as_ref() != Some(id)
+                        && let Some(map) = partial.as_object_mut()
+                    {
+                        map.insert("profile".into(), serde_json::json!({"base_curve": id}));
+                    }
+                } else if let (Some(map), Some(extra)) = (partial.as_object_mut(), profile.as_object()) {
+                    // a photo edited here that is updated: the curve and colour are applied as edits
+                    map.extend(extra.clone());
+                }
+            }
             if target == crate::crs::Target::RawRelative && partial.get("wb").is_some() {
                 capture_one_wb_approximate = capture_one_wb_approximate.saturating_add(1);
             }
@@ -1676,13 +2711,15 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             planned.insert(photo_id, p.clone());
         }
         if let Some(old) = s.catalog.photo(p.id) {
-            if old.kind != p.kind || old.copy_name != p.copy_name {
-                // Repair older imports, and bring a changed Copy Name across (no op sets one), with existing
-                // reversible operations. Removing just the record leaves album/stack membership intact; the
-                // enclosing batch is atomic. The record's cached previews go with it, so they render again.
+            if old.kind != p.kind || old.copy_name != p.copy_name || old.import_look != p.import_look {
+                // Repair older imports, bring a changed Copy Name across, and give a photo the import look that is
+                // Capture One's base look (no op sets these), with existing reversible operations. Removing just the
+                // record leaves album/stack membership intact; the enclosing batch is atomic. The record's cached
+                // previews go with it, so they render again.
                 let mut repaired = (**old).clone();
                 repaired.kind = p.kind;
                 repaired.copy_name = p.copy_name.clone();
+                repaired.import_look = p.import_look.clone();
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }
             if was_local && promoted.insert(p.id) {
@@ -1704,7 +2741,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 ops.push(Op::SetCaptured { id: p.id, captured: p.captured.clone() });
             } else if let (Some(stored), true) = (&stored, p.captured != stored) {
                 warnings.push(format!(
-                    "image {}: the library's capture time “{stored}” is not a date, so Lightroom's was not applied (undoing the import could not restore it)",
+                    "image {}: the library's capture time “{stored}” is not a date, so {source_name}'s was not applied (undoing the import could not restore it)",
                     src.source_id
                 ));
             }
@@ -1717,9 +2754,44 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             }
         } else {
             imported += 1;
+            created.insert(p.id);
             ops.push(Op::AddPhoto { photo: Box::new(p) });
         }
         by_path.entry(key(&src.path)).or_insert(photo_id);
+        if ops.len() >= COMMIT_PART_OPS {
+            commit_part(s, step, &mut ops, undo0)?;
+        }
+    }
+    if capture_one_exposure_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Exposure: approximate on {capture_one_exposure_approximate} photo(s); on a rendered file the exposure is converted, and above +{} EV Capture One's highlight shoulder isn't reproduced",
+            crate::capture_one_develop::EXPOSURE_SHOULDER_EV
+        ));
+    }
+    if capture_one_highlight_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Highlight: approximate on {capture_one_highlight_approximate} photo(s); strong negative values stay lighter than in Capture One in very bright areas"
+        ));
+    }
+    if capture_one_shadow_approximate > 0 {
+        warnings.push(format!(
+            "Capture One Shadow: approximate on {capture_one_shadow_approximate} photo(s); positive values are imported at twice their value, held to the app's 100, and strong lifts stay darker than in Capture One"
+        ));
+    }
+    if capture_one_saturation_as_vibrance > 0 {
+        warnings.push(format!(
+            "Capture One Saturation: positive values on {capture_one_saturation_as_vibrance} photo(s) are imported as Vibrance, which is approximate; skin tones stay less saturated than in Capture One, and strongly saturated colours are boosted a little less"
+        ));
+    }
+    if capture_one_saturation_rendered > 0 {
+        warnings.push(format!(
+            "Capture One Saturation: approximate on {capture_one_saturation_rendered} rendered file(s); negative values are imported one to one, and the most saturated colours don't darken as much as in Capture One"
+        ));
+    }
+    if capture_one_saturation_unimported > 0 {
+        warnings.push(format!(
+            "Capture One Saturation (positive values): used on {capture_one_saturation_unimported} rendered file(s), not imported yet (the photos keep the rest of their settings)"
+        ));
     }
     if capture_one_wb_approximate > 0 {
         warnings.push(format!(
@@ -1727,7 +2799,35 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
              relative white balance scale, where Capture One's change can only be approximated"
         ));
     }
-    if let Some(first) = untimed.first() {
+    if !capture_one_missing_curves.is_empty() {
+        let photos = capture_one_missing_curves.values().fold(0usize, |a, n| a.saturating_add(*n));
+        // the most used first
+        let mut by_use: Vec<(&String, &usize)> = capture_one_missing_curves.iter().collect();
+        by_use.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let named: Vec<&str> = by_use.iter().take(3).map(|(stem, _)| stem.as_str()).collect();
+        let n = by_use.len();
+        warnings.push(format!(
+            "Capture One base curve: {photos} photo(s) use a curve file that isn't installed ({n} curve{}, e.g. {}); they use the default \
+             base tone. After adding the file, import the catalog again: photos with nothing else imported pick the curve up; photos that got \
+             other Capture One settings keep theirs. To give them the curve, import into a new library with the file in place",
+            if n == 1 { "" } else { "s" },
+            named.join(", ")
+        ));
+    }
+    if capture_one_shared_originals > 0 {
+        warnings.push(format!(
+            "Capture One: {capture_one_shared_originals} catalog image(s) point to the same original as an earlier image and were put on its record; the record keeps the settings of the last image that points to it"
+        ));
+    }
+    if capture_one_not_raw > 0 {
+        warnings.push(format!(
+            "Capture One base curve: {capture_one_not_raw} photo(s) have a film curve but were not set up as raws (a file the app can't develop \
+             yet, or one that couldn't be read); no curve or colour was set for them"
+        ));
+    }
+    // (a Capture One catalog has no usable edit time for an image: its photos with settings are dated at the import and the line would
+    // only repeat that for nearly every photo)
+    if let Some(first) = untimed.first().filter(|_| !is_capture_one) {
         let named: Vec<String> = untimed.iter().take(LEFT_OUT_NAMED).map(i64::to_string).collect();
         let more = untimed.len() - named.len();
         let more = if more > 0 { format!(" and {more} more") } else { String::new() };
@@ -1736,6 +2836,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             "{which}: Lightroom's last edit time is missing or not a date; photos with develop settings are dated at the import, the others keep any edit date they already had"
         ));
     }
+    photos_span.set("done", lcc_diag::Val::U64(photos_total));
+    photos_span.finish(lcc_diag::Outcome::Ok);
+    let collections_span = lcc_diag::span(lcc_diag::Subsystem::Commit, "apply_collections", lcc_diag::Class::Top, &[]);
     let rows = first_of_each_collection(&data, &mut warnings);
     let mut albums = HashMap::new();
     // Two collections never share an album. An index that names one album for two gives the second a new one; the
@@ -1939,7 +3042,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 {
                     album.parent = None;
                     warnings.push(format!(
-                        "{}: its collection set could not be created first; imported at the top level (Lightroom collection {})",
+                        "{}: its collection set could not be created first; imported at the top level ({source_name} collection {})",
                         album.name,
                         number(collection, "id_local")
                     ));
@@ -1962,7 +3065,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                         (None, None) => "at the top level".to_string(),
                     };
                     // the Lightroom id tells apart collections that share a name (#2165)
-                    warnings.push(format!("{}: {why}; imported {to} (Lightroom collection {})", album.name, number(collection, "id_local")));
+                    warnings.push(format!("{}: {why}; imported {to} ({source_name} collection {})", album.name, number(collection, "id_local")));
                 }
                 if album.folder {
                     added_folders.insert(id);
@@ -1972,15 +3075,25 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
     }
     let stacks = stack_ops(s, &data, &ids, &mut ops, &mut warnings);
-    // the undo step names the program the catalog comes from
-    let step =
-        if crate::capture_one_catalog::is_capture_one(Path::new(&data.source)) { "Import Capture One Catalog" } else { "Import Lightroom Catalog" };
     if !ops.is_empty() {
         s.commit(step, Op::Batch { ops })?;
     }
     s.merge_undo(s.undo.len().saturating_sub(undo0), step);
+    collections_span.finish(lcc_diag::Outcome::Ok);
+    // The file step stamped each photo as its file and sidecar gave it; the catalog's values are over that now.
+    // Compare them: in step where they agree, a conflict where the sidecar says something else (Lightroom's "metadata
+    // was changed externally"), never "changed in the catalog" for every photo (issue #1312).
+    let disagree = s.stamp_against_sidecars(sidecars_read);
+    if disagree > 0 {
+        let (whose, say, marked) = if disagree == 1 { ("photo's XMP sidecar", "says", "it is") } else { ("photos' XMP sidecars", "say", "they are") };
+        warnings.push(format!(
+            "{disagree} {whose} {say} something other than the catalog (changed by another app?): the catalog's values were \
+             imported and {marked} marked with a metadata conflict. Read Metadata from File takes the sidecar's values, Save \
+             Metadata to File writes the catalog's"
+        ));
+    }
     Ok(AppliedImport {
-        report: json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":albums.len(),"smartAlbums":smart_albums,"smartAsStatic":static_smart,"smartKept":smart_kept,"savedPrints":saved_prints,"stacks":stacks,"historySteps":history_imported,"snapshots":snapshots_imported,"preservedExistingEdits":preserved,"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
+        report: json!({"source":data.source,"sidecarsDisagree":disagree,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":albums.len(),"smartAlbums":smart_albums,"smartAsStatic":static_smart,"smartKept":smart_kept,"savedPrints":saved_prints,"stacks":stacks,"historySteps":history_imported,"snapshots":snapshots_imported,"preservedExistingEdits":preserved,"missing":missing,"failed":files.failed,"warnings":warnings,"settingsWarnings":settings_warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
         index: index.clone(),
     })
 }
@@ -2028,13 +3141,25 @@ fn leads_to(
 }
 
 /// Lightroom folder stacks → stacks, top (position 1) first. Photos already stacked in the library
-/// keep their stack; a stack that would have fewer than two photos is skipped.
+/// keep their stack; a stack that would have fewer than two photos is skipped. A row whose stack is
+/// not a whole number names no stack: read as 0, rows with a missing or NULL stack would all join
+/// one stack of unrelated photos.
 fn stack_ops(s: &mut crate::Session, data: &CatalogImport, ids: &HashMap<i64, PhotoId>, ops: &mut Vec<Op>, warnings: &mut Vec<String>) -> usize {
     let mut groups: BTreeMap<i64, Vec<(f64, PhotoId, bool)>> = BTreeMap::new();
+    let mut unstacked = 0usize;
     for r in &data.stacks {
         let Some(photo) = image_of(r).and_then(|image| ids.get(&image).copied()) else { continue };
+        let Some(stack) = id_of(r, "stack") else {
+            unstacked += 1;
+            continue;
+        };
         let position = r.get("position").and_then(Value::as_f64).filter(|p| p.is_finite()).unwrap_or(f64::MAX);
-        groups.entry(number(r, "stack")).or_default().push((position, photo, number(r, "collapsed") != 0));
+        groups.entry(stack).or_default().push((position, photo, number(r, "collapsed") != 0));
+    }
+    match unstacked {
+        0 => {}
+        1 => warnings.push("AgLibraryFolderStackImage: 1 record skipped; its stack is not a stack id".into()),
+        n => warnings.push(format!("AgLibraryFolderStackImage: {n} records skipped; their stack is not a stack id")),
     }
     let mut taken: HashSet<PhotoId> = HashSet::new();
     let mut made = 0;
@@ -2072,6 +3197,35 @@ fn collection_parent(collection: &Row, collections: &HashMap<i64, &Row>, sets: &
         at = collections.get(&at).map_or(0, |r| number(r, "parent"));
     }
     ((at != 0).then_some(at), at != number(collection, "parent"))
+}
+
+/// Keyword `tag`'s path (`Travel|Goa`) from Lightroom's keyword rows (by `id_local`), each level as the app keeps a
+/// typed keyword: trimmed, empty ones dropped. A tree that loops, or is deeper than the app keeps (every ancestor
+/// visited counts, named or not), is cut there with a warning rather than the whole import refused (issue #1591,
+/// entry 7): a loop keeps the levels up to where it closes, a deep one its nearest levels.
+fn keyword_path(tag: i64, keyword_rows: &HashMap<i64, Row>, warnings: &mut Vec<String>) -> Option<String> {
+    let max = lcc_catalog::keywords::MAX_TREE_LEVELS;
+    let mut parts = Vec::new();
+    let mut at = tag;
+    let mut seen = HashSet::new();
+    while at != 0 {
+        if !seen.insert(at) {
+            warnings.push(format!("keyword {tag}: its parents loop back to keyword {at}; imported from there down"));
+            break;
+        }
+        if seen.len() > max {
+            warnings.push(format!("keyword {tag}: more than {max} levels deep; imported with its nearest {max} levels"));
+            break;
+        }
+        let Some(k) = keyword_rows.get(&at) else { break };
+        let name = text(k, "name").trim();
+        if !name.is_empty() {
+            parts.push(name.to_string());
+        }
+        at = number(k, "parent");
+    }
+    parts.reverse();
+    Some(lcc_catalog::keywords::clean(&parts.join("|"))).filter(|p| !p.is_empty())
 }
 
 #[cfg(test)]
@@ -2159,6 +3313,8 @@ pub(crate) mod tests {
             keywords: vec!["Travel|Goa".into()],
             history: vec![row(json!({"text":"s = { Exposure2012 = 0.5 }"}))],
             snapshots: Vec::new(),
+            caption: String::new(),
+            rights: CatalogRights::default(),
             original: Original::Local,
             as_shot_white: None,
             capture_one: None,
@@ -2318,11 +3474,11 @@ pub(crate) mod tests {
         dropped.sort();
         let mapped = PUBLIC_CRS_FIELDS.len() - dropped.len();
         eprintln!("crs coverage: {mapped} of {} public fields map; dropped: {dropped:?}", PUBLIC_CRS_FIELDS.len());
-        // No equivalent in the app: Lightroom's algorithm / tool bookkeeping (auto white version,
+        // No equivalent in the app: Lightroom's tool bookkeeping (auto white version is quiet since upstream #4747;
         // Upright's preview, centre mode and focal length: ours computes its own) and the pre-2012
         // single Defringe switch. Reported as unmapped and kept in the archive. (Lens profile setup
         // is bookkeeping the import ignores, `crs::IGNORED`: not reported.)
-        let expected = ["AutoWhiteVersion", "Defringe", "UprightCenterMode", "UprightFocalLength35mm", "UprightPreview"];
+        let expected = ["Defringe", "UprightCenterMode", "UprightFocalLength35mm", "UprightPreview"];
         assert_eq!(dropped, expected, "{mapped} mapped");
     }
 
@@ -2375,7 +3531,7 @@ pub(crate) mod tests {
         let dir = fixture::dir(tag);
         let catalog = dir.join("test.lrcat");
         fixture::write(&catalog, &[Table { name: "Adobe_libraryImageDevelopHistoryStep", columns: fixture::HISTORY_COLUMNS, rows: steps }]);
-        let reader = Reader { db: Database::open_with_wal(std::fs::read(&catalog).unwrap(), &[]).unwrap() };
+        let reader = Reader::new(Database::open_with_wal(std::fs::read(&catalog).unwrap(), &[]).unwrap(), 0);
         let _ = std::fs::remove_dir_all(dir);
         let mut warnings = Vec::new();
         let grouped = reader.grouped_within("Adobe_libraryImageDevelopHistoryStep", 1 << 20, &mut warnings, &AtomicBool::new(false)).unwrap();
@@ -2393,8 +3549,50 @@ pub(crate) mod tests {
         let steps = (1..=4).map(|id| fixture::history_step(id, 1, id as f64, "Step", Field::Blob(fixture::compressed(&big)))).collect();
         let (rows, warnings) = steps_within_one_mib("history-budget", steps);
         assert_eq!(rows.len(), 4, "every step is still read");
-        assert_eq!(rows.iter().filter(|r| r.contains_key("text")).count(), 2, "the two steps within 1 MiB keep their settings");
-        assert_eq!(warnings, ["2 history steps read without their settings: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep"]);
+        let kept: Vec<i64> = rows.iter().filter(|r| r.contains_key("text")).map(|r| number(r, "id_local")).collect();
+        assert_eq!(kept, [3, 4], "the two newest steps within 1 MiB keep their settings");
+        assert_eq!(
+            warnings,
+            [
+                "2 history steps read without their settings: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep, so each photo kept its newest ones"
+            ]
+        );
+    }
+
+    /// A table past its budget is spent on every photo's newest settings first, not in table order (issue #1312): a
+    /// photo whose steps come late in the table keeps its newest step even when earlier photos alone fill the budget.
+    #[test]
+    fn a_table_past_its_budget_keeps_every_photos_newest_settings() {
+        use crate::lightroom_fixture::{self as fixture, Field};
+        let big = "x".repeat(300 << 10);
+        let blob = || Field::Blob(fixture::compressed(&big));
+        // photo 1's four steps come first in the table; photos 2 and 3 have one step each, after them
+        let mut steps: Vec<_> = (1..=4).map(|id| fixture::history_step(id, 1, id as f64, "Step", blob())).collect();
+        steps.push(fixture::history_step(5, 2, 1.0, "Step", blob()));
+        steps.push(fixture::history_step(6, 3, 1.0, "Step", blob()));
+        let (rows, warnings) = steps_within_one_mib("history-budget-fair", steps);
+        assert_eq!(rows.len(), 6, "every step is still read");
+        let kept: Vec<i64> = rows.iter().filter(|r| r.contains_key("text")).map(|r| number(r, "id_local")).collect();
+        assert_eq!(kept, [4, 5, 6], "each photo's newest step fits first; photo 1's older ones don't");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let base = Arc::new(lcc_develop::DevelopSettings::default());
+        let per_photo = |image: i64| {
+            let mine: Vec<Row> = rows.iter().filter(|r| image_of(r) == Some(image)).cloned().collect();
+            history_steps(&mine, &base, &base, |_| Ok((json!({}), Vec::new()))).0.len()
+        };
+        assert_eq!((per_photo(1), per_photo(2), per_photo(3)), (1, 1, 1), "every photo gets its history");
+    }
+
+    /// The budget grows with the catalog and the machine, and never drops below what every catalog had before.
+    #[test]
+    fn the_settings_budget_follows_the_catalog_and_the_machine() {
+        let gib = 1u64 << 30;
+        assert_eq!(settings_budget(0, Some(64 * gib), None), MIN_DECODED_SETTINGS, "a tiny catalog keeps the old floor");
+        assert_eq!(settings_budget(gib, Some(64 * gib), None), (16 * gib) as usize, "a quarter of 64 GB holds a 1 GB catalog's settings");
+        assert_eq!(settings_budget(100 << 20, Some(64 * gib), None), (3200u64 << 20) as usize, "32 times a 100 MB catalog");
+        assert_eq!(settings_budget(gib, Some(64 * gib), Some(2 * gib)), gib as usize, "half of what is free when that is less");
+        assert_eq!(settings_budget(gib, None, None), gib as usize, "1 GiB when the machine doesn't say");
+        assert_eq!(settings_budget(u64::MAX, Some(u64::MAX), Some(u64::MAX)), (u64::MAX / 4).min(usize::MAX as u64) as usize, "no overflow");
     }
 
     /// Rows read past the budget get no History entry or version, and aren't counted again in each image's "could not
@@ -2406,10 +3604,97 @@ pub(crate) mod tests {
         let steps = (1..=4).map(|id| fixture::history_step(id, 1, id as f64, "Step", Field::Blob(fixture::compressed(&big)))).collect();
         let (rows, _) = steps_within_one_mib("history-budget-count", steps);
         let base = Arc::new(lcc_develop::DevelopSettings::default());
-        let (history, skipped) = history_steps(&rows, &base, &base, |_| Ok((json!({}), Vec::new())));
+        let (history, skipped, _) = history_steps(&rows, &base, &base, |_| Ok((json!({}), Vec::new())));
         assert_eq!((history.len(), skipped), (2, 0), "the two steps within the budget import; the rest aren't unreadable");
         let (versions, skipped) = snapshot_versions(&rows, &base, "now", |_| Ok((json!({}), Vec::new())));
         assert_eq!((versions.len(), skipped), (2, 0), "the same for snapshots");
+    }
+
+    /// `n` readable history rows, oldest first, named `Step 0`..
+    fn numbered_steps(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| {
+                serde_json::from_value(json!({"id_local": i + 10, "name": format!("Step {i}"), "dateCreated": i as f64, "text": format!("step {i}")}))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// History keeps the newest `HISTORY_LIMIT` entries and counts the ones it leaves out, so the import can say so
+    /// (FX-17): at the limit nothing is left out, one past it leaves out exactly the oldest one.
+    #[test]
+    fn history_past_the_limit_is_counted_and_keeps_the_newest() {
+        let limit = lcc_catalog::HISTORY_LIMIT;
+        let base = Arc::new(lcc_develop::DevelopSettings::default());
+        let same = |_: &str| Ok((json!({}), Vec::new()));
+        for (rows, kept, left_out) in [(limit - 1, limit - 1, 0), (limit, limit, 0), (limit + 1, limit, 1), (limit + 50, limit, 50)] {
+            let (steps, skipped, out) = history_steps(&numbered_steps(rows), &base, &base, same);
+            assert_eq!((steps.len(), skipped, out), (kept, 0, left_out), "{rows} rows");
+            assert_eq!(steps.first().map(|s| s.label.clone()), Some(format!("Step {left_out}")), "the oldest go first ({rows} rows)");
+        }
+        // the final "Lightroom catalog" entry takes a slot too, and is never the one left out
+        let current = Arc::new(lcc_develop::apply_partial(&base, &json!({"light": {"exposure": 1.0}}), 1.0));
+        let (steps, _, out) = history_steps(&numbered_steps(limit), &base, &current, same);
+        assert_eq!((steps.len(), out), (limit, 1));
+        assert_eq!(steps.last().map(|s| s.label.as_str()), Some("Lightroom catalog"));
+    }
+
+    /// A photo with more Lightroom steps than History keeps imports the newest ones and says how many oldest ones were
+    /// left out; the report counts only what was kept. At exactly the limit nothing is left out or warned about (FX-17).
+    /// (In memory: the SQLite fixture writes one page per table, too small for 250 steps.)
+    #[test]
+    fn history_past_the_limit_is_reported_when_imported() {
+        let limit = lcc_catalog::HISTORY_LIMIT;
+        for (older, left_out) in [(limit - 1, 0), (limit + 49, 50)] {
+            let mut data = sample();
+            data.photos.retain(|p| p.source_id == 1);
+            let current = data.photos[0].settings.clone();
+            let mut history: Vec<Row> = (0..older)
+                .map(|i| row(json!({"id_local": i + 10, "name": format!("Step {i}"), "dateCreated": i as f64, "text": "s = { Exposure2012 = 0.5 }"})))
+                .collect();
+            history.push(row(json!({"id_local": 5000, "name": "Last", "dateCreated": 5000.0, "text": current})));
+            data.photos[0].history = history;
+            let mut s = crate::Session::new();
+            let r = apply(&mut s, data, false).unwrap();
+            let photo = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+            assert_eq!(photo.history.len(), limit, "{older} older steps: {r}");
+            assert_eq!(photo.history.first().map(|h| h.label.clone()), Some(format!("Step {left_out}")), "the oldest go first");
+            assert_eq!(photo.history.last().map(|h| h.label.as_str()), Some("Last"), "History still ends where the photo is");
+            assert_eq!(r["historySteps"], json!(limit), "{r}");
+            let warned: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("left out")).collect();
+            let expected = format!("image 1: History keeps the newest {limit} steps; the oldest {left_out} Lightroom step(s) were left out");
+            assert_eq!(warned, if left_out == 0 { vec![] } else { vec![expected.as_str()] }, "{r}");
+        }
+    }
+
+    /// A step or snapshot whose mapped settings the develop engine rejects is skipped and counted, not imported as a
+    /// copy of the base settings (FX-27).
+    #[test]
+    fn a_step_or_snapshot_the_develop_engine_rejects_is_skipped_and_counted() {
+        let base = Arc::new(lcc_develop::DevelopSettings::default());
+        let map =
+            |t: &str| Ok((if t == "step 1" { json!({"light": {"exposure": "bright"}}) } else { json!({"light": {"exposure": 0.5}}) }, Vec::new()));
+        let rows = numbered_steps(3);
+        let (steps, skipped, _) = history_steps(&rows, &base, &base, map);
+        let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(skipped, 1);
+        assert!(!labels.contains(&"Step 1"), "{labels:?}");
+        assert!(steps.iter().filter(|s| s.label.starts_with("Step")).all(|s| s.settings.light.exposure == 0.5), "{labels:?}");
+        let (versions, skipped) = snapshot_versions(&rows, &base, "now", map);
+        assert_eq!((versions.len(), skipped), (2, 1));
+    }
+
+    /// The photo's own settings: a partial the develop engine rejects is an error naming why (so the import warns and
+    /// leaves the photo unedited), like one that couldn't be mapped; a good one applies and keeps its unmapped keys.
+    #[test]
+    fn settings_the_develop_engine_rejects_are_an_error_not_an_unchanged_edit() {
+        let base = Arc::new(lcc_develop::DevelopSettings::default());
+        let rejected = apply_mapped(&base, Ok((json!({"light": {"exposure": "bright"}}), Vec::new())));
+        assert!(rejected.as_ref().is_err_and(|e| e.contains("rejected")), "{rejected:?}");
+        let unmapped = apply_mapped(&base, Err("no settings".into()));
+        assert_eq!(unmapped.err().as_deref(), Some("no settings"));
+        let (develop, unknown) = apply_mapped(&base, Ok((json!({"light": {"exposure": 0.5}}), vec!["Odd".into()]))).unwrap();
+        assert_eq!((develop.light.exposure, unknown), (0.5, vec!["Odd".to_string()]));
     }
 
     /// A stream that inflates past the length its header declares is stopped there, not inflated up to 16 MiB first.
@@ -2424,7 +3709,7 @@ pub(crate) mod tests {
     }
 
     /// Settings that fail to decode still cost their declared length, so a catalog of damaged rows can't make the
-    /// reader inflate without bound: past the budget, the rest are left out without being inflated.
+    /// reader inflate without bound: each pass inflates at most the budget, and each damaged step is named once.
     #[test]
     fn settings_that_fail_to_decode_still_count_against_the_budget() {
         use crate::lightroom_fixture::{self as fixture, Field};
@@ -2438,9 +3723,10 @@ pub(crate) mod tests {
             [
                 "image 1: history step 1: invalid compressed settings",
                 "image 1: history step 2: invalid compressed settings",
-                "2 history steps read without their settings: more than 1 MiB of settings in Adobe_libraryImageDevelopHistoryStep",
+                "image 1: history step 3: invalid compressed settings",
+                "image 1: history step 4: invalid compressed settings",
             ],
-            "the two damaged steps within 1 MiB are tried; the other two aren't"
+            "the two oldest are tried first in table order, then the two newest in the second pass"
         );
     }
 
@@ -2565,6 +3851,22 @@ pub(crate) mod tests {
         assert!(s.catalog.photos().all(|p| p.copy_name.as_deref() != Some("Far copy")), "the refused original's copy became a record: {r}");
     }
 
+    /// A Lightroom virtual copy still starts from its master's record: what its own settings text doesn't say
+    /// (here the master's Contrast), its edit history and its keywords come from the master, as before Capture One
+    /// variants were given their own start.
+    #[test]
+    fn a_lightroom_virtual_copy_still_starts_from_its_master() {
+        let mut s = crate::Session::new();
+        apply(&mut s, sample(), false).unwrap();
+        let master = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().clone();
+        let copy = s.catalog.photos().find(|p| p.copy_of == Some(master.id)).unwrap().clone();
+        assert_eq!((master.develop.light.exposure, master.develop.light.contrast), (1.25, 17.0));
+        assert_eq!(copy.develop.light.exposure, -0.5, "its own setting");
+        assert_eq!(copy.develop.light.contrast, 17.0, "the master's, which the copy's settings don't mention");
+        assert_eq!(copy.meta.keywords, master.meta.keywords);
+        assert_eq!((master.rating, copy.rating), (5, 2), "each has its own rating");
+    }
+
     #[test]
     fn offline_local_master_and_copy_join_library_with_one_undo_step() {
         let mut s = crate::Session::new();
@@ -2612,6 +3914,53 @@ pub(crate) mod tests {
         let third = import(&mut s);
         assert_eq!(third["imported"], 2);
         assert!(s.catalog.photos().all(|photo| !photo.local));
+    }
+
+    #[test]
+    fn a_catalog_committed_in_many_parts_is_still_one_undo_step() {
+        let mut s = crate::Session::new();
+        let mut data = sample();
+        let master = data.photos.iter().find(|p| number(&p.image, "masterImage") == 0).unwrap().clone();
+        data.photos.clear();
+        for n in 1..=40_i64 {
+            let mut p = master.clone();
+            p.source_id = n;
+            p.uuid = format!("test-{n}");
+            p.path = format!("/missing/test-{n}.ARW");
+            p.image.insert("id_local".into(), json!(n));
+            data.photos.push(p);
+        }
+        // two Lightroom images of one file stay two photos, even when they land in different parts
+        let mut twin = data.photos[0].clone();
+        twin.source_id = 41;
+        twin.uuid = "test-twin".into();
+        twin.image.insert("id_local".into(), json!(41));
+        data.photos.push(twin);
+        data.members.clear();
+        let r = apply(&mut s, data, false).unwrap();
+        const { assert!(COMMIT_PART_OPS < 41, "the test must span several parts") };
+        assert_eq!(r["imported"], 41);
+        assert_eq!(s.catalog.photos().count(), 41);
+        assert_eq!(s.undo.len(), 1, "every part folds into the import's one step");
+        s.undo_step().unwrap();
+        assert_eq!(s.catalog.photos().count(), 0, "one undo takes back every part");
+        s.redo_step().unwrap();
+        assert_eq!(s.catalog.photos().count(), 41);
+    }
+
+    /// Taking an import back after its parts were committed leaves the catalog as it was before it.
+    #[test]
+    fn a_failed_import_takes_back_the_parts_it_committed() {
+        let mut s = crate::Session::new();
+        let mut data = sample();
+        data.members.clear();
+        let undo0 = s.undo.len();
+        apply(&mut s, data, false).unwrap();
+        assert!(s.catalog.photos().count() > 0);
+        crate::lightroom_job::undo_since(&mut s, undo0).unwrap();
+        assert_eq!(s.catalog.photos().count(), 0);
+        assert_eq!(s.catalog.albums().count(), 0);
+        assert!(s.undo.is_empty() && s.redo.is_empty(), "nothing is left to redo either");
     }
 
     #[test]
@@ -3046,6 +4395,39 @@ pub(crate) mod tests {
         assert_ne!(picks.id, old);
         assert_eq!(picks.photos.len(), 1);
     }
+    /// Re-importing a catalog without Update Existing leaves the rating, flag, label, keywords and caption of a photo
+    /// the library already had as the library has them, and counts that photo as kept only when something differed;
+    /// Update Existing brings the catalog's in (issue #1591, entry 1).
+    #[test]
+    fn a_reimport_keeps_the_librarys_marks_unless_updating_existing() {
+        let mut s = crate::Session::new();
+        let data = sample();
+        let first = apply(&mut s, data.clone(), false).unwrap();
+        assert_eq!(first["preservedExistingEdits"], 0, "{first}");
+        let id = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().id;
+        let unchanged = apply(&mut s, data.clone(), false).unwrap();
+        assert_eq!(unchanged["preservedExistingEdits"], 0, "nothing differed, so nothing was kept: {unchanged}");
+        let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+        meta.keywords = vec!["Mine".into()];
+        meta.caption = "My caption".into();
+        for op in [
+            Op::SetRating { id, rating: 1 },
+            Op::SetFlag { id, flag: Flag::None },
+            Op::SetLabel { id, label: Some(lcc_catalog::ColorLabel::Green) },
+            Op::SetMeta { id, meta: Box::new(meta) },
+        ] {
+            s.catalog.apply(op).unwrap();
+        }
+        let r = apply(&mut s, data.clone(), false).unwrap();
+        let q = s.catalog.photo(id).unwrap();
+        assert_eq!((q.rating, q.flag, q.label), (1, Flag::None, Some(lcc_catalog::ColorLabel::Green)), "{r}");
+        assert_eq!((q.meta.keywords.clone(), q.meta.caption.as_str()), (vec!["Mine".to_string()], "My caption"));
+        assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+        let r = apply(&mut s, data, true).unwrap();
+        let q = s.catalog.photo(id).unwrap();
+        assert_eq!((q.rating, q.flag), (5, Flag::Pick), "Update Existing takes the catalog's: {r}");
+        assert_eq!(q.meta.keywords, vec!["Travel|Goa".to_string()]);
+    }
     #[test]
     fn preserves_existing_edits_and_rejects_invalid_structure_before_mutation() {
         let mut s = crate::Session::new();
@@ -3071,9 +4453,9 @@ pub(crate) mod tests {
         let packet = b"<x:xmpmeta>example</x:xmpmeta>";
         let mut encoded = (packet.len() as u32).to_be_bytes().to_vec();
         encoded.extend(miniz_oxide::deflate::compress_to_vec_zlib(packet, 6));
-        assert_eq!(xmp(Some(&json!(encoded))).unwrap(), String::from_utf8_lossy(packet));
+        assert_eq!(xmp(Some(json!(encoded))).unwrap(), String::from_utf8_lossy(packet));
         encoded[0] = 0xff;
-        assert!(xmp(Some(&json!(encoded))).is_err());
+        assert!(xmp(Some(json!(encoded))).is_err());
         let (partial, _) = mapped_settings(
             "s = { Exposure2012 = 0.75, ToneCurvePV2012 = {0,0,128,150,255,255} }",
             crate::crs::Target::RawAbsolute,
@@ -3330,6 +4712,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// A cached packet that carries the app's own saved settings with one key that cannot be read is reported once, in the
+    /// typed shape (`settingsWarnings`, naming the image and the key) and as one plain line among the warnings, where it used
+    /// to be logged twice with a typed entry nothing read; the readable key lands.
+    #[test]
+    fn a_packets_unreadable_saved_settings_are_reported_once_and_typed() {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].xmp = lcc_meta::write_xmp(&lcc_meta::Metadata::default(), Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#));
+        let image = format!("image {}", data.photos[0].source_id);
+        let mut s = crate::Session::new();
+        let r = apply(&mut s, data, false).unwrap();
+        let typed = r["settingsWarnings"].as_array().expect("the typed warnings");
+        assert_eq!(typed.len(), 1, "{r}");
+        assert_eq!((typed[0]["code"].as_str(), typed[0]["path"].as_str()), (Some("settingsUnreadable"), Some(image.as_str())), "{r}");
+        assert_eq!(typed[0]["fields"], json!(["lc:settings.light"]), "{r}");
+        let lines: Vec<_> =
+            r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("saved develop settings")).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let p = s.catalog.photos().next().unwrap();
+        assert_eq!((typed[0]["photo"].as_u64(), p.develop.effects.clarity), (Some(p.id.0), 40.0));
+    }
+
     #[test]
     fn imported_crops_use_the_catalog_orientation() {
         let mut data = sample();
@@ -3401,6 +4806,36 @@ pub(crate) mod tests {
                 .unwrap();
         assert_eq!(partial["light"]["exposure"], -5.0);
         assert_eq!(partial["light"]["contrast"], -100.0);
+    }
+
+    /// The "not set" value in the cached packet on an older process version's field is no value either: Shadows
+    /// (process 2010) is converted to Blacks on reading, so -999999 there came in as Blacks +100 when it was only
+    /// stripped after mapping. The develop text still applies.
+    #[test]
+    fn a_not_set_value_on_an_old_process_field_in_the_cached_packet_is_no_value() {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].settings = "s = { Exposure2012 = 0.5 }".into();
+        // only old-process fields in the packet: a process 2012 field there would make the old ones be ignored anyway
+        data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Shadows="-999999" crs:Brightness=" -999999 "/></rdf:RDF></x:xmpmeta>"#.into();
+        let mut s = crate::Session::new();
+        apply(&mut s, data, false).unwrap();
+        let p = s.catalog.photos().next().unwrap();
+        let defaults = p.camera_defaults();
+        assert_eq!(p.develop.light.blacks, defaults.light.blacks, "Shadows -999999 is no Blacks value");
+        assert_eq!(p.develop.light.shadows, defaults.light.shadows);
+        assert_eq!(p.develop.light.exposure, 0.5, "the develop text still applies");
+        // and the stripping touches only crs: fields that say "not set"
+        let mut d = lcc_meta::parse_xmp(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" crs:Shadows="-999999" crs:Blacks2012="-999998" crs:Exposure2012="-999999.5" xmp:Rating="-999999"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        strip_unset_crs_fields(&mut d);
+        assert!(!d.properties.contains_key("crs:Shadows"));
+        for kept in ["crs:Blacks2012", "crs:Exposure2012", "xmp:Rating"] {
+            assert!(d.properties.contains_key(kept), "{kept} was removed: {:?}", d.properties);
+        }
     }
 
     #[test]
@@ -3648,6 +5083,48 @@ pub(crate) mod tests {
         assert_eq!(s.catalog.albums().count(), 2);
         assert_eq!(s.catalog.photo(id).unwrap().captured.as_deref(), Some("2024-01-16T12:34:56"));
         s.close_library().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An import index past the old 16 MiB limit is read and written again, so a re-import of a large catalog still
+    /// finds every photo, copy and album it made before and adds none twice (issue #1312).
+    #[test]
+    fn reimport_with_an_index_past_sixteen_mib_adds_nothing_twice() {
+        let dir = std::env::temp_dir().join(format!("app-lrcat-big-index-{}", std::process::id()));
+        let mut s = crate::Session::new();
+        s.open_library(&dir, false).unwrap();
+        let data = sample();
+        let first = apply(&mut s, data.clone(), false).unwrap();
+        let index_path = dir.join("Interop/lightroom-index.json");
+        let mut index: ImportIndex = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        let (photos, albums) = (s.catalog.len(), s.catalog.albums().count());
+        // entries a catalog of ~400,000 photos would leave (other sources, so they map nothing here)
+        for n in 0..400_000u64 {
+            index.photos.insert(format!("lr:/elsewhere/archive.lrcat:{n:012}"), 1_000_000 + n);
+        }
+        let padded = serde_json::to_vec(&index).unwrap();
+        assert!(padded.len() > 16 * 1024 * 1024, "{} bytes", padded.len());
+        std::fs::write(&index_path, padded).unwrap();
+        let second = apply(&mut s, data, true).unwrap();
+        assert_eq!(first["mapping"], second["mapping"]);
+        assert_eq!(second["imported"], 0, "nothing is added twice");
+        assert_eq!((s.catalog.len(), s.catalog.albums().count()), (photos, albums));
+        let kept = load_index(Some(&index_path)).unwrap();
+        assert!(kept.photos.len() > 400_000, "the large index was written back whole");
+        s.close_library().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A hostile index (not JSON, or the wrong shape) is an error naming it, never a panic.
+    #[test]
+    fn a_hostile_import_index_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("app-lrcat-bad-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lightroom-index.json");
+        for bytes in [&b"\xff\xfe{"[..], b"[1,2,3]", b"{\"photos\":{\"a\":-1}}", b""] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(load_index(Some(&path)).is_err(), "{bytes:?}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4175,6 +5652,214 @@ pub(crate) mod tests {
         result
     }
 
+    /// Upstream #4293 (issue #4043): Lightroom keeps an image's caption in its `AgLibraryIPTC` table, and the XMP
+    /// packet it caches may not restate it. The table's caption wins; a blank one, another image's row or no table
+    /// leaves the packet's.
+    #[test]
+    fn a_catalog_caption_comes_from_lightrooms_iptc_table() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-iptc-caption-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">From the packet</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let import_with = |iptc: Option<Vec<SqlValue>>, cached: bool| {
+            let path = dir.join("captions.lrcat");
+            let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+            if cached {
+                tables.push(("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", vec![N, I(1), T(packet.into())]));
+            }
+            if let Some(row) = iptc {
+                tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, copyright, image", row));
+            }
+            std::fs::write(&path, native_catalog(&tables)).unwrap();
+            let mut s = crate::Session::new();
+            let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+            let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
+            s.catalog.photo(id).unwrap().meta.caption.clone()
+        };
+        let import = |iptc| import_with(iptc, false);
+        assert_eq!(import(Some(vec![N, T("Harbour at dawn".into()), N, I(1)])), "Harbour at dawn");
+        assert_eq!(import(Some(vec![N, T("  ".into()), N, I(1)])), "", "a blank caption isn't one");
+        assert_eq!(import(Some(vec![N, T("Another image's".into()), N, I(2)])), "", "only the image's own row");
+        assert_eq!(import(None), "", "a catalog without the table imports as before");
+        let cached = |iptc| import_with(iptc, true);
+        assert_eq!(cached(None), "From the packet", "the packet's caption imports as before");
+        assert_eq!(cached(Some(vec![N, T("Harbour at dawn".into()), N, I(1)])), "Harbour at dawn", "the table's caption wins");
+        assert_eq!(cached(Some(vec![N, T("  ".into()), N, I(1)])), "From the packet", "a blank caption keeps the packet's");
+        assert_eq!(cached(Some(vec![N, T("Another image's".into()), N, I(2)])), "From the packet", "another image's row keeps it");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #1591, entry 6: Lightroom's IPTC copyright notice and creator come across, over the cached packet's;
+    /// a catalog without them, or with another image's, gives none.
+    #[test]
+    fn a_catalogs_copyright_and_creator_come_from_its_iptc_tables() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-iptc-rights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let import = |image: i64, creators: bool| {
+            let path = dir.join("rights.lrcat");
+            let mut tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> =
+                photo_tables((dir.to_str().unwrap(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+            tables.push((
+                "AgLibraryIPTC",
+                "id_local INTEGER PRIMARY KEY, caption, copyright, image",
+                vec![vec![N, N, T(" © 2024 A. Person ".into()), I(image)]],
+            ));
+            if creators {
+                tables.push((
+                    "AgInternedIptcCreator",
+                    "id_local INTEGER PRIMARY KEY, searchIndex, value",
+                    vec![vec![I(7), N, T("A. Person".into())]],
+                ));
+                tables.push(("AgHarvestedIptcMetadata", "id_local INTEGER PRIMARY KEY, image, creatorDataRef", vec![vec![N, I(image), I(7)]]));
+            }
+            std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+            let mut s = crate::Session::new();
+            let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+            let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
+            let meta = s.catalog.photo(id).unwrap().meta.clone();
+            (meta.copyright, meta.creator)
+        };
+        assert_eq!(import(1, true), ("© 2024 A. Person".to_string(), "A. Person".to_string()));
+        assert_eq!(import(1, false), ("© 2024 A. Person".to_string(), String::new()), "no harvested tables: no creator");
+        assert_eq!(import(2, true), (String::new(), String::new()), "another image's rows give this one none");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #1591, entry 6: a table of what a user made in Lightroom that the import doesn't read is named in the
+    /// warnings when it holds rows, and not when it is empty.
+    #[test]
+    fn a_non_empty_table_the_import_leaves_out_is_reported() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unread.lrcat");
+        let mut tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> =
+            photo_tables((dir.to_str().unwrap(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+        tables.push(("AgLibraryFace", "id_local INTEGER PRIMARY KEY, image", vec![vec![N, I(1)], vec![N, I(1)]]));
+        tables.push(("AgLibraryKeywordSynonym", "id_local INTEGER PRIMARY KEY, keyword, name", vec![]));
+        tables.push(("AgPhotoProperty", "id_local INTEGER PRIMARY KEY, photo, internalValue", vec![vec![N, I(1), T("x".into())]]));
+        std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+        let warnings = read(&path).unwrap().warnings;
+        let named = |table: &str| warnings.iter().filter(|w| w.contains(&format!("Lightroom table {table})"))).count();
+        assert_eq!((named("AgLibraryFace"), named("AgPhotoProperty")), (1, 1), "{warnings:?}");
+        assert_eq!(named("AgLibraryKeywordSynonym"), 0, "an empty table isn't reported: {warnings:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #1590, entry 4: the catalog's version is read, and one outside the checked range, or unreadable, is
+    /// a warning; a Lightroom-written catalog missing a column the import reads names it.
+    #[test]
+    fn an_unchecked_catalog_version_and_a_missing_column_are_reported() {
+        assert_eq!(version_note(None), None, "no version variable: no warning");
+        assert_eq!(version_note(Some("0600008")), None);
+        assert_eq!(version_note(Some("1300025")), None);
+        assert!(version_note(Some("2000001")).is_some_and(|w| w.contains("hasn't been checked")));
+        assert!(version_note(Some("0200000")).is_some_and(|w| w.contains("hasn't been checked")));
+        for bad in ["", "x", "1", "é1300025"] {
+            assert!(version_note(Some(bad)).is_some_and(|w| w.contains("can't be read")), "{bad:?}");
+        }
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let warnings_for = |version: &str| {
+            let path = dir.join("version.lrcat");
+            let mut tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> =
+                photo_tables((dir.to_str().unwrap(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+            tables.push((
+                "Adobe_variablesTable",
+                "id_local INTEGER PRIMARY KEY, id_global, name, value",
+                vec![vec![N, T("a".into()), T("Adobe_DBVersion".into()), T(version.into())], vec![N, T("b".into()), T("Other".into()), I(3)]],
+            ));
+            std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+            read(&path).unwrap().warnings
+        };
+        let checked = warnings_for("1300025");
+        assert!(!checked.iter().any(|w| w.contains("Lightroom version")), "{checked:?}");
+        // the fixture's Adobe_images has no masterImage, copyName, colorLabels, captureTime or orientation
+        let missing: Vec<_> = checked.iter().filter(|w| w.contains("Lightroom table Adobe_images has no")).collect();
+        assert_eq!(missing.len(), 1, "{checked:?}");
+        assert!(missing[0].contains("masterImage") && missing[0].contains("captureTime") && !missing[0].contains("rating"), "{missing:?}");
+        let newer = warnings_for("2100000");
+        assert!(newer.iter().any(|w| w.contains("(2100000) is one this import hasn't been checked against")), "{newer:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Issue #1590, entry 4: a develop table defined in a way the reader can't read fails the import with its name,
+    /// instead of every photo importing unedited with no warning; an optional table so defined is skipped with one.
+    #[test]
+    fn a_table_the_reader_cant_parse_is_named_not_absent() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-without-rowid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("without-rowid.lrcat");
+        let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+        tables.push((
+            "Adobe_imageDevelopSettings",
+            "id_local INTEGER PRIMARY KEY, image, text) WITHOUT ROWID; --",
+            vec![N, I(1), T("s = {}".into())],
+        ));
+        std::fs::write(&path, native_catalog(&tables)).unwrap();
+        let error = read(&path).unwrap_err();
+        assert!(error.contains("Adobe_imageDevelopSettings is defined in a way this reader can't read"), "{error}");
+        let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+        tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, image) WITHOUT ROWID; --", vec![N, T("c".into()), I(1)]));
+        std::fs::write(&path, native_catalog(&tables)).unwrap();
+        let warnings = read(&path).unwrap().warnings;
+        assert!(warnings.iter().any(|w| w.contains("AgLibraryIPTC") && w.contains("can't read")), "{warnings:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A caption row in Lightroom's IPTC table whose image is not a whole photo id goes to no photo, as in the other
+    /// side tables (#4090): image 1.5 is not image 1, and a missing one is not photo 0. Each such row is counted in one
+    /// warning; a row naming photo 1 still gives it its caption.
+    #[test]
+    fn a_caption_row_whose_image_is_not_a_photo_id_goes_to_no_photo() {
+        use SqlValue::{Null as N, Real as R, Text as T};
+        for (image, caption) in [(R(1.5), ""), (N, ""), (SqlValue::Integer(1), "Harbour at dawn")] {
+            let dir = std::env::temp_dir().join(format!("app-lrcat-caption-key-{}-{}", std::process::id(), caption.len()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("captions.lrcat");
+            let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+            let text = if caption.is_empty() { "Stray" } else { caption };
+            tables.push(("AgLibraryIPTC", "id_local INTEGER PRIMARY KEY, caption, copyright, image", vec![N, T(text.into()), N, image.clone()]));
+            std::fs::write(&path, native_catalog(&tables)).unwrap();
+            let mut s = crate::Session::new();
+            let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+            let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
+            assert_eq!(s.catalog.photo(id).unwrap().meta.caption, caption, "image {image:?}: {imported}");
+            let warned = imported["warnings"].to_string().contains("AgLibraryIPTC: 1 record skipped");
+            assert_eq!(warned, caption.is_empty(), "image {image:?}: {imported}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Stack rows whose stack is not a whole number (missing, NULL, a fraction) name no stack: read as 0 they joined
+    /// one stack of unrelated photos. They are skipped with one warning; whole stack ids still stack.
+    #[test]
+    fn stack_rows_whose_stack_is_not_a_stack_id_stack_nothing() {
+        for stack in [json!(null), json!(2.5)] {
+            let mut s = crate::Session::new();
+            let mut data = sample();
+            data.stacks = vec![
+                row(json!({"stack": stack, "image": 1, "position": 1, "collapsed": 0})),
+                row(json!({"stack": stack, "image": 2, "position": 2, "collapsed": 0})),
+            ];
+            let r = apply(&mut s, data, false).unwrap();
+            assert_eq!(r["stacks"], 0, "stack {stack}: {r}");
+            assert!(s.catalog.stacks().next().is_none(), "stack {stack}: {r}");
+            assert!(r["warnings"].to_string().contains("AgLibraryFolderStackImage: 2 records skipped"), "stack {stack}: {r}");
+        }
+        let mut s = crate::Session::new();
+        let mut data = sample();
+        data.stacks = vec![
+            row(json!({"stack": 7, "image": 1, "position": 1, "collapsed": 0})),
+            row(json!({"stack": 7.0, "image": 2, "position": 2, "collapsed": 0})),
+        ];
+        let r = apply(&mut s, data, false).unwrap();
+        assert_eq!(r["stacks"], 1, "{r}");
+    }
+
     #[test]
     fn native_video_import_is_visible_in_video_filter() {
         let dir = std::env::temp_dir().join(format!("app-lrcat-video-filter-{}", std::process::id()));
@@ -4192,11 +5877,39 @@ pub(crate) mod tests {
         assert_eq!(s.visible(), &[id]);
         s.execute("library.filter", &json!({"kind": "image"})).unwrap();
         assert!(s.visible().is_empty());
-        s.execute("edit.undo", &json!({})).unwrap();
+        // the two filters are steps of their own, then the import
+        for _ in 0..3 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
         assert!(s.catalog.is_empty());
         s.execute("edit.redo", &json!({})).unwrap();
         s.execute("library.filter", &json!({"kind": "video"})).unwrap();
         assert_eq!(s.visible(), &[id]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_catalog_links_present_video_without_an_image_probe_failure() {
+        let dir = std::env::temp_dir().join(format!("app-lrcat-video-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let path = dir.join("videos.lrcat");
+        let clip = dir.join("Photos").join("clip.MOV");
+        std::fs::write(&clip, b"opaque movie bytes").unwrap();
+        let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+        tables[2].2[2] = SqlValue::Text("clip.MOV".into());
+        tables[3].2[3] = SqlValue::Text("VIDEO".into());
+        std::fs::write(&path, native_catalog(&tables)).unwrap();
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(Arc::new(|_| Err("unsupported image format".into())));
+
+        let imported = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+
+        assert_eq!(imported["failed"], json!([]));
+        assert_eq!(imported["missing"], json!([]));
+        let id = PhotoId(imported["mapping"]["1"].as_u64().unwrap());
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.kind, lcc_catalog::MediaKind::Video);
+        assert_eq!(photo.source, Source::File { path: clip.to_str().unwrap().into() });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4420,7 +6133,7 @@ pub(crate) mod tests {
 
         let mut job =
             crate::lightroom_job::LightroomJob::new(&mut session, fixture.path.clone(), false).expect("create synthetic Lightroom import job");
-        let result = job.prepare(&AtomicBool::new(false));
+        let result = job.prepare(&std::sync::Arc::new(AtomicBool::new(false)));
         let error = match result {
             Ok(_) => panic!("observed optional-source failure must abort preparation before staging"),
             Err(error) => error.to_string(),
@@ -4470,7 +6183,7 @@ pub(crate) mod tests {
 
         let mut job =
             crate::lightroom_job::LightroomJob::new(&mut session, fixture.path.clone(), false).expect("create synthetic Lightroom import job");
-        let result = job.prepare(&AtomicBool::new(false));
+        let result = job.prepare(&std::sync::Arc::new(AtomicBool::new(false)));
         let error = match result {
             Ok(_) => panic!("observed optional WAL read error must abort preparation before staging"),
             Err(error) => error.to_string(),
@@ -4650,7 +6363,7 @@ pub(crate) mod tests {
             Err("a known-missing original must not be probed".into())
         }));
         let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
-        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        let prepared = job.prepare(&std::sync::Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(probes.load(Ordering::Relaxed), 0);
         let result = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap();
         assert_eq!(result.report["imported"], 1);
@@ -4680,7 +6393,7 @@ pub(crate) mod tests {
         }));
         for expected in [1, 0] {
             let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source.clone(), false).unwrap();
-            let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+            let prepared = job.prepare(&std::sync::Arc::new(AtomicBool::new(false))).unwrap();
             let completion = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap();
             assert_eq!(completion.report["imported"], expected);
             assert_eq!(completion.report["missing"], json!([]));
@@ -4688,6 +6401,78 @@ pub(crate) mod tests {
             assert_eq!(s.catalog.len(), 1);
         }
         assert_eq!(probes.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A record made from the catalog alone has the upright size a probe of its file would give (Lightroom keeps the
+    /// stored size), so reading the original later doesn't turn it; a hostile size is clamped, never wrapped.
+    #[test]
+    fn a_catalog_only_record_of_a_turned_photo_is_upright() {
+        for (orientation, w, h, want) in
+            [("BC", json!(20), json!(10), (10, 20)), ("AB", json!(20), json!(10), (20, 10)), ("", json!(-5), json!(1e30), (0, u32::MAX))]
+        {
+            let mut data = sample();
+            data.photos.retain(|p| p.source_id == 1);
+            let p = &mut data.photos[0];
+            p.image.insert("orientation".into(), json!(orientation));
+            p.image.insert("fileWidth".into(), w);
+            p.image.insert("fileHeight".into(), h);
+            let mut s = crate::Session::new();
+            apply(&mut s, data, false).unwrap();
+            let photo = s.catalog.photos().next().unwrap();
+            assert_eq!((photo.width, photo.height), want, "{orientation:?}");
+        }
+    }
+
+    /// Issue #1303: with the originals read later, the catalog's photos are committed without opening one file, marked
+    /// unread; reading them afterwards gives what the import that reads first gives, catalog data kept, and a second
+    /// import adds nothing.
+    #[test]
+    fn originals_read_later_commit_first_then_match_an_import_that_reads_first() {
+        let dir = std::env::temp_dir().join(format!("lcc-lrcat-read-later-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let source = dir.join("source.lrcat");
+        std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+        std::fs::write(&source, native_catalog(&photo_tables((dir.to_str().unwrap(), "")))).unwrap();
+        let session = |probes: Arc<AtomicUsize>| {
+            let mut s = crate::Session::new();
+            s.media.file_probe = Some(Arc::new(move |_| {
+                probes.fetch_add(1, Ordering::Relaxed);
+                Ok(crate::media::ProbeInfo {
+                    format: "ARW".into(),
+                    width: 20,
+                    height: 10,
+                    file_size: 8,
+                    content_hash: Some("abc".into()),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    ..Default::default()
+                })
+            }));
+            s
+        };
+        let first_probes = Arc::new(AtomicUsize::new(0));
+        let mut first = session(first_probes.clone());
+        first.execute("library.importLightroom", &json!({"path": source})).unwrap();
+        let later_probes = Arc::new(AtomicUsize::new(0));
+        let mut later = session(later_probes.clone());
+        let r = later.execute("library.importLightroom", &json!({"path": source, "readOriginalsLater": true})).unwrap();
+        assert_eq!(later_probes.load(Ordering::Relaxed), 0, "no original is read before the commit");
+        assert_eq!(r["imported"], 1, "{r}");
+        assert_eq!(r["missing"], json!([]), "an unread original is not missing: {r}");
+        assert_eq!(r["originalsToRead"], 1, "{r}");
+        let p = later.catalog.photos().next().unwrap().clone();
+        assert!(crate::cmd::read_originals::is_unread(&p));
+        assert_eq!(p.rating, 5, "catalog data is there at once");
+        let read = later.execute("library.readOriginals", &json!({})).unwrap();
+        assert_eq!(read["remaining"], 0, "{read}");
+        let (a, b) = (first.catalog.photos().next().unwrap(), later.catalog.photos().next().unwrap());
+        assert_eq!(b.content_hash.as_deref(), Some("abc"));
+        assert_eq!((a.width, a.height, a.file_size, a.rating, a.flag), (b.width, b.height, b.file_size, b.rating, b.flag));
+        assert_eq!(a.develop, b.develop, "the catalog's edits map the same either way");
+        assert_eq!(a.meta.keywords, b.meta.keywords);
+        let again = later.execute("library.importLightroom", &json!({"path": source, "readOriginalsLater": true})).unwrap();
+        assert_eq!(again["imported"], 0, "{again}");
+        assert_eq!(later.catalog.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4728,6 +6513,55 @@ pub(crate) mod tests {
         assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// Issue #1361: the memory a catalog read may keep follows the machine (three quarters of what is free, half the
+    /// machine when that isn't known), never drops below the floor, and the setting replaces it either way.
+    #[test]
+    fn the_import_memory_budget_follows_the_machine_and_the_setting() {
+        const GIB: u64 = 1 << 30;
+        let budget = |total, free, setting| import_memory_budget(total, free, setting) as u64;
+        assert_eq!(budget(Some(64 * GIB), Some(40 * GIB), None), 30 * GIB);
+        assert_eq!(budget(Some(64 * GIB), None, None), 32 * GIB);
+        assert_eq!(budget(None, None, None), IMPORT_MEMORY_UNKNOWN);
+        assert_eq!(budget(Some(64 * GIB), Some(GIB / 8), None), MIN_IMPORT_MEMORY, "never below the floor");
+        assert_eq!(budget(Some(8 * GIB), Some(4 * GIB), Some(96.0)), 96 * GIB, "the setting may allow more");
+        assert_eq!(budget(Some(8 * GIB), Some(4 * GIB), Some(0.5)), GIB / 2, "or less");
+        for bad in [0.0, -3.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(budget(Some(8 * GIB), Some(4 * GIB), Some(bad)), 3 * GIB, "{bad} is no setting");
+        }
+    }
+
+    /// Issue #1361: a catalog that needs more memory than its read may keep is refused as a whole, saying how to
+    /// allow more, instead of past a fixed row count; and a table that would pass the budget fails the read rather
+    /// than being skipped, so no photo comes in without what that table holds.
+    #[test]
+    fn a_catalog_past_the_memory_budget_is_refused_and_says_how_to_allow_more() {
+        let dir = std::env::temp_dir().join(format!("app-lrcat-memory-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Budget.lrcat");
+        std::fs::write(&path, native_catalog(&photo_tables(("/nowhere/", "")))).unwrap();
+        let cancel = AtomicBool::new(false);
+        let done = AtomicUsize::new(0);
+        let read_within = |memory: usize| {
+            let (reader, guard) = open_catalog(&path, &cancel).unwrap();
+            read_lightroom(&path, Reader::with_memory(reader.db, 0, memory), guard, &cancel, &done)
+        };
+        let refused = read_within(64).unwrap_err();
+        assert!(refused.contains("memory") && refused.contains(&lcc_brand::env_var(IMPORT_MEMORY_ENV)), "{refused}");
+        assert_eq!(read_within(1 << 20).unwrap().photos.len(), 1, "with room, the same catalog reads");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let rows = (1..=20).map(|i| vec![N, T(format!("keyword {i} {}", "x".repeat(60))), I(0)]).collect();
+        let bytes = native_catalog_rows(&[("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name, parent", rows)], None);
+        let mut warnings = Vec::new();
+        let roomy = Reader::with_memory(Database::open_with_wal(bytes.clone(), &[]).unwrap(), 0, 1 << 20);
+        assert_eq!(roomy.optional_table("AgLibraryKeyword", &mut warnings, &cancel).unwrap().len(), 20);
+        let tight = Reader::with_memory(Database::open_with_wal(bytes, &[]).unwrap(), 0, 1024);
+        assert!(tight.optional_table("AgLibraryKeyword", &mut warnings, &cancel).is_err(), "not skipped with a warning");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
     /// Upstream #3674: the XMP bound is per packet: many small ones all stay however many there are, and one
     /// past the bound is left off its row, named, while the others keep theirs.
     #[test]
@@ -4739,11 +6573,10 @@ pub(crate) mod tests {
             vec![N, I(3), T("<x:xmpmeta>padding</x:xmpmeta>".into())],
         ];
         let bytes = native_catalog_rows(&[("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", rows)], None);
-        let reader = Reader { db: Database::open_with_wal(bytes, &[]).unwrap() };
+        let reader = Reader::new(Database::open_with_wal(bytes, &[]).unwrap(), 0);
         let cancel = AtomicBool::new(false);
         let (rows, warnings) = reader.xmp_table_within(&cancel, 12).unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows.values().filter(|r| r.contains_key("xmp")).count(), 2);
+        assert_eq!(rows.len(), 2, "the two packets within the bound are kept, the one past it is not");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("exceed"), "{warnings:?}");
     }
@@ -4805,7 +6638,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn oversized_optional_table_warns_and_is_skipped() {
+    /// One oversized record is left out and noted; the table itself still reads (issue #1311).
+    fn an_oversized_record_is_noted_and_its_table_still_reads() {
         let mut main = vec![0u8; 2 * 512];
         main[..16].copy_from_slice(b"SQLite format 3\0");
         main[16..18].copy_from_slice(&512u16.to_be_bytes());
@@ -4836,12 +6670,14 @@ pub(crate) mod tests {
         page[8..10].copy_from_slice(&u16::try_from(start).unwrap_or(0).to_be_bytes());
         page[5..7].copy_from_slice(&u16::try_from(start).unwrap_or(0).to_be_bytes());
         let db = Database::open_with_wal(main, &[]).unwrap();
-        let reader = Reader { db };
+        let reader = Reader::new(db, 0);
         let mut warnings = Vec::new();
         let cancel = AtomicBool::new(false);
         let rows = reader.optional_table("optional_history", &mut warnings, &cancel).unwrap();
         assert!(rows.is_empty());
-        assert!(warnings.iter().any(|warning| warning.contains("optional_history")));
+        assert!(warnings.is_empty(), "the table is not skipped: {warnings:?}");
+        let notes = reader.take_notes();
+        assert!(notes.iter().any(|n| n.contains("optional_history") && n.contains("1 record") && n.contains("too large")), "{notes:?}");
     }
 
     /// A Lightroom catalog's Apple ProRAW edit keeps the look's parameters as a nested table
@@ -5159,6 +6995,8 @@ pub(crate) mod tests {
                 row(json!({"id_local":id * 10 + 1,"dateCreated":2.0,"name":"Dehaze","text":"s = { Exposure2012 = 1, Dehaze = -50 }"})),
             ],
             snapshots: Vec::new(),
+            caption: String::new(),
+            rights: CatalogRights::default(),
             original: Original::Local,
             as_shot_white: None,
             capture_one: None,
@@ -5199,6 +7037,90 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Issue #1312: after the import each photo's metadata status says whether its sidecar agrees with the catalog.
+    /// One that agrees (keywords in another order too) is in step; one with an extra keyword or another copyright is a
+    /// conflict (never read automatically: the catalog's values stay), named in the warnings; a photo without a
+    /// sidecar has no status. None reads "changed in the catalog", as every photo did before.
+    #[test]
+    fn imported_photos_start_in_step_or_in_conflict_with_their_sidecars() {
+        use lcc_catalog::XmpStatus;
+        let dir = crate::tests_xmp::temp_dir("lightroom-sidecar-status");
+        let packet = |keywords: &[&str], rights: &str| {
+            let items: String = keywords.iter().map(|k| format!("<rdf:li>{k}</rdf:li>")).collect();
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="3"><dc:subject><rdf:Bag>{items}</rdf:Bag></dc:subject><dc:rights><rdf:Alt><rdf:li xml:lang="x-default">{rights}</rdf:li></rdf:Alt></dc:rights></rdf:Description></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        let catalog_packet = packet(&["PCA", "Race"], "Catalog rights");
+        let cases: [(&str, Option<String>, XmpStatus); 5] = [
+            ("same", Some(catalog_packet.clone()), XmpStatus::InSync),
+            ("reordered", Some(packet(&["Race", "PCA"], "Catalog rights")), XmpStatus::InSync),
+            ("extra", Some(packet(&["PCA", "Race", "Tagged elsewhere"], "Catalog rights")), XmpStatus::Conflict),
+            ("rights", Some(packet(&["PCA", "Race"], "Sidecar rights")), XmpStatus::Conflict),
+            ("bare", None, XmpStatus::Unknown),
+        ];
+        let mut photos = Vec::new();
+        for (i, (name, sidecar, _)) in cases.iter().enumerate() {
+            let raw = dir.join(format!("{name}.dng"));
+            // (different pixels: identical files would be one photo and its duplicates)
+            let pixels: Vec<u16> = (0..32 * 24).map(|p| 256 + (p * 7 + i * 101) as u16).collect();
+            std::fs::write(&raw, crate::tests_xmp::synthetic_dng_of(32, 24, "RGGB", pixels, None, Default::default())).unwrap();
+            if let Some(xmp) = sidecar {
+                std::fs::write(dir.join(format!("{name}.xmp")), xmp).unwrap();
+            }
+            let id = i as i64 + 1;
+            photos.push(CatalogPhoto {
+                source_id: id,
+                uuid: format!("photo-{id}"),
+                path: raw.to_string_lossy().into(),
+                image: row(json!({"id_local":id,"fileFormat":"DNG","fileWidth":32,"fileHeight":24,"rating":3})),
+                settings: String::new(),
+                xmp: catalog_packet.clone(),
+                keywords: vec!["PCA".into(), "Race".into()],
+                history: Vec::new(),
+                snapshots: Vec::new(),
+                caption: String::new(),
+                rights: CatalogRights::default(),
+                original: Original::Local,
+                as_shot_white: None,
+                capture_one: None,
+            });
+        }
+        let data = CatalogImport {
+            source: "test.lrcat".into(),
+            photos,
+            collections: Vec::new(),
+            members: Vec::new(),
+            collection_content: Vec::new(),
+            stacks: Vec::new(),
+            warnings: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let mut s = crate::Session::new().with_fs();
+        let r = apply(&mut s, data, false).unwrap();
+        assert_eq!(r["imported"], 5, "{r}");
+        for (i, (name, _, want)) in cases.iter().enumerate() {
+            let id = PhotoId(r["mapping"][(i + 1).to_string()].as_u64().unwrap());
+            let p = s.catalog.photo(id).unwrap();
+            // the catalog's values were imported, whatever the sidecar says
+            assert_eq!(p.meta.copyright, "Catalog rights", "{name}");
+            assert!(!p.meta.keywords.iter().any(|k| k == "Tagged elsewhere"), "{name}");
+            assert_eq!(s.xmp_status(id), *want, "{name}");
+        }
+        assert_eq!(r["sidecarsDisagree"], 2, "{r}");
+        assert!(r["warnings"].to_string().contains("2 photos' XMP sidecars say something other than the catalog"), "{r}");
+        // nothing reads a conflict automatically; Read Metadata from File settles it with the sidecar's values
+        let extra = PhotoId(r["mapping"]["3"].as_u64().unwrap());
+        let auto = s.execute("photo.autoReadMetadata", &json!({"ids": [extra.0]})).unwrap();
+        assert_eq!(auto["conflicts"], json!([extra.0]), "{auto}");
+        assert!(!s.catalog.photo(extra).unwrap().meta.keywords.iter().any(|k| k == "Tagged elsewhere"));
+        s.selection.ids = vec![extra];
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [extra.0]})).unwrap();
+        assert!(s.catalog.photo(extra).unwrap().meta.keywords.iter().any(|k| k == "Tagged elsewhere"));
+        assert_eq!(s.xmp_status(extra), XmpStatus::InSync);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A catalog row whose develop text can't be read leaves a new photo with what its file's XMP and
     /// the default import preset gave it, not the camera's defaults (and shows that both reach it).
     #[test]
@@ -5219,6 +7141,8 @@ pub(crate) mod tests {
                 keywords: Vec::new(),
                 history: Vec::new(),
                 snapshots: Vec::new(),
+                caption: String::new(),
+                rights: CatalogRights::default(),
                 original: Original::Local,
                 as_shot_white: None,
                 capture_one: None,
@@ -5296,7 +7220,7 @@ pub(crate) mod tests {
                 s.set_develop(id, edit, "Personal edit").unwrap();
             }
             let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
-            let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+            let prepared = job.prepare(&std::sync::Arc::new(AtomicBool::new(false))).unwrap();
             let report = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
             assert_eq!(report["imported"], 1, "the browsed photo joins the library (offline: {offline}): {report}");
             let photo = s.catalog.photo(id).unwrap();
@@ -5341,6 +7265,8 @@ pub(crate) mod tests {
             keywords: Vec::new(),
             history: Vec::new(),
             snapshots: Vec::new(),
+            caption: String::new(),
+            rights: CatalogRights::default(),
             original: Original::Local,
             as_shot_white: None,
             capture_one: None,
@@ -5480,7 +7406,117 @@ pub(crate) mod tests {
         let r = apply(&mut s, later, false).unwrap();
         assert_eq!(s.catalog.photo(plain).unwrap().develop.light.exposure, 1.5, "Lightroom's settings apply");
         // (this test's imports keep no index, so the virtual copy comes in again as a new photo)
-        assert_eq!(r["preservedExistingEdits"], 1, "only the master, imported with settings, keeps them: {r}");
+        // the master keeps its settings too, but they are the catalog's own (the library never edited them), so
+        // nothing of the library's was kept over the catalog's (issue #1591, entry 1)
+        assert_eq!(r["preservedExistingEdits"], 0, "{r}");
+    }
+
+    /// Two photos (`id_local` 0 and 2) in a one-row-per-table catalog, plus `extra` tables.
+    fn two_photo_tables(extra: Vec<(&'static str, &'static str, Vec<Vec<SqlValue>>)>) -> Vec<(&'static str, &'static str, Vec<Vec<SqlValue>>)> {
+        use SqlValue::{Integer as I, Text as T};
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[2].2.push(vec![I(2), I(1), T("two.ARW".into())]);
+        tables[3].2 = vec![
+            vec![I(0), T("zero".into()), I(1), T("ARW".into()), I(20), I(10), I(1), I(0)],
+            vec![I(2), T("two".into()), I(2), T("ARW".into()), I(20), I(10), I(2), I(0)],
+        ];
+        tables.extend(extra);
+        tables
+    }
+
+    /// Gives cell `cell` of table `table`'s leaf page (as [`native_catalog_rows`] lays them out) a reserved serial
+    /// type, so that one record can't be read.
+    fn damage_record(bytes: &mut [u8], table: usize, cell: usize) {
+        let page = (table + 1) * 2048;
+        let at = page + 8 + cell * 2;
+        let mut pos = page + usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+        for _ in 0..3 {
+            // payload length, rowid, header length
+            while bytes[pos] & 0x80 != 0 {
+                pos += 1;
+            }
+            pos += 1;
+        }
+        bytes[pos] = 10;
+    }
+
+    /// A damaged record in a required table (`Adobe_images`) leaves out that photo, not the import, and always says
+    /// so: the note is collected after the last table read, and names the table as required.
+    #[test]
+    fn a_bad_record_in_a_required_table_is_warned() {
+        let dir = std::env::temp_dir().join(format!("lrcat-required-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.lrcat");
+        let tables = two_photo_tables(Vec::new());
+        assert_eq!(tables[3].0, "Adobe_images");
+        let mut bytes = native_catalog_rows(&tables, None);
+        damage_record(&mut bytes, 3, 1);
+        std::fs::write(&path, bytes).unwrap();
+        let catalog = read(&path).unwrap();
+        let ids: Vec<_> = catalog.photos.iter().map(|p| p.source_id).collect();
+        assert_eq!(ids, [0], "the readable photo imports");
+        let w = &catalog.warnings;
+        assert!(w.iter().any(|n| n.contains("Adobe_images") && n.contains("1 record") && n.contains("left out")), "{w:?}");
+        assert!(w.iter().any(|n| n.contains("Adobe_images") && n.contains("required") && n.contains("may be missing")), "{w:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A keyword tree that loops or runs deeper than the app keeps is cut there with a warning instead of failing the
+    /// whole import, and levels are kept as the app keeps a typed keyword (issue #1591, entry 7).
+    #[test]
+    fn a_looping_or_deep_keyword_tree_is_cut_with_a_warning() {
+        let mut rows: HashMap<i64, Row> = HashMap::new();
+        rows.insert(1, row(json!({"name": "A", "parent": 2})));
+        rows.insert(2, row(json!({"name": "B", "parent": 1})));
+        rows.insert(3, row(json!({"name": " Paris ", "parent": 0})));
+        let deep = 150i64;
+        for i in 0..deep {
+            rows.insert(10 + i, row(json!({"name": format!("L{i}"), "parent": if i == 0 { 0 } else { 9 + i }})));
+        }
+        let mut warnings = Vec::new();
+        assert_eq!(keyword_path(1, &rows, &mut warnings).as_deref(), Some("B|A"));
+        assert!(warnings.iter().any(|w| w.contains("loop")), "{warnings:?}");
+        assert_eq!(keyword_path(3, &rows, &mut warnings).as_deref(), Some("Paris"));
+        let long = keyword_path(9 + deep, &rows, &mut warnings).unwrap();
+        assert_eq!(lcc_catalog::keywords::levels(&long).count(), lcc_catalog::keywords::MAX_TREE_LEVELS);
+        assert!(long.ends_with(&format!("L{}", deep - 1)), "the nearest levels are kept");
+        assert!(warnings.iter().any(|w| w.contains("levels deep")), "{warnings:?}");
+        // a parent that isn't there ends the path; a name of spaces is no level
+        rows.insert(4, row(json!({"name": "  ", "parent": 9999})));
+        assert_eq!(keyword_path(4, &rows, &mut warnings), None);
+    }
+
+    /// Keyword assignments are streamed, never kept as rows: each photo still gets every keyword assigned to it, with
+    /// its hierarchy, and none of another photo's.
+    #[test]
+    fn streamed_keyword_assignments_reach_their_photos() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("lrcat-streamed-keywords-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keywords.lrcat");
+        let tables = two_photo_tables(vec![
+            (
+                "AgLibraryKeyword",
+                "id_local INTEGER PRIMARY KEY, name, parent",
+                vec![vec![N, T("Travel".into()), N], vec![N, T("Goa".into()), I(1)], vec![N, T("Beach".into()), N], vec![N, T("Night".into()), N]],
+            ),
+            (
+                "AgLibraryKeywordImage",
+                "id_local INTEGER PRIMARY KEY, image, tag",
+                vec![vec![N, I(0), I(2)], vec![N, I(2), I(3)], vec![N, I(0), I(4)], vec![N, I(2), I(2)]],
+            ),
+        ]);
+        std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+        let catalog = read(&path).unwrap();
+        let keywords = |id: i64| {
+            let mut k = catalog.photos.iter().find(|p| p.source_id == id).unwrap().keywords.clone();
+            k.sort();
+            k
+        };
+        assert_eq!(keywords(0), ["Night", "Travel|Goa"]);
+        assert_eq!(keywords(2), ["Beach", "Travel|Goa"]);
+        assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A side-table row whose `image` is missing, NULL, text or not a whole number names no photo. It used to read as
@@ -5645,5 +7681,38 @@ pub(crate) mod tests {
             assert_eq!(image(bad.clone()), None, "{bad}");
         }
         assert_eq!(image_of(&row(json!({"tag": 1}))), None);
+    }
+}
+
+#[cfg(test)]
+mod xmp_table_tests {
+    use super::*;
+
+    /// Issue #1311: a packet's camera-profile tables are left out however the text is split, quotes of either kind,
+    /// and everything else is kept; a compressed packet reads the same; one still too large without them is refused.
+    #[test]
+    fn camera_profile_tables_are_left_out_of_a_packet() {
+        let table = "x".repeat(300_000);
+        let packet = format!(
+            r#"<rdf:Description crs:CameraProfile="Adobe Standard" crs:Table_ABC123="{table}" dc:creator="Jo" crs:Table_9='{table}' photoshop:Credit="crs:Tab"/>"#
+        );
+        let want = r#"<rdf:Description crs:CameraProfile="Adobe Standard"  dc:creator="Jo"  photoshop:Credit="crs:Tab"/>"#;
+        for split in [1usize, 7, 4096, packet.len()] {
+            let mut s = TableStripper::default();
+            for piece in packet.as_bytes().chunks(split) {
+                s.feed(piece);
+            }
+            assert_eq!(String::from_utf8(s.finish()).unwrap(), want, "split {split}");
+        }
+        assert_eq!(strip_packet(packet.as_bytes(), false, 1 << 20).unwrap(), want);
+        // compressed as Lightroom stores it: a 4-byte length, then zlib
+        let mut blob = (packet.len() as u32).to_be_bytes().to_vec();
+        blob.extend(miniz_oxide::deflate::compress_to_vec_zlib(packet.as_bytes(), 6));
+        assert_eq!(strip_packet(&blob, true, 1 << 20).unwrap(), want);
+        // still past the bound without its tables
+        assert!(strip_packet(format!("{table}{table}").as_bytes(), false, 1000).is_err());
+        // damaged compressed data: an error, never a panic
+        assert!(strip_packet(&[0, 0, 0, 9, 1, 2, 3, 4, 5], true, 1000).is_err());
+        assert!(strip_packet(blob.get(..blob.len() / 2).unwrap(), true, 1 << 20).is_err());
     }
 }

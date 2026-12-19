@@ -30,8 +30,6 @@
 use lcc_raw::{RawData, RawError, RawFormat, RawImage, decode, probe, probe_info};
 use proptest::prelude::*;
 
-// --- reference entropy coders (mirrors of the decoder's documented bitstream grammar) ---
-
 /// MELCODE run-index table (crx.rs `RUN_EXPONENT`).
 const RUN_EXPONENT: [u8; 32] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
@@ -248,8 +246,6 @@ fn encode_qp_map(values: &[i32], width: usize, height: usize) -> Vec<u8> {
     bits.into_bytes()
 }
 
-// --- exact algebraic inverse of the crate's 5/3 synthesis (the forward transform under test) ---
-
 #[derive(Clone)]
 struct Band {
     width: usize,
@@ -372,8 +368,6 @@ fn quant_step(value: u8) -> i32 {
     let scale = [40i32, 45, 51, 57, 64, 72][usize::from(value % 6)];
     (scale << (value / 6)) / 64
 }
-
-// --- synthetic CR3 container and CRX sample assembly ---
 
 fn box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
@@ -527,8 +521,6 @@ fn v200_sample(tile: &[Vec<Vec<u8>>; 4], gains: [u32; 10], bases: [u32; 10], qp:
     }
     (header_size, data)
 }
-
-// --- fixture builders ---
 
 /// A synthetic CRX stream plus its container, with the expected sensor samples when exact decoding is asserted.
 struct Fixture {
@@ -883,8 +875,6 @@ fn constant_bands_sample(ll3: i32, mid_band: Option<(usize, i32)>, quant: u8) ->
     sample
 }
 
-// --- adversarial entropy frames (property 3) ---
-
 /// A well-formed frame of the given kind (0: lossless 8×6, 1: C-RAW 16×16, 2: 0x200 with an adaptive
 /// QP map, 3: the same 0x200 frame with the QP map itself replaced) in which one plane's entropy streams
 /// (kinds 0 to 2) or the QP map stream (kind 3) are replaced by the adversarial payload. The marker
@@ -924,8 +914,6 @@ fn adversarial_frame(kind: usize, payload: &[u8], slot: usize) -> Vec<u8> {
     let coding = cmp1(version, width, height, width, height, levels, header_size as u32);
     wrap(&coding, width, height, &sample, None)
 }
-
-// --- exhaustive coverage of the verified quantization bands (property 2) ---
 
 #[test]
 fn every_uniform_quant_value_dequantizes_within_the_bit_depth() {
@@ -976,8 +964,6 @@ fn every_qp_value_in_the_supported_band_dequantizes_within_the_bit_depth() {
     }
 }
 
-// --- determinism (property 5) ---
-
 #[test]
 fn decoding_is_deterministic_across_repeated_and_parallel_invocations() {
     let craw = craw_roundtrip_file((24, 16, 2), 4, 7, &lcg_values(7, MAX_PLANE_VALUES));
@@ -994,8 +980,6 @@ fn decoding_is_deterministic_across_repeated_and_parallel_invocations() {
         assert!(hashes.iter().all(|&hash| hash == expected_hash), "parallel decodes must agree with the serial hash");
     }
 }
-
-// --- QP map shapes: odd heights, large jumps, over-long prefixes (properties 3 and 6) ---
 
 /// An odd QP-map height (16×12 sensor, 1×3 map) decodes, and with step 1 (base 1, no gain) the flat LL3
 /// coefficient comes through exactly.
@@ -1057,4 +1041,108 @@ fn qp_rice_prefix_longer_than_the_escape_is_corrupt() {
     let error = decode(&file).unwrap_err();
     assert!(matches!(error, RawError::Corrupt(ref message) if message.contains("QP Rice escape prefix")), "{error:?}");
     assert!(probe_info(&file).is_err());
+}
+
+// --- reduced decode: only the coarsest wavelet levels (thumbnails) ---
+
+/// The low-pass picture a reduced decode must give for `craw_roundtrip_file`'s planes after `skip` analysis
+/// levels: each plane's low-pass band (its tile's own samples, without the halo a right neighbour adds), placed as
+/// a CFA mosaic with the full image's pattern. `None` when a tile's origin is off the reduced grid.
+fn reduced_expected((tile_w, tile_h, tile_count): (usize, usize, usize), halo: i32, values: &[i32], skip: usize) -> Option<(usize, usize, Vec<u16>)> {
+    let step = 1usize << skip;
+    let (plane_w, plane_h) = (tile_w / 2, tile_h / 2);
+    if (1..tile_count).any(|t| (t * plane_w) % step != 0) {
+        return None;
+    }
+    let (own_w, own_h) = (plane_w.div_ceil(step), plane_h.div_ceil(step));
+    let (width, height) = (2 * own_w * tile_count, 2 * own_h);
+    let mut out = vec![0u16; width * height];
+    let mut cursor = 0usize;
+    for tile in 0..tile_count {
+        for p in 0..4 {
+            let plane = values[cursor..cursor + plane_w * plane_h].to_vec();
+            cursor += plane_w * plane_h;
+            let (before, after) = (tile > 0, tile + 1 < tile_count);
+            let mut low = Band { width: plane_w, height: plane_h, data: plane };
+            for _ in 0..skip {
+                low = forward_level(&low.data, low.width, low.height, before, after, halo).0;
+            }
+            for y in 0..own_h {
+                for x in 0..own_w {
+                    let value = (low.data[y * low.width + x] + 8192).clamp(0, 16383) as u16;
+                    out[(2 * y + p / 2) * width + 2 * (tile * own_w + x) + p % 2] = value;
+                }
+            }
+        }
+    }
+    Some((width, height, out))
+}
+
+/// A thumbnail of a C-RAW file decodes only its coarsest wavelet levels: the samples are exactly the low-pass
+/// pictures the camera's bands give (LL3 and the coarsest level's detail bands for 1/4 of the size), at every size a thumbnail can ask for, across plane parities
+/// and tile halos; the CFA pattern and black level are the full decode's. A file whose tiles don't fall on
+/// the reduced grid, or a lossless one, decodes whole instead (`None`).
+#[test]
+fn reduced_craw_decode_is_the_stored_low_pass_picture() {
+    for (g, &geometry) in GEOMETRIES.iter().enumerate() {
+        let values = lcg_values(100 + g as u64, MAX_PLANE_VALUES);
+        let halo = 37;
+        let fixture = craw_roundtrip_file(geometry, 4, halo, &values);
+        let full = decode(&fixture.file).unwrap();
+        let long = full.crop.width.max(full.crop.height);
+        let mut seen = [false; 4];
+        for min_long in 1..=long {
+            let reduced = lcc_raw::decode_reduced(&fixture.file, min_long).unwrap();
+            // the decoder's choice: the most levels skipped that still leave twice 90 % of `min_long`
+            let need = (min_long * 9 / 10).max(1);
+            // (never the LL band alone: at most two levels skipped)
+            let skip = (1..=2usize).rev().find(|&s| (long >> s) / 2 >= need).unwrap_or(0);
+            let expected = if skip == 0 { None } else { reduced_expected(geometry, halo, &values, skip) };
+            match (reduced, expected) {
+                (None, None) => {}
+                (Some(image), Some((w, h, samples))) => {
+                    seen[skip] = true;
+                    assert_eq!((image.width, image.height), (w, h), "{geometry:?} skip {skip}");
+                    let RawData::U16(got) = &image.data else { panic!("u16 sensor data expected") };
+                    assert_eq!(got, &samples, "{geometry:?} skip {skip}: the stored low-pass bands");
+                    assert_eq!(image.cfa, full.cfa);
+                    assert_eq!(image.black, full.black);
+                    assert_eq!(image.metadata.width, full.metadata.width, "the metadata keeps the developed size");
+                    image.validate().unwrap();
+                }
+                (got, want) => panic!("{geometry:?} min_long {min_long}: reduced {:?}, expected {:?}", got.map(|i| i.width), want.map(|w| w.0)),
+            }
+        }
+        assert!(seen[2] || (1..geometry.2).any(|t| (t * geometry.0 / 2) % 4 != 0), "{geometry:?}: a 1/4-size decode for the smallest sizes");
+    }
+    let lossless = lossless_file((8, 8), &lcg_values(3, 4 * 4 * 4));
+    assert!(lcc_raw::decode_reduced(&lossless.file, 1).unwrap().is_none(), "a lossless CR3 decodes whole");
+}
+
+/// A truncated or corrupted C-RAW file must fail a reduced decode with an error, never a panic: every cut length
+/// and a flipped byte at every offset, for thumbnail and mid sizes, plain and adaptive (0x200) files. The header
+/// check answers without panicking too.
+#[test]
+fn reduced_decode_of_a_damaged_craw_file_never_panics() {
+    let values = lcg_values(7, MAX_PLANE_VALUES);
+    let plain = craw_roundtrip_file((48, 16, 3), 4, 37, &values).file;
+    let adaptive = v200_constant_bands_file(32, 20, 3, 900, Some((4, -40)), [1; 10], [0; 10]).file;
+    for file in [plain, adaptive] {
+        let mut damaged: Vec<Vec<u8>> = (0..file.len()).map(|n| file[..n].to_vec()).collect();
+        for at in 0..file.len() {
+            for flip in [0x01u8, 0x80, 0xff] {
+                let mut bytes = file.clone();
+                bytes[at] ^= flip;
+                damaged.push(bytes);
+            }
+        }
+        for bytes in &damaged {
+            for min_long in [1, 4, 12, 40] {
+                let _ = lcc_raw::reduces_for(bytes, min_long);
+                if let Ok(Some(image)) = lcc_raw::decode_reduced(bytes, min_long) {
+                    image.validate().unwrap();
+                }
+            }
+        }
+    }
 }

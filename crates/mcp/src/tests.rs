@@ -79,6 +79,22 @@ fn tools_list_has_helpers_and_every_command() {
     assert!(r["result"]["tools"].as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap().starts_with("cmd_")));
 }
 
+#[test]
+fn face_maintenance_commands_are_exposed_and_dispatch_in_headless_mcp() {
+    let mut backend = Headless::demo();
+    let names: std::collections::HashSet<String> = backend.session.commands().iter().map(|c| command_tool_name(c.id)).collect();
+    for id in ["faces.maintain", "faces.scanStatus", "faces.reset"] {
+        let name = command_tool_name(id);
+        assert!(names.contains(&name), "MCP discovers {id} as {name}");
+    }
+    let status = call_tool(&mut backend, "cmd_faces_scanStatus", &json!({}));
+    assert!(!status.is_error, "{status:?}");
+    let value: Value = serde_json::from_str(status.content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(value["state"], "idle");
+    let reset = call_tool(&mut backend, "cmd_faces_reset", &json!({}));
+    assert!(reset.is_error, "the destructive reset still enforces confirmation through MCP");
+}
+
 /// The `import` helper passes the copy options through: a folder template files the copy.
 #[test]
 fn import_tool_copies_with_a_folder_template() {
@@ -122,7 +138,6 @@ fn path_writes_never_replace_an_original() {
     let e = b.call("app.export", json!({"ids": [id], "path": path})).unwrap_err();
     assert!(e.contains("never writes over an original"), "{e}");
     assert_eq!(std::fs::read(&orig).unwrap(), png, "the original is untouched");
-    // another path still works
     let r = call_tool(&mut b, "render_photo", &json!({"id": id, "path": base.join("render.png").to_string_lossy()}));
     assert!(!r.is_error, "{r:?}");
     let _ = std::fs::remove_dir_all(&base);
@@ -184,6 +199,25 @@ fn a_preset_depth_is_judged_against_the_format_written() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// FX-191: a preset's format against the extension of the caller's exact path. JPEG bytes were
+/// written to `a.png`; now the call is refused and nothing is written, while a path that agrees
+/// (or names no format) exports as before.
+#[test]
+fn a_preset_format_never_writes_a_file_named_for_another() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-preset-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let e = b.call("app.export", json!({"preset": "JPEG (Small)", "path": base.join("a.png").to_string_lossy(), "longEdge": 32})).unwrap_err();
+    assert!(e.contains("preset `JPEG (Small)`") && e.contains("ends in `.png`") && e.contains("`.jpg`"), "{e}");
+    let r = call_tool(&mut b, "export", &json!({"preset": "JPEG (Small)", "path": base.join("b.png").to_string_lossy(), "longEdge": 32}));
+    assert!(r.is_error, "{r:?}");
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0, "nothing written");
+    b.call("app.export", json!({"preset": "JPEG (Small)", "path": base.join("a.jpg").to_string_lossy(), "longEdge": 32})).unwrap();
+    assert!(std::fs::read(base.join("a.jpg")).unwrap().starts_with(&[0xFF, 0xD8]), "a JPEG");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Every option the `export` tool advertises reaches `app.export` (they were accepted, then dropped).
 #[test]
 fn export_tool_forwards_its_advertised_options() {
@@ -195,6 +229,29 @@ fn export_tool_forwards_its_advertised_options() {
     let files: Vec<_> = std::fs::read_dir(base.join("sub")).unwrap().collect();
     assert_eq!(files.len(), 1, "written into the subfolder");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// JPEG XL options reach the export command in both selection and explicit-photo calls.
+#[test]
+fn export_tool_forwards_jpeg_xl_options() {
+    for (lossless, effort, progressive) in [(true, "fast", true), (false, "normal", false)] {
+        for id in [None, Some(17)] {
+            let params = json!({"path": "out.jxl", "format": "jxl", "jxlLossless": lossless, "jxlEffort": effort, "jxlProgressive": progressive});
+            let mut args = params.clone();
+            if let Some(id) = id {
+                args["id"] = json!(id);
+            }
+            let mut b = Recorder(vec![]);
+            let result = call_tool(&mut b, "export", &args);
+            assert!(!result.is_error, "{result:?}");
+            let mut calls = vec![];
+            if let Some(id) = id {
+                calls.push(("engine.execute".to_string(), json!({"command": "library.select", "params": {"ids": [id], "active": id}})));
+            }
+            calls.push(("engine.execute".to_string(), json!({"command": "app.export", "params": params})));
+            assert_eq!(b.0, calls, "{args}");
+        }
+    }
 }
 
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
@@ -232,13 +289,10 @@ fn export_adds_to_apple_photos_where_there_is_photos() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Review of #236: a one-shot process (`lcc-cli run`, an MCP server reaching EOF) must not
-/// end in the middle of an Apple Photos import, abandoning osascript and the result. The test runs
-/// itself as a child process (`LC_PHOTOS_CHILD`): the child adds a file with a fake runner that
-/// takes a while and then leaves a marker, prints the reply and ends as the CLI does (dropping
-/// its backend). The parent checks the import had finished: by default the call waited for
-/// Photos, and with `wait: false` the backend waited before the process ended. Never osascript:
-/// the child's session has no file-system hooks and only the fake runner.
+/// Review of #236: a one-shot process must not end mid-Apple-Photos-import, abandoning osascript.
+/// The test runs itself as a child (`LC_PHOTOS_CHILD`): the child adds a file with a slow fake
+/// runner, leaves a marker and ends as the CLI does; the parent checks the import finished
+/// (waited by default, or via `wait: false`). Never osascript: the child has only the fake runner.
 #[test]
 fn a_one_shot_process_never_ends_during_a_photos_import() {
     use std::sync::Arc;
@@ -826,4 +880,33 @@ fn a_relative_save_path_is_checked_as_the_absolute_path_that_is_written() {
     let path = checked.1["params"]["path"].as_str().unwrap();
     assert!(std::path::Path::new(path).is_absolute(), "{path}");
     assert!(path.ends_with("x.png"));
+}
+
+/// Issue #4496: the Gemini API takes only string `enum`s in a tool's parameters and refuses the whole tool list
+/// (400) for one integer enum, so no helper tool declares one.
+#[test]
+fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
+    fn check(at: &str, v: &Value, bad: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(e) = m.get("enum")
+                    && !e.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
+                {
+                    bad.push(format!("{at}: {e}"));
+                }
+                for (k, x) in m {
+                    check(&format!("{at}.{k}"), x, bad);
+                }
+            }
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| check(&format!("{at}[{i}]"), x, bad)),
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    for has_ui in [false, true] {
+        for t in crate::tools::helper_tools(has_ui) {
+            check(t["name"].as_str().unwrap_or("?"), &t["inputSchema"], &mut bad);
+        }
+    }
+    assert!(bad.is_empty(), "non-string enums: {bad:?}");
 }

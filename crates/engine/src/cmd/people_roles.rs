@@ -191,7 +191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Learn People's Looks",
             [],
             None,
-            "{ids?}: remember how the people named on the photos (their named Face regions) look (clothes, hair, face proportions; MediaPipe faces, SAM 2.1 when installed), so People masks by name find them on photos where nobody named them; kept in people.json → {learned, pending} (the app: computed in the background)",
+            "{ids?}: remember how the people named on the photos (their named Face regions) look (clothes, hair, face proportions; MediaPipe faces, SAM 2.1 when installed), so People masks by name find them on photos where nobody named them; kept in people.json → {learned, pending, stopped} (the app: computed in the background). Several photos get a row whose ✕ stops it between photos (`stopped`); what was learned stays",
             super::has_selection,
             |s, p| {
                 let c = "people.learn";
@@ -199,16 +199,28 @@ pub fn specs() -> Vec<CommandSpec> {
                 if ids.len() > 10_000 {
                     return Err(bad(c, "at most 10000 photos at a time"));
                 }
-                let task = (ids.len() > 1).then(|| s.activity.start("people", "Learning people's looks", crate::activity::Cancel::No));
-                let (mut learned, mut pending) = (0, 0);
-                for id in ids {
+                // the row's ✕ (from an agent's other connection) stops it between photos; each
+                // photo's looks are kept whole
+                let task = (ids.len() > 1).then(|| s.activity.start("people", "Learning people's looks", crate::activity::Cancel::Yes));
+                let total = ids.len() as u64;
+                let (mut learned, mut pending, mut stopped) = (0, 0, false);
+                for (k, id) in ids.into_iter().enumerate() {
+                    if task.as_ref().is_some_and(crate::activity::TaskGuard::is_cancelled) {
+                        stopped = true;
+                        break;
+                    }
+                    #[cfg(test)]
+                    std::thread::sleep(std::time::Duration::from_millis(crate::identity::LEARN_STEP_MS.load(std::sync::atomic::Ordering::Relaxed)));
                     match s.photo_appearance(id, true).map_err(|e| bad(c, e))? {
                         Some(faces) => learned += s.learn_named_faces(id, &faces).map_err(|e| bad(c, e))?,
                         None => pending += 1,
                     }
+                    if let Some(t) = &task {
+                        t.progress(k as u64 + 1, total);
+                    }
                 }
                 drop(task);
-                Ok(json!({"learned": learned, "pending": pending}))
+                Ok(json!({"learned": learned, "pending": pending, "stopped": stopped}))
             }
         ),
         cmd!(

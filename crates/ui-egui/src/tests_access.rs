@@ -1,13 +1,3 @@
-//! P6.3 accessibility: what a screen reader sees. Each module's AccessKit tree is walked headless
-//! (AccessKit on) and every interactive node the fork's own UI draws must carry a name: a label,
-//! a value, a description or a `labelled_by` relation.
-//!
-//! Scope: the Map, Book, Slideshow, Print and Web modules (everything they draw besides the shared
-//! chrome), and in Library the module picker and the fork's own Navigator and Metadata panels.
-//! Shared upstream widgets are left out (they are listed as upstream candidates in
-//! `docs/accessibility.md`): the egui scroll bars, the shared filmstrip's cells, and whatever the
-//! Library shell already draws without a name (the top bar, upstream panels).
-
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -62,12 +52,10 @@ fn named(node: &Node) -> bool {
     has(node.label()) || has(node.value()) || has(node.description()) || !node.labelled_by().is_empty()
 }
 
-/// Shared widgets the test leaves to upstream: egui's scroll bars and the shared filmstrip cells.
 fn shared_widget(film: &BTreeSet<NodeId>, id: NodeId, node: &Node) -> bool {
     node.role() == Role::ScrollBar || film.contains(&id)
 }
 
-/// The interactive nodes without a name: (id, role, bounds).
 fn unnamed(h: &mut Headless) -> Vec<(NodeId, Role, Option<AkRect>)> {
     let film: BTreeSet<NodeId> = h.app.session.visible_cloned().iter().map(|p| egui::Id::new(("film", p.0)).accesskit_id()).collect();
     let Some(update) = &h.view.access else { return vec![] };
@@ -87,8 +75,6 @@ fn inside(b: Option<AkRect>, r: egui::Rect) -> bool {
     b.is_some_and(|b| r.contains(egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)))
 }
 
-/// A Classic panel's area: from its header down to the next panel's header in the same column
-/// (or far below, for the last one).
 fn panel_area(h: &Headless, id: &str) -> Option<egui::Rect> {
     let head = widget(h, &format!("classicPanel:{id}"))?;
     let next = h
@@ -101,16 +87,15 @@ fn panel_area(h: &Headless, id: &str) -> Option<egui::Rect> {
     Some(egui::Rect::from_min_max(head.left_top(), egui::pos2(head.right() + 40.0, next.min(1.0e6))))
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn every_module_names_its_interactive_widgets_and_tab_walks_the_web_settings() {
     let mut h = demo();
-    // every module names its interactive widgets
+
     {
         run(&mut h, "module.library", json!({}));
         run(&mut h, "panel.left", json!({"show": true}));
         let mut failures = Vec::new();
-        // Library: the module picker and the fork's own panels
+
         let owned: Vec<egui::Rect> =
             [widget(&h, "region:moduleBar"), panel_area(&h, "navigator"), panel_area(&h, "metadata")].into_iter().flatten().collect();
         assert!(!owned.is_empty(), "the module bar is on screen");
@@ -132,8 +117,7 @@ fn every_module_names_its_interactive_widgets_and_tab_walks_the_web_settings() {
         }
         assert!(failures.is_empty(), "interactive widgets without an accessible name:\n{}", failures.join("\n"));
     }
-    // tab moves focus down the web settings
-    // Tab walks the Web module's settings column top to bottom (keyboard users reach every field).
+
     {
         run(&mut h, "module.switch", json!({"module": "web"}));
         let r = h.request("ui.clickWidget", json!({"id": "field:web:title"}), T);
@@ -153,10 +137,12 @@ fn every_module_names_its_interactive_widgets_and_tab_walks_the_web_settings() {
     }
 }
 
-/// The fork's modules draw their text through `tr`: in German, no painted text is an English
-/// message the German catalog translates differently (that text skipped `tr`).
 #[test]
 fn module_text_is_routed_through_tr() {
+    if lcc_engine::fonts::BUILD_LANGUAGE.is_some() {
+        lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
+        return;
+    }
     let mut h = demo();
     h.app.ui.language = crate::i18n::Locale::De;
     crate::i18n::set_language(crate::i18n::Locale::De);
@@ -174,4 +160,52 @@ fn module_text_is_routed_through_tr() {
     english.sort();
     english.dedup();
     assert!(english.is_empty(), "shown in English although translated:\n{}", english.join("\n"));
+}
+
+#[test]
+fn library_and_develop_core_widgets_are_named() {
+    let mut h = demo();
+    let nodes = |h: &Headless| -> Vec<(NodeId, Node)> { h.view.access.as_ref().map(|u| u.nodes.clone()).unwrap_or_default() };
+    let film: BTreeSet<NodeId> = h.app.session.visible_cloned().iter().map(|p| egui::Id::new(("film", p.0)).accesskit_id()).collect();
+    let nameless_buttons = |all: &[(NodeId, Node)]| -> Vec<String> {
+        all.iter()
+            .filter(|(id, n)| {
+                matches!(n.role(), Role::Button | Role::CheckBox | Role::Slider | Role::ComboBox) && !named(n) && !shared_widget(&film, *id, n)
+            })
+            .map(|(_, n)| format!("{:?} at {:?}", n.role(), n.bounds()))
+            .collect()
+    };
+
+    run(&mut h, "module.library", json!({}));
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..4 {
+        h.step();
+    }
+    let all = nodes(&h);
+    let cells: Vec<NodeId> = h.app.session.visible_cloned().iter().map(|p| egui::Id::new(("cell", p.0)).accesskit_id()).collect();
+    let seen: Vec<&Node> = all.iter().filter(|(id, _)| cells.contains(id)).map(|(_, n)| n).collect();
+    assert!(!seen.is_empty(), "grid cells are in the tree");
+    for n in &seen {
+        assert!(n.label().is_some_and(|l| l.contains('.')), "a grid cell is named by its file: {n:?}");
+    }
+    let lib = nameless_buttons(&all);
+
+    run(&mut h, "module.switch", json!({"module": "develop"}));
+    let all = nodes(&h);
+    let sliders: Vec<&Node> = all.iter().map(|(_, n)| n).filter(|n| n.role() == Role::Slider).collect();
+    assert!(sliders.len() > 5, "Develop shows its sliders ({})", sliders.len());
+    for s in &sliders {
+        assert!(named(s) && (s.numeric_value().is_some() || s.value().is_some()), "a slider has a name and a value: {s:?}");
+    }
+    assert!(sliders.iter().any(|s| s.label() == Some("Exposure")), "Exposure is announced");
+    let headers = all
+        .iter()
+        .filter(|(_, n)| {
+            (n.is_expanded().is_some() || n.is_selected().is_some() || n.toggled().is_some()) && n.label().is_some_and(|l| !l.trim().is_empty())
+        })
+        .count();
+    assert!(headers >= 3, "panel headers are named and say whether they are open ({headers})");
+    let dev = nameless_buttons(&all);
+    assert!(lib.is_empty() && dev.is_empty(), "nameless controls:\nlibrary: {lib:#?}\ndevelop: {dev:#?}");
 }

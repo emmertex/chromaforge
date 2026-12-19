@@ -1,0 +1,2 @@
+### Pixel Shift: a black or dropped frame is named as such
+- When a pixel-shift series is merged plainly because one of its frames is black, dropped or lens-capped (or far brighter than the rest), the message now says "a frame is black or far darker or brighter than the others" instead of "the frames could not be matched to each other". The reason is also kept in the merged file as `deadFrame`; an older version of the app reads that as no reason.

@@ -1,0 +1,2 @@
+### A damaged list of recent changes is reported when the library opens
+- If the catalog's list of recent changes is damaged part-way, the app now tells you when the library opens: the changes after the damaged one are not in what you see, nothing was deleted, and they are kept in a file the notice names (in the library's folder), together with what to do. Before, the library opened without a word as it was before the damage.

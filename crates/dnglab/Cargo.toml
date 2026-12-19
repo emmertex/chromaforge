@@ -1,0 +1,17 @@
+[package]
+name = "lcc-dnglab"
+version.workspace = true
+edition.workspace = true
+# rawler (dnglab's decoder library) is LGPL-2.1, which GPL-3.0-or-later builds may carry: a binary built with this
+# crate is offered under GPL-3.0-or-later (see NOTICE).
+license = "GPL-3.0-or-later"
+description = "dnglab (L0, opt-in): reads a raw file's unpacked mosaic and levels with rawler, the pure-Rust decoder library of the dnglab project. Built only with the engine's `dnglab` feature; the app develops the mosaic itself."
+
+# rawler does not build for wasm32 (its uuid needs a randomness source there); the web has no dnglab
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Pinned to a minor version: the decoder's name and version are part of the render cache keys
+# (`lcc_engine::raw_decoder::key`), so a new rawler re-renders thumbnails read by it. Keep RAWLER_VERSION in step.
+rawler = { workspace = true }
+
+[lints]
+workspace = true

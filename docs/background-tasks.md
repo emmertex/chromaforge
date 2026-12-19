@@ -1,142 +1,90 @@
-# Long-running tasks and the activity stack
+# Long-running tasks & activity stack
 
-Everything that takes a while runs off the UI thread and shows up in **one** place, the activity stack (issue #345).
-Each task has a row with its name, a progress bar (a sweep while the amount of work isn't known), the count and what
-it's working on, and ✕ if it can stop. A task shows once it is half a second old. Quitting asks first while a task
-that can stop is running. Agents see the same list through `activity.list` / `activity.cancel`, and `ui.inspect`
-reports it as `activity`.
+Off-UI-thread work >a moment registers in **one** place: `lcc_engine::activity` (`crates/engine/src/activity.rs`, `Session::activity`). UI stack: `crates/ui-egui/src/panels/activity.rs` (called from `module.rs`). Never add custom progress windows/panels/toasts (inline dialog scan counters, completion toasts, and `loupe:rendering` stand-in pill are distinct).
 
-Where the tasks show depends on the layout:
+## Behavior & UI layouts
 
-- **Classic**, as Lightroom Classic's activity centre: in the module bar, in the identity plate's place, while tasks
-  run. One task shows its name, its bar and ✕ (`activity:cancel:<id>`); several show "N operations in progress…" over
-  a thin bar each (`activity:bar:<id>`), oldest first, as many as fit in the bar, with no ✕. A batch is one task: its
-  per-photo rows add no bar. A click on the area (`activity:plate`) opens the list of every task under it
-  (`activity:list`, rows `activity:row:<id>` with their ✕), as does `view.activityList {open?}`; `ui.inspect` →
-  `activityList` says whether it is open. Esc, a click outside or the last task ending closes it. The plate and the
-  status line come back once nothing runs. With the module bar hidden, or Edit ▸ Identity Plate Setup's Show Status
-  and Activity off, no activity shows: the tasks run on, in `activity.list`, and Quit still asks.
-- **Compact** (`view.compactLayout`) is Classic drawn denser, with the same module bar: the tasks show as in Classic,
-  and the list stays open across a switch between the two. The list's frame takes Compact's sharper corners
-  (`Tokens::radius`).
-- **Modern**: a floating card centred under the Library / Develop switch, three rows and "+N more"
-  (`activity:more`).
-- **Full-screen preview** (`F`): a quiet card top right over the black, one task's name over a thin bar, several as
-  "N operations in progress…" over a bar each (`activity:fullscreen`, bars `activity:fullscreen:bar:<id>`), never during a
-  slideshow. The same stack's data drawn small — not a second progress system.
-
-The registry is `lcc_engine::activity` (`crates/engine/src/activity.rs`, `Session::activity`). The stack (every layout) is
-`crates/ui-egui/src/panels/activity.rs`; the module bar calls it from `crates/ui-egui/src/module.rs`. Every job that can last more than a moment uses it; **don't add a progress
-window, panel or progress toast of your own**. A dialog may still show progress inline (the Synchronize Folder
-dialog counts files while it scans), and a toast at the end saying what happened is fine. A view saying its pixels
-aren't final isn't progress either: the loupe's "Rendering…" pill (`loupe:rendering`) marks a stand-in or an
-out-of-date render on the photo itself, and the render behind it holds no row (a slider drag replaces it many times a
-second).
+- Task appears after 0.5 s: name, progress bar (sweeps if `total == 0`), count/item, `✕` if cancellable.
+- **Quit behavior**: prompts if cancellable or `Cancel::MustFinish` tasks exist. *Quit Anyway* cancels cancellable tasks (`StopReason::Shutdown` vs `StopReason::User`) and waits up to `lcc_engine::activity::QUIT_DRAIN` (5 s) via `Activity::quit_waits_for`; after 0.5 s shows spinner, blocks clicks/keys/control/CLI/MCP ("the app is shutting down"). Plugin tasks (`TaskGuard::wind_down`) get `PLUGIN_QUIT_WINDOW` (2 s) before `Activity::abandon_lapsed`. Remaining tasks at close/timeout are logged (`quit: <label> was still running …`).
+- **Agent API**: `activity.list`, `activity.cancel`, `activity.pause {id, paused?}`, `ui.inspect` → `activity`, `activityList`.
+- **Layouts**:
+  - **Classic**: replaces module-bar identity plate (`activity:plate`). 1 task: name, bar, `activity:cancel:<id>`; multiple: `"N operations in progress…"` + thin `activity:bar:<id>` (no `✕`, batches = 1 row). Click or `view.activityList {open?}` opens `activity:list` (`activity:row:<id>`). Hidden if module bar or Identity Plate Status/Activity is off.
+  - **Compact** (`view.compactLayout`): same module bar; keeps `Tokens::radius`; list stays open across Classic↔Compact toggle.
+  - **Modern**: floating card under Library/Develop switch, 3 rows + `activity:more` (`+N more`).
+  - **Full-screen preview (`F`)**: top-right card (`activity:fullscreen`, `activity:fullscreen:bar:<id>`), suppressed during slideshow.
 
 ## Adding a task
 
 ```rust
 use lcc_engine::activity::{Cancel, Unit};
 
-// when the job starts, with the cancel flag the worker already checks between files
 let guard = app.session.activity.start("export", "Exporting", Cancel::Flag(cancel.clone()));
 guard.progress(0, total as u64);
-
-// every frame (or from the worker, through `guard.handle()`)
-guard.progress(done as u64, total as u64);
 guard.detail(&file_name);
 ```
 
-- **Keep the guard for exactly as long as the job runs.** Put it in the struct the UI polls (`ExportTask`, `ScanTask`,
-  `SyncRun`…), or move it into the worker thread. Dropping it removes the row, also when the worker panics, so a
-  dead job never leaves a stuck bar. A worker that only reports progress takes a `TaskHandle` (`guard.handle()`,
-  `Clone + Send`).
-- **`kind`** is a stable camelCase id that agents filter by (`export`, `import`, `scan`, `sync`, `previews`,
-  `download`, `faces`, `cache`, `focus`, `fill`, `sidecars`, `saveMetadata`, `readMetadata`, `mlIndex`…). **`label`** is a short English name in sentence case ("Building previews"). The stack shows it
-  translated, so add it to every catalog in `crates/ui-egui/locales/`.
-- **Progress:** `progress(done, total)`. A `total` of 0 means the amount of work isn't known yet, and the bar sweeps.
-  `set_unit(Unit::Bytes)` makes the count read "12 of 340 MB"; `Unit::Percent` reads "40 %". The default `Unit::Count`
-  reads "3 of 25".
-- **Detail:** what the job is on (a file name, a model's name). Detail set by engine code is a name, never a sentence,
-  unless it is a translatable text with names (below). UI code may set translated text.
-- **Names in the text:** a label or detail that names something no catalog translates (a program, a plug-in) says
-  `{key}` where the name goes, and `guard.name(key, value)` gives the name: "Waiting for {program} to finish
-  ({plugin})". `activity.list` shows the English with the names in; the app translates the text as written and puts
-  the names in after (`TaskInfo::templates`, `activity::fill`). Add the text with its `{key}`s to every catalog.
-  Never `format!` a name into a label: the label then matches no catalog entry and is never translated.
-  Once a task has names, the app translates its detail too, so give it a text with `{key}`s, not a bare value such as
-  a file name. Batch end summaries don't carry names yet: a batch with names gets an untranslated summary.
-- **Cancel:**
-  - `Cancel::Flag(Arc<AtomicBool>)` adopts the flag the job already checks. The row's ✕, `activity.cancel` and the
-    job's own Cancel then all set the same atomic.
-  - `Cancel::Yes`: the job polls `guard.is_cancelled()` itself.
-  - `Cancel::No`: the job can't stop; it gets no ✕ and doesn't make Quit ask.
-  - `set_cancellable(false)` for a phase that has to finish once started (a Lightroom import adding its photos).
-  - **A stop that throws work away:** `guard.warn_on_stop(text)` for a task that waits on something outside the app
-    and loses what it would still bring back when stopped (a plug-in's wait for a program: what the program makes
-    afterwards never comes back). The row then has no ✕ anywhere; the Classic list and the Modern card give it
-    "Stop Waiting…", which shows `text` (translated, names in) and asks first. `activity.list` reports it as
-    `stopWarning`, and `activity.cancel` and Quit Anyway still stop it at once. A job that stops between files
-    loses nothing already done and needs none.
-- **Pause and settings:** a continuous job the user may want to hold (the face scan, search indexing) calls
-  `guard.set_controls(Some(Controls { paused, pause, resume, settings_tab, settings_section }))`: the engine commands
-  that pause and resume it, and the Settings page with its options. Its row then has a pause button (resume while
-  `paused`) and a gear (`activity:pause:<id>` / `activity:resume:<id>`, `activity:settings:<id>`); `activity.list`
-  reports them as `controls` and `activity.pause {id, paused?}` runs the same commands. Keep the row while paused, with
-  "Paused" as its detail, so resume is there.
-- **Quiet periodic work** shows no row: the auto-import folder listing runs every few seconds through
-  `tasks::spawn(.., None, ..)`.
+- **Guard lifetime**: hold in UI-polled struct or worker thread; drop removes row (even on panic). Workers needing progress-only use `guard.handle()` (`TaskHandle: Clone + Send`).
+- **`kind`**: stable camelCase (`export`, `import`, `scan`, `sync`, `previews`, `download`, `faces`, `cache`, `focus`, `fill`, `sidecars`, `saveMetadata`, `readMetadata`, `mlIndex`…).
+- **`label` & i18n**: sentence-case English, present in all `crates/ui-egui/locales/` catalogs. Never `format!` un-translatable names into `label`; use `{key}` placeholders + `guard.name(key, value)` (`TaskInfo::templates`, `activity::fill`). Once names are set, detail is translated too (use `{key}` templates, not raw filenames).
+- **`progress(done, total)` & units**: `total == 0` sweeps. `set_unit`: `Unit::Count` (default, `"3 of 25"`), `Unit::Bytes` (`"12 of 340 MB"`), `Unit::Percent` (`"40 %"`).
+- **Cancellation**:
+  - `Cancel::Flag(Arc<AtomicBool>)` / `Cancel::Yes` (`guard.is_cancelled()`): always prefer cancellable between steps. Call `set_cancellable(false)` during uninterruptible commit phases (treated as `MustFinish` at Quit).
+  - `Cancel::MustFinish(why)`: data-loss risk if cut off (moves, sidecars, catalog rename/open/upgrade); prompts at Quit, waits up to `QUIT_DRAIN`.
+  - `Cancel::Drop(why)`: safe to cut off (read-only, atomic write, redone on restart); no Quit prompt/wait, still logged on exit.
+  - `guard.warn_on_stop(text)`: external wait losing work if stopped (e.g. plugin wait); replaces `✕` with *"Stop Waiting…"* prompt (`stopWarning` in `activity.list`; `activity.cancel`/Quit Anyway still stop immediately).
+- **Pause & settings**: `guard.set_controls(Some(Controls { paused, pause, resume, settings_tab, settings_section }))` adds `activity:pause:<id>`/`activity:resume:<id>` and `activity:settings:<id>` (reported as `controls`). Keep row alive with detail `"Paused"`.
+- **Quiet periodic work**: `tasks::spawn(.., Row::None("why"), ..)` vs `Row::Show(kind, cancel)`. Only production `Row::None` is auto-import folder listing.
 
-## Batches: one row for a job over many photos
-
-A job that works through many photos (AI Denoise, export) shows **one** row for the whole batch: "AI Denoise · 37 of 200 · about 6 min left · 2 failed".
+## Batches
 
 ```rust
 let batch = session.activity.start_batch("denoise", "AI Denoise", Cancel::Yes);
-batch.progress(0, photos as u64);        // the total; `item_done` keeps counting past a short one
-batch.item_done();                       // a photo finished
-batch.item_failed("IMG_2.CR3: why");     // a photo failed (counted in done too; the reason is kept)
-let photo = batch.child("denoise", "AI Denoise"); // the photo in progress, under the batch
+batch.progress(0, photos as u64);
+batch.item_done();
+batch.item_failed("IMG_2.CR3: why");
+let photo = batch.child("denoise", "AI Denoise"); // or Activity::start_child(parent_id, ..)
 ```
 
-- **Counts:** `item_done` / `item_failed` count one photo each. A job that sets `progress(done, total)` itself counts
-  a failure with `count_failed(why)` (it doesn't add to `done`).
-- **Why, while it runs:** `firstFailure` is the first reason given; the stack shows it when the pointer is over the
-  row's "failed" count.
-- **Time left:** `etaMs` comes from the time per photo measured since the first one was done (a slow start, such as
-  loading a model, doesn't stretch it). The stack words it ("about 6 min left").
-- **Per-photo rows:** `child` (or `Activity::start_child(parent_id, ..)` from a worker that only has the id) puts a
-  row under the batch. The stack folds them away ("Show each photo (3)"). A child of `child` shares the batch's cancel
-  flag: ✕ on the batch stops them too.
-- **The end:** dropping the batch's guard leaves a `BatchSummary` (`activity.list` → `finished`): done, failed, the
-  first reasons, cancelled. The desktop app says it once ("AI Denoise: 198 done, 2 failed: IMG_2.CR3: why"), unless
-  the job reports itself (`reports_itself()`: an export's own message).
+- `item_done` / `item_failed` increment `done`; manual `progress()` uses `count_failed(why)` (doesn't increment `done`).
+- `firstFailure` shown on hover; `etaMs` computed from per-item time after first item finishes (excludes startup/model load).
+- Dropping batch emits `BatchSummary` (`activity.list` → `finished`) shown once unless `reports_itself()`.
 
-## Examples in the code
+## Per-photo analyses queue behind one row (`analysis_pool`)
 
-| Job | Where | Shows how to |
+Imports/presets ask for one analysis per photo (Smooth Skin's skin finder, Retouch's teeth finder). No thread + row
+each: `Session::segment_skin_later` / `segment_parts_later` submit to `crates/engine/src/analysis_pool.rs`, ≤2 workers
+per analysis, **one** activity row ("Finding skin · 120 of 748"; not cancellable: writes nothing, the UI thread applies
+results). The on-screen photo jumps the queue; workers and row go when the queue empties. A per-photo analysis that can
+be asked for hundreds of photos uses a `Pool`, not `std::thread::spawn` + `activity.start`.
+
+## Stop all
+
+The activity stack ends with **Stop all** (`activity.cancel {all: true}`, `Session::stop_background`): forgets the
+import finish (memory + `import-finishing.json`, so a restart doesn't resume it), drops every queued analysis, pauses
+scans that keep their queue (faces, search indexing; Resume continues), asks every other cancellable row to stop.
+Only sets flags/empties queues, so the window never waits. A row that can't be stopped says why
+(`Cancel::MustFinish` / `Cancel::Drop`) and has no ✕. A finish also counts as stopped when ✕ is pressed on one of its
+rows (previews', AI masks', skin queue's).
+
+## Who goes first
+
+1. **On-screen**: selected photo & neighbors (loupe, grid, filmstrip).
+2. **User batches** (`sched::USER_BATCH_KINDS`, e.g. export, import, merge, AI Denoise) & user-requested preview builds (start from active photo, wait on export, yield ≤0.6 s per photo to rank 1).
+3. **Spare capacity**: face scan, indexing, focus-point scan, source-colour scan, background Auto Orient (`ml.pump`), background Image Quality Scan (`photo.qualityScanPump` → `heldBy`), background prep. Check `Session::spare_held()` / `Session::spare_pace()`.
+
+## Reference call sites
+
+| Job | Location | Pattern |
 |---|---|---|
-| Export, contact sheet | `crates/ui-egui/src/export_task.rs` | adopt the job's flag; update the row each frame; an export is a batch that reports itself, its failures counted when it ends |
-| Build Previews | `crates/engine/src/cmd/previews.rs` | move the guard into the worker thread; a build asked for while another runs waits in `Session::preview_queue` and the next one starts (a fresh row) when the running build ends — `library.cancelPreviews` stops the running one and drops the waiting ones |
-| Preparing photos in the background | `crates/engine/src/prep.rs`, `crates/engine/src/cmd/previews.rs` | a background build in one row ("Preparing photos in the background") whose ✕ sets the build's flag; it waits while the photo on screen is being made and says "Paused while exporting" in its detail while the user's own work runs (`Activity::user_work`); a build asked for replaces it |
-| Slideshow export | `crates/engine/src/cmd/slideshow.rs`, `crates/engine/src/slideshow_export.rs` | an engine command that owns its worker and row; progress from the worker through a `TaskHandle`; results read back by command |
-| Folder metadata save / read | `crates/engine/src/cmd/folder_metadata.rs` | a job that needs the session, so a per-frame pump (`folder.metadataPump`) does a few photos at a time and the row's flag stops it |
-| Model downloads | `crates/engine/src/face_download.rs` | report progress through a `TaskHandle` in shared state |
-| Lightroom catalog import | `crates/ui-egui/src/lightroom_import.rs` | stop being cancellable for a phase that must finish |
-| Face scan | `crates/engine/src/cmd/face_recognize.rs` | a continuous job with no ✕, kept in session state; pause / resume and a gear (`set_controls`), the row kept while paused |
-| Filling spots | `crates/ui-egui/src/render.rs` (`Renderer::track_fills`) | a row held while a render that solves a content-aware fill is out, with no ✕ (`Cancel::No`); solved fills are cached, so it shows for a new fill only |
-| AI Denoise | `crates/engine/src/denoise.rs` (`denoise_track`) | a continuous queue shown as a batch while busy (photos counted since it was last idle), the running photo's tiles as its child; ✕ empties the queue and holds those photos until asked for again |
-| Find Missing Photos | `crates/ui-egui/src/tasks.rs` | a generic background task with a row (`kind: Some(..)`) |
-| Background XMP sidecar writes | `crates/engine/src/sidecar_writer.rs` | one row per batch from a worker thread, no ✕; the stack's 0.5 s delay keeps a quick write after an edit from showing |
-| Reload from Disk | `crates/ui-egui/src/reload.rs`, `crates/engine/src/cmd/reload.rs` | a command split into plan / probe / apply so the app reads the files on a worker thread (`tasks::spawn_tracked`: progress and `Cancel::Flag`); the result is committed through `Session::execute_fn` (undo step, save, XMP auto-write), and dropped for a photo a later-started reload has already updated; `wait: true` runs it in place |
-| Automatic preview-only RAW recheck | `crates/ui-egui/src/recheck.rs`, `crates/engine/src/cmd/recheck.rs` | the app-version recheck uses `tasks::spawn_tracked`, reports completed files out of the known total, and checks a shared `Cancel::Flag` between files; completed successful probes may be applied while failed or unstarted files remain unchanged and stale; cancellation is cooperative: a file already being read may finish, and the once-per-library guard keeps a cancelled recheck from restarting every frame |
-| Reading focus points | `crates/engine/src/focus_scan.rs` | a worker paced by the UI's per-frame pump (`focus.pump {pace}`); `Cancel::Flag`; commits in batches without undo steps |
-| AI jobs (models) | `crates/ml/src/queue.rs`, `crates/engine/src/ml.rs` | a queue in a crate below the engine that holds its row through a small trait (`lcc_ml::Rows`); the worker makes the batch row when work arrives and drops it when idle; the row's ✕ is the batch's `Cancel::Flag` (`docs/ml-backend.md`) |
-| Camera sensor maps, Remove Dust on a selection | `crates/engine/src/cmd/sensor.rs` | one job in session state; results applied on the UI thread by a pump (`dust.pump`) |
+| Export / contact sheet | `crates/ui-egui/src/export_task.rs` | Adopt flag, per-frame poll, `reports_itself()` batch |
+| Build Previews | `crates/engine/src/cmd/previews.rs` | Guard moved to worker; `Session::preview_queue`; `library.cancelPreviews` |
+| Background prep | `crates/engine/src/prep.rs`, `cmd/previews.rs` | Yields to screen/user work (`Activity::user_work`) |
+| Presets / contact sheet cmd | `run_presets.rs`, `creations.rs` (`contact_sheet_cmd`) | Sync execution with `export::ensure_none_running`; UI uses `app.*` |
+| Slideshow export | `crates/ui-egui/src/slideshow_show.rs`, `crates/classic-slideshow/src/request.rs` | `tasks::spawn_tracked_id` + `Cancel::Flag`; `ExportRun` for `slideshow.exportStatus` |
+| Folder metadata / missing / reload / recheck | `cmd/folder_metadata.rs`, `cmd/missing.rs`, `cmd/reload.rs`, `cmd/recheck.rs` | Per-frame pump or `tasks::spawn_tracked` + `Cancel::Flag` |
+| Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls` |
+| Fills / AI Denoise / sidecars / scans / ML / dust | `render.rs`, `denoise.rs`, `sidecar_writer.rs`, `focus_scan.rs`, `source_colour_scan.rs`, `ml/src/queue.rs`, `cmd/sensor.rs` | `Cancel::Drop`; continuous batch+child; 0.5 s delay; `spare_pace` pumps |
 
 ## Testing
 
-Assert the row (`session.activity.list()`: kind, label, total, `cancellable`), that `activity.cancel(id)` stops the
-job, and that the row is gone once the job ends. `crates/ui-egui/src/tests_activity.rs` has the helpers, and the
-job-specific tests show the pattern (`tests_sync.rs`, `export_task.rs`, `tests_denoise.rs`…). A row only appears
-on screen once its task is 0.5 s old, so tests that click its ✕ wait for `activity:cancel:<id>` first.
+Assert via `session.activity.list()` (`kind`, `label`, `total`, `cancellable`), `activity.cancel(id)`, and row removal on finish. Patterns: `crates/ui-egui/src/tests_activity.rs`, `tests_sync.rs`, `export_task.rs`, `tests_denoise.rs`. Wait for `activity:cancel:<id>` (0.5 s display delay) before clicking `✕`.

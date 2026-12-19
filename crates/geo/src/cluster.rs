@@ -1,7 +1,4 @@
-//! Grid clustering of photo pins: at a zoom, the world is cut into square cells of `cell_px`
-//! screen pixels and each non-empty cell becomes one pin (one photo) or one cluster (a count),
-//! placed at its photos' mean position. Zooming in splits clusters; it is deterministic, so pins
-//! don't jump between frames.
+//! Deterministic screen-space grid clustering of photo pins.
 
 use std::collections::BTreeMap;
 
@@ -9,15 +6,12 @@ use serde::Serialize;
 
 use crate::mercator::{LatLon, project, unproject, world_px};
 
-/// One pin on the map.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Cluster<T> {
     pub centre: LatLon,
-    /// The photos in it (one for a single pin), in input order.
     pub items: Vec<T>,
 }
 
-/// Cluster `points` for display at `zoom` with cells of `cell_px` screen pixels.
 pub fn cluster<T: Clone>(points: &[(T, LatLon)], zoom: f64, cell_px: f64) -> Vec<Cluster<T>> {
     let cell = cell_px.max(1.0) / world_px(zoom);
     if !cell.is_finite() || cell <= 0.0 {

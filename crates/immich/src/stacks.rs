@@ -148,14 +148,21 @@ pub fn local_groups<P: Copy>(stacks: &[Vec<P>], asset_of: impl Fn(P) -> Option<S
 }
 
 /// Immich's stacks (`GET /stacks`) as groups, keeping only assets in `linked`.
-pub fn remote_groups(stacks: &[crate::types::StackInfo], linked: &BTreeSet<String>) -> Vec<Group> {
+///
+/// When a stack's primary is not linked, the linked rest still counts as stacked, under the top of
+/// the catalog's group with the same members (`local`) if there is one, else its first by id: the
+/// primary is not ours to compare, and inventing a different one made the same stack look changed
+/// on every run.
+pub fn remote_groups(stacks: &[crate::types::StackInfo], linked: &BTreeSet<String>, local: &[Group]) -> Vec<Group> {
     stacks
         .iter()
         .filter_map(|s| {
             let members: BTreeSet<String> = s.assets.iter().map(|a| a.id.clone()).filter(|a| linked.contains(a)).collect();
             if !members.contains(&s.primary_asset_id) {
-                // the primary isn't linked: the linked rest still counts as stacked, under its first
-                let first = members.iter().next()?.clone();
+                let first = match local.iter().find(|g| g.members == members) {
+                    Some(g) => g.primary.clone(),
+                    None => members.iter().next()?.clone(),
+                };
                 return Some(Group::new(&first, members)).filter(Group::is_stack);
             }
             Some(Group { primary: s.primary_asset_id.clone(), members }).filter(Group::is_stack)
@@ -215,6 +222,16 @@ mod tests {
             let nb = next_base(&[g("a", &["b", "c"])], &[g("b", &["a"])], &p);
             assert_eq!(nb, vec![g("a", &["b", "c"])]);
         }
+        // a catalog group that the remote change took assets from stays when that change lost a
+        // conflict (review 9f4f M20): the remote {a,c} overlaps both the unchanged {a,b} and the new {c,d}
+        {
+            let base = vec![g("a", &["b"])];
+            let p = reconcile(&[g("a", &["b"]), g("c", &["d"])], &[g("a", &["c"])], &base);
+            assert_eq!(p.conflicts.len(), 1);
+            assert!(p.remove_local.is_empty(), "the catalog's own group stays: {:?}", p.remove_local);
+            assert_eq!(p.to_remote, vec![g("c", &["d"])]);
+            assert_eq!(p.remove_remote, vec![g("a", &["c"])]);
+        }
         // hostile groups never panic
         {
             let weird = vec![g("a", &[]), Group { primary: "z".into(), members: ["a".into(), "b".into()].into() }, g("a", &["b"]), g("b", &["c"])];
@@ -236,9 +253,11 @@ mod tests {
             assets: ["p", "q", "r"].iter().map(|i| crate::types::StackAsset { id: i.to_string() }).collect(),
         };
         let all: BTreeSet<String> = ["p", "q", "r"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(remote_groups(std::slice::from_ref(&st), &all), vec![g("p", &["q", "r"])]);
+        assert_eq!(remote_groups(std::slice::from_ref(&st), &all, &[]), vec![g("p", &["q", "r"])]);
         let some: BTreeSet<String> = ["q", "r"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(remote_groups(std::slice::from_ref(&st), &some), vec![g("q", &["r"])]);
+        assert_eq!(remote_groups(std::slice::from_ref(&st), &some, &[]), vec![g("q", &["r"])]);
+        // the catalog's top is the primary when the members are the same
+        assert_eq!(remote_groups(std::slice::from_ref(&st), &some, &[g("r", &["q"])]), vec![g("r", &["q"])]);
         assert_eq!(stack_index(&[st]).get("q").map(String::as_str), Some("s"));
     }
 }

@@ -1,0 +1,2 @@
+## Library
+- **Publish where Lightroom Classic has it:** with a published collection on screen, Export… at the bottom of the left panel becomes Publish, and the grid's title row shows the service's name and a Publish button. Both publish the collection on screen (`publish.now`) and are greyed out when nothing is waiting or a publish is running, so publishing no longer needs the Publish Services panel open.

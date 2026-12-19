@@ -1,15 +1,16 @@
-//! Settings ▸ Sync: this device's name, the devices it is paired with (finding, pairing with a
-//! code both people confirm, removing), syncing the open catalog with them (the whole catalog or
-//! collections only, invitations, Sync Now, stopping) and, per collection, what this device allows
-//! or takes. Everything goes through the engine's `sync.*` commands ([`lcc_engine::device_sync`]);
-//! nothing here touches the network or the disk.
+//! Settings ▸ Sync: device name, paired devices (find, pair with a code both people confirm, remove), syncing the
+//! open catalog (whole or collections only, invitations, Sync Now, stop) and per-collection allow/take. All via the
+//! engine's `sync.*` commands ([`lcc_engine::device_sync`]); no network or disk access here.
 //!
-//! [`pump`] runs every frame, Settings open or not: it starts the service once when devices are
-//! paired, keeps the status known (slowly while the tab is closed) and runs `sync.tick` once a
-//! second while sync runs. [`dialogs`] asks how to share a collection created while the catalog
-//! syncs, and [`waiting`] counts what needs an answer (the top bar's cloud shows it).
+//! [`pump`] runs every frame, Settings open or not: starts the service once devices are paired, keeps the status
+//! known (slowly while the tab is closed), runs `sync.tick` each second while sync runs (0.15 s during an exchange).
+//! [`dialogs`] asks how to share a collection created while syncing; [`waiting`] counts what needs an answer (the top
+//! bar's cloud shows it).
 
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use egui::RichText;
 use lcc_sync::model::{Grant, Take};
@@ -21,18 +22,17 @@ use crate::i18n::{tr, tr_format};
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
 
-/// How long after the tab was last drawn the app stops looking for devices (seconds).
 const STOP_AFTER: f64 = 1.0;
-/// How often the tab asks for the status (seconds).
 const POLL_EVERY: f64 = 0.4;
-/// How often the status is asked for while the tab is closed (seconds).
 const POLL_CLOSED: f64 = 2.0;
-/// How often `sync.tick` runs while sync is running (seconds).
 const TICK_EVERY: f64 = 1.0;
+/// Tick interval during an exchange (seconds): each round waits for both apps' next tick, so a slow one crawls.
+const TICK_BUSY: f64 = 0.15;
+/// Fast ticks continue this long after a tick that answered/started an exchange, bridging rounds with no job (seconds).
+const BUSY_FOR: f64 = 2.0;
 /// After this long looking with nothing found, the tab says what to check (seconds).
 const HINT_AFTER: f64 = 10.0;
 
-/// "Sync with <device>…": the choices made so far.
 #[derive(Clone, Debug, PartialEq)]
 struct Setup {
     device: String,
@@ -41,50 +41,61 @@ struct Setup {
     keep_mine: bool,
 }
 
-/// What the tab keeps between frames.
 #[derive(Default)]
 pub struct PeerSyncUi {
-    status: Value,
+    /// The last `sync.status` (shared: the screen takes a handle each frame instead of a copy).
+    status: Arc<Value>,
     polled: f64,
-    /// When the tab was last drawn.
     seen: f64,
-    /// `sync.find {on: true}` was sent and not yet undone; when.
-    finding: Option<f64>,
-    /// `sync.start` was tried this run.
+    pub(crate) finding: Option<f64>,
     started: bool,
     name: String,
     name_loaded: bool,
-    /// Errors by the control that caused them (`name`, `pair`, `dev:<id>`, `setup`, …).
     errors: BTreeMap<String, String>,
-    /// When `sync.tick` last ran.
+    /// The "Address" field's text of each paired device (by id), as typed.
+    addresses: BTreeMap<String, String>,
     ticked: f64,
+    /// The engine was given a waker that repaints on a queued job ([`pump`]).
+    waker_set: bool,
+    /// Until when ticks run at [`TICK_BUSY`]: an exchange is going.
+    busy_until: f64,
     setup: Option<Setup>,
-    /// A paired device waiting for "Remove?" to be confirmed.
     confirm_remove: Option<String>,
     confirm_leave: bool,
-    /// New collections the person put off deciding about (asked again next run).
     later: BTreeSet<u64>,
 }
 
 impl PeerSyncUi {
-    /// Show `status` and don't poll for a while (headless tests).
+    /// Drops the typed "Address" text of devices that are no longer paired, so it doesn't come back if one is paired again.
+    fn forget_unpaired(&mut self, paired: &[Value]) {
+        self.addresses.retain(|id, _| paired.iter().any(|d| s(d, "deviceId") == id));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn addresses_in_status(&self) -> Vec<String> {
+        arr(&self.status, "addresses").iter().filter_map(|a| a.as_str().map(str::to_string)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_port(&self) -> Option<u64> {
+        self.status["port"].as_u64()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_status_for_test(&mut self, status: Value) {
-        self.status = status;
+        self.status = Arc::new(status);
         self.polled = f64::INFINITY;
         self.finding = Some(f64::NEG_INFINITY);
         self.started = true;
     }
 }
 
-/// Runs `cmd`; an error is kept under `key` (shown next to that control), success clears it and
-/// takes a returned status.
 fn run(app: &mut LccApp, key: &str, cmd: &str, params: Value) -> Option<Value> {
     match app.session.execute(cmd, &params) {
         Ok(v) => {
             app.peer_sync.errors.remove(key);
             if v.get("catalogue").is_some() || v.get("paired").is_some() {
-                app.peer_sync.status = v.clone();
+                app.peer_sync.status = Arc::new(v.clone());
             }
             Some(v)
         }
@@ -95,7 +106,6 @@ fn run(app: &mut LccApp, key: &str, cmd: &str, params: Value) -> Option<Value> {
     }
 }
 
-/// The error kept under `key`, in red, where the control is.
 fn error_line(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str) {
     if let Some(e) = app.peer_sync.errors.get(key) {
         let r = crate::dialog_frame::note(ui, RichText::new(e).size(11.0).color(t.reject));
@@ -103,21 +113,27 @@ fn error_line(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str) {
     }
 }
 
-/// Every frame: stop looking once the tab is closed; start listening for paired devices once;
-/// keep the status known; tick while sync runs.
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
+    if !app.peer_sync.waker_set {
+        // a job queued by an exchange thread wakes the next frame, which ticks at once instead of waiting for the timer
+        app.peer_sync.waker_set = true;
+        let ctx = ctx.clone();
+        app.session.device_sync.set_waker(Some(Arc::new(move || ctx.request_repaint())));
+    }
     let closed = now - app.peer_sync.seen > STOP_AFTER;
     if app.peer_sync.finding.is_some() && closed {
         app.peer_sync.finding = None;
         let _ = app.session.execute("sync.find", &json!({"on": false}));
     }
+    // Settings ▸ Sync ▸ Previews kept on this device (a lower size removes previews at once; unchanged, nothing)
+    app.session.set_sync_preview_keep_mb(app.ui.settings.sync_preview_keep_mb);
     if !app.peer_sync.started {
         app.peer_sync.started = true;
         match app.session.execute("sync.start", &json!({})) {
             Ok(v) => {
                 if running(&v) {
-                    app.peer_sync.status["running"] = json!(true);
+                    *Arc::make_mut(&mut app.peer_sync.status).field_mut("running") = json!(true);
                     app.peer_sync.ticked = f64::NEG_INFINITY;
                 }
             }
@@ -127,23 +143,70 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     if closed && now - app.peer_sync.polled >= POLL_CLOSED {
         app.peer_sync.polled = now;
         if let Ok(v) = app.session.execute("sync.status", &json!({})) {
-            app.peer_sync.status = v;
+            app.peer_sync.status = Arc::new(v);
         }
     }
-    if running(&app.peer_sync.status) && now - app.peer_sync.ticked >= TICK_EVERY {
+    let every = if exchanging(&app.peer_sync.status) || now < app.peer_sync.busy_until { TICK_BUSY } else { TICK_EVERY };
+    if running(&app.peer_sync.status) && tick_due(now, app.peer_sync.ticked, every, app.session.device_sync.jobs_pending()) {
         app.peer_sync.ticked = now;
-        if let Err(e) = app.session.execute("sync.tick", &json!({})) {
-            log::info!("sync tick: {e}");
+        match app.session.execute("sync.tick", &json!({})) {
+            // (the tick reports jobs answered/exchanges started: no status call needed)
+            Ok(v) => {
+                if v.get("jobs").and_then(Value::as_u64).unwrap_or(0) + v.get("started").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                    app.peer_sync.busy_until = now + BUSY_FOR;
+                }
+            }
+            Err(e) => log::info!("sync tick: {e}"),
         }
     }
     if running(&app.peer_sync.status) {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(TICK_EVERY));
+        let next = if exchanging(&app.peer_sync.status) || now < app.peer_sync.busy_until { TICK_BUSY } else { TICK_EVERY };
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(next));
     }
 }
 
-/// Whether the open catalog syncs with other devices (as last known; [`pump`] keeps it fresh).
+/// "Previews 1,234 / 2,950 · Originals 0 / 12" from a `progress` list (`[{depth, have, want}]`, one
+/// per depth something is wanted at). Empty when nothing is taken. A depth is named here as it is
+/// added to the engine's levels (an unknown one is shown by its own name).
+fn progress_text(progress: &Value) -> String {
+    let levels = progress.as_array().map(Vec::as_slice).unwrap_or_default();
+    let parts: Vec<String> = levels
+        .iter()
+        .map(|l| {
+            let name = match s(l, "depth") {
+                "thumb" => tr("Thumbnails").to_string(),
+                "preview" => tr("Previews").to_string(),
+                "full" => tr("Originals").to_string(),
+                other => other.to_string(),
+            };
+            let n = |k: &str| super::grid::group_digits(l.field(k).as_u64().unwrap_or(0) as usize);
+            format!("{name} {} / {}", n("have"), n("want"))
+        })
+        .collect();
+    parts.join(" · ")
+}
+
+/// [`progress_text`], and "Syncing…" after it while an exchange runs and something is still missing.
+fn progress_line(progress: &Value, busy: bool) -> String {
+    let text = progress_text(progress);
+    let behind = progress.as_array().is_some_and(|a| a.iter().any(|l| l.field("have").as_u64() < l.field("want").as_u64()));
+    if busy && behind { format!("{text} · {}", tr("Syncing…")) } else { text }
+}
+
+/// `sync.tick` due this frame: timer elapsed, or an exchange thread has a job waiting (the timer only paces periodic
+/// exchange scheduling).
+fn tick_due(now: f64, ticked: f64, every: f64, jobs_pending: bool) -> bool {
+    jobs_pending || now - ticked >= every
+}
+
+/// Last status shows an exchange running with some device.
+fn exchanging(status: &Value) -> bool {
+    status.get("links").and_then(Value::as_object).is_some_and(|l| l.values().any(|d| d.get("running").and_then(Value::as_bool) == Some(true)))
+}
+
+/// Open catalog syncs with other devices (as last known; [`pump`] keeps it fresh).
 pub(crate) fn catalog_syncs(app: &LccApp) -> bool {
-    !app.peer_sync.status["catalogue"]["group"].is_null()
+    !app.peer_sync.status.field("catalogue").field("group").is_null()
 }
 
 fn running(v: &Value) -> bool {
@@ -162,21 +225,18 @@ fn flag(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// New collections waiting to be asked about (not put off this run).
 fn undecided(app: &LccApp) -> Vec<(u64, String)> {
-    arr(&app.peer_sync.status["catalogue"], "undecided")
+    arr(app.peer_sync.status.field("catalogue"), "undecided")
         .iter()
         .filter_map(|u| Some((u.get("album")?.as_u64()?, s(u, "name").to_string())))
         .filter(|(a, _)| !app.peer_sync.later.contains(a))
         .collect()
 }
 
-/// What waits for an answer: invitations from other devices and new collections to decide about.
 pub fn waiting(app: &LccApp) -> usize {
     arr(&app.peer_sync.status, "offers").len() + undecided(app).len()
 }
 
-/// "Last synced …" for a unix time, relative to now.
 fn last_synced(last: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let ago = now.saturating_sub(last).max(0);
@@ -195,20 +255,22 @@ fn last_synced(last: i64) -> String {
 
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let now = ui.input(|i| i.time);
-    app.peer_sync.seen = now;
-    if app.peer_sync.finding.is_none() {
-        app.peer_sync.finding = Some(now);
-        if run(app, "find", "sync.find", json!({"on": true})).is_some() {
+    if !crate::settings_search::off_screen(ui.ctx()) {
+        app.peer_sync.seen = now;
+        if app.peer_sync.finding.is_none() {
+            app.peer_sync.finding = Some(now);
+            if run(app, "find", "sync.find", json!({"on": true})).is_some() {
+                app.peer_sync.polled = now;
+            }
+        }
+        if now - app.peer_sync.polled >= POLL_EVERY {
             app.peer_sync.polled = now;
+            if let Ok(v) = app.session.execute("sync.status", &json!({})) {
+                app.peer_sync.status = Arc::new(v);
+            }
         }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(POLL_EVERY));
     }
-    if now - app.peer_sync.polled >= POLL_EVERY {
-        app.peer_sync.polled = now;
-        if let Ok(v) = app.session.execute("sync.status", &json!({})) {
-            app.peer_sync.status = v;
-        }
-    }
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(POLL_EVERY));
     let st = app.peer_sync.status.clone();
     if !app.peer_sync.name_loaded && !s(&st, "name").is_empty() {
         app.peer_sync.name = s(&st, "name").to_string();
@@ -218,9 +280,56 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     this_device(app, ui, t, &st);
     devices(app, ui, t, &st, now);
     catalogue(app, ui, t, &st);
+    previews(app, ui, t);
 }
 
-// ── this device ────────────────────────────────────────────────────────────────────────────
+/// Previews from other devices: how long a photo that holds only its thumbnail is on screen before its full
+/// preview is downloaded, and how much the previews downloaded that way may take here (Automatic: a share
+/// of this device's storage), with what they take now.
+fn previews(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    super::settings::heading(ui, t, "Previews from other devices");
+    super::settings::row(ui, t, "Download full preview after", |ui| {
+        let opts: Vec<(u32, String)> =
+            crate::state::SYNC_PREVIEW_AFTER.iter().map(|s| (*s, if *s == 0 { tr("Immediately").to_string() } else { format!("{s} s") })).collect();
+        let opts: Vec<(u32, &str)> = opts.iter().map(|(v, l)| (*v, l.as_str())).collect();
+        super::settings::choices(ui, "settingsSyncPreviewAfter", &opts, &mut app.ui.settings.sync_preview_after_s);
+    });
+    super::settings::hint(
+        ui,
+        t,
+        "A photo that holds only its thumbnail downloads its full preview once it has been on screen this long, or at once when you zoom in. Photos you swipe past are not downloaded.",
+    );
+    // (read off screen for the Settings search: nothing is counted then)
+    let kept = if crate::settings_search::off_screen(ui.ctx()) { None } else { app.session.sync_previews_kept() };
+    super::settings::row(ui, t, "Previews kept on this device", |ui| {
+        let size = |b: u64| super::settings::memory_size(b >> 20);
+        let auto = match kept {
+            Some((_, _, auto)) => format!("{} ({})", tr("Automatic"), size(auto)),
+            None => tr("Automatic").to_string(),
+        };
+        let opts: Vec<(u32, String)> = crate::state::SYNC_PREVIEW_KEEP
+            .iter()
+            .map(|mb| (*mb, if *mb == 0 { auto.clone() } else { super::settings::memory_size(u64::from(*mb)) }))
+            .collect();
+        let opts: Vec<(u32, &str)> = opts.iter().map(|(v, l)| (*v, l.as_str())).collect();
+        if super::settings::choices(ui, "settingsSyncPreviewKeep", &opts, &mut app.ui.settings.sync_preview_keep_mb) {
+            app.session.set_sync_preview_keep_mb(app.ui.settings.sync_preview_keep_mb);
+        }
+    });
+    if let Some((used, budget, _)) = kept {
+        super::settings::row(ui, t, "In use", |ui| {
+            let r = ui.label(
+                RichText::new(format!("{} / {}", super::settings::memory_size(used >> 20), super::settings::memory_size(budget >> 20))).color(t.text),
+            );
+            register(ui.ctx(), "text:syncPreviewsInUse", r.rect);
+        });
+    }
+    super::settings::hint(
+        ui,
+        t,
+        "Previews downloaded for photos you opened are kept up to this size; the least recently viewed go first. Previews a collection takes are always kept.",
+    );
+}
 
 fn this_device(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     super::settings::heading_help(ui, t, "This Device", "sync");
@@ -244,6 +353,7 @@ fn this_device(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
         );
     }
     camera_roll_row(app, ui, t, st);
+    addresses_row(ui, t, st);
     if flag(st, "pairingsLost") {
         crate::dialog_frame::note(
             ui,
@@ -252,7 +362,67 @@ fn this_device(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     }
 }
 
-/// This device's camera roll as the collection `Camera Roll - {name}` (while the catalog syncs).
+/// What is wrong with a typed address or port, in the user's language.
+fn problem_text(p: lcc_engine::device_sync::AddressProblem) -> String {
+    use lcc_engine::device_sync::AddressProblem as P;
+    match p {
+        P::Shape => tr("The address must look like host:port."),
+        P::Host => tr("The host must be a name or an IP address."),
+        P::Port => tr("The port must be a number from 1 to 65535."),
+    }
+    .to_string()
+}
+
+/// "Address for other devices:" and one line per address of this machine (`ip:port`), each with a Copy button:
+/// what to type into the Address field of this device on another device that can't find it by itself.
+fn addresses_row(ui: &mut egui::Ui, t: &Tokens, st: &Value) {
+    let addresses: Vec<String> = arr(st, "addresses").iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
+    if addresses.is_empty() {
+        return;
+    }
+    ui.label(RichText::new(tr("Address for other devices:")).color(t.text_label));
+    for a in addresses {
+        crate::dialog_frame::control_row(ui, |ui| {
+            ui.label(RichText::new(&a).monospace().color(t.text));
+            if text_button(ui, &format!("syncCopyAddress-{a}"), "Copy", false).clicked() {
+                ui.ctx().copy_text(a.clone());
+            }
+        });
+    }
+    super::settings::hint(ui, t, "Type one of these into the Address field for this device on another device, when they aren't on the same network.");
+}
+
+/// A paired device's "Address" field: where to reach it when it isn't found on the network (another network,
+/// a VPN such as Tailscale). Saved at once when valid, else a short error and nothing saved.
+fn address_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str, saved: &str) {
+    let key = format!("address:{id}");
+    let text = app.peer_sync.addresses.entry(id.to_string()).or_insert_with(|| saved.to_string());
+    let mut committed = false;
+    crate::dialog_frame::in_control_column(ui, |ui| {
+        super::settings::row(ui, t, "Address", |ui| {
+            let hint = tr("host:port, for a device on another network");
+            let r = crate::text_field::TextField::singleline(&format!("field:syncAddress-{id}"), text).hint(hint).width(260.0).show(ui);
+            committed = r.committed();
+        });
+    });
+    if committed && text.trim() != saved {
+        match lcc_engine::device_sync::parse_address(text) {
+            Ok(address) => {
+                let typed = address.unwrap_or_default();
+                if run(app, &key, "sync.setAddress", json!({"device": id, "address": typed})).is_some() {
+                    app.peer_sync.addresses.insert(id.to_string(), typed);
+                }
+            }
+            Err(p) => {
+                app.peer_sync.errors.insert(key.clone(), problem_text(p));
+            }
+        }
+    } else if committed {
+        app.peer_sync.errors.remove(&key);
+    }
+    error_line(app, ui, t, &key);
+}
+
 fn camera_roll_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     let cat = &st["catalogue"];
     if cat["group"].is_null() {
@@ -265,15 +435,13 @@ fn camera_roll_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) 
         if !on {
             run(app, "roll", "sync.cameraRoll", json!({"on": false}));
         } else if app.services.camera_roll.is_some() {
-            // the platform's roll (Android): the watch lists it, which is how the collection
-            // learns its folder and new photos, so syncing the roll watches it too
             crate::camera_roll::set_watch(app, true);
             run(app, "roll", "sync.cameraRoll", json!({"on": true}));
         } else if let Some(folder) = app.services.pick_folder.as_mut().and_then(|f| f()) {
             run(app, "roll", "sync.cameraRoll", json!({"on": true, "folder": folder}));
         }
         if let Ok(v) = app.session.execute("sync.status", &json!({})) {
-            app.peer_sync.status = v;
+            app.peer_sync.status = Arc::new(v);
         }
     }
     let folder = cat["cameraRoll"].as_str().unwrap_or_default();
@@ -286,11 +454,8 @@ fn camera_roll_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) 
     error_line(app, ui, t, "roll");
 }
 
-// ── devices ────────────────────────────────────────────────────────────────────────────────
-
 fn devices(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: f64) {
     super::settings::heading(ui, t, "Devices");
-    // a pairing under way takes the place of the list of devices found
     match st.get("pairing").filter(|p| !p.is_null()).cloned() {
         Some(p) => pairing_box(app, ui, t, &p),
         None => found_list(app, ui, t, st, now),
@@ -298,6 +463,7 @@ fn devices(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: f64
     error_line(app, ui, t, "pair");
 
     let paired = arr(st, "paired");
+    app.peer_sync.forget_unpaired(&paired);
     if paired.is_empty() {
         super::settings::hint(ui, t, "No paired devices yet.");
         return;
@@ -333,10 +499,15 @@ fn devices(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: f64
             }
         });
         link_line(app, ui, t, &links, &id);
+        address_row(app, ui, t, &id, s(d, "address"));
     }
+    super::settings::hint(
+        ui,
+        t,
+        "Address: only for a device {app} doesn't find by itself, such as one reached over a VPN like Tailscale. Type one of the addresses that device shows under Address for other devices.",
+    );
 }
 
-/// Under a device: its last exchange and its error.
 fn link_line(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, links: &Value, id: &str) {
     if let Some(x) = links.get(id) {
         crate::dialog_frame::in_control_column(ui, |ui| {
@@ -375,14 +546,18 @@ fn found_list(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, now: 
     let found = arr(st, "found");
     let since = app.peer_sync.finding.unwrap_or(now);
     if found.is_empty() && now - since > HINT_AFTER {
-        let r = crate::dialog_frame::note(
-            ui,
-            RichText::new(tr(
+        // a paired device with an address is tried every minute, VPN or not
+        let with_address = arr(st, "paired").iter().any(|d| !s(d, "address").is_empty());
+        let text = if with_address {
+            tr(
+                "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.",
+            )
+        } else {
+            tr(
                 "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.",
-            ))
-            .size(11.0)
-            .color(t.text_dim),
-        );
+            )
+        };
+        let r = crate::dialog_frame::note(ui, RichText::new(text).size(11.0).color(t.text_dim));
         register(ui.ctx(), "text:syncNothingFound", r.rect);
     }
     for d in &found {
@@ -459,8 +634,6 @@ fn pairing_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
     });
 }
 
-// ── this catalog ───────────────────────────────────────────────────────────────────────────
-
 fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     super::settings::heading(ui, t, "This Catalog");
     let cat = st.get("catalogue").filter(|c| !c.is_null()).cloned();
@@ -468,7 +641,7 @@ fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
         super::settings::hint(ui, t, "Open a catalog saved on this computer to sync it.");
         return;
     };
-    let unkeyed = cat["unkeyed"].as_u64().unwrap_or(0);
+    let unkeyed = cat.field("unkeyed").as_u64().unwrap_or(0);
     if unkeyed > 0 {
         let r = crate::dialog_frame::note(
             ui,
@@ -477,7 +650,7 @@ fn catalogue(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
         register(ui.ctx(), "text:syncUnkeyed", r.rect);
     }
     let offers = arr(st, "offers");
-    let photos = cat["photos"].as_u64().unwrap_or(0);
+    let photos = cat.field("photos").as_u64().unwrap_or(0);
     for o in &offers {
         offer_box(app, ui, t, o, photos);
     }
@@ -494,7 +667,6 @@ fn mode_words(mode: &str) -> &'static str {
     if mode == "catalogue" { tr("the whole catalog") } else { tr("collections only") }
 }
 
-/// "This catalog isn't empty" with New Catalog… (joining a shared catalog starts from an empty one).
 fn needs_empty(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, key: &str) {
     crate::dialog_frame::note(
         ui,
@@ -540,7 +712,6 @@ fn offer_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, o: &Value, photos:
     error_line(app, ui, t, &key);
 }
 
-/// Not syncing yet: "Sync with <device>…" per paired device, then the choices.
 fn start_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, photos: u64) {
     let paired = arr(st, "paired");
     if paired.is_empty() {
@@ -607,11 +778,15 @@ fn start_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, photos
     app.peer_sync.setup = if close { None } else { Some(setup) };
 }
 
-/// Syncing: the mode, the devices with their last exchange, Sync Now, inviting, stopping.
 fn group_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, g: &Value) {
     let mode = s(g, "mode").to_string();
     let r = crate::dialog_frame::note(ui, RichText::new(tr_format!("Syncing: {what}.", what = mode_words(&mode))).color(t.text));
     register(ui.ctx(), "text:syncMode", r.rect);
+    let progress = progress_line(st.field("catalogue").field("progress"), exchanging(st));
+    if !progress.is_empty() {
+        let r = crate::dialog_frame::note(ui, RichText::new(progress).size(11.0).color(t.text_dim));
+        register(ui.ctx(), "text:syncProgress", r.rect);
+    }
     let links = st.get("links").cloned().unwrap_or(Value::Null);
     let members = arr(g, "devices");
     for d in members.iter().filter(|d| !flag(d, "me") && !flag(d, "left")) {
@@ -630,7 +805,6 @@ fn group_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, g: &Va
     if g.get("invited").is_some_and(|i| i.as_array().is_some_and(|a| !a.is_empty()) || i.as_object().is_some_and(|o| !o.is_empty())) {
         super::settings::hint(ui, t, "Waiting for the invited devices to answer.");
     }
-    // paired devices not in the sync yet can be asked into it
     let inside: BTreeSet<String> = members.iter().filter(|d| !flag(d, "left")).map(|d| s(d, "deviceId").to_string()).collect();
     let others: Vec<Value> = arr(st, "paired").into_iter().filter(|p| !inside.contains(s(p, "deviceId"))).collect();
     crate::dialog_frame::control_row(ui, |ui| {
@@ -660,26 +834,21 @@ fn group_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value, g: &Va
     error_line(app, ui, t, "leave");
 }
 
-// ── collections ────────────────────────────────────────────────────────────────────────────
-
-/// One row of the collections table.
 #[derive(Clone, Debug)]
 struct Row {
-    /// Widget/error key.
     key: String,
     name: String,
     owner: String,
     mine: bool,
     grant: Grant,
     take: Take,
-    /// The most this device may take.
     most: Take,
     letters: String,
     pill: Option<Pill>,
     photos: u64,
-    /// An Immich album (listed under "Immich").
+    /// What this device holds of what it takes of it ([`progress_text`]; empty: nothing taken).
+    progress: String,
     immich: bool,
-    /// How to address it in `sync.allow`/`sync.take`.
     target: Value,
 }
 
@@ -690,8 +859,9 @@ const GRANTS: [(Grant, &str, &str); 4] = [
     (Grant::Sync, "Allow Sync", "Every device keeps the originals and can add photos."),
 ];
 
-const TAKES: [(Take, &str, &str); 4] = [
+const TAKES: [(Take, &str, &str); 5] = [
     (Take::None, "None", "Nothing of it is kept on this device."),
+    (Take::Thumbnails, "Thumbnails", "Small previews to browse and develop here; edits go back."),
     (Take::Previews, "Previews", "Previews to develop here; edits go back."),
     (Take::FullQuality, "Full Quality", "The originals come here; edits go back."),
     (Take::FullSync, "Full Sync", "The originals, and photos added here go to the other devices."),
@@ -701,10 +871,9 @@ fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
     serde_json::from_value(v.clone()).ok()
 }
 
-/// The table's rows: the shared collections, the photos in no collection, and this catalog's own
-/// collections not shared yet (so they can be allowed).
 fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
     let me_name = arr(g, "devices").iter().find(|d| flag(d, "me")).map(|d| s(d, "name").to_string()).unwrap_or_default();
+    let busy = exchanging(&app.peer_sync.status);
     let mut out = Vec::new();
     let mut listed: BTreeSet<u64> = BTreeSet::new();
     let mut unfiled = false;
@@ -721,19 +890,19 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             unfiled = true;
         }
         let owner = if flag(&c, "immich") { "Immich".to_string() } else { s(&c, "ownerName").to_string() };
-        // one such row per device: its name tells them apart
         let name = if s(&c, "kind") == "unfiled" { unfiled_name(&owner) } else { s(&c, "name").to_string() };
         out.push(Row {
             key: id.clone(),
             name,
             owner,
             mine,
-            grant: parse(&c["grant"]).unwrap_or_default(),
-            take: parse(&c["take"]).unwrap_or_default(),
-            most: parse(&c["most"]).unwrap_or_default(),
+            grant: parse(c.field("grant")).unwrap_or_default(),
+            take: parse(c.field("take")).unwrap_or_default(),
+            most: parse(c.field("most")).unwrap_or_default(),
             letters: s(&c, "letters").to_string(),
-            pill: parse(&c["pill"]),
-            photos: c["photos"].as_u64().unwrap_or(0),
+            pill: parse(c.field("pill")),
+            photos: c.field("photos").as_u64().unwrap_or(0),
+            progress: progress_line(c.field("progress"), busy),
             immich: flag(&c, "immich"),
             target: json!({"collection": id}),
         });
@@ -750,13 +919,14 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             letters: "LN".into(),
             pill: None,
             photos: 0,
+            progress: String::new(),
             immich: false,
             target: json!({"unfiled": true}),
         });
     }
     let mut own: Vec<&lcc_catalog::Album> =
         app.session.catalog.albums().filter(|a| a.smart.is_none() && !a.quick && !a.folder && !listed.contains(&a.id.0)).collect();
-    own.sort_by_key(|a| a.name.to_lowercase());
+    own.sort_by_cached_key(|a| lcc_catalog::names::name_key(&a.name));
     for a in own {
         out.push(Row {
             key: format!("album{}", a.id.0),
@@ -769,16 +939,15 @@ fn rows(app: &LccApp, cat: &Value, g: &Value) -> Vec<Row> {
             letters: "LN".into(),
             pill: None,
             photos: app.session.catalog.album_count(a.id) as u64,
+            progress: String::new(),
             immich: false,
             target: json!({"album": a.id.0}),
         });
     }
-    // the Immich albums last, under their own heading
     out.sort_by_key(|r| r.immich);
     out
 }
 
-/// The row of a device's photos in no collection.
 pub(crate) fn unfiled_name(device: &str) -> String {
     tr_format!("Not in a collection on {device}", device = device)
 }
@@ -788,13 +957,11 @@ fn collections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, cat: &Value, g: 
     super::settings::hint(ui, t, "Your collections: choose what the other devices may have. Theirs: choose what this device keeps.");
     let rows = rows(app, cat, g);
     let mut picked: Option<(Row, Value, &'static str)> = None;
-    // one row per collection, its choice at the right: no columns to run off a narrow screen
     for r in rows.iter().filter(|r| !r.immich) {
         if let Some(p) = collection_row(ui, t, r) {
             picked = Some(p);
         }
     }
-    // the Immich albums, folded away under one line: there can be many, and each defaults to None
     let immich: Vec<&Row> = rows.iter().filter(|r| r.immich).collect();
     if !immich.is_empty() {
         let kept = immich.iter().filter(|r| r.take != Take::None).count();
@@ -822,11 +989,8 @@ fn collections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, cat: &Value, g: 
     }
 }
 
-/// Width of a row's choice.
 const PICK_W: f32 = 140.0;
 
-/// One collection: its name over "owner · photos · pill", and its choice at the right (under the
-/// name when the screen is too narrow for both).
 fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row) -> Option<(Row, Value, &'static str)> {
     let narrow = ui.available_width() < PICK_W + 160.0;
     let text_w = if narrow { ui.available_width() } else { ui.available_width() - PICK_W - 12.0 };
@@ -843,6 +1007,10 @@ fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row) -> Option<(Row, Value,
             if let Some(p) = &r.pill {
                 line.on_hover_text(super::sync_pill::tooltip(p));
             }
+            if !r.progress.is_empty() {
+                let l = ui.add(egui::Label::new(RichText::new(&r.progress).size(11.0).color(t.text_dim)).truncate());
+                register(ui.ctx(), format!("text:syncProgress-{}", r.key), l.rect);
+            }
         });
         if let Some((v, cmd)) = picker(ui, r) {
             out = Some((r.clone(), v, cmd));
@@ -857,8 +1025,6 @@ fn collection_row(ui: &mut egui::Ui, t: &Tokens, r: &Row) -> Option<(Row, Value,
     out
 }
 
-/// The choice for one row: what it allows (owner) or takes (others), each with its line of
-/// explanation; the new value and the command to send when it changes.
 fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
     let mut out = None;
     let current = if r.mine {
@@ -873,19 +1039,20 @@ fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
         };
         if r.mine {
             for (g, label, why) in GRANTS {
-                if ui.selectable_label(g == r.grant, tr(label)).clicked() && g != r.grant {
+                if ui.pick_label(g == r.grant, tr(label)).clicked() && g != r.grant {
                     out = Some((json!(g.id()), "sync.allow"));
                 }
                 small(ui, why);
             }
         } else {
-            for (k, label, why) in TAKES.iter().filter(|(k, _, _)| *k <= r.most) {
+            // (Immich has previews and originals, no thumbnails: `Replica::set_take` refuses them)
+            for (k, label, why) in TAKES.iter().filter(|(k, _, _)| *k <= r.most && !(r.immich && *k == Take::Thumbnails)) {
                 let why = match (r.immich, k) {
                     (true, Take::Previews) => "Previews from Immich to develop here; edits go to your other devices.",
                     (true, Take::FullQuality) => "The originals come from Immich; edits go to your other devices.",
                     _ => why,
                 };
-                if ui.selectable_label(*k == r.take, tr(label)).clicked() && *k != r.take {
+                if ui.pick_label(*k == r.take, tr(label)).clicked() && *k != r.take {
                     out = Some((json!(k.id()), "sync.take"));
                 }
                 small(ui, why);
@@ -896,17 +1063,21 @@ fn picker(ui: &mut egui::Ui, r: &Row) -> Option<(Value, &'static str)> {
     out
 }
 
-// ── the new-collection question ────────────────────────────────────────────────────────────
+pub(crate) fn question_open(app: &LccApp) -> bool {
+    app.ui.dialog.is_none() && !undecided(app).is_empty()
+}
 
-/// A collection created while the catalog syncs: how should it be shared? Asked at once, only
-/// when there is one to ask about and no other dialog is open.
 pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
     if app.ui.dialog.is_some() {
         return;
     }
     let Some((album, name)) = undecided(app).into_iter().next() else { return };
+    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
+        app.peer_sync.later.insert(album);
+        return;
+    }
     let t = Tokens::get(ctx);
-    egui::Window::new(tr("Share the New Collection?"))
+    let shown = egui::Window::new(tr("Share the New Collection?"))
         .id(egui::Id::new("syncUndecided"))
         .collapsible(false)
         .resizable(false)
@@ -927,9 +1098,9 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
                             app.session.execute("sync.allow", &json!({"album": album, "allow": g.id()}))
                         };
                         match res {
-                            Ok(v) => app.peer_sync.status = v,
+                            Ok(v) => app.peer_sync.status = Arc::new(v),
                             Err(e) => {
-                                app.toast(ui.ctx(), e.to_string());
+                                app.toast_error(ui.ctx(), e.to_string());
                                 app.peer_sync.later.insert(album);
                             }
                         }
@@ -942,4 +1113,59 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
                 app.peer_sync.later.insert(album);
             }
         });
+    if let Some(w) = &shown {
+        ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Typed address text belongs to a paired device only: an unpaired one's is dropped, the others keep theirs.
+    #[test]
+    fn typed_addresses_of_unpaired_devices_are_forgotten() {
+        let mut ui = PeerSyncUi::default();
+        ui.addresses.insert("aa".into(), "a.example:1".into());
+        ui.addresses.insert("bb".into(), "b.example:2".into());
+        ui.forget_unpaired(&[json!({"deviceId": "bb"})]);
+        assert_eq!(ui.addresses.keys().collect::<Vec<_>>(), ["bb"]);
+        assert_eq!(ui.addresses["bb"], "b.example:2");
+        ui.forget_unpaired(&[]);
+        assert!(ui.addresses.is_empty());
+    }
+
+    /// Fast ticks follow the status's `running`; idle stays slow.
+    #[test]
+    fn an_exchange_in_the_status_is_seen_and_an_idle_one_is_not() {
+        assert!(!exchanging(&json!({"running": true})));
+        assert!(!exchanging(&json!({"running": true, "links": {"d1": {"running": false}, "d2": {}}})));
+        assert!(exchanging(&json!({"running": true, "links": {"d1": {"running": false}, "d2": {"running": true}}})));
+    }
+
+    /// A queued job ticks next frame regardless of interval; otherwise the interval rules.
+    #[test]
+    fn a_waiting_job_ticks_at_once_and_otherwise_the_interval_rules() {
+        assert!(!tick_due(10.0, 9.9, TICK_EVERY, false), "idle: not before the interval");
+        assert!(!tick_due(10.0, 9.9, TICK_BUSY, false), "busy: not before its shorter interval");
+        assert!(tick_due(10.0 + TICK_EVERY, 10.0, TICK_EVERY, false), "the interval passed");
+        assert!(tick_due(10.0, 10.0, TICK_EVERY, true), "a job is waiting: tick now");
+        assert!(tick_due(10.0, f64::NEG_INFINITY, TICK_EVERY, false), "first tick after start");
+    }
+
+    #[test]
+    fn progress_reads_as_held_over_wanted_per_depth_with_syncing_only_while_behind() {
+        let p = json!([{"depth": "preview", "have": 1234, "want": 2950}, {"depth": "full", "have": 0, "want": 12}]);
+        assert_eq!(progress_text(&p), "Previews 1,234 / 2,950 · Originals 0 / 12");
+        assert_eq!(progress_text(&json!([])), "");
+        assert_eq!(progress_text(&Value::Null), "");
+        assert_eq!(progress_line(&p, false), "Previews 1,234 / 2,950 · Originals 0 / 12");
+        assert_eq!(progress_line(&p, true), "Previews 1,234 / 2,950 · Originals 0 / 12 · Syncing…");
+        let done = json!([{"depth": "preview", "have": 5, "want": 5}]);
+        assert_eq!(progress_line(&done, true), "Previews 5 / 5", "nothing missing: nothing is syncing");
+        let thumbs = json!([{"depth": "thumb", "have": 900, "want": 5000}, {"depth": "preview", "have": 10, "want": 20}]);
+        assert_eq!(progress_text(&thumbs), "Thumbnails 900 / 5,000 · Previews 10 / 20");
+        // a depth added later still shows, by its own name until it gets one
+        assert_eq!(progress_text(&json!([{"depth": "tiny", "have": 1, "want": 2}])), "tiny 1 / 2");
+    }
 }

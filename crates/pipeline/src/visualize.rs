@@ -1,5 +1,6 @@
 //! Diagnostic views drawn over a finished render ([`Overlay`]), shared by the CPU and GPU renderers
-//! (they run on the 8-bit result, after the histogram is taken).
+//! (they run on the 8-bit result, after the histogram is taken, in the display's primaries
+//! when the render has a display profile).
 //!
 //! - **Point Color range:** the photo is rendered without that sample's own adjustment; pixels
 //!   inside the sample's range keep their colour, the rest turn grey (weighted by the range).
@@ -46,8 +47,45 @@ pub enum Overlay {
     HdrRange,
     /// Shows clipped pixels. `Some(true)` (shadows): white background with the clipped shadow
     /// channels shown. `Some(false)` (highlights): black background with the clipped highlight
-    /// channels shown. `None`: the image with clipped highlights pure red and crushed shadows pure blue.
+    /// channels shown. `None`: the image itself, with solid red where all three channels clip at the highlights
+    /// (a lighter red where only some do) and solid blue where they all clip at the shadows (a lighter blue for some).
     Clipping(Option<bool>),
+    /// Sharpening's diagnostic view, shown while ⌥/Alt is held on one of its sliders
+    /// ([`SharpenView`]): the mask and the detail band the render sharpens.
+    Sharpen(SharpenView),
+}
+
+/// What [`Overlay::Sharpen`] shows: a black-and-white view of one Sharpening slider, each drawn from
+/// the pixel-scale band sharpening boosts (log luminance minus its blur at Radius).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharpenView {
+    /// Amount: the sharpening applied (the band, soft-clipped by Detail, gated by Masking) about
+    /// mid-grey; more Amount clips more of it to black and white.
+    Amount,
+    /// Radius: the photo blurred at the Radius, in grey (what sharpening takes away).
+    Radius,
+    /// Detail: the band before Detail soft-clips it, as grey, so the edges Detail flattens stand out.
+    Detail,
+    /// Masking: the edge mask, white where the photo is sharpened, black where it is left alone.
+    Masking,
+}
+
+impl SharpenView {
+    pub const ALL: [SharpenView; 4] = [SharpenView::Amount, SharpenView::Radius, SharpenView::Detail, SharpenView::Masking];
+
+    /// Stable name (control channel, settings).
+    pub fn name(self) -> &'static str {
+        match self {
+            SharpenView::Amount => "sharpenAmount",
+            SharpenView::Radius => "sharpenRadius",
+            SharpenView::Detail => "sharpenDetail",
+            SharpenView::Masking => "sharpenMasking",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SharpenView> {
+        SharpenView::ALL.into_iter().find(|v| v.name() == s)
+    }
 }
 
 /// [`Overlay::HdrRange`] colours (sRGB) for 0–1, 1–2, 2–3 and ≥ 3 stops above SDR white.
@@ -119,14 +157,16 @@ fn pack_mask(id: u16, view: MaskView, color: [u8; 3], opacity: u8) -> u64 {
     id as u64 | view.index() << 16 | rgb << 20 | (opacity.min(100) as u64) << 44
 }
 
-fn unpack_mask(v: u64) -> Overlay {
+/// The inverse of [`pack_mask`]: (id, view, colour, opacity), the one decode of the packed layout
+/// ([`Overlay::Mask`] and [`Overlay::AllMasks`] both read it; the latter has no id).
+fn unpack_mask(v: u64) -> (u16, MaskView, [u8; 3], u8) {
     let rgb = (v >> 20) & 0xff_ffff;
-    Overlay::Mask {
-        id: (v & 0xffff) as u16,
-        view: MaskView::ALL.get(((v >> 16) & 0xf) as usize).copied().unwrap_or_default(),
-        color: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
-        opacity: ((v >> 44) & 0x7f).min(100) as u8,
-    }
+    (
+        (v & 0xffff) as u16,
+        MaskView::ALL.get(((v >> 16) & 0xf) as usize).copied().unwrap_or_default(),
+        [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
+        ((v >> 44) & 0x7f).min(100) as u8,
+    )
 }
 
 impl Overlay {
@@ -144,31 +184,36 @@ impl Overlay {
             Overlay::Clipping(Some(true)) => (6, 1.0),
             Overlay::Clipping(Some(false)) => (6, 2.0),
             Overlay::Clipping(None) => (6, 3.0),
+            Overlay::Sharpen(v) => (9, SharpenView::ALL.iter().position(|s| *s == v).unwrap_or_default() as f64),
         }
     }
 
-    /// Inverse of [`Overlay::to_parts`] (unknown kinds: no overlay).
+    /// Inverse of [`Overlay::to_parts`] (unknown kinds, and a value that is not a number or infinite: no
+    /// overlay; a negative value saturates to the lowest one of its kind, and for a packed mask word is no overlay).
     pub fn from_parts(kind: u8, v: f64) -> Overlay {
+        if !v.is_finite() {
+            return Overlay::None;
+        }
         match kind {
             1 => Overlay::PointColorRange(v as u8),
             2 => Overlay::Spots(v.clamp(0.0, 100.0) as u8),
             7 => Overlay::FilmDust,
             8 => Overlay::Infrared,
-            3 if v.is_finite() && v >= 0.0 => unpack_mask(v as u64),
+            3 if v >= 0.0 => {
+                let (id, view, color, opacity) = unpack_mask(v as u64);
+                Overlay::Mask { id, view, color, opacity }
+            }
             4 => Overlay::HdrRange,
-            5 if v.is_finite() && v >= 0.0 => {
-                let rgb = (v as u64 >> 20) & 0xff_ffff;
-                Overlay::AllMasks {
-                    view: MaskView::ALL.get(((v as u64 >> 16) & 0xf) as usize).copied().unwrap_or_default(),
-                    color: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
-                    opacity: ((v as u64 >> 44) & 0x7f).min(100) as u8,
-                }
+            5 if v >= 0.0 => {
+                let (_, view, color, opacity) = unpack_mask(v as u64);
+                Overlay::AllMasks { view, color, opacity }
             }
             6 => Overlay::Clipping(match v as u64 {
                 1 => Some(true),
                 2 => Some(false),
                 _ => None,
             }),
+            9 => SharpenView::ALL.get(v.clamp(0.0, 3.0) as usize).map_or(Overlay::None, |s| Overlay::Sharpen(*s)),
             _ => Overlay::None,
         }
     }
@@ -192,6 +237,7 @@ impl Overlay {
                         None => 3,
                     }
             }
+            Overlay::Sharpen(v) => 0x9000 + SharpenView::ALL.iter().position(|s| *s == v).unwrap_or_default() as u64,
         }
     }
 
@@ -214,19 +260,36 @@ pub fn adjust_settings(o: Overlay, s: &mut Cow<'_, DevelopSettings>) {
         let p = &mut s.to_mut().point_colors[i as usize];
         (p.hue_shift, p.sat_shift, p.lum_shift, p.variance) = (0.0, 0.0, 0.0, 0.0);
     }
+    // a Sharpening view needs the pixel-scale band, which the render only makes for a V4 edit
+    // that sharpens (the photo underneath is replaced by the view, so its settings don't show)
+    if let Overlay::Sharpen(_) = o
+        && (s.process.process() < lcc_develop::Process::V4 || s.detail.sharpen_amount == 0.0)
+    {
+        let s = s.to_mut();
+        if s.process.process() < lcc_develop::Process::V4 {
+            s.process = lcc_develop::Process::V4.version();
+        }
+        if s.detail.sharpen_amount == 0.0 {
+            s.detail.sharpen_amount = 40.0;
+        }
+    }
 }
 
 /// Draw overlay `o` over `img` (rendered with `plan`). `mask` is the evaluated alpha of the mask
 /// an [`Overlay::Mask`] shows, at the image's size (see [`Overlay::mask`]); `masks` is the set of
-/// alphas an [`Overlay::AllMasks`] shows, one per visible mask with components.
-pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>, masks: Option<&[Plane]>) {
+/// alphas an [`Overlay::AllMasks`] shows, one per visible mask with components. `display` is the
+/// display profile `img` was rendered into ([`crate::RenderRequest::display`]): its pixels are in
+/// that display's primaries, and a view that reads colours (Point Color's range) decodes them there.
+pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>, masks: Option<&[Plane]>, display: Option<&crate::DisplaySpace>) {
     match o {
         // drawn by the renderer from the HDR rendition ([`hdr_range`])
         Overlay::None | Overlay::HdrRange => {}
+        // drawn by the renderer, which has the sharpening band ([`sharpen_view`])
+        Overlay::Sharpen(_) => {}
         Overlay::Clipping(mode) => clipping(img, mode),
         Overlay::PointColorRange(i) => {
             if let Some(p) = plan.settings.point_colors.get(i as usize) {
-                point_color_range(img, &PointK::new(p));
+                point_color_range(img, &PointK::new(p), display);
             }
         }
         Overlay::Spots(t) => spots(img, t, plan.px_per_long),
@@ -259,14 +322,19 @@ pub fn apply(img: &mut Rgba8, o: Overlay, plan: &Plan<'_>, mask: Option<&Plane>,
     }
 }
 
-/// Draw mask alpha `a` over `img` as `view`.
+/// Draw mask alpha `a` over `img` as `view`. A plane that isn't the image's size, or whose data is shorter than
+/// its declared size, leaves the image as it is; a NaN or infinite alpha counts as 0.
 pub fn mask_view(img: &mut Rgba8, a: &Plane, view: MaskView, color: [u8; 3], opacity: u8) {
+    let w = img.width;
+    let covers = (a.width, a.height) == (img.width, img.height) && a.width.checked_mul(a.height).is_some_and(|n| a.data.len() >= n);
+    if !covers {
+        return;
+    }
     let op = opacity.min(100) as f32 / 100.0;
     let col = color.map(|c| c as f32);
-    let w = img.width;
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
-            let a = a.data[y * w + x].clamp(0.0, 1.0);
+            let a = a.data.get(y * w + x).copied().filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 1.0));
             let p = [px[0] as f32, px[1] as f32, px[2] as f32];
             let grey = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
             let out: [f32; 3] = match view {
@@ -283,8 +351,67 @@ pub fn mask_view(img: &mut Rgba8, a: &Plane, view: MaskView, color: [u8; 3], opa
     });
 }
 
+/// Grey level (0..1) of the sharpening view for one pixel: `det` is log luminance minus its blur
+/// at the Radius (stops) and `luma` the rendered photo's luminance there (0..255; the Radius view).
+#[inline]
+fn sharpen_grey(view: SharpenView, det: f32, luma: f32, mask: f32, limit: f32, amount: f32) -> f32 {
+    match view {
+        SharpenView::Masking => crate::finish::sharpen_gate(det, mask),
+        SharpenView::Detail => 0.5 + det,
+        SharpenView::Amount => 0.5 + 0.6 * amount * crate::finish::sharpen_term(det, limit, mask),
+        // the photo blurred at the Radius: its luminance moved by the band sharpening removes
+        SharpenView::Radius => (luma / 255.0) * (-det).exp2(),
+    }
+    .clamp(0.0, 1.0)
+}
+
+/// Draw the [`Overlay::Sharpen`] view over `img`, an edit `s` was rendered with: `log_l` its log
+/// luminance and `blur` that blurred at the Radius (the plane sharpening boosts), both at the
+/// image's size. A differently sized band leaves the photo as it is.
+pub fn sharpen_view(o: Overlay, img: &mut Rgba8, s: &DevelopSettings, log_l: &Plane, blur: &Plane) {
+    let Overlay::Sharpen(view) = o else { return };
+    if (log_l.width, log_l.height) != (img.width, img.height) || (blur.width, blur.height) != (img.width, img.height) {
+        return;
+    }
+    let mask = (s.detail.sharpen_masking / 100.0) as f32;
+    let limit = crate::finish::sharpen_limit(s.detail.sharpen_detail);
+    let amount = (s.detail.sharpen_amount / 150.0).clamp(0.0, 1.0) as f32;
+    let w = img.width;
+    for_rows(&mut img.data, w, |y, row| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let Some((l, a)) = log_l.data.get(i).zip(blur.data.get(i)) else { continue };
+            let luma = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+            let det = l - a;
+            let g = if det.is_finite() { sharpen_grey(view, det, luma, mask, limit, amount) } else { 0.0 };
+            let v = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            *px = [v, v, v, 255];
+        }
+    });
+}
+
 /// Blur radius (Gaussian sigma) of the spot view, as a fraction of the long edge.
 const SPOT_SIGMA: f64 = 0.006;
+
+/// The blur (Gaussian sigma, px) the spot view takes its high-pass against: [`SPOT_SIGMA`] of the long edge, at least 0.8 px.
+/// The one number the view ([`spots`]) blurs with and the window's reach ([`reach`]) grows by.
+fn spot_view_sigma(ppl: f64) -> f32 {
+    (SPOT_SIGMA * ppl).max(0.8) as f32
+}
+
+/// How far (output pixels) overlay `o` reads around a pixel of the finished image: the Visualize Spots view blurs the
+/// image to take the high-pass of it, so a window must hold the blur's reach more than it shows to draw what the whole
+/// frame does ([`crate::plan`] grows it); 0 for every other overlay.
+pub fn reach(o: Overlay, ppl: f64) -> f64 {
+    match o {
+        Overlay::Spots(_) => {
+            let sigma = spot_view_sigma(ppl);
+            // (the box radii the blur is made of, as `gaussian` takes them, for an image of any size)
+            lcc_raster::blur::radii_for(sigma, usize::MAX / 4, usize::MAX / 4).map_or(0.0, |r| r.iter().map(|&v| v as f64).sum())
+        }
+        _ => 0.0,
+    }
+}
 
 /// High-pass threshold (encoded luminance) for slider value `t` (0..100): 100 shows the faintest
 /// specks, 0 only strong ones.
@@ -302,7 +429,7 @@ fn spots(img: &mut Rgba8, t: u8, ppl: f64) {
         let p = img.data[y * w + x];
         (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0
     });
-    let b = lcc_raster::blur::gaussian(&l, (SPOT_SIGMA * ppl).max(0.8) as f32);
+    let b = lcc_raster::blur::gaussian(&l, spot_view_sigma(ppl));
     let thr = spot_threshold(t);
     for (i, px) in img.data.iter_mut().enumerate() {
         let v = if (l.data[i] - b.data[i]).abs() > thr { 255 } else { 0 };
@@ -329,21 +456,30 @@ fn clipping(img: &mut Rgba8, mode: Option<bool>) {
                 px[3] = 255;
             }
             None => {
-                // Image overlay: pure blue for shadow clip, pure red for highlight clip
+                // Image overlay, as Lightroom shows it: solid red where all three channels clip
+                // at highlights (a blown-out white), a lighter red tint where only some do;
+                // likewise solid blue for an all-channel shadow clip, a lighter blue tint for a
+                // partial one. Highlights win when a pixel clips both ways.
                 let highlight_clip = r == 255 || g == 255 || b == 255;
                 let shadow_clip = r == 0 || g == 0 || b == 0;
                 if highlight_clip {
-                    *px = [255, 0, 0, 255];
+                    *px = if r == 255 && g == 255 && b == 255 { [255, 0, 0, 255] } else { [255, 110, 110, 255] };
                 } else if shadow_clip {
-                    *px = [0, 0, 255, 255];
+                    *px = if r == 0 && g == 0 && b == 0 { [0, 0, 255, 255] } else { [110, 110, 255, 255] };
                 }
             }
         }
     }
 }
 
-fn point_color_range(img: &mut Rgba8, k: &PointK) {
-    let m = SRGB.to_space(&REC2020).to_f32();
+/// The Point Color range view of `img`: each pixel is decoded to the working space the real stage
+/// evaluates in (linear Rec.2020) from the primaries it was drawn in: sRGB, or `display`'s with the
+/// same sRGB curve ([`crate::DisplaySpace`]).
+fn point_color_range(img: &mut Rgba8, k: &PointK, display: Option<&crate::DisplaySpace>) {
+    let m = match display {
+        Some(d) => d.to_working,
+        None => SRGB.to_space(&REC2020).to_f32(),
+    };
     let lut: Vec<f32> = (0..256).map(|v| srgb_to_linear(v as f32 / 255.0)).collect();
     let w = img.width;
     for_rows(&mut img.data, w, |_, row| {
@@ -417,6 +553,226 @@ mod tests {
         assert!(spot_threshold(0) > spot_threshold(50) && spot_threshold(50) > spot_threshold(100));
         let (k, v) = Overlay::Spots(37).to_parts();
         assert_eq!(Overlay::from_parts(k, v), Overlay::Spots(37));
+    }
+
+    // Given a mask overlay's opacity above its 0..100 range, it is held to 100 when packed (a 7-bit field: 150 would come
+    // back as 22), and a packed word that is negative or not a number is no overlay, not mask 0
+    #[test]
+    fn a_mask_overlay_s_opacity_is_held_to_100_and_a_negative_word_is_no_overlay() {
+        let mask = |opacity: u8| Overlay::Mask { id: 7, view: MaskView::WhiteOnBlack, color: [10, 20, 30], opacity };
+        let all = |opacity: u8| Overlay::AllMasks { view: MaskView::WhiteOnBlack, color: [10, 20, 30], opacity };
+        for (what, over, held) in [("mask", mask(150), mask(100)), ("mask at 127", mask(127), mask(100)), ("all masks", all(255), all(100))] {
+            let (k, v) = over.to_parts();
+            assert_eq!(Overlay::from_parts(k, v), held, "{what}");
+        }
+        // (100 itself, and below, are kept)
+        for opacity in [0u8, 99, 100] {
+            let (k, v) = mask(opacity).to_parts();
+            assert_eq!(Overlay::from_parts(k, v), mask(opacity), "opacity {opacity}");
+        }
+        for kind in [3u8, 5] {
+            for v in [-1.0, -1e9, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+                assert_eq!(Overlay::from_parts(kind, v), Overlay::None, "kind {kind}, word {v}");
+            }
+        }
+    }
+
+    /// Both packed mask overlays round-trip through the (kind, value) pair for every view with a colour whose three
+    /// channels differ (a swapped or shifted channel shows), and read through one decode.
+    #[test]
+    fn mask_overlays_round_trip_with_a_colour_whose_channels_differ() {
+        for color in [[12u8, 200, 77], [255, 0, 0], [0, 255, 0], [0, 0, 255], [1, 2, 3], [255, 254, 253]] {
+            for view in MaskView::ALL {
+                for opacity in [0u8, 1, 50, 100] {
+                    let mask = Overlay::Mask { id: 513, view, color, opacity };
+                    let all = Overlay::AllMasks { view, color, opacity };
+                    for o in [mask, all] {
+                        let (k, v) = o.to_parts();
+                        assert_eq!(Overlay::from_parts(k, v), o, "{o:?}");
+                    }
+                }
+            }
+        }
+        // the id belongs to Mask alone: AllMasks' word carries none
+        let (k, v) = Overlay::AllMasks { view: MaskView::Color, color: [9, 8, 7], opacity: 5 }.to_parts();
+        assert_eq!(Overlay::from_parts(k, v), Overlay::AllMasks { view: MaskView::Color, color: [9, 8, 7], opacity: 5 });
+    }
+
+    /// A request word from outside (a web worker's message) never panics and never invents an overlay: unknown
+    /// kinds, NaN and infinity are no overlay for every kind; a negative number saturates (or, for the packed
+    /// masks, is no overlay); an enormous one is held inside its kind's range.
+    #[test]
+    fn from_parts_meets_hostile_words() {
+        for kind in 0..=255u8 {
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(Overlay::from_parts(kind, v), Overlay::None, "kind {kind}, word {v}");
+            }
+            for v in [-1.0, -1e300, 1e300, f64::MAX, f64::MIN_POSITIVE, 1e19] {
+                let _ = Overlay::from_parts(kind, v);
+            }
+        }
+        for kind in 10..=255u8 {
+            assert_eq!(Overlay::from_parts(kind, 1.0), Overlay::None, "unknown kind {kind}");
+        }
+        assert_eq!(Overlay::from_parts(2, -5.0), Overlay::Spots(0));
+        assert_eq!(Overlay::from_parts(2, 1e300), Overlay::Spots(100));
+        assert_eq!(Overlay::from_parts(9, 1e300), Overlay::Sharpen(SharpenView::Masking));
+        assert_eq!(Overlay::from_parts(9, -1.0), Overlay::Sharpen(SharpenView::Amount));
+        assert_eq!(Overlay::from_parts(1, 1e300), Overlay::PointColorRange(255));
+        // a word past the packed layout's 51 bits still decodes inside its fields
+        let Overlay::Mask { opacity, .. } = Overlay::from_parts(3, 1e300) else { panic!("a huge word is still a mask word") };
+        assert!(opacity <= 100);
+    }
+
+    /// The Point Color range view reads the colours it was drawn in: a render into a wide-gamut display's
+    /// primaries is decoded with those primaries, so the pixels it keeps are the ones the stage selects (which
+    /// evaluates the working-space colour, whatever the display). The sample sits some degrees of hue off a
+    /// saturated colour, so its weight there is partial and sensitive to a mis-decode.
+    #[test]
+    fn the_point_color_range_view_decodes_in_the_display_primaries() {
+        use crate::{DisplaySpace, OutputSpace};
+        use lcc_color::transfer::linear_to_srgb;
+        let to_2020 = SRGB.to_space(&REC2020).to_f32();
+        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]) };
+        // a saturated orange, as the working-space colour the stage would see
+        let srgb = [200u8, 110, 40];
+        let c = mul(&to_2020, srgb.map(|v| srgb_to_linear(v as f32 / 255.0)));
+        let [l, ch, h] = lab_to_lch(oklab_from_2020(c));
+        let sample = lcc_develop::PointColor { lum: l as f64, chroma: ch as f64, hue: h.to_degrees() as f64 + 17.0, ..Default::default() };
+        let k = PointK::new(&sample);
+        let want = k.weight(l, ch, h);
+        assert!((0.15..0.85).contains(&want), "the sample must give a partial weight here (got {want})");
+        // the weight the view applied to a pixel: out = grey + (px - grey) * a
+        let kept = |px: [u8; 3], display: Option<&DisplaySpace>| -> f32 {
+            let mut img = Rgba8::from_fn(1, 1, |_, _| [px[0], px[1], px[2], 255]);
+            point_color_range(&mut img, &k, display);
+            let o = img.data[0];
+            let grey = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+            let k = (0..3).max_by(|&a, &b| (px[a] as f32 - grey).abs().total_cmp(&(px[b] as f32 - grey).abs())).unwrap_or(0);
+            (o[k] as f32 - grey) / (px[k] as f32 - grey)
+        };
+        // sRGB, no display profile: as before
+        assert!((kept(srgb, None) - want).abs() < 0.03, "sRGB: {} vs {want}", kept(srgb, None));
+        // the same colour drawn into a wide-gamut display's primaries (sRGB curve): the same weight
+        for (space, id) in [(OutputSpace::DisplayP3, 1), (OutputSpace::Rec2020, 2)] {
+            let d = DisplaySpace::of(space, id).unwrap();
+            let px = mul(&d.from_working, c).map(|v| (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8);
+            let got = kept(px, Some(&d));
+            // (8-bit pixels at this steep an edge: the weight moves ~0.03 per level of rounding)
+            assert!((got - want).abs() < 0.1, "{space:?}: kept {got}, the stage's weight {want}");
+            // (read as sRGB, as the view once did, it would not be)
+            let wrong = kept(px, None);
+            assert!((wrong - want).abs() > 0.2, "{space:?}: the colour read as sRGB gives {wrong}, not distinguishable from {want}");
+        }
+    }
+
+    /// The display profile reaches the view through `render`: with a wide-gamut display the overlay keeps the same
+    /// share of a patch's colour as the render without a display profile, judged from each render's own plain pixels.
+    #[test]
+    fn a_render_with_a_display_profile_draws_the_point_color_range_by_the_stage_s_weight() {
+        use crate::{DisplaySpace, OutputSpace};
+        let src = Rgb32f::filled(8, 8, [0.45, 0.14, 0.03]);
+        let info = SourceInfo::default();
+        let plain = |display: Option<DisplaySpace>| {
+            render(&src, &info, &DevelopSettings::default(), &RenderRequest { display, ..RenderRequest::fit(8, 8) }).image
+        };
+        // the patch's colour as the working space sees it, from a render's pixel and the primaries it is in
+        let decode = |px: [u8; 4], m: [[f32; 3]; 3]| -> [f32; 3] {
+            let lin = [px[0], px[1], px[2]].map(|v| srgb_to_linear(v as f32 / 255.0));
+            std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2])
+        };
+        let base = plain(None).data[0];
+        let [l, ch, h] = lab_to_lch(oklab_from_2020(decode(base, SRGB.to_space(&REC2020).to_f32())));
+        let sample = lcc_develop::PointColor { lum: l as f64, chroma: ch as f64, hue: h.to_degrees() as f64 + 17.0, ..Default::default() };
+        let mut s = DevelopSettings::default();
+        s.point_colors.push(sample);
+        let k = PointK::new(&sample);
+        let shown = |display: Option<DisplaySpace>, m: [[f32; 3]; 3]| -> (f32, f32) {
+            let plain = plain(display).data[0];
+            let req = RenderRequest { display, overlay: Overlay::PointColorRange(0), ..RenderRequest::fit(8, 8) };
+            let o = render(&src, &info, &s, &req).image.data[0];
+            let [l, ch, h] = lab_to_lch(oklab_from_2020(decode(plain, m)));
+            let grey = 0.2126 * plain[0] as f32 + 0.7152 * plain[1] as f32 + 0.0722 * plain[2] as f32;
+            let c = (0..3).max_by(|&a, &b| (plain[a] as f32 - grey).abs().total_cmp(&(plain[b] as f32 - grey).abs())).unwrap_or(0);
+            ((o[c] as f32 - grey) / (plain[c] as f32 - grey), k.weight(l, ch, h))
+        };
+        let (kept, want) = shown(None, SRGB.to_space(&REC2020).to_f32());
+        assert!((0.1..0.9).contains(&want), "a partial weight under sRGB ({want})");
+        assert!((kept - want).abs() < 0.1, "sRGB: kept {kept}, the stage's weight {want}");
+        let d = DisplaySpace::of(OutputSpace::Rec2020, 5).unwrap();
+        let (kept, want) = shown(Some(d), d.to_working);
+        assert!((kept - want).abs() < 0.1, "wide-gamut display: kept {kept}, the weight of the colour that is there {want}");
+    }
+
+    /// The colour views scale the tint by the overlay's opacity: at 0 the photo (or its grey) shows untouched, at 100 the
+    /// colour in full, at 50 the midpoint, and with a half-covering alpha the two factors multiply (a quarter). Opacity
+    /// beyond 100 is held to 100.
+    #[test]
+    fn the_colour_overlay_s_opacity_scales_the_tint() {
+        let photo = [100u8, 150, 200, 255];
+        let col = [255u8, 0, 40];
+        let one = |view: MaskView, alpha: f32, opacity: u8| {
+            let mut img = Rgba8::from_fn(1, 1, |_, _| photo);
+            mask_view(&mut img, &Plane { width: 1, height: 1, data: vec![alpha] }, view, col, opacity);
+            img.data[0]
+        };
+        let near = |got: [u8; 4], want: [f32; 3], what: &str| {
+            for k in 0..3 {
+                assert!((got[k] as f32 - want[k]).abs() <= 1.0, "{what}: channel {k}: {got:?} vs {want:?}");
+            }
+            assert_eq!(got[3], 255, "{what}: opaque");
+        };
+        let grey = 0.2126 * 100.0 + 0.7152 * 150.0 + 0.0722 * 200.0;
+        let lerp = |from: [f32; 3], f: f32| -> [f32; 3] { std::array::from_fn(|k| from[k] + (col[k] as f32 - from[k]) * f) };
+        let p = [100.0, 150.0, 200.0];
+        for (view, base) in [(MaskView::Color, p), (MaskView::ColorOnBw, [grey; 3])] {
+            near(one(view, 1.0, 0), base, "opacity 0 shows the base");
+            near(one(view, 1.0, 100), lerp(base, 1.0), "opacity 100 is the colour");
+            near(one(view, 1.0, 50), lerp(base, 0.5), "opacity 50 is the midpoint");
+            near(one(view, 1.0, 20), lerp(base, 0.2), "opacity 20");
+            near(one(view, 0.5, 50), lerp(base, 0.25), "alpha and opacity multiply");
+            near(one(view, 0.0, 100), base, "no mask, no tint");
+            near(one(view, 1.0, 250), lerp(base, 1.0), "opacity beyond 100 is held to 100");
+        }
+        // the image views take no opacity: it changes nothing
+        for view in [MaskView::ImageOnBw, MaskView::ImageOnBlack, MaskView::ImageOnWhite, MaskView::WhiteOnBlack] {
+            assert_eq!(one(view, 0.5, 100), one(view, 0.5, 0), "{view:?}");
+        }
+    }
+
+    /// `mask_view` meets planes that lie: data shorter than the declared size (even empty), a size that is not the
+    /// image's, a declared size whose product overflows, and NaN / infinite / out-of-range alphas. It never panics;
+    /// a plane that does not cover the image leaves it alone, a bad alpha counts as 0 (NaN, infinity) or is clamped.
+    #[test]
+    fn mask_view_meets_hostile_planes() {
+        let photo = || Rgba8::from_fn(4, 3, |x, y| [(40 + 30 * x) as u8, (60 + 20 * y) as u8, 90, 255]);
+        for view in MaskView::ALL {
+            let mut img = photo();
+            for short in [0usize, 1, 11] {
+                mask_view(&mut img, &Plane { width: 4, height: 3, data: vec![1.0; short] }, view, [255, 0, 0], 100);
+                assert_eq!(img, photo(), "{view:?}: {short} of 12 alphas");
+            }
+            for (w, h) in [(3, 4), (8, 3), (4, 2), (0, 0), (usize::MAX, 2), (usize::MAX, usize::MAX)] {
+                mask_view(&mut img, &Plane { width: w, height: h, data: vec![1.0; 12] }, view, [255, 0, 0], 100);
+                assert_eq!(img, photo(), "{view:?}: a {w}x{h} plane");
+            }
+        }
+        // a plane with more data than it declares is read for its declared size
+        let mut img = photo();
+        mask_view(&mut img, &Plane { width: 4, height: 3, data: vec![1.0; 40] }, MaskView::WhiteOnBlack, [0; 3], 100);
+        assert!(img.data.iter().all(|p| *p == [255; 4]));
+        // alphas: NaN and both infinities count as 0, the rest clamp into 0..1
+        let mut data = vec![0.0f32; 12];
+        data[..6].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0, 7.0, 0.5]);
+        let mut img = photo();
+        mask_view(&mut img, &Plane { width: 4, height: 3, data }, MaskView::WhiteOnBlack, [0; 3], 100);
+        let grey: Vec<u8> = img.data.iter().map(|p| p[0]).collect();
+        assert_eq!(&grey[..6], &[0, 0, 0, 0, 255, 128]);
+        assert!(img.data.iter().all(|p| p[3] == 255 && p[0] == p[1] && p[1] == p[2]));
+        // (Color keeps the photo under a NaN alpha, rather than painting black)
+        let mut img = photo();
+        mask_view(&mut img, &Plane { width: 4, height: 3, data: vec![f32::NAN; 12] }, MaskView::Color, [255, 0, 0], 100);
+        assert_eq!(img, photo());
     }
 
     #[test]
@@ -532,14 +888,23 @@ mod tests {
         assert_eq!(sh.data[3], [255, 255, 255, 255], "highlight pixel is white in shadows view");
         assert_eq!(sh.data[4], [255, 255, 255, 255], "highlight pixel is white in shadows view");
 
-        // 3. Direct pixel overlay (J shortcut / histogram triangles)
+        // 3. Direct pixel overlay (J shortcut / histogram triangles): solid red or blue where all
+        // three channels clip, a lighter tint of the same hue where only some do
         let mut j = img.clone();
         clipping(&mut j, None);
-        assert_eq!(j.data[0], [0, 0, 255, 255], "crushed shadow is pure blue");
-        assert_eq!(j.data[1], [0, 0, 255, 255], "partial shadow clip is pure blue");
+        assert_eq!(j.data[0], [0, 0, 255, 255], "crushed shadow is solid blue");
+        assert_eq!(j.data[1], [110, 110, 255, 255], "partial shadow clip is tinted blue");
         assert_eq!(j.data[2], [120, 130, 140, 255], "normal pixel is untouched");
-        assert_eq!(j.data[3], [255, 0, 0, 255], "partial highlight clip is pure red");
-        assert_eq!(j.data[4], [255, 0, 0, 255], "blown highlight is pure red");
+        assert_eq!(j.data[3], [255, 110, 110, 255], "partial highlight clip is tinted red");
+        assert_eq!(j.data[4], [255, 0, 0, 255], "blown highlight is solid red");
+
+        // a pixel that clips both ways reads as a highlight clip
+        let mut both = Rgba8::from_fn(1, 1, |_, _| [255, 255, 0, 255]);
+        clipping(&mut both, None);
+        assert_eq!(both.data[0], [255, 110, 110, 255], "a channel that clips both ways is a partial highlight clip");
+        let mut both_all = Rgba8::from_fn(1, 1, |_, _| [255, 255, 255, 255]);
+        clipping(&mut both_all, None);
+        assert_eq!(both_all.data[0], [255, 0, 0, 255], "full white is a solid highlight clip");
 
         // 4. Parts round trip and keys
         for mode in [Some(true), Some(false), None] {

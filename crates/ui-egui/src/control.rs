@@ -109,7 +109,12 @@ pub fn all_commands(app: &LccApp) -> Value {
         .collect();
     for (id, label, _, menu) in crate::menus::ui_commands() {
         let sc = crate::shortcuts::shortcut_of(keymap, id);
-        v.push(json!({"id": id, "label": label, "shortcut": sc, "menu": [menu], "enabled": crate::menus::ui_enabled(app, id), "ui": true}));
+        let mut entry = json!({"id": id, "label": label, "shortcut": sc, "menu": [menu], "enabled": crate::menus::ui_enabled(app, id), "ui": true});
+        // the Slideshow module's commands say what they take, as the engine's own commands do
+        if let (Some(params), Some(o)) = (crate::slideshow_show::params_doc(id), entry.as_object_mut()) {
+            o.insert("params".into(), json!(params));
+        }
+        v.push(entry);
     }
     Value::Array(v)
 }
@@ -118,10 +123,32 @@ fn rect_json(r: egui::Rect) -> Value {
     json!([r.left(), r.top(), r.width(), r.height()])
 }
 
+/// The messages at the bottom centre that are still showing, oldest first, with the seconds each has left.
+fn toasts_json(app: &LccApp, ctx: &egui::Context) -> Value {
+    let now = ctx.input(|i| i.time);
+    let shown = app.ui.toasts_shown().into_iter().filter(|t| t.until >= now);
+    // a sticky message has no end: no `secsLeft`, and the key of the condition it reports
+    shown
+        .map(|t| match &t.key {
+            Some(key) => json!({"text": t.text, "kind": t.kind.id(), "key": key}),
+            None => json!({"text": t.text, "kind": t.kind.id(), "secsLeft": t.until - now}),
+        })
+        .collect()
+}
+
+/// The message with a button (Undo…), if one is showing.
+fn toast_action_json(app: &LccApp, ctx: &egui::Context) -> Value {
+    let now = ctx.input(|i| i.time);
+    let a = app.ui.toast_action.as_ref().filter(|a| a.until >= now);
+    a.map_or(Value::Null, |a| json!({"text": a.text, "button": a.button, "command": a.command, "secsLeft": a.until - now}))
+}
+
 pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
     let r = ctx.content_rect();
     // (its own object: one more level of fields in the reply below passes `json!`'s recursion limit)
     let frame_gaps = json!({"hostFrameMs": app.perf.host_frame_ms, "gapMs": app.perf.gap_ms, "maxGapMs": app.perf.max_gap_ms, "maxGapHostMs": app.perf.max_gap_host_ms});
+    // the window's focus/visibility changes and their UI-thread time (issue #1188)
+    let focus = json!({"count": app.focus_watch.changes, "lastMs": app.focus_watch.last_ms, "worstMs": app.focus_watch.worst_ms});
     json!({
         "ui": serde_json::to_value(&app.ui).unwrap_or_default(),
         "window": [r.width(), r.height()],
@@ -148,6 +175,10 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
         "status": app.ui.status,
         "copied": app.copied,
+        "toasts": toasts_json(app, ctx),
+        "toastAction": toast_action_json(app, ctx),
+        "stack": crate::stack::json(app, ctx),
+        "osd": crate::panels::surface_osd::state_json(app),
         "notices": app.notices,
         "quitPrompt": app.quit_prompt.as_ref().map(crate::QuitPrompt::text),
         // how hard the background face scan may work right now, and why it is judged so (see `panels::faces::scan_pace`)
@@ -165,6 +196,7 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
         // commands waiting on a native file dialog shown off the UI thread (`pick`)
         "fileDialogs": app.pending_picks.iter().map(|p| p.command.clone()).collect::<Vec<_>>(),
         "memory": memory(app),
+        "windowFocus": focus,
     })
 }
 
@@ -274,6 +306,49 @@ pub(crate) fn check_gesture_numbers(method: &str, p: &Value) -> Result<(), Strin
     check(method, "", p)
 }
 
+/// Most synthetic events that may wait in `app.synthetic` for the frames that drain them.
+/// `count` and `steps` bound one request; this bounds a script that sends requests faster than
+/// the app takes them, so the queue (and the time it takes to drain) can't grow without end.
+/// Room for several of the largest drags (`steps` 1000 = 1003 events). Adapted from upstream #1736.
+pub const MAX_PENDING_EVENTS: usize = 4096;
+
+/// How many synthetic events `method` with `p` queues, and whether it is a lone release (a
+/// pointer `up`, a key `up`). Invalid arguments count 0: the method's own branch refuses them.
+fn queued_events(method: &str, p: &Value) -> (usize, bool) {
+    let n = |key: &str, default: u64, range: (u64, u64)| usize::try_from(bounded_arg(p, key, default, range).unwrap_or(0)).unwrap_or(usize::MAX);
+    match method {
+        "ui.move" | "ui.hoverWidget" | "ui.text" | "ui.scroll" | "ui.zoom" | "ui.clipboard" => (1, false),
+        "ui.clickWidget" | "ui.click" => (n("count", 1, CLICK_COUNT).saturating_mul(2).saturating_add(1), false),
+        "ui.dragWidget" | "ui.drag" => (n("steps", 10, DRAG_STEPS).saturating_add(3), false),
+        "ui.pointer" => {
+            let events = p.get("events").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let kind = |e: &Value| e.get("kind").and_then(Value::as_str).unwrap_or("move").to_string();
+            let total = events.iter().fold(0usize, |t, e| t.saturating_add(if kind(e) == "down" { 2 } else { 1 }));
+            (total, events.len() == 1 && events.iter().all(|e| kind(e) == "up"))
+        }
+        "ui.key" => match p.get("action").and_then(Value::as_str).unwrap_or("press") {
+            "press" => (2, false),
+            "up" => (1, true),
+            _ => (1, false),
+        },
+        _ => (0, false),
+    }
+}
+
+/// Refuses a request whose events would take the queue past [`MAX_PENDING_EVENTS`]. A lone
+/// release may go one past it, so a held button or key is never left stuck down by a full queue.
+fn event_budget(pending: usize, method: &str, p: &Value) -> Result<(), String> {
+    let (additional, release) = queued_events(method, p);
+    let cap = if release { MAX_PENDING_EVENTS.saturating_add(1) } else { MAX_PENDING_EVENTS };
+    if additional == 0 || pending.saturating_add(additional) <= cap {
+        Ok(())
+    } else {
+        Err(format!(
+            "{method}: {pending} synthetic events still pending, {additional} more would pass the limit of {MAX_PENDING_EVENTS}; wait for the app to catch up"
+        ))
+    }
+}
+
 pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     if let Some(o) = crate::surface::handle(app, req) {
         return o;
@@ -284,6 +359,9 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
         "ui.click" | "ui.move" | "ui.drag" | "ui.clickWidget" | "ui.dragWidget" | "ui.hoverWidget" | "ui.pointer" | "ui.scroll"
     ) && let Err(e) = check_gesture_numbers(&req.method, p)
     {
+        return err(e);
+    }
+    if let Err(e) = event_budget(app.synthetic.len(), &req.method, p) {
         return err(e);
     }
     let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -443,6 +521,64 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
         "ui.text" => {
             app.synthetic.push(egui::Event::Text(s("text").unwrap_or("").to_string()));
             ctx.request_repaint();
+            ok(Value::Null)
+        }
+        // fire a message of each kind the window can show, to look at it or time it (`ui.inspect` → `toasts`,
+        // `toastAction`): a plain message, an error, or a message with a button
+        "ui.toast" => {
+            if p.get("clear").and_then(Value::as_bool) == Some(true) {
+                let Some(key) = s("key").filter(|k| !k.is_empty()) else { return err("ui.toast: `clear` needs the `key` of a sticky message") };
+                app.ui.clear_toast(key);
+                return ok(Value::Null);
+            }
+            let Some(text) = s("text").filter(|t| !t.is_empty()) else { return err("ui.toast: `text` is required") };
+            let text: String = text.chars().take(500).collect();
+            // an explicit time is for a script that times messages; the app's own messages take the policy's
+            let secs = match p.get("seconds") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_f64().filter(|n| n.is_finite() && (0.1..=600.0).contains(n)) {
+                    Some(n) => Some(n),
+                    None => return err("ui.toast: `seconds` must be a number from 0.1 to 600"),
+                },
+            };
+            let kind = match p.get("kind") {
+                None | Some(Value::Null) => "message",
+                Some(Value::String(k)) => k.as_str(),
+                Some(_) => return err("ui.toast: `kind` is message, error, action or sticky"),
+            };
+            // a sticky message is raised and cleared by the key of its condition
+            let key = s("key").filter(|k| !k.is_empty()).map(|k| k.chars().take(80).collect::<String>());
+            let now = ctx.input(|i| i.time);
+            match kind {
+                "message" | "error" => {
+                    let kind = if kind == "error" { crate::ToastKind::Error } else { crate::ToastKind::Message };
+                    let mut toast = crate::Toast::new(kind, text, now);
+                    if let Some(secs) = secs {
+                        toast.until = now + secs;
+                    }
+                    app.ui.show_toast(toast);
+                    // a script's own time is kept, as the policy would otherwise replace it
+                    if let (Some(secs), Some(shown)) = (secs, app.ui.toasts.last_mut()) {
+                        shown.until = now + secs;
+                    }
+                }
+                "action" => {
+                    let Some(command) = s("command").filter(|c| !c.is_empty()) else {
+                        return err("ui.toast: an `action` toast needs the `command` its button runs");
+                    };
+                    let button: String = s("button").unwrap_or("Undo").chars().take(40).collect();
+                    let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+                    app.toast_with_action(ctx, text, button, command, params);
+                    if let (Some(secs), Some(a)) = (secs, app.ui.toast_action.as_mut()) {
+                        a.until = now + secs;
+                    }
+                }
+                "sticky" => {
+                    let Some(key) = key else { return err("ui.toast: a `sticky` message needs the `key` of its condition") };
+                    app.ui.show_toast(crate::Toast::sticky(key, text));
+                }
+                _ => return err("ui.toast: `kind` is message, error, action or sticky"),
+            }
             ok(Value::Null)
         }
         // what the system does for ⌘X / ⌘C / ⌘V in a text field: paste `text`, or (without it)
@@ -633,6 +769,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             }
         }
         "app.quit" => {
+            app.app_closing = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ok(Value::Null)
         }
@@ -655,9 +792,11 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
                         | crate::state::Dialog::SmartRules { .. }
                         | crate::state::Dialog::SaveEffect { .. }
                         | crate::state::Dialog::CaptureTime { .. }
+                        | crate::state::Dialog::KeywordCategories { .. }
                 ))
                 || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
                 || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
+                || (r.is_err() && crate::panels::dialogs::keeps_open_on_error(&d))
             {
                 app.ui.dialog = Some(d);
             }
@@ -695,7 +834,7 @@ pub fn default_export_dir() -> String {
 /// [`lcc_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    use lcc_engine::export::{Destination, ExportOptions, export_batch};
+    use lcc_engine::export::{BatchStop, Destination, ExportOptions};
     let asked = p;
     let p = &app.session.export_params(p)?;
     // the format follows `path` (JPEG when it names none), and `bitDepth` is checked against it
@@ -739,7 +878,7 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         return match picked {
             crate::pick::Picked::Now(paths) => match paths.into_iter().next() {
                 Some(d) => {
-                    again["dir"] = json!(d);
+                    crate::json_set(&mut again, "dir", json!(d));
                     export_active(app, &again)
                 }
                 // cancelled: nothing exported
@@ -761,7 +900,8 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if dir.is_empty() && exact.is_none() && !own_folders {
         return Err(NO_EXPORT_FOLDER.into());
     }
-    let to = Destination { dir: dir.clone(), exact };
+    // the host's new-file writer: Unique and Skip never replace a file that appears meanwhile
+    let to = Destination { dir: dir.clone(), exact, write_new: app.services.write_new, ..Default::default() };
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
     // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
     // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965).
@@ -784,7 +924,34 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             None => app.session.after_export(&opts)?,
         };
         let w = app.services.write.as_mut().ok_or("no writer")?;
-        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), &|path| std::path::Path::new(path).exists())?;
+        // A batch goes on past a photo that fails and lists it in `files` with its error, as the MCP export does
+        // (#1800); a single photo that fails is an error. The files written are reported, marked and handed on.
+        let items = lcc_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
+        let stop_on_error = ids.len() == 1;
+        let outcome = lcc_engine::export::run_batch_outcome(
+            items,
+            &opts,
+            &to,
+            &mut |path, bytes| w(path, bytes),
+            &|path| std::path::Path::new(path).exists(),
+            stop_on_error,
+            &mut |_, _| true,
+        );
+        if let Some(BatchStop::Failed(e)) = &outcome.stopped
+            && !outcome.wrote_any()
+        {
+            return Err(e.clone());
+        }
+        // (the menus show an export's error; a result that names one would show nothing)
+        let failed: Vec<&str> = outcome.files.iter().filter_map(|f| f.get("error").and_then(Value::as_str)).collect();
+        if let Some(first) = failed.first()
+            && let Some(ctx) = app.tasks.repaint.clone()
+        {
+            let e = if failed.len() == 1 { first.to_string() } else { format!("{first} (and {} more)", failed.len() - 1) };
+            app.toast_error(&ctx, e.clone());
+        }
+        let stopped = outcome.stopped.as_ref().map(BatchStop::name);
+        let files = outcome.files;
         lcc_engine::export::mark_exported(&mut app.session, &files);
         // plug-in export hooks and destination, as after a background export
         #[cfg(not(target_arch = "wasm32"))]
@@ -793,13 +960,16 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         let plugins: Option<Vec<Value>> = None;
         let mut out = json!({"files": files});
         if let Some(r) = plugins {
-            out["plugins"] = json!(r);
+            crate::json_set(&mut out, "plugins", json!(r));
         }
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and
         // `export.photosImports` reports it. A window-less run (snapshot scripts) waits.
         if let Some(photos) = after.finish(&app.session, &files) {
-            out["applePhotos"] = photos;
+            crate::json_set(&mut out, "applePhotos", photos);
+        }
+        if let Some(stopped) = stopped {
+            crate::json_set(&mut out, "stopped", json!(stopped));
         }
         out
     };
@@ -877,6 +1047,37 @@ mod hostile_gesture_tests {
         let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
         app.image_rect = Some(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0)));
         app
+    }
+
+    /// Adapted from upstream #1736: requests sent faster than frames drain them can't grow the
+    /// queue past `MAX_PENDING_EVENTS`; a lone release still gets through, once.
+    #[test]
+    fn the_synthetic_queue_is_bounded_but_a_release_gets_through() {
+        let mut app = app();
+        app.synthetic = vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0)); MAX_PENDING_EVENTS - 1];
+        for (method, params) in [
+            ("ui.click", json!({"x": 1, "y": 1})),
+            ("ui.drag", json!({"x": 1, "y": 1, "toX": 5, "toY": 5, "steps": 1000})),
+            ("ui.pointer", json!({"events": [{"kind": "down"}]})),
+            ("ui.key", json!({"key": "A"})),
+        ] {
+            let r = reply(&mut app, method, params);
+            assert_eq!(r["ok"], false, "{method}: {r}");
+            assert_eq!(app.synthetic.len(), MAX_PENDING_EVENTS - 1, "{method} queued past the limit");
+        }
+        let r = reply(&mut app, "ui.scroll", json!({"dy": 1}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(app.synthetic.len(), MAX_PENDING_EVENTS);
+        assert_eq!(reply(&mut app, "ui.move", json!({"x": 1, "y": 1}))["ok"], false);
+        let up = json!({"events": [{"kind": "up"}]});
+        assert_eq!(reply(&mut app, "ui.pointer", up.clone())["ok"], true, "a lone release goes one past the limit");
+        assert_eq!(app.synthetic.len(), MAX_PENDING_EVENTS + 1);
+        assert_eq!(reply(&mut app, "ui.pointer", up)["ok"], false, "but only one");
+        assert_eq!(reply(&mut app, "ui.key", json!({"key": "A", "action": "up"}))["ok"], false);
+        assert_eq!(app.synthetic.len(), MAX_PENDING_EVENTS + 1);
+        // once the frames drain the queue, requests are taken again
+        app.synthetic.clear();
+        assert_eq!(reply(&mut app, "ui.drag", json!({"x": 1, "y": 1, "toX": 5, "toY": 5, "steps": 1000}))["ok"], true);
     }
 
     #[test]

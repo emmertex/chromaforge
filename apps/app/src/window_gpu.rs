@@ -3,20 +3,25 @@
 //! `egui_pipeline` — and wgpu's default error handler panicked, killing the app at start-up).
 //!
 //! - **Windows:** each renderer of [`backend::window_renderer_order`] (Vulkan, DX12, GL, then
-//!   eframe's glow) is *probed* before the window opens: a device is created with an error handler
+//!   eframe's glow; DX12 first on Windows on ARM, issue #1029) is *probed* before the window opens: a device is created with an error handler
 //!   that logs instead of panicking, and egui's pipeline is built inside error scopes. The first
 //!   that builds cleanly is handed to eframe as an existing device (so its error handler stays).
-//! - **Everywhere:** a marker file names the renderer being started and is removed once the
+//! - **Everywhere:** a marker file names the renderer being started and is emptied once the
 //!   window's renderer is up. Left behind — the start died or panicked — the next launch tries that
-//!   renderer last; [`relaunch_after_failure`] starts that next launch right away.
+//!   renderer last; [`relaunch_after_failure`] starts that next launch right away. The copy that
+//!   starts holds an OS lock on the marker, so a second copy starting at the same time sees a live
+//!   start, not a dead one, and leaves the marker alone; a crash or kill releases the lock. A copy
+//!   whose start hangs without dying still holds it: end it to clear the way.
 //! - The renderer that worked is remembered (`<config>/window-renderer-2`, Windows only; the `-2`
 //!   drops the DX12 that 26.45.4 remembered, so Vulkan is tried again: issue #934) and tried
-//!   first next time. `<PREFIX>_GPU_BACKEND=dx12|vulkan|gl|glow` (or `WGPU_BACKEND`) forces one.
+//!   first next time. `<PREFIX>_GPU_BACKEND=dx12|vulkan|gl|glow` (or `WGPU_BACKEND`) forces one;
+//!   Settings ▸ Performance ▸ Graphics interface puts DX12 or Vulkan first (issue #1736).
 //! - **A device lost while running (issue #1194):** egui-wgpu skips a frame it cannot draw instead
 //!   of panicking (#1098), so a window whose device is gone would skip every frame forever. The
 //!   window's frames are watched ([`LossWatch`]): a long unbroken run of failed frames — shorter
 //!   after the GPU reported a lost device — means the device is gone for good. The renderer is then
-//!   recorded as lost (`<config>/window-lost`, kept: every later start tries it last), the library
+//!   recorded as lost (`<config>/window-lost`: later starts try it last for a week or until the
+//!   next version, issue #1736), the library
 //!   and settings are saved, the user is told in a native message box, and the app ends. eframe
 //!   cannot rebuild a window's device in place (its painter, egui's textures and the GPU renderer's
 //!   textures all live on the one device).
@@ -24,7 +29,10 @@
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
 use eframe::wgpu;
 use lcc_engine::gpu::backend::{self, Backends, WindowRenderer};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Environment variable counting automatic relaunches after a failed start (bounds the chain). The
 /// updater reads it too (`lcc_updater` `zipswap::WINDOW_RETRY`): a relaunch carries on the start of
@@ -32,6 +40,8 @@ use std::path::PathBuf;
 const RETRY_VAR: &str = "WINDOW_RETRY";
 /// Never more relaunches than renderers to try.
 const MAX_RETRIES: u32 = 4;
+/// Most bytes read from the marker (a renderer name is a few; the file is not trusted).
+const MARKER_MAX: u64 = 256;
 
 /// The window's renderer for this start.
 pub struct Chosen {
@@ -45,11 +55,16 @@ pub struct Chosen {
 /// Files under the settings folder (`None` dir: write nothing — `--memory`, `<PREFIX>_NO_PREFS`).
 pub struct Files {
     dir: Option<PathBuf>,
+    /// The marker this copy armed, with its lock held: the lock says "a start is in flight here".
+    held: Mutex<Option<File>>,
 }
 
 impl Files {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
+        Self { dir, held: Mutex::new(None) }
+    }
+    fn held(&self) -> MutexGuard<'_, Option<File>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn marker(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join("window-init.marker"))
@@ -57,14 +72,41 @@ impl Files {
     fn lost(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join("window-lost"))
     }
-    /// The renderer whose device was lost while running (kept across starts).
+    /// The renderer whose device was lost while running, while that record is current (see
+    /// [`lost_record`]). A stale record is deleted with the remembered renderer, which may only be
+    /// the fallback the loss forced (issue #1736), so the platform order applies again.
     pub fn lost_renderer(&self) -> Option<WindowRenderer> {
-        Self::read(self.lost())
+        let p = self.lost()?;
+        let text = read_capped(&p)?;
+        match lost_record(&text, env!("CARGO_PKG_VERSION"), chrono::Utc::now().timestamp()) {
+            LostRecord::Current(r) => Some(r),
+            LostRecord::Stale(r) => {
+                log::info!("window: the {} renderer's lost device is old news; trying the usual order again", r.name());
+                let _ = std::fs::remove_file(p);
+                if let Some(m) = self.remembered() {
+                    let _ = std::fs::remove_file(m);
+                }
+                None
+            }
+            LostRecord::Unreadable => None,
+        }
     }
-    /// The window's device was lost for good with `r`: tried last from now on, and no longer the
-    /// remembered one.
+    /// The window's device was lost for good with `r`: tried last until the record goes stale, and
+    /// no longer the remembered one.
     pub fn record_lost(&self, r: WindowRenderer) {
-        Self::write(self.lost(), r);
+        if let Some(p) = self.lost() {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let text = format!("{}\n{}\n{}\n", r.name(), env!("CARGO_PKG_VERSION"), chrono::Utc::now().timestamp());
+            let written = std::fs::File::create(&p).and_then(|mut f| {
+                std::io::Write::write_all(&mut f, text.as_bytes())?;
+                f.sync_all()
+            });
+            if let Err(e) = written {
+                log::warn!("window: could not write {}: {e}", p.display());
+            }
+        }
         if let Some(p) = self.remembered()
             && Self::read(Some(p.clone())) == Some(r)
         {
@@ -91,40 +133,141 @@ impl Files {
             log::warn!("window: could not write {}: {e}", p.display());
         }
     }
-    /// The renderer the last start died in (marker left behind), removing the marker.
+    /// The renderer the last start died in (marker left behind), clearing the marker. A marker
+    /// whose lock another running copy holds is that copy's start in flight: not a failure, not
+    /// touched. A marker without a lock holder (a crash, an older version's) is a failed start.
+    /// An empty or unparseable marker names no failed start.
     pub fn take_failed(&self) -> Option<WindowRenderer> {
         let m = self.marker()?;
-        let r = Self::read(Some(m.clone()));
-        let _ = std::fs::remove_file(m);
-        r
-    }
-    /// Before the window opens: record what is being started.
-    pub fn arm(&self, r: WindowRenderer) {
-        Self::write(self.marker(), r);
-    }
-    /// The window's renderer is up: clear the marker and (Windows) remember it.
-    pub fn started(&self, r: WindowRenderer) {
-        if let Some(m) = self.marker() {
-            let _ = std::fs::remove_file(m);
+        // a marker that can't be written is still read (and `clear` deletes it if it can't be emptied)
+        let mut f = OpenOptions::new().read(true).write(true).open(&m).or_else(|_| File::open(&m)).ok()?;
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return None,
+            // a file system without locks: read it as before
+            Err(TryLockError::Error(e)) => log::warn!("window: can't lock {}: {e}", m.display()),
         }
-        if cfg!(windows) {
+        // through the locked handle (on Windows a lock refuses reads through any other); capped:
+        // a renderer name is a few bytes and the file may hold anything
+        let mut bytes = Vec::new();
+        let _ = (&mut f).take(MARKER_MAX).read_to_end(&mut bytes);
+        if !bytes.is_empty() {
+            Self::clear(&f, Some(m));
+        }
+        let _ = f.unlock();
+        WindowRenderer::parse(&String::from_utf8_lossy(&bytes))
+    }
+    /// Empty the marker through its locked handle; only if that fails, delete it.
+    fn clear(f: &File, path: Option<PathBuf>) {
+        if f.set_len(0).is_err()
+            && let Some(p) = path
+        {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    /// Before the window opens: record what is being started, holding the marker's lock until
+    /// the start finishes. Another copy's start in flight keeps its marker (this one writes none).
+    pub fn arm(&self, r: WindowRenderer) {
+        let Some(p) = self.marker() else { return };
+        let mut held = self.held();
+        if held.is_none() {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let f = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p) {
+                Ok(f) => f,
+                Err(e) => return log::warn!("window: could not write {}: {e}", p.display()),
+            };
+            match f.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    return log::info!("window: another copy is starting its window; no marker written");
+                }
+                Err(TryLockError::Error(e)) => log::warn!("window: can't lock {}: {e}", p.display()),
+            }
+            *held = Some(f);
+        }
+        let Some(f) = held.as_mut() else { return };
+        // on disk before the driver is touched: a driver fault can take the machine down with it
+        let written =
+            f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(format!("{}\n", r.name()).as_bytes())).and_then(|()| f.sync_all());
+        if let Err(e) = written {
+            log::warn!("window: could not write {}: {e}", p.display());
+        }
+    }
+    /// The window's renderer is up: empty the marker (it is never deleted, so every copy locks the
+    /// same file; an empty one names no failed start) and (Windows) remember the renderer.
+    pub fn started(&self, r: WindowRenderer) {
+        if let Some(f) = self.held().take() {
+            Self::clear(&f, self.marker());
+            let _ = f.unlock();
+        }
+        // a renderer started only because another lost its device is not remembered: once that
+        // record goes stale the usual order applies again (issue #1736)
+        if cfg!(windows) && self.lost_renderer().is_none_or(|l| l == r) {
             Self::write(self.remembered(), r);
         }
     }
-    /// The marker is still there: the window never came up.
+    /// Whether this copy armed the marker and the start has not come up.
     pub fn armed(&self) -> bool {
-        self.marker().is_some_and(|m| m.exists())
+        self.held().is_some()
+    }
+    /// Hand the marker on: keep the file, drop the lock, so the copy started next reads it as the
+    /// failed start (this copy is still alive, and would otherwise look like a start in flight).
+    fn release_for_relaunch(&self) {
+        if let Some(f) = self.held().take() {
+            let _ = f.unlock();
+        }
     }
 }
 
-/// The renderer for this start: see the module docs.
-pub fn choose(files: &Files, compose_window: bool) -> Chosen {
+/// How long a lost device keeps its renderer last (issue #1736: a GPU reset caused by other work,
+/// such as face recognition, says little about the window's renderer); a new version also retries it.
+const LOST_FOR_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// What `<config>/window-lost` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LostRecord {
+    /// Lost with this version, less than [`LOST_FOR_SECS`] ago: tried last.
+    Current(WindowRenderer),
+    /// Lost with another version (or one that wrote no version), or long ago: tried again.
+    Stale(WindowRenderer),
+    Unreadable,
+}
+
+/// Reads a lost record (`name`, `version`, `unix seconds`, one per line) at `now`. The file is
+/// not trusted: anything that doesn't parse names no renderer; a time in the future counts as now.
+fn lost_record(text: &str, version: &str, now: i64) -> LostRecord {
+    let mut lines = text.lines().map(str::trim);
+    let Some(r) = lines.next().and_then(WindowRenderer::parse) else { return LostRecord::Unreadable };
+    let same_version = lines.next() == Some(version);
+    let at = lines.next().and_then(|t| t.parse::<i64>().ok());
+    match at {
+        Some(at) if same_version && now.saturating_sub(at) < LOST_FOR_SECS => LostRecord::Current(r),
+        _ => LostRecord::Stale(r),
+    }
+}
+
+/// A small settings file as text (at most [`MARKER_MAX`] bytes; the file is not trusted).
+fn read_capped(p: &std::path::Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(p).ok()?.take(MARKER_MAX).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The renderer for this start: see the module docs. `preferred` is Settings ▸ Performance ▸
+/// Graphics interface (issue #1736): first unless the environment forces another or the last start
+/// died in it, and never moved last by a lost device.
+pub fn choose(files: &Files, compose_window: bool, preferred: Option<WindowRenderer>) -> Chosen {
     let forced = backend::forced_window_renderer(lcc_brand::env("GPU_BACKEND").as_deref(), std::env::var("WGPU_BACKEND").ok().as_deref());
     let failed = files.take_failed();
+    // before the remembered renderer is read: a stale lost record deletes it
+    let lost = files.lost_renderer();
     let remembered = if cfg!(windows) { Files::read(files.remembered()) } else { None };
     let compiled = wgpu::Instance::enabled_backend_features();
-    let os = std::env::consts::OS;
-    let order = demote_lost(backend::window_renderer_order(forced, remembered, failed, os, compiled, true), forced, files.lost_renderer());
+    let os = backend::this_platform();
+    let order = backend::window_renderer_order(forced, remembered, failed, os, compiled, true);
+    let order = prefer(demote_lost(order, forced.or(preferred), lost), forced, preferred, failed);
     let mut problems = Vec::new();
     let chosen = if cfg!(windows) {
         pick_probed(files, &order, &mut problems, compose_window)
@@ -154,7 +297,26 @@ pub fn choose(files: &Files, compose_window: bool) -> Chosen {
     Chosen { renderer, wgpu_options, which, notice }
 }
 
-/// A renderer whose device was lost while running goes last (unless the environment forces it).
+/// The renderer chosen in Settings goes first, unless the environment forces one or the last
+/// start died in it (then the fallback chain takes over, as for the remembered renderer).
+fn prefer(
+    mut order: Vec<WindowRenderer>,
+    forced: Option<WindowRenderer>,
+    preferred: Option<WindowRenderer>,
+    failed: Option<WindowRenderer>,
+) -> Vec<WindowRenderer> {
+    if forced.is_none()
+        && let Some(p) = preferred.filter(|p| Some(*p) != failed)
+        && let Some(i) = order.iter().position(|r| *r == p)
+    {
+        let r = order.remove(i);
+        order.insert(0, r);
+    }
+    order
+}
+
+/// A renderer whose device was lost while running goes last (unless the environment or the
+/// Settings choice names it).
 fn demote_lost(mut order: Vec<WindowRenderer>, forced: Option<WindowRenderer>, lost: Option<WindowRenderer>) -> Vec<WindowRenderer> {
     if let Some(l) = lost.filter(|l| Some(*l) != forced)
         && let Some(i) = order.iter().position(|r| *r == l)
@@ -184,6 +346,10 @@ impl LossWatch {
     pub fn acquired(&mut self) {
         self.streak = 0;
         self.since = None;
+    }
+    /// The window got a new device: its frames count from nothing again, even after the watch tripped.
+    pub fn recovered(&mut self) {
+        *self = LossWatch::default();
     }
     /// A frame was dropped at `now` (`device_lost`: the GPU reported a lost device). `true` once,
     /// when the window's device is judged gone for good.
@@ -222,13 +388,18 @@ fn watch() -> std::sync::MutexGuard<'static, LossWatch> {
     WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn is_device_lost_status(status: &wgpu::CurrentSurfaceTexture, engine_lost: bool) -> bool {
+    engine_lost || matches!(status, wgpu::CurrentSurfaceTexture::Lost)
+}
+
 /// Watch the window's frames (see [`LossWatch`]); `which` is recorded in `files` when its device
 /// is judged lost. egui-wgpu's own handling of each dropped frame is kept.
 pub fn watch_device_loss(options: &mut WgpuConfiguration, files: std::sync::Arc<Files>, which: WindowRenderer) {
     let inner = options.on_surface_status.clone();
     options.on_surface_status = std::sync::Arc::new(move |status| {
         let action = inner(status);
-        if counts_as_failure(status) && watch().dropped(std::time::Instant::now(), lcc_engine::gpu::last_loss().is_some()) {
+        let device_lost = is_device_lost_status(status, lcc_engine::gpu::last_loss().is_some());
+        if counts_as_failure(status) && watch().dropped(std::time::Instant::now(), device_lost) {
             log::error!("window: the {} renderer has drawn nothing since its GPU device was lost ({status:?}); ending the run", which.name());
             // on disk now: the process may yet be ended by hand
             files.record_lost(which);
@@ -240,6 +411,38 @@ pub fn watch_device_loss(options: &mut WgpuConfiguration, files: std::sync::Arc<
         action
     });
     options.on_frame_acquired = Some(std::sync::Arc::new(|| watch().acquired()));
+}
+
+static REPLACED: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+/// A window whose device ran out of memory or was lost gets a new one instead of staying blank (a 748-photo import ran
+/// the device out of memory and the window never drew again): egui-wgpu makes the device after a run of failed frames
+/// and re-uploads egui's textures (`vendor/egui-wgpu/src/recover.rs`); the app is told by [`take_device_replaced`].
+/// Not while the GPU renderer works on the window's device (it holds the old one; its recovery is renderer-wide): the
+/// window then ends the run as before ([`LossWatch`]).
+pub fn recover_window_device(options: &mut WgpuConfiguration) {
+    options.replace_device = Some(std::sync::Arc::new(|adapter, desc| {
+        if lcc_engine::gpu::on_window_device() {
+            return Err("the GPU renderer works on the window's device".to_string());
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(desc)).map_err(|e| e.to_string())?;
+        install_error_handler(&device);
+        Ok((device, queue))
+    }));
+    options.on_device_replaced = Some(std::sync::Arc::new(|replaced| {
+        // the new device starts a new count (and a lost-device verdict on the old one no longer holds)
+        watch().recovered();
+        LOST.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        *REPLACED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replaced.lost_textures.len());
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+    }));
+}
+
+/// `Some(n)` once after the window got a new device: `n` textures the app had put on the old one itself are gone.
+pub fn take_device_replaced() -> Option<usize> {
+    REPLACED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
 }
 
 /// The window's context, so a lost device can wake the app (see [`watch_device_loss`]).
@@ -391,10 +594,13 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 /// The start failed (error or panic) before the window's renderer came up: start the app again,
 /// which then tries the next renderer. `false`: not relaunched (it came up, nothing written to
 /// disk, or the retries are used up).
-pub fn relaunch_after_failure(files: &Files) -> bool {
+pub fn relaunch_after_failure(files: &Files, opened: Vec<String>) -> bool {
     if !files.armed() {
         return false;
     }
+    // this start failed: the marker now belongs to the next one (relaunched, or started later while
+    // this copy shows its error), and a lock still held here would hide it from that one
+    files.release_for_relaunch();
     let tries = lcc_brand::env(RETRY_VAR).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
     if tries >= MAX_RETRIES {
         return false;
@@ -403,6 +609,8 @@ pub fn relaunch_after_failure(files: &Files) -> bool {
     log::warn!("window: the renderer failed to start; starting again with the next one");
     std::process::Command::new(exe)
         .args(std::env::args_os().skip(1))
+        // files the system handed this launch (macOS: opened from Finder), so the next one imports them
+        .args(opened)
         .env(lcc_brand::env_var(RETRY_VAR), (tries + 1).to_string())
         .spawn()
         .map_err(|e| log::error!("window: could not start again: {e}"))
@@ -436,26 +644,128 @@ mod tests {
         d
     }
 
-    /// The marker names the renderer being started; left behind, the next start reads it as the
-    /// failed one (and removes it); a good start removes it and remembers the renderer (Windows).
+    /// Bytes in the marker, `None` when the file is gone (metadata, not a read: on Windows a held
+    /// lock refuses reads).
+    fn marker_len(f: &Files) -> Option<u64> {
+        std::fs::metadata(f.marker().unwrap()).ok().map(|m| m.len())
+    }
+
+    /// The marker names the renderer being started; left behind by a copy that is gone, the next
+    /// start reads it as the failed one (and clears it); a good start clears it and remembers
+    /// the renderer (Windows).
     #[test]
     fn marker_records_the_failed_renderer() {
         let d = dir("marker");
         let f = Files::new(Some(d.clone()));
         let dx = WindowRenderer::Wgpu(Backends::DX12);
         f.arm(dx);
-        assert!(f.armed());
-        assert_eq!(f.take_failed(), Some(dx));
-        assert!(!f.armed());
-        assert_eq!(f.take_failed(), None);
-        f.arm(WindowRenderer::Glow);
-        f.started(WindowRenderer::Glow);
-        assert!(!f.armed());
-        assert_eq!(Files::read(f.remembered()), cfg!(windows).then_some(WindowRenderer::Glow));
+        assert!(f.armed() && marker_len(&f) > Some(0));
+        // the start died: the OS releases its lock, the marker stays (unlocked by hand: a sibling
+        // test spawning a process can hold a copy of our descriptor, and a flock lasts while one is open)
+        f.release_for_relaunch();
+        drop(f);
+        let next = Files::new(Some(d.clone()));
+        assert_eq!(next.take_failed(), Some(dx));
+        assert_eq!(marker_len(&next), Some(0), "taken: the marker is emptied, not deleted");
+        assert_eq!(next.take_failed(), None);
+        next.arm(WindowRenderer::Glow);
+        next.started(WindowRenderer::Glow);
+        assert!(!next.armed() && marker_len(&next) == Some(0));
+        assert_eq!(Files::read(next.remembered()), cfg!(windows).then_some(WindowRenderer::Glow));
         // nothing written without a settings folder
         let none = Files::new(None);
         none.arm(dx);
-        assert!(!none.armed() && !relaunch_after_failure(&none));
+        assert!(!none.armed() && !relaunch_after_failure(&none, Vec::new()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A second copy started on the same settings folder while the first is still starting finds
+    /// the first's marker: that is a start in flight, not a failure. It leaves the marker (and
+    /// the first's later clean start) alone, and writes none of its own.
+    #[test]
+    fn a_marker_of_a_live_copy_is_not_a_failure() {
+        let d = dir("live-marker");
+        let first = Files::new(Some(d.clone()));
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        first.arm(vk);
+        let second = Files::new(Some(d.clone()));
+        assert_eq!(second.take_failed(), None, "the first copy is still starting");
+        assert!(marker_len(&second) > Some(0), "its marker is not cleared");
+        second.arm(WindowRenderer::Glow);
+        assert!(!second.armed(), "the second copy does not take over the first's marker");
+        second.started(WindowRenderer::Glow);
+        assert!(marker_len(&second) > Some(0), "nor does its start clear it");
+        first.started(vk);
+        assert_eq!(marker_len(&first), Some(0));
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The relaunch after a failed start hands the marker on while the failed copy is still alive:
+    /// the copy it starts reads the failed renderer from it.
+    #[test]
+    fn the_relaunched_copy_reads_the_marker_of_its_failed_parent() {
+        let d = dir("relaunch-marker");
+        let parent = Files::new(Some(d.clone()));
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        parent.arm(dx);
+        parent.release_for_relaunch();
+        assert!(!parent.armed());
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), Some(dx));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A marker that can be read but not written (its permissions changed, a settings folder
+    /// copied from another account) still names the failed start: the next start does not retry
+    /// the renderer that died.
+    #[test]
+    fn a_read_only_marker_still_names_the_failed_start() {
+        let d = dir("read-only-marker");
+        let first = Files::new(Some(d.clone()));
+        let vk = WindowRenderer::Wgpu(Backends::VULKAN);
+        first.arm(vk);
+        first.release_for_relaunch();
+        drop(first);
+        let path = d.join("window-init.marker");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), Some(vk));
+        if let Ok(m) = std::fs::metadata(&path) {
+            let mut perms = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, perms);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Hostile marker contents (empty, blank, garbage, invalid UTF-8, huge) name no failed start and
+    /// never panic, nor does a directory where the marker should be; the start still arms normally.
+    #[test]
+    fn a_corrupt_marker_names_no_failed_start() {
+        let d = dir("corrupt-marker");
+        let path = d.join("window-init.marker");
+        let mut huge = b"vulkan".to_vec();
+        huge.extend(std::iter::repeat_n(b'x', 1 << 20));
+        let cases: [&[u8]; 5] = [b"", b"\n", b"not-a-renderer\n", &[0xff, 0xfe, 0x00, 0x80], &huge];
+        for bytes in cases {
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let f = Files::new(Some(d.clone()));
+            assert_eq!(f.take_failed(), None, "{} bytes", bytes.len());
+            f.arm(WindowRenderer::Glow);
+            assert!(f.armed());
+            f.started(WindowRenderer::Glow);
+            assert_eq!(marker_len(&f), Some(0));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(path.join("sub")).unwrap();
+        let f = Files::new(Some(d.clone()));
+        assert_eq!(f.take_failed(), None);
+        f.arm(WindowRenderer::Glow);
+        assert!(!f.armed() && !relaunch_after_failure(&f, Vec::new()));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -501,6 +811,9 @@ mod tests {
         assert!(!counts_as_failure(&wgpu::CurrentSurfaceTexture::Timeout));
         assert!(counts_as_failure(&wgpu::CurrentSurfaceTexture::Validation));
         assert!(counts_as_failure(&wgpu::CurrentSurfaceTexture::Lost));
+        assert!(is_device_lost_status(&wgpu::CurrentSurfaceTexture::Lost, false));
+        assert!(!is_device_lost_status(&wgpu::CurrentSurfaceTexture::Validation, false));
+        assert!(is_device_lost_status(&wgpu::CurrentSurfaceTexture::Validation, true));
     }
 
     /// #1194: the renderer that lost its device is kept on disk, stops being the remembered one and
@@ -527,6 +840,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// #1736: a lost device moves its renderer last for a week, or until the next version; then
+    /// it, and the fallback remembered meanwhile, are forgotten and the platform order is back.
+    /// The file is not trusted.
+    #[test]
+    fn a_lost_record_goes_stale() {
+        let (vk, dx) = (WindowRenderer::Wgpu(Backends::VULKAN), WindowRenderer::Wgpu(Backends::DX12));
+        let now = 1_800_000_000;
+        assert_eq!(lost_record("vulkan\n1.2\n1800000000\n", "1.2", now), LostRecord::Current(vk));
+        assert_eq!(lost_record("vulkan\n1.2\n1800000000", "1.2", now + LOST_FOR_SECS - 1), LostRecord::Current(vk));
+        assert_eq!(lost_record("vulkan\n1.2\n1800000000", "1.2", now + LOST_FOR_SECS), LostRecord::Stale(vk));
+        assert_eq!(lost_record("vulkan\n1.2\n1800000000", "1.3", now), LostRecord::Stale(vk), "a new version");
+        assert_eq!(lost_record("vulkan\n", "1.2", now), LostRecord::Stale(vk), "written before #1736");
+        assert_eq!(lost_record("vulkan\n1.2\n99999999999999999999999", "1.2", now), LostRecord::Stale(vk));
+        assert_eq!(lost_record("vulkan\n1.2\n9223372036854775807", "1.2", i64::MIN), LostRecord::Current(vk), "no overflow");
+        for junk in ["", "\n", "nonsense\n1.2\n1", "auto"] {
+            assert_eq!(lost_record(junk, "1.2", now), LostRecord::Unreadable, "{junk:?}");
+        }
+
+        let d = dir("stale");
+        let f = Files::new(Some(d.clone()));
+        f.record_lost(vk);
+        assert_eq!(f.lost_renderer(), Some(vk), "written now, with this version");
+        // the old one-line record and the DX12 remembered while it was current
+        std::fs::write(d.join("window-lost"), "vulkan\n").unwrap();
+        std::fs::write(d.join("window-renderer-2"), "dx12\n").unwrap();
+        assert_eq!(f.lost_renderer(), None);
+        assert!(!d.join("window-lost").exists() && !d.join("window-renderer-2").exists());
+        // while a record is current, the fallback that starts is not remembered
+        f.record_lost(vk);
+        f.started(dx);
+        assert_eq!(Files::read(f.remembered()), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #1736: the Settings choice goes first and is never moved last by a lost device; the
+    /// environment and a start that died in it still win.
+    #[test]
+    fn the_settings_choice_goes_first() {
+        let (vk, dx, gl) = (WindowRenderer::Wgpu(Backends::VULKAN), WindowRenderer::Wgpu(Backends::DX12), WindowRenderer::Wgpu(Backends::GL));
+        let order = vec![vk, dx, gl, WindowRenderer::Glow];
+        assert_eq!(prefer(order.clone(), None, Some(dx), None), vec![dx, vk, gl, WindowRenderer::Glow]);
+        assert_eq!(prefer(order.clone(), None, None, None), order);
+        assert_eq!(prefer(order.clone(), Some(vk), Some(dx), None), order, "the environment wins");
+        assert_eq!(prefer(order.clone(), None, Some(dx), Some(dx)), order, "the last start died in it");
+        assert_eq!(prefer(vec![vk, gl], None, Some(dx), None), vec![vk, gl], "not compiled in");
+        let demoted = demote_lost(order.clone(), Some(vk), Some(vk));
+        assert_eq!(prefer(demoted, None, Some(vk), None), order, "chosen, so not moved last");
+    }
+
     /// The window keeps eframe's low-latency surface: one frame queued (two Metal drawables), not
     /// the high-throughput `WgpuConfiguration::default()`, which held input a frame longer. The
     /// probed (Windows) and forced-backend configurations are built on the same options.
@@ -540,7 +902,7 @@ mod tests {
         assert_ne!(surface, WgpuConfiguration::default().surface, "egui-wgpu's own default is the high-throughput one");
         // what `main` hands eframe (on Windows `choose` probes the adapters first; not here)
         if !cfg!(windows) {
-            assert_eq!(choose(&Files::new(None), false).wgpu_options.surface, surface);
+            assert_eq!(choose(&Files::new(None), false, None).wgpu_options.surface, surface);
         }
     }
 
@@ -635,7 +997,7 @@ mod tests {
         }
         let d = dir("probe-marker");
         let f = Files::new(Some(d.clone()));
-        choose(&f, false);
+        choose(&f, false, None);
         assert!(f.armed(), "the window-init marker must be written while the renderer is probed");
         let _ = std::fs::remove_dir_all(&d);
     }

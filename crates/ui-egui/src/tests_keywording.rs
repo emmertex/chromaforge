@@ -1,5 +1,4 @@
-//! The Keywording box at the top of the right panel's Keywords: the selection's keywords, driven
-//! through the control channel.
+//! Keywording panel tests via control channel.
 
 use std::time::Duration;
 
@@ -11,8 +10,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// The Library grid with the Keywords panel open and two photos selected: the first with beach and
-/// Weddings, the second with beach.
 fn two_selected() -> (Headless, Vec<u64>) {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
@@ -44,8 +41,6 @@ fn keywords_of(h: &Headless, id: u64) -> Vec<String> {
     h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().meta.keywords.clone()
 }
 
-/// The chips are the keywords of every selected photo, not only the active one's; a keyword only
-/// some of them have is marked.
 fn the_chips_are_the_selections_keywords(h: &mut Headless) {
     assert!(
         has(h, "keywordChip:beach") && has(h, "keywordChip:Weddings"),
@@ -56,7 +51,6 @@ fn the_chips_are_the_selections_keywords(h: &mut Headless) {
     assert!(!has(h, "keywordChipPartial:beach"), "both have beach");
 }
 
-/// Only the × removes a keyword, from every selected photo; a click on the chip itself doesn't.
 #[test]
 fn only_the_cross_removes_a_keyword() {
     let (mut h, ids) = two_selected();
@@ -66,9 +60,6 @@ fn only_the_cross_removes_a_keyword() {
     assert!(ids.iter().all(|id| !keywords_of(&h, *id).contains(&"beach".to_string())), "× took it off both");
 }
 
-/// A chip's menu acts on the selection, never on the whole library: give a keyword only some have
-/// to all of them, take it off them, show its photos, or edit it (Edit Keyword Tag). Deleting a
-/// keyword from every photo of the library is the Keyword List's.
 #[test]
 fn a_chips_menu_acts_on_the_selection() {
     let (mut h, ids) = two_selected();
@@ -85,8 +76,6 @@ fn a_chips_menu_acts_on_the_selection() {
     assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::KeywordTag { editing: Some(k), .. }) if k == "Weddings"), "{:?}", h.app.ui.dialog);
 }
 
-/// The "Add keyword" box is a shared text field: right-click ▸ Paste fills it, Return gives the
-/// keywords to every selected photo, and Esc gives up what was typed.
 #[test]
 fn the_add_keyword_box_pastes_adds_and_gives_up() {
     let (mut h, ids) = two_selected();
@@ -360,6 +349,56 @@ fn the_sections_fold_by_their_titles() {
     assert!(has(&h, "field:keyword") && has(&h, "field:keywordFilter") && has(&h, "keywordChip:beach"));
 }
 
+// ⌘K (panel.keywords) puts the cursor in the Add keyword box, as Lightroom Classic's does, unfolding
+// Keywording first if it was folded away.
+#[test]
+fn cmd_k_focuses_the_add_keyword_box_and_opens_keywording() {
+    let (mut h, _) = two_selected();
+    ask(&mut h, "ui.clickWidget", json!({"id": "section:keywording"}));
+    assert!(!has(&h, "field:keyword"), "Keywording is shut");
+    h.app.run("panel.keywords", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(has(&h, "field:keyword"), "⌘K reopened Keywording");
+    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "⌘K focuses the Add keyword box");
+}
+
+// Keywording is a Library action: in Develop ⌘K does nothing.
+#[test]
+fn cmd_k_does_nothing_in_develop() {
+    let (mut h, _) = two_selected();
+    ask(&mut h, "engine.execute", json!({"command": "module.develop"}));
+    assert!(matches!(h.app.ui.module, crate::module::ModuleId::Develop));
+    let right = h.app.ui.right;
+    h.app.run("panel.keywords", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.right, right, "the panel is unchanged");
+    assert!(!h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "no cursor taken");
+    assert!(!has(&h, "field:keyword"), "the box isn't drawn");
+}
+
+// Tab hides both sidebars; ⌘K brings the right one back so the box is on screen to focus.
+#[test]
+fn cmd_k_brings_the_right_side_back_after_tab_hides_it() {
+    let (mut h, _) = two_selected();
+    ask(&mut h, "ui.set", json!({"view": "photoGrid", "right": "none"}));
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::None);
+    assert!(h.app.ui.right_edge, "the column is up");
+    assert!(has(&h, "field:keyword"), "the Keywording box is drawn");
+    assert_eq!(h.request("ui.key", json!({"key": "Tab"}), T)["ok"], true);
+    h.step();
+    h.step();
+    assert!(!h.app.ui.right_edge, "Tab hid the right side");
+    assert!(!has(&h, "field:keyword"), "the box is gone with the column");
+    h.app.run("panel.keywords", json!({})).unwrap();
+    h.step();
+    h.step();
+    assert!(h.app.ui.right_edge, "⌘K restored the right side");
+    assert!(has(&h, "field:keyword"), "⌘K redrew the Add keyword box");
+    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "⌘K focuses the Add keyword box");
+}
+
 // Given the grouped box, the suggestions say only the keyword's own name (its whole path when two
 // of them have the same name; `suggestion_names`) and still give the whole keyword. Grouped or not,
 // they sit in three equal columns (issue #222).
@@ -519,7 +558,7 @@ fn the_highlight_stays_on_the_list() {
 }
 
 fn toast(h: &Headless) -> String {
-    h.app.ui.toast().map(|t| t.0.clone()).unwrap_or_default()
+    h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default()
 }
 
 // Given several photos selected, the box says how many its keywords are of; with one photo there
@@ -533,25 +572,23 @@ fn the_box_says_how_many_photos_it_is_for(h: &mut Headless, ids: &[u64]) {
 
 // Given a keyword on several selected photos,
 // when its × takes it off them,
-// then a message names the keyword and how many photos lost it and says how to get it back, and
-// Undo does. Taking a keyword off one photo says nothing: the chip going is enough.
+// then no toast says so (the overlay names the change and the count) and Undo puts it back.
 #[test]
-fn taking_a_keyword_off_several_photos_says_so_and_undo_puts_it_back() {
+fn taking_a_keyword_off_several_photos_shows_no_toast_and_undo_puts_it_back() {
     let (mut h, ids) = two_selected();
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordChipRemove:Weddings"}));
     assert_eq!(toast(&h), "", "only one of the two had Weddings");
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordChipRemove:beach"}));
     assert!(none_has(&h, &ids, "beach"));
-    let said = toast(&h);
-    assert!(said.contains("beach") && said.contains('2') && said.contains("Undo"), "{said}");
+    assert_eq!(toast(&h), "", "the overlay says it");
     ask(&mut h, "engine.execute", json!({"command": "edit.undo", "params": {}}));
     assert!(all_have(&h, &ids, "beach"), "one undo step puts it back on both");
 
-    // the menu's Remove from Selected Photos says the same
+    // the menu's Remove from Selected Photos does the same
     h.app.ui.toasts.clear();
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordChip:beach", "button": "right"}));
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordChipMenu:remove"}));
-    assert!(none_has(&h, &ids, "beach") && toast(&h).contains("beach"), "{}", toast(&h));
+    assert!(none_has(&h, &ids, "beach") && toast(&h).is_empty(), "{}", toast(&h));
 }
 
 // Names of any length and script stay inside the panel in both layouts, and nothing breaks: a

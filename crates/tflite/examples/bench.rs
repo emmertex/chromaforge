@@ -1,9 +1,3 @@
-//! Load and run the MediaPipe TFLite models on the pure-Rust interpreter and time them.
-//!
-//! `cargo run -p lcc-tflite --release --example bench -- <dir> [runs] [--profile]`, where
-//! `<dir>` holds `selfie_multiclass_256x256.tflite` and `face_detector.tflite` +
-//! `face_landmarks_detector.tflite` or `face_landmarker.task`. Inputs are a smooth synthetic image.
-
 use std::path::Path;
 use std::time::{Duration, Instant};
 

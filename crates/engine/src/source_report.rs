@@ -8,13 +8,31 @@ use serde_json::{Value, json};
 
 use crate::camera_preview::{StartTrace, ToneSource};
 
+/// What the file's opcode lists hold, by what the app does with each opcode (`OpcodeLists::summary`, the one classification
+/// the appliers use): `applied` the app runs (this is the count of opcodes it knows how to run, not a promise that each
+/// changed a pixel), `leftOut` everything it does not run (opcodes it does not know or does not implement, refused ones
+/// and unread ones: the next two are part of it), `refused` known opcodes whose parameters it refused, `unread` opcodes the
+/// file declares that its lists did not hold (past the 4096 a list is read to, or past the end of a damaged list), and
+/// `mandatoryLeftOut`: whether any of the left-out ones is one the file does not mark as optional, so the picture may
+/// not be what the file's maker intended. Without it these were counted and nobody was told.
+fn opcodes_report(lists: &lcc_raw::OpcodeLists) -> Value {
+    let summary = lists.summary();
+    json!({
+        "applied": summary.applied,
+        "leftOut": summary.left_out(),
+        "refused": summary.refused(),
+        "unread": summary.unread,
+        "mandatoryLeftOut": summary.mandatory_left_out() > 0,
+    })
+}
+
 /// The report for a file's `bytes`, developed with the camera-profile choice `camera` (`profile.camera`).
 pub fn report(bytes: &[u8], camera: &str) -> Result<Value, String> {
     if lcc_raw::probe(bytes).is_none() {
         let format = lcc_codecs::sniff(bytes).map(|f| format!("{f:?}"));
         return Ok(json!({"raw": false, "format": format, "decode": {"kind": "image"}}));
     }
-    let mut raw = match lcc_raw::decode(bytes).map_err(|e| crate::files::preview_reason(bytes, e)) {
+    let mut raw = match crate::raw_decoder::decode(bytes).map_err(|e| crate::files::preview_reason(bytes, e)) {
         Ok(r) => r,
         // shown from the camera's embedded JPEG until the variant is supported
         Err(Ok(why)) => return Ok(json!({"raw": true, "decode": {"kind": "embeddedPreview", "reason": why}})),
@@ -96,6 +114,7 @@ pub fn report(bytes: &[u8], camera: &str) -> Result<Value, String> {
         "matrixIsFallback": t.matrix_is_fallback,
         "look": look.as_ref().map(|l| json!({"hueSat": l.hue_sat.is_some()})),
         "tone": tone,
+        "defaultExposure": trace.default_exposure,
         "keptTone": kept_tone,
         "whiteBalance": if scale.relative { "relative" } else { "absolute" },
         "dngProfile": {
@@ -105,5 +124,6 @@ pub fn report(bytes: &[u8], camera: &str) -> Result<Value, String> {
         },
         "dynamicRangeOptimizer": lcc_raw::embedded_preview_dynamic_range_optimized(bytes),
         "lens": lens,
+        "opcodes": opcodes_report(&info.opcodes),
     }))
 }

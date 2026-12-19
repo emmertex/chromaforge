@@ -103,7 +103,7 @@ fn deselect_unflagged_with_no_pick_or_no_selection_does_not_panic() {
     s.execute("photo.flag", &json!({"ids": [vis[0].0, vis[1].0], "flag": "none"})).unwrap();
     s.execute("library.select", &json!({"ids": [vis[0].0, vis[1].0], "active": vis[1].0})).unwrap();
     s.execute("library.deselectUnflagged", &json!({})).unwrap();
-    assert_eq!(s.selection, Selection::single(vis[1]), "acts as Deselect All");
+    assert_eq!(s.selection, Selection::default(), "with none flagged, nothing stays selected, the active photo included");
     s.selection = Selection::default();
     assert!(s.execute("library.deselectUnflagged", &json!({})).is_ok());
     assert_eq!(s.selection, Selection::default());

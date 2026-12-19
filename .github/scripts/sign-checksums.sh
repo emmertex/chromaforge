@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Signs a release's SHA256SUMS.txt for the in-app updater, which installs nothing without a valid
-# signature (crates/updater/src/signature.rs, docs/releasing.md → Update signing key).
+# signature (crates/updater/src/signature.rs, docs/release-process.md → Update signing key).
 #
 #   UPDATE_SIGNING_KEY=<private key file contents> .github/scripts/sign-checksums.sh <folder>
 #

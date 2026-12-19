@@ -352,6 +352,9 @@ struct OurProbe {
 
 impl OurProbe {
     fn load(path: &Path) -> Result<OurProbe> {
+        // the app's default render: with the camera profiles and the bundled calibrations a photo opened in the app
+        // (or `render`) gets, so a camera with a calibration is compared as it renders there
+        lcc_engine::camera_profiles::install_dcps();
         let bytes = crate::dataset::read_file(path).map_err(Error)?;
         let (img, info) = lcc_engine::files::load_bytes_with(&bytes, EDGE, lcc_engine::media::LoadOptions::default()).map_err(Error)?;
         Ok(OurProbe { img, info })

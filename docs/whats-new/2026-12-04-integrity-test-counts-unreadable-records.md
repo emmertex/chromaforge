@@ -1,0 +1,3 @@
+### Test Integrity no longer passes a catalog that has records it could not read
+- **Test Integrity** now fails a catalog that had records it could not read when it was opened, whatever kind they were (a collection or a stack, not only a photo). Before, only photo records made it fail, so a catalog missing a collection reported that it passed. The message says how many records could not be read and to restore the catalog from a backup (Optimise refuses while such a record is in the store, so the older advice to optimize would not have helped). `catalog.checkIntegrity` answers the count as `unreadableRecords`.
+- The backup's own integrity test is not changed: a catalog whose only damage is a collection it can't read is still backed up.

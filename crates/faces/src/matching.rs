@@ -1,26 +1,16 @@
-//! Who does this face look like? Rank the people in a gallery of named faces by how close their faces are,
-//! and suggest one only when the match is strong *and* clearly ahead of the runner-up.
-//!
-//! Embeddings are unit vectors, so closeness is the dot product (cosine similarity). A person's score is the
-//! mean of their best few faces (one stray, wrongly named face cannot make a stranger look like them). The
-//! result is only ever a suggestion for the user to confirm: it is better to leave a face unnamed than to
-//! name it wrongly.
+//! Face embedding matching: unit-vector cosine similarity, scored by mean of top-K faces per person.
+//! Suggests a match only when strong and clearly ahead of the runner-up.
 
 use std::cmp::Ordering;
 
-/// How many of a person's best matching faces are averaged into their score, unless the user chose otherwise
-/// (Settings ▸ Faces). More faces make a stranger who happens to match two odd photos of someone (blurred, in
-/// profile) less likely to be suggested as them. A person with fewer faces than the count is scored on the ones they
-/// have, so their score does not change.
+/// Default number of best-matching faces averaged per person (fewer faces = scored on all available).
 pub const TOP_FACES: usize = 2;
-/// The most faces a score may be based on.
 pub const MAX_TOP_FACES: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ranked {
     pub name: String,
     pub score: f32,
-    /// How many of their faces the score is based on.
     pub faces: usize,
 }
 
@@ -28,11 +18,10 @@ pub struct Ranked {
 pub struct Suggestion {
     pub name: String,
     pub score: f32,
-    /// The next best person, and how far behind.
     pub runner_up: Option<(String, f32)>,
 }
 
-/// Cosine similarity of two unit vectors. `None` when their lengths differ or either has a non-finite number.
+/// Cosine similarity of two unit vectors (`None` if length mismatch, empty, or non-finite).
 pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
     if a.len() != b.len() || a.is_empty() {
         return None;
@@ -41,9 +30,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
     d.is_finite().then_some(d)
 }
 
-/// The dot product of two vectors of the same length, summed in eight lanes so the compiler can use the processor's
-/// vector instructions (one running sum can't be: each addition waits for the one before). The result differs from a
-/// plain running sum only in the last bits.
+/// 8-lane SIMD-friendly dot product.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut lanes = [0f32; 8];
     let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
@@ -55,14 +42,12 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     lanes.iter().sum::<f32>() + ra.iter().zip(rb).map(|(x, y)| x * y).sum::<f32>()
 }
 
-/// Rank the people in `gallery` (a name and one face's embedding per entry; a person appears once per face),
-/// best first. Names are compared case-insensitively and shown as first seen.
+/// Rank people in `gallery` (case-insensitive, first-seen casing) using `TOP_FACES`.
 pub fn rank(query: &[f32], gallery: &[(&str, &[f32])]) -> Vec<Ranked> {
     rank_top(query, gallery, TOP_FACES)
 }
 
-/// [`rank`], with each person's score the mean of their `top` best matching faces (1 to [`MAX_TOP_FACES`]; a person
-/// with fewer faces is scored on those they have).
+/// Like [`rank`], averaging each person's `top` (`1..=MAX_TOP_FACES`) best faces.
 pub fn rank_top(query: &[f32], gallery: &[(&str, &[f32])], top: usize) -> Vec<Ranked> {
     let top = top.clamp(1, MAX_TOP_FACES);
     let mut people: Vec<(String, String, Vec<f32>)> = Vec::new(); // (key, shown name, similarities)
@@ -96,10 +81,7 @@ pub fn rank_top(query: &[f32], gallery: &[(&str, &[f32])], top: usize) -> Vec<Ra
     out
 }
 
-/// One person's score for `query`, as [`rank_top`] gives it, when all of `gallery` is that person: the mean of the `top`
-/// (1 to [`MAX_TOP_FACES`]) faces most like it, or of all of them when they have fewer. `None` when no face compares.
-/// Made for scoring many faces against one person: no names to group by and nothing allocated, so it can run on
-/// every core.
+/// Allocation-free single-person score matching [`rank_top`] (mean of `top` best faces).
 pub fn person_score(query: &[f32], gallery: &[&[f32]], top: usize) -> Option<f32> {
     let top = top.clamp(1, MAX_TOP_FACES);
     // the best similarities so far, highest first
@@ -122,6 +104,63 @@ pub fn person_score(query: &[f32], gallery: &[&[f32]], top: usize) -> Option<f32
     let n = seen.min(top);
     let kept = best.get(..n)?;
     (n > 0).then(|| kept.iter().sum::<f32>() / n as f32)
+}
+
+/// Min cosine similarity to a person's mean embedding to be considered representative.
+pub const TYPICAL: f32 = 0.3;
+
+/// Filters out outlier faces (cosine < [`TYPICAL`] from mean), unless fewer than 3 would remain.
+pub fn typical<'a>(faces: &[&'a [f32]]) -> Vec<&'a [f32]> {
+    let Some(dim) = faces.first().map(|f| f.len()) else { return Vec::new() };
+    let mut mean = vec![0f32; dim];
+    for f in faces.iter().filter(|f| f.len() == dim) {
+        for (m, v) in mean.iter_mut().zip(f.iter()) {
+            *m += v;
+        }
+    }
+    let norm = dot(&mean, &mean).sqrt();
+    if !norm.is_finite() || norm == 0.0 {
+        return faces.to_vec();
+    }
+    mean.iter_mut().for_each(|m| *m /= norm);
+    let kept: Vec<&[f32]> = faces.iter().copied().filter(|f| cosine(f, &mean).is_some_and(|c| c >= TYPICAL)).collect();
+    if kept.len() < 3 { faces.to_vec() } else { kept }
+}
+
+/// Compute an L2-normalized identity prototype (unit centroid) from confirmed face embeddings.
+///
+/// Embeddings that are empty, contain non-finite values, or do not match the dimension of the first
+/// valid embedding are skipped. When `skip_odd` is true, [`typical`] filters out outlier faces far
+/// from the person's average before computing the final centroid (falling back to all valid faces
+/// when fewer than three remain). Accumulation uses `f64` so high-count selections (hundreds or
+/// thousands of faces) stay accurate. Returns `(unit_centroid, used_face_count)`, or `None` when
+/// no valid faces can be combined into a finite non-zero vector.
+pub fn prototype(faces: &[&[f32]], skip_odd: bool) -> Option<(Vec<f32>, usize)> {
+    let dim = faces.iter().find(|f| !f.is_empty() && f.iter().all(|v| v.is_finite()))?.len();
+    let valid: Vec<&[f32]> = faces.iter().copied().filter(|f| f.len() == dim && f.iter().all(|v| v.is_finite())).collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let chosen = if skip_odd { typical(&valid) } else { valid };
+    if chosen.is_empty() {
+        return None;
+    }
+    let mut sum = vec![0.0f64; dim];
+    for face in &chosen {
+        for (acc, &v) in sum.iter_mut().zip(face.iter()) {
+            *acc += f64::from(v);
+        }
+    }
+    let norm_sq: f64 = sum.iter().map(|&v| v * v).sum();
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm == 0.0 {
+        return None;
+    }
+    let out: Vec<f32> = sum.into_iter().map(|v| (v / norm) as f32).collect();
+    if !out.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some((out, chosen.len()))
 }
 
 /// The best person if they pass both bars: a score of at least `threshold`, and at least `margin` ahead of the
@@ -233,6 +272,24 @@ mod tests {
     }
 
     #[test]
+    fn a_persons_odd_faces_are_left_out_unless_too_few_would_be_left() {
+        let (a, b, c) = (unit(&[1.0, 0.1, 0.0]), unit(&[0.9, 0.2, 0.0]), unit(&[1.0, 0.0, 0.1]));
+        let odd = unit(&[-0.2, 0.0, 1.0]);
+        let faces: Vec<&[f32]> = vec![&a, &b, &odd, &c];
+        assert_eq!(typical(&faces), vec![&a[..], &b[..], &c[..]], "the face from behind is left out");
+        let few: Vec<&[f32]> = vec![&a, &odd];
+        assert_eq!(typical(&few).len(), 2, "kept when fewer than three would be left");
+        assert!(typical(&[]).is_empty());
+        let zero = [0.0f32; 3];
+        assert_eq!(typical(&[&zero[..], &zero[..], &zero[..]]).len(), 3, "nothing to average: all kept");
+        // hostile values: NaN or infinite embeddings and mismatched lengths keep everything, never a panic
+        let (nan, inf, short) = ([f32::NAN; 3], [f32::INFINITY; 3], [1.0f32]);
+        assert_eq!(typical(&[&nan[..], &a[..], &b[..]]).len(), 3);
+        assert_eq!(typical(&[&inf[..], &a[..], &b[..]]).len(), 3);
+        assert_eq!(typical(&[&a[..], &short[..], &b[..], &c[..]]).len(), 3, "a face of another length is no typical face");
+    }
+
+    #[test]
     fn a_suggestion_needs_a_strong_match_clearly_ahead() {
         let r = |name: &str, score: f32| Ranked { name: name.into(), score, faces: 1 };
         // strong and clear
@@ -261,5 +318,42 @@ mod tests {
         assert_eq!(ranked.len(), 1);
         assert!(rank(&[], &gallery).is_empty());
         assert!(rank(&good, &[]).is_empty());
+    }
+
+    #[test]
+    fn prototype_computes_unit_centroid_and_handles_outliers_and_hostile_inputs() {
+        let a = unit(&[1.0, 0.2, 0.0]);
+        let b = unit(&[1.0, -0.2, 0.0]);
+        let c = unit(&[1.0, 0.0, 0.1]);
+        let odd = unit(&[-0.2, 0.0, 1.0]);
+        // Single face prototype equals the normalized face.
+        let (single, used) = prototype(&[&a[..]], false).unwrap();
+        assert_eq!(used, 1);
+        assert!((cosine(&single, &a).unwrap() - 1.0).abs() < 1e-6);
+        // Symmetric offsets cancel out into a unit centroid along the shared axis.
+        let (cent, used) = prototype(&[&a[..], &b[..]], false).unwrap();
+        assert_eq!(used, 2);
+        let norm = cent.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+        assert!(cent[0] > 0.999 && cent[1].abs() < 1e-6);
+        // With skip_odd, an outlier far from the person's average is excluded.
+        let (clean, used_clean) = prototype(&[&a[..], &b[..], &odd[..], &c[..]], true).unwrap();
+        assert_eq!(used_clean, 3);
+        let (with_odd, used_all) = prototype(&[&a[..], &b[..], &odd[..], &c[..]], false).unwrap();
+        assert_eq!(used_all, 4);
+        assert!(cosine(&clean, &unit(&[1.0, 0.0, 0.0])).unwrap() > cosine(&with_odd, &unit(&[1.0, 0.0, 0.0])).unwrap());
+        // Hostile inputs never panic and skip malformed embeddings.
+        let nan = [f32::NAN; 3];
+        let inf = [f32::INFINITY; 3];
+        let zero = [0.0f32; 3];
+        let short = [1.0f32];
+        assert!(prototype(&[], false).is_none());
+        assert!(prototype(&[&nan[..], &inf[..]], false).is_none());
+        assert!(prototype(&[&zero[..]], false).is_none());
+        // Opposite vectors cancel to zero norm -> None, not NaN.
+        assert!(prototype(&[&[1.0, 0.0][..], &[-1.0, 0.0][..]], false).is_none());
+        let (mixed, used_mixed) = prototype(&[&nan[..], &a[..], &short[..], &inf[..], &b[..]], false).unwrap();
+        assert_eq!(used_mixed, 2);
+        assert!(mixed[0] > 0.999);
     }
 }

@@ -71,17 +71,32 @@ pub struct EncodeMeta<'a> {
     pub ppi: Option<u16>,
 }
 
-/// JPEG chroma subsampling.
+/// JPEG chroma subsampling: the two the parallel encoder writes ([`crate::jpeg_par`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChromaSubsampling {
     /// No subsampling (best quality).
     #[default]
     S444,
-    S422,
     S420,
 }
 
 const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const EXIF_HEADER: &[u8] = b"Exif\0\0";
+
+/// The most EXIF a JPEG holds: one APP1 segment ([`crate::jpeg_par::MAX_SEGMENT_PAYLOAD`], after `Exif\0\0`).
+pub const JPEG_MAX_EXIF: usize = crate::jpeg_par::MAX_SEGMENT_PAYLOAD - EXIF_HEADER.len();
+/// The most XMP a JPEG holds: one APP1 segment, after the XMP namespace. A longer packet would need Extended XMP,
+/// which is not written.
+pub const JPEG_MAX_XMP: usize = crate::jpeg_par::MAX_SEGMENT_PAYLOAD - XMP_NS.len();
+
+/// Refuse `len` bytes of `what` past the `max` one JPEG APP1 segment holds, saying by how much: the one message for
+/// both the EXIF and the XMP cap (callers that know which field is long, such as an export, trim before this).
+fn check_app1(what: &str, len: usize, max: usize) -> Result<()> {
+    match len.checked_sub(max).filter(|over| *over > 0) {
+        Some(over) => Err(Error::Encode(format!("{what} is {len} bytes, {over} more than the {max} that fit in one JPEG segment"))),
+        None => Ok(()),
+    }
+}
 
 /// The APP segments [`encode_jpeg`] writes for `meta` (marker byte, payload): JFIF density, EXIF,
 /// XMP and the ICC profile in chunks, in that order.
@@ -93,10 +108,8 @@ pub(crate) fn jpeg_app_segments(meta: &EncodeMeta) -> Result<Vec<(u8, Vec<u8>)>>
     });
     segs.push((0xE0, [&b"JFIF\0\x01\x02"[..], &ppi, &[0, 0]].concat()));
     if let Some(exif) = meta.exif {
-        if exif.len() > 65_527 {
-            return Err(Error::Encode("EXIF larger than one APP1 segment (64 KiB)".into()));
-        }
-        segs.push((0xE1, [&b"Exif\0\0"[..], exif].concat()));
+        check_app1("the EXIF block", exif.len(), JPEG_MAX_EXIF)?;
+        segs.push((0xE1, [EXIF_HEADER, exif].concat()));
     }
     if let Some(xmp) = meta.xmp {
         segs.push((0xE1, xmp_segment(xmp)?));
@@ -114,13 +127,10 @@ pub(crate) fn jpeg_app_segments(meta: &EncodeMeta) -> Result<Vec<(u8, Vec<u8>)>>
     Ok(segs)
 }
 
-/// An APP1 XMP payload (namespace + packet), refusing packets larger than one segment.
+/// An APP1 XMP payload (namespace + packet), refusing packets larger than one segment (Extended XMP is not written).
 pub(crate) fn xmp_segment(xmp: &str) -> Result<Vec<u8>> {
-    let seg = [XMP_NS, xmp.as_bytes()].concat();
-    if seg.len() > 65_533 {
-        return Err(Error::Encode("XMP larger than one APP1 segment (extended XMP not supported)".into()));
-    }
-    Ok(seg)
+    check_app1("the XMP packet", xmp.len(), JPEG_MAX_XMP)?;
+    Ok([XMP_NS, xmp.as_bytes()].concat())
 }
 
 /// Encode baseline JPEG (8-bit; alpha is dropped). `quality` 1..=100.
@@ -133,60 +143,26 @@ pub fn encode_jpeg(img: &EncodeImage, quality: u8, subsampling: ChromaSubsamplin
         return Err(Error::Encode("JPEG dimensions are limited to 65535".into()));
     }
     let n = img.width as usize * img.height as usize;
-    let (data, ct): (std::borrow::Cow<[u8]>, jpeg_encoder::ColorType) = match img.channels {
-        1 => (data[..n].into(), jpeg_encoder::ColorType::Luma),
-        2 => (data.as_chunks::<2>().0.iter().take(n).map(|c| c[0]).collect::<Vec<_>>().into(), jpeg_encoder::ColorType::Luma),
-        3 => (data[..n * 3].into(), jpeg_encoder::ColorType::Rgb),
-        _ => (data[..n * 4].into(), jpeg_encoder::ColorType::Rgba),
+    // (a gray + alpha image is encoded as gray: alpha is dropped)
+    let (data, ch): (std::borrow::Cow<[u8]>, usize) = match img.channels {
+        1 => (data[..n].into(), 1),
+        2 => (data.as_chunks::<2>().0.iter().take(n).map(|c| c[0]).collect::<Vec<_>>().into(), 1),
+        3 => (data[..n * 3].into(), 3),
+        _ => (data[..n * 4].into(), 4),
     };
-    if subsampling != ChromaSubsampling::S422 {
-        // Parallel encoder (restart-interval bands on all cores).
-        let segs = jpeg_app_segments(meta)?;
-        let ch = if img.channels == 2 { 1 } else { img.channels as usize };
-        // `data` is already gray for 2-channel input (see above)
-        return Ok(crate::jpeg_par::encode(&data, img.width as usize, img.height as usize, ch, quality, subsampling, &segs));
-    }
-    let mut out = Vec::new();
-    let mut enc = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
-    enc.set_sampling_factor(match subsampling {
-        ChromaSubsampling::S444 => jpeg_encoder::SamplingFactor::R_4_4_4,
-        ChromaSubsampling::S422 => jpeg_encoder::SamplingFactor::R_4_2_2,
-        ChromaSubsampling::S420 => jpeg_encoder::SamplingFactor::R_4_2_0,
-    });
-    // Standard tables: jpeg-encoder's optimized-table mode writes non-interleaved scans, which some
-    // decoders (incl. zune-jpeg 0.5) mishandle. Interleaved baseline is universally supported.
-    let e = |e: jpeg_encoder::EncodingError| Error::Encode(e.to_string());
-    if let Some(ppi) = meta.ppi.filter(|p| *p > 0) {
-        enc.set_density(jpeg_encoder::PixelDensity::dpi(ppi));
-    }
-    if let Some(exif) = meta.exif {
-        if exif.len() > 65_527 {
-            return Err(Error::Encode("EXIF larger than one APP1 segment (64 KiB)".into()));
-        }
-        enc.add_exif_metadata(exif).map_err(e)?;
-    }
-    if let Some(xmp) = meta.xmp {
-        let mut seg = XMP_NS.to_vec();
-        seg.extend_from_slice(xmp.as_bytes());
-        if seg.len() > 65_533 {
-            return Err(Error::Encode("XMP larger than one APP1 segment (extended XMP not supported)".into()));
-        }
-        enc.add_app_segment(1, seg).map_err(e)?;
-    }
-    if let Some(icc) = meta.icc {
-        enc.add_icc_profile(icc).map_err(e)?;
-    }
-    enc.encode(&data, img.width as u16, img.height as u16, ct).map_err(e)?;
-    Ok(out)
+    // The one JPEG writer: restart-interval bands on all cores, APP segments from `jpeg_app_segments`.
+    let segs = jpeg_app_segments(meta)?;
+    crate::jpeg_par::encode(&data, img.width as usize, img.height as usize, ch, quality, subsampling, &segs)
 }
 
 /// Encode PNG (8- or 16-bit; float input is rejected — quantize first).
 pub fn encode_png(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     let n = img.width as usize * img.height as usize * img.channels as usize;
-    let (bytes, depth): (Vec<u8>, png::BitDepth) = match img.samples {
-        Samples::U8(s) => (s[..n].to_vec(), png::BitDepth::Eight),
-        Samples::U16(s) => (s[..n].iter().flat_map(|v| v.to_be_bytes()).collect(), png::BitDepth::Sixteen),
+    // (8-bit samples are written as they are: no copy of the image)
+    let (bytes, depth): (std::borrow::Cow<[u8]>, png::BitDepth) = match img.samples {
+        Samples::U8(s) => (std::borrow::Cow::Borrowed(&s[..n]), png::BitDepth::Eight),
+        Samples::U16(s) => (s[..n].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>().into(), png::BitDepth::Sixteen),
         Samples::F32(_) => return Err(Error::Encode("PNG needs 8- or 16-bit samples".into())),
     };
     let mut info = png::Info::with_size(img.width, img.height);
@@ -229,7 +205,8 @@ pub enum TiffCompression {
 }
 
 /// Encode TIFF: 8/16-bit integer or 32-bit float, gray/RGB with optional (unassociated) alpha.
-/// ICC and XMP are embedded; EXIF is not (write it through the TIFF writer in `lcc-tiff`).
+/// ICC, XMP and EXIF are embedded: the Exif block's IFD0 tags go in the image's IFD0, which points at an Exif IFD
+/// and a GPS IFD of the file's own (`tiff_exif`).
 pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     write_tiff(img, compression, meta, 2)
@@ -311,6 +288,9 @@ fn write_tiff_with(img: &EncodeImage, compression: TiffCompression, meta: &Encod
     let predictor =
         if !float && matches!(compression, TiffCompression::Lzw | TiffCompression::Deflate) { Predictor::Horizontal } else { Predictor::None };
     let mut enc = TiffEncoder::new(&mut cur).map_err(e)?.with_compression(comp).with_predictor(predictor);
+    // the Exif and GPS IFDs are written ahead of the image's IFD, which points at them
+    let exif = meta.exif.map(crate::tiff_exif::TiffExif::parse).transpose()?;
+    let exif_at = exif.as_ref().map(|x| x.write_directories(&mut enc)).transpose()?;
     let (w, h) = (img.width, img.height);
     let n = w as usize * h as usize;
     // Gray + alpha is stored as RGBA (the encoder has no GrayA colour type).
@@ -327,6 +307,9 @@ fn write_tiff_with(img: &EncodeImage, compression: TiffCompression, meta: &Encod
             }
             if let Some(xmp) = meta.xmp {
                 im.encoder().write_tag(tiff::tags::Tag::from_u16_exhaustive(700), xmp.as_bytes()).map_err(e)?;
+            }
+            if let (Some(exif), Some(at)) = (&exif, &exif_at) {
+                exif.write_ifd0(im.encoder(), at)?;
             }
             if $alpha {
                 im.encoder().write_tag(tiff::tags::Tag::ExtraSamples, &[extra_samples][..]).map_err(e)?;
@@ -391,6 +374,153 @@ pub fn encode_webp_lossless(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<
         enc.set_xmp_metadata(xmp.as_bytes().to_vec());
     }
     enc.encode(&s[..n], img.width, img.height, ct).map_err(|e| Error::Encode(e.to_string()))?;
+    Ok(out)
+}
+
+/// Whether this build writes lossy WebP ([`encode_webp_lossy`]): desktop builds with the `webp-lossy` feature.
+pub const WEBP_LOSSY: bool = cfg!(all(feature = "webp-lossy", not(any(target_arch = "wasm32", target_os = "android"))));
+
+/// Longest side a lossy WebP file can have (VP8 stores a side in 14 bits, less one pixel than lossless).
+pub const WEBP_MAX_SIDE: u32 = 16383;
+
+/// Longest side a lossless WebP file can have (VP8L stores a side less one in 14 bits).
+pub const WEBP_LOSSLESS_MAX_SIDE: u32 = 16384;
+
+/// Longest side of the WebP file [`encode_webp_lossy`] (`lossy`) or [`encode_webp_lossless`] writes: what an export
+/// checks before it renders, not after.
+pub const fn webp_max_side(lossy: bool) -> u32 {
+    if lossy { WEBP_MAX_SIDE } else { WEBP_LOSSLESS_MAX_SIDE }
+}
+
+/// Encode lossy WebP (VP8, and VP8L-compressed alpha when the image has some) at `quality` 1..=100 through libwebp,
+/// with `meta`'s ICC profile, EXIF and XMP in an extended (`VP8X`) file. Grey images are written as RGB. An error
+/// for samples other than 8-bit, sides past [`WEBP_MAX_SIDE`], or a build without [`WEBP_LOSSY`].
+pub fn encode_webp_lossy(img: &EncodeImage, quality: u8, meta: &EncodeMeta) -> Result<Vec<u8>> {
+    img.validate()?;
+    let Samples::U8(s) = img.samples else {
+        return Err(Error::Encode("WebP needs 8-bit samples".into()));
+    };
+    if img.width == 0 || img.height == 0 || img.width > WEBP_MAX_SIDE || img.height > WEBP_MAX_SIDE {
+        return Err(Error::Encode(format!("WebP images are at most {WEBP_MAX_SIDE} pixels a side ({} × {})", img.width, img.height)));
+    }
+    let n = img.width as usize * img.height as usize;
+    let ch = img.channels as usize;
+    let alpha = ch == 2 || ch == 4;
+    // RGB and RGBA samples are what libwebp reads, so they are handed over as they are (no copy of the image); grey is
+    // widened to RGB(A)
+    let px: std::borrow::Cow<[u8]> = match (ch, s.get(..n * ch)) {
+        (3 | 4, Some(whole)) => std::borrow::Cow::Borrowed(whole),
+        _ => s
+            .chunks_exact(ch.max(1))
+            .take(n)
+            .flat_map(|c| match *c {
+                [g] => [g, g, g, 255],
+                [g, a] => [g, g, g, a],
+                [r, g, b] => [r, g, b, 255],
+                [r, g, b, a, ..] => [r, g, b, a],
+                _ => [0, 0, 0, 255],
+            })
+            .enumerate()
+            .filter(|(i, _)| alpha || i % 4 != 3)
+            .map(|(_, v)| v)
+            .collect::<Vec<u8>>()
+            .into(),
+    };
+    if px.len() != n * if alpha { 4 } else { 3 } {
+        return Err(Error::Encode("WebP: fewer samples than the image needs".into()));
+    }
+    let bitstream = webp_lossy_bitstream(&px, alpha, img.width, img.height, quality.clamp(1, 100))?;
+    webp_with_metadata(&bitstream, img.width, img.height, meta)
+}
+
+#[cfg(all(feature = "webp-lossy", not(any(target_arch = "wasm32", target_os = "android"))))]
+fn webp_lossy_bitstream(px: &[u8], alpha: bool, w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+    let layout = if alpha { webp::PixelLayout::Rgba } else { webp::PixelLayout::Rgb };
+    // (the sizes were checked against `px` above: the wrapper's own check can't fail)
+    let enc = webp::Encoder::new(px, layout, w, h);
+    let out = enc.encode_simple(false, f32::from(quality)).map_err(|e| Error::Encode(format!("WebP: {e:?}")))?;
+    Ok(out.to_vec())
+}
+
+#[cfg(not(all(feature = "webp-lossy", not(any(target_arch = "wasm32", target_os = "android")))))]
+fn webp_lossy_bitstream(_px: &[u8], _alpha: bool, _w: u32, _h: u32, _quality: u8) -> Result<Vec<u8>> {
+    Err(Error::Encode("lossy WebP is not available in this build (lossless WebP is)".into()))
+}
+
+/// A RIFF chunk: tag, little-endian size, payload, padded to an even length.
+fn riff_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) -> Result<()> {
+    let len = u32::try_from(payload.len()).map_err(|_| Error::Encode("WebP: a chunk over 4 GB".into()))?;
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        out.push(0);
+    }
+    Ok(())
+}
+
+/// The chunks of a WebP file after `RIFF size WEBP`, as (tag, payload); `None` when it isn't one.
+fn webp_chunks(file: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    if file.get(0..4)? != b"RIFF" || file.get(8..12)? != b"WEBP" {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = 12usize;
+    while at < file.len() {
+        let tag: [u8; 4] = file.get(at..at + 4)?.try_into().ok()?;
+        let len = u32::from_le_bytes(file.get(at + 4..at + 8)?.try_into().ok()?) as usize;
+        let body = file.get(at + 8..at.checked_add(8)?.checked_add(len)?)?;
+        out.push((tag, body));
+        at = at.checked_add(8)?.checked_add(len)?.checked_add(len % 2)?;
+    }
+    Some(out)
+}
+
+/// `bitstream` (a simple or extended WebP file from the encoder) rewritten as an extended file carrying `meta`'s
+/// ICC profile, EXIF and XMP, in the order the WebP container specification gives (VP8X, ICCP, ALPH, VP8, EXIF, XMP).
+/// Unchanged when `meta` has none of them.
+fn webp_with_metadata(bitstream: &[u8], w: u32, h: u32, meta: &EncodeMeta) -> Result<Vec<u8>> {
+    let xmp = meta.xmp.map(str::as_bytes);
+    if meta.icc.is_none() && meta.exif.is_none() && xmp.is_none() {
+        return Ok(bitstream.to_vec());
+    }
+    let chunks = webp_chunks(bitstream).ok_or_else(|| Error::Encode("WebP: the encoder made no WebP file".into()))?;
+    let image: Vec<_> = chunks.iter().filter(|(t, _)| t == b"ALPH" || t == b"VP8 " || t == b"VP8L").collect();
+    let has_alpha = image.iter().any(|(t, _)| t == b"ALPH");
+    let mut flags = 0u8;
+    if meta.icc.is_some() {
+        flags |= 0x20;
+    }
+    if has_alpha {
+        flags |= 0x10;
+    }
+    if meta.exif.is_some() {
+        flags |= 0x08;
+    }
+    if xmp.is_some() {
+        flags |= 0x04;
+    }
+    let mut vp8x = vec![flags, 0, 0, 0];
+    vp8x.extend_from_slice(&(w.saturating_sub(1)).to_le_bytes()[..3]);
+    vp8x.extend_from_slice(&(h.saturating_sub(1)).to_le_bytes()[..3]);
+    let mut body = b"WEBP".to_vec();
+    riff_chunk(&mut body, b"VP8X", &vp8x)?;
+    if let Some(icc) = meta.icc {
+        riff_chunk(&mut body, b"ICCP", icc)?;
+    }
+    for (tag, payload) in image {
+        riff_chunk(&mut body, tag, payload)?;
+    }
+    if let Some(exif) = meta.exif {
+        riff_chunk(&mut body, b"EXIF", exif)?;
+    }
+    if let Some(xmp) = xmp {
+        riff_chunk(&mut body, b"XMP ", xmp)?;
+    }
+    let len = u32::try_from(body.len()).map_err(|_| Error::Encode("WebP: file over 4 GB".into()))?;
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&body);
     Ok(out)
 }
 

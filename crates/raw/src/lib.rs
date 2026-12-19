@@ -17,7 +17,9 @@
 //! `jxl` feature, on by default), tiled/stripped, CFA and LinearRaw),
 //! Canon CR2 / CR3 (lossless CRX Bayer and version 0x100/0x200 C-RAW), Nikon NEF/NRW (uncompressed, Huffman lossless / lossy compressed), Sony ARW (uncompressed, ARW2, lossless), Fujifilm RAF (uncompressed Bayer
 //! and X-Trans, lossless and lossy compressed), Panasonic RW2 / Leica RWL / Panasonic RAW (every raw format: compressed 4 and 6, the prefix-coded strips of 8,
-//! packed 2/5/7, the 16-bit words of the oldest bodies), Pentax PEF (uncompressed, Huffman), Olympus ORF (uncompressed: 16-bit words, 12-bit XZ-2 words, 12-bit 16-byte blocks of the E-300/E-330/E-500).
+//! packed 2/5/7, the 16-bit words of the oldest bodies), Pentax PEF (uncompressed, Huffman), Olympus ORF (uncompressed: 16-bit words, 12-bit XZ-2 words, 12-bit 16-byte blocks of the E-300/E-330/E-500),
+//! Minolta MRW, Canon CRW, Epson ERF, Mamiya MEF, Kodak DCS, and FITS (astrophotography: integer and floating-point
+//! monochrome, colour-filter-array and red / green / blue images, [`vendor::fits`]).
 //! [`embedded_preview`] covers these containers' JPEG previews. Variants we can't decode yet (compressed ORF, CR3 unverified marker families / C-RAW configurations) return [`RawError::Unsupported`]; each vendor module documents its sources
 //! (public specifications, tag-name documentation, black-box analysis of CC0 samples) and gaps. Non-DNG files carry no
 //! colour matrix: [`spectral`] has matrices fitted to measured spectral sensitivities for 52 models, and
@@ -26,6 +28,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod binned;
+pub use binned::MAX_BIN_FACTOR;
+mod cfa_offsets;
 pub mod color;
 pub mod darkframe;
 pub mod dcp;
@@ -38,6 +42,7 @@ pub mod dngupdate;
 pub mod dngwrite;
 pub mod flatfield;
 pub mod gaintable;
+mod grid_stats;
 pub mod highlight;
 mod hotpixel;
 #[cfg(feature = "jxl")]
@@ -47,12 +52,16 @@ pub mod kelvin_presets;
 pub mod lens_metadata;
 pub mod ljpeg;
 pub(crate) mod llvc;
+pub mod merge_provenance;
 pub mod opcodes;
+pub mod pixel_shift;
 mod preview;
 pub mod profile;
+mod robust;
 mod saturation;
 pub mod semantic;
 pub mod sensor_window;
+pub mod software;
 pub mod sparse;
 pub mod spectral;
 mod tiffraw;
@@ -70,31 +79,71 @@ mod vendor;
 mod wb_estimate;
 
 pub use demosaic::{Method, demosaic};
-pub use dngwrite::{DngCompression, DngWriteOptions, write_dng, write_rendered_dng};
+pub use dngwrite::{DngCompression, DngPreview, DngWriteOptions, write_dng, write_rendered_dng};
 pub use lcc_color::Mat3;
 pub use lcc_geom::Orientation;
 pub use lcc_meta::Metadata;
 pub use lcc_raster::Rgb32f;
 pub use lens_metadata::LensMetadata;
-pub use opcodes::{Opcode, OpcodeLists};
+pub use opcodes::{Opcode, OpcodeHeader, OpcodeLists};
 pub use preview::{
     PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering,
     embedded_preview_dynamic_range_optimized, embedded_preview_from_range,
 };
 pub use semantic::{SemanticMask, semantic_masks};
-pub use sensor_window::{SensorWindow, sensor_window};
+pub use sensor_window::{SensorWindow, WindowRead, read_sensor_window, sensor_window};
+
+/// The sensor's clip level on normalised samples (black subtracted, white = 1): a sample at or above it counts as
+/// clipped. The one number the preview's look fit (`sensor_clip`), the loupe and export's binned development, the
+/// denoiser's clip handling and the merge frames' binned development all use, so a clipped highlight is the same
+/// clipped highlight in each. (The preview scales it by a CR3's white extension, as a function of this level.)
+/// [`RawImage::develop_binned`] and [`RawImage::develop_binned_masked`] take it as their `clip` argument.
+pub const SENSOR_CLIP_LEVEL: f32 = 0.99;
 
 use lcc_color::Xy;
 use lcc_tiff::{Tiff, TiffError};
 use serde::{Deserialize, Serialize};
 
-/// Upper bound on decoded samples (guards allocations driven by header values).
-pub const MAX_SAMPLES: usize = 1 << 30;
+/// The cap [`MAX_SAMPLES`] has on a target whose pointers are `pointer_bits` wide (a function of the width so that both
+/// arms are testable on any host). On a 32-bit target (the web build) 2^30 samples of `u16` already pass `isize::MAX`
+/// bytes (2^31 - 1), where Rust panics with "capacity overflow" instead of returning an allocation error, and a float
+/// copy fails above 2^29: 2^27 (134 M, over a 100 MP sensor) keeps every buffer holding that many samples a legal
+/// allocation (512 MiB as `f32`), and so the largest buffer a decode builds from a one-sample-per-pixel mosaic's pixel
+/// count: three `f32` a pixel (12 bytes: 1.5 GiB). A buffer of four `f32` a pixel at the cap would be 2 GiB, which no
+/// decode builds from a count that has not first multiplied the samples in.
+pub const fn max_samples_for(pointer_bits: u32) -> usize {
+    if pointer_bits >= 64 { 1 << 30 } else { 1 << 27 }
+}
+
+/// Upper bound on the samples of a decoded picture (guards allocations driven by header values), counted in samples:
+/// a decoder of a one-sample-per-pixel mosaic compares its width × height (which is its sample count), and every
+/// decoder whose pixels carry more samples compares the whole product, width × height × samples per pixel
+/// ([`checked_samples`] with the planes among its dimensions, the generic TIFF path's `check_image` and
+/// `decode_chunk`, FITS planes, NEFX and Coolpix RGB at three). So a 4-sample image is refused at a quarter of the
+/// pixels a mosaic may have, and a sample buffer is never more than this many elements. The cap is what bounds the
+/// decoders, not a recoverable failure: they build their `u16` sample buffers with plain `vec![0u16; n]` (an over-allocation
+/// aborts), and only the develop path (`RawImage::normalized`, the demosaiced picture) allocates fallibly, through
+/// `lcc_raster::try_vec` / `Rgb32f::try_new`. So do not raise the cap on the assumption that an allocation failure is
+/// survivable. See [`max_samples_for`].
+pub const MAX_SAMPLES: usize = max_samples_for(usize::BITS);
 
 /// `dims` multiplied together (width × height × samples …), or a `Limit` error when the product overflows `usize`
 /// (a 32-bit `usize` on wasm32 wraps on ordinary 16-bit header dimensions) or passes [`MAX_SAMPLES`].
 pub(crate) fn checked_samples(dims: &[usize]) -> Result<usize> {
     dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).filter(|&n| n <= MAX_SAMPLES).ok_or(RawError::Limit("image too large"))
+}
+
+/// [`checked_samples`] for an image that has to have samples: a product of zero is [`no_samples`], not a picture.
+pub(crate) fn checked_nonzero_samples(dims: &[usize]) -> Result<usize> {
+    match checked_samples(dims)? {
+        0 => Err(no_samples()),
+        n => Ok(n),
+    }
+}
+
+/// The error for an image with no samples (a zero width, height or samples per pixel), worded once.
+pub(crate) fn no_samples() -> RawError {
+    RawError::Corrupt("image with no samples (a zero width, height or samples per pixel)".into())
 }
 
 /// Checked product of input-derived dimensions, in u64 so it cannot wrap
@@ -104,6 +153,35 @@ pub(crate) fn checked_samples(dims: &[usize]) -> Result<usize> {
 /// Returns `None` on overflow, zero, or when the product exceeds [`MAX_SAMPLES`].
 pub(crate) fn checked_pixel_count(width: u64, height: u64) -> Option<u64> {
     width.checked_mul(height).filter(|&n| n > 0 && n <= MAX_SAMPLES as u64)
+}
+
+/// Whether `samples` cannot come out of `bytes` of coded data: more than `bytes * per_byte + free` of them. The one
+/// form of every "a header may not claim more samples than its data could hold" bound (ARW6, CRX, SRW, and the
+/// generic TIFF path): each codec names its own `per_byte`, a limit far above what its coder reaches on a real
+/// picture, and its own `free` allowance for tiny or flat files, and documents why. Saturating, so a hostile count
+/// cannot wrap the comparison.
+pub(crate) fn implausible_for_bytes(samples: u64, bytes: u64, per_byte: u64, free: u64) -> bool {
+    samples > bytes.saturating_mul(per_byte).saturating_add(free)
+}
+
+/// [`implausible_for_bytes`] as a `Result`: `Err(err())` (a `Corrupt` the codec words itself) when `samples` cannot
+/// come out of `bytes`.
+pub(crate) fn check_samples_fit_bytes(samples: u64, bytes: u64, per_byte: u64, free: u64, err: impl FnOnce() -> RawError) -> Result<()> {
+    if implausible_for_bytes(samples, bytes, per_byte, free) { Err(err()) } else { Ok(()) }
+}
+
+/// [`implausible_for_bytes`] for a coder whose rate is a fraction of a sample a byte: `samples` that cannot come out of
+/// `bytes` of data when every sample codes at least `bits_per_sample` bits, i.e. more than `8 * bytes / bits_per_sample`
+/// of them (exact: `samples * bits_per_sample > 8 * bytes`, no rounding of the rate, no free allowance). The per-byte
+/// form needs a whole number of samples a byte; this one states 8 / 6 (ORF) as it is. Saturating on both sides, so a
+/// hostile count cannot wrap the comparison.
+pub(crate) fn implausible_for_bits(samples: u64, bytes: u64, bits_per_sample: u64) -> bool {
+    samples.saturating_mul(bits_per_sample) > bytes.saturating_mul(8)
+}
+
+/// [`implausible_for_bits`] as a `Result`, as [`check_samples_fit_bytes`] is of [`implausible_for_bytes`].
+pub(crate) fn check_samples_fit_bits(samples: u64, bytes: u64, bits_per_sample: u64, err: impl FnOnce() -> RawError) -> Result<()> {
+    if implausible_for_bits(samples, bytes, bits_per_sample) { Err(err()) } else { Ok(()) }
 }
 
 /// Errors from raw decoding.
@@ -117,6 +195,10 @@ pub enum RawError {
     Corrupt(String),
     #[error("limit exceeded: {0}")]
     Limit(&'static str),
+    /// A DNG cannot be written from a file whose opcode lists were not read whole ([`OpcodeLists::unread`]): the opcodes that
+    /// were not read cannot be carried over, so the copy would silently lose them. Carries how many.
+    #[error("{}", opcodes::unread_message(*.unread))]
+    OpcodesUnread { unread: usize },
     #[error(transparent)]
     Tiff(#[from] TiffError),
 }
@@ -153,6 +235,9 @@ pub enum RawFormat {
     Erf,
     /// Mamiya MEF: an uncompressed 12-bit packed CFA sub-IFD (`vendor::mef`).
     Mef,
+    /// FITS, the format of astrophotography cameras and software: 2880-byte blocks of ASCII cards, then big-endian
+    /// samples (`vendor::fits`).
+    Fits,
     /// Another TIFF-based raw (3FR, IIQ, ERF, KDC, DCR, MOS, …).
     OtherTiff,
 }
@@ -178,11 +263,11 @@ impl RawFormat {
                 | RawFormat::Erf
                 | RawFormat::Mef
                 | RawFormat::Crw
+                | RawFormat::Fits
         )
     }
 }
 
-/// Recognise a raw file from its first bytes / TIFF structure.
 pub fn probe(bytes: &[u8]) -> Option<RawFormat> {
     if bytes.len() >= 12 && &bytes[4..12] == b"ftypcrx " {
         return Some(RawFormat::Cr3);
@@ -201,6 +286,10 @@ pub fn probe(bytes: &[u8]) -> Option<RawFormat> {
     }
     if bytes.starts_with(b"FOVb") {
         return Some(RawFormat::X3f);
+    }
+    // a FITS file's first card (even `SIMPLE = F`: the decoder says why it can't be read)
+    if lcc_meta::fits::is_fits(bytes) {
+        return Some(RawFormat::Fits);
     }
     if bytes.len() >= 14 && bytes.starts_with(b"II") && &bytes[6..14] == b"HEAPCCDR" {
         return Some(RawFormat::Crw);
@@ -378,7 +467,7 @@ fn other_tiff_reason(bytes: &[u8]) -> String {
         && let Some(info) = dng::raw_ifd(t).and_then(|i| i.image().ok())
         && info.compression == lcc_tiff::tags::compression::JPEG
         && let Some(src) = info.chunks(bytes.len() as u64).first().and_then(|c| lcc_tiff::image::chunk_bytes(bytes, c))
-        && let Err(e) = if dctjpeg::is_dct(src) { dctjpeg::frame_info(src) } else { ljpeg::frame_info(src) }
+        && let Err(e) = tiffraw::check_jpeg_frame(src)
     {
         return format!("raw image coded as lossless JPEG that is not decoded yet ({e})");
     }
@@ -391,12 +480,11 @@ fn other_tiff_reason(bytes: &[u8]) -> String {
     }
 }
 
-/// Decode a raw file.
 pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }
 
-/// [`decode`] as processes V1 to V9 read a file: a Sony "12-bit uncompressed" ARW takes its black and white levels
+/// [`decode`] as processes V1 to V14 read a file: a Sony "12-bit uncompressed" ARW takes its black and white levels
 /// from its brightest sample (upstream #3429 reads them from the word layout, process V15), so a photo edited under
 /// those processes keeps its pixels. Every other file decodes as [`decode`] does.
 pub fn decode_v8_levels(bytes: &[u8]) -> Result<RawImage> {
@@ -406,15 +494,34 @@ pub fn decode_v8_levels(bytes: &[u8]) -> Result<RawImage> {
     }
 }
 
+/// [`decode`] with the samples exactly as stored: a DNG (or CFA TIFF) is not given the saturation lift that [`decode`] applies
+/// ([`RawImage::lift_clipped_samples`], which raises a colour piled up below the stated white to the white). For checking
+/// what a writer stored against the samples it was given (Convert to DNG compares them): `decode` of a file written from a raw
+/// with an early-clipping channel is not that raw, by design.
+pub fn decode_unlifted(bytes: &[u8]) -> Result<RawImage> {
+    decode_with_lift(bytes, Mode::Full, false)
+}
+
 /// [`decode`] at a smaller size, for a picture whose default crop needs a long edge of only `min_long` px: a DNG
 /// that keeps reduced-resolution copies of its LinearRaw image (Lightroom's HDR and panorama merges keep 256 to 2048
 /// px ones) decodes the smallest that covers it. The image has the full one's levels, colour and metadata; its
 /// active area and crop are scaled to its size. `Ok(None)` when the file keeps no such copy: decode it whole.
+///
+/// A Canon C-RAW CR3 (wavelet coded) decodes only the coarsest wavelet levels that cover `min_long`: a 1/4-size
+/// mosaic from 1/16 of its samples for a thumbnail, a 1/2-size one for a picture up to about 2000 px
+/// (`vendor::cr3::decode_reduced`). Its colour and levels are the full decode's; lossless CR3s decode whole.
 pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
-    if probe(bytes) != Some(RawFormat::Dng) {
-        return Ok(None);
+    match probe(bytes) {
+        Some(RawFormat::Dng) => Ok(dng::decode_reduced(bytes, min_long)?.map(lift_clipped)),
+        Some(RawFormat::Cr3) => vendor::cr3::decode_reduced(bytes, min_long),
+        _ => Ok(None),
     }
-    Ok(dng::decode_reduced(bytes, min_long)?.map(lift_clipped))
+}
+
+/// Whether [`decode_reduced`] decodes this file at a reduced size for `min_long` px, from its headers alone: a
+/// C-RAW CR3 with a wavelet level to skip. DNGs with reduced copies, lossless CR3s and other formats answer `false`.
+pub fn reduces_for(bytes: &[u8], min_long: usize) -> bool {
+    probe(bytes) == Some(RawFormat::Cr3) && vendor::cr3::reduces_for(bytes, min_long)
 }
 
 /// Everything [`decode`] learns about a raw file except its samples: geometry, orientation, CFA,
@@ -425,11 +532,17 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 ///
 /// A few vendor formats derive part of this from the samples themselves (Nikon NEF: optically
 /// masked trailing columns; Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files
-/// without an Exif `CFAPattern`; Pentax PEF without crop tags: dark borders). Those read the
-/// samples they need and drop them: ORF and PEF unpack their uncompressed data; NEF reads only the
-/// first 128 rows (`vendor::nef::MASK_ROWS`), which both the probe and the full decode judge the masked
+/// without an Exif `CFAPattern`; Pentax PEF without crop tags: dark borders; compressed Samsung SRW: the CFA
+/// phase and bit depth). Those read the samples they need and drop them: ORF and PEF unpack their uncompressed
+/// data, compressed SRW decodes its strip; NEF reads only the first 128 rows (`vendor::nef::MASK_ROWS`), which both the probe and the full decode judge the masked
 /// columns from, so a compressed NEF probes in a few milliseconds instead of decoding its whole
 /// Huffman stream (issue #708).
+///
+/// One exception to "equal to [`RawImage::info`]": a Nikon High Efficiency NEF (HE / HE★). Its wavelet codestream only
+/// decodes whole, so the probe reads the headers and no samples, and reports the stored width; the full decode
+/// trims any optically masked trailing columns. For an HE file that has such columns the probe's `active_area`,
+/// `crop`, lens-correction opcodes and `developed_size()` are the stored frame's and the decode's are narrower; a file
+/// without masked columns (the usual case) agrees (`vendor::nef::stored_active_width`).
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Header).map(RawImage::into_info)
 }
@@ -445,6 +558,12 @@ pub(crate) enum Mode {
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
+    decode_with_lift(bytes, mode, true)
+}
+
+/// [`decode_with`]; `lift` says whether the DNG and CFA TIFF readers apply [`lift_clipped`] (the vendor decoders never do).
+fn decode_with_lift(bytes: &[u8], mode: Mode, lift: bool) -> Result<RawImage> {
+    let lift_clipped = |r: RawImage| if lift { lift_clipped(r) } else { r };
     match probe(bytes).ok_or(RawError::NotRaw)? {
         RawFormat::Dng => dng::decode(bytes, mode).map(lift_clipped),
         RawFormat::Cr2 => vendor::cr2::decode(bytes, mode),
@@ -461,6 +580,7 @@ fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         RawFormat::Mrw => vendor::mrw::decode(bytes, mode),
         RawFormat::Erf => vendor::erf::decode(bytes, mode),
         RawFormat::Mef => vendor::mef::decode(bytes, mode),
+        RawFormat::Fits => vendor::fits::decode(bytes, mode),
         RawFormat::Crw => vendor::crw::decode(bytes, mode),
         RawFormat::OtherTiff => Err(RawError::Unsupported(other_tiff_reason(bytes))),
         other => Err(RawError::Unsupported(format!("{other:?} files are not decoded yet"))),
@@ -504,18 +624,54 @@ fn square_pixels() -> f32 {
     1.0
 }
 
+/// Smallest pixel height-over-width ratio that counts as a tall pixel ([`tall_pixel_ratio`]), inclusive.
+pub(crate) const TALL_PIXEL_MIN: f64 = 1.5;
+/// Largest ratio that counts as a tall pixel, inclusive.
+pub(crate) const TALL_PIXEL_MAX: f64 = 4.0;
+
+/// The one definition of a "tall pixel": a pixel height over width from [`TALL_PIXEL_MIN`] to [`TALL_PIXEL_MAX`], both
+/// ends included (a frame squashed 3:1 or 2:1, as the D1X and D1H write). `Some(ratio)` unchanged inside the range, `None`
+/// outside it (square or wide pixels, a ratio too large to be a camera's, NaN): the rest is rounding or a stray tag.
+/// The NEF reader ([`vendor::nef`]) takes its ratio from resolution tags and a measured frame shape, both estimates of
+/// a whole number, so it rounds the result; the DNG reader takes `DefaultScale`, which states the ratio exactly, and
+/// keeps it as is.
+pub(crate) fn tall_pixel_ratio(ratio: f64) -> Option<f64> {
+    (TALL_PIXEL_MIN..=TALL_PIXEL_MAX).contains(&ratio).then_some(ratio)
+}
+
+/// Whether a pixel height over width of `aspect` is square for the purposes of the stretch: within 1 % of 1, the edge itself
+/// not square (as `f32` computes it: `1.0099` is square, `1.0101` and `0.9899` are not). What [`stretched_height`] (and so the
+/// developed size) does with the aspect. The DNG writer does not use it: it writes `DefaultScale` only for what the reader
+/// keeps, a [`tall_pixel_ratio`].
+pub(crate) fn is_square_pixel(aspect: f32) -> bool {
+    (aspect - 1.0).abs() < 0.01
+}
+
 /// Rows of a picture `height` rows tall once its pixels (taller than wide by `aspect`) are made square.
 pub fn stretched_height(height: usize, aspect: f32) -> usize {
-    if (aspect - 1.0).abs() < 0.01 { height } else { ((height as f32 * aspect).round() as usize).max(1) }
+    if is_square_pixel(aspect) { height } else { ((height as f32 * aspect).round() as usize).max(1) }
+}
+
+/// Size of the developed image before orientation, from a default `crop`, the `active_area` and the pixel aspect: the crop
+/// (clipped to the area), else the whole area when the crop is a pixel or less on either side ([`Rect::default_crop`], as
+/// [`RawImage::develop`] keeps it), with the rows stretched for non-square pixels. The one rule [`RawInfo::developed_size`] and the readers that put the developed size in their metadata
+/// ([`RawImage::metadata`]'s `width`/`height`) share.
+pub(crate) fn developed_size_of(crop: Rect, active_area: Rect, pixel_aspect: f32) -> (usize, usize) {
+    let c = crop.default_crop(active_area.width, active_area.height, 1);
+    (c.width, stretched_height(c.height, pixel_aspect))
 }
 
 impl RawInfo {
     /// Size of the developed image before orientation: the default crop, else the active area, with the rows
     /// stretched for non-square pixels.
     pub fn developed_size(&self) -> (usize, usize) {
-        let c = self.crop.clipped(self.active_area.width, self.active_area.height);
-        let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (self.active_area.width, self.active_area.height) };
-        (w, stretched_height(h, self.pixel_aspect))
+        developed_size_of(self.crop, self.active_area, self.pixel_aspect)
+    }
+
+    /// The part of the active area (at the origin: `width × height` of it) that a develop keeps: the default crop, or all
+    /// of it when there is none ([`Rect::default_crop`], the rule of [`RawImage::develop_crop`]).
+    pub fn default_crop(&self) -> Rect {
+        self.crop.default_crop(self.active_area.width, self.active_area.height, 1)
     }
 }
 
@@ -536,6 +692,15 @@ impl RawData {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// The value `OpcodeList1` treats as 1.0 on this data ([`opcodes::apply_list`]'s `scale`): 65535 for integer samples
+    /// ([`opcodes::LIST1_INTEGER_SCALE`], whatever their bit depth: a 12-bit sample is held at its stored count, not
+    /// rescaled to 16 bits) and 1 for float samples, which are already 0 to 1. The one place `normalized` asks.
+    pub fn opcode_scale(&self) -> f32 {
+        match self {
+            RawData::U16(_) => opcodes::LIST1_INTEGER_SCALE,
+            RawData::F32(_) => 1.0,
+        }
     }
     #[inline]
     pub fn get(&self, i: usize) -> f32 {
@@ -595,11 +760,25 @@ impl Cfa {
     pub fn color_at(&self, x: usize, y: usize) -> u8 {
         self.pattern[(y % self.height) * self.width + (x % self.width)]
     }
+    /// The colour at a position that may lie left of or above the pattern's anchor (negative coordinates), or any
+    /// distance outside it: the pattern repeats in every direction, so the answer is the one at the coordinates'
+    /// Euclidean remainders. Equal to [`Cfa::color_at`] wherever that is defined. Callers that look at neighbours of
+    /// a photosite use this instead of padding the coordinates by a few periods before casting to `usize`, a pad that is
+    /// right only while the neighbourhood stays smaller than it. Like `color_at` it needs a valid pattern (non-empty,
+    /// `width × height` entries), which every decoded raw has.
+    #[inline]
+    pub fn color_at_signed(&self, x: isize, y: isize) -> u8 {
+        let (w, h) = (self.width as isize, self.height as isize);
+        self.color_at(x.rem_euclid(w) as usize, y.rem_euclid(h) as usize)
+    }
     /// The same pattern anchored at `(dx, dy)` of the current anchor (e.g. after cropping to an active area).
     pub fn shifted(&self, dx: usize, dy: usize) -> Cfa {
         let pattern = (0..self.height).flat_map(|y| (0..self.width).map(move |x| (x, y))).map(|(x, y)| self.color_at(x + dx, y + dy)).collect();
         Cfa { width: self.width, height: self.height, pattern }
     }
+    /// A Bayer mosaic: a 2×2 cell of one red, one blue and two greens, the greens on a diagonal (a checkerboard,
+    /// which every Bayer demosaic reads). A 2×2 cell with its greens in one row or column (`RGBG`, `RBGG`, ...) is
+    /// not Bayer: it is a stripe pattern, demosaiced like any other non-Bayer one.
     pub fn is_bayer(&self) -> bool {
         if self.width != 2 || self.height != 2 {
             return false;
@@ -611,7 +790,8 @@ impl Cfa {
             }
             c[p as usize] += 1;
         }
-        c == [1, 2, 1]
+        let green = |i: usize| self.pattern.get(i) == Some(&1);
+        c == [1, 2, 1] && ((green(0) && green(3)) || (green(1) && green(2)))
     }
     /// Pattern name like `"RGGB"` for 2×2 patterns.
     pub fn name(&self) -> String {
@@ -621,6 +801,9 @@ impl Cfa {
         self.width > 0 && self.height > 0 && self.width <= 16 && self.height <= 16 && self.pattern.len() == self.width * self.height
     }
 }
+
+/// The fewest pixels a default crop may have in a direction and still be one ([`Rect::default_crop`]).
+pub const MIN_CROP_SIDE: usize = 2;
 
 /// Integer rectangle (pixels).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -640,6 +823,26 @@ impl Rect {
         let x = self.x.min(w);
         let y = self.y.min(h);
         Rect { x, y, width: self.width.min(w - x), height: self.height.min(h - y) }
+    }
+
+    /// The one rule for "the default crop within a `w × h` area (a raw's active area), or the whole area when there is
+    /// none": this rectangle clipped to the area, and the whole area when the clipped one is under [`MIN_CROP_SIDE`] (2)
+    /// pixels wide or high, or under `block` when the develop bins blocks. Everything that needs the picture a raw
+    /// develops reads it through here ([`RawImage::develop_crop`], [`RawInfo::default_crop`], the developed size, the
+    /// binned develop's frame, the engine's lens frame and sensor placement, the merges' crop), so they cannot disagree
+    /// at the margin.
+    ///
+    /// A crop one pixel wide or high is no crop: it is not a picture a lens frame, a block or a warp can be placed in
+    /// (the same floor as [`OpticalFrame::within`](crate::opcodes::OpticalFrame::within) and [`RawImage::can_bin`]), and
+    /// the whole area is the better answer to a stray tag. (Before this one rule `RawImage::develop` kept a 1-pixel
+    /// crop while `developed_size` and the bin factors took the whole area, and the lens and the placement took the
+    /// crop.) `block` is 1 for a full-size develop and the block size `k` for one that bins `k × k` blocks: a crop that does
+    /// not hold one block is not binned, the whole area is. A caller that only has the block size to *predict* what a
+    /// binned develop gives (the bin factors) passes the same `k`.
+    pub fn default_crop(self, w: usize, h: usize, block: usize) -> Rect {
+        let c = self.clipped(w, h);
+        let min = block.max(MIN_CROP_SIDE);
+        if c.width < min || c.height < min { Rect::new(0, 0, w, h) } else { c }
     }
 }
 
@@ -663,6 +866,53 @@ impl Default for BlackLevel {
     }
 }
 
+/// How one sample site is normalised: black-subtract, then scale so the site's own white level is 1.0. The one rule of
+/// [`RawImage::normalized`], the three-sample develop and the binned develop (`binned.rs`), so a block mean and a
+/// full-size pixel of the same samples agree and cannot drift apart. The range is taken against the site's own black
+/// (not the mean of the sites'), so a clipped site reads exactly 1.0 even when black differs per colour site: a
+/// multiplication by `1 / range` alone is not exact (for about one range in seven `range × (1 / range)` rounds to
+/// just under 1), so a sample at the white level is mapped to 1.0 itself. A NaN or infinite result (a float DNG's
+/// sample, or a black level a file got wrong) reads as black, so the demosaic and every stage after it see numbers.
+/// Nothing branches per sample: each `if` below is a select.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SiteNorm {
+    black: f32,
+    /// `white - black` when positive, else NaN (nothing equals it: a site without a range has no sample "at white").
+    range: f32,
+    /// `1 / range`, or 1 without a range.
+    scale: f32,
+}
+
+impl SiteNorm {
+    #[inline(always)]
+    pub(crate) fn new(white: f32, black: f32) -> SiteNorm {
+        let range = white - black;
+        if range > 0.0 { SiteNorm { black, range, scale: 1.0 / range } } else { SiteNorm { black, range: f32::NAN, scale: 1.0 } }
+    }
+
+    /// The normalised value of raw sample `v` (1.0 at the white level, 0.0 for a non-finite result).
+    #[inline(always)]
+    pub(crate) fn apply(self, v: f32) -> f32 {
+        let n = self.scaled(v);
+        if n.is_finite() { n } else { 0.0 }
+    }
+
+    /// [`SiteNorm::apply`] without the guard on the result: 1.0 at the white level, a non-finite value stays one. For the
+    /// defect detectors, which judge an overflowing sample as such (`defects::View::judge` refuses a non-finite excess)
+    /// rather than reading it as black.
+    #[inline(always)]
+    pub(crate) fn scaled(self, v: f32) -> f32 {
+        let d = v - self.black;
+        if d == self.range { 1.0 } else { d * self.scale }
+    }
+
+    /// The raw sample a normalised value `n` stands for at this site: the inverse of [`SiteNorm::scaled`] (up to rounding).
+    #[inline(always)]
+    pub(crate) fn raw_of(self, n: f32) -> f32 {
+        n / self.scale + self.black
+    }
+}
+
 impl BlackLevel {
     pub fn uniform(v: f32) -> BlackLevel {
         BlackLevel { values: vec![v], ..Default::default() }
@@ -674,6 +924,13 @@ impl BlackLevel {
         let idx = ((y % r) * c + (x % c)) * cpp + s;
         let base = self.values.get(idx).or_else(|| self.values.first()).copied().unwrap_or(0.0);
         base + self.delta_h.get(x).copied().unwrap_or(0.0) + self.delta_v.get(y).copied().unwrap_or(0.0)
+    }
+    /// Whether `values` fit the declared repeat pattern of `cpp`-sample pixels: none (reads as 0), one (a level for
+    /// every site, which [`BlackLevel::at`] falls back to), or `repeat_rows × repeat_cols × cpp`. Any other count
+    /// would be read with some sites at the first value and the rest at a neighbour's, silently.
+    pub fn fits(&self, cpp: usize) -> bool {
+        let full = self.repeat_rows.checked_mul(self.repeat_cols).and_then(|n| n.checked_mul(cpp));
+        self.values.len() <= 1 || full == Some(self.values.len())
     }
     /// Mean of the repeat-pattern values (for display / heuristics).
     pub fn mean(&self) -> f32 {
@@ -702,6 +959,17 @@ pub struct ColorData {
     /// the file calls clipped. 0 otherwise. Not a DNG tag.
     #[serde(default)]
     pub white_extension_ev: f64,
+    /// On a camera profile only (a calibration's [`dcp::Dcp`]): EV a raw without colour tags of its own (CR2, NEF,
+    /// ARW…) gets as its `BaselineExposure`, which a converted DNG of the same camera carries in the file
+    /// ([`dcp::Dcp::apply`], issue #1485). 0 on a decoded file. Not a DNG or DCP tag.
+    #[serde(default)]
+    pub raw_baseline_exposure: f64,
+    /// On a camera profile only: the EV a converted DNG (a file with colour tags of its own) gets in place of its own
+    /// `BaselineExposure`. `Some(0.0)` on a calibration fitted on raws alone, whose tone curve already holds the
+    /// camera's baseline, so the DNG's own would count it twice ([`dcp::Dcp::apply`], issue #1485). `None`: the
+    /// file's own stands. Not a DNG tag.
+    #[serde(default)]
+    pub dng_baseline_exposure: Option<f64>,
     /// `BaselineSharpness`: sharpening relative to a reference camera (`None`: the DNG default,
     /// 1). Read and written back by DNG export; rendering doesn't use it yet.
     #[serde(default)]
@@ -721,6 +989,12 @@ pub struct ColorData {
     /// as As Shot. Not a DNG tag; the render never applies it.
     #[serde(default)]
     pub balanced_as_shot: Option<[f32; 3]>,
+    /// DNG tags this app does not use itself but keeps so a DNG export writes them back (`dng::PASSTHROUGH_TAGS`: the
+    /// camera's `NoiseProfile`, `BayerGreenSplit`, `DefaultUserCrop` and the render hints `BestQualityScale`,
+    /// `DefaultBlackRender`, `ColorimetricReference`, `ShadowScale`, `AntiAliasStrength`), as the file states them, in tag
+    /// order. Empty for every other format.
+    #[serde(default)]
+    pub passthrough: Vec<(u16, lcc_tiff::Value)>,
 }
 
 /// A decoded raw image.
@@ -783,7 +1057,25 @@ fn stated_color(mut color: ColorData) -> ColorData {
     color
 }
 
+/// The colour tags of a DNG that holds linear (demosaiced) RGB: three samples per pixel, no mosaic.
+fn linear_dng_color<'a>(format: RawFormat, cfa: Option<&Cfa>, cpp: usize, color: &'a ColorData) -> Option<&'a ColorData> {
+    (format == RawFormat::Dng && cfa.is_none() && cpp == 3).then_some(color)
+}
+
+impl RawInfo {
+    /// [`RawImage::linear_dng_color`] of the file this describes.
+    pub fn linear_dng_color(&self) -> Option<&ColorData> {
+        linear_dng_color(self.format, self.cfa.as_ref(), self.cpp, &self.color)
+    }
+}
+
 impl RawImage {
+    /// The colour tags when this is a DNG of linear (demosaiced) RGB: three samples per pixel without a mosaic. `None`
+    /// for any other file, the app's own pixel-shift merge included (it is read as the camera's raw).
+    pub fn linear_dng_color(&self) -> Option<&ColorData> {
+        linear_dng_color(self.format, self.cfa.as_ref(), self.cpp, &self.color)
+    }
+
     /// The description without the samples (what [`probe_info`] returns for the same file).
     pub fn info(&self) -> RawInfo {
         RawInfo {
@@ -798,7 +1090,7 @@ impl RawImage {
             orientation: self.orientation,
             color: stated_color(self.color.clone()),
             wb_multipliers: self.wb_multipliers,
-            opcodes: self.opcodes.clone(),
+            opcodes: self.opcodes.clone().declared(),
             metadata: self.metadata.clone(),
             lens_metadata: self.lens_metadata.clone(),
             pixel_aspect: self.pixel_aspect,
@@ -819,7 +1111,7 @@ impl RawImage {
             orientation: self.orientation,
             color: stated_color(self.color),
             wb_multipliers: self.wb_multipliers,
-            opcodes: self.opcodes,
+            opcodes: self.opcodes.declared(),
             metadata: self.metadata,
             lens_metadata: self.lens_metadata,
             pixel_aspect: self.pixel_aspect,
@@ -858,6 +1150,16 @@ impl RawImage {
         {
             return Err(RawError::Unsupported(format!("CFA pattern {}", c.name())));
         }
+        // the black level's values must fit its repeat pattern (a decoder that sets `cpp` after the black must set both)
+        if !self.black.fits(self.cpp) {
+            return Err(RawError::Corrupt(format!(
+                "black level of {} values for a {} x {} repeat of {} samples per pixel",
+                self.black.values.len(),
+                self.black.repeat_rows,
+                self.black.repeat_cols,
+                self.cpp
+            )));
+        }
         let a = self.active_area;
         // checked: a crop origin from a maker note can be `u64::MAX`, and `x + width` would wrap
         // back inside the image here and again in `normalized`'s index arithmetic.
@@ -873,18 +1175,21 @@ impl RawImage {
         self.white.get(s).or_else(|| self.white.first()).copied().unwrap_or(65535.0)
     }
 
-    /// Black-subtract, white-scale and crop to the active area, applying `OpcodeList1` (on raw values) first and
-    /// `OpcodeList2` (on normalised values) after. 1.0 = white level.
+    /// Black-subtract, white-scale and crop to the active area, applying `OpcodeList1` (on the samples as held, at
+    /// [`RawData::opcode_scale`]; skipped when the DNG reader already ran it before a linearization table, see
+    /// [`OpcodeLists::pending_list1`]) first and `OpcodeList2` (on normalised values) after. 1.0 = white level.
     pub fn normalized(&self) -> Result<Normalized> {
         self.validate()?;
         let (w, cpp) = (self.width, self.cpp);
         let a = self.active_area;
         // stage 1 (full image) opcodes need a mutable float copy only when present
-        let stage1: Option<Vec<f32>> = if self.opcodes.list1.is_empty() {
+        let list1 = self.opcodes.pending_list1();
+        let stage1: Option<Vec<f32>> = if list1.is_empty() {
             None
         } else {
-            let mut v: Vec<f32> = (0..self.data.len()).map(|i| self.data.get(i)).collect();
-            opcodes::apply_list(&self.opcodes.list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), 65535.0);
+            let mut v = normalized_buffer(self.data.len(), self.width, self.height)?;
+            v.iter_mut().enumerate().for_each(|(i, o)| *o = self.data.get(i));
+            opcodes::apply_list(list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), self.data.opcode_scale());
             Some(v)
         };
         let src = |i: usize| match &stage1 {
@@ -894,7 +1199,10 @@ impl RawImage {
         // white level per sample; the range is taken against each site's own black (not the mean), so a
         // clipped site reads exactly 1.0 even when black differs per colour site
         let whites: Vec<f32> = (0..cpp).map(|s| self.white_at(s)).collect();
-        let mut out = vec![0f32; a.width * a.height * cpp];
+        // reserved fallibly: a header naming a picture the machine cannot hold (an image near MAX_SAMPLES that decoded
+        // from a small file) is an error, not an abort in the allocator
+        let samples = a.width.checked_mul(a.height).and_then(|n| n.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
+        let mut out = normalized_buffer(samples, a.width, a.height)?;
         let row_len = a.width * cpp;
         use rayon::prelude::*;
         out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
@@ -903,12 +1211,7 @@ impl RawImage {
                 for s in 0..cpp {
                     let v = src(base + x * cpp + s);
                     let b = self.black.at(x, y, s, cpp);
-                    // a NaN or infinite sample (a float DNG's, or a black level a file got wrong)
-                    // reads as black, so the demosaic and every stage after it see numbers
-                    let range = whites.get(s).copied().unwrap_or(65535.0) - b;
-                    let scale = if range > 0.0 { 1.0 / range } else { 1.0 };
-                    let n = (v - b) * scale;
-                    row[x * cpp + s] = if n.is_finite() { n } else { 0.0 };
+                    row[x * cpp + s] = SiteNorm::new(whites.get(s).copied().unwrap_or(65535.0), b).apply(v);
                 }
             }
         });
@@ -917,43 +1220,427 @@ impl RawImage {
         Ok(Normalized { width: a.width, height: a.height, cpp, data: out, cfa })
     }
 
+    /// [`Self::normalized`]'s sample at `(x, y)` of the active area (its size: `active_area`), read straight from the
+    /// samples as needed, for a reader that must not hold a float copy of the whole mosaic (the colour NR's noise
+    /// measurement during a decode). Only for one sample per pixel and no opcode list on the raw or normalised values
+    /// (those need the whole copy); `None` then, and for a raw [`Self::validate`] refuses. A position outside the active
+    /// area reads 0.
+    pub fn normalized_sampler(&self) -> Option<impl Fn(usize, usize) -> f32 + Sync + '_> {
+        if self.cpp != 1 || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() || self.validate().is_err() {
+            return None;
+        }
+        let (w, a, white) = (self.width, self.active_area, self.white_at(0));
+        Some(move |x: usize, y: usize| {
+            if x >= a.width || y >= a.height {
+                return 0.0;
+            }
+            // (the same per-site rule as `normalized`)
+            SiteNorm::new(white, self.black.at(x, y, 0, 1)).apply(self.data.get((a.y + y) * w + a.x + x))
+        })
+    }
+
     /// Full "raw → camera RGB" path: normalise, demosaic with `method`, apply `OpcodeList3`, then the default crop.
     /// The result is camera RGB (not white balanced), white level = 1.0, not oriented.
     pub fn develop(&self, method: Method) -> Result<Rgb32f> {
+        if let Some(rgb) = self.develop_three_samples()? {
+            return self.finish_demosaiced(rgb);
+        }
         let n = self.normalized()?;
         // the demosaiced picture is the biggest buffer: refuse it with an error rather than abort on allocation
-        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(|_| RawError::Limit("not enough memory to develop this raw"))?);
+        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(develop_alloc_error)?);
         // (X-Trans interpolates the white-balanced mosaic; Bayer methods ignore the gains)
         let rgb = demosaic::demosaic_with(&n, method, demosaic::Options { balance: self.wb_multipliers });
         drop(n);
-        Ok(self.finish_demosaiced(rgb))
+        self.finish_demosaiced(rgb)
+    }
+
+    /// [`Self::develop`] with [`Method::Ahd`], the Bayer demosaic handed to `accel` first (a GPU: issue #1377). It gets
+    /// the normalised mosaic's width, height, samples and the colour of each `(y & 1) * 2 + (x & 1)` (0 red, 1 green,
+    /// 2 blue), and returns the camera RGB at that size, or `None` to have the CPU do it (as do other patterns,
+    /// three-sample data and a result of the wrong size).
+    pub fn develop_ahd_with(&self, accel: impl FnOnce(usize, usize, &[f32], [u8; 4]) -> Option<Rgb32f>) -> Result<Rgb32f> {
+        if let Some(rgb) = self.develop_three_samples()? {
+            return self.finish_demosaiced(rgb);
+        }
+        let n = self.normalized()?;
+        drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(develop_alloc_error)?);
+        let accelerated = match &n.cfa {
+            Some(cfa) if n.cpp == 1 && cfa.is_bayer() && n.width >= 4 && n.height >= 4 => {
+                let pattern = [cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)];
+                accel(n.width, n.height, &n.data, pattern).filter(|rgb| rgb.width == n.width && rgb.height == n.height)
+            }
+            _ => None,
+        };
+        let rgb = match accelerated {
+            Some(rgb) => rgb,
+            None => demosaic::demosaic_with(&n, Method::Ahd, demosaic::Options { balance: self.wb_multipliers }),
+        };
+        drop(n);
+        self.finish_demosaiced(rgb)
+    }
+
+    /// [`Self::normalized`] and the pass-through "demosaic" of three-sample data in one step: the camera RGB of the
+    /// active area, written straight from the samples. The result is the same numbers, but the normalised copy
+    /// (as large as the picture: 2.2 GB for a 181 MP merge) never exists next to it. `None` for data with opcode
+    /// lists on the raw or normalised values (those need the whole copy) or with other than three samples.
+    fn develop_three_samples(&self) -> Result<Option<Rgb32f>> {
+        if self.cpp != 3 || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() {
+            return Ok(None);
+        }
+        self.validate()?;
+        let (w, a) = (self.width, self.active_area);
+        let mut out = Rgb32f::try_new(a.width, a.height).map_err(develop_alloc_error)?;
+        let whites: [f32; 3] = std::array::from_fn(|s| self.white_at(s));
+        use rayon::prelude::*;
+        if a.width > 0 {
+            out.data.par_chunks_mut(a.width).enumerate().for_each(|(y, row)| {
+                let base = ((a.y + y) * w + a.x) * 3;
+                for (x, px) in row.iter_mut().enumerate() {
+                    for (s, v) in px.iter_mut().enumerate() {
+                        // (the same per-site rule as `normalized`)
+                        *v = SiteNorm::new(whites[s], self.black.at(x, y, s, 3)).apply(self.data.get(base + x * 3 + s));
+                    }
+                }
+            });
+        }
+        Ok(Some(out))
     }
 
     /// The last steps of [`Self::develop`] for camera RGB made some other way (a denoiser that demosaics too) from
-    /// [`Self::normalized`]'s mosaic: apply `OpcodeList3`, then the default crop.
-    pub fn finish_demosaiced(&self, mut rgb: Rgb32f) -> Rgb32f {
-        opcodes::apply_list3(&self.opcodes.list3, &mut rgb);
+    /// [`Self::normalized`]'s mosaic: apply `OpcodeList3`, then the default crop. An error when a warp of that list
+    /// cannot get the second picture-sized buffer it needs ([`opcodes::apply_list3`]).
+    pub fn finish_demosaiced(&self, mut rgb: Rgb32f) -> Result<Rgb32f> {
+        opcodes::apply_list3(&self.opcodes.list3, &mut rgb).map_err(develop_alloc_error)?;
         let c = self.develop_crop(rgb.width, rgb.height);
         let rgb =
             if c.x == 0 && c.y == 0 && c.width == rgb.width && c.height == rgb.height { rgb } else { rgb.into_crop(c.x, c.y, c.width, c.height) };
         let h = stretched_height(rgb.height, self.pixel_aspect);
         if h == rgb.height {
-            return rgb;
+            return Ok(rgb);
         }
-        lcc_raster::resample::resize(&rgb, rgb.width, h, lcc_raster::resample::Filter::Mitchell)
+        Ok(lcc_raster::resample::resize(&rgb, rgb.width, h, lcc_raster::resample::Filter::Mitchell))
     }
 
     /// The part of a `width × height` demosaiced picture (the active area) that [`Self::develop`] keeps: the default
-    /// crop, or all of it when there is none.
+    /// crop, or all of it when there is none ([`Rect::default_crop`]: an empty crop or one a pixel wide or high is none).
     pub fn develop_crop(&self, width: usize, height: usize) -> Rect {
-        let c = self.crop.clipped(width, height);
-        if c.width == 0 || c.height == 0 { Rect::new(0, 0, width, height) } else { c }
+        self.crop.default_crop(width, height, 1)
+    }
+}
+
+/// A zeroed `Vec<f32>` of `samples` for [`RawImage::normalized`] (the active area `width` × `height`), or `Limit` when
+/// the machine cannot give that much (and not an abort in the allocator, which `vec![0.0; len]` is). The one place
+/// `normalized` allocates, so a test can make it fail (see `test_support::FAIL_OVER`).
+fn normalized_buffer(samples: usize, width: usize, height: usize) -> Result<Vec<f32>> {
+    #[cfg(test)]
+    if test_support::FAIL_OVER.with(|f| f.get()).is_some_and(|max| samples > max) {
+        return Err(RawError::Limit(NORMALIZED_MEMORY));
+    }
+    lcc_raster::try_vec(samples, 0.0, width, height).map_err(develop_alloc_error)
+}
+
+/// The `RawError` for a buffer of a develop that [`lcc_raster`] could not give: a size that overflows or passes its cap
+/// is "too large" (a fact about the picture), only a refusal by the allocator is "not enough memory" (a fact about the
+/// machine). Read from the error's own kind, so it follows `try_vec`'s rule instead of copying it. Every allocation of
+/// the develop path (`normalized`, the demosaiced picture, the three-sample copy) is worded through here.
+fn develop_alloc_error(e: lcc_raster::AllocError) -> RawError {
+    RawError::Limit(if e.is_size() { NORMALIZED_TOO_LARGE } else { NORMALIZED_MEMORY })
+}
+
+const NORMALIZED_MEMORY: &str = "not enough memory to develop this raw";
+const NORMALIZED_TOO_LARGE: &str = "this raw is too large to develop";
+
+#[cfg(test)]
+mod test_support {
+    use std::cell::Cell;
+    thread_local! {
+        /// While set, [`super::normalized_buffer`] fails for more samples than this on the calling thread.
+        pub(super) static FAIL_OVER: Cell<Option<usize>> = const { Cell::new(None) };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every buffer a decode builds from the pixel cap (u16, f32 and three-channel f32 copies) stays a legal Rust
+    /// allocation on the platform's pointer width, whichever: both arms of the cap are checked here on any host.
+    #[test]
+    fn the_sample_cap_keeps_its_buffers_legal_allocations() {
+        for (bits, max_alloc) in [(32u32, i32::MAX as u64), (64, i64::MAX as u64)] {
+            let cap = max_samples_for(bits) as u64;
+            assert!(cap * 12 <= max_alloc, "{bits}-bit: 3 x f32 per pixel is {} bytes", cap * 12);
+            assert!(cap * 4 <= max_alloc && cap * 2 <= max_alloc);
+            assert!(cap >= 100_000_000, "{bits}-bit: a 100 MP sensor still decodes");
+        }
+        // the claim's edge: a 16-byte pixel at the 32-bit cap is exactly 2 GiB, one byte more than a 32-bit allocation
+        // may be, so the cap does not promise RGBA f32 buffers (nothing a decode builds is that big a pixel)
+        assert_eq!(max_samples_for(32) as u64 * 16, 1 << 31);
+        assert!(max_samples_for(32) as u64 * 16 > i32::MAX as u64);
+        // the cap the build has is the arm for its own pointer width
+        assert_eq!(MAX_SAMPLES, max_samples_for(usize::BITS));
+    }
+
+    /// The two arms of the cap: 2^30 where pointers are 64 bits wide (and wider), 2^27 on 32 and 16.
+    #[test]
+    fn the_sample_cap_has_both_arms() {
+        assert_eq!(max_samples_for(64), 1 << 30);
+        assert_eq!(max_samples_for(128), 1 << 30);
+        assert_eq!(max_samples_for(32), 1 << 27);
+        assert_eq!(max_samples_for(16), 1 << 27);
+    }
+
+    /// The cap counts samples, not pixels: `checked_samples` refuses a product over it however it splits into width,
+    /// height and samples per pixel, and accepts exactly the cap. A 4-sample picture whose pixel count is within the
+    /// cap but whose sample count is not (the case the doc once got wrong) is refused.
+    #[test]
+    fn the_sample_cap_counts_samples_not_pixels() {
+        let cap = MAX_SAMPLES;
+        let pixels = cap / 2;
+        assert!(checked_samples(&[pixels, 1]).is_ok(), "a mosaic of half the cap in pixels");
+        assert!(checked_samples(&[pixels, 1, 2]).is_ok_and(|n| n == cap), "2 samples a pixel: exactly the cap is accepted");
+        assert!(matches!(checked_samples(&[pixels, 1, 4]), Err(RawError::Limit(_))), "4 samples a pixel over half the cap");
+        assert!(matches!(checked_samples(&[pixels + 1, 1, 2]), Err(RawError::Limit(_))), "one pixel over at 2 samples");
+        assert!(checked_samples(&[cap / 4, 1, 4]).is_ok_and(|n| n == cap), "a quarter of the pixels at 4 samples: exactly the cap");
+        assert!(matches!(checked_samples(&[cap / 4 + 1, 1, 4]), Err(RawError::Limit(_))), "one pixel over at 4 samples");
+        assert!(checked_samples(&[cap, 1]).is_ok_and(|n| n == cap) && matches!(checked_samples(&[cap + 1, 1]), Err(RawError::Limit(_))));
+        assert!(matches!(checked_samples(&[usize::MAX, 2]), Err(RawError::Limit(_))), "a product that wraps is no picture");
+    }
+
+    /// The sample cap for an image that has to have samples: exactly the cap passes, one over is `Limit`, and a zero
+    /// dimension is the one "no samples" error (what `check_image` says), not "image too large".
+    #[test]
+    fn checked_nonzero_samples_is_the_cap_and_the_one_no_samples_error() {
+        let cap = MAX_SAMPLES;
+        assert_eq!(checked_nonzero_samples(&[cap, 1]), Ok(cap));
+        assert_eq!(checked_nonzero_samples(&[cap / 3, 3]), Ok(cap / 3 * 3));
+        assert_eq!(checked_nonzero_samples(&[cap + 1, 1]), Err(RawError::Limit("image too large")));
+        assert_eq!(checked_nonzero_samples(&[usize::MAX, 2]), Err(RawError::Limit("image too large")));
+        for dims in [[0, 4, 3], [4, 0, 3], [4, 4, 0]] {
+            assert_eq!(checked_nonzero_samples(&dims), Err(no_samples()), "{dims:?}");
+        }
+        assert_eq!(checked_nonzero_samples(&[1]), Ok(1));
+    }
+
+    /// A sample count no allocator can satisfy is a `Limit`, not an abort: the buffer helper fails on an impossible size...
+    #[test]
+    fn a_normalized_buffer_too_big_to_reserve_is_an_error() {
+        assert!(matches!(normalized_buffer(usize::MAX / 2, 1, 1), Err(RawError::Limit(_))));
+        assert!(matches!(normalized_buffer(isize::MAX as usize, 1, 1), Err(RawError::Limit(_))));
+        // over lcc_raster's cap on one buffer, by one sample (the arithmetic in the cap's own units: no width-dependent
+        // product), is a size, not a shortage; one sample under it is a request the allocator may decide
+        let over = lcc_raster::MAX_IMAGE_BYTES / std::mem::size_of::<f32>() + 1;
+        assert_eq!(normalized_buffer(over, 1, 1), Err(RawError::Limit(NORMALIZED_TOO_LARGE)));
+        // the mapping, on constructed errors of each kind (an at-cap request needs no 64 GiB allocation to test it)
+        use lcc_raster::{AllocError, AllocErrorKind::*};
+        for (kind, want) in [(Overflow, NORMALIZED_TOO_LARGE), (TooLarge, NORMALIZED_TOO_LARGE), (OutOfMemory, NORMALIZED_MEMORY)] {
+            assert_eq!(develop_alloc_error(AllocError { width: 3, height: 4, kind }), RawError::Limit(want), "{kind:?}");
+        }
+        // the demosaic and three-sample sites ask `Rgb32f::try_new` and map with the same function: a picture whose pixel
+        // count wraps and one past the byte cap are each "too large" there (neither allocates anything)
+        for (w, h) in [(usize::MAX / 2, 4), (1usize << 20, 1 << 20)] {
+            let e = lcc_raster::Rgb32f::try_new(w, h).unwrap_err();
+            assert_eq!(develop_alloc_error(e), RawError::Limit(NORMALIZED_TOO_LARGE), "{w} x {h}");
+        }
+        assert_eq!(normalized_buffer(usize::MAX, 1, 1), Err(RawError::Limit(NORMALIZED_TOO_LARGE)), "a size that wraps");
+        // a reservation the allocator refuses reads as a shortage (see `normalized_reports_a_buffer_it_cannot_reserve`)
+        test_support::FAIL_OVER.with(|f| f.set(Some(8)));
+        assert_eq!(normalized_buffer(9, 1, 1), Err(RawError::Limit(NORMALIZED_MEMORY)));
+        assert_eq!(normalized_buffer(8, 2, 4).map(|v| v.len()), Ok(8));
+        test_support::FAIL_OVER.with(|f| f.set(None));
+        assert_eq!(normalized_buffer(16, 4, 4).unwrap(), vec![0.0; 16]);
+        assert!(normalized_buffer(0, 0, 0).unwrap().is_empty());
+    }
+
+    /// ...and `normalized` (the output buffer and, with OpcodeList1, the float copy) allocates only through it: a
+    /// failing reservation makes it return the error. (An image too big to reserve cannot be built to test it: its data
+    /// must be as big.) Reverting `normalized` to `vec![0f32; n]` makes the first two assertions fail.
+    #[test]
+    fn normalized_reports_a_buffer_it_cannot_reserve() {
+        let (w, h) = (6usize, 4usize);
+        let mut raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16(vec![500; w * h]),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 12,
+            black: BlackLevel::uniform(64.0),
+            white: vec![1023.0],
+            active_area: Rect::new(0, 0, w, h),
+            crop: Rect::new(0, 0, w, h),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+        };
+        // an active area smaller than the sensor: the output (12 samples) is smaller than the raw-value copy (24)
+        raw.active_area = Rect::new(1, 1, 4, 3);
+        let limit = |max: Option<usize>| test_support::FAIL_OVER.with(|f| f.set(max));
+        assert!(raw.normalized().is_ok(), "the premise: this image normalises");
+        // the output buffer: one sample over the limit
+        limit(Some(11));
+        let out = raw.normalized();
+        limit(None);
+        assert!(matches!(out, Err(RawError::Limit(_))), "output buffer: {:?}", out.map(|n| n.data.len()));
+        // the float copy for a raw-value opcode list is a buffer of its own: the output fits, the copy does not
+        raw.opcodes.list1.push(Opcode::Unknown { id: 0x7fff, params: Vec::new(), header: OpcodeHeader::OPTIONAL });
+        limit(Some(23));
+        let copy = raw.normalized();
+        limit(None);
+        assert!(matches!(copy, Err(RawError::Limit(_))), "opcode copy: {:?}", copy.map(|n| n.data.len()));
+        // with both exactly at the limit it goes through
+        limit(Some(24));
+        let at = raw.normalized();
+        limit(None);
+        assert!(at.is_ok(), "{:?}", at.map(|n| n.data.len()));
+    }
+
+    /// Three-sample data (a LinearRaw DNG, a merged NEFX) is developed straight from the samples, without the
+    /// normalised copy; the numbers are the ones `normalized` and the pass-through demosaic always gave.
+    #[test]
+    fn three_sample_data_develops_exactly_as_through_the_normalised_copy() {
+        let (w, h) = (14usize, 11usize);
+        let u16s = RawData::U16((0..w * h * 3).map(|i| (900 + (i * 211) % 15000) as u16).collect());
+        let mut floats: Vec<f32> = (0..w * h * 3).map(|i| ((i * 37) % 997) as f32 / 996.0).collect();
+        floats[5] = f32::NAN;
+        floats[40] = f32::INFINITY;
+        floats[41] = f32::NEG_INFINITY;
+        for (data, format, bits, white) in [
+            (u16s, RawFormat::Dng, 14, 16383.0),
+            (RawData::F32(floats), RawFormat::Dng, 32, 1.0),
+            (RawData::U16(vec![0; w * h * 3]), RawFormat::Nef, 14, 16383.0),
+        ] {
+            let mut raw = RawImage {
+                format,
+                width: w,
+                height: h,
+                cpp: 3,
+                data,
+                cfa: None,
+                bits,
+                black: BlackLevel { repeat_rows: 1, repeat_cols: 1, values: vec![1008.0, 990.0, 1030.0], ..Default::default() },
+                white: vec![white],
+                active_area: Rect::new(1, 2, 12, 8),
+                crop: Rect::new(2, 1, 9, 6),
+                orientation: Orientation::Normal,
+                color: ColorData::default(),
+                wb_multipliers: Some([2.0, 1.0, 1.5]),
+                linearized: false,
+                pixel_aspect: 1.0,
+                opcodes: OpcodeLists::default(),
+                metadata: Metadata::default(),
+                lens_metadata: Default::default(),
+            };
+            if bits == 32 {
+                raw.black = BlackLevel::uniform(0.0);
+            }
+            // a per-column black correction and a per-channel white level go through the same arithmetic
+            let variants = [
+                raw.clone(),
+                RawImage { black: BlackLevel { delta_h: (0..w).map(|x| x as f32).collect(), ..raw.black.clone() }, ..raw.clone() },
+                RawImage { white: vec![white, white * 0.9, white * 0.8], ..raw.clone() },
+            ];
+            for raw in variants {
+                let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Ahd)).unwrap();
+                assert_eq!(raw.develop(Method::Ahd).unwrap(), by_hand);
+                assert_eq!(raw.develop(Method::Bilinear).unwrap(), by_hand, "the method doesn't matter without a mosaic");
+            }
+        }
+    }
+
+    /// Issue #1377: a demosaic handed elsewhere (the GPU) gets the active area's mosaic and its colours, and its
+    /// picture is finished as `develop`'s; declining, or a picture of the wrong size, leaves it to the CPU.
+    #[test]
+    fn an_accelerated_ahd_is_finished_like_develop_and_falls_back_to_the_cpu() {
+        let (w, h) = (12usize, 10usize);
+        let raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16((0..w * h).map(|i| (100 + (i * 37) % 900) as u16).collect()),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 12,
+            black: BlackLevel::uniform(64.0),
+            white: vec![1023.0],
+            // an odd origin: the active area starts on a green
+            active_area: Rect::new(1, 2, 9, 7),
+            crop: Rect::new(1, 1, 6, 5),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+        };
+        let cpu = raw.develop(Method::Ahd).unwrap();
+        assert_eq!(raw.develop_ahd_with(|_, _, _, _| None).unwrap(), cpu);
+        assert_eq!(raw.develop_ahd_with(|_, _, _, _| Some(Rgb32f::new(3, 3))).unwrap(), cpu);
+        let mut seen = None;
+        let grey = raw
+            .develop_ahd_with(|w, h, data, pattern| {
+                seen = Some((w, h, data.len(), pattern));
+                Some(Rgb32f::from_fn(w, h, |_, _| [0.5; 3]))
+            })
+            .unwrap();
+        // (RGGB moved by one column: G R / B G)
+        assert_eq!(seen, Some((9, 7, 63, [1, 0, 2, 1])));
+        assert_eq!((grey.width, grey.height), (cpu.width, cpu.height));
+        assert!(grey.data.iter().all(|p| *p == [0.5; 3]));
+    }
+
+    /// F38: the accelerator is offered a Bayer mosaic only from 4 × 4 up (the Bayer methods, and so its kernel, start there):
+    /// at 3, 4 and 5 on each axis it is asked exactly when both are 4 or more, and a refusal (or no ask) is the CPU's picture.
+    #[test]
+    fn the_accelerator_is_offered_a_mosaic_from_four_by_four_up() {
+        let (w, h) = (12usize, 10usize);
+        for aw in 3usize..=5 {
+            for ah in 3usize..=5 {
+                let raw = RawImage {
+                    format: RawFormat::Dng,
+                    width: w,
+                    height: h,
+                    cpp: 1,
+                    data: RawData::U16((0..w * h).map(|i| (100 + (i * 37) % 900) as u16).collect()),
+                    cfa: Cfa::bayer("RGGB"),
+                    bits: 12,
+                    black: BlackLevel::uniform(64.0),
+                    white: vec![1023.0],
+                    active_area: Rect::new(2, 2, aw, ah),
+                    crop: Rect::new(0, 0, aw, ah),
+                    orientation: Orientation::Normal,
+                    color: ColorData::default(),
+                    wb_multipliers: None,
+                    linearized: false,
+                    pixel_aspect: 1.0,
+                    opcodes: OpcodeLists::default(),
+                    metadata: Metadata::default(),
+                    lens_metadata: Default::default(),
+                };
+                let mut asked = None;
+                let out = raw
+                    .develop_ahd_with(|w, h, _, _| {
+                        asked = Some((w, h));
+                        Some(Rgb32f::from_fn(w, h, |_, _| [0.25; 3]))
+                    })
+                    .unwrap();
+                let offered = aw >= 4 && ah >= 4;
+                assert_eq!(asked, offered.then_some((aw, ah)), "{aw} x {ah}");
+                assert_eq!(out.data.iter().all(|p| *p == [0.25; 3]), offered, "{aw} x {ah}: the accelerator's picture exactly when it was asked");
+                if !offered {
+                    assert_eq!(out, raw.develop(Method::Ahd).unwrap(), "{aw} x {ah}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_picture_made_elsewhere_is_finished_like_develop_does() {
@@ -980,7 +1667,7 @@ mod tests {
             lens_metadata: Default::default(),
         };
         let direct = raw.develop(Method::Bilinear).unwrap();
-        let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Bilinear));
+        let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Bilinear)).unwrap();
         assert_eq!((direct.width, direct.height), (5, 4));
         assert_eq!(direct, by_hand);
         // the crop is what develop keeps; no usable crop keeps everything
@@ -992,6 +1679,21 @@ mod tests {
         // a crop that pokes out is clipped to the picture
         whole.crop = Rect::new(6, 4, 10, 10);
         assert_eq!(whole.develop_crop(8, 6), Rect::new(6, 4, 2, 2));
+        // a crop one pixel wide or high is none (the develop, the developed size and the info's crop all say so), two is a crop
+        for (crop, want) in [
+            (Rect::new(1, 1, 1, 4), Rect::new(0, 0, 8, 6)),
+            (Rect::new(1, 1, 5, 1), Rect::new(0, 0, 8, 6)),
+            (Rect::new(1, 1, 2, 2), Rect::new(1, 1, 2, 2)),
+            (Rect::new(7, 1, 5, 4), Rect::new(0, 0, 8, 6)),
+        ] {
+            whole.crop = crop;
+            assert_eq!(whole.develop_crop(8, 6), want, "{crop:?}");
+            assert_eq!(whole.crop.default_crop(8, 6, 1), want, "{crop:?}");
+            let d = whole.develop(Method::Bilinear).unwrap();
+            assert_eq!((d.width, d.height), (want.width, want.height), "{crop:?}");
+            assert_eq!(whole.info().developed_size(), (want.width, want.height), "{crop:?}");
+            assert_eq!(whole.info().default_crop(), want, "{crop:?}");
+        }
 
         // tall pixels (D1X: 2.0) are stretched to square ones: the rows double, `developed_size` says so
         let mut tall = raw.clone();
@@ -1003,6 +1705,38 @@ mod tests {
         assert!(!tall.can_bin(2));
         assert_eq!(stretched_height(1324, 2.0), 2648);
         assert_eq!(stretched_height(1324, 1.0), 1324);
+    }
+
+    /// The tall-pixel rule at both of its edges: 1.5 and 4 are in, anything beyond them (by a hair or a lot) is out.
+    #[test]
+    fn tall_pixel_ratio_is_inclusive_at_both_ends() {
+        assert_eq!(tall_pixel_ratio(1.5), Some(1.5));
+        assert_eq!(tall_pixel_ratio(1.5 - 1e-9), None);
+        assert_eq!(tall_pixel_ratio(1.5 + 1e-9), Some(1.5 + 1e-9));
+        assert_eq!(tall_pixel_ratio(4.0), Some(4.0));
+        assert_eq!(tall_pixel_ratio(4.0 + 1e-9), None);
+        assert_eq!(tall_pixel_ratio(4.0 - 1e-9), Some(4.0 - 1e-9));
+        for r in [1.0, 1.2, 0.5, 0.0, -2.0, 8.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(tall_pixel_ratio(r), None, "{r}");
+        }
+        assert_eq!(tall_pixel_ratio(2.0), Some(2.0));
+    }
+
+    /// The square-pixel rule is strict at 1 % either side of 1, and the stretch follows it: just inside leaves the height
+    /// alone, just outside stretches it (also by a wide pixel's ratio below 1), a NaN is not square. The exact edges
+    /// (1.01, 0.99) are not pinned: `f32` cannot hold them, and which side they fall on is the float's, not a decision.
+    #[test]
+    fn the_square_pixel_rule_is_strict_one_percent_either_side() {
+        for (aspect, square) in [(1.0f32, true), (1.0099, true), (0.9901, true), (1.0101, false), (0.9899, false), (1.5, false), (0.5, false)] {
+            assert_eq!(is_square_pixel(aspect), square, "aspect {aspect}");
+            let expected = if square { 1000 } else { (1000.0 * aspect).round() as usize };
+            assert_eq!(stretched_height(1000, aspect), expected, "aspect {aspect}");
+        }
+        assert!(!is_square_pixel(f32::NAN), "a NaN aspect is not square");
+        assert!(!is_square_pixel(f32::INFINITY));
+        // the result is never empty, even for a tiny ratio on a short picture
+        assert_eq!(stretched_height(1, 0.2), 1);
+        assert_eq!(stretched_height(0, 2.0), 1, "an empty picture stretches to the one-row floor, as before");
     }
 
     /// A maker-note crop (`PEF` AOC / `ORF` ImageProcessing) with an origin of `u64::MAX` used to
@@ -1048,6 +1782,91 @@ mod tests {
         assert_eq!(BlackLevel::uniform(7.0).at(9, 9, 0, 3), 7.0);
     }
 
+    /// The count of black-level values against the repeat pattern and `cpp`, at each side of the match: none, one
+    /// and the full `rows × cols × cpp` fit; one fewer or one more does not, and `RawImage::check` says so.
+    #[test]
+    fn black_level_values_must_fit_the_repeat_pattern() {
+        let levels =
+            |rows: usize, cols: usize, n: usize| BlackLevel { repeat_rows: rows, repeat_cols: cols, values: vec![64.0; n], ..Default::default() };
+        for (cpp, n, fits) in
+            [(1, 0, true), (1, 1, true), (1, 4, true), (1, 3, false), (1, 5, false), (3, 12, true), (3, 4, false), (3, 11, false), (3, 13, false)]
+        {
+            assert_eq!(levels(2, 2, n).fits(cpp), fits, "2 x 2 repeat, cpp {cpp}, {n} values");
+        }
+        // a single value is a level for every site, even under a larger pattern or more samples
+        assert!(levels(2, 2, 1).fits(3) && levels(1, 1, 3).fits(3) && !levels(1, 1, 2).fits(3));
+        // a repeat that overflows the product has no fitting count
+        assert!(!levels(usize::MAX, 2, 4).fits(1));
+        let raw = |cpp: usize, black: BlackLevel| RawImage {
+            format: RawFormat::Dng,
+            width: 4,
+            height: 4,
+            cpp,
+            data: RawData::U16(vec![100; 16 * cpp]),
+            cfa: if cpp == 1 { Cfa::bayer("RGGB") } else { None },
+            bits: 12,
+            black,
+            white: vec![1023.0],
+            active_area: Rect::new(0, 0, 4, 4),
+            crop: Rect::default(),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+            pixel_aspect: 1.0,
+        };
+        assert!(raw(1, levels(2, 2, 4)).validate().is_ok());
+        assert!(raw(3, levels(1, 1, 3)).validate().is_ok());
+        // the four values of a 2 x 2 repeat of one-sample pixels, left on three-sample pixels: refused, not read wrongly
+        assert!(matches!(raw(3, levels(2, 2, 4)).validate(), Err(RawError::Corrupt(_))));
+        assert!(matches!(raw(1, levels(2, 2, 3)).validate(), Err(RawError::Corrupt(_))));
+        // and the header probe's check says the same
+        assert!(raw(3, levels(2, 2, 4)).validate_for(Mode::Header).is_err());
+    }
+
+    /// `normalized_sampler` reads every sample as `normalized` writes it (per-site black, an active area inside the
+    /// image), and refuses what needs the whole copy.
+    #[test]
+    fn the_sampler_reads_what_normalized_writes() {
+        let (w, h) = (10usize, 8usize);
+        let data: Vec<u16> = (0..w * h).map(|i| (i * 37 % 4000) as u16).collect();
+        let raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16(data),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 12,
+            black: BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![100.0, 200.0, 300.0, 400.0], delta_h: vec![], delta_v: vec![] },
+            white: vec![4000.0],
+            active_area: Rect::new(1, 2, 8, 5),
+            crop: Rect::default(),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+            pixel_aspect: 1.0,
+        };
+        let n = raw.normalized().unwrap();
+        let at = raw.normalized_sampler().unwrap();
+        for y in 0..n.height {
+            for x in 0..n.width {
+                assert_eq!(at(x, y).to_bits(), n.data[y * n.width + x].to_bits(), "({x}, {y})");
+            }
+        }
+        assert_eq!(at(n.width, 0), 0.0);
+        drop(at);
+        let three = RawImage { cpp: 3, cfa: None, data: RawData::U16(vec![0; 3 * w * h]), black: BlackLevel::default(), ..raw };
+        assert!(three.normalized_sampler().is_none());
+    }
+
     /// Per-site black (R/G/G/B = 100/200/300/400): a sample at the white level must normalise to exactly
     /// 1.0 at every site; subtracting the mean black's range used to tint clipped highlights.
     #[test]
@@ -1079,8 +1898,6 @@ mod tests {
             assert!((v - 1.0).abs() < 1e-6, "clipped site normalised to {v}");
         }
     }
-
-    // --- TIFF shells around a private raw block (thumbnail-only IFD0) ---
 
     use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
 
@@ -1213,13 +2030,15 @@ mod tests {
         assert_eq!(sony("ILCE-7M4", 8, 6, raw_block()), None, "the A100's layout under another model");
     }
 
-    // --- containers that are recognised but not decoded, with a preview ---
-
     #[test]
     fn private_containers_are_recognised_by_their_magic() {
         assert_eq!(probe(b"II\x1a\0\0\0HEAPCCDR\0\0"), Some(RawFormat::Crw));
         assert_eq!(probe(b"\0MRM\0\x01\0\0"), Some(RawFormat::Mrw));
         assert_eq!(probe(b"FOVb\x02\0\x02\0"), Some(RawFormat::X3f));
+        // FITS: the `SIMPLE` card, recognised before any TIFF structure is looked for
+        assert_eq!(probe(b"SIMPLE  =                    T"), Some(RawFormat::Fits));
+        assert!(RawFormat::Fits.is_supported());
+        assert!(matches!(decode(b"SIMPLE  =                    T"), Err(RawError::Corrupt(_))));
         assert!(!RawFormat::X3f.is_supported());
         assert!(RawFormat::Crw.is_supported());
         assert!(RawFormat::Mrw.is_supported());
@@ -1282,7 +2101,44 @@ mod tests {
         // a layout GoPro's SDK doesn't write
         let bytes = gpr(crate::vc5::synthetic_stream(64, 48, [4000, 8192, 8192, 8192], 0), [2, 1, 1, 0]);
         assert!(matches!(decode(&bytes), Err(RawError::Unsupported(why)) if why.contains("GoPro VC-5")));
-        assert!(probe_info(&bytes).is_ok(), "the header probe still describes it");
+        // the header probe refuses what the decode refuses (it used to describe such a file as an editable raw whose first
+        // render then failed)
+        assert!(matches!(probe_info(&bytes), Err(RawError::Unsupported(why)) if why.contains("GoPro VC-5")), "{:?}", probe_info(&bytes));
+    }
+
+    /// A VC-5 DNG's tile layout is judged the same by the probe and the decode: a tile that is not the whole image, or
+    /// several tiles, or a tile outside the file.
+    #[test]
+    fn the_vc5_probe_and_decode_refuse_the_same_tile_layouts() {
+        let stream = crate::vc5::synthetic_stream(64, 48, [4000, 8192, 8192, 8192], 0);
+        let gpr = |tile_w: u32, tile_h: u32, tiles: Vec<Vec<u8>>| {
+            let mut ifd = IfdBuilder::new();
+            ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+            ifd.set(t::IMAGE_WIDTH, Value::Long(vec![64]));
+            ifd.set(t::IMAGE_LENGTH, Value::Long(vec![48]));
+            ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+            ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+            ifd.set(t::PHOTOMETRIC, Value::Short(vec![32803]));
+            ifd.set(t::COMPRESSION, Value::Short(vec![9]));
+            ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+            ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+            ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+            ifd.set_image(ImageData::Tiles { tile_width: tile_w, tile_height: tile_h, tiles });
+            write(&[ifd])
+        };
+        let same = |bytes: &[u8], what: &str, ok: bool| {
+            let (full, header) = (decode(bytes), probe_info(bytes));
+            assert_eq!(full.is_ok(), ok, "{what}: decode {:?}", full.as_ref().err());
+            assert_eq!(header.is_ok(), ok, "{what}: probe {:?}", header.as_ref().err());
+            if let (Err(a), Err(b)) = (full, header) {
+                assert_eq!(std::mem::discriminant(&a), std::mem::discriminant(&b), "{what}: {a:?} against {b:?}");
+            }
+        };
+        same(&gpr(64, 48, vec![stream.clone()]), "one whole tile", true);
+        same(&gpr(32, 48, vec![stream.clone(), stream.clone()]), "two tiles", false);
+        same(&gpr(32, 24, vec![stream.clone()]), "a tile smaller than the image (4 tiles declared, one given)", false);
+        // a larger tile than the image holds the image too: the one-tile rule is about the tile covering it
+        same(&gpr(64, 64, vec![stream]), "a taller tile than the image", true);
     }
 
     /// A LinearRaw DNG in the layout of Lightroom's merges: a `w` × `h` main image (samples 1000) with a default
@@ -1415,8 +2271,6 @@ mod tests {
         assert_ne!(probe(&file("HASSELBLAD", 1, false)), Some(RawFormat::Arw));
         assert_ne!(probe(&file("HASSELBLAD", 7, false)), Some(RawFormat::Arw));
     }
-
-    // --- TIFF raws that describe their raw IFD the way DNG does but carry no DNG version tag ---
 
     /// 8 x 6 samples, 16 bits, value `1000 + 100 y + x`.
     fn cfa_samples() -> Vec<u16> {
@@ -1581,11 +2435,159 @@ mod tests {
         assert!(decode(b"FUJIFILMCCD-RAW 0201").is_err());
         assert_eq!(decode(b"junk"), Err(RawError::NotRaw));
     }
+
+    fn in_tree_layouts() -> Vec<(&'static str, Cfa)> {
+        let mut v: Vec<(&'static str, Cfa)> = ["RGGB", "BGGR", "GRBG", "GBRG"].into_iter().filter_map(|n| Cfa::bayer(n).map(|c| (n, c))).collect();
+        v.push(("X-Trans", Cfa::xtrans()));
+        v
+    }
+
+    /// `color_at_signed` is `color_at` wherever both are defined.
+    #[test]
+    fn color_at_signed_equals_color_at_in_range() {
+        for (name, cfa) in in_tree_layouts() {
+            for y in 0..3 * cfa.height {
+                for x in 0..3 * cfa.width {
+                    assert_eq!(cfa.color_at_signed(x as isize, y as isize), cfa.color_at(x, y), "{name} ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    /// Negative coordinates continue the pattern to the left and above (known answers on RGGB), and any shift by whole
+    /// periods, however far, changes nothing, on every layout.
+    #[test]
+    fn color_at_signed_is_periodic_for_negative_and_far_coordinates() {
+        let rggb = Cfa::bayer("RGGB").expect("RGGB");
+        // RGGB: row 0 is R G, row 1 is G B; one pixel left of R(0,0) is G, one up is G, one diagonal up-left is B
+        assert_eq!(rggb.color_at_signed(-1, 0), 1);
+        assert_eq!(rggb.color_at_signed(0, -1), 1);
+        assert_eq!(rggb.color_at_signed(-1, -1), 2);
+        assert_eq!(rggb.color_at_signed(-2, -2), 0);
+        assert_eq!(rggb.color_at_signed(-3, -2), 1);
+        for (name, cfa) in in_tree_layouts() {
+            let (pw, ph) = (cfa.width as isize, cfa.height as isize);
+            for y in -3 * ph..3 * ph {
+                for x in -3 * pw..3 * pw {
+                    let here = cfa.color_at_signed(x, y);
+                    for (kx, ky) in [(-1isize, 0isize), (0, -1), (1, 1), (-7, 5), (1 << 40, -(1 << 41)), (isize::MAX / pw - 4, isize::MIN / ph + 4)] {
+                        assert_eq!(cfa.color_at_signed(x + kx * pw, y + ky * ph), here, "{name} ({x}, {y}) shifted by ({kx}, {ky}) periods");
+                    }
+                    let (rx, ry) = (x.rem_euclid(pw) as usize, y.rem_euclid(ph) as usize);
+                    assert_eq!(here, cfa.pattern[ry * cfa.width + rx], "{name} ({x}, {y})");
+                }
+            }
+            // the extremes of the type are ordinary positions, not a panic or a wrap
+            for (x, y) in [(isize::MIN, isize::MIN), (isize::MAX, isize::MAX), (isize::MIN, isize::MAX), (isize::MAX, isize::MIN)] {
+                assert!(cfa.color_at_signed(x, y) <= 2, "{name} ({x}, {y})");
+            }
+        }
+    }
+
+    /// Bayer is a checkerboard of greens: all four real orders, and nothing else. Every other arrangement of one red,
+    /// one blue and two greens in a 2 × 2 cell has its greens in a row or a column, which no Bayer demosaic reads
+    /// correctly. The same colours in other counts, other sizes, short patterns and colour 3 are no Bayer either.
+    #[test]
+    fn is_bayer_is_a_checkerboard_of_greens() {
+        let cell = |p: &[u8]| Cfa { width: 2, height: 2, pattern: p.to_vec() };
+        for name in ["RGGB", "BGGR", "GRBG", "GBRG"] {
+            assert!(Cfa::bayer(name).expect(name).is_bayer(), "{name}");
+        }
+        // every placement of {R, G, G, B} in the cell: 12, of which exactly the 4 with the greens diagonal are Bayer
+        let (mut bayer, mut all) = (0, 0);
+        for a in 0..3u8 {
+            for b in 0..3u8 {
+                for c in 0..3u8 {
+                    for d in 0..3u8 {
+                        let mut counts = [0; 3];
+                        [a, b, c, d].iter().for_each(|&v| counts[v as usize] += 1);
+                        if counts != [1, 2, 1] {
+                            continue;
+                        }
+                        all += 1;
+                        let diagonal = (a == 1 && d == 1) || (b == 1 && c == 1);
+                        assert_eq!(cell(&[a, b, c, d]).is_bayer(), diagonal, "{a}{b}{c}{d}");
+                        bayer += usize::from(diagonal);
+                    }
+                }
+            }
+        }
+        assert_eq!((all, bayer), (12, 4));
+        // the stripe layouts by name: greens in a column (RGBG, BGRG) and in a row (RBGG, GGRB, ...)
+        for p in [[0u8, 1, 2, 1], [2, 1, 0, 1], [1, 0, 1, 2], [1, 2, 1, 0], [0, 2, 1, 1], [2, 0, 1, 1], [1, 1, 0, 2], [1, 1, 2, 0]] {
+            assert!(!cell(&p).is_bayer(), "{p:?}");
+        }
+        // wrong colour counts, a fourth colour, wrong sizes, a pattern that is not width × height long
+        for p in [[0u8, 0, 1, 2], [1, 1, 1, 1], [0, 1, 1, 3], [0, 1, 3, 2]] {
+            assert!(!cell(&p).is_bayer(), "{p:?}");
+        }
+        assert!(!Cfa::xtrans().is_bayer());
+        assert!(!Cfa { width: 2, height: 2, pattern: vec![0, 1, 1] }.is_bayer());
+        assert!(!Cfa { width: 2, height: 2, pattern: vec![0, 1, 1, 2, 1] }.is_bayer());
+        assert!(!Cfa { width: 4, height: 1, pattern: vec![0, 1, 1, 2] }.is_bayer());
+        assert!(!Cfa { width: 1, height: 4, pattern: vec![0, 1, 1, 2] }.is_bayer());
+        assert!(!Cfa { width: 0, height: 0, pattern: vec![] }.is_bayer());
+        // shifting a Bayer pattern (a crop to an odd offset) keeps it Bayer; shifting a stripe keeps it a stripe
+        for name in ["RGGB", "BGGR", "GRBG", "GBRG"] {
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1), (3, 5)] {
+                assert!(Cfa::bayer(name).expect(name).shifted(dx, dy).is_bayer(), "{name} {dx},{dy}");
+            }
+        }
+        assert!(!cell(&[0, 1, 2, 1]).shifted(1, 1).is_bayer());
+    }
 }
 
 #[cfg(test)]
 mod checked_arithmetic_tests {
     use super::*;
+
+    /// The shared "claimed samples against coded bytes" bound: `bytes * per_byte + free` samples are allowed, one more
+    /// is not, and a hostile count or byte count cannot wrap the comparison.
+    /// The bit form is exact at its ceiling (8 / 6 samples a byte: 8 samples need 6 bytes, not 5), at a few sizes and
+    /// rates, and refuses exactly what the per-byte form does where the rate is a whole number a byte.
+    #[test]
+    fn implausible_for_bits_is_exact_at_the_ceiling() {
+        // 6 bits a sample: 4 samples per 3 bytes
+        for bytes in [0u64, 1, 2, 3, 6, 7, 1000, 1 << 30] {
+            let at = bytes * 4 / 3; // the most samples `bytes` hold at 6 bits each
+            assert!(!implausible_for_bits(at, bytes, 6), "{bytes} bytes: {at} samples is the ceiling");
+            assert!(implausible_for_bits(at + 1, bytes, 6), "{bytes} bytes: one over");
+            assert!(at == 0 || !implausible_for_bits(at - 1, bytes, 6), "{bytes} bytes: one under");
+        }
+        assert!(!implausible_for_bits(8, 6, 6) && implausible_for_bits(8, 5, 6), "8 samples: 6 bytes yes, 5 no");
+        assert!(!implausible_for_bits(0, 0, 6) && implausible_for_bits(1, 0, 6), "nothing from nothing; a sample from no bytes");
+        assert!(!implausible_for_bits(2, 1, 3) && implausible_for_bits(3, 1, 3), "3 bits a sample: 8/3 a byte, 2 fit in one, not 3");
+        assert!(!implausible_for_bits(8, 3, 3) && implausible_for_bits(9, 3, 3), "...and 8 in 3 bytes, not 9");
+        // a whole number a byte agrees with the per-byte form with no free allowance (1 bit a sample = 8 a byte)
+        for (samples, bytes) in [(0u64, 0u64), (8, 1), (9, 1), (800, 100), (801, 100), (u64::MAX, 1)] {
+            assert_eq!(implausible_for_bits(samples, bytes, 1), implausible_for_bytes(samples, bytes, 8, 0), "{samples} in {bytes}");
+        }
+        // saturating: a hostile count cannot wrap into plausibility
+        assert!(implausible_for_bits(u64::MAX, 1 << 40, 6) && implausible_for_bits(u64::MAX / 2, 1, 6));
+        assert!(!implausible_for_bits(u64::MAX, u64::MAX, 1), "all the bytes there are");
+        let refuse = || RawError::Corrupt("short".into());
+        assert_eq!(check_samples_fit_bits(8, 6, 6, refuse), Ok(()));
+        assert_eq!(check_samples_fit_bits(8, 5, 6, refuse), Err(RawError::Corrupt("short".into())));
+    }
+
+    #[test]
+    fn implausible_for_bytes_is_exact_at_the_allowance() {
+        let (per_byte, free) = (7u64, 100u64);
+        let allowed = 10 * per_byte + free;
+        assert!(!implausible_for_bytes(allowed, 10, per_byte, free), "exactly the allowance");
+        assert!(implausible_for_bytes(allowed + 1, 10, per_byte, free), "one over");
+        assert!(!implausible_for_bytes(allowed - 1, 10, per_byte, free), "one under");
+        assert!(!implausible_for_bytes(free, 0, per_byte, free) && implausible_for_bytes(free + 1, 0, per_byte, free), "no bytes: the free part");
+        assert!(!implausible_for_bytes(0, 0, 0, 0), "nothing from nothing");
+        assert!(implausible_for_bytes(1, 0, 0, 0), "a sample from no bytes and no allowance");
+        // saturation: u64::MAX bytes at any rate allow every count, and u64::MAX samples are refused from few bytes
+        assert!(!implausible_for_bytes(u64::MAX, u64::MAX, 2, 0));
+        assert!(implausible_for_bytes(u64::MAX, 1, per_byte, free));
+        // the wrapper hands back the codec's own error, and only when the helper says so
+        let err = || RawError::Corrupt("mine".into());
+        assert_eq!(check_samples_fit_bytes(allowed, 10, per_byte, free, err), Ok(()));
+        assert_eq!(check_samples_fit_bytes(allowed + 1, 10, per_byte, free, err), Err(RawError::Corrupt("mine".into())));
+    }
 
     #[test]
     fn checked_pixel_count_accepts_up_to_the_cap_and_rejects_wraps() {
@@ -1596,17 +2598,15 @@ mod checked_arithmetic_tests {
         assert_eq!(checked_pixel_count(u64::from(u32::MAX), 2), None);
         // inputs wider than a 32-bit usize reach the gate untruncated (2^40 × 2^40 overflows u64).
         assert_eq!(checked_pixel_count(1 << 40, 1 << 40), None);
-        // checked pixel count over cap rejected
-        {
-            // MAX_SAMPLES = 2^30; one over is rejected.
-            assert_eq!(checked_pixel_count((1 << 30) + 1, 1), None);
-            assert_eq!(checked_pixel_count(1, (1 << 30) + 1), None);
-        }
-        // checked pixel count at cap accepted
-        {
-            assert_eq!(checked_pixel_count(1 << 30, 1), Some(1 << 30));
-            assert_eq!(checked_pixel_count(1 << 15, 1 << 15), Some(1 << 30));
-        }
+        // over the cap (whichever pointer width this is built for) rejected, and at it accepted
+        let cap = MAX_SAMPLES as u64;
+        assert_eq!(checked_pixel_count(cap + 1, 1), None);
+        assert_eq!(checked_pixel_count(1, cap + 1), None);
+        assert_eq!(checked_pixel_count(cap, 1), Some(cap));
+        assert_eq!(checked_pixel_count(1, cap), Some(cap));
+        assert_eq!(checked_pixel_count(1 << 13, cap >> 13), Some(cap));
+        assert_eq!(checked_pixel_count(1 << 13, (cap >> 13) + 1), None);
+        assert_eq!(checked_pixel_count(0, 1), None, "an empty picture is none");
         // checked pixel count small accepted
         {
             assert_eq!(checked_pixel_count(100, 100), Some(10_000));

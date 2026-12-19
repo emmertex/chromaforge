@@ -1,0 +1,2 @@
+### Remote denoising: a computer on another version is refused, not trusted
+- The computer that runs `denoise-serve` and the one that sends it tiles now have to be on the same version of the remote protocol. Before, a server that answers in the new scaled form could be read by an older app as if it were the model's own numbers, and the denoised picture came out too dark with no message. Now the two refuse each other on the first line with "protocol version 2 only", the app stops using that server, and this computer denoises every tile itself. Update both ends together.

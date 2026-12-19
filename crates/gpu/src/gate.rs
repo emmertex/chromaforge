@@ -1,37 +1,5 @@
-//! Turns at the GPU for batch work (exports), so many photos rendering side by side share the
-//! graphics card without over-committing its memory, and the window's own work (the loupe, the
-//! grid, drawing frames) always comes first.
-//!
-//! A thread marks its renders as batch work with [`crate::as_batch`]. Each batch render then holds
-//! a [`Permit`] for the device memory it needs ([`job_bytes`]) while it runs: it waits while the
-//! renders already holding permits use the budget ([`crate::set_batch_limits`]; by default a share
-//! of the card's memory, [`auto_limit`]) or the most jobs at once, while an interactive render is
-//! on the GPU, and while the window asked for room ([`crate::hold_batch`], e.g. while it resizes).
-//! One batch render may always run, whatever its size (a photo bigger than the budget still uses
-//! the GPU, alone). Interactive renders never wait: they are only counted.
-//!
-//! Between its submissions a batch render waits for its previous one to finish ([`throttle`]), so
-//! the queue never holds more than about one submission per export: the window's frames slot in
-//! between instead of waiting behind seconds of export work (with 14–16 exports queued at once
-//! the window drew no frame for 5 s, and resizing it failed with "Failed to wait for GPU to come
-//! idle").
-//!
-//! The second graphics card (`helper.rs`) has a gate of its own: its batch renders share its
-//! memory, never the editing card's (by default [`HELPER_SHARE_PERCENT`] of it: it draws no
-//! window), and only the thumbnails sent there come first. A thread's renders use the second
-//! card's gate inside [`on_helper`].
-//!
-//! **Both cards take batch photos** ([`order`]): each gate measures its card's speed for batch
-//! work ([`measured_rate`]), and a photo goes to the card whose running photos plus this one would
-//! finish soonest, so both cards work in proportion to their speed (the second card first on a
-//! tie, and whenever it has none while the interface is tracked).
-//!
-//! **The editing card yields to the interface** once the app tracks it ([`track`]; the desktop
-//! app does): batch work there waits until nothing was touched and no view rendered for [`idle`]
-//! (~1 s), takes one job at a time while a second card works, and a batch render already running
-//! there pauses between its submissions ([`yield_to_interaction`]) the moment a slider, brush, pan
-//! or photo change starts, so it never holds the card for a whole render while a draft waits. The
-//! second card draws no window: its batch work never waits for the interface.
+//! Batch GPU scheduling: memory/concurrency permits (`crate::as_batch`), submission throttling, and dual-card load balancing.
+//! Interactive renders never wait for batch; editing card yields to UI interaction (`yield_to_interaction`), while the helper card runs unthrottled.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -458,6 +426,21 @@ pub(crate) fn hold(d: Duration) {
     s.hold_until = Some(s.hold_until.map_or(until, |t| t.max(until)));
 }
 
+thread_local! {
+    /// How many renders on this thread have come back from the GPU with a picture ([`note_success`]).
+    static SUCCESSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A render on this thread was drawn by the GPU: the turn it runs in counts as work done for the card's measured speed
+/// ([`Permit`] drop). A render that failed (out of memory, busy) and went to the CPU leaves the count alone.
+pub(crate) fn note_success() {
+    let _ = SUCCESSES.try_with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+pub(crate) fn successes() -> u64 {
+    SUCCESSES.try_with(std::cell::Cell::get).unwrap_or(0)
+}
+
 /// A render's turn at the GPU; given back when dropped.
 pub(crate) struct Permit {
     bytes: u64,
@@ -466,6 +449,8 @@ pub(crate) struct Permit {
     held: bool,
     /// At the second card's gate.
     helper: bool,
+    /// This thread's [`successes`] when the turn began: the turn is work done only if it grew.
+    at: u64,
 }
 
 impl Drop for Permit {
@@ -477,7 +462,11 @@ impl Drop for Permit {
         if self.batch {
             s.held = s.held.saturating_sub(self.bytes);
             s.jobs = s.jobs.saturating_sub(1);
-            s.done = s.done.saturating_add(self.bytes);
+            // (only a turn in which a render came back counts: a card that fails each photo within a moment, and hands it
+            // to the CPU, would otherwise look the fastest, and be given the next one first)
+            if successes() != self.at {
+                s.done = s.done.saturating_add(self.bytes);
+            }
             if s.jobs == 0
                 && let Some(t) = s.busy_since.take()
             {
@@ -504,12 +493,12 @@ pub(crate) fn enter(bytes: u64, vram: u64, stop: &dyn Fn() -> bool) -> Option<Pe
     // (a render inside a turn already taken: nothing more to hold)
     let helper = uses_helper();
     if is_batch() && IN_TURN.try_with(|c| c.get()).unwrap_or(false) {
-        return Some(Permit { bytes: 0, batch: false, held: false, helper });
+        return Some(Permit { bytes: 0, batch: false, held: false, helper, at: successes() });
     }
     let mut s = state_of(helper);
     if !is_batch() {
         s.interactive += 1;
-        return Some(Permit { bytes, batch: false, held: true, helper });
+        return Some(Permit { bytes, batch: false, held: true, helper, at: successes() });
     }
     let start = Instant::now();
     let mut waited = false;
@@ -532,7 +521,7 @@ pub(crate) fn enter(bytes: u64, vram: u64, stop: &dyn Fn() -> bool) -> Option<Pe
                 WAITS.fetch_add(1, Ordering::Relaxed);
                 WAITED_MS.fetch_add(start.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
-            return Some(Permit { bytes, batch: true, held: true, helper });
+            return Some(Permit { bytes, batch: true, held: true, helper, at: successes() });
         }
         if !waited {
             waited = true;
@@ -660,6 +649,28 @@ mod tests {
             drop(b);
         });
         assert_eq!(usage().0, 0);
+        set_limits(None, None);
+    }
+
+    /// A card's measured speed counts the turns in which a render came back, not every turn taken: one that fails each
+    /// photo at once (and gives it to the CPU) credited the whole photo's bytes in no time, ranked first for the next.
+    #[test]
+    fn a_turn_counts_as_work_done_only_when_a_render_came_back() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_limits(Some(10 << 30), Some(3));
+        as_batch(|| {
+            let before = state().done;
+            drop(enter(1 << 20, 0, &|| false).unwrap()); // the render failed: the CPU has the photo
+            assert_eq!(state().done, before, "a turn that drew nothing is no work done");
+            let turn = enter(1 << 20, 0, &|| false).unwrap();
+            note_success();
+            drop(turn);
+            assert_eq!(state().done, before + (1 << 20), "a turn in which a render came back is");
+            // a success before the turn began is not this turn's
+            let later = enter(1 << 20, 0, &|| false).unwrap();
+            drop(later);
+            assert_eq!(state().done, before + (1 << 20));
+        });
         set_limits(None, None);
     }
 
@@ -824,6 +835,7 @@ mod tests {
         as_batch(|| {
             let p = on_helper(|| enter(64 << 20, 0, &|| false)).unwrap();
             std::thread::sleep(Duration::from_millis(20));
+            note_success(); // (a render came back from the card: the turn is work done)
             drop(p);
         });
         let r = measured_rate(true).expect("measured");

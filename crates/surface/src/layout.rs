@@ -1,6 +1,3 @@
-//! What a surface shows: the labels, icons and values of its keys and dials, pushed to it as the
-//! `surface.layout` event (see `docs/control-surfaces.md`).
-
 use serde::Serialize;
 
 use crate::binding::Binding;
@@ -8,43 +5,28 @@ use crate::devices::{ControlKind, DeviceDef, PageGroup};
 use crate::runtime::Runtime;
 use crate::targets::target_spec;
 
-/// The app's side of a layout: current values, translated labels, toggle states.
 pub trait Host {
-    /// The current value of a target, if it has one now (no active photo: none).
     fn value(&self, target: &str) -> Option<f64>;
-    /// A short, translated label for a binding.
     fn label(&self, binding: &Binding) -> String;
-    /// The icon a key shows for `binding` (the host may know better: an AI-mask preset's own).
     fn icon(&self, binding: &Binding) -> Option<&'static str> {
         crate::icons::icon_for(binding)
     }
-    /// On / off for bindings that toggle something (Auto Sync, Before/After…), if known.
     fn state(&self, binding: &Binding) -> Option<bool>;
-    /// Translate an English UI string.
     fn tr(&self, english: &str) -> String;
 }
 
-/// One key or button.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyView {
     pub control: String,
-    /// The binding (`null`: the key does nothing on this page).
     pub binding: Option<Binding>,
     pub label: String,
-    /// An icon name (`surface.icons` returns its SVG).
     pub icon: Option<&'static str>,
-    /// The value of a value key (`+0.35`), when values are shown.
     pub value: Option<String>,
-    /// Lit: the dial moves this key's value, the modifier is held, the toggle is on.
     pub active: bool,
-    /// How it is lit: `focus` (its value is on the dial), `held` (a modifier or a momentary
-    /// command while its key is down), `on` (a mode or toggle that is on); none when not lit.
-    /// Surfaces draw focus and the other two differently.
     pub state: Option<&'static str>,
 }
 
-/// One encoder.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DialView {
@@ -53,11 +35,9 @@ pub struct DialView {
     pub label: String,
     pub icon: Option<&'static str>,
     pub value: Option<String>,
-    /// Where the value sits between its ends, 0…1.
     pub position: Option<f64>,
 }
 
-/// A key page as a device with hardware page buttons shows it (its page `n`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyPageView {
@@ -65,36 +45,27 @@ pub struct KeyPageView {
     pub keys: Vec<KeyView>,
 }
 
-/// Everything a surface shows.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceLayout {
     pub device: &'static str,
     pub profile: String,
     pub context: String,
-    /// The current page of the key group and the dial group.
     pub key_page: Option<String>,
     pub dial_page: Option<String>,
-    /// The keys of the current key page.
     pub keys: Vec<KeyView>,
-    /// Key pages 1…n for devices that page their keys themselves; while a context page is
-    /// active, every one of them shows it.
     pub key_pages: Vec<KeyPageView>,
-    /// Plain buttons (the Dialpad's four).
     pub buttons: Vec<KeyView>,
     pub dials: Vec<DialView>,
-    /// The value the dial moves instead of its own, if a key put one there.
     pub focus: Option<String>,
     pub apply_to_selected: bool,
     pub follow_context: bool,
-    /// `#RRGGBB`.
     pub background: String,
     pub foreground: String,
     pub show_values: bool,
     pub haptics: bool,
 }
 
-/// Device pages offered by keypads that page in hardware (the Logi profile has this many).
 pub const DEVICE_KEY_PAGES: usize = 3;
 
 fn key_view(r: &Runtime, host: &dyn Host, control: &str, binding: Option<Binding>) -> KeyView {
@@ -122,7 +93,6 @@ fn key_view(r: &Runtime, host: &dyn Host, control: &str, binding: Option<Binding
     KeyView { control: control.to_string(), binding, label, icon, value, active: state.is_some(), state }
 }
 
-/// The layout of `device` now.
 pub fn build(r: &Runtime, device: &DeviceDef, host: &dyn Host) -> DeviceLayout {
     let look = &r.settings().look;
     let mut keys = Vec::new();

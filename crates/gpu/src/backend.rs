@@ -1,31 +1,7 @@
-//! Which wgpu backends the app lets wgpu use — for its compute device and for the desktop
-//! window (eframe) — and the crash sentinel around device creation (issue #136).
-//!
-//! wgpu loads the system driver of *every* backend in the instance's set while it enumerates
-//! adapters, even when it then picks another one: with Vulkan in the set, a broken Vulkan driver
-//! can crash the process (an access violation inside the driver DLL, which nothing can catch)
-//! although DX12 would have been used. So each backend is tried on its own, in order: on Windows
-//! Vulkan first and DX12 as the fallback (issue #934: DX12 compiles every kernel with FXC, which on
-//! a cold shader cache took 31 s on an RTX 2060; Vulkan builds them in a fraction of that). The
-//! window probes Vulkan under its crash marker (`window_renderer_order`): a start that dies in it
-//! tries Vulkan last next time, and the compute devices follow the window's backend. macOS uses
-//! Metal, Linux Vulkan (plus GL for the window when the build has it).
-//!
-//! Overrides, read once per process:
-//! - `{ENV_PREFIX}_GPU_BACKEND` = `dx12` | `vulkan` | `metal` | `gl` (comma lists allowed), `auto`
-//!   (the platform default), or `off` (no GPU compute; the window still needs one backend and
-//!   keeps the platform default);
-//! - else `WGPU_BACKEND` (wgpu's own variable, same names) for both the window and compute;
-//! - `{ENV_PREFIX}_GPU_ADAPTER` = (part of) a graphics card's name, any case (`4070`): the card for
-//!   the compute devices — the render device, the denoise network's, the face detector's
-//!   ([`pick_adapter`]).
-//! - else, for compute only, the saved preference ([`set_compute_preference`]: Settings ▸
-//!   Performance ▸ Graphics interface). On Windows, DX12 builds the compute shaders with FXC, which
-//!   can take many seconds at every start on some machines; Vulkan builds them much faster. The
-//!   window keeps the platform default, so a broken Vulkan driver can't stop it from opening.
-//!
-//! Backends this build doesn't contain (e.g. `gl`: the GL backend isn't compiled in) are ignored
-//! with a warning and the platform default is used.
+//! wgpu backend selection, probing order, and device-creation crash sentinel (#136).
+//! Backends are probed one at a time (broken Vulkan drivers can crash during enumeration).
+//! Windows: Vulkan first, DX12 fallback (#934: FXC cold-cache ~31s vs Vulkan); Windows ARM: DX12 first (#1029: Adreno Vulkan loss).
+//! Overrides: `{ENV_PREFIX}_GPU_BACKEND`, `WGPU_BACKEND`, `{ENV_PREFIX}_GPU_ADAPTER`, `{ENV_PREFIX}_GPU_SOFTWARE=1`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -76,6 +52,20 @@ pub fn choose(app: Option<&str>, wgpu: Option<&str>) -> BackendChoice {
     BackendChoice::Auto
 }
 
+/// The platform key for Windows on ARM (`aarch64`): DX12 before Vulkan (issue #1029).
+pub const WINDOWS_ARM: &str = "windows-aarch64";
+
+/// The platform key the backend defaults are chosen by, from `os` and `arch`
+/// (`std::env::consts::OS`/`ARCH`): [`WINDOWS_ARM`] for Windows on ARM, else `os`.
+pub fn platform_key<'a>(os: &'a str, arch: &str) -> &'a str {
+    if os == "windows" && arch == "aarch64" { WINDOWS_ARM } else { os }
+}
+
+/// [`platform_key`] for this process.
+pub fn this_platform() -> &'static str {
+    platform_key(std::env::consts::OS, std::env::consts::ARCH)
+}
+
 /// The backends compute devices use when nothing is asked for on `os` (`std::env::consts::OS`):
 /// the first of [`compute_backend_order`].
 pub fn default_compute_backends(os: &str) -> Backends {
@@ -87,6 +77,7 @@ pub fn default_compute_backends(os: &str) -> Backends {
 pub fn compute_backend_order(os: &str) -> Vec<Backends> {
     match os {
         "windows" => vec![Backends::VULKAN, Backends::DX12],
+        WINDOWS_ARM => vec![Backends::DX12, Backends::VULKAN],
         "macos" | "ios" => vec![Backends::METAL],
         _ => vec![Backends::PRIMARY],
     }
@@ -119,14 +110,25 @@ pub(crate) fn note_window_backend(b: wgpu::Backend) {
 fn has_hardware_adapter(backends: Backends) -> bool {
     let instance = crate::ctx::instance(backends);
     let adapters = with_marker(&format!("adapter probe ({backends:?})"), || pollster::block_on(instance.enumerate_adapters(backends)));
-    adapters.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+    adapters.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu || software_forced())
+}
+
+/// `<PREFIX>_GPU_SOFTWARE` is on: the compute device is the software adapter (CI/tests only).
+pub fn software_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| software_forced_from(lcc_brand::env("GPU_SOFTWARE").as_deref()))
+}
+
+/// [`software_forced`] from the variable's value: `1`, `true`, `yes` or `on`, any case.
+pub fn software_forced_from(env: Option<&str>) -> bool {
+    env.map(|s| s.trim().to_ascii_lowercase()).is_some_and(|s| matches!(s.as_str(), "1" | "true" | "yes" | "on"))
 }
 
 /// The automatic compute backend for this process ([`pick_compute_backend`]), decided once.
 fn auto_compute_backends() -> Backends {
     static AUTO: std::sync::OnceLock<Backends> = std::sync::OnceLock::new();
     *AUTO.get_or_init(|| {
-        let os = std::env::consts::OS;
+        let os = this_platform();
         let window = *WINDOW_BACKEND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let b = pick_compute_backend(&compute_backend_order(os), wgpu::Instance::enabled_backend_features(), window, has_hardware_adapter);
         log::info!("gpu: compute backend {b:?} (window {window:?})");
@@ -138,6 +140,7 @@ fn auto_compute_backends() -> Backends {
 pub fn default_window_backends(os: &str) -> Backends {
     match os {
         "windows" => Backends::VULKAN,
+        WINDOWS_ARM => Backends::DX12,
         "macos" | "ios" => Backends::METAL,
         // eframe's default (GL only when the build has it)
         _ => Backends::PRIMARY | Backends::GL,
@@ -192,20 +195,31 @@ fn env_choice() -> BackendChoice {
     })
 }
 
+/// Why there is no GPU when `{ENV_PREFIX}_GPU_BACKEND=off`: the one text of it ([`crate::env_off_reason`], the render
+/// device's creation and every module's creation say it).
+pub(crate) fn off_reason() -> String {
+    format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))
+}
+
+/// [`compute_backends`], or [`off_reason`] when the backend is switched off.
+pub(crate) fn compute_backends_or_off() -> Result<Backends, String> {
+    compute_backends().ok_or_else(off_reason)
+}
+
 /// The backends of the compute device (`None`: `{ENV_PREFIX}_GPU_BACKEND=off`).
 pub fn compute_backends() -> Option<Backends> {
     let choice = compute_choice(env_choice(), env_is_set(), COMPUTE_PREFERENCE.get().copied());
     let compiled = wgpu::Instance::enabled_backend_features();
     match choice {
         BackendChoice::Auto => Some(auto_compute_backends()),
-        c => resolve(c, default_compute_backends(std::env::consts::OS), compiled),
+        c => resolve(c, default_compute_backends(this_platform()), compiled),
     }
 }
 
 /// The backends for the desktop window's renderer (eframe/egui-wgpu). The window always needs
 /// one: `off` keeps the platform default.
 pub fn window_backends() -> Backends {
-    let default = default_window_backends(std::env::consts::OS);
+    let default = default_window_backends(this_platform());
     let choice = match env_choice() {
         BackendChoice::Off => BackendChoice::Auto,
         c => c,
@@ -256,8 +270,22 @@ pub fn instance_flags(flags: wgpu::InstanceFlags, env: Option<&str>) -> wgpu::In
 /// `WGPU_VALIDATION_INDIRECT_CALL` read from the environment. The compute devices pass wgpu's defaults here,
 /// so this is where those variables reach them: a Vulkan driver that reports no conformance version, like
 /// Mesa's Dozen (the only one on WSL2), is listed only with `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`.
+///
+/// API validation (the Vulkan validation layer, the DX12 debug layer) is on only when `WGPU_VALIDATION`
+/// asks for it ([`without_implicit_validation`]).
 pub fn instance_flags_from_env(flags: wgpu::InstanceFlags) -> wgpu::InstanceFlags {
+    let flags = without_implicit_validation(flags, std::env::var_os("WGPU_VALIDATION").is_some());
     instance_flags(flags.with_env(), std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().as_deref())
+}
+
+/// `flags` without the API validation wgpu turns on by itself in debug builds, unless
+/// `WGPU_VALIDATION` is set (`asked`; its value then decides, in `with_env`). With validation on,
+/// wgpu loads whatever validation layer is installed: on Windows with the Vulkan SDK that is the C++
+/// `VkLayer_khronos_validation`, whose allocator crashed debug test processes with an access
+/// violation when a new render worker thread first recorded commands (Nightly 45122572113, the
+/// headless pixel-bounds test aborting with no panic). Release builds never had it.
+pub fn without_implicit_validation(flags: wgpu::InstanceFlags, asked: bool) -> wgpu::InstanceFlags {
+    if asked { flags } else { flags - (wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::GPU_BASED_VALIDATION) }
 }
 
 /// The graphics card `<PREFIX>_GPU_ADAPTER` asks for: (part of) its name, trimmed and in lower
@@ -288,12 +316,22 @@ pub fn find_named_adapter<'a>(wanted: &str, adapters: impl IntoIterator<Item = (
 /// on `instance` with `backends`: the card `<PREFIX>_GPU_ADAPTER` names, else the
 /// high-performance one. A name that matches no card is logged and the high-performance one is
 /// used; never a panic.
-pub fn pick_adapter(instance: &wgpu::Instance, backends: Backends) -> Result<wgpu::Adapter, String> {
+pub fn pick_adapter(instance: &wgpu::Instance, backends: Backends) -> Result<wgpu::Adapter, CreateFailure> {
     pick_adapter_named(instance, backends, wanted_adapter().as_deref())
 }
 
 /// [`pick_adapter`] for an explicit `wanted` name (part of it, any case) instead of the variable's.
-pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted: Option<&str>) -> Result<wgpu::Adapter, String> {
+pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted: Option<&str>) -> Result<wgpu::Adapter, CreateFailure> {
+    if software_forced() {
+        // wgpu's fallback adapter is the software one (WARP on DX12, lavapipe on Vulkan)
+        return pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() }))
+            .map_err(|e| {
+                CreateFailure::Other(format!(
+                    "{} is set but there is no software adapter among {backends:?} ({e})",
+                    lcc_brand::env_var("GPU_SOFTWARE")
+                ))
+            });
+    }
     if let Some(w) = wanted {
         let all = pollster::block_on(instance.enumerate_adapters(backends));
         let infos: Vec<wgpu::AdapterInfo> = all.iter().map(|a| a.get_info()).collect();
@@ -308,7 +346,33 @@ pub fn pick_adapter_named(instance: &wgpu::Instance, backends: Backends, wanted:
     pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
     )
-    .map_err(|e| format!("no GPU adapter among {backends:?} ({e})"))
+    .map_err(|e| CreateFailure::NoAdapter(format!("no GPU adapter among {backends:?} ({e})")))
+}
+
+/// Why a GPU device could not be made, by kind (what the app tells the user depends on it, so it is a value and not
+/// something to be read back out of the text): no graphics adapter at all (no driver or Vulkan loader), or anything
+/// else (a software adapter skipped, a card too limited, kernels that did not build, a driver that did not answer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateFailure {
+    /// wgpu found no adapter among the backends it was asked to try.
+    NoAdapter(String),
+    Other(String),
+}
+
+/// The text a person reads.
+impl std::fmt::Display for CreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CreateFailure::NoAdapter(t) | CreateFailure::Other(t) => f.write_str(t),
+        }
+    }
+}
+
+/// (an error that is only text is of no particular kind)
+impl From<String> for CreateFailure {
+    fn from(text: String) -> Self {
+        CreateFailure::Other(text)
+    }
 }
 
 /// `{ENV_PREFIX}_GPU_BACKEND=off`.
@@ -511,7 +575,7 @@ pub fn forced_window_renderer(app: Option<&str>, wgpu: Option<&str>) -> Option<W
     app.and_then(WindowRenderer::parse).or_else(|| wgpu.and_then(WindowRenderer::parse))
 }
 
-/// The order in which the window's renderers are tried on `os`: the forced one (environment)
+/// The order in which the window's renderers are tried on `os` (a [`platform_key`]): the forced one (environment)
 /// first, then the one remembered from the last good start, then the platform chain — on Windows
 /// Vulkan, DX12, GL, then glow (issue #934: Vulkan builds the kernels much faster than DX12's FXC).
 /// A broken Vulkan driver can crash the process uncatchably (issue #136): the start's marker then
@@ -528,6 +592,7 @@ pub fn window_renderer_order(
 ) -> Vec<WindowRenderer> {
     let platform = match os {
         "windows" => vec![Backends::VULKAN, Backends::DX12, Backends::GL],
+        WINDOWS_ARM => vec![Backends::DX12, Backends::VULKAN, Backends::GL],
         "macos" | "ios" => vec![Backends::METAL],
         _ => vec![Backends::VULKAN, Backends::GL],
     };
@@ -557,6 +622,16 @@ mod tests {
     /// The environment names a backend: it wins over the saved preference; otherwise the
     /// preference applies; nothing at all is the platform default.
     #[test]
+    fn software_adapter_is_forced_only_by_a_yes() {
+        for on in ["1", "true", " YES ", "On"] {
+            assert!(software_forced_from(Some(on)), "{on}");
+        }
+        for off in [None, Some(""), Some("0"), Some("no"), Some("off"), Some("lavapipe")] {
+            assert!(!software_forced_from(off), "{off:?}");
+        }
+    }
+
+    #[test]
     fn compute_preference_applies_only_without_an_environment_choice() {
         let vulkan = BackendChoice::Use(Backends::VULKAN);
         let dx12 = BackendChoice::Use(Backends::DX12);
@@ -576,6 +651,15 @@ mod tests {
         assert_eq!(instance_flags(base, Some("0")), F::DEBUG);
         assert_eq!(instance_flags(F::empty(), Some("1")), F::VALIDATION_INDIRECT_CALL);
         assert_eq!(instance_flags(F::empty(), None), F::empty());
+    }
+
+    /// Debug builds' implicit API validation is off unless `WGPU_VALIDATION` asks; other flags stay.
+    #[test]
+    fn api_validation_is_off_unless_asked_for() {
+        use wgpu::InstanceFlags as F;
+        let debug_build = F::VALIDATION | F::GPU_BASED_VALIDATION | F::DEBUG;
+        assert_eq!(without_implicit_validation(debug_build, false), F::DEBUG);
+        assert_eq!(without_implicit_validation(debug_build, true), debug_build);
     }
     use super::*;
 
@@ -740,6 +824,16 @@ mod tests {
         // no card anywhere: still the first in the build (creation then reports why)
         assert_eq!(pick_compute_backend(&order, all, None, |_| false), vk);
         assert_eq!(compute_backend_order("macos"), [Backends::METAL]);
+        // Windows on ARM (issue #1029): DX12 first, Vulkan as the fallback
+        assert_eq!(compute_backend_order(WINDOWS_ARM), [Backends::DX12, Backends::VULKAN]);
+        assert_eq!(default_window_backends(WINDOWS_ARM), Backends::DX12);
+        assert_eq!(platform_key("windows", "aarch64"), WINDOWS_ARM);
+        assert_eq!(platform_key("windows", "x86_64"), "windows");
+        assert_eq!(platform_key("linux", "aarch64"), "linux");
+        let all = Backends::DX12 | Backends::VULKAN | Backends::GL;
+        let order = window_renderer_order(None, None, None, WINDOWS_ARM, all, false);
+        assert_eq!(order.first(), Some(&WindowRenderer::Wgpu(Backends::DX12)));
+        assert!(order.contains(&WindowRenderer::Wgpu(Backends::VULKAN)));
         assert_eq!(compute_backend_order("linux"), [Backends::PRIMARY]);
     }
 

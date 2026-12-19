@@ -1,6 +1,3 @@
-//! In the Alternative keymap set the backtick (`) key cycles the flag of the selection / active
-//! photo; Cmd+Up / Cmd+Down raise / lower it. In the Classic set ` toggles the Pick flag
-//! (`photo.flagToggle`, covered in `tests_keymap`) and cycling has no key.
 use egui::{Key, Modifiers};
 use lcc_catalog::{Flag, Op, Photo, PhotoId, Source};
 use serde_json::json;
@@ -24,6 +21,7 @@ fn app() -> lcc_engine::Result<LccApp> {
     }
     s.execute("library.sort", &json!({"key": "fileName", "ascending": true}))?;
     s.execute("library.select", &json!({"ids": [2]}))?;
+    s.undo.clear();
     let mut app = LccApp::new(s, crate::Services { png: None, ..Default::default() });
     app.ui.settings.keymap_set = super::KeymapSet::Alternative;
     super::set_active(super::KeymapSet::Alternative);

@@ -74,7 +74,10 @@ pub(crate) fn fill(j: &mut Journal, c: &mut Catalog, n: u64) {
         ops.push(Op::AddStack { stack: Stack { id: c.alloc_stack_id(), photos: vec![ids[3], ids[4]], collapsed: true } });
     }
     ops.push(Op::SetSha1 { id: ids[0], sha1: Some("A9993E364706816ABA3E25717850C26C9CD0D89D".into()) });
-    ops.push(Op::SetXmpStamp { id: ids[0], stamp: Some(XmpStamp { fingerprint: 7, file: Some(SidecarStat { mtime: 5, size: 9 }) }) });
+    ops.push(Op::SetXmpStamp {
+        id: ids[0],
+        stamp: Some(XmpStamp { fingerprint: 7, file: Some(SidecarStat { mtime: 5, size: 9 }), disagrees: false }),
+    });
     ops.push(Catalog::link_remote_op(link(ids[1], "asset-1")));
     ops.push(Op::SetPreview {
         id: ids[1],
@@ -369,6 +372,37 @@ fn damaged_or_missing_store_is_an_error_not_a_crash() {
     assert!(matches!(Journal::open(Box::new(FsStore::open(s3.path()).unwrap())), Err(CatalogError::Corrupt(_))));
 }
 
+/// A v4 library on an SMB share mounted by macOS (upstream issue 1407): the store's own flushes
+/// (on every commit and every writable open) fall back to a plain `fsync`, as the library's other
+/// files do, so the store is created, saved and opened there.
+#[test]
+fn the_store_flushes_with_the_fsync_fallback_without_a_full_flush() {
+    let s = Scratch::new("store-no-full-flush");
+    let path = s.path().join(DB_FILE);
+    let before = crate::safe_file::plain_fsyncs_on_this_thread();
+    {
+        let _smb = crate::safe_file::full_sync_unsupported();
+        drop(crate::db::CatalogDb::create(&path).unwrap());
+        let mid = crate::safe_file::plain_fsyncs_on_this_thread();
+        assert!(mid > before, "the new store's commit fell back to fsync");
+        drop(crate::db::CatalogDb::open(&path).unwrap());
+    }
+    assert!(crate::db::CatalogDb::open(&path).is_ok());
+}
+
+/// An empty store file is an error (as redb's own open says), never made into a new, empty catalog.
+#[test]
+fn an_empty_store_file_is_an_error_and_stays_empty() {
+    let s = Scratch::new("empty-store");
+    let path = s.path().join(DB_FILE);
+    std::fs::write(&path, b"").unwrap();
+    assert!(crate::db::CatalogDb::open(&path).is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "nothing was written into it");
+    std::fs::remove_file(&path).unwrap();
+    assert!(crate::db::CatalogDb::open(&path).is_err(), "a missing store is an error too");
+    assert!(!path.exists(), "and isn't created");
+}
+
 #[test]
 fn loading_reads_the_store_from_memory() {
     use redb::StorageBackend;
@@ -408,6 +442,104 @@ fn loading_reads_the_store_from_memory() {
     // a store larger than the limit is not read into memory (the load reads the file instead)
     assert!(crate::db::MemFile::read(&p, len - 1).is_err());
     assert!(crate::db::MemFile::read(&s.path().join("missing"), u64::MAX).is_err());
+}
+
+/// A store too large to read into memory first (issue #2244: 5 GB on an external hard disk, 38 minutes page by page)
+/// loads the same catalog read in large pieces, each part of the file once.
+#[test]
+fn a_store_too_large_for_memory_loads_the_same_catalog_read_in_pieces() {
+    let s = Scratch::new("pieces");
+    let want = {
+        let (mut j, mut c, _) = open(s.path());
+        fill(&mut j, &mut c, 2000);
+        j.snapshot(&c).unwrap();
+        c.to_snapshot()
+    };
+    let p = s.path().join(DB_FILE);
+    let mut db = crate::db::CatalogDb::open(&p).unwrap();
+    db.set_memory_max(0);
+    let (got, _, bad) = db.load().unwrap();
+    assert_eq!(bad, 0);
+    assert_eq!(got.to_snapshot(), want, "the same catalog as read from memory");
+    assert!(crate::progress::opening().is_none_or(|o| o.library != p.display().to_string()), "the load's progress went with it");
+    // and the store still opens as usual afterwards (nothing was written into it but redb's own marks)
+    let (_j, again, r) = open(s.path());
+    assert_eq!((r.failed, again.to_snapshot()), (0, want));
+}
+
+/// Issue #2244: the reporter's 5.1 GB store, on a computer of 16 GB or more (theirs has 64), is read into memory front to
+/// back in one pass rather than in pieces some of which run out; a computer that doesn't say keeps the fixed limit, and
+/// no figure for the memory panics or gives a load nothing.
+#[test]
+fn a_store_of_five_gigabytes_is_read_whole_on_a_computer_with_the_memory_for_it() {
+    use crate::db::load_memory_for;
+    let store = 5_111_705_600u64;
+    if cfg!(target_pointer_width = "64") {
+        assert!(load_memory_for(Some(64 << 30)) >= store);
+        assert!(load_memory_for(Some(16 << 30)) >= store);
+        assert!(load_memory_for(Some(8 << 30)) <= 4 << 30, "half an 8 GB computer at most");
+        assert_eq!(load_memory_for(None), 4 << 30);
+    }
+    for total in [None, Some(0), Some(1), Some(u64::MAX)] {
+        let max = load_memory_for(total);
+        assert!(max >= 256 << 20, "{total:?}: {max}");
+    }
+}
+
+/// [`crate::db::ChunkedFile`] as redb's storage: every read gives the file's bytes whichever pieces it spans, each
+/// piece is read from the file once, a write is seen by the next read, what doesn't fit the budget is read as asked,
+/// and no offset or length redb could ask for panics.
+#[test]
+fn the_piecewise_store_reads_each_piece_once_and_never_serves_old_bytes() {
+    use crate::db::{ChunkedFile, MemFile};
+    use redb::StorageBackend;
+    let s = Scratch::new("chunked");
+    let path = s.path().join("bytes");
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let len = bytes.len() as u64;
+    let f = ChunkedFile::with_chunk(MemFile::read(&path, u64::MAX).unwrap(), u64::MAX, 64 << 10).unwrap();
+    let reads = f.file_reads();
+    assert_eq!(f.len().unwrap(), len);
+    // pages in a scattered order, some across a piece's edge
+    for k in 0..400u64 {
+        let off = (k * 7919 * 4096 + 4000 * (k % 3)) % (len - 5000);
+        let mut out = vec![0u8; 4096 + (k % 5) as usize * 100];
+        f.read(off, &mut out).unwrap();
+        assert_eq!(out, bytes[off as usize..off as usize + out.len()], "read at {off}");
+    }
+    let pieces = len.div_ceil(64 << 10);
+    let (n, read) = reads.get();
+    assert!(n <= pieces, "{n} reads of the file for {pieces} pieces");
+    assert!(read <= len, "each piece read once: {read} of {len} bytes");
+    // a write is seen by the next read, across a piece's edge too
+    let edge = (64 << 10) - 10;
+    f.write(edge, &[0xAB; 20]).unwrap();
+    let mut out = [0u8; 40];
+    f.read(edge - 10, &mut out).unwrap();
+    assert_eq!(&out[10..30], &[0xAB; 20]);
+    assert_eq!(&out[..10], &bytes[edge as usize - 10..edge as usize]);
+    // hostile offsets and lengths: errors, never a panic
+    let mut buf = [0u8; 16];
+    for off in [len - 8, len, len + 1, u64::MAX - 4, u64::MAX] {
+        assert!(f.read(off, &mut buf).is_err(), "read at {off}");
+    }
+    f.read(len - 16, &mut buf).unwrap();
+    f.read(0, &mut []).unwrap();
+    f.write(len, &[]).unwrap();
+    // shrunk and grown: the pieces held are let go
+    f.set_len(1000).unwrap();
+    assert!(f.read(990, &mut buf).is_err());
+    f.set_len(2000).unwrap();
+    f.read(1500, &mut buf).unwrap();
+    assert_eq!(buf, [0u8; 16], "new bytes are zero, not the old ones");
+
+    // no budget: every read goes to the file as asked, with the same bytes
+    let g = ChunkedFile::with_chunk(MemFile::read(&path, u64::MAX).unwrap(), 0, 64 << 10).unwrap();
+    let mut out = vec![0u8; 5000];
+    g.read(64_000, &mut out).unwrap();
+    assert_eq!(out, bytes[64_000..69_000]);
+    assert_eq!(g.file_reads().get(), (2, 5000), "two pieces spanned, read as asked");
 }
 
 #[test]
@@ -490,6 +622,85 @@ fn catalog_folder_new_open_recent() {
     assert_eq!(r.startup(true), None, "Alt held: the chooser");
     std::fs::write(&file, b"not json").unwrap();
     assert_eq!(RecentCatalogs::load(&file), RecentCatalogs::default());
+}
+
+#[test]
+fn a_damaged_or_unreadable_recent_list_is_never_overwritten() {
+    let s = Scratch::new("recent-damaged");
+    let file = RecentCatalogs::file_in(s.path());
+    std::fs::write(&file, b"{\"paths\": [").unwrap();
+    let (r, problem) = RecentCatalogs::load_checked(&file);
+    assert_eq!(r, RecentCatalogs::default());
+    let Some(library::SettingsProblem::SetAside { kept }) = problem else { panic!("{problem:?}") };
+    assert_eq!(std::fs::read(s.path().join(&kept)).unwrap(), b"{\"paths\": [", "the damaged list is kept aside");
+    // the new list goes where the damaged one was
+    RecentCatalogs { paths: vec![s.path().join("lib")], ..Default::default() }.save(&file).unwrap();
+    assert_eq!(RecentCatalogs::load(&file).paths.len(), 1);
+    // a list that can't be read (here: a folder in its place) is left alone and never written over
+    let blocked = s.path().join("blocked").join("recent-catalogs.json");
+    std::fs::create_dir_all(&blocked).unwrap();
+    let (r, problem) = RecentCatalogs::load_checked(&blocked);
+    assert_eq!(r, RecentCatalogs::default());
+    assert!(matches!(problem, Some(library::SettingsProblem::Unreadable { .. })), "{problem:?}");
+    assert!(RecentCatalogs::default().save(&blocked).is_err());
+    assert!(blocked.is_dir());
+}
+
+#[test]
+fn catalog_settings_that_cant_be_read_are_never_overwritten() {
+    let s = Scratch::new("settings-unreadable");
+    let file = s.path().join(library::SETTINGS_FILE);
+    // unreadable: a folder where the file should be
+    std::fs::create_dir_all(&file).unwrap();
+    let (cs, problem) = CatalogSettings::load_checked(s.path());
+    assert!(cs.keep_backups > 0);
+    assert!(matches!(problem, Some(library::SettingsProblem::Unreadable { .. })), "{problem:?}");
+    let err = CatalogSettings::new_library().save(s.path()).unwrap_err().to_string();
+    assert!(err.contains("isn't overwritten"), "{err}");
+    assert!(file.is_dir());
+    std::fs::remove_dir(&file).unwrap();
+    // damaged: a plain load changes nothing on disk, and saving over it is refused until the
+    // library is opened (which moves it aside and says so)
+    std::fs::write(&file, b"{\"keepBackups\": \"lots\"").unwrap();
+    assert!(CatalogSettings::load(s.path()).keep_backups > 0);
+    assert_eq!(std::fs::read(&file).unwrap(), b"{\"keepBackups\": \"lots\"");
+    assert!(CatalogSettings { keep_backups: 1, ..Default::default() }.save(s.path()).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"{\"keepBackups\": \"lots\"");
+    assert!(matches!(CatalogSettings::load_checked(s.path()).1, Some(library::SettingsProblem::SetAside { .. })));
+    CatalogSettings { keep_backups: 1, ..Default::default() }.save(s.path()).unwrap();
+    assert_eq!(CatalogSettings::load(s.path()).keep_backups, 1);
+    // well-formed JSON of the wrong shape is the user's too: not overwritten
+    std::fs::write(&file, b"{\"keepBackups\": \"lots\"}").unwrap();
+    assert!(CatalogSettings { keep_backups: 2, ..Default::default() }.save(s.path()).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"{\"keepBackups\": \"lots\"}");
+}
+
+#[test]
+fn damaged_catalog_settings_are_set_aside_and_reported() {
+    let s = Scratch::new("settings-aside");
+    let file = s.path().join(library::SETTINGS_FILE);
+    for bytes in [&b"{not json"[..], b"\xff\xfe\x00", b"7", b"{\"keepBackups\": -1}", &[b'['; 10_000][..], b""] {
+        std::fs::write(&file, bytes).unwrap();
+        let (cs, problem) = CatalogSettings::load_checked(s.path());
+        let problem = problem.expect("a damaged file is reported");
+        assert!(matches!(problem, library::SettingsProblem::SetAside { .. }), "{problem:?}");
+        assert!(cs.keep_backups > 0 && cs.test_integrity, "new-library defaults: backups on");
+        assert!(!file.exists(), "moved aside, so a later save can't overwrite it");
+        // reported once: the next load sees no file
+        assert!(CatalogSettings::load_checked(s.path()).1.is_none());
+    }
+    let kept: Vec<Vec<u8>> = std::fs::read_dir(s.path())
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("catalog-settings.json.corrupt-"))
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect();
+    assert_eq!(kept.len(), 6, "every damaged copy kept under its own name");
+    assert!(kept.iter().any(|b| b == b"{not json"));
+    // a good file is read as it is, with no problem
+    CatalogSettings { keep_backups: 3, ..CatalogSettings::default() }.save(s.path()).unwrap();
+    let (cs, problem) = CatalogSettings::load_checked(s.path());
+    assert_eq!((cs.keep_backups, problem), (3, None));
 }
 
 #[test]
@@ -605,6 +816,8 @@ fn large_sorts_match_the_plain_sort() {
         SortKey::FileSize,
         SortKey::Random,
         SortKey::Custom,
+        SortKey::Quality,
+        SortKey::AiAesthetic,
     ] {
         for ascending in [true, false] {
             let sort = Sort { key, ascending, seed: 7, ..Default::default() };
@@ -619,6 +832,9 @@ fn large_sorts_match_the_plain_sort() {
                     SortKey::Rating => a.rating.cmp(&b.rating),
                     SortKey::FileSize => a.file_size.cmp(&b.file_size),
                     SortKey::Random => query::mix64(query::mix64(7) ^ a.id.0).cmp(&query::mix64(query::mix64(7) ^ b.id.0)),
+                    // no photo in this fixture was quality scanned or AI scored: every score is absent and the
+                    // key ties, as the query's own key does
+                    SortKey::Quality | SortKey::AiAesthetic => std::cmp::Ordering::Equal,
                 }
                 // ties: by file name (not the name sort, nor the shuffle), then id
                 .then_with(|| match key {
@@ -747,7 +963,7 @@ pub(crate) fn stored_meta(dir: &Path, key: &str) -> Option<String> {
     let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
     let r = db.begin_read().unwrap();
     let t = r.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta")).unwrap();
-    t.get(key).unwrap().map(|v| String::from_utf8(v.value().to_vec()).unwrap())
+    t.get(key).unwrap().map(|v| String::from_utf8(crate::sealed::json_of(v.value()).to_vec()).unwrap())
 }
 
 /// A library with photos in its store, then marked as an older build left it: `version` set to
@@ -759,7 +975,13 @@ pub(crate) fn older_store(tag: &str, version: Option<&str>) -> Scratch {
         fill(&mut j, &mut c, 3);
         j.snapshot(&c).unwrap();
     }
-    let db = redb::Database::open(s.path().join(DB_FILE)).unwrap();
+    mark_older(s.path(), version);
+    s
+}
+
+/// Mark the store in `dir` as an older build left it: `version` set to `version`, or removed when `None`.
+pub(crate) fn mark_older(dir: &Path, version: Option<&str>) {
+    let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
     let w = db.begin_write().unwrap();
     {
         let mut meta = w.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta")).unwrap();
@@ -769,7 +991,6 @@ pub(crate) fn older_store(tag: &str, version: Option<&str>) -> Scratch {
         };
     }
     w.commit().unwrap();
-    s
 }
 
 /// A format-12 field (`SetContent.preview_checked`), the kind a format-11 build drops.
@@ -809,6 +1030,65 @@ fn an_older_store_is_marked_with_this_format_before_the_log_grows() {
     assert_eq!(r2.upgraded_from, None, "upgraded once");
     assert_eq!(c2.len(), c.len());
     assert_eq!(c2.photos().map(|p| p.preview_checked.clone()).filter(|v| v == "0.9.0").count(), 1);
+}
+
+/// The open that upgrades a store keeps what it loaded as the baseline the first checkpoint compares against, so a
+/// photo, album or stack deleted after it is removed from the store. (It used to reopen the store without loading it:
+/// the first checkpoint saw nothing to remove, the deletions came back on the next open, and the integrity test failed
+/// at every exit, so no scheduled backup was made.)
+#[test]
+fn a_deletion_after_an_upgrade_on_open_is_saved() {
+    let s = Scratch::new("upgrade-delete");
+    {
+        let (mut j, mut c, _) = open(s.path());
+        fill(&mut j, &mut c, 6);
+        j.snapshot(&c).unwrap();
+    }
+    mark_older(s.path(), Some("11"));
+    let (mut j, mut c, r) = open(s.path());
+    assert_eq!(r.upgraded_from, Some(11), "the open upgraded the store");
+    let photo = c.photos().last().unwrap().id;
+    let album = c.albums().next().unwrap().id;
+    let stack = c.stacks().next().unwrap().id;
+    let ops = vec![c.delete_photos_permanently_ops(&[photo]), Op::RemoveAlbum { id: album }, Op::RemoveStack { id: stack }];
+    for op in &ops {
+        c.apply(op.clone()).unwrap();
+    }
+    j.append(&ops).unwrap();
+    let report = j.check_integrity(&c).unwrap(); // checkpoints into the store, then resets the log
+    assert!(report.ok(), "{report:?}");
+    let n = c.len();
+    drop(j);
+    let (_j, back, _) = open(s.path());
+    assert_eq!(back.len(), n, "the deleted photo stays deleted");
+    assert!(!back.photos().any(|p| p.id == photo));
+    assert_eq!(back.albums().count(), 0, "the deleted album stays deleted");
+    assert_eq!(back.stacks().count(), 0, "the deleted stack stays deleted");
+}
+
+/// The same for a deletion the upgrade-open replays from the log an older build left.
+#[test]
+fn a_deletion_replayed_by_an_upgrade_on_open_is_saved() {
+    let s = Scratch::new("upgrade-replay-delete");
+    let photo = {
+        let (mut j, mut c, _) = open(s.path());
+        fill(&mut j, &mut c, 3);
+        j.snapshot(&c).unwrap();
+        let photo = c.photos().last().unwrap().id;
+        let del = c.delete_photos_permanently_ops(&[photo]);
+        c.apply(del.clone()).unwrap();
+        j.append(&[del]).unwrap(); // in the log only: quit before the next checkpoint
+        photo
+    };
+    mark_older(s.path(), Some("11"));
+    let (mut j, c, r) = open(s.path());
+    assert_eq!(r.upgraded_from, Some(11));
+    assert!(!c.photos().any(|p| p.id == photo), "the replay deleted it");
+    j.snapshot(&c).unwrap();
+    drop(j);
+    let (_j, back, _) = open(s.path());
+    assert!(!back.photos().any(|p| p.id == photo), "the replayed deletion came back after the checkpoint");
+    assert_eq!(back.len(), 2);
 }
 
 /// A store with no `version` in its `meta` table counts as format 0 and is upgraded the same way.
@@ -941,4 +1221,34 @@ fn exit_backup_skips_a_catalog_unchanged_since_the_last() {
     assert!(j.backup_if_due(&c).unwrap().is_some(), "prefs.json changed");
     // unknown: changed
     assert!(CatalogSettings::load(s.path()).backup_wanted(library::now_secs(), None));
+}
+
+/// Saving windows in the settings of a backed-up catalog needs no new backup; a later backup keeps the windows.
+#[test]
+fn saving_the_windows_is_no_change_to_back_up() {
+    let s = Scratch::new("bk-windows");
+    let (mut j, c, _) = open(s.path());
+    CatalogSettings { backup: BackupSchedule::EveryExit, ..CatalogSettings::load(s.path()) }.save(s.path()).unwrap();
+    assert!(j.backup_if_due(&c).unwrap().is_some(), "the first one");
+    let mark = j.backup_mark().unwrap();
+    let windows = serde_json::json!({"primary": {"size": [1200.0, 800.0], "position": [40.0, 60.0]}});
+    CatalogSettings { windows: Some(windows.clone()), ..CatalogSettings::load(s.path()) }.save(s.path()).unwrap();
+    assert_eq!(j.backup_mark().unwrap(), mark, "the windows are not part of what a backup is for");
+    assert!(j.backup_if_due(&c).unwrap().is_none(), "no backup for a window moved");
+    // a later backup (re-saves settings) keeps them
+    CatalogSettings { backup: BackupSchedule::EveryExit, backup_mark: None, ..CatalogSettings::load(s.path()) }.save(s.path()).unwrap();
+    assert!(j.backup_if_due(&c).unwrap().is_some());
+    assert_eq!(CatalogSettings::load(s.path()).windows, Some(windows), "the backup's settings save kept the windows");
+}
+
+/// Windows of an unwritable shape never cost the other settings on read (windows are the UI's to judge).
+#[test]
+fn odd_windows_never_cost_the_catalog_settings() {
+    let s = Scratch::new("odd-windows");
+    for odd in [r#""lots""#, "[1, 2]", "1e300", r#"{"primary": {"size": "huge"}}"#, "null"] {
+        std::fs::write(s.path().join(library::SETTINGS_FILE), format!(r#"{{"keepBackups": 7, "windows": {odd}}}"#)).unwrap();
+        let (cs, problem) = CatalogSettings::load_checked(s.path());
+        assert!(problem.is_none(), "{odd}: {problem:?}");
+        assert_eq!(cs.keep_backups, 7, "{odd}");
+    }
 }

@@ -16,6 +16,7 @@ lcc-raster = { workspace = true }
 lcc-develop = { workspace = true }
 lcc-raw = { workspace = true }
 lcc-inpaint = { workspace = true }
+lcc-cable = { workspace = true }
 lcc-genfill = { workspace = true }
 lcc-filters = { workspace = true }
 serde_json = { workspace = true }
@@ -23,10 +24,11 @@ rayon = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+lcc-testkit = { workspace = true }
 wat = "1.228"
 dhat = { workspace = true }
 lcc-scenes = { workspace = true }
+lcc-fidelity = { workspace = true }
 proptest = { workspace = true }
 image = { workspace = true }
 serde_json = { workspace = true }
-lcc-testkit = { workspace = true }

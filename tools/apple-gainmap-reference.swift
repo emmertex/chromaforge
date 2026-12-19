@@ -15,7 +15,7 @@ func run() throws {
     guard args.count == 3 else { throw ProbeError("usage: apple-gainmap-reference INPUT OUTPUT_DIRECTORY") }
     let input = URL(fileURLWithPath: args[1])
     let output = URL(fileURLWithPath: args[2], isDirectory: true)
-    // Refuse existing destinations: reference runs must not overwrite another run.
+    // Never overwrite another run's output.
     guard !FileManager.default.fileExists(atPath: output.path) else { throw ProbeError("output directory already exists") }
     guard let source = CGImageSourceCreateWithURL(input as CFURL, nil),
           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
@@ -43,7 +43,7 @@ func run() throws {
           bounds.width * bounds.height <= 32_000_000 else { throw ProbeError("unsupported image extent (limit 32 MP)") }
     let width = Int(bounds.width), height = Int(bounds.height)
     let context = CIContext(options: [.workingFormat: CIFormat.RGBAf, .workingColorSpace: linear, .cacheIntermediates: false])
-    // All files retain stored orientation. Core Image's bitmap row order is kept for both renders.
+    // Stored orientation retained; Core Image bitmap row order kept for both renders.
     func render(_ image: CIImage) -> Data {
         var rgba = [Float](repeating: 0, count: width * height * 4)
         rgba.withUnsafeMutableBytes { buffer in
@@ -70,7 +70,7 @@ func run() throws {
     if let value = maker["48"] as? NSNumber { info["maker48"] = value.doubleValue }
     if let metadata = auxiliary[kCGImageAuxiliaryDataInfoMetadata as String] {
         guard CFGetTypeID(metadata as CFTypeRef) == CGImageMetadataGetTypeID() else { throw ProbeError("invalid auxiliary metadata type") }
-        // The Core Foundation type check above makes this bridge infallible.
+        // CF type check above makes this cast infallible.
         let tags = CGImageMetadataCopyTags(metadata as! CGImageMetadata) as? [CGImageMetadataTag] ?? []
         for tag in tags {
             if (CGImageMetadataTagCopyName(tag) as String?) == "HDRGainMapHeadroom",

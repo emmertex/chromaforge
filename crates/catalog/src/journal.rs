@@ -5,8 +5,10 @@
 //!   state after op `N` in catalog format `V` ([`VERSION`]); replaced atomically (temp + fsync +
 //!   rename).
 //! - `catalog.log` — JSON lines, one per op applied after the snapshot:
-//!   `{"seq":N,"crc":C,"op":{…}}` where `C` is the CRC-32 of the op's JSON text. Appends are
-//!   fsynced before [`Journal::append`] returns.
+//!   `{"seq":N,"crc":C,"op":{…}}` where `C` is the CRC-32 of the op's JSON text. Natively, appends
+//!   are handed to a writer thread of the log's own and are durable once [`Journal::flush`] returns
+//!   (the engine waits for it before a command reports success); elsewhere they are fsynced before
+//!   [`Journal::append`] returns.
 //!
 //! Loading = snapshot + replay of the records with `seq > snapshot seq`. Recovery rules:
 //! - a **torn final record** (crash mid-append: truncated line or bad CRC at the end) is dropped
@@ -40,7 +42,10 @@
 //! # Format versions
 //!
 //! The snapshot's `version` is the catalog format, and it covers the log beside it: the log has
-//! no header of its own, and is only ever appended to under a snapshot of this build's format.
+//! no header of its own, and is appended to under a snapshot of this build's format. (One exception: when the
+//! snapshot that brings an older JSON library to this format can't be written, the open goes on with a warning and the
+//! upgrade is retried at the next open; the v4 store's format is set before the open
+//! finishes or the open is refused.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -63,6 +68,18 @@
 //! | 16 | Before / After: the import state and Set Before kept with the photo | `Op::SetBefore`, `Photo.before`, `Photo.import_state` |
 //! | 17 | Export status: when a photo was last exported (the grid's exported badge; Reset Export Status) | `Op::SetExported`, `Photo.exported` |
 //! | 18 | vignetting calibration maps (like Capture One's LCC "Uniform Light"), stored once and referenced from the develop settings | `Op::AddVignettingMap`, `Op::SetVignettingMapState`, `Catalog.vignetting_maps`, `Optics.vignetting_calibration` (an id), `Optics.vignetting_calibration_amount` |
+//! | 19 | Pixel Shift merges remember their frames | `Op::SetMergeSources`, `Photo.merge_sources` |
+//! | 20 | Image Quality Scanner scores (issue #1313) | `Analysis.quality` (`QualityScan`: sharpness, noise, exposure, compression, score, verdict, the flag a scan wrote) |
+//! | 21 | the Image Quality Scanner assigns star ratings (issue #1362) | `QualityScan.rating_written` |
+//! | 22 | Pixel Shift merges remember how they were made (registered or plain, the hold-out verdict, why plain) | `MergeSources.registration` (`MergeRegistration`) |
+//! | 23 | Custom Order in folders (issue #1583): the order set by hand for the photos of one folder of the library | `FolderRecord.photo_order` |
+//! | 24 | Raw + JPEG companions: a JPEG beside its raw imports as the raw's companion, not a photo of its own (issue #1692) | `Op::SetCompanion`, `Photo.companion_jpeg` |
+//! | 25 | Source colour: the file's bits per channel, colour model and ICC profile name, for the Bits Per Channel, Source Color Mode and Source Color Profile smart-album fields | `Meta.source_colour` |
+//! | 26 | Assisted Culling report: subject/eye focus, per-face eyes-open/uncertain state, misfire/exposure/document reject categories, cached burst signatures, and manual overrides (issue #1996) | `Op::SetCullReport`, `Photo.cull_report` |
+//! | 27 | AI aesthetic score (issue #488) | `Analysis.ai_aesthetic` |
+//! | 28 | checksummed records in the v4 store: every JSON value carries a CRC32 over table, key and value, so a bit flipped on disk is caught on open and on import (issue #1903); upgrading seals the older records in the same transaction | `crate::sealed` (store layout, no new field) |
+//! | 29 | a folder made in the app is listed in Folders before a photo is in it (issue #2000) | `FolderRecord.kept` |
+//! | 30 | the colour noise reduction of process V14 filters the sensor's noise, measured once per raw file by its decode and kept with the photo and its virtual copies | `Op::SetSensorNoise`, `Photo.sensor_noise` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -73,13 +90,16 @@
 //!   snapshot in this build's format (also for a new library), before anything is appended — so a
 //!   library is never a mix, and older builds refuse it from then on instead of reading part of it.
 //!   The v4 store (`db`) is upgraded the same way: its `meta.version` is set to this build's
-//!   format (one small write; the records stay as the older build wrote them, which this build
-//!   reads), and if that write fails the open is refused with the library unchanged.
+//!   format (one transaction: the records stay as the older build wrote them, which this build
+//!   reads, and a store from before format 28 has them all sealed in the same write), and if that write fails the open
+//!   is refused with the library unchanged.
 //!   [`LoadReport::upgraded_from`] says when that happened.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
-//!   is never mistaken for a torn tail or damage. (Builds up to v0.2.0 refuse a v2 snapshot with
+//!   is never mistaken for a torn tail or damage. (A log line longer than [`MAX_CHECKED_LINE`] is not checked by the
+//!   early pass that guards a v4 store's upgrade; the replay refuses it too, but by then the upgrade's backup and
+//!   format mark were written.) (Builds up to v0.2.0 refuse a v2 snapshot with
 //!   "unsupported format".)
 //! - **An unknown layout is refused, untouched** (upstream #3962): a snapshot at a readable version
 //!   with a top-level key other than `format`, `version`, `seq` and `catalog`, or a `segments`
@@ -95,7 +115,7 @@ pub(crate) const FORMAT: &str = "lcc-catalog";
 pub(crate) const V4_FORMAT: &str = "lcc-catalog-db";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 30;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -119,8 +139,14 @@ pub struct LoadReport {
     pub replayed: usize,
     /// Records skipped because the snapshot already contained them.
     pub stale: usize,
-    /// Records whose op failed to apply (should never happen; reported, not fatal).
+    /// Records whose op failed to apply (should never happen; reported, not fatal), and the
+    /// [`Self::unreadable`] ones.
     pub failed: usize,
+    /// Records in the v4 store (`catalog.redb`) that could not be decoded: left out of the
+    /// catalog and left as they are in the store. While there are any, nothing that rewrites the
+    /// store from the catalog in memory runs (Optimise; the whole rewrite after another writer
+    /// changed the store): it would delete them.
+    pub unreadable: usize,
     /// Bytes of a torn final record that were dropped.
     pub torn_bytes: u64,
     /// Partial records left mid-log by a failed append that was retried (written by builds that
@@ -136,8 +162,22 @@ pub struct LoadReport {
     /// With [`Self::upgraded_from`] on disk: the verified copy of the library as it was before the
     /// upgrade (`backups/before-v<N> <time>/`), which the older version still opens.
     pub upgrade_backup: Option<std::path::PathBuf>,
-    /// What [`Catalog::repair`] changed in a damaged snapshot (empty for a sound one).
+    /// What [`Catalog::repair`] changed in a damaged JSON snapshot (empty for a sound one): one line per change, so a stack
+    /// that lost a member and then went counts twice. The v4 store is not repaired as it opens: see [`Self::damage_found`].
     pub repaired: Vec<String>,
+    /// For a v4 store: what [`Catalog::repair`] would change in the catalog as loaded (a stack with fewer than two photos,
+    /// a photo in two stacks, a folder loop, History beyond the limit…), found on a copy and by kind
+    /// ([`crate::RepairKind`]); empty for a sound store. Nothing is changed or written for it: user data is not
+    /// rewritten on opening, so this is for whoever shows the library's state ("this library has N inconsistencies").
+    /// Counters lifted past the store's ids are reported as [`crate::RepairKind::Counters`].
+    pub damage_found: Vec<crate::RepairNote>,
+    /// Collections and stacks of the v4 store filed under a key other than their own id: left in the store, not loaded
+    /// (the record under the real key, when there is one, is the one kept), and counted in [`Self::unreadable`] too.
+    pub misfiled: usize,
+    /// Of [`Self::unreadable`], the records of the v4 store that failed their checksum (format 28, `crate::sealed`): damaged
+    /// on disk or read from the wrong place, so what they hold can't be trusted even where it still decodes. Left out and
+    /// kept in the store as the other unreadable records are.
+    pub checksum_failed: usize,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr
@@ -205,6 +245,21 @@ pub(crate) type DbSlot = Option<crate::db::CatalogDb>;
 #[cfg(target_arch = "wasm32")]
 pub(crate) type DbSlot = Option<()>;
 
+/// Whether the log carries every change since the checkpoint the v4 store holds, and the store is the file this session
+/// loaded or wrote (the baseline the proof starts from: a store replaced under it is not that). `false` without a v4 store.
+#[cfg(not(target_arch = "wasm32"))]
+fn log_proves_the_store(db: &DbSlot, log: &[u8], seq: u64, catalog: &Catalog) -> bool {
+    db.as_ref().is_some_and(|db| db.is_as_left() && db.log_carries_every_change(log, seq, catalog))
+}
+
+/// The web build keeps no v4 store, so there is nothing to prove against and the close checkpoints, as it always did. (Not
+/// reached today: the gate in [`Journal::close_with_unlogged`] needs `v4`, which is never set here. It is the same answer
+/// as the native function gives without a store, kept so that answer is stated in one place per target.)
+#[cfg(target_arch = "wasm32")]
+fn log_proves_the_store(_db: &DbSlot, _log: &[u8], _seq: u64, _catalog: &Catalog) -> bool {
+    false
+}
+
 pub struct Journal {
     /// The v4 store: snapshots are its checkpoints. `None` while a background checkpoint has it
     /// (see `v4`).
@@ -233,6 +288,8 @@ pub struct Journal {
     durable_seq: u64,
     /// The log's length and record count right after op `durable_seq`.
     durable_at: (u64, u64),
+    /// About the most bytes of records [`Journal::append`] hands to the log at a time ([`APPEND_CHUNK`]; smaller in tests).
+    append_chunk: usize,
     /// Ops applied (and handed to the log) that a failed log write lost: the log ends before them,
     /// no append is taken until a snapshot holds them ([`Journal::snapshot_with_unlogged`]).
     lost: u64,
@@ -258,11 +315,53 @@ fn io(e: std::io::Error) -> CatalogError {
     CatalogError::Io(e.to_string())
 }
 
-/// One log line (without the newline) for op number `seq`.
+/// One log line (without the newline) for op number `seq`. For an op that can be written as JSON: one that can't gives
+/// an empty body (a record that reads back as "newer"), which is why the log's own writer ([`Journal::append`]) doesn't
+/// use this but [`op_json`], and refuses the op.
 pub fn encode_record(seq: u64, op: &Op) -> String {
-    let body = serde_json::to_string(op).unwrap_or_default();
+    record_with_body(seq, &serde_json::to_string(op).unwrap_or_default())
+}
+
+/// The JSON of an op for the log: an error when it can't be written (never an empty body with a valid checksum).
+fn op_json(op: &impl serde::Serialize) -> Result<String> {
+    serde_json::to_string(op).map_err(|e| CatalogError::Invalid(format!("an edit can't be saved: {e}")))
+}
+
+/// One log line (without the newline) for record `seq` holding the op whose JSON is `body`.
+fn record_with_body(seq: u64, body: &str) -> String {
     let crc = crc32fast::hash(body.as_bytes());
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
+}
+
+/// About the most op JSON one log record holds when a large batch is written as several (issue #1361).
+const SPLIT_BODY: usize = 4 << 20;
+/// About the most bytes of records [`Journal::append`] hands to the log at a time.
+const APPEND_CHUNK: usize = 32 << 20;
+
+/// The JSON of the records `op` is written as, each handed to `out`. Every op is one record, but a batch whose JSON
+/// passes [`SPLIT_BODY`]: it is written as consecutive batches of its ops, each about that size at most, which replay
+/// one after the other to what the whole batch does (issue #1361). A Lightroom import of millions of photos is one
+/// batch; as one record it took several copies of gigabytes to write, was longer than a log open reads, and a crash
+/// while it was written lost all of it. A single op inside the batch is never cut.
+fn record_bodies(op: &Op, out: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+    let Op::Batch { ops } = op else { return out(&op_json(op)?) };
+    if ops.len() < 2 {
+        return out(&op_json(op)?);
+    }
+    const OPEN: &str = "{\"op\":\"batch\",\"ops\":[";
+    let mut body = String::new();
+    for sub in ops {
+        let json = op_json(sub)?;
+        if !body.is_empty() && body.len().saturating_add(json.len()) > SPLIT_BODY {
+            body.push_str("]}");
+            out(&body)?;
+            body.clear();
+        }
+        body.push_str(if body.is_empty() { OPEN } else { "," });
+        body.push_str(&json);
+    }
+    body.push_str("]}");
+    out(&body)
 }
 
 /// Parse one log line (without the newline). `None` if it's malformed, the CRC doesn't match, or
@@ -272,6 +371,21 @@ pub fn decode_record(line: &str) -> Option<(u64, Op)> {
         Line::Record(seq, op) => Some((seq, op)),
         Line::Newer(_) | Line::Bad => None,
     }
+}
+
+/// A log line's record as `Journal::open` reads it: the record itself, or the one that retried a failed append after the torn
+/// fragment on the same line (`resync`); `last` is the number of the last record read. For the readers that follow a log
+/// without opening the library.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
+pub(crate) fn decode_line_or_resync(line: &[u8], last: u64) -> Option<(u64, Op)> {
+    std::str::from_utf8(line).ok().and_then(|l| decode_record(l.trim_end_matches('\r'))).or_else(|| resync(line, last).map(|(_, record)| record))
+}
+
+/// Whether a log line is a whole, checksummed record: what makes a bad line before it damage, not a torn tail
+/// ([`Journal::open`] drops a bad line with no record after it as torn, and keeps the log as damaged when one follows).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read by `transfer`, which is native-only
+pub(crate) fn line_is_a_record(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|l| matches!(decode_line(l.trim_end_matches('\r')), Line::Record(..)))
 }
 
 /// One log line, decoded.
@@ -312,10 +426,55 @@ fn newer(what: String) -> CatalogError {
 /// library a newer build has written to is refused untouched.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refuse_newer_records(log: &[u8]) -> Result<()> {
-    for l in log.split(|b| *b == b'\n') {
-        if let Ok(Line::Newer(seq)) = std::str::from_utf8(l).map(|l| decode_line(l.trim_end_matches('\r'))) {
-            return Err(newer(format!("{LOG} record {seq} holds a change this version doesn't know")));
+    refuse_newer_records_in(log)
+}
+
+/// The longest log line [`refuse_newer_records_in`] holds in memory; the rest of a longer line is
+/// skipped (no record this build writes comes near it, and the replay judges such a line itself).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_CHECKED_LINE: usize = 16 << 20;
+
+/// [`refuse_newer_records`] over a stream: one line in memory at a time (at most
+/// [`MAX_CHECKED_LINE`] bytes of it), so a large log isn't read whole just to be checked.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn refuse_newer_records_in(mut log: impl std::io::BufRead) -> Result<()> {
+    let mut line = Vec::new();
+    let mut overlong = false;
+    loop {
+        let chunk = log.fill_buf().map_err(|e| CatalogError::Io(format!("{LOG}: {e}")))?;
+        if chunk.is_empty() {
+            break;
         }
+        let (part, ends) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(at) => (chunk.get(..at).unwrap_or_default(), true),
+            None => (chunk, false),
+        };
+        if !overlong {
+            if line.len().saturating_add(part.len()) > MAX_CHECKED_LINE {
+                overlong = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(part);
+            }
+        }
+        let used = if ends { part.len().saturating_add(1) } else { part.len() };
+        log.consume(used);
+        if ends {
+            check_line(&line, overlong)?;
+            line.clear();
+            overlong = false;
+        }
+    }
+    check_line(&line, overlong)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_line(l: &[u8], overlong: bool) -> Result<()> {
+    if overlong {
+        return Ok(());
+    }
+    if let Ok(Line::Newer(seq)) = std::str::from_utf8(l).map(|l| decode_line(l.trim_end_matches('\r'))) {
+        return Err(newer(format!("{LOG} record {seq} holds a change this version doesn't know")));
     }
     Ok(())
 }
@@ -364,6 +523,15 @@ fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
 /// as before streaming. Fills in the serialise / write+sync times and the size.
 fn write_snapshot(store: &mut dyn Store, seq: u64, catalog: &Catalog) -> std::io::Result<SnapshotTiming> {
     let t0 = web_time::Instant::now();
+    // a NaN or infinity would be written as `null`, and the snapshot (which replaces the old one and empties the
+    // log) would then not open at all: refused, nothing written ([`crate::Catalog::apply`] refuses such values, so
+    // this is only met by one that got in another way)
+    if let Some(field) = crate::finite::non_finite_field(catalog) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the catalog holds a value that can't be saved (`{field}` is not a finite number); the snapshot was not written"),
+        ));
+    }
     let mut serialize_ms = 0.0;
     let bytes = store.write_atomic_with(SNAPSHOT, &mut |w| {
         use std::io::Write;
@@ -510,6 +678,7 @@ impl Journal {
                 refuse_unknown_layout(store.as_mut(), Some(bytes.as_slice()))?;
                 let s: SnapFile = serde_json::from_slice(&bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
                 let mut catalog = s.catalog;
+                // (a snapshot is read whole or refused: it has no records the load skipped, so the full repair applies)
                 report.repaired = catalog.repair();
                 for r in &report.repaired {
                     log::warn!("{SNAPSHOT}: {r}");
@@ -566,6 +735,7 @@ impl Journal {
             unacked: std::collections::VecDeque::new(),
             durable_seq: snapshot_seq,
             durable_at: (0, 0),
+            append_chunk: APPEND_CHUNK,
             lost: 0,
         };
         let log = log.unwrap_or_default();
@@ -617,7 +787,12 @@ impl Journal {
                 }
                 _ => {
                     // bad record (or a gap): torn tail if nothing good follows, else damage
-                    let mut rest_has_good = false;
+                    // A well-formed record that doesn't follow the store (its number is past the next one) is not a torn
+                    // tail: the log belongs to a later state than the store holds (a store restored from an older copy
+                    // over a log that now routinely holds records). It is kept as a damaged copy, as when good records
+                    // follow a bad one, not dropped unannounced.
+                    let gap = matches!(record, Some((seq, _)) if seq > j.seq.saturating_add(1));
+                    let mut rest_has_good = gap;
                     for l in log[next..].split(|b| *b == b'\n') {
                         match std::str::from_utf8(l).map(|l| decode_line(l.trim_end_matches('\r'))) {
                             Ok(Line::Record(..)) => rest_has_good = true,
@@ -651,7 +826,18 @@ impl Journal {
                 j.store.truncate(LOG, good_end as u64).map_err(io)?;
                 j.log_bytes = good_end as u64;
             } else if needs_newline {
+                // Written and synced before anything is appended after the record, and checked: natively the log
+                // is written by a thread of its own, whose failed write would show only later, after this byte was
+                // counted as written. The next record would then be glued to this one (`…}{"seq":…`), and the
+                // next open would drop both.
                 j.store.append(LOG, b"\n").map_err(io)?;
+                j.store.flush(LOG).map_err(io)?;
+                if let Some(why) = j.store.log_progress(LOG).and_then(|p| p.failed) {
+                    return Err(CatalogError::Io(format!(
+                        "{LOG}: its last record can't be ended with a newline ({why}); nothing was changed. Check that \
+                         the drive has free space and can be written to, then open the library again"
+                    )));
+                }
                 j.log_bytes = good_end as u64 + 1;
             } else {
                 j.log_bytes = good_end as u64;
@@ -698,44 +884,68 @@ impl Journal {
             return Err(CatalogError::Io(format!("{} change(s) are waiting for a snapshot (a catalog log write failed)", self.lost)));
         }
         let t0 = web_time::Instant::now();
-        let mut buf = String::new();
-        let mut seq = self.seq;
-        for op in ops {
-            // a damaged snapshot can claim the last sequence number: refuse rather than wrap
-            seq = seq
-                .checked_add(1)
-                .ok_or_else(|| CatalogError::Corrupt("the catalog's op sequence is exhausted (restore it from a backup)".into()))?;
-            let record = encode_record(seq, op);
-            // JSON has no NaN or infinity: serde writes them as null, which passes the CRC and then fails
-            // to parse, refusing the library as "newer" on the next open. Such an op is refused here
-            // instead, before the log has it (issue #2140).
-            if decode_record(&record).is_none() {
-                return Err(CatalogError::Invalid("an edit holds a value that can't be saved (not a finite number)".into()));
-            }
-            buf.push_str(&record);
-            buf.push('\n');
-        }
         if self.tail_dirty {
             self.store.truncate(LOG, self.log_bytes).map_err(io)?;
             self.tail_dirty = false;
         }
-        if let Err(e) = self.store.append(LOG, buf.as_bytes()) {
-            // Part of the batch may be in the file. Cut it back to the last whole record, so the
+        // The records are handed to the log [`APPEND_CHUNK`] bytes at a time, so a large batch never sits in memory
+        // as one string (issue #1361); all of them or none stay in the log.
+        let tail0 = self.pending.as_ref().map(|p| p.tail.len());
+        let mut buf = String::new();
+        let mut written = 0u64;
+        let mut seq = self.seq;
+        let mut records = 0u64;
+        let mut appended = Ok(());
+        for op in ops {
+            appended = record_bodies(op, &mut |body| {
+                // a damaged snapshot can claim the last sequence number: refuse rather than wrap
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| CatalogError::Corrupt("the catalog's op sequence is exhausted (restore it from a backup)".into()))?;
+                let record = record_with_body(seq, body);
+                // JSON has no NaN or infinity: serde writes them as null, which passes the CRC and then fails
+                // to parse, refusing the library as "newer" on the next open. Such an op is refused here
+                // instead, before the log has it (issue #2140).
+                if decode_record(&record).is_none() {
+                    return Err(CatalogError::Invalid("an edit holds a value that can't be saved (not a finite number)".into()));
+                }
+                records += 1;
+                buf.push_str(&record);
+                buf.push('\n');
+                if buf.len() >= self.append_chunk {
+                    self.hand_over(&buf)?;
+                    written += buf.len() as u64;
+                    buf.clear();
+                }
+                Ok(())
+            });
+            if appended.is_err() {
+                break;
+            }
+        }
+        if appended.is_ok() && !buf.is_empty() {
+            appended = self.hand_over(&buf);
+            written += buf.len() as u64;
+        }
+        if let Err(e) = appended {
+            // Part of the ops may be in the file. Cut it back to the last whole record before them, so the
             // retry (same seqs) starts on a clean line instead of after a fragment that would
             // read back as damage.
             if let Err(t) = self.store.truncate(LOG, self.log_bytes) {
                 log::error!("catalog: can't cut the log back after a failed append: {t}");
                 self.tail_dirty = true;
             }
-            return Err(io(e));
+            if let (Some(p), Some(len)) = (self.pending.as_mut(), tail0) {
+                p.tail.truncate(len);
+            }
+            return Err(e);
         }
         if let Some(p) = self.pending.as_mut() {
-            p.tail.extend_from_slice(buf.as_bytes());
-            p.tail_records += ops.len() as u64;
+            p.tail_records += records;
         }
         self.seq = seq;
-        self.log_records += ops.len() as u64;
-        self.log_bytes += buf.len() as u64;
+        self.log_records += records;
+        self.log_bytes += written;
         if self.store.log_progress(LOG).is_some() {
             // acknowledged once the store's log thread has synced it
             self.unacked.push_back((self.log_bytes, seq, self.log_records));
@@ -747,7 +957,16 @@ impl Journal {
         self.stats.last_append_ms = ms;
         self.stats.max_append_ms = self.stats.max_append_ms.max(ms);
         if profiling() {
-            eprintln!("catalog: append {} op(s), {} B: {ms:.2} ms", ops.len(), buf.len());
+            eprintln!("catalog: append {} op(s), {records} record(s), {written} B: {ms:.2} ms", ops.len());
+        }
+        Ok(())
+    }
+
+    /// Hand `records` (whole lines) to the log, and to the background snapshot's tail when one is running.
+    fn hand_over(&mut self, records: &str) -> Result<()> {
+        self.store.append(LOG, records.as_bytes()).map_err(io)?;
+        if let Some(p) = self.pending.as_mut() {
+            p.tail.extend_from_slice(records.as_bytes());
         }
         Ok(())
     }
@@ -801,7 +1020,18 @@ impl Journal {
         self.lost = 0;
         let t2 = web_time::Instant::now();
         // A crash here leaves old records in the log; they are skipped by seq on load.
-        self.store.write_atomic(LOG, b"").map_err(io)?;
+        // (A log that is empty already is left as it is: replacing it with another empty file gives it a new inode and
+        // modification time, which a backup copies again.)
+        if !self.log_is_empty()
+            && let Err(e) = self.store.write_atomic(LOG, b"")
+        {
+            // emptied, but the folder entry may not survive a power cut: the old log (records all `<= seq`) returns and
+            // is skipped on load, so the reset still counts; say so
+            if !crate::store::published_not_durable(&e) {
+                return Err(io(e));
+            }
+            log::warn!("catalog: the log was emptied, but its folder could not be made durable: {e}");
+        }
         timing.reset_ms = ms_since(t2);
         timing.total_ms = ms_since(t0);
         timing.blocking_ms = timing.total_ms;
@@ -813,6 +1043,51 @@ impl Journal {
         self.tail_dirty = false;
         self.mark_all_durable();
         Ok(())
+    }
+
+    /// Whether the log holds nothing: nothing appended since it was reset (or opened empty) and the file is empty or absent.
+    fn log_is_empty(&mut self) -> bool {
+        self.log_bytes == 0
+            && self.log_records == 0
+            && !self.tail_dirty
+            && self.pending.is_none()
+            && self.store.read(LOG).is_ok_and(|l| l.is_none_or(|b| b.is_empty()))
+    }
+
+    /// What closing a library does with the catalog. A v4 library whose log is short, with nothing queued that the log
+    /// doesn't hold, only makes the log durable ([`Journal::flush`]) and leaves the store alone: the next open replays the
+    /// log to the state at close, and a store the close doesn't touch isn't copied again by a file-level backup. That is
+    /// done only when it is shown that the log carries EVERY change since the last checkpoint (the store's baseline with the
+    /// log's records applied is the live catalog, id counters included: [`crate::db::CatalogDb::log_carries_every_change`]),
+    /// so a change made without an op (an id allocated and unused, a catalog edited without being logged) is saved too, and
+    /// a failed log write is still rescued by the checkpoint, as before. The checkpoint is made when the log has grown to
+    /// what compacts it mid-session ([`SnapshotPolicy`], as [`Journal::wants_snapshot`]: at 2,000 records or 16 MiB, not
+    /// below), when changes are queued that the log doesn't hold (`unlogged`, or a lost log write), when the log can't be
+    /// followed, and for a library that isn't a v4 store. A checkpoint of a catalog the store already holds writes nothing
+    /// (`CatalogDb::matches_baseline`), so a close with no edit changes no file.
+    pub fn close_with_unlogged(&mut self, catalog: &Catalog, unlogged: u64) -> Result<()> {
+        if let Err(e) = self.wait() {
+            log::warn!("catalog: background snapshot failed ({e}); writing one now");
+        }
+        let _ = self.check_log();
+        let short = self.log_records < self.policy.max_records && self.log_bytes < self.policy.max_bytes;
+        // (`unlogged == 0` matters even when the proof holds: a queued change that changes nothing leaves `seq` where it was, and
+        // the engine, which keeps its queue until `seq` has moved by `unlogged`, would keep reporting the queue as unsaved;
+        // `lost == 0` only saves reading the log: `flush` fails when a write was lost)
+        if self.v4 && unlogged == 0 && self.lost == 0 && self.log_records > 0 && short && self.log_is_all_there_is(catalog) {
+            return Ok(());
+        }
+        // (a log write that failed shows in `flush`; the checkpoint saves what the log lost, `check_log` folds it in)
+        self.snapshot_with_unlogged(catalog, unlogged)
+    }
+
+    /// The log is durable and carries every change since the last checkpoint.
+    fn log_is_all_there_is(&mut self, catalog: &Catalog) -> bool {
+        if self.flush().is_err() || self.lost > 0 {
+            return false;
+        }
+        let Some(log) = self.store.read(LOG).ok().flatten() else { return false };
+        log_proves_the_store(&self.db, &log, self.seq, catalog)
     }
 
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy
@@ -919,6 +1194,16 @@ impl Journal {
         let t1 = web_time::Instant::now();
         self.snapshot_seq = p.seq;
         if let Err(e) = self.store.write_atomic(LOG, &p.tail) {
+            if crate::store::published_not_durable(&e) {
+                // trimmed log is in place but its folder entry may not survive a power cut; it holds records (a failed
+                // write's) the old log lacks, which stay unacknowledged: counters describe the file as now, error
+                // still reported
+                self.log_records = p.tail_records;
+                self.log_bytes = p.tail.len() as u64;
+                self.retry_at_records = self.log_records + self.policy.max_records;
+                log::error!("catalog: the trimmed log is written, but its folder could not be made durable: {e}");
+                return Err(io(e));
+            }
             // the log stays whole (stale records are skipped on load); compact again later
             self.retry_at_records = self.log_records + self.policy.max_records;
             log::error!("catalog: can't trim the log after a snapshot: {e}");
@@ -1144,5 +1429,334 @@ mod tests_resync {
         // a retry is still recognised past `last`: the fragment logs nothing valid, but the CRC
         // matches, so the double `Some` is only reached with `last >= 4`
         assert_eq!(resync(&line, 100).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+    }
+
+    /// The retried record is taken only where it continues the log: its number is at most the last one read plus one.
+    /// Record 5: after 4 it is the next record, after 5 or 9 a retry of one already read; after 3 it skips record 4
+    /// (not a continuation), after 0 it skips four.
+    #[test]
+    fn resync_takes_the_retried_record_up_to_the_next_number_and_no_further() {
+        let record = encode_record(5, &Op::Batch { ops: vec![] });
+        let mut line = b"{\"seq\":4,\"crc\":99,\"op\":{\"op\":\"bat".to_vec();
+        let fragment = line.len();
+        line.extend_from_slice(record.as_bytes());
+        for (last, takes) in [(0, false), (3, false), (4, true), (5, true), (9, true)] {
+            assert_eq!(resync(&line, last).map(|(at, (seq, _))| (at, seq)), takes.then_some((fragment, 5)), "last = {last}");
+        }
+        assert!(resync(&line, u64::MAX).is_some(), "the largest number never wraps past the record");
+    }
+}
+
+#[cfg(test)]
+mod tests_log {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::store::MemStore;
+    use crate::{Photo, PhotoId, Source};
+
+    /// A store over memory whose appends and snapshot writes can be made to fail.
+    #[derive(Clone)]
+    struct Flaky {
+        files: MemStore,
+        /// Appends handed to the store so far.
+        appends: Arc<AtomicUsize>,
+        /// From this append (counting from 0) on, appends fail (`usize::MAX`: never).
+        fail_from: Arc<AtomicUsize>,
+        fail_snapshot: Arc<AtomicBool>,
+    }
+
+    impl Flaky {
+        fn new() -> Flaky {
+            Flaky {
+                files: MemStore::new(),
+                appends: Arc::default(),
+                fail_from: Arc::new(AtomicUsize::new(usize::MAX)),
+                fail_snapshot: Arc::default(),
+            }
+        }
+        fn log(&self) -> Vec<u8> {
+            self.files.get(LOG).unwrap_or_default()
+        }
+    }
+
+    impl Store for Flaky {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.files.read(name)
+        }
+        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            if name == SNAPSHOT && self.fail_snapshot.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("snapshot write failed"));
+            }
+            self.files.write_atomic(name, data)
+        }
+        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            let n = self.appends.fetch_add(1, Ordering::SeqCst);
+            if n >= self.fail_from.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.files.append(name, data)
+        }
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.files.truncate(name, len)
+        }
+        fn describe(&self) -> String {
+            "flaky".into()
+        }
+    }
+
+    fn add(c: &mut Catalog, j: &mut Journal) -> PhotoId {
+        let id = c.alloc_photo_id();
+        let p = Photo::new(id, Source::File { path: format!("/p/{}.jpg", id.0) }, "p.jpg", "JPEG", 4, 3, "2026-01-01");
+        let op = Op::AddPhoto { photo: Box::new(p) };
+        c.apply(op.clone()).unwrap();
+        j.append(&[op]).unwrap();
+        id
+    }
+
+    fn ratings(c: &mut Catalog, id: PhotoId, n: u8) -> Vec<Op> {
+        let ops: Vec<Op> = (1..=n).map(|r| Op::SetRating { id, rating: r % 6 }).collect();
+        for op in &ops {
+            c.apply(op.clone()).unwrap();
+        }
+        ops
+    }
+
+    fn open(f: &Flaky) -> (Journal, Catalog, LoadReport) {
+        Journal::open(Box::new(f.clone())).unwrap()
+    }
+
+    /// A batch larger than one hand-over to the log (32 MiB; small here) is counted whole: `log_bytes` is what the file
+    /// holds, so a cut-back to it (after a failure, or a dirty tail) never cuts a record that was acknowledged.
+    #[test]
+    fn a_batch_handed_to_the_log_in_several_chunks_is_counted_whole() {
+        let f = Flaky::new();
+        let (mut j, mut c, _) = open(&f);
+        j.append_chunk = 150;
+        let id = add(&mut c, &mut j);
+        let before = f.appends.load(Ordering::SeqCst);
+        let ops = ratings(&mut c, id, 9);
+        j.append(&ops).unwrap();
+        assert!(f.appends.load(Ordering::SeqCst) - before >= 3, "the batch was meant to go in several chunks");
+        assert_eq!(j.log_bytes(), f.log().len() as u64, "the journal's count of the log is the log");
+        assert_eq!((j.log_records(), j.seq()), (10, 10));
+        drop(j);
+        let (_, back, r) = open(&f);
+        assert_eq!((r.replayed, r.torn_bytes, r.damaged), (10, 0, None));
+        assert_eq!(back.photo(id).unwrap().rating, c.photo(id).unwrap().rating);
+    }
+
+    /// A hand-over that fails after an earlier chunk of the batch was written: none of the batch stays in the log (the
+    /// file is cut back to the last whole record before it, nothing is counted), and the retry, with the same numbers,
+    /// reads back cleanly.
+    #[test]
+    fn a_failure_after_the_first_chunk_leaves_none_of_the_batch() {
+        let f = Flaky::new();
+        let (mut j, mut c, _) = open(&f);
+        j.append_chunk = 150;
+        let id = add(&mut c, &mut j);
+        let (len, seq, records) = (f.log().len(), j.seq(), j.log_records());
+        let ops = ratings(&mut c, id, 9);
+        // the next batch's first chunk goes through, its second fails
+        f.fail_from.store(f.appends.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        assert!(matches!(j.append(&ops), Err(CatalogError::Io(_))));
+        assert_eq!(f.log().len(), len, "part of the failed batch was left in the log");
+        assert_eq!((j.log_bytes(), j.seq(), j.log_records()), (len as u64, seq, records));
+        // the same ops again (same numbers) once the disk has room
+        f.fail_from.store(usize::MAX, Ordering::SeqCst);
+        j.append(&ops).unwrap();
+        drop(j);
+        let (_, back, r) = open(&f);
+        assert_eq!((r.replayed, r.torn_bytes, r.torn_fragments, r.damaged), (10, 0, 0, None));
+        assert_eq!(back.photo(id).unwrap().rating, c.photo(id).unwrap().rating);
+    }
+
+    /// `wants_snapshot` at, below and above each limit: the limits are inclusive (a log of exactly `max_records` records or
+    /// `max_bytes` bytes is due), as the close-time rule is.
+    #[test]
+    fn a_log_is_due_for_compaction_at_its_limits_and_not_below() {
+        let f = Flaky::new();
+        let (mut j, mut c, _) = open(&f);
+        j.policy = SnapshotPolicy { max_records: 10, max_bytes: u64::MAX };
+        let id = add(&mut c, &mut j);
+        for k in 1..=12u64 {
+            assert_eq!(j.log_records(), k);
+            assert_eq!(j.wants_snapshot(), k >= 10, "{k} records, limit 10");
+            let ops = ratings(&mut c, id, 1);
+            j.append(&ops).unwrap();
+        }
+        // bytes
+        let f = Flaky::new();
+        let (mut j, mut c, _) = open(&f);
+        add(&mut c, &mut j);
+        let bytes = j.log_bytes();
+        for (limit, due) in [(bytes + 1, false), (bytes, true), (bytes - 1, true)] {
+            j.policy = SnapshotPolicy { max_records: u64::MAX, max_bytes: limit };
+            assert_eq!(j.wants_snapshot(), due, "{bytes} bytes, limit {limit}");
+        }
+        let _ = id;
+    }
+
+    /// After a compaction that failed, the next attempt waits for another `max_records` records: at that many (not one
+    /// fewer) it is due again.
+    #[test]
+    fn a_failed_compaction_is_retried_after_another_max_records_records() {
+        let f = Flaky::new();
+        let (mut j, mut c, _) = open(&f);
+        j.policy = SnapshotPolicy { max_records: 10, max_bytes: u64::MAX };
+        let id = add(&mut c, &mut j);
+        for _ in 0..11 {
+            let ops = ratings(&mut c, id, 1);
+            j.append(&ops).unwrap();
+        }
+        assert_eq!(j.log_records(), 12);
+        assert!(j.wants_snapshot());
+        f.fail_snapshot.store(true, Ordering::SeqCst);
+        j.snapshot(&c).expect_err("the snapshot write fails");
+        // retry at 12 + 10 = 22 records
+        while j.log_records() < 22 {
+            assert!(!j.wants_snapshot(), "{} records: too early to retry", j.log_records());
+            let ops = ratings(&mut c, id, 1);
+            j.append(&ops).unwrap();
+        }
+        assert!(j.wants_snapshot(), "22 records: due again");
+    }
+
+    /// Two log records with the same number but different bodies (what a second writer on a share that could not lock
+    /// leaves): the first is taken, the second is skipped as already in the snapshot and counted in `stale`, which is its
+    /// only trace. Pinned as it is today.
+    #[test]
+    fn a_second_record_with_a_number_already_taken_is_skipped_and_counted() {
+        let m = MemStore::new();
+        drop(Journal::open(Box::new(m.clone())).unwrap());
+        let photo = |id: u64, name: &str| Op::AddPhoto {
+            photo: Box::new(Photo::new(PhotoId(id), Source::File { path: format!("/p/{name}") }, name, "JPEG", 4, 3, "2026-01-01")),
+        };
+        let first = photo(1, "first.jpg");
+        let second_writer = photo(2, "second.jpg");
+        let rating = Op::SetRating { id: PhotoId(1), rating: 3 };
+        let log = [encode_record(1, &first), encode_record(1, &second_writer), encode_record(2, &rating)].join("\n") + "\n";
+        m.set(LOG, log.into_bytes());
+        let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!((r.replayed, r.stale, r.failed, r.damaged.clone()), (2, 1, 0, None), "{r:?}");
+        assert!(loaded.photo(PhotoId(2)).is_none(), "the second record's photo is not in the catalog");
+        assert_eq!(loaded.photo(PhotoId(1)).map(|p| p.rating), Some(3));
+    }
+
+    /// A line that is a torn fragment followed by a record that skips a number is not a continuation: it reads as a bad
+    /// line, and with nothing after it is dropped as a torn tail (a plain record that skips a number is kept as damage
+    /// instead). Pinned as it is today.
+    #[test]
+    fn a_fragment_glued_to_a_record_past_the_next_number_is_a_torn_tail() {
+        let m = MemStore::new();
+        drop(Journal::open(Box::new(m.clone())).unwrap());
+        let photo =
+            Op::AddPhoto { photo: Box::new(Photo::new(PhotoId(1), Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 4, 3, "2026-01-01")) };
+        let skipping = encode_record(3, &Op::SetRating { id: PhotoId(1), rating: 2 });
+        let log = format!("{}\n{{\"seq\":2,\"crc\":1,\"op\":{{\"op\":\"set{skipping}\n", encode_record(1, &photo));
+        m.set(LOG, log.clone().into_bytes());
+        let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
+        assert_eq!((r.replayed, r.torn_fragments, r.damaged.clone()), (1, 0, None), "{r:?}");
+        assert!(r.torn_bytes > 0);
+        assert_eq!(loaded.photo(PhotoId(1)).map(|p| p.rating), Some(0));
+    }
+
+    /// An op that can't be written as JSON is refused with its own message, never written as an empty body with a valid
+    /// checksum (which reads back as "a newer version's record").
+    #[test]
+    fn an_op_that_cannot_be_serialised_is_an_error_not_an_empty_record() {
+        struct Broken;
+        impl serde::Serialize for Broken {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("no way to write this"))
+            }
+        }
+        match op_json(&Broken) {
+            Err(CatalogError::Invalid(m)) => assert!(m.contains("can't be saved") && m.contains("no way to write this"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(op_json(&Op::Batch { ops: vec![] }).unwrap(), serde_json::to_string(&Op::Batch { ops: vec![] }).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tests_not_durable {
+    use super::*;
+    use crate::safe_file::fail_dir_syncs;
+    use crate::store::FsStore;
+    use crate::{Photo, Source};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lcc-journal-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A log reset whose folder can't be synced still counts: the snapshot holds every record and the old log a power
+    /// cut could restore is skipped on load; counters then describe an empty log.
+    #[test]
+    fn a_log_reset_whose_folder_cannot_be_synced_still_resets_the_journal() {
+        let dir = temp_dir("reset");
+        let (mut journal, catalog, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        let mut catalog = catalog;
+        let id = catalog.alloc_photo_id();
+        let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 4, 3, "2026-01-01")) };
+        catalog.apply(op.clone()).unwrap();
+        journal.append(&[op]).unwrap();
+        journal.flush().unwrap();
+        assert!(!journal.log_is_empty());
+        {
+            let _fault = fail_dir_syncs();
+            journal.snapshot(&catalog).expect("the snapshot and the reset took effect");
+        }
+        assert!(journal.log_is_empty(), "the log was emptied");
+        assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), b"");
+        // the folder reloads to the same catalog
+        drop(journal);
+        let (_, reloaded, report) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        assert_eq!(reloaded.photos().count(), 1, "the photo the log held is in the snapshot");
+        // nothing is replayed or skipped as stale: the log that was reset is empty (the old one did not come back)
+        assert_eq!((report.replayed, report.stale, report.damaged.clone()), (0, 0, None), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A background compaction whose trimmed log was put in place but whose folder could not be synced: the log file now
+    /// is the records appended meanwhile, so the journal counts exactly those (a later cut-back to `log_bytes` then lands
+    /// on a record boundary of the file as it is), and still reports the error.
+    #[test]
+    fn a_background_compaction_whose_trimmed_log_cannot_be_synced_counts_the_trimmed_log() {
+        let dir = temp_dir("trim");
+        let (mut j, mut c, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        let add = |c: &mut Catalog, j: &mut Journal, i: u64| {
+            let id = c.alloc_photo_id();
+            let p = Photo::new(id, Source::File { path: format!("/p/{i}.jpg") }, "p.jpg", "JPEG", 4, 3, "2026-01-01");
+            let op = Op::AddPhoto { photo: Box::new(p) };
+            c.apply(op.clone()).unwrap();
+            j.append(&[op]).unwrap();
+        };
+        for i in 0..5 {
+            add(&mut c, &mut j, i);
+        }
+        j.snapshot_in_background(&c).unwrap();
+        for i in 5..8 {
+            add(&mut c, &mut j, i);
+        }
+        let waited = {
+            let _fault = fail_dir_syncs();
+            j.wait()
+        };
+        assert!(waited.is_err(), "the unsynced folder is reported");
+        j.flush().unwrap();
+        let on_disk = std::fs::read(dir.join(LOG)).unwrap();
+        assert_eq!(on_disk.iter().filter(|b| **b == b'\n').count(), 3, "the log is the records appended while the snapshot ran");
+        assert_eq!((j.log_records(), j.log_bytes()), (3, on_disk.len() as u64), "the counters describe the file as it is");
+        // the journal goes on from there, and the library reopens whole
+        add(&mut c, &mut j, 8);
+        j.flush().unwrap();
+        drop(j);
+        let (_, back, r) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        assert_eq!((back.photos().count(), r.damaged.clone(), r.torn_bytes), (c.photos().count(), None, 0), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

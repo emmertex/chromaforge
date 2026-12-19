@@ -1,24 +1,29 @@
-//! The AI Models dialog (`dialog.aiModels`): every AI mask model with its size, licence and
-//! download, and which model computes Object masks (`ai.models.setObjectModel`). Each Download
-//! button sits next to the size and licence it agrees to; nothing downloads by itself. The
-//! downloadable AI Denoise models are listed too (`denoise::ai_models_section`).
-
 use serde_json::json;
 
 use crate::LccApp;
 use crate::theme::Tokens;
 
-/// The Object model choices: (command value, label).
 const OBJECT_MODELS: &[(&str, &str)] = &[("auto", "Automatic"), ("sam3", "SAM 3"), ("sam2", "SAM 2.1")];
 
-/// The Sky / Landscape / People model choices: (command value, label).
 const SCENE_MODELS: &[(&str, &str)] = &[("analysis", "Photo analysis"), ("eomt", "EoMT")];
+
+/// The Content-Aware fill choices: (command value, label).
+pub(crate) const FILL_MODELS: &[(&str, &str)] = &[("migan", "MI-GAN"), ("lama", "LaMa")];
 
 /// Settings ▸ AI Models: every AI model in one place, with its download, and where SAM 3 is kept.
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let key = egui::Id::new("ai-models-error");
     let mut error: Option<String> = ui.data(|d| d.get_temp(key)).unwrap_or_default();
     super::settings::heading_help(ui, t, "AI Models", "aiModels");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    if let Ok(state) = app.session.execute("ml.captions.enabled", &json!({}))
+        && state.get("installed").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        let mut enabled = state.get("enabled").and_then(serde_json::Value::as_bool) == Some(true);
+        if ui.checkbox(&mut enabled, crate::i18n::tr("Write Captions with AI")).changed() {
+            error = app.run("ml.captions.enabled", json!({"enabled":enabled})).err();
+        }
+    }
     body(app, ui, &mut error);
     ui.data_mut(|d| d.insert_temp(key, error));
     sam3_folder(app, ui, t);
@@ -26,7 +31,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::denoise::other_models_section(app, ui, t);
 }
 
-/// `app.sam3Folder {dir?}`: keep the SAM 3 model in `dir` (empty: the default folder); without it, a folder dialog.
 pub fn sam3_folder_command(app: &mut LccApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let dir = match p.get("dir").and_then(serde_json::Value::as_str) {
         Some(d) => d.trim().to_string(),
@@ -46,7 +50,6 @@ pub fn sam3_folder_command(app: &mut LccApp, p: &serde_json::Value) -> Result<se
     Ok(json!({"dir": dir}))
 }
 
-/// Where the SAM 3 model is kept: the folder it downloads to, or is installed by hand into.
 fn sam3_folder(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading_help(ui, t, "SAM 3 model folder", "sam3");
     let current = app.session.segmenter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
@@ -95,7 +98,7 @@ fn sam3_folder(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         if r.clicked()
             && let Err(e) = crate::links::open(app, help)
         {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
     }
     super::settings::hint(ui, t, "Changing the folder doesn't move a model already downloaded: copy its files over, or download it again.");
@@ -149,7 +152,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
                     egui::RichText::new(format!("{} {e}", crate::i18n::tr("The download didn't work:"))).color(egui::Color32::from_rgb(230, 90, 80)),
                 );
             }
-            // the button agrees to the size and licence shown right above it
             if crate::button::Button::new("Download").widget(format!("button:aiModelDownload-{}", m.id)).show(ui).clicked() {
                 *error = app.run("ai.models.download", json!({"id": m.id, "acknowledged": true})).err();
             }
@@ -157,6 +159,8 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
     }
     crate::panels::denoise::ai_models_section(app, ui, &t);
     crate::panels::ml_models::models_section(app, ui, &t);
+    crate::panels::ml_models::orientation_section(app, ui, &t);
+    crate::panels::ml_models::aesthetic_section(app, ui, &t);
     crate::dialog_frame::group_begin(ui, Some("Object masks use"));
     let current = app.session.segmenter.object_model().key();
     let items: Vec<(&str, &str)> = OBJECT_MODELS.iter().map(|(k, l)| (*l, *k)).collect();
@@ -168,7 +172,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
     }
     crate::dialog_frame::note(
         ui,
-        egui::RichText::new(crate::i18n::tr("Automatic uses SAM 3 when it is installed, otherwise SAM 2.1. Describe masks always use SAM 3."))
+        egui::RichText::new(crate::i18n::tr("Automatic uses SAM 2.1, and SAM 3 as well once you have installed it. Describe masks use SAM 3 when it is installed, otherwise the OWLv2 object finder with SAM 2.1."))
             .color(t.text_dim),
     );
     crate::dialog_frame::group_end(ui);
@@ -189,6 +193,23 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
         .color(t.text_dim),
     );
     crate::dialog_frame::group_end(ui);
+    crate::dialog_frame::group_begin(ui, Some("Content-Aware fill uses"));
+    let current = app.session.segmenter.fill_model().key();
+    let items: Vec<(&str, &str)> = FILL_MODELS.iter().map(|(k, l)| (*l, *k)).collect();
+    let active = FILL_MODELS.iter().position(|(k, _)| *k == current);
+    if let Some(i) = choice_row(ui, "aiFillModel", &items, active)
+        && let Some((k, _)) = FILL_MODELS.get(i)
+    {
+        *error = app.run("ai.models.setFillModel", json!({"model": k})).err();
+    }
+    crate::dialog_frame::note(
+        ui,
+        egui::RichText::new(crate::i18n::tr(
+            "MI-GAN is small and fast, and is fetched the first time Content-Aware runs. LaMa is larger and slower and can fill big areas better; it takes over once it is downloaded above.",
+        ))
+        .color(t.text_dim),
+    );
+    crate::dialog_frame::group_end(ui);
     if let Some(e) = error.as_deref() {
         ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(230, 90, 80)));
     }
@@ -197,8 +218,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
     }
 }
 
-/// The model choices side by side, each sharing the row; in the Classic Settings window the row is
-/// no wider than its help text, so two or three buttons don't stretch across a wide window.
 fn choice_row(ui: &mut egui::Ui, id: &str, items: &[(&str, &str)], active: Option<usize>) -> Option<usize> {
     ui.scope(|ui| {
         if crate::dialog_frame::plain(ui) {

@@ -1,12 +1,5 @@
-//! A plug-in's own metadata namespace: `photo id → {key: value}`, kept per plug-in in a JSON file
-//! next to the installed modules. Plug-ins may always read and write their own namespace; it never
-//! touches the catalog.
-//!
-//! Photo ids belong to one library, so the namespace is kept per library (`library id → photo id →
-//! {key: value}`), and every read and write goes to the current library ([`NamespaceStore::set_scope`]).
-//! On disk: `{"format": 2, "libraries": {…}}`. A file from before (one flat `photo → {…}` map, with
-//! no library) is kept whole and claimed by the first library with an id that opens it, so no value
-//! is lost.
+//! Per-plug-in metadata namespace (`library id -> photo id -> {key: value}`), isolated from catalog.
+//! Legacy flat files (`photo -> {...}`) are preserved and claimed by the first scoped library.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,14 +8,11 @@ use serde_json::{Map, Value};
 
 use crate::{Error, Result};
 
-/// Largest namespace (serialized) a plug-in may keep.
 pub const MAX_NAMESPACE_BYTES: usize = 16 << 20;
 
 type Photos = BTreeMap<String, Map<String, Value>>;
 
-/// The on-disk format version written.
 const FORMAT: u64 = 2;
-/// Where a format-2 file keeps data from before that no library has claimed yet.
 const LEGACY_KEY: &str = "(unclaimed)";
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -35,21 +25,17 @@ struct File {
 pub struct NamespaceStore {
     path: Option<PathBuf>,
     libraries: BTreeMap<String, Photos>,
-    /// Data from a file written before namespaces were kept per library, not claimed yet.
     legacy: Option<Photos>,
-    /// The library reads and writes go to (`""`: none / a library without an id).
     scope: String,
     dirty: bool,
 }
 
 impl NamespaceStore {
-    /// An empty store kept in memory only.
     pub fn in_memory() -> NamespaceStore {
         NamespaceStore::default()
     }
 
-    /// Loads the store at `path` (missing = empty; unreadable or corrupt = an error, so a bad file
-    /// is never silently replaced).
+    /// Missing = empty; unreadable/corrupt = Err (never silently overwritten).
     pub fn open(path: PathBuf) -> Result<NamespaceStore> {
         let bad = |e: String| Error::Io(format!("{}: {e}", path.display()));
         let mut store = NamespaceStore { path: Some(path.clone()), ..NamespaceStore::default() };
@@ -75,9 +61,7 @@ impl NamespaceStore {
         Ok(store)
     }
 
-    /// Reads and writes from now on go to library `library` (`""`: no library). The first library
-    /// with an id claims data from before namespaces were kept per library. Returns whether it
-    /// claimed it (the store then needs saving).
+    /// Sets active library scope (`""` = unscoped). First non-empty scope claims legacy data; returns whether claimed.
     pub fn set_scope(&mut self, library: &str) -> bool {
         self.scope = library.to_string();
         if library.is_empty() {
@@ -103,7 +87,6 @@ impl NamespaceStore {
         self.data().and_then(|d| d.get(photo)).cloned().map(Value::Object).unwrap_or(Value::Object(Map::new()))
     }
 
-    /// Sets (or with `null`, removes) `key` for `photo`.
     pub fn set(&mut self, photo: &str, key: &str, value: Value) -> std::result::Result<(), String> {
         if photo.is_empty() || photo.len() > 128 || key.is_empty() || key.len() > 128 {
             return Err("photo and key must be 1-128 bytes".into());
@@ -136,13 +119,10 @@ impl NamespaceStore {
         Ok(())
     }
 
-    /// Photo ids with data.
     pub fn photos(&self) -> Vec<String> {
         self.data().map(|d| d.keys().cloned().collect()).unwrap_or_default()
     }
 
-    /// The file's contents. Unclaimed data from before stays in its old shape when there is nothing
-    /// else, else under [`LEGACY_KEY`]; a save never drops it.
     fn serialized(&self) -> serde_json::Result<Vec<u8>> {
         #[derive(serde::Serialize)]
         struct FileRef<'a> {

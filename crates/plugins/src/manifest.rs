@@ -1,5 +1,4 @@
-//! The plug-in manifest (`lcc_manifest`, UTF-8 JSON): identity, requested capabilities and what
-//! the plug-in contributes (commands with declarative dialogs, hooks, a publish service, settings).
+//! Plug-in manifest (`lcc_manifest`, UTF-8 JSON): identity, capabilities, commands, hooks, publish, settings.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -8,33 +7,19 @@ use crate::about::About;
 use crate::permissions::Permissions;
 use crate::{Error, Result};
 
-/// Longest manifest the host reads.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-/// Most commands one plug-in may declare.
 pub const MAX_COMMANDS: usize = 64;
-/// Most fields one dialog may have.
 pub const MAX_FIELDS: usize = 32;
-/// Most export destinations one plug-in may declare.
 pub const MAX_DESTINATIONS: usize = 16;
-/// Most custom metadata fields one plug-in may declare.
 pub const MAX_METADATA_FIELDS: usize = 32;
-/// Most commands one plug-in may put in the quick settings bar (`quickAction`).
 pub const MAX_QUICK_ACTIONS: usize = 4;
-/// Most host features one plug-in may require.
 pub const MAX_REQUIRES: usize = 64;
-/// Longest `version` the host reads.
 pub const MAX_VERSION_BYTES: usize = 64;
-/// Most options a choice field may have.
 pub const MAX_OPTIONS: usize = 64;
-/// Longest option of a choice field filled at run time.
 pub const MAX_OPTION_BYTES: usize = 1024;
-/// Longest text value a field takes.
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 
-/// The host features this version of the app has, by name. A plug-in lists the ones it uses in
-/// `requires` and isn't installed (or loaded) where one is missing. Every manifest field,
-/// permission group or host call added from now on gets a name here; what the host had before
-/// `requires` existed is the baseline and has none.
+/// Host features supported by this build; plug-ins declare dependencies in `requires`.
 pub const HOST_FEATURES: &[&str] = &[
     // `programs` in the permissions, `program.list` / `program.start` and the `program.end` hook
     "programs",
@@ -59,6 +44,97 @@ pub const HOST_FEATURES: &[&str] = &[
     "about",
     // `quickAction` on a command: a button in the quick settings bar that runs it
     "quickActions",
+    // `updateUrl` in the manifest: the feed the Plug-in Manager checks for newer versions
+    // (the Installed tab's update row), and `requires` in a feed entry
+    "updates",
+    // publish services: `comments` on `publish` and the `publish.comments` hook; every publish
+    // request carries the user's service (`account: {id, name, settings}`) and the published
+    // collection (`collection: {album, name, folder}`), and `publish.upload` the photo's title,
+    // caption and keywords
+    "publishServices",
+    // `libraryRemove` in the permissions and the `library.remove` host call (soft-delete into
+    // Recently Deleted; files are never touched)
+    "libraryRemove",
+    // `beforeImport` in `hooks`: asked about each file while it is being prepared for import;
+    // may replace the file's path or skip it, and (on an attended import only) start granted
+    // programs
+    "beforeImport",
+    // `afterImport` in `hooks`: told about each imported batch after it is committed
+    "afterImport",
+    // the `fs` calls for real files: `fs.stat`, `fs.read` (ranges), `fs.freeSpace`, `fs.mkdir`,
+    // `fs.rename`, chunked writes (`fs.writeBegin` / `fs.writeChunk` / `fs.writeEnd`) and
+    // `fs.copy` (a verified copy by the host, no size cap, its time outside the call's budget)
+    "fsFiles",
+    // `folder` and `host` settings: the folder (`{"type": "folder", "write": true}`) or host the
+    // user picks in the plug-in's Settings is granted to it (an fs root / a network host) while
+    // it is chosen, and listed with its permissions; `settings.get` gives the folder's path or
+    // the host, and only the user sets either
+    "folderSettings",
+    // `secrets` in the permissions, `secret` settings (typed by the user, kept in the app's
+    // secret store, never in the settings file or `settings.get`) and the `secrets.get` /
+    // `secrets.set` / `secrets.delete` host calls; the plug-in's log hides secret values it handled
+    "secrets",
+    // import hooks that handle real files: `beforeImport` gets `tmpDir` (a scratch folder lent
+    // read/write for the import, removed when it ends), `mode` and, past the first plug-in,
+    // `original` and `previous`; every plug-in with the hook is asked in install order; a reply
+    // may say `temporary: true` (the host deletes the replacement once a copying import has
+    // catalogued its copy); `afterImport` photos carry `import {from, replacedFrom?,
+    // replacementFailed?, sidecars, companion}`, those files lent for reading
+    "importFiles",
+    // `libraryImport` in the permissions and the `library.import` host call (files or folders the
+    // plug-in may read, imported without its own import hooks)
+    "libraryImport",
+    // `job` in `hooks` and the `job.spawn` host call: any call may queue work for the plug-in's
+    // job handler (`{"hook": "job", "label", "state"}`), run in turn on a worker of its own with
+    // an activity row and cancel; between its slices (`{continue: state}`) the plug-in's hooks
+    // get in
+    "jobSpawn",
+    // `hooks` on a program entry and the `program.run` host call: a program run to its end (its
+    // exit code back, its folder lent for the rest of the call); one with `hooks: true` may be run
+    // (or started) from hooks and jobs too, a standing grant the Plug-in Manager spells out
+    "programRun",
+    // the `convert.toDng` host call: a raw file the plug-in may read written as a lossless DNG
+    // where it may write, by the app's own converter
+    "convert",
+    // `http.request` for real files and servers: `bodyFile` (a file streamed as the body),
+    // `multipart` forms (text, base64 and file parts), `saveTo` (the answer streamed to a file),
+    // `responseBase64`, the response's `headers`, a per-request `timeout`; a server certificate no
+    // public authority vouches for is trusted per host once the user says so (the `certificate`
+    // permission group); in a job a transfer's time is outside the call's budget, its bytes show on
+    // the row and a cancel stops it
+    "httpFiles",
+    // `sftp` in the permissions (hosts, as `network` names them) and the `sftp.*` host calls:
+    // `sftp.hostKey`, `sftp.upload` / `sftp.download` (files streamed by the host, never
+    // half-written), `sftp.list`, `sftp.stat`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`; the login
+    // is one of the plug-in's secrets (`passwordSecret`, or `keyFile` + `passphraseSecret`) or an
+    // upload server the user saved (`web.saveServer`); a host key is trusted per plug-in once the
+    // user says so (the `hostKey` permission group); one connection is kept for the rest of the call;
+    // a build without SFTP answers every call with an error
+    "sftp",
+    // `print` in the permissions and the `print.*` host calls: `print.printers` (a CUPS server's
+    // printers), `print.info`, `print.send` (a ready-made PDF or JPEG the plug-in may read, with
+    // copies and the printer's own options) and `print.status`, over IPP to printers on the local
+    // network or a `network` host; an `ipps://` printer's certificate is trusted by the app's list
+    // or, once the user says so, for the plug-in (the `certificate` permission group)
+    "print",
+    // `batch` on `publish`: the service is told once when a publish run begins
+    // (`{"hook": "publish.begin", counts: {new, update, remove}}` → `{context?}`) and once when it
+    // ends, after a cancel too (`{"hook": "publish.end", results: [{photo, remoteId?, removed?,
+    // error?}], cancelled}` → `{url?}`); the `context` the begin reply gave goes with every
+    // `publish.upload`, `publish.delete` and `publish.end` of the run
+    "publishBatch",
+    // `watch` in `hooks` and the `watch.start` / `watch.stop` / `watch.list` host calls: a folder
+    // below one of the plug-in's readable roots watched by the app (change notifications, polling
+    // where there are none), new or changed files that settled (the same size and modification time
+    // at two looks, left alone for a couple of seconds: `lcc_watch`) handed to
+    // `{"hook": "watch", "watch", files: [{path, size}]}`, lent for reading; started from a command,
+    // kept in `plugins.json` and resumed at start while the plug-in is enabled and the folder
+    // granted, listed with Stop in the Plug-in Manager
+    "watch",
+    // `timer` in `hooks` and the `timer.start` / `timer.stop` host calls: `{"hook": "timer",
+    // "timer"}` every `everySeconds` (at least `lcc_plugins::background::MIN_TIMER_SECONDS`);
+    // started from a command, kept and resumed as watches are, listed with Stop
+    "timers",
 ];
 
 /// The manifest a plug-in returns from `lcc_manifest`.
@@ -122,6 +198,12 @@ pub struct Manifest {
     /// [`Manifest::parse`]; a value the host can't use is dropped and named in [`Manifest::dropped`].
     #[serde(skip)]
     pub about: About,
+    /// The update feed it names (`"updateUrl": "https://…"`, host feature `updates`): checked for
+    /// newer versions only when the user turned that on, and only for a stamped, signed plug-in.
+    /// Read by [`Manifest::parse`]; a value that isn't an `https://` link is dropped and named in
+    /// [`Manifest::dropped`].
+    #[serde(skip)]
+    pub update_url: Option<String>,
     /// Manifest values [`Manifest::parse`] dropped, each with why (`"homepage: not an https://
     /// link"`): the install puts them in the plug-in's log.
     #[serde(skip)]
@@ -233,6 +315,26 @@ pub struct Hooks {
     /// Suggest metadata and keywords for photos (`{"hook": "metadata"}`).
     #[serde(default)]
     pub metadata: bool,
+    /// Asked about each file as it is prepared for import (`{"hook": "beforeImport"}`): may
+    /// replace the file's path or skip it (host features `beforeImport`).
+    #[serde(default)]
+    pub before_import: bool,
+    /// Told about each imported batch after it is committed (`{"hook": "afterImport"}`; host
+    /// feature `afterImport`).
+    #[serde(default)]
+    pub after_import: bool,
+    /// Runs the work its calls queue with `job.spawn` (`{"hook": "job", "label", "state"}`), as a
+    /// job (host feature `jobSpawn`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job: bool,
+    /// Told about new files in the folders it watches (`{"hook": "watch", "watch", "files"}`;
+    /// host feature `watch`; [`crate::background`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
+    /// Called by the timers it starts (`{"hook": "timer", "timer"}`; host feature `timers`;
+    /// [`crate::background`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timer: bool,
 }
 
 /// A publish service.
@@ -243,6 +345,14 @@ pub struct PublishDecl {
     pub id: String,
     /// Display name ("WebDAV").
     pub name: String,
+    /// The service has remote comments: the host asks `{"hook": "publish.comments"}` for them.
+    /// Needs `"publishServices"` in `requires`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub comments: bool,
+    /// The service hears when a run begins and ends: `{"hook": "publish.begin"}` and
+    /// `{"hook": "publish.end"}`. Needs `"publishBatch"` in `requires`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch: bool,
 }
 
 /// One dialog or settings field.
@@ -298,6 +408,50 @@ pub enum FieldKind {
         #[serde(default)]
         default: Option<String>,
     },
+    /// A folder the user picks (settings only; `"folderSettings"` in `requires`): while chosen it
+    /// is granted to the plug-in as a folder it may read (with `write`, also write) below. It has
+    /// no default: nothing is granted until the user picks one. Stored as `{path, write}` (the
+    /// `write` the field had when the user picked it: a later version asking to write needs the
+    /// folder picked again); `settings.get` gives the path, `""` while none is chosen.
+    Folder {
+        #[serde(default)]
+        write: bool,
+    },
+    /// A host name the user types (settings only; `"folderSettings"` in `requires`): while set it
+    /// is granted to the plug-in as a network host. No default; `""` while none is set.
+    Host,
+    /// A secret the user types (settings only; `"secrets"` in `requires` and `secrets` in the
+    /// permissions): kept in the app's secret store under the field's key, never in the settings
+    /// file, never shown, left out of `settings.get`; the plug-in reads it with `secrets.get`.
+    Secret,
+}
+
+/// Longest folder path a `folder` setting takes, in bytes.
+pub const MAX_FOLDER_BYTES: usize = 4096;
+
+/// The host a `host` setting takes for `v`: a DNS name (letters, digits, `-` and `.`; upper case
+/// folded), no wildcard, no port, at most 253 bytes.
+pub fn host_setting(v: &str) -> Option<String> {
+    let h = v.trim().to_ascii_lowercase();
+    let ok = !h.is_empty()
+        && h.len() <= 253
+        && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !h.starts_with(['.', '-'])
+        && !h.ends_with(['.', '-'])
+        && !h.contains("..");
+    ok.then_some(h)
+}
+
+/// The folder a `folder` setting takes for `v`: an absolute path without `..` or NUL, at most
+/// [`MAX_FOLDER_BYTES`].
+pub fn folder_setting(v: &str) -> Option<String> {
+    let p = std::path::Path::new(v);
+    let ok = !v.is_empty()
+        && v.len() <= MAX_FOLDER_BYTES
+        && !v.contains('\0')
+        && p.is_absolute()
+        && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    ok.then(|| v.to_string())
 }
 
 /// A plug-in version as semver (`MAJOR.MINOR.PATCH`, optionally `-pre` and `+build`), or why it isn't one.
@@ -310,6 +464,14 @@ pub fn parse_version(v: &str) -> std::result::Result<semver::Version, String> {
         return Err(format!("version is {} bytes (limit {MAX_VERSION_BYTES}): {form}", v.len()));
     }
     semver::Version::parse(v).map_err(|e| format!("version {v:?} is not semver ({e}): {form}"))
+}
+
+/// How plug-in version `a` orders against `b`: by semver precedence, so build metadata (`+build`)
+/// never makes one version newer or older than another (`1.3.0+rebuild` is `1.3.0`), and a
+/// pre-release comes before its release. Every "newer", "same" or "older" decision (the update
+/// feed, the marketplace, the install check) asks this one function.
+pub fn version_order(a: &semver::Version, b: &semver::Version) -> std::cmp::Ordering {
+    a.cmp_precedence(b)
 }
 
 /// At most 64 characters of `s`, for messages about hostile input.
@@ -426,7 +588,36 @@ pub(crate) fn valid_id(id: &str) -> bool {
 
 /// Plug-in manifest fields read leniently (a picture the host can't use is dropped, not an
 /// error): never reported as unknown.
-const LENIENT: &[&str] = &["icon", "header", "homepage", "repository", "changelog", "license"];
+const LENIENT: &[&str] = &["icon", "header", "homepage", "repository", "changelog", "license", "updateUrl"];
+
+/// Names in `dropped` each picture of `raw` (`icon`, `header`, or a header's `dark` / `light`)
+/// that is there but isn't an SVG document of at most [`MAX_PICTURE_BYTES`], so `parse` kept none of it.
+fn dropped_pictures(raw: &Value, dropped: &mut Vec<String>) {
+    let why = "not an SVG document of at most {} KiB";
+    let why = why.replace("{}", &(MAX_PICTURE_BYTES / 1024).to_string());
+    if raw.get("icon").is_some_and(|v| !v.is_null() && svg_document(Some(v)).is_none()) {
+        dropped.push(format!("icon: {why}"));
+    }
+    match raw.get("header") {
+        None | Some(Value::Null) => {}
+        Some(h @ Value::String(_)) => {
+            if svg_document(Some(h)).is_none() {
+                dropped.push(format!("header: {why}"));
+            }
+        }
+        Some(h) => {
+            let named = ["dark", "light"].into_iter().filter_map(|k| h.get(k).map(|v| (k, v))).collect::<Vec<_>>();
+            if named.is_empty() {
+                dropped.push("header: neither `dark` nor `light` given".to_string());
+            }
+            for (k, v) in named {
+                if svg_document(Some(v)).is_none() {
+                    dropped.push(format!("header.{k}: {why}"));
+                }
+            }
+        }
+    }
+}
 
 impl Manifest {
     /// Parses and validates a manifest.
@@ -441,6 +632,8 @@ impl Manifest {
         m.icon = svg_document(raw.get("icon"));
         m.header = raw.get("header").and_then(Header::parse);
         (m.about, m.dropped) = About::parse(&raw);
+        dropped_pictures(&raw, &mut m.dropped);
+        m.update_url = crate::about::link_field(&raw, "updateUrl", &mut m.dropped);
         m.validate()?;
         m.unknown_fields = ignored_fields(&raw, LENIENT, |v| serde_json::from_value::<Manifest>(v.clone()).ok());
         Ok(m)
@@ -483,10 +676,33 @@ impl Manifest {
             }
             for f in &c.dialog {
                 f.validate(c.prepare).map_err(|e| Error::Manifest(format!("command {:?}: {e}", c.id)))?;
+                if f.settings_only() {
+                    return bad(format!("command {:?}: field {:?}: folder, host and secret fields are for settings only", c.id, short(&f.key)));
+                }
                 if f.prepare {
                     return bad(format!("command {:?}: field {:?}: `prepare` is for settings fields (a command takes `prepare: true`)", c.id, f.key));
                 }
             }
+        }
+        if !self.permissions.sftp.is_empty() && !self.requires.iter().any(|r| r == "sftp") {
+            return bad("permissions: `sftp` needs \"sftp\" in `requires`".into());
+        }
+        if self.permissions.print && !self.requires.iter().any(|r| r == "print") {
+            return bad("permissions: `print` needs \"print\" in `requires`".into());
+        }
+        if self.hooks.job && !self.requires.iter().any(|r| r == "jobSpawn") {
+            return bad("hooks: `job` needs \"jobSpawn\" in `requires`".into());
+        }
+        if self.hooks.watch && !self.requires.iter().any(|r| r == "watch") {
+            return bad("hooks: `watch` needs \"watch\" in `requires`".into());
+        }
+        if self.hooks.timer && !self.requires.iter().any(|r| r == "timers") {
+            return bad("hooks: `timer` needs \"timers\" in `requires`".into());
+        }
+        if let Some(p) = self.permissions.programs.iter().find(|p| p.hooks)
+            && !self.requires.iter().any(|r| r == "programRun")
+        {
+            return bad(format!("program {:?}: `hooks` needs \"programRun\" in `requires`", p.id));
         }
         if self.commands.iter().filter(|c| c.quick_action).count() > MAX_QUICK_ACTIONS {
             return bad(format!("at most {MAX_QUICK_ACTIONS} commands with `quickAction`"));
@@ -495,6 +711,12 @@ impl Manifest {
             && (!valid_id(&p.id) || p.name.trim().is_empty())
         {
             return bad("publish service needs an id and a name".into());
+        }
+        if self.publish.as_ref().is_some_and(|p| p.comments) && !self.requires.iter().any(|r| r == "publishServices") {
+            return bad("publish service: `comments` needs \"publishServices\" in `requires`".into());
+        }
+        if self.publish.as_ref().is_some_and(|p| p.batch) && !self.requires.iter().any(|r| r == "publishBatch") {
+            return bad("publish service: `batch` needs \"publishBatch\" in `requires`".into());
         }
         if self.export_destinations.len() > MAX_DESTINATIONS {
             return bad(format!("at most {MAX_DESTINATIONS} export destinations"));
@@ -509,6 +731,13 @@ impl Manifest {
             }
             for f in &d.dialog {
                 f.validate(false).map_err(|e| Error::Manifest(format!("export destination {:?}: {e}", d.id)))?;
+                if f.settings_only() {
+                    return bad(format!(
+                        "export destination {:?}: field {:?}: folder, host and secret fields are for settings only",
+                        d.id,
+                        short(&f.key)
+                    ));
+                }
                 if f.prepare {
                     return bad(format!("export destination {:?}: field {:?}: `prepare` is for settings fields", d.id, f.key));
                 }
@@ -523,6 +752,9 @@ impl Manifest {
                 return bad(format!("metadata field {:?}: needs a unique key and a label", f.key));
             }
             f.as_field().validate(false).map_err(|e| Error::Manifest(format!("metadata field: {e}")))?;
+            if f.as_field().settings_only() {
+                return bad(format!("metadata field {:?}: folder, host and secret fields are for settings only", short(&f.key)));
+            }
         }
         if self.settings.len() > MAX_FIELDS {
             return bad(format!("at most {MAX_FIELDS} settings"));
@@ -533,6 +765,22 @@ impl Manifest {
                 return bad(format!("setting {:?}: needs a unique key and a label", short(&f.key)));
             }
             f.validate(f.prepare).map_err(|e| Error::Manifest(format!("setting: {e}")))?;
+            let requires = |feature: &str| self.requires.iter().any(|r| r == feature);
+            match f.kind {
+                _ if f.settings_only() && f.prepare => {
+                    return bad(format!("setting {:?}: a folder, host or secret setting can't be `prepare`d", short(&f.key)));
+                }
+                FieldKind::Folder { .. } | FieldKind::Host if !requires("folderSettings") => {
+                    return bad(format!("setting {:?}: folder and host settings need \"folderSettings\" in `requires`", short(&f.key)));
+                }
+                FieldKind::Secret if !requires("secrets") || !self.permissions.secrets => {
+                    return bad(format!(
+                        "setting {:?}: a secret setting needs \"secrets\" in `requires` and `secrets: true` in the permissions",
+                        short(&f.key)
+                    ));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -585,6 +833,12 @@ impl Field {
         }
     }
 
+    /// A folder, host or secret field: for a plug-in's settings only, never `prepare`d, and set by
+    /// the user only.
+    pub fn settings_only(&self) -> bool {
+        matches!(self.kind, FieldKind::Folder { .. } | FieldKind::Host | FieldKind::Secret)
+    }
+
     /// A choice whose options the plug-in gives at run time (it declares none).
     pub fn options_at_run_time(&self) -> bool {
         matches!(&self.kind, FieldKind::Choice { options, .. } if options.is_empty())
@@ -633,6 +887,9 @@ impl Field {
                 FieldKind::Number { default, .. } => *default = v.as_f64().unwrap_or(*default),
                 FieldKind::Bool { default } => *default = v.as_bool().unwrap_or(*default),
                 FieldKind::Choice { default, .. } => *default = v.as_str().map(str::to_string),
+                FieldKind::Folder { .. } | FieldKind::Host | FieldKind::Secret => {
+                    return Err(format!("`{}`: a folder, host or secret setting has no default", self.key));
+                }
             }
         }
         Ok(f)
@@ -644,6 +901,9 @@ impl Field {
             FieldKind::Number { default, .. } => Value::from(*default),
             FieldKind::Bool { default } => Value::from(*default),
             FieldKind::Choice { options, default } => Value::from(default.clone().or_else(|| options.first().cloned()).unwrap_or_default()),
+            // nothing chosen
+            FieldKind::Folder { .. } | FieldKind::Host => Value::from(""),
+            FieldKind::Secret => Value::Null,
         }
     }
 
@@ -675,6 +935,31 @@ impl Field {
                 v.as_str().filter(|s| !s.is_empty() && s.len() <= MAX_OPTION_BYTES).map(Value::from).ok_or_else(wrong)
             }
             FieldKind::Choice { options, .. } => v.as_str().filter(|s| options.iter().any(|o| o == s)).map(Value::from).ok_or_else(wrong),
+            // as stored: `{path, write}`, `write` no more than the field asks for now
+            FieldKind::Folder { write } => {
+                let path = v.get("path").and_then(Value::as_str).and_then(folder_setting).ok_or_else(wrong)?;
+                let chosen_write = match v.get("write") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(wrong()),
+                };
+                Ok(json!({"path": path, "write": chosen_write && *write}))
+            }
+            // as stored: `{host}`, an object no other kind of setting holds, so a value kept for a
+            // setting of another kind (a text setting an update turns into a host) is never taken
+            // for a host the user chose
+            FieldKind::Host => v.get("host").and_then(Value::as_str).and_then(host_setting).map(|h| json!({"host": h})).ok_or_else(wrong),
+            FieldKind::Secret => Err(format!("`{}` is a secret: it is kept in the secret store, never as a setting", self.key)),
+        }
+    }
+
+    /// What `settings.get` and the Settings page show for stored value `v` (checked with
+    /// [`Field::coerce`]): a folder's path, a host's name, else `v` itself.
+    pub fn shown(&self, v: Value) -> Value {
+        match self.kind {
+            FieldKind::Folder { .. } => v.get("path").cloned().unwrap_or_else(|| Value::from("")),
+            FieldKind::Host => v.get("host").cloned().unwrap_or_else(|| Value::from("")),
+            _ => v,
         }
     }
 
@@ -684,6 +969,9 @@ impl Field {
             FieldKind::Number { .. } => "a number",
             FieldKind::Bool { .. } => "true or false",
             FieldKind::Choice { .. } => "one of the options",
+            FieldKind::Folder { .. } => "a folder {path: an absolute path without `..`, write}",
+            FieldKind::Host => "a host {host: a host name (letters, digits, `-` and `.`)}",
+            FieldKind::Secret => "a secret",
         }
     }
 }
@@ -775,6 +1063,34 @@ mod tests {
         ] {
             assert!(Manifest::parse(bad.to_string().as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    /// A publish service with remote comments needs the `publishServices` host feature named.
+    #[test]
+    fn publish_comments_need_the_publish_services_feature() {
+        let with = |requires: Value| {
+            Manifest::parse(
+                json!({"id": "a", "name": "A", "requires": requires, "publish": {"id": "s", "name": "S", "comments": true}}).to_string().as_bytes(),
+            )
+        };
+        assert!(with(json!([])).is_err());
+        assert!(with(json!(["publishServices"])).unwrap().publish.unwrap().comments);
+        let plain = Manifest::parse(json!({"id": "a", "name": "A", "publish": {"id": "s", "name": "S"}}).to_string().as_bytes()).unwrap();
+        assert!(!plain.publish.unwrap().comments, "comments are off unless declared");
+    }
+
+    /// A publish service told about whole runs needs the `publishBatch` host feature named.
+    #[test]
+    fn publish_batch_needs_the_publish_batch_feature() {
+        let with = |requires: Value| {
+            Manifest::parse(
+                json!({"id": "a", "name": "A", "requires": requires, "publish": {"id": "s", "name": "S", "batch": true}}).to_string().as_bytes(),
+            )
+        };
+        assert!(with(json!([])).is_err());
+        assert!(with(json!(["publishBatch"])).unwrap().publish.unwrap().batch);
+        let plain = Manifest::parse(json!({"id": "a", "name": "A", "publish": {"id": "s", "name": "S"}}).to_string().as_bytes()).unwrap();
+        assert!(!plain.publish.unwrap().batch, "runs are not told unless declared");
     }
 
     /// A command may also be a quick settings bar button (`quickAction`), a few per plug-in; a

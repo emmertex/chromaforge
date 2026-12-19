@@ -184,6 +184,37 @@ fn multipart_upload_streams_with_progress() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A body streamed from a reader goes out whole with its length and content type, with progress;
+/// a reader shorter or longer than announced fails the request.
+#[test]
+fn a_reader_body_streams_and_a_wrong_length_fails() {
+    let (port, seen, h) = serve(1, |r| response("200 OK", &[], format!("{}", r.body.len()).as_bytes()));
+    let data = vec![0x5Au8; 200_000];
+    let mut last = (0, None);
+    let mut progress = |s: u64, t: Option<u64>| last = (s, t);
+    let r = client()
+        .put(&format!("http://127.0.0.1:{port}/up"))
+        .body_reader("image/x-raw", Box::new(std::io::Cursor::new(data.clone())), 200_000)
+        .progress(&mut progress)
+        .send()
+        .unwrap();
+    assert_eq!(r.text().unwrap(), "200000");
+    assert_eq!(last, (200_000, Some(200_000)));
+    h.join().unwrap();
+    let req = seen.lock().unwrap()[0].clone();
+    assert_eq!(req.header("content-type"), Some("image/x-raw"));
+    assert_eq!(req.body, data);
+    for (have, said) in [(10usize, 20u64), (30, 20)] {
+        let (port, _, h) = serve(1, |_| response("200 OK", &[], b""));
+        let r = client().put(&format!("http://127.0.0.1:{port}/up")).body_reader("x/y", Box::new(std::io::Cursor::new(vec![1u8; have])), said).send();
+        assert!(matches!(&r, Err(NetError::Io(_))), "{have} bytes said to be {said}: {r:?}");
+        drop(h);
+    }
+    // a content type that can't be sent is refused before connecting
+    let r = client().put("http://127.0.0.1:9/").body_reader("a\r\nb", Box::new(std::io::empty()), 0).send();
+    assert!(matches!(r, Err(NetError::BadHeader(_))), "{r:?}");
+}
+
 #[test]
 fn redirects_keep_credentials_on_the_origin_only() {
     let (other, other_seen, h2) = serve(1, |_| response("200 OK", &[], b"elsewhere"));
@@ -360,8 +391,7 @@ fn b64(s: &str) -> Vec<u8> {
     tls::base64_decode(s).unwrap()
 }
 
-/// An HTTPS server for `n` connections answering "secure".
-fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
+fn tls_server_config() -> Arc<rustls::ServerConfig> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
         .with_safe_default_protocol_versions()
@@ -369,7 +399,88 @@ fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from(b64(LEAF_B64))], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64(KEY_B64))))
         .unwrap();
-    let config = Arc::new(config);
+    Arc::new(config)
+}
+
+/// An HTTPS server for one connection that sends `reply` and then closes the socket, with a TLS
+/// close_notify first or (as an on-path attacker or a middlebox cutting the stream would) without.
+fn tls_reply_once(reply: &'static [u8], close_notify: bool) -> (u16, JoinHandle<()>) {
+    let config = tls_server_config();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let Ok((s, _)) = listener.accept() else { return };
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn = rustls::ServerConnection::new(config).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, s);
+        if read_req(&mut tls).is_none() {
+            return;
+        }
+        let _ = tls.write_all(reply);
+        if close_notify {
+            tls.conn.send_close_notify();
+        }
+        let _ = tls.flush();
+        let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+    });
+    (port, h)
+}
+
+fn pinned_tls_client() -> Client {
+    let trust = Trust::new().with_pinned(Fingerprint::of(&b64(LEAF_B64)));
+    Client::new(ClientConfig { trust, stall_timeout: Duration::from_secs(5), ..ClientConfig::default() }).unwrap()
+}
+
+/// A body that runs until the connection closes is whole only when the server says so with a TLS
+/// close_notify: anyone on the path can cut the TCP stream at will.
+#[test]
+fn a_tls_body_cut_without_close_notify_is_an_error() {
+    // cut: the body ends without close_notify
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst half of the bo", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.bytes());
+    h.join().unwrap();
+    assert!(matches!(&r, Err(NetError::Tls(m)) if m.contains("close_notify")), "a cut body read as complete: {r:?}");
+    // the same body closed properly is read whole
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe whole body", true);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.bytes());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some(&b"the whole body"[..]), "{r:?}");
+    // a body with a length is complete before any further read: a server that then drops the
+    // connection without close_notify (common) is still fine
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.text());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some("secure"), "{r:?}");
+    // and so is a chunked one
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nsecure\r\n0\r\n\r\n", false);
+    let r = pinned_tls_client().get(&format!("https://localhost:{port}/x")).send().and_then(|r| r.text());
+    h.join().unwrap();
+    assert_eq!(r.as_deref().ok(), Some("secure"), "{r:?}");
+}
+
+/// The cut through `Client::download` with no expected size or hash (an Immich original, a plug-in
+/// file): nothing is renamed into place.
+#[test]
+fn a_tls_download_cut_without_close_notify_is_never_renamed_into_place() {
+    let dir = tempdir("dl-tls-cut");
+    let dest = dir.join("original.jpg");
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst half of the original", false);
+    let r = pinned_tls_client().download(&format!("https://localhost:{port}/x"), &dest, DownloadOptions::default());
+    h.join().unwrap();
+    assert!(matches!(&r, Err(NetError::Tls(_))), "{r:?}");
+    assert!(!dest.exists(), "a truncated download was renamed into place");
+    // closed properly, the same download completes
+    let (port, h) = tls_reply_once(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nthe whole original", true);
+    let r = pinned_tls_client().download(&format!("https://localhost:{port}/x"), &dest, DownloadOptions::default());
+    h.join().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the whole original");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An HTTPS server for `n` connections answering "secure".
+fn tls_serve(n: usize) -> (u16, JoinHandle<()>) {
+    let config = tls_server_config();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let h = std::thread::spawn(move || {
@@ -511,4 +622,265 @@ fn a_download_stops_at_its_deadline() {
     assert!(!dest.exists());
     drop(h);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A body with no length (chunked here; close-framed the same) is stopped by the download's own cap as it arrives:
+/// the up-front check has no length to compare, so this is what keeps a hostile or broken server from filling the disk.
+#[test]
+fn a_download_without_a_length_stops_at_its_cap() {
+    let dir = tempdir("dl-chunked-cap");
+    let dest = dir.join("big.bin");
+    let (port, _, h) = serve(1, |_| {
+        let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..5 {
+            out.extend_from_slice(b"3e8\r\n");
+            out.extend_from_slice(&[7u8; 1000]);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    });
+    let opts = DownloadOptions { max_size: 1000, ..Default::default() };
+    let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts);
+    h.join().unwrap();
+    assert_eq!(r.unwrap_err(), NetError::TooLarge(1000));
+    assert!(!dest.exists() && !dir.join("big.bin.part").exists(), "nothing is kept");
+    // exactly at the cap is whole
+    let (port, _, h) = serve(1, |_| b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n".to_vec());
+    let opts = DownloadOptions { max_size: 4, ..Default::default() };
+    assert_eq!(client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts).unwrap().bytes, 4);
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stated size never lifts the cap: with both, the smaller one stops the download.
+#[test]
+fn a_stated_size_above_the_cap_is_refused() {
+    let dir = tempdir("dl-size-over-cap");
+    let dest = dir.join("big.bin");
+    let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+    let opts = DownloadOptions { size: Some(5000), max_size: 1000, ..Default::default() };
+    let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts);
+    h.join().unwrap();
+    assert_eq!(r.unwrap_err(), NetError::TooLarge(1000));
+    assert!(!dest.exists() && !dir.join("big.bin.part").exists());
+    // a size at or under the cap is the cap
+    for (size, max) in [(5000, 5000), (5000, 0), (5000, 9000)] {
+        let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+        let opts = DownloadOptions { size: Some(size), max_size: max, ..Default::default() };
+        assert_eq!(client().download(&format!("http://127.0.0.1:{port}/m"), &dest, opts).unwrap().bytes, 5000, "size {size}, cap {max}");
+        h.join().unwrap();
+        std::fs::remove_file(&dest).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A download that runs out of disk space deletes its `.part` (keeping it would hold the space the next try needs);
+/// another write failure keeps it for that try to resume.
+#[test]
+fn a_full_disk_deletes_the_part_file() {
+    use crate::download::FAIL_PART_WRITES;
+    let dir = tempdir("dl-full");
+    let dest = dir.join("big.bin");
+    for (kind, kept) in [(std::io::ErrorKind::StorageFull, false), (std::io::ErrorKind::QuotaExceeded, false), (std::io::ErrorKind::Other, true)] {
+        let (port, _, h) = serve(1, |_| response("200 OK", &[], &[1u8; 5000]));
+        FAIL_PART_WRITES.with(|f| f.set(Some(kind)));
+        let r = client().download(&format!("http://127.0.0.1:{port}/m"), &dest, DownloadOptions::default());
+        FAIL_PART_WRITES.with(|f| f.set(None));
+        h.join().unwrap();
+        assert!(matches!(r, Err(NetError::Io(_))), "{kind:?}: {r:?}");
+        assert!(!dest.exists());
+        assert_eq!(dir.join("big.bin.part").exists(), kept, "{kind:?}");
+        let _ = std::fs::remove_file(dir.join("big.bin.part"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A server that reads the upload slowly (a slow uplink: the client's sends wait longer than one
+/// cancel tick) still gets every byte intact. On Windows a socket send that times out may already
+/// have sent part of its data, so sending it again corrupted the TLS record stream (the server
+/// answered "received fatal alert: BadRecordMac"); moved here from `lcc-fetch`, which found it.
+#[test]
+fn a_slow_reading_server_gets_the_whole_upload_over_tls() {
+    let config = tls_server_config();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || -> Result<String, String> {
+        let (mut sock, _) = l.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(config).unwrap();
+        let mut plain = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut want: Option<usize> = None;
+        let mut reads = 0u32;
+        let end = |p: &[u8]| p.windows(4).position(|w| w == b"\r\n\r\n");
+        loop {
+            if conn.wants_write() {
+                conn.write_tls(&mut sock).map_err(|e| e.to_string())?;
+                continue;
+            }
+            let n = conn.read_tls(&mut sock).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("client closed".into());
+            }
+            // read in bites with pauses: the client's send buffer fills and its sends wait
+            reads += 1;
+            if reads.is_multiple_of(48) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            conn.process_new_packets().map_err(|e| format!("server: {e}"))?;
+            while let Ok(k) = conn.reader().read(&mut buf) {
+                if k == 0 {
+                    break;
+                }
+                plain.extend_from_slice(&buf[..k]);
+            }
+            if want.is_none()
+                && let Some(i) = end(&plain)
+            {
+                let head = String::from_utf8_lossy(&plain[..i]).to_string();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).unwrap().trim().parse().unwrap();
+                want = Some(i + 4 + len);
+            }
+            if want.is_some_and(|w| plain.len() >= w) {
+                break;
+            }
+        }
+        let body = &plain[end(&plain).unwrap() + 4..];
+        let sum: u64 = body.iter().enumerate().map(|(i, b)| (i as u64 % 251) * u64::from(*b)).sum();
+        let reply = format!("{{\"len\":{},\"sum\":{sum}}}", body.len());
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        write!(tls, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+        Ok(reply)
+    });
+    let trust = Trust::new().with_pinned(Fingerprint::of(&b64(LEAF_B64)));
+    let client = Client::new(ClientConfig { trust, stall_timeout: Duration::from_secs(30), ..ClientConfig::default() }).unwrap();
+    let body: Vec<u8> = (0..12_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let sum: u64 = body.iter().enumerate().map(|(i, b)| (i as u64 % 251) * u64::from(*b)).sum();
+    let r = client.post(&format!("https://localhost:{port}/v1/erase")).body("application/json", body).send();
+    let served = server.join().unwrap();
+    assert_eq!(served, Ok(format!("{{\"len\":12000000,\"sum\":{sum}}}")));
+    let r = r.unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text().unwrap(), served.unwrap());
+}
+
+/// A server whose TLS layer can't read what arrived answers with a fatal alert: that is reported
+/// as the server closing the secure connection (BadRecordMac), and as a request it never acted
+/// on, so sending it again is safe. A failure after the request went out is not.
+#[test]
+fn a_server_alert_means_the_request_was_not_delivered() {
+    let config = tls_server_config();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = l.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(config).unwrap();
+        let mut seen = 0usize;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            while conn.wants_write() {
+                conn.write_tls(&mut sock).unwrap();
+            }
+            let n = sock.read(&mut buf).unwrap();
+            if n == 0 {
+                return;
+            }
+            // a byte damaged on the way, well after the handshake
+            if !conn.is_handshaking() && seen + n > 40_000 && seen <= 40_000 {
+                let i = 40_000 - seen;
+                buf[i.min(n - 1)] ^= 0x5a;
+            }
+            seen += n;
+            conn.read_tls(&mut &buf[..n]).unwrap();
+            if conn.process_new_packets().is_err() {
+                // the alert goes out, then the server stops sending and drains what still arrives
+                let _ = conn.write_tls(&mut sock);
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                while sock.read(&mut buf).is_ok_and(|n| n > 0) {}
+                return;
+            }
+            let mut sink = [0u8; 16 * 1024];
+            while let Ok(k) = conn.reader().read(&mut sink) {
+                if k == 0 {
+                    break;
+                }
+            }
+        }
+    });
+    let trust = Trust::new().with_pinned(Fingerprint::of(&b64(LEAF_B64)));
+    let client = Client::new(ClientConfig { trust, stall_timeout: Duration::from_secs(10), ..ClientConfig::default() }).unwrap();
+    let r = client.post(&format!("https://localhost:{port}/v1/erase")).body("application/octet-stream", vec![b'x'; 400_000]).send_staged();
+    let Err((e, stage)) = r else { panic!("the server refused it") };
+    server.join().unwrap();
+    assert!(matches!(&e, NetError::TlsAlert(a) if a.contains("BadRecordMac")), "{e:?} at {stage:?}");
+    assert_eq!(e.to_string(), "the server closed the secure connection (BadRecordMac)");
+    assert!(not_delivered(&e, stage) && transient(&e));
+    // a connection that broke after the request was sent may have been acted on
+    assert!(!not_delivered(&NetError::Io("connection reset".into()), Stage::Receive));
+    assert!(not_delivered(&NetError::Io("connection reset".into()), Stage::Send));
+    assert!(not_delivered(&NetError::Connect("refused".into()), Stage::Connect));
+    assert!(!transient(&NetError::Cancelled) && !not_delivered(&NetError::Cancelled, Stage::Connect));
+}
+
+/// A failure before anything went out is at the connect stage; one after the request was sent, at
+/// the receive stage (where a POST may already have been acted on).
+#[test]
+fn send_staged_says_how_far_a_failure_got() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let c = client();
+    let (e, stage) = c.post(&format!("http://127.0.0.1:{port}/")).body("text/plain", b"x".to_vec()).send_staged().unwrap_err();
+    assert!(matches!(e, NetError::Connect(_)) && stage == Stage::Connect, "{e:?} {stage:?}");
+    let (_, stage) = c.get("ftp://x/").send_staged().unwrap_err();
+    assert_eq!(stage, Stage::Connect);
+    // the server reads the request and closes without answering
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let _ = read_req(&s);
+    });
+    let (e, stage) = c.post(&format!("http://127.0.0.1:{port}/")).body("text/plain", b"x".to_vec()).send_staged().unwrap_err();
+    h.join().unwrap();
+    assert_eq!(stage, Stage::Receive, "{e:?}");
+    assert!(!not_delivered(&e, stage));
+}
+
+/// A borrowed flag reaches a request in flight: a stalled server is left at once on Cancel, well
+/// before the stall timeout.
+#[test]
+fn with_cancel_follows_a_borrowed_flag() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let _h = std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let _ = read_req(&s);
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    let c = Client::new(ClientConfig { stall_timeout: Duration::from_secs(20), ..ClientConfig::default() }).unwrap();
+    let flag = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let r = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        with_cancel(&flag, |c2| c.get(&format!("http://127.0.0.1:{port}/")).cancel(c2).send().map(|r| r.status))
+    });
+    assert_eq!(r, Err(NetError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    // a flag already up cancels before connecting; the helper ends with the call
+    let up = AtomicBool::new(true);
+    assert_eq!(with_cancel(&up, |c2| c.get("http://127.0.0.1:9/").cancel(c2).send().map(|r| r.status)), Err(NetError::Cancelled));
+    assert_eq!(with_cancel(&AtomicBool::new(false), |_| 7), 7);
+}
+
+#[test]
+fn display_leaves_out_the_query() {
+    let u = Url::parse("https://Models.Example:8443/a/b.onnx?token=secret").unwrap();
+    assert_eq!(u.display(), "https://models.example:8443/a/b.onnx");
 }

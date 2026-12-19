@@ -12,7 +12,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The store's file in the library.
 pub const FILE: &str = "people.json";
 /// Largest store read (a damaged or hostile file isn't parsed).
 const MAX_BYTES: usize = 32 << 20;
@@ -80,7 +79,6 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SuggestionDecision {
     pub photo: u64,
-    /// The face's region index in the photo.
     pub index: usize,
     /// The person the suggestion was about (trimmed; matched ignoring capitalization, as names are).
     pub person: String,
@@ -95,6 +93,14 @@ pub struct SuggestionDecision {
     pub decided: String,
 }
 
+/// A face excluded from automatic Unknown grouping until the user restores it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClusterExclusion {
+    pub photo: u64,
+    pub index: usize,
+    pub rect: lcc_geom::Rect,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeopleStore {
     pub version: u32,
@@ -106,11 +112,14 @@ pub struct PeopleStore {
     /// `faces.suggestionDecisions` lists them newest first).
     #[serde(default)]
     pub decisions: Vec<SuggestionDecision>,
+    /// Explicitly split faces, tied to the face box so an edited region cannot inherit the decision.
+    #[serde(default)]
+    pub cluster_exclusions: Vec<ClusterExclusion>,
 }
 
 impl Default for PeopleStore {
     fn default() -> Self {
-        PeopleStore { version: 1, roles: Vec::new(), people: Vec::new(), decisions: Vec::new() }
+        PeopleStore { version: 1, roles: Vec::new(), people: Vec::new(), decisions: Vec::new(), cluster_exclusions: Vec::new() }
     }
 }
 
@@ -118,10 +127,8 @@ impl Default for PeopleStore {
 #[derive(Clone, Debug, Default)]
 pub struct PhotoContext {
     pub id: u64,
-    /// The folder holding it ('/'-separated).
     pub folder: Option<String>,
     pub albums: Vec<u64>,
-    /// Its date (`YYYY-MM-DD…`).
     pub date: String,
 }
 
@@ -167,6 +174,12 @@ impl PeopleStore {
         }
         let mut s: PeopleStore = serde_json::from_slice(bytes).map_err(|e| format!("{FILE} is damaged: {e}"))?;
         s.roles.truncate(MAX_ROLES);
+        s.cluster_exclusions.truncate(MAX_DECISIONS);
+        s.cluster_exclusions.retain(|entry| {
+            entry.index < MAX_DECISION_INDEX && [entry.rect.x0, entry.rect.y0, entry.rect.x1, entry.rect.y1].iter().all(|v| v.is_finite())
+        });
+        s.cluster_exclusions.sort_by_key(|entry| (entry.photo, entry.index));
+        s.cluster_exclusions.dedup_by_key(|entry| (entry.photo, entry.index));
         let n = s.decisions.len();
         if n > MAX_DECISIONS {
             s.decisions.drain(..n - MAX_DECISIONS);
@@ -201,7 +214,7 @@ impl PeopleStore {
     /// The roles that apply to this photo: `(role, person)`, one per role.
     pub fn roles_for(&self, p: &PhotoContext) -> Vec<(String, String)> {
         let mut roles: Vec<String> = self.roles.iter().map(|b| b.role.clone()).collect();
-        roles.sort_by_key(|r| r.to_lowercase());
+        roles.sort_by_cached_key(|r| lcc_catalog::names::name_key(r));
         roles.dedup_by(|a, b| same(a, b));
         roles.into_iter().filter_map(|r| self.role_for(&r, p).map(|n| (r.clone(), n.to_string()))).collect()
     }

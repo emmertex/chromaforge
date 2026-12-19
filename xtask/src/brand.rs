@@ -1,10 +1,4 @@
-//! `brand.toml` for xtask: a small reader (the same TOML subset `crates/brand/build.rs` accepts), `{{key}}`
-//! template rendering, and the two brand commands:
-//!
-//! - `cargo xtask brand check`: no product name (current or legacy) in any source file outside the allowlist;
-//!   Markdown files may use the display name;
-//! - `cargo xtask brand test`: build the CLI with the throw-away brand `xtask/test-brand.toml` and check that its
-//!   help, UI snapshot, MCP `serverInfo` and config/log folders use that brand only.
+//! `brand.toml` reader, `{{key}}` template rendering, and `cargo xtask brand check|test`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,8 +25,6 @@ const ALLOWED: &[&str] = &[
     "plan/",
     "xtask/src/brand.rs",
     "xtask/src/rename.rs",
-    // upstream contributor credits (attribution)
-    "contributors/",
     // the Logi Options+ plugin: a separate C# package whose identity is the app it drives (package and
     // assembly names, namespaces, the window-matching exe pattern) and which migrates the earlier name's
     // plugin data (`LegacyData.cs`); C# has no build-time brand, so a rebrand renames this package
@@ -54,10 +46,12 @@ pub const LEGACY_FILES: &[&str] = &[
     "crates/ui-egui/src/legacy.rs",
     // thumbnail-cache marker file written into existing preview folders
     "crates/preview/src/legacy.rs",
-    // built-in slideshow templates carry the slideshow-template format tag (`crates/engine/src/legacy.rs`)
-    "crates/engine/src/slideshow_templates/*.json",
     // the intake ledger quotes upstream PR titles verbatim, and upstream titles name upstream
     "docs/upstream-pr-reviews/ledger.md",
+    // docs quoting the fixed web-storage and preset format tags they describe (same tags as the
+    // `apps/web/src/legacy.rs` and `crates/engine/src/legacy.rs` readers)
+    "docs/web.md",
+    "docs/xmp-interop.md",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,10 +245,11 @@ fn is_rendered_doc(root: &Path, path: &str) -> bool {
     path.ends_with(".md") && root.join(format!("{path}.in")).is_file()
 }
 
-/// Markdown docs may name the product by its display name (maintainer decision 2026-10-25: docs say the
-/// fork's name literally); binary names, the env prefix and legacy names stay out of them.
+/// Markdown docs may name the product by its current names (display name 2026-10-25; binary, CLI and env prefix
+/// 2026-11-30: docs write them literally, no placeholders); legacy names stay out of them.
 fn doc_may_name(path: &str, what: &str) -> bool {
-    (path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".md.in")) && what == "display_name"
+    (path.ends_with(".md") || path.ends_with(".mdx") || path.ends_with(".md.in"))
+        && matches!(what, "display_name" | "binary" | "cli_binary" | "env_prefix")
 }
 
 pub fn is_allowed(path: &str) -> bool {
@@ -276,6 +271,7 @@ fn needles(brand: &Brand) -> Result<Vec<(String, Match, &'static str)>, String> 
     let mut n = vec![
         (brand.req("display_name")?.to_string(), Match::Word, "display_name"),
         (brand.req("binary")?.to_string(), Match::Word, "binary"),
+        (brand.req("cli_binary")?.to_string(), Match::Word, "cli_binary"),
         (brand.req("env_prefix")?.to_string(), Match::Prefix, "env_prefix"),
     ];
     for legacy in LEGACY_NAMES {
@@ -649,11 +645,13 @@ settings_dirs = ["A", "B"]
     }
 
     #[test]
-    fn docs_may_use_the_display_name_only() {
+    fn docs_may_use_current_names_only() {
         assert!(doc_may_name("docs/pipeline.md", "display_name"));
         assert!(doc_may_name("README.md", "display_name"));
         assert!(doc_may_name("README.md.in", "display_name"));
-        assert!(!doc_may_name("docs/pipeline.md", "binary"));
+        assert!(doc_may_name("docs/pipeline.md", "binary"));
+        assert!(doc_may_name("docs/pipeline.md", "cli_binary"));
+        assert!(doc_may_name("docs/pipeline.md", "env_prefix"));
         assert!(!doc_may_name("docs/pipeline.md", "legacy name"));
         assert!(!doc_may_name("crates/engine/src/lib.rs", "display_name"));
         assert!(!doc_may_name("crates/ui-egui/i18n/en.ftl", "display_name"));

@@ -7,7 +7,9 @@
 //!    on native targets.
 //! 4. Skip **duplicates by content** (same bytes already in the library, or twice in this batch).
 //!    A duplicate (by path or content) of a photo in Recently Deleted is restored instead, with
-//!    its edits, unless the import says otherwise ([`OnDeleted`]).
+//!    its edits, unless the import says otherwise ([`OnDeleted`]). By content only when that
+//!    photo's file is gone or is the library's own copy: another file with the same bytes as a
+//!    trashed photo added in place elsewhere is a photo of its own (issue #2016).
 //! 5. *Add* in place (the photo points at the original file), *copy* into the library's
 //!    `Originals/YYYY/YYYY-MM-DD/` folder (names made unique) and point at the copy, or *move*
 //!    there: placed like a copy (with its XMP sidecars), and the original removed only once its
@@ -38,12 +40,14 @@ use crate::media::ProbeInfo;
 /// File extensions offered by import discovery and file pickers (lower case).
 /// This includes preview-only raws; the file probe decides whether sensor decoding is available.
 pub const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "nrw", "arw", "sr2", "srf", "raf", "orf", "rw2", "rwl", "raw", "pef",
-    "srw", "psd", "psb", "jxl", "gif", "bmp",
+    "jpg", "jpeg", "png", "tif", "tiff", "webp", "dng", "cr2", "cr3", "nef", "nefx", "nrw", "arw", "sr2", "srf", "raf", "orf", "rw2", "rwl", "raw",
+    "pef", "srw", "psd", "psb", "jxl", "gif", "bmp",
     // Decoded when built with the codecs' `heif` feature; otherwise the import reports them as
     // failed with the reason ("HEIC/HEIF support isn't included in this build").
     "heic", "heif", "avif", // a HEIC without the `heif` feature is reported as failed
-    "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef", "gpr", // video clips (MediaKind::Video; see VIDEO_EXTENSIONS)
+    "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef", "gpr",
+    // FITS, the format of astrophotography cameras and software (issue #1604)
+    "fits", "fit", "fts", // video clips (MediaKind::Video; see VIDEO_EXTENSIONS)
     "mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf",
 ];
 
@@ -79,7 +83,9 @@ pub enum OnDeleted {
     /// Leave it there; the report says so ([`Duplicate::existing_deleted`]).
     Skip,
     /// Bring the trashed photo back, with its edits ([`ImportReport::restored`]); a photo whose
-    /// file is no longer where the library had it is relinked to the imported file.
+    /// file is no longer where the library had it is relinked to the imported file. A file with
+    /// the content of a trashed photo whose own file is still there, outside the library's folder,
+    /// is not that photo: it is imported as a new one (issue #2016).
     #[default]
     Restore,
     /// Delete the trashed record permanently and import the file as a new photo.
@@ -130,6 +136,13 @@ pub struct ImportOptions {
     /// A preset's own camera profile replaces the body's (`presetProfile`). Off (the default): a raw
     /// keeps its camera profile through the preset stack (OneSlips, LR-IMP-PROFILE).
     pub preset_profile: bool,
+    /// Keep what each new photo's sidecar said, as it was merged ([`ImportReport::sidecars_read`]): a Lightroom
+    /// catalog import puts the catalog's values over it and then compares the two (issue #1312). Off by default.
+    pub keep_sidecars: bool,
+    /// Read neither a sidecar nor the XMP embedded in a file: the import's other source (a Capture One catalog, which
+    /// holds the photo's settings and metadata itself) is the only one, so nothing a file or a sidecar says reaches the
+    /// photo. Off by default.
+    pub ignore_xmp: bool,
     /// A batch-edit recipe: develop control id / value pairs (e.g. `light.exposure` → 0.5),
     /// applied to every imported photo *after* its XMP sidecar, camera default and import preset,
     /// as one more History step (`Import adjustments`). Only the named controls change; the recipe
@@ -145,6 +158,20 @@ pub struct ImportOptions {
     /// Import Suspected Duplicates" unchecked). A file at a path the library already lists, or one
     /// in Recently Deleted, is still handled as a duplicate.
     pub import_duplicates: bool,
+    /// Treat JPEGs next to raw files as companions of the raw (issue #1692): a JPEG with a raw's
+    /// name beside it (same folder) is not imported as a photo of its own but kept attached to the
+    /// raw (one thumbnail, one face scan, one set of metadata), and travels with it through Copy /
+    /// Move. `None` = the library's setting ([`lcc_catalog::CatalogSettings::raw_jpeg_companions`],
+    /// on by default, as Lightroom Classic's default).
+    pub companions: Option<bool>,
+    /// The plug-ins' `beforeImport` hook is asked about each file (the default). Off for a
+    /// plug-in's own output (`library.add`), so a hook never re-asks about it.
+    pub plugin_hooks: bool,
+    /// The user started this import at the app: its `beforeImport` hooks may start granted
+    /// programs. Off (the default) for every background or agent-driven import (watched folders,
+    /// sync, conversions, MCP and the control channel), whose hooks start only programs with
+    /// `hooks: true`. (The app's own Import builds its hook with [`crate::cmd::plugins::before_import_hook`].)
+    pub attended: bool,
 }
 
 /// How copies are filed in the destination. The date is the capture time, else the time of the
@@ -224,6 +251,10 @@ pub struct ImportCandidate {
     /// A raw's camera (`Make Model`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub camera: String,
+    /// A JPEG beside its raw (companions on, issue #1692): the raw beside it (its path), whose
+    /// companion it is instead of a photo of its own. The review shows it attached to the raw.
+    #[serde(rename = "companionOf", skip_serializing_if = "Option::is_none")]
+    pub companion_of: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -238,6 +269,72 @@ pub struct Duplicate {
     pub existing_deleted: bool,
 }
 
+/// A JPEG imported as its raw's companion, not a photo of its own (issue #1692).
+#[derive(Clone, Debug, Serialize)]
+pub struct CompanionPair {
+    /// The JPEG's own path (its source; a Move or Copy kept it beside its raw).
+    pub path: String,
+    /// The raw that keeps it, when its import succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<u64>,
+}
+
+/// Files an import's folder walk left out ([`Expansion::unreadable`], [`Expansion::unsupported`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    /// Folders whose contents couldn't be listed.
+    pub unreadable: usize,
+    /// Files in the folders walked that are not a supported photo type (XMP sidecars not counted).
+    pub unsupported: usize,
+}
+
+/// `skip_serializing_if` for a count that is usually zero.
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// What the plug-ins' `beforeImport` hooks are told of an import ([`ImportJob::hook_mode`]).
+#[derive(Clone, Copy, Debug)]
+pub struct HookMode {
+    /// `add`, `copy` or `move`: the mode in effect (a library without its own folder adds).
+    pub name: &'static str,
+    /// The import copies (or moves) the files it reads into the library's folder: a replacement
+    /// may be a temporary file.
+    pub copies: bool,
+}
+
+/// A file a plug-in's `beforeImport` hook replaced: the import reads `file` instead of
+/// `original`. `temporary`: `file` is deleted once a copying import has catalogued its copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    pub file: String,
+    pub original: String,
+    pub temporary: bool,
+}
+
+/// A replacement a plug-in's `beforeImport` hook gave that couldn't be imported: the file the
+/// import found (`original`) was prepared again as it is ([`Prepared::take_failed_replacements`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FellBack {
+    pub original: String,
+    pub replacement: String,
+    /// Why the replacement wasn't imported.
+    pub why: String,
+}
+
+/// Where an imported photo came from, for the plug-ins' `afterImport` hooks: the file the import
+/// read (`from`), the one it found when a plug-in replaced it, the XMP sidecars beside `from` and
+/// the companion JPEG it took along (each where it was).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportOrigin {
+    pub from: String,
+    pub replaced_from: Option<String>,
+    /// A plug-in's replacement for `from` that couldn't be imported (`from` was imported instead).
+    pub replacement_failed: Option<String>,
+    pub sidecars: Vec<String>,
+    pub companion: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ImportReport {
     pub imported: Vec<u64>,
@@ -246,6 +343,10 @@ pub struct ImportReport {
     #[serde(skip)]
     pub promoted_changed: Vec<u64>,
     pub duplicates: Vec<Duplicate>,
+    /// JPEGs imported as their raw's companion (issue #1692): each with the raw that keeps it
+    /// (its photo id; `None` when that raw's own import failed — the JPEG stays unimported).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<CompanionPair>,
     /// [`OnDeleted::Restore`]: photos brought back from Recently Deleted instead of imported.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restored: Vec<u64>,
@@ -256,8 +357,13 @@ pub struct ImportReport {
     /// imported (from its copy, or in place).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<Kept>,
-    /// (path, error)
+    /// (path, error): every file that failed, those of `interrupted` included.
     pub failed: Vec<(String, String)>,
+    /// The files of `failed` that failed for a reason outside the file: a drive stopped responding,
+    /// a copy was left unfinished, or the app's file reader stopped (each also in `failed`, with its
+    /// message).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub interrupted: Vec<Interrupted>,
     /// Files skipped as still being copied in (`lcc_catalog::incoming`): a later scan or import picks them up.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub still_copying: Vec<String>,
@@ -265,15 +371,76 @@ pub struct ImportReport {
     pub scanned: usize,
     /// Photos whose metadata/develop settings were read from an XMP sidecar (or embedded XMP).
     pub sidecars: usize,
+    /// What the folder walk left out ([`Expansion`]), as `library.importPreview` reports it.
+    pub skipped: Skipped,
+    /// Files a plug-in's `beforeImport` hook told the import to skip.
+    /// Files a plug-in's `beforeImport` hook told the import to skip.
+    #[serde(rename = "skippedByPlugin", skip_serializing_if = "is_zero")]
+    pub skipped_by_plugin: usize,
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// With a rename template: the number the next file would get for `{seq}`, the highest number
+    /// assigned plus one ([`Prepared::rename_next`]); left out when none was assigned.
+    #[serde(rename = "renameNext", skip_serializing_if = "Option::is_none")]
+    pub rename_next: Option<usize>,
     /// The camera profile each imported raw got, by profile: `{id ("" = the camera's default): {name, photos, bodies}}`.
     #[serde(rename = "cameraProfiles", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub camera_profiles: std::collections::BTreeMap<String, crate::profile_bodies::ProfileCount>,
+    /// [`ImportOptions::keep_sidecars`]: each new photo's sidecar (or embedded XMP) as it was merged into it.
+    #[serde(skip)]
+    pub sidecars_read: Vec<(PhotoId, crate::sidecar::SidecarData)>,
+    /// The plug-ins' import hooks take part ([`ImportOptions::plugin_hooks`], not a browse): the
+    /// `afterImport` hooks are told about the photos.
+    #[serde(skip)]
+    pub plugin_hooks: bool,
+    /// Where each new photo came from, by photo id (only when a plug-in has the `afterImport` hook).
+    #[serde(skip)]
+    pub origins: Vec<(u64, ImportOrigin)>,
+    /// Temporary replacements ([`Replaced::temporary`]) of this batch (catalogued, duplicates or
+    /// failed; never one catalogued where it is): deleted once the `afterImport` hooks have run
+    /// ([`crate::cmd::library::import_batch_done`]).
+    #[serde(skip)]
+    pub temporaries: Vec<String>,
+    /// The import's scratch folder for its `beforeImport` hooks, held until the report is done with.
+    #[serde(skip)]
+    pub scratch: Option<std::sync::Arc<crate::cmd::plugins::ImportScratch>>,
 }
 
-/// A structured diagnostic from foreign XMP develop settings.
+/// Why a file failed when the cause is outside the file (the I/O scheduler's typed outcomes,
+/// never read from a message).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Interruption {
+    /// A drive it needs stopped responding before its read, copy or move started: nothing was done.
+    VolumeNotResponding,
+    /// Its copy or move was left unfinished (the drive stopped responding, or the import was
+    /// cancelled, while it was under way): it may still finish, leaving a file in `folder` that the
+    /// library doesn't list. The original is kept.
+    OutcomeUnknown,
+    /// The app's file reader (the I/O pool's scheduler) stopped, an internal error, before its read,
+    /// copy or move started: nothing was done, the file is fine, and importing it again reads it
+    /// (later work schedules its own reads).
+    SchedulerStopped,
+}
+
+/// A file of [`ImportReport::failed`] that failed for an [`Interruption`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Interrupted {
+    pub path: String,
+    pub why: Interruption,
+    /// The drive that stopped responding (none: the import was cancelled while the copy was under
+    /// way, or the app's file reader stopped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    /// [`Interruption::OutcomeUnknown`]: the folder the copy or move was going into.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+/// A structured import diagnostic: foreign XMP develop settings that didn't carry over, or a
+/// Copy as DNG that wasn't made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ImportWarningCode {
@@ -283,6 +450,22 @@ pub enum ImportWarningCode {
     UprightGeometry,
     /// One or more other XMP develop fields have no mapping in the app.
     UnmappedXmp,
+    /// The app's own saved develop settings in a sidecar (`lc:settings`) could not be read whole (a newer build wrote them, or
+    /// the file is damaged): `fields` names what was left out, `lc:settings` for the whole block or `lc:settings.<key>` for each
+    /// key of it. What could be read was used ([`crate::sidecar::SidecarData::settings_warning`]).
+    SettingsUnreadable,
+    /// Copy as DNG: the import was cancelled while the raw waited to be converted; it was imported
+    /// as its raw copy.
+    DngCancelled,
+    /// Copy as DNG: memory is held by reads that are not returning (a drive that stopped
+    /// responding), so the raw wasn't converted; it was imported as its raw copy.
+    DngMemoryHeld,
+    /// Copy as DNG: the conversion or the DNG's write failed (the log says how); the raw was
+    /// imported as its raw copy.
+    DngFailed,
+    /// A plug-in's `beforeImport` hook gave a file to import in place of this one, and that file
+    /// couldn't be imported (the log says why): the file the import found was imported instead.
+    ReplacementFailed,
 }
 
 /// The saved Lightroom Upright mode associated with a foreign geometry transform.
@@ -343,7 +526,11 @@ pub fn import_defaults(p: &Photo) -> lcc_develop::DevelopSettings {
 /// fair stand-in)? Not when a default preset changed it on import. As Shot counts as As Shot
 /// whatever numbers it stores ([`Photo::develop_matches`]), as for [`Photo::is_edited`].
 pub fn has_import_look(p: &Photo) -> bool {
-    p.develop_matches(p.camera_defaults())
+    // Remove Hot Pixels doesn't count: raws imported since the box exists start with it on, older
+    // ones with it off, and the camera's JPEG is the picture as imported either way (upstream #4389).
+    let mut defaults = p.camera_defaults();
+    defaults.detail.nr_outliers = p.develop.detail.nr_outliers;
+    p.develop_matches(defaults)
 }
 
 /// [`has_import_look`], or the only change is the camera profile (colour calibration), such as the
@@ -351,16 +538,24 @@ pub fn has_import_look(p: &Photo) -> bool {
 /// the photo as framed and exposed, a fair stand-in until the render arrives (labelled "Camera
 /// preview" in the loupe). Any other edit is never shown as the camera JPEG.
 pub fn looks_as_shot(p: &Photo) -> bool {
-    if has_import_look(p) {
-        return true;
-    }
+    looks_as_shot_given(p, p.camera_defaults())
+}
+
+/// [`looks_as_shot`] of a photo whose camera defaults ([`Photo::camera_defaults`]) are `defaults`.
+pub fn looks_as_shot_given(p: &Photo, mut defaults: lcc_develop::DevelopSettings) -> bool {
+    // Remove Hot Pixels doesn't count, as in `has_import_look` (upstream #4389)
+    defaults.detail.nr_outliers = p.develop.detail.nr_outliers;
     let neutral = |d: &lcc_develop::DevelopSettings| {
         let mut d = d.clone();
         d.profile.camera.clear();
         d.profile.id = lcc_develop::Profile::default().id;
         d
     };
-    neutral(&p.develop) == neutral(&p.camera_defaults())
+    // (has_import_look)
+    if p.develop_matches(defaults.clone()) {
+        return true;
+    }
+    neutral(&p.develop) == neutral(&defaults)
 }
 
 /// The name `library.setImportDefault` saves its preset under when the caller doesn't name one
@@ -436,7 +631,6 @@ pub struct AutoImportOptions {
     pub preset: Option<String>,
     /// Metadata preset applied to arriving photos, by name.
     pub metadata_preset: Option<String>,
-    /// Keywords added to arriving photos.
     pub keywords: Vec<String>,
 }
 
@@ -468,7 +662,6 @@ impl ImportDefaults {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CameraDefault {
-    /// Make + model (`Meta::camera`).
     pub camera: String,
     /// Preset id; `None` = the the app default for this camera.
     pub preset: Option<String>,
@@ -516,7 +709,9 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
     match preset {
         Some(pr) => {
-            let look = std::sync::Arc::new(pr.apply(&base, 1.0));
+            // (a preset naming one white balance number is resolved on the photo's scale: issue #2910)
+            let info = crate::cmd::develop::wb_partial_names_one_number(&pr.settings).then(|| crate::media::source_info(p));
+            let look = std::sync::Arc::new(crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, info.as_ref()));
             p.develop = look.clone();
             p.import_look = (*look != base).then_some(look);
         }
@@ -655,9 +850,12 @@ fn expand_report_noting(
     subfolders: bool,
 ) -> Expansion {
     let mut out = Expansion::default();
+    // canonical folders walked so far: overlapping roots (an alias, a folder inside another) are walked once
+    let mut seen_dirs = std::collections::HashSet::new();
+    let skipped = skip.and_then(|p| std::fs::canonicalize(p).ok());
     for p in paths {
         let p = Path::new(p);
-        if skip.is_some_and(|s| p == s) {
+        if skip.is_some_and(|s| p == s) || skipped.as_ref().is_some_and(|s| std::fs::canonicalize(p).as_ref().ok() == Some(s)) {
             continue;
         }
         if p.is_dir() {
@@ -671,9 +869,12 @@ fn expand_report_noting(
                 }
                 keep
             };
+            // one root can't overlap another: it is walked without asking for canonical paths
             let w = match note.as_mut() {
-                Some(note) => crate::walk::files_in_noting(p, skip, walk_limits, keep, &mut **note),
-                None => crate::walk::files_in(p, skip, walk_limits, keep),
+                Some(note) if paths.len() < 2 => crate::walk::files_in_noting(p, skip, walk_limits, keep, &mut **note),
+                None if paths.len() < 2 => crate::walk::files_in(p, skip, walk_limits, keep),
+                Some(note) => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, Some(&mut **note), &mut seen_dirs),
+                None => crate::walk::files_in_with_seen(p, skip, walk_limits, keep, None, &mut seen_dirs),
             };
             let truncated = if subfolders { w.truncated } else { w.entries >= limits.max_entries };
             if truncated {
@@ -699,6 +900,37 @@ fn expand_report_noting(
     out
 }
 
+/// The string used for an absolute folder in Local browse: trailing separators trimmed, except on a
+/// filesystem root (`/`, `C:\`, a UNC share), which keeps its own (adapted from upstream #4628).
+pub fn browse_folder_string(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if path.parent().is_none() { text.into_owned() } else { text.trim_end_matches(['/', '\\']).to_string() }
+}
+
+#[cfg(test)]
+mod browse_folder_tests {
+    use super::{Path, browse_folder_string};
+
+    #[test]
+    fn browse_folder_string_keeps_filesystem_roots() {
+        #[cfg(windows)]
+        {
+            assert_eq!(browse_folder_string(Path::new(r"C:\")), r"C:\");
+            assert_eq!(browse_folder_string(Path::new(r"\\server\share\")), r"\\server\share\");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(browse_folder_string(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn browse_folder_string_removes_trailing_separators_from_other_folders() {
+        #[cfg(windows)]
+        assert_eq!(browse_folder_string(Path::new(r"C:\photos\")), r"C:\photos");
+        #[cfg(not(windows))]
+        assert_eq!(browse_folder_string(Path::new("/photos/")), "/photos");
+    }
+}
+
 /// What a path given on the command line at launch becomes ([`launch_path`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchPath {
@@ -712,9 +944,19 @@ pub enum LaunchPath {
     Library(String),
 }
 
-/// The library folder `path` names: a library's catalog file (`catalog.snap`, or the v4 store's `catalog.redb`; its
-/// folder), or a folder holding one. `None` for anything else (photos, folders of photos).
+/// Whether `path` names a catalog's entry file (`<name>.<catalog_ext>`, or a legacy extension), by its extension alone.
+/// What the file holds is checked when the library is opened, so a damaged one is reported then and not imported as a photo.
+pub fn is_catalog_entry(path: &str) -> bool {
+    Path::new(path).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)))
+}
+
+/// The library folder `path` names: a library's entry file (`<name>.<catalog_ext>`), its catalog file (`catalog.snap`,
+/// or the v4 store's `catalog.redb`; the folder of either), or a folder holding one. `None` for anything else (photos,
+/// folders of photos).
 pub fn library_dir_of(path: &Path) -> Option<PathBuf> {
+    if is_catalog_entry(&path.to_string_lossy()) && path.is_file() {
+        return path.parent().map(Path::to_path_buf);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let names = [lcc_catalog::journal::SNAPSHOT, lcc_catalog::db::DB_FILE];
     #[cfg(target_arch = "wasm32")]
@@ -785,65 +1027,255 @@ pub(crate) fn probe_with(probe: &crate::media::FileProbe, paths: &[String]) -> V
     probe_all(Some(probe), paths, &progress.done, &progress.cancel)
 }
 
-/// Probe `paths` (several at once), counting each in `done`. Stops before the next file once
-/// `cancel` is set: the files not reached come back as errors.
+/// Probe `paths` (several at once, per volume: [`crate::io_sched`]), counting each in `done`. Stops
+/// before the next file once `cancel` is set: the files not reached come back as errors.
+///
+/// Since the per-volume scheduler (I/O spec PR 1): a probe that panics fails only its own file; a
+/// volume that stops responding fails its files "volume not responding" while the other volumes
+/// go on; cancel returns even when a volume hangs; `done` also counts files that failed that way.
 pub(crate) fn probe_all(
     probe: Option<&crate::media::FileProbe>,
     paths: &[String],
     done: &std::sync::atomic::AtomicUsize,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Vec<Result<ProbeInfo, String>> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let Some(probe) = probe.cloned() else {
-        return paths
-            .iter()
-            .map(|p| {
-                Ok(ProbeInfo {
-                    format: Path::new(p).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default(),
-                    ..Default::default()
-                })
-            })
-            .collect();
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let n = workers(paths.len());
-        if n > 1 {
-            let mut results: Vec<Option<Result<ProbeInfo, String>>> = vec![None; paths.len()];
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let out = std::sync::Mutex::new(&mut results);
-            std::thread::scope(|sc| {
-                for _ in 0..n {
-                    sc.spawn(|| {
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if i >= paths.len() {
-                                break;
-                            }
-                            if cancel.load(Relaxed) {
-                                break;
-                            }
-                            let r = probe(&paths[i]);
-                            done.fetch_add(1, Relaxed);
-                            out.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
-                        }
-                    });
-                }
-            });
-            return results.into_iter().map(|r| r.unwrap_or_else(|| Err("not probed".into()))).collect();
+    probe_all_typed(probe, paths, done, cancel).into_iter().map(|r| r.map_err(ProbeError::into_message)).collect()
+}
+
+/// Why a file's probe failed: its message, and, when the scheduler failed it for a cause outside
+/// the file, that cause (typed: the import tells the user so instead of "not readable").
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ProbeError {
+    pub(crate) message: String,
+    /// The cause outside the file, if it was one.
+    pub(crate) why: Option<Interruption>,
+    pub(crate) volume: Option<String>,
+}
+
+impl ProbeError {
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+
+    /// The import item of file `path` whose probe failed this way: the cause outside the file
+    /// typed as such ([`PreparedItem::Interrupted`]), else the file's own failure.
+    fn into_item(self, path: String) -> PreparedItem {
+        match self.why {
+            Some(why) => PreparedItem::Interrupted(Box::new(Interrupted { path, why, volume: self.volume, folder: None }), self.message),
+            None => PreparedItem::Failed(path, self.message),
         }
     }
-    paths
+}
+
+impl From<String> for ProbeError {
+    fn from(message: String) -> ProbeError {
+        ProbeError { message, why: None, volume: None }
+    }
+}
+
+/// [`probe_all`], with each failure's [`ProbeError`].
+pub(crate) fn probe_all_typed(
+    probe: Option<&crate::media::FileProbe>,
+    paths: &[String],
+    done: &std::sync::atomic::AtomicUsize,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<Result<ProbeInfo, ProbeError>> {
+    let Some(probe) = probe.cloned() else {
+        return paths.iter().map(|p| Ok(unread_info(p))).collect();
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+    // diagnostics (issue #1363): one step per call (a batch, usually), listed in the in-flight file while it runs with
+    // how many of *this call's* files are probed (`done` is the caller's counter and may count other batches too);
+    // `cancelled` when cancel left files unprobed, `failed` when a volume that stopped responding or a probe that
+    // panicked did. The jobs hold the span weakly: a job a hung volume left behind can outlive this call, which finishes
+    // the span itself.
+    let span = std::sync::Arc::new(lcc_diag::span_at(
+        lcc_diag::Level::Normal,
+        lcc_diag::Subsystem::Probe,
+        "probe_all",
+        lcc_diag::Class::Top,
+        &[("files", lcc_diag::Val::U64(paths.len() as u64))],
+    ));
+    let probed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe: crate::media::FileProbe = {
+        let (top, probed) = (std::sync::Arc::downgrade(&span), probed.clone());
+        std::sync::Arc::new(move |p: &str| {
+            let leaf = lcc_diag::span(lcc_diag::Subsystem::Probe, "probe_file", lcc_diag::Class::Leaf, &[]);
+            let r = probe(p);
+            leaf.done(&r);
+            let mine = probed.fetch_add(1, Relaxed) + 1;
+            if let Some(top) = top.upgrade() {
+                top.note("done", lcc_diag::Val::U64(mine as u64));
+            }
+            r
+        })
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let out = probe_scheduled(crate::io_sched::IoContext::global(), &probe, paths, workers(paths.len()), done, cancel);
+    // (no threads: one file after another, R10)
+    #[cfg(target_arch = "wasm32")]
+    let out = paths
         .iter()
         .map(|p| {
             if cancel.load(Relaxed) {
-                return Err("cancelled".into());
+                return Err(ProbeError::from(String::from("cancelled")));
             }
-            let r = probe(p);
+            let r = probe(p).map_err(ProbeError::from);
             done.fetch_add(1, Relaxed);
             r
         })
-        .collect()
+        .collect();
+    drop(probe);
+    let probed = probed.load(Relaxed);
+    // (a job ending just now may hold the span for a moment; it then ends when that job lets go, `abandoned`)
+    if let Ok(mut span) = std::sync::Arc::try_unwrap(span) {
+        span.set("done", lcc_diag::Val::U64(probed as u64));
+        span.finish(if probed >= paths.len() {
+            lcc_diag::Outcome::Ok
+        } else if cancel.load(Relaxed) {
+            lcc_diag::Outcome::Cancelled
+        } else {
+            lcc_diag::Outcome::Failed
+        });
+    }
+    out
+}
+
+/// What a session without file access knows of a file, which every import of it takes as its
+/// probe: its format, from its extension.
+pub(crate) fn unread_info(path: &str) -> ProbeInfo {
+    ProbeInfo { format: Path::new(path).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default(), ..Default::default() }
+}
+
+/// Whether a probe cached from an earlier scan still holds for the file at a path (a file-system
+/// call on the file's volume).
+pub(crate) type KeepCached = fn(&str, &ProbeInfo) -> bool;
+
+/// An import's rule for a cached probe: kept only while its file is still there as it was (the
+/// web's files are not std::fs files: kept as probed).
+pub(crate) fn keep_import_probe(f: &str, info: &ProbeInfo) -> bool {
+    cfg!(target_arch = "wasm32") || crate::files::probe_still_valid(f, info)
+}
+
+/// [`probe_all`] for files of which some carry a probe from an earlier scan (`cached`, by path):
+/// such a file's check that the probe still holds (`keep`) runs as the file's own job, on its
+/// volume's queue, and only a file that fails it is read again. So the calling thread (an
+/// import's planning) makes no call to a source volume here, and a volume that hangs fails its
+/// files "volume not responding" and lets cancel return, as for reads. Results in `paths` order;
+/// `done` counts every file, the cached ones included.
+pub(crate) fn probe_all_cached(
+    probe: Option<&crate::media::FileProbe>,
+    paths: &[String],
+    cached: HashMap<String, ProbeInfo>,
+    keep: KeepCached,
+    done: &std::sync::atomic::AtomicUsize,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<Result<ProbeInfo, ProbeError>> {
+    if cached.is_empty() {
+        return probe_all_typed(probe, paths, done, cancel);
+    }
+    // (no probe hook: no files are read, so a cached probe is reused as it is)
+    let Some(probe) = probe.cloned() else {
+        let mut cached = cached;
+        let fresh = probe_all_typed(None, paths, done, cancel);
+        return paths.iter().zip(fresh).map(|(p, f)| cached.remove(p).map(Ok).unwrap_or(f)).collect();
+    };
+    probe_all_typed(Some(&cached_probe(probe, cached, keep)), paths, done, cancel)
+}
+
+/// `probe`, but a path in `cached` whose probe still holds (`keep`, on the job's thread) gets it
+/// back instead of being read.
+pub(crate) fn cached_probe(probe: crate::media::FileProbe, cached: HashMap<String, ProbeInfo>, keep: KeepCached) -> crate::media::FileProbe {
+    let cached = std::sync::Arc::new(std::sync::Mutex::new(cached));
+    std::sync::Arc::new(move |p: &str| {
+        // (taken, not cloned: a path listed twice is read for its second copy, as before)
+        let info = cached.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(p);
+        match info {
+            Some(info) if keep(p, &info) => Ok(info),
+            _ => probe(p),
+        }
+    })
+}
+
+/// [`probe_all`] through the I/O scheduler, with `workers` today's thread count (where its volumes
+/// start before they are measured, not a cap): each outcome as
+/// the string today's loops gave (files cancel left unreached: `"not probed"` where today's loop
+/// ran threads, `"cancelled"` where it ran serially on one CPU), a drive that stopped responding
+/// also typed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_scheduled(
+    ctx: &std::sync::Arc<crate::io_sched::IoContext>,
+    probe: &crate::media::FileProbe,
+    paths: &[String],
+    workers: usize,
+    done: &std::sync::atomic::AtomicUsize,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<Result<ProbeInfo, ProbeError>> {
+    let jobs = paths.iter().map(|p| probe_job(probe, p, None)).collect();
+    let report = match crate::io_sched::run_jobs(ctx, jobs, workers, Result::is_ok, cancel, done) {
+        Ok(r) => r,
+        Err(e) => return paths.iter().map(|p| Err(refused_probe(p, e))).collect(),
+    };
+    let unreached = if workers > 1 { "not probed" } else { "cancelled" };
+    report.outcomes.into_iter().zip(paths).map(|(o, p)| probe_outcome(o, p, unreached)).collect()
+}
+
+/// The I/O job that reads file `path` with `probe` (its volume's queue decides when). A probe a
+/// preceding scan left (`cached`) is checked against the file's disk by the job itself, on that
+/// queue ([`keep_import_probe`]), and comes back unread while it still holds.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_job(probe: &crate::media::FileProbe, path: &str, cached: Option<ProbeInfo>) -> crate::io_sched::IoJob<Result<ProbeInfo, String>> {
+    let (probe, read) = (probe.clone(), path.to_string());
+    let run = move || match cached {
+        Some(info) if keep_import_probe(&read, &info) => Ok(info),
+        _ => probe(&read),
+    };
+    crate::io_sched::IoJob::read(path.to_string(), Box::new(run))
+}
+
+/// File `path`'s failure when the pool refused its read (several files submitted from inside a
+/// file job: refused, never a wait for itself).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn refused_probe(path: &str, e: crate::io_sched::pool::SubmitError) -> ProbeError {
+    ProbeError::from(format!("{path}: {e}"))
+}
+
+/// A stream of file reads (probes) linked to the caller's `cancel`, its volumes starting at today's
+/// thread count,
+/// keying paths with `mounts` (one list for all of a caller's streams) or a fresh list.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_stream(
+    ctx: &std::sync::Arc<crate::io_sched::IoContext>,
+    mounts: Option<std::sync::Arc<lcc_catalog::folders::Mounts>>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> crate::io_sched::pool::Stream<Result<ProbeInfo, String>> {
+    use crate::io_sched::pool::Stream;
+    let stream = match mounts {
+        Some(m) => Stream::with_mounts(ctx, workers(usize::MAX), Result::is_ok, m),
+        None => Stream::open(ctx, workers(usize::MAX), Result::is_ok),
+    };
+    stream.with_cancel(cancel.clone())
+}
+
+/// A probe's outcome as the string today's loops gave (`unreached`: a file cancel left unreached),
+/// a volume that stopped responding also typed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn probe_outcome(o: crate::io_sched::JobOutcome<Result<ProbeInfo, String>>, p: &str, unreached: &str) -> Result<ProbeInfo, ProbeError> {
+    use crate::io_sched::JobOutcome;
+    match o {
+        JobOutcome::Done(r) => r.map_err(ProbeError::from),
+        JobOutcome::NotStarted => Err(ProbeError::from(unreached.to_string())),
+        JobOutcome::Cancelled => Err(ProbeError::from(String::from("cancelled"))),
+        JobOutcome::VolumeNotResponding { volume, .. } => Err(ProbeError {
+            message: format!("{p}: volume not responding ({volume})"),
+            why: Some(Interruption::VolumeNotResponding),
+            volume: Some(volume.to_string()),
+        }),
+        JobOutcome::Panicked(m) => Err(ProbeError::from(format!("{p}: {m}"))),
+        JobOutcome::SchedulerStopped => {
+            Err(ProbeError { message: format!("{p}: not read: the I/O scheduler stopped"), why: Some(Interruption::SchedulerStopped), volume: None })
+        }
+    }
 }
 
 /// Copy `src` into `dir` as `name` (default: its own name), made unique with -1, -2…; returns the
@@ -868,6 +1300,9 @@ pub struct ScanInput {
     /// ([`library_hashes`]), on the scan's thread.
     library: std::sync::Arc<lcc_catalog::Catalog>,
     cache: HashMap<String, ProbeInfo>,
+    /// Whether JPEGs beside raws are companions of the raw (issue #1692): the scan marks them
+    /// ([`ImportCandidate::companion_of`]) so the review shows them attached to their raw.
+    companions: bool,
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
@@ -923,7 +1358,7 @@ fn note_content<V>(by_hash: &mut HashMap<String, (bool, V)>, key: &str, value: V
 /// Which photo of the library has each of the contents `hashes` (the later one where several
 /// have it; a copy that was only browsed in Local isn't in the library). One pass over the
 /// library, and an entry only for a content that was asked about.
-fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item = &'a str>) -> HashMap<String, PhotoId> {
+fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item = &'a str>, lib_dir: Option<&Path>) -> HashMap<String, PhotoId> {
     let wanted: std::collections::HashSet<&str> = hashes.collect();
     let mut by_hash = HashMap::new();
     if wanted.is_empty() {
@@ -933,11 +1368,32 @@ fn library_hashes<'a>(library: &lcc_catalog::Catalog, hashes: impl Iterator<Item
         if let Some(h) = &p.content_hash
             && !p.local
             && wanted.contains(crate::sync::base_hash(h))
+            && !trashed_file_still_there(p, lib_dir)
         {
             note_content(&mut by_hash, h, p.id);
         }
     }
     by_hash.into_iter().map(|(h, (_, id))| (h, id)).collect()
+}
+
+/// A photo in Recently Deleted whose file is still where the library had it, outside the
+/// library's own folder (`lib_dir`), as a photo added where it was (issue #2016). It is a photo
+/// of that file, not of every copy of its bytes: importing another file with the same content (a
+/// copy on another disk) does not bring it back, and that file is imported as itself. A trashed
+/// photo whose file is gone (moved, renamed) is still matched by content, and follows the file
+/// ([`OnDeleted::Restore`]); so is one whose file is the library's own copy (Copy or Move), which
+/// importing its source again brings back rather than copying a second time.
+fn trashed_file_still_there(p: &Photo, lib_dir: Option<&Path>) -> bool {
+    p.deleted && matches!(&p.source, Source::File { path } if trashed_file_at(path, None, lib_dir))
+}
+
+/// [`trashed_file_still_there`] for a trashed photo's file at `held`, given the file being imported
+/// (`path`, when known: the very same file is not another one).
+fn trashed_file_at(held: &str, path: Option<&str>, lib_dir: Option<&Path>) -> bool {
+    !cfg!(target_arch = "wasm32")
+        && path.is_none_or(|path| normalize_import_path(held) != normalize_import_path(path))
+        && !lib_dir.is_some_and(|dir| Path::new(held).starts_with(dir))
+        && Path::new(held).exists()
 }
 
 /// Progress and cancellation of a running [`scan_with`].
@@ -969,7 +1425,13 @@ impl ScanInput {
         // (no table of the library here: this is the session's thread, and the library may hold
         // millions of photos. The scan looks up what it finds)
         let library = std::sync::Arc::new(s.catalog.clone());
-        let input = ScanInput { probe: s.media.file_probe.clone(), skip, library, cache: std::mem::take(&mut s.import_probes) };
+        let input = ScanInput {
+            probe: s.media.file_probe.clone(),
+            skip,
+            library,
+            cache: std::mem::take(&mut s.import_probes),
+            companions: s.raw_jpeg_companions(),
+        };
         (input, paths.to_vec())
     }
 
@@ -1039,7 +1501,8 @@ pub fn browse_order(files: &mut [String], sort: &lcc_catalog::Sort) {
                 files.reverse();
             }
         }
-        SortKey::Rating | SortKey::Random | SortKey::Custom => {}
+        // Quality, AI Aesthetic: the files being browsed have no score yet (that is what a scan gives them)
+        SortKey::Rating | SortKey::Random | SortKey::Custom | SortKey::Quality | SortKey::AiAesthetic => {}
     }
 }
 
@@ -1083,28 +1546,16 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     let by_path = library_files(&input.library, &files);
     let todo: Vec<String> = files.iter().filter(|f| !by_path.contains_key(Path::new(f))).cloned().collect();
     progress.total.store(todo.len(), Relaxed);
-    // probes from a preceding `scan` are reused when the file is unchanged (same size and modification time)
-    let cached: Vec<Option<ProbeInfo>> = todo
-        .iter()
-        .map(|f| {
-            let info = input.cache.remove(f)?;
-            // (✕ set while the files' cached probes are checked: no more round trips to the disk; what is
-            // not reached counts as not probed, like the files after it)
-            if progress.cancel.load(Relaxed) {
-                return None;
-            }
-            // (a file that can't be looked at counts as unchanged; one that can is reused only as it was,
-            // size and modification time)
-            (std::fs::metadata(f).is_err() || crate::files::probe_still_valid(f, &info)).then_some(info)
-        })
-        .collect();
-    let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
-    progress.done.store(todo.len() - missing.len(), Relaxed);
-    let mut fresh = probe_all(input.probe.as_ref(), &missing, &progress.done, &progress.cancel).into_iter();
-    let probed: Vec<Result<ProbeInfo, String>> =
-        cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
+    // probes from a preceding `scan` are reused when the file is unchanged (same size and modification time);
+    // (a file that can't be looked at counts as unchanged; one that can is reused only as it was, size and
+    // modification time)
+    let cached: HashMap<String, ProbeInfo> = todo.iter().filter_map(|f| input.cache.remove(f).map(|i| (f.clone(), i))).collect();
+    let keep: KeepCached = |f, info| std::fs::metadata(f).is_err() || crate::files::probe_still_valid(f, info);
+    progress.done.store(0, Relaxed);
+    let probed = probe_all_cached(input.probe.as_ref(), &todo, cached, keep, &progress.done, &progress.cancel);
     crate::memory::release();
-    let mut probes: HashMap<String, Result<ProbeInfo, String>> = todo.into_iter().zip(probed).collect();
+    let mut probes: HashMap<String, Result<ProbeInfo, String>> =
+        todo.into_iter().zip(probed.into_iter().map(|r| r.map_err(ProbeError::into_message))).collect();
     // (who in the library has a content that was probed: asked once the probes are in)
     let probed_hashes = probes
         .values()
@@ -1113,7 +1564,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         // (and the browsed files the library has by path: they are offered unless it has the content too)
         .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
     let mut seen_hash: HashMap<String, Option<u64>> =
-        library_hashes(&input.library, probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+        library_hashes(&input.library, probed_hashes, input.skip.as_deref()).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
     for f in files {
@@ -1174,11 +1625,40 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         }
         out.push(c);
     }
+    // the JPEGs beside raws (companions on, issue #1692): marked with the raw beside them, so the
+    // review shows them attached to their raw instead of as photos of their own. One the library
+    // already has stays a duplicate: it is its own photo there.
+    if input.companions {
+        let mut raws: HashMap<(String, String), String> = HashMap::new();
+        for c in &out {
+            if (c.kind == MediaKind::Raw || is_raw_pair_name(&c.path))
+                && let Some(path) = (c.error.is_none() && c.duplicate.is_none()).then(|| c.path.clone())
+            {
+                raws.insert(companion_key(&path), path);
+            }
+        }
+        if !raws.is_empty() {
+            for p in input.library.photos().filter(|p| !p.deleted && !p.local && p.copy_of.is_none()) {
+                let Some(path) = crate::sidecar::file_path(p) else { continue };
+                if is_raw_pair_name(path) || p.kind == MediaKind::Raw {
+                    raws.entry(companion_key(path)).or_insert(path.to_string());
+                }
+            }
+            for c in &mut out {
+                if c.error.is_none()
+                    && c.duplicate.is_none()
+                    && is_jpeg_pair_name(&c.path)
+                    && let Some(raw) = raws.get(&companion_key(&c.path))
+                {
+                    c.companion_of = Some(raw.clone());
+                }
+            }
+        }
+    }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
     ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, unsupported: 0 }
 }
 
-/// Import files/folders. See the module docs.
 pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Result<ImportReport> {
     import_with(s, paths, &ImportOptions { mode, ..Default::default() })
 }
@@ -1190,10 +1670,41 @@ pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Res
 /// run the first on a worker thread; here both run in turn.
 pub fn import_with(s: &mut Session, paths: &[String], opts: &ImportOptions) -> crate::Result<ImportReport> {
     let mut job = ImportJob::new(s, opts.clone())?;
-    let prepared = job.prepare(paths, &std::sync::atomic::AtomicBool::new(false));
+    // The beforeImport hook asks on this thread (the session's): a relayed call would wait for
+    // the very thread it is on. (The UI's import prepares on a worker instead, where the hook
+    // stored on the job — `ImportJob::before_import` — is used.) A plug-in's own output
+    // (`library.add`, `pluginHooks: false`) and a browsed folder are never asked.
+    let mut scratch = None;
+    let prepared = if opts.plugin_hooks && !opts.local {
+        let (files, walked) = job.expand_reported(paths);
+        let mut skipped = 0usize;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hooked = crate::cmd::plugins::before_import_files(s, files, job.hook_mode(), opts.attended, &cancel, &mut skipped);
+        scratch = hooked.scratch;
+        job.note_replaced(&hooked.replaced);
+        let mut prepared = job.prepare_all(hooked.files, &cancel);
+        prepared.skipped = walked;
+        prepared.plugin_skipped += skipped;
+        prepared.replaced = hooked.replaced;
+        // a replacement that failed to import: the file the import found is imported instead
+        let fell = prepared.take_failed_replacements();
+        if !fell.is_empty() {
+            job.fell_back(&fell);
+            let retry = fell.iter().map(|f| f.original.clone()).collect();
+            let mut more = job.without_hooks(|j| j.prepare_all(retry, &cancel));
+            more.fell_back = fell;
+            prepared.absorb(more);
+        }
+        prepared
+    } else {
+        job.prepare(paths, &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    };
     // probes a scan left for files not imported now stay for a later import
     s.import_probes.extend(std::mem::take(&mut job.cache));
-    commit_prepared(s, &job.opts, &job.now, prepared)
+    let mut report = commit_prepared(s, &job.opts, &job.now, prepared)?;
+    // (the scratch folder stays until the afterImport hooks have run: they may read from it)
+    report.scratch = scratch;
+    Ok(report)
 }
 
 /// Everything the file-system half of an import needs, detached from the session so it can run
@@ -1216,21 +1727,57 @@ pub struct ImportJob {
     by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
     by_hash: HashMap<String, Option<PhotoId>>,
+    /// content hash → a photo in Recently Deleted that has it, and its file: a match only for a
+    /// file of its own that is gone ([`ImportJob::content_holder`], issue #2016)
+    trashed_hash: HashMap<String, (PhotoId, String)>,
     probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
     /// Probes from a preceding scan (not read again).
     cache: HashMap<String, ProbeInfo>,
     naming: crate::sidecar::SidecarNaming,
     now: String,
+    /// Whether JPEGs beside raws are companions of the raw (issue #1692): [`ImportOptions::companions`],
+    /// resolved against the library's setting.
+    companions: bool,
+    /// The companion JPEGs a planned raw has claimed (their paths → the raw's, as found), so two
+    /// raws sharing a stem don't both attach the same file. A raw that falls back
+    /// ([`ImportJob::fell_back`]) gives its claim back.
+    claimed_companions: HashMap<String, String>,
+    /// The files of this import that carry a Local (browsed) record and follow or join it: they
+    /// are never companions ([`companion_pairs`], [`ImportJob::claim_companion`]).
+    following: std::collections::HashSet<String>,
+    /// The library's file paths ([`normalize_import_path`]): a companion JPEG one of them points
+    /// at is that record's own photo ([`ImportJob::claim_companion`]).
+    library_paths: std::collections::HashSet<String>,
+    /// One listing per folder of the raws planned so far: the JPEG files beside them
+    /// ([`folder_jpegs`]), for [`ImportJob::claim_companion`]. `None`: not listable.
+    folder_jpegs: HashMap<PathBuf, Option<Vec<(String, String)>>>,
+    /// The companion pairing ([`companion_plan`]) of the whole import, computed once over every
+    /// file, so a pair split across two batches of a streamed import still comes out as one photo.
+    companion_plan: HashMap<String, CompanionOf>,
+    /// Whether [`ImportJob::companion_plan`] was computed (the first file list is the whole one).
+    companion_planned: bool,
     /// Next rename number; `None` once the final representable value has been reserved.
     seq: Option<usize>,
     /// Files found so far (folders expanded) and handled so far, for progress.
     pub total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// A plug-in's `beforeImport` hook (the UI builds one on the session's thread; the
+    /// `library.import` command filters on the session's thread instead, leaving this `None`).
+    pub before_import: Option<std::sync::Arc<crate::cmd::plugins::BeforeImportHook>>,
     /// Of those, the files that have to be read first (not probed by a preceding scan) and the
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Files a plug-in's `beforeImport` hook put in the place of others: replacement → the file
+    /// the import found. Sidecars and companion JPEGs are looked for beside the one found.
+    originals: HashMap<String, String>,
+    /// Every file of the import, for the `beforeImport` hook: none may stand in for another
+    /// ([`crate::cmd::plugins::FoundFiles`]). `None`: each batch is all there is to go by.
+    found_files: Option<crate::cmd::plugins::FoundFiles>,
+    /// Called with each batch as the `beforeImport` hook would be (tests: a slow hook).
+    #[cfg(test)]
+    pub(crate) test_filter: Option<std::sync::Arc<dyn Fn(&[String]) + Send + Sync>>,
 }
 
 /// The outcome of [`ImportJob::prepare`] for one batch, in file order.
@@ -1240,6 +1787,25 @@ pub struct Prepared {
     /// A Cancel left files of the batch undone (they have no item): the batch is not the whole of
     /// what was asked. A Cancel that came after the last file was prepared leaves this `false`.
     pub cut_short: bool,
+    /// What [`ImportJob::prepare`]'s folder walk left out.
+    pub skipped: Skipped,
+    /// Files a plug-in's `beforeImport` hook told the import to skip.
+    pub plugin_skipped: usize,
+    /// The files of the batch a plug-in's `beforeImport` hook replaced.
+    pub replaced: Vec<Replaced>,
+    /// Replacements that failed to import ([`Prepared::take_failed_replacements`]): the file the
+    /// import found is imported instead; a temporary one is deleted all the same.
+    pub fallbacks: Vec<Replaced>,
+    /// The files of the import prepared again as they are because their replacements failed
+    /// (set on the batch that prepares them again): the report warns of each one imported
+    /// ([`ImportWarningCode::ReplacementFailed`]) and its `afterImport` origin names the
+    /// replacement.
+    pub fell_back: Vec<FellBack>,
+    /// The number the next file of the import gets for `{seq}` once this batch is planned: the highest
+    /// number the import has assigned so far, plus one. A duplicate or a file that was never planned
+    /// takes none; a file whose copy then failed keeps the number it was given. `None`: no number was
+    /// assigned (no rename template, or an import that adds in place), or the last number is used.
+    pub rename_next: Option<usize>,
     items: Vec<PreparedItem>,
 }
 
@@ -1254,10 +1820,27 @@ enum PreparedItem {
         hash: Option<String>,
     },
     Failed(String, String),
+    /// Failed for a reason outside the file (and its message).
+    Interrupted(Box<Interrupted>, String),
     /// Still being copied in: left for a later scan.
     Copying(String),
     Kept(Kept),
     Ready(Box<ReadyFile>),
+    /// A JPEG beside its raw (companions on, issue #1692): not a photo of its own. The report
+    /// says so ([`ImportReport::companions`]); a raw already in the library is pointed at it.
+    Companion {
+        path: String,
+        raw: CompanionOf,
+    },
+}
+
+/// What a companion JPEG (issue #1692) belongs to, decided when a batch is planned.
+#[derive(Clone, Debug)]
+pub(crate) enum CompanionOf {
+    /// A raw this import adds; matched to its record by the raw's own path at commit.
+    Batch(String),
+    /// A raw the library already has: its record gets the companion.
+    Library(PhotoId),
 }
 
 #[derive(Debug)]
@@ -1270,9 +1853,66 @@ struct ReadyFile {
     /// A Local (browsed) record whose file was copied or moved: the record follows the copy and
     /// joins the library, keeping its culling and edits, instead of a new photo being added.
     promote: Option<PhotoId>,
+    /// Copy as DNG was asked for and not made: why (one of the `Dng…` codes).
+    dng_not_made: Option<ImportWarningCode>,
+    /// The companion JPEG the record points at (issue #1692): its path as the record holds it —
+    /// the file itself when added where it is, the copy beside the raw's copy. `None`: none.
+    companion: Option<String>,
+    /// A Copy's companion that wasn't copied: (its source, why) — [`ImportReport::kept`]. The
+    /// raw is imported all the same.
+    companion_failed: Option<(String, String)>,
+    /// The companion JPEG where the import found it (for [`ImportOrigin::companion`]).
+    companion_from: Option<String>,
 }
 
 impl Prepared {
+    /// Takes out the items of replacements a plug-in's `beforeImport` hook gave that failed to
+    /// import (the plug-in's check passed, but reading or copying the file did not; a drive that
+    /// stopped responding is not the file's fault and stays as it is): each moves to
+    /// [`Prepared::fallbacks`], logged, and the files the import found come back, to be prepared
+    /// as they are, with no plug-in asked again ([`ImportJob::without_hooks`], after
+    /// [`ImportJob::fell_back`]). A companion JPEG of this batch paired with a replacement pairs
+    /// with its original again.
+    pub(crate) fn take_failed_replacements(&mut self) -> Vec<FellBack> {
+        if self.replaced.is_empty() {
+            return Vec::new();
+        }
+        let mut fell = Vec::new();
+        let (replaced, fallbacks) = (&mut self.replaced, &mut self.fallbacks);
+        self.items.retain(|it| {
+            let PreparedItem::Failed(path, why) = it else { return true };
+            let Some(at) = replaced.iter().position(|r| r.file == *path) else { return true };
+            let r = replaced.remove(at);
+            log::warn!(
+                "import {}: a plug-in's replacement couldn't be imported ({why}: {}); the file itself is imported instead",
+                r.original,
+                r.file
+            );
+            fell.push(FellBack { original: r.original.clone(), replacement: r.file.clone(), why: why.clone() });
+            fallbacks.push(r);
+            false
+        });
+        for it in &mut self.items {
+            if let PreparedItem::Companion { raw: CompanionOf::Batch(source), .. } = it
+                && let Some(f) = fell.iter().find(|f| f.replacement == *source)
+            {
+                *source = f.original.clone();
+            }
+        }
+        fell
+    }
+
+    /// Adds batch `more` (the same import's files prepared again) to this one.
+    pub(crate) fn absorb(&mut self, more: Prepared) {
+        self.cut_short |= more.cut_short;
+        self.plugin_skipped = self.plugin_skipped.saturating_add(more.plugin_skipped);
+        self.replaced.extend(more.replaced);
+        self.fallbacks.extend(more.fallbacks);
+        self.fell_back.extend(more.fell_back);
+        self.rename_next = self.rename_next.max(more.rename_next);
+        self.items.extend(more.items);
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {
@@ -1283,6 +1923,31 @@ impl Prepared {
                 crate::import_move::rollback(pl);
             }
         }
+    }
+
+    /// The files of the batch a watched folder should offer again when the library could not add
+    /// the batch (its commit or save failed): those that were ready to come in, a companion JPEG
+    /// of one, and those [`crate::cmd::library::retryable_files`] names in a report (still being
+    /// copied in, kept out by a drive that stopped responding or the stopped file reader). Not the
+    /// files that failed for their own reasons, were kept, or are duplicates: they would end the
+    /// same way again.
+    pub fn retry_if_not_added(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for it in &self.items {
+            match it {
+                PreparedItem::Ready(r) => out.push(r.path.clone()),
+                PreparedItem::Copying(path) | PreparedItem::Companion { path, .. } => out.push(path.clone()),
+                PreparedItem::Interrupted(i, _) if matches!(i.why, Interruption::VolumeNotResponding | Interruption::SchedulerStopped) => {
+                    out.push(i.path.clone());
+                }
+                PreparedItem::Interrupted(..)
+                | PreparedItem::Promote(_)
+                | PreparedItem::Duplicate { .. }
+                | PreparedItem::Failed(..)
+                | PreparedItem::Kept(_) => {}
+            }
+        }
+        out
     }
 
     /// Entries in the batch (after expanding folders).
@@ -1297,14 +1962,19 @@ impl Prepared {
     /// Recheck Add-only entries against the owner catalog immediately before commit.
     /// Preparation may have run while another import added the same path or content.
     pub fn revalidate_add(&mut self, s: &Session) {
+        let lib_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
         let mut paths = HashMap::new();
         let mut hashes: HashMap<String, (bool, PhotoId)> = HashMap::new();
+        // photos in Recently Deleted, by content: one whose file is still there is not a copy of it
+        let mut trashed: HashMap<String, (bool, (PhotoId, &str))> = HashMap::new();
         for photo in s.catalog.photos() {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
-                note_content(&mut hashes, hash, photo.id);
+            match (&photo.content_hash, &photo.source) {
+                (Some(hash), Source::File { path }) if photo.deleted => note_content(&mut trashed, hash, (photo.id, path.as_str())),
+                (Some(hash), _) => note_content(&mut hashes, hash, photo.id),
+                _ => {}
             }
         }
         let mut items = Vec::with_capacity(self.items.len());
@@ -1313,9 +1983,14 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed, promote } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, promote, dng_not_made, companion, companion_failed, companion_from } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
-            let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(crate::sync::base_hash(hash)).map(|(_, id)| *id));
+            let existing_hash = info.content_hash.as_ref().and_then(|hash| {
+                let base = crate::sync::base_hash(hash);
+                hashes.get(base).map(|(_, id)| *id).or_else(|| {
+                    trashed.get(base).filter(|(_, (_, held))| !trashed_file_at(held, Some(&path), lib_dir.as_deref())).map(|(_, (id, _))| *id)
+                })
+            });
             if let Some(existing) = existing_path.or(existing_hash) {
                 if let Some(placed) = &placed {
                     crate::import_move::rollback(placed);
@@ -1327,7 +2002,18 @@ impl Prepared {
                     hash: info.content_hash,
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, promote })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile {
+                    path,
+                    stored,
+                    info,
+                    sidecar,
+                    placed,
+                    promote,
+                    dng_not_made,
+                    companion,
+                    companion_failed,
+                    companion_from,
+                })));
             }
         }
         self.items = items;
@@ -1365,6 +2051,9 @@ impl ImportJob {
             return Err(crate::EngineError::Other("copying or moving needs a destination folder or an open catalog".into()));
         }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
+        // browsing a folder shows its files (Local records for every one of them): no companions
+        // there, the pairing is for what joins the library
+        let companions = !opts.local && opts.companions.unwrap_or_else(|| s.raw_jpeg_companions());
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -1374,33 +2063,62 @@ impl ImportJob {
             library: Some((s.catalog.clone(), fresh)),
             by_path: HashMap::new(),
             by_hash: HashMap::new(),
+            trashed_hash: HashMap::new(),
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
             now: (s.clock)(),
+            companions,
+            claimed_companions: Default::default(),
+            following: Default::default(),
+            library_paths: Default::default(),
+            folder_jpegs: Default::default(),
+            companion_plan: Default::default(),
+            companion_planned: false,
             total: Default::default(),
             done: Default::default(),
+            before_import: None,
             read_total: Default::default(),
             read_done: Default::default(),
+            originals: Default::default(),
+            found_files: None,
+            #[cfg(test)]
+            test_filter: None,
         })
     }
 
     /// The file-system half of importing `paths`: expand folders, skip known paths, probe, skip
     /// duplicates by content, read sidecars, copy or place (Move) the files — several at once,
     /// with the names and outcomes of one after another. Nothing in the catalog changes. Stops
-    /// before the next file once `cancel` is set.
-    pub fn prepare(&mut self, paths: &[String], cancel: &std::sync::atomic::AtomicBool) -> Prepared {
-        let files = self.expand(paths);
-        self.prepare_files(files, cancel)
+    /// before the next file once `cancel` is set. One batch of every file, as [`import_with`]
+    /// prepares it ([`ImportJob::prepare_all`]).
+    pub fn prepare(&mut self, paths: &[String], cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Prepared {
+        let found = self.expand_report(paths);
+        self.note_found_files(&found.files);
+        let mut prepared = self.prepare_all(found.files, cancel);
+        prepared.skipped = Skipped { unreadable: found.unreadable, unsupported: found.unsupported };
+        prepared
     }
 
     /// Expand `paths` (folders recursively, the library's own folder skipped) into the files an
     /// import would handle; counted in [`ImportJob::total`].
     pub fn expand(&self, paths: &[String]) -> Vec<String> {
-        let files = expand(paths, self.lib_dir.as_deref());
-        self.total.fetch_add(files.len(), std::sync::atomic::Ordering::Relaxed);
-        files
+        self.expand_report(paths).files
+    }
+
+    /// [`ImportJob::expand`], with what the folder walk left out (for a caller that prepares the
+    /// files itself, as the `library.import` command does to ask the `beforeImport` hook).
+    pub fn expand_reported(&self, paths: &[String]) -> (Vec<String>, Skipped) {
+        let found = self.expand_report(paths);
+        (found.files, Skipped { unreadable: found.unreadable, unsupported: found.unsupported })
+    }
+
+    /// [`ImportJob::expand`], with what the folder walk left out.
+    fn expand_report(&self, paths: &[String]) -> Expansion {
+        let found = expand_report(paths, self.lib_dir.as_deref(), crate::walk::Limits::default());
+        self.total.fetch_add(found.files.len(), std::sync::atomic::Ordering::Relaxed);
+        found
     }
 
     /// Whether `path` is copied or moved into the destination (else it is added where it is).
@@ -1412,9 +2130,79 @@ impl ImportJob {
             })
     }
 
+    /// What the plug-ins' `beforeImport` hooks are told of this import: its mode in effect, and
+    /// whether it copies the files it reads.
+    pub fn hook_mode(&self) -> HookMode {
+        let name = match self.mode {
+            ImportMode::Add => "add",
+            ImportMode::Copy => "copy",
+            ImportMode::Move => "move",
+        };
+        HookMode { name, copies: !matches!(self.mode, ImportMode::Add) && self.copy_root.is_some() }
+    }
+
+    /// Notes files a plug-in's `beforeImport` hook replaced ([`ImportJob::found`]).
+    pub(crate) fn note_replaced(&mut self, replaced: &[Replaced]) {
+        self.originals.extend(replaced.iter().map(|r| (r.file.clone(), r.original.clone())));
+    }
+
+    /// The file the import found for `path`: the original a plug-in's replacement stands for, or
+    /// `path` itself. Its XMP sidecars and companion JPEG are beside it, never beside a replacement
+    /// (which may be in a scratch folder).
+    pub(crate) fn found<'a>(&'a self, path: &'a str) -> &'a str {
+        self.originals.get(path).map_or(path, String::as_str)
+    }
+
+    /// [`ImportJob::found`] of each of `paths`.
+    pub(crate) fn found_all(&self, paths: &[String]) -> Vec<String> {
+        paths.iter().map(|p| self.found(p).to_string()).collect()
+    }
+
+    /// Replacements that failed to import ([`Prepared::take_failed_replacements`]) stand for
+    /// nothing any more: their originals are prepared again as they are, so the companion JPEG a
+    /// replacement claimed goes back to be claimed by its original, and a pairing made with the
+    /// replacement is the original's.
+    pub(crate) fn fell_back(&mut self, fell: &[FellBack]) {
+        for f in fell {
+            self.originals.remove(&f.replacement);
+            self.claimed_companions.retain(|_, raw| *raw != f.original && *raw != f.replacement);
+            for raw in self.companion_plan.values_mut() {
+                if let CompanionOf::Batch(source) = raw
+                    && *source == f.replacement
+                {
+                    *source = f.original.clone();
+                }
+            }
+        }
+    }
+
+    /// Notes every file of the import ([`ImportJob::found_files`]) once, with the first list that
+    /// is the whole of it.
+    pub(crate) fn note_found_files(&mut self, files: &[String]) {
+        if self.found_files.is_none() && self.before_import.is_some() {
+            self.found_files = Some(crate::cmd::plugins::FoundFiles::new(files));
+        }
+    }
+
+    /// Runs `f` with no `beforeImport` hook: the files whose replacements failed to import are
+    /// prepared again as they are ([`Prepared::take_failed_replacements`]), nobody asked again.
+    pub(crate) fn without_hooks<T>(&mut self, f: impl FnOnce(&mut ImportJob) -> T) -> T {
+        let hook = self.before_import.take();
+        let out = f(self);
+        self.before_import = hook;
+        out
+    }
+
     /// When the import started ([`Session::clock`]), for [`commit_prepared`].
     pub fn now(&self) -> &str {
         &self.now
+    }
+
+    /// The number the next file would get for `{seq}`: one above the highest assigned so far.
+    /// `None` while none has been assigned (no rename template, an import that adds in place, or only
+    /// duplicates so far) and once the last representable number is used.
+    pub(crate) fn rename_next(&self) -> Option<usize> {
+        self.seq.filter(|n| *n > self.opts.rename_start.max(1))
     }
 
     /// What the library held when the import was set up, by path and by content: made once, with
@@ -1424,12 +2212,18 @@ impl ImportJob {
     fn look_up_library(&mut self) -> Option<lcc_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
         let mut by_hash = HashMap::new();
+        let mut trashed = HashMap::new();
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
                 continue;
             }
             if let Source::File { path } = &p.source {
+                // companions on: a file a record already points at is its own photo, never a
+                // raw's companion ([`ImportJob::claim_companion`])
+                if self.companions {
+                    self.library_paths.insert(normalize_import_path(path));
+                }
                 self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
             }
             // importing suspected duplicates: only a trashed photo's content still matches
@@ -1438,79 +2232,65 @@ impl ImportJob {
                 && !p.local
                 && (p.deleted || !self.opts.import_duplicates)
             {
-                note_content(&mut by_hash, h, Some(p.id));
+                match &p.source {
+                    Source::File { path } if p.deleted => note_content(&mut trashed, h, (p.id, path.clone())),
+                    _ => note_content(&mut by_hash, h, Some(p.id)),
+                }
             }
         }
         self.by_hash.extend(by_hash.into_iter().map(|(h, (_, id))| (h, id)));
+        self.trashed_hash.extend(trashed.into_iter().map(|(h, (_, held))| (h, held)));
         Some(library)
     }
 
+    /// [`ImportJob::prepare_files`] over every file at once, as one batch (one call's items), with
+    /// the copies of several cards or drives run side by side as they are planned (I/O spec §5.6;
+    /// the browser build: [`ImportJob::prepare_files`] itself).
+    fn prepare_all(&mut self, files: Vec<String>, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Prepared {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.prepare_whole(crate::io_sched::IoContext::global(), files, cancel)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.prepare_files(files, cancel)
+        }
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
-    pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
+    pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
         // the library as it was, kept for the ownership of the shared stem sidecars below
         let library = self.look_up_library();
-        let opts = self.opts.clone();
-        let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), cut_short: false, items: Vec::new() };
+        let (files, mut out) = self.filter_batch(files, cancel);
         let mut todo = Vec::new();
         // browsed (Local) records whose files are copied or moved: the record follows its file
         let mut follow: HashMap<String, PhotoId> = HashMap::new();
         for f in files {
-            match self.by_path.get(f.as_str()).cloned() {
-                Some((id, true, hash)) if !opts.local && self.transfers(&f) => {
-                    self.by_path.insert(f.clone(), (id, false, hash));
-                    follow.insert(f.clone(), id);
-                    todo.push(f);
-                }
-                Some((id, true, hash)) if !opts.local => {
-                    // a library photo with the same content comes first, and a file promoted earlier
-                    // (here or in a previous batch) counts as the library's from then on
-                    if let Some(h) = &hash {
-                        if let Some(existing) = self.by_hash.get(h) {
-                            out.items.push(PreparedItem::Duplicate { path: f, existing: *existing, reason: "content", hash });
-                            self.done.fetch_add(1, Relaxed);
-                            continue;
-                        }
-                        self.by_hash.insert(h.clone(), Some(id));
-                    }
-                    // a file that was only browsed (Local) joins the library when it is imported for real
-                    self.by_path.insert(f, (id, false, hash));
-                    out.items.push(PreparedItem::Promote(id));
-                    self.done.fetch_add(1, Relaxed);
-                }
-                Some((id, _, _)) => {
-                    out.items.push(PreparedItem::Duplicate { path: f, existing: Some(id), reason: "path", hash: None });
-                    self.done.fetch_add(1, Relaxed);
-                }
-                None => todo.push(f),
+            match self.sort_file(f, &mut follow) {
+                Sorted::Item(it) => out.items.push(it),
+                Sorted::Todo(f) => todo.push(f),
             }
         }
 
         // files a preceding scan already probed are not read again (a network share is slow to read),
         // as long as they are still there, as they were: a file gone or changed since is probed again
-        let cached: Vec<Option<ProbeInfo>> = todo
-            .iter()
-            .map(|f| {
-                // (the web's files are not std::fs files: kept as probed)
-                self.cache.remove(f).filter(|info| cfg!(target_arch = "wasm32") || crate::files::probe_still_valid(f, info))
-            })
-            .collect();
-        let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
+        let cached = self.take_cached(&todo);
         // Reading the files is the slow part of adding them where they are: it is counted on its
-        // own, and `cancel` stops it too (a large library takes long enough to want both).
-        self.read_total.fetch_add(missing.len(), Relaxed);
-        let mut fresh = probe_all(self.probe.as_ref(), &missing, &self.read_done, cancel).into_iter();
-        let probed: Vec<Result<ProbeInfo, String>> =
-            cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
+        // own, and `cancel` stops it too (a large library takes long enough to want both). A file
+        // with a cached probe counts too: checking it is a round trip to its disk.
+        self.read_total.fetch_add(todo.len(), Relaxed);
+        let probed = probe_all_cached(self.probe.as_ref(), &todo, cached, keep_import_probe, &self.read_done, cancel);
         crate::memory::release();
-        // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
-        // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
-        // and never the raw's packet (issue #1905).
-        let stems = crate::sidecar::ImportStems::for_import(
-            library.as_ref(),
-            todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind))),
-        );
+        // (each replacement as the file it stands for: its sidecars are beside that one)
+        let stems = import_stems(library.as_ref(), &self.found_all(&todo), &probed);
+        // the JPEGs beside raws (companions on, issue #1692): not photos of their own, skipped
+        // here. The pairing is the whole import's ([`ImportJob::companion_plan`], computed once by
+        // the streamed planner, or over this call's files when this call is the whole import)
+        if !self.companion_planned {
+            self.companion_plan = if self.companions { companion_plan(library.as_ref(), &todo, &self.originals) } else { Default::default() };
+            self.companion_planned = true;
+        }
         // Files are planned one by one, in order (duplicates, sidecars, names, folders); their
         // copies or moves — the slow part, reading and writing every byte and verifying it — are
         // collected and run on several threads (issue #367), then their outcomes take their places.
@@ -1522,25 +2302,27 @@ impl ImportJob {
                 out.cut_short = true;
                 break;
             }
-            let mut info = match info {
+            // a JPEG beside its raw: the report says so, and the raw already in the library is
+            // pointed at it (a raw this import adds claims it when it is planned). Not one: a
+            // file the library has a photo at (a duplicate here), or one with a Local record
+            if !self.by_path.contains_key(&path)
+                && !self.following.contains(&path)
+                && let Some(raw) = self.companion_plan.get(&path)
+            {
+                self.done.fetch_add(1, Relaxed);
+                out.items.push(PreparedItem::Companion { path, raw: raw.clone() });
+                continue;
+            }
+            let info = match info {
                 Ok(i) => i,
-                // still being copied in: skipped, and picked up by a later scan (issue #123)
-                Err(e) if lcc_catalog::incoming::is_still_being_written(&e) => {
-                    log::info!("import: skipped {e}");
-                    self.done.fetch_add(1, Relaxed);
-                    plan.slots.push(Slot::Item(PreparedItem::Copying(path)));
-                    continue;
-                }
                 Err(e) => {
-                    log::warn!("import {path}: {e}");
-                    self.done.fetch_add(1, Relaxed);
-                    plan.slots.push(Slot::Item(PreparedItem::Failed(path, e)));
+                    plan.slots.push(Slot::Item(self.probe_failed(path, e)));
                     continue;
                 }
             };
             let promote = follow.get(&path).copied();
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
-            if !opts.local
+            if !self.opts.local
                 && let Some(h) = &info.content_hash
                 && plan.transfers.iter().any(|t| t.info.content_hash.as_ref() == Some(h))
             {
@@ -1550,149 +2332,579 @@ impl ImportJob {
                     break;
                 }
             }
-            if let Some(h) = &info.content_hash
-                && !opts.local
-                && let Some(existing) = self.by_hash.get(h)
-                // (the browsed record of this very file is not a duplicate of it)
-                && !(promote.is_some() && *existing == promote)
-            {
-                self.done.fetch_add(1, Relaxed);
-                plan.slots.push(Slot::Item(PreparedItem::Duplicate { path, existing: *existing, reason: "content", hash: Some(h.clone()) }));
-                continue;
-            }
-            // the XMP sidecar (or the XMP embedded in a raw or a JPEG, as the probe found it), read before
-            // copying: its capture time files and names the copy when the file itself has none. A sidecar
-            // found keeps precedence even when it can't be read, as on a manual reread
-            // (`sidecar::read_packet`): the embedded values don't apply (upstream #3607).
-            let raw = info.kind == MediaKind::Raw;
-            let packet = match crate::sidecar::find_sidecar_for_import(&stems, self.naming, &path, &mut listing) {
-                Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
-                None => info.xmp.clone(),
-            };
-            let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
-            let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
-                Ok(sc) => Some(sc),
-                Err(e) => {
-                    log::warn!("import {path}: XMP: {e}");
-                    None
-                }
-            });
-            if info.captured.is_none() {
-                info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
-            }
-            // no date in the file or its sidecar: the file's own date, as Lightroom does (a guess:
-            // never written to a sidecar as the capture time)
-            if info.captured.is_none() {
-                info.captured = info.file_modified.clone();
-                info.captured_is_file_date = info.captured.is_some();
-            }
-            let stored = match (mode, &self.copy_root) {
-                (ImportMode::Copy | ImportMode::Move, Some(root))
-                    if !crate::import_move::inside(Path::new(&path), root)
-                        && !self.lib_dir.as_ref().is_some_and(|l| crate::import_move::inside(Path::new(&path), l)) =>
-                {
-                    // the templates see the photo as it will be catalogued (undated: the import time)
-                    let own = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let mut q = Photo::new(PhotoId(0), Source::File { path: path.clone() }, &own, &info.format, 0, 0, &self.now);
-                    q.captured = info.captured.clone();
-                    q.meta = info.meta.clone();
-                    q.rating = info.rating;
-                    q.flag = info.flag;
-                    q.label = info.label;
-                    if let Some(sc) = &sidecar {
-                        crate::sidecar::merge_into(&mut q, sc, &self.now);
-                    }
-                    let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
-                        let Some(seq) = self.seq else {
-                            self.done.fetch_add(1, Relaxed);
-                            plan.slots.push(Slot::Item(PreparedItem::Failed(
-                                path,
-                                "rename sequence exhausted; choose a lower renameStart or leave rename blank".into(),
-                            )));
-                            continue;
-                        };
-                        self.seq = seq.checked_add(1);
-                        Some(crate::rename::expand(template, &q, seq))
-                    } else {
-                        None
-                    };
-                    let folders = opts.organize.folders(&q);
-                    let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
-                    // the name this file gets depends on what a pending transfer of a like-named file
-                    // into the same folder ends up with: that one goes first
-                    let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
-                    let family = (dir.to_string_lossy().to_lowercase(), name_family(as_named));
-                    if plan.transfers.iter().any(|t| t.family == family) {
+            let Planned { kept, next } = self.plan_file(path, info, promote, &stems, &mut listing);
+            match next {
+                Next::Transfer(t) => {
+                    // the name this file gets depends on what a pending transfer of a like-named
+                    // file into the same folder ends up with: that one goes first
+                    if plan.transfers.iter().any(|p| p.family == t.family) {
                         self.run_plan(&mut plan, &mut out, cancel);
                         if cancel.load(Relaxed) {
                             out.cut_short = true;
                             break;
                         }
                     }
-                    let how = if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own) }
-                    } else {
-                        if mode == ImportMode::Move {
-                            let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
-                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
-                        }
-                        How::Copy { name }
-                    };
-                    // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                    let dng = opts.convert_dng && mode == ImportMode::Copy && raw && !info.format.eq_ignore_ascii_case("DNG");
+                    plan.slots.extend(kept.map(Slot::Item));
                     plan.slots.push(Slot::Transfer);
-                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng, promote, family });
-                    continue;
+                    plan.transfers.push(*t);
                 }
-                (ImportMode::Move, _) => {
-                    let reason = "already inside the destination or the library: added where it is";
-                    plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
-                    path.clone()
+                Next::Item(it) => {
+                    plan.slots.extend(kept.map(Slot::Item));
+                    plan.slots.push(Slot::Item(it));
                 }
-                _ => path.clone(),
-            };
-            if let Some(h) = &info.content_hash
-                && !self.opts.import_duplicates
-            {
-                self.by_hash.insert(h.clone(), None);
             }
-            self.done.fetch_add(1, Relaxed);
-            plan.slots.push(Slot::Item(match promote {
-                // (planned for a transfer that turned out not to need one: joins where it is)
-                Some(id) => PreparedItem::Promote(id),
-                None => PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed: None, promote: None })),
-            }));
         }
         self.run_plan(&mut plan, &mut out, cancel);
+        out.rename_next = self.rename_next();
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         out
     }
 
+    /// [`ImportJob::prepare_files`] per [`batch_size`] files, in order, each batch handed to `emit`
+    /// (`false`: nobody takes them any more). The browser build has no threads: one batch after
+    /// another (elsewhere the reads and copies of several volumes run at once, `import/stream.rs`).
+    #[cfg(target_arch = "wasm32")]
+    pub fn prepare_stream(
+        &mut self,
+        files: Vec<String>,
+        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        mut emit: impl FnMut(Prepared) -> bool,
+    ) {
+        self.note_found_files(&files);
+        // the files whose replacements failed to import, prepared as they are at the end
+        let mut fell = Vec::new();
+        for chunk in files.chunks(batch_size()) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let mut prepared = self.prepare_files(chunk.to_vec(), cancel);
+            let more = prepared.take_failed_replacements();
+            self.fell_back(&more);
+            fell.extend(more);
+            if !emit(prepared) {
+                return;
+            }
+        }
+        if !fell.is_empty() && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let retry = fell.iter().map(|f| f.original.clone()).collect();
+            let mut prepared = self.without_hooks(|j| j.prepare_files(retry, cancel));
+            prepared.fell_back = fell;
+            emit(prepared);
+        }
+    }
+
+    /// A batch through the plug-ins' `beforeImport` hook: skipped files never reach the batch (they
+    /// were counted as found, so they are counted as done), a replacement goes through every check
+    /// that follows. The batch's files and its (still empty) outcome.
+    fn filter_batch(&mut self, mut files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> (Vec<String>, Prepared) {
+        let scanned = files.len();
+        let mut plugin_skipped = 0usize;
+        let mut replaced = Vec::new();
+        #[cfg(test)]
+        if let Some(f) = &self.test_filter {
+            f(&files);
+        }
+        if let Some(hook) = &self.before_import {
+            (files, replaced) = hook.filter(files, self.found_files.as_ref(), self.hook_mode(), cancel, &mut plugin_skipped);
+            // (one standing in for a file of an earlier batch already: this one is imported as it is)
+            replaced.retain(|r| {
+                let Some(earlier) = self.originals.get(&r.file) else { return true };
+                log::warn!("beforeImport {}: {} already stands in for {earlier}; the file itself is imported", r.original, r.file);
+                if let Some(f) = files.iter_mut().find(|f| **f == r.file) {
+                    f.clone_from(&r.original);
+                }
+                false
+            });
+            self.done.fetch_add(plugin_skipped, std::sync::atomic::Ordering::Relaxed);
+            self.note_replaced(&replaced);
+        }
+        (files, Prepared { scanned, plugin_skipped, replaced, ..Default::default() })
+    }
+
+    /// What the library knows of file `f` before it is read: the one classification that
+    /// [`ImportJob::sort_file`] acts on and the guesses ahead of planning
+    /// ([`ImportJob::promote_hash`], [`ImportJob::may_read`]) read.
+    fn known(&self, f: &str) -> Known<&str> {
+        match self.by_path.get(f) {
+            None => Known::New,
+            Some((id, true, hash)) if !self.opts.local && self.transfers(f) => Known::Follows { id: *id, hash: hash.as_deref() },
+            Some((id, true, hash)) if !self.opts.local => Known::Joins { id: *id, hash: hash.as_deref() },
+            Some((id, _, _)) => Known::Library(*id),
+        }
+    }
+
+    /// The content hash a file is checked against before it is read: a browsed (Local) record
+    /// that joins the library where it is (no transfer) is a duplicate if a library photo, or a
+    /// file earlier in this import, has its content ([`ImportJob::sort_file`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn promote_hash(&self, f: &str) -> Option<&str> {
+        match self.known(f) {
+            Known::Joins { hash, .. } => hash,
+            _ => None,
+        }
+    }
+
+    /// Whether `f` may have to be read ([`ImportJob::sort_file`] would make it a file to do) and
+    /// the scan left no probe of it: a guess made ahead of planning (only planning decides).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn may_read(&self, f: &str) -> bool {
+        matches!(self.known(f), Known::New | Known::Follows { .. }) && !self.cache.contains_key(f)
+    }
+
+    /// A file sorted before anything is read, as [`ImportJob::known`] classifies it: known to the
+    /// library already (a duplicate by path), a browsed (Local) record that joins the library
+    /// where it is, or a file to do (read, then planned). A browsed record whose file is copied
+    /// or moved follows it (`follow`).
+    fn sort_file(&mut self, f: String, follow: &mut HashMap<String, PhotoId>) -> Sorted {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (owned: sorting the file changes what is known of it)
+        match self.known(&f).owned() {
+            Known::New => Sorted::Todo(f),
+            Known::Follows { id, hash } => {
+                self.by_path.insert(f.clone(), (id, false, hash));
+                self.following.insert(f.clone());
+                follow.insert(f.clone(), id);
+                Sorted::Todo(f)
+            }
+            Known::Joins { id, hash } => {
+                // a library photo with the same content comes first, and a file promoted earlier
+                // (here or in a previous batch) counts as the library's from then on
+                if let Some(h) = &hash {
+                    if let Some(existing) = self.content_holder(h, &f) {
+                        self.done.fetch_add(1, Relaxed);
+                        return Sorted::Item(PreparedItem::Duplicate { path: f, existing, reason: "content", hash });
+                    }
+                    self.by_hash.insert(h.clone(), Some(id));
+                }
+                // a file that was only browsed (Local) joins the library when it is imported for real
+                self.by_path.insert(f.clone(), (id, false, hash));
+                self.following.insert(f);
+                self.done.fetch_add(1, Relaxed);
+                Sorted::Item(PreparedItem::Promote(id))
+            }
+            Known::Library(id) => {
+                self.done.fetch_add(1, Relaxed);
+                Sorted::Item(PreparedItem::Duplicate { path: f, existing: Some(id), reason: "path", hash: None })
+            }
+        }
+    }
+
+    /// Who already has the content `h` of the file at `path`: a library photo, or a file earlier in
+    /// this import (`Some(None)`). A photo in Recently Deleted has it only while its own file is
+    /// gone (the import is that file moved or renamed) or is this very file: with its file still
+    /// where it was, another copy of the bytes is a file of its own (issue #2016).
+    fn content_holder(&self, h: &str, path: &str) -> Option<Option<PhotoId>> {
+        if let Some(existing) = self.by_hash.get(h) {
+            return Some(*existing);
+        }
+        let (id, held) = self.trashed_hash.get(crate::sync::base_hash(h))?;
+        (!trashed_file_at(held, Some(path), self.lib_dir.as_deref())).then_some(Some(*id))
+    }
+
+    /// The probes a preceding scan left for `todo`, by path, each taken once. Not checked here:
+    /// whether one still holds ([`keep_import_probe`]) is asked of its file's disk by the file's
+    /// own job, on its volume ([`probe_all_cached`]), never by planning.
+    fn take_cached(&mut self, todo: &[String]) -> HashMap<String, ProbeInfo> {
+        todo.iter().filter_map(|f| self.cache.remove(f).map(|i| (f.clone(), i))).collect()
+    }
+
+    /// The item of a file whose probe failed, in its place: a cause outside the file (a volume
+    /// that stopped responding, the stopped scheduler) is said as such ([`ProbeError::into_item`]),
+    /// not as the file's own failure.
+    fn probe_failed(&self, path: String, e: ProbeError) -> PreparedItem {
+        self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // still being copied in: skipped, and picked up by a later scan (issue #123)
+        if lcc_catalog::incoming::is_still_being_written(&e.message) {
+            log::info!("import: skipped {}", e.message);
+            return PreparedItem::Copying(path);
+        }
+        log::warn!("import {path}: {}", e.message);
+        e.into_item(path)
+    }
+
+    /// Plan one probed file, in order: a duplicate by content, or its sidecar read and, when it is
+    /// copied or moved, its name (the rename sequence goes on) and folder chosen. A transfer
+    /// comes back to run (after any pending one of its name family, and any pending one with its
+    /// content hash before this was called: both forms of preparing see to that).
+    fn plan_file(
+        &mut self,
+        path: String,
+        mut info: ProbeInfo,
+        promote: Option<PhotoId>,
+        stems: &crate::sidecar::ImportStems,
+        listing: &mut crate::sidecar::FolderListing,
+    ) -> Planned {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(h) = &info.content_hash
+            && !self.opts.local
+            && let Some(existing) = self.content_holder(h, &path)
+            // (the browsed record of this very file is not a duplicate of it)
+            && !(promote.is_some() && existing == promote)
+        {
+            self.done.fetch_add(1, Relaxed);
+            return Planned::item(PreparedItem::Duplicate { path, existing, reason: "content", hash: Some(h.clone()) });
+        }
+        // the XMP sidecar (or the XMP embedded in a raw or a JPEG, as the probe found it), read before
+        // copying: its capture time files and names the copy when the file itself has none. A sidecar
+        // found keeps precedence even when it can't be read, as on a manual reread
+        // (`sidecar::read_packet`): the embedded values don't apply (upstream #3607).
+        let raw = info.kind == MediaKind::Raw;
+        // a raw's companion JPEG (issue #1692): the file beside it with the same name, not becoming
+        // a photo of this import and not taken by another raw of it. A Copy or Move carries it to
+        // the raw's copy ([`run_transfer`]); added where it is, the record points at it directly.
+        // (beside the file the import found: a plug-in's replacement may be in a scratch folder)
+        let found = self.found(&path).to_string();
+        let companion = if self.companions && (raw || is_raw_pair_name(&found)) { self.claim_companion(&found) } else { None };
+        let packet = match crate::sidecar::find_sidecar_for_import(stems, self.naming, &found, listing).filter(|_| !self.opts.ignore_xmp) {
+            Some(f) => std::fs::read_to_string(&f).inspect_err(|e| log::warn!("import {path}: sidecar {}: {e}", f.display())).ok(),
+            None if self.opts.ignore_xmp => None,
+            None => info.xmp.clone(),
+        };
+        let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
+        let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
+            Ok(mut sc) => {
+                // (the context string is made only for a sidecar that has something to say)
+                sc.warnings.extend(sc.settings_warning(|| format!("import {path}")));
+                Some(sc)
+            }
+            Err(e) => {
+                log::warn!("import {path}: XMP: {e}");
+                None
+            }
+        });
+        if info.captured.is_none() {
+            info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
+        }
+        // no date in the file or its sidecar: the file's own date, as Lightroom does (a guess:
+        // never written to a sidecar as the capture time)
+        if info.captured.is_none() {
+            info.captured = info.file_modified.clone();
+            info.captured_is_file_date = info.captured.is_some();
+        }
+        let (mode, copy_root) = (self.mode, self.copy_root.clone());
+        let mut kept = None;
+        let stored = match (mode, &copy_root) {
+            (ImportMode::Copy | ImportMode::Move, Some(root))
+                if !crate::import_move::inside(Path::new(&path), root)
+                    && !self.lib_dir.as_ref().is_some_and(|l| crate::import_move::inside(Path::new(&path), l)) =>
+            {
+                // the templates see the photo as it will be catalogued (undated: the import time)
+                let own = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let mut q = Photo::new(PhotoId(0), Source::File { path: path.clone() }, &own, &info.format, 0, 0, &self.now);
+                q.captured = info.captured.clone();
+                q.meta = info.meta.clone();
+                q.rating = info.rating;
+                q.flag = info.flag;
+                q.label = info.label;
+                if let Some(sc) = &sidecar {
+                    crate::sidecar::merge_into(&mut q, sc, &self.now);
+                }
+                let name = if let Some(template) = self.opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
+                    let Some(seq) = self.seq else {
+                        self.done.fetch_add(1, Relaxed);
+                        return Planned::item(PreparedItem::Failed(
+                            path,
+                            "rename sequence exhausted; choose a lower renameStart or leave rename blank".into(),
+                        ));
+                    };
+                    self.seq = seq.checked_add(1);
+                    Some(crate::rename::expand(template, &q, seq))
+                } else {
+                    None
+                };
+                let folders = self.opts.organize.folders(&q);
+                let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
+                let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
+                let family = (dir.to_string_lossy().to_lowercase(), name_family(as_named));
+                let how = if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
+                    How::Place { name: name.unwrap_or(own) }
+                } else {
+                    if mode == ImportMode::Move {
+                        let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
+                        kept = Some(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() }));
+                    }
+                    How::Copy { name }
+                };
+                // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
+                let dng = self.opts.convert_dng && mode == ImportMode::Copy && raw && !info.format.eq_ignore_ascii_case("DNG");
+                return Planned { kept, next: Next::Transfer(Box::new(Transfer { path, info, sidecar, dir, how, dng, promote, family, companion })) };
+            }
+            (ImportMode::Move, _) => {
+                let reason = "already inside the destination or the library: added where it is";
+                kept = Some(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() }));
+                path.clone()
+            }
+            _ => path.clone(),
+        };
+        if let Some(h) = &info.content_hash
+            && !self.opts.import_duplicates
+        {
+            self.by_hash.insert(h.clone(), None);
+        }
+        self.done.fetch_add(1, Relaxed);
+        Planned {
+            kept,
+            next: Next::Item(match promote {
+                // (planned for a transfer that turned out not to need one: joins where it is)
+                Some(id) => PreparedItem::Promote(id),
+                None => PreparedItem::Ready(Box::new(ReadyFile {
+                    path,
+                    stored,
+                    info,
+                    sidecar,
+                    placed: None,
+                    promote: None,
+                    dng_not_made: None,
+                    companion_from: companion.clone(),
+                    companion,
+                    companion_failed: None,
+                })),
+            }),
+        }
+    }
+
+    /// The raw's companion JPEG (issue #1692): the file beside it with the same name and a JPEG
+    /// extension ([`folder_jpegs`], one listing per folder) that is not becoming a photo of this
+    /// import (a Local record's, or one the library has) and that no other planned raw took. The
+    /// first raw of a name keeps the file.
+    fn claim_companion(&mut self, raw: &str) -> Option<String> {
+        let dir = Path::new(raw).parent()?.to_path_buf();
+        let stem = Path::new(raw).file_stem()?.to_string_lossy().to_lowercase();
+        let jpegs = self.folder_jpegs.entry(dir.clone()).or_insert_with(|| folder_jpegs(&dir));
+        let (Some(jpegs), stem) = (jpegs.as_ref(), stem) else { return None };
+        for (s, path) in jpegs {
+            if *s == stem {
+                let p = path.clone();
+                if self.by_path.contains_key(&p)
+                    || self.following.contains(&p)
+                    || self.library_paths.contains(&normalize_import_path(&p))
+                    || self.claimed_companions.contains_key(&p)
+                {
+                    continue;
+                }
+                self.claimed_companions.insert(p.clone(), raw.to_string());
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// A transfer's outcome, as it arrives: a copy that is ready makes its content a duplicate for
+    /// the files after it.
+    fn note_transfer(&mut self, item: &PreparedItem) {
+        if let PreparedItem::Ready(r) = item
+            && let Some(h) = &r.info.content_hash
+            && !self.opts.import_duplicates
+        {
+            self.by_hash.insert(h.clone(), None);
+        }
+    }
+
     /// Run the transfers `plan` collected (on several threads) and append its items to `out` in
     /// file order. Transfers not started because `cancel` was set leave no item.
-    fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
+    fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
         let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
             let item = match slot {
                 Slot::Item(it) => it,
                 Slot::Transfer => match done.next().flatten() {
-                    Some(it) => it,
+                    Some(it) => {
+                        // (a probe's failure is logged where the plan meets it; a transfer's here)
+                        match &it {
+                            PreparedItem::Failed(path, e) => log::warn!("import {path}: {e}"),
+                            PreparedItem::Interrupted(why, e) => log::warn!("import {}: {e}", why.path),
+                            _ => {}
+                        }
+                        it
+                    }
                     None => {
                         out.cut_short = true;
                         continue;
                     }
                 },
             };
-            if let PreparedItem::Ready(r) = &item
-                && let Some(h) = &r.info.content_hash
-                && !self.opts.import_duplicates
-            {
-                self.by_hash.insert(h.clone(), None);
-            }
+            self.note_transfer(&item);
             out.items.push(item);
         }
     }
+}
+
+/// What the library knows of a file before it is read ([`ImportJob::known`]), its content hash
+/// as `H`.
+enum Known<H> {
+    /// Not in the library: read, then planned.
+    New,
+    /// A browsed (Local) record whose file is copied or moved: read and planned, the record
+    /// following the file.
+    Follows { id: PhotoId, hash: Option<H> },
+    /// A browsed (Local) record that joins the library where it is, unread.
+    Joins { id: PhotoId, hash: Option<H> },
+    /// In the library already: a duplicate by path.
+    Library(PhotoId),
+}
+
+impl Known<&str> {
+    fn owned(self) -> Known<String> {
+        match self {
+            Known::New => Known::New,
+            Known::Follows { id, hash } => Known::Follows { id, hash: hash.map(str::to_string) },
+            Known::Joins { id, hash } => Known::Joins { id, hash: hash.map(str::to_string) },
+            Known::Library(id) => Known::Library(id),
+        }
+    }
+}
+
+enum Sorted {
+    Item(PreparedItem),
+    Todo(String),
+}
+
+/// A planned file ([`ImportJob::plan_file`]): an item kept beside it (a Move that leaves the file
+/// where it is, or copies a symbolic link's target), then its item or its transfer.
+struct Planned {
+    kept: Option<PreparedItem>,
+    next: Next,
+}
+
+enum Next {
+    Item(PreparedItem),
+    Transfer(Box<Transfer>),
+}
+
+impl Planned {
+    fn item(it: PreparedItem) -> Planned {
+        Planned { kept: None, next: Next::Item(it) }
+    }
+}
+
+/// Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
+/// arriving with this batch: a JPEG or a TIFF arriving beside its raw reads its own sidecar and
+/// never the raw's packet (issue #1905).
+fn import_stems<E>(library: Option<&lcc_catalog::Catalog>, todo: &[String], probed: &[Result<ProbeInfo, E>]) -> crate::sidecar::ImportStems {
+    crate::sidecar::ImportStems::for_import(
+        library,
+        todo.iter().zip(probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind))),
+    )
+}
+
+/// Whether a file name is a JPEG that can be a raw's companion (issue #1692). Only JPEGs pair,
+/// as in Lightroom Classic; a PNG or TIFF beside a raw stays its own photo.
+fn is_jpeg_pair_name(name: &str) -> bool {
+    matches!(Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(), Some("jpg" | "jpeg"))
+}
+
+/// Whether a file name is a raw file a companion JPEG can belong to (issue #1692): the raw
+/// extensions import discovers. A probe that read the file ([`MediaKind::Raw`]) says it more
+/// reliably; this is the name-only answer.
+pub(crate) fn is_raw_pair_name(name: &str) -> bool {
+    matches!(
+        Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(),
+        Some(
+            "dng"
+                | "cr2"
+                | "cr3"
+                | "nef"
+                | "nefx"
+                | "nrw"
+                | "arw"
+                | "sr2"
+                | "srf"
+                | "raf"
+                | "orf"
+                | "rw2"
+                | "rwl"
+                | "raw"
+                | "pef"
+                | "srw"
+                | "iiq"
+                | "crw"
+                | "mrw"
+                | "x3f"
+                | "kdc"
+                | "mos"
+                | "erf"
+                | "3fr"
+                | "fff"
+                | "mef"
+                | "gpr"
+        )
+    )
+}
+
+/// The folder and lower-cased name without extension a companion pair is matched by
+/// ([`companion_pairs`]): two files of a folder with the same name belong together, whatever
+/// their extensions' letter case (as on the case-insensitive volumes most photos come from).
+fn companion_key(path: &str) -> (String, String) {
+    let p = Path::new(path);
+    let dir = p.parent().map(|d| d.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    (dir, stem)
+}
+
+/// The JPEG files of `dir`, as (name without extension, lower-cased, exact path). `None`: the
+/// folder can't be listed. One listing per folder ([`ImportJob::claim_companion`]'s cache).
+fn folder_jpegs(dir: &Path) -> Option<Vec<(String, String)>> {
+    let rd = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }).ok()?;
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some((stem, ext)) = name.rsplit_once('.') else { continue };
+        if !matches!(ext.to_lowercase().as_str(), "jpg" | "jpeg") || !e.path().is_file() {
+            continue;
+        }
+        out.push((stem.to_lowercase(), e.path().to_string_lossy().to_string()));
+    }
+    Some(out)
+}
+
+/// The companion pairing (issue #1692) of a whole import's files: every JPEG whose folder and
+/// name match a raw's — a raw this import adds, or one the library already has at that name
+/// beside it — is not a photo of its own. Name-based and computed once over every file, so a pair
+/// split across two batches of a streamed import still comes out as one photo; that the library
+/// has the JPEG, or that it carries a Local (browsed) record, is asked when the pairing is used
+/// ([`ImportJob::by_path`], [`ImportJob::following`]).
+/// A replacement a plug-in's `beforeImport` hook gave pairs as the file it stands for
+/// (`originals`, [`ImportJob::found`]).
+fn companion_plan(cat: Option<&lcc_catalog::Catalog>, files: &[String], originals: &HashMap<String, String>) -> HashMap<String, CompanionOf> {
+    // the raws of this import, then the library's raws beside its JPEG candidates, by folder and
+    // name: the first raw of a name keeps its JPEG (two raws of one name in a folder share
+    // nothing else). A JPEG can pair with a raw that only arrives later in the list (or that the
+    // library already has), so the pairing is worked out over the whole import's files
+    let mut raws: HashMap<(String, String), CompanionOf> = HashMap::new();
+    let mut jpegs: HashMap<(String, String), ()> = HashMap::new();
+    let found = |p: &String| originals.get(p).cloned().unwrap_or_else(|| p.clone());
+    for path in files {
+        let at = found(path);
+        if is_raw_pair_name(&at) {
+            raws.entry(companion_key(&at)).or_insert_with(|| CompanionOf::Batch(path.clone()));
+        } else if is_jpeg_pair_name(&at) {
+            jpegs.insert(companion_key(&at), ());
+        }
+    }
+    if let Some(cat) = cat
+        && !jpegs.is_empty()
+    {
+        for p in cat.photos().filter(|p| !p.deleted && !p.local && p.copy_of.is_none()) {
+            let Some(path) = crate::sidecar::file_path(p) else { continue };
+            if !is_raw_pair_name(path) && p.kind != MediaKind::Raw {
+                continue;
+            }
+            if jpegs.contains_key(&companion_key(path)) {
+                raws.entry(companion_key(path)).or_insert(CompanionOf::Library(p.id));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for path in files {
+        let at = found(path);
+        if is_jpeg_pair_name(&at)
+            && let Some(raw) = raws.get(&companion_key(&at))
+        {
+            out.insert(path.clone(), raw.clone());
+        }
+    }
+    out
 }
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
@@ -1722,6 +2934,9 @@ struct Transfer {
     /// The folder (lowercase) and [`name_family`]: transfers of one family can take each other's
     /// names, so they never run at the same time.
     family: (String, String),
+    /// The raw's companion JPEG (issue #1692) at its source: carried to the copy ([`run_transfer`]),
+    /// under the raw copy's name with the JPEG's own extension.
+    companion: Option<String>,
 }
 
 enum How {
@@ -1771,67 +2986,157 @@ pub fn batch_size() -> usize {
 
 /// Run `transfers` (several at once where threads exist); their outcomes in order, `None` for one
 /// not started because `cancel` was set. `done` counts each one finished.
+///
+/// Since the I/O scheduler's copies (I/O spec PR 2): each copy holds a slot on its source's and its
+/// destination's volume ([`crate::io_sched`]); a copy that panics fails only its file; a volume
+/// that stops responding fails its copies (the ones under way: "outcome unknown", since one may
+/// still finish and leave an untracked file at the destination, the source kept) while copies
+/// elsewhere go on; cancel returns even when a volume hangs (a copy waiting for memory for its
+/// Copy as DNG step skips it and keeps its raw copy).
 fn run_transfers(
     transfers: Vec<Transfer>,
     file_bytes: Option<&crate::merge::ByteReader>,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> Vec<Option<PreparedItem>> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let one = |t: Transfer| {
-        if cancel.load(Relaxed) {
-            return None;
-        }
-        let path = t.path.clone();
-        // last-resort guard: a panic is this file's failure, not the import's
-        let item = crate::guard::catch("import", || run_transfer(t, file_bytes)).unwrap_or_else(|e| PreparedItem::Failed(path, e));
-        done.fetch_add(1, Relaxed);
-        Some(item)
-    };
+    // (a single transfer, as today: not started once cancelled, else run on this thread; the
+    // scheduler's single-job path honours `cancel`)
     #[cfg(not(target_arch = "wasm32"))]
     {
         let n = workers(transfers.len());
-        if n > 1 {
-            let mut results: Vec<Option<PreparedItem>> = std::iter::repeat_with(|| None).take(transfers.len()).collect();
-            let queue = std::sync::Mutex::new(transfers.into_iter().enumerate());
-            let out = std::sync::Mutex::new(&mut results);
-            // (the tests' injected faults hold for the workers too)
-            #[cfg(test)]
-            let fault = crate::import_move::injected_fault();
-            let work = &|| {
-                #[cfg(test)]
-                crate::import_move::inject(fault);
-                loop {
-                    let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
-                    let Some((i, t)) = next else { break };
-                    let r = one(t);
-                    if let Some(slot) = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
-                        *slot = r;
-                    }
+        transfers_scheduled(crate::io_sched::IoContext::global(), transfers, file_bytes.cloned(), n, cancel, done)
+    }
+    // (no threads: one file after another, R10)
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        transfers
+            .into_iter()
+            .map(|t| {
+                if cancel.load(Relaxed) {
+                    return None;
                 }
-            };
-            std::thread::scope(|sc| {
-                let handles: Vec<_> =
-                    (0..n).filter_map(|i| std::thread::Builder::new().name(format!("lc-import-copy-{i}")).spawn_scoped(sc, work).ok()).collect();
-                if handles.is_empty() {
-                    // no thread to be had: copy here, one after another
-                    work();
-                }
-                for h in handles {
-                    if h.join().is_err() {
-                        log::error!("import: a copy worker stopped unexpectedly");
-                    }
-                }
-            });
-            return results;
+                let path = t.path.clone();
+                // last-resort guard: a panic is this file's failure, not the import's
+                let item = crate::guard::catch("import", || run_transfer(t, file_bytes)).unwrap_or_else(|e| PreparedItem::Failed(path, e));
+                done.fetch_add(1, Relaxed);
+                Some(item)
+            })
+            .collect()
+    }
+}
+
+/// [`run_transfers`] through the I/O scheduler, with `workers` today's thread count (where its
+/// volumes start before they are measured, not a cap): each outcome
+/// as an item (`None`: not started).
+#[cfg(not(target_arch = "wasm32"))]
+fn transfers_scheduled(
+    ctx: &std::sync::Arc<crate::io_sched::IoContext>,
+    transfers: Vec<Transfer>,
+    file_bytes: Option<crate::merge::ByteReader>,
+    workers: usize,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: &std::sync::atomic::AtomicUsize,
+) -> Vec<Option<PreparedItem>> {
+    let (mut jobs, mut about) = (Vec::with_capacity(transfers.len()), Vec::with_capacity(transfers.len()));
+    for t in transfers {
+        let (job, a) = transfer_job(t, file_bytes.clone());
+        jobs.push(job);
+        about.push(a);
+    }
+    let report = match crate::io_sched::run_jobs(ctx, jobs, workers, transfer_ok, cancel, done) {
+        Ok(r) => r,
+        Err(e) => return about.into_iter().map(|a| Some(refused_transfer(a.path, e))).collect(),
+    };
+    report.outcomes.into_iter().zip(about).map(|(o, a)| transfer_outcome(o, a.path, &a.dir, a.moving)).collect()
+}
+
+/// What a transfer's outcome needs to be told ([`transfer_outcome`]): its source, its
+/// destination folder, whether it moves the file.
+#[cfg(not(target_arch = "wasm32"))]
+struct TransferAbout {
+    path: String,
+    dir: PathBuf,
+    moving: bool,
+}
+
+/// The I/O job running transfer `t` (a copy or move from its source volume into `t.dir`'s), under
+/// the last-resort guard (a panic is this file's failure, not the import's), skippable when its
+/// last step is Copy as DNG; the tests' injected fault of the calling thread holds for the worker
+/// too. The one job the batch and the streamed import both run.
+#[cfg(not(target_arch = "wasm32"))]
+fn transfer_job(t: Transfer, file_bytes: Option<crate::merge::ByteReader>) -> (crate::io_sched::IoJob<PreparedItem>, TransferAbout) {
+    #[cfg(test)]
+    let fault = crate::import_move::injected_fault();
+    let about = TransferAbout { path: t.path.clone(), dir: t.dir.clone(), moving: matches!(t.how, How::Place { .. }) };
+    let (source, dest, skippable) = (t.path.clone(), Some(t.dir.to_string_lossy().into_owned()), t.dng);
+    let run = move || {
+        #[cfg(test)]
+        crate::import_move::inject(fault);
+        let path = t.path.clone();
+        crate::guard::catch("import", || run_transfer(t, file_bytes.as_ref())).unwrap_or_else(|e| PreparedItem::Failed(path, e))
+    };
+    (crate::io_sched::IoJob { source, dest, skippable, run: Box::new(run) }, about)
+}
+
+/// Transfer `path`'s item when the pool refused it (several copies from inside a file job:
+/// refused, never a wait for itself).
+#[cfg(not(target_arch = "wasm32"))]
+fn refused_transfer(path: String, e: crate::io_sched::pool::SubmitError) -> PreparedItem {
+    PreparedItem::Failed(path, format!("{e}; the original is kept"))
+}
+
+/// A transfer's outcome as an item (`None`: not started), in the words the import report uses; a
+/// volume that stopped responding and a copy left unfinished are also typed ([`Interrupted`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn transfer_outcome(o: crate::io_sched::JobOutcome<PreparedItem>, path: String, dir: &Path, moving: bool) -> Option<PreparedItem> {
+    use crate::io_sched::JobOutcome;
+    let what = if moving { "move" } else { "copy" };
+    let not_done = if moving { "moved" } else { "copied" };
+    let interrupted = |path: String, why, volume: Option<&lcc_catalog::folders::VolumeKey>, msg| {
+        let folder = (why == Interruption::OutcomeUnknown).then(|| dir.to_string_lossy().into_owned());
+        PreparedItem::Interrupted(Box::new(Interrupted { path, why, volume: volume.map(ToString::to_string), folder }), msg)
+    };
+    match o {
+        JobOutcome::Done(item) => Some(item),
+        JobOutcome::NotStarted => None,
+        JobOutcome::Cancelled => Some(interrupted(
+            path,
+            Interruption::OutcomeUnknown,
+            None,
+            format!(
+                "outcome unknown: the {what} into {} was left behind when the import was cancelled (it showed no progress); a file may still appear there, outside the library; the original is kept",
+                dir.display()
+            ),
+        )),
+        JobOutcome::VolumeNotResponding { volume, abandoned: true } => {
+            let msg = format!(
+                "outcome unknown: volume {volume} stopped responding during the {what} into {}; a file may still appear there, outside the library; the original is kept",
+                dir.display()
+            );
+            Some(interrupted(path, Interruption::OutcomeUnknown, Some(&volume), msg))
+        }
+        JobOutcome::VolumeNotResponding { volume, abandoned: false } => {
+            let msg = format!("volume not responding ({volume}): not {not_done}; the original is kept");
+            Some(interrupted(path, Interruption::VolumeNotResponding, Some(&volume), msg))
+        }
+        JobOutcome::Panicked(m) => Some(PreparedItem::Failed(path, m)),
+        JobOutcome::SchedulerStopped => {
+            let msg = format!("not {not_done}: the I/O scheduler stopped; the original is kept");
+            Some(interrupted(path, Interruption::SchedulerStopped, None, msg))
         }
     }
-    transfers.into_iter().map(one).collect()
+}
+
+/// A transfer whose result shows its volumes work (for the scheduler's recovery rule).
+#[cfg(not(target_arch = "wasm32"))]
+fn transfer_ok(item: &PreparedItem) -> bool {
+    matches!(item, PreparedItem::Ready(_))
 }
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, dir, how, dng, promote, .. } = t;
+    let Transfer { path, mut info, sidecar, dir, how, dng, promote, companion, .. } = t;
     let mut placed = None;
     let mut stored = match how {
         How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
@@ -1847,20 +3152,95 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => return PreparedItem::Failed(path, e),
         },
     };
+    let mut dng_not_made = None;
     if dng {
+        // (its reads and writes are of the copy just made: on the destination)
+        crate::bounded_read::on(crate::io_sched::job::Side::Dest);
         // decoding the raw twice and encoding it takes several times the file's size in memory
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
-        let _permit = crate::memory::work_gate().acquire(weight);
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, String::new()) {
+        // (as an I/O scheduler job: cancel makes it skip this step, keeping the raw copy; a stall
+        // abandons it; memory held by reads that are not returning fails it)
+        let made = match crate::memory::work_gate().acquire_for_job(weight) {
+            Ok(_permit) => crate::cmd::convert::write_dng_with(file_bytes, &stored, String::new()).map_err(|e| (ImportWarningCode::DngFailed, e)),
+            Err(e) => Err((dng_refusal(&e), e.to_string())),
+        };
+        match made {
             Ok(dng) => {
                 let _ = std::fs::remove_file(&stored);
                 stored = dng;
                 info.format = "DNG".into();
             }
-            Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
+            Err((code, e)) => {
+                log::warn!("import {path}: copy as DNG not made, the raw copy is imported: {e}");
+                dng_not_made = Some(code);
+            }
         }
     }
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, promote }))
+    // the raw's companion JPEG (issue #1692) travels to the copy, named after it with the JPEG's
+    // own extension. A Move carries the pair together: a companion that can't be placed takes the
+    // raw's placement back, and both stay at the source. A Copy leaves a companion that can't be
+    // copied at its source, and the report says so — the raw is imported all the same.
+    let mut companion_stored = None;
+    let mut companion_failed = None;
+    let companion_from = companion.clone();
+    if let Some(src) = companion {
+        let ext = Path::new(&src).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let stem = Path::new(&stored).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        match placed.take() {
+            Some(mut pl) => {
+                if let Err(e) = crate::import_move::place_companion(&mut pl, Path::new(&src)) {
+                    crate::import_move::rollback(&pl);
+                    return PreparedItem::Failed(path, format!("{e} (the raw stays with its companion)"));
+                }
+                companion_stored = pl.companions.last().map(|c| c.dst.to_string_lossy().to_string());
+                placed = Some(pl);
+            }
+            None => match crate::import_move::copy_new(Path::new(&src), &dir, &format!("{stem}{ext}"), None) {
+                Ok(c) => companion_stored = Some(c.to_string_lossy().to_string()),
+                Err(e) => companion_failed = Some((src, e)),
+            },
+        }
+    }
+    PreparedItem::Ready(Box::new(ReadyFile {
+        path,
+        stored,
+        info,
+        sidecar,
+        placed,
+        promote,
+        dng_not_made,
+        companion: companion_stored,
+        companion_failed,
+        companion_from,
+    }))
+}
+
+/// The warning for a Copy as DNG the work gate refused.
+fn dng_refusal(e: &crate::memory::GateError) -> ImportWarningCode {
+    match e {
+        crate::memory::GateError::Skipped => ImportWarningCode::DngCancelled,
+        crate::memory::GateError::CannotFit { .. } => ImportWarningCode::DngMemoryHeld,
+        // (abandoned: the scheduler has dropped the job's result already)
+        crate::memory::GateError::Abandoned => ImportWarningCode::DngFailed,
+    }
+}
+
+/// The import warning of a Copy as DNG not made (`code`) for the file at `path`, imported as `id`.
+fn dng_warning(path: &str, id: PhotoId, code: Option<ImportWarningCode>) -> Option<ImportWarning> {
+    Some(ImportWarning { path: path.to_string(), code: code?, profile: None, mode: None, fields: Vec::new(), photo: Some(id.0) })
+}
+
+/// The import warning of a file imported as `id` in place of a plug-in's replacement that
+/// failed (`fell`: those files → their replacements).
+fn fallback_warning(fell: &HashMap<String, String>, path: &str, id: PhotoId) -> Option<ImportWarning> {
+    fell.contains_key(path).then(|| ImportWarning {
+        path: path.to_string(),
+        code: ImportWarningCode::ReplacementFailed,
+        profile: None,
+        mode: None,
+        fields: Vec::new(),
+        photo: Some(id.0),
+    })
 }
 
 /// A trashed photo's file is not where the library had it (never on the web, where paths are
@@ -1873,12 +3253,83 @@ fn trashed_file_is_gone(cat: &lcc_catalog::Catalog, id: PhotoId) -> bool {
         }
 }
 
+/// Deletes temporary replacements a plug-in's `beforeImport` hook gave ([`Replaced::temporary`])
+/// that the import is done with (one already gone is fine).
+pub(crate) fn remove_temporaries(files: &[String]) {
+    for f in files {
+        if let Err(e) = std::fs::remove_file(f)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("import: temporary {f} not deleted: {e}");
+        }
+    }
+}
+
+/// Temporary replacements deleted when this is dropped ([`remove_temporaries`]): an import's end,
+/// however it ends.
+pub(crate) struct Temporaries(pub Vec<String>);
+
+impl Drop for Temporaries {
+    fn drop(&mut self) {
+        remove_temporaries(&self.0);
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+    // diagnostics (issue #1363): once per batch, so `normal`; ends with its real outcome on every path
+    lcc_diag::traced(lcc_diag::Level::Normal, lcc_diag::Subsystem::Import, "import_commit", &[], crate::diag_outcome, |_| {
+        commit_prepared_inner(s, opts, now, prepared)
+    })
+}
+
+fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let now = now.to_string();
-    let mut report = ImportReport { scanned: prepared.scanned, ..Default::default() };
+    let hooks = opts.plugin_hooks && !opts.local;
+    let mut report = ImportReport {
+        scanned: prepared.scanned,
+        skipped: prepared.skipped,
+        skipped_by_plugin: prepared.plugin_skipped,
+        rename_next: prepared.rename_next,
+        plugin_hooks: hooks,
+        ..Default::default()
+    };
+    // where each photo came from, for the afterImport hooks (none: nobody asks)
+    let origins = hooks && crate::cmd::plugins::wants_import_origins(s);
+    let replaced: HashMap<String, Replaced> = prepared.replaced.into_iter().map(|r| (r.file.clone(), r)).collect();
+    // a replacement stands for the file the import found: a companion JPEG paired with that one
+    let by_original: HashMap<String, String> = replaced.values().map(|r| (r.original.clone(), r.file.clone())).collect();
+    // replacements that failed to import (their originals were imported instead): a temporary
+    // one is deleted all the same
+    let fell_back: Vec<String> = prepared.fallbacks.iter().filter(|r| r.temporary).map(|r| r.file.clone()).collect();
+    // the files of this batch imported in place of a replacement that failed: warned of, and
+    // their `afterImport` origins name it
+    let failed_replacement: HashMap<String, String> = prepared.fell_back.iter().map(|f| (f.original.clone(), f.replacement.clone())).collect();
+    // (one listing per folder for the sidecars: a card's folder holds thousands of files)
+    let mut listed: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut origin_of = |path: &str, companion: Option<String>| {
+        // the sidecars the import took: beside the file it found, not beside a replacement
+        let src = Path::new(replaced.get(path).map_or(path, |r| r.original.as_str()));
+        let sidecars = match (src.parent(), src.file_name()) {
+            (Some(dir), Some(name)) => {
+                let names = listed.entry(dir.to_path_buf()).or_insert_with(|| crate::sidecar_owner::list(dir).unwrap_or_default());
+                crate::sidecar_owner::sidecars_of(&name.to_string_lossy(), names, true)
+                    .into_iter()
+                    .map(|(n, _)| dir.join(n).to_string_lossy().into_owned())
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        ImportOrigin {
+            from: path.to_string(),
+            replaced_from: replaced.get(path).map(|r| r.original.clone()),
+            replacement_failed: failed_replacement.get(path).cloned(),
+            sidecars,
+            companion,
+        }
+    };
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     let mut placed: Vec<crate::import_move::Placed> = Vec::new();
@@ -1886,6 +3337,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut plugin_fields: Vec<(PhotoId, Vec<(String, String, String)>)> = Vec::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
+    // this batch's raws by their own path (companions, issue #1692: a skipped JPEG is matched to
+    // the raw beside it, which may be added before or after it)
+    let mut stored_of: HashMap<String, PhotoId> = HashMap::new();
+    let mut pending_companions: Vec<(String, CompanionOf)> = Vec::new();
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
     let mut trash_content: HashMap<String, (bool, PhotoId)> = HashMap::new();
     let mut trash_path: HashMap<String, PhotoId> = HashMap::new();
@@ -1906,8 +3361,17 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     } else {
         Default::default()
     };
+    // A photo in Recently Deleted keeps its key too (unless "Import as new" replaces it): a file
+    // with its content imported as a photo of its own (issue #2016) gets a key of its own.
+    let trashed_hash: std::collections::HashSet<String> = if opts.on_deleted == OnDeleted::Fresh || opts.local {
+        Default::default()
+    } else {
+        s.catalog.photos().filter(|p| p.deleted).filter_map(|p| p.content_hash.as_deref().map(|h| crate::sync::base_hash(h).to_string())).collect()
+    };
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    // files catalogued where they are (never deleted as temporary replacements)
+    let mut in_place: std::collections::HashSet<String> = Default::default();
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id) => {
@@ -1967,25 +3431,54 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 }
             }
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
+            PreparedItem::Interrupted(why, e) => {
+                report.failed.push((why.path.clone(), e));
+                report.interrupted.push(*why);
+            }
             PreparedItem::Copying(path) => report.still_copying.push(path),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) if r.promote.is_some_and(|id| s.catalog.photo(id).is_some_and(|p| p.local)) => {
                 // a browsed photo copied or moved: its record follows the file into the library,
                 // keeping its culling and edits
-                let ReadyFile { stored, info, placed: pl, promote, .. } = *r;
+                let ReadyFile { path, stored, info, placed: pl, promote, dng_not_made, companion_failed, companion_from, .. } = *r;
                 placed.extend(pl);
                 let Some(id) = promote else { continue };
+                if origins {
+                    report.origins.push((id.0, origin_of(&path, companion_from)));
+                }
+                if stored == path {
+                    in_place.insert(path.clone());
+                }
+                if let Some((src, why)) = companion_failed {
+                    report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
+                }
+                report.warnings.extend(dng_warning(&path, id, dng_not_made));
+                report.warnings.extend(fallback_warning(&failed_replacement, &path, id));
                 let file_name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| stored.clone());
                 let format = s.catalog.photo(id).filter(|p| p.format != info.format).map(|_| info.format.clone());
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: stored.clone() }, format });
                 ops.push(Op::SetLocal { id, local: false });
                 promote_ops(s, id, opts, &now, &mut ops);
+                // the raw this import added: a companion skipped beside it is its (source path)
+                stored_of.insert(path, id);
                 report.imported.push(id.0);
             }
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, .. } = *r;
+                let ReadyFile { path, stored, info, sidecar, placed: pl, dng_not_made, companion, companion_failed, companion_from, .. } = *r;
                 placed.extend(pl);
                 let id = s.catalog.alloc_photo_id();
+                if origins {
+                    report.origins.push((id.0, origin_of(&path, companion_from)));
+                }
+                // (a temporary replacement catalogued where it is is never deleted)
+                if stored == path {
+                    in_place.insert(path.clone());
+                }
+                if let Some((src, why)) = companion_failed {
+                    report.kept.push(Kept { path: src, reason: format!("its raw was imported: {why}") });
+                }
+                report.warnings.extend(dng_warning(&path, id, dng_not_made));
+                report.warnings.extend(fallback_warning(&failed_replacement, &path, id));
                 if let Some(h) = &info.content_hash {
                     new_hash.insert(h.clone(), id);
                 }
@@ -1995,7 +3488,17 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         purge.push(*old);
                     }
                 }
-                let sidecar = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default());
+                let sidecar = sidecar.map(|sc| sc.resolve_label(&s.catalog));
+                // (a sidecar that says nothing a photo could take is dropped, whatever it says about itself: its unreadable
+                // settings are still reported)
+                if let Some(blank) = sidecar.as_ref().filter(|sc| sc.is_blank()) {
+                    report.warnings.extend(blank.warnings.iter().cloned().map(|mut warning| {
+                        warning.path = path.clone();
+                        warning.photo = Some(id.0);
+                        warning
+                    }));
+                }
+                let sidecar = sidecar.filter(|sc| !sc.is_blank());
                 // the photo is upright as the file's own orientation turns it, when the file states one
                 let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData {
                     orientation: info.orientation.or(sc.orientation),
@@ -2014,14 +3517,27 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.label = info.label_text.as_deref().and_then(|t| s.catalog.label_from_name(t)).or(info.label);
                 p.as_shot_wb = info.as_shot_wb;
                 p.content_hash = info.content_hash;
-                if opts.import_duplicates
-                    && let Some(h) = p.content_hash.clone()
-                    && !live_hash.insert(h.clone())
+                // a raw imported with companions on: the JPEG beside it is not a photo of its own
+                p.companion_jpeg = companion;
+                if let Some(h) = p.content_hash.clone()
+                    && ((opts.import_duplicates && !live_hash.insert(h.clone())) || trashed_hash.contains(&h))
                 {
                     p.content_hash = Some(format!("{h}:dup{}", id.0));
                 }
-                p.sha1 = info.sha1.filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                p.sha1 = info.sha1.filter(|h| lcc_catalog::is_sha1_hex(h));
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                // a merged pixel-shift file says in its own XMP which frames it was made from: those in the library
+                // are found again, when the photos agree with what the file says (a frame that is not there, or whose
+                // photo does not agree, stays in the list as not found; see `Session::restored_merge_sources`)
+                let merged_path = match &p.source {
+                    Source::File { path } => path.clone(),
+                    Source::Demo { .. } => String::new(),
+                };
+                p.merge_sources = info
+                    .xmp
+                    .as_deref()
+                    .and_then(lcc_raw::merge_provenance::Provenance::from_packet)
+                    .map(|prov| Box::new(s.restored_merge_sources(&merged_path, &prov)));
                 p.set_preview_only(info.preview_only.clone());
                 // a clip's stream facts land with the photo record: one undo step with the import
                 p.video = info.video;
@@ -2089,14 +3605,46 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 // the Before view's default (`Photo::before_base`)
                 p.import_state = (*p.develop != p.import_defaults()).then(|| p.develop.clone());
                 report.imported.push(id.0);
+                if opts.keep_sidecars
+                    && let Some(sc) = sidecar
+                {
+                    report.sidecars_read.push((id, sc));
+                }
                 p.local = opts.local;
                 if opts.local {
                     // the state as browsed: a later change keeps the record from being forgotten
                     p.set_local_baseline();
                 }
                 ops.push(Op::AddPhoto { photo: Box::new(p) });
+                // the raw this import added: a companion skipped beside it is its (source path)
+                stored_of.insert(path, id);
             }
+            PreparedItem::Companion { path, raw } => pending_companions.push((path, raw)),
         }
+    }
+    // temporary replacements: deleted once the import is done with them ([`ImportReport::temporaries`]),
+    // whether their copies were catalogued, turned out duplicates or failed
+    let temporaries: Vec<String> =
+        replaced.values().filter(|r| r.temporary && !in_place.contains(&r.file)).map(|r| r.file.clone()).chain(fell_back).collect();
+    // the companions (issue #1692) that were skipped: the raws they belong to are known once the
+    // batch's records exist (a JPEG and its raw may arrive in either order). A raw this import
+    // adds carries its companion on its own record ([`ReadyFile::companion`]); only a raw the
+    // library already has is pointed at the JPEG here.
+    for (path, raw) in pending_companions {
+        let id = match raw {
+            CompanionOf::Library(id) => Some(id),
+            // the raw of this batch: its own record carries the companion ([`ReadyFile::companion`]);
+            // one that sorted out as a duplicate was already the library's — the companion is its
+            CompanionOf::Batch(source) => stored_of.get(by_original.get(&source).unwrap_or(&source)).copied().or_else(|| {
+                s.catalog.photos().find(|p| !p.deleted && !p.local && matches!(&p.source, Source::File { path } if *path == source)).map(|p| p.id)
+            }),
+        };
+        if let Some(id) = id
+            && s.catalog.photo(id).is_some_and(|p| p.companion_jpeg.as_deref() != Some(path.as_str()))
+        {
+            ops.push(Op::SetCompanion { id, companion: Some(path.clone()) });
+        }
+        report.companions.push(CompanionPair { path, raw: id.map(|i| i.0) });
     }
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
     if !purge.is_empty() {
@@ -2113,8 +3661,10 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(crate::import_move::rollback);
+        remove_temporaries(&temporaries);
         return Err(e);
     }
+    report.temporaries = temporaries;
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }
@@ -2148,16 +3698,22 @@ fn apply_settings(s: &Session, p: &mut Photo, opts: &ImportOptions, now: &str) {
     if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
         crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
     }
-    for k in &opts.keywords {
-        let k = lcc_catalog::keywords::clean(k);
-        if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
-            p.meta.keywords.push(k);
+    // Most imports add no keywords: don't index the file's existing keywords then.
+    if !opts.keywords.is_empty() {
+        let mut seen: std::collections::HashSet<String> = p.meta.keywords.iter().map(|k| k.to_lowercase()).collect();
+        for k in &opts.keywords {
+            let k = lcc_catalog::keywords::clean(k);
+            if !k.is_empty() && seen.insert(k.to_lowercase()) {
+                p.meta.keywords.push(k);
+            }
         }
     }
     // the camera profile before the presets: a preset doesn't take it away unless the import says so
     let body = (!opts.preset_profile && p.develops_raw()).then(|| p.develop.profile.camera.clone()).filter(|c| !c.is_empty());
     for preset in opts.preset.iter().chain(&opts.presets) {
-        let mut d = preset.apply(&p.develop, 1.0);
+        // the same composition and white balance preparation as `preset.apply` (issue #2910)
+        let info = crate::cmd::develop::wb_partial_names_one_number(&preset.settings).then(|| crate::media::source_info(p));
+        let mut d = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, info.as_ref());
         if let Some(cal) = &body {
             d.profile.camera.clone_from(cal);
         }
@@ -2181,8 +3737,7 @@ fn promote_ops(s: &Session, id: PhotoId, opts: &ImportOptions, now: &str, ops: &
         p.meta.camera_serial = serial;
     }
     // browsed before its body had the profile it has now (set in the Import panel, say), or with a
-    // choice made for this import: the profile as it is at import (OneSlips, LR-IMP-PROFILE), the
-    // one the Import tab showed it with ([`Session::browse_profile`])
+    // choice made for this import: the profile as it is at import (OneSlips, LR-IMP-PROFILE)
     if let Some(id) = s.import_profile_for(&p, &opts.camera_profile, true) {
         let mut d = (*p.develop).clone();
         d.profile.camera = id;
@@ -2201,31 +3756,51 @@ fn promote_ops(s: &Session, id: PhotoId, opts: &ImportOptions, now: &str, ops: &
     }
 }
 
-/// Move, after the commit: save the library, then remove each source whose destination is
-/// still intact. Nothing is removed when the library can't be saved.
+/// Move, after the commit: save the library and wait until the save is on disk, then remove each
+/// source whose destination is still intact. Nothing is removed when the library can't be saved.
 fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: usize, report: &mut ImportReport) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
-    if let Err(e) = s.persist() {
+    // `persist` hands the import's records to the catalog log, which natively writes them on a thread of
+    // its own: they are on disk only once it has synced. The card originals go only after that, or a
+    // crash or power cut in between would leave the card empty and the library without the photos
+    // (issue #1588, entry 7). A failed log write is saved by the next snapshot, but not yet: keep them.
+    let saved = s.persist().and_then(|()| s.flush_catalog());
+    if let Err(e) = saved {
         for p in placed {
             let reason = format!("the catalog could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
         }
         return;
     }
-    for p in placed {
+    for p in &placed {
         let from = p.src.to_string_lossy().to_string();
-        match crate::import_move::finish(&p) {
+        match crate::import_move::finish(p) {
             Ok(kept) => {
                 let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
                 report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
+                // the raw's companion JPEG went with it (issue #1692): its own entry
+                for c in &p.companions {
+                    report.moved.push(Moved {
+                        from: c.src.to_string_lossy().to_string(),
+                        to: c.dst.to_string_lossy().to_string(),
+                        sidecars: Vec::new(),
+                    });
+                }
                 report.kept.extend(kept.into_iter().map(|(path, reason)| Kept { path, reason }));
             }
             Err(reason) => {
                 log::warn!("import: move {from}: {reason}");
                 report.kept.push(Kept { path: from, reason });
             }
+        }
+    }
+    // a shared stem sidecar kept for a photo that has since left too (issue #1588)
+    for sc in placed.iter().flat_map(|p| &p.sidecars) {
+        let path = sc.src.to_string_lossy();
+        if report.kept.iter().any(|k| k.path == path) && crate::import_move::finish_left_stem(sc) {
+            report.kept.retain(|k| k.path != path);
         }
     }
     if s.pending_log.len() < before && s.interaction.is_none() && !auto.is_empty() {
@@ -2289,7 +3864,6 @@ impl Session {
             stages: None,
             view_cache: None,
             display: None,
-            slide: None,
             preview_cut: None,
             display_fit: None,
             hdr_texels: None,
@@ -2323,17 +3897,87 @@ impl Session {
     /// Use the system clock for import/edit times (native hosts).
     pub fn with_system_clock(mut self) -> Self {
         self.clock = Box::new(system_clock);
+        // On This Day opens on today's date, not on the test clock's
+        self.memories_day = crate::cmd::library::today_month_day(&self);
         self
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "import/stream.rs"]
+mod stream;
 #[cfg(test)]
 #[path = "import/tests_known.rs"]
 mod tests_known;
+#[cfg(test)]
+#[path = "import/tests_stream.rs"]
+mod tests_stream;
+#[cfg(test)]
+#[path = "import/tests_transfers.rs"]
+mod tests_transfers;
 
 #[cfg(test)]
 mod prepared_tests {
     use super::*;
+
+    /// A batch the library could not add: a watched folder offers again only the files that would
+    /// have come in or were held up from outside, never the ones that failed on their own, were
+    /// kept, or are duplicates.
+    #[test]
+    fn a_batch_not_added_names_only_the_files_worth_another_try() {
+        let interrupted =
+            |path: &str, why| PreparedItem::Interrupted(Box::new(Interrupted { path: path.into(), why, volume: None, folder: None }), "…".into());
+        let ready = ReadyFile {
+            path: "/w/ready.jpg".into(),
+            stored: "/w/ready.jpg".into(),
+            info: Default::default(),
+            sidecar: None,
+            placed: None,
+            promote: None,
+            dng_not_made: None,
+            companion: None,
+            companion_failed: None,
+            companion_from: None,
+        };
+        let batch = Prepared {
+            items: vec![
+                PreparedItem::Ready(Box::new(ready)),
+                PreparedItem::Copying("/w/copying.jpg".into()),
+                PreparedItem::Companion { path: "/w/ready-companion.jpg".into(), raw: CompanionOf::Batch("/w/ready.jpg".into()) },
+                interrupted("/w/drive.jpg", Interruption::VolumeNotResponding),
+                interrupted("/w/reader.jpg", Interruption::SchedulerStopped),
+                interrupted("/w/half-copied.jpg", Interruption::OutcomeUnknown),
+                PreparedItem::Failed("/w/broken.jpg".into(), "bad".into()),
+                PreparedItem::Duplicate { path: "/w/dup.jpg".into(), existing: None, reason: "content", hash: None },
+                PreparedItem::Kept(Kept { path: "/w/kept.jpg".into(), reason: "…".into() }),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(batch.retry_if_not_added(), vec!["/w/ready.jpg", "/w/copying.jpg", "/w/ready-companion.jpg", "/w/drive.jpg", "/w/reader.jpg"]);
+    }
+
+    /// The CLI's `calibrate` collects the extensions the profile fit reads
+    /// ([`crate::camera_profiles::CALIBRATION_EXTENSIONS`]): each must be an import extension too, so
+    /// a format the CLI calibrates can also be imported, and a typo cannot silently drop one (upstream #4284).
+    #[test]
+    fn calibration_extensions_are_import_extensions() {
+        let calibration = crate::camera_profiles::CALIBRATION_EXTENSIONS;
+        for ext in calibration {
+            assert!(EXTENSIONS.contains(ext), "{ext} is not an import extension");
+            assert_eq!(*ext, ext.to_lowercase(), "{ext} must be lower case");
+        }
+        let unique: std::collections::HashSet<_> = calibration.iter().collect();
+        assert_eq!(calibration.len(), unique.len(), "a duplicate extension would be walked twice");
+        assert!(!calibration.contains(&"dng"), "a DNG carries its own matrices and is not fitted to its preview");
+    }
+
+    /// Nikon's merged pixel-shift NEFX is a raw the app decodes, whatever case its extension is in.
+    #[test]
+    fn nefx_files_are_supported_in_any_letter_case() {
+        for name in ["a.nefx", "A.NEFX", "a.Nefx"] {
+            assert!(is_supported(Path::new(name)), "{name}");
+        }
+    }
 
     /// Extensions the picker may offer: every one in [`EXTENSIONS`], minus the
     /// files this build cannot import (see [`accept_list`]).
@@ -2395,15 +4039,95 @@ mod prepared_tests {
             sidecar: None,
             placed: None,
             promote: None,
+            dng_not_made: None,
+            companion: None,
+            companion_failed: None,
+            companion_from: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
             cut_short: false,
+            skipped: Skipped::default(),
+            plugin_skipped: 0,
+            replaced: Vec::new(),
+            fallbacks: Vec::new(),
+            fell_back: Vec::new(),
+            rename_next: None,
             items: vec![PreparedItem::Ready(Box::new(ready(&existing_path))), PreparedItem::Ready(Box::new(ready(&other_path)))],
         };
         prepared.revalidate_add(&s);
         assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "path", .. })));
         assert!(matches!(prepared.items.get(1), Some(PreparedItem::Ready(_))));
+    }
+
+    /// The report keeps why a file failed when the cause was outside it, typed: a drive that
+    /// stopped responding, a copy left unfinished (with the folder a stray file may appear in), the
+    /// app's file reader stopped;
+    /// each is also in `failed` with its message, beside a file's own failure. A raw imported
+    /// without the DNG Copy as DNG was to make gets a warning naming why, on its photo.
+    #[test]
+    fn the_report_types_interruptions_and_a_dng_not_made() {
+        let mut s = Session::new();
+        let interrupted = |path: &str, why, folder: Option<&str>| {
+            PreparedItem::Interrupted(
+                Box::new(Interrupted { path: path.into(), why, volume: Some("/Volumes/CARD".into()), folder: folder.map(str::to_string) }),
+                format!("{path}: message"),
+            )
+        };
+        let raw = std::env::temp_dir().join("app-report-dng.nef").to_string_lossy().to_string();
+        let prepared = Prepared {
+            scanned: 4,
+            cut_short: false,
+            skipped: Skipped::default(),
+            plugin_skipped: 0,
+            replaced: Vec::new(),
+            fallbacks: Vec::new(),
+            fell_back: Vec::new(),
+            rename_next: None,
+            items: vec![
+                interrupted("/card/a.nef", Interruption::VolumeNotResponding, None),
+                interrupted("/card/b.nef", Interruption::OutcomeUnknown, Some("/lib/2026")),
+                PreparedItem::Failed("/card/c.nef".into(), "not a photo".into()),
+                interrupted("/card/e.nef", Interruption::SchedulerStopped, None),
+                PreparedItem::Ready(Box::new(ReadyFile {
+                    path: "/card/d.nef".into(),
+                    stored: raw,
+                    info: ProbeInfo { format: "NEF".into(), ..ProbeInfo::default() },
+                    sidecar: None,
+                    placed: None,
+                    promote: None,
+                    dng_not_made: Some(ImportWarningCode::DngMemoryHeld),
+                    companion: None,
+                    companion_failed: None,
+                    companion_from: None,
+                })),
+            ],
+        };
+        let report = commit_prepared(&mut s, &ImportOptions::default(), "now", prepared).unwrap();
+        let failed: Vec<&str> = report.failed.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(failed, ["/card/a.nef", "/card/b.nef", "/card/c.nef", "/card/e.nef"]);
+        let why: Vec<(&str, Interruption, Option<&str>)> = report.interrupted.iter().map(|i| (i.path.as_str(), i.why, i.folder.as_deref())).collect();
+        assert_eq!(
+            why,
+            [
+                ("/card/a.nef", Interruption::VolumeNotResponding, None),
+                ("/card/b.nef", Interruption::OutcomeUnknown, Some("/lib/2026")),
+                ("/card/e.nef", Interruption::SchedulerStopped, None)
+            ]
+        );
+        let id = report.imported.first().copied();
+        assert!(id.is_some());
+        let dng: Vec<(&str, ImportWarningCode, Option<u64>)> = report.warnings.iter().map(|w| (w.path.as_str(), w.code, w.photo)).collect();
+        assert_eq!(dng, [("/card/d.nef", ImportWarningCode::DngMemoryHeld, id)]);
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(v["interrupted"][0]["why"], "volumeNotResponding");
+        assert_eq!(v["interrupted"][1]["why"], "outcomeUnknown");
+        assert_eq!(v["interrupted"][1]["folder"], "/lib/2026");
+        assert_eq!(v["interrupted"][2]["why"], "schedulerStopped");
+        assert_eq!(v["warnings"][0]["code"], "dngMemoryHeld");
+        // with nothing interrupted the field is left out
+        let none = ImportReport::default();
+        assert!(serde_json::to_value(&none).unwrap().get("interrupted").is_none());
     }
 
     fn unread_paths(n: usize) -> Vec<String> {
@@ -2425,7 +4149,7 @@ mod prepared_tests {
             last.fetch_max(done.load(Relaxed), Relaxed);
             Ok(ProbeInfo { format: "JPEG".into(), ..ProbeInfo::default() })
         }));
-        let prepared = job.prepare(&unread_paths(40), &std::sync::atomic::AtomicBool::new(false));
+        let prepared = job.prepare(&unread_paths(40), &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert_eq!(prepared.items.len(), 40);
         assert_eq!(seen.load(Relaxed), 40);
         assert!(done_in_probe.load(Relaxed) > 0, "progress moves while files are read");
@@ -2434,6 +4158,7 @@ mod prepared_tests {
     }
 
     /// Cancel had no effect until every file had been read.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn cancel_stops_reading_files() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2447,9 +4172,48 @@ mod prepared_tests {
             cancel_in_probe.store(true, Relaxed);
             Ok(ProbeInfo { format: "JPEG".into(), ..ProbeInfo::default() })
         }));
-        let prepared = job.prepare(&unread_paths(400), &cancel);
-        // at most the files the (up to 8) readers had already started
-        assert!(seen.load(Relaxed) <= 8, "read {} files after cancel", seen.load(Relaxed));
+        let paths = unread_paths(400);
+        // the files' volume in the process's pool, and its limit: its calls' `workers()` until
+        // measured, then what it learned (other tests in this process can raise it, up to the
+        // I/O cap); read before and after
+        let ctx = crate::io_sched::IoContext::global();
+        let mounts = ctx.mounts.fresh(ctx.shared.clock.as_ref(), ctx.mount_wait);
+        let key = paths.first().map(|p| lcc_catalog::folders::volume_key(p, &mounts));
+        let limit = || key.as_ref().and_then(|k| ctx.shared.learned(k)).map_or(0, |l| l.limit);
+        let before = limit();
+        let prepared = job.prepare(&paths, &cancel);
+        // at most the files one admission round had started before the pool saw the cancel the
+        // first read set: the volume's limit
+        let bound = workers(usize::MAX).max(before).max(limit());
+        assert!(seen.load(Relaxed) <= bound, "read {} files after cancel (limit {bound})", seen.load(Relaxed));
         assert!(prepared.items.is_empty());
+    }
+
+    /// The guesses made ahead of planning agree with how planning sorts each kind of file: a
+    /// file is read ahead exactly when sorting makes it a file to do (and the scan left no
+    /// probe of it), and only a browsed record joining where it is has its hash checked first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_guesses_ahead_of_planning_agree_with_sorting() {
+        let dest = std::env::temp_dir().join(format!("lcc-known-{}", std::process::id()));
+        let inside = dest.join("in.jpg").to_string_lossy().into_owned();
+        for local in [false, true] {
+            let mut s = Session::new().with_fs();
+            let opts = ImportOptions { mode: ImportMode::Copy, destination: Some(dest.to_string_lossy().into_owned()), local, ..Default::default() };
+            let mut job = ImportJob::new(&mut s, opts).unwrap();
+            job.by_path.insert("/x/browsed.jpg".into(), (PhotoId(1), true, Some("h1".into())));
+            job.by_path.insert(inside.clone(), (PhotoId(2), true, Some("h2".into())));
+            job.by_path.insert("/x/library.jpg".into(), (PhotoId(3), false, None));
+            job.cache.insert("/x/scanned.jpg".into(), ProbeInfo::default());
+            for f in ["/x/new.jpg", "/x/browsed.jpg", inside.as_str(), "/x/library.jpg", "/x/scanned.jpg"] {
+                let (may_read, hash) = (job.may_read(f), job.promote_hash(f).map(str::to_string));
+                let cached = job.cache.contains_key(f);
+                let sorted = job.sort_file(f.to_string(), &mut HashMap::new());
+                let todo = matches!(sorted, Sorted::Todo(_));
+                assert_eq!(may_read, todo && !cached, "local {local}: {f}");
+                let promoted = matches!(sorted, Sorted::Item(PreparedItem::Promote(_)));
+                assert_eq!(hash.is_some(), promoted, "local {local}: {f}");
+            }
+        }
     }
 }

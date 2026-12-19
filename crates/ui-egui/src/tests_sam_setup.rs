@@ -1,6 +1,3 @@
-//! The manual-install folder action uses the engine-configured directory and the normal host
-//! opener. These tests never download or load a model, or start a native file manager.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -140,7 +137,7 @@ fn folder_worker_keeps_frames_running_and_delivers_failure_before_retry() {
     release.send(Err("opening folder failed: exit status: 23".into())).unwrap();
     assert!(h.step_until(T, |h| h.app.tasks.is_empty()));
     assert!(h.app.session.activity.list().is_empty(), "completion retires the task before retry");
-    assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("opening folder failed: exit status: 23"));
+    assert_eq!(h.app.ui.toast().map(|t| t.text.as_str()), Some("opening folder failed: exit status: 23"));
     assert_eq!(h.app.ui.dialog, pending);
     assert!(!h.app.session.segmenter.download_status().running);
 

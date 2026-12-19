@@ -1,100 +1,65 @@
-//! The library's folder tree: where on disk the imported photos live.
-//!
-//! A *folder* here is a folder holding at least one photo of the library (imported, not deleted,
-//! not merely browsed in Local; demo scenes have no folder). The tree lists those folders and the
-//! ones above them, never a folder that holds nothing of the library, with how many photos each
-//! holds — its subfolders included, like a year in By Date counts its months.
-//!
-//! Every folder is a row of its own, the ones above the imported photos included
-//! (`/Users` → `me` → `Pictures`), so a row is exactly the folder it names. A folder spelled two
-//! ways (`/` or `\`, repeated or trailing separators, `.`) is one folder (see
-//! [`crate::query::folder_key`]).
-//!
-//! Each disk is a *volume*, a top-level row of its own: a drive letter (`D:`), a Windows share
-//! (`//server/share`), a mounted disk or share (macOS `/Volumes/tokyo`, Linux `/media/me/usb`,
-//! `/mnt/disk`, `/run/user/1000/gvfs/smb-share:…`, `/net/host`) or, for everything else, the
-//! startup disk (`/`). Only the spelling of the stored paths tells them apart: no disk is
-//! touched, so a share that is asleep or gone lists and counts like one that is there, and the
-//! sidebar never waits on the network.
-//!
-//! Limits of reading only the stored spelling of a path: file names are compared as written
-//! (Windows folds case, other systems do not), so on a case-insensitive disk `/Volumes/tokyo` and
-//! `/Volumes/TOKYO` are two volumes here; and one place reached by two spellings
-//! (`/Volumes/Macintosh HD/Users/me` and `/Users/me`, `/media/me/usb` and `/run/media/me/usb`) is
-//! two rows. Each row is still consistent: choosing it shows exactly the photos it counts.
-//!
-//! A folder is otherwise only where photos are, but the library can also keep a
-//! [`FolderRecord`] about it (its colour label), stored under the folder's identity
-//! ([`crate::query::folder_key`]). A record follows its folder when the folder is renamed or moved
-//! here ([`Catalog::folder_records_follow`]), or found again somewhere else on disk
-//! ([`Catalog::folder_records_relocate`]); one about a folder that no longer holds a photo is
-//! kept (undo can bring the photos back) and shows again when the folder does.
-//!
-//! This is the library's own view of its photos; browsing any folder on disk without importing
-//! is Local's job (see [`crate::local`]).
+//! Library folder tree built from stored photo paths (no disk I/O).
+//! Volumes are top-level rows; empty/local-only/deleted/demo photos are excluded.
+//! Folder records (colour label, Custom Order) are keyed by `folder_key` and retained across empty states for undo.
 
 use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
 use crate::query::{folder_key, folder_rest, folder_within, key_within, photo_in_root, split_path};
-use crate::{Catalog, ColorLabel, Op, Source};
+use crate::{Catalog, ColorLabel, Op, PhotoId, Source};
 
-/// Folder levels kept per photo. No real path comes near it; a deeper one is counted at its
-/// ancestor this many levels down, which bounds the tree's depth (and so every walk of it)
-/// whatever a catalog holds.
+/// Max folder levels per photo (bounds tree depth and traversal).
 pub const MAX_DEPTH: usize = 64;
 
-/// One row of the library's folder tree.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FolderNode {
-    /// What the row says: the folder's name; for a volume, its name (`nas`, `D:`,
-    /// `//server/share`, `/` for the startup disk).
     pub name: String,
-    /// The folder the row stands for, written out from the names of the photos' paths (forward
-    /// slashes, no verbatim prefix); hand it back to [`crate::Filter::library_folder`] to see its
-    /// photos.
+    /// Normalized path (forward slashes, no verbatim prefix) for `Filter::library_folder`.
     pub path: String,
-    /// Photos in this folder or any folder inside it.
+    /// Photos in this folder and its subfolders.
     pub count: usize,
     /// Photos directly in this folder.
     pub own: usize,
-    /// A disk rather than a folder in one; its `path` is where it is mounted.
     pub volume: bool,
-    /// Whether choosing the row (`Filter::library_folder`) shows exactly its `count` photos. Not
-    /// so for the startup disk and for folders that hold other disks (`/Volumes`, `/mnt`…): their
-    /// path covers those disks' photos too, so choosing them is not offered.
+    /// False for `/` and mount-parent dirs (`/Volumes`, `/mnt`) whose path would match child disks.
     pub selectable: bool,
-    /// The folder's colour label (see [`FolderRecord`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<ColorLabel>,
     pub children: Vec<FolderNode>,
 }
 
-/// What the library keeps about one of its folders beyond the photos in it. A record with
-/// nothing in it is not kept.
+/// Per-folder metadata; empty records are pruned.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderRecord {
-    /// A colour label, as a photo has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<ColorLabel>,
+    /// Custom Order (issue #1583, `SortKey::Custom`, format v23) for direct children; unlisted photos follow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photo_order: Vec<PhotoId>,
+    /// The folder's path as spelled on disk, when Folders lists it while no photo is in it: a
+    /// folder made with `folder.create` (issue #2000, format v29). `None` for a folder the library
+    /// knows only by its photos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 impl FolderRecord {
-    /// Whether the record says nothing (and so is not kept).
     pub fn is_empty(&self) -> bool {
-        self.label.is_none()
+        self.label.is_none() && self.photo_order.is_empty() && self.kept.is_none()
     }
 }
 
-/// The identity a folder's record is kept under: its [`folder_key`]; `None` for a path that
-/// names no folder (empty, relative, `.`).
+/// True for any absolute folder path (excludes `.` and relative/empty paths).
+pub fn folder_has_custom_order(path: &str) -> bool {
+    record_key(path).is_some()
+}
+
 pub(crate) fn record_key(path: &str) -> Option<String> {
     let key = folder_key(path);
     (split_path(path, true).absolute && !key.is_empty()).then_some(key)
 }
 
-/// A folder while the tree is being built (children by identity key).
 struct Level {
     name: String,
     path: String,
@@ -103,15 +68,13 @@ struct Level {
     children: Vec<String>,
 }
 
-/// Where a stored folder path lies: its volume and the folder names below it.
 struct Placed {
     mount: String,
     volume: String,
     names: Vec<String>,
 }
 
-/// A gvfs mount's name made readable: `smb-share:server=tokyo,share=photos` → `photos on tokyo`;
-/// any other (`sftp:host=nas`) as it is.
+/// Format gvfs mount names (e.g. `smb-share:server=tokyo,share=photos` -> `photos on tokyo`).
 fn mount_name(n: &str) -> String {
     let field = |key: &str| {
         let rest = n.strip_prefix("smb-share:")?;
@@ -123,15 +86,13 @@ fn mount_name(n: &str) -> String {
     }
 }
 
-/// The volume `dir` lies on and the folder names below it, read the way [`folder_key`] reads a
-/// path (so a row and the filter that chooses it never disagree). `None` for a path that is not
-/// absolute or names no share.
+/// Volume and relative path components for an absolute `dir` (`None` if relative or bare server).
 fn place(dir: &str) -> Option<Placed> {
     let sp = split_path(dir, false);
     let names: Vec<&str> = sp.parts.iter().map(String::as_str).collect();
     let named = |mount: String, volume: &str, used: usize| (mount, volume.to_string(), used);
     let (mount, volume, used) = if sp.prefix.starts_with("//") {
-        // `//server/share`: a server alone (no share) is no place to keep photos
+        // Bare `//server` without share is invalid.
         if sp.prefix.ends_with('/') {
             return None;
         }
@@ -144,9 +105,7 @@ fn place(dir: &str) -> Option<Placed> {
             ["run", "media", u, n, ..] => named(format!("/run/media/{u}/{n}"), n, 4),
             ["media", u, n, ..] => named(format!("/media/{u}/{n}"), n, 3),
             ["mnt", n, ..] => named(format!("/mnt/{n}"), n, 2),
-            // Linux desktops mount network places per user, naming server and share
             ["run", "user", uid, "gvfs", n, ..] => named(format!("/run/user/{uid}/gvfs/{n}"), &mount_name(n), 5),
-            // NFS automounts: Linux `/net/<host>`, macOS `/Network/Servers/<host>`
             ["net", host, ..] => named(format!("/net/{host}"), host, 2),
             ["Network", "Servers", host, ..] => named(format!("/Network/Servers/{host}"), host, 3),
             _ => named("/".to_string(), "/", 0),
@@ -157,69 +116,354 @@ fn place(dir: &str) -> Option<Placed> {
     Some(Placed { mount, volume, names: names.iter().skip(used).take(MAX_DEPTH).map(|n| n.to_string()).collect() })
 }
 
-/// The disk or share (`/Volumes/nas`, `D:`, `/` for the startup disk) a file-backed photo is on,
-/// from its stored path alone.
-pub fn volume_of(p: &crate::Photo) -> Option<String> {
+/// Volume key from photo's stored path alone (no mount list).
+pub fn volume_of(p: &crate::Photo) -> Option<VolumeKey> {
     let Source::File { path } = &p.source else { return None };
     let dir = path.rfind(['/', '\\']).and_then(|i| path.get(..i.max(1)))?;
-    place(dir).map(|pl| folder_key(&pl.mount))
+    place(dir)?;
+    Some(volume_key(dir, &Mounts::none()))
 }
 
-/// Whether `path` is a whole disk or share (`/`, `C:\`, `\\srv\share`, `/Volumes/nas`), not a
-/// folder in one.
+/// Volume identity for I/O scheduling; `id` is compared (case-folded on case-insensitive platforms), `name` is display-formatted.
+#[derive(Clone, Debug)]
+pub struct VolumeKey {
+    id: String,
+    name: String,
+}
+
+impl VolumeKey {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn unplaced() -> VolumeKey {
+        VolumeKey { id: String::new(), name: "(no volume)".into() }
+    }
+}
+
+impl PartialEq for VolumeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for VolumeKey {}
+
+impl std::hash::Hash for VolumeKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl std::fmt::Display for VolumeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// Max mount points retained; excess falls back to `place()`.
+pub const MAX_MOUNTS: usize = 65_536;
+
+/// Parsed mount points for `volume_key` (no disk I/O).
+#[derive(Clone, Debug, Default)]
+pub struct Mounts {
+    points: Vec<Vec<String>>,
+    fold_case: bool,
+    read: bool,
+    truncated: bool,
+    skipped: usize,
+    /// Startup disk aliases (e.g. macOS `/Volumes/Macintosh HD` -> `/`).
+    root_aliases: Vec<Vec<String>>,
+    /// Mount points inside a drive or share (a Windows mounted folder: a volume mounted at
+    /// `D:\Cards\A` rather than at a drive letter): the prefix as [`VolumeKey::id`] keys the drive
+    /// (`d:`, `//server/share`) and the folder's components (folded like `points`).
+    prefixed: Vec<(String, Vec<String>)>,
+}
+
+impl Mounts {
+    pub fn none() -> Mounts {
+        Mounts { fold_case: Self::platform_folds_case(), ..Default::default() }
+    }
+
+    pub fn platform_folds_case() -> bool {
+        cfg!(any(target_os = "macos", target_os = "ios", windows))
+    }
+
+    pub fn from_points<S: AsRef<str>>(points: impl IntoIterator<Item = S>, fold_case: bool) -> Mounts {
+        let mut m = Mounts { fold_case, read: true, ..Default::default() };
+        for p in points {
+            if !m.push(p.as_ref()) {
+                break;
+            }
+        }
+        m
+    }
+
+    /// Parse Linux `/proc/self/mountinfo` (field 5 = mount point; no `st_dev` refinement per I/O spec §5.1).
+    pub fn from_mountinfo(text: &str) -> Mounts {
+        let mut m = Mounts { fold_case: false, read: true, ..Default::default() };
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some(point) = line.split_whitespace().nth(4) else {
+                m.skipped = m.skipped.saturating_add(1);
+                continue;
+            };
+            if !m.push(&lcc_sysmem::limits::unescape_mount_path(point)) {
+                break;
+            }
+        }
+        m
+    }
+
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    pub fn from_volume_names<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> Mounts {
+        let points = names
+            .into_iter()
+            .filter(|n| {
+                let n = n.as_ref();
+                !n.is_empty() && !n.contains(['/', '\\']) && n != "." && n != ".."
+            })
+            .map(|n| format!("/Volumes/{}", n.as_ref()));
+        Mounts::from_points(points, true)
+    }
+
+    /// `from_volume_names` excluding `startup_disk` aliases (treated as `/` in `root_aliases`).
+    pub fn from_volume_entries<S: AsRef<str>, T: AsRef<str>>(
+        names: impl IntoIterator<Item = S>,
+        startup_disk: impl IntoIterator<Item = T>,
+    ) -> Mounts {
+        let aliases: Vec<String> = startup_disk.into_iter().map(|n| n.as_ref().to_string()).collect();
+        let mut m = Mounts::from_volume_names(names.into_iter().filter(|n| !aliases.iter().any(|a| a == n.as_ref())));
+        for a in aliases {
+            if a.is_empty() || a.contains(['/', '\\']) || a == "." || a == ".." {
+                continue;
+            }
+            let sp = split_path(&format!("/Volumes/{a}"), false);
+            let fold = m.fold_case;
+            m.root_aliases.push(sp.parts.into_iter().map(|p| if fold { p.to_lowercase() } else { p }).collect());
+        }
+        m
+    }
+
+    fn push(&mut self, point: &str) -> bool {
+        if self.len() >= MAX_MOUNTS {
+            self.truncated = true;
+            return false;
+        }
+        let sp = split_path(point, false);
+        let fold = self.fold_case;
+        if !sp.prefix.is_empty() {
+            // A drive or share alone is keyed by its prefix already; a bare `//server/` is no volume.
+            let id = sp.prefix.trim_end_matches('/').to_lowercase();
+            if sp.prefix.ends_with('/') || sp.parts.is_empty() {
+                self.skipped = self.skipped.saturating_add(usize::from(sp.prefix.ends_with('/')));
+                return true;
+            }
+            self.prefixed.push((id, sp.parts.into_iter().map(|p| if fold { p.to_lowercase() } else { p }).collect()));
+            return true;
+        }
+        if !sp.absolute {
+            self.skipped = self.skipped.saturating_add(1);
+            return true;
+        }
+        self.points.push(sp.parts.into_iter().map(|p| if fold { p.to_lowercase() } else { p }).collect());
+        true
+    }
+
+    pub fn is_read(&self) -> bool {
+        self.read
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+
+    /// Mount points held: at a path, and inside a drive or share.
+    pub fn len(&self) -> usize {
+        self.points.len().saturating_add(self.prefixed.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.prefixed.is_empty()
+    }
+}
+
+/// Longest matching mount point in `mounts`, falling back to `place()` rules (no disk I/O).
+pub fn volume_key(path: &str, mounts: &Mounts) -> VolumeKey {
+    key_in(path, mounts, true)
+}
+
+/// Per-folder cached `volume_key` lookup (files key as their parent dir; capped at `MAX_FOLDERS`).
+#[derive(Debug)]
+pub struct VolumeKeys {
+    mounts: std::sync::Arc<Mounts>,
+    by_folder: HashMap<String, VolumeKey>,
+}
+
+impl VolumeKeys {
+    pub const MAX_FOLDERS: usize = 4096;
+
+    pub fn new(mounts: std::sync::Arc<Mounts>) -> VolumeKeys {
+        VolumeKeys { mounts, by_folder: HashMap::new() }
+    }
+
+    pub fn mounts(&self) -> &std::sync::Arc<Mounts> {
+        &self.mounts
+    }
+
+    pub fn file(&mut self, path: &str) -> VolumeKey {
+        let folder = path.rfind(['/', '\\']).and_then(|i| {
+            let cut = i.checked_add(1)?;
+            let name = path.get(cut..)?;
+            if matches!(name, "" | "." | "..") { None } else { path.get(..cut) }
+        });
+        match folder {
+            Some(f) => self.folder(f),
+            None => volume_key(path, &self.mounts),
+        }
+    }
+
+    pub fn folder(&mut self, path: &str) -> VolumeKey {
+        if let Some(k) = self.by_folder.get(path) {
+            return k.clone();
+        }
+        let k = volume_key(path, &self.mounts);
+        if self.by_folder.len() >= Self::MAX_FOLDERS {
+            self.by_folder.clear();
+        }
+        self.by_folder.insert(path.to_string(), k.clone());
+        k
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remembered(&self) -> usize {
+        self.by_folder.len()
+    }
+}
+
+fn key_in(path: &str, mounts: &Mounts, aliases: bool) -> VolumeKey {
+    let sp = split_path(path, false);
+    let fold = |s: &str| if mounts.fold_case { s.to_lowercase() } else { s.to_string() };
+    let folded: Vec<String> = sp.parts.iter().map(|p| fold(p)).collect();
+    let within = |m: &Vec<String>| m.len() <= folded.len() && m.iter().zip(&folded).all(|(a, b)| a == b);
+    if !sp.prefix.is_empty() {
+        let name = sp.prefix.trim_end_matches('/').to_string();
+        let id = name.to_lowercase();
+        // the deepest folder mount inside this drive or share, else the drive or share itself
+        let best = mounts.prefixed.iter().filter(|(p, m)| *p == id && within(m)).max_by_key(|(_, m)| m.len());
+        if let Some((_, m)) = best {
+            let names: Vec<&str> = sp.parts.iter().take(m.len()).map(String::as_str).collect();
+            return VolumeKey { id: format!("{id}/{}", m.join("/")), name: format!("{name}/{}", names.join("/")) };
+        }
+        return VolumeKey { id, name };
+    }
+    if !sp.absolute {
+        return VolumeKey::unplaced();
+    }
+    if aliases && let Some(alias) = mounts.root_aliases.iter().find(|a| within(a)) {
+        let rest: Vec<&str> = sp.parts.iter().skip(alias.len()).map(String::as_str).collect();
+        return key_in(&format!("/{}", rest.join("/")), mounts, false);
+    }
+    let best = mounts.points.iter().filter(|m| within(m)).max_by_key(|m| m.len());
+    if let Some(m) = best {
+        let id = format!("/{}", m.join("/"));
+        let name = format!("/{}", sp.parts.iter().take(m.len()).cloned().collect::<Vec<_>>().join("/"));
+        return VolumeKey { id, name };
+    }
+    match place(path) {
+        Some(pl) => VolumeKey { id: fold(&pl.mount), name: pl.mount },
+        None => VolumeKey::unplaced(),
+    }
+}
+
 pub fn is_disk_root(path: &str) -> bool {
     place(path).is_some_and(|p| p.names.is_empty())
 }
 
-/// Whether `path` is the startup disk's root (`/`), whose path also covers every other disk.
 pub fn is_startup_disk(path: &str) -> bool {
     place(path).is_some_and(|p| p.names.is_empty() && p.mount == "/")
 }
 
-/// A folder named by its last two names (`photos/travel`), so two folders called `travel` are
-/// told apart; the path itself when it has no names (`/`).
+/// Last two path components (`photos/travel`), or `path` if empty.
 pub fn folder_label(path: &str) -> String {
     let names: Vec<&str> = path.split(['/', '\\']).filter(|n| !n.is_empty()).collect();
     if names.is_empty() { path.to_string() } else { names.iter().skip(names.len().saturating_sub(2)).copied().collect::<Vec<_>>().join("/") }
 }
 
 impl Catalog {
-    /// What the library keeps about folder `path`, however it is spelled.
     pub fn folder_record(&self, path: &str) -> Option<&FolderRecord> {
         record_key(path).and_then(|k| self.folder_records.get(&k))
     }
 
-    /// The colour label of folder `path`, however it is spelled.
     pub fn folder_color_label(&self, path: &str) -> Option<ColorLabel> {
         self.folder_record(path).and_then(|r| r.label)
     }
 
-    /// The op that gives folder `path` colour label `label` (`None`: takes it off), keeping the
-    /// rest of its record. Applying it checks the path.
     pub fn folder_label_op(&self, path: &str, label: Option<ColorLabel>) -> Op {
         let mut record = self.folder_record(path).cloned().unwrap_or_default();
         record.label = label;
         Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
     }
 
-    /// The ops that carry the records of folder `from` and the folders inside it over to `to`
-    /// (the same place below it), for a folder renamed or moved on disk: commit them with the
-    /// photos' relinks so undo puts both back. Records already at or below `to` are left from a
-    /// folder that is no longer there and are dropped (undo restores them). Empty when there is
-    /// nothing to carry or drop.
+    pub fn folder_photo_order_op(&self, path: &str, order: Vec<PhotoId>) -> Op {
+        let mut record = self.folder_record(path).cloned().unwrap_or_default();
+        record.photo_order = order;
+        Op::SetFolderRecord { folder: path.to_string(), record: Some(record) }
+    }
+
+    /// The op that lists the folder at `path` in Folders even while no photo is in it (a folder made
+    /// with `folder.create`); `None` for a path that is no absolute folder.
+    pub fn folder_keep_op(&self, path: &str) -> Option<Op> {
+        record_key(path)?;
+        let mut record = self.folder_record(path).cloned().unwrap_or_default();
+        record.kept = Some(path.to_string());
+        Some(Op::SetFolderRecord { folder: path.to_string(), record: Some(record) })
+    }
+
+    /// Whether Folders lists the folder at `path`, or one inside it, without photos (see
+    /// [`Catalog::folder_keep_op`]): such a folder can be chosen and labelled like one with photos.
+    pub fn folder_kept_within(&self, path: &str) -> bool {
+        let Some(root) = record_key(path) else { return false };
+        self.folder_records.iter().any(|(k, r)| r.kept.is_some() && key_within(k, &root))
+    }
+
+    /// Ops that stop listing the folders at or inside `path` that Folders keeps without photos
+    /// (Remove from Catalog, a folder deleted on disk); what else the library knows about them stays.
+    pub fn folder_unkeep_ops(&self, path: &str) -> Vec<Op> {
+        let Some(root) = record_key(path) else { return Vec::new() };
+        self.folder_records
+            .iter()
+            .filter(|(k, r)| r.kept.is_some() && key_within(k, &root))
+            .map(|(k, r)| Op::SetFolderRecord { folder: k.clone(), record: Some(FolderRecord { kept: None, ..r.clone() }) })
+            .collect()
+    }
+
+    /// True if folder view is flat (`!subfolders`) or has no photos in subfolders.
+    pub fn folder_view_has_custom_order(&self, path: &str, subfolders: bool) -> bool {
+        record_key(path).is_some_and(|root| !subfolders || !self.holds_photos_below(&root))
+    }
+
+    /// Ops to move/rename folder records from `from` to `to`, dropping stale records at `to`.
     pub fn folder_records_follow(&self, from: &str, to: &str) -> Vec<Op> {
         self.records_follow(from, to, |_| false)
     }
 
-    /// [`Catalog::folder_records_follow`] for a folder found again somewhere else on disk
-    /// (Update Folder Location), whose new place may already be a folder of the library: a record
-    /// at or below `to` stays while its folder, or one inside it, still holds a library photo from
-    /// outside `from` (one in Recently Deleted doesn't count), unless one carried over replaces
-    /// it. The others are dropped as for a move.
+    /// `folder_records_follow` for Update Folder Location: keeps records at `to` that still hold non-deleted library photos outside `from`.
     pub fn folder_records_relocate(&self, from: &str, to: &str) -> Vec<Op> {
         let Some(root) = record_key(from) else { return Vec::new() };
-        // the folders (and those above them) that hold a library photo staying where it is: one
-        // pass over the photos, not one per record
         let mut held = std::collections::HashSet::new();
         for p in self.photos().filter(|p| !p.deleted && !p.local && !photo_in_root(p, &root)) {
             let mut dir = crate::local::folder_of(p);
@@ -230,28 +474,21 @@ impl Catalog {
                 }
             }
         }
-        // a disk's key ends in `/` (`d:/`, `//nas/share/`), the folders walked up to it don't
+        // Disk keys end in `/` (`d:/`, `//nas/share/`); walked parent dirs do not.
         self.records_follow(from, to, |key| held.contains(key) || held.contains(key.trim_end_matches('/')))
     }
 
-    /// [`Catalog::folder_records_follow`] for a folder located where it already is on disk
-    /// (`folder.updateLocation`): nothing arrived at `to`, the library only learned that the
-    /// folder is there. So what it knows about folders at or below `to` (other folders of the
-    /// library there) stays; a record carried over replaces the one at the same place.
+    /// `folder_records_follow` for `folder.updateLocation`: keeps all existing records at `to`.
     pub fn folder_records_located(&self, from: &str, to: &str) -> Vec<Op> {
         self.records_follow(from, to, |_| true)
     }
 
-    /// The ops of both: `keep(key)` says whether the record at `key`, at or below the
-    /// destination, stays.
     fn records_follow(&self, from: &str, to: &str, keep: impl Fn(&str) -> bool) -> Vec<Op> {
         let (Some(root), Some(dest)) = (record_key(from), record_key(to)) else { return Vec::new() };
         if root == dest {
             return Vec::new();
         }
-        // a folder located below itself: what is already at or below `to` and stays belongs to the
-        // folders of the library there, not to the folder located, so it is neither carried nor
-        // cleared (the record of `from` itself still lands at `to`, replacing the one there)
+        // When `dest` is nested under `root`, records kept at `dest` belong to existing folders there.
         let nested = key_within(&dest, &root);
         let carried = |k: &str| key_within(k, &root) && !(nested && key_within(k, &dest) && keep(k));
         let moved: Vec<(String, FolderRecord)> = self
@@ -262,31 +499,38 @@ impl Catalog {
                 let rest = folder_rest(k, &root)?;
                 let base = dest.trim_end_matches('/');
                 let path = if rest.is_empty() { dest.clone() } else { format!("{base}/{}", rest.join("/")) };
-                Some((folder_key(&path), r.clone()))
+                let mut r = r.clone();
+                // a kept folder keeps its spelling: its names come from its own path, not the key
+                // (lowered on Windows), and the new place from `to` as given
+                if let Some(kept) = r.kept.take() {
+                    let names = folder_rest(&kept, from).unwrap_or(rest);
+                    // (a stored path is hostile: a name that isn't plain would land it elsewhere, so it is dropped)
+                    let plain = names.iter().all(|n| !matches!(n.as_str(), "." | "..") && !n.contains(':'));
+                    let moved = names.iter().fold(std::path::PathBuf::from(to.trim_end_matches(['/', '\\'])), |d, n| d.join(n));
+                    r.kept = plain.then(|| moved.to_string_lossy().to_string());
+                }
+                Some((folder_key(&path), r))
             })
             .collect();
-        // what was known at the old place goes, and so does what is left at the new one (also
-        // when the moved folder carries nothing: the folder now there is not the one it was about)
         let stale = self.folder_records.keys().filter(|k| carried(k) || (key_within(k, &dest) && !keep(k)));
         let mut ops: Vec<Op> = stale.map(|k| Op::SetFolderRecord { folder: k.clone(), record: None }).collect();
         ops.extend(moved.into_iter().map(|(k, r)| Op::SetFolderRecord { folder: k, record: Some(r) }));
         ops
     }
 
-    /// The library's volumes with their folders and photo counts: volumes by name
-    /// (case-insensitive), each folder with its subfolders the same way.
     pub fn folder_tree(&self) -> Vec<FolderNode> {
-        // photos per containing folder, as spelled (sorted, so the spelling that names a folder
-        // never depends on hash order)
         let mut dirs: BTreeMap<&str, usize> = BTreeMap::new();
         for p in self.photos().filter(|p| p.in_library()) {
             if let Source::File { path } = &p.source
                 && let Some(i) = path.rfind(['/', '\\'])
-                // a photo straight in the root has an empty folder part: the root itself
                 && let Some(dir) = path.get(..i.max(1))
             {
                 *dirs.entry(dir).or_default() += 1;
             }
+        }
+        // folders made in the app are listed before a photo is in them (issue #2000)
+        for kept in self.folder_records.values().filter_map(|r| r.kept.as_deref()) {
+            dirs.entry(kept).or_default();
         }
         let mut levels: HashMap<String, Level> = HashMap::new();
         let mut roots: Vec<String> = Vec::new();
@@ -320,14 +564,12 @@ impl Catalog {
         }
         let mut tree: Vec<FolderNode> = roots.iter().filter_map(|k| build(k, &levels, &self.folder_records)).collect();
         sort(&mut tree);
-        // a folder that holds another disk's mount covers that disk's photos too
         let mounts: Vec<String> = tree.iter().filter(|v| v.path != "/").map(|v| v.path.clone()).collect();
         mark_selectable(&mut tree, &mounts);
         tree
     }
 }
 
-/// The node for `key` with everything below it (at most [`MAX_DEPTH`] deep).
 fn build(key: &str, levels: &HashMap<String, Level>, records: &BTreeMap<String, FolderRecord>) -> Option<FolderNode> {
     let l = levels.get(key)?;
     let mut children: Vec<FolderNode> = l.children.iter().filter_map(|k| build(k, levels, records)).collect();
@@ -353,5 +595,5 @@ fn mark_selectable(nodes: &mut [FolderNode], mounts: &[String]) {
 }
 
 fn sort(v: &mut [FolderNode]) {
-    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    v.sort_by(|a, b| crate::names::name_order(&a.name, &b.name));
 }

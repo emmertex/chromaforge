@@ -10,21 +10,26 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 ## Colour space
-- **Color space**: sRGB, P3, Adobe RGB, ProPhoto, Rec.2020. Pixels are converted and the profile embedded.
+- **Color space**: sRGB, P3, Adobe RGB, ProPhoto, Rec.2020. Pixels are converted and the profile embedded. AVIF is always sRGB, stated in the file's own colour tag rather than as an embedded profile.
 - JPEG XL lossy files in Adobe RGB / ProPhoto are written as Rec. 2020.
 
 ## HDR output
-- 🟡 **HDR output** checkbox in File Settings: gain-map JPEG, PQ or HLG AVIF, PQ PNG, PQ JPEG XL, float TIFF.
+- 🟡 **HDR output** checkbox in File Settings, for photos edited in HDR: gain-map JPEG, PQ or HLG AVIF, PQ PNG, PQ JPEG XL (lossy or lossless), float TIFF.
+- **HDR mode** (AVIF and JPEG XL): **Gain map** writes an SDR image with an HDR gain map (ISO 21496-1), like a gain-map JPEG. The file looks right everywhere and shows HDR where the viewer reads gain maps: for AVIF Chrome, Edge, Android and recent Safari; few viewers read JPEG XL gain maps yet. **HDR image** (the default) is one PQ or HLG file.
+- **HDR curve** (AVIF, HDR image): PQ or HLG.
 - No HDR export presets yet.
 
 <Shot name="export-hdr" alt="HDR output checked in File Settings" menu="☰ ▸ Shortcuts ▸ Export…" />
 
+<Shot name="export-hdr-gain-map" alt="HDR output checked for AVIF with HDR mode Gain map" menu="☰ ▸ Shortcuts ▸ Export…" />
+
 ## Image Sizing
-- **Full size**: the cropped native size; never upscaled.
+- **Full size**: the cropped native size; never upscaled. For a photo with a lens profile (an embedded one included) the size is that of the corrected picture, after the lens correction has pulled the crop inside the photo, and the file carries the pixel size the dialog states. The small shrink that an estimated Remove CA shift adds is known only once the pixels are read.
 - **Resize to**: **Dimensions**, **Width & Height**, **Long Edge**, **Short Edge**, **Megapixels**, **Percentage**.
 - **Don't enlarge** stops small photos growing.
-- **Resolution (ppi)** is written into the file.
-- Limits: 65,535 px an edge; enlargements stop at 512 megapixels and are refused if memory is short.
+- A raw exported at less than about half its sensor's size (up to about 3,500 px from a 45 MP camera, 2,600 px from 24 MP) is read at half resolution, two by two photosites averaged, and resized once to the output: as sharp as reading the whole sensor, and much faster. Larger sizes, and tight crops, read the whole sensor.
+- **Resolution (ppi)** is written into the file. The slider covers 1–1,200; type any value from 1 to 65,535 in its field (a preset or command may hold one too). The pixel fields of a resize likewise take a typed value past their slider.
+- Limits: 65,535 px an edge, except **WebP**, which takes 16,383 px an edge lossy and 16,384 lossless: a photo larger than that, at full size or resized, is refused before it renders, with a message naming the size (choose a smaller size or another format). Enlargements stop at 512 megapixels and are refused if memory is short.
 
 ## Output Sharpening
 - **Sharpen**: None, **Screen**, **Matte**, **Glossy**.

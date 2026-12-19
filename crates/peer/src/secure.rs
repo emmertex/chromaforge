@@ -1,41 +1,13 @@
-//! The encrypted, mutually authenticated channel between two devices, over TCP.
+//! Encrypted, mutually authenticated TCP channel (`lcc-peer-v2`).
+//! Design: Noise/SIGMA pattern with commit-then-reveal SAS (RFC 7748 X25519, RFC 8032 Ed25519,
+//! RFC 5869 HKDF, RFC 8439 ChaCha20-Poly1305, RFC 6189 §4 commitment).
 //!
-//! Handshake, protocol `lcc-peer-v2` (own design, after the Noise / SIGMA pattern, with the
-//! commit-then-reveal step of short-authentication-string protocols; Sources: RFC 7748 X25519,
-//! RFC 8032 Ed25519, RFC 5869 HKDF, RFC 8439 ChaCha20-Poly1305, RFC 6189 §4 for the commitment).
-//! `hello = {device, key, eph, nonce}`: a device id, its Ed25519 public key, a fresh X25519 public
-//! key and a fresh 32-byte random nonce; fields this version doesn't know are refused.
-//! 1. The initiator (the side that connected) sends `Commit {proto, commit}` with
-//!    `commit = SHA-256(label ‖ " commit" ‖ hello_initiator)`. The nonce keeps the hello secret.
-//! 2. The responder sends its hello.
-//! 3. The initiator reveals its hello; the responder checks it against the commitment and goes
-//!    no further if it doesn't match.
-//! 4. `transcript = SHA-256(label ‖ commit message ‖ hello_initiator ‖ hello_responder)` (each
-//!    part with its length). Each side signs `transcript ‖ role` with its Ed25519 key and checks
-//!    the other's signature against the key it sent. Nobody in the middle can swap the ephemeral
-//!    keys without a device's private key.
-//! 5. HKDF-SHA-256 over the X25519 shared secret (salt = transcript) gives one key per direction
-//!    and the pairing code. The code covers both devices' keys, so a device in the middle (which
-//!    must use its own key) makes the two screens show different codes.
+//! Handshake:
+//! 1. Initiator sends `Commit { proto, commit = SHA-256(label ‖ " commit" ‖ hello_i) }`.
+//! 2. Responder sends `hello_r`; initiator reveals `hello_i`; responder verifies commitment.
+//! 3. Both sign `transcript ‖ role` (Ed25519) and derive directional ChaCha20-Poly1305 keys + 6-digit SAS via HKDF-SHA-256.
 //!
-//! Why the commitment: without it a device relaying between two others could keep changing its
-//! own hello towards one of them until both codes happen to match (a million cheap tries). Now
-//! the initiator is bound to its hello before it sees the responder's, and the responder answers
-//! before it sees the initiator's: each completed handshake is one blind guess at a six-digit
-//! code. What is left is opening connection after connection as initiator and dropping each one
-//! whose code doesn't fit; the service counts those and refuses pairing requests after a few
-//! ([`crate::service`]).
-//!
-//! Version 1 sent the hellos first and had no commitment. A first message that isn't a v2
-//! commitment, or a hello without a nonce, is [`Error::Version`]: both devices need the same
-//! version of the app.
-//!
-//! Whether the other device may talk is the caller's decision: a paired device's key must match
-//! the stored one ([`crate::identity::Store`]); a pairing needs the people to compare the codes.
-//!
-//! Frames: a 4-byte big-endian length, a 1-byte kind (JSON or binary, see [`Frame`]), then
-//! ChaCha20-Poly1305 ciphertext with the kind as associated data; the nonce is a per-direction
-//! counter, so a replayed, reordered, relabelled or altered frame fails to decrypt.
+//! Frames: 4-byte BE length, 1-byte kind (AAD), ChaCha20-Poly1305 ciphertext with per-direction counter nonce.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -148,8 +120,23 @@ fn read_len(s: &mut TcpStream, max: usize, deadline: Option<Instant>) -> Result<
 
 fn read_raw(s: &mut TcpStream, max: usize, deadline: Option<Instant>) -> Result<Vec<u8>> {
     let len = read_len(s, max, deadline)?;
-    let mut buf = vec![0u8; len];
-    read_full(s, &mut buf, deadline)?;
+    read_growing(s, len, deadline)
+}
+
+/// How much more of a frame is allocated at a time: a peer that announces a large frame and then
+/// sends nothing (or closes) only ever makes this side hold what actually arrived, plus one step.
+const GROW_STEP: usize = 64 << 10;
+
+/// Reads exactly `len` bytes, growing the buffer as they arrive instead of allocating `len` up front.
+fn read_growing(s: &mut TcpStream, len: usize, deadline: Option<Instant>) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len.min(GROW_STEP));
+    while buf.len() < len {
+        let start = buf.len();
+        let step = len.saturating_sub(start).min(GROW_STEP);
+        buf.resize(start.saturating_add(step), 0);
+        let Some(tail) = buf.get_mut(start..) else { break };
+        read_full(s, tail, deadline)?;
+    }
     Ok(buf)
 }
 
@@ -372,8 +359,7 @@ impl Channel {
         if !matches!(kind, KIND_JSON | KIND_BYTES) {
             return Err(Error::Protocol("a frame of an unknown kind".into()));
         }
-        let mut ct = vec![0u8; len];
-        read_full(&mut self.stream, &mut ct, self.deadline)?;
+        let ct = read_growing(&mut self.stream, len, self.deadline)?;
         let n = nonce(self.received);
         self.received = self.received.checked_add(1).ok_or_else(|| Error::Protocol("channel exhausted".into()))?;
         let plain = self
@@ -674,6 +660,36 @@ mod tests {
     }
 
     /// Binary frames and message frames travel on one channel and arrive as what they were sent.
+    /// A paired peer that announces a near-maximum frame and then closes gets an error; the bytes
+    /// that did arrive are read in steps, not into one 64 MiB buffer made up front.
+    #[test]
+    fn a_frame_announced_large_but_cut_short_is_an_error() {
+        let (ca, cb, _, _) = pair();
+        let (ca, mut cb) = (ca.unwrap(), cb.unwrap());
+        cb.allow_large_frames();
+        let mut raw = ca.stream.try_clone().unwrap();
+        raw.write_all(&((MAX_FRAME as u32).to_be_bytes())).unwrap();
+        raw.write_all(&[KIND_BYTES]).unwrap();
+        raw.write_all(&vec![7u8; GROW_STEP * 3 + 5]).unwrap();
+        drop(raw);
+        drop(ca);
+        assert!(cb.recv_frame().is_err());
+    }
+
+    /// A frame spanning several growth steps (and not a multiple of the step) arrives whole.
+    #[test]
+    fn frames_across_growth_steps_arrive_whole() {
+        let (ca, cb, _, _) = pair();
+        let (mut ca, mut cb) = (ca.unwrap(), cb.unwrap());
+        ca.allow_large_frames();
+        cb.allow_large_frames();
+        let big: Vec<u8> = (0..GROW_STEP * 5 + 123).map(|i| (i % 251) as u8).collect();
+        let want = big.clone();
+        let t = std::thread::spawn(move || ca.send_bytes(&big).map(|_| ca));
+        assert_eq!(cb.recv_frame().unwrap(), Frame::Bytes(want));
+        t.join().unwrap().unwrap();
+    }
+
     #[test]
     fn binary_and_message_frames_are_told_apart() {
         let (ca, cb, _, _) = pair();

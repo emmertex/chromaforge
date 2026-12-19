@@ -1,13 +1,6 @@
-//! `cargo xtask ci --quick`: the checks a branch's own changes can break, for a pre-push check.
-//!
-//! The full `ci` builds the workspace four ways (clippy, heif, tests, wasm) plus the CLI for the
-//! parity check, ~23 minutes cold. `--quick` looks at what changed since the merge base with
-//! `origin/main` (or `--base REF`), committed or not, and runs:
-//!
-//! - fmt, layers, assets: always (seconds);
-//! - clippy on the whole workspace (check builds only; catches callers broken by an API change);
-//! - the tests of the changed packages only (not their dependents);
-//! - heif when `lcc-codecs` / `lcc-heif` changed;
+//! `cargo xtask ci --quick [--base REF]`: pre-push gate running fmt, layers, assets, affected clippy/tests, and conditional heif/toasts.
+//! - clippy of `sdk/stamp` when a file under it changed, or a root lint, toolchain or cargo config file
+//!   its build reads (its own workspace, so no package above covers it; its fmt check runs with every `--quick`);
 //! - parity when the tracker docs, a command/control crate, or a file's path changed (renames and
 //!   deletions: the tracker cites paths);
 //! - the wasm check of the changed packages that must build for wasm32.
@@ -15,7 +8,8 @@
 //! A file outside any package that a crate compiles in (`include_str!` of `docs/whats-new.md`,
 //! fonts and camera profiles under `assets/`, ...) counts as a change to that crate (`EMBEDDED`).
 //! A change to a workspace-wide file (root `Cargo.toml`, `Cargo.lock`, lint or toolchain config)
-//! tests everything. The full `ci` (GitHub's CI on every PR) stays the merge gate.
+//! tests everything. This is the local pre-push check; GitHub's CI on the PR (`ci --fast` plus
+//! `affected-tests`) stays the merge gate.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -29,23 +23,36 @@ const WORKSPACE_WIDE_DIRS: &[&str] = &[".cargo/"];
 const PARITY_PACKAGES: &[&str] = &["lcc-engine", "lcc-develop", "lcc-ui-egui", "lcc-cli"];
 const PARITY_DOCS: &[&str] = &["docs/parity-checklist.md", "docs/gaps.md"];
 const HEIF_PACKAGES: &[&str] = &["lcc-codecs", "lcc-heif"];
+/// The `plugin-stamp` tool: excluded from the root workspace, so no changed package names it. Its clippy
+/// runs when a file under this directory changed; `EMBEDDED` maps its files to `lcc-plugins`, which depends on it.
+const STAMP_DIR: &str = "sdk/stamp/";
+/// Root files and directories the stamp build reads (cargo and clippy search upward from `sdk/stamp`):
+/// a change to one of them lints the stamp tool too. Its own `Cargo.toml` and `Cargo.lock` are in `sdk/stamp`,
+/// so the root's do not reach it.
+const STAMP_CONFIG: &[&str] = &["clippy.toml", "rust-toolchain", "rust-toolchain.toml"];
+const STAMP_CONFIG_DIRS: &[&str] = &[".cargo/"];
 /// Files outside a package's directory that it compiles in (`include_str!` / `include_bytes!`,
 /// a build script's `rerun-if-changed`): a change to one counts as a change to those packages.
 /// An entry ending in `/` covers the directory. `embedded_files_are_mapped` keeps this complete.
 const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/app-icon/", &["lcc-app"]),
+    // `plugin-stamp` is a path dependency of lcc-plugins: a change under it changes what that crate compiles
+    ("sdk/stamp/", &["lcc-plugins"]),
     ("assets/camera-profiles/", &["lcc-engine"]),
     ("assets/camera-tone/", &["lcc-engine"]),
     ("assets/fonts/", &["lcc-engine", "lcc-ui-egui", "lcc-pdf", "lcc-text"]),
     ("assets/surface-icons/", &["lcc-surface"]),
     ("brand.toml", &["lcc-brand"]),
-    ("contributors/", &["lcc-ui-egui"]),
     ("docs/whats-new.md", &["lcc-ui-egui"]),
+    // `tests_gpu_text.rs` checks the LR-BEHAV-GPU row against the code
+    ("docs/parity-checklist.md", &["lcc-engine"]),
     ("docs/midi/smc-mixer.toml", &["lcc-engine", "lcc-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lcc-raw"]),
     ("docs/raf-corpus.sha256", &["lcc-raw"]),
     ("xtask/src/main.rs", &["lcc-raw"]),
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
+    ("crates/gpu/src/wgsl/finish.wgsl", &["lcc-pipeline"]),
+    ("crates/engine/data/base-curves/", &["lcc-gpu"]),
 ];
 
 /// The packages that compile in `path` from outside their own directory.
@@ -68,6 +75,10 @@ pub struct Plan {
     pub workspace_wide: bool,
     pub heif: bool,
     pub parity: bool,
+    /// A file under `sdk/stamp/`, or a root config file its build reads, changed: its clippy runs (`ci --quick`).
+    pub stamp: bool,
+    /// A file under `crates/` or `apps/` changed: the list of on-screen messages is checked (`cargo xtask toasts`).
+    pub toasts: bool,
     /// What the changes were measured against, for the log and the report.
     pub base: String,
     pub files: usize,
@@ -91,6 +102,12 @@ pub fn plan(changed: &[Changed], packages: &[(String, String)], base: String) ->
         if PARITY_DOCS.contains(&path) || c.gone {
             p.parity = true;
         }
+        if path.starts_with("crates/") || path.starts_with("apps/") || path.starts_with("xtask/src/toasts") {
+            p.toasts = true;
+        }
+        if path.starts_with(STAMP_DIR) || STAMP_CONFIG.contains(&path) || STAMP_CONFIG_DIRS.iter().any(|d| path.starts_with(d)) {
+            p.stamp = true;
+        }
         // the innermost package directory containing the file
         let owner = packages
             .iter()
@@ -105,6 +122,8 @@ pub fn plan(changed: &[Changed], packages: &[(String, String)], base: String) ->
             }
         }
     }
+
+    p.toasts |= p.workspace_wide;
     p.heif = p.workspace_wide || HEIF_PACKAGES.iter().any(|h| p.packages.contains(*h));
     p.parity |= p.workspace_wide || PARITY_PACKAGES.iter().any(|h| p.packages.contains(*h));
     p
@@ -181,6 +200,44 @@ pub fn packages(root: &Path, metadata: &serde_json::Value) -> Vec<(String, Strin
         .collect()
 }
 
+/// (name, names of the workspace packages it depends on, any kind) of each workspace package, from
+/// `cargo metadata --no-deps` (whose `dependencies` name the package, not a rename).
+pub fn workspace_deps(metadata: &serde_json::Value) -> Vec<(String, Vec<String>)> {
+    let pkgs: Vec<&serde_json::Value> = metadata["packages"].as_array().into_iter().flatten().collect();
+    let names: BTreeSet<&str> = pkgs.iter().filter_map(|p| p["name"].as_str()).collect();
+    pkgs.iter()
+        .filter_map(|p| {
+            let deps = p["dependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d["name"].as_str())
+                .filter(|n| names.contains(n))
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            Some((p["name"].as_str()?.to_owned(), deps.into_iter().collect()))
+        })
+        .collect()
+}
+
+/// `changed` plus every workspace package that depends on one of them, directly or not (the PR
+/// gate's changed-crate tests: a dependent's tests exercise the changed code too).
+pub fn with_dependents(changed: &BTreeSet<String>, deps: &[(String, Vec<String>)]) -> BTreeSet<String> {
+    let mut out = changed.clone();
+    // a fixed point over a finite set: each pass adds at least one package or stops
+    loop {
+        let before = out.len();
+        for (name, d) in deps {
+            if !out.contains(name) && d.iter().any(|x| out.contains(x)) {
+                out.insert(name.clone());
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,10 +254,37 @@ mod tests {
             ("lcc-cli", "apps/lcc-cli"),
             ("xtask", "xtask"),
             ("lcc-raw-nested", "crates/raw/nested"),
+            ("lcc-plugins", "crates/plugins"),
         ]
         .into_iter()
         .map(|(a, b)| (a.to_owned(), b.to_owned()))
         .collect()
+    }
+
+    #[test]
+    fn dependents_are_added_transitively() {
+        let meta = serde_json::json!({"packages": [
+            {"name": "a", "dependencies": []},
+            {"name": "b", "dependencies": [{"name": "a"}, {"name": "serde"}]},
+            {"name": "c", "dependencies": [{"name": "b"}]},
+            {"name": "d", "dependencies": [{"name": "serde"}]},
+            {"name": "e", "dependencies": [{"name": "c"}, {"name": "e"}]}
+        ]});
+        let deps = workspace_deps(&meta);
+        let set = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(with_dependents(&set(&["a"]), &deps), set(&["a", "b", "c", "e"]));
+        assert_eq!(with_dependents(&set(&["d"]), &deps), set(&["d"]));
+        assert!(with_dependents(&set(&[]), &deps).is_empty());
+        // hostile metadata: no packages array
+        assert!(workspace_deps(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn the_toast_list_is_checked_when_the_source_it_reads_changes() {
+        assert!(plan(&[ch("crates/ui-egui/src/menus.rs")], &pkgs(), "b".into()).toasts);
+        assert!(plan(&[ch("apps/web/src/web.rs")], &pkgs(), "b".into()).toasts);
+        assert!(plan(&[ch("Cargo.lock")], &pkgs(), "b".into()).toasts, "a workspace-wide change checks everything");
+        assert!(!plan(&[ch("docs/gaps.md")], &pkgs(), "b".into()).toasts);
     }
 
     #[test]
@@ -217,6 +301,25 @@ mod tests {
             assert!(!p.rust() && !p.parity);
             let p = plan(&[ch("docs/gaps.md")], &pkgs(), "b".into());
             assert!(!p.rust() && p.parity);
+        }
+        // sdk/stamp is outside the workspace: its files set `stamp`, and lcc-plugins (its path dependent) tests
+        {
+            let p = plan(&[ch("sdk/stamp/src/lib.rs")], &pkgs(), "b".into());
+            assert!(p.stamp && p.rust() && !p.heif && !p.parity);
+            assert_eq!(p.packages.iter().map(String::as_str).collect::<Vec<_>>(), ["lcc-plugins"]);
+            let p = plan(&[ch("sdk/stamp-notes.md")], &pkgs(), "b".into());
+            assert!(!p.stamp, "a sibling path that only shares the name is not the tool");
+            let p = plan(&[ch("crates/raw/src/lib.rs")], &pkgs(), "b".into());
+            assert!(!p.stamp);
+            // the root's lint, toolchain and cargo config reach sdk/stamp's build; its root manifests do not
+            for path in ["clippy.toml", "rust-toolchain.toml", ".cargo/config.toml"] {
+                let p = plan(&[ch(path)], &pkgs(), "b".into());
+                assert!(p.stamp, "{path} is read by the stamp build");
+            }
+            for path in ["Cargo.toml", "Cargo.lock"] {
+                let p = plan(&[ch(path)], &pkgs(), "b".into());
+                assert!(!p.stamp && p.workspace_wide, "{path} is not read by the stamp build");
+            }
         }
         // workspace files heif and parity triggers
         {
@@ -345,7 +448,7 @@ mod tests {
                     continue;
                 }
                 checked += 1;
-                // a directory (`rerun-if-changed=../../contributors`) needs a `dir/` entry
+                // a directory (`rerun-if-changed=../../assets/fonts`) needs a `dir/` entry
                 let rel = if root.join(&rel).is_dir() { format!("{rel}/") } else { rel };
                 if !embedders(&rel).any(|p| p == name) {
                     missing.push(format!("{rel} (compiled into {name} by {})", file.display()));

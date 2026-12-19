@@ -1,0 +1,3 @@
+### Remove Dust and the dust map no longer depend on how the photo is edited
+- Remove Dust and the camera's dust map now look at the photo as shot (its orientation, flips, lens and perspective corrections, white balance, sensor repairs and your own spots) without its tone curve, contrast, exposure, black and white, noise reduction, grain, local adjustments or creative profile. Before, the darkness of a dust shadow, and the strength and size the shared dust map remembered, changed with the edits on each photo, so the map confirmed and missed spots at random.
+- An edited photo can therefore get slightly different dust spots than before. A body's map learned from edited photos by an earlier version keeps what it measured until you run **Rebuild Sensor Dust Map**.

@@ -1,5 +1,4 @@
-//! Our pipeline as a black box: scene-linear Rec.2020 (what decoding hands the pipeline) → display XYZ D50, with the
-//! sliders at zero and a candidate camera tone curve, rendered by [`lcc_pipeline::render`] and tabulated as a 3-D LUT.
+//! Black-box pipeline model: scene-linear Rec.2020 -> display XYZ D50 (zero sliders, candidate camera tone curve) tabulated as a 3-D LUT.
 use crate::{Error, Result};
 use lcc_color::PROPHOTO;
 use lcc_pipeline::tone::CameraTone;
@@ -13,8 +12,7 @@ const N: usize = 33;
 const EPS: f64 = 0.004;
 const VMAX: f64 = 16.0;
 
-/// A DNG `ProfileToneCurve` as the pipeline's camera tone: what the decode does with a profile's tone curve
-/// (32 knots log-spaced over 12 stops, as `files::dng_tone_curve`).
+/// DNG `ProfileToneCurve` -> pipeline camera tone (32 log-spaced knots over 12 stops, matching `files::dng_tone_curve`).
 pub fn camera_tone(curve: &ToneCurve) -> Option<CameraTone> {
     if curve.points.len() < 2 {
         return None;
@@ -135,13 +133,12 @@ impl Lut {
         out
     }
 
-    /// Display XYZ D50 of a scene-linear Rec.2020 colour (negative channels clamp to zero).
+    /// Display XYZ D50 of scene-linear Rec.2020 (negative channels clamped to 0).
     pub fn eval(&self, scene: [f64; 3]) -> [f64; 3] {
         self.eval_u(scene.map(enc))
     }
 
-    /// The scene-linear Rec.2020 colour the pipeline shows as `target` (display XYZ D50), searched from `start`
-    /// (Newton steps on the LUT, clamped to its range). `None` when the search doesn't get close.
+    /// Invert LUT for `target` (display XYZ D50) via Newton steps from `start`; `None` if not converged.
     pub fn invert(&self, target: [f64; 3], start: [f64; 3]) -> Option<[f64; 3]> {
         let mut u = start.map(enc);
         let err = |u: [f64; 3]| {

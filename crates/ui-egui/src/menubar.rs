@@ -1,12 +1,8 @@
-//! The menu bar model: File, Edit, View, Photo, Window, Help, generated from the command registry
-//! (engine commands with menu paths + [`crate::menus::ui_commands`]) with live labels, shortcuts,
-//! enabled and checked state.
-//!
-//! One model drives every menu surface: the native macOS menu bar (built by the desktop host), the
-//! in-window menu bar (web, Windows, Linux — [`show_in_window`]) and the control channel
-//! (`ui.menu.tree`). Items are a command id plus parameters, run through [`run_item`] so they
-//! behave exactly like their keyboard shortcuts.
+//! Menu bar model (File, Edit, View, Photo, Window, Help) from the command registry +
+//! [`crate::menus::ui_commands`]. Drives native macOS menu bar, in-window menu bar
+//! ([`show_in_window`]), and control channel (`ui.menu.tree`); items dispatch via [`run_item`].
 
+use crate::json_ext::JsonExt as _;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -56,6 +52,7 @@ pub fn display_item_label<'a>(id: &str, params: &Value, label: &'a str) -> &'a s
             | "keyword.toggleFromSet"
             | "keyword.useSet"
             | "map.style"
+            | "photo.editInPreset"
     ) || (id == "map.filter" && params.get("filter").and_then(Value::as_str).is_some_and(|f| f.starts_with("location:")))
         || (id == "app.export" && params.get("preset").is_some())
         || (id == "app.openLibrary" && params.get("path").is_some())
@@ -128,6 +125,9 @@ pub fn native_menu_structure(bar: &[(String, Vec<MenuNode>)], keymap: &crate::sh
     s
 }
 
+/// Hover text of Help ▸ Check for Updates… when `<PREFIX>_DISABLE_UPDATES` turned it off.
+const UPDATES_DISABLED_HINT: &str = "Updates are turned off ({env}_DISABLE_UPDATES is set); your package manager handles updates.";
+
 /// The Library module's menus in order (the macOS app menu is added by the host); [`menus`] gives
 /// the module on screen's.
 pub const MENUS: &[&str] = &["File", "Edit", "Library", "Photo", "Metadata", "View", "Window", "Help"];
@@ -135,6 +135,7 @@ pub const MENUS: &[&str] = &["File", "Edit", "Library", "Photo", "Metadata", "Vi
 /// Order inside submenus whose items come from the registry: (menu, submenu, ids and `---`).
 /// Items not listed follow in registry order, dialogs (labels ending in `…`) last.
 const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
+    ("Library", "Faces", &["faces.detect=Find Faces Again…", "faces.clearAndRescan", "people.buildThumbnails", "---", "dialog.faceMaintenance"]),
     (
         "Photo",
         "Develop Settings",
@@ -149,6 +150,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "---",
             "develop.treatment",
             "develop.matchExposure",
+            "develop.matchLook",
             "develop.updateProcess",
             "masks.updateAi",
             "---",
@@ -172,21 +174,27 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "photo.deleteFromDisk",
         ],
     ),
-    ("Photo", "Rotate & Flip", &["photo.rotateLeft", "photo.rotateRight", "---", "photo.flipHorizontal", "photo.flipVertical"]),
+    (
+        "Photo",
+        "Rotate & Flip",
+        &["photo.rotateLeft", "photo.rotateRight", "---", "photo.flipHorizontal", "photo.flipVertical", "---", "photo.autoOrient"],
+    ),
     (
         "File",
-        "Libraries",
+        "Catalog",
         &[
-            "app.newLibrary",
-            "app.openLibrary",
-            "---",
             "dialog.exportCatalog",
             "---",
             "catalog.backup",
             "file.backupLibrary",
             "file.restoreLibrary",
+            "---",
             "catalog.checkIntegrity",
             "library.compact",
+            "---",
+            "app.renameLibrary",
+            "---",
+            "app.revealCatalog",
         ],
     ),
     (
@@ -244,6 +252,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "view.maskOverlayMode",
             "view.maskOverlayColor",
             "view.maskPins",
+            "view.spotPins",
             "view.maskUnselectedPins",
             "view.maskOverlayAuto",
             "---",
@@ -276,13 +285,13 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
         &[
             "view.leftPanel",
             "view.photoCounts",
-            "view.filmstrip",
+            "panel.bottom",
             "panel.toolbar",
             "view.navigator",
             "view.histogram",
             "view.histogram.mode",
             "view.histogram.scale",
-            "view.histogram.second",
+            "view.histogram.float",
             "---",
         ],
     ),
@@ -325,6 +334,10 @@ pub(crate) fn selection_deleted(app: &LccApp) -> bool {
 /// Items only some hosts have are left out of the others' menus (the web build's library backup);
 /// Restore and Delete Permanently replace Delete for photos in Recently Deleted.
 fn host_supports(app: &LccApp, id: &str) -> bool {
+    // a single-language build (`CRAFT_FONTS_LANGUAGE`) has no menu item for the languages it left out
+    if crate::menus::language_left_out(id) {
+        return false;
+    }
     match id {
         "file.backupLibrary" => app.services.backup_library.is_some(),
         // the desktop's backup into the library's backup folder; a host with a backup of its own
@@ -335,6 +348,8 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         "photo.delete" => !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
+        // only in a published collection, as in Lightroom
+        "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
         "library.emptyRecentlyDeleted" => app.session.source == lcc_engine::LibrarySource::RecentlyDeleted,
         // what only one view or kind of photo can use shows only there, so the menus stay short
@@ -348,6 +363,16 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
 pub(crate) fn in_normal_album(app: &LccApp) -> bool {
     match app.session.source {
         lcc_engine::LibrarySource::Album(a) => app.session.catalog.album(a).is_some_and(|a| !a.folder && !a.is_smart()),
+        _ => false,
+    }
+}
+
+/// The source is a published collection (asked every frame: a lookup, no count; publishing is native-only).
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub(crate) fn in_published_collection(app: &LccApp) -> bool {
+    match app.session.source {
+        #[cfg(not(target_arch = "wasm32"))]
+        lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::is_published_collection(&app.session, a),
         _ => false,
     }
 }
@@ -385,13 +410,14 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.focusPoint" => Some(u.settings.focus_point),
         "metadata.targetOnly" => Some(u.settings.metadata_target_only),
         "view.zoomToFocus" => Some(u.settings.zoom_to_focus),
-        "view.filmstrip" => Some(u.filmstrip),
+        "view.filmstrip" | "panel.bottom" => Some(u.filmstrip),
         "view.shotInfo" => Some(u.shot_info),
         "view.lockZoomPosition" => Some(u.settings.lock_zoom),
         "view.scrollByRow" => Some(u.settings.scroll_by_row),
         "view.mirrorImage" => Some(u.settings.mirror_image),
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(if crate::modern::on(app) { crate::modern::histogram_shown(app) } else { u.histogram }),
+        "view.histogram.float" => Some(u.histogram_floating),
         "view.clipping" => Some(u.show_clipping),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.colorReadoutRgb" => Some(u.settings.color_readout == crate::color_readout::ColorReadout::Rgb),
@@ -403,15 +429,17 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.maskOverlay" => Some(u.mask_overlay),
         "view.maskOverlayAll" => Some(u.mask_overlay_all),
         "view.maskPins" => Some(u.mask_pins),
+        "view.spotPins" => Some(u.spot_pins),
         "view.maskUnselectedPins" => Some(u.mask_unselected_pins),
         "view.maskOverlayAuto" => Some(u.mask_overlay_auto),
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
         "view.beforeAfter" => Some(u.before_after == crate::state::BeforeAfter::SideBySide),
         "view.beforeAfterSplit" => Some(u.before_after == crate::state::BeforeAfter::Split),
         "view.autoAdvance" => Some(u.auto_advance),
-        "view.filterBar" => Some(u.filter_bar),
+        "view.filterBar" => Some(u.filter_bar_shown()),
         "library.toggleFilters" => Some(!app.session.filters_off()),
         "view.soloSections" => Some(u.single_panel),
+        "mask.solo" => Some(u.mask_solo),
         "view.navigator" => Some(u.navigator),
         "view.layoutImage" => Some(u.layout_image.show && !u.layout_image.path.trim().is_empty()),
         "library.holdView" => Some(app.session.hold_view),
@@ -465,6 +493,7 @@ fn live_label(app: &LccApp, id: &str, label: &str) -> String {
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "dialog.rename" => crate::i18n::tr("Rename Photo…").to_string(),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
+        "app.revealCatalog" => crate::i18n::tr(crate::menus::catalog_reveal_label()).to_string(),
         // Classic names the module: "Develop Shortcuts"
         "module.help" => crate::i18n::tr_format!("{module} Shortcuts", module = crate::i18n::tr(app.ui.module.label())),
         _ => label.to_string(),
@@ -476,6 +505,10 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
     // the state-driven choice submenus (`menu_choices`)
     if let Some(v) = crate::menu_choices::expanded(app, name) {
         return Some(v);
+    }
+    // the saved external editors, each with its own items
+    if name == "Edit In" {
+        return Some(crate::edit_in::menu_items(app));
     }
     let active = app.session.active().and_then(|id| app.session.catalog.photo(id).cloned());
     let has = active.is_some();
@@ -570,8 +603,8 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         "Set Rating" => (0..=5u8)
             .map(|r| {
                 let label = if r == 0 { "None".to_string() } else { "★".repeat(r as usize) };
-                let sc = ["0", "1", "2", "3", "4", "5"][r as usize];
-                item("photo.rate", json!({"rating": r}), label, Some(sc), has, Some(active.as_ref().is_some_and(|p| p.rating == r)))
+                let sc = ["0", "1", "2", "3", "4", "5"].get(usize::from(r)).copied();
+                item("photo.rate", json!({"rating": r}), label, sc, has, Some(active.as_ref().is_some_and(|p| p.rating == r)))
             })
             .collect(),
         "Set Flag" => [
@@ -610,8 +643,8 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
             v.push(MenuNode::Separator);
             // label sets: each a checkable item; Edit… names them
             let sets = lcc_engine::cmd::manage::label_sets_json(&app.session);
-            let current = sets["current"].as_str().map(str::to_string);
-            for set in sets["sets"].as_array().into_iter().flatten() {
+            let current = sets.field("current").as_str().map(str::to_string);
+            for set in sets.field("sets").as_array().into_iter().flatten() {
                 let name = set["name"].as_str().unwrap_or_default();
                 v.push(item(
                     "label.applySet",
@@ -658,6 +691,20 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                     let on = if k.is_dark() { s.dark_theme.kind() == k } else { s.light_theme.kind() == k };
                     v.push(item("view.theme", json!({"theme": k.id()}), k.label(), None, true, Some(on)));
                 }
+            }
+            // each background as a titled group of shades, not a submenu: Appearance is already
+            // a submenu of Window, and menus stay two levels deep
+            for (label, command, current) in [
+                ("Loupe Background", "view.loupeBackground", s.loupe_background),
+                ("Filmstrip Background", "view.filmstripBackground", s.filmstrip_background),
+            ] {
+                v.push(MenuNode::Separator);
+                v.push(item(command, Value::Null, label, None, false, None));
+                v.extend(
+                    crate::theme::CanvasShade::ALL
+                        .into_iter()
+                        .map(|shade| item(command, json!({"shade": shade.id()}), shade.label(), None, true, Some(current == shade))),
+                );
             }
             v
         }
@@ -719,12 +766,14 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 ("Rating", Rating, "rating"),
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
+                ("Quality", Quality, "quality"),
+                ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
             ]
             .into_iter()
             .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
             .collect();
-            let in_album = crate::panels::grid::custom_order_album(app).is_some();
-            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(in_album && cur.key == Custom)));
+            let can_custom = crate::panels::grid::custom_order_source(app).is_some();
+            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, can_custom, Some(can_custom && cur.key == Custom)));
             v.push(item("library.shuffle", json!({}), "Reshuffle", None, cur.key == Random, None));
             v.push(MenuNode::Separator);
             // a shuffle has no direction worth choosing
@@ -758,7 +807,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         "Plug-ins" => crate::panels::plugins::menu_items(app).into_iter().map(|(id, p, label)| item(&id, p, label, None, true, None)).collect(),
-        "Libraries" => {
+        "Open Recent" => {
             let can = crate::panels::settings::can_switch_library(app).is_ok();
             let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
             let mut recent: Vec<String> = Vec::new();
@@ -842,10 +891,10 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         // Classic's Metadata ▸ Color Label Set: the sets, then Edit
         "Color Label Set" => {
             let sets = lcc_engine::cmd::manage::label_sets_json(&app.session);
-            let current = sets["current"].as_str().map(str::to_string);
+            let current = sets.field("current").as_str().map(str::to_string);
             let mut v = crate::menu_choices::choices(
                 "label.applySet",
-                sets["sets"].as_array().into_iter().flatten().map(|set| {
+                sets.field("sets").as_array().into_iter().flatten().map(|set| {
                     let name = set["name"].as_str().unwrap_or_default();
                     crate::menu_choices::Choice::new(name, json!({"name": name}), current.as_deref() == Some(name))
                 }),
@@ -934,7 +983,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 v.push(MenuNode::Separator);
             }
             let mut albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.name.clone(), a.id.0)).collect();
-            albums.sort_by_key(|(n, _)| n.to_lowercase());
+            albums.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
             let any = !albums.is_empty();
             v.extend(albums.into_iter().map(|(name, id)| item("album.addPhotos", json!({"id": id}), name, None, sel && !local_only, None)));
             if any {
@@ -1076,11 +1125,11 @@ impl Build<'_> {
             return None;
         }
         let i = self.all.iter().position(|e| e.id == id)?;
-        if let Some(u) = self.listed.iter().position(|l| *l == i) {
-            self.used[u] = true;
+        if let Some(used) = self.listed.iter().position(|l| *l == i).and_then(|u| self.used.get_mut(u)) {
+            *used = true;
         }
         let app = self.app;
-        let e = &self.all[i];
+        let e = self.all.get(i)?;
         let mut n = node(app, e);
         if let MenuNode::Item { label: l, params: p, shortcut, checked, .. } = &mut n {
             // Classic's name, unless the label follows the state ("Undo Exposure") or macOS names it
@@ -1105,18 +1154,19 @@ impl Build<'_> {
 
     /// The items of a submenu shown as `label` in menu `title`, gathering path `menu>path`.
     fn submenu(&mut self, title: &str, label: &str, menu: &str, path: &str) -> Vec<MenuNode> {
-        // Zoom's generated choices (Space Zooms To) follow its commands
-        let after = path == "Zoom";
+        // Zoom's generated choices (Space Zooms To) and the saved Edit In presets follow their
+        // submenu's commands
+        let after = matches!(path, "Zoom" | "Edit In");
         let generated = expanded(self.app, path).unwrap_or_default();
         let mut children = if after { Vec::new() } else { generated.clone() };
         children.push(MenuNode::Separator);
-        let here = |e: &MenuEntry| e.menu.len() == 2 && e.menu[0] == menu && e.menu[1] == path;
+        let here = |e: &MenuEntry| matches!(e.menu.as_slice(), [m, p] if m.as_str() == menu && p.as_str() == path);
         // a generated row stands for its registry entry (Previews listed Discard Preview Cache twice)
         for n in &generated {
             if let MenuNode::Item { id, .. } = n {
-                for u in 0..self.listed.len() {
-                    if self.all[self.listed[u]].id == *id && here(&self.all[self.listed[u]]) {
-                        self.used[u] = true;
+                for (l, used) in self.listed.iter().zip(self.used.iter_mut()) {
+                    if self.all.get(*l).is_some_and(|e| e.id == *id && here(e)) {
+                        *used = true;
                     }
                 }
             }
@@ -1129,7 +1179,9 @@ impl Build<'_> {
                 crate::lrc_menus::Slot::Submenu(..) => {}
                 crate::lrc_menus::Slot::Item(id, params, l) => {
                     // the registry's own order (no Classic layout) takes only this path's unplaced entries
-                    if classic.is_none() && !self.listed.iter().zip(&self.used).any(|(i, u)| !u && self.all[*i].id == id && here(&self.all[*i])) {
+                    if classic.is_none()
+                        && !self.listed.iter().zip(&self.used).any(|(i, u)| !u && self.all.get(*i).is_some_and(|e| e.id == id && here(e)))
+                    {
                         continue;
                     }
                     children.extend(self.command(id, params, l));
@@ -1137,10 +1189,10 @@ impl Build<'_> {
             }
         }
         let mut dialogs = Vec::new();
-        for u in 0..self.listed.len() {
-            let e = &self.all[self.listed[u]];
-            if !self.used[u] && here(e) {
-                self.used[u] = true;
+        for (l, used) in self.listed.iter().zip(self.used.iter_mut()) {
+            let Some(e) = self.all.get(*l) else { continue };
+            if !*used && here(e) {
+                *used = true;
                 // commands that open a dialog go last, after a separator
                 if e.label.ends_with('…') { dialogs.push(node(self.app, e)) } else { children.push(node(self.app, e)) }
             }
@@ -1174,11 +1226,11 @@ pub fn menus(app: &LccApp) -> &'static [&'static str] {
 /// commands whose menu path names it.
 pub fn menu_bar(app: &LccApp) -> Vec<(String, Vec<MenuNode>)> {
     let all = all_commands(app);
-    let listed: Vec<usize> = (0..all.len())
-        .filter(|i| {
-            let e = &all[*i];
-            !e.menu.is_empty() && !HIDDEN.contains(&e.id.as_str()) && host_supports(app, &e.id)
-        })
+    let listed: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.menu.is_empty() && !HIDDEN.contains(&e.id.as_str()) && host_supports(app, &e.id))
+        .map(|(i, _)| i)
         .collect();
     let used = vec![false; listed.len()];
     let mut b = Build { app, all, listed, used, taken: None };
@@ -1205,16 +1257,18 @@ pub fn menu_bar(app: &LccApp) -> Vec<(String, Vec<MenuNode>)> {
             // everything else that names this menu
             items.push(MenuNode::Separator);
             let mut extra_subs: Vec<String> = Vec::new();
-            for u in 0..b.listed.len() {
-                let e = &b.all[b.listed[u]];
-                if b.used[u] || e.menu.first().map(String::as_str) != Some(title) {
+            for (l, used) in b.listed.iter().zip(b.used.iter_mut()) {
+                let Some(e) = b.all.get(*l) else { continue };
+                if *used || e.menu.first().map(String::as_str) != Some(title) {
                     continue;
                 }
                 if e.menu.len() == 1 {
-                    b.used[u] = true;
+                    *used = true;
                     items.push(node(app, e));
-                } else if !extra_subs.contains(&e.menu[1]) {
-                    extra_subs.push(e.menu[1].clone());
+                } else if let Some(sub) = e.menu.get(1)
+                    && !extra_subs.contains(sub)
+                {
+                    extra_subs.push(sub.clone());
                 }
             }
             for name in extra_subs {
@@ -1412,6 +1466,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
                 (r, g)
             })
             .unzip();
+        crate::popup_typeahead::bar_titles(ui.ctx(), &titles.iter().map(|r| r.id).collect::<Vec<_>>());
         let confirmed = switch_open_title(ui.ctx(), &titles);
         for (r, g) in titles.iter().zip(galleys) {
             paint_title(ui, r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(r)));
@@ -1450,7 +1505,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         if let Err(e) = r
             && matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary")
         {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
     }
     ui.cursor().left() - start
@@ -1465,9 +1520,13 @@ fn switch_open_title(ctx: &egui::Context, titles: &[egui::Response]) -> Option<e
     let popup = egui::Popup::default_response_id;
     let key = egui::Id::new("lc-menubar-hover-opened");
     let open = titles.iter().position(|r| egui::Popup::is_id_open(ctx, popup(r)));
+    // (a pointer resting on a title doesn't undo ← and → moving to another menu: hovering
+    // another title switches menus only once the mouse moves)
+    let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     // the menu a hover opened, until it closes or is clicked
     let mut confirmed = None;
-    let mut hover_opened: Option<egui::Id> = ctx.data(|d| d.get_temp(key)).filter(|id| open.is_some_and(|o| popup(&titles[o]) == *id));
+    let mut hover_opened: Option<egui::Id> =
+        ctx.data(|d| d.get_temp(key)).filter(|id| open.and_then(|o| titles.get(o)).is_some_and(|t| popup(t) == *id));
     for (i, r) in titles.iter().enumerate() {
         if r.clicked() {
             // the click that follows a hover switch confirms the menu the hover opened
@@ -1477,7 +1536,7 @@ fn switch_open_title(ctx: &egui::Context, titles: &[egui::Response]) -> Option<e
                 egui::Popup::toggle_id(ctx, popup(r));
             }
             hover_opened = None;
-        } else if r.hovered() && open.is_some_and(|o| o != i) {
+        } else if r.hovered() && pointer_moved && open.is_some_and(|o| o != i) {
             egui::Popup::open_id(ctx, popup(r));
             hover_opened = Some(popup(r));
             // a pointer move alone doesn't schedule the frame that draws the new menu
@@ -1525,6 +1584,9 @@ fn menu_text_style(ui: &mut egui::Ui) {
     ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
 }
 
+/// Screens narrower than this (an upright phone) keep wrapping long menu rows.
+const MENU_EXTEND_MIN_SCREEN: f32 = 600.0;
+
 /// `depth` is 1 for a top-level menu's rows; `bar_bottom` is where the menu bar ends.
 pub(crate) fn nodes_ui(
     ui: &mut egui::Ui,
@@ -1535,6 +1597,12 @@ pub(crate) fn nodes_ui(
     bar_bottom: Option<f32>,
 ) {
     ui.set_min_width(220.0);
+    // a menu is as wide as its widest row, as a native one: a row's name never wraps onto a second line, which a
+    // menu whose rows are all short (Develop) otherwise did at its first frame's width (#1316)
+    // (on a phone-narrow screen rows still wrap, so a long row never pushes the menu off the screen)
+    if ui.ctx().content_rect().width() >= MENU_EXTEND_MIN_SCREEN {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    }
     menu_text_style(ui);
     for n in nodes {
         match n {
@@ -1557,6 +1625,10 @@ pub(crate) fn nodes_ui(
                 // a Classic item still to build: greyed, and says so on hover
                 if crate::lrc_menus::is_coming_soon(id) {
                     r = r.on_disabled_hover_text(crate::i18n::tr(crate::lrc_menus::COMING_SOON_HINT));
+                }
+                // Check for Updates turned off by the environment says why (upstream #4663)
+                if id == "app.checkForUpdates" && crate::menus::updates_disabled_by_env() {
+                    r = r.on_disabled_hover_text(crate::i18n::tr(UPDATES_DISABLED_HINT));
                 }
                 crate::widgets::register(ui.ctx(), format!("menuitem:{id}"), r.rect);
                 if *checked == Some(true) {
@@ -1586,8 +1658,8 @@ mod tests {
     /// third level.
     #[test]
     fn menus_stay_short_and_two_levels_deep() {
-        // (Library ▸ View in Compare: Classic's rows, Compare's two, the app's six)
-        const MAX_ROWS: usize = 38;
+        // (Library ▸ View in Compare: Classic's rows, Compare's two, the app's eight with the Image Quality Scanner and Clear Analysis Results)
+        const MAX_ROWS: usize = 40;
         let mut a = app();
         let check = |a: &LccApp| {
             for (title, items) in menu_bar(a) {
@@ -1617,12 +1689,51 @@ mod tests {
         check(&a);
     }
 
+    #[test]
+    fn face_actions_are_grouped_in_the_library_faces_submenu() {
+        let app = app();
+        let bar = menu_bar(&app);
+        let Some((_, library)) = bar.iter().find(|(title, _)| title == "Library") else { panic!("Library menu") };
+        let Some(MenuNode::Submenu { children, .. }) =
+            library.iter().find(|node| matches!(node, MenuNode::Submenu { label, .. } if label == "Faces"))
+        else {
+            panic!("Library ▸ Faces submenu")
+        };
+        let actions = ["faces.detect", "faces.clearAndRescan", "people.buildThumbnails", "dialog.faceMaintenance"];
+        for id in actions {
+            assert!(find(children, id).is_some(), "{id} is in Library ▸ Faces");
+        }
+        assert!(
+            !library.iter().any(|node| matches!(node, MenuNode::Item { id, .. } if actions.contains(&id.as_str()))),
+            "face actions do not add separate top-level Library rows"
+        );
+    }
+
     fn find<'a>(nodes: &'a [MenuNode], id: &str) -> Option<&'a MenuNode> {
         nodes.iter().find_map(|n| match n {
             MenuNode::Item { id: i, .. } if i == id => Some(n),
             MenuNode::Submenu { children, .. } => find(children, id),
             _ => None,
         })
+    }
+
+    /// Window ▸ Panels has one filmstrip item, `panel.bottom` (with its key); the older id `view.filmstrip` is a command only.
+    #[test]
+    fn the_panels_menu_lists_the_filmstrip_once() {
+        fn count(nodes: &[MenuNode], id: &str) -> usize {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    MenuNode::Item { id: i, .. } => usize::from(i == id),
+                    MenuNode::Submenu { children, .. } => count(children, id),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let app = app();
+        let all: Vec<MenuNode> = menu_bar(&app).iter().flat_map(|(_, v)| v.clone()).collect();
+        assert_eq!(count(&all, "panel.bottom"), 1);
+        assert_eq!(count(&all, "view.filmstrip"), 0);
     }
 
     /// View ▸ Zoom holds Space Zooms To: picking a choice checks it (and Zoom to Focus Point).
@@ -1915,7 +2026,7 @@ mod tests {
             .filter(|n| matches!(n, MenuNode::Item { checked: Some(true), .. }))
             .collect();
         assert!(matches!(&rated[..], [MenuNode::Item { params, .. }] if params["rating"] == 3));
-        let Some(MenuNode::Item { checked, .. }) = find(&all, "view.filmstrip") else { panic!() };
+        let Some(MenuNode::Item { checked, .. }) = find(&all, "panel.bottom") else { panic!() };
         assert_eq!(*checked, Some(app.ui.filmstrip));
     }
 
@@ -2105,6 +2216,24 @@ mod tests {
         assert!(run_item(&mut app, "merge.hdrLast", Value::Null).is_err());
     }
 
+    /// Help ▸ Send Feedback… opens the repository's issues page: the link the command and the menu
+    /// item both read (`links::FEEDBACK`), and the item keeps that label in every build.
+    #[test]
+    fn send_feedback_opens_the_issues_page() {
+        let mut app = app();
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let o = opened.clone();
+        app.services.open_url = Some(Box::new(move |u: &str| {
+            o.lock().unwrap().push(u.to_string());
+            Ok(())
+        }));
+        let help = menu_bar(&app).into_iter().find(|(t, _)| t == "Help").map(|(_, items)| items).unwrap_or_default();
+        assert!(matches!(find(&help, "app.feedback"), Some(MenuNode::Item { label, .. }) if label == "Send Feedback…"), "Help lists Send Feedback…");
+        run_item(&mut app, "app.feedback", Value::Null).unwrap();
+        assert_eq!(opened.lock().unwrap().as_slice(), [crate::links::FEEDBACK]);
+        assert_eq!(crate::links::FEEDBACK, format!("{}/issues", lcc_brand::REPOSITORY.trim_end_matches('/')));
+    }
+
     /// #260: Help ▸ Open Log Folder reveals the log file the host names. Without one (the web,
     /// `--memory`) or without a file manager to show it, the item is off and the command says why.
     #[test]
@@ -2135,6 +2264,50 @@ mod tests {
         // the file manager's failure is the command's
         app.services.reveal = Some(Box::new(|_: &str| Err("no file manager".into())));
         assert_eq!(run_item(&mut app, "app.openLogFolder", Value::Null).unwrap_err(), "no file manager");
+    }
+
+    /// Upstream #4653: Show in Finder reveals the whole selection where the host selects several
+    /// files at once (`reveal_many`), and the active photo where it reveals one.
+    #[test]
+    fn show_in_finder_reveals_the_selection() {
+        let dir = lcc_testkit::TempDir::new("lc-ui-reveal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+        for (name, base) in [("one.png", 0usize), ("two.png", 40)] {
+            let img = lcc_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 7 + base) as u8, (y * 11) as u8, 50, 255]);
+            std::fs::write(dir.join(name), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+        }
+        let mut photos = LccApp::new(lcc_engine::Session::new().with_fs(), Default::default());
+        photos.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+        let ids: Vec<u64> = photos.session.catalog.photos().map(|p| p.id.0).collect();
+        assert_eq!(ids.len(), 2);
+        photos.session.execute("library.select", &json!({"ids": ids})).unwrap();
+        // a demo scene has no file to reveal
+        let mut demo = app();
+        assert!(run_item(&mut demo, "app.showInFinder", Value::Null).is_err());
+        assert!(!crate::menus::ui_enabled(&demo, "app.showInFinder"));
+        // several files at once where the host supports it
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = shown.clone();
+        photos.services.reveal_many = Some(Box::new(move |paths: &[String]| {
+            captured.lock().unwrap().extend(paths.iter().cloned());
+            Ok(())
+        }));
+        assert!(crate::menus::ui_enabled(&photos, "app.showInFinder"));
+        let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+        assert_eq!(shown.lock().unwrap().len(), 2, "{r}");
+        assert_eq!(r["paths"].as_array().map(Vec::len), Some(2));
+        // without it, one photo is revealed, as before
+        let single = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let one = single.clone();
+        photos.services.reveal_many = None;
+        photos.services.reveal = Some(Box::new(move |p: &str| {
+            one.lock().unwrap().push(p.to_string());
+            Ok(())
+        }));
+        run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+        assert_eq!(single.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -2192,14 +2365,14 @@ mod tests {
         let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
         let t = std::time::Duration::from_secs(30);
         h.settle(t);
-        // (Back Up Catalog… sits in File's catalog group)
-        for id in ["menu:File", "menuitem:file.backupLibrary"] {
+        // (Back Up Catalog… sits in File ▸ Catalog)
+        for id in ["menu:File", "menusub:Catalog", "menuitem:file.backupLibrary"] {
             let r = h.request("ui.clickWidget", json!({"id": id}), t);
             assert_eq!(r["ok"], true, "{id}: {r}");
             h.step();
         }
         // (read at once: a toast keeps the UI repainting until it expires, so settling would outlive it)
-        let toast = h.app.ui.toast().map(|t| t.0.clone()).unwrap_or_default();
+        let toast = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
         assert!(toast.contains(refusal), "the refusal is shown: {toast:?}");
     }
 
@@ -2230,7 +2403,7 @@ mod tests {
         let bad_dir = dir.join("nonexistent_subdir");
         let err = run_item(&mut app, "file.findMissing", json!({"folder": bad_dir.to_string_lossy(), "wait": true})).unwrap_err();
         assert!(err.contains("not a folder"), "expected 'not a folder' error, got: {err}");
-        assert!(app.ui.toast().map(|t| t.0.contains("not a folder")).unwrap_or(false), "toast should reflect failure");
+        assert!(app.ui.toast().map(|t| t.text.contains("not a folder")).unwrap_or(false), "toast should reflect failure");
         assert!(app.ui.last_find_missing.is_none(), "last_find_missing must remain None on failure");
 
         // 2. Invalid timeout parameters are rejected cleanly
@@ -2317,6 +2490,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Stopping Find Missing Photos (its row's ✕, Quit) ends the search between photos: nothing is relinked, though the
+    /// folder holds the missing photo's file (an unstopped search relinks it: `find_missing_waited_structured_results_and_background_mode`).
+    #[test]
+    fn stopping_find_missing_relinks_nothing() {
+        let dir = lcc_testkit::TempDir::new("lc-ui-missing-stop");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("orig")).unwrap();
+        std::fs::create_dir_all(dir.join("found")).unwrap();
+        let img = lcc_raster::Rgba8::from_fn(8, 8, |_, _| [10, 20, 30, 255]);
+        let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+        std::fs::write(dir.join("orig/pic.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+        let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), Default::default());
+        app.session.execute("library.import", &json!({"paths": [dir.join("orig").to_string_lossy()]})).unwrap();
+        std::fs::rename(dir.join("orig/pic.png"), dir.join("found/pic.png")).unwrap();
+        let paths = |app: &LccApp| lcc_engine::cmd::missing::find_candidates(&app.session.catalog).into_iter().map(|c| c.path).collect::<Vec<_>>();
+        let before = paths(&app);
+        // the search waits a moment before it looks, so the stop lands first
+        app.ui.find_missing_test_delay = Some(std::time::Duration::from_millis(300));
+        let bg = run_item(&mut app, "file.findMissing", json!({"folder": dir.join("found").to_string_lossy()})).unwrap();
+        assert_eq!(bg, json!({"background": true}));
+        let row = app.session.activity.list().first().map(|t| t.id).expect("the search has a row");
+        app.session.activity.cancel(row).expect("its row can be stopped");
+        let t0 = std::time::Instant::now();
+        let ctx = app.tasks.repaint.clone().unwrap_or_default();
+        assert!(crate::tasks::wait(&mut app, &ctx, std::time::Duration::from_secs(5)), "it stopped within a few seconds");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+        let result = app.ui.last_find_missing_result.clone();
+        assert!(
+            matches!(&result, Some(Err(e)) if e.contains(lcc_engine::cmd::missing::FIND_MISSING_STOPPED)),
+            "the search says it was stopped: {result:?}"
+        );
+        assert_eq!(paths(&app), before, "nothing was relinked");
+        assert!(app.ui.toast().is_none(), "a stop the user asked for needs no message: {:?}", app.ui.toast().map(|t| t.text.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1528: `file.findMissing` with `wait: true` must return when its own search finishes,
     /// even if unrelated background tasks remain active in `app.tasks`.
     #[test]
@@ -2338,7 +2547,7 @@ mod tests {
         crate::tasks::spawn(
             &mut app,
             "Unrelated Long Background Task",
-            None,
+            crate::tasks::Row::None("a test's stand-in for work with no row"),
             move || {
                 let _ = rx_unblock.recv();
             },

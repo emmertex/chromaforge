@@ -14,9 +14,23 @@ fn lin_index(g: vec3<u32>, n: vec3<u32>) -> u32 {
     return g.x + g.y * n.x * 256u;
 }
 
+// NaN by its bits: a comparison with NaN is not reliable in a shader (the compiler may assume there is none).
+fn is_nan(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
+// `lcc_raster::smoothstep`, the one rule for every kernel (the CPU's doc is the contract, `ctx`'s parity test the check):
+// edges that meet (or a NaN edge) are a hard step at e1 (a pixel on the edge is 1), descending edges are the falling
+// curve, a NaN x stays NaN.
+// Branch-free on purpose: the same rule written with early returns miscompiles on the DX12 software adapter (WARP) once
+// it is inlined into the big kernels (47 of the equivalence tests rendered wrong), so every case is a `select`.
 fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
+    let width = e1 - e0;
+    let hard = width == 0.0 || is_nan(width);
+    let t = clamp((x - e0) / select(width, 1.0, hard), 0.0, 1.0);
+    let curve = select(t * t * (3.0 - 2.0 * t), x, is_nan(x));
+    let step_v = select(1.0, 0.0, !is_nan(x) && !is_nan(e1) && x < e1);
+    return select(curve, step_v, hard);
 }
 
 fn rem_euclid(a: f32, b: f32) -> f32 {
@@ -26,7 +40,6 @@ fn rem_euclid(a: f32, b: f32) -> f32 {
 
 const PI: f32 = 3.14159265358979323846;
 const TAU: f32 = 6.28318530717958647692;
-const GREY: f32 = 0.18;
 
 fn wrap_angle(a: f32) -> f32 {
     return rem_euclid(a + PI, TAU) - PI;

@@ -1,19 +1,17 @@
-//! The map's filter / search bar and its side panel (style, saved locations, tracklog, reverse
-//! geocoding, tile cache); the background jobs they start.
-
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Rect, RichText};
 use serde_json::{Value, json};
 
 use lcc_engine::cmd::map::LocationFilter;
 use lcc_geo::LatLon;
 
-use super::Job;
+use super::{Job, SearchFailure};
 use crate::LccApp;
 use crate::i18n::tr;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Parse `48.85, 2.35` (decimal degrees).
 fn parse_coords(q: &str) -> Option<LatLon> {
     let mut it = q.split([',', ' ', ';']).filter(|s| !s.is_empty()).map(|s| s.trim().parse::<f64>());
     let (Some(Ok(lat)), Some(Ok(lon)), None) = (it.next(), it.next(), it.next()) else { return None };
@@ -21,9 +19,9 @@ fn parse_coords(q: &str) -> Option<LatLon> {
     p.is_valid().then_some(p)
 }
 
-/// `map.search`: coordinates, then a saved location, then (with consent) the online geocoder.
 pub fn search(app: &mut LccApp, q: &str) -> Result<Value, String> {
     let q = q.trim();
+    app.map.location_matches.clear();
     if q.is_empty() {
         app.map.results.clear();
         return Ok(json!({"results": []}));
@@ -33,12 +31,32 @@ pub fn search(app: &mut LccApp, q: &str) -> Result<Value, String> {
         app.map.set_view(p, z);
         return Ok(json!({"found": "coordinates", "lat": p.lat, "lon": p.lon}));
     }
-    let found = app.session.catalog.saved_locations().find(|l| l.name.to_lowercase().contains(&q.to_lowercase())).cloned();
-    if let Some(l) = found {
-        let z = (17.0 - (l.radius / 100.0).max(1.0).log2()).clamp(3.0, 17.0);
-        app.map.set_view(l.centre(), z);
-        return Ok(json!({"found": "savedLocation", "name": l.name}));
+    let key = lcc_engine::text::search_key(q);
+    let matches: Vec<(String, String)> = app
+        .session
+        .catalog
+        .saved_locations()
+        .map(|l| (lcc_engine::text::search_key(&l.name), l.name.clone()))
+        .filter(|(k, _)| k.contains(&key))
+        .collect();
+    let exact = matches.iter().find(|(k, _)| *k == key).or(if matches.len() == 1 { matches.first() } else { None });
+    if let Some((_, name)) = exact {
+        let name = name.clone();
+        go_to_location(app, &name);
+        return Ok(json!({"found": "savedLocation", "name": name}));
     }
+    if !matches.is_empty() {
+        let names: Vec<String> = matches.into_iter().map(|(_, n)| n).collect();
+        app.map.location_matches = names.clone();
+        return Ok(json!({"found": "savedLocations", "names": names}));
+    }
+    search_online(app, q)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+pub fn search_online(app: &mut LccApp, q: &str) -> Result<Value, String> {
+    let q = q.trim();
+    app.map.location_matches.clear();
     if !app.map.prefs.online_consent {
         return Err(tr(
             "Place search needs online lookups: turn them on under Reverse Geocoding (they send the search text to the geocoding server)",
@@ -51,9 +69,11 @@ pub fn search(app: &mut LccApp, q: &str) -> Result<Value, String> {
         let query = q.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("map-search".into()).spawn(move || {
-            let r = lcc_geo::geocode::Nominatim::new(&endpoint)
-                .and_then(|n| n.search(lcc_geo::geocode::Consent::Granted, &query))
-                .map_err(|e| e.to_string());
+            let r =
+                lcc_geo::geocode::Nominatim::new(&endpoint).and_then(|n| n.search(lcc_geo::geocode::Consent::Granted, &query)).map_err(|e| match e {
+                    lcc_geo::GeoError::Invalid(_) => SearchFailure::Refused,
+                    other => SearchFailure::Failed(other.to_string()),
+                });
             let _ = tx.send(r);
         });
         spawned.map_err(|e| e.to_string())?;
@@ -64,10 +84,17 @@ pub fn search(app: &mut LccApp, q: &str) -> Result<Value, String> {
     Err(tr("Place search isn't available in the web app").to_string())
 }
 
-/// `map.lookup {ids?}`: reverse-geocode the selected photos with the chosen provider (online in the
-/// background, then applied as one undo step).
+pub(crate) fn go_to_location(app: &mut LccApp, name: &str) {
+    let Some(l) = app.session.catalog.saved_location(name).cloned() else { return };
+    let z = (17.0 - (l.radius / 100.0).max(1.0).log2()).clamp(3.0, 17.0);
+    app.map.set_view(l.centre(), z);
+    app.map.active_location = Some(l.name);
+    app.map.location_matches.clear();
+}
+
 pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    let mut params = json!({"provider": app.map.prefs.geocoder, "overwrite": p.get("overwrite").and_then(Value::as_bool).unwrap_or(false)});
+    let overwrite = p.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let mut params = json!({"provider": app.map.prefs.geocoder, "overwrite": overwrite});
     if let (Some(o), Some(ids)) = (params.as_object_mut(), p.get("ids")) {
         o.insert("ids".into(), ids.clone());
     }
@@ -79,36 +106,25 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
+                use lcc_engine::cmd::geocode::online::{self, Refusal};
                 let ids: Vec<lcc_catalog::PhotoId> = app.session.targets(&params).map_err(|e| e.to_string())?;
-                let todo: Vec<(u64, LatLon)> =
-                    ids.iter().filter_map(|id| app.session.catalog.photo(*id)?.meta.gps.map(|(a, b)| (id.0, LatLon::new(a, b)))).take(500).collect();
-                if todo.is_empty() {
-                    return Err(tr("None of the selected photos has a location").to_string());
+                // the engine's rule, the engine's function: which photos are sent, and the cap
+                let batch = online::batch(&app.session, &ids, overwrite).map_err(|r| match r {
+                    Refusal::NoPosition => tr("None of the selected photos has a location").to_string(),
+                    Refusal::TooMany => crate::i18n::tr_format!(
+                        "Online lookups are limited to {n} photos at a time (one per second): select fewer photos",
+                        n = online::LIMIT
+                    ),
+                })?;
+                if batch.todo.is_empty() {
+                    return Ok(json!({"looked": 0, "found": 0, "changed": 0}));
                 }
                 let endpoint = app.map.prefs.endpoint.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let spawned = std::thread::Builder::new().name("map-geocode".into()).spawn(move || {
-                    let r = (|| -> Result<Value, String> {
-                        let n = lcc_geo::geocode::Nominatim::new(&endpoint).map_err(|e| e.to_string())?;
-                        let mut places = Vec::new();
-                        let mut seen: Vec<(LatLon, Option<lcc_geo::geocode::Place>)> = Vec::new();
-                        for (id, at) in todo {
-                            let pl = match seen.iter().find(|(q, _)| lcc_geo::distance_m(*q, at) < 50.0) {
-                                Some((_, pl)) => pl.clone(),
-                                None => {
-                                    let pl = n.reverse(lcc_geo::geocode::Consent::Granted, at).map_err(|e| e.to_string())?;
-                                    seen.push((at, pl.clone()));
-                                    pl
-                                }
-                            };
-                            if let Some(pl) = pl {
-                                places.push(
-                                    json!({"id": id, "sublocation": pl.sublocation, "city": pl.city, "state": pl.state, "country": pl.country, "countryCode": pl.iso}),
-                                );
-                            }
-                        }
-                        Ok(json!({"provider": "given", "places": places}))
-                    })();
+                    // the same loop as `map.reverseGeocode` provider online ([`online::lookup`]), then the places are
+                    // applied on the UI thread by that command's `given` provider, `stopped` included
+                    let r = online::lookup(&endpoint, &batch.todo).map(|found| found.given_params(overwrite)).map_err(|e| e.to_string());
                     let _ = tx.send(r);
                 });
                 spawned.map_err(|e| e.to_string())?;
@@ -122,24 +138,25 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     }
 }
 
+/// The place names download: the engine's one (background, in the activity stack, cancellable;
+/// how it ended is shown by the app's place-names toast).
 #[cfg(not(target_arch = "wasm32"))]
-fn start_download(app: &mut LccApp) {
-    let dir = lcc_engine::config::config_dir().map(|d| d.join("geonames"));
-    let Some(dir) = dir else { return };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let ok = std::thread::Builder::new()
-        .name("geonames".into())
-        .spawn(move || {
-            let r = lcc_geo::geocode::download_geonames(lcc_geo::geocode::Consent::Granted, lcc_geo::geocode::GEONAMES_BASE, &dir);
-            let _ = tx.send(r.map_err(|e| e.to_string()));
-        })
-        .is_ok();
-    if ok {
-        app.map.jobs.push(Job::Download(rx));
+fn start_download(app: &mut LccApp, ctx: &egui::Context) {
+    if let Err(e) = app.run("map.geonamesDownload", json!({"consent": true})) {
+        app.toast_error(ctx, e);
     }
 }
 
-/// Finish background jobs.
+/// Say how a finished lookup went (the reply of `map.reverseGeocode`, whichever provider made it), when it
+/// has something to say: it stopped early (what it found so far was applied), or it changed no photo.
+fn report_lookup(app: &mut LccApp, ctx: &egui::Context, reply: &Value) {
+    if let Some(why) = reply.get("stopped").and_then(Value::as_str) {
+        app.toast_error(ctx, crate::i18n::tr_format!("The lookup stopped early ({why}); the places found so far were filled in", why = why));
+    } else if reply.field("changed").as_u64().unwrap_or(0) == 0 {
+        app.toast(ctx, crate::i18n::tr_format!("Filled the location of {n} photos", n = 0));
+    }
+}
+
 pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
     use std::sync::mpsc::TryRecvError;
     let mut keep = Vec::new();
@@ -156,23 +173,21 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
                     }
                     app.map.results = found;
                 }
-                Ok(Err(e)) => app.toast_error(ctx, e),
+                Ok(Err(SearchFailure::Refused)) => app.toast_error(
+                    ctx,
+                    tr("The place search can't be sent: check the search text (not empty, not very long) and the geocoding server address (https://…/reverse)"),
+                ),
+                Ok(Err(SearchFailure::Failed(e))) => app.toast_error(ctx, e),
                 Err(TryRecvError::Empty) => keep.push(Job::Search(rx)),
                 Err(TryRecvError::Disconnected) => {}
             },
             Job::Geocode(rx) => match rx.try_recv() {
                 Ok(Ok(params)) => match app.run("map.reverseGeocode", params) {
-                    Ok(v) => app.toast(ctx, crate::i18n::tr_format!("Filled the location of {n} photos", n = v["changed"].as_u64().unwrap_or(0))),
+                    Ok(v) => report_lookup(app, ctx, &v),
                     Err(e) => app.toast_error(ctx, e),
                 },
                 Ok(Err(e)) => app.toast_error(ctx, e),
                 Err(TryRecvError::Empty) => keep.push(Job::Geocode(rx)),
-                Err(TryRecvError::Disconnected) => {}
-            },
-            Job::Download(rx) => match rx.try_recv() {
-                Ok(Ok(n)) => app.toast(ctx, crate::i18n::tr_format!("Downloaded {n} place names (GeoNames, CC-BY 4.0)", n = n)),
-                Ok(Err(e)) => app.toast_error(ctx, e),
-                Err(TryRecvError::Empty) => keep.push(Job::Download(rx)),
                 Err(TryRecvError::Disconnected) => {}
             },
         }
@@ -183,7 +198,6 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
     app.map.jobs = keep;
 }
 
-/// The bar above the map: location filter and search.
 pub fn bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
@@ -195,7 +209,7 @@ pub fn bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let current = app.map.filter.clone();
     for (key, label) in [("visible", "Visible on Map"), ("tagged", "Tagged"), ("untagged", "Untagged"), ("all", "None")] {
         let on = current.key() == key;
-        let b = ui.selectable_label(on, tr(label));
+        let b = ui.pick_label(on, tr(label));
         register(ui.ctx(), format!("map:filter:{key}"), b.rect);
         if b.clicked() {
             let _ = app.run("map.filter", json!({"filter": key}));
@@ -208,7 +222,7 @@ pub fn bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     };
     egui::ComboBox::from_id_salt("map-filter-location").selected_text(shown).width(130.0).show_ui(ui, |ui| {
         for n in &names {
-            if ui.selectable_label(current == LocationFilter::Location(n.clone()), n).clicked() {
+            if ui.pick_label(current == LocationFilter::Location(n.clone()), n).clicked() {
                 let _ = app.run("map.filter", json!({"filter": format!("location:{n}")}));
             }
         }
@@ -233,20 +247,70 @@ pub fn bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         if resp.has_focus() {
             app.text_focus = true;
         }
+        if resp.changed() {
+            app.map.location_matches.clear();
+        }
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let q = app.map.search.clone();
             if let Err(e) = search(app, &q) {
                 app.toast_error(ui.ctx(), e);
             }
         }
+        location_matches(app, ui, resp.rect);
     });
+}
+
+fn location_matches(app: &mut LccApp, ui: &mut egui::Ui, search: Rect) {
+    if app.map.location_matches.is_empty() {
+        return;
+    }
+    let names = app.map.location_matches.clone();
+    let area = egui::Area::new(egui::Id::new("map:searchMatches"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .fixed_pos(search.right_bottom() + egui::vec2(0.0, 4.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                ui.set_min_width(search.width());
+                let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                let extra = if app.map.prefs.online_consent { 1.5 } else { 0.0 };
+                let tall = ((names.len() as f32 + extra) * row).min(10.0 * row);
+                egui::ScrollArea::vertical().min_scrolled_height(tall).max_height(tall).show(ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                        for name in &names {
+                            let b = ui.pick_label(false, name);
+                            register(ui.ctx(), format!("map:searchMatch:{name}"), b.rect);
+                            if b.clicked() {
+                                go_to_location(app, name);
+                            }
+                        }
+                        if app.map.prefs.online_consent {
+                            ui.separator();
+                            let q = app.map.search.trim().to_string();
+                            let b = ui.pick_label(false, crate::i18n::tr_format!("Search online for “{q}”…", q = q));
+                            register(ui.ctx(), "map:searchOnline", b.rect);
+                            if b.clicked()
+                                && let Err(e) = search_online(app, &q)
+                            {
+                                app.toast_error(ui.ctx(), e);
+                            }
+                        }
+                    });
+                });
+            });
+        });
+    register(ui.ctx(), "map:searchMatches", area.response.rect);
+    let clicked_outside = ui.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && !ui.rect_contains_pointer(search);
+    if clicked_outside || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        app.map.location_matches.clear();
+    }
 }
 
 fn section(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut egui::Ui)) {
     crate::widgets::folding_section(ui, &format!("map:{title}"), RichText::new(tr(title)).strong(), open, body);
 }
 
-/// The side panel.
 pub fn panel(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
@@ -274,10 +338,6 @@ pub fn panel(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     });
 }
 
-/// The selected photos' location and IPTC fields (fork #784), in the Library Metadata panel's
-/// widgets (`photo.setMeta`): GPS, Sublocation, City, State / Region, Country, Title, Headline,
-/// Caption and Keywords. Every edit applies to every selected photo (the photos sharing a pin, say).
-/// The ISO country code has no catalog field (see LR-MAP-REVGEO), so it has no row here.
 fn selected_section(app: &mut LccApp, ui: &mut egui::Ui) {
     let photos: Vec<std::sync::Arc<lcc_catalog::Photo>> =
         app.session.selected().iter().filter_map(|i| app.session.catalog.photo(*i).cloned()).collect();
@@ -323,7 +383,7 @@ fn style_section(app: &mut LccApp, ui: &mut egui::Ui) {
         let cur = app.map.server();
         egui::ComboBox::from_id_salt("map-style").selected_text(cur.name.clone()).width(240.0).show_ui(ui, |ui| {
             for s in &servers {
-                if ui.selectable_label(s.id == cur.id, &s.name).clicked() {
+                if ui.pick_label(s.id == cur.id, &s.name).clicked() {
                     let _ = app.run("map.style", json!({"id": s.id}));
                 }
             }
@@ -359,50 +419,90 @@ fn style_section(app: &mut LccApp, ui: &mut egui::Ui) {
 
 fn locations_section(app: &mut LccApp, ui: &mut egui::Ui) {
     section(ui, "Saved Locations", true, |ui| {
-        let list = app.run("map.locations", json!({})).ok().and_then(|v| v["locations"].as_array().cloned()).unwrap_or_default();
+        let list = app.run("map.locations", json!({})).ok().and_then(|v| v.field("locations").as_array().cloned()).unwrap_or_default();
+        let picked: Vec<u64> = app.session.selected().iter().map(|id| id.0).collect();
         for l in &list {
             let name = l["name"].as_str().unwrap_or("").to_string();
             let private = l["private"].as_bool().unwrap_or(false);
-            ui.horizontal(|ui| {
-                let mut p = private;
-                if ui.checkbox(&mut p, "").on_hover_text(tr("Private: photos here are exported without their location")).changed() {
-                    let _ = app.run("map.saveLocation", json!({"name": name, "private": p}));
+            let row = ui.horizontal(|ui| {
+                let here = l["selected"].as_u64().unwrap_or(0) as usize;
+                let all = !picked.is_empty() && here == picked.len();
+                let mut ticked = all;
+                let tip = if picked.is_empty() {
+                    tr("Select photos to move them to this location")
+                } else if all {
+                    tr("The selected photos are in this location")
+                } else {
+                    tr("Move the selected photos to this location")
+                };
+                let b = ui
+                    .add_enabled(!picked.is_empty(), egui::Checkbox::without_text(&mut ticked).indeterminate(here > 0 && !all))
+                    .on_hover_text(tip)
+                    .on_disabled_hover_text(tip);
+                crate::widgets::register(ui.ctx(), format!("map:locationHere:{name}"), b.rect);
+                if b.clicked() && !all {
+                    place_at_location(app, ui.ctx(), picked.clone(), &name);
                 }
                 let label = format!("{}{}  ({})", if private { "🔒 " } else { "" }, name, l["photos"].as_u64().unwrap_or(0));
-                if ui.link(label).clicked() {
+                let link = ui.link(label);
+                let link = if private { link.on_hover_text(tr("Private: photos here are exported without their location")) } else { link };
+                if link.clicked() {
+                    app.map.active_location = Some(name.clone());
                     let _ = app.run("map.search", json!({"query": name}));
+                }
+                let b = ui.small_button(tr("Edit…")).on_hover_text(tr("Edit this saved location"));
+                crate::widgets::register(ui.ctx(), format!("map:locationEdit:{name}"), b.rect);
+                if b.clicked() {
+                    match super::open_edit_location(app, &name) {
+                        Ok(()) => {
+                            let _ = app.run("map.search", json!({"query": name}));
+                        }
+                        Err(e) => app.toast_error(ui.ctx(), e),
+                    }
                 }
                 if ui.small_button("×").on_hover_text(tr("Delete this saved location")).clicked() {
                     let _ = app.run("map.deleteLocation", json!({"name": name}));
                 }
             });
+            crate::widgets::register(ui.ctx(), format!("map:locationRow:{name}"), row.response.rect);
+            location_drop(app, ui, row.response.rect, &name);
         }
         if list.is_empty() {
-            ui.label(RichText::new(tr("Name a place, set its radius and save it at the map's centre (or right-click the map).")).weak().size(11.0));
+            ui.label(RichText::new(tr("Right-click the map and choose New Location Here…, or add one at the map's centre.")).weak().size(11.0));
         }
         ui.separator();
-        let resp = ui.add(egui::TextEdit::singleline(&mut app.map.new_name).hint_text(tr("New location name")));
-        crate::access::label(&resp, "New location name");
-        if resp.has_focus() {
-            app.text_focus = true;
-        }
-        ui.horizontal(|ui| {
-            ui.label(tr("Radius"));
-            ui.add(egui::DragValue::new(&mut app.map.new_radius).range(10.0..=100_000.0).speed(10.0).suffix(" m"));
-            ui.checkbox(&mut app.map.new_private, tr("Private"));
-        });
-        if ui.button(tr("Save at Map Centre")).clicked() {
+        let b = ui.button(tr("New Location at Map Centre…"));
+        crate::widgets::register(ui.ctx(), "map:newLocationAtCentre", b.rect);
+        if b.clicked() {
             let c = app.map.centre();
-            let name = app.map.new_name.clone();
-            match app.run(
-                "map.saveLocation",
-                json!({"name": name, "lat": c.lat, "lon": c.lon, "radius": app.map.new_radius, "private": app.map.new_private}),
-            ) {
-                Ok(_) => app.map.new_name.clear(),
-                Err(e) => app.toast_error(ui.ctx(), e),
-            }
+            super::open_new_location(app, c, None);
         }
     });
+}
+
+fn location_drop(app: &mut LccApp, ui: &mut egui::Ui, rect: egui::Rect, name: &str) {
+    let Some(ids) = app.ui.dragging_photos.clone() else { return };
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_released()));
+    if !pos.is_some_and(|p| rect.contains(p)) {
+        return;
+    }
+    if app.session.catalog.saved_location(name).is_none() {
+        return;
+    }
+    let t = crate::theme::Tokens::get(ui.ctx());
+    ui.painter().rect_stroke(rect.expand(2.0), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    crate::panels::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Place at {name}", name = name));
+    if released {
+        app.ui.dragging_photos = None;
+        place_at_location(app, ui.ctx(), ids, name);
+    }
+}
+
+fn place_at_location(app: &mut LccApp, ctx: &egui::Context, ids: Vec<u64>, name: &str) {
+    let Some(centre) = app.session.catalog.saved_location(name).map(|l| l.centre()) else { return };
+    if let Err(e) = app.run("map.geotag", json!({"ids": ids, "lat": centre.lat, "lon": centre.lon})) {
+        app.toast_error(ctx, e);
+    }
 }
 
 fn track_section(app: &mut LccApp, ui: &mut egui::Ui) {
@@ -445,15 +545,15 @@ fn track_section(app: &mut LccApp, ui: &mut egui::Ui) {
                 let mut p = json!({"path": path});
                 if let Some(id) = app.session.active() {
                     let has_gps = app.session.catalog.photo(id).is_some_and(|ph| ph.meta.gps.is_some());
-                    p["id"] = json!(id.0);
+                    *p.field_mut("id") = json!(id.0);
                     if !has_gps {
                         let c = app.map.centre();
-                        p["lat"] = json!(c.lat);
-                        p["lon"] = json!(c.lon);
+                        *p.field_mut("lat") = json!(c.lat);
+                        *p.field_mut("lon") = json!(c.lon);
                     }
                 }
                 match app.run("map.trackOffset", p) {
-                    Ok(v) => app.map.offset = v["offset"].as_str().unwrap_or("").to_string(),
+                    Ok(v) => app.map.offset = v.field("offset").as_str().unwrap_or("").to_string(),
                     Err(e) => app.toast_error(ui.ctx(), e),
                 }
             }
@@ -461,7 +561,9 @@ fn track_section(app: &mut LccApp, ui: &mut egui::Ui) {
             if ui.add_enabled(has_sel, egui::Button::new(tr("Auto-Tag Selected Photos"))).clicked() {
                 match app.run("map.autoTag", json!({})) {
                     Ok(v) => {
-                        app.toast(ui.ctx(), crate::i18n::tr_format!("Tagged {n} photos from the tracklog", n = v["tagged"].as_u64().unwrap_or(0)))
+                        let msg = crate::i18n::tr_format!("Tagged {n} photos from the tracklog", n = v.field("tagged").as_u64().unwrap_or(0))
+                            + &crate::menus::unplaceable_note(v.field("skipped"));
+                        app.toast(ui.ctx(), msg)
                     }
                     Err(e) => app.toast_error(ui.ctx(), e),
                 }
@@ -484,13 +586,16 @@ fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let st = app.run("map.geocodeStatus", json!({})).unwrap_or_default();
-                    let have = st["offline"]["downloaded"].as_bool().unwrap_or(false);
+                    let have = st.field("offline").field("downloaded").as_bool().unwrap_or(false);
                     ui.label(RichText::new(lcc_geo::geocode::GEONAMES_ATTRIBUTION).weak().size(11.0));
-                    let busy = app.map.jobs.iter().any(|j| matches!(j, Job::Download(_)));
+                    let busy = app.session.place_names.downloading();
                     let label =
                         if have { tr("Update Place Names (from geonames.org)") } else { tr("Download Place Names (from geonames.org, ~3 MB)") };
                     if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                        start_download(app);
+                        start_download(app, ui.ctx());
+                    }
+                    for note in place_notes(&app.session.place_names.notes()) {
+                        ui.label(RichText::new(note).color(ui.visuals().warn_fg_color).size(11.0));
                     }
                 }
             }
@@ -515,14 +620,45 @@ fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
         }
         let busy = app.map.jobs.iter().any(|j| matches!(j, Job::Geocode(_)));
         let can = cur != "off" && !app.session.selection.ids.is_empty() && !busy;
-        if ui.add_enabled(can, egui::Button::new(tr("Look Up Selected Photos"))).clicked() {
+        let look_up = ui.add_enabled(can, egui::Button::new(tr("Look Up Selected Photos")));
+        crate::widgets::register(ui.ctx(), "button:mapLookUp", look_up.rect);
+        if look_up.clicked() {
             match app.run("map.lookup", json!({})) {
                 Ok(v) if v.get("pending").is_some() => app.toast(ui.ctx(), tr("Looking up locations…")),
-                Ok(v) => app.toast(ui.ctx(), crate::i18n::tr_format!("Filled the location of {n} photos", n = v["found"].as_u64().unwrap_or(0))),
+                Ok(v) => report_lookup(app, ui.ctx(), &v),
                 Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
     });
+}
+
+/// What a finished place-names download had to say ([`PlaceNames::notes`]), worded for the user: files that
+/// could not be fetched, a list cut at its cap, lines that could not be read. The typed notes, not their JSON
+/// spelling, so a new kind does not compile until it has words here.
+pub(crate) fn place_notes(notes: &[lcc_engine::cmd::geocode::DownloadNote]) -> Vec<String> {
+    use lcc_engine::cmd::geocode::DownloadNote;
+    notes
+        .iter()
+        .map(|n| {
+            match n {
+                DownloadNote::OptionalFileFailed { .. } => tr(
+                    "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.",
+                ),
+                DownloadNote::Truncated => tr("The place name files were too long and were cut short."),
+                DownloadNote::SkippedLines(_) => tr("Some lines of the place name files could not be read and were left out."),
+            }
+            .to_string()
+        })
+        .collect()
+}
+
+/// How a finished place-names download is told, whichever button started it: `(false, text)` for plain
+/// success, `(true, text)` when it finished with something to say ([`place_notes`]), which is a warning
+/// that carries the notes rather than a plain "downloaded".
+pub(crate) fn download_done(notes: &[lcc_engine::cmd::geocode::DownloadNote]) -> (bool, String) {
+    let done = tr("Place names downloaded");
+    let notes = place_notes(notes);
+    if notes.is_empty() { (false, done.to_string()) } else { (true, format!("{done}. {}", notes.join(" "))) }
 }
 
 #[cfg(test)]
@@ -536,5 +672,32 @@ mod tests {
         assert_eq!(parse_coords("Paris"), None);
         assert_eq!(parse_coords("91, 0"), None);
         assert_eq!(parse_coords("1, 2, 3"), None);
+    }
+
+    /// What a finished download says is worded for the panel from the engine's typed notes, one line each, in order.
+    #[test]
+    fn download_notes_are_worded_for_the_panel() {
+        use lcc_engine::cmd::geocode::DownloadNote;
+        let got = place_notes(&[
+            DownloadNote::OptionalFileFailed { file: "admin1CodesASCII.txt".into(), why: "404".into() },
+            DownloadNote::Truncated,
+            DownloadNote::SkippedLines(3),
+        ]);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[0].contains("could not be downloaded") && got[1].contains("cut short") && got[2].contains("could not be read"), "{got:?}");
+        assert!(place_notes(&[]).is_empty(), "no notes, nothing said");
+    }
+
+    /// A download that finished with notes is a warning that says so, for the Library menu's button as much as the
+    /// panel's; one without is the plain success.
+    #[test]
+    fn a_download_with_notes_is_not_told_as_plain_success() {
+        use lcc_engine::cmd::geocode::DownloadNote;
+        assert_eq!(download_done(&[]), (false, tr("Place names downloaded").to_string()));
+        let (warn, text) = download_done(&[DownloadNote::Truncated, DownloadNote::SkippedLines(2)]);
+        assert!(
+            warn && text.starts_with(&tr("Place names downloaded").to_string()) && text.contains("cut short") && text.contains("could not be read"),
+            "{text}"
+        );
     }
 }

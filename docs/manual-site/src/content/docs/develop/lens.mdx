@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="lens-corrections" alt="The Lens Corrections section with Remove Chromatic Aberration and Enable Lens Corrections" />
 
 - **Enable Lens Corrections** applies the profile for the lens (partial, see below).
-- **Remove Chromatic Aberration** and **Defringe**: Purple and Green Amount with hue low and high. No fringe eyedropper.
+- **Remove Chromatic Aberration** and **Defringe**: Purple and Green Amount with hue low and high. No fringe eyedropper. Remove Chromatic Aberration measures the colour shift from the photo itself (on a copy of at most 1024 px on the long edge, so a preview and the full-size export find the same shift); a photo under 32 px on a side has none to measure. With Extend Past the Edge the crop stays where it was drawn.
 - **Manual**: **Distortion**, **Vignetting** and its midpoint.
 - **Save as default**: stores the Optics settings as the start for photos imported from now on, per camera.
 - When nothing applies, the panel says why: no lens database, no lens in the metadata, or no profile for the lens.
@@ -21,7 +21,9 @@ import { Aside } from '@astrojs/starlight/components';
 
 - **In the file**: DNG warp and vignette opcodes (including Pixel phones' two-stage warp).
 - **Camera corrections** read from the raw: Sony ARW, Nikon NEF, Fujifilm RAF, Panasonic and Leica RW2.
-- **Lens database** you supply, in lensfun format: **Edit ▸ Settings ▸ Import ▸ Lens profiles** (choose a folder, or Download). Not bundled.
+- **Lens database** in lensfun format (the lensfun project's, CC BY-SA 3.0). On its first run the desktop app downloads it once by itself, shown in the activity list; if that fails (offline), or you remove it, use **Edit ▸ Settings ▸ Import ▸ Lens profiles** to choose a folder or Download again. It is not built into the app.
+- **A lens you pick** for a photo (an adapted or manual lens) is saved in its XMP sidecar with the other settings, so it comes back when the sidecar is read into another library.
+- **Compact cameras** whose raws name no lens (a Canon PowerShot G7 X, a Sony RX100 II) get their built-in lens's profile from the database, found by the camera. A camera body with an unnamed lens gets none, since any lens could have been on it.
 - Adobe lens profiles are never used.
 - **Sensor window**: crop modes are handled so profiles line up.
 

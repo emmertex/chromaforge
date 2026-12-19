@@ -17,7 +17,7 @@ use lcc_catalog::{Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
-use crate::import::{ImportMode, ImportOptions, import_with, is_supported};
+use crate::import::{ImportMode, ImportOptions, browse_folder_string, import_with, is_supported};
 use crate::{Browse, LibrarySource, Result, Session};
 
 fn browse(s: &mut Session, p: &Value) -> Result<Value> {
@@ -27,7 +27,7 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     if !dir.is_dir() {
         return Err(bad(C, format!("{path}: not a folder")));
     }
-    let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+    let dir_s = browse_folder_string(&dir);
     // subfolders: given, it wins; left out, a re-browse of the same folder keeps the choice and a
     // new folder starts with subfolders in (the Import tab's browse applies the same rule)
     let subfolders = bool_or(p, "subfolders", s.browse.as_ref().is_none_or(|b| b.path != dir_s || b.subfolders));
@@ -143,8 +143,7 @@ const RESTAMP_SECS: i64 = 3600;
 fn stamp_browsed(s: &mut Session, root: &str, files: &[String]) {
     let now = (s.clock)();
     let now_s = lcc_catalog::stacks::iso_seconds(&now);
-    let mut folders: std::collections::BTreeSet<String> =
-        files.iter().filter_map(|f| Path::new(f).parent().map(|d| d.to_string_lossy().trim_end_matches(['/', '\\']).to_string())).collect();
+    let mut folders: std::collections::BTreeSet<String> = files.iter().filter_map(|f| Path::new(f).parent().map(browse_folder_string)).collect();
     folders.insert(root.to_string());
     let ops: Vec<Op> = folders
         .into_iter()
@@ -257,8 +256,8 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
     for id in ids {
         ops.push(Op::SetLocal { id, local: false });
         let Some(ph) = s.catalog.photo(id) else { continue };
-        // the camera profile it was shown with (`Session::browse_profile`) and the serial its file
-        // states, as an import keeps them
+        // the Import panel's camera profile (else its body's) and the serial its file states, as an
+        // import gives them
         if let Some(serial) = s.missing_serial(ph, true) {
             let mut meta = ph.meta.clone();
             meta.camera_serial = serial;
@@ -284,7 +283,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path, name}: rename a folder on disk (its files and sidecars go along) and relink the photos in it; one undo step (undo renames it back, refused if the old name is taken) → {path, relinked}",
             always,
             |s, p| {
-                let from = str_param(p, "path").ok_or_else(|| bad("folder.rename", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
+                let from = str_param(p, "path").ok_or_else(|| bad("folder.rename", "missing path"))?.trim_end_matches(['/', '\\']);
+                let from = library_spelling(s, from);
                 let name = str_param(p, "name")
                     .map(str::trim)
                     .filter(|n| !n.is_empty() && !n.contains(['/', '\\']) && *n != "." && *n != "..")
@@ -302,10 +302,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path, into: destination folder}: move a folder on disk into another and relink the photos in it; one undo step (undo moves it back, refused if the old place is taken) → {path, relinked}",
             always,
             |s, p| {
-                let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
-                let into = str_param(p, "into").ok_or_else(|| bad("folder.move", "missing into"))?;
+                let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']);
+                let from = library_spelling(s, from);
+                let into = library_spelling(s, str_param(p, "into").ok_or_else(|| bad("folder.move", "missing into"))?);
                 let name = Path::new(&from).file_name().ok_or_else(|| bad("folder.move", "bad path"))?;
-                let to = Path::new(into).join(name).to_string_lossy().to_string();
+                let to = Path::new(&into).join(name).to_string_lossy().to_string();
                 let n = move_folder(s, &from, &to).map_err(|e| bad("folder.move", e))?;
                 Ok(json!({"path": to, "relinked": n}))
             }
@@ -315,7 +316,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Folder on Disk",
             [],
             None,
-            "{parent, name}: create a folder on disk inside `parent` (refused if the name is taken); one undo step (undo removes it again while it is empty) → {path}",
+            "{parent, name}: create a folder on disk inside `parent` (refused if the name is taken); library.folders lists it from then on, also while no photo is in it; one undo step (undo removes it again while it is empty) → {path}",
             always,
             create_folder
         ),
@@ -381,13 +382,46 @@ pub(crate) fn rename_folder_on_disk(from: &str, to: &str) -> std::result::Result
         if tmp.exists() {
             return Err(format!("{} already exists", tmp.display()));
         }
-        std::fs::rename(src, &tmp).map_err(|e| format!("{from} → {to}: {e}"))?;
-        return std::fs::rename(&tmp, dst).map_err(|e| {
-            let _ = std::fs::rename(&tmp, src);
-            format!("{from} → {to}: {e}")
+        rename_dir(src, &tmp).map_err(|e| said(from, to, &e))?;
+        return rename_dir(&tmp, dst).map_err(|e| {
+            let _ = rename_dir(&tmp, src);
+            said(from, to, &e)
         });
     }
-    std::fs::rename(src, dst).map_err(|e| format!("{from} → {to}: {e}"))
+    rename_dir(src, dst).map_err(|e| said(from, to, &e))
+}
+
+/// `std::fs::rename` for a folder. On Windows a folder can't be renamed while something holds a
+/// folder or file inside it open (issue #2000): the app's own change notifications, which let go a
+/// moment after they are stopped, a virus scanner or the indexer looking at a new file. Those pass,
+/// so a refusal is tried again for a little while before it is reported.
+fn rename_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    const TRIES: u32 = if cfg!(windows) { 20 } else { 1 };
+    let mut tried = 1;
+    loop {
+        match std::fs::rename(src, dst) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tried < TRIES => {
+                tried += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// What a folder rename that failed says: what to do about it where that is known.
+fn said(from: &str, to: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::CrossesDevices => {
+            format!(
+                "{from} → {to}: a folder can't be moved to another disk yet; move its photos instead (select them, then Move Selected Photos Here)"
+            )
+        }
+        std::io::ErrorKind::PermissionDenied if cfg!(windows) => {
+            format!("{from} → {to}: a file or folder in it is open in another program; close it and try again ({e})")
+        }
+        _ => format!("{from} → {to}: {e}"),
+    }
 }
 
 /// Do an undo step's folder change on disk: rename `from` → `to`; with `to` empty, remove the
@@ -442,7 +476,8 @@ pub(crate) fn child_path(parent: &str, name: &str, sep: char) -> String {
     }
 }
 
-/// `folder.create`: a new folder on disk inside `parent`; undo removes it while it is empty.
+/// `folder.create`: a new folder on disk inside `parent`, listed in Folders while it is still empty;
+/// undo removes it while it is empty.
 fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "folder.create";
     let parent = str_param(p, "parent").map(without_trailing_separators).filter(|x| !x.is_empty()).ok_or_else(|| bad(C, "missing parent"))?;
@@ -459,7 +494,9 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     }
     folder_on_disk("", &path).map_err(|e| bad(C, e))?;
     let undo = crate::FolderMove { from: path.clone(), to: String::new() };
-    if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), Op::Batch { ops: vec![] }, undo) {
+    // listed in Folders at once, before a photo is in it (issue #2000); Undo takes the row away too
+    let ops = s.catalog.folder_keep_op(&path).into_iter().collect();
+    if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), Op::Batch { ops }, undo) {
         let _ = remove_empty_folder(&path);
         return Err(e);
     }
@@ -510,7 +547,27 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let name = ph.file_name.clone();
-        plans.push(crate::rename::RenamePlan { id: id.0, from: name.clone(), to: name, from_path: Some(path.clone()), to_path: Some(to_s) });
+        // the raw's companion JPEG (issue #1692) moves with it, keeping its own name
+        let companion = match ph.companion_jpeg.as_deref() {
+            Some(from) => {
+                let Some(c_file) = Path::new(from).file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+                let c_to = dir.join(&c_file).to_string_lossy().to_string();
+                if Path::new(from) != Path::new(&c_to) && (Path::new(&c_to).exists() || !taken.insert(c_to.to_lowercase())) {
+                    clashes.push(format!("{c_file} (the companion JPEG of {})", file.to_string_lossy()));
+                    continue;
+                }
+                Some((from.to_string(), c_to))
+            }
+            None => None,
+        };
+        plans.push(crate::rename::RenamePlan {
+            id: id.0,
+            from: name.clone(),
+            to: name,
+            from_path: Some(path.clone()),
+            to_path: Some(to_s),
+            companion,
+        });
     }
     if !clashes.is_empty() {
         let s_ = if clashes.len() == 1 { "" } else { "s" };
@@ -524,7 +581,11 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"moved": 0, "folder": folder}));
     }
     let plural = |k: usize| if k == 1 { "" } else { "s" };
-    let _task = s.activity.start("move", &format!("Moving {n} photo{}", plural(n)), crate::activity::Cancel::No);
+    let _task = s.activity.start(
+        "move",
+        &format!("Moving {n} photo{}", plural(n)),
+        crate::activity::Cancel::MustFinish("moves the files and the catalog's records together"),
+    );
     let name = dir.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| folder.to_string());
     s.apply_file_plans(&crate::rename::RealFs, &plans, &|k| format!("Move {k} Photo{} to “{name}”", plural(k)))?;
     Ok(json!({"moved": n, "folder": folder}))
@@ -559,6 +620,43 @@ fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str) {
         // joined by the platform, so the result is spelled like `to` and like a path read from disk
         *chosen = Some(rest.iter().fold(std::path::PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string());
     }
+}
+
+/// `path` spelled the way the open library spells its own folder, when the two differ only in
+/// letter case and name the same folder on disk (a volume that ignores letter case: Windows,
+/// macOS); `path` as given otherwise. The library's photos are stored under its own spelling, so a
+/// folder rename or move named through another spelling would match none of them and leave them
+/// pointing at the old folder (upstream #4816; written for the fork, which compares the library's
+/// protected folders on disk already).
+fn library_spelling(s: &Session, path: &str) -> String {
+    let Some(lib) = s.library.as_ref().map(|l| l.dir.as_path()) else { return path.to_string() };
+    let given = Path::new(path);
+    let Some(rest) = case_only_rest(given, lib) else { return path.to_string() };
+    // the spelling given must be the library's own folder on disk: a volume that tells letter case
+    // apart can hold `LIB` next to `lib`, and then it is another folder
+    let prefix: std::path::PathBuf = given.components().take(lib.components().count()).collect();
+    let same = matches!((prefix.canonicalize(), lib.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if !same {
+        return path.to_string();
+    }
+    let spelled = if rest.as_os_str().is_empty() { lib.to_path_buf() } else { lib.join(rest) };
+    spelled.to_string_lossy().to_string()
+}
+
+/// What follows `lib` in `path` when `path` begins with `lib`'s names in other letter case;
+/// `None` when it begins with `lib` exactly (nothing to respell) or with other names.
+fn case_only_rest(path: &Path, lib: &Path) -> Option<std::path::PathBuf> {
+    if path.starts_with(lib) {
+        return None;
+    }
+    let mut names = path.components();
+    for l in lib.components() {
+        let p = names.next()?;
+        if p.as_os_str().to_string_lossy().to_lowercase() != l.as_os_str().to_string_lossy().to_lowercase() {
+            return None;
+        }
+    }
+    Some(names.as_path().to_path_buf())
 }
 
 /// Rename or move a folder on disk (everything in it goes along, sidecars included) and relink
@@ -617,4 +715,22 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     }
     follow_folder(s, from, to);
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::case_only_rest;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_path_that_differs_only_in_letter_case_is_respelled_under_the_library() {
+        let lib = Path::new("/photos/lib");
+        assert_eq!(case_only_rest(Path::new("/photos/LIB/Originals/day"), lib), Some(PathBuf::from("Originals/day")));
+        assert_eq!(case_only_rest(Path::new("/Photos/Lib"), lib), Some(PathBuf::new()), "the library itself");
+        assert_eq!(case_only_rest(Path::new("/photos/lib/Originals/day"), lib), None, "spelled exactly: nothing to respell");
+        assert_eq!(case_only_rest(Path::new("/photos/library/Originals"), lib), None, "another name is another folder");
+        assert_eq!(case_only_rest(Path::new("/photos"), lib), None, "a shorter path is not inside");
+        assert_eq!(case_only_rest(Path::new(""), lib), None);
+        assert_eq!(case_only_rest(Path::new("photos/LIB"), lib), None, "a relative path is not the library");
+    }
 }

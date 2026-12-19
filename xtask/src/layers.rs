@@ -1,21 +1,12 @@
-//! Dependency layering rules (plan/architecture.md §3).
-//!
-//! The rule engine works on a small, metadata-independent model so it can be
-//! unit-tested; `from_metadata` builds that model from `cargo metadata`.
+//! Dependency layering rules (`plan/architecture.md` §3).
 
 use serde_json::Value;
 
-/// Where a workspace crate sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// Regular layered crate.
     Layer(u8),
-    /// Layer 0, and additionally may depend on no workspace crate at all.
     Standalone,
-    /// Test tooling: may depend on anything up to L5 (it sits at L6 for rule
-    /// purposes); other crates may use it only as a dev-dependency.
     Testkit,
-    /// Binaries and build tooling: exempt from the rules.
     Exempt,
 }
 
@@ -30,8 +21,6 @@ impl Class {
     }
 }
 
-/// The layering table. Names are package names without the `lcc-`
-/// prefix.
 pub const TABLE: &[(&str, Class)] = &[
     ("brand", Class::Layer(0)),
     ("geom", Class::Layer(0)),
@@ -39,10 +28,21 @@ pub const TABLE: &[(&str, Class)] = &[
     ("raster", Class::Layer(0)),
     ("tiff", Class::Layer(0)),
     ("sysmem", Class::Layer(0)),
+    ("diag", Class::Layer(0)),
     ("hdrmeta", Class::Layer(0)),
     ("gpumem", Class::Layer(0)),
+    // ONNX Runtime, loaded at run time behind the `ort` feature (#491): the GPU for the AI features
+    ("onnxrt", Class::Layer(0)),
     ("winspool", Class::Layer(0)),
     ("winmsi", Class::Layer(0)),
+    ("winjob", Class::Layer(0)),
+    ("firstclick", Class::Layer(0)),
+    ("opendocs", Class::Layer(0)),
+    ("quitrequest", Class::Layer(0)),
+    // LibRaw (C++, opt-in) behind a C shim: the raw mosaic for `lcc_engine::raw_decoder`
+    ("libraw", Class::Layer(0)),
+    // dnglab's rawler (pure Rust, LGPL-2.1, opt-in): the raw mosaic for `lcc_engine::raw_decoder`
+    ("dnglab", Class::Layer(0)),
     ("android-host", Class::Layer(0)),
     ("peer", Class::Layer(0)),
     ("sync", Class::Layer(0)),
@@ -63,16 +63,18 @@ pub const TABLE: &[(&str, Class)] = &[
     ("raw", Class::Layer(1)),
     ("camdb", Class::Layer(1)),
     ("camprof", Class::Layer(1)),
+    // render-fidelity measures (ΔE2000, SSIM, the synthetic ColorChecker) for the SIL fidelity suite
+    ("fidelity", Class::Layer(1)),
     ("codecs", Class::Layer(1)),
     ("meta", Class::Layer(1)),
     ("develop", Class::Layer(1)),
     ("lensdb", Class::Layer(2)),
     ("inpaint", Class::Layer(1)),
+    ("cable", Class::Layer(1)),
     ("genfill", Class::Layer(1)),
     ("faces", Class::Layer(1)),
     // the pure-Rust TFLite interpreter and MediaPipe pre/post-processing (People masks, Faces)
     ("tflite", Class::Layer(1)),
-    ("geocode", Class::Layer(1)),
     ("scenes", Class::Layer(1)),
     ("text", Class::Layer(1)),
     ("inpaint", Class::Layer(1)),
@@ -84,6 +86,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("immich", Class::Layer(3)),
     ("publish", Class::Layer(3)),
     ("tether", Class::Layer(3)),
+    ("watch", Class::Layer(0)),
     ("webgallery", Class::Layer(1)),
     ("preview", Class::Layer(3)),
     ("export", Class::Layer(3)),
@@ -97,9 +100,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ml", Class::Layer(3)),
     ("video", Class::Layer(3)),
     ("engine", Class::Layer(4)),
+    // the Slideshow module's logic (the one slideshow since #2065)
     ("classic-slideshow", Class::Layer(4)),
-    // slide layout and the CPU slide composer (upstream's crate; the Classic module is `classic-slideshow`)
-    ("slideshow", Class::Layer(1)),
     ("ui-egui", Class::Layer(5)),
     ("mcp", Class::Layer(5)),
     ("surface", Class::Layer(2)),
@@ -109,6 +111,7 @@ pub const TABLE: &[(&str, Class)] = &[
     // L6 apps and tooling
     ("app", Class::Exempt),
     ("cli", Class::Exempt),
+    ("cli-launcher", Class::Exempt),
     ("web", Class::Exempt),
     ("android", Class::Exempt),
     ("xtask", Class::Exempt),
@@ -124,8 +127,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "raster"],
     &["brand", "tiff"],
     &["brand", "sysmem"],
-    &["brand", "fetch"],
-    &["brand", "net"],
+    &["brand", "diag"],
+    // the model downloader is a layer over the one HTTP stack
+    &["brand", "net", "fetch"],
+    &["brand", "onnxrt"],
     // the updater reads the release feed over the network crate, for the brand's repository
     &["brand", "net", "updater"],
     // the updater asks Windows Installer whether the MSI installed the running program
@@ -137,6 +142,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
     &["tiff", "raster"],
     &["denoise-core", "denoise"],
+    // the cable remover rebuilds a line with the content-aware fill's membrane and dilation helpers
+    &["inpaint", "cable"],
     // the MediaPipe models run on the face models' device program and accelerator (the GPU)
     &["faces", "tflite"],
     &["meta", "raw"],
@@ -147,6 +154,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // camdb organises the colour data the raw decoder uses
     &["raw", "camdb"],
     &["raw", "camprof"],
+    // the fidelity chart is the profiler's ColorChecker reference
+    &["camprof", "fidelity"],
     // the PDF writer embeds fonts laid out by the type engine
     &["text", "pdf"],
     // L3: the Immich client writes remote links into the catalog

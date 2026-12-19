@@ -1,6 +1,4 @@
-//! Convert to DNG: a raw photo's original is re-encoded as a lossless DNG (its develop settings
-//! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
-//! disk; undo relinks the photo to it.
+//! Convert to DNG: re-encodes raw original as lossless DNG (with XMP) next to it and relinks; undo relinks back to original.
 
 use std::path::Path;
 
@@ -8,6 +6,7 @@ use lcc_catalog::{MediaKind, Op, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
+use crate::io_sched::job::{ByteKind, Side};
 use crate::{Result, Session};
 
 /// `<stem>.dng`, then `<stem>-2.dng`, `<stem>-3.dng`… next to `path`.
@@ -18,29 +17,52 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
     (1u64..).map(move |n| if n == 1 { dir.join(format!("{stem}.dng")) } else { dir.join(format!("{stem}-{n}.dng")) })
 }
 
-/// Write the DNG for raw file `path` (develop settings in `packet`) next to it under a free name;
-/// returns the new path. An empty `packet` writes no XMP.
-///
-/// The DNG is checked before anyone relies on it (Convert to DNG relinks the photo to it, Copy as
-/// DNG deletes the raw copy): the encoded file must decode to the same raw data, and it is
-/// written to a temp file, synced, read back identical and only then given its name — never
-/// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
+/// Writes lossless DNG for `path` (with `packet` XMP if non-empty) to a temp file, verifies round-trip decode + read-back, then atomically renames.
 pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<String, String> {
     write_dng_with(s.media.file_bytes.as_ref(), path, packet)
 }
 
-/// [`write_dng_for`] without the session (imports convert on a worker thread).
+/// [`write_dng_for`] without session (for worker-thread imports); reports I/O scheduler phases (§5.2).
 pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+    write_dng_to(file_bytes, path, packet, &mut dng_names(path))
+}
+
+/// [`write_dng_with`], the DNG given the first free name of `names` (a plug-in's `convert.toDng`
+/// names one: taken, nothing is written).
+pub(crate) fn write_dng_to(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    packet: String,
+    names: &mut dyn Iterator<Item = std::path::PathBuf>,
+) -> std::result::Result<String, String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
-        None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
+        None => crate::bounded_read::read_bounded_as(Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES, ByteKind::ReadBack)
+            .map_err(|e| format!("{path}: {e}"))?,
     };
-    let mut raw = lcc_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    crate::camera_preview::with_starting_colour(&mut raw, &bytes);
-    drop(bytes);
-    let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
-        .map_err(|e| e.to_string())?;
-    let back = lcc_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
+    let dng = {
+        // pure CPU, between the read of the raw and the write of the DNG
+        let _computing = crate::memory::computing();
+        let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+        crate::camera_preview::with_starting_colour(&mut raw, &bytes);
+        drop(bytes);
+        // the raw's own geometry is written as it is, so its look (a gain table map included) goes with it whole: `write_dng`
+        // takes it through `for_picture(ActiveArea)`
+        // (a raw whose opcode lists were damaged or too long to be read whole is refused here, `RawError::OpcodesUnread`: the
+        // copy would silently lose the opcodes that were not read; nothing is written and the original is untouched)
+        let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
+            .map_err(|e| format!("{path}: {e}"))?;
+        check_written(&raw, &dng, path)?;
+        dng
+    };
+    crate::bounded_read::on(Side::Dest);
+    let out = lcc_catalog::safe_file::write_new_unique_progress(names, &dng, &JobWrites)
+        .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
+    Ok(out.to_string_lossy().to_string())
+}
+
+fn check_written(raw: &lcc_raw::RawImage, dng: &[u8], path: &str) -> std::result::Result<(), String> {
+    let back = lcc_raw::decode_unlifted(dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
     let same = match (&back.data, &raw.data) {
         (lcc_raw::RawData::U16(a), lcc_raw::RawData::U16(b)) => a == b,
         (lcc_raw::RawData::F32(a), lcc_raw::RawData::F32(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
@@ -49,10 +71,23 @@ pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path
     if (back.width, back.height, back.cpp) != (raw.width, raw.height, raw.cpp) || !same {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
-    drop((raw, back));
-    let out = lcc_catalog::safe_file::write_new_unique(&mut dng_names(path), &dng)
-        .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
-    Ok(out.to_string_lossy().to_string())
+    Ok(())
+}
+struct JobWrites;
+
+impl lcc_catalog::safe_file::WriteProgress for JobWrites {
+    fn wrote(&self, n: usize) {
+        crate::bounded_read::count_bytes(ByteKind::Written, u64::try_from(n).unwrap_or(u64::MAX));
+    }
+
+    fn read_back(&self, n: usize) {
+        crate::bounded_read::count_bytes(ByteKind::ReadBack, u64::try_from(n).unwrap_or(u64::MAX));
+    }
+
+    fn flushing(&self, flush: &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+        crate::bounded_read::on(Side::Dest);
+        crate::memory::while_flushing(flush)
+    }
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
@@ -137,9 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
     )]
 }
 
-/// Edit in an external editor, the engine half: render the photo with its edits as a 16-bit
-/// TIFF (or PSD, or 8-bit) next to the original (`<name>-Edit.tif`, never overwriting), add it to
-/// the library and stack it on top of the original. The host opens the file in the editor.
+/// Render edit copy next to original (`<name>-Edit.tif`), import, and stack on top; host opens file.
 fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.editExternal";
     let mut ids = s.targets(p)?;
@@ -184,11 +217,8 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}))
 }
 
-/// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
 const MAX_EDIT_COPIES: usize = 50;
 
-/// One photo's edit copy for [`edit_external`]: rendered with `opts` next to its original (a demo
-/// photo into `dir`), added to the library and stacked on top of the original, expanded.
 fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate::export::ExportOptions, cmd: &'static str) -> Result<Value> {
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, format!("no photo {}", id.0)))?;
     let dir = match &ph.source {
@@ -205,7 +235,17 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
         written.push(path.to_string());
         Ok(())
     };
-    let to = crate::export::Destination { dir: dir.clone(), exact: None };
+    // (written durably through `write`, which records the file: no separate new-file writer)
+    // the photo's own `-Edit` copies whose file is gone may be written again: the import below relinks them (FX-185)
+    let restores = s
+        .catalog
+        .photos()
+        .filter_map(|c| match &c.source {
+            Source::File { path } if is_edit_copy_name(&ph.file_name, &dir, path) && !Path::new(path).exists() => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new: None, restores };
     crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(cmd, "nothing was written"))?;
@@ -233,8 +273,10 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             Some((copy, path)) => {
                 // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a
                 // restored copy left its stack when it was deleted, and one still in it may be under the original or collapsed
-                let shown =
-                    s.catalog.stack_of(lcc_catalog::PhotoId(copy)).is_some_and(|st| st.photos.contains(&id) && st.top().0 == copy && !st.collapsed);
+                let shown = s
+                    .catalog
+                    .stack_of(lcc_catalog::PhotoId(copy))
+                    .is_some_and(|st| st.photos.contains(&id) && st.top().is_some_and(|t| t.0 == copy) && !st.collapsed);
                 if !shown {
                     stack_on_top(s, copy, id.0);
                 }
@@ -285,7 +327,7 @@ pub(crate) fn content_op(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, info
     })
 }
 
-/// Ops that fill a photo's empty camera fields (camera, lens, exposure, GPS, capture time) from a fresh probe.
+/// Ops that fill a photo's empty camera fields (camera, serial, lens, exposure, GPS, capture time) from a fresh probe.
 pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
     let (mut m, src) = (ph.meta.clone(), &info.meta);
     let before = m.clone();
@@ -309,6 +351,12 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     if m.lens_make.is_empty() {
         m.lens_make = src.lens_make.clone();
     }
+    // the body's serial keys its sensor maps and the camera body; a Lightroom catalog import has
+    // none of these (its catalog gives make, model and lens only)
+    if m.camera_serial.is_empty() {
+        m.camera_serial = src.camera_serial.clone();
+    }
+    m.lens_range = m.lens_range.or(src.lens_range);
     if m.shutter.is_empty() {
         m.shutter = src.shutter.clone();
         m.exposure_time = src.exposure_time;
@@ -405,17 +453,63 @@ pub(crate) fn as_shot_wb_op(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, i
     (ph.develops_raw() && !ph.relative_wb() && ph.as_shot_wb != Some(read)).then_some(Op::SetAsShotWb { id, wb: Some(read) })
 }
 
+/// Which photos a probe's results reach ([`reload_ops`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// The photo and the rest of its same-file family: a reload of a virtual copy refreshes its
+    /// master and the other copies on that file too, and gives the master the SHA-1 (copies
+    /// themselves never take one, [`takes_sha1`]).
+    Family,
+    /// Only the photo itself: a relink, probed before its [`Op::Relink`] applies. Its family still
+    /// names the old file, so none of the new file's facts (content hash, size, dimensions, lens,
+    /// white balance, SHA-1) are theirs.
+    Target,
+}
+
+/// Whether `p` takes a SHA-1 computed from its file: it has none yet, is no virtual copy, is in the
+/// library (not in Recently Deleted, not only browsed in a folder: [`lcc_catalog::Photo::in_library`]),
+/// and its file is its original (not an Immich link-only photo's preview). The SHA-1 back-fill
+/// ([`crate::remote::sha1_pending`]), the Immich back-fill's result and a vignetting calibration's
+/// reference ask this too.
+pub(crate) fn takes_sha1(p: &lcc_catalog::Photo) -> bool {
+    p.sha1.is_none() && p.copy_of.is_none() && p.in_library() && !super::recheck::link_only(p) && matches!(p.source, Source::File { .. })
+}
+
+/// The op that records a probe's SHA-1 for `ph`, when it [`takes_sha1`] and the probe's value is one
+/// ([`lcc_catalog::is_sha1_hex`]; [`Op::SetSha1`] refuses anything else, and one refused op fails its
+/// whole batch).
+fn sha1_op(ph: &lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
+    let h = info.sha1.as_deref().filter(|h| lcc_catalog::is_sha1_hex(h))?;
+    takes_sha1(ph).then(|| Op::SetSha1 { id: ph.id, sha1: Some(h.to_string()) })
+}
+
 /// The ops that bring photo `id` and its virtual copies up to date with what their file is now
-/// (`info`, a fresh probe), appended to `ops`; the photos they change are appended to `changed`.
-/// Reload and the preview-only recheck (`library.recheckPreviewOnly`) share it.
+/// (`info`, a fresh probe), appended to `ops`; the photos whose file facts change are appended to
+/// `changed`. `reach` says whether the photo's same-file family takes them too ([`Reach`]). Photos
+/// given the probe's SHA-1 are appended to `hashed` instead (the caller queues them for the Immich
+/// checksum lookup, [`queue_link_check`], once the ops are committed); one given only a SHA-1 is not
+/// in `changed`. Read Originals, Reload, the preview-only recheck (`library.recheckPreviewOnly`) and
+/// relinking share it.
 pub(crate) fn reload_ops(
     cat: &lcc_catalog::Catalog,
     id: lcc_catalog::PhotoId,
     info: &crate::media::ProbeInfo,
+    reach: Reach,
     ops: &mut Vec<Op>,
     changed: &mut Vec<lcc_catalog::PhotoId>,
+    hashed: &mut Vec<lcc_catalog::PhotoId>,
 ) {
     let Some(ph) = cat.photo(id) else { return };
+    let mut give_sha1 = |p: &lcc_catalog::Photo, ops: &mut Vec<Op>| {
+        // (two photos of one family in the same run would otherwise give it twice)
+        if !hashed.contains(&p.id)
+            && let Some(op) = sha1_op(p, info)
+        {
+            ops.push(op);
+            hashed.push(p.id);
+        }
+    };
+    give_sha1(ph, ops);
     // camera fields the catalog lacks (e.g. a raw imported before its format was read) are filled in;
     // nothing already set is overwritten
     let meta_ops = fill_missing_meta(id, ph, info);
@@ -425,9 +519,13 @@ pub(crate) fn reload_ops(
         ops.append(&mut mine);
         changed.push(id);
     }
-    // A selected copy refreshes its same-file family too, but only the explicit target gets missing descriptive
-    // metadata above. Relinked copies keep their own file facts.
+    // A selected copy refreshes its same-file family too, but only the explicit target gets missing camera fields
+    // above. Relinked copies keep their own file facts, and a relink reaches no one but its target.
+    if reach == Reach::Target {
+        return;
+    }
     for c in cat.photos().filter(|c| c.id != id && shares_reload_source(c, ph)) {
+        give_sha1(c, ops);
         // Copies may have independently edited metadata: repair only a recognisable legacy shutter value, not every
         // missing field on the copy (upstream #1692).
         let mut meta = c.meta.clone();
@@ -445,6 +543,16 @@ pub(crate) fn reload_ops(
     }
 }
 
+/// Queue photos that just got their SHA-1 ([`reload_ops`]' `hashed`) for the Immich checksum lookup,
+/// as the SHA-1 back-fill and import do: `remote.pump` asks each connected server whether it has them.
+/// Call it once their ops are committed.
+pub(crate) fn queue_link_check(s: &mut Session, hashed: &[lcc_catalog::PhotoId]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    s.remote.link_queue.extend_from_slice(hashed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (s, hashed);
+}
+
 /// Copies share probe results only while both the family and the actual file agree.
 pub(crate) fn shares_reload_source(a: &lcc_catalog::Photo, b: &lcc_catalog::Photo) -> bool {
     a.copy_of.unwrap_or(a.id) == b.copy_of.unwrap_or(b.id)
@@ -452,15 +560,15 @@ pub(crate) fn shares_reload_source(a: &lcc_catalog::Photo, b: &lcc_catalog::Phot
 }
 
 /// Re-read photos whose files changed on disk (an external editor saved them): new size,
-/// dimensions and content hash, cached sources dropped. The app runs the same steps
+/// dimensions and content hash (and the SHA-1 when none is known yet), cached sources dropped. The app runs the same steps
 /// ([`crate::cmd::reload`]) with the files read on a worker thread. → {reloaded: [ids]}
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     use crate::cmd::reload as r;
     let items = r::plan(s, p)?;
     let probe = r::file_probe(s);
-    let results = r::probe(probe.as_ref(), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
-    let reloaded = r::apply(s, items, results)?;
-    Ok(r::to_json(&reloaded))
+    let results = r::probe(probe.as_ref(), &items, &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), &|_| {});
+    let applied = r::apply(s, items, results)?;
+    Ok(r::to_json(&applied))
 }
 
 /// Duplicate: copy the file next to itself (`<name>-copy`, never overwriting) and add it with the
@@ -528,8 +636,16 @@ fn render_to_dng(s: &mut Session, p: &Value) -> Result<Value> {
 /// Enabled when a selected photo is a DNG file (asked every frame: only the selection is looked at).
 fn has_dng_selection(s: &Session) -> std::result::Result<(), String> {
     let ids = if s.selection.ids.is_empty() { s.selection.active.iter().copied().collect::<Vec<_>>() } else { s.selection.ids.clone() };
-    let any = ids.iter().filter_map(|id| s.catalog.photo(*id)).any(|p| matches!(&p.source, Source::File { path } if crate::dng_update::is_dng(path)));
-    if any { Ok(()) } else { Err("no DNG selected".into()) }
+    let dngs =
+        || ids.iter().filter_map(|id| s.catalog.photo(*id)).filter(|p| matches!(&p.source, Source::File { path } if crate::dng_update::is_dng(path)));
+    // (a virtual copy's file is its master's: the update would write the copy's edits into it)
+    if dngs().any(|p| p.copy_of.is_none()) {
+        Ok(())
+    } else if dngs().next().is_some() {
+        Err("a virtual copy's file is its master's: select the master".into())
+    } else {
+        Err("no DNG selected".into())
+    }
 }
 
 /// Metadata ▸ Update DNG Preview & Metadata: see [`crate::dng_update`]. Here all in one go; the
@@ -549,7 +665,7 @@ fn decode_photo(s: &Session, id: lcc_catalog::PhotoId) -> std::result::Result<(S
         Some(r) => r(path)?,
         None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
     };
-    let raw = lcc_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    let raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     Ok((path.clone(), raw, bytes))
 }
 
@@ -584,7 +700,7 @@ fn flat_field(s: &mut Session, p: &Value) -> Result<Value> {
             crate::camera_preview::with_starting_colour(&mut raw, &bytes);
             drop(bytes);
             lcc_raw::flatfield::apply(&ff, &mut raw).map_err(|e| format!("{path}: {e}"))?;
-            let dng = lcc_raw::write_dng(&raw, &Default::default()).map_err(|e| e.to_string())?;
+            let dng = lcc_raw::write_dng(&raw, &Default::default()).map_err(|e| format!("{path}: {e}"))?;
             lcc_raw::decode(&dng).map_err(|e| format!("{path}: the corrected DNG doesn't decode ({e})"))?;
             let pp = Path::new(&path);
             let dir = pp.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -635,15 +751,18 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             has_selection,
             duplicate
         ),
-        cmd!(
-            "photo.reload",
-            "Reload from Disk",
-            ["Photo", "File"],
-            None,
-            "{ids?}: re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable) and the reply is {background: true, count} unless `wait: true` → {reloaded}",
-            has_selection,
-            reload
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.reload",
+                "Reload from Disk",
+                ["Photo", "File"],
+                None,
+                "{ids?}: re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable) and the reply is {background: true, count} unless `wait: true` → {reloaded, failed: [{id, error}] (files that couldn't be read, left unchanged)}",
+                has_selection,
+                reload
+            )
+        },
         cmd!(
             "photo.editExternal",
             "Edit Copy for External Editor",
@@ -672,7 +791,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 "Update DNG Preview & Metadata",
                 ["Metadata"],
                 None,
-                "{ids?, longEdge?: 256..4096 (1024), quality?: 1..100 (85)}: for each selected DNG (or `ids`, at most 500) rewrite the file atomically with a JPEG preview of the current edit (an sRGB preview IFD in SubIFDs; a preview of this app's from before is replaced) and the photo's current XMP embedded (merged into the packet already there); the raw data stays byte for byte. Refused with the reason, file untouched: DNGs written by Adobe software, BigTIFF, unreadable or unfamiliar structures, an embedded XMP that cannot be read; non-DNG photos are skipped. Shows in the activity stack (cancel between photos) → {updated: [{id, path, bytes, preview: [w, h], replacedPreviews}], skipped: [{id, name, reason}], failed: [{id, name, error}], cancelled}",
+                "{ids?, longEdge?: 256..4096 (1024), quality?: 1..100 (85)}: for each selected DNG (or `ids`, at most 500) rewrite the file atomically with a JPEG preview of the current edit (an sRGB preview IFD in SubIFDs; a preview of this app's from before is replaced) and the photo's current XMP embedded (merged into the packet already there); the raw data stays byte for byte. Refused with the reason, file untouched: DNGs written by Adobe software, unreadable or unfamiliar structures, an embedded XMP that cannot be read; non-DNG photos are skipped. Shows in the activity stack (cancel between photos) → {updated: [{id, path, bytes, preview: [w, h], replacedPreviews}], skipped: [{id, name, reason}], failed: [{id, name, error}], cancelled}",
                 has_dng_selection,
                 update_dng_preview
             )
@@ -844,16 +963,19 @@ mod tests {
         s.catalog.apply(Op::SetEmbeddedLens { id, lens: None }).unwrap();
         s.catalog.apply(Op::SetDevelop { id, settings: std::sync::Arc::new(old), label: "x".into(), edited: None }).unwrap();
         s.media.forget(id);
-        let before = s.render_now(id, 160, 120).unwrap().image.data;
+        // (no render before the Reload: since upstream #3781 a decode records the file's lens in the catalog itself,
+        // which would leave Reload nothing to read; the uncorrected render is taken after the Undo instead)
         let r = s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
         assert_eq!(r["reloaded"], json!([id.0]));
         let now = s.catalog.photo(id).unwrap().clone();
         assert_eq!(now.embedded_lens, ph.embedded_lens);
         assert!(now.develop.optics.lens_profile && !now.is_edited());
-        assert_ne!(s.render_now(id, 160, 120).unwrap().image.data, before, "the corrected render differs");
+        let corrected = s.render_now(id, 160, 120).unwrap().image.data;
         s.execute("edit.undo", &json!({})).unwrap();
         let undone = s.catalog.photo(id).unwrap();
         assert!(undone.embedded_lens.is_none() && !undone.develop.optics.lens_profile, "one undo step");
+        s.media.forget(id);
+        assert_ne!(s.render_now(id, 160, 120).unwrap().image.data, corrected, "the corrected render differs");
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
@@ -1022,8 +1144,8 @@ mod tests {
         info.meta.shutter = "0.4".into();
         info.meta.exposure_time = Some(0.4);
         info.meta.title = "File title".into();
-        let (mut ops, mut changed) = (Vec::new(), Vec::new());
-        reload_ops(&cat, source.id, &info, &mut ops, &mut changed);
+        let (mut ops, mut changed, mut hashed) = (Vec::new(), Vec::new(), Vec::new());
+        reload_ops(&cat, source.id, &info, Reach::Family, &mut ops, &mut changed, &mut hashed);
         for op in ops {
             cat.apply(op).unwrap();
         }
@@ -1038,5 +1160,167 @@ mod tests {
         for id in [2, 3, 4, 5] {
             assert_eq!(cat.photo(PhotoId(id)).unwrap().meta.title, "My copy", "{id}");
         }
+    }
+
+    /// A job state for the thread, on a fake clock.
+    fn job() -> std::sync::Arc<crate::io_sched::JobState> {
+        let clock: std::sync::Arc<dyn crate::io_sched::clock::Clock> = std::sync::Arc::new(crate::io_sched::clock::FakeClock::default());
+        let key = lcc_catalog::folders::volume_key("/a", &lcc_catalog::folders::Mounts::none());
+        std::sync::Arc::new(crate::io_sched::JobState::new(1, key, clock, std::sync::Weak::new()))
+    }
+
+    /// Copy as DNG's write, as its job sees it: the DNG's bytes written and read back count as such
+    /// (on the destination), and its temp file's flush runs as flushing, so the stall clock pauses
+    /// for it as for a copy's flush (the computing span is open during the flush, closed after).
+    #[test]
+    fn a_dngs_write_counts_its_bytes_and_flushes_as_flushing() {
+        use lcc_catalog::safe_file::WriteProgress;
+        let job = job();
+        let spans = crate::memory::with_job(Some(job.clone()), || {
+            JobWrites.wrote(10);
+            JobWrites.read_back(4);
+            let mut during = None;
+            JobWrites
+                .flushing(&mut || {
+                    during = Some(job.computing_for(job.now()).is_some());
+                    Ok(())
+                })
+                .unwrap();
+            (during, job.computing_for(job.now()).is_some())
+        });
+        assert_eq!(spans, (Some(true), false), "computing during the flush only");
+        let m = job.moved();
+        assert_eq!((m.read, m.written, m.read_back), (0, 10, 4));
+        assert_eq!(job.on(), Some(Side::Dest));
+    }
+
+    /// The raw is read as a media file: a FIFO in its place (which `std::fs::read` would open and
+    /// wait on for a writer forever) is refused at once, and nothing is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_the_raw_is_refused_without_waiting() {
+        let dir = std::env::temp_dir().join(format!("lcc-dng-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("a.nef");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.to_string_lossy().to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(write_dng_with(None, &path, String::new()));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a FIFO must not be opened and waited on");
+        assert!(got.as_ref().is_err_and(|e| e.contains("not a regular file")), "{got:?}");
+        assert!(!dir.join("a.dng").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Convert / Copy as DNG writes the raw's own geometry as it is, so the gain table map of a raw that carries one (positioned
+    /// on its active area) goes into the DNG with the rest of its look, and a raw without one gets none.
+    #[test]
+    fn a_converted_dng_keeps_the_gain_table_map() {
+        let dir = crate::tests_xmp::temp_dir("convert-gain-map");
+        let (with, map) = crate::tests_xmp::synthetic_dng_with_gain_table_map();
+        let source = dir.join("a.nef");
+        std::fs::write(&source, &with).unwrap();
+        let out = write_dng_with(None, &source.to_string_lossy(), String::new()).unwrap();
+        let back = lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(back.color.profile.gain_table_map.as_ref(), Some(&map), "the map is kept");
+        let plain = dir.join("b.nef");
+        std::fs::write(&plain, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let out = write_dng_with(None, &plain.to_string_lossy(), String::new()).unwrap();
+        assert!(lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap().color.profile.gain_table_map.is_none(), "no map in, none out");
+    }
+
+    /// Convert / Copy as DNG / the import's conversion / a plug-in's `convert.toDng` all write through [`write_dng_with`]: a raw
+    /// whose opcode list was cut by the reader (past its cap of 4096 opcodes, or truncated) is refused with the message that
+    /// says what is wrong and that the original is untouched, and nothing is written; the boundary is the first opcode not read
+    /// (4095 and 4096 are converted, 4097 is not). The source is byte for byte what it was and the folder holds no other file.
+    #[test]
+    fn a_raw_whose_opcode_list_was_not_read_whole_is_not_converted() {
+        let dir = crate::tests_xmp::temp_dir("convert-unread");
+        let base = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+        for (what, ops, declared, unread) in [
+            ("one below the cap", 4095, None, 0usize),
+            ("exactly the cap", 4096, None, 0),
+            ("one past the cap", 4097, None, 1),
+            ("truncated", 3, Some(10u32), 7),
+        ] {
+            let sub = dir.join(what.replace(' ', "-"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let source = sub.join("a.nef");
+            let bytes = crate::tests_xmp::with_opcode_list3(&base, ops, declared);
+            std::fs::write(&source, &bytes).unwrap();
+            let path = source.to_string_lossy().to_string();
+            let got = write_dng_with(None, &path, String::new());
+            let mut names: Vec<String> = std::fs::read_dir(&sub).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+            names.sort();
+            if unread == 0 {
+                let out = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(names, ["a.dng", "a.nef"], "{what}");
+                let back = lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap();
+                assert_eq!((back.opcodes.list3.len(), back.opcodes.unread), (ops, 0), "{what}");
+            } else {
+                let e = got.expect_err(what);
+                assert!(e.starts_with(&format!("{path}: ")), "{what}: names the file: {e}");
+                assert!(e.contains(&format!("{unread} of its opcodes could not be read")), "{what}: {e}");
+                assert!(e.contains("damaged or longer than") && e.contains("original file is untouched"), "{what}: {e}");
+                assert_eq!(names, ["a.nef"], "{what}: nothing is left behind");
+                assert_eq!(std::fs::read(&source).unwrap(), bytes, "{what}: the raw is untouched");
+            }
+        }
+    }
+
+    /// A 64 x 64 RGGB mosaic (12-bit, black 528) whose samples stop at `clip`: a sensor that saturates before its stated white.
+    fn clipping_mosaic(clip: u16) -> lcc_raw::RawImage {
+        let data = (0..64 * 64).map(|i| (528 + ((i % 64) * 60 + (i / 64) * 7) as u16 % 4000).min(clip)).collect();
+        lcc_raw::RawImage {
+            format: lcc_raw::RawFormat::Nef,
+            width: 64,
+            height: 64,
+            cpp: 1,
+            data: lcc_raw::RawData::U16(data),
+            cfa: lcc_raw::Cfa::bayer("RGGB"),
+            bits: 12,
+            black: lcc_raw::BlackLevel::uniform(528.0),
+            white: vec![4095.0],
+            active_area: lcc_raw::Rect::new(0, 0, 64, 64),
+            crop: lcc_raw::Rect::new(0, 0, 64, 64),
+            orientation: lcc_raw::Orientation::Normal,
+            color: Default::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: Default::default(),
+            metadata: Default::default(),
+            lens_metadata: Default::default(),
+        }
+    }
+
+    /// `decode` of a DNG lifts a colour piled up below the stated white to the white, so the DNG written from a raw whose
+    /// channels clip early does not decode to that raw: the conversion's own check must not call that a different raw. It
+    /// compares the samples as stored, and still refuses data that is different, a wrong size or the wrong kind of sample.
+    #[test]
+    fn a_raw_with_an_early_clipping_channel_converts_and_a_different_one_does_not() {
+        let raw = clipping_mosaic(3567);
+        let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions::default()).expect("writes");
+        // fixture: the lift is what makes `decode` differ, so the old comparison refused this conversion
+        let lifted = lcc_raw::decode(&dng).expect("decodes");
+        assert_ne!(lifted.data, raw.data, "fixture: decode lifts the clipped samples to the white");
+        assert!(check_written(&raw, &dng, "a.nef").is_ok(), "{:?}", check_written(&raw, &dng, "a.nef"));
+        // data that is different is still refused: one sample changed after the write, a sample type, a size
+        let mut other = raw.clone();
+        if let lcc_raw::RawData::U16(d) = &mut other.data {
+            d[100] = d[100].wrapping_add(1);
+        }
+        assert!(check_written(&other, &dng, "a.nef").is_err_and(|e| e.contains("doesn't hold the same raw data")));
+        let floats = lcc_raw::RawImage { data: lcc_raw::RawData::F32(vec![0.5; 64 * 64]), ..raw.clone() };
+        assert!(check_written(&floats, &dng, "a.nef").is_err());
+        let taller = lcc_raw::RawImage { height: 32, data: lcc_raw::RawData::U16(vec![600; 64 * 32]), ..raw.clone() };
+        assert!(check_written(&taller, &dng, "a.nef").is_err());
+        // a raw that does not clip early passes as before, and a file that is no DNG says so
+        let plain = clipping_mosaic(u16::MAX);
+        assert!(check_written(&plain, &lcc_raw::write_dng(&plain, &lcc_raw::DngWriteOptions::default()).expect("writes"), "b.nef").is_ok());
+        assert!(check_written(&raw, b"not a dng", "a.nef").is_err_and(|e| e.contains("doesn't decode")));
     }
 }

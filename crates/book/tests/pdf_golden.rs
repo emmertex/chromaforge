@@ -1,7 +1,7 @@
-//! Golden PDF test for book export (Phase 3 gate): the written PDF is parsed back with `lopdf`
-//! (valid cross-reference table, page count, page/trim boxes, embedded image resolution, subset
-//! font with every drawn character mapped) and rasterised with `hayro` (pure Rust,
-//! MIT/Apache-2.0, dev-only) against expectations kept in code — no committed images.
+//! Golden PDF test: the written PDF is parsed back with `lopdf` (valid xref, page count,
+//! page/trim boxes, embedded image resolution, subset font with every drawn character mapped) and
+//! rasterised with `hayro` (pure Rust, MIT/Apache-2.0, dev-only) against expectations in code —
+//! no committed images.
 
 use std::sync::Arc;
 
@@ -11,7 +11,6 @@ use lcc_raster::Rgba8;
 use lcc_text::TextEngine;
 use lopdf::{Dictionary, Object};
 
-/// Every photo: left half red, right half blue.
 struct Halves;
 impl PhotoSource for Halves {
     fn image(&self, _: &str, _: usize) -> Result<Rgba8, String> {
@@ -59,7 +58,7 @@ fn book_pdf_is_structurally_valid_with_embedded_fonts_and_images() {
     let mut e = TextEngine::new();
     let bytes = lcc_book::export::export_pdf(&b, &Halves, &mut e, &mut |_, _| true).unwrap();
     let doc = lopdf::Document::load_mem(&bytes).expect("valid xref and trailer");
-    // xref: every in-use object listed resolves, and /Size covers the highest id.
+    // xref: every in-use object resolves; /Size covers the highest id.
     let size = doc.trailer.get(b"Size").unwrap().as_i64().unwrap() as u32;
     assert!(doc.objects.keys().all(|(id, _)| *id < size), "trailer /Size {size}");
     assert!(doc.reference_table.entries.len() >= doc.objects.len().saturating_sub(1), "xref covers the objects");
@@ -77,7 +76,7 @@ fn book_pdf_is_structurally_valid_with_embedded_fonts_and_images() {
         assert!((mb[2] - pw).abs() < 0.01 && (mb[3] - ph).abs() < 0.01, "{mb:?}");
         let tb = nums(&doc, pd.get(b"TrimBox").unwrap());
         assert!((tb[0] - bleed).abs() < 0.01 && (tb[2] - (pw - bleed)).abs() < 0.01, "{tb:?}");
-        // One full-bleed JPEG at the book's resolution (72 ppi → 1 px per pt).
+        // one full-bleed JPEG at the book's resolution (72 ppi → 1 px per pt)
         let res = dict(&doc, pd.get(b"Resources").unwrap());
         let xo = dict(&doc, res.get(b"XObject").unwrap());
         assert_eq!(xo.len(), 1);
@@ -96,7 +95,7 @@ fn book_pdf_is_structurally_valid_with_embedded_fonts_and_images() {
                     Object::Stream(s) => String::from_utf8_lossy(&s.decompressed_content().unwrap()).into_owned(),
                     o => panic!("{o:?}"),
                 };
-                // Every character drawn on the cover has a glyph mapped back to it.
+                // every character drawn on the cover has a glyph mapped back to it
                 for ch in "SumerHöh".chars() {
                     let hex = format!("<{:04X}>", ch as u32);
                     assert!(cmap.to_uppercase().contains(&hex), "{ch} missing from ToUnicode");
@@ -113,7 +112,7 @@ fn book_pdf_is_structurally_valid_with_embedded_fonts_and_images() {
     }
     assert!(saw_font, "cover title embedded as a font");
 
-    // Raster: an interior page shows the photos' red and blue halves in about equal parts.
+    // raster: an interior page shows the photos' red and blue halves in about equal parts
     let pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes)).unwrap();
     let rendered = hayro::render_pdf(&pdf, 0.5, hayro::hayro_interpret::InterpreterSettings::default(), Some(1..=1)).unwrap();
     let p = &rendered[0];

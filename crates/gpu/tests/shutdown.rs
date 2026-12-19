@@ -40,7 +40,8 @@ fn nothing_renders_on_the_gpu_once_the_process_is_ending() {
         })
     };
     if has_gpu {
-        while rendered.load(Ordering::SeqCst) == 0 && !refused.load(Ordering::SeqCst) {
+        let end = std::time::Instant::now() + Duration::from_secs(120);
+        while rendered.load(Ordering::SeqCst) == 0 && !refused.load(Ordering::SeqCst) && std::time::Instant::now() < end {
             std::thread::yield_now();
         }
         assert!(rendered.load(Ordering::SeqCst) > 0, "the GPU renders before the shutdown ({:?})", lcc_gpu::last_fallback());
@@ -54,6 +55,6 @@ fn nothing_renders_on_the_gpu_once_the_process_is_ending() {
     assert!(lcc_gpu::render(&src, &info, &s, &req, None).is_none(), "no GPU render once the process is ending");
     assert!(lcc_gpu::wait_idle(Duration::ZERO));
     if has_gpu {
-        assert_eq!(lcc_gpu::unavailable_reason().as_deref(), Some("the app is closing"));
+        assert_eq!(lcc_gpu::unavailable_reason().as_deref(), Some(lcc_gpu::CLOSING));
     }
 }

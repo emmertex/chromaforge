@@ -1,5 +1,4 @@
 //! Ported from OneSlips (NOTES-1028 notes 15, 16 and 29): how soon a slider follows the pointer, ← / → through a
-//! selection, and what a brush stroke on a synced selection sets off.
 
 use std::time::Duration;
 
@@ -26,7 +25,6 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     r["result"].clone()
 }
 
-/// Selects the first `n` photos of the view (the first active), with Auto Sync on for more than one.
 fn select_synced(h: &mut Headless, n: usize) -> Vec<PhotoId> {
     let ids: Vec<PhotoId> = h.app.session.visible_cloned().into_iter().take(n).collect();
     assert_eq!(ids.len(), n, "the demo has {n} photos");
@@ -41,11 +39,8 @@ fn press(h: &mut Headless, pos: egui::Pos2, pressed: bool) {
     h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
 }
 
-/// Note 15: a press on a slider and a slow drag (1 point a frame) moves the value from the first frames the pointer
-/// moves (it waited for egui's 6-point click distance), and the drag is one undo step.
 #[test]
 fn a_slider_follows_a_slow_drag_from_its_first_move() {
-    // (three photos with Auto Sync: the single photo's drag is the same path without the sync)
     {
         let n = 3usize;
         let mut h = detail();
@@ -81,7 +76,6 @@ fn a_slider_follows_a_slow_drag_from_its_first_move() {
     }
 }
 
-/// Note 16 in the app: → and ← (keys) step through the selection in Detail and Grid, keep it, and wrap.
 #[test]
 fn arrow_keys_step_through_the_selection_in_detail_and_grid() {
     let mut h = detail();
@@ -104,8 +98,6 @@ fn arrow_keys_step_through_the_selection_in_detail_and_grid() {
     }
 }
 
-/// Note 29: while the photographer paints (and for a moment after each stroke) the thumbnails of the other photos an
-/// edit reached keep the one they have; then they follow.
 #[test]
 fn while_painting_the_other_photos_thumbnails_wait() {
     let mut h = detail();
@@ -129,7 +121,6 @@ fn while_painting_the_other_photos_thumbnails_wait() {
     assert_ne!(key(&h), before, "its thumbnail follows once the painting pauses");
 }
 
-/// The mean brightness (0..255) of the loupe's picture in the headless frame.
 fn loupe_brightness(h: &Headless) -> f64 {
     let img = h.app.image_rect.expect("the photo on screen");
     let shot = h.paint();
@@ -148,8 +139,7 @@ fn loupe_brightness(h: &Headless) -> f64 {
 }
 
 /// Ported from OneSlips (NOTES-1028 note 14): dragging an Optics slider (a lens correction changes the
-/// warp) keeps the photo on screen: a picture is drawn until the next draft arrives, never a black
-/// loupe.
+
 #[test]
 fn an_optics_drag_never_shows_a_black_loupe() {
     let mut h = detail();
@@ -169,4 +159,43 @@ fn an_optics_drag_never_shows_a_black_loupe() {
         exec(&mut h, "develop.endInteraction", json!({}));
         h.settle(SETTLE);
     }
+}
+
+#[test]
+fn wheel_scroll_100k_frame() {
+    if !lcc_testkit::probe("wheel_scroll_100k_frame") {
+        return;
+    }
+    use std::time::Instant;
+    let app = LccApp::new(crate::tests_grid::library_of(100_000), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    h.app.ui.thumb_size = 160.0;
+    h.settle(SETTLE);
+    let canvas = h.app.canvas_rect.expect("grid drawn");
+    h.request("ui.move", json!({"x": canvas.center().x, "y": canvas.center().y}), T);
+    let mut frames = Vec::new();
+    let mut panel = Vec::new();
+    let top0 = h.app.grid_scroll.unwrap_or(0.0);
+    for _ in 0..120 {
+        h.app.synthetic.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        });
+        let t = Instant::now();
+        h.step();
+        frames.push(t.elapsed().as_secs_f64() * 1e3);
+        panel.push(h.app.caches.grid_stats.last_show.as_secs_f64() * 1e3);
+    }
+    assert!(h.app.grid_scroll.unwrap_or(0.0) > top0 + 1000.0, "the wheel scrolled the grid: {:?} from {top0}", h.app.grid_scroll);
+    let pick = |v: &mut Vec<f64>, q: f64| {
+        v.sort_by(f64::total_cmp);
+        v.get(((v.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0)
+    };
+    let (median, p95, in_grid) = (pick(&mut frames, 0.5), pick(&mut frames, 0.95), pick(&mut panel, 0.5));
+    eprintln!("wheel scroll 100k | frame median {median:.1} ms, p95 {p95:.1} ms, grid panel median {in_grid:.2} ms (budget 16 ms)");
+    eprintln!("wheel scroll 100k | frame median: {median:.1} ms wall");
+    assert!(median < 160.0, "wheel-scroll frame median {median:.0} ms, ten times the 16 ms budget");
 }

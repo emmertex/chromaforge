@@ -1,6 +1,7 @@
 //! Camera colour profiles of our own, pooled from many photos of one camera model.
 //!
-//! A raw file without colour matrices (Sony ARW, Nikon NEF, Fujifilm RAF) gets its look fitted to its own embedded camera
+//! A raw file without colour matrices (Sony ARW, Nikon NEF, Fujifilm RAF, Panasonic RW2, Canon CR2 / CR3 / CRW and
+//! the other formats in [`CALIBRATION_EXTENSIONS`]) gets its look fitted to its own embedded camera
 //! JPEG (`camera_preview`), but one photo shows too little of some colours: a lime shirt covering a
 //! few dozen proxy pixels next to a hillside of foliage at the same hue. the CLI's `calibrate`
 //! pools the colour pairs of many photos per model and fits one matrix and hue/saturation/value
@@ -18,7 +19,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// Format version of the profile files.
 const VERSION: u32 = 1;
 /// Largest profile file read (a 5 × 72 × 5 table is ~60 KB of JSON).
 const MAX_FILE: u64 = 4 << 20;
@@ -30,6 +30,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
     ("ILCE-7CR", include_str!("../../../assets/camera-profiles/ILCE-7CR.json")),
     ("ILCE-7M4", include_str!("../../../assets/camera-profiles/ILCE-7M4.json")),
     ("ILCE-7RM5", include_str!("../../../assets/camera-profiles/ILCE-7RM5.json")),
+    ("DMC-GM5", include_str!("../../../assets/camera-profiles/DMC-GM5.json")),
     ("NIKON D5300", include_str!("../../../assets/camera-profiles/NIKON_D5300.json")),
     ("NIKON D750", include_str!("../../../assets/camera-profiles/NIKON_D750.json")),
     ("NIKON D780", include_str!("../../../assets/camera-profiles/NIKON_D780.json")),
@@ -185,9 +186,14 @@ pub fn get(model: &str) -> Option<Arc<CameraProfile>> {
     profile
 }
 
-/// Changes when the profiles folder's contents change (per process): part of the render cache
-/// keys, so thumbnails rendered before a profile existed are not reused after.
+/// Changes when the profiles folder's contents change (per process), and when a camera's raw decoder does
+/// ([`crate::raw_decoder::key`]): part of the render cache keys, so thumbnails rendered before a profile existed, or
+/// by the other decoder, are not reused after.
 pub fn cache_key() -> u64 {
+    profiles_key().wrapping_add(crate::raw_decoder::key().wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+fn profiles_key() -> u64 {
     let slot = cache_key_slot();
     if let Some(key) = *slot.lock().unwrap_or_else(PoisonError::into_inner) {
         return key;
@@ -235,8 +241,6 @@ fn cache_key_for(directory: Option<&Path>) -> u64 {
     h.finish().0 as u64
 }
 
-// --- External `.dcp` camera profiles -------------------------------------------
-//
 // Imported profiles are kept in `<profiles>/dcp/`; the active one for a camera model is a copy at
 // `<profiles>/<model>.dcp`. The active ones are read once per process ([`install_dcps`]), like the
 // JSON profiles, and are part of [`cache_key`], so a change takes effect on the next start.
@@ -333,6 +337,46 @@ pub(crate) fn test_library_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The decoder's profile registries emptied for a test: no active `.dcp`, imported or calibrated profiles (not even
+/// the bundled calibrations) until it drops, when what was installed comes back. A test whose camera must develop
+/// from its own matrices or its fitted look holds this; the registries are per process, so otherwise the answer
+/// would depend on whether some other test in the process had installed the bundled calibrations
+/// ([`install_dcps`]) or a profile of its own. Holds the [`test_library_lock`] for its life.
+#[cfg(test)]
+pub(crate) struct NoInstalledProfiles {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    active: Vec<lcc_raw::dcp::Dcp>,
+    library: Vec<(String, lcc_raw::dcp::Dcp)>,
+    calibrated: Vec<lcc_raw::dcp::Calibrated>,
+}
+
+#[cfg(test)]
+impl NoInstalledProfiles {
+    pub(crate) fn hold() -> NoInstalledProfiles {
+        // (the lock runs `install_dcps` first, so its one-time install never lands inside the empty window)
+        let lock = test_library_lock();
+        let saved = NoInstalledProfiles {
+            _lock: lock,
+            active: lcc_raw::dcp::installed().iter().map(|d| (**d).clone()).collect(),
+            library: lcc_raw::dcp::library().into_iter().map(|(id, d)| (id, (*d).clone())).collect(),
+            calibrated: lcc_raw::dcp::calibrated().iter().map(|c| (**c).clone()).collect(),
+        };
+        lcc_raw::dcp::install(Vec::new());
+        lcc_raw::dcp::install_library(Vec::new());
+        lcc_raw::dcp::install_calibrated(Vec::new());
+        saved
+    }
+}
+
+#[cfg(test)]
+impl Drop for NoInstalledProfiles {
+    fn drop(&mut self) {
+        lcc_raw::dcp::install(std::mem::take(&mut self.active));
+        lcc_raw::dcp::install_library(std::mem::take(&mut self.library));
+        lcc_raw::dcp::install_calibrated(std::mem::take(&mut self.calibrated));
+    }
+}
+
 /// Folder of calibration files under development (debug and test builds only): `{ENV_PREFIX}_CAMERA_CALIBRATIONS`.
 fn dev_calibrations_dir() -> Option<PathBuf> {
     if cfg!(debug_assertions) { lcc_brand::env_os("CAMERA_CALIBRATIONS").map(PathBuf::from) } else { None }
@@ -414,7 +458,8 @@ pub(crate) fn profile_for_at(
     if lcc_raw::color::is_rendered_rgb(color) {
         return None;
     }
-    lcc_raw::dcp::resolve_at(choice, meta.make.as_deref(), meta.model.as_deref()?, meta.lens_model.as_deref(), process)
+    let own_matrix = lcc_raw::color::has_matrix(color);
+    lcc_raw::dcp::resolve_file_at(choice, meta.make.as_deref(), meta.model.as_deref()?, meta.lens_model.as_deref(), own_matrix, process)
 }
 
 /// Whether `id` names a camera-profile choice (`profile.camera`) rather than a look: `lc` (the app's own colour),
@@ -441,7 +486,9 @@ pub fn photo_profile(p: &lcc_catalog::Photo) -> Option<std::sync::Arc<lcc_raw::d
     if !p.develops_raw() {
         return None;
     }
-    lcc_raw::dcp::resolve_camera(&p.develop.profile.camera, &p.meta.camera)
+    // a DNG carries its own colour matrices (no per-photo JPEG fit), which a DNG-only calibration serves (#1119)
+    let own_matrix = p.format.eq_ignore_ascii_case("dng");
+    lcc_raw::dcp::resolve_camera_file(&p.develop.profile.camera, &p.meta.camera, own_matrix)
 }
 
 /// Whether photo `p` develops "As profile": its camera profile has a look of its own and the photo keeps it (the
@@ -471,6 +518,11 @@ struct Model {
 /// Most colour pairs (and, separately, tone samples) kept per photo, so a few busy photos can't dominate a profile.
 const PAIRS_PER_FILE: usize = 4000;
 
+/// Extensions (lower case) of the raw formats [`Pool::add`] can read a look from: the ones whose own
+/// camera JPEG the profile fit reads (`camera_preview::file_local_look`). The CLI's `calibrate` collects
+/// these, so a format the fit supports is not silently left out of a calibration run (upstream #4284).
+pub const CALIBRATION_EXTENSIONS: &[&str] = &["arw", "nef", "nrw", "rw2", "rwl", "raf", "cr3", "cr2", "pef", "srw", "orf", "crw", "mrw", "erf"];
+
 /// Every `n`-th item, `n` chosen to keep at most [`PAIRS_PER_FILE`].
 fn thinned<T>(items: Vec<T>) -> impl Iterator<Item = T> {
     let step = items.len().div_ceil(PAIRS_PER_FILE).max(1);
@@ -478,8 +530,8 @@ fn thinned<T>(items: Vec<T>) -> impl Iterator<Item = T> {
 }
 
 impl Pool {
-    /// Add one raw file's colour pairs. `Ok(None)` when the file can't contribute (not an ARW,
-    /// NEF or RAF without colour matrices, no usable camera JPEG, too little colour).
+    /// Add one raw file's colour pairs. `Ok(None)` when the file can't contribute (not a raw
+    /// without colour matrices, no usable camera JPEG, too little colour).
     pub fn add(&mut self, bytes: &[u8]) -> Result<Option<String>, String> {
         let mut raw = lcc_raw::decode(bytes).map_err(|e| e.to_string())?;
         // colour only: geometric lens corrections would stop the sensor proxy from binning (the pairs still follow
@@ -543,11 +595,19 @@ mod tests {
             aliases: vec![],
             lens: None,
             editor: c::Editor::Lightroom,
+            own_matrix_only: false,
             method: c::METHOD.into(),
             tool_version: "1".into(),
             contributor: None,
             licence: c::LICENCE.into(),
-            camera: c::CameraModel { illuminants: [17, 21], color_matrix: [cm, cm], forward_matrix: [fm, fm], hue_sat_map: None },
+            camera: c::CameraModel {
+                illuminants: [17, 21],
+                color_matrix: [cm, cm],
+                forward_matrix: [fm, fm],
+                hue_sat_map: None,
+                raw_baseline_exposure: None,
+                dng_baseline_exposure: None,
+            },
             looks: vec![c::Look { name: look.into(), baseline_exposure_offset: 0.0, look_table: None, tone_curve: vec![], since_process: None }],
             evidence: c::Evidence { photos: 10, samples: 100, hue_coverage: 0.5, ..Default::default() },
         }

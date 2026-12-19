@@ -1,11 +1,5 @@
-//! CPU execution of a checked network (a denoiser, or the compact upscaler), one tile per thread.
-//!
-//! Convolutions lower at most 256 spatial positions at a time, then use faer's safe views over pure-Rust GEMM.
-//! No inner thread pool for a picture's tiles: `run::denoise_bayer` already runs them on the application's Rayon pool.
-//! A single tile that is waited on (the GPU set-up's check tile) can instead spread its blocks of positions over the
-//! pool with [`NetRunner::run_wide`]; each block is computed exactly as in [`TileRunner::run`], so both give the same
-//! values. Tensor lifetimes are planned once; buffers and im2col storage are recycled between calls, independently
-//! for concurrent callers.
+//! Pure-Rust CPU [`Net`] runner: im2col (<=256 positions/block) + `faer` GEMM, planned tensor lifetimes,
+//! per-caller workspace reuse. `run_wide` spreads blocks over Rayon for single-tile latency.
 
 use crate::net::{Activation, Net, NetError, Op};
 use crate::run::{Error, TileRunner};

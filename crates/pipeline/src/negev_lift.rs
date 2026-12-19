@@ -259,7 +259,7 @@ mod tests {
         let fp_of = |s: &lcc_develop::DevelopSettings, info: &crate::SourceInfo| {
             let req = crate::RenderRequest::fit(16, 8);
             let plan = crate::plan(&src, info, s, &req);
-            crate::finish::FinishParams::new(s, &plan.frame, info, 16, 8, plan.px_per_long, 1.0, crate::OutputSpace::Srgb).negev_lift
+            crate::finish::FinishParams::new(s, &plan.frame, info, 16, 8, plan.px_per_long, 1.0, crate::OutputSpace::Srgb, plan.mask_cap()).negev_lift
         };
         let at = |ev: f64, process: lcc_develop::Process| {
             let mut s = lcc_develop::DevelopSettings { process: process.version(), ..Default::default() };

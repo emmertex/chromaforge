@@ -1,5 +1,3 @@
-//! P6.3: the Classic-style module help (⌘/) lists each module's own keys and closes on a key.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -47,18 +45,18 @@ fn every_module_binds_the_help_key_and_lists_its_own_keys() {
             assert!(text.contains(what.as_str()), "{m}: lists {what}");
         }
         assert!(!global.is_empty(), "{m}: and the global keys that work there");
-        // any key closes it
+
         key(&mut h, "Escape", false);
         assert!(!h.app.help.open, "{m}: a key closes the help");
     }
-    // Book's own keys are its page and history keys
+
     let (own, _) = crate::help_overlay::rows(&h.app, ModuleId::Book, false);
     assert!(own.len() >= 3, "{own:?}");
-    // the module's command families reach the keymap editor's "Only <module> keys" filter
+
     assert!(crate::panels::keymap::in_module(ModuleId::Book, "book.addPage"));
     assert!(crate::panels::keymap::in_module(ModuleId::Map, "map.fit"));
     assert!(!crate::panels::keymap::in_module(ModuleId::Map, "book.addPage"));
-    // the command toggles and reports, and All Shortcuts opens the editor
+
     let r = h.request("engine.execute", json!({"command": "module.help", "params": {"show": true}}), T);
     assert_eq!(r["result"]["open"], true, "{r}");
     h.step();
@@ -69,4 +67,19 @@ fn every_module_binds_the_help_key_and_lists_its_own_keys() {
     h.step();
     assert!(!h.app.help.open);
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Shortcuts)));
+}
+
+#[test]
+fn a_key_that_closes_the_help_does_not_also_run_its_shortcut() {
+    let mut h = demo();
+    let active = h.app.session.active().expect("the demo opens on a photo");
+    h.app.session.execute("photo.rate", &json!({"ids": [active.0], "rating": 0})).unwrap();
+    let rating = |h: &Headless| h.app.session.catalog.photo(active).map(|p| p.rating);
+    key(&mut h, "/", true);
+    assert!(h.app.help.open, "⌘/ opens the help");
+    key(&mut h, "5", false);
+    assert!(!h.app.help.open, "a key closes the help");
+    assert_eq!(rating(&h), Some(0), "and doesn't also rate the photo behind it");
+    key(&mut h, "5", false);
+    assert_eq!(rating(&h), Some(5), "with the help closed, 5 rates the photo again");
 }

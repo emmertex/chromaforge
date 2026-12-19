@@ -1,0 +1,3 @@
+### Plug-in updates are all on the Installed tab
+- Every update of an installed plug-in or pixel filter is now shown and installed on the Plug-in Manager's Installed tab: **Update** on its page, and **Update All** beside **Install from File…**. A plug-in with its own update feed updates from it; the others from the marketplace.
+- **Update automatically** is a box on each plug-in's page, off until you tick it. The Marketplace tab no longer has an update button, a **Refresh** button or a box for all plug-ins, and the old **Check for updates** box and **Check Now** are gone: the feeds are checked when the Plug-in Manager opens.

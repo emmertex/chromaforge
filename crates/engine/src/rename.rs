@@ -5,9 +5,13 @@
 //! without extension), `{num}` (the number at the end of the name: `IMG_0042` → `0042`), `{seq}` /
 //! `{seq:3}` (sequence number, zero-padded to 3 digits), `{date}` / `{date:%Y%m%d}` (capture date;
 //! `%Y %y %m %B %b %d %H %M %S`), `{folder}` (the original's folder name), `{camera}`, `{lens}`, `{iso}`,
-//! `{rating}`, `{title}`, `{creator}`, `{ext}` (extension, without the dot). Unknown tokens stay as
-//! typed. Characters that aren't allowed in file names become `-`. The original extension is always
-//! kept.
+//! `{rating}`, `{title}`, `{creator}`, `{ext}` (extension, without the dot), and the metadata fields
+//! the library stores (`{caption}`, `{headline}`, `{category}`, `{keywords}`, `{copyright}`,
+//! `{job_title}`, `{location}`, `{city}`, `{state}`, `{country}`, `{serial}`, `{alt_text}`,
+//! `{extended_description}`, `{description_writer}`, `{shutter}`, `{aperture}`, `{focal}`; issue
+//! #1584: freely usable metadata fields as file-name tags, for markers other apps don't use).
+//! Unknown tokens stay as typed. Characters that aren't allowed in file names become `-`. The
+//! original extension is always kept.
 //!
 //! Safety:
 //! - a target that exists on disk, or that another photo in the batch gets, receives a `-1`, `-2`…
@@ -43,6 +47,10 @@ pub struct RenamePlan {
     pub from_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_path: Option<String>,
+    /// The raw's companion JPEG (issue #1692) follows the rename, keeping its own extension:
+    /// (old path, new path). The record is pointed at the new path in the same step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion: Option<(String, String)>,
 }
 
 pub fn split_ext(name: &str) -> (&str, &str) {
@@ -52,10 +60,62 @@ pub fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// A file or folder name every file system takes, from a name built out of a template and
+/// metadata. The one rule for every name the app makes (export, Rename Photos, import folders,
+/// Edit In): path separators, the characters Windows forbids (`: * ? " < > |`) and control
+/// characters become `replacement`; leading and trailing dots and spaces go (a leading dot hides the
+/// file on macOS and Linux, Windows drops trailing ones); a device name Windows reserves (`CON`,
+/// `NUL`, `COM1`…, also before a dot) gets `replacement` after it so it names a file. Empty when
+/// nothing is left; the caller chooses the fallback. (Issue #2140.)
+pub fn portable_name(name: &str, replacement: char) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { replacement } else { c })
+        .collect();
+    let mut s = mapped.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    let device = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered =
+        device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| ('1'..='9').contains(&c));
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
+        s.insert(device.len(), replacement);
+    }
+    s
+}
+
+/// Most bytes one file or folder name may have: APFS, ext4 and NTFS all stop at 255, and a longer
+/// name fails at write time with a bare "File name too long". (The path as a whole has limits too,
+/// Windows' among them, which depend on the destination and aren't checked here.)
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// Bytes a file's stem leaves free in [`MAX_NAME_BYTES`] for what is added after naming: a
+/// collision number (`_2`… `-1000000`) and a sidecar's `.xmp`.
+pub const NAME_SPARE_BYTES: usize = 16;
+
+/// `name` cut to at most `max` bytes at a character boundary, with the dots and spaces the cut leaves
+/// at the end dropped (a name can't end in one, [`portable_name`]); `true` when it was cut. The one
+/// length rule for every name the app builds from a template.
+pub fn cap_name_bytes(name: String, max: usize) -> (String, bool) {
+    if name.len() <= max {
+        return (name, false);
+    }
+    let mut n = max;
+    while !name.is_char_boundary(n) {
+        n -= 1;
+    }
+    let kept = name.get(..n).unwrap_or_default().trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    (kept.to_string(), true)
+}
+
+/// A file's stem cut so that `stem` + `.` + an extension of `ext_bytes` bytes + [`NAME_SPARE_BYTES`]
+/// fit [`MAX_NAME_BYTES`] (an absurdly long extension still leaves [`NAME_SPARE_BYTES`] for the stem); `true` when it was cut.
+pub fn cap_stem_bytes(stem: String, ext_bytes: usize) -> (String, bool) {
+    let room = MAX_NAME_BYTES.saturating_sub(NAME_SPARE_BYTES).saturating_sub(ext_bytes.saturating_add(1)).max(NAME_SPARE_BYTES);
+    cap_name_bytes(stem, room)
+}
+
+/// Rename Photos and import folder levels replace a forbidden character with `-`.
 fn sanitize(s: &str) -> String {
-    let t: String =
-        s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '-' } else { c }).collect();
-    t.trim().trim_matches('.').trim().to_string()
+    portable_name(s, '-')
 }
 
 /// `%Y%m%d`-style formatting of an ISO local time. `%B` / `%b` are the English month name
@@ -118,6 +178,23 @@ pub const TOKENS: &[TokenHelp] = &[
     TokenHelp { tag: "{rating}", aliases: &[], meaning: "Star rating (0–5)" },
     TokenHelp { tag: "{title}", aliases: &[], meaning: "Title metadata" },
     TokenHelp { tag: "{creator}", aliases: &[], meaning: "Creator metadata" },
+    TokenHelp { tag: "{caption}", aliases: &[], meaning: "Caption metadata" },
+    TokenHelp { tag: "{headline}", aliases: &[], meaning: "Headline metadata" },
+    TokenHelp { tag: "{category}", aliases: &[], meaning: "Category metadata" },
+    TokenHelp { tag: "{keywords}", aliases: &[], meaning: "Keywords, separated by spaces" },
+    TokenHelp { tag: "{copyright}", aliases: &[], meaning: "Copyright notice metadata" },
+    TokenHelp { tag: "{job_title}", aliases: &[], meaning: "Creator's job title" },
+    TokenHelp { tag: "{location}", aliases: &[], meaning: "Location (sublocation)" },
+    TokenHelp { tag: "{city}", aliases: &[], meaning: "City" },
+    TokenHelp { tag: "{state}", aliases: &[], meaning: "State or province" },
+    TokenHelp { tag: "{country}", aliases: &[], meaning: "Country" },
+    TokenHelp { tag: "{serial}", aliases: &[], meaning: "Camera body serial number" },
+    TokenHelp { tag: "{alt_text}", aliases: &[], meaning: "Alt text (accessibility)" },
+    TokenHelp { tag: "{extended_description}", aliases: &[], meaning: "Long description (accessibility)" },
+    TokenHelp { tag: "{description_writer}", aliases: &[], meaning: "Caption writer metadata" },
+    TokenHelp { tag: "{shutter}", aliases: &[], meaning: "Shutter speed (1/250)" },
+    TokenHelp { tag: "{aperture}", aliases: &[], meaning: "f-number, number only (8, 2.8)" },
+    TokenHelp { tag: "{focal}", aliases: &[], meaning: "Focal length (24mm)" },
     TokenHelp { tag: "{ext}", aliases: &[], meaning: "Original extension without the dot" },
     TokenHelp {
         tag: "{text:Couple initials}",
@@ -230,6 +307,99 @@ pub const TEMPLATE_NOTES: &[&str] = &[
     "Characters not allowed in file names (/ \\ : * ? \" < > |) become -; an existing name gets -1, -2….",
 ];
 
+/// Where a template is used. Rename Photos and import renaming share [`TOKENS`] and [`TEMPLATE_NOTES`]; export file
+/// naming has the same tokens plus [`EXPORT_ONLY_TOKENS`], expands a bare `{seq}` to 3 digits, replaces forbidden
+/// characters with `_` and numbers a taken name from `-2`, so its help, examples and unknown-tag check come from
+/// here, not from the rename text (FX-225).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateKind {
+    /// Rename Photos, import renaming and import folders.
+    Rename,
+    /// The Export dialog's File Naming.
+    Export,
+}
+
+/// Tokens only export file naming has: `{custom}` is the Export dialog's **Custom text**.
+pub const EXPORT_ONLY_TOKENS: &[TokenHelp] =
+    &[TokenHelp { tag: "{custom}", aliases: &[], meaning: "The Custom text field, as typed (up to 120 characters)" }];
+
+/// How export file names behave, one sentence each (shown under the token list in the Export dialog).
+pub const EXPORT_NOTES: &[&str] = &[
+    "The format's extension is added (an Original export keeps its own); {ext} only puts the original one inside the name as well.",
+    "A blank template keeps the original names.",
+    "{date} is the capture time; a photo without one uses the time it was imported.",
+    "Missing metadata ({camera}, {title}…) leaves an empty gap; a name that comes out empty keeps the original name.",
+    "Unknown tags stay as typed, so check the preview for a {typo}.",
+    "Characters not allowed in file names (/ \\ : * ? \" < > |) become _; a name over 255 bytes is cut.",
+    "With If file exists set to Add number, a name already taken gets -2, -3….",
+];
+
+/// The `{custom}` token of an export template: `text` trimmed and cut to [`MAX_TEXT`] characters, used as typed (its own
+/// braces aren't expanded again). The `extra` of [`expand_tokens_with`] for export file names, which the help's
+/// examples use too.
+pub fn custom_token(text: &str) -> impl Fn(&str, Option<&str>, &str) -> Option<String> {
+    let custom: String = text.trim().chars().take(MAX_TEXT).collect();
+    move |token, _, _| (token == "custom").then(|| custom.clone())
+}
+
+impl TemplateKind {
+    /// Every token the template language has here, in the order the help shows them: [`TOKENS`], then the tokens only
+    /// this place has (`{custom}` before the `{text:…}` tag, which stays last).
+    pub fn tokens(self) -> Vec<TokenHelp> {
+        let mut all = TOKENS.to_vec();
+        if self == Self::Export {
+            let at = all.iter().position(|t| t.tag.starts_with("{text:")).unwrap_or(all.len());
+            all.splice(at..at, EXPORT_ONLY_TOKENS.iter().copied());
+        }
+        all
+    }
+
+    /// How templates behave here, one sentence each.
+    pub fn notes(self) -> &'static [&'static str] {
+        match self {
+            Self::Rename => TEMPLATE_NOTES,
+            Self::Export => EXPORT_NOTES,
+        }
+    }
+
+    /// Digits of a bare `{seq}`.
+    fn seq_width(self) -> usize {
+        match self {
+            Self::Rename => 1,
+            Self::Export => 3,
+        }
+    }
+
+    /// `tag` expanded for [`sample_photo`] (sequence number 1) as this place expands it: the help's example column.
+    pub fn example(self, tag: &str) -> String {
+        let filled = fill_texts(tag, &|_| Some("R+A".into()));
+        match self {
+            Self::Rename => expand_tokens(&filled, &sample_photo(), 1, self.seq_width()),
+            Self::Export => expand_tokens_with(&filled, &sample_photo(), 1, self.seq_width(), &custom_token("Gallery")),
+        }
+    }
+
+    /// The `{…}` tags in `template` that aren't tokens here (they stay as typed), for a warning.
+    pub fn unknown_tokens(self, template: &str) -> Vec<String> {
+        let p = sample_photo();
+        let expand = |tag: &str| match self {
+            Self::Rename => expand_tokens(tag, &p, 1, 1),
+            Self::Export => expand_tokens_with(tag, &p, 1, 1, &custom_token("x")),
+        };
+        let mut out = Vec::new();
+        let mut rest = template;
+        while let Some(i) = rest.find('{') {
+            let Some(j) = rest[i..].find('}') else { break };
+            let tag = &rest[i..i + j + 1];
+            if expand(tag) == tag && !out.iter().any(|t| t == tag) {
+                out.push(tag.to_string());
+            }
+            rest = &rest[i + j + 1..];
+        }
+        out
+    }
+}
+
 /// The tokens as one line (`{name} {num} {seq} …`), for compact hints.
 pub fn token_summary() -> String {
     TOKENS.iter().map(|t| t.tag).collect::<Vec<_>>().join(" ")
@@ -246,12 +416,29 @@ pub fn sample_photo() -> Photo {
     p.meta.iso = Some(400);
     p.meta.title = "Harbour".into();
     p.meta.creator = "Ann Lee".into();
+    p.meta.caption = "The ferry leaves at dawn.".into();
+    p.meta.headline = "First light on the pier".into();
+    p.meta.category = "TRA".into();
+    p.meta.keywords = vec!["harbour".into(), "dawn".into()];
+    p.meta.copyright = "© 2026 Ann Lee".into();
+    p.meta.contact.job_title = "Photographer".into();
+    p.meta.location = "South Pier".into();
+    p.meta.city = "Fleetwood".into();
+    p.meta.state = "Lancashire".into();
+    p.meta.country = "England".into();
+    p.meta.camera_serial = "0123456789".into();
+    p.meta.alt_text = "A fishing boat at the pier at dawn".into();
+    p.meta.extended_description = "A red-hulled fishing boat moored at South Pier, Fleetwood, in first light.".into();
+    p.meta.description_writer = "A. Lee".into();
+    p.meta.shutter = "1/250".into();
+    p.meta.aperture = Some(8.0);
+    p.meta.focal_mm = Some(24.0);
     p
 }
 
 /// The token as expanded for [`sample_photo`] (sequence number 1), for the help's example column.
 pub fn token_example(tag: &str) -> String {
-    expand_tokens(&fill_texts(tag, &|_| Some("R+A".into())), &sample_photo(), 1, 1)
+    TemplateKind::Rename.example(tag)
 }
 
 /// Why a folder template (`{date:%Y}/{date:%Y%m%d}`) can't be used, if it can't: it must be
@@ -283,26 +470,16 @@ pub fn expand_folder(template: &str, p: &Photo, seq: usize) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
         .map(|s| {
-            let v = sanitize(&expand_tokens(s, p, seq, 1));
+            let v = cap_name_bytes(sanitize(&expand_tokens(s, p, seq, 1)), MAX_NAME_BYTES).0;
             if v.is_empty() { "unknown".to_string() } else { v }
         })
         .collect()
 }
 
-/// The `{…}` tags in `template` that aren't tokens (they stay as typed), for a warning.
+/// The `{…}` tags in `template` that aren't tokens (they stay as typed), for a warning
+/// ([`TemplateKind::unknown_tokens`] for Rename Photos and import renaming).
 pub fn unknown_tokens(template: &str) -> Vec<String> {
-    let p = sample_photo();
-    let mut out = Vec::new();
-    let mut rest = template;
-    while let Some(i) = rest.find('{') {
-        let Some(j) = rest[i..].find('}') else { break };
-        let tag = &rest[i..i + j + 1];
-        if expand_tokens(tag, &p, 1, 1) == tag && !out.iter().any(|t| t == tag) {
-            out.push(tag.to_string());
-        }
-        rest = &rest[i + j + 1..];
-    }
-    out
+    TemplateKind::Rename.unknown_tokens(template)
 }
 
 /// Every token with its meaning and example, the date directives and the notes, as JSON (the
@@ -335,6 +512,8 @@ pub fn expand(template: &str, p: &Photo, seq: usize) -> String {
     if stem_out.is_empty() {
         stem_out = sanitize(stem);
     }
+    // a name over the file system's limit fails at write time; the cut one is what the plan shows
+    stem_out = cap_stem_bytes(stem_out, ext.len()).0;
     if stem_out.is_empty() {
         stem_out = "photo".into();
     }
@@ -410,6 +589,24 @@ pub fn expand_tokens_with(
                 "rating" => p.rating.to_string(),
                 "title" => p.meta.title.clone(),
                 "creator" => p.meta.creator.clone(),
+                "caption" => p.meta.caption.clone(),
+                "headline" => p.meta.headline.clone(),
+                "category" => p.meta.category.clone(),
+                "keywords" => p.meta.keywords.join(" "),
+                "copyright" => p.meta.copyright.clone(),
+                "job_title" => p.meta.contact.job_title.clone(),
+                "location" => p.meta.location.clone(),
+                "city" => p.meta.city.clone(),
+                "state" => p.meta.state.clone(),
+                "country" => p.meta.country.clone(),
+                "serial" => p.meta.camera_serial.clone(),
+                "alt_text" => p.meta.alt_text.clone(),
+                "extended_description" => p.meta.extended_description.clone(),
+                "description_writer" => p.meta.description_writer.clone(),
+                "shutter" => p.meta.shutter.trim().to_string(),
+                // the number only: "f/2.8" would lose its slash in a file name
+                "aperture" => p.meta.aperture.filter(|a| a.is_finite() && *a > 0.0).map(|a| format!("{a:.1}").replace(".0", "")).unwrap_or_default(),
+                "focal" => p.meta.focal_mm.filter(|f| f.is_finite() && *f > 0.0).map(|f| format!("{f:.0}mm")).unwrap_or_default(),
                 "ext" => ext.to_string(),
                 // (a text not filled in by `fill_texts`: nothing)
                 "text" if arg.is_some() => String::new(),
@@ -1280,7 +1477,32 @@ fn plan_rename_core(
             Source::File { path } => Some(path.clone()),
             _ => None,
         };
-        out.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path });
+        // the companion JPEG (issue #1692) follows the photo's new name, keeping its own
+        // extension: `Trip-1.CR2` puts `Trip-1.JPG` beside it (a taken name gets -1, -2…, of its
+        // own, so the pair's names can drift apart only when something else is in the way)
+        let companion = match (&p.source, p.companion_jpeg.as_deref()) {
+            (Source::File { path }, Some(from)) if folded_path(from) != folded_path(path) => {
+                let ext = Path::new(from).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                let (to_stem, _) = split_ext(&to);
+                let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
+                let mut k = 0;
+                let c_to = loop {
+                    let name = if k == 0 { format!("{to_stem}{ext}") } else { format!("{to_stem}-{k}{ext}") };
+                    let cp = dir.join(&name).to_string_lossy().to_string();
+                    let key = folded_path(&cp);
+                    let same = key == folded_path(from) && exists(Path::new(&cp)) && same_file(Path::new(from), Path::new(&cp));
+                    // free: not claimed in this batch and not on disk (unless it is this very file)
+                    if !taken.contains(&key) && (same || !exists(Path::new(&cp))) {
+                        taken.insert(key);
+                        break cp;
+                    }
+                    k += 1;
+                };
+                Some((from.to_string(), c_to))
+            }
+            _ => None,
+        };
+        out.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path, companion });
     }
     out
 }
@@ -1387,6 +1609,12 @@ impl Session {
             if plan.to != p.file_name || source != p.source {
                 ops.push(Op::SetFile { id: p.id, file_name: plan.to.clone(), source });
             }
+            // the companion's record follows its file, in the same undo step
+            if let Some((from, to)) = &plan.companion
+                && folded_path(from) != folded_path(to)
+            {
+                ops.push(Op::SetCompanion { id: p.id, companion: Some(to.clone()) });
+            }
         }
         let n = ops.len();
         let op = Op::Batch { ops };
@@ -1396,6 +1624,9 @@ impl Session {
                 (Some(a), Some(b)) if Path::new(a) != Path::new(b) => Some((a.clone(), b.clone())),
                 _ => None,
             })
+            .chain(
+                plans.iter().filter_map(|pl| pl.companion.as_ref().and_then(|(a, b)| (Path::new(a) != Path::new(b)).then(|| (a.clone(), b.clone())))),
+            )
             .collect();
         if let Err(e) = move_all(fs, &moves) {
             return Err(EngineError::Other(self.follow_stuck(&op, e, true).0));
@@ -1468,25 +1699,36 @@ impl Session {
         let mut pending = vec![op];
         let mut order = Vec::new();
         let mut targets = HashMap::new();
+        // companions (issue #1692): their own moves, in op order after the photos'
+        let mut companions = Vec::new();
         while let Some(op) = pending.pop() {
             match op {
                 Op::Batch { ops } => pending.extend(ops.iter().rev()),
                 Op::SetFile { id, source, .. } if targets.insert(*id, source).is_none() => {
                     order.push(*id);
                 }
+                Op::SetCompanion { id, companion: Some(c) } => companions.push((*id, c.clone())),
                 _ => {}
             }
         }
         // Virtual copies share one physical move, keeping the original batch order.
         let mut seen = HashSet::new();
-        order
+        let mut out: Vec<(String, String)> = order
             .into_iter()
             .filter_map(|id| {
                 let Source::File { path: to } = targets.get(&id).copied()? else { return None };
                 let Source::File { path: from } = &self.catalog.photo(id)?.source else { return None };
                 (Path::new(from) != Path::new(to) && seen.insert(from)).then(|| (from.clone(), to.clone()))
             })
-            .collect()
+            .collect();
+        for (id, to) in companions {
+            let Some(p) = self.catalog.photo(id) else { continue };
+            let Some(from) = &p.companion_jpeg else { continue };
+            if Path::new(from) != Path::new(&to) {
+                out.push((from.clone(), to));
+            }
+        }
+        out
     }
 }
 
@@ -1556,6 +1798,103 @@ pub(crate) mod tests_listed {
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// A name over the file system's limit is cut at a character boundary, for a file (with room for its
+    /// extension and what is added after naming) and for a folder level (FX-224): at the limit, one byte
+    /// below, one above, and a multi-byte character straddling the cut.
+    #[test]
+    fn names_are_cut_to_the_file_system_length_at_a_character_boundary() {
+        let cut = |s: &str, max: usize| cap_name_bytes(s.to_string(), max);
+        assert_eq!(cut(&"a".repeat(255), 255), ("a".repeat(255), false), "exactly 255");
+        assert_eq!(cut(&"a".repeat(254), 255), ("a".repeat(254), false), "one below");
+        assert_eq!(cut(&"a".repeat(256), 255), ("a".repeat(255), true), "one above");
+        // é is two bytes: starting at byte 254 it would end at 256
+        assert_eq!(cut(&format!("{}é", "a".repeat(254)), 255), ("a".repeat(254), true), "straddles the cut");
+        assert_eq!(cut(&format!("{}é", "a".repeat(253)), 255), (format!("{}é", "a".repeat(253)), false), "ends at the cut");
+        assert_eq!(cut(&format!("{}😀", "a".repeat(252)), 255), ("a".repeat(252), true), "four-byte character straddles");
+        assert_eq!(cut(&format!("{}.. b", "a".repeat(253)), 255), ("a".repeat(253), true), "dots and spaces left at the end go");
+        assert_eq!(cut("anything", 0), (String::new(), true));
+        // a file's stem leaves room for its extension and the spare
+        let room = MAX_NAME_BYTES - NAME_SPARE_BYTES - ".jpg".len();
+        assert_eq!(cap_stem_bytes("x".repeat(room), 3), ("x".repeat(room), false));
+        assert_eq!(cap_stem_bytes("x".repeat(room + 1), 3), ("x".repeat(room), true));
+        let (kept, was_cut) = cap_stem_bytes("x".repeat(1000), 10_000);
+        assert!(was_cut && kept.len() == NAME_SPARE_BYTES, "an absurd extension still leaves the spare: {}", kept.len());
+        // Rename Photos and import folders
+        let mut p = sample_photo();
+        p.file_name = "IMG_1.NEF".into();
+        p.meta.title = format!("{}é", "t".repeat(MAX_NAME_BYTES - 1));
+        let renamed = expand("{title}", &p, 1);
+        assert!(renamed.len() <= MAX_NAME_BYTES - NAME_SPARE_BYTES && renamed.ends_with(".NEF"), "{} bytes", renamed.len());
+        let folders = expand_folder("{title}/{creator}", &p, 1);
+        assert_eq!(folders[0], "t".repeat(MAX_NAME_BYTES - 1), "a folder level keeps up to 255 bytes");
+        p.meta.title = "t".repeat(MAX_NAME_BYTES);
+        assert_eq!(expand_folder("{title}", &p, 1), ["t".repeat(MAX_NAME_BYTES)], "exactly 255 stays whole");
+    }
+
+    /// Every name the app builds from a template (an export's file, Rename Photos, an import folder
+    /// level, an Edit In copy) is `portable_name` of the expansion, each with its own replacement
+    /// character and fallback: no forbidden or control character, no leading or trailing dot or
+    /// space (a leading dot would hide the file), no reserved Windows device name.
+    #[test]
+    fn every_name_the_app_builds_follows_one_rule() {
+        let mut p = sample_photo();
+        p.file_name = "IMG_1.NEF".into();
+        for title in [
+            ".hidden",
+            "..",
+            "...",
+            "a/b",
+            "..\\..\\x",
+            "What?",
+            "\"Best\" <of> a|b*c",
+            " lead",
+            "trail. ",
+            "tab\there",
+            "CON",
+            "nul.tar",
+            "com7",
+            "COM0",
+            "Console",
+            "LPT9.x",
+            "é:ü",
+            "",
+            "  .  ",
+            ". .hidden. .",
+            "C:\\Windows",
+        ] {
+            p.meta.title = title.into();
+            for (rep, built) in [('_', "export"), ('-', "rename"), ('-', "folder"), ('_', "edit")] {
+                let want = portable_name(title, rep);
+                // what nothing is left of falls back as each place always did
+                let want = match (want.is_empty(), built) {
+                    (false, _) => want,
+                    (true, "folder") => "unknown".into(),
+                    (true, "edit") => "IMG_1-Edit".into(),
+                    (true, _) => "IMG_1".into(),
+                };
+                let got = match built {
+                    "export" => crate::export::ExportOptions { naming: "{title}".into(), ..Default::default() }
+                        .file_name_for(&p, 1)
+                        .trim_end_matches(".jpg")
+                        .to_string(),
+                    "rename" => expand("{title}", &p, 1).trim_end_matches(".NEF").to_string(),
+                    "folder" => expand_folder("{title}", &p, 1).join("/"),
+                    _ => crate::cmd::edit_in::edit_stem("{title}", &p),
+                };
+                assert_eq!(got, want, "{built} of {title:?}");
+                let device = got.split('.').next().unwrap_or("").to_ascii_uppercase();
+                assert!(
+                    !got.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+                        && !got.chars().any(char::is_control)
+                        && !got.starts_with(['.', ' '])
+                        && !got.ends_with(['.', ' '])
+                        && !matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM7" | "LPT9"),
+                    "{built} of {title:?} gave {got:?}"
+                );
+            }
+        }
+    }
 
     /// A token repeated many times with a long value is cut at the expansion cap, not multiplied into gigabytes.
     #[test]
@@ -1654,7 +1993,6 @@ pub(crate) mod tests {
                 if self.ci { folded_path(&f) == folded_path(&p) } else { f == p }
             })
         }
-        /// The listing: (exact path, contents), sorted.
         pub fn listing(&self) -> Vec<(String, String)> {
             let mut v: Vec<_> = self.files.borrow().iter().map(|(p, c)| (p.replace('\\', "/"), String::from_utf8_lossy(c).to_string())).collect();
             v.sort();
@@ -2150,6 +2488,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// The Export dialog's tag help is one table with `{custom}` in it, expanded as an export expands (a bare `{seq}`
+    /// has 3 digits), with its own notes, and its unknown-tag check knows `{custom}` (FX-225). Rename keeps its own
+    /// table, where `{custom}` is not a token.
+    #[test]
+    fn export_tag_help_is_one_table_that_has_custom() {
+        let export = TemplateKind::Export;
+        let tokens = export.tokens();
+        assert_eq!(tokens.len(), TOKENS.len() + EXPORT_ONLY_TOKENS.len());
+        assert_eq!(TemplateKind::Rename.tokens(), TOKENS);
+        assert!(tokens.last().is_some_and(|t| t.tag.starts_with("{text:")), "the text tag stays last");
+        assert_eq!(tokens.iter().filter(|t| t.tag == "{custom}").count(), 1);
+        for t in &tokens {
+            for tag in std::iter::once(&t.tag).chain(t.aliases) {
+                let v = export.example(tag);
+                assert!(!v.contains('{') && !v.is_empty(), "{tag} is not an export token (example {v:?})");
+            }
+        }
+        assert_eq!(export.example("{custom}"), "Gallery");
+        assert_eq!((export.example("{seq}"), TemplateKind::Rename.example("{seq}")), ("001".to_string(), "1".to_string()));
+        assert_eq!(token_example("{seq:3}"), export.example("{seq:3}"));
+        // the unknown-tag check: `{custom}` is known to export, a typo is not, and Rename Photos still lists `{custom}`
+        assert!(export.unknown_tokens("{custom}-{seq:1}").is_empty());
+        assert_eq!(export.unknown_tokens("{custom}{camra}{Custom}{camra}"), vec!["{camra}".to_string()]);
+        assert_eq!(TemplateKind::Rename.unknown_tokens("{custom}"), vec!["{custom}".to_string()]);
+        assert_eq!(unknown_tokens("{custom}"), vec!["{custom}".to_string()]);
+        // the notes say what export does: `_`, a numbering from -2, the length cut, the format's extension
+        let notes = export.notes().join(" ");
+        assert!(notes.contains("become _") && notes.contains("-2, -3") && notes.contains(&MAX_NAME_BYTES.to_string()), "{notes}");
+        assert!(!notes.contains("always added") && !notes.contains("become -") && !notes.contains("-1, -2"), "{notes}");
+        assert_eq!(TemplateKind::Rename.notes(), TEMPLATE_NOTES);
+    }
+
     #[test]
     fn templates() {
         let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "IMG_0042.CR2", "CR2", 1, 1, "2026-01-01T00:00:00");
@@ -2182,6 +2552,57 @@ pub(crate) mod tests {
         assert_eq!(expand("{folder}{name}{num}", &p, 1), "beach.NEF");
         // a bare {seq} is padded to the caller's width
         assert_eq!(expand_tokens("{seq}|{seq:2}", &p, 7, 3), "007|07");
+    }
+
+    /// The metadata fields the library stores are file-name tags (issue #1584): every new token
+    /// expands from its field, the technical ones name files (no slash), and a missing field
+    /// leaves an empty gap.
+    #[test]
+    fn metadata_tokens_name_files_from_the_stored_fields() {
+        let p = sample_photo();
+        assert_eq!(expand_tokens("{caption}|{headline}|{category}", &p, 1, 1), "The ferry leaves at dawn.|First light on the pier|TRA");
+        assert_eq!(expand_tokens("{keywords}", &p, 1, 1), "harbour dawn");
+        assert_eq!(expand_tokens("{copyright}|{job_title}", &p, 1, 1), "© 2026 Ann Lee|Photographer");
+        assert_eq!(expand_tokens("{location}|{city}|{state}|{country}", &p, 1, 1), "South Pier|Fleetwood|Lancashire|England");
+        assert_eq!(expand_tokens("{serial}", &p, 1, 1), "0123456789");
+        assert_eq!(
+            expand_tokens("{alt_text}|{extended_description}|{description_writer}", &p, 1, 1),
+            "A fishing boat at the pier at dawn|A red-hulled fishing boat moored at South Pier, Fleetwood, in first light.|A. Lee"
+        );
+        // the technical tokens keep file names usable (an f/ would become a - in every name)
+        assert_eq!(expand_tokens("{shutter}|{aperture}|{focal}", &p, 1, 1), "1/250|8|24mm");
+        let mut q = sample_photo();
+        q.meta.aperture = Some(2.8);
+        q.meta.focal_mm = Some(24.5);
+        assert_eq!(expand_tokens("{aperture}|{focal}", &q, 1, 1), "2.8|24mm");
+        assert_eq!(expand("SKU-{keywords}", &q, 1), "SKU-harbour dawn.CR3");
+        // a field the photo doesn't have leaves an empty gap, and empty keeps the name
+        let mut empty = sample_photo();
+        empty.meta = Default::default();
+        assert_eq!(expand_tokens("{caption}|{serial}|{aperture}|{focal}", &empty, 1, 1), "|||");
+        assert_eq!(expand("{caption}", &empty, 1), "IMG_0042.CR3");
+    }
+
+    /// `{seq:N}` pads to at most 9 digits whatever N a template asks for (a template can come from a preset file, a
+    /// script or MCP): at, just below and just above the cap, a caller width past it, and widths that would need
+    /// gigabytes. The huge widths come last, so an uncapped width fails on the small ones before allocating.
+    #[test]
+    fn a_sequence_width_is_capped_at_nine_digits() {
+        let p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "IMG_0042.CR2", "CR2", 1, 1, "2026-01-01T00:00:00");
+        for tok in ["seq", "n", "SEQ"] {
+            assert_eq!(expand_tokens(&format!("{{{tok}:8}}"), &p, 7, 1), "00000007", "{tok}: below the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}:9}}"), &p, 7, 1), "000000007", "{tok}: at the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}:10}}"), &p, 7, 1), "000000007", "{tok}: above the cap");
+            assert_eq!(expand_tokens(&format!("{{{tok}}}"), &p, 7, 12), "000000007", "{tok}: the caller's width is capped too");
+            // a number wider than the cap is written whole, never cut
+            assert_eq!(expand_tokens(&format!("{{{tok}:10}}"), &p, 12_345_678_901, 1), "12345678901", "{tok}: a long number");
+            for huge in ["1000", "4000000000", "18446744073709551615"] {
+                assert_eq!(expand_tokens(&format!("{{{tok}:{huge}}}"), &p, 7, 1), "000000007", "{tok}:{huge}");
+            }
+        }
+        // repeated, the token still stays within the cap per use
+        let many = "{seq:4000000000}".repeat(1000);
+        assert_eq!(expand_tokens(&many, &p, 7, 1), "000000007".repeat(1000));
     }
 }
 

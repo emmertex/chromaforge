@@ -1,16 +1,12 @@
-//! A plain-loop interpreter of a [`Net`], slow and obviously right: the reference the parser and the GPU runner are
-//! tested against (tract's answer on the real model is the other). It is not used on photos.
+//! Slow, plain-loop [`Net`] interpreter used as test reference.
 
 use crate::net::{Activation, Net, NetError, Op, TensorId};
 use crate::run::{Error, TileRunner};
 
-/// The tensors' size cap: the same one the real runner's buffers share (`crates/denoise/src/cpu.rs`, whose cap is higher: it also holds the scratch). A hostile `Net`
-/// only ever has to satisfy the final shape: a `ConvT2` doubles the sides and a `MaxPool` halves them, so a small
-/// accepted graph can zoom its intermediates far out and back. Every tensor is counted here, and a run whose layers
-/// would retain more than one real tile's whole working set is refused before the memory behind it is reserved.
+/// Caps retained intermediate tensor floats to prevent ConvT2/MaxPool memory bombs.
 const MAX_VALUES: usize = 128 * 1024 * 1024;
 
-/// A tensor in `[channels][side][side]` order.
+/// `[channels][side][side]` tensor.
 struct T {
     channels: usize,
     side: usize,

@@ -46,6 +46,8 @@ fn settings_json(s: &Session, c: &CatalogSettings) -> Value {
         "lastBackup": c.last_backup,
         "testIntegrity": c.test_integrity,
         "optimize": c.optimize,
+        "rawJpegCompanions": c.raw_jpeg_companions,
+        "backupGenfill": c.backup_genfill,
         "previews": s.preview_prefs.json(),
         "backupDue": c.backup_due(lcc_catalog::library::now_secs()),
     })
@@ -55,12 +57,17 @@ fn info(s: &mut Session, _: &Value) -> Result<Value> {
     let dir = s.catalog_dir().map(Path::to_path_buf);
     let entry = dir.as_deref().and_then(lcc_catalog::library::find_entry);
     let c = s.catalog_settings();
+    let mut settings = settings_json(s, &c);
+    // what the generative fills take now, to show beside the switch that leaves them out of backups (null: too many
+    // files to count at a glance, or none)
+    settings["genfillBytes"] =
+        dir.as_deref().and_then(|d| lcc_catalog::library::tree_bytes(&d.join(crate::genfill::DIR))).map_or(Value::Null, |b| json!(b));
     Ok(json!({
         "dir": dir.map(|d| d.display().to_string()),
         "entry": entry.map(|e| e.display().to_string()),
         "photos": s.catalog.len(),
         "onDisk": s.catalog_dir().is_some(),
-        "settings": settings_json(s, &c),
+        "settings": settings,
     }))
 }
 
@@ -82,6 +89,12 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(b) = p.get("optimize").and_then(Value::as_bool) {
         c.optimize = b;
+    }
+    if let Some(b) = p.get("rawJpegCompanions").and_then(Value::as_bool) {
+        c.raw_jpeg_companions = b;
+    }
+    if let Some(b) = p.get("backupGenfill").and_then(Value::as_bool) {
+        c.backup_genfill = b;
     }
     if c != before {
         s.set_catalog_settings(&c)?;
@@ -106,10 +119,19 @@ fn backup_if_due(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn check(s: &mut Session, _: &Value) -> Result<Value> {
     let r = s.check_catalog_integrity()?;
-    let ok = r.ok();
+    // what a repair would change in the catalog as it opened (found at open, never applied: opening writes nothing)
+    let found = s.library.as_ref().map(|l| l.report.damage_found.as_slice()).unwrap_or_default();
+    Ok(integrity_result(&r, found))
+}
+
+/// The answer of `catalog.checkIntegrity`. A record the load could not read, in any table, fails the test: the
+/// library shows less than the store holds, and "passed" would be wrong. (The catalog's own `ok()` is not changed for
+/// it: the backup's integrity test goes by that one, and a library with such a record is still worth a backup.)
+fn integrity_result(r: &lcc_catalog::library::IntegrityReport, found: &[lcc_catalog::RepairNote]) -> Value {
     let mut v = serde_json::to_value(r).unwrap_or_default();
-    v["ok"] = json!(ok);
-    Ok(v)
+    v["ok"] = json!(r.ok() && r.unreadable_records == 0);
+    v["inconsistencies"] = serde_json::to_value(found).unwrap_or_default();
+    v
 }
 
 fn optimize(s: &mut Session, _: &Value) -> Result<Value> {
@@ -154,11 +176,16 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(C, "that is the catalog that is open"));
     }
-    let other = transfer::load_readonly(Path::new(path))?;
-    let plan = transfer::plan_import(&s.catalog, &other);
+    let (other, read) = transfer::load_readonly_with_report(Path::new(path))?;
+    let plan = transfer::plan_import(&s.catalog, &other).with_read_report(read);
     let mut out = serde_json::to_value(&plan).unwrap_or_default();
     out["changedSettings"] = json!(plan.changed.iter().filter(|c| c.settings_differ).count());
     out["changedMetadata"] = json!(plan.changed.iter().filter(|c| c.metadata_differ).count());
+    // what did not come across, as the numbers a window says (the detail is in `read` and `dropped`)
+    out["readLeftOut"] = json!(plan.read.left_out());
+    out["readDamaged"] = json!(plan.read.damaged_records);
+    out["readEventsFailed"] = json!(plan.read.events_failed());
+    out["droppedTotal"] = json!(plan.dropped.total());
     if bool_or(p, "preview", false) {
         return Ok(out);
     }
@@ -191,20 +218,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Catalog Settings",
             [],
             None,
-            "{backup?: never|everyExit|daily|weekly|monthly, backupDir?: path (\"\" = backups/ in the catalog), keepBackups?: n (0 = all), testIntegrity?: bool, optimize?: bool, previews?: library.previewSettings params} → the settings (saved in the catalog's catalog-settings.json)",
+            "{backup?: never|everyExit|daily|weekly|monthly, backupDir?: path (\"\" = backups/ in the catalog), keepBackups?: n (0 = all), testIntegrity?: bool, optimize?: bool, rawJpegCompanions?: bool (treat JPEGs next to raw files as companions of the raw: one photo per pair; issue #1692), backupGenfill?: bool (a backup holds the generative fills; default true), previews?: library.previewSettings params} → the settings (saved in the catalog's catalog-settings.json)",
             on_disk,
             settings
         ),
-        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Libraries"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup}", on_disk, backup),
+        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup}", on_disk, backup),
         cmd!(query "catalog.backupIfDue", "Back Up Catalog If Due", [], None, "{}: the exit-time backup: only when the schedule says so → {backup: path|null}", always, backup_if_due),
-        cmd!(query "catalog.checkIntegrity", "Test Catalog Integrity", ["File", "Libraries"], None, "{} → {ok, storeOk, storedPhotos, photos, danglingRefs}", on_disk, check),
+        cmd!(query "catalog.checkIntegrity", "Test Catalog Integrity", ["File", "Catalog"], None, "{} → {ok, storeOk, storedPhotos, photos, danglingRefs, unreadableRecords: records the catalog could not read when it was opened (they fail the test), inconsistencies: [{kind, message}]: what a repair would change in the catalog as it was opened (stacks, folders, History…); nothing is changed for them}", on_disk, check),
         cmd!(query "catalog.optimize", "Optimize Catalog Store", [], None, "{}: rewrite the store, rebuild indexes, compact → {bytesBefore, bytesAfter, ms}", on_disk, optimize),
         cmd!(
             query "catalog.export",
             "Export as Catalog",
             [],
             None,
-            "{parent, name, ids? | scope?: selected|visible|all, originals?: bool, previews?: bool}: a new catalog folder parent/name with these photos, their albums and stacks; originals copied into its Originals/ → {entry, photos, albums, stacks, originalsCopied, originalsFailed}",
+            "{parent, name, ids? | scope?: selected|visible|all, originals?: bool, previews?: bool}: a new catalog folder parent/name with these photos, their albums and stacks; originals copied into its Originals/, each raw's companion JPEG beside the raw's copy → {entry, photos, albums, stacks, originalsCopied, companionsCopied: companion JPEGs copied, originalsFailed: [[path, reason]] (a companion that couldn't be copied is listed here too)}; an Originals folder that can't be flushed to disk is an error",
             always,
             export
         ),
@@ -213,9 +240,46 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import from Another Catalog",
             [],
             None,
-            "{path, rule?: keep|replaceSettings|replaceMetadata|replaceSettingsAndMetadata, preview?: bool}: photos, albums and stacks from another catalog (read-only), one undo step; with preview only the change preview → {newPhotos, changed, unchanged, newAlbums, extendedAlbums, changedSettings, changedMetadata, imported}",
+            "{path, rule?: keep|replaceSettings|replaceMetadata|replaceSettingsAndMetadata, preview?: bool}: photos, albums and stacks from another catalog (read-only), one undo step; with preview only the change preview → {newPhotos, changed, unchanged, newAlbums, extendedAlbums, changedSettings, changedMetadata, imported, read: what reading the other catalog left out, dropped: what new collections named that is in neither catalog and is left out, readLeftOut / readEventsFailed / droppedTotal: those as numbers, readDamaged: of readLeftOut, the records that failed their checksum}",
             always,
             import
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use lcc_catalog::library::IntegrityReport;
+    use lcc_catalog::{RepairKind, RepairNote};
+    use serde_json::json;
+
+    use super::integrity_result;
+
+    fn sound() -> IntegrityReport {
+        IntegrityReport { store_ok: true, stored_photos: 3, photos: 3, dangling_refs: 0, unreadable_records: 0 }
+    }
+
+    /// The test passes for a sound catalog, and fails for each thing that makes it fail, a record that couldn't be
+    /// read among them (whatever table it was in: that is all the report knows), with the count in the answer.
+    #[test]
+    fn a_record_the_load_could_not_read_fails_the_integrity_test() {
+        let found = [RepairNote { kind: RepairKind::StackRemoved, message: "a stack of one".into() }];
+        let ok = integrity_result(&sound(), &found);
+        assert_eq!((ok["ok"].clone(), ok["unreadableRecords"].clone()), (json!(true), json!(0)), "{ok}");
+        assert_eq!(ok["inconsistencies"].as_array().map(Vec::len), Some(1), "what opening found is passed on: {ok}");
+        for n in [1usize, 2, 1000] {
+            let r = integrity_result(&IntegrityReport { unreadable_records: n, ..sound() }, &[]);
+            assert_eq!((r["ok"].clone(), r["unreadableRecords"].clone()), (json!(false), json!(n)), "{n}: {r}");
+            assert_eq!((r["storeOk"].clone(), r["danglingRefs"].clone()), (json!(true), json!(0)), "nothing else is reported failed: {r}");
+        }
+        // the other causes still fail it, with no unreadable record
+        for bad in [
+            IntegrityReport { store_ok: false, ..sound() },
+            IntegrityReport { stored_photos: 4, ..sound() },
+            IntegrityReport { dangling_refs: 1, ..sound() },
+        ] {
+            let r = integrity_result(&bad, &[]);
+            assert_eq!((r["ok"].clone(), r["unreadableRecords"].clone()), (json!(false), json!(0)), "{bad:?}: {r}");
+        }
+    }
 }

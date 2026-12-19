@@ -12,6 +12,8 @@
 //! (TactileBridge's SettingsForm: global and per-value dial feel, workflow presets, bridge
 //! timing, OSD, plugin colours, tool contexts, Auto Sync, tool switching).
 
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_surface as ls;
 use ls::{Binding, PageGroup};
@@ -34,18 +36,23 @@ enum Drawing {
     Ring,
     /// The Loupedeck+: knobs and buttons without pages, Loupedeck's own numbers.
     LoupedeckPlus,
+    /// MIDI controllers: the ports, and every control touched, named by what it sends.
+    Midi,
     /// Support is still to come.
     Later,
 }
 
 /// (id, name, drawing, controls) of the surfaces in the device bar, in order.
+/// The device the editor shows when the setting names none it knows.
+const DEFAULT_DEVICE: (&str, &str, Drawing) = ("keypad", "MX Creative Keypad", Drawing::Keypad);
+
 const DEVICES: &[(&str, &str, Drawing)] = &[
-    ("keypad", "MX Creative Keypad", Drawing::Keypad),
+    DEFAULT_DEVICE,
     ("dialpad", "MX Creative Dialpad", Drawing::Dialpad),
     ("ring", "Actions Ring", Drawing::Ring),
     ("loupedeck-plus", "Loupedeck+", Drawing::LoupedeckPlus),
     ("loupedeck", "Loupedeck Live / CT", Drawing::Later),
-    ("midi", "MIDI controllers", Drawing::Later),
+    ("midi", "MIDI controllers", Drawing::Midi),
     ("tangent", "Tangent panels", Drawing::Later),
 ];
 
@@ -59,6 +66,8 @@ fn device_of(control: &str) -> &'static str {
         "keypad"
     } else if control.starts_with("ld.") {
         "loupedeck-plus"
+    } else if ls::midi::is_midi(control) {
+        "midi"
     } else if control.starts_with("ring.") {
         "ring"
     } else {
@@ -68,7 +77,7 @@ fn device_of(control: &str) -> &'static str {
 
 fn current_device(app: &LccApp) -> (&'static str, &'static str, Drawing) {
     let id = app.surface.editor.device.as_str();
-    DEVICES.iter().copied().find(|d| d.0 == id).unwrap_or(DEVICES[0])
+    DEVICES.iter().copied().find(|d| d.0 == id).unwrap_or(DEFAULT_DEVICE)
 }
 
 /// Whether the MX Creative Console's plugin is connected now.
@@ -88,8 +97,43 @@ fn device_status(app: &LccApp, drawing: Drawing) -> (bool, &'static str) {
                 (false, "Offline")
             }
         }
+        Drawing::Midi => {
+            let ports = app.surface.midi.ports.found();
+            if !app.surface.settings().enabled || !app.surface.settings().midi.enabled {
+                (false, "Off")
+            } else if ports.iter().any(|p| p.open) {
+                (true, "Connected")
+            } else if ports.is_empty() {
+                (false, "No MIDI controller found")
+            } else {
+                (false, "Choose the controller to use")
+            }
+        }
         Drawing::Later => (false, "Coming later"),
     }
+}
+
+/// Does `control` move values like a dial (an encoder, a MIDI knob or fader), rather than press?
+fn turns(app: &LccApp, control: &str) -> bool {
+    if ls::devices::is_encoder(control) {
+        return true;
+    }
+    match ls::midi::parse_id(control) {
+        Some(("pb", _, _)) => true,
+        Some(("cc", _, _)) => {
+            let mode = app.surface.settings().midi.controls.get(control).map(|c| c.mode).or_else(|| app.surface.midi.decoder.guessed(control));
+            mode != Some(ls::midi::CcMode::Button)
+        }
+        _ => false,
+    }
+}
+
+/// The name of a control in the editor.
+fn control_name(app: &LccApp, control: &str) -> String {
+    if ls::midi::is_midi(control) {
+        return app.surface.settings().midi.name_of(control);
+    }
+    ls::devices::find_control(control).map_or(control.to_string(), |c| tr(c.label).to_string())
 }
 
 // ------------------------------------------------------------------------------------- widgets
@@ -152,25 +196,28 @@ const SECTIONS: &[(&str, &str)] = &[
 ];
 
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    if let Some(c) = app.surface.runtime.take_learned() {
-        app.surface.editor.device = device_of(&c).to_string();
-        app.surface.editor.section = "layout".into();
-        // a Loupedeck+ colour knob: show the colour mode it was turned in
-        if let Some(n) = c.strip_prefix("ld.r").and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=32).contains(n)) {
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("surfaceLoupedeckMode"), (n - 1) / 8));
+    // (read off screen for the Settings search, it takes nothing the device just said, arms nothing, asks the installer nothing)
+    if !crate::settings_search::off_screen(ui.ctx()) {
+        if let Some(c) = app.surface.runtime.take_learned() {
+            app.surface.editor.device = device_of(&c).to_string();
+            app.surface.editor.section = "layout".into();
+            // a Loupedeck+ colour knob: show the colour mode it was turned in
+            if let Some(n) = c.strip_prefix("ld.r").and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=32).contains(n)) {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("surfaceLoupedeckMode"), (n - 1) / 8));
+            }
+            app.surface.editor.control = Some(c);
+            app.surface.editor.params_text.clear();
         }
-        app.surface.editor.control = Some(c);
-        app.surface.editor.params_text.clear();
-    }
-    // Touch to find: while this page is open, a control touched on the device is selected here
-    // and does nothing to the photo (`surface::tick` stops it once the page is gone)
-    if !app.surface.editor.touch_find_off && app.surface.settings().enabled {
-        app.surface.editor.touch_find = Some(app.surface.now());
-        if !app.surface.runtime.learning() {
-            app.surface.runtime.arm_learn();
+        // Touch to find: while this page is open, a control touched on the device is selected here
+        // and does nothing to the photo (`surface::tick` stops it once the page is gone)
+        if !app.surface.editor.touch_find_off && app.surface.settings().enabled {
+            app.surface.editor.touch_find = Some(app.surface.now());
+            if !app.surface.runtime.learning() {
+                app.surface.runtime.arm_learn();
+            }
         }
+        crate::surface_plugin::refresh(app, false);
     }
-    crate::surface_plugin::refresh(app, false);
     top_bar(app, ui, t);
     banners(app, ui, t);
     device_bar(app, ui, t);
@@ -196,7 +243,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         "readout" => {
             egui::ScrollArea::vertical().id_salt("surfaceReadout").max_height(max_h).show(ui, |ui| {
                 timing_and_readout(app, ui, t);
-                super::surface_osd::settings_section(app, ui, t);
             });
         }
         "setup" => {
@@ -231,7 +277,7 @@ fn top_bar(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let current = app.surface.settings().profile.clone();
         let r = egui::ComboBox::from_id_salt("surfaceProfile").selected_text(&current).width(140.0).show_ui(ui, |ui| {
             for n in &names {
-                if ui.selectable_label(*n == current, n).clicked() && *n != current {
+                if ui.pick_label(*n == current, n).clicked() && *n != current {
                     let _ = app.run("surface.profile", json!({"profile": n}));
                     app.surface.editor.page = None;
                 }
@@ -355,6 +401,10 @@ fn layout_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
             loupedeck_section(app, ui, t, max_h);
             return;
         }
+        Drawing::Midi => {
+            midi_section(app, ui, t, max_h);
+            return;
+        }
         _ => {}
     }
     let Some(profile) = app.surface.settings().active_profile().cloned() else { return };
@@ -399,7 +449,7 @@ fn layout_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
             };
             let r = egui::ComboBox::from_id_salt("surfaceToolPage").selected_text(text).show_ui(ui, |ui| {
                 for p in &tools {
-                    if ui.selectable_label(p.name == page_key, when(&p.name)).clicked() {
+                    if ui.pick_label(p.name == page_key, when(&p.name)).clicked() {
                         app.surface.editor.page = Some(p.name.clone());
                     }
                 }
@@ -493,17 +543,22 @@ fn loupedeck_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32
         if !found.is_empty() {
             let mut pick = ui.ctx().data(|d| d.get_temp::<usize>(egui::Id::new("surfaceLoupedeckPick"))).unwrap_or(0).min(found.len() - 1);
             ui.label(RichText::new(tr("Loupedeck profile")).color(t.text_label));
-            let r = egui::ComboBox::from_id_salt("surfaceLoupedeckProfile").selected_text(found[pick].0.clone()).width(240.0).show_ui(ui, |ui| {
-                for (i, (name, path)) in found.iter().enumerate() {
-                    if ui.selectable_label(i == pick, name).on_hover_text(path.to_string_lossy()).clicked() {
-                        pick = i;
+            let r = egui::ComboBox::from_id_salt("surfaceLoupedeckProfile")
+                .selected_text(found.get(pick).map(|f| f.0.clone()).unwrap_or_default())
+                .width(240.0)
+                .show_ui(ui, |ui| {
+                    for (i, (name, path)) in found.iter().enumerate() {
+                        if ui.pick_label(i == pick, name).on_hover_text(path.to_string_lossy()).clicked() {
+                            pick = i;
+                        }
                     }
-                }
-            });
+                });
             register(ui.ctx(), "combo:surfaceLoupedeckProfile", r.response.rect);
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("surfaceLoupedeckPick"), pick));
-            if button(ui, "surfaceImportLoupedeck", "Import") {
-                let r = app_run_import(app, &found[pick].1.to_string_lossy());
+            if button(ui, "surfaceImportLoupedeck", "Import")
+                && let Some((_, path)) = found.get(pick)
+            {
+                let r = app_run_import(app, &path.to_string_lossy());
                 report(app, r);
                 app.surface.editor.device = "loupedeck-plus".into();
             }
@@ -672,6 +727,161 @@ fn loupedeck_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32
     }
     apply_drop(app, ui, BASE);
     drag_preview(ui, t);
+}
+
+/// MIDI controllers: which ports to use, and every control touched on them (named by what it
+/// sends, or the name given here), with what it does on the page chosen. Touch to find adds a
+/// control the first time it moves.
+fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
+    heading(ui, t, "MIDI controllers");
+    // tests show the whole section everywhere: they feed it synthetic MIDI, with no backend
+    if cfg!(not(any(windows, target_os = "macos", test))) {
+        hint(ui, t, "MIDI controllers work on Windows and macOS.");
+        return;
+    }
+    let mut on = app.surface.settings().midi.enabled;
+    if check(ui, "surface.midiEnabled", &mut on, "Use MIDI controllers") {
+        app.surface.runtime.settings_mut().midi.enabled = on;
+        app.surface.changed();
+    }
+    // the ports: a known controller is used by itself, any other one when ticked here
+    let ports = app.surface.midi.ports.found();
+    if ports.is_empty() {
+        hint(ui, t, "Plug in a MIDI controller: it shows up here within a second.");
+    }
+    for (i, port) in ports.iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            let mut used = app.surface.settings().midi.wants_port(&port.name);
+            if check(ui, &format!("surface.midiPort-{i}"), &mut used, &port.name) {
+                let _ = crate::surface_midi::port_command(app, &json!({"port": port.name, "use": used}));
+            }
+            let (ok, text) = match (&port.error, port.open, used) {
+                (Some(_), _, true) => (false, tr("Another program has this port: close it there, then it connects here.").to_string()),
+                (_, true, _) => (true, tr("Connected").to_string()),
+                (_, false, true) => (false, tr("Connecting…").to_string()),
+                _ => (false, tr("Left for other programs").to_string()),
+            };
+            ui.label(RichText::new(text).size(11.0).color(if ok { ok_color() } else { t.text_dim }));
+        });
+    }
+    ui.add_space(4.0);
+    let Some(profile) = app.surface.settings().active_profile().cloned() else { return };
+    // the page the bindings shown belong to: All pages, or one of the profile's pages
+    let page_key = app.surface.editor.page.clone().filter(|k| k == BASE || profile.page(k).is_some()).unwrap_or(BASE.into());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(tr("Page")).color(t.text_label));
+        let shown = if page_key == BASE { tr("All pages").to_string() } else { page_key.clone() };
+        let r = egui::ComboBox::from_id_salt("surfaceMidiPage").selected_text(shown).show_ui(ui, |ui| {
+            if ui.pick_label(page_key == BASE, tr("All pages")).clicked() {
+                app.surface.editor.page = Some(BASE.into());
+            }
+            for pg in &profile.pages {
+                if ui.pick_label(page_key == pg.name, &pg.name).clicked() {
+                    app.surface.editor.page = Some(pg.name.clone());
+                }
+            }
+        });
+        register(ui.ctx(), "combo:surfaceMidiPage", r.response.rect);
+        hint(ui, t, "All pages: what a control does wherever a page leaves it empty.");
+    });
+    // every MIDI control known: touched here, or bound in this profile
+    let mut ids: std::collections::BTreeSet<String> = app.surface.settings().midi.controls.keys().cloned().collect();
+    ids.extend(profile.base.keys().chain(profile.pages.iter().flat_map(|p| p.bindings.keys())).filter(|c| ls::midi::is_midi(c)).cloned());
+    let selected = app.surface.editor.control.clone();
+    let mut clicked: Option<String> = None;
+    let grid = |app: &LccApp, ui: &mut egui::Ui, clicked: &mut Option<String>| {
+        if ids.is_empty() {
+            hint(ui, t, "Turn a knob, move a fader or press a button on your controller: it appears here, ready to set up.");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            for id in &ids {
+                let own = if page_key == BASE { profile.base.get(id) } else { profile.page(&page_key).and_then(|p| p.bindings.get(id)) };
+                let inherited = own.is_none();
+                let b = own.or_else(|| profile.base.get(id));
+                let label = b.map(|b| short_label(app, b)).unwrap_or_default();
+                let icon = b.and_then(ls::icons::icon_for);
+                let size = 64.0;
+                let (area, _) = ui.allocate_exact_size(vec2(size, size + 16.0), Sense::hover());
+                let face = Rect::from_min_size(area.min, vec2(size, size));
+                if draw_control(ui, t, face, id, (&label, icon, inherited), selected.as_deref() == Some(id.as_str()), turns(app, id)) {
+                    *clicked = Some(id.clone());
+                }
+                let name_rect = Rect::from_min_size(pos2(area.left(), face.bottom() + 1.0), vec2(size, 14.0));
+                let name: String = app.surface.settings().midi.name_of(id).chars().take(14).collect();
+                ui.painter().text(name_rect.center(), egui::Align2::CENTER_CENTER, name, FontId::proportional(9.5), t.text_dim);
+            }
+        });
+    };
+    let wide = ui.available_width() >= 760.0;
+    if wide {
+        ui.horizontal_top(|ui| {
+            let w = (ui.available_width() - 310.0).max(300.0);
+            ui.vertical(|ui| {
+                ui.set_width(w);
+                egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h).show(ui, |ui| grid(app, ui, &mut clicked));
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                midi_control_editor(app, ui, t);
+                editor_panel(app, ui, t, &page_key, max_h);
+            });
+        });
+    } else {
+        egui::ScrollArea::vertical().id_salt("surfaceMidi").max_height(max_h * 0.6).show(ui, |ui| grid(app, ui, &mut clicked));
+        ui.add_space(6.0);
+        midi_control_editor(app, ui, t);
+        editor_panel(app, ui, t, &page_key, max_h);
+    }
+    if let Some(c) = clicked {
+        app.surface.editor.control = Some(c);
+        app.surface.editor.params_text.clear();
+    }
+    apply_drop(app, ui, &page_key);
+    drag_preview(ui, t);
+}
+
+/// The selected MIDI control's own settings: how it sends (a control change), its name, Forget.
+fn midi_control_editor(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    let Some(control) = app.surface.editor.control.clone().filter(|c| ls::midi::is_midi(c)) else { return };
+    let known = app.surface.settings().midi.controls.get(&control).cloned();
+    egui::Frame::new().fill(t.inset).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+        ui.label(RichText::new(ls::midi::describe(&control)).size(11.0).color(t.text_dim));
+        if matches!(ls::midi::parse_id(&control), Some(("cc", _, _))) {
+            let mode = known.as_ref().map(|c| c.mode).or_else(|| app.surface.midi.decoder.guessed(&control)).unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("It is")).color(t.text_label));
+                let mut picked = None;
+                let r = egui::ComboBox::from_id_salt("surfaceMidiMode").selected_text(tr(mode.label())).width(220.0).show_ui(ui, |ui| {
+                    for m in ls::midi::CcMode::ALL {
+                        if ui.pick_label(m == mode, tr(m.label())).clicked() {
+                            picked = Some(m);
+                        }
+                    }
+                });
+                register(ui.ctx(), "combo:surfaceMidiMode", r.response.rect);
+                if let Some(m) = picked {
+                    let _ = crate::surface_midi::control_command(app, &json!({"control": control, "mode": m}));
+                }
+            });
+            hint(ui, t, "Turning moves the wrong way or jumps? Try another type.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr("Name")).color(t.text_label));
+            let mut name = known.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+            let r =
+                crate::text_field::TextField::singleline("field:surfaceMidiName", &mut name).hint(ls::midi::describe(&control)).width(140.0).show(ui);
+            if r.response.changed() {
+                let _ = crate::surface_midi::control_command(app, &json!({"control": control, "name": name}));
+            }
+            if button_enabled(ui, "surfaceMidiForget", "Forget", known.is_some()) {
+                let _ = crate::surface_midi::control_command(app, &json!({"control": control, "forget": true}));
+                app.surface.editor.control = None;
+            }
+        });
+    });
+    ui.add_space(4.0);
 }
 
 /// The Actions Ring (Logi Options+' on-screen ring, opened from a button of the mouse or the
@@ -1016,7 +1226,7 @@ fn editor_panel(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, page: &str, max
         let Some(p) = app.surface.settings().active_profile() else { return };
         if page == BASE { p.base.get(&control).cloned() } else { p.page(page).and_then(|q| q.bindings.get(&control).cloned()) }
     };
-    let name = ls::devices::find_control(&control).map_or(control.clone(), |c| tr(c.label).to_string());
+    let name = control_name(app, &control);
     let page_name = if page == BASE { tr("All pages").to_string() } else { page.to_string() };
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -1036,7 +1246,7 @@ fn editor_panel(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, page: &str, max
             set_binding(app, page, &control, None);
         }
         if let Some(Binding::Value { .. }) = &current
-            && !ls::devices::is_encoder(&control)
+            && !turns(app, &control)
         {
             hint(ui, t, "Press this key to put the value on the dial; press it again to give the dial back.");
         }
@@ -1057,7 +1267,7 @@ fn editor_panel(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, page: &str, max
         }
     }
     // a preset on a key, the easy way (client note 21): the shared picker, bound by the preset's id
-    if !ls::devices::is_encoder(&control) {
+    if !turns(app, &control) {
         let chosen = match &current {
             Some(Binding::Command { command, params }) if command == "preset.apply" => params.get("id").and_then(Value::as_str).map(str::to_string),
             _ => None,
@@ -1069,7 +1279,7 @@ fn editor_panel(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, page: &str, max
             let r = crate::widgets::combo_box("surfacePreset").width(220.0).selected_text(text).show_ui(ui, |ui| {
                 for p in &app.session.presets {
                     let label = if p.group.is_empty() { p.name.clone() } else { format!("{} ▸ {}", p.group, p.name) };
-                    let item = ui.selectable_label(chosen.as_deref() == Some(p.id.as_str()), label);
+                    let item = ui.pick_label(chosen.as_deref() == Some(p.id.as_str()), label);
                     register(ui.ctx(), format!("button:surfacePreset-{}", p.id), item.rect);
                     if item.clicked() {
                         picked = Some(p.id.clone());
@@ -1145,7 +1355,7 @@ pub(crate) fn unused_params_for_test(command: &str, params: &Value) -> Vec<Strin
 /// Every action in categories, filtered by the search box; the chosen one.
 fn action_picker(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, control: &str, current: Option<&Binding>, height: f32) -> Option<Binding> {
     let q = app.surface.editor.filter.trim().to_lowercase();
-    let encoder = ls::devices::is_encoder(control);
+    let encoder = turns(app, control);
     // (group, label, icon, key, binding)
     let mut items: Vec<(String, String, Option<&'static str>, String, Binding)> = Vec::new();
     // keys: what a key does once first, then the values it can put on the dial
@@ -1346,14 +1556,14 @@ fn contexts(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let r = egui::ComboBox::from_id_salt(format!("surfaceContext-{key}"))
                 .selected_text(current.clone().unwrap_or_else(|| tr("None").to_string()))
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(current.is_none(), tr("None")).clicked() {
+                    if ui.pick_label(current.is_none(), tr("None")).clicked() {
                         let k = key.to_string();
                         edit_profile(app, |p| {
                             p.contexts.remove(&k);
                         });
                     }
                     for pg in &profile.pages {
-                        if ui.selectable_label(current.as_deref() == Some(&pg.name), &pg.name).clicked() {
+                        if ui.pick_label(current.as_deref() == Some(&pg.name), &pg.name).clicked() {
                             let (k, n) = (key.to_string(), pg.name.clone());
                             edit_profile(app, |p| {
                                 p.contexts.insert(k, vec![n]);
@@ -1584,7 +1794,7 @@ fn report(app: &mut LccApp, r: Result<Value, String>) {
     app.surface.editor.page = None;
     app.surface.editor.control = None;
     app.surface.editor.message = Some(match r {
-        Ok(v) => crate::i18n::tr_format!("Imported into the profile “{name}”", name = v["profile"].as_str().unwrap_or_default().to_string()),
+        Ok(v) => crate::i18n::tr_format!("Imported into the profile “{name}”", name = v.field("profile").as_str().unwrap_or_default().to_string()),
         Err(e) => e,
     });
 }
@@ -1610,7 +1820,7 @@ fn feel(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     row(ui, t, "Value", |ui| {
         let r = egui::ComboBox::from_id_salt("surfaceTuningTarget").selected_text(label).show_ui(ui, |ui| {
             for s in ls::targets::all_targets() {
-                if ui.selectable_label(s.id == target, format!("{}: {}", tr(s.group), tr(s.label))).clicked() {
+                if ui.pick_label(s.id == target, format!("{}: {}", tr(s.group), tr(s.label))).clicked() {
                     app.surface.editor.tuning_target = s.id.clone();
                 }
             }
@@ -1667,7 +1877,15 @@ fn timing_and_readout(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     check(ui, "surface.echo", &mut s.transport.echo_suppression, "Keep the surface's readout steady while turning");
     heading(ui, t, "On-Screen Readout");
     check(ui, "surface.osdCommands", &mut s.osd.show_commands, "Also for key presses");
-    hint(ui, t, "Its look is set under On-Screen Overlay below (also in Settings, Interface).");
+    hint(
+        ui,
+        t,
+        &crate::i18n::tr_format!(
+            "The on-screen overlay is set up in {settings} ▸ {notifications}.",
+            settings = tr("Settings"),
+            notifications = tr("Notifications")
+        ),
+    );
     heading(ui, t, "Keys");
     check(ui, "surface.showValues", &mut s.look.show_values, "Show values on the keys and the dial display");
     check(ui, "surface.haptics", &mut s.look.haptics, "Haptic feedback (where the device has it)");

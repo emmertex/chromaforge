@@ -24,7 +24,6 @@ use crate::export::ExportOptions;
 pub struct TestRun {
     /// Photos side by side.
     pub lanes: usize,
-    /// The GPU was used.
     pub gpu: bool,
     /// The processor rendered photos too while the GPU was busy ([`crate::export::export_mix`]).
     pub mix: bool,
@@ -61,7 +60,6 @@ pub struct MachineReport {
     pub mix: bool,
     /// Photos a minute with the choice.
     pub photos_per_min: f64,
-    /// What limits it, in plain words.
     pub limit: String,
     /// The report in plain words.
     pub summary: String,
@@ -285,7 +283,9 @@ pub fn apply(r: &MachineReport) {
     crate::gpu::set_batch_limits(None, Some(r.gpu_jobs).filter(|j| *j > 0));
 }
 
-/// What exports use now: `{lanes, lanesSetting, gpu, mix, cards, gpuJobs, gpuLimitMb, gpuMemoryMb}`.
+/// What exports use now: `{lanes, lanesSetting, gpu, mix, cards, gpuJobs, gpuLimitMb, gpuMemoryMb, gpuRestarts}`
+/// (`gpuRestarts`: lost devices replaced in the CURRENT run of losses, [`crate::gpu::recoveries`]: a replacement that worked
+/// for ten minutes is forgiven at the next loss, so it is not a count of restarts over the session).
 pub fn tuning() -> serde_json::Value {
     let b = crate::gpu::batch_usage();
     serde_json::json!({

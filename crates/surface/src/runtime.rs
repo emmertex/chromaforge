@@ -1,18 +1,12 @@
-//! The live engine: input events in, [`Effect`]s out.
+//! Surface input runtime: input events -> [`Effect`]s.
 //!
 //! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT: dial focus by key (the
 //! "adjustment dial toggle"), tool-following pages, the coalescing flush, echo suppression and
 //! Auto Sync's idle timeout come from TactileBridge (`ToolContextFolder`, `CaptureOneAdjustment`,
 //! `TipcBridgeService`).
 //!
-//! Time is passed in (milliseconds on any monotonic clock), so everything here is deterministic
-//! and testable. The host:
-//! 1. calls [`Runtime::set_context`] when what the app shows changes;
-//! 2. feeds surface input to [`Runtime::input`];
-//! 3. calls [`Runtime::flush`] every frame (and [`Runtime::interrupt`] when the active photo
-//!    changes or the app takes over the edit);
-//! 4. runs the effects: `Begin`/`End` bracket one undoable gesture, `Adjust` moves a value by a
-//!    delta, `Command` runs a command by id.
+//! Monotonic `ms` is passed in for determinism. Host loop: `set_context` -> `input` -> `flush`
+//! per frame (`interrupt` on photo switch / app takeover) -> execute `Effect`s.
 
 use std::collections::BTreeMap;
 
@@ -35,6 +29,9 @@ pub enum Input {
     Press { control: String, page: Option<usize> },
     /// A key or button came up.
     Release { control: String },
+    /// A knob or fader with ends is at `position` (0…1 of its travel): a MIDI fader, an absolute
+    /// knob.
+    Position { control: String, position: f64 },
 }
 
 /// What the host should do.
@@ -49,6 +46,9 @@ pub enum Effect {
     /// The gesture on `target` ends: commit its undo step; with `apply_to_selected`, the change
     /// goes to every selected photo in that same step.
     End { target: String, apply_to_selected: bool },
+    /// Put `target` at `position` (0…1 of its range, as [`crate::TargetSpec::value_at`] reads
+    /// it): a fader or absolute knob (`control`) moved, inside the gesture `Begin` opened.
+    Set { control: String, target: String, position: f64 },
     /// Put `target` back to its default (its own undo step).
     Reset { target: String },
     /// The surface's own state changed (page, profile, dial focus, a toggle): push the layout
@@ -64,9 +64,29 @@ pub enum Shown {
     /// A value being turned (the host reads its current value).
     Value { target: String },
     /// A command that ran: English label and icon.
-    Command { label: String, icon: Option<&'static str> },
+    Command { label: String, icon: Option<&'static str>, area: crate::settings::OsdArea },
     /// A surface notice (page or profile change, a toggle): English text.
     Notice { text: String },
+}
+
+/// The part of the app a command is about, from its id (not its label, which is a curated short name): develop,
+/// mask, crop and spot commands, applying a preset, and rotating or flipping a photo are Develop, the rest Elsewhere.
+pub fn command_area(command: &str) -> crate::settings::OsdArea {
+    use crate::settings::OsdArea;
+    const PREFIXES: [&str; 4] = ["develop.", "mask.", "crop.", "spot."];
+    const IDS: [&str; 5] = ["preset.apply", "photo.rotateLeft", "photo.rotateRight", "photo.flipHorizontal", "photo.flipVertical"];
+    if PREFIXES.iter().any(|p| command.starts_with(p)) || IDS.contains(&command) { OsdArea::Develop } else { OsdArea::Elsewhere }
+}
+
+/// The part of the app a readout is about: a develop or mask value or command is Develop; a view value, another
+/// command or a notice is Elsewhere.
+pub fn shown_area(s: &Shown) -> crate::settings::OsdArea {
+    use crate::settings::OsdArea;
+    match s {
+        Shown::Value { target } if crate::targets::target_spec(target).is_some_and(|t| t.kind != crate::targets::TargetKind::Ui) => OsdArea::Develop,
+        Shown::Command { area, .. } => *area,
+        Shown::Value { .. } | Shown::Notice { .. } => OsdArea::Elsewhere,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +137,9 @@ pub struct Runtime {
     held: Vec<(String, Modifier)>,
     accel: Accelerator,
     pending: BTreeMap<String, f64>,
+    /// Target → the latest position a fader or absolute knob set and the control that set it,
+    /// applied at the next flush (only the last one of a frame matters).
+    positions: BTreeMap<String, (String, f64)>,
     gesture: Option<Gesture>,
     last_flush_ms: f64,
     learn: Learn,
@@ -142,6 +165,7 @@ impl Runtime {
             held: Vec::new(),
             accel: Accelerator::default(),
             pending: BTreeMap::new(),
+            positions: BTreeMap::new(),
             preview: None,
             gesture: None,
             last_flush_ms: f64::NEG_INFINITY,
@@ -228,7 +252,8 @@ impl Runtime {
     pub fn shown(&self, now_ms: f64) -> Option<(&Shown, f64)> {
         let (s, at) = self.shown.as_ref()?;
         let age = now_ms - at;
-        (self.settings.osd.enabled && age.is_finite() && age < f64::from(self.settings.osd.display_ms) + 400.0).then_some((s, *at))
+        (age.is_finite() && age < f64::from(self.settings.osd.display_ms) + 400.0 && self.settings.osd.allows(shown_area(s), true))
+            .then_some((s, *at))
     }
 
     fn show(&mut self, s: Shown, now_ms: f64) {
@@ -464,7 +489,7 @@ impl Runtime {
         // the control at its next frame; the last one touched wins)
         if self.learn != Learn::Off {
             let control = match &input {
-                Input::Turn { control, .. } | Input::Press { control, .. } => Some(control.clone()),
+                Input::Turn { control, .. } | Input::Press { control, .. } | Input::Position { control, .. } => Some(control.clone()),
                 Input::Release { .. } => None,
             };
             if let Some(c) = control {
@@ -476,6 +501,7 @@ impl Runtime {
         }
         match input {
             Input::Turn { control, ticks } => self.turn(&control, ticks, now_ms),
+            Input::Position { control, position } => self.position(&control, position, now_ms),
             Input::Press { control, page } => self.press(&control, page, now_ms),
             Input::Release { control } => {
                 let mut out = Vec::new();
@@ -571,6 +597,35 @@ impl Runtime {
         out
     }
 
+    /// A fader or absolute knob moved: a value bound to it goes to the same place in its range,
+    /// in one gesture like a turn (one undo step until it rests). Other bindings don't take a
+    /// position.
+    fn position(&mut self, control: &str, position: f64, now_ms: f64) -> Vec<Effect> {
+        if !position.is_finite() {
+            return Vec::new();
+        }
+        let Some(Binding::Value { target }) = self.binding(control, None) else { return Vec::new() };
+        if target_spec(&target).is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.gesture.as_ref().is_some_and(|g| g.target != target) {
+            out.extend(self.finish_gesture());
+        }
+        if self.gesture.is_none() {
+            out.push(Effect::Begin { target: target.clone() });
+        }
+        self.gesture = Some(Gesture { target: target.clone(), last_input_ms: now_ms, direction: 0 });
+        self.positions.insert(target.clone(), (control.to_string(), position.clamp(0.0, 1.0)));
+        self.show(Shown::Value { target }, now_ms);
+        out
+    }
+
+    /// The positions gathered since the last flush, as effects.
+    fn take_positions(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.positions).into_iter().map(|(target, (control, position))| Effect::Set { control, target, position }).collect()
+    }
+
     fn press(&mut self, control: &str, page: Option<usize>, now_ms: f64) -> Vec<Effect> {
         if is_encoder(control) {
             // a dial press: its own binding (`dial.press`), else reset what the dial moves
@@ -632,7 +687,7 @@ impl Runtime {
                 Vec::new()
             }
             Binding::Command { command, params } => {
-                self.show(Shown::Command { label: b.describe(), icon: crate::icons::icon_for(b) }, now_ms);
+                self.show(Shown::Command { label: b.describe(), icon: crate::icons::icon_for(b), area: command_area(command) }, now_ms);
                 // a command may change the photo: what the dial did so far goes to this one first
                 let mut out = self.interrupt();
                 out.push(Effect::Command { command: command.clone(), params: params.clone() });
@@ -678,6 +733,9 @@ impl Runtime {
     fn finish_gesture(&mut self) -> Vec<Effect> {
         let Some(g) = self.gesture.take() else { return Vec::new() };
         let mut out = Vec::new();
+        if let Some((control, position)) = self.positions.remove(&g.target) {
+            out.push(Effect::Set { control, target: g.target.clone(), position });
+        }
         if let Some(d) = self.pending.remove(&g.target)
             && d != 0.0
         {
@@ -704,17 +762,19 @@ impl Runtime {
             }
             self.last_flush_ms = now_ms;
         }
+        // a fader's last position of the frame (positions are absolute: nothing to gather)
+        out.extend(self.take_positions());
         // a destructive key held long enough: run it now (once)
         if self.armed.as_ref().is_some_and(|(_, _, start)| now_ms - start >= HOLD_MS || now_ms < *start)
             && let Some((_, b, _)) = self.armed.take()
             && let Binding::Command { command, params } = &b
         {
-            self.show(Shown::Command { label: b.describe(), icon: crate::icons::icon_for(&b) }, now_ms);
+            self.show(Shown::Command { label: b.describe(), icon: crate::icons::icon_for(&b), area: command_area(command) }, now_ms);
             out.extend(self.interrupt());
             out.push(Effect::Command { command: command.clone(), params: params.clone() });
         }
         let idle = f64::from(self.settings.transport.gesture_end_ms);
-        if self.pending.is_empty() && self.gesture.as_ref().is_some_and(|g| now_ms - g.last_input_ms >= idle) {
+        if self.pending.is_empty() && self.positions.is_empty() && self.gesture.as_ref().is_some_and(|g| now_ms - g.last_input_ms >= idle) {
             out.extend(self.finish_gesture());
         }
         out
@@ -738,6 +798,7 @@ impl Runtime {
             .filter(|(_, d)| *d != 0.0)
             .map(|(target, delta)| Effect::Adjust { target, delta })
             .collect();
+        out.extend(self.take_positions());
         // nothing is pending now: this only ends the gesture
         out.extend(self.finish_gesture());
         out
@@ -745,7 +806,7 @@ impl Runtime {
 
     /// Does anything still need frames (pending movement, an open gesture, a fading readout)?
     pub fn busy(&self, now_ms: f64) -> bool {
-        !self.pending.is_empty() || self.gesture.is_some() || self.shown(now_ms).is_some() || self.armed.is_some()
+        !self.pending.is_empty() || !self.positions.is_empty() || self.gesture.is_some() || self.shown(now_ms).is_some() || self.armed.is_some()
     }
 
     /// The modifier held on a control, if any (keys show it lit).
@@ -790,8 +851,78 @@ mod tests {
         SurfaceSettings { profiles: vec![p], profile: "T".into(), enabled: true, motion, tuning: Default::default(), ..SurfaceSettings::default() }
     }
 
+    /// The readout a control surface puts up obeys "In Develop" and "Elsewhere" like a change report does: a key
+    /// whose label is a curated short name still counts by its command (`develop.resetControl`), a dial on a develop
+    /// value is Develop, a key for the library is Elsewhere.
+    #[test]
+    fn a_readout_follows_the_overlay_areas_by_what_it_is_about() {
+        use crate::settings::OsdArea::{Develop, Elsewhere};
+        let curated = Binding::command_with("develop.resetControl", serde_json::json!({"control": "crop.angle"}));
+        assert_eq!(curated.describe(), "Reset Straighten", "a curated label, not the command id");
+        let mut s = settings();
+        s.profiles[0].pages.iter_mut().find(|p| p.name == "Cull").unwrap().bindings.insert("key.2".into(), curated);
+        // what shows with only `in_develop` on, and with only `elsewhere` on: (key, shows with develop only, shows with elsewhere only)
+        for (input, develop_only, elsewhere_only) in [(press("key.2"), true, false), (turn("dial", 1), true, false), (press("key.1"), false, true)] {
+            for (in_develop, elsewhere, expect) in [(true, false, develop_only), (false, true, elsewhere_only)] {
+                let mut r = Runtime::new(s.clone());
+                r.settings_mut().osd.set_areas(in_develop, elsewhere);
+                r.input(input.clone(), 0.0);
+                assert_eq!(r.shown(100.0).is_some(), expect, "{input:?} with in_develop {in_develop}, elsewhere {elsewhere}");
+            }
+        }
+        // by what a readout names
+        let value = |t: &str| Shown::Value { target: t.into() };
+        assert_eq!((shown_area(&value("light.exposure")), shown_area(&value("mask.temp"))), (Develop, Develop));
+        assert_eq!(shown_area(&Shown::Notice { text: "Dial: Exposure".into() }), Elsewhere);
+        assert_eq!(shown_area(&value("no.such.target")), Elsewhere, "an unknown target is not guessed at");
+        assert_eq!((command_area("crop.rotateAspect"), command_area("photo.rate"), command_area("mask.add")), (Develop, Elsewhere, Develop));
+        assert_eq!((command_area("preset.apply"), command_area("photo.rotateLeft"), command_area("spot.add")), (Develop, Develop, Develop));
+    }
+
     fn turn(c: &str, t: i32) -> Input {
         Input::Turn { control: c.into(), ticks: t }
+    }
+
+    /// A MIDI fader (or absolute knob) on a value: its position sets the value in one gesture, the
+    /// frame's last position wins, the gesture ends when it rests; learn takes it like a turn.
+    #[test]
+    fn a_fader_sets_its_value_by_position_in_one_gesture() {
+        let mut s = settings();
+        s.profiles[0].base.insert("midi.pb.1".into(), Binding::value("light.exposure"));
+        s.profiles[0].base.insert("midi.cc.1.20".into(), Binding::command("library.next"));
+        let mut r = Runtime::new(s);
+        let pos = |p: f64| Input::Position { control: "midi.pb.1".into(), position: p };
+        assert_eq!(r.input(pos(0.2), 0.0), vec![Effect::Begin { target: "light.exposure".into() }]);
+        assert!(r.input(pos(0.7), 5.0).is_empty(), "the same gesture");
+        let f = r.flush(20.0);
+        assert_eq!(f, vec![Effect::Set { control: "midi.pb.1".into(), target: "light.exposure".into(), position: 0.7 }], "only the last position");
+        assert!(r.busy(20.0));
+        let f = r.flush(20.0 + 900.0);
+        assert!(matches!(f.as_slice(), [Effect::End { .. }]), "{f:?}");
+        // junk and a CC button bound to a command: no position effect
+        assert!(r.input(pos(f64::NAN), 2000.0).is_empty());
+        assert!(r.input(Input::Position { control: "midi.cc.1.20".into(), position: 1.0 }, 2000.0).is_empty());
+        // a CC button runs its command (MIDI CCs don't reset like a dial press)
+        let e = r.input(press("midi.cc.1.20"), 2100.0);
+        assert!(e.iter().any(|e| matches!(e, Effect::Command { command, .. } if command == "library.next")), "{e:?}");
+        // learn takes a fader
+        r.arm_learn();
+        r.input(pos(0.5), 3000.0);
+        assert_eq!(r.take_learned().as_deref(), Some("midi.pb.1"));
+    }
+
+    /// A fader moved while a dial turns another value ends that gesture first, and an interrupt
+    /// applies the pending position.
+    #[test]
+    fn a_fader_ends_another_gesture_and_interrupt_applies_it() {
+        let mut s = settings();
+        s.profiles[0].base.insert("midi.pb.2".into(), Binding::value("light.contrast"));
+        let mut r = Runtime::new(s);
+        r.input(turn("dial", 1), 0.0);
+        let e = r.input(Input::Position { control: "midi.pb.2".into(), position: 0.5 }, 5.0);
+        assert!(matches!(e.as_slice(), [Effect::Adjust { .. }, Effect::End { .. }, Effect::Begin { .. }]), "{e:?}");
+        let e = r.interrupt();
+        assert!(matches!(e.as_slice(), [Effect::Set { position, .. }, Effect::End { .. }] if *position == 0.5), "{e:?}");
     }
 
     /// Test notes 2026-10-24 note 24: the page the editor previews goes when the editor closes; the console shows

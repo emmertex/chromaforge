@@ -1,5 +1,5 @@
 //! The two workspace tabs, Import and Library (OneSlips, LR-IMP-WINDOW), with Settings ▸ Import ▸
-//! "Import as a tab" (on by default; off, Import… opens the import review as before).
+//! "Cull before import" (off by default, when Import… opens the import review; on, Import is a tab).
 //!
 //! **Import** browses a folder or card without adding it (the Local view of a folder), for culling
 //! with the grid and the loupe: the sources on the left, a bar over the photos (where they are,
@@ -16,6 +16,8 @@
 //! sources and the settings a tap away in the bar. Ported by hand from OneSlips dd7bb41aa,
 //! db061a0a7, 437ed003f, 6e4fa44d0, 12d31e4fc.
 
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,13 +56,13 @@ pub struct ImportSettings {
 impl Default for ImportSettings {
     fn default() -> Self {
         // add in place, as the review starts: copying is a choice the user makes
-        ImportSettings { take: "picks".into(), previews: "standard".into(), preset_name: String::new(), opts: Default::default() }
+        ImportSettings { take: "selected".into(), previews: "standard".into(), preset_name: String::new(), opts: Default::default() }
     }
 }
 
 impl ImportSettings {
     pub fn take(&self) -> Take {
-        Take::parse(&self.take).unwrap_or(Take::Picks)
+        Take::parse(&self.take).unwrap_or(Take::Selected)
     }
 
     /// These settings from an import preset's (unknown fields keep their defaults).
@@ -68,14 +70,15 @@ impl ImportSettings {
         let mut opts: crate::import::ImportDialog = serde_json::from_value(v.clone()).unwrap_or_default();
         opts.fold_preset();
         let previews = v.get("previews").and_then(Value::as_str).filter(|p| matches!(*p, "none" | "standard" | "full")).unwrap_or("standard");
-        ImportSettings { take: "picks".into(), previews: previews.to_string(), preset_name: name.to_string(), opts: settings_only(opts) }
+        ImportSettings { take: "selected".into(), previews: previews.to_string(), preset_name: name.to_string(), opts: settings_only(opts) }
     }
 
     /// What an import preset keeps of these settings (not what to take, nor any file).
     pub fn to_preset(&self) -> Value {
         let mut v = serde_json::to_value(settings_only(self.opts.clone())).unwrap_or_default();
         if let Some(o) = v.as_object_mut() {
-            for k in ["candidates", "checked", "trashed", "sources", "onDeleted", "recipe", "recipeName", "immich"] {
+            // (`renameStart`: where the last import left its numbering, nothing a preset should carry)
+            for k in ["candidates", "checked", "trashed", "sources", "onDeleted", "recipe", "recipeName", "immich", "renameStart"] {
                 o.remove(k);
             }
             o.insert("previews".into(), json!(self.previews));
@@ -95,7 +98,7 @@ pub fn settings_only(mut d: crate::import::ImportDialog) -> crate::import::Impor
     d
 }
 
-/// Whether Import is a tab (Settings ▸ Import ▸ Import as a tab). Browsing folders needs a file
+/// Whether Import is a tab (Settings ▸ Import ▸ Cull before import). Browsing folders needs a file
 /// system: the web build keeps the import review.
 pub fn enabled(app: &LccApp) -> bool {
     app.ui.settings.import_as_tab && !cfg!(target_arch = "wasm32")
@@ -111,7 +114,10 @@ pub fn showing(app: &LccApp) -> bool {
 /// clear one with. The filter comes back when the Library tab does ([`leave`]).
 pub(crate) fn enter(app: &mut LccApp) {
     app.ui.import_develop = false;
-    if !app.session.filters_off() && app.session.filter != lcc_catalog::Filter::default() && app.run("library.toggleFilters", json!({})).is_ok() {
+    if !app.session.filters_off()
+        && app.session.filter != lcc_catalog::Filter::default()
+        && app.without_view_steps(|app| app.run("library.toggleFilters", json!({}))).is_ok()
+    {
         app.ui.import_shelved_filter = true;
     }
 }
@@ -120,7 +126,7 @@ pub(crate) fn enter(app: &mut LccApp) {
 /// touched the filter state (cleared, or toggled back on by hand), which wins.
 pub(crate) fn leave(app: &mut LccApp) {
     if app.ui.import_shelved_filter && app.session.filters_off() {
-        let _ = app.run("library.toggleFilters", json!({}));
+        let _ = app.without_view_steps(|app| app.run("library.toggleFilters", json!({})));
     }
     app.ui.import_shelved_filter = false;
 }
@@ -139,7 +145,7 @@ pub fn library_name(app: &LccApp) -> String {
 /// the sources to choose one from); Library goes back to the view it had.
 pub fn switch(app: &mut LccApp, tab: Tab) -> Result<Value, String> {
     if !enabled(app) {
-        return Err(crate::i18n::tr("Import is not a tab: turn on Settings ▸ Import ▸ Import as a tab").to_string());
+        return Err(crate::i18n::tr("Import is not a tab: turn on Settings ▸ Import ▸ Cull before import").to_string());
     }
     if app.ui.tab == tab {
         return Ok(json!({"tab": tab}));
@@ -217,6 +223,15 @@ pub fn keep_in_step(app: &mut LccApp) {
     app.ui.import_was_browsing = browsing;
 }
 
+/// Why an import with `take` would import zero photos from the browsed folder.
+fn empty_take_reason(take: Take) -> &'static str {
+    match take {
+        Take::Picks => "No picks to import: flag the photos you want with P first",
+        Take::Selected => "No photos selected to import",
+        Take::All => "Every photo here is in the catalog already",
+    }
+}
+
 /// The big button: import what the settings take from the browsed folder, in the background,
 /// then show the Library tab as the photos come in (`import.start {what?}`).
 pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
@@ -238,21 +253,16 @@ pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     // a folder still being read: what is in so far is what there is
     let paths = app.session.import_paths(take);
     if paths.is_empty() {
-        return Err(crate::i18n::tr(match take {
-            Take::Picks => "No picks to import: flag the photos you want with P first",
-            Take::Selected => "No photos selected to import",
-            Take::All => "Every photo here is in the catalog already",
-        })
-        .to_string());
+        return Err(crate::i18n::tr(empty_take_reason(take)).to_string());
     }
     let mut params = settings.opts.params()?;
     // a new album named in the settings is made with the first batch (a later batch joins it)
     if settings.opts.album.is_none() && !settings.opts.new_album.trim().is_empty() {
-        params["albumName"] = json!(settings.opts.new_album.trim());
+        *params.field_mut("albumName") = json!(settings.opts.new_album.trim());
     }
     // checked now, not halfway through: an unknown preset or template refuses the import
     let mut check = params.clone();
-    check["paths"] = json!(paths.first().cloned().into_iter().collect::<Vec<_>>());
+    *check.field_mut("paths") = json!(paths.first().cloned().into_iter().collect::<Vec<_>>());
     lcc_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
     // a browse still reading the folder stops: its files are what is imported now
     if app.import.as_ref().is_some_and(crate::import::ImportTask::is_browse) {
@@ -317,7 +327,7 @@ pub fn open_without_import(app: &mut LccApp, to: crate::module::ModuleId) -> Res
         app.session.refresh_view();
         app.ui.import_was_browsing = false;
         let ids: Vec<u64> = selected.iter().map(|id| id.0).collect();
-        app.run("library.select", json!({"ids": ids, "active": active.0}))?;
+        app.without_view_steps(|app| app.run("library.select", json!({"ids": ids, "active": active.0})))?;
         crate::module::switch(app, to)?;
         return Ok(json!({"tab": "library", "module": to.key(), "photo": app.session.active(), "inLibrary": true}));
     }
@@ -348,7 +358,10 @@ pub fn use_preset(app: &mut LccApp, name: &str) -> Result<Value, String> {
         return Err(format!("no import preset `{name}`"));
     };
     let take = app.ui.settings.import_tab.take.clone();
+    // (a preset doesn't carry the numbering: the one the last import left stays)
+    let rename_start = app.ui.settings.import_tab.opts.rename_start;
     app.ui.settings.import_tab = ImportSettings::from_preset(&p.name, &p.settings);
+    app.ui.settings.import_tab.opts.rename_start = rename_start;
     app.ui.settings.import_tab.take = take;
     Ok(json!({"name": p.name}))
 }
@@ -357,7 +370,7 @@ pub fn use_preset(app: &mut LccApp, name: &str) -> Result<Value, String> {
 pub fn save_preset(app: &mut LccApp, name: &str) -> Result<Value, String> {
     let settings = app.ui.settings.import_tab.to_preset();
     let r = app.session.execute("import.savePreset", &json!({"name": name, "settings": settings})).map_err(|e| e.to_string())?;
-    app.ui.settings.import_tab.preset_name = r["name"].as_str().unwrap_or(name).to_string();
+    app.ui.settings.import_tab.preset_name = r.field("name").as_str().unwrap_or(name).to_string();
     Ok(r)
 }
 
@@ -380,7 +393,7 @@ pub fn configure(app: &mut LccApp, p: &Value) -> Result<Value, String> {
                 s.previews = t.to_string();
             }
             "candidates" | "checked" | "trashed" | "sources" | "recipe" | "immich" => return Err(format!("`{k}` is not a setting")),
-            _ if opts.get(k).is_some() => opts[k] = v.clone(),
+            _ if opts.get(k).is_some() => *opts.field_mut(k) = v.clone(),
             _ => return Err(format!("unknown import setting `{k}`")),
         }
     }
@@ -480,7 +493,7 @@ pub fn tabs(app: &mut LccApp, ui: &mut egui::Ui) {
         if resp.clicked() && !on {
             let id = if *tab == Tab::Import { "view.importTab" } else { "view.libraryTab" };
             if let Err(e) = app.run(id, json!({})) {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
         }
     }
@@ -496,43 +509,51 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if wide {
         pane = Pane::Photos;
     }
-    // the Folders panel's right edge drags it wider (long folder names), as Library's left panel does; the width is
-    // kept in the UI state
+    // each column's inner edge drags it (the handles are drawn after the contents, below); the widths are kept in the UI
+    // state
+    let limits = crate::state::LEFT_WIDTH;
     let (sources_r, rest) = if wide {
         let mut rest = area;
-        let limits = crate::state::IMPORT_SOURCES_WIDTH;
-        let r = crate::panels::split_side(ui, &mut rest, true, "importSources", &mut app.ui.import_sources_width, limits);
-        (Some(r), rest)
+        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, crate::state::RIGHT_WIDTH.min);
+        (Some((r, max)), rest)
     } else {
         (None, area)
     };
-    // (the settings column's left edge is dragged to resize it, as the side panels are; the width
-    // is kept in the UI state)
     let (middle, settings_r) = if wide {
         let mut middle = rest;
-        let limits = crate::state::IMPORT_SETTINGS_WIDTH;
-        let r = crate::panels::split_side(ui, &mut middle, false, "importSettings", &mut app.ui.import_settings_width, limits);
-        (middle, Some(r))
+        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, 0.0);
+        (middle, Some((r, max)))
     } else {
         (rest, None)
     };
-    if let Some(r) = sources_r {
+    if let Some((r, _)) = sources_r {
         ui.painter().rect_filled(r, 0.0, t.chrome);
         ui.painter().vline(r.right(), r.y_range(), Stroke::new(1.0, t.divider));
-        // (its rows and scroll bar stop short of the right edge, which is the resize handle's: they took the drag)
-        let inner = Rect::from_min_max(r.min, pos2((r.right() - 4.0).max(r.left()), r.bottom()));
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-sources").max_rect(inner));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-sources").max_rect(r));
+        child.set_clip_rect(r.intersect(ui.clip_rect()));
         let mut lap = crate::now_ms();
         sources(app, &mut child);
         app.lap(&mut lap, "import.sources");
     }
-    if let Some(r) = settings_r {
+    if let Some((r, _)) = settings_r {
         ui.painter().rect_filled(r, 0.0, t.chrome);
         ui.painter().vline(r.left(), r.y_range(), Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-settings").max_rect(r.shrink2(vec2(10.0, 0.0))));
+        child.set_clip_rect(r.intersect(ui.clip_rect()));
         let mut lap = crate::now_ms();
         settings(app, &mut child);
         app.lap(&mut lap, "import.settings");
+    }
+    // the handles after the contents, so a row reaching a column's edge doesn't take the drag
+    if let Some((r, max)) = sources_r
+        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max)
+    {
+        app.ui.import_sources_width = d.width;
+    }
+    if let Some((r, max)) = settings_r
+        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max)
+    {
+        app.ui.import_settings_width = d.width;
     }
     // Library's toolbar under the browsed photos (View ▸ Show Toolbar): view modes, sort, flags,
     // rating, colour labels and thumbnail size, for culling the card in place
@@ -621,8 +642,8 @@ fn source_row(app: &mut LccApp, ui: &mut egui::Ui, wid: &str, label: &str, path:
 
 fn browse(app: &mut LccApp, ctx: &egui::Context, path: &str) {
     ctx.data_mut(|d| d.insert_temp(pane_id(), Pane::Photos));
-    if let Err(e) = app.run("library.browse", json!({"path": path})) {
-        app.toast(ctx, e);
+    if let Err(e) = app.without_view_steps(|app| app.run("library.browse", json!({"path": path}))) {
+        app.toast_error(ctx, e);
     }
 }
 
@@ -734,7 +755,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
             if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
                 && let Err(e) = app.run("file.addPhotos", json!({}))
             {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
         });
         ui.add_space(16.0);
@@ -776,29 +797,38 @@ fn bar(app: &mut LccApp, ui: &mut egui::Ui, wide: bool, pane: &mut Pane) {
     // where: the folder's name, all of it in a tooltip
     let folder = app.session.browse.as_ref().filter(|_| browsing).map(|b| b.path.clone());
     let name = folder.as_ref().map(|f| std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string()));
-    // the button says what it does; how many and where to are in its tooltip
+    // the button says what it does; how many and where to (or why it is disabled) are in its tooltip
     let import_label = crate::i18n::tr("Import").to_string();
-    let import_tip = crate::i18n::tr_format!("Import {n} into {library}", n = n, library = library_name(app));
+    let import_tip = if !browsing {
+        crate::i18n::tr("Choose a folder or card to import from first").to_string()
+    } else if n == 0 {
+        crate::i18n::tr(empty_take_reason(take)).to_string()
+    } else {
+        crate::i18n::tr_format!("Import {n} into {library}", n = n, library = library_name(app))
+    };
     let layout = bar_layout(&row, &import_label, name.as_deref(), folder.as_deref(), wide);
-    let mut room = layout.room.max(40.0);
+    let mut room = layout.room;
     // the folders above it as a breadcrumb (OneSlips LR-IMP-WINDOW 6e4fa44d0): each opens, those that don't fit
-    // go under "…", whose menu lists them; the folder's own name is kept whole first
-    if let Some(f) = &folder {
+    // go under "…", whose menu lists them. It yields to the controls: the parents go first, then the folder's name
+    // is cut, then (under `label_min`) the whole label is left out
+    if let Some(f) = folder.as_ref().filter(|_| layout.label) {
         room = (room - folder_crumbs(app, &mut row, f, (room - layout.name_w).max(0.0))).max(layout.name_w.min(room));
     }
-    let text = match &name {
-        Some(name) => crate::i18n::tr_format!("{name} · {all} not imported · {picks} picks", name = name, all = all, picks = picks),
-        None => crate::i18n::tr("Choose where to import from").to_string(),
-    };
-    let width = |s: &str| row.painter().layout_no_wrap(s.to_string(), t.font(12.5), t.text).size().x;
-    let shown = crate::widgets::elide_head(&text, room, width);
-    // no wider than its room, so the right-hand group keeps the rest of the row (cut short at its end, the
-    // folder's name first)
-    let label_w = width(&shown).min(room);
-    let lr = row.add_sized(vec2(label_w, 20.0), egui::Label::new(egui::RichText::new(shown).color(t.text).size(12.5)).truncate());
-    register(row.ctx(), "label:importWhere", lr.rect);
-    if let Some(f) = &folder {
-        lr.on_hover_text(f);
+    if layout.label {
+        let text = match &name {
+            Some(name) => crate::i18n::tr_format!("{name} · {all} not imported · {picks} picks", name = name, all = all, picks = picks),
+            None => crate::i18n::tr("Choose where to import from").to_string(),
+        };
+        let width = |s: &str| row.painter().layout_no_wrap(s.to_string(), t.font(12.5), t.text).size().x;
+        let shown = crate::widgets::elide_head(&text, room, width);
+        // no wider than its room, so the right-hand group keeps the rest of the row (cut short at its end, the
+        // folder's name first)
+        let label_w = width(&shown).min(room);
+        let lr = row.add_sized(vec2(label_w, 20.0), egui::Label::new(egui::RichText::new(shown).color(t.text).size(12.5)).truncate());
+        register(row.ctx(), "label:importWhere", lr.rect);
+        if let Some(f) = &folder {
+            lr.on_hover_text(f);
+        }
     }
     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         // right of the Import button (first in the right-to-left row): develop the active photo
@@ -814,16 +844,16 @@ fn bar(app: &mut LccApp, ui: &mut egui::Ui, wide: bool, pane: &mut Pane) {
         {
             match app.run("import.develop", json!({})) {
                 Ok(_) => {}
-                Err(e) => app.toast(ui.ctx(), e),
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
         if crate::button::Button::new(&import_label).primary().enabled(n > 0).widget("importGo").show(ui).on_hover_text(&import_tip).clicked() {
             match app.run("import.start", json!({})) {
                 Ok(v) => {
-                    let n = v["importing"].as_u64().unwrap_or(0);
+                    let n = v.field("importing").as_u64().unwrap_or(0);
                     app.toast(ui.ctx(), crate::i18n::tr_format!("Importing {n} photos…", n = n));
                 }
-                Err(e) => app.toast(ui.ctx(), e),
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
         if layout.show {
@@ -853,14 +883,17 @@ pub(crate) struct BarLayout {
     pub sub: bool,
     /// What the right-hand group leaves the breadcrumb and the folder's label.
     pub room: f32,
+    /// Whether `room` holds a readable label; when not, the breadcrumb and the label are left out.
+    pub label: bool,
     /// The folder's own name, which the breadcrumb never takes (0 when nothing is browsed).
     pub name_w: f32,
 }
 
-/// Lay out the import bar's right-hand group in `row`: in order, Picks / Selected / All (also under Import
-/// Settings), Show All / Show Not Imported and Include subfolders go
-/// until what is left holds the browsed folder's whole name with "…" for its parents. Nothing is laid
-/// out past the row, so the bar never runs over the panel beside it.
+/// Lay out the import bar's right-hand group in `row`: the controls come first and the breadcrumb takes what
+/// they leave, but only while every control fits. When the controls alone don't fit, Picks / Selected / All
+/// (also under Import Settings), Show All / Show Not Imported and Include subfolders go, in that order, and the
+/// breadcrumb with them: as the window narrows the bar only ever loses things. Nothing is laid out past the row,
+/// so the bar never runs over the panel beside it.
 fn bar_layout(row: &egui::Ui, import_label: &str, name: Option<&str>, folder: Option<&str>, wide: bool) -> BarLayout {
     let t = Tokens::get(row.ctx());
     let browsing = folder.is_some();
@@ -871,10 +904,10 @@ fn bar_layout(row: &egui::Ui, import_label: &str, name: Option<&str>, folder: Op
         let b = crate::button::Button::new(label);
         if primary { b.primary() } else { b }.desired_size(row).x
     };
-    // the folder's own name and a little of what follows it, then "…" and a chevron for its parents
+    // the folder's own name and a little of what follows it: the parents take what is left beyond it
     let name_w = name.map_or(0.0, |n| measure(&format!("{n} …")) + gap);
-    let parents = folder.map_or(0, |f| crate::panels::grid::crumbs(f).len().saturating_sub(1));
-    let crumb_min = if parents > 0 { measure("…") + 14.0 + 3.0 * gap } else { 0.0 };
+    // less than this is a stub, not a label (a short folder name alone can still be narrower: it is shown whole)
+    let label_min = measure("Mmmmmm …");
     let import_w = button(import_label, true);
     let develop_w = if browsing { button(crate::i18n::tr("Develop"), false) + gap } else { 0.0 };
     let show_w = crate::widgets::segments_width(row, &SHOW_LABELS) + gap;
@@ -882,11 +915,11 @@ fn bar_layout(row: &egui::Ui, import_label: &str, name: Option<&str>, folder: Op
     // the checkbox in its own text style (egui's Button), the icon and the gap between them
     let button_font = egui::TextStyle::Button.resolve(row.style());
     let sub_w = row.painter().layout_no_wrap(crate::i18n::tr("Include subfolders").to_string(), button_font, t.text).size().x + 26.0 + gap;
-    let mut l = BarLayout { take: wide, show: browsing, sub: browsing, room: 0.0, name_w };
+    let mut l = BarLayout { take: wide, show: browsing, sub: browsing, room: 0.0, label: true, name_w };
     let right = |l: &BarLayout| {
         import_w + develop_w + if l.show { show_w } else { 0.0 } + if l.take { take_w } else { 0.0 } + if l.sub { sub_w } else { 0.0 } + gap
     };
-    let fits = |l: &BarLayout| avail - right(l) >= name_w + crumb_min;
+    let fits = |l: &BarLayout| avail - right(l) >= 0.0;
     for step in 0..3 {
         if fits(&l) {
             break;
@@ -898,6 +931,10 @@ fn bar_layout(row: &egui::Ui, import_label: &str, name: Option<&str>, folder: Op
         }
     }
     l.room = (avail - right(&l)).max(0.0);
+    // once a control has gone for want of room the label stays gone: the room it frees would bring the label
+    // back at a narrower width, and the bar would alternate between losing controls and losing the breadcrumb
+    let whole = l.take == wide && l.show == browsing && l.sub == browsing;
+    l.label = whole && l.room >= label_min;
     l
 }
 
@@ -930,6 +967,10 @@ fn folder_crumbs(app: &mut LccApp, ui: &mut egui::Ui, path: &str, max_w: f32) ->
         shown += 1;
     }
     let hidden = parents - shown;
+    // not even "…" fits: leave the parents out
+    if shown == 0 && max_w < dots_w {
+        return 0.0;
+    }
     let start = ui.cursor().left();
     let separator = |ui: &mut egui::Ui| {
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
@@ -986,9 +1027,9 @@ fn show_segments(app: &mut LccApp, ui: &mut egui::Ui) {
     };
     let show = if i == 0 { "all" } else { "notImported" };
     if (i == 1) != b.not_imported
-        && let Err(e) = app.run("library.browse", json!({"path": b.path, "subfolders": b.subfolders, "show": show}))
+        && let Err(e) = app.without_view_steps(|app| app.run("library.browse", json!({"path": b.path, "subfolders": b.subfolders, "show": show})))
     {
-        app.toast(ui.ctx(), e);
+        app.toast_error(ui.ctx(), e);
     }
 }
 
@@ -1001,9 +1042,9 @@ fn subfolders_check(app: &mut LccApp, ui: &mut egui::Ui) {
     let c = ui.checkbox(&mut sub, crate::i18n::tr("Include subfolders"));
     register(ui.ctx(), "check:includeSubfolders", c.rect);
     if c.changed()
-        && let Err(e) = app.run("library.browse", json!({"path": b.path, "subfolders": sub}))
+        && let Err(e) = app.without_view_steps(|app| app.run("library.browse", json!({"path": b.path, "subfolders": sub})))
     {
-        app.toast(ui.ctx(), e);
+        app.toast_error(ui.ctx(), e);
     }
 }
 
@@ -1015,7 +1056,7 @@ fn take_segments(app: &mut LccApp, ui: &mut egui::Ui) {
         Take::All => 2,
     };
     if let Some(i) = crate::widgets::segments(ui, "importTake", &["Picks", "Selected", "All"], Some(chosen)) {
-        app.ui.settings.import_tab.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("picks").to_string();
+        app.ui.settings.import_tab.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("selected").to_string();
     }
 }
 
@@ -1080,7 +1121,7 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
                     Take::All => 2,
                 };
                 if let Some(i) = crate::widgets::segments(ui, "importTakeSettings", &["Picks", "Selected", "All"], Some(chosen)) {
-                    s.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("picks").to_string();
+                    s.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("selected").to_string();
                 }
             });
             crate::import_screen::options_for(app, ui, &mut s.opts, true);
@@ -1118,7 +1159,7 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
         let combo = crate::widgets::combo_box("import-tab-preset").selected_text(shown).width(ui.available_width().max(120.0)).show_ui(ui, |ui| {
             ui.set_min_width(list_w);
             for (i, n) in names.iter().enumerate() {
-                let r = ui.selectable_label(*n == s.preset_name, n);
+                let r = ui.pick_label(*n == s.preset_name, n);
                 register(ui.ctx(), format!("button:importPreset-{i}"), r.rect);
                 if r.clicked() {
                     chosen = Some(n.clone());
@@ -1141,7 +1182,7 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
                         s.preset_name = name.trim().to_string();
                         name.clear();
                     }
-                    Err(e) => app.toast(ui.ctx(), e),
+                    Err(e) => app.toast_error(ui.ctx(), e),
                 }
             }
         });
@@ -1150,8 +1191,8 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
     if let Some(n) = chosen
         && let Some(p) = app.session.import_presets.iter().find(|p| p.name == n)
     {
-        let take = s.take.clone();
+        let (take, rename_start) = (s.take.clone(), s.opts.rename_start);
         *s = ImportSettings::from_preset(&p.name, &p.settings);
-        s.take = take;
+        (s.take, s.opts.rename_start) = (take, rename_start);
     }
 }

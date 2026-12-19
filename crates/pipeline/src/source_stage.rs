@@ -100,8 +100,15 @@ fn claim(key: u64, src_long: usize) -> Option<Claim> {
         if rayon::current_thread_index().is_some() {
             return Some(Claim { run: None, give_way: Arc::new(AtomicBool::new(false)) });
         }
+        // the wait looks at this render's own cancel now and then: a render a newer edit replaced would otherwise sit here
+        // for the whole of another render's native run, holding its thread
+        let cancel = crate::cancel_flag();
         while serves(&g) {
-            g = RAN.wait(g).unwrap_or_else(PoisonError::into_inner);
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                crate::note_cut();
+                return None;
+            }
+            g = RAN.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
         }
         return None;
     }
@@ -200,7 +207,7 @@ pub(crate) fn run(
         let key = hash_of((base, stack.key));
         let src_long = src.width.max(src.height);
         if let Some(n) = native(src, info, plan, sampled, (nw, nh), (base, key), src_long, draft, warnings) {
-            let f = plan.filter_frame;
+            let f = &plan.filter_frame;
             let out = crate::timed("plug-in filters: resample native", || {
                 to_request(&n, f.full_w as usize, f.full_h as usize, (f.x as usize, f.y as usize), sampled.width, sampled.height)
             });
@@ -208,7 +215,7 @@ pub(crate) fn run(
         }
     }
     let mut img = sampled.clone();
-    plugin_filters::apply_source(stack, &mut img, plan.filter_frame, draft, warnings);
+    plugin_filters::apply_source(stack, &mut img, plan.filter_frame.clone(), draft, warnings);
     (if draft { draft_key } else { stack.key }, Arc::new(img))
 }
 
@@ -237,7 +244,13 @@ fn native(
         }
         // another render running this very stack from a source as large: its result, once it
         // lands (and when that run failed or gave way, this one takes over)
-        let Some(running) = claim(key, src_long) else { continue };
+        let Some(running) = claim(key, src_long) else {
+            // (a cancelled wait: this render is not wanted, its filters stop at the cancel as the rest of them do)
+            if crate::was_cut() {
+                return None;
+            }
+            continue;
+        };
         // (it may have landed between the look and the claim)
         if let Some((img, w)) = native_hit(key, src_long) {
             warnings.extend(w);
@@ -248,7 +261,7 @@ fn native(
             Some((k, img, w)) => (img, k, w),
             None => {
                 // (a whole-frame render at the native size has sampled exactly this already)
-                let f = plan.filter_frame;
+                let f = &plan.filter_frame;
                 let same = (f.x, f.y, f.full_w as usize, f.full_h as usize, sampled.width, sampled.height) == (0, 0, nw, nh, nw, nh);
                 let mut img = if same { sampled.clone() } else { plan.whole_frame.sample(src, nw, nh) };
                 if !same {
@@ -262,7 +275,8 @@ fn native(
         #[cfg(test)]
         NATIVE_RUNS.lock().unwrap_or_else(PoisonError::into_inner).push((crate::optics::fingerprint(src), start));
         // (a resumed run's size is the earlier run's: a decode a pixel apart works one out a pixel off)
-        let frame = lcc_filters::FrameInfo::whole(u32_of(img.width), u32_of(img.height));
+        let mut frame = lcc_filters::FrameInfo::whole(u32_of(img.width), u32_of(img.height));
+        frame.source = plan.filter_frame.source.clone();
         let last = stack.len().saturating_sub(1);
         let keep_at = (stack.len() > 1 && img.width.saturating_mul(img.height) <= KEEP_BEFORE_LAST_PIXELS && start <= last).then_some(last);
         let ran = plugin_filters::apply_native(stack, &mut img, frame, &mut w, plugin_filters::Run { give_way: &running.give_way, start, keep_at });
@@ -325,17 +339,28 @@ pub const AUX_EDGE: usize = 2048;
 /// Filtered sources by source pixels and stack.
 static AUX: Mutex<Vec<(u64, Arc<Rgb32f>)>> = Mutex::new(Vec::new());
 
+/// The Source filter stack [`aux_source`] applies: `None` when it applies nothing (no Source filter renders, or none of
+/// them resolves). The one place that says so; [`aux_key`] reads it too.
+fn aux_stack(info: &SourceInfo, s: &DevelopSettings) -> Option<Stack> {
+    s.active_plugin_filters(FilterStage::Source).next()?;
+    let stack = Stack::resolve(info, s, FilterStage::Source);
+    (!stack.is_empty()).then_some(stack)
+}
+
+/// What [`aux_source`] turns the source with, as a key (the stack's, which includes film dust): `None` when it leaves
+/// the source as it is. A helper that reads [`aux_source`] and keeps its result by something other than the filtered
+/// pixels (the Upright analysis basis) keys on this.
+pub fn aux_key(info: &SourceInfo, s: &DevelopSettings) -> Option<u64> {
+    aux_stack(info, s).map(|stack| stack.key)
+}
+
 /// `src` as the Source filters of `s` turn it (whole, at most [`AUX_EDGE`] px), for the helpers
 /// that analyse the photo itself; `src` unchanged when no Source filter is active. Cached by the
 /// source's pixels and the stack, so the helpers' own caches (keyed by the pixels they get) follow
 /// a change of the filters. (A pixel-scale filter runs at this size here, not at the native one: the
 /// helpers look at tones and shapes, not at pixel detail.)
 pub fn aux_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Arc<Rgb32f>> {
-    s.active_plugin_filters(FilterStage::Source).next()?;
-    let stack = Stack::resolve(info, s, FilterStage::Source);
-    if stack.is_empty() {
-        return None;
-    }
+    let stack = aux_stack(info, s)?;
     let key = hash_of((stack.key, crate::optics::fingerprint(src), src.width, src.height));
     if let Some((_, a)) = AUX.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
         return Some(a.clone());
@@ -350,4 +375,31 @@ pub fn aux_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Optio
     }
     c.push((key, img.clone()));
     Some(img)
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A render waiting for another render's native run stops waiting when its own cancel is set (it waited for the whole
+    /// run before, holding its thread), and says it was cut short so nothing of it is kept.
+    #[test]
+    fn a_render_waiting_for_a_native_run_stops_when_it_is_cancelled() {
+        let key = 0x5ca1_ab1e_u64;
+        let held = claim(key, 1000).expect("the first claim runs");
+        let flag = Arc::new(AtomicBool::new(false));
+        let theirs = flag.clone();
+        let waiter = std::thread::spawn(move || crate::with_cancel(Some(theirs), || claim(key, 1000).is_none()));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!waiter.is_finished(), "it waits for the run while it is wanted");
+        flag.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        let (waited_and_got_none, cut) = waiter.join().unwrap();
+        assert!(waited_and_got_none && cut, "cancelled: no run to share, and marked cut short");
+        assert!(t.elapsed() < Duration::from_secs(2), "stopped within a moment: {:?}", t.elapsed());
+        // the run it was waiting for is untouched and ends normally
+        drop(held);
+        assert!(claim(key, 1000).is_some(), "the key is free again once the run ends");
+    }
 }

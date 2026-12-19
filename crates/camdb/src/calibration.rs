@@ -1,35 +1,14 @@
-//! Camera calibrations matched to another editor: per-model colour and tone fitted black-box to Lightroom's (or, with
-//! [`Editor`], Capture One's, darktable's, RawTherapee's or DxO PhotoLab's) exports of a contributor's own photos
-//! (`<cli> calibrate-lightroom fit [--editor ID]`), so photos opened in the app render as they do there.
+//! Per-model colour/tone calibrations fitted black-box to external editor exports (`<cli> calibrate-lightroom fit [--editor ID]`).
 //!
-//! One file per camera model, lens and editor (`data/calibrations/<Make>_<Model>.json` for Lightroom,
-//! `<Make>_<Model>_<editor>.json` for another, `…_<Lens>…` before the editor when the fit is for one lens, embedded at
-//! build time) holds:
-//! - the camera's colour model in the DNG profile form (DNG 1.7 chapter 6): `ColorMatrix1/2` (they place the white,
-//!   so Kelvin and tint read as Lightroom's), `ForwardMatrix1/2` and an optional dual `HueSatMap`, for two
-//!   calibration illuminants;
-//! - one or more named looks, each the `crs:CameraProfile` name Lightroom reports ("Adobe Standard",
-//!   "Adobe Color", "Camera Standard", …) with its own look table, tone curve and exposure offset. The first look
-//!   is the camera's default;
-//! - the evidence: how many photos and samples, the white-balance range covered and the held-out colour error
-//!   before and after.
+//! Embedded from `data/calibrations/<Make>_<Model>[_<Lens>][_<editor>].json`:
+//! - DNG 1.7 colour model: `ColorMatrix1/2`, `ForwardMatrix1/2`, optional dual `HueSatMap` (2 illuminants);
+//! - named looks (`crs:CameraProfile` names; first = default for Lightroom) with look table, tone curve, exposure offset;
+//! - fit evidence (photo/sample counts, WB range, held-out ΔE).
 //!
-//! **Data rules** (maintainer decision 2026-10-25): the numbers are fitted to Lightroom's *output images* of the
-//! contributor's own photos, as aggregate statistics. No Adobe profile (DCP/LCP), no matrix read from an
-//! Adobe-converted DNG, no image content, file name, date, serial number or location enters a file. The one lens
-//! datum allowed is the lens *model identifier* (Exif `LensModel`, issue #1015) of a fit made for one lens, e.g. one
-//! of a phone's cameras that share an Exif model; never a lens serial number.
-//!
-//! **Lens matching** (issue #1015): a calibration without a lens is for every photo of the camera; one with a lens
-//! only for photos whose lens model is that lens. A photo takes the calibration for its own lens when there is one,
-//! else the lens-less one, and never a calibration for another lens.
-//! [`Calibration::validate`] enforces the shape and bounds, and every field is on an allow-list: a file with an
-//! unknown field is refused.
-//!
-//! A look becomes a [`Dcp`] ([`Calibration::look_dcp`]) and reaches photos through the same path as a person's own
-//! `.dcp` (`lcc_raw::dcp::resolve`): per-photo choice `cal:<look id>`, a person's own `.dcp` default outranking it.
-//! Calibrations of one camera for several editors pool their looks; only a Lightroom calibration gives the camera
-//! its default look, the other editors' looks are chosen per photo (Profile ▸ Camera profile).
+//! **Data rules:** Aggregate stats from contributor's own photo exports only; no Adobe DCP/LCP, no Adobe-converted DNGs, no PII/image content (only Exif `LensModel` for lens-specific fits, #1015).
+//! **Lens matching (#1015):** Exact `LensModel` match -> lens-less fallback -> none.
+//! **Registry:** [`Calibration::look_dcp`] converts looks to [`Dcp`] (`cal:<look id>`). Multi-editor looks pool per camera; only Lightroom provides default look.
+//! [`Calibration::validate`] enforces schema/bounds (`deny_unknown_fields`).
 
 use lcc_color::Mat3;
 use lcc_raw::ColorData;
@@ -47,8 +26,7 @@ pub const LICENCE: &str = "MIT OR Apache-2.0";
 /// How the numbers were made (Lightroom's calibrations; [`Editor::method`] for every editor).
 pub const METHOD: &str = "black-box fit to Lightroom exports of the contributor's own photos";
 
-/// The editor whose exports a calibration was fitted to. Its looks are opt-in per photo (`cal:<id>`), so
-/// calibrations for several editors can sit side by side for one camera.
+/// Target editor for black-box calibration; non-Lightroom looks are opt-in (`cal:<id>`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Editor {
@@ -109,6 +87,8 @@ const MAX_TABLE: usize = 1 << 16;
 const MAX_LOOKS: usize = 16;
 /// The highest process number a look entry may name ([`Look::since_process`]).
 const MAX_PROCESS: u32 = 999;
+/// Largest raw baseline exposure a calibration may carry, in EV either way (converters' baselines stay within ±1).
+const MAX_RAW_BASELINE: f64 = 2.0;
 /// Largest number of tone-curve points.
 const MAX_TONE_POINTS: usize = 1024;
 
@@ -133,6 +113,9 @@ pub struct Calibration {
     /// The editor the looks match (Lightroom when the file doesn't say).
     #[serde(default, skip_serializing_if = "is_lightroom")]
     pub editor: Editor,
+    /// Default look only applies to files with own colour matrices (converted DNGs); raw files prefer per-photo camera-JPEG look (#1119).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_matrix_only: bool,
     /// [`Editor::method`] of [`Calibration::editor`].
     pub method: String,
     /// The tool that made the file (the CLI's version).
@@ -160,6 +143,16 @@ pub struct CameraModel {
     pub forward_matrix: [Mat3; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hue_sat_map: Option<[HsvTable; 2]>,
+    /// EV the editor adds to a raw of this camera that has no `BaselineExposure` of its own (CR2, NEF, ARW…): what its
+    /// converter writes into a DNG of the same photo. Fitted only from a set with both converted DNGs and raws
+    /// (issue #1485); `None`: unknown, raws get nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_baseline_exposure: Option<f64>,
+    /// EV a converted DNG of this camera gets in place of its own `BaselineExposure`. `Some(0.0)` when fitted on raws
+    /// alone: the tone then holds the camera's baseline, which the DNG's own tag would add a second time (issue
+    /// #1485). `None`: the DNG's own stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dng_baseline_exposure: Option<f64>,
 }
 
 /// A named look on top of the camera model.
@@ -403,6 +396,12 @@ impl Calibration {
                 return Err(Error(format!("{name}: the two hue/saturation maps differ in shape")));
             }
         }
+        if self.camera.raw_baseline_exposure.is_some_and(|b| !b.is_finite() || b.abs() > MAX_RAW_BASELINE) {
+            return Err(Error(format!("{name}: the raw baseline exposure is out of range")));
+        }
+        if self.camera.dng_baseline_exposure.is_some_and(|b| !b.is_finite() || b.abs() > MAX_RAW_BASELINE) {
+            return Err(Error(format!("{name}: the DNG baseline exposure is out of range")));
+        }
         if self.looks.is_empty() || self.looks.len() > MAX_LOOKS {
             return Err(Error(format!("{name}: needs 1 to {MAX_LOOKS} looks")));
         }
@@ -463,9 +462,7 @@ impl Calibration {
             .max_by_key(|l| l.since_process.unwrap_or(0))
     }
 
-    /// Whether the calibration is for a camera (Exif make and model): its model or an alias, compared without case
-    /// and a leading brand word; a make naming another brand never matches.
-    /// The lens is not compared: see [`Calibration::fits_lens`].
+    /// True if calibration matches `(make, model)` (ignores lens; see [`Calibration::fits_lens`]).
     pub fn matches(&self, make: Option<&str>, model: &str) -> bool {
         let own = super::brand(&self.make);
         if make.map(super::brand).is_some_and(|b| !b.is_empty() && b != own) {
@@ -475,8 +472,7 @@ impl Calibration {
         !wanted.is_empty() && std::iter::once(&self.model).chain(&self.aliases).any(|m| super::key(&own, m) == wanted)
     }
 
-    /// Whether the calibration may serve a photo taken with `lens` (its Exif lens model): a lens-less calibration
-    /// serves every photo, a lens-specific one only photos of that lens.
+    /// True if calibration applies to `lens` (lens-less applies to all).
     pub fn fits_lens(&self, lens: Option<&str>) -> bool {
         match &self.lens {
             None => true,
@@ -484,8 +480,7 @@ impl Calibration {
         }
     }
 
-    /// Whether this and `other` are for the same camera, lens and editor (one file's worth: `add` refuses to
-    /// replace one without `--replace`).
+    /// True if `self` and `other` occupy the same `(camera, lens, editor)` slot.
     pub fn same_slot(&self, other: &Calibration) -> bool {
         self.editor == other.editor
             && self.matches(Some(&other.make), &other.model)
@@ -505,6 +500,8 @@ impl Calibration {
             color_matrix: m.color_matrix.map(Some),
             forward_matrix: m.forward_matrix.map(Some),
             baseline_exposure: look.baseline_exposure_offset,
+            raw_baseline_exposure: m.raw_baseline_exposure.unwrap_or(0.0),
+            dng_baseline_exposure: m.dng_baseline_exposure,
             profile: ProfileLook {
                 hue_sat_map: m.hue_sat_map.clone().map(|[a, b]| [Some(a), Some(b)]).unwrap_or_default(),
                 look_table: look.look_table.clone(),
@@ -540,12 +537,11 @@ impl Calibration {
             looks,
             gated,
             default,
+            own_matrix_only: self.own_matrix_only,
         }
     }
 
-    /// The file name a calibration is kept under: `<Make>_<Model>.json` for Lightroom, `<Make>_<Model>_<editor>.json`
-    /// for another editor, `_<Lens>` after the model for a lens-specific fit; characters outside letters, digits, `-`
-    /// and `.` as `_`.
+    /// Canonical filename: `<Make>_<Model>[_<Lens>][_<editor>].json` (non-alnum/`-`/`.` -> `_`).
     pub fn file_name(&self) -> String {
         let mut raw = format!("{}_{}", super::brand(&self.make), self.model.trim());
         if let Some(l) = &self.lens {
@@ -561,8 +557,7 @@ impl Calibration {
     }
 }
 
-/// A camera's profile-model name ("make model", see [`lcc_raw::dcp::covers_model`]): `brand` and the model, or the
-/// model alone when it already starts with the brand (Exif "Canon EOS 6D" stays "Canon EOS 6D", issue #1119).
+/// Profile-model name (`"make model"`, without duplicating leading brand; #1119).
 fn profile_model(brand: &str, model: &str) -> String {
     let model = model.trim();
     if model.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case(brand)) { model.to_string() } else { format!("{brand} {model}") }
@@ -582,8 +577,7 @@ pub fn embedded_files() -> &'static [(&'static str, &'static str)] {
     FILES
 }
 
-/// The Lightroom calibration for a camera (Exif make and model) and a photo's lens (Exif lens model), if one is
-/// embedded: the one for that lens, else the lens-less one, never one for another lens (see the module doc).
+/// Embedded Lightroom calibration for `(make, model, lens)`: exact lens match -> lens-less -> `None`.
 pub fn find(make: Option<&str>, model: &str, lens: Option<&str>) -> Option<&'static Calibration> {
     pick(embedded(), make, model, lens)
 }
@@ -614,6 +608,7 @@ mod tests {
             aliases: vec![],
             lens: None,
             editor: Editor::Lightroom,
+            own_matrix_only: false,
             method: METHOD.into(),
             tool_version: "26.43.4".into(),
             contributor: Some("A Contributor".into()),
@@ -623,6 +618,8 @@ mod tests {
                 color_matrix: [cm1, cm2],
                 forward_matrix: [fm, fm],
                 hue_sat_map: Some([table.clone(), table.clone()]),
+                raw_baseline_exposure: None,
+                dng_baseline_exposure: None,
             },
             looks: vec![
                 Look {
@@ -766,6 +763,14 @@ mod tests {
         let c = sample();
         let back = Calibration::parse(&c.to_json().unwrap()).unwrap();
         assert_eq!(back, c);
+        assert!(!c.to_json().unwrap().contains("raw_baseline_exposure"), "an unknown raw baseline isn't written");
+        let mut c = c;
+        c.camera.raw_baseline_exposure = Some(0.25);
+        assert_eq!(Calibration::parse(&c.to_json().unwrap()).unwrap(), c);
+        assert!(!c.to_json().unwrap().contains("dng_baseline_exposure"), "an unset DNG baseline isn't written");
+        c.camera.raw_baseline_exposure = None;
+        c.camera.dng_baseline_exposure = Some(0.0);
+        assert_eq!(Calibration::parse(&c.to_json().unwrap()).unwrap(), c);
     }
 
     #[test]
@@ -843,6 +848,23 @@ mod tests {
         let mut c = ok.clone();
         c.looks[0].baseline_exposure_offset = 1e9;
         cases.push(c);
+        for b in [2.5, -3.0] {
+            let mut c = ok.clone();
+            c.camera.raw_baseline_exposure = Some(b);
+            cases.push(c);
+            let mut c = ok.clone();
+            c.camera.dng_baseline_exposure = Some(b);
+            cases.push(c);
+        }
+        // non-finite ones are refused too; as text they can only be `null`, which reads as none
+        for b in [f64::NAN, f64::INFINITY] {
+            let mut c = ok.clone();
+            c.camera.raw_baseline_exposure = Some(b);
+            assert!(c.validate().is_err());
+            let mut c = ok.clone();
+            c.camera.dng_baseline_exposure = Some(b);
+            assert!(c.validate().is_err());
+        }
         // a lens is an identifier like the model: no paths, control characters, empties or huge strings
         for lens in ["", "   ", "/etc/passwd", "a/../b", "lens\\x", "lens\u{0}", "lens\n2", &"L".repeat(65)] {
             let mut c = ok.clone();
@@ -933,6 +955,10 @@ mod tests {
         assert!(d.color.profile.tone_curve.is_some());
         assert!(d.color.profile.hue_sat_map.iter().all(Option::is_some));
         assert_eq!(d.color.baseline_exposure, 0.25);
+        assert_eq!(d.color.raw_baseline_exposure, 0.0, "none fitted: raws get nothing");
+        let mut fitted = c.clone();
+        fitted.camera.raw_baseline_exposure = Some(0.3);
+        assert_eq!(fitted.look_dcp(&fitted.looks[0]).color.raw_baseline_exposure, 0.3);
         let plain = c.look_dcp(&c.looks[1]);
         assert!(plain.color.profile.tone_curve.is_none() && plain.color.profile.look_table.is_none());
         assert_eq!(c.file_name(), "SONY_ILCE-7M4.json");
@@ -981,12 +1007,7 @@ mod tests {
         }
     }
 
-    /// Issue #451 (Sony a1, in-camera tungsten white balance): the shipped a1 calibration carries
-    /// both illuminants of its dual-illuminant pair, and an extreme (tungsten) as-shot white
-    /// balance read through it — the ARW `WB_RGGBLevels` gains and the camera neutral they name —
-    /// renders that neutral neutral and uses the tungsten-side (illuminant A) matrices, as an ARW
-    /// of the a1 does at decode ([`lcc_raw::dcp::Dcp::apply`] writes the calibration's colour into
-    /// the raw before the as-shot white is read).
+    /// #451: Sony a1 dual-illuminant calibration balances extreme tungsten WB on illuminant-A side.
     #[test]
     fn the_a1_calibration_balances_an_extreme_as_shot_white() {
         let Some(cal) = embedded().iter().find(|c| c.model == "ILCE-1") else {

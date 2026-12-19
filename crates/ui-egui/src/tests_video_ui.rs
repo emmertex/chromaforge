@@ -1,5 +1,4 @@
-//! Headless tests of the video UI: the control bar's requests on click and drag (from a fake
-//! state), the grid badge for a video record, and develop controls greyed out for video only.
+//! Headless tests of the video UI.
 
 use egui::{Event, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
@@ -97,7 +96,6 @@ fn dragging_the_trim_handles_sets_trim() {
     assert!((p["in"].as_f64().unwrap() - 30.0).abs() < 0.5, "{p}");
     assert_eq!(p["out"], json!(80.0));
     assert!(!h.state().requests.iter().any(|(c, _)| *c == "video.seek"), "a handle drag doesn't scrub");
-    // the end dragged to the clip's end is "no trim"
     h.state_mut().requests.clear();
     let xout = time_x(track, &s, 80.0);
     drag(&mut h, pos2(xout, track.center().y), pos2(track.right() + 40.0, track.center().y));
@@ -192,7 +190,6 @@ fn gate_disables_only_when_blocked() {
     }
 }
 
-/// With a video active, the Detail section's sliders are disabled; with a photo they aren't.
 #[test]
 fn edit_panel_greys_out_for_video_only() {
     for kind in [MediaKind::Image, MediaKind::Video] {
@@ -224,11 +221,22 @@ fn edit_panel_greys_out_for_video_only() {
     }
 }
 
-/// A clip (no `VideoMeta`, missing file) and a still, the clip active in Develop.
+/// Matches [`lcc_pipeline::grade::VIDEO_FIELDS`].
+#[test]
+fn panel_sections_follow_what_the_grade_keeps() {
+    for id in ["light", "color", "curve", "mixer", "grading", "optics", "geometry"] {
+        assert!(section_allowed(id), "{id}");
+        assert!(section_allowed(&format!("{id}.x")), "a control of {id}");
+    }
+    for id in ["detail", "effects", "primaries", "levels", "toneEq", "hsl", "glow", "lensBlur", "retouch", "calibration", "pluginFilters", "custom"] {
+        assert!(!section_allowed(id), "{id}");
+        assert!(!section_allowed(&format!("{id}.x")), "a control of {id}");
+    }
+}
+
 fn develop_clip() -> (lcc_testkit::TempDir, crate::headless::Headless) {
     let dir = lcc_testkit::TempDir::new("lcc-video-ui-gating");
     let mut s = lcc_engine::Session::new();
-    // an undecodable file: the loupe shows the placeholder poster
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("CLIP.mp4");
     std::fs::write(&path, b"not an mp4").unwrap();
@@ -246,6 +254,19 @@ fn develop_clip() -> (lcc_testkit::TempDir, crate::headless::Headless) {
 }
 
 #[test]
+fn rotating_a_clip_with_a_photo_turns_both() {
+    let (_dir, mut h) = develop_clip();
+    h.app.run("library.select", json!({"ids": [1, 2], "active": 2})).unwrap();
+    let r = h.app.run("photo.rotateRight", json!({})).expect("both turn");
+    assert_eq!(r["changed"].as_u64(), Some(2));
+    assert!(h.app.ui.toasts.is_empty(), "{:?}", h.app.ui.toasts);
+    h.app.run("library.select", json!({"ids": [1], "active": 1})).unwrap();
+    h.app.run("photo.rotateRight", json!({})).expect("a clip alone turns");
+    let d = h.app.session.develop_of(lcc_catalog::PhotoId(1)).unwrap();
+    assert_eq!(d.orientation, lcc_geom::Orientation::Rotate180);
+}
+
+#[test]
 fn photo_only_panels_and_tools_are_blocked_for_a_clip() {
     let (_dir, mut h) = develop_clip();
     h.settle(std::time::Duration::from_secs(30));
@@ -256,9 +277,7 @@ fn photo_only_panels_and_tools_are_blocked_for_a_clip() {
     }
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "no photo-only panel opened");
     assert!(crate::menus::ui_enabled(&h.app, "panel.edit"));
-    // a clip can be cropped
     assert!(crate::menus::ui_enabled(&h.app, "panel.crop"));
-    // a still takes them again
     h.app.run("library.select", json!({"ids": [2], "active": 2})).unwrap();
     assert!(crate::menus::ui_enabled(&h.app, "panel.crop"));
     h.app.run("panel.crop", json!({})).unwrap();

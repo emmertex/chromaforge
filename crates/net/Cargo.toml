@@ -5,14 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "HTTP(S) client in pure Rust (L0): JSON, multipart upload, resumable verified downloads, proxy, per-connection trust"
 
-[dependencies]
-lcc-brand = { workspace = true }
-
 [lints]
 workspace = true
 
 # Native only: on wasm32 the crate is empty (the web build makes no requests through it).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+lcc-brand = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1,40 +1,20 @@
-//! The graphics cards the app can render on, and which one renders what (Settings ▸ Performance
-//! ▸ Graphics card for editing / Second graphics card).
-//!
-//! A card is named by an [`AdapterKey`], saved in the settings as text
-//! (`dx12:10de:2f04:NVIDIA GeForce RTX 5070#1`): the backend, PCI vendor and device ids, the name
-//! the driver gives it, and `#n` to tell identical cards apart (wgpu's `device_pci_bus_id` isn't
-//! unique on DX12). Everything here is plain data and rules, without a GPU: listing the cards
-//! ([`entries_from`]), choosing the editing card ([`resolve_card`]) and the helper
-//! ([`resolve_helper`]). `backend.rs` applies them to wgpu's adapters.
-//!
-//! The editing card, in order: `<PREFIX>_GPU_ADAPTER` (part of a name, for tests and diagnosis),
-//! the card saved in the settings, the card that drives the screen, wgpu's high-performance pick. A
-//! saved card that isn't there (taken out, driver gone) falls back to Automatic for this session
-//! and the choice is kept (decision 4, 31 Oct 2026).
+//! GPU adapter selection (`AdapterKey`: `backend:vendor:device:name#n`) for editing and helper cards.
+//! Editing order: `<PREFIX>_GPU_ADAPTER` -> saved setting -> display adapter -> wgpu high-performance.
 
 use std::fmt;
 use std::sync::Mutex;
 
-/// A graphics card's identity (see the module doc). Parsed leniently: text that isn't a key is no
-/// key (the setting then means Automatic).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AdapterKey {
-    /// wgpu's backend in lower case (`dx12`, `vulkan`, `metal`, `gl`).
     pub backend: String,
-    /// PCI vendor id (`10de` NVIDIA, `1002` AMD, `8086` Intel).
     pub vendor: u32,
-    /// PCI device id.
     pub device: u32,
-    /// The driver's name for it.
     pub name: String,
-    /// 1 for the first card of this model in wgpu's order, 2 for an identical second one, …
+    /// 1-based disambiguator for identical cards (`device_pci_bus_id` isn't unique on DX12).
     pub index: u32,
 }
 
 impl AdapterKey {
-    /// Parse `backend:vendor:device:name#n` (hex ids). `None` for anything else (an empty
-    /// setting, `auto`, a name alone).
     pub fn parse(s: &str) -> Option<AdapterKey> {
         let s = s.trim();
         let (backend, rest) = s.split_once(':')?;
@@ -73,6 +53,49 @@ impl AdapterKey {
     pub fn same_model(&self, other: &AdapterKey) -> bool {
         self.backend == other.backend && self.vendor == other.vendor && self.device == other.device && self.name == other.name
     }
+
+    /// Same physical card model as `other` on any backend (PCI vendor/device and name): on Windows
+    /// one card is listed through both DX12 and Vulkan, so a key saved on one backend still names
+    /// the card when the other is in use.
+    pub fn same_card(&self, other: &AdapterKey) -> bool {
+        self.vendor == other.vendor && self.device == other.device && self.name == other.name
+    }
+
+    /// Same PCI vendor and device ids (not both zero: some backends report none).
+    fn same_ids(&self, other: &AdapterKey) -> bool {
+        self.vendor == other.vendor && self.device == other.device && (self.vendor != 0 || self.device != 0)
+    }
+}
+
+/// Which of the `ok` entries a saved `key` names, whichever backend lists the card now: the exact
+/// key, else the same model (another of identical cards), else the same card on another backend
+/// (the same one of identical cards first), else the only card with the same PCI ids (drivers that
+/// name the card differently per backend).
+pub fn find_card(entries: &[AdapterEntry], key: &AdapterKey, ok: impl Fn(&AdapterEntry) -> bool) -> Option<usize> {
+    let pos = |f: &dyn Fn(&AdapterEntry) -> bool| entries.iter().position(|e| ok(e) && f(e));
+    pos(&|e| e.key == *key)
+        .or_else(|| pos(&|e| e.key.same_model(key)))
+        .or_else(|| pos(&|e| e.key.same_card(key) && e.key.index == key.index))
+        .or_else(|| pos(&|e| e.key.same_card(key)))
+        .or_else(|| {
+            let mut ids = entries.iter().enumerate().filter(|(_, e)| ok(e) && e.key.same_ids(key));
+            match (ids.next(), ids.next()) {
+                (Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        })
+}
+
+/// The settings' cards in one line for the log (`key (usable|why not)`).
+fn listing(entries: &[AdapterEntry]) -> String {
+    let all: Vec<String> = entries
+        .iter()
+        .map(|e| match &e.why_not {
+            None => e.key.to_string(),
+            Some(why) => format!("{} (not usable: {why})", e.key),
+        })
+        .collect();
+    if all.is_empty() { "none".to_string() } else { all.join(", ") }
 }
 
 impl fmt::Display for AdapterKey {
@@ -162,9 +185,22 @@ impl ScreenCard {
     }
 }
 
+/// Whether `a` and `b` are enumerations of the same physical built-in (integrated) GPU.
+/// Unlike identical discrete cards, a system has at most one physical integrated GPU of a given
+/// vendor/device/name, so enumerating it twice (e.g. DX12 twice or DX12 + Vulkan) does not yield
+/// a separate second card.
+pub(crate) fn same_physical_builtin(a: &AdapterEntry, b: &AdapterEntry) -> bool {
+    a.kind == AdapterKind::BuiltIn
+        && b.kind == AdapterKind::BuiltIn
+        && a.key.vendor == b.key.vendor
+        && a.key.device == b.key.device
+        && a.key.name == b.key.name
+}
+
 /// The settings' list from wgpu's adapters, in its order: (adapter info, its storage buffers per
-/// shader stage, its memory). Identical cards get `#1`, `#2` …; the screen's card is the first of
-/// its model.
+/// shader stage, its memory). Identical discrete cards get `#1`, `#2` … and the screen's card is
+/// the first of its model; duplicate enumerations of the same built-in GPU all mark
+/// `drives_screen`.
 pub fn entries_from(adapters: &[(wgpu::AdapterInfo, u32, Option<u64>)], screen: Option<&ScreenCard>) -> Vec<AdapterEntry> {
     let mut out: Vec<AdapterEntry> = Vec::with_capacity(adapters.len());
     let mut screen_taken = false;
@@ -179,8 +215,11 @@ pub fn entries_from(adapters: &[(wgpu::AdapterInfo, u32, Option<u64>)], screen: 
         } else {
             None
         };
-        let drives_screen = !screen_taken && screen.is_some_and(|s| s.is(&key));
-        screen_taken |= drives_screen;
+        let matches_screen = screen.is_some_and(|s| s.is(&key));
+        let drives_screen = matches_screen && (kind == AdapterKind::BuiltIn || !screen_taken);
+        if kind != AdapterKind::BuiltIn {
+            screen_taken |= drives_screen;
+        }
         out.push(AdapterEntry {
             name: key.name.clone(),
             key,
@@ -218,7 +257,7 @@ pub struct Resolution {
 }
 
 /// Which of `entries` edits: `variable` (`<PREFIX>_GPU_ADAPTER`, part of a name, any case), else
-/// the `saved` card (exactly, else the same model), else the screen's, else wgpu's pick. Only
+/// the `saved` card ([`find_card`]: on any backend), else the screen's, else wgpu's pick. Only
 /// usable cards are picked.
 pub fn resolve_card(entries: &[AdapterEntry], variable: Option<&str>, saved: Option<&AdapterKey>) -> Resolution {
     let mut missing = None;
@@ -234,10 +273,13 @@ pub fn resolve_card(entries: &[AdapterEntry], variable: Option<&str>, saved: Opt
         );
     }
     if let Some(k) = saved {
-        let found = entries.iter().position(|e| e.usable && e.key == *k).or_else(|| entries.iter().position(|e| e.usable && e.key.same_model(k)));
-        if let Some(i) = found {
+        if let Some(i) = find_card(entries, k, |e| e.usable) {
+            if let Some(e) = entries.get(i) {
+                log::info!("gpu: editing card {} (saved as {k})", e.key);
+            }
             return Resolution { index: Some(i), how: How::Chosen, missing };
         }
+        log::warn!("gpu: the saved editing card {k} isn't listed; cards: {}", listing(entries));
         missing = Some(k.clone());
     }
     match entries.iter().position(|e| e.usable && e.drives_screen) {
@@ -307,15 +349,19 @@ impl HelperChoice {
 /// means no helper (agents test on one card and must leave the other alone); a helper named
 /// outright still counts.
 pub fn resolve_helper(entries: &[AdapterEntry], primary: Option<usize>, choice: &HelperChoice, variable_pins: bool) -> Option<usize> {
-    let other = |i: &usize| Some(*i) != primary;
+    let other = |i: &usize| {
+        Some(*i) != primary && !primary.and_then(|p| entries.get(p)).zip(entries.get(*i)).is_some_and(|(p, e)| same_physical_builtin(p, e))
+    };
     match choice {
         HelperChoice::Off => None,
         HelperChoice::Same => primary.filter(|i| entries.get(*i).is_some_and(|e| e.usable)),
-        HelperChoice::Card(k) => entries
-            .iter()
-            .position(|e| e.usable && e.key == *k)
-            .or_else(|| entries.iter().position(|e| e.usable && e.key.same_model(k)))
-            .filter(other),
+        HelperChoice::Card(k) => {
+            let found = find_card(entries, k, |e| e.usable);
+            if found.is_none() {
+                log::warn!("gpu: the saved second card {k} isn't listed; cards: {}", listing(entries));
+            }
+            found.filter(other)
+        }
         HelperChoice::Named(n) => {
             (0..entries.len()).filter(other).find(|i| entries.get(*i).is_some_and(|e| e.usable && crate::backend::adapter_name_matches(n, &e.name)))
         }
@@ -397,8 +443,11 @@ pub(crate) fn set_screen(card: ScreenCard) {
     if let Some(l) = s.listed.as_mut() {
         let mut taken = false;
         for e in l.iter_mut() {
-            e.drives_screen = !taken && card.is(&e.key);
-            taken |= e.drives_screen;
+            let matches = card.is(&e.key);
+            e.drives_screen = matches && (e.kind == AdapterKind::BuiltIn || !taken);
+            if e.kind != AdapterKind::BuiltIn {
+                taken |= e.drives_screen;
+            }
         }
     }
 }
@@ -442,6 +491,81 @@ mod tests {
 
     fn screen_5070() -> ScreenCard {
         ScreenCard { vendor: 0x10de, device: 0x2f04, name: "NVIDIA GeForce RTX 5070".into() }
+    }
+
+    fn on(backend: wgpu::Backend, name: &str, vendor: u32, device: u32, t: wgpu::DeviceType) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo { backend, ..info(name, vendor, device, t) }
+    }
+
+    /// The reported machine (#1711) listed through Vulkan: the 4060 laptop card and Intel Arc.
+    fn laptop_vulkan() -> Vec<AdapterEntry> {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let v = wgpu::Backend::Vulkan;
+        entries_from(
+            &[
+                (on(v, "NVIDIA GeForce RTX 4060 Laptop GPU", 0x10de, 0x28e0, DiscreteGpu), 64, None),
+                (on(v, "Intel(R) Arc(TM) Graphics", 0x8086, 0x7d55, IntegratedGpu), 64, None),
+            ],
+            None,
+        )
+    }
+
+    #[test]
+    fn a_card_saved_on_dx12_is_found_on_vulkan() {
+        let e = laptop_vulkan();
+        let saved = AdapterKey::parse("dx12:10de:28e0:NVIDIA GeForce RTX 4060 Laptop GPU#1").unwrap();
+        let r = resolve_card(&e, None, Some(&saved));
+        assert_eq!(r.index, Some(0));
+        assert_eq!(r.how, How::Chosen);
+        assert_eq!(r.missing, None);
+        // the second card too, and back again from Vulkan to DX12
+        let arc = AdapterKey::parse("dx12:8086:7d55:Intel(R) Arc(TM) Graphics#1").unwrap();
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Card(arc), false), Some(1));
+        let dx = entries_from(&[(info("NVIDIA GeForce RTX 4060 Laptop GPU", 0x10de, 0x28e0, wgpu::DeviceType::DiscreteGpu), 64, None)], None);
+        let vk = AdapterKey::parse("vulkan:10de:28e0:NVIDIA GeForce RTX 4060 Laptop GPU#1").unwrap();
+        assert_eq!(find_card(&dx, &vk, |e| e.usable), Some(0));
+    }
+
+    #[test]
+    fn find_card_prefers_the_exact_key_then_the_same_one_of_identical_cards() {
+        use wgpu::DeviceType::DiscreteGpu;
+        let (d, v) = (wgpu::Backend::Dx12, wgpu::Backend::Vulkan);
+        let e = entries_from(
+            &[
+                (on(d, "RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+                (on(d, "RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+                (on(v, "RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+                (on(v, "RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+            ],
+            None,
+        );
+        let k = |s: &str| AdapterKey::parse(s).unwrap();
+        assert_eq!(find_card(&e, &k("vulkan:10de:2684:RTX 4090#2"), |_| true), Some(3));
+        assert_eq!(find_card(&e, &k("dx12:10de:2684:RTX 4090#3"), |_| true), Some(0));
+        assert_eq!(find_card(&e[2..], &k("dx12:10de:2684:RTX 4090#2"), |_| true), Some(1));
+        assert_eq!(find_card(&e[2..], &k("dx12:10de:2684:RTX 4090#2"), |e| e.key.index == 1), Some(0));
+    }
+
+    #[test]
+    fn find_card_falls_back_to_the_only_card_with_the_same_ids() {
+        let e = laptop_vulkan();
+        let k = |s: &str| AdapterKey::parse(s).unwrap();
+        // a driver that names the card differently per backend
+        assert_eq!(find_card(&e, &k("dx12:10de:28e0:NVIDIA RTX 4060 Laptop#1"), |_| true), Some(0));
+        // not a card that isn't there, nor ids no backend reports
+        assert_eq!(find_card(&e, &k("dx12:10de:2684:NVIDIA GeForce RTX 4090#1"), |_| true), None);
+        let gl = entries_from(&[(on(wgpu::Backend::Gl, "llvm", 0, 0, wgpu::DeviceType::IntegratedGpu), 64, None)], None);
+        assert_eq!(find_card(&gl, &k("vulkan:0:0:other#1"), |_| true), None);
+        assert_eq!(find_card(&[], &k("vulkan:0:0:other#1"), |_| true), None);
+        // two cards with the same ids and other names: ambiguous, so none
+        let two = entries_from(
+            &[
+                (on(wgpu::Backend::Vulkan, "A", 0x10de, 1, wgpu::DeviceType::DiscreteGpu), 64, None),
+                (on(wgpu::Backend::Vulkan, "B", 0x10de, 1, wgpu::DeviceType::DiscreteGpu), 64, None),
+            ],
+            None,
+        );
+        assert_eq!(find_card(&two, &k("dx12:10de:1:C#1"), |_| true), None);
     }
 
     #[test]
@@ -575,5 +699,39 @@ mod tests {
         assert_eq!(HelperChoice::parse_variable("same"), Some(HelperChoice::Same));
         assert_eq!(HelperChoice::parse_variable("4070"), Some(HelperChoice::Named("4070".into())));
         assert_eq!(HelperChoice::parse_variable("OFF"), Some(HelperChoice::Off));
+    }
+
+    /// Issue #1735: DX12 (or multiple backends) enumerating the same physical integrated GPU twice
+    /// must not treat the second enumeration as a separate second card.
+    #[test]
+    fn duplicate_integrated_gpu_is_not_treated_as_a_second_card() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let mut vulkan = info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu);
+        vulkan.backend = wgpu::Backend::Vulkan;
+        let dup_igpu = [
+            (info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+            (info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+            (vulkan, 64, None),
+            (info("Microsoft Basic Render Driver", 0x1414, 0x8c, wgpu::DeviceType::Cpu), 64, None),
+        ];
+        let screen = ScreenCard { vendor: 0x1002, device: 0x15e7, name: "AMD Radeon(TM) Graphics".into() };
+        let e = entries_from(&dup_igpu, Some(&screen));
+        assert!(e[0].drives_screen && e[1].drives_screen && e[2].drives_screen, "all enumerations of the built-in screen GPU mark drives_screen");
+        assert!(same_physical_builtin(&e[0], &e[1]) && same_physical_builtin(&e[0], &e[2]));
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Auto, false), None);
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Card(e[1].key.clone()), false), None);
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Named("Radeon".into()), false), None);
+        assert_eq!(resolve_helper(&e, Some(0), &HelperChoice::Same, false), Some(0));
+
+        // Identical discrete GPUs remain distinct cards.
+        let dual_dgpu = [
+            (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+            (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+        ];
+        let d_screen = ScreenCard { vendor: 0x10de, device: 0x2684, name: "NVIDIA GeForce RTX 4090".into() };
+        let de = entries_from(&dual_dgpu, Some(&d_screen));
+        assert!(de[0].drives_screen && !de[1].drives_screen);
+        assert!(!same_physical_builtin(&de[0], &de[1]));
+        assert_eq!(resolve_helper(&de, Some(0), &HelperChoice::Auto, false), Some(1));
     }
 }

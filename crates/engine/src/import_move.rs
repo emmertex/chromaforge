@@ -24,12 +24,24 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::bounded_read::on;
+use crate::io_sched::job::{ByteKind, Side};
+
 /// A photo put in place by [`place`]; its source is untouched.
 #[derive(Clone, Debug)]
 pub(crate) struct Placed {
     pub src: PathBuf,
     pub dst: PathBuf,
     pub sidecars: Vec<PlacedSidecar>,
+    /// A raw's companion JPEG (issue #1692) placed beside it, sources untouched like the raw's.
+    pub companions: Vec<PlacedCompanion>,
+}
+
+/// A companion JPEG put beside its raw by [`place_companion`].
+#[derive(Clone, Debug)]
+pub(crate) struct PlacedCompanion {
+    pub src: PathBuf,
+    pub dst: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +64,8 @@ pub(crate) enum Fault {
     NoLink,
     /// Writing the copy fails half-way (implies `NoLink`).
     FailWrite,
+    /// [`Fault::FailWrite`] for a file whose name holds `unwritable` only (one file of an import).
+    FailWriteMarked,
     /// The copy comes out different from the original, caught by the verification (implies `NoLink`).
     Corrupt,
     /// Removing the source fails (as on a read-only card).
@@ -89,6 +103,76 @@ pub(crate) fn copy_threads() -> Vec<std::thread::ThreadId> {
     COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
+/// What a copy into a held folder does (tests only, [`hold_copies_into`]).
+#[cfg(test)]
+// (the tests that hold copies are Unix only)
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) enum Hold {
+    /// Wait, once its bytes are written and before the flush, until the gate opens.
+    Wait(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+    /// Panic, once its bytes are written.
+    Panic,
+    /// Wait inside the flush (as a flush to a slow device does) until the gate opens.
+    InFlush(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+}
+
+#[cfg(test)]
+static HOLDS: std::sync::Mutex<Vec<(PathBuf, Hold)>> = std::sync::Mutex::new(Vec::new());
+
+/// Copies into `dir` (any thread) hold as `hold` says until [`release_copies_into`] (tests only):
+/// a fake hung or failing destination for real copies.
+#[cfg(test)]
+// (the tests that hold copies are Unix only)
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn hold_copies_into(dir: &Path, hold: Hold) {
+    HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((dir.to_path_buf(), hold));
+}
+
+/// Copies into `dir` go on: a waiting copy resumes, later ones run as usual (tests only).
+#[cfg(test)]
+// (the tests that hold copies are Unix only)
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn release_copies_into(dir: &Path) {
+    let mut holds = HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, h) in holds.iter().filter(|(d, _)| d == dir) {
+        if let Hold::Wait(g) | Hold::InFlush(g) = h {
+            *g.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            g.1.notify_all();
+        }
+    }
+    holds.retain(|(d, _)| d != dir);
+}
+
+#[cfg(test)]
+fn held(dst: &Path, flushing: bool) {
+    let hold = HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(d, _)| Some(d.as_path()) == dst.parent())
+        .map(|(_, h)| h.clone());
+    match hold {
+        Some(Hold::Wait(g)) if !flushing => wait_open(&g),
+        Some(Hold::InFlush(g)) if flushing => wait_open(&g),
+        Some(Hold::Panic) if !flushing => panic!("copy into {} (injected)", dst.display()),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+fn wait_open(g: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+    let mut open = g.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !*open {
+        open = g.1.wait(open).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// [`Fault::FailWriteMarked`] holds for a copy from `src`.
+fn marked_to_fail(src: &Source<'_>) -> bool {
+    injected(Fault::FailWriteMarked) && matches!(src, Source::Path(p) if p.file_name().is_some_and(|n| n.to_string_lossy().contains("unwritable")))
+}
+
 fn injected(f: Fault) -> bool {
     #[cfg(test)]
     {
@@ -116,39 +200,10 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// The XMP sidecars beside `src`, both naming conventions (`IMG_1.xmp`, `IMG_1.CR3.xmp`; the
-/// `.xmp` extension in any case): (path, named after the stem).
-pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
-    let (Some(dir), Some(name)) = (src.parent(), src.file_name().map(|n| n.to_string_lossy().to_string())) else { return Vec::new() };
-    let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Vec<(PathBuf, bool)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            let (base, ext) = n.rsplit_once('.')?;
-            if !ext.eq_ignore_ascii_case("xmp") || !e.path().is_file() {
-                return None;
-            }
-            // `IMG_1.cr3.xmp` names `IMG_1.CR3` too: some apps lower-case the photo's extension
-            let full = base == name
-                || base.rsplit_once('.').is_some_and(|(s, x)| s == stem && name.rsplit_once('.').is_some_and(|(_, y)| x.eq_ignore_ascii_case(y)));
-            if full {
-                Some((e.path(), false))
-            } else if base == stem {
-                Some((e.path(), true))
-            } else {
-                None
-            }
-        })
-        .collect();
-    out.sort();
-    out
-}
-
 /// Put `src` into `dir` as `name` (-1, -2… when taken) with its sidecars, leaving the source
 /// untouched. On failure nothing is left at the destination.
 pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String> {
+    on(Side::Dest);
     create_dir_durable(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -167,8 +222,13 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
         }
     }
     let Some(dst) = dst else { return Err(format!("move {}: no free name in {}", src.display(), dir.display())) };
-    let mut placed = Placed { src: src.to_path_buf(), dst, sidecars: Vec::new() };
-    for (sc, stem_named) in sidecars_of(src) {
+    let mut placed = Placed { src: src.to_path_buf(), dst, sidecars: Vec::new(), companions: Vec::new() };
+    on(Side::Source);
+    // the photo's own sidecars, and the stem one only when it is this file's (a raw's, not its JPEG's: a `{seq}`
+    // rename must not give both a copy of one packet), by the rule of `sidecar_owner`
+    let sidecars = crate::sidecar_owner::sidecars_beside(src, false);
+    on(Side::Dest);
+    for (sc, stem_named) in sidecars {
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
         let sc_dst =
             if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
@@ -194,8 +254,9 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
 
 /// Import → **Copy**: copy `src` into `dir` as `name` (-1, -2… when taken) with the same checks as
 /// a move's copy — a new file (never overwriting one, even one that appears meanwhile), synced to
-/// disk and verified; a bad copy is removed and reported, so a card is never wiped on the strength
-/// of it. Returns the new path.
+/// disk and verified, and its name in the folder synced too, along with any folders made for it; a
+/// bad copy is removed and reported, so a card is never wiped on the strength of it. Returns the new
+/// path.
 ///
 /// `expect` is the content hash the import's probe computed from its full read of the source
 /// ([`lcc_preview::hash_bytes`]): the copy is read back and checked against it, which spares
@@ -203,7 +264,8 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String
 /// (whose recorded metadata and hash would be stale). Without one the copy is compared byte for
 /// byte with the source.
 pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lcc_preview::Hash128>) -> Result<PathBuf, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    on(Side::Dest);
+    create_dir_durable(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
         _ => (name.to_string(), String::new()),
@@ -211,7 +273,19 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lcc_pr
     for i in 0..100_000u32 {
         let d = if i == 0 { dir.join(name) } else { dir.join(format!("{stem}-{i}{ext}")) };
         match copy_verified(src, &d, expect) {
-            Ok(()) => return Ok(d),
+            Ok(()) => {
+                // the copy's contents are on disk; its name in the folder must be too before it counts as imported, or a
+                // crash after the card is wiped could lose it (as for a move, issue #1501)
+                if let Err(e) = sync_dir(dir) {
+                    // best effort: the copy is reported failed either way, and a leftover would only be a duplicate
+                    let _ = fs::remove_file(&d);
+                    return Err(format!(
+                        "copy {}: could not make the copy's folder durable ({e}); nothing was imported from it, the original is untouched",
+                        src.display()
+                    ));
+                }
+                return Ok(d);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("copy {}: {e} (nothing was imported from it; the original is untouched)", src.display())),
         }
@@ -219,15 +293,29 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lcc_pr
     Err(format!("copy {}: no free name in {}", src.display(), dir.display()))
 }
 
+/// Put a raw's companion JPEG (issue #1692) beside a placed raw, under the raw's new name with
+/// the JPEG's own extension (`IMG_0001.CR2` placed as `Trip-1.CR2` puts `IMG_0001.JPG` at
+/// `Trip-1.JPG`), with its own sidecars, leaving the source untouched. On failure nothing of the
+/// companion is left: the caller takes the raw's placement back (the pair moves together).
+pub(crate) fn place_companion(placed: &mut Placed, src: &Path) -> Result<(), String> {
+    let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let stem = placed.dst.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let dir = placed.dst.parent().map(Path::to_path_buf).unwrap_or_default();
+    let c = place(src, &dir, &format!("{stem}{ext}"))?;
+    placed.companions.push(PlacedCompanion { src: c.src, dst: c.dst });
+    Ok(())
+}
+
 /// Undo a [`place`]: remove what it created at the destination (the sources were never touched).
 pub(crate) fn rollback(p: &Placed) {
     for sc in p.sidecars.iter().filter(|s| s.created) {
         let _ = fs::remove_file(&sc.dst);
     }
+    for c in &p.companions {
+        let _ = fs::remove_file(&c.dst);
+    }
     let _ = fs::remove_file(&p.dst);
 }
-
-/// Remove a placed photo's source (its catalog record is committed and saved): only when the
 /// destination is still there with the same bytes. Then its sidecars, unless another photo still
 /// uses a shared one. `Err` = the source was kept (why); `Ok` lists sidecars kept (path, why).
 pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
@@ -255,27 +343,59 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
             kept.push((path, format!("{} is missing or changed: the sidecar is kept", sc.dst.display())));
             continue;
         }
-        if sc.stem
-            && let Some(other) = sibling_photo(&sc.src)
-        {
-            kept.push((path, format!("also the sidecar of {other}: kept beside it")));
-            continue;
+        if sc.stem {
+            let user = sc.src.parent().and_then(crate::sidecar_owner::list).map(|names| {
+                let name = sc.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                crate::sidecar_owner::stem_user(&name, &names, &[]).map(str::to_string)
+            });
+            match user {
+                Some(Some(other)) => {
+                    kept.push((path, format!("also the sidecar of {other}: kept beside it")));
+                    continue;
+                }
+                // a folder that can't be listed: the sidecar may be another photo's, so it stays
+                None => {
+                    kept.push((path, "its folder can't be listed, so it may be another photo's: kept".into()));
+                    continue;
+                }
+                Some(None) => {}
+            }
         }
         if let Err(e) = fs::remove_file(&sc.src) {
             kept.push((path, format!("could not remove the sidecar ({e})")));
         }
     }
+    // the companions move with their raw: their destinations were verified with its, their
+    // sources go once its did (a companion whose copy changed stays at the source)
+    for c in &p.companions {
+        let path = c.src.to_string_lossy().to_string();
+        if !same_bytes(&c.src, &c.dst).unwrap_or(false) {
+            kept.push((path, format!("{} is missing or changed: the companion is kept", c.dst.display())));
+            continue;
+        }
+        if let Err(e) = fs::remove_file(&c.src) {
+            kept.push((path, format!("could not remove the companion ({e})")));
+        }
+    }
     Ok(kept)
 }
 
-/// A photo (by extension) still beside a stem-named sidecar, sharing its stem.
+/// After every photo of an import finished: a stem sidecar its owner left on the card because another photo sharing its
+/// stem was still there (`IMG_1.xmp` while `IMG_1.JPG` waited its turn) goes once none is left, when its copy at the
+/// destination is still the same. Whether it went.
+pub(crate) fn finish_left_stem(sc: &PlacedSidecar) -> bool {
+    if !sc.stem || !sc.src.is_file() || sibling_photo(&sc.src).is_some() || !same_bytes(&sc.src, &sc.dst).unwrap_or(false) {
+        return false;
+    }
+    fs::remove_file(&sc.src).is_ok()
+}
+
+/// A photo (by extension) still beside a stem-named sidecar, sharing its stem (compared without case). A folder that
+/// can't be listed answers with the sidecar's own name: it may be another photo's, so it stays.
 pub(crate) fn sibling_photo(sidecar: &Path) -> Option<String> {
-    let dir = sidecar.parent()?;
-    let stem = sidecar.file_stem()?.to_string_lossy().to_string();
-    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find_map(|f| {
-        let ok = f.file_stem().is_some_and(|s| s.to_string_lossy() == stem) && crate::import::is_supported(&f);
-        ok.then(|| f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
-    })
+    let name = sidecar.file_name()?.to_string_lossy().into_owned();
+    let Some(names) = sidecar.parent().and_then(crate::sidecar_owner::list) else { return Some(name) };
+    crate::sidecar_owner::stem_user(&name, &names, &[]).map(str::to_string)
 }
 
 /// Flush folder `dir`'s entries (the names in it) to disk. A file's own sync doesn't cover the folder entry that names
@@ -323,8 +443,9 @@ fn create_dir_durable(dir: &Path) -> io::Result<()> {
 /// `dst` = `src` without touching `src`: a hard link, else a verified copy. Never overwrites
 /// (`AlreadyExists` when `dst` is taken).
 fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt);
+    let force_copy = injected(Fault::NoLink) || injected(Fault::FailWrite) || injected(Fault::Corrupt) || marked_to_fail(&Source::Path(src));
     if !force_copy && !is_symlink(src) {
+        on(Side::Dest);
         match fs::hard_link(src, dst) {
             Ok(()) => {
                 let (a, b) = (fs::metadata(src)?, fs::metadata(dst)?);
@@ -346,34 +467,143 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
 /// Copy into a new file, sync it to disk and verify it: against `expect` (the probe's hash of the
 /// source) when given, else byte for byte against the source. On any failure the partial copy is
 /// removed.
+///
+/// Every byte read, written and read back counts for the thread's I/O job on the volume it moved
+/// on (the source's reads on the source, the writes and the read-back on the destination), each
+/// call first tells the job which volume it is on, and the flush counts as
+/// [`crate::memory::flushing`].
 pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>) -> io::Result<()> {
+    copy_verified_watched(src, dst, expect, None)
+}
+
+/// Someone watching a copy ([`copy_verified_watched`]) from another thread: the bytes read so far,
+/// and a flag that stops it.
+#[derive(Clone, Default)]
+pub(crate) struct CopyWatch {
+    pub(crate) bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The source of a watched copy: counts what it reads into [`CopyWatch::bytes`], and fails
+/// ("cancelled") once [`CopyWatch::cancel`] is set.
+struct Watched<'a, R> {
+    inner: R,
+    watch: &'a CopyWatch,
+}
+
+impl<R: Read> Read for Watched<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if self.watch.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.watch.bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// [`copy_verified`], reporting to `watch` when given (and stopped by it: the partial copy is
+/// removed, as on any failure).
+pub(crate) fn copy_verified_watched(src: &Path, dst: &Path, expect: Option<lcc_preview::Hash128>, watch: Option<&CopyWatch>) -> io::Result<()> {
+    copy_verified_from(Source::Path(src), dst, &|_| Ok(()), expect, watch).map(|_| ())
+}
+
+/// [`copy_verified_watched`] from a source already open (a plug-in's `fs.copy` opens it checked,
+/// so a link swapped in for its path afterwards is never followed): the copy is verified against
+/// that open file, never the path. `check_dst` runs on the new file `dst` before anything is
+/// written to it (a folder swapped for a link: refused, the file it made removed). → the bytes
+/// copied. (Not in the web build, which has no `fs.copy`.)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn copy_verified_open(
+    src: &File,
+    dst: &Path,
+    check_dst: &dyn Fn(&Path) -> io::Result<()>,
+    expect: Option<lcc_preview::Hash128>,
+    watch: Option<&CopyWatch>,
+) -> io::Result<u64> {
+    copy_verified_from(Source::File(src), dst, check_dst, expect, watch)
+}
+
+/// Where [`copy_verified_from`] reads.
+enum Source<'a> {
+    Path(&'a Path),
+    /// An open file ([`copy_verified_open`]; not in the web build).
+    #[cfg(not(target_arch = "wasm32"))]
+    File(&'a File),
+}
+
+fn copy_verified_from(
+    src: Source<'_>,
+    dst: &Path,
+    check_dst: &dyn Fn(&Path) -> io::Result<()>,
+    expect: Option<lcc_preview::Hash128>,
+    watch: Option<&CopyWatch>,
+) -> io::Result<u64> {
+    on(Side::Dest);
     let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let r = (|| {
-        let mut inp = File::open(src)?;
-        if injected(Fault::FailWrite) {
+        check_dst(dst)?;
+        on(Side::Source);
+        let unwatched = CopyWatch::default();
+        let file = match src {
+            Source::Path(p) => File::open(p)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::File(f) => {
+                let mut f = f.try_clone()?;
+                io::Seek::rewind(&mut f)?;
+                f
+            }
+        };
+        let mut inp = Watched { inner: file, watch: watch.unwrap_or(&unwatched) };
+        if injected(Fault::FailWrite) || marked_to_fail(&src) {
             out.write_all(b"partial")?;
             return Err(io::Error::other("write failed (injected)"));
         }
-        copy_in_chunks(&mut inp, &mut out)?;
+        let n = copy_in_chunks(&mut inp, &mut out)?;
         #[cfg(test)]
         if injected(Fault::Slow) {
             COPY_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::thread::current().id());
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
+        #[cfg(test)]
+        held(dst, false);
         if injected(Fault::Corrupt) {
             out.write_all(b"!")?;
         }
-        lcc_catalog::safe_file::sync_file(&out, false)?;
-        if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
+        // (the device writes what the page cache holds: seconds per gigabyte on a slow drive)
+        on(Side::Dest);
+        crate::memory::while_flushing(|| {
+            #[cfg(test)]
+            held(dst, true);
+            lcc_catalog::safe_file::sync_file(&out, false)
+        })?;
+        on(Side::Source);
+        let modified = match src {
+            Source::Path(p) => fs::metadata(p).and_then(|m| m.modified()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::File(f) => f.metadata().and_then(|m| m.modified()),
+        };
+        if let Ok(m) = modified {
+            on(Side::Dest);
             let _ = out.set_modified(m);
         }
-        match expect {
-            Some(h) if hash_file(dst)? != h => {
+        let same = match (expect, src) {
+            (Some(h), _) => hash_file(dst)? == h,
+            (None, Source::Path(p)) => same_bytes(p, dst)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            (None, Source::File(f)) => {
+                let mut f = f.try_clone()?;
+                io::Seek::rewind(&mut f)?;
+                same_content(f, dst)?
+            }
+        };
+        match (same, expect) {
+            (true, _) => Ok(n),
+            (false, Some(_)) => {
                 Err(io::Error::other("the copy differs from the original as it was read for the import (a bad copy, or the file changed meanwhile)"))
             }
-            Some(_) => Ok(()),
-            None if !same_bytes(src, dst)? => Err(io::Error::other("the copy differs from the original")),
-            None => Ok(()),
+            (false, None) => Err(io::Error::other("the copy differs from the original")),
         }
     })();
     drop(out);
@@ -388,21 +618,35 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lcc_preview::
 /// SMB, against 17 MB/s in 1 MiB writes (upstream issue #3561).
 pub(crate) const COPY_CHUNK: usize = 1 << 20;
 
-/// Copy `from` into `to` in writes of about [`COPY_CHUNK`], however little each read returns.
-/// Returns the number of bytes copied. Still `io::copy`, through a [`io::BufWriter`] of that
-/// capacity: on Linux std sees through the `BufWriter` to the files and copies in the kernel
-/// (`copy_file_range`, `sendfile`), and where the kernel declines, the copy std falls back to
-/// fills the buffer, so the writes stay large.
+/// Copy `from` into `to` in writes of [`COPY_CHUNK`], however little each read returns.
+/// Returns the number of bytes copied. Each write waits until the buffer is full (or the source
+/// ends), so the writes stay large on a share where every write waits for the server.
+///
+/// The reads and the writes are separate calls, each counted for the thread's I/O job on its own
+/// volume and preceded by telling the job which volume it is on: a slow card or destination shows
+/// its progress to the I/O scheduler (one 2 GB clip at 50 MB/s takes 40 s), and a copy that stops
+/// inside a write is judged on its destination, not on the card it reads (§5.2). Linux's in-kernel
+/// copy, which would hide which of the two a stuck copy waits on, is given up for this: one more
+/// pass over each byte in memory.
 pub(crate) fn copy_in_chunks<W: Write>(from: &mut impl Read, to: &mut W) -> io::Result<u64> {
-    let mut out = io::BufWriter::with_capacity(COPY_CHUNK, to);
-    let n = io::copy(from, &mut out)?;
-    out.flush()?;
-    Ok(n)
+    let mut from = crate::bounded_read::counting(from);
+    let mut to = crate::bounded_read::counting_writer(to);
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut total = 0u64;
+    loop {
+        let n = fill(&mut from, &mut buf)?;
+        let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else { break };
+        to.write_all(chunk)?;
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+    to.flush()?;
+    Ok(total)
 }
 
 /// [`lcc_preview::hash_bytes`] of a file's content, read in chunks.
 fn hash_file(path: &Path) -> io::Result<lcc_preview::Hash128> {
-    let mut f = File::open(path)?;
+    on(Side::Dest);
+    let mut f = crate::bounded_read::counting_as(ByteKind::ReadBack, File::open(path)?);
     let mut h = lcc_preview::Hasher128::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -414,12 +658,25 @@ fn hash_file(path: &Path) -> io::Result<lcc_preview::Hash128> {
     }
 }
 
-/// Do two files hold the same bytes?
+/// Do two files hold the same bytes? `a` is on a copy's source, `b` on its destination (each
+/// read counted on its own volume).
 pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
-    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+    on(Side::Source);
+    let la = fs::metadata(a)?.len();
+    on(Side::Dest);
+    if la != fs::metadata(b)?.len() {
         return Ok(false);
     }
-    let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
+    on(Side::Source);
+    same_content(File::open(a)?, b)
+}
+
+/// Does the rest of open file `fa` (on a copy's source) hold the same bytes as file `b` (on its
+/// destination)?
+fn same_content(fa: File, b: &Path) -> io::Result<bool> {
+    on(Side::Dest);
+    let fb = File::open(b)?;
+    let (mut fa, mut fb) = (crate::bounded_read::counting(fa), crate::bounded_read::counting_as(ByteKind::ReadBack, fb));
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
         let (na, nb) = (fill(&mut fa, &mut ba)?, fill(&mut fb, &mut bb)?);
@@ -433,7 +690,7 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
 }
 
 /// Read until `buf` is full or the file ends.
-fn fill(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+fn fill(f: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while let Some(rest) = buf.get_mut(n..).filter(|r| !r.is_empty()) {
         match f.read(rest) {

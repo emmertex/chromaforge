@@ -1,17 +1,6 @@
-//! The wasmi host: loading, instantiating and calling a plug-in under resource limits.
-//!
-//! ABI v1 (see `docs/plugins.md`). The module exports `memory`, `lcc_abi_version() -> i32`,
-//! `lcc_manifest() -> i64`, `lcc_alloc(len: i32) -> i32` and `lcc_handle(ptr: i32, len: i32) -> i64`
-//! (`i64` results pack `len << 32 | ptr` of a UTF-8 JSON buffer in the module's memory). It may
-//! import only:
-//!
-//! - `host.call(ptr: i32, len: i32) -> i32`: send a JSON request `{method, params}`; returns the
-//!   length of the JSON reply (`{"ok": value}` or `{"error": message}`), which
-//! - `host.response(ptr: i32)` copies into the module's memory at `ptr` (a buffer of that length);
-//! - `host.log(ptr: i32, len: i32)`: one line for the plug-in's log.
-//!
-//! `host.call` leaves the interpreter (a resumable host trap), so the request is served outside
-//! wasmi with the app's state, then the call resumes; fuel and the deadline keep running.
+//! `wasmi` host for ABI v1: exports `memory`, `lcc_abi_version`, `lcc_manifest`, `lcc_alloc`, `lcc_handle`
+//! (`i64` = `len << 32 | ptr`). Imports: `host.{call, response, log}`.
+//! `host.call` uses a resumable host trap so requests execute outside `wasmi` while fuel/deadline keep running.
 
 use std::fmt;
 
@@ -27,39 +16,24 @@ use crate::manifest::{MAX_MANIFEST_BYTES, Manifest};
 use crate::signature::Signature;
 use crate::{Error, Result};
 
-/// The plug-in ABI version this host implements (`lcc_abi_version` must return it).
 pub const ABI_VERSION: i32 = 1;
 
-/// The custom section a plug-in's manifest is stamped into (the SDK's `plugin-stamp`,
-/// `docs/plugins.md`): the bytes `lcc_manifest` returns. Neutral on purpose: it is stored in
-/// plug-in files, so it never follows the product's name.
+/// Neutral custom section name for stamped manifests (matches `lcc_manifest()`).
 pub const MANIFEST_SECTION: &str = "photo-plugin.manifest";
 
-/// Fuel handed out per slice; between slices the host checks the deadline.
 const FUEL_SLICE: u64 = 20_000_000;
-/// Most log lines kept from one call, and the longest line.
 const MAX_LOG_LINES: usize = 200;
 const MAX_LOG_LINE: usize = 2048;
-/// The imports a module may have.
 const IMPORTS: &[&str] = &["call", "response", "log"];
 
-/// Resource limits for running plug-ins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limits {
-    /// Largest module accepted.
     pub max_module_bytes: usize,
-    /// Cap on a plug-in's linear memory.
     pub max_memory_bytes: usize,
-    /// Instructions (fuel) one call may use.
     pub fuel: u64,
-    /// Deepest call nesting.
     pub max_recursion_depth: usize,
-    /// Wall-clock budget for one call, in milliseconds (native builds; the fuel bounds the web).
-    /// Time spent in host requests (network) counts.
     pub wall_time_ms: u64,
-    /// Largest request or reply passed either way.
     pub max_message_bytes: usize,
-    /// Most `host.call`s in one call.
     pub max_host_calls: u32,
 }
 
@@ -77,17 +51,17 @@ impl Default for Limits {
     }
 }
 
-/// A loaded, validated plug-in. Every call gets its own store and instance.
+/// Loaded, validated plug-in; each call gets a fresh store and instance.
 pub struct Plugin {
     manifest: Manifest,
     engine: Engine,
     module: Module,
     limits: Limits,
     size: usize,
-    /// SHA-256 of the module's bytes: whether an update changed the code.
     digest: [u8; 32],
-    /// Its author signature: none or valid ([`Plugin::load`] refuses an invalid one).
+    /// `None` or `Valid`; `Plugin::load` rejects `Invalid`.
     signature: Signature,
+    stamped: bool,
 }
 
 impl fmt::Debug for Plugin {
@@ -136,16 +110,68 @@ impl Inspection {
     }
 }
 
+/// Who wrote a log line: the host (its own notes on a plug-in) or the plug-in (`host.log`). The host sets it; a
+/// plug-in can't choose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogSource {
+    Host,
+    Plugin,
+}
+
+impl LogSource {
+    /// The name in `plugin.log` and the prefix of a copied line.
+    pub fn name(self) -> &'static str {
+        match self {
+            LogSource::Host => "host",
+            LogSource::Plugin => "plugin",
+        }
+    }
+}
+
+/// One line of a plug-in's log, on one line of text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLine {
+    pub source: LogSource,
+    pub text: String,
+}
+
+impl LogLine {
+    pub fn host(text: impl Into<String>) -> Self {
+        Self { source: LogSource::Host, text: text.into() }
+    }
+
+    /// A line the plug-in wrote: each line break (also Unicode's separators) becomes a space, so it stays one line.
+    pub fn plugin(text: impl AsRef<str>) -> Self {
+        let text = text.as_ref().replace(['\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], " ");
+        Self { source: LogSource::Plugin, text }
+    }
+
+    /// Whether the plug-in wrote it.
+    pub fn by_plugin(&self) -> bool {
+        self.source == LogSource::Plugin
+    }
+
+    /// `host: text` or `plugin: text`, as the Log tab shows and copies it.
+    pub fn prefixed(&self) -> String {
+        format!("{}: {}", self.source.name(), self.text)
+    }
+
+    /// The line in `plugin.log`.
+    pub fn json(&self) -> Value {
+        serde_json::json!({"source": self.source.name(), "text": self.text})
+    }
+}
+
 /// What one call returned, and what it logged (also when it failed).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub value: Result<Value>,
-    pub logs: Vec<String>,
+    pub logs: Vec<LogLine>,
 }
 
 struct Deadline {
     #[cfg(not(target_arch = "wasm32"))]
-    at: std::time::Instant,
+    at: std::cell::Cell<std::time::Instant>,
 }
 
 impl Deadline {
@@ -154,12 +180,29 @@ impl Deadline {
         let _ = limits;
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            at: std::time::Instant::now() + std::time::Duration::from_millis(limits.wall_time_ms),
+            at: std::cell::Cell::new(std::time::Instant::now() + std::time::Duration::from_millis(limits.wall_time_ms)),
         }
+    }
+    /// Moves the deadline `by` later: time the call spent in host work that doesn't count (a
+    /// long `fs.copy` in a job).
+    fn extend(&self, by: std::time::Duration) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(at) = self.at.get().checked_add(by) {
+            self.at.set(at);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = by;
+    }
+    /// When the budget runs out now (`None` in the web build, which has no clock).
+    fn at(&self) -> Option<std::time::Instant> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(self.at.get());
+        #[cfg(target_arch = "wasm32")]
+        None
     }
     fn check(&self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        if std::time::Instant::now() >= self.at {
+        if std::time::Instant::now() >= self.at.get() {
             return Err(Error::Limit("time budget".into()));
         }
         Ok(())
@@ -238,7 +281,8 @@ impl Plugin {
     fn load_compiled(bytes: &[u8], limits: Limits, engine: Engine, module: Module, signature: Signature) -> Result<Plugin> {
         let section = stamped_section(&module)?.map(<[u8]>::to_vec);
         let digest = Sha256::digest(bytes).into();
-        let mut p = Plugin { manifest: placeholder_manifest(), engine, module, limits, size: bytes.len(), digest, signature };
+        let stamped = section.is_some();
+        let mut p = Plugin { manifest: placeholder_manifest(), engine, module, limits, size: bytes.len(), digest, signature, stamped };
         let deadline = Deadline::new(&p.limits);
         let mut live = p.instantiate()?;
         let version: TypedFunc<(), i32> = live.func("lcc_abi_version")?;
@@ -302,6 +346,11 @@ impl Plugin {
     /// Its author signature: [`Signature::None`] or [`Signature::Valid`].
     pub fn signature(&self) -> &Signature {
         &self.signature
+    }
+    /// Its file carries a stamped manifest section, the same as `lcc_manifest`'s answer: what its
+    /// update's permissions are read from before anything of the update runs.
+    pub fn stamped(&self) -> bool {
+        self.stamped
     }
     /// [`Plugin::digest`] as lowercase hex, as `plugin.list` gives it (`moduleHash`, like a pixel filter's).
     pub fn module_hash(&self) -> String {
@@ -386,16 +435,19 @@ impl Plugin {
                         return Err(Error::Limit("message size".into()));
                     }
                     let request = live.read(ptr, len, "host.call")?;
+                    ctx.deadline = deadline.at();
                     let reply = match serde_json::from_slice::<Value>(&request) {
                         Ok(req) => match req.get("method").and_then(Value::as_str) {
                             Some(method) => match ctx.dispatch(method, req.get("params").unwrap_or(&Value::Null)) {
                                 Ok(v) => json!({"ok": v}),
-                                Err(e) => json!({"error": e}),
+                                // (paths in it as the plug-in was lent them: plain, never verbatim ones)
+                                Err(e) => json!({"error": crate::paths::plain_in_text(&e)}),
                             },
                             None => json!({"error": "request needs a `method`"}),
                         },
                         Err(e) => json!({"error": format!("request is not JSON: {e}")}),
                     };
+                    deadline.extend(std::mem::take(&mut ctx.paused));
                     let mut bytes = serde_json::to_vec(&reply).map_err(|e| Error::Failed(e.to_string()))?;
                     if bytes.len() > self.limits.max_message_bytes {
                         bytes = serde_json::to_vec(&json!({"error": "reply too large"})).map_err(|e| Error::Failed(e.to_string()))?;
@@ -425,7 +477,7 @@ impl Plugin {
     pub(crate) fn invoke(&self, request: &Value, ctx: &mut CallContext<'_>) -> Outcome {
         let mut logs = Vec::new();
         let value = self.invoke_inner(request, ctx, &mut logs);
-        Outcome { value, logs }
+        Outcome { value, logs: logs.iter().map(LogLine::plugin).collect() }
     }
 
     fn invoke_inner(&self, request: &Value, ctx: &mut CallContext<'_>, logs: &mut Vec<String>) -> Result<Value> {
@@ -561,6 +613,7 @@ fn placeholder_manifest() -> Manifest {
         icon: None,
         header: None,
         about: Default::default(),
+        update_url: None,
         dropped: Vec::new(),
     }
 }

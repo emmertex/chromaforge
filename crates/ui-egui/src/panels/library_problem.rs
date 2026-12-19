@@ -5,7 +5,8 @@
 //!
 //! The same window lists the recent libraries to choose from when Settings ▸ General ▸ At launch
 //! is *Ask me*, or when Alt/Option is held as the window first appears (issue #1290): Open, Open
-//! Another…, New Library…, Remove from List and Quit, with the arrow keys, Return and Esc.
+//! Another…, New Library… and Quit (an X on each row removes it from the list), with the arrow keys,
+//! Return and Esc.
 //! [`launch_plan`] decides at launch which of the two the desktop app starts with.
 //!
 //! Whether each recent library can be opened is checked on a worker ([`RecentChecks`]), never on
@@ -470,15 +471,21 @@ fn start_checks(app: &mut LccApp, paths: Vec<String>) {
         let recheck = app.recent_checks.known.contains_key(&path);
         let check = app.recent_checks.check.clone();
         let p = path.clone();
-        let started = crate::tasks::spawn(app, CHECK_LABEL, Some("library"), move || check(&p), {
-            let path = path.clone();
-            move |app, ctx, why| {
-                app.recent_checks.pending.remove(&path);
-                app.recent_checks.known.insert(path, Answer { why, at: web_time::Instant::now() });
-                apply_answers(app);
-                ctx.request_repaint();
-            }
-        });
+        let started = crate::tasks::spawn(
+            app,
+            CHECK_LABEL,
+            crate::tasks::Row::Show("library", lcc_engine::activity::Cancel::Drop("reads the catalog's folder; writes nothing")),
+            move || check(&p),
+            {
+                let path = path.clone();
+                move |app, ctx, why| {
+                    app.recent_checks.pending.remove(&path);
+                    app.recent_checks.known.insert(path, Answer { why, at: web_time::Instant::now() });
+                    apply_answers(app);
+                    ctx.request_repaint();
+                }
+            },
+        );
         match started {
             Ok(()) => {
                 // a row of the launch list waits for this answer again (a library not found looked for
@@ -842,7 +849,7 @@ pub fn start_upgrade(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<Strin
     let started = crate::tasks::spawn(
         app,
         UPGRADE_LABEL,
-        None,
+        crate::tasks::Row::Show("library", lcc_engine::activity::Cancel::MustFinish("upgrades the catalog's format on disk")),
         move || lcc_engine::library::migrate_library(&dir).map_err(|e| e.to_string()),
         move |app, _ctx, res: Result<bool, String>| {
             if let Some(p) = app.library_problem.as_mut() {
@@ -873,7 +880,8 @@ pub fn start_upgrade(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<Strin
 /// it in the session on the interface's thread: the open used to run before the first frame,
 /// where a store left in an older format by an update (its byte-verified backup copy), or simply
 /// a large one being read, kept the window silent. The worker does only what must not happen
-/// there — [`lcc_engine::library::prepare_library`] — so the window shows the opening meanwhile,
+/// there — [`lcc_engine::library::prepare_library`], then reading the catalog
+/// ([`lcc_engine::library::load_catalog`], staged for the open) — so the window shows the opening meanwhile,
 /// with the phase and progress of an upgrade on the way
 /// ([`lcc_engine::library::migration_progress`]). `files` are imported once it is open; `demo`
 /// seeds a library the open creates with the procedural demo photos; `by_argument`: the library
@@ -885,12 +893,22 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
     let path = dir.to_string_lossy().to_string();
     let empty_start = files.is_empty();
     app.library_problem = Some(LibraryProblem { opening: true, pending_import: files, ..LibraryProblem::new(path.clone(), "") });
-    let started = crate::tasks::spawn(
+    let started = crate::tasks::spawn_with_handle(
         app,
         OPEN_LABEL,
-        None,
-        move || lcc_engine::library::prepare_library(&dir).map_err(|e| e.to_string()),
-        move |app, _ctx, res: Result<bool, String>| {
+        // an activity row (TaskGuard) for the open's work off the interface's thread, which says how far the read has
+        // come: the window above it can be left behind (another app in front), and the row stays (issue #2244)
+        ("library", lcc_engine::activity::Cancel::MustFinish("may upgrade the catalog's format on disk first"), lcc_engine::activity::Unit::Percent),
+        // the catalog is read here too, off the interface's thread: on a large library that read
+        // was a frame of seconds once the worker was done (#979)
+        move |task| {
+            let open = move || {
+                lcc_engine::library::prepare_library(&dir).map_err(|e| e.to_string())?;
+                lcc_engine::library::load_catalog(&dir).map_err(|e| e.to_string())
+            };
+            with_open_progress(&task, open)
+        },
+        move |app, _ctx, res: Result<lcc_engine::library::LoadedCatalog, String>| {
             if let Some(p) = app.library_problem.as_mut() {
                 p.opening = false;
             }
@@ -902,7 +920,8 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
                 crate::panels::settings::remember_library(&mut app.ui.settings.recent_libraries, &previous);
             }
             match res {
-                Ok(_) => {
+                Ok(loaded) => {
+                    app.session.stage_catalog(loaded);
                     open(app, Some(path), demo);
                     opened_start_view(app, empty_start);
                 }
@@ -922,8 +941,54 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
     }
 }
 
+/// Run `open` (on the open's worker), keeping `task`'s row at how far the catalog's read has come
+/// ([`lcc_engine::library::open_progress`], or an upgrade's own progress) until it returns.
+fn with_open_progress<T>(task: &lcc_engine::activity::TaskHandle, open: impl FnOnce() -> T) -> T {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // (a thread that can't start leaves the row sweeping, as before)
+            let _ = std::thread::Builder::new().name("lc-open-progress".into()).spawn_scoped(scope, || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let fraction = match (lcc_engine::library::migration_progress(), lcc_engine::library::open_progress()) {
+                        (Some(m), _) => Some(m.fraction()),
+                        // (nothing measured: the row keeps what it last showed)
+                        (None, Some(o)) => o.measured().then(|| o.fraction()),
+                        (None, None) => None,
+                    };
+                    if let Some(f) = fraction.filter(|f| f.is_finite()) {
+                        task.progress((f.clamp(0.0, 1.0) * 1000.0).round() as u64, 1000);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            });
+            // (set however `open` ends, a panic included: the scope waits for the thread above)
+            let _stop = StopOnDrop(&stop);
+            open()
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = task;
+        open()
+    }
+}
+
+/// Sets its flag when dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// What an empty library opens on once it is open at launch (a grid with the sidebar, where the
 /// way in is) — after the open, so a library with photos keeps the view it was left in.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn opened_start_view(app: &mut LccApp, empty_start: bool) {
     if empty_start && app.library_problem.is_none() {
         crate::panels::empty_library::open_on_empty_library(app);
@@ -1008,7 +1073,9 @@ fn upgrade_window(ctx: &egui::Context, path: &str) {
 /// The window shown while the catalog opens on a worker thread ([`start_open`]): what would
 /// otherwise be a silent wait (a window that doesn't answer) while a format upgrade after an
 /// update makes its byte-verified copy, or a large store is read. An upgrade on the way moves
-/// the bar by its bytes copied; otherwise it sweeps until the library is there.
+/// the bar by its bytes copied; a read by the store's bytes and then its photo records, counted
+/// ([`opening_bar`]); before either it sweeps. The update's copy is mentioned only while one is
+/// made (issue #2244: every open of a large catalog said so).
 fn opening_window(ctx: &egui::Context, path: &str) {
     let t = Tokens::get(ctx);
     dim(ctx);
@@ -1029,32 +1096,59 @@ fn opening_window(ctx: &egui::Context, path: &str) {
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Opening your catalog"), None);
             ui.label(RichText::new(crate::i18n::tr("{app} is opening the catalog at")).color(t.text_label));
             ui.label(RichText::new(path).font(t.semibold(12.5)).color(t.text));
-            ui.label(
-                RichText::new(crate::i18n::tr(
+            // (the update's copy is said only while an update makes one: every other open is a read of the catalog)
+            let note = if progress.is_some() {
+                crate::i18n::tr(
                     "One moment. After an update, a copy of the catalog is kept and checked first; a large catalog takes a little \
                      while.",
-                ))
-                .color(t.text_dim),
-            );
-            let (frac, text) = match &progress {
-                Some(p) => (p.fraction(), crate::i18n::tr(p.phase.label()).to_string()),
-                None => {
-                    // nothing to measure yet: the bar sweeps back and forth so it is alive (the
-                    // window repaints while it is up, below)
-                    let x = (ctx.input(|i| i.time as f32) * 0.4).fract();
-                    (if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 }, crate::i18n::tr("Starting…").to_string())
-                }
+                )
+            } else {
+                crate::i18n::tr("One moment: the catalog is being read. A large catalog takes a while, longer on an external or network drive.")
             };
-            let text = match &progress {
-                Some(p) if p.phase == lcc_engine::catalog::progress::MigrationPhase::Writing => {
-                    format!("{text}… {} / {}", p.done, p.total)
-                }
-                _ => format!("{text}…"),
-            };
+            ui.label(RichText::new(note).color(t.text_dim));
+            let (frac, text) = opening_bar(&progress, lcc_engine::library::open_progress().as_ref(), ctx.input(|i| i.time));
             let r = ui.add(egui::ProgressBar::new(frac).desired_width(440.0).text(RichText::new(text).font(t.font(11.5))));
             register(ui.ctx(), "progress:libraryOpening", r.rect);
         });
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
+}
+
+/// The opening window's bar (fraction, text): an upgrade's own progress, else how far the read of the catalog has come
+/// (its bytes, then its photo records, counted), else (nothing measured yet, `time` in seconds) a sweep: with what is read
+/// while the read has nothing to count (a store read in pieces before its photos, its tables after them).
+pub(crate) fn opening_bar(
+    migration: &Option<lcc_engine::catalog::progress::MigrationProgress>,
+    open: Option<&lcc_engine::catalog::progress::OpenProgress>,
+    time: f64,
+) -> (f32, String) {
+    use lcc_engine::catalog::progress::{MigrationPhase, OpenPhase};
+    let count = |n: u64| crate::panels::grid::group_digits(usize::try_from(n).unwrap_or(usize::MAX));
+    let sweep = || {
+        // the bar sweeps back and forth so it is alive (the window repaints while it is up)
+        let x = if time.is_finite() { (time * 0.4).rem_euclid(1.0) as f32 } else { 0.0 };
+        if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 }
+    };
+    match (migration, open) {
+        (Some(p), _) => {
+            let label = crate::i18n::tr(p.phase.label());
+            let text =
+                if p.phase == MigrationPhase::Writing { format!("{label}… {} / {}", count(p.done), count(p.total)) } else { format!("{label}…") };
+            (p.fraction(), text)
+        }
+        (None, Some(o)) if !o.measured() => (sweep(), format!("{}…", crate::i18n::tr(o.phase.label()))),
+        (None, Some(o)) => {
+            let label = crate::i18n::tr(o.phase.label());
+            let text = match o.phase {
+                OpenPhase::Photos if o.total > 0 => format!("{label}… {} / {}", count(o.done), count(o.total)),
+                _ => {
+                    let pct = if o.total == 0 { 0.0 } else { (o.done as f64 / o.total as f64 * 100.0).clamp(0.0, 100.0) };
+                    format!("{label}… {pct:.0} %")
+                }
+            };
+            (o.fraction(), text)
+        }
+        (None, None) => (sweep(), crate::i18n::tr("Starting…").to_string()),
+    }
 }
 
 /// The blocking window (until a choice is made).
@@ -1224,12 +1318,17 @@ fn new_catalog_dialog(app: &mut LccApp) {
 }
 
 /// The launch list (issue #1290): the recent libraries, greyed out with the reason when they
-/// can't be opened, and Open / Open Another… / New Library… / Remove from List / Quit.
+/// can't be opened, and Open / Open Another… / New Library… / Quit; an X on a row removes it from the list.
 fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem, chooser: &Chooser) {
     let t = Tokens::get(ctx);
     dim(ctx);
     let mut choice = None;
     let mut clicked_row = None;
+    let mut removed_row = None;
+    // a finger has no hover to show the X with (the phone build; a computer's Modern layout can't tell a finger
+    // from a mouse before the first press, and would show every X until then)
+    let touch = crate::modern::phone(app);
+    let today = chrono::Local::now().date_naive();
     let can_pick = app.services.pick_folder.is_some();
     let open_now = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     let frame = crate::dialog_frame::card_frame(ctx);
@@ -1247,7 +1346,6 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
             ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 500.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Open a Catalog"), None);
-            ui.label(RichText::new(crate::i18n::tr("Choose the catalog to open.")).color(t.text_label));
             if chooser.libraries.is_empty() {
                 let r = ui.label(RichText::new(crate::i18n::tr("No recent catalogs. Open one from a folder, or make a new one.")).color(t.text_dim));
                 register(ui.ctx(), "indicator:noRecentLibraries", r.rect);
@@ -1255,11 +1353,13 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
             egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (i, library) in chooser.libraries.iter().enumerate() {
-                    let r = recent_row(ui, &t, i, library, chooser.selected == Some(i), open_now.as_deref() == Some(Path::new(&library.path)));
-                    if r.double_clicked() {
-                        clicked_row = Some((i, true));
+                    let open = open_now.as_deref() == Some(Path::new(&library.path));
+                    let (r, remove) = recent_row(ui, &t, i, library, RowState { selected: chooser.selected == Some(i), open, touch, today });
+                    // one click opens it, as Return does for the highlighted row (one that can't be opened is only highlighted)
+                    if remove.clicked() {
+                        removed_row = Some(i);
                     } else if r.clicked() {
-                        clicked_row = Some((i, false));
+                        clicked_row = Some(i);
                     }
                 }
             });
@@ -1275,11 +1375,6 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
                 }
             };
             ui.horizontal(|ui| {
-                button(ui, "libraryForget", "Remove from List", selected.is_some(), Choice::Remove);
-                ui.label(RichText::new(crate::i18n::tr("The catalog itself stays where it is.")).size(11.0).color(t.text_dim));
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
                 button(ui, "libraryOpen", "Open", selected.is_some_and(|l| l.unavailable.is_none()), Choice::Open);
                 button(ui, "libraryOpenAnother", "Open Another…", can_pick, Choice::Choose);
                 button(ui, "libraryNew", "New Catalog…", can_pick, Choice::New);
@@ -1288,46 +1383,95 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
                 });
             });
         });
-    if let Some((i, open)) = clicked_row {
+    if let Some(i) = removed_row {
+        // the X forgets that row; the catalog's folder is not touched
         select(app, i);
-        if open {
-            act(app, Choice::Open);
-        }
+        act(app, Choice::Remove);
+    } else if let Some(i) = clicked_row {
+        select(app, i);
+        act(app, Choice::Open);
     }
     if let Some(c) = choice {
         act(app, c);
     }
 }
 
+/// How a launch-list row is drawn: highlighted, the catalog open behind the list, a finger's (X always
+/// shown) and today (for "Last opened").
+#[derive(Clone, Copy)]
+struct RowState {
+    selected: bool,
+    open: bool,
+    touch: bool,
+    today: chrono::NaiveDate,
+}
+
+/// What a row says about when its catalog was last opened: "Last opened today" / "yesterday" / "N days
+/// ago" for up to 7 days back, "Last opened 12 Mar 2018" (no weekday) before that. `day` is the first
+/// 10 characters of the ISO time; `None` when it isn't a date. A day ahead of `today` (the clock moved)
+/// reads as today.
+pub(crate) fn last_opened_text(day: &str, today: chrono::NaiveDate) -> Option<String> {
+    let opened = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    let ago = today.signed_duration_since(opened).num_days().max(0);
+    Some(match ago {
+        0 => crate::i18n::tr("Last opened today").to_string(),
+        1 => crate::i18n::tr("Last opened yesterday").to_string(),
+        2..=7 => crate::i18n::tr_format!("Last opened {n} days ago", n = ago),
+        _ => {
+            let date = crate::i18n::date_pill(day)?;
+            crate::i18n::tr_format!("Last opened {date}", date = date)
+        }
+    })
+}
+
 /// One row of the launch list: the library's name and when it was last opened, the folder it is
-/// in, and why it can't be opened (then greyed out). Registered as `libraryRecent:<index>`.
-fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, selected: bool, open: bool) -> egui::Response {
+/// in, and why it can't be opened (then greyed out). Registered as `libraryRecent:<index>`, with the
+/// name as `libraryRecentName:<index>`, the time as `libraryRecentWhen:<index>` and the X (while it
+/// shows) as `button:libraryRemove:<index>`. The time sits at the right of the name when both fit on
+/// a line, else under it: the name is never cut. Returns the row's response and the X's.
+fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, state: RowState) -> (egui::Response, egui::Response) {
+    const X_SIZE: f32 = 18.0;
+    const MARGIN: i8 = 8;
     let dir = Path::new(&library.path);
     let name = crate::panels::settings::library_name(dir);
     let parent = dir.parent().map(|p| p.display().to_string()).unwrap_or_default();
     let ok = library.unavailable.is_none();
     let (main, dim) = if ok { (t.text, t.text_dim) } else { (t.text_disabled, t.text_disabled) };
+    let when = if state.open {
+        Some(crate::i18n::tr("Open now").to_string())
+    } else {
+        library.opened.as_deref().and_then(|iso| iso.get(..10)).and_then(|day| last_opened_text(day, state.today))
+    };
     let background = ui.painter().add(egui::Shape::Noop);
-    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+    let inner = egui::Frame::NONE.inner_margin(egui::Margin { left: MARGIN, right: MARGIN + X_SIZE as i8 + 4, top: 5, bottom: 5 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(name).font(t.semibold(12.5)).color(main)).truncate().selectable(false));
-            let when = if open {
-                Some(crate::i18n::tr("Open now").to_string())
-            } else {
-                library
-                    .opened
-                    .as_deref()
-                    .and_then(|iso| iso.get(..10))
-                    .map(|day| format!("{} {}", crate::i18n::tr("Last opened"), crate::i18n::date_group_label(day, false)))
-            };
-            if let Some(when) = when {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(when).size(11.0).color(dim)).selectable(false));
-                });
-            }
+        let name_text = RichText::new(name).font(t.semibold(12.5)).color(main);
+        let when_text = when.map(|w| RichText::new(w).size(11.0).color(dim));
+        // both on one line only when they fit side by side
+        let fits = when_text.as_ref().is_none_or(|w| {
+            let width =
+                |text: &RichText, font: egui::FontId| ui.painter().layout_no_wrap(text.text().to_string(), font, egui::Color32::WHITE).size().x;
+            width(&name_text, t.semibold(12.5)) + width(w, egui::FontId::proportional(11.0)) + 8.0 <= ui.available_width()
         });
+        let (name_r, when_r) = if fits {
+            ui.horizontal(|ui| {
+                let name_r = ui.add(egui::Label::new(name_text).selectable(false));
+                let when_r = when_text.map(|w| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(egui::Label::new(w).selectable(false))).inner
+                });
+                (name_r, when_r)
+            })
+            .inner
+        } else {
+            let name_r = ui.add(egui::Label::new(name_text).wrap().selectable(false));
+            let when_r = when_text.map(|w| ui.add(egui::Label::new(w).wrap().selectable(false)));
+            (name_r, when_r)
+        };
+        register(ui.ctx(), format!("libraryRecentName:{i}"), name_r.rect);
+        if let Some(r) = when_r {
+            register(ui.ctx(), format!("libraryRecentWhen:{i}"), r.rect);
+        }
         ui.add(egui::Label::new(RichText::new(parent).size(11.0).color(dim)).truncate().selectable(false));
         if let Some(why) = &library.unavailable {
             ui.add(egui::Label::new(RichText::new(why).size(11.0).color(t.caution)).wrap().selectable(false));
@@ -1337,11 +1481,34 @@ fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, 
             ui.add(egui::Label::new(RichText::new(text).size(11.0).color(dim)).wrap().selectable(false));
         }
     });
-    let r = ui.interact(inner.response.rect, egui::Id::new(("library-recent", i)), egui::Sense::click());
+    let rect = inner.response.rect;
+    let r = ui.interact(rect, egui::Id::new(("library-recent", i)), egui::Sense::click());
     register(ui.ctx(), format!("libraryRecent:{i}"), r.rect);
-    let fill = if selected {
+    // the X, on top of the row so its click is not the row's (which opens it); shown for the highlighted
+    // row, under the pointer, or always for a finger
+    let x_rect =
+        egui::Rect::from_min_size(egui::pos2(rect.right() - f32::from(MARGIN) - X_SIZE, rect.center().y - X_SIZE / 2.0), egui::vec2(X_SIZE, X_SIZE));
+    let pointer_in_row = ui.input(|input| input.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
+    let show_x = state.selected || state.touch || pointer_in_row;
+    let x = if show_x {
+        let x = ui.interact(x_rect, egui::Id::new(("library-recent-remove", i)), egui::Sense::click());
+        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tr("Remove from List")));
+        register(ui.ctx(), format!("button:libraryRemove:{i}"), x.rect);
+        let x = x.on_hover_text(crate::i18n::tr("Remove from List"));
+        let colour = if x.hovered() { t.text } else { t.text_dim };
+        let stroke = egui::Stroke::new(1.5, colour);
+        let c = x_rect.center();
+        let d = 3.5;
+        ui.painter().line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], stroke);
+        ui.painter().line_segment([c + egui::vec2(-d, d), c + egui::vec2(d, -d)], stroke);
+        x
+    } else {
+        // no X: a response that never clicks
+        ui.interact(egui::Rect::NOTHING, egui::Id::new(("library-recent-remove", i)), egui::Sense::hover())
+    };
+    let fill = if state.selected {
         Some(t.tool_active)
-    } else if r.hovered() {
+    } else if r.hovered() || pointer_in_row {
         Some(t.hover)
     } else {
         None
@@ -1349,7 +1516,7 @@ fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, 
     if let Some(fill) = fill {
         ui.painter().set(background, egui::Shape::rect_filled(r.rect, 4.0, fill));
     }
-    r
+    (r, x)
 }
 
 /// The banner under the top bar while the session is temporary (Continue Without Saving).

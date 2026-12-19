@@ -15,7 +15,8 @@ impl Session {
     }
 
     /// `app.export` params with a named `preset` expanded: the preset's params, overridden by the
-    /// call's own (`preset` itself removed). Unknown preset names are an error.
+    /// call's own (`preset` itself removed; a `null` keeps the preset's value). Unknown preset
+    /// names are an error.
     pub fn export_params(&self, p: &Value) -> std::result::Result<Value, String> {
         self.export_params_or(p, crate::export::ExportFormat::default())
     }
@@ -33,11 +34,29 @@ impl Session {
         let mut out = crate::export::ExportOptions::known_keys(&preset.params);
         if let (Some(o), Some(own)) = (out.as_object_mut(), p.as_object()) {
             // a single-file export (`path`) says where itself
-            if own.contains_key("path") {
+            if own.get("path").is_some_and(|v| !v.is_null()) {
                 o.remove("dir");
             }
-            for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
+            // `null` is "not given" (as `from_params` reads it), so it keeps the preset's value:
+            // a caller filling every field with `null` must not reset a preset's Remove Location
+            // or Metadata choice to the default
+            for (k, v) in own.iter().filter(|(k, v)| *k != "preset" && !v.is_null()) {
                 o.insert(k.clone(), v.clone());
+            }
+        }
+        // The preset's format against the caller's exact path: `{preset: "JPEG (Small)", path:
+        // "a.png"}` wrote JPEG bytes to `a.png` (FX-191). The caller's own `format` is theirs to
+        // set beside their own `path`, as it always was; a preset's is refused, not let beat the
+        // path the caller wrote. A preset without `format` follows the path.
+        let own_format = p.get("format").is_some_and(Value::is_string);
+        if let (false, Some(path), Some(format)) = (own_format, p.get("path").and_then(Value::as_str), out.get("format").and_then(Value::as_str)) {
+            let wanted = crate::export::ExportFormat::parse(format);
+            if let Some((w, ext)) = wanted.and_then(|w| crate::export::ExportOptions::extension_naming_another_format(path, w).map(|e| (w, e))) {
+                return Err(format!(
+                    "preset `{}` exports {format}, but `path` ends in `.{ext}`: give a path ending in `.{}`, a preset of that format, or the `format` the path names",
+                    preset.name,
+                    w.extension()
+                ));
             }
         }
         // the preset's depth is judged against the format written, known only now (`path`); a
@@ -83,7 +102,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         // it is judged when the preset exports
         None => {
             let last = s.last_export.as_ref().ok_or_else(|| bad(ID, "no `params` and no previous export to save"))?;
-            let mut last = crate::export::ExportOptions::known_keys(last);
+            let mut last = crate::export::ExportOptions::without_chosen_folder(crate::export::ExportOptions::known_keys(last));
             if last.get("format").is_some_and(Value::is_string) {
                 crate::export::ExportOptions::drop_unfit_depth(&mut last, Default::default());
             }
@@ -204,15 +223,8 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(query "export.contactSheet", "Export Contact Sheet PDF", [], None,
-            "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}; replaces an existing output, never an original",
-            always, |s, p| {
-                let path = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("export.contactSheet", "missing path"))?;
-                s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
-                let doc = crate::contact_sheet::prepare(s, p).and_then(|work| work.run(&mut |_, _| true)).map_err(|e| bad("export.contactSheet", e))?;
-                s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
-                crate::export::write_file(path, &doc.bytes).map_err(|e| bad("export.contactSheet", e))?;
-                Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
-            }
+            "{path, ids?: photo ids (default selection), paper?: a Print module paper (a4 default, letter, a3, 4x6, l…), landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes, warnings: [text] (a photo the PDF couldn't draw is a grey slot)}: the Print module's Single Image / Contact Sheet layout as a PDF (print.render's renderer); path must end in .pdf (as given); at most 1000 photos, 100 pages, as much memory for photo renders as this computer has to spare (half of the free memory where the system reports it (Linux, Android), otherwise a quarter of the computer's memory (macOS, Windows), at least 512 MB; `<PREFIX>_CONTACT_SHEET_MEMORY=<GiB>` sets it), each refused with advice to select fewer photos or use a bigger grid; other parameters are refused (lay the sheet out in the Print module); replaces an existing output, never an original; one activity row (✕ stops it between renders, and then no file is written); refused while another export is running",
+            always, crate::creations::contact_sheet_cmd
         ),
         cmd!(
             "export.presets",
@@ -256,6 +268,16 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
     ];
+    // process recipes (Capture One): several export presets in one run, one decode per photo
+    v.push(cmd!(
+        query "export.runPresets",
+        "Export with Several Presets",
+        [],
+        None,
+        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own), fallbackDir?: the folder for the presets that name none (the others keep theirs), pluginDestination?: {plugin, destination, args?}: a plug-in export destination that gets every file of every preset} → {presets: [{preset, files}], photos, decodes, written, cancelled, plugins?: [{plugin, destination?, ok | error}] (the enabled export hooks, then the destination)}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); refused while another export is running; afterwards the photos are marked exported and become Previous Export, and the plug-in export hooks run (not Export with Previous: a run has no single set of options to repeat); every argument is checked before anything is written; no file of the run replaces another of the run (names compared ignoring case and Unicode form); a preset that adds to Apple Photos is refused",
+        always,
+        |s, p| crate::run_presets::run_command(s, p).map_err(|e| bad("export.runPresets", e))
+    ));
     // upstream #497: photos → timelapse movie (native only: the encoders are)
     #[cfg(not(target_arch = "wasm32"))]
     v.push(cmd!(

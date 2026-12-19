@@ -76,9 +76,11 @@ fn a_swipe_scrolls_the_grid_without_picking_or_dragging_a_photo() {
     assert_eq!(h.app.ui.module, ModuleId::Library, "a swipe opens nothing");
     assert_eq!(h.app.session.selection.ids, selected, "a swipe picks nothing");
     assert!(h.app.ui.dragging_photos.is_none(), "a swipe drags no photos");
-    // a tap still opens the photo under it
+    // a tap still opens the photo under it: on the part of the cell the grid shows (a cell cut
+    // off at the grid's top has its centre under the bar above it)
     let (cell, id) = first_thumb(&h);
-    ask(&mut h, "ui.clickWidget", json!({"id": cell}));
+    let shown = rect(&h, &cell).unwrap().intersect(rect(&h, "grid:scroll").unwrap()).center();
+    ask(&mut h, "ui.click", json!({"x": shown.x, "y": shown.y}));
     assert_eq!(h.app.ui.module, ModuleId::Develop);
     assert_eq!(h.app.session.active().map(|p| p.0), Some(id));
 }
@@ -130,12 +132,20 @@ fn the_shot_info_strip_keeps_clear_of_the_modern_dock() {
 /// library. It fades away again once the view stops.
 #[test]
 fn the_grid_fast_scroll_handle_appears_and_jumps_to_either_end() {
+    // the phone's handle and date label (a computer's Modern layout keeps the desktop's: `modern_library`'s tests)
     let mut h = library([360.0, 420.0]);
+    h.app.ui.modern.phone = true;
     assert!(rect(&h, "modern:scrollHandle").is_none(), "hidden before the view moves");
     // (a request at a time, inside the handle's fade, so it is still there to be grabbed)
     h.request("ui.dragWidget", json!({"id": "grid:scroll", "fx": 0.3, "fy": 0.5, "dy": -60.0, "steps": 6}), T);
     let handle = rect(&h, "modern:scrollHandle").expect("a swipe reveals it");
-    assert!(handle.height() >= 43.5, "the thumb is finger-sized ({handle:?})");
+    assert!(handle.height() >= 63.5, "the thumb is finger-sized ({handle:?})");
+    assert!(handle.width() >= 47.5, "and as wide as a thumb ({handle:?})");
+    // a small date pill left of the bar, level with the thumb, in place of the big position pop-up
+    let pill = rect(&h, "modern:scrollDate").expect("the date label by the handle");
+    assert!(pill.right() < handle.right() - 8.0 && pill.height() < 32.0, "a small pill beside the bar ({pill:?} by {handle:?})");
+    assert!(pill.center().y >= handle.top() - 1.0 && pill.center().y <= handle.bottom() + 1.0, "it follows the thumb ({pill:?} by {handle:?})");
+    assert!(rect(&h, "grid:scrollPosition").is_none(), "the old position pop-up is not drawn on the phone layout");
     // and it is drawn: a bright thumb bar on the grid's right edge (the track's 6 points end at
     // the thumb's right)
     let img = h.paint();
@@ -189,6 +199,33 @@ fn a_mouse_drag_is_not_a_swipe() {
     assert_eq!(rect(&h, &thumb), Some(before), "the grid didn't scroll as a finger's swipe would");
 }
 
+/// A trackpad's (or a mouse wheel's) scroll over the Modern grid on a computer is egui's scroll
+/// area's, as on Classic: the grid's scroll-ahead, which draws a scroll in the frame it comes in,
+/// takes only the swipe scroller's finger scrolls.
+#[test]
+fn a_trackpad_scroll_over_the_modern_grid_is_left_to_the_scroll_area() {
+    let mut h = library([1280.0, 800.0]);
+    h.app.ui.modern.mouse_in_tests = true;
+    let at = rect(&h, "grid:scroll").expect("the grid").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    h.step();
+    let top = h.app.grid_scroll.unwrap_or(0.0);
+    // a trackpad's small steps (egui applies them unsmoothed, all in this frame)
+    for _ in 0..3 {
+        h.app.synthetic.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.step();
+    assert!(!h.app.ui.modern.finger_scroll(), "a trackpad's scroll is no finger's");
+    assert_eq!(h.app.grid_scroll.unwrap_or(0.0), top, "the scroll area takes it after the rows are laid out, not ahead of them");
+    h.settle(SETTLE);
+    assert!(h.app.grid_scroll.unwrap_or(0.0) > top + 10.0, "and the grid scrolls ({top} → {:?})", h.app.grid_scroll);
+}
+
 #[test]
 fn a_long_press_picks_photos_and_taps_then_add_until_back() {
     let mut h = library([600.0, 900.0]);
@@ -225,6 +262,135 @@ fn a_long_press_picks_photos_and_taps_then_add_until_back() {
     assert_eq!(r["result"]["closed"], "selection", "{r}");
     assert!(!h.app.ui.modern.selecting);
     assert!(h.app.session.selection.ids.len() <= 1);
+}
+
+#[test]
+fn a_long_press_behind_a_window_over_the_app_picks_nothing() {
+    let mut h = library([600.0, 900.0]);
+    let at = h.app.widgets.iter().find(|(w, _)| w.starts_with("thumb:")).unwrap().1.center();
+    let picked = h.app.session.selection.ids.clone();
+    assert_eq!(exec(&mut h, "library.findDuplicates", json!({}))["ok"], true);
+    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    for _ in 0..60 {
+        h.step();
+    }
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.settle(SETTLE);
+    assert!(!h.app.ui.modern.selecting, "a long press behind Find Duplicates starts no picking");
+    assert_eq!(h.app.session.selection.ids, picked, "and picks no photo");
+    let r = exec(&mut h, "modern.back", json!({}));
+    assert_eq!(r["result"]["closed"], "findDuplicates", "Back closes Find Duplicates, not what's behind it: {r}");
+    assert!(!h.app.duplicates.as_ref().is_some_and(|f| f.open), "and Find Duplicates is closed");
+}
+
+#[test]
+fn back_closes_a_tool_window_but_not_under_a_question() {
+    type Open = fn(&mut Headless);
+    type Shut = fn(&Headless) -> bool;
+    let windows: [(&str, Open, Shut); 4] = [
+        (
+            "identityPlate",
+            // a change made in the editor, which Back (Cancel) takes back
+            |h| {
+                exec(h, "dialog.identityPlateSetup", json!({}));
+                exec(h, "view.identityPlate", json!({"text": "Changed in the editor"}));
+            },
+            |h| h.app.ui.identity_plate.setup.is_none(),
+        ),
+        (
+            "importWarnings",
+            |h| h.app.import_report = Some(crate::import_report::Report { open: true, ..crate::import_report::Report::new(1, &[]) }),
+            |h| !h.app.import_report.as_ref().is_some_and(|r| r.open),
+        ),
+        ("reviewComments", |h| h.app.review_comments.open = true, |h| !h.app.review_comments.open),
+        ("findDuplicates", |h| drop(exec(h, "library.findDuplicates", json!({}))), |h| !h.app.duplicates.as_ref().is_some_and(|f| f.open)),
+    ];
+    for (name, open, shut) in windows {
+        // a card open behind the window, which Back must leave alone
+        let mut h = develop([800.0, 1280.0]);
+        exec(&mut h, "modern.group", json!({"group": "light"}));
+        let plate = serde_json::to_value(&h.app.ui.identity_plate).unwrap();
+        open(&mut h);
+        h.settle(SETTLE);
+        assert!(!shut(&h), "{name} opens");
+        let r = exec(&mut h, "modern.back", json!({}));
+        assert_eq!(r["result"]["closed"], name, "Back closes {name}: {r}");
+        assert!(shut(&h), "{name} is closed");
+        assert!(h.app.ui.modern.group.is_some(), "Back closing {name} leaves the card behind it open");
+        assert_eq!(serde_json::to_value(&h.app.ui.identity_plate).unwrap(), plate, "{name}: Back cancels, the plate is as it was");
+    }
+    let mut h = library([600.0, 900.0]);
+    exec(&mut h, "library.findDuplicates", json!({}));
+    h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("changes not saved".into()));
+    exec(&mut h, "modern.back", json!({}));
+    assert!(h.app.duplicates.as_ref().is_some_and(|f| f.open), "with a question over it, Back leaves Find Duplicates open");
+    // in the full-screen preview it waits unseen: Back leaves it for when the preview ends
+    let mut h = library([600.0, 900.0]);
+    exec(&mut h, "library.findDuplicates", json!({}));
+    h.app.ui.fullscreen = true;
+    let r = exec(&mut h, "modern.back", json!({}));
+    assert_ne!(r["result"]["closed"], "findDuplicates", "{r}");
+    assert!(h.app.duplicates.as_ref().is_some_and(|f| f.open), "in full screen, Back leaves the unseen Find Duplicates open");
+}
+
+/// Over the Plug-in Marketplace, Back answers its signer question first (Cancel, the Marketplace
+/// stays), then closes the Marketplace, and leaves the card behind it alone.
+#[test]
+fn back_cancels_the_marketplace_signer_question_then_closes_the_marketplace() {
+    use crate::panels::marketplace::{ask_signer, showing};
+    let mut h = develop([800.0, 1280.0]);
+    exec(&mut h, "modern.group", json!({"group": "light"}));
+    exec(&mut h, "plugins.marketplace", json!({"open": true}));
+    ask_signer();
+    h.settle(SETTLE);
+    exec(&mut h, "modern.back", json!({}));
+    let (open, asking, _) = showing();
+    assert!(open && !asking, "Back cancels the signer question and leaves the Marketplace open");
+    exec(&mut h, "modern.back", json!({}));
+    assert!(!showing().0, "a second Back closes the Marketplace");
+    assert!(h.app.ui.modern.group.is_some(), "Back leaves the card behind the Marketplace open");
+}
+
+/// Back closes the Edit In windows and the Immich, sync and tethering questions as Esc does, each
+/// by its own way out, and leaves what is behind them alone.
+#[test]
+fn back_closes_the_edit_in_immich_sync_and_tethering_windows() {
+    type Step = fn(&mut Headless);
+    let windows: [(&str, Step); 5] = [
+        ("Edit In Presets", |h| drop(exec(h, "dialog.editInPresets", json!({})))),
+        ("Edit Photo", |_| crate::edit_in::ask_for_test()),
+        ("Edited Version Saved Again", |h| crate::panels::connections::ask_resave(h.app.session.active().unwrap().0)),
+        ("Share the New Collection?", |h| {
+            let group = json!({"id": "g", "mode": "catalogue", "keeper": "me", "invited": [], "devices": []});
+            h.app.peer_sync.set_status_for_test(json!({"running": false, "paired": [],
+                "catalogue": {"name": "Main", "photos": 0, "unkeyed": 0, "group": group, "collections": [], "undecided": [{"album": 7, "name": "New"}]}}));
+        }),
+        ("Tethered Capture Settings", |h| drop(exec(h, "tether.start", json!({})))),
+    ];
+    for (name, open) in windows {
+        let mut h = develop([800.0, 1280.0]);
+        exec(&mut h, "modern.group", json!({"group": "light"}));
+        open(&mut h);
+        h.settle(SETTLE);
+        assert!(crate::keyboard::modal_open(&h.app), "{name} is up");
+        exec(&mut h, "modern.back", json!({}));
+        assert!(!crate::keyboard::modal_open(&h.app), "Back closes {name}");
+        assert!(h.app.ui.modern.group.is_some(), "Back leaves the card behind {name} open");
+        if name == "Share the New Collection?" {
+            assert_eq!(crate::panels::peer_sync::waiting(&h.app), 0, "Back is Decide Later: the collection is put off");
+        }
+    }
 }
 
 #[test]
@@ -362,7 +528,7 @@ fn activity_cards_sit_below_the_top_buttons_inside_the_insets() {
     // a folding phone's cover screen with a status bar and a side cutout
     let mut h = library([412.0, 960.0]);
     exec(&mut h, "modern.insets", json!({"top": 28.0, "left": 12.0}));
-    let g = h.app.session.activity.start("faces", "Finding faces", lcc_engine::activity::Cancel::No);
+    let g = h.app.session.activity.start("faces", "Finding faces", lcc_engine::activity::Cancel::Drop("test"));
     std::thread::sleep(Duration::from_millis(600));
     h.step();
     h.step();
@@ -424,4 +590,179 @@ fn holding_shows_the_original_until_the_finger_lifts() {
         assert!(shown_at.is_some(), "{id}: holding shows the original");
         assert_eq!(h.app.ui.before_after, BeforeAfter::Off, "{id}: letting go shows the edit again");
     }
+}
+
+/// Two fingers on the library grid change its thumbnail size on the phone layout, down to the
+/// phone's minimum, without scrolling it, picking a photo or opening one.
+#[test]
+fn pinching_the_grid_changes_the_thumbnail_size_and_selects_nothing() {
+    let mut h = library([390.0, 700.0]);
+    exec(&mut h, "view.photoGrid", json!({}));
+    h.app.ui.thumb_size = 160.0;
+    h.step();
+    let selected = h.app.session.selection.ids.clone();
+    let grid = rect(&h, "grid:scroll").expect("the grid");
+    let mid = grid.center();
+    let touch = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    };
+    let (a, b) = (mid - egui::vec2(30.0, 0.0), mid + egui::vec2(30.0, 0.0));
+    h.app.synthetic.push(touch(1, egui::TouchPhase::Start, a));
+    h.app.synthetic.push(egui::Event::PointerMoved(a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.app.synthetic.push(touch(2, egui::TouchPhase::Start, b));
+    h.step();
+    // fingers together, then apart
+    for (sign, frames) in [(-1.0f32, 12), (1.0, 10)] {
+        let before = h.app.ui.thumb_size;
+        for i in 1..=frames {
+            let d = 30.0 + sign * (2.2 * i as f32);
+            let (pa, pb) = (mid - egui::vec2(d.max(3.0), 0.0), mid + egui::vec2(d.max(3.0), 0.0));
+            h.app.synthetic.push(touch(1, egui::TouchPhase::Move, pa));
+            h.app.synthetic.push(egui::Event::PointerMoved(pa));
+            h.app.synthetic.push(touch(2, egui::TouchPhase::Move, pb));
+            h.step();
+        }
+        let after = h.app.ui.thumb_size;
+        if sign < 0.0 {
+            assert!(after < before - 1.0, "fingers together make the thumbnails smaller ({before} → {after})");
+            assert!(after >= crate::state::THUMB_SIZE_MIN_PHONE, "never below the phone's minimum ({after})");
+        }
+    }
+    h.app.synthetic.push(touch(2, egui::TouchPhase::End, b));
+    h.app.synthetic.push(touch(1, egui::TouchPhase::End, a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.app.synthetic.push(egui::Event::PointerGone);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.module, ModuleId::Library, "a pinch opens nothing");
+    assert!(!h.app.ui.modern.selecting, "and starts no picking");
+    assert_eq!(h.app.session.selection.ids, selected, "and picks no photo");
+}
+
+/// A one-finger swipe on the photo at Fit moves to the next or previous photo, a short or
+/// vertical one springs back, and so does a swipe at the first or last photo.
+#[test]
+fn swiping_the_photo_moves_to_the_next_or_previous_photo() {
+    let mut h = develop([360.0, 700.0]);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    assert!(ids.len() >= 3);
+    let active = |h: &Headless| h.app.session.active().map(|p| p.0);
+    assert_eq!(active(&h), Some(ids[0]));
+    let drag = |h: &mut Headless, dx: f64, dy: f64| {
+        let r = ask(h, "ui.dragWidget", json!({"id": "modern:canvas", "fx": 0.5, "fy": 0.4, "dx": dx, "dy": dy, "steps": 8}));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
+    };
+    // at the first photo a swipe right has nothing before it
+    drag(&mut h, 200.0, 0.0);
+    assert_eq!(active(&h), Some(ids[0]), "no photo before the first");
+    // short of a third of the width: back
+    drag(&mut h, -40.0, 0.0);
+    assert_eq!(active(&h), Some(ids[0]), "a short drag springs back");
+    // mostly vertical: not a swipe
+    drag(&mut h, -60.0, 200.0);
+    assert_eq!(active(&h), Some(ids[0]), "a vertical drag is not a swipe");
+    // left: the next photo
+    drag(&mut h, -220.0, 0.0);
+    assert_eq!(active(&h), Some(ids[1]), "a swipe left is the next photo");
+    // right: back to the first
+    drag(&mut h, 220.0, 0.0);
+    assert_eq!(active(&h), Some(ids[0]), "a swipe right is the previous photo");
+    assert_eq!(h.app.ui.module, ModuleId::Develop);
+}
+
+/// A mouse's sideways drag on the photo at Fit, in a computer's Modern layout, stays on the photo:
+/// only a finger swipes to the next one.
+#[test]
+fn a_mouse_drag_on_the_photo_does_not_change_the_photo() {
+    let mut h = develop([360.0, 700.0]);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let active = |h: &Headless| h.app.session.active().map(|p| p.0);
+    let drag = |h: &mut Headless| {
+        let r = ask(h, "ui.dragWidget", json!({"id": "modern:canvas", "fx": 0.5, "fy": 0.4, "dx": -220.0, "dy": 0.0, "steps": 8}));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
+    };
+    h.app.ui.modern.mouse_in_tests = true;
+    drag(&mut h);
+    assert_eq!(active(&h), Some(ids[0]), "a mouse's drag is not a swipe");
+    // (the same drag of a finger is: the next photo)
+    h.app.ui.modern.mouse_in_tests = false;
+    drag(&mut h);
+    assert_eq!(active(&h), Some(ids[1]), "a finger's swipe left is the next photo");
+}
+
+/// The photo is under the finger the frame it moves in, one to one (not a frame behind, not a share
+/// of the way), the next photo moves in beside it, and lifting past a third of the width pages on
+/// from where the finger left it, settling in place; short of a third it springs back.
+#[test]
+fn the_photo_follows_the_finger_one_to_one_and_pages_on_from_where_it_was_left() {
+    let mut h = develop([360.0, 700.0]);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let active = |h: &Headless| h.app.session.active().map(|p| p.0);
+    let canvas = rect(&h, "modern:canvas").expect("the photo's pane");
+    let start = egui::pos2(canvas.center().x + 100.0, canvas.center().y);
+    let fit_x = h.app.image_rect.expect("the photo is drawn").center().x;
+    let touch = |phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: None,
+    };
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let drag_to = |h: &mut Headless, travel: f32, frames: u32| {
+        h.events.push(touch(egui::TouchPhase::Start, start));
+        h.events.push(egui::Event::PointerMoved(start));
+        h.events.push(button(start, true));
+        h.step();
+        let mut drawn = Vec::new();
+        for i in 1..=frames {
+            let to = start - egui::vec2(travel * i as f32 / frames as f32, 0.0);
+            h.events.push(touch(egui::TouchPhase::Move, to));
+            h.events.push(egui::Event::PointerMoved(to));
+            h.step();
+            drawn.push((start.x - to.x, fit_x - h.app.image_rect.expect("drawn").center().x));
+        }
+        drawn
+    };
+    let lift = |h: &mut Headless, at: f32| {
+        let pos = start - egui::vec2(at, 0.0);
+        h.events.push(touch(egui::TouchPhase::End, pos));
+        h.events.push(button(pos, false));
+        h.events.push(egui::Event::PointerGone);
+        h.step();
+    };
+    // 130 points of 360: past a third; the photo is where the finger is in every frame
+    let drawn = drag_to(&mut h, 130.0, 10);
+    // (inside the slop the finger may still be a tap: the photo waits for it to be a swipe)
+    for (finger, photo) in drawn.iter().filter(|(f, _)| *f >= crate::modern_input::SLOP) {
+        assert!((finger - photo).abs() < 0.6, "the photo moved {photo} for a finger that moved {finger}: {drawn:?}");
+    }
+    assert_eq!(active(&h), Some(ids[0]), "still the first photo while the finger is down");
+    lift(&mut h, 130.0);
+    assert_eq!(active(&h), Some(ids[1]), "past a third of the width: the next photo");
+    let offset = crate::modern_swipe::offset(&h.view.ctx);
+    // the next photo is where it was drawn beside the old one: 130 left of its place, a width and a gap away
+    let expect = -130.0 + 360.0 + crate::modern_swipe::GAP;
+    // (less what the frame's own settling took off it)
+    assert!((0.65 * expect..=expect).contains(&offset), "the new photo starts from where its neighbour was: {offset} against {expect}");
+    h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
+    // 100 points, slowly: short of a third
+    let drawn = drag_to(&mut h, 100.0, 24);
+    assert!(drawn.iter().filter(|(f, _)| *f >= crate::modern_input::SLOP).all(|(f, p)| (f - p).abs() < 0.6), "{drawn:?}");
+    lift(&mut h, 100.0);
+    assert_eq!(active(&h), Some(ids[1]), "short of a third it springs back");
+    h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
+    assert_eq!(h.app.ui.module, ModuleId::Develop);
 }

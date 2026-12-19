@@ -6,6 +6,8 @@
 use lcc_geom::{CropGeometry, Homography, Orientation, Point};
 use serde::{Deserialize, Serialize};
 
+use crate::clamp_finite;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 // Most items each list of the settings holds (issue #2121). Every one costs per-pixel work or a
@@ -71,6 +73,80 @@ where
 }
 
 impl DevelopSettings {
+    /// Whether it holds what the models found for Smooth Skin or Retouch (`skin_analysis`, `retouch_analysis`): data of
+    /// its own, a few hundred KB a photo, found again from the photo whenever it is missing.
+    pub fn holds_analyses(&self) -> bool {
+        self.skin_analysis.is_some() || self.retouch_analysis.is_some()
+    }
+
+    /// `s` as the History and the Versions keep it: without the analyses ([`DevelopSettings::holds_analyses`]), so a
+    /// photo's steps never carry a copy each of what the models found (50 steps meant 50 copies in every record written:
+    /// a 748-photo library grew from 106 MB to 852 MB in 25 minutes). Going to such a step finds the analysis again
+    /// (kept while it still fits, else from the session's cache or the models). `s` itself when it holds none.
+    pub fn lean(s: &std::sync::Arc<DevelopSettings>) -> std::sync::Arc<DevelopSettings> {
+        if !s.holds_analyses() {
+            return s.clone();
+        }
+        let mut d = (**s).clone();
+        d.skin_analysis = None;
+        d.retouch_analysis = None;
+        std::sync::Arc::new(d)
+    }
+
+    /// Whether `self` and `other` are the same settings but for the analyses (a Version or History step against the
+    /// photo's current settings).
+    pub fn same_ignoring_analyses(&self, other: &DevelopSettings) -> bool {
+        // Compared field by field, without a copy: the Versions panel asks this every frame for every Version, and an
+        // analysis is a few hundred KB. Every field is named, so a new one fails to compile until it is listed here.
+        macro_rules! same {
+            ($($field:ident),+) => {{
+                let DevelopSettings { $($field,)+ skin_analysis: _, retouch_analysis: _ } = self;
+                true $(&& *$field == other.$field)+
+            }};
+        }
+        same!(
+            version,
+            process,
+            profile,
+            treatment,
+            wb,
+            light,
+            hdr,
+            curve,
+            color,
+            mixer,
+            point_colors,
+            bw_mix,
+            grading,
+            primaries,
+            levels,
+            tone_eq,
+            hsl_curves,
+            effects,
+            vignette,
+            glow,
+            grain,
+            detail,
+            optics,
+            geometry,
+            crop,
+            orientation,
+            masks,
+            spots,
+            red_eye,
+            lens_blur,
+            enhance,
+            calibration,
+            skin,
+            retouch,
+            sensor,
+            film_dust,
+            disabled_sections,
+            plugin_filters,
+            edge_fill
+        )
+    }
+
     /// Some list holds more than its limit (`MAX_MASKS` and the rest): settings built in code, or
     /// stored before the limits existed. The same lists as [`DevelopSettings::cap_lists`].
     pub fn over_list_limits(&self) -> bool {
@@ -247,11 +323,34 @@ pub enum Process {
     /// instead of its OkLab chroma, so it no longer turns blues in hue like the Hue slider (fork issue #1031). Released
     /// in 26.46.2.
     V9,
+    /// The Tone Curve's point curves (RGB and each colour channel, with Refine Saturation) run in a fixed
+    /// wide space, ProPhoto primaries encoded with gamma 1.8, before the conversion to the output space,
+    /// instead of on the output's sRGB-encoded values; strong per-channel curves then act as in Lightroom
+    /// and an edit no longer depends on the export colour space (fork issue #1142).
+    V10,
+    /// Noise Reduction's Contrast works: luminance NR leaves alone changes larger than noise, so detail keeps contrast
+    /// as the slider rises (gap 44; idea from upstream #1259). V1–V10 store the slider but never read it.
+    V11,
+    /// Heal (and Remove with a source) takes its tone from the stroke's edge pixels, spread smoothly across the spot,
+    /// not a blur of everything around it (nearby things bled into the patch).
+    V12,
+    /// White balance keeps negative channel values instead of flooring each channel at zero on every pixel, so
+    /// zero-mean sensor noise stays zero-mean and high-ISO shadows no longer turn magenta (fork issue #1718).
+    V13,
+    /// The colour noise reduction filters the sensor's noise: measured once on a raw's mosaic and carried through the
+    /// demosaic, the colour model and every resampling to the render's size (`lcc_pipeline::sensor_noise`), instead of
+    /// measured on each render's own pixels, where fine colour texture (foliage) counted as noise and was smoothed
+    /// away, most of all in small exports. The speck brake leaves alone colour differences far beyond any noise.
+    V14,
     /// A raw's camera-profile tables (a calibration's or `.dcp`'s hue/saturation map and look table, a DNG's own)
     /// apply after the white balance, at the chosen white, in the order of the DNG specification (chapter 6): white
     /// balance, matrix, hue/saturation map, exposure, look table. Before V15 they were applied while decoding, at the
     /// as-shot white, and a white-balance change re-balanced colours the tables had already moved, so a grey picked
-    /// neutral stayed tinted (up to 12 b* on a Canon EOS R6 calibration from 5500 K to 3200 K). Built on V9.
+    /// neutral stayed tinted (up to 12 b* on a Canon EOS R6 calibration from 5500 K to 3200 K).
+    ///
+    /// V15 is V14 plus the Lightroom Classic render stack below; where a step of it replaces one of V10 to V14
+    /// (the Tone Curve: V10's gamma 1.8 ProPhoto curve becomes the stack's sRGB-encoded ProPhoto curve), V15 takes the
+    /// stack's. V11 to V14 stay on.
     ///
     /// The global Highlights and Shadows follow Lightroom Classic's: one tone curve per picture, its shape taken from
     /// the picture's own histogram (fitted to Lightroom Classic exports of our own procedural pictures; OneSlips).
@@ -278,14 +377,31 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V15 => 1.0 - (1.0 - a).powi(3),
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 | Process::V15 => {
+            1.0 - (1.0 - a).powi(3)
+        }
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 10] =
-        [Process::V1, Process::V2, Process::V3, Process::V4, Process::V5, Process::V6, Process::V7, Process::V8, Process::V9, Process::V15];
+    pub const ALL: [Process; 15] = [
+        Process::V1,
+        Process::V2,
+        Process::V3,
+        Process::V4,
+        Process::V5,
+        Process::V6,
+        Process::V7,
+        Process::V8,
+        Process::V9,
+        Process::V10,
+        Process::V11,
+        Process::V12,
+        Process::V13,
+        Process::V14,
+        Process::V15,
+    ];
     pub const LATEST: Process = Process::V15;
 
     pub const fn version(self) -> ProcessVersion {
@@ -299,6 +415,11 @@ impl Process {
             Process::V7 => ProcessVersion(7),
             Process::V8 => ProcessVersion(8),
             Process::V9 => ProcessVersion(9),
+            Process::V10 => ProcessVersion(10),
+            Process::V11 => ProcessVersion(11),
+            Process::V12 => ProcessVersion(12),
+            Process::V13 => ProcessVersion(13),
+            Process::V14 => ProcessVersion(14),
             Process::V15 => ProcessVersion(15),
         }
     }
@@ -340,12 +461,21 @@ pub struct DevelopSettings {
     /// `hash64` (and every cached preview stays valid).
     #[serde(default, skip_serializing_if = "Levels::is_default")]
     pub levels: Levels,
+    /// Tone Equalizer (beyond Lightroom): exposure per luminance band through a smoothed mask, on the
+    /// scene-linear image. Not written while it is the default, so settings without it keep their JSON
+    /// and `hash64`.
+    #[serde(default, skip_serializing_if = "crate::ToneEq::is_default", deserialize_with = "lenient")]
+    pub tone_eq: crate::ToneEq,
     /// Resolve-style HSL curves (the Witchcraft mode's Curves): free points over the hue circle,
     /// one curve each for hue, saturation and luminance. Not written while neutral.
     #[serde(default, skip_serializing_if = "HslCurves::is_neutral")]
     pub hsl_curves: HslCurves,
     pub effects: Effects,
     pub vignette: Vignette,
+    /// Glow, the Resolve-style bloom (beyond Lightroom). Not written while at the default, so
+    /// settings without it keep their JSON and `hash64` (and every cached preview stays valid).
+    #[serde(skip_serializing_if = "Glow::is_default", deserialize_with = "lenient")]
+    pub glow: Glow,
     pub grain: Grain,
     pub detail: Detail,
     pub optics: Optics,
@@ -393,6 +523,36 @@ pub struct DevelopSettings {
     /// empty, so settings saved before plug-in filters keep their JSON and `hash64`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_filters: Vec<PluginFilter>,
+    /// Crop ▸ Fill Edges (issue #861): what fills the part of a crop extended past the photo
+    /// ([`Crop::extend`]). Its pixels are a patch file in the library's `genfill` folder, as a generative fill's
+    /// are; this only refers to it. The photo's own data (the file is this photo's): in no settings group, so copy,
+    /// paste, sync and presets never carry it. Not written while there is none.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub edge_fill: Option<EdgeFill>,
+}
+
+/// How the area of a crop extended past the photo is filled ([`DevelopSettings::edge_fill`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EdgeFillKind {
+    /// Rebuilt from the photo's own pixels (PatchMatch completion), on this computer.
+    #[default]
+    ContentAware,
+    /// Made by an online image model with the user's own key (generative fill's services).
+    Generative,
+}
+
+/// A fill of a crop's area past the photo ([`DevelopSettings::edge_fill`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EdgeFill {
+    pub kind: EdgeFillKind,
+    /// The patch files (`fill.file_name(n)`) and, for a generative fill, its service, prompt and variations.
+    pub fill: GenFill,
+    /// The area the patch covers, normalized to the EXIF-oriented source (`[x0, y0, x1, y1]`, past 0..1 where the
+    /// crop reaches beyond the photo): a crop reaching further than this shows the blank canvas there until filled
+    /// again.
+    pub rect: [f64; 4],
 }
 
 /// Section id of the pixel-filter plug-in stack (its eye toggle in `disabled_sections`).
@@ -431,6 +591,21 @@ pub struct PluginFilter {
     /// Whole-image measurement the filter computed once (e.g. film base / black / white points).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub analysis: Option<serde_json::Value>,
+    /// Where the filter applies (#1397): one of the photo's masks, its output blended with its input by the mask's
+    /// coverage. `None`: the whole frame. Display stage only (a Source filter runs before masks exist). Not written
+    /// while `None`, so settings from before it keep their JSON and hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mask: Option<FilterMask>,
+}
+
+/// A pixel filter's mask ([`PluginFilter::mask`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FilterMask {
+    /// The [`Mask::id`] of the photo's mask.
+    pub id: u32,
+    /// Apply everywhere the mask is not.
+    pub invert: bool,
 }
 
 impl Default for PluginFilter {
@@ -444,6 +619,7 @@ impl Default for PluginFilter {
             enabled: true,
             stage: FilterStage::Display,
             analysis: None,
+            mask: None,
         }
     }
 }
@@ -466,9 +642,11 @@ impl Default for DevelopSettings {
             grading: ColorGrading::default(),
             primaries: Primaries::default(),
             levels: Levels::default(),
+            tone_eq: crate::ToneEq::default(),
             hsl_curves: HslCurves::default(),
             effects: Effects::default(),
             vignette: Vignette::default(),
+            glow: Glow::default(),
             grain: Grain::default(),
             detail: Detail::default(),
             optics: Optics::default(),
@@ -489,6 +667,7 @@ impl Default for DevelopSettings {
             film_dust: FilmDust::default(),
             disabled_sections: Vec::new(),
             plugin_filters: Vec::new(),
+            edge_fill: None,
         }
     }
 }
@@ -501,11 +680,16 @@ pub struct Sensor {
     /// photo shows), 0 = off (the data as the camera recorded it). A number so it is a develop control
     /// (`sensor.pixelFix`).
     pub pixel_fix: f64,
+    /// How sensor-clipped highlights are rebuilt (`sensor.highlightMode`): 0 = Rebuild (the default: the colour of
+    /// reliable content nearby), 1 = Inpaint Opposed, 2 = Guided Laplacian (both ported from darktable). A number so
+    /// it is a develop control. Not written while 0, so settings from before it keep their JSON and hash.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub highlight_mode: f64,
 }
 
 impl Default for Sensor {
     fn default() -> Self {
-        Self { pixel_fix: 1.0 }
+        Self { pixel_fix: 1.0, highlight_mode: 0.0 }
     }
 }
 
@@ -550,6 +734,19 @@ impl Sensor {
     pub fn fixes_pixels(&self) -> bool {
         self.pixel_fix >= 0.5 || self.pixel_fix.is_nan()
     }
+
+    /// The highlight reconstruction method's index (`sensor.highlightMode`): 0 Rebuild, 1 Inpaint Opposed, 2 Guided
+    /// Laplacian; anything out of range (NaN included) is 0.
+    pub fn highlight_mode(&self) -> u8 {
+        let r = self.highlight_mode.round();
+        if r == 1.0 {
+            1
+        } else if r == 2.0 {
+            2
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -582,11 +779,23 @@ pub struct Profile {
     /// without it keep their JSON (and hash).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub camera: String,
+    /// The base curve that replaces the base tone of a raw (`base:<file stem>`, see [`crate::base_curve`]), or empty for
+    /// the default base tone. Omitted when empty, so settings without it keep their JSON (and hash). Not the Tone Curve
+    /// tool ([`ToneCurve`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_curve: String,
 }
 
 impl Default for Profile {
     fn default() -> Self {
-        Self { id: "lc.color".into(), amount: 100.0, camera_local_tone: false, camera_colour: CameraColour::Auto, camera: String::new() }
+        Self {
+            id: "lc.color".into(),
+            amount: 100.0,
+            camera_local_tone: false,
+            camera_colour: CameraColour::Auto,
+            camera: String::new(),
+            base_curve: String::new(),
+        }
     }
 }
 
@@ -753,6 +962,12 @@ pub struct Light {
     /// Mode for Contrast and Blacks: `Luminance` (default) or `Rgb` (issue #839).
     #[serde(skip_serializing_if = "ContrastMode::is_default")]
     pub contrast_mode: ContrastMode,
+    /// Brightness (beyond Lightroom; Capture One's Brightness), -100..100 (C1's -50..50 doubled). Lifts or darkens the
+    /// midtones, black and white stay fixed (`lcc_pipeline::brightness`, a stage on the encoded display values
+    /// before Levels / the Tone Curve). Left out of the JSON while 0, so existing settings keep their JSON and hash;
+    /// copying and presets write it explicitly (`presets::full_json`), so pasting an unedited photo resets it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub brightness: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -816,6 +1031,49 @@ impl ToneCurve {
         self.green = p.green;
         self.blue = p.blue;
     }
+
+    /// The points of one channel, to change.
+    pub fn point_channel_mut(&mut self, ch: PointChannel) -> &mut Vec<Point> {
+        match ch {
+            PointChannel::Master => &mut self.master,
+            PointChannel::Red => &mut self.red,
+            PointChannel::Green => &mut self.green,
+            PointChannel::Blue => &mut self.blue,
+        }
+    }
+}
+
+/// One of a curve's four point channels (Tone Curve and mask local Curve). Accepted spellings live only in
+/// [`PointChannel::NAMES`]; all name readers use [`PointChannel::parse`] (`develop.curve`, `curve.reset`,
+/// [`PointCurves::channel`]) so they can't disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointChannel {
+    Master,
+    Red,
+    Green,
+    Blue,
+}
+
+impl PointChannel {
+    /// Accepted spellings, in command-listing order (`rgb`, `luma` alias master).
+    pub const NAMES: [(&'static str, PointChannel); 6] = [
+        ("master", PointChannel::Master),
+        ("rgb", PointChannel::Master),
+        ("luma", PointChannel::Master),
+        ("red", PointChannel::Red),
+        ("green", PointChannel::Green),
+        ("blue", PointChannel::Blue),
+    ];
+
+    /// Channel for `name` (exact, lower case).
+    pub fn parse(name: &str) -> Option<PointChannel> {
+        Self::NAMES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+    }
+
+    /// Spellings, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::NAMES.iter().map(|(n, _)| *n)
+    }
 }
 
 /// Point curves without a parametric part: a mask's local Curve. Points in 0..1 (in, out); a
@@ -849,26 +1107,34 @@ impl PointCurves {
         [&self.master, &self.red, &self.green, &self.blue].iter().all(|c| ToneCurve::point_curve_is_identity(c))
     }
 
-    /// Channel `ch`: `master` (also `rgb`), `red`, `green` or `blue`.
-    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+    /// The points of one channel.
+    pub fn points_of(&self, ch: PointChannel) -> &Vec<Point> {
         match ch {
-            "master" | "rgb" => Some(&self.master),
-            "red" => Some(&self.red),
-            "green" => Some(&self.green),
-            "blue" => Some(&self.blue),
-            _ => None,
+            PointChannel::Master => &self.master,
+            PointChannel::Red => &self.red,
+            PointChannel::Green => &self.green,
+            PointChannel::Blue => &self.blue,
         }
+    }
+
+    /// The points of one channel, to change.
+    pub fn points_of_mut(&mut self, ch: PointChannel) -> &mut Vec<Point> {
+        match ch {
+            PointChannel::Master => &mut self.master,
+            PointChannel::Red => &mut self.red,
+            PointChannel::Green => &mut self.green,
+            PointChannel::Blue => &mut self.blue,
+        }
+    }
+
+    /// Channel `ch`, by any spelling in [`PointChannel::NAMES`] (`master`, `rgb`, `luma`, `red`, `green`, `blue`).
+    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+        PointChannel::parse(ch).map(|c| self.points_of(c))
     }
 
     /// Channel `ch` to change (see [`PointCurves::channel`]).
     pub fn channel_mut(&mut self, ch: &str) -> Option<&mut Vec<Point>> {
-        match ch {
-            "master" | "rgb" => Some(&mut self.master),
-            "red" => Some(&mut self.red),
-            "green" => Some(&mut self.green),
-            "blue" => Some(&mut self.blue),
-            _ => None,
-        }
+        PointChannel::parse(ch).map(|c| self.points_of_mut(c))
     }
 }
 
@@ -939,6 +1205,12 @@ pub struct PointColor {
     /// −100 compresses the colour spread within the range towards the sample (evens out e.g.
     /// skin), +100 expands it.
     pub variance: f64,
+    /// Skin-tone uniformity 0..100 per axis (Capture One's Uniformity): pulls the hues,
+    /// saturations (chroma) and lightnesses within the range towards the sample, so at 100 every
+    /// colour at the range's centre takes the sample's value on that axis.
+    pub hue_uniformity: f64,
+    pub sat_uniformity: f64,
+    pub lum_uniformity: f64,
     /// Overall range 0..100 (scales all three widths).
     pub range: f64,
     pub hue_range: f64,
@@ -956,6 +1228,9 @@ impl Default for PointColor {
             sat_shift: 0.0,
             lum_shift: 0.0,
             variance: 0.0,
+            hue_uniformity: 0.0,
+            sat_uniformity: 0.0,
+            lum_uniformity: 0.0,
             range: 50.0,
             hue_range: 50.0,
             sat_range: 50.0,
@@ -965,9 +1240,44 @@ impl Default for PointColor {
 }
 
 impl PointColor {
+    /// Every number held to the range the colour tools use it in (what [`DevelopSettings`]'s range check keeps for settings
+    /// that arrive as JSON): a number that is not finite is the default's. The sample's lightness is 0..1, its chroma
+    /// 0..1 (OkLCh reaches about 0.37), its hue wraps; the shifts and the variance are -100..100, the uniformities and
+    /// ranges 0..100.
+    #[must_use]
+    pub fn clamped(mut self) -> PointColor {
+        let d = PointColor::default();
+        self.lum = clamp_finite(self.lum, 0.0, 1.0, d.lum);
+        self.chroma = clamp_finite(self.chroma, 0.0, 1.0, d.chroma);
+        // (a hue in range is kept as it is, 360 and negatives included: only a stray value is wrapped)
+        self.hue = if !self.hue.is_finite() {
+            d.hue
+        } else if (-360.0..=720.0).contains(&self.hue) {
+            self.hue
+        } else {
+            self.hue.rem_euclid(360.0)
+        };
+        // (the shifts, variance, uniformities and ranges are the Point Color sliders: held to the very specs the sliders
+        // use, `controls::INDEXED`, a value that is not a number to the slider's default)
+        for spec in crate::controls::INDEXED {
+            if let Some(field) = spec.id.strip_prefix("pointColor.")
+                && let Some(v) = crate::controls::point_color_field(&mut self, field)
+            {
+                *v = spec.clamp(*v);
+            }
+        }
+        self
+    }
+
     /// True when the sample changes nothing.
     pub fn is_neutral(&self) -> bool {
-        self.hue_shift == 0.0 && self.sat_shift == 0.0 && self.lum_shift == 0.0 && self.variance == 0.0
+        self.hue_shift == 0.0
+            && self.sat_shift == 0.0
+            && self.lum_shift == 0.0
+            && self.variance == 0.0
+            && self.hue_uniformity == 0.0
+            && self.sat_uniformity == 0.0
+            && self.lum_uniformity == 0.0
     }
 }
 
@@ -1158,8 +1468,8 @@ impl ChannelLevels {
     /// gives way, see [`Self::separate`]). Black above white is valid: it inverts the channel.
     /// Whatever settings arrive, this is what renders.
     pub fn sanitized(&self) -> ChannelLevels {
-        // (`+ 0.0` turns a negative zero into 0, so equal values never write differently)
-        let fin = |v: f64, d: f64, lo: f64, hi: f64| (if v.is_finite() { v.clamp(lo, hi) } else { d }) + 0.0;
+        // (`clamp_finite` turns a negative zero into 0, so equal values never write differently)
+        let fin = |v: f64, d: f64, lo: f64, hi: f64| clamp_finite(v, lo, hi, d);
         let black = fin(self.black, 0.0, 0.0, 255.0);
         let mut white = fin(self.white, 255.0, 0.0, 255.0);
         if (white - black).abs() < LEVELS_MIN_GAP {
@@ -1357,6 +1667,54 @@ pub struct Effects {
     pub dehaze: f64,
 }
 
+/// How Glow composites over the picture (Resolve's Glow offers Screen, its gentler default, and
+/// the hotter Add).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GlowComposite {
+    #[default]
+    Screen,
+    Add,
+}
+
+/// Glow (beyond Lightroom, after DaVinci Resolve's Glow effect): the picture's bright parts,
+/// taken above a threshold and spread as a halo over it. Not written while at the default
+/// (Amount 0), so settings without Glow keep their JSON and `hash64` (and every cached preview
+/// stays valid).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glow {
+    /// Overall strength, 0..100 (0: off). Resolve's Opacity.
+    pub amount: f64,
+    /// Only pixels brighter than this glow, 0..100. Resolve's Shine Threshold.
+    pub threshold: f64,
+    /// Halo width, 0..100 (relative to the frame, so a preview matches an export). Resolve's Spread.
+    pub spread: f64,
+    /// Brightness of the glow itself, 0..100 (50 = ×1). Resolve's Gain.
+    pub gain: f64,
+    /// Distribution of the glow's falloff, 0..100 (50 = 1). Resolve's Gamma.
+    pub gamma: f64,
+    /// Horizontal/vertical spread ratio, 0..100 (50 = an even halo; lower spreads the glow more
+    /// vertically, higher more horizontally). Resolve's H/V Ratio.
+    pub ratio: f64,
+    /// How much of the bright regions' own detail comes back through the glow, 0..100.
+    /// Resolve's Bright Region Recovery.
+    pub recovery: f64,
+    pub mode: GlowComposite,
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Self { amount: 0.0, threshold: 50.0, spread: 25.0, gain: 50.0, gamma: 50.0, ratio: 50.0, recovery: 0.0, mode: GlowComposite::Screen }
+    }
+}
+
+impl Glow {
+    pub fn is_default(&self) -> bool {
+        *self == Glow::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum VignetteStyle {
@@ -1468,13 +1826,13 @@ pub struct Optics {
     pub distortion: f64,
     pub vignetting: f64,
     pub vignetting_midpoint: f64,
-    /// Manual lateral chromatic aberration (red/cyan, blue/yellow fringes), −100..100, added to the
-    /// automatic estimate when `remove_ca` is on.
+    /// Manual lateral chromatic aberration (red/cyan, blue/yellow fringes), −100..100: applied whether or not
+    /// `remove_ca` is on (an independent slider, as in Lightroom), and added to the automatic estimate when it is.
     pub ca_red: f64,
     pub ca_blue: f64,
     /// A lens profile the user picked from the lens database for this photo (an adapted or manual lens, one its
-    /// metadata misnames); `None`: the file's own correction, else the database's match by the lens name. Not
-    /// written to XMP.
+    /// metadata misnames); `None`: the file's own correction, else the database's match by the lens name.
+    /// Written to XMP with the rest of the settings (`lc:settings`), so another catalog reading the sidecar keeps it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lens: Option<ChosenLens>,
     /// The flat-field map (Capture One's LCC "Uniform Light", [`crate::vignetting_calibration`]) that evens out the lens's
@@ -1664,10 +2022,23 @@ impl Geometry {
 #[serde(default)]
 pub struct Crop {
     pub geometry: CropGeometry,
-    /// Locked aspect (w, h); None = free / original.
+    /// Locked aspect (w × 100, h × 100); None = free. "Original" is the photo's own size as
+    /// oriented ([`Crop::original_aspect`]).
     pub aspect: Option<(u32, u32)>,
     pub flip_h: bool,
     pub flip_v: bool,
+    /// Crop ▸ Extend Past the Edge (issue #861): the crop may reach past the photo, up to
+    /// [`CropGeometry::extended_bounds`]; the area past it is blank canvas until filled
+    /// ([`DevelopSettings::edge_fill`]). Not written while off, so settings without it keep their JSON and hash.
+    #[serde(skip_serializing_if = "is_false")]
+    pub extend: bool,
+}
+
+impl Crop {
+    /// The "Original" aspect lock of a `w × h` photo (as oriented): its own size, in hundredths.
+    pub fn original_aspect(w: f64, h: f64) -> (u32, u32) {
+        ((w * 100.0) as u32, (h * 100.0) as u32)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1716,6 +2087,32 @@ pub struct LocalAdjustments {
     pub grade_global_hue: f64,
     pub grade_global_sat: f64,
     pub grade_global_lum: f64,
+    /// Recolor (0..100; 0 = off): the area's main colour takes `recolor_r/g/b` (sRGB-encoded,
+    /// 0..1) and keeps its own shading, folds and light. Only the dominant colour changes;
+    /// `recolor_range` (−100..100) widens or narrows which hues count as it. Ported from upstream
+    /// (`feat/83-recolour`); see `lcc_pipeline::recolor`.
+    pub recolor: f64,
+    /// The Recolor target colour (sRGB-encoded, 0..1).
+    pub recolor_r: f64,
+    pub recolor_g: f64,
+    pub recolor_b: f64,
+    /// The Recolor hue window (−100..100; 0 = the default; each 50 doubles or halves it).
+    pub recolor_range: f64,
+    /// The colour to replace (sRGB-encoded, 0..1; all 0 = automatic: the area's main colour).
+    pub recolor_from_r: f64,
+    pub recolor_from_g: f64,
+    pub recolor_from_b: f64,
+    /// Lens Blur inside the mask, 0..100 (`lcc_pipeline::lens_blur`): bokeh blur whose radius
+    /// follows the mask's strength. Left out of the JSON while 0, so masks without it keep their
+    /// JSON (and hash). Ported from upstream PR #2661.
+    pub lens_blur: f64,
+    /// Brighter bokeh highlights in the mask's blur, 0..100.
+    pub lens_blur_boost: f64,
+    /// The mask's Lens Blur block switched off (its values kept).
+    pub lens_blur_off: bool,
+    /// Blur what the mask leaves out instead of what it selects (the mask's other adjustments
+    /// still go where it selects).
+    pub lens_blur_outside: bool,
     /// Local vignette/grain are not in Lightroom; we keep the struct extensible.
     pub amount: f64,
 }
@@ -1731,14 +2128,24 @@ pub const LEGACY_LOCAL_HUE_DEG: f64 = 0.6 * 180.0 / std::f64::consts::PI / 100.0
 pub const LOCAL_HUE_STANDARD: f64 = 100.0 * LEGACY_LOCAL_HUE_DEG;
 
 macro_rules! local_wire {
-    ($($f:ident),* $(,)?) => {
+    ($($f:ident),* $(,)? ; $($z:ident),* $(,)? ; $($b:ident),* $(,)?) => {
         /// How [`LocalAdjustments`] is stored. `hue_deg` marks a Hue in degrees; without it (catalogs,
         /// presets and effect files from before the change, partial JSON) `hue` is the old −100..100
-        /// slider value and converts to the same angle in degrees.
+        /// slider value and converts to the same angle in degrees. The `$z` fields (Recolor) are
+        /// left out while they are 0, so edits without Recolor save byte for byte as before; so are the
+        /// `$b` switches while they are off.
         #[derive(Clone, Copy, Serialize, Deserialize)]
         #[serde(default)]
         pub struct LocalAdjustmentsWire {
             $($f: f64,)*
+            $(
+                #[serde(skip_serializing_if = "wire_is_zero")]
+                $z: f64,
+            )*
+            $(
+                #[serde(skip_serializing_if = "std::ops::Not::not")]
+                $b: bool,
+            )*
             hue: f64,
             hue_deg: bool,
         }
@@ -1746,23 +2153,28 @@ macro_rules! local_wire {
         impl Default for LocalAdjustmentsWire {
             fn default() -> Self {
                 let d = LocalAdjustments::default();
-                Self { $($f: d.$f,)* hue: d.hue, hue_deg: false }
+                Self { $($f: d.$f,)* $($z: d.$z,)* $($b: d.$b,)* hue: d.hue, hue_deg: false }
             }
         }
 
         impl From<LocalAdjustmentsWire> for LocalAdjustments {
             fn from(w: LocalAdjustmentsWire) -> Self {
                 let hue = if w.hue_deg { w.hue } else { w.hue * LEGACY_LOCAL_HUE_DEG };
-                Self { $($f: w.$f,)* hue }
+                Self { $($f: w.$f,)* $($z: w.$z,)* $($b: w.$b,)* hue }
             }
         }
 
         impl From<LocalAdjustments> for LocalAdjustmentsWire {
             fn from(a: LocalAdjustments) -> Self {
-                Self { $($f: a.$f,)* hue: a.hue, hue_deg: true }
+                Self { $($f: a.$f,)* $($z: a.$z,)* $($b: a.$b,)* hue: a.hue, hue_deg: true }
             }
         }
     };
+}
+
+/// A wire field that stays out of the JSON while it is 0 (`local_wire!`'s second group).
+fn wire_is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 local_wire!(
@@ -1796,10 +2208,71 @@ local_wire!(
     grade_global_hue,
     grade_global_sat,
     grade_global_lum,
-    amount,
+    amount;
+    recolor,
+    recolor_r,
+    recolor_g,
+    recolor_b,
+    recolor_range,
+    recolor_from_r,
+    recolor_from_g,
+    recolor_from_b,
+    lens_blur,
+    lens_blur_boost;
+    lens_blur_off,
+    lens_blur_outside,
 );
 
 impl LocalAdjustments {
+    /// Every slider held to its range (not finite: 0): what `mask.adjust` keeps and what settings arriving as JSON
+    /// (a sidecar, a preset, `develop.merge`) get, so a stored `exposure` of 1e30 cannot reach `exp2` as infinity and
+    /// turn the pixels it touches to NaN.
+    pub fn clamped(mut self) -> LocalAdjustments {
+        let a = &mut self;
+        let c = |v: &mut f64, lo: f64, hi: f64| *v = clamp_finite(*v, lo, hi, 0.0);
+        c(&mut a.exposure, -4.0, 4.0);
+        for v in [
+            &mut a.temp,
+            &mut a.tint,
+            &mut a.contrast,
+            &mut a.highlights,
+            &mut a.shadows,
+            &mut a.whites,
+            &mut a.blacks,
+            &mut a.texture,
+            &mut a.clarity,
+            &mut a.dehaze,
+            &mut a.saturation,
+            &mut a.sharpness,
+            &mut a.noise,
+            &mut a.moire,
+            &mut a.defringe,
+        ] {
+            c(v, -100.0, 100.0);
+        }
+        c(&mut a.lens_blur, 0.0, 100.0);
+        c(&mut a.lens_blur_boost, 0.0, 100.0);
+        c(&mut a.hue, -LOCAL_HUE_MAX, LOCAL_HUE_MAX);
+        c(&mut a.color_hue, 0.0, 360.0);
+        c(&mut a.color_sat, 0.0, 100.0);
+        for v in [&mut a.grade_shadows_hue, &mut a.grade_midtones_hue, &mut a.grade_highlights_hue, &mut a.grade_global_hue] {
+            c(v, 0.0, 360.0);
+        }
+        for v in [&mut a.grade_shadows_sat, &mut a.grade_midtones_sat, &mut a.grade_highlights_sat, &mut a.grade_global_sat] {
+            c(v, 0.0, 100.0);
+        }
+        for v in [&mut a.grade_shadows_lum, &mut a.grade_midtones_lum, &mut a.grade_highlights_lum, &mut a.grade_global_lum] {
+            c(v, -100.0, 100.0);
+        }
+        c(&mut a.recolor, 0.0, 100.0);
+        c(&mut a.recolor_range, -100.0, 100.0);
+        for v in [&mut a.recolor_r, &mut a.recolor_g, &mut a.recolor_b, &mut a.recolor_from_r, &mut a.recolor_from_g, &mut a.recolor_from_b] {
+            c(v, 0.0, 1.0);
+        }
+        c(&mut a.amount, 0.0, 200.0);
+        self
+    }
+
     /// The mask's colour-grading wheels (shadows, midtones, highlights, global) as [`Wheel`]s.
     pub fn grading_wheels(&self) -> [Wheel; 4] {
         let w = |hue: f64, sat: f64, lum: f64| Wheel { hue, sat, lum };
@@ -1846,6 +2319,18 @@ impl Default for LocalAdjustments {
             grade_global_hue: 0.0,
             grade_global_sat: 0.0,
             grade_global_lum: 0.0,
+            recolor: 0.0,
+            recolor_r: 0.0,
+            recolor_g: 0.0,
+            recolor_b: 0.0,
+            recolor_range: 0.0,
+            recolor_from_r: 0.0,
+            recolor_from_g: 0.0,
+            recolor_from_b: 0.0,
+            lens_blur: 0.0,
+            lens_blur_boost: 0.0,
+            lens_blur_off: false,
+            lens_blur_outside: false,
             amount: 100.0,
         }
     }
@@ -1905,6 +2390,20 @@ fn is_legacy_brush(m: &u8) -> bool {
 }
 
 impl BrushStroke {
+    /// Feather, flow and density held to 0..100 (not finite: the default's), and a finite size to 0..2 (a radius of two
+    /// long edges covers any frame, so nothing a stroke could mean is lost). A size that is not a number is left as
+    /// it is: the renderer skips such a stroke rather than paint it at a made-up size.
+    pub fn keep_in_range(&mut self) {
+        let d = BrushStroke::default();
+        let c = |v: f64, or: f64| clamp_finite(v, 0.0, 100.0, or);
+        self.feather = c(self.feather, d.feather);
+        self.flow = c(self.flow, d.flow);
+        self.density = c(self.density, d.density);
+        if self.size.is_finite() {
+            self.size = self.size.clamp(0.0, 2.0);
+        }
+    }
+
     /// Whether the stroke follows Lightroom Classic's brush model (any model past the legacy one).
     pub fn is_lrc(&self) -> bool {
         self.model != BRUSH_MODEL_LEGACY
@@ -1919,7 +2418,7 @@ impl BrushStroke {
     /// How much [`BrushStroke::auto_range`] widens Auto Mask's limits: `2^(range / 100)`, ½ (tight) … 1 … 2
     /// (wide); a hostile value is clamped, NaN is 1.
     pub fn auto_range_scale(&self) -> f32 {
-        let v = if self.auto_range.is_finite() { self.auto_range.clamp(-AUTO_RANGE_MAX, AUTO_RANGE_MAX) } else { 0.0 };
+        let v = clamp_finite(self.auto_range, -AUTO_RANGE_MAX, AUTO_RANGE_MAX, 0.0);
         2f64.powf(v / AUTO_RANGE_MAX) as f32
     }
 }
@@ -1947,13 +2446,19 @@ impl Default for BrushStroke {
 /// The place of a colour range sample picked before its pins existed (no pin shows for it).
 pub const UNKNOWN_COLOR_AREA: [f64; 4] = [-1.0, -1.0, -1.0, -1.0];
 
+/// Whether a colour range sample's picked place is on the photo (a pin shows for it): every number finite and in 0..1.
+/// [`UNKNOWN_COLOR_AREA`] and anything off the photo is not a place.
+pub fn is_color_pin(area: &[f64; 4]) -> bool {
+    area.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
+
 /// A colour range's pins: each place its samples were picked (`areas`, one per sample, see
 /// [`MaskShape::ColorRange`]) and the samples it gave (consecutive ones from the same place make
 /// one pin). Places not known (or not on the photo) have no pin.
 pub fn color_range_pins(areas: &[[f64; 4]]) -> Vec<([f64; 4], std::ops::Range<usize>)> {
     let mut out: Vec<([f64; 4], std::ops::Range<usize>)> = Vec::new();
     for (i, a) in areas.iter().enumerate() {
-        if !a.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+        if !is_color_pin(a) {
             continue;
         }
         match out.last_mut() {
@@ -1984,6 +2489,21 @@ pub enum MaskShape {
         angle: f64,
         feather: f64,
         invert: bool,
+    },
+    /// A closed outline drawn anchor by anchor (straight edges or Bézier curves) or traced freehand (a lasso,
+    /// smoothed into anchors): everything inside is selected ([`crate::path_mask`]). Feather 0..100 softens the
+    /// edge over a band centred on the outline (up to [`crate::path_mask::PATH_FEATHER_MAX`] of the long edge),
+    /// Grow −100..100 moves the edge out or in (up to [`crate::path_mask::PATH_GROW_MAX`]), Density 0..100 scales
+    /// the selection (the sub-mask's opacity).
+    Path {
+        #[serde(deserialize_with = "capped::<{ crate::path_mask::MAX_PATH_NODES }, _, _>")]
+        nodes: Vec<crate::PathNode>,
+        #[serde(default)]
+        feather: f64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        grow: f64,
+        #[serde(default = "full_density")]
+        density: f64,
     },
     /// Colour range: sampled OkLab colours with a refine amount 0..100.
     ColorRange {
@@ -2067,6 +2587,90 @@ pub enum MaskShape {
     },
 }
 
+/// How far from the photo a mask's gradient points may lie (normalized coordinates: 0..1 is the photo): a gradient
+/// anchored sixteen photo-lengths away still means what it says on any frame, and a larger number only makes the
+/// per-pixel arithmetic overflow ([`MaskShape::keep_in_range`]).
+pub const MASK_POINT_LIMIT: f64 = 16.0;
+/// The largest radius of a radial gradient (a fraction of the long edge): from any point within [`MASK_POINT_LIMIT`] a
+/// circle this wide covers every frame.
+pub const MASK_RADIUS_LIMIT: f64 = 64.0;
+/// The largest value of a colour-range sample's OkLab components (either sign): HDR lightness reaches about 4.
+pub const MASK_SAMPLE_LIMIT: f64 = 4.0;
+
+impl MaskShape {
+    /// The shape's numbers held to the ranges the renderer uses them in, so a hand-written value (`lo: 1e300`) cannot
+    /// reach per-pixel arithmetic as infinity and turn the mask's alpha to NaN: gradient points within
+    /// [`MASK_POINT_LIMIT`] of the photo, radii `0..=`[`MASK_RADIUS_LIMIT`], the rotation within a turn (the same
+    /// orientation), Feather 0..100, a luminance or depth bound 0..1 with a falloff 0..1, a colour range's Refine
+    /// 0..100 and its samples within [`MASK_SAMPLE_LIMIT`]; a brush stroke's own values ([`BrushStroke::keep_in_range`]).
+    /// A number that is not finite is the neutral one (a bound 0, or 1 for an upper bound; the falloff 0.1 of the
+    /// Smoothness slider's default).
+    pub fn keep_in_range(&mut self) {
+        let point = |p: &mut Point| {
+            p.x = clamp_finite(p.x, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, 0.0);
+            p.y = clamp_finite(p.y, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, 0.0);
+        };
+        match self {
+            MaskShape::Brush { strokes } => strokes.iter_mut().for_each(BrushStroke::keep_in_range),
+            MaskShape::Linear { start, end } => {
+                point(start);
+                point(end);
+            }
+            MaskShape::Radial { center, rx, ry, angle, feather, .. } => {
+                point(center);
+                for r in [rx, ry] {
+                    *r = clamp_finite(*r, 0.0, MASK_RADIUS_LIMIT, 0.0);
+                }
+                *angle = if angle.is_finite() { *angle % 360.0 } else { 0.0 };
+                *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
+            }
+            MaskShape::Path { nodes, feather, grow, density } => {
+                for n in nodes.iter_mut() {
+                    point(&mut n.at);
+                    // a handle reaches at most as far as a point may lie from the photo
+                    for h in [&mut n.h_in, &mut n.h_out] {
+                        h.x = clamp_finite(h.x, -2.0 * MASK_POINT_LIMIT, 2.0 * MASK_POINT_LIMIT, 0.0);
+                        h.y = clamp_finite(h.y, -2.0 * MASK_POINT_LIMIT, 2.0 * MASK_POINT_LIMIT, 0.0);
+                    }
+                }
+                *feather = clamp_finite(*feather, 0.0, 100.0, 0.0);
+                *grow = clamp_finite(*grow, -100.0, 100.0, 0.0);
+                *density = clamp_finite(*density, 0.0, 100.0, 100.0);
+            }
+            MaskShape::ColorRange { samples, refine, areas } => {
+                *refine = clamp_finite(*refine, 0.0, 100.0, 0.0);
+                for v in samples.iter_mut().flatten() {
+                    *v = clamp_finite(*v, -MASK_SAMPLE_LIMIT, MASK_SAMPLE_LIMIT, 0.0);
+                }
+                // (-1 is "no pin": the place of a sample picked before pins existed)
+                for v in areas.iter_mut().flatten() {
+                    *v = clamp_finite(*v, -MASK_POINT_LIMIT, MASK_POINT_LIMIT, UNKNOWN_COLOR_AREA[0]);
+                }
+            }
+            MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
+                *lo = clamp_finite(*lo, 0.0, 1.0, 0.0);
+                *hi = clamp_finite(*hi, 0.0, 1.0, 1.0);
+                for f in [lo_feather, hi_feather] {
+                    *f = clamp_finite(*f, 0.0, 1.0, 0.1);
+                }
+            }
+            MaskShape::DepthRange { lo, hi, feather } => {
+                *lo = clamp_finite(*lo, 0.0, 1.0, 0.0);
+                *hi = clamp_finite(*hi, 0.0, 1.0, 1.0);
+                *feather = clamp_finite(*feather, 0.0, 1.0, 0.1);
+            }
+            MaskShape::Subject
+            | MaskShape::Sky
+            | MaskShape::Background
+            | MaskShape::Object { .. }
+            | MaskShape::Prompt { .. }
+            | MaskShape::People { .. }
+            | MaskShape::Landscape { .. }
+            | MaskShape::Concept { .. } => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaskComponent {
     /// A name given in the Masking panel (Rename); `None` shows the shape's kind.
@@ -2131,6 +2735,10 @@ pub struct Mask {
     pub link: String,
 }
 
+fn full_density() -> f64 {
+    100.0
+}
+
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
@@ -2179,6 +2787,9 @@ pub enum SpotMode {
     /// stored as a patch of the photo's own pixels ([`GenFill`]). Until it is generated (or when
     /// it was moved since, or its patch file is missing) it changes nothing: it only marks the area.
     Generate,
+    /// Cable remover: a thin line (wire, cord) rebuilt from both sides with the photo's own grain (`lcc-cable`); the
+    /// spot's dabs follow the cable. No source.
+    Cable,
 }
 
 /// A generative fill: which patches a [`SpotMode::Generate`] spot shows. The pixels are never in the
@@ -2351,6 +2962,11 @@ pub struct Spot {
     /// Added by an automatic finder (Remove Dust), not drawn by hand; `None` once the user moves or resizes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<AutoSpot>,
+    /// The area Remove works on, chosen with Remove's own selection tools (brush, Subject, Sky, …, colour key). It is
+    /// never a mask: it is not in the mask list and mask sync, copy and paste never see it. `points` hold its fill
+    /// strokes (compiled from it), so the pipeline reads one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::remove_selection::RemoveSelection>,
 }
 
 impl Default for Spot {
@@ -2364,6 +2980,7 @@ impl Default for Spot {
             source_offset: None,
             generated: None,
             auto: None,
+            selection: None,
         }
     }
 }
@@ -2466,13 +3083,109 @@ impl Default for RedEye {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Lens Blur: a shallow depth of field added after the fact, from the photo's estimated depth
+/// (`lcc_pipeline::lens_blur`). Distances are `0..100` (0 = nearest, 100 = farthest).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LensBlur {
     pub enabled: bool,
+    /// Blur Amount, `0..100`: the largest blur, 100 ≈ 3 % of the photo's long edge.
     pub amount: f64,
+    /// The middle of the sharp band, `0..100` (used when no [`Self::focus`] is picked).
     pub focal_distance: f64,
+    /// How deep the sharp band is, `0..100`.
     pub focal_range: f64,
+    /// The focus picker: a point of the uncropped, oriented photo (normalized) whose distance is
+    /// kept sharp; it overrides [`Self::focal_distance`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Point>,
+    /// The focus picker's area: half its side in normalized units (0 = a point); the distance
+    /// kept sharp is the area's median.
+    pub focus_size: f64,
+    /// The shape of the out-of-focus highlights.
+    pub bokeh: BokehShape,
+    /// Boost, `0..100`: how much brighter the out-of-focus highlights get before they are spread
+    /// into bokeh discs. Omitted while 0, so settings without it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub boost: f64,
+    /// Brush Refinement, Focus brush: strokes painted in focus whatever the depth says (their
+    /// strength: how far; erase strokes take it back). Omitted while empty. Ported from upstream
+    /// PR #2661.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub focus_strokes: Vec<BrushStroke>,
+    /// Brush Refinement, Blur brush: strokes painted out of focus, over the depth and the Focus
+    /// brush. Omitted while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blur_strokes: Vec<BrushStroke>,
+}
+
+impl Default for LensBlur {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            amount: 50.0,
+            focal_distance: 0.0,
+            focal_range: 20.0,
+            focus: None,
+            focus_size: 0.0,
+            bokeh: BokehShape::Circle,
+            boost: 0.0,
+            focus_strokes: Vec::new(),
+            blur_strokes: Vec::new(),
+        }
+    }
+}
+
+impl LensBlur {
+    /// Whether Lens Blur changes the photo.
+    pub fn active(&self) -> bool {
+        self.enabled && self.amount.is_finite() && self.amount > 0.0
+    }
+}
+
+/// The aperture shape Lens Blur imitates (the look of out-of-focus highlights).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BokehShape {
+    /// A round aperture.
+    #[default]
+    Circle,
+    /// Five aperture blades.
+    Pentagon,
+    /// Six aperture blades.
+    Hexagon,
+    /// A mirror lens's ring.
+    Ring,
+}
+
+impl BokehShape {
+    pub const ALL: [BokehShape; 4] = [BokehShape::Circle, BokehShape::Pentagon, BokehShape::Hexagon, BokehShape::Ring];
+    /// `circle`, `pentagon` (or `5`), `hexagon` (or `6`), `ring` (case-insensitive).
+    pub fn parse(name: &str) -> Option<BokehShape> {
+        match name.to_ascii_lowercase().as_str() {
+            "circle" | "round" => Some(BokehShape::Circle),
+            "pentagon" | "5" | "5-blade" => Some(BokehShape::Pentagon),
+            "hexagon" | "6" | "6-blade" => Some(BokehShape::Hexagon),
+            "ring" | "mirror" => Some(BokehShape::Ring),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            BokehShape::Circle => "circle",
+            BokehShape::Pentagon => "pentagon",
+            BokehShape::Hexagon => "hexagon",
+            BokehShape::Ring => "ring",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            BokehShape::Circle => "Circle",
+            BokehShape::Pentagon => "5 Blades",
+            BokehShape::Hexagon => "6 Blades",
+            BokehShape::Ring => "Ring",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2580,6 +3293,21 @@ pub struct SkinFace {
 /// Most faces a stored analysis keeps (a hostile document can't make rendering explode).
 pub const MAX_SKIN_FACES: usize = 64;
 
+/// The coordinates a stored analysis (the skin, faces and parts the models found) is in. The models are given the photo
+/// as AI masks are (the oriented photo, without its flips, lens or perspective correction, Upright or Transform:
+/// `Session::segment_key`), so what they find is on the photo and every later flip or correction moves the render under
+/// it, as it does under a mask ([`Mask::on_photo`](crate::Mask)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnalysisFrame {
+    /// Found on the developed render, with whatever flips and corrections the photo had then (the first versions kept
+    /// nothing about them, so which they were is not known): never applied, found again.
+    #[default]
+    Render,
+    /// Found on the oriented photo before any flip or correction; coordinates as the stored masks' are.
+    Photo,
+}
+
 /// What the models found for Smooth Skin on one photo: its skin (for [`SkinArea`] `area` and
 /// `person`, with the photo turned to `orientation`) and its faces. Recomputed when any of
 /// those changes; rendering never needs the models.
@@ -2588,21 +3316,25 @@ pub struct SkinAnalysis {
     pub area: SkinArea,
     pub person: u32,
     pub orientation: Orientation,
+    /// The coordinates `seg` and `faces` are in (stored data without the field is [`AnalysisFrame::Render`]).
+    #[serde(default, deserialize_with = "lenient")]
+    pub frame: AnalysisFrame,
     pub seg: crate::SegMask,
     #[serde(default, deserialize_with = "de_skin_faces")]
     pub faces: Vec<SkinFace>,
 }
 
 impl SkinAnalysis {
-    /// Whether it was made for these settings on a photo turned to `orientation`.
+    /// Whether it was made for these settings on a photo turned to `orientation`, in the coordinates the renderer reads
+    /// ([`AnalysisFrame::Photo`]: an older analysis is found again, never applied).
     pub fn is_for(&self, s: &SkinSmoothing, orientation: Orientation) -> bool {
-        self.area == s.area && self.person == s.person && self.orientation == orientation
+        self.frame == AnalysisFrame::Photo && self.area == s.area && self.person == s.person && self.orientation == orientation
     }
 }
 
 /// A value that doesn't read (damaged, or from a newer version) is its default: it costs that
 /// value, never the photo's other settings.
-fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
+pub(crate) fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
@@ -2683,9 +3415,6 @@ impl Hdr {
     /// value (an enabled `Hdr` is saved whole).
     pub const DEFAULT_MAX_EV: f64 = 2.3;
     pub const MAX_EV_LIMIT: f64 = 5.0;
-    /// Headroom at which SDR Blend has its nominal strength (the default before 2.3; kept so the SDR rendition
-    /// of an existing edit stays as it was).
-    pub const BLEND_REF_EV: f64 = 3.0;
 
     /// Whether these are the default HDR settings (HDR off, nothing changed).
     pub fn is_default(&self) -> bool {
@@ -2718,6 +3447,12 @@ impl Hdr {
 }
 
 impl DevelopSettings {
+    /// The fill of the crop's area past the photo that renders show: one is there, the crop may extend
+    /// ([`Crop::extend`]) and its id is usable.
+    pub fn shown_edge_fill(&self) -> Option<&EdgeFill> {
+        self.edge_fill.as_ref().filter(|e| self.crop.extend && GenFill::valid_id(&e.fill.id))
+    }
+
     /// The settings an SDR render uses: unchanged when HDR is off; otherwise HDR off and the
     /// SDR rendition offsets applied to exposure, contrast, highlights, shadows, whites, clarity,
     /// and [`Hdr::rolloff_peak`] set so the tone map compresses the HDR highlights into SDR.
@@ -2738,9 +3473,9 @@ impl DevelopSettings {
         s.effects.clarity = add(s.effects.clarity, h.sdr_clarity);
         // SDR blend: scaled by the headroom (stops, relative to the default limit) so a larger HDR range
         // takes a stronger compression; damaged values contribute nothing
-        let blend = if h.sdr_blend.is_finite() { h.sdr_blend.clamp(-100.0, 100.0) } else { 0.0 };
-        let ev = if h.max_ev.is_finite() { h.max_ev.clamp(0.0, Hdr::MAX_EV_LIMIT) } else { Hdr::DEFAULT_MAX_EV };
-        let k = blend * (ev / Hdr::BLEND_REF_EV).min(1.5);
+        let blend = clamp_finite(h.sdr_blend, -100.0, 100.0, 0.0);
+        let ev = clamp_finite(h.max_ev, 0.0, Hdr::MAX_EV_LIMIT, Hdr::DEFAULT_MAX_EV);
+        let k = blend * (ev / Hdr::DEFAULT_MAX_EV).min(1.5);
         s.light.highlights = add(s.light.highlights, -0.6 * k);
         s.light.whites = add(s.light.whites, -0.3 * k);
         std::borrow::Cow::Owned(s)

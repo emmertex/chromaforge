@@ -1,12 +1,3 @@
-//! The TFLite interpreter against LiteRT (Google's TensorFlow Lite runtime, fp32 CPU) on the three
-//! official MediaPipe models.
-//!
-//! Needs a directory with `selfie_multiclass_256x256.tflite` and either `face_detector.tflite` +
-//! `face_landmarks_detector.tflite` or `face_landmarker.task` (as downloaded), and a reference file
-//! made by the scratch script `tflite/ref.py` (inputs and outputs on real photos):
-//! `<PREFIX>_MEDIAPIPE_DIR=<dir> <PREFIX>_TFLITE_REF=<ref.safetensors> cargo test -p lcc-tflite --release --test reference -- --nocapture`.
-//! Skipped (recorded by `lcc_testkit::skip!`) when either is missing.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -20,7 +11,6 @@ fn setup() -> Option<(PathBuf, HashMap<String, Tensor>)> {
     Some((dir, r))
 }
 
-/// A model file of the directory, or the entry of the same name in `face_landmarker.task`.
 fn model_bytes(dir: &Path, name: &str) -> Vec<u8> {
     if let Ok(b) = std::fs::read(dir.join(name)) {
         return b;
@@ -67,7 +57,6 @@ fn matches_litert() {
     }
 }
 
-/// Damaged copies of the real face detector load as errors or run without panicking.
 #[test]
 fn damaged_real_model_never_panics() {
     let Some(dir) = lcc_brand::env_os("MEDIAPIPE_DIR").map(PathBuf::from) else {
@@ -84,7 +73,6 @@ fn damaged_real_model_never_panics() {
         seed
     };
     let (mut loaded, mut tries) = (0, 0);
-    // truncations, then random byte changes in the first 64 KiB (the graph's tables) and anywhere
     for n in (0..good.len()).step_by(997) {
         tries += 1;
         if Model::from_bytes(&good[..n]).is_ok() {

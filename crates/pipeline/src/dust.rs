@@ -7,7 +7,7 @@
 //!    px, scaled with the image) finds round dips; the local maxima over the threshold are kept.
 //! 2. **Measured** on linear RGB: the mean in a disc (1.3 sigma) against the ring around it (2–3.5 sigma), per
 //!    colour: the dip (`1 − disc / ring`) and the ring's texture (its luminance spread over its mean).
-//! 3. **Kept** when the dip is between the sensitivity's minimum and 40 %, *neutral* (each colour's dip within a
+//! 3. **Kept** when the dip is between the sensitivity's minimum and 30 % ([`MAX_DIP`]), *neutral* (each colour's dip within a
 //!    quarter of the mean dip — a pebble, a shell, a mole or a shadow is coloured differently from what's around it,
 //!    a dust shadow is not), the ring *smooth* (texture under 40 % of the dip) and bright enough to see a shadow in.
 //! 4. **Alone and round:** another dip within 6 sigma (debris on sand, pebbles, footprints come in fields) or an
@@ -203,7 +203,9 @@ impl DustField {
         }
         let long = self.w.max(self.h) as f64;
         // (a spot's radius covers its soft edge: the disc measuring its dip is a little smaller)
-        let r = (radius * long * 0.65).clamp(1.0, 0.03 * long) as f32;
+        // (`max` then `min`, not `clamp`: on a 32-33 px image the ceiling `0.03 * long` is under the 1 px floor and
+        // `f64::clamp` panics when min > max; the ceiling wins there, as the most the image can measure)
+        let r = (radius * long * 0.65).max(1.0).min(0.03 * long) as f32;
         let (cx, cy) = ((x * self.w as f64) as f32, (y * self.h as f64) as f32);
         // near an edge the ring is cut: measure as large as fits
         let fit = cx.min(cy).min(self.w as f32 - 1.0 - cx).min(self.h as f32 - 1.0 - cy) / 2.75;
@@ -417,6 +419,36 @@ mod tests {
         assert!(textured > 0);
     }
 
+    /// The size gate of `DustField::new` and the probe radius bound at the smallest images: a 32-33 px long edge puts
+    /// the `0.03 * long` ceiling under the 1 px floor (a `clamp(1.0, ..)` panics there).
+    #[test]
+    fn the_size_gate_and_the_probe_bound_hold_at_31_32_33_px() {
+        let sq = |n: usize| Rgba8 { width: n, height: n, data: vec![[90, 100, 120, 255]; n * n] };
+        // 31 on either side is refused; 32 and 33 are analysed
+        assert!(DustField::new(&sq(31)).is_none());
+        assert!(DustField::new(&Rgba8 { width: 31, height: 64, data: vec![[0; 4]; 31 * 64] }).is_none());
+        assert!(DustField::new(&Rgba8 { width: 64, height: 31, data: vec![[0; 4]; 31 * 64] }).is_none());
+        assert!(DustField::new(&Rgba8 { width: 32, height: 31, data: vec![[0; 4]; 32 * 31] }).is_none());
+        for n in [32usize, 33, 34] {
+            let f = DustField::new(&sq(n)).unwrap_or_else(|| panic!("{n} px is analysed"));
+            // every radius, from nothing to far past the image, at the middle and near the edges: no panic
+            for radius in [0.0, 1e-6, 0.01, 0.05, 0.5, 1e9] {
+                for (x, y) in [(0.5, 0.5), (0.0, 0.0), (1.0, 1.0), (0.25, 0.75)] {
+                    let _ = f.probe(x, y, radius);
+                }
+            }
+            // a flat image has no dust
+            assert!(f.detect(100.0).is_empty());
+            // the middle of a flat image measures: smooth, no dip
+            let p = f.probe(0.5, 0.5, 0.05).unwrap_or_else(|| panic!("{n}: the middle measures"));
+            assert!(p.dip.abs() < 1e-3, "{n}: {p:?}");
+        }
+        // the long edge sets the ceiling, so a 32 x 1000 strip (long edge 1000) is a normal image
+        let strip = Rgba8 { width: 32, height: 1000, data: vec![[90, 100, 120, 255]; 32_000] };
+        let f = DustField::new(&strip).unwrap_or_else(|| panic!("a 32 x 1000 strip is analysed"));
+        let _ = f.probe(0.5, 0.5, 0.01);
+    }
+
     #[test]
     fn probes_outside_or_on_tiny_images_are_none() {
         assert!(DustField::new(&Rgba8 { width: 8, height: 8, data: vec![[0; 4]; 64] }).is_none());
@@ -424,5 +456,127 @@ mod tests {
         assert!(f.probe(-0.1, 0.5, 0.01).is_none() && f.probe(0.5, f64::NAN, 0.01).is_none());
         assert!(f.probe(0.5, 0.5, 1e9).is_some());
         assert!(f.probe(0.0, 0.0, 0.01).is_none(), "no ring at a corner");
+    }
+
+    fn near(found: &[DustSpot], w: usize, h: usize, cx: f32, cy: f32) -> bool {
+        found.iter().any(|s| (s.x * w as f64 - f64::from(cx)).abs() < 3.0 && (s.y * h as f64 - f64::from(cy)).abs() < 3.0)
+    }
+
+    /// A smooth sky with a gaussian shadow `sx` wide and `sy` high at (`cx`, `cy`), `depth` deep.
+    fn sky_with_ellipse(w: usize, h: usize, shadows: &[(f32, f32, f32, f32, f32)]) -> Rgba8 {
+        let enc = |v: f32| (lcc_color::transfer::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+        let data: Vec<[u8; 4]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let mut t = 1.0;
+                for &(cx, cy, sx, sy, depth) in shadows {
+                    t *= 1.0 - depth * (-((x - cx).powi(2) / (2.0 * sx * sx) + (y - cy).powi(2) / (2.0 * sy * sy))).exp();
+                }
+                let v = (0.25 + 0.25 * (y / h as f32) + 0.04 * (x / w as f32)) * t;
+                [enc(v * 0.8), enc(v * 0.95), enc(v * 1.3), 255]
+            })
+            .collect();
+        Rgba8 { width: w, height: h, data }
+    }
+
+    /// A shadow darker than [`MAX_DIP`] is an object, not dust; one under it is dust.
+    #[test]
+    fn a_shadow_that_takes_too_much_light_is_an_object() {
+        let (w, h) = (600usize, 400usize);
+        let light = detect(&sky_with(w, h, &[(300.0, 200.0, 5.0, 0.22)]), 50.0);
+        assert!(near(&light, w, h, 300.0, 200.0) && light.len() == 1, "{light:?}");
+        assert!(light[0].dip < MAX_DIP);
+        let heavy = detect(&sky_with(w, h, &[(300.0, 200.0, 5.0, 0.6)]), 50.0);
+        assert!(heavy.is_empty(), "a shadow that dark is an object: {heavy:?}");
+        assert_eq!(MAX_DIP, 0.3);
+    }
+
+    /// A streak (a hair, a crease: much longer than wide) is not dust; a round shadow of the same depth is, and so is
+    /// a slightly oval one.
+    #[test]
+    fn a_streak_is_not_dust() {
+        let (w, h) = (600usize, 400usize);
+        let found = |sx: f32, sy: f32| detect(&sky_with_ellipse(w, h, &[(300.0, 200.0, sx, sy, 0.15)]), 50.0).len();
+        assert_eq!(found(2.0, 2.0), 1, "round");
+        assert_eq!(found(4.0, 2.0), 1, "twice as long as wide is an oval shadow, still dust");
+        assert_eq!(found(10.0, 2.0), 0, "five times as long as wide is a streak");
+        assert_eq!(found(12.0, 2.0), 0);
+    }
+
+    /// Dust is alone: a tight row of equal shadows (debris, pebbles, footprints) is not all dust. Three shadows 14 px
+    /// apart (sigma 5) are not each given, the same three far apart are.
+    #[test]
+    fn a_debris_field_is_not_dust() {
+        let (w, h) = (600usize, 400usize);
+        let row = |n: usize, spacing: f32| {
+            let shadows: Vec<(f32, f32, f32, f32)> = (0..n).map(|k| (200.0 + spacing * k as f32, 200.0, 5.0, 0.12)).collect();
+            detect(&sky_with(w, h, &shadows), 50.0).len()
+        };
+        assert_eq!(row(1, 0.0), 1);
+        assert_eq!(row(3, 100.0), 3, "alone each");
+        assert!(row(3, 14.0) <= 1, "three together are debris: {}", row(3, 14.0));
+    }
+
+    /// A probe at the edge, where the ring is mostly cut off, says nothing: a ring of fewer than 8 pixels is no measurement.
+    #[test]
+    fn a_ring_of_under_eight_pixels_is_no_measurement() {
+        let f = DustField::new(&sky_with(64, 64, &[])).unwrap();
+        // 1.6 px from the left edge: the radius fits only as 0.58 px, whose ring holds a handful of pixels
+        assert!(f.probe(1.6 / 64.0, 32.5 / 64.0, 0.02).is_none());
+        // 2.8 px in: the ring holds a dozen
+        assert!(f.probe(2.8 / 64.0, 32.5 / 64.0, 0.02).is_some());
+    }
+
+    /// A probe measures at most 3 % of the long edge, however large a radius it is asked for: past that the answers
+    /// are the same, and a 3 % shadow still shows.
+    #[test]
+    fn a_probe_radius_is_limited_to_three_percent_of_the_long_edge() {
+        let (w, h) = (600usize, 400usize);
+        let f = DustField::new(&sky_with(w, h, &[(300.0, 200.0, 6.0, 0.2)])).unwrap();
+        let (x, y) = (300.0 / w as f64, 200.0 / h as f64);
+        let (a, b, c) = (f.probe(x, y, 0.1).unwrap(), f.probe(x, y, 0.2).unwrap(), f.probe(x, y, 0.5).unwrap());
+        assert_eq!((a.dip, a.texture), (b.dip, b.texture));
+        assert_eq!((a.dip, a.texture), (c.dip, c.texture));
+        assert!(a.dip > 0.03, "{a:?}");
+        // under the limit the radius counts
+        let small = f.probe(x, y, 0.01).unwrap();
+        assert!(small.dip != a.dip);
+    }
+
+    /// Sensitivity sets how faint a shadow counts: a faint one is found at 100 and not at 0, and values past the
+    /// range are the ends of it.
+    #[test]
+    fn sensitivity_sets_how_faint_a_shadow_may_be() {
+        let (w, h) = (600usize, 400usize);
+        let img = sky_with(w, h, &[(300.0, 200.0, 3.0, 0.04)]);
+        let at = |s: f32| detect(&img, s).len();
+        assert_eq!(at(0.0), 0);
+        assert_eq!(at(100.0), 1);
+        assert_eq!((at(-40.0), at(900.0)), (0, 1));
+        // a clearer one is found at every sensitivity
+        let clear = sky_with(w, h, &[(300.0, 200.0, 5.0, 0.15)]);
+        assert_eq!((detect(&clear, 0.0).len(), detect(&clear, 100.0).len()), (1, 1));
+    }
+
+    /// At most 60 spots are given, the strongest, however many a photo holds (a speckled sky); every candidate list
+    /// before it is long enough not to cut the strong ones.
+    #[test]
+    fn at_most_sixty_spots_are_given_and_they_are_the_strongest() {
+        let (w, h) = (800usize, 533usize);
+        // 72 isolated shadows in a grid, each a little deeper than the one before
+        let shadows: Vec<(f32, f32, f32, f32)> =
+            (0..72).map(|k| (60.0 + 80.0 * (k % 9) as f32, 60.0 + 65.0 * (k / 9) as f32, 3.0, 0.05 + 0.004 * k as f32)).collect();
+        let found = detect(&sky_with(w, h, &shadows), 100.0);
+        assert_eq!(found.len(), 60, "{} spots", found.len());
+        // the weakest are the ones left out: the first eight are not there, the last fifty are (the shadows between are
+        // too close in depth to say)
+        for (k, (cx, cy, _, _)) in shadows.iter().enumerate() {
+            if k < 8 {
+                assert!(!near(&found, w, h, *cx, *cy), "shadow {k} at {cx},{cy} is among the 60");
+            } else if k >= 22 {
+                assert!(near(&found, w, h, *cx, *cy), "shadow {k} at {cx},{cy} is not among the 60");
+            }
+        }
+        assert!(found.windows(2).all(|p| p[0].strength >= p[1].strength), "strongest first");
     }
 }

@@ -1,21 +1,3 @@
-//! Running a model on an accelerator (the GPU, in `lcc-gpu`): the graph lowered to an `lcc-faces`
-//! [`Program`], the same flat list of device steps the face recognisers run on, so the GPU's face
-//! kernels serve the MediaPipe models too and every activation stays on the device between layers.
-//!
-//! The interpreter's tensors are NHWC; the device's are planar (NCHW), the layout the face kernels
-//! take. The program starts by transposing the input, then lowers the operators in graph order —
-//! `CONV_2D` and `DEPTHWISE_CONV_2D` as (grouped) convolutions, `PAD` as an identity convolution
-//! with padding, `MAX_POOL_2D`, `ADD`, `MUL`, `PRELU`, `RELU` and `LOGISTIC`, fused activations and
-//! folded PRELUs as their own steps — until the first one it cannot express (`RESHAPE` past the
-//! NHWC layout, `CONCATENATION`, `RELU6`, …). From there on the CPU runs the rest of the graph
-//! (for the face models, the few reshapes and concatenations that gather their outputs) on what the
-//! device gives back, transposed to NHWC on the device.
-//!
-//! The CPU stays the reference: [`Model::accelerate`] keeps an accelerator only after it agreed with
-//! the CPU on a test input (and, when asked, was faster), and the first device error drops it.
-//!
-//! Written in 2026 on the interpreter's own operator definitions ([`crate::ops`]).
-
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
@@ -26,17 +8,14 @@ use lcc_faces::net::program::{Arg, Binary as DevBinary, INPUT, Op, Program, Step
 use crate::ops::{Act, BinOp, Post, Unary};
 use crate::{Kind, Model, Result, bad, dims4, numel};
 
-/// Inputs [`Model::accelerate`] times on each side when asked whether the device is faster.
 const BENCH_BATCH: usize = 8;
 
-/// A model's accelerator and its lowering (made on first use).
 #[derive(Default)]
 pub(crate) struct Device {
     accelerator: RwLock<Option<Arc<dyn Accelerator>>>,
     plan: OnceLock<Option<Plan>>,
 }
 
-/// A convolution with its weights in the device's layout.
 struct PlanConv {
     layer: usize,
     cin: usize,
@@ -52,7 +31,6 @@ struct PlanConv {
     pl: usize,
     oh: usize,
     ow: usize,
-    /// `[cout][cin / groups][kh][kw]`.
     weights: Vec<f32>,
     bias: Vec<f32>,
 }
@@ -74,20 +52,15 @@ struct PlanStep {
     free: Vec<usize>,
 }
 
-/// The model lowered: a device prefix, and where the CPU takes over.
 struct Plan {
     lens: Vec<usize>,
     steps: Vec<PlanStep>,
-    /// The tensors the device gives back (NHWC, as the interpreter holds them) and the values holding them.
     outputs: Vec<(usize, usize)>,
-    /// The first interpreter step the CPU runs.
     tail: usize,
-    /// Convolutions on the device (a plan without any is not worth a device).
     convs: usize,
 }
 
 impl Plan {
-    /// The program, borrowing the weights.
     fn program(&self) -> Program<'_> {
         let steps = self
             .steps
@@ -132,18 +105,15 @@ impl Plan {
     }
 }
 
-/// Strides of a planar `[n, c, h, w]` tensor, 0 along axes of size 1 (so it broadcasts).
 fn planar_strides([n, c, h, w]: [usize; 4]) -> [usize; 4] {
     let s = [c * h * w, h * w, w, 1];
     [n, c, h, w].iter().zip(s).map(|(d, s)| if *d == 1 { 0 } else { s }).collect::<Vec<_>>().try_into().unwrap_or([0; 4])
 }
 
-/// NHWC dims to the planar order `[n, c, h, w]`.
 fn planar([n, h, w, c]: [usize; 4]) -> [usize; 4] {
     [n, c, h, w]
 }
 
-/// NHWC values (`d`) in planar order.
 fn to_planar(data: &[f32], [n, h, w, c]: [usize; 4]) -> Option<Vec<f32>> {
     let mut out = Vec::with_capacity(data.len());
     for b in 0..n {
@@ -158,20 +128,15 @@ fn to_planar(data: &[f32], [n, h, w, c]: [usize; 4]) -> Option<Vec<f32>> {
     Some(out)
 }
 
-/// Builds a [`Plan`].
 struct Lower<'m> {
     m: &'m Model,
     lens: Vec<usize>,
     steps: Vec<PlanStep>,
-    /// Each tensor's device value (planar), if it has one.
     value: Vec<Option<usize>>,
     convs: usize,
-    /// Where this model's layer and constant ids start: unique in the process, so models sharing an accelerator
-    /// keep their weights apart.
     base: usize,
 }
 
-/// The next model's first id.
 static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 20);
 
 impl Lower<'_> {
@@ -190,7 +155,6 @@ impl Lower<'_> {
         out
     }
 
-    /// A tensor as an operand: its device value, or a constant (in planar order).
     fn operand(&self, t: usize, id: usize) -> Result<Option<PlanArg>> {
         if let Some(v) = self.value.get(t).copied().flatten() {
             return Ok(Some(PlanArg::Value(v)));
@@ -201,7 +165,6 @@ impl Lower<'_> {
         }
     }
 
-    /// `post` after a step making `x` (`channels` planes of `plane` values), or `None` when the device has no form.
     fn post(&mut self, x: usize, post: &Post, channels: usize, plane: usize, id: usize) -> Option<usize> {
         let len = *self.lens.get(x)?;
         let mut x = x;
@@ -223,7 +186,6 @@ impl Lower<'_> {
         Some(x)
     }
 
-    /// Lower interpreter step `si`; `Ok(false)` when the device has no form for it.
     fn step(&mut self, si: usize) -> Result<bool> {
         let s = self.m.steps.get(si).ok_or_else(|| bad("step index"))?;
         let base = self.base;
@@ -310,7 +272,6 @@ impl Lower<'_> {
                 if n != 1 || p.before[0] != 0 || p.out != out_dims || p.before[3] + c > oc {
                     return Ok(false);
                 }
-                // an identity convolution with the padding: depthwise when the channels stay, else 1 × 1 dense
                 let same = oc == c;
                 let groups = if same { c } else { 1 };
                 let weights = if same {
@@ -363,7 +324,6 @@ impl Lower<'_> {
                 }
                 match k.op {
                     BinOp::Prelu => {
-                        // per-channel slopes only
                         let (Some(x), Some(alpha)) = (x, self.m.consts.get(y_t).and_then(|c| c.as_deref())) else { return Ok(false) };
                         let alpha: Vec<f32> = match (k.b, alpha) {
                             ([1, 1, 1, c], a) if c == oc && a.len() == oc => a.to_vec(),
@@ -389,7 +349,6 @@ impl Lower<'_> {
                     }
                 }
             }
-            // the same values under another shape: still the same planes only when the NHWC dims are the same
             Kind::Copy if x.is_some() && self.dims(x_t)? == out_dims => x,
             _ => None,
         };
@@ -400,7 +359,6 @@ impl Lower<'_> {
         Ok(true)
     }
 
-    /// A step making tensor `t`'s NHWC values out of its planar value `v`.
     fn back_to_nhwc(&mut self, t: usize, v: usize) -> Result<usize> {
         let [n, h, w, c] = self.dims(t)?;
         if c == 1 || h * w == 1 {
@@ -412,7 +370,6 @@ impl Lower<'_> {
 }
 
 impl Model {
-    /// This model lowered for an accelerator, or `None` when not worth it (one input; some convolutions).
     fn plan(&self) -> Option<&Plan> {
         self.device
             .plan
@@ -458,14 +415,12 @@ impl Model {
         if l.convs == 0 {
             return Ok(None);
         }
-        // what the CPU needs back: what the rest of the graph reads, and the outputs the device made
         let mut wanted: Vec<usize> = self.steps.iter().skip(tail).flat_map(|s| s.ins.iter().copied()).collect();
         wanted.extend(self.outputs.iter().copied());
         wanted.sort_unstable();
         wanted.dedup();
         let mut outputs = Vec::new();
         for t in wanted {
-            // the CPU has the input itself
             if t == *input {
                 continue;
             }
@@ -473,7 +428,6 @@ impl Model {
             let back = l.back_to_nhwc(t, v)?;
             outputs.push((t, back));
         }
-        // the last step that reads each value; values nothing reads later are free after it
         let mut last: Vec<Option<usize>> = vec![None; l.lens.len()];
         for (at, step) in l.steps.iter().enumerate() {
             if let Some(x) = last.get_mut(step.out) {
@@ -498,31 +452,23 @@ impl Model {
         Ok(Some(Plan { lens: l.lens, steps: l.steps, outputs, tail, convs: l.convs }))
     }
 
-    /// The accelerator in use, if any.
     pub fn accelerator(&self) -> Option<Arc<dyn Accelerator>> {
         self.device.accelerator.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Stop using the accelerator: every run is on the CPU again.
     pub fn detach(&self) {
         *self.device.accelerator.write().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Whether the model has a device form at all (a one-input model with convolutions the device runs).
     pub fn can_accelerate(&self) -> bool {
         self.plan().is_some_and(|p| p.convs > 0)
     }
 
-    /// Of the interpreter's steps, how many run on the device (the rest run on the CPU after it), and of how many.
     #[doc(hidden)]
     pub fn device_steps(&self) -> (usize, usize) {
         (self.plan().map_or(0, |p| p.tail), self.steps.len())
     }
 
-    /// Run on `accelerator` from now on, but only after it gave the CPU's outputs on `probe` (the model's one input:
-    /// every output value within `tolerance` of the CPU's, relative to that output's largest magnitude) and, with
-    /// `require_faster`, ran a batch of inputs faster than the CPU ran them one after another. Returns why it was
-    /// not used; the model then stays on the CPU.
     pub fn accelerate(
         &self,
         accelerator: Arc<dyn Accelerator>,
@@ -531,17 +477,20 @@ impl Model {
         require_faster: bool,
     ) -> std::result::Result<(), String> {
         self.detach();
-        if !self.can_accelerate() {
+        let Some(plan) = self.plan() else { return Err("the model has no form the GPU runs".into()) };
+        if plan.convs == 0 {
             return Err("the model has no form the GPU runs".into());
         }
+        let prog_fp = plan.program().fingerprint();
         let cpu = self.run_cpu(&[probe]).map_err(|e| e.to_string())?;
+        let acc = accelerator.clone();
         *self.device.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Some(accelerator);
+        let eff_tol = if acc.precision() == "fp16" { tolerance.max(1e-2) } else { tolerance };
         let verdict = (|| {
-            // the first run uploads the weights and builds the kernels
             let dev = self.run_on_device(&[probe]).map_err(|e| e.to_string())?.and_then(|mut v| v.pop());
             let Some(dev) = dev else { return Err("the GPU did not take the model".to_string()) };
-            agree(&cpu, &dev, tolerance)?;
-            if require_faster {
+            agree(&cpu, &dev, eff_tol)?;
+            if require_faster && !acc.plan_cached(prog_fp) {
                 let batch = vec![probe; BENCH_BATCH];
                 let started = web_time::Instant::now();
                 let ran = self.run_on_device(&batch).map_err(|e| e.to_string())?;
@@ -554,18 +503,15 @@ impl Model {
                     self.run_cpu(&[x]).map_err(|e| e.to_string())?;
                 }
                 let cpu_time = started.elapsed();
+                let dev_ms = dev_time.as_secs_f64() * 1000.0;
+                let cpu_ms = cpu_time.as_secs_f64() * 1000.0;
+                acc.record_plan(prog_fp, dev_time < cpu_time, dev_ms, cpu_ms);
                 if dev_time >= cpu_time {
                     return Err(format!(
-                        "the GPU is not faster for this model ({:.0} ms against {:.0} ms on the CPU for {BENCH_BATCH} runs)",
-                        dev_time.as_secs_f64() * 1000.0,
-                        cpu_time.as_secs_f64() * 1000.0
+                        "the GPU is not faster for this model ({dev_ms:.0} ms against {cpu_ms:.0} ms on the CPU for {BENCH_BATCH} runs)"
                     ));
                 }
-                log::info!(
-                    "tflite: {BENCH_BATCH} runs take {:.1} ms on the GPU, {:.1} ms on the CPU",
-                    dev_time.as_secs_f64() * 1000.0,
-                    cpu_time.as_secs_f64() * 1000.0
-                );
+                log::info!("tflite: {BENCH_BATCH} runs take {dev_ms:.1} ms on the GPU, {cpu_ms:.1} ms on the CPU");
             }
             Ok(())
         })();
@@ -575,9 +521,6 @@ impl Model {
         verdict
     }
 
-    /// Each of `inputs` (the model's one input) on the accelerator, the CPU finishing what the device has no form
-    /// for; `Ok(None)` when there is no accelerator or it left the run to the CPU. A device error drops the
-    /// accelerator (and the run is left to the CPU).
     pub(crate) fn run_on_device(&self, inputs: &[&[f32]]) -> Result<Option<Vec<Vec<Vec<f32>>>>> {
         let Some(acc) = self.accelerator() else { return Ok(None) };
         let Some(plan) = self.plan() else { return Ok(None) };
@@ -611,8 +554,6 @@ impl Model {
     }
 }
 
-/// Whether `fast` gave `cpu`'s outputs: each value within `tolerance` of the CPU's, relative to that output's
-/// largest magnitude.
 fn agree(cpu: &[Vec<f32>], fast: &[Vec<f32>], tolerance: f32) -> std::result::Result<(), String> {
     if cpu.len() != fast.len() {
         return Err("the GPU gave a different number of outputs".into());
@@ -636,14 +577,12 @@ mod tests {
 
     #[test]
     fn planar_layout_reorders_channels_first() {
-        // NHWC 1×1×2×3: pixel 0 = [0,1,2], pixel 1 = [3,4,5]
         let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
         assert_eq!(to_planar(&x, [1, 1, 2, 3]), Some(vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]));
         assert_eq!(to_planar(&x[..4], [1, 1, 2, 3]), None);
         assert_eq!(planar_strides([1, 3, 1, 2]), [0, 2, 0, 1]);
     }
 
-    /// Runs programs on the CPU by the definitions of their steps (the contract `lcc-gpu` implements), or fails.
     struct Reference {
         fail: bool,
         nan: bool,
@@ -763,7 +702,6 @@ mod tests {
     fn the_lowered_model_gives_the_interpreters_outputs() {
         let m = Model::from_bytes(&crate::tests::tiny_model(crate::CONV_2D)).unwrap();
         assert!(m.can_accelerate());
-        // the convolution on the device, the reshape to [1, 12] on the CPU after it
         assert_eq!(m.device_steps(), (1, 2));
         m.accelerate(Arc::new(Reference { fail: false, nan: false }), &crate::tests::tiny_input(), 1e-5, false).unwrap();
         assert!(m.accelerator().is_some());
@@ -777,7 +715,6 @@ mod tests {
         }
         let batch = m.run_batch(&[&x, &y]).unwrap();
         assert!(agree(&batch[1], &m.run_cpu(&[&y]).unwrap(), 1e-5).is_ok());
-        // a wrong-sized input is an error, not a panic, with an accelerator too
         assert!(m.run_batch(&[&x[..3]]).is_err());
         assert!(m.accelerator().is_some());
     }
@@ -787,12 +724,10 @@ mod tests {
         let m = Model::from_bytes(&crate::tests::tiny_model(crate::CONV_2D)).unwrap();
         let x = crate::tests::tiny_input();
         let want = m.run_cpu(&[&x]).unwrap();
-        // garbage on the test input: never attached
         assert!(m.accelerate(Arc::new(Reference { fail: false, nan: true }), &x, 1e-3, false).is_err());
         assert!(m.accelerator().is_none());
         assert!(m.accelerate(Arc::new(Reference { fail: true, nan: false }), &x, 1e-3, false).is_err());
         assert!(m.accelerator().is_none());
-        // attached, then lost: that run and every later one on the CPU, with the same answer
         m.accelerate(Arc::new(Reference { fail: false, nan: false }), &x, 1e-3, false).unwrap();
         *m.device.accelerator.write().unwrap() = Some(Arc::new(Reference { fail: true, nan: false }));
         assert_eq!(m.run(&[&x]).unwrap(), want);

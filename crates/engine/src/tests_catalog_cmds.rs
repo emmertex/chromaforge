@@ -72,6 +72,7 @@ fn backup_integrity_and_optimise_on_a_disk_catalog() {
     assert_eq!(info["onDisk"], true, "{info}");
     let r = s.execute("catalog.checkIntegrity", &json!({})).unwrap();
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["inconsistencies"], json!([]), "a sound catalog: nothing a repair would change, and the list is there");
     let root = lib.join("my-backups");
     let r = s.execute("catalog.backup", &json!({"dir": root.to_string_lossy()})).unwrap();
     let out = PathBuf::from(r["backup"].as_str().unwrap());
@@ -97,6 +98,31 @@ fn backup_integrity_and_optimise_on_a_disk_catalog() {
     assert!(mem.execute("catalog.backup", &json!({})).is_err());
     assert!(mem.execute("catalog.checkIntegrity", &json!({})).is_err());
     assert_eq!(mem.execute("catalog.backupIfDue", &json!({})).unwrap()["backup"], json!(null), "in memory");
+}
+
+#[test]
+fn damaged_catalog_settings_are_set_aside_and_the_user_told() {
+    let (lib, _src, mut s) = library("settings-damaged", 0);
+    s.close_library().unwrap();
+    drop(s);
+    let file = lib.join(lcc_catalog::library::SETTINGS_FILE);
+    std::fs::write(&file, b"{\"keepBackups\": \"lots\"").unwrap();
+    let mut s = Session::new().with_fs();
+    if let Err(e) = s.open_library(&lib, false) {
+        panic!("{e}");
+    }
+    let w = s.take_notices();
+    assert!(
+        w.iter().any(|n| matches!(n, crate::notice::Notice::SettingsSetAside { file, kept } if file == "catalog-settings.json" && kept.starts_with("catalog-settings.json.corrupt-"))),
+        "{w:?}"
+    );
+    assert!(s.take_notices().is_empty(), "told once");
+    assert!(!file.exists() || lcc_catalog::library::CatalogSettings::load_checked(&lib).1.is_none());
+    let kept = std::fs::read_dir(&lib).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("catalog-settings.json.corrupt-"));
+    assert!(kept, "the damaged file is kept aside");
+    let cs = lcc_catalog::library::CatalogSettings::load(&lib);
+    assert!(cs.keep_backups > 0, "backups stay on: {cs:?}");
+    s.close_library().unwrap();
 }
 
 #[test]
@@ -151,6 +177,11 @@ fn export_as_catalog_then_import_it_back_with_a_rule() {
     // the exported photos point at their copies: importing adds them as new photos
     let plan = s.execute("catalog.import", &json!({"path": entry, "preview": true})).unwrap();
     assert_eq!(plan["newPhotos"].as_array().unwrap().len(), 2, "{plan}");
+    // a sound catalog left nothing out: the numbers a window says are there, and zero (the detail is in `read` and `dropped`)
+    for key in ["readLeftOut", "readEventsFailed", "droppedTotal"] {
+        assert_eq!(plan[key], 0, "{key}: {plan}");
+    }
+    assert!(plan["read"].is_object() && plan["dropped"].is_object(), "{plan}");
     assert_eq!(s.catalog.len(), 3, "a preview changes nothing");
     let r = s.execute("catalog.import", &json!({"path": entry})).unwrap();
     assert_eq!(r["imported"], true);
@@ -226,6 +257,96 @@ fn reading_and_saving_xmp_records_a_stamp() {
     assert!(s.catalog.photo(id).unwrap().xmp.is_some());
 }
 
+/// Issue #1310: a sidecar the library was never in step with keeps its keywords on Save Metadata.
+#[test]
+fn saving_keeps_keywords_only_an_unsynced_sidecar_had() {
+    let (_lib, _src, mut s) = library("xmp-keep-keywords", 1);
+    let id = ids(&s)[0];
+    let orig = crate::sidecar::file_path(s.catalog.photo(id).unwrap()).unwrap().to_string();
+    let side = crate::sidecar::sidecar_path(&orig, s.sidecar_naming(id));
+    let md = lcc_meta::Metadata {
+        keywords: vec!["People".into(), "Anna".into(), "harbour".into()],
+        hierarchical_keywords: vec!["People|Anna".into(), "harbour".into()],
+        ..Default::default()
+    };
+    std::fs::write(&side, lcc_meta::write_xmp(&md, None)).unwrap();
+    assert_eq!(s.xmp_status(id), XmpStatus::Unknown);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": ["new"]})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let back = lcc_meta::parse_xmp(&std::fs::read_to_string(&side).unwrap()).unwrap().metadata;
+    let kws = lcc_catalog::keywords::from_file(&back.keywords, &back.hierarchical_keywords);
+    for k in ["new", "People|Anna", "harbour"] {
+        assert!(kws.iter().any(|x| x == k), "{k} kept: {kws:?}");
+    }
+    // the library holds them too, so a later save (now in step) keeps them
+    assert_eq!(s.xmp_status(id), XmpStatus::InSync);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Quay"})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let back = lcc_meta::parse_xmp(&std::fs::read_to_string(&side).unwrap()).unwrap().metadata;
+    assert!(back.keywords.iter().any(|k| k == "harbour"), "{:?}", back.keywords);
+    // once in step, a keyword removed here is removed from the file
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": ["new"]})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let back = lcc_meta::parse_xmp(&std::fs::read_to_string(&side).unwrap()).unwrap().metadata;
+    assert!(!back.keywords.iter().any(|k| k == "harbour"), "{:?}", back.keywords);
+}
+
+/// Issue #1310, automatic XMP writes: the first write of a sidecar the library was never in step
+/// with keeps the keywords only the sidecar had, as Save Metadata to File does.
+#[test]
+fn auto_write_keeps_keywords_only_an_unsynced_sidecar_had() {
+    let (_lib, _src, mut s) = library("xmp-auto-keep-keywords", 1);
+    let id = ids(&s)[0];
+    let orig = crate::sidecar::file_path(s.catalog.photo(id).unwrap()).unwrap().to_string();
+    let side = crate::sidecar::sidecar_path(&orig, s.sidecar_naming(id));
+    let md = lcc_meta::Metadata { keywords: vec!["harbour".into()], hierarchical_keywords: vec!["harbour".into()], ..Default::default() };
+    std::fs::write(&side, lcc_meta::write_xmp(&md, None)).unwrap();
+    assert_eq!(s.xmp_status(id), XmpStatus::Unknown);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": ["new"]})).unwrap();
+    s.settle_sidecar_writes().unwrap();
+    let back = lcc_meta::parse_xmp(&std::fs::read_to_string(&side).unwrap()).unwrap().metadata;
+    let kws = lcc_catalog::keywords::from_file(&back.keywords, &back.hierarchical_keywords);
+    for k in ["new", "harbour"] {
+        assert!(kws.iter().any(|x| x == k), "{k} kept: {kws:?}");
+    }
+    assert_eq!(s.xmp_status(id), XmpStatus::InSync);
+}
+
+/// Issue #1310 through undo: undoing the edit whose auto-write adopted the sidecar's keywords
+/// keeps them, so the next write doesn't remove them from the file.
+#[test]
+fn undo_after_an_auto_write_keeps_the_adopted_keywords() {
+    let (_lib, _src, mut s) = library("xmp-auto-undo-keywords", 1);
+    let id = ids(&s)[0];
+    let orig = crate::sidecar::file_path(s.catalog.photo(id).unwrap()).unwrap().to_string();
+    let side = crate::sidecar::sidecar_path(&orig, s.sidecar_naming(id));
+    let md = lcc_meta::Metadata { keywords: vec!["harbour".into()], hierarchical_keywords: vec!["harbour".into()], ..Default::default() };
+    std::fs::write(&side, lcc_meta::write_xmp(&md, None)).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": ["new"]})).unwrap();
+    s.settle_sidecar_writes().unwrap();
+    s.undo_step().unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.keywords.iter().any(|k| k == "harbour"));
+    s.settle_sidecar_writes().unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    s.settle_sidecar_writes().unwrap();
+    let back = lcc_meta::parse_xmp(&std::fs::read_to_string(&side).unwrap()).unwrap().metadata;
+    let kws = lcc_catalog::keywords::from_file(&back.keywords, &back.hierarchical_keywords);
+    assert!(kws.iter().any(|x| x == "harbour"), "kept after undo: {kws:?}");
+}
+
+#[test]
+fn hostile_sidecars_add_no_keywords_and_never_panic() {
+    let p = lcc_catalog::Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.jpg", "JPEG", 10, 10, "2026-01-01T00:00:00");
+    for xmp in ["", "<not xmp", "\u{feff}", "<x:xmpmeta><rdf:RDF><rdf:Description><dc:subject><rdf:Bag><rdf:li>", &"<".repeat(100_000)] {
+        assert!(crate::sidecar::sidecar_only_keywords(&p, xmp).is_empty(), "{xmp:.40}");
+    }
+    let many: Vec<String> = (0..10_000).map(|i| format!("k{i}")).collect();
+    let md = lcc_meta::Metadata { keywords: many, ..Default::default() };
+    assert!(crate::sidecar::sidecar_only_keywords(&p, &lcc_meta::write_xmp(&md, None)).len() <= 4096);
+}
+
 /// One photo with a written sidecar (rating 5) and that sidecar's path, with [`library`]'s folders
 /// and session first (bound in this order, the session drops before the folders).
 fn synced_photo(name: &str) -> (lcc_testkit::TempDir, lcc_testkit::TempDir, Session, PhotoId, PathBuf) {
@@ -257,7 +378,9 @@ fn auto_read_applies_a_sidecar_changed_only_on_disk() {
         std::fs::write(&side, bad).unwrap();
         let r = s.execute("photo.autoReadMetadata", &json!({"ids": [id.0]}));
         if let Ok(r) = r {
-            assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{bad:?} is reported: {r}");
+            // (a file that is cut off is left for a later look, `skipped`; one that is whole and unreadable is a failure)
+            let told = r["failed"].as_array().map_or(0, Vec::len) + r["skipped"].as_array().map_or(0, Vec::len);
+            assert_eq!(told, 1, "{bad:?} is reported: {r}");
         }
     }
     assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "nothing read from a broken file");
@@ -291,11 +414,327 @@ fn folder_sync_auto_reads_unless_turned_off() {
     let folder = side.parent().unwrap().to_string_lossy().to_string();
     s.execute("library.xmpPreferences", &json!({"autoRead": false})).unwrap();
     rerate_on_disk(&side, 1);
-    s.execute("folder.sync", &json!({"path": folder, "import": false})).unwrap();
+    s.execute("folder.synchronize", &json!({"path": folder, "importNew": false})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "off: only listed");
     s.execute("library.xmpPreferences", &json!({"autoRead": true})).unwrap();
-    s.execute("folder.sync", &json!({"path": folder, "import": false})).unwrap();
+    s.execute("folder.synchronize", &json!({"path": folder, "importNew": false})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().rating, 1);
+}
+
+/// The folder a `synced_photo` lives in.
+fn folder_of(side: &Path) -> String {
+    side.parent().unwrap().to_string_lossy().to_string()
+}
+
+/// With the automatic read, the reply counts the sidecars it read and the whole run, import included, is one undo step.
+#[test]
+fn folder_sync_counts_what_the_auto_read_read_and_is_one_undo_step() {
+    let (_lib, src, mut s, id, side) = synced_photo("xmpautosync-count");
+    let folder = folder_of(&side);
+    write_png(&src.join("fresh.png"), 9);
+    rerate_on_disk(&side, 1);
+    let r = s.execute("folder.synchronize", &json!({"path": folder})).unwrap();
+    assert_eq!((r["imported"].as_u64(), r["read"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert_eq!((r["failed"].clone(), r["conflicts"].clone()), (json!([]), json!([])), "{r}");
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.len()), (1, 2));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.len()), (5, 1), "the import and the read are one step");
+}
+
+/// `readMetadata` given as false or true is that choice; absent or null leaves it to the library's automatic read.
+#[test]
+fn folder_sync_read_metadata_given_unset_or_null() {
+    for (i, (param, read, rating, conflicts)) in [
+        (json!({"readMetadata": false}), 0, 5, false),
+        (json!({"readMetadata": true}), 1, 1, false),
+        (json!({"readMetadata": null}), 1, 1, true),
+        (json!({}), 1, 1, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_lib, _src, mut s, id, side) = synced_photo(&format!("xmpautosync-param{i}"));
+        rerate_on_disk(&side, 1);
+        let mut params = json!({"path": folder_of(&side), "importNew": false});
+        params.as_object_mut().unwrap().extend(param.as_object().unwrap().clone());
+        let r = s.execute("folder.synchronize", &params).unwrap();
+        assert_eq!(r["read"].as_u64(), Some(read), "{param}: {r}");
+        assert_eq!(s.catalog.photo(id).unwrap().rating, rating, "{param}: {r}");
+        assert_eq!(r.get("conflicts").is_some(), conflicts, "`conflicts` is the automatic read's: {param}: {r}");
+    }
+}
+
+/// A photo changed here and in its sidecar is a conflict of the synchronize: reported, nothing read over the edit.
+#[test]
+fn folder_sync_reports_a_conflict_and_keeps_the_edit() {
+    let (_lib, _src, mut s, id, side) = synced_photo("xmpautosync-conflict");
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    rerate_on_disk(&side, 2);
+    let r = s.execute("folder.synchronize", &json!({"path": folder_of(&side), "importNew": false})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["conflicts"].clone()), (Some(0), json!([id.0])), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4, "the catalog's change is kept");
+}
+
+/// A sidecar the automatic read cannot take is told, not dropped: one cut off (still being written) as left alone, typed
+/// `incomplete` (it is no failure: a later look reads it); one whose saved settings are partly unreadable still read, with its
+/// warning in the reply, naming the photo.
+#[test]
+fn folder_sync_reports_what_the_auto_read_could_not_take() {
+    let (_lib, _src, mut s, id, side) = synced_photo("xmpautosync-failed");
+    let folder = folder_of(&side);
+    rerate_on_disk(&side, 1);
+    s.execute("folder.scanChanges", &json!({"path": folder})).unwrap();
+    // cut off after the scan found it whole
+    let whole = std::fs::read_to_string(&side).unwrap();
+    std::fs::write(&side, &whole[..whole.len() / 2]).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": folder, "scanned": true})).unwrap();
+    assert_eq!(r["read"].as_u64(), Some(0), "{r}");
+    assert_eq!(r["failed"], json!([]), "a file still being written is no failure: {r}");
+    let skipped = r["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{r}");
+    assert!(skipped[0]["path"].as_str().unwrap().ends_with("p0.png"), "{r}");
+    assert_eq!((skipped[0]["id"].as_u64(), skipped[0]["why"].as_str()), (Some(id.0), Some("incomplete")), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "nothing read from it");
+    // whole again, with settings the library cannot read all of
+    let meta = lcc_meta::Metadata { rating: Some(2), ..Default::default() };
+    std::fs::write(&side, lcc_meta::write_xmp(&meta, Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#))).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": folder, "importNew": false})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["failed"].clone()), (Some(1), json!([])), "{r}");
+    let w = r["warnings"].as_array().expect("the reply says what the read dropped");
+    assert_eq!((w[0]["code"].clone(), w[0]["fields"].clone()), (json!("settingsUnreadable"), json!(["lc:settings.light"])), "{r}");
+    assert_eq!(w[0]["photo"], json!(id.0), "the automatic read names the photo, as the explicit one does: {r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 2);
+}
+
+/// A photo the library never read from or wrote to its sidecar can't tell which side changed: a newer sidecar is left alone
+/// and named in `skipped` with the typed reason (it is not a failure, which `failed` is for), where it used to vanish from the
+/// reply.
+#[test]
+fn folder_sync_names_a_newer_sidecar_it_has_no_record_of() {
+    let (_lib, src, mut s) = library("xmpautosync-unstamped", 1);
+    let id = ids(&s)[0];
+    assert_eq!(s.xmp_status(id), XmpStatus::Unknown);
+    let meta = lcc_meta::Metadata { rating: Some(4), ..Default::default() };
+    std::fs::write(src.join("p0.xmp"), lcc_meta::write_xmp(&meta, None)).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": src.to_string_lossy(), "importNew": false})).unwrap();
+    assert_eq!(r["read"].as_u64(), Some(0), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 0, "not read over what the library holds");
+    assert_eq!(r["failed"], json!([]), "left alone on purpose is no failure: {r}");
+    let skipped = r["skipped"].as_array().unwrap();
+    assert!(skipped.len() == 1 && skipped[0]["path"].as_str().unwrap().ends_with("p0.png"), "{r}");
+    assert_eq!((skipped[0]["id"].as_u64(), skipped[0]["why"].as_str()), (Some(id.0), Some("noRecord")), "{r}");
+}
+
+/// What the automatic read does with each status, in one run: a sidecar changed on disk only is read, one changed on both
+/// sides is a conflict, and the rest is left alone with the typed reason of its status (a photo changed here with the file as
+/// the library last had it, one in step, one the library never read or wrote, a file cut off): none of it is a failure,
+/// and the report says each of them once, with the photo.
+#[test]
+fn folder_sync_sorts_every_photo_the_auto_read_looked_at_by_its_status() {
+    let (_lib, src, mut s) = library("xmpautosync-mixed", 6);
+    let ids = ids(&s);
+    let folder = src.to_string_lossy().to_string();
+    let side = |i: usize| src.join(format!("p{i}.xmp"));
+    // p0..p3, p5 saved (the library holds a record of each sidecar); p4 never
+    for i in [0usize, 1, 2, 3, 5] {
+        s.execute("photo.rate", &json!({"ids": [ids[i].0], "rating": 5})).unwrap();
+        s.execute("photo.saveMetadataToFile", &json!({"ids": [ids[i].0]})).unwrap();
+    }
+    rerate_on_disk(&side(0), 2); // changed on disk only: read
+    s.execute("photo.rate", &json!({"ids": [ids[1].0], "rating": 4})).unwrap();
+    rerate_on_disk(&side(1), 2); // both: conflict
+    s.execute("photo.rate", &json!({"ids": [ids[2].0], "rating": 3})).unwrap(); // here only: left alone, changedHere
+    // p3 is in step; p4 has a sidecar the library has no record of
+    let meta = lcc_meta::Metadata { rating: Some(1), ..Default::default() };
+    std::fs::write(side(4), lcc_meta::write_xmp(&meta, None)).unwrap();
+    rerate_on_disk(&side(5), 1); // changed on disk, and cut off after the scan
+    let whole = std::fs::read_to_string(side(5)).unwrap();
+    std::fs::write(side(5), &whole[..whole.len() / 2]).unwrap();
+    // (a scan that lists all six, as a scan racing with the edits above would)
+    let mut changes = crate::sync::FolderChanges::default();
+    changes.path = folder;
+    changes.metadata = ids
+        .iter()
+        .map(|id| crate::sync::FolderPhoto { id: id.0, path: crate::sidecar::file_path(s.catalog.photo(*id).unwrap()).unwrap().to_string() })
+        .collect();
+    let choice = crate::sync::SyncChoice { import_new: false, auto_read: true, ..Default::default() };
+    let r = crate::sync::synchronize(&mut s, changes, choice).unwrap();
+    assert_eq!((r.read, r.failed.clone()), (1, Vec::new()), "{r:?}");
+    assert_eq!(r.conflicts, Some(vec![ids[1].0]), "{r:?}");
+    let mut skipped: Vec<(u64, crate::sync::SyncSkipWhy)> = r.skipped.iter().map(|k| (k.id, k.why)).collect();
+    skipped.sort_by_key(|k| k.0);
+    use crate::sync::SyncSkipWhy::{ChangedHere, InSync, Incomplete, NoRecord};
+    assert_eq!(skipped, vec![(ids[2].0, ChangedHere), (ids[3].0, InSync), (ids[4].0, NoRecord), (ids[5].0, Incomplete)], "{r:?}");
+    // the reply's words are the documented ones: callers branch on them
+    let words: Vec<serde_json::Value> = [ChangedHere, InSync, NoRecord, Incomplete].iter().map(|w| serde_json::to_value(w).unwrap()).collect();
+    assert_eq!(words, vec![json!("changedHere"), json!("inSync"), json!("noRecord"), json!("incomplete")]);
+    assert!(r.skipped.iter().all(|k| k.path.ends_with(".png")), "each names its photo's file: {r:?}");
+    let ratings: Vec<u8> = ids.iter().map(|id| s.catalog.photo(*id).unwrap().rating).collect();
+    assert_eq!(ratings, vec![2, 4, 3, 5, 0, 5], "only p0 was read; the catalog's changes are kept");
+}
+
+/// A photo rated here after its sidecar was saved (auto-write off, the default) is not news at all: the sidecar is the library's
+/// own, the older side. The scan lists nothing, and the synchronize reports neither a failure nor a reason to read it (the old
+/// report said "no record of the last sync" and advised Read Metadata from File, which would have put the older rating back).
+#[test]
+fn a_photo_rated_here_since_its_sidecar_was_saved_is_neither_news_nor_a_failure() {
+    let (_lib, _src, mut s, id, side) = synced_photo("xmpautosync-changedhere");
+    let folder = folder_of(&side);
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    assert_eq!(s.xmp_status(id), XmpStatus::ChangedInCatalog);
+    let scan = s.execute("folder.scanChanges", &json!({"path": folder})).unwrap();
+    assert_eq!(scan["metadata"], json!([]), "{scan}");
+    let r = s.execute("folder.synchronize", &json!({"path": folder, "importNew": false})).unwrap();
+    assert_eq!((r["read"].clone(), r["failed"].clone(), r.get("skipped").cloned()), (json!(0), json!([]), None), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+}
+
+/// Every reader of a sidecar leaves the photo in step with it, and says the same of what it could not carry over: Read
+/// Metadata from File, the folder-wide read and Synchronize's explicit and automatic reads, given one sidecar (a rating and
+/// saved settings with an unreadable key), leave the same photo, the same status, and the same typed warning naming the photo.
+#[test]
+fn every_reader_of_a_sidecar_reads_the_same_state_and_the_same_warning() {
+    let settings = r#"{"light": "bright", "effects": {"clarity": 40}}"#;
+    let meta = lcc_meta::Metadata { rating: Some(2), ..Default::default() };
+    let mut seen: Vec<(String, u8, f64, XmpStatus, Vec<serde_json::Value>)> = Vec::new();
+    for how in ["photo", "folder", "sync", "auto"] {
+        let (_lib, src, mut s) = library(&format!("xmpreaders-{how}"), 1);
+        let id = ids(&s)[0];
+        if how == "auto" {
+            // the automatic read acts on a photo the library has a record of
+            s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+        }
+        std::fs::write(src.join("p0.xmp"), lcc_meta::write_xmp(&meta, Some(settings))).unwrap();
+        let folder = src.to_string_lossy().to_string();
+        let r = match how {
+            "photo" => s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap(),
+            "folder" => s.execute("folder.readMetadata", &json!({"path": folder})).unwrap(),
+            "sync" => s.execute("folder.synchronize", &json!({"path": folder, "importNew": false, "readMetadata": true})).unwrap(),
+            _ => s.execute("folder.synchronize", &json!({"path": folder, "importNew": false})).unwrap(),
+        };
+        let p = s.catalog.photo(id).unwrap();
+        // (each library has its own folder: the path is compared by its file)
+        let mut warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+        for w in &mut warnings {
+            assert!(w["path"].as_str().unwrap_or_default().ends_with("p0.png"), "{how}: {w}");
+            w["path"] = json!("p0.png");
+        }
+        seen.push((how.to_string(), p.rating, p.develop.effects.clarity, s.xmp_status(id), warnings));
+    }
+    let (first, rest) = seen.split_first().unwrap();
+    assert_eq!((first.1, first.2, first.3), (2, 40.0, XmpStatus::InSync), "{first:?}");
+    assert_eq!(first.4.len(), 1, "{first:?}");
+    assert_eq!(first.4[0]["photo"], json!(1), "the warning names its photo: {first:?}");
+    for other in rest {
+        assert_eq!((other.1, other.2, other.3), (first.1, first.2, first.3), "{} reads as {}: {other:?} {first:?}", other.0, first.0);
+        assert_eq!(other.4, first.4, "{} warns as {}", other.0, first.0);
+    }
+}
+
+/// A photo read by the folder-wide read is in step with its sidecar afterwards, so another app's next save is read by the
+/// next synchronize rather than left as "no record" (the folder read used to leave the photo `unknown`).
+#[test]
+fn folder_read_metadata_leaves_the_photos_in_step() {
+    let (_lib, src, mut s) = library("xmpfolderread-stamp", 1);
+    let id = ids(&s)[0];
+    let meta = lcc_meta::Metadata { rating: Some(2), ..Default::default() };
+    std::fs::write(src.join("p0.xmp"), lcc_meta::write_xmp(&meta, None)).unwrap();
+    s.execute("folder.readMetadata", &json!({"path": src.to_string_lossy()})).unwrap();
+    assert_eq!(s.xmp_status(id), XmpStatus::InSync);
+    let meta = lcc_meta::Metadata { rating: Some(4), ..Default::default() };
+    std::fs::write(src.join("p0.xmp"), lcc_meta::write_xmp(&meta, Some("{}")) + "\n<!-- later -->\n").unwrap();
+    let side = src.join("p0.xmp");
+    std::fs::File::options().write(true).open(&side).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": src.to_string_lossy(), "importNew": false})).unwrap();
+    assert_eq!((r["read"].as_u64(), r["failed"].clone(), r.get("skipped").cloned()), (Some(1), json!([]), None), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+}
+
+/// A parameter of the wrong type is an error that names it, and nothing is done: a mistyped `scanned` never turns the
+/// refusal to act on an unreviewed folder into a fresh scan, `"false"` never stays a yes, and a string is never taken for
+/// `readMetadata` unset (which switches on the automatic read). Absent and null are the same (unset), for every flag.
+#[test]
+fn folder_synchronize_refuses_parameters_of_the_wrong_type_or_unknown() {
+    let (_lib, src, mut s) = library("xmpsyncparams", 1);
+    let id = ids(&s)[0];
+    let folder = src.to_string_lossy().to_string();
+    write_png(&src.join("fresh.png"), 9);
+    let meta = lcc_meta::Metadata { rating: Some(4), ..Default::default() };
+    std::fs::write(src.join("p0.xmp"), lcc_meta::write_xmp(&meta, None)).unwrap();
+    for bad in [
+        json!({"readMetadata": "true"}),
+        json!({"readMetadata": 1}),
+        json!({"importNew": "false"}),
+        json!({"importDuplicates": 0}),
+        json!({"relinkMoved": "no"}),
+        json!({"removeMissing": "false"}),
+        json!({"scanned": "true"}),
+        json!({"disk": "yes"}),
+        json!({"readmetadata": true}),
+        json!({"path": 5}),
+    ] {
+        let mut params = json!({"path": folder});
+        params.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        let e = s.execute("folder.synchronize", &params).unwrap_err().to_string();
+        let key = bad.as_object().unwrap().keys().next().unwrap().clone();
+        assert!(e.contains(&format!("`{key}`")) || e.contains(&key), "{bad}: the error names the parameter: {e}");
+        assert_eq!((s.catalog.len(), s.catalog.photo(id).unwrap().rating), (1, 0), "{bad}: nothing was done");
+    }
+    // (the scan a dry run takes is held to the same)
+    assert!(s.execute("folder.scanChanges", &json!({"path": folder, "disk": "yes"})).is_err());
+    // null is unset, as absent is
+    let r =
+        s.execute("folder.synchronize", &json!({"path": folder, "importNew": null, "scanned": null, "readMetadata": null, "disk": null})).unwrap();
+    assert_eq!(r["imported"], 1, "{r}");
+}
+
+/// `folder.watchPreferences` has one convention too: absent or null leaves a preference as it is; a value of the wrong type
+/// or a key it doesn't have is an error and changes nothing (a non-text `newFiles` was silently ignored and the reply said
+/// success).
+#[test]
+fn folder_watch_preferences_refuse_wrong_types_and_leave_null_alone() {
+    let mut s = Session::new();
+    s.execute("folder.watchPreferences", &json!({"poll": true, "intervalMinutes": 7, "newFiles": "add"})).unwrap();
+    for bad in
+        [json!({"newFiles": 5}), json!({"poll": "off"}), json!({"intervalMinutes": "7"}), json!({"intervalMinutes": 1.5}), json!({"pol": false})]
+    {
+        assert!(s.execute("folder.watchPreferences", &bad).is_err(), "{bad}");
+    }
+    let p = s.execute("folder.watchPreferences", &json!({"poll": null, "intervalMinutes": null, "newFiles": null})).unwrap();
+    assert_eq!((p["poll"].as_bool(), p["intervalMinutes"].as_u64(), p["newFiles"].as_str()), (Some(true), Some(7), Some("add")), "{p}");
+}
+
+/// The automatic read failing as a whole (writes to the folder still running on a slow share) does not throw away what the
+/// synchronize did before it: the report comes back, with the failure in it.
+#[cfg(unix)]
+#[test]
+fn folder_sync_keeps_its_report_when_the_auto_read_fails() {
+    let (_lib, src, mut s, id, side) = synced_photo("xmpautosync-stuck");
+    let folder = folder_of(&side);
+    // a second photo whose automatic write is stuck (a share that stopped answering)
+    write_png(&src.join("p1.png"), 7);
+    s.execute("folder.synchronize", &json!({"path": folder})).unwrap();
+    let other = ids(&s).into_iter().find(|i| *i != id).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.set_background_sidecar_writes(true);
+    s.flush_sidecar_writes();
+    s.set_sidecar_flush_limit(std::time::Duration::from_millis(100));
+    let held = src.join("p1.xmp");
+    let _ = std::fs::remove_file(&held);
+    crate::sidecar_writer::stall::hold(&held);
+    s.execute("photo.rate", &json!({"ids": [other.0], "rating": 3})).unwrap();
+    // new file to import, and the first photo's sidecar changed by another app
+    write_png(&src.join("fresh.png"), 9);
+    rerate_on_disk(&side, 1);
+    let r = s.execute("folder.synchronize", &json!({"path": folder}));
+    crate::sidecar_writer::stall::release(&held);
+    s.set_sidecar_flush_limit(std::time::Duration::from_secs(10));
+    s.set_background_sidecar_writes(false);
+    let r = r.expect("the synchronize was done: its report is not an error");
+    assert_eq!(r["imported"].as_u64(), Some(1), "{r}");
+    let failed = r["failed"].as_array().unwrap();
+    assert!(failed.iter().any(|f| f[1].as_str().is_some_and(|m| m.contains("still running"))), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "nothing was read");
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, Rect, Sense, pos2, vec2};
 use lcc_develop::{ControlSpec, Preset, Section, Track};
 use lcc_engine::presets::PresetList;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::icons::{Icon, paint};
 use crate::module::PanelId;
@@ -48,13 +48,16 @@ impl AppliedPreset {
     }
 
     /// A later edit, undo or redo (on any photo) owns the undo step: the slider may never replace it.
+    /// Moves of the view since the preset (visiting another photo and back) don't: they sit above it.
     fn is_stale(&self, session: &lcc_engine::Session) -> bool {
         !(self.commits == session.commits()
             && session.interaction.is_none()
             && session.redo.is_empty()
             && session
                 .undo
-                .last()
+                .iter()
+                .rev()
+                .find(|entry| !entry.is_navigation())
                 .and_then(|entry| entry.label.strip_prefix("Preset: "))
                 .is_some_and(|name| session.presets.iter().any(|preset| preset.id == self.id && preset.name == name)))
     }
@@ -176,9 +179,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
             let r = ui.checkbox(&mut app.ui.preset_thumbs, crate::i18n::tr("Show Thumbnails"));
             register(ui.ctx(), "presetMenu:thumbnails", r.rect);
             ui.separator();
+            let r = ui.button(crate::i18n::tr("Manage Presets…"));
+            register(ui.ctx(), "presetMenu:manage", r.rect);
+            if r.clicked() {
+                let _ = app.run("dialog.presetsManager", json!({}));
+            }
+            ui.separator();
             if ui.button(crate::i18n::tr("Import Presets…")).clicked() {
                 let _ = app.run("file.importPresets", json!({}));
             }
+
             let any_user = app.session.presets.iter().any(|p| !p.builtin);
             if ui.add_enabled(any_user, egui::Button::new(crate::i18n::tr("Export User Presets…"))).clicked() {
                 let _ = app.run("file.exportPresets", json!({}));
@@ -208,17 +218,20 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
                 shade: lcc_develop::Shade::Plain,
             };
             let out = slider(ui, &spec, last.amount, true, None);
-            if let Some(v) = out.value
-                && app.run("edit.undo", json!({})).is_ok()
-            {
-                // Only replace the most recent preset; never undo intervening edits.
-                if app.run("preset.apply", json!({"id": &last.id, "amount": v, "followAutoSync": true})).is_ok() {
-                    AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
-                    ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, last.id, v)));
-                } else {
-                    let _ = app.run("edit.redo", json!({}));
-                    ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+            if let Some(v) = out.value {
+                // the moves of the view since the preset stay above its step
+                let held = app.session.set_aside_navigation();
+                if app.run("edit.undo", json!({})).is_ok() {
+                    // Only replace the most recent preset; never undo intervening edits.
+                    if app.run("preset.apply", json!({"id": &last.id, "amount": v, "followAutoSync": true})).is_ok() {
+                        AppliedByPhoto::remember(ui.ctx(), &app.session, &last.id);
+                        ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, last.id, v)));
+                    } else {
+                        let _ = app.run("edit.redo", json!({}));
+                        ui.data_mut(|d| d.remove::<AppliedPreset>(amt_id));
+                    }
                 }
+                app.session.restore_navigation(held);
             }
             divider(ui);
         } else if last.as_ref().is_some_and(|last| last.is_stale(&app.session)) {
@@ -230,7 +243,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
         let marked = AppliedByPhoto::of(ui.ctx(), &app.session, active);
         let thumbs = app.ui.preset_thumbs && active.is_some();
         let row_h = if thumbs { 54.0 } else { 26.0 };
-        let groups = grouped(ui.ctx(), &app.session, app.ui.settings.user_presets_first);
+        let groups = grouped(ui.ctx(), &app.session, app.ui.settings.user_presets_first, &app.ui.settings.preset_group_order);
         let mut all_user_folders = Vec::new();
         collect_all_user_folders(&groups, &mut all_user_folders);
         all_user_folders.sort();
@@ -340,6 +353,16 @@ fn collect_all_user_folders(nodes: &[FolderNode], out: &mut Vec<String>) {
             out.push(n.path.clone());
         }
         collect_all_user_folders(&n.children, out);
+    }
+}
+
+/// The toast after a click applied preset `name`: the masks this build couldn't compute are named.
+fn applied_message(name: &str, out: &Value) -> String {
+    let skipped: Vec<&str> = out.get("skipped").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if skipped.is_empty() {
+        crate::i18n::tr_format!("Preset: {name}", name = name)
+    } else {
+        crate::i18n::tr_format!("Preset: {name}. Skipped AI masks this build can't compute: {masks}", name = name, masks = skipped.join(", "))
     }
 }
 
@@ -506,6 +529,11 @@ fn show_folder_node(
         if fav {
             paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 20.0, r.center().y), vec2(16.0, 16.0)), Icon::StarFilled, t.star);
         }
+        // adaptive: its masks are computed for each photo it is applied to
+        let adaptive = pr.has_ai_masks();
+        if adaptive {
+            ui.painter().text(pos2(r.right() - 34.0, r.center().y), Align2::RIGHT_CENTER, "AI", t.font(10.0), t.text_dim);
+        }
         if resp.hovered()
             && let Some(s) = look
         {
@@ -516,20 +544,23 @@ fn show_folder_node(
             }
         }
         // a click follows Auto Sync, as a slider does; the whole selection on purpose: the menu
-        if resp.clicked() && app.run("preset.apply", json!({"id": pid, "amount": 100, "followAutoSync": true})).is_ok() {
+        let resp = if adaptive { resp.on_hover_text(crate::i18n::tr("Adaptive: its masks are computed for each photo")) } else { resp };
+        if resp.clicked()
+            && let Ok(out) = app.run("preset.apply", json!({"id": pid, "amount": 100, "followAutoSync": true}))
+        {
             AppliedByPhoto::remember(ui.ctx(), &app.session, &pid);
             ui.data_mut(|d| d.insert_temp(amt_id, AppliedPreset::new(&app.session, pid.clone(), 100.0)));
             ui.data_mut(|d| d.remove::<(lcc_catalog::PhotoId, Preset, String)>(egui::Id::new("last-preset-hover")));
-            app.toast(ui.ctx(), crate::i18n::tr_format!("Preset: {name}", name = pname));
+            app.toast(ui.ctx(), applied_message(&pname, &out));
         }
         let (p_builtin, p_group) = (pr.builtin, pr.group.clone());
         crate::widgets::context_menu(&resp, |ui| {
             let selected = app.session.selection.ids.len();
             if selected > 1 && !app.session.auto_sync {
                 if ui.button(crate::i18n::tr_format!("Apply to {n} Selected Photos", n = selected)).clicked() {
-                    match app.run("preset.apply", json!({"id": pid, "amount": 100})) {
-                        Ok(_) => app.toast(ui.ctx(), crate::i18n::tr_format!("Preset {name} on {n} photos", name = pname, n = selected)),
-                        Err(e) => app.toast(ui.ctx(), e),
+                    // the overlay names the preset and the count; only a refusal is a toast
+                    if let Err(e) = app.run("preset.apply", json!({"id": pid, "amount": 100})) {
+                        app.toast_error(ui.ctx(), e);
                     }
                 }
                 ui.separator();
@@ -541,7 +572,9 @@ fn show_folder_node(
             if ui.button(crate::i18n::tr(if marked { "Remove from At Import" } else { "Add to At Import" })).clicked() {
                 let _ = app.run("preset.forImport", json!({"id": pid}));
             }
-            if ui.button(crate::i18n::tr("Hide")).clicked() {
+            let hide = ui.button(crate::i18n::tr("Hide"));
+            register(ui.ctx(), "item:presetHide", hide.rect);
+            if hide.clicked() {
                 let _ = app.run("preset.hide", json!({"id": pid, "hidden": true}));
                 app.toast(ui.ctx(), crate::i18n::tr("Hidden: Manage Presets… shows it again"));
             }
@@ -552,15 +585,21 @@ fn show_folder_node(
                 return;
             }
             ui.separator();
-            if ui.add_enabled(app.session.active().is_some(), egui::Button::new(crate::i18n::tr("Update with Current Settings…"))).clicked()
+            let update = ui.add_enabled(app.session.active().is_some(), egui::Button::new(crate::i18n::tr("Update with Current Settings…")));
+            register(ui.ctx(), "item:presetUpdate", update.rect);
+            if update.clicked()
                 && let Err(e) = app.run("dialog.updatePreset", json!({"id": pid}))
             {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
-            if app.session.preset_undo.as_ref().is_some_and(|(id, _)| *id == pid) && ui.button(crate::i18n::tr("Undo Update")).clicked() {
+            let undo = app.session.preset_undo.as_ref().is_some_and(|(id, _)| *id == pid).then(|| ui.button(crate::i18n::tr("Undo Update")));
+            if let Some(undo) = &undo {
+                register(ui.ctx(), "item:presetUndoUpdate", undo.rect);
+            }
+            if undo.is_some_and(|u| u.clicked()) {
                 match app.run("preset.undoUpdate", json!({})) {
                     Ok(_) => app.toast(ui.ctx(), crate::i18n::tr_format!("“{name}” has its old settings again", name = pname)),
-                    Err(e) => app.toast(ui.ctx(), e),
+                    Err(e) => app.toast_error(ui.ctx(), e),
                 }
             }
             if ui.button(crate::i18n::tr("Rename…")).clicked() {
@@ -590,20 +629,19 @@ fn show_folder_node(
 /// The path of the At Import group (a list like Favorites, not a folder).
 const AT_IMPORT: &str = "presetAtImport";
 
-/// The group new presets are saved into by default.
-const USER_PRESETS: &str = "User Presets";
-
 /// The presets by folder (hierarchical tree) after a Favorites group of the starred ones, if any;
 /// rebuilt only when the preset list changed (its generation). With `user_first` (Settings ▸
 /// Interface, issue #476; off by default, as in Lightroom Classic) the user's own groups come right
 /// after Favorites, "User Presets" first (LR-PRE-MANAGE); the built-in ones follow in their order.
-fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool) -> Arc<Vec<FolderNode>> {
+fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool, order: &[String]) -> Arc<Vec<FolderNode>> {
     let (presets, custom_folders) = (&session.presets, &session.preset_folders);
     let hidden = |id: &str| session.preset_hidden.iter().any(|h| h == id);
     let id = egui::Id::new("presets-grouped");
-    if let Some((generation, first, groups)) = ctx.data(|d| d.get_temp::<(u64, bool, Arc<Vec<FolderNode>>)>(id))
+    let order_hash = crate::preset_order::hash(order);
+    if let Some((generation, first, oh, groups)) = ctx.data(|d| d.get_temp::<(u64, bool, u64, Arc<Vec<FolderNode>>)>(id))
         && generation == presets.generation()
         && first == user_first
+        && oh == order_hash
     {
         return groups;
     }
@@ -641,7 +679,13 @@ fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool)
         }
     }
 
-    fn build_nodes(parent_path: Option<&str>, depth: usize, folder_data: &BTreeMap<String, (bool, bool, Vec<usize>)>) -> Vec<FolderNode> {
+    fn build_nodes(
+        parent_path: Option<&str>,
+        depth: usize,
+        folder_data: &BTreeMap<String, (bool, bool, Vec<usize>)>,
+        order: &[String],
+        user_first: bool,
+    ) -> Vec<FolderNode> {
         let mut direct_children: Vec<(String, String)> = Vec::new();
         for path in folder_data.keys() {
             match parent_path {
@@ -661,24 +705,24 @@ fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool)
             }
         }
 
-        direct_children.sort_by_key(|a| a.0.to_lowercase());
-
         let mut nodes = Vec::new();
         for (name, full_path) in direct_children {
             let (builtin, user, items) = folder_data.get(&full_path).cloned().unwrap_or((false, false, Vec::new()));
-            let children = build_nodes(Some(&full_path), depth + 1, folder_data);
+            let children = build_nodes(Some(&full_path), depth + 1, folder_data, order, user_first);
             let any_builtin = builtin || children.iter().any(|c| c.builtin);
             let any_user = user || children.iter().any(|c| c.user);
             nodes.push(FolderNode { name, path: full_path, builtin: any_builtin, user: any_user, favorites: false, depth, items, children });
         }
+        // the order the Presets Manager shows too: where the user dragged them, then (with the
+        // option) the user's own first, "User Presets" leading them, then by name
+        let top = parent_path.is_none();
+        nodes.sort_by_cached_key(|n| {
+            crate::preset_order::sibling_key(order, &n.path, crate::preset_order::user_rank(user_first, top, &n.path, n.builtin, n.user))
+        });
         nodes
     }
 
-    let mut roots = build_nodes(None, 0, &folder_data);
-    // the user's own groups first ("User Presets" leading them), the built-in ones after
-    if user_first {
-        roots.sort_by_key(|n| (n.builtin || !n.user, n.path != USER_PRESETS));
-    }
+    let mut roots = build_nodes(None, 0, &folder_data, order, user_first);
 
     fn collect_starred(nodes: &[FolderNode], presets: &PresetList) -> Vec<usize> {
         let mut starred = Vec::new();
@@ -729,7 +773,7 @@ fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool)
     }
 
     let groups = Arc::new(roots);
-    ctx.data_mut(|d| d.insert_temp(id, (presets.generation(), user_first, groups.clone())));
+    ctx.data_mut(|d| d.insert_temp(id, (presets.generation(), user_first, order_hash, groups.clone())));
     groups
 }
 
@@ -742,6 +786,8 @@ fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool)
 /// the rows in view are built (10 000+ presets made an open picker take seconds a frame).
 /// Returns the id of the preset clicked.
 pub fn picker_rows(ui: &mut egui::Ui, salt: &str, session: &lcc_engine::Session, selected: Option<&str>) -> Option<String> {
+    // folds, stars and the search work in place: a key choosing a row leaves the list open as a click does
+    crate::popup_typeahead::stays_open(ui);
     let presets = &session.presets;
     let t = Tokens::get(ui.ctx());
     // a search over names and groups (LR-PRESET-PICKER), kept per picker while it is open
@@ -1071,7 +1117,7 @@ mod tests {
         assert!(warm < bw, "list order differs from panel order");
 
         let ctx = egui::Context::default();
-        let groups = grouped(&ctx, &session, false);
+        let groups = grouped(&ctx, &session, false, &[]);
         assert_eq!(groups[0].name, "Favorites");
         assert!(!groups[0].user && !groups[0].builtin, "not a Move to Group target");
         // B&W, then Color, then the user groups
@@ -1087,7 +1133,7 @@ mod tests {
         for id in ["lc.warm-glow", "lc.bw-selenium", "user.mine"] {
             session.execute("preset.favorite", &json!({"id": id})).unwrap();
         }
-        let groups = grouped(&ctx, &session, false);
+        let groups = grouped(&ctx, &session, false, &[]);
         assert_eq!(groups[0].name, "B&W", "no Favorites group without favourites");
     }
 
@@ -1113,7 +1159,7 @@ mod tests {
         session.presets.push(Preset { id: "user.a".into(), name: "A".into(), group: "Aaa Mine".into(), builtin: false, ..base });
         session.execute("preset.favorite", &json!({"id": "lc.warm-glow"})).unwrap();
         let ctx = egui::Context::default();
-        let names = |first| grouped(&ctx, &session, first).iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+        let names = |first| grouped(&ctx, &session, first, &[]).iter().map(|g| g.name.clone()).collect::<Vec<_>>();
         let off = names(false);
         assert_ne!(off[1], "User Presets", "default order unchanged");
         let on = names(true);
@@ -1124,7 +1170,38 @@ mod tests {
         assert_eq!(rest_off, rest_on, "every other group keeps its place");
     }
 
+    /// The order the user drags groups to in the Presets Manager is the panel's order too, top level and inside a group.
+    #[test]
+    fn the_panel_follows_the_order_the_user_set() {
+        let mut session = lcc_engine::Session::with_demo();
+        let base = session.presets.iter().find(|p| p.id == "lc.warm-glow").unwrap().clone();
+        for (id, g) in [("user.z", "Zeta"), ("user.a", "Alpha"), ("user.n1", "Alpha/Two"), ("user.n2", "Alpha/One")] {
+            session.presets.push(Preset { id: id.into(), name: id.into(), group: g.into(), builtin: false, ..base.clone() });
+        }
+        let ctx = egui::Context::default();
+        let names = |order: &[String]| grouped(&ctx, &session, false, order).iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+        let plain = names(&[]);
+        let (a, z) = (plain.iter().position(|n| n == "Alpha").unwrap(), plain.iter().position(|n| n == "Zeta").unwrap());
+        assert!(a < z, "A–Z at first: {plain:?}");
+        let order: Vec<String> = ["Zeta", "Alpha", "Alpha/Two", "Alpha/One"].iter().map(|s| s.to_string()).collect();
+        let placed = names(&order);
+        let at = |n: &str| placed.iter().position(|x| x == n).unwrap();
+        assert_eq!(at("Alpha"), at("Zeta") + 1, "Zeta, then Alpha: {placed:?}");
+        assert!(at("Zeta") <= 2, "the placed groups lead (after Favorites / At Import): {placed:?}");
+
+        let alpha = grouped(&ctx, &session, false, &order)
+            .iter()
+            .find(|g| g.name == "Alpha")
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(alpha, ["Two", "One"], "inside a group too");
+    }
+
     /// Issue #468: Preset folders and nested subfolders.
+
     #[test]
     fn nested_preset_folders_structure_and_hierarchy() {
         let mut session = lcc_engine::Session::with_demo();
@@ -1152,7 +1229,7 @@ mod tests {
         });
 
         let ctx = egui::Context::default();
-        let groups = grouped(&ctx, &session, false);
+        let groups = grouped(&ctx, &session, false, &[]);
 
         let mastin = groups.iter().find(|g| g.name == "Mastin Labs").expect("Mastin Labs folder at root");
         assert_eq!(mastin.depth, 0);

@@ -53,6 +53,55 @@ fn an_old_mask_moves_onto_the_photo_at_its_next_edit_without_moving_on_screen() 
     assert!(s.develop_of(id).unwrap().masks.iter().all(|m| m.on_photo));
 }
 
+/// Rotate attaches an old mask (drawn on the corrected frame) from the frame it was drawn on, then turns it with the
+/// photo: under a perspective correction, where attaching is not a no-op, a mask that was attached late (after the
+/// turn, or never) would sit where the correction puts it in the turned frame, not on its content. One turn through
+/// the command, and one to three through the function Auto Orient uses.
+#[test]
+fn rotate_attaches_an_old_mask_from_the_frame_it_was_drawn_on_before_turning_it() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.geometry.vertical = 40.0;
+    let drawn = Point::new(0.3, 0.4);
+    d.masks.push(Mask { id: 1, components: vec![radial(drawn)], on_photo: false, ..Default::default() });
+    s.catalog.apply(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d.clone()), label: "old".into(), edited: None }).unwrap();
+    // where the mask's numbers are once it is on the photo (the edit that attaches it turns nothing)
+    let mut attached = d.clone();
+    s.attach_masks(id, &d, &mut attached).expect("no automatic Upright is pending");
+    let c0 = centre(&attached).0;
+    assert!(attached.masks[0].on_photo && (c0.x - drawn.x).hypot(c0.y - drawn.y) > 0.005, "attaching moves its numbers: {c0:?}");
+    let turn = |p: Point, quarters: u8| (0..quarters).fold(p, |p, _| Point::new(1.0 - p.y, p.x));
+    for quarters in 1..=3u8 {
+        let t = crate::cmd::library::turned(&s, id, &d, true, quarters);
+        let c = centre(&t).0;
+        let want = turn(c0, quarters);
+        assert!(t.masks[0].on_photo, "{quarters} turns: attached");
+        assert!((c.x - want.x).hypot(c.y - want.y) < 1e-9, "{quarters} turns: {c:?}, not the attached mask turned: {want:?}");
+    }
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let now = active_dev(&s);
+    let (c, want) = (centre(&now).0, turn(c0, 1));
+    assert!(now.masks[0].on_photo && (c.x - want.x).hypot(c.y - want.y) < 1e-9, "Rotate Right: {c:?}, wanted {want:?}");
+}
+
+/// With an automatic Upright not analysed yet there is no frame to attach an old mask through
+/// ([`crate::Session::attach_masks`] refuses): Rotate still goes ahead, and the mask turns in the corrected frame it is on.
+#[test]
+fn rotate_turns_an_old_mask_in_the_corrected_frame_while_an_upright_is_pending() {
+    let s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.geometry.upright = lcc_develop::Upright::Auto;
+    d.geometry.vertical = 25.0;
+    d.masks.push(Mask { id: 1, components: vec![radial(Point::new(0.3, 0.4))], on_photo: false, ..Default::default() });
+    assert!(s.attach_masks(id, &d, &mut d.clone()).is_err(), "an automatic Upright is pending");
+    let t = crate::cmd::library::turned(&s, id, &d, true, 1);
+    let c = centre(&t).0;
+    assert!(!t.masks[0].on_photo, "still on the corrected frame");
+    assert!((c.x - 0.6).hypot(c.y - 0.3) < 1e-9, "turned with the corrected frame: {c:?}");
+}
+
 fn active_dev(s: &Session) -> lcc_develop::DevelopSettings {
     (*s.develop_of(s.active().unwrap()).unwrap()).clone()
 }
@@ -203,4 +252,62 @@ fn a_click_off_the_photo_on_an_old_object_mask_is_refused() {
     let e = s.execute("mask.objectPoint", &json!({"x": off.x, "y": off.y})).unwrap_err().to_string();
     assert!(e.contains("outside the photo"), "{e}");
     assert_eq!(active_dev(&s).masks, d.masks, "nothing changed");
+}
+
+/// An Object click on an old mask while an automatic Upright is pending: the click is in photo coordinates and the mask
+/// cannot be put on the photo (no frame that carries the Upright), so it is refused with the reason and nothing is
+/// stored (it used to store the photo-coordinate click on a mask still on the corrected frame, drawn displaced).
+#[test]
+fn a_click_on_an_old_object_mask_waits_for_a_pending_upright_analysis() {
+    use lcc_develop::Upright;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.geometry.upright = Upright::Auto;
+    let shape = MaskShape::Object { hint: vec![Point::new(0.3, 0.4)], exclude: Vec::new(), seg: None, detail: Vec::new(), edge: 0.0 };
+    d.masks = vec![Mask {
+        id: 1,
+        on_photo: false,
+        components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }],
+        ..Default::default()
+    }];
+    s.catalog.apply(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d.clone()), label: "Old".into(), edited: None }).unwrap();
+    s.active_mask = Some(1);
+    let e = s.execute("mask.objectPoint", &json!({"x": 0.5, "y": 0.5})).unwrap_err().to_string();
+    assert!(e.contains("Upright"), "{e}");
+    assert_eq!(active_dev(&s).masks, d.masks, "nothing was stored on the mask, and it is still on the corrected frame");
+    assert!(!active_dev(&s).masks[0].on_photo);
+}
+
+/// Old masks (on the corrected frame) are attached through a frame that carries the Upright the render uses: with an
+/// automatic Upright mode and no stored analysis there is none to carry, so the mask stays where it was drawn (on the
+/// corrected frame) until the analysis is stored, and is attached by the first edit after that.
+#[test]
+fn old_masks_wait_for_a_pending_upright_analysis_to_be_attached() {
+    use lcc_develop::Upright;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let apply = |s: &mut Session, d: &lcc_develop::DevelopSettings| {
+        s.catalog.apply(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d.clone()), label: "Set".into(), edited: None }).unwrap()
+    };
+    let mut d = active_dev(&s);
+    d.geometry.upright = Upright::Auto;
+    d.geometry.vertical = 25.0;
+    let p = Point::new(0.3, 0.4);
+    let mut old = radial_at(p);
+    old.on_photo = false;
+    d.masks = vec![old];
+    apply(&mut s, &d);
+    s.execute("mask.adjust", &json!({"id": 1, "values": {"exposure": 1.0}})).unwrap();
+    let now = active_dev(&s);
+    assert!(!now.masks[0].on_photo, "not attached through a frame without the Upright the render applies");
+    assert_eq!(centre(&now).0, p, "and not moved");
+    // once the analysis is stored, the next edit attaches it (a stored transform stands for the analysis)
+    let mut stored = now.clone();
+    stored.geometry.upright_transform = Some(lcc_geom::Homography([1.0, 0.02, 0.0, 0.0, 1.0, 0.0, 0.05, 0.0, 1.0]));
+    apply(&mut s, &stored);
+    s.execute("mask.adjust", &json!({"id": 1, "values": {"exposure": 0.5}})).unwrap();
+    let after = active_dev(&s);
+    assert!(after.masks[0].on_photo);
+    assert!((centre(&after).0.x - p.x).hypot(centre(&after).0.y - p.y) > 0.001, "attached through the transform: its numbers moved");
 }

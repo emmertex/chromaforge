@@ -7,6 +7,7 @@ description: The colour tools beyond the basic sliders.
 
 import Shot from '../../../components/Shot.astro';
 import { Aside } from '@astrojs/starlight/components';
+import NeedsImage from '../../../components/NeedsImage.astro';
 
 ## Two grading modes
 
@@ -52,28 +53,73 @@ The **Levels** section sits in the Edit panel just before the Tone Curve (the Mo
 - **Presets blend Levels from neutral.** At an Amount below 100 % the levels sit that far from neutral toward the preset's, whatever the photo had before, and a preset without the Levels group leaves them alone. Primaries do not work this way.
 - **An inverted range combined with a midtone** has not been checked against Capture One's Levels. Each alone has.
 
+## Tone Equalizer
+
+The **Tone Equalizer** (beyond Lightroom, after darktable's module of the same name) changes exposure by how bright a part of the photo is: lift the deep shadows a stop, hold the midtones, pull the bright areas down, without the flat look a curve gives. It sits in the Edit panel between Levels and the Tone Curve (the Modern layout puts it on the Tone card); open it with **Window ▸ Edit Sections ▸ Tone Equalizer**.
+
+<NeedsImage what="The Tone Equalizer section with the shadow bands raised, next to the photo" />
+
+- **Exposure by Luminance**: nine sliders, one for each brightness band from **-8 EV** (8 stops below middle grey, the deepest shadows) to **0 EV** (middle grey and brighter). Each moves its band by up to 2 stops either way. The bands are read after Exposure, so a band always means what you see.
+- **Preserve Details** (0–100): how much the bands follow areas rather than single pixels. At 100 a textured shadow is lifted as a whole and keeps its texture; at 0 the tool works as a plain curve, pixel by pixel, which flattens texture when you compress the range.
+- **Mask Size**: how large the areas are (relative to the photo, so a preview and an export match).
+- **Edge Refinement**: higher values keep the change from spilling across edges between a bright and a dark area (fewer halos); lower values blend more softly.
+- **Curve Smoothing**: how smoothly one band passes into the next.
+- The section's eye shows the photo without it, and its header reset returns every slider to its default. The Tone Equalizer copies and pastes as its own group, goes into presets (blending with the Amount) and shows in History.
+- **Scripts and agents**: the sliders are develop controls `toneEq.ev8` to `toneEq.ev0`, `toneEq.detail`, `toneEq.size`, `toneEq.edges` and `toneEq.smoothing` (`develop.set`); `section.toneEq` opens the section.
+
+### Good to know
+
+- **Lightroom does not see it.** It is saved in the app's own settings only, so Lightroom shows the photo without it.
+- It works on the whole photo; masks do not have their own Tone Equalizer, and there is no picker that shows which band a spot belongs to yet.
+
 ## Other colour tools
 - **Tone Curve**: point (RGB or per channel) and parametric, presets, import and export.
 - **Color Mixer**: eight-band HSL and B&W mix.
-- **Point Color**: pick a colour, shift its hue, saturation and luminance, with range and variance.
+- **Point Color**: pick a colour, shift its hue, saturation and luminance, with range and variance. See [Skin-tone uniformity](#skin-tone-uniformity) below.
 - **Calibration**: shadows tint, primary hue and saturation.
 - **White balance**: presets and eyedropper.
 - **Local colour**: Color Mixer, Point Color, curves and Colour Range inside masks.
+
+## Skin-tone uniformity
+
+<NeedsImage what="Point Color with a skin sample selected: the Uniformity sliders (Hue, Saturation, Lightness) between the shifts and the Range sliders" />
+
+Blotchy or uneven skin usually means the colours of the face spread around one tone: some patches redder, some paler,
+some more saturated. **Uniformity** evens them out, as Capture One's skin-tone tool does.
+
+1. In **Color Mixer ▸ Point Color**, pick the skin with the eyedropper.
+2. Under **Uniformity**, raise **Hue Uniformity**, **Saturation Uniformity** or **Lightness Uniformity** (0–100). Each
+   pulls the colours inside the sample's range towards the sample, on that axis only: Hue evens out red and yellow
+   patches, Saturation evens out how strong the colour is, Lightness evens out bright and dark patches.
+3. Use **Range** to say how far from the sample the colours it touches may be; **Visualize range** shows them (on a display with a profile, in the display's own primaries, so it matches the slider on a wide-gamut screen).
+
+At 100 the colours closest to the sample take its value on that axis; colours near the edge of the range move less, so
+there is no hard edge. **Variance** still works next to it and moves all three axes at once. The same sliders are in a
+mask's Point Color, so you can even out one face only. Lightroom has no uniformity, so these sliders are not written to
+Lightroom XMP; your catalog and presets keep them.
 
 ## Profiles and looks
 <Shot name="profiles" alt="The Profile Browser" menu="Window ▸ Edit Panels ▸ Profile Browser" />
 
 - **Profile Browser** and **Profile Manager**: hide, rename, group, reorder.
 - Built-in raw and creative looks, with an Amount slider.
-- **Import** `.cube` LUT profiles; **export** a look as a LUT.
+- **Import** `.cube` LUT profiles; **export** a look as a LUT. A `.cube` that declares an input or video range (`LUT_3D_INPUT_RANGE`, `LUT_IN_VIDEO_RANGE`, `LUT_OUT_VIDEO_RANGE`; `LUT_3D_INPUT_RANGE 0 1`, the range every table is read in anyway, is accepted), or gives its size or domain twice, is refused with the reason (import lists it as failed) instead of loading with wrong colours.
 - **Camera profiles**: import, use, export DCP profiles; per-camera-body defaults.
 - **Create a camera profile** from a colour chart photo: **ColorChecker 24** or **SpyderCHECKR 24**. Uneven light across the chart (falloff, glare) is evened out before fitting by default.
+- **Camera Matching looks** from your own photos: shoot RAW + JPEG, select the raws together with their camera JPEGs (same names, same folder) and choose **Photo ▸ Develop Settings ▸ Create Camera Matching Look from Raw + JPEG**. The camera's tone and colour are fitted to the app's render of each raw and kept as a profile in the Profile Browser's **Camera Matching** group, with an Amount slider. Fit from raws at their import settings; a JPEG cropped or shaped differently from its raw is skipped. Shoot the JPEGs in another picture style (Vivid, Neutral, an older style) to make a look for that style. Only the fitted table is kept, nothing of the photos. More pairs with varied colours fit better.
 - **Camera colour**: Auto or Colorimetric calibration. Some cameras have a built-in calibration fitted to Lightroom's exports; the Pentax K-3 and Sony ILCE-7M5 are the newest. Colour for other models is estimated (partial; see [Raw support](../raw-support/)).
+- **Where a raw's colour starts**, first available first: your own default for the camera, your own `.dcp`, the camera's Lightroom calibration, the file's own colour matrices (DNG), the camera's measured matrices, a look fitted to the raw's camera JPEG, then estimated colour. A linear (already demosaiced) DNG that carries matrices but no look or usable preview of its own, such as some panorama or HDR merges, takes the camera's built-in or local colour profile instead of its plain matrices when the model has one; switch on **Calibrated camera colour** to use its own matrices. A calibration that only beats the per-photo JPEG fit on converted DNGs is the default for DNGs only.
+- **Calibrated camera colour** (at the top of the **Basic** group in Develop) keeps its place while a photo of a camera that offers it is still loading: it shows greyed out until the photo is decoded, so the controls under it don't jump when you move between photos.
+- **Raws and converted DNGs of a calibrated camera** come out equally bright. Fitted on both kinds, a calibration gives a raw (CR2, NEF, ARW…) the baseline exposure Lightroom gives it, which a converted DNG carries in the file. Fitted on raws alone, its tone already holds that baseline, so a converted DNG drops its own. The `.dcp` files `calibrate-lightroom` writes carry both numbers. A camera profile made elsewhere has neither, so under one a converted DNG can still look brighter than its raw.
+- **DNGs without a tone curve** in their embedded profile (Lightroom's "Adobe Standard" conversions) render with their `BaselineExposure` once more, as Lightroom shows them.
 
 ## Presets
 <Shot name="presets" alt="The Presets panel" />
 
 - Apply with an Amount slider; create, manage, import (`.lcpreset`, XMP, `.lrtemplate`).
+- **Taller or shorter**: drag the grip under the Presets panel in the left column; double-click it for the usual height. The height is kept between sessions.
+- **Order of the groups**: in the Presets Manager (**Photo ▸ Develop Settings ▸ Manage Presets…** or the panel's **⋯** menu), drag a group above or below another; a line shows where it goes. A drag only reorders, it never puts a group inside another. The Presets panel and the Manager share one order, kept between sessions. To move a group into or out of another, **Rename** it and edit its whole path (`Parent/Group`).
+- A group's eye in the Manager hides that group's own presets; the groups inside it keep theirs.
 
 ## Colour spaces and display
 - **Soft proofing** (`S`).

@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::testing::*;
 use crate::Session;
 
 fn session(dir: &std::path::Path, name: &str, port: u16) -> Session {
@@ -11,14 +12,6 @@ fn session(dir: &std::path::Path, name: &str, port: u16) -> Session {
     s.device_sync.exchange_every = Some(Duration::from_millis(200));
     s.open_library(dir.join(format!("{name}-lib")), false).unwrap();
     s
-}
-
-fn write_png(path: &std::path::Path, seed: usize) {
-    let (w, h) = (16usize, 12usize);
-    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9 + seed) as u8, (i / w * 13) as u8, 7, 255]).collect();
-    let img = lcc_raster::Rgba8 { width: w, height: h, data };
-    let bytes = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
-    std::fs::write(path, bytes).unwrap();
 }
 
 fn status(s: &mut Session) -> Value {
@@ -70,13 +63,16 @@ fn pair_up(a: &mut Session, b: &mut Session) {
     b.execute("sync.clearPairing", &json!({})).unwrap();
 }
 
-fn lan_skipped() -> bool {
-    // LAN discovery times out on the macOS CI runner; checked in person on real Macs instead
-    if cfg!(target_os = "macos") && std::env::var_os("CI").is_some() {
-        lcc_testkit::skip!(System, "LAN discovery on the macOS CI runner (tested in person)");
-        return true;
-    }
-    false
+/// A test's session never opens a socket another machine can reach (the system's firewall asks about
+/// each rebuilt test binary that does): only `with_default_peers`, the app's, asks for the network.
+#[test]
+fn a_test_session_listens_on_127_0_0_1_only() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-loopback");
+    let mut s = session(&dir, "a", 22_999);
+    s.execute("sync.find", &json!({"on": true})).unwrap();
+    let bound = s.device_sync.service.as_ref().expect("sync.find starts the service").listening_on();
+    assert!(bound.iter().all(|a| a.ip().is_loopback()), "{bound:?}");
+    assert_eq!(Session::new().with_default_peers().device_sync.reach, lcc_peer::Reach::Lan, "the app still finds devices on the network");
 }
 
 fn collection<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
@@ -88,9 +84,6 @@ fn collection<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
 /// added there reaches the owner with its file; what the owner doesn't allow stays home.
 #[test]
 fn a_shared_collection_brings_photos_files_and_edits_both_ways() {
-    if lan_skipped() {
-        return;
-    }
     let dir = lcc_testkit::TempDir::new("lcc-engine-device-sync");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let (p1, p2, p3) = (dir.join("src/one.png"), dir.join("src/two.png"), dir.join("src/three.png"));
@@ -199,67 +192,61 @@ fn cancel_pairing_without_a_pairing_is_harmless() {
     assert!(v["pairing"].is_null());
 }
 
+/// A paired device's address is set, shown and saved; bad ones are refused. The listening port is picked and kept.
+#[test]
+fn an_address_is_set_checked_and_saved_and_the_port_is_kept() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-address");
+    let mut a = session(&dir, "a", 33000 + (std::process::id() % 2000) as u16);
+    let path = dir.join("a.json");
+    let mut store = lcc_peer::Store::load_or_create(&path, "Desk").unwrap();
+    let key = store.identity.public_key().unwrap();
+    store.add_peer(lcc_peer::Peer { device_id: "bb".into(), name: "Tablet".into(), public_key: key, paired_at: 1, address: None });
+    store.save(&path).unwrap();
+    // before the service runs: straight into the file
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": " tablet.example.ts.net:4711 "})).unwrap();
+    assert_eq!(v["paired"][0]["address"], "tablet.example.ts.net:4711");
+    a.execute("sync.find", &json!({"on": true})).unwrap();
+    let v = status(&mut a);
+    assert_eq!(v["paired"][0]["address"], "tablet.example.ts.net:4711");
+    let port = v["port"].as_u64().unwrap();
+    assert!(port > 0, "{v}");
+    // the port was picked and saved; this device's addresses carry it
+    assert_eq!(saved_port_and_address(&path).0.map(u64::from), Some(port));
+    for addr in v["addresses"].as_array().unwrap() {
+        assert!(addr.as_str().unwrap().ends_with(&format!(":{port}")), "{addr}");
+    }
+    assert!(a.execute("sync.setListenPort", &json!({"port": "4711"})).is_err(), "the setting is gone");
+    // while it runs: through the service, and saved
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": "[fd7a::1]:80"})).unwrap();
+    assert_eq!(v["paired"][0]["address"], "[fd7a::1]:80");
+    assert_eq!(saved_port_and_address(&path), (Some(port as u16), Some("[fd7a::1]:80".into())));
+    // empty clears it
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": ""})).unwrap();
+    assert!(v["paired"][0]["address"].is_null());
+    assert_eq!(saved_port_and_address(&path), (Some(port as u16), None));
+    // a missing `address` is an error, not "clear": the saved address stays
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": "tablet.example.ts.net:4711"})).unwrap();
+    assert_eq!(v["paired"][0]["address"], "tablet.example.ts.net:4711");
+    assert!(a.execute("sync.setAddress", &json!({"device": "bb"})).is_err());
+    assert!(a.execute("sync.setAddress", &json!({"device": "bb", "address": null})).is_err());
+    assert_eq!(saved_port_and_address(&path), (Some(port as u16), Some("tablet.example.ts.net:4711".into())));
+    assert_eq!(status(&mut a)["paired"][0]["address"], "tablet.example.ts.net:4711");
+    let v = a.execute("sync.setAddress", &json!({"device": "bb", "address": ""})).unwrap();
+    assert!(v["paired"][0]["address"].is_null());
+    // bad input is an error and changes nothing
+    for p in [
+        json!({"device": "bb", "address": "tablet"}),
+        json!({"device": "bb", "address": "tablet:0"}),
+        json!({"device": "bb", "address": "tablet:70000"}),
+        json!({"device": "nobody", "address": "tablet:80"}),
+        json!({"address": "tablet:80"}),
+    ] {
+        assert!(a.execute("sync.setAddress", &p).is_err(), "{p}");
+    }
+    assert_eq!(saved_port_and_address(&path), (Some(port as u16), None));
+}
+
 // ── in-process exchanges (no network): the catalogue side of sync ─────────────────────────────
-
-/// A session with a sync identity and its catalogue's replica loaded, without starting the service.
-fn offline(dir: &std::path::Path, name: &str) -> (Session, lcc_peer::Peer) {
-    let mut s = Session::new().with_fs();
-    s.set_secret_store(std::sync::Arc::new(crate::remote::MemorySecrets::default()));
-    let store = dir.join(format!("{name}.json"));
-    let st = lcc_peer::Store::load_or_create(&store, name).unwrap();
-    st.save(&store).unwrap();
-    s.device_sync.store_path = Some(store);
-    s.open_library(dir.join(format!("{name}-lib")), false).unwrap();
-    super::ensure_lib(&mut s);
-    let peer = lcc_peer::Peer { device_id: st.identity.device_id, name: name.into(), public_key: String::new(), paired_at: 0 };
-    (s, peer)
-}
-
-/// Everything `from` has for `to`, through JSON as on the wire.
-fn hand_over(from: &mut Session, fp: &lcc_peer::Peer, to: &mut Session, tp: &lcc_peer::Peer) {
-    for _ in 0..50 {
-        let mut lf = from.device_sync.lib.take().unwrap();
-        super::catalog::scan(from, &mut lf);
-        let (batch, out) = super::catalog::prepare(from, &lf, &tp.device_id);
-        from.device_sync.lib = Some(lf);
-        let batch: lcc_sync::proto::Batch = serde_json::from_slice(&serde_json::to_vec(&batch).unwrap()).unwrap();
-        let mut lt = to.device_sync.lib.take().unwrap();
-        super::catalog::scan(to, &mut lt);
-        super::catalog::apply(to, &mut lt, fp, &batch).unwrap();
-        to.device_sync.lib = Some(lt);
-        from.device_sync.lib.as_mut().unwrap().replica.confirmed(&tp.device_id, &out);
-        if !out.more {
-            return;
-        }
-    }
-}
-
-fn swap(a: &mut Session, ap: &lcc_peer::Peer, b: &mut Session, bp: &lcc_peer::Peer) {
-    for _ in 0..3 {
-        hand_over(a, ap, b, bp);
-        hand_over(b, bp, a, ap);
-    }
-}
-
-/// `a` starts a whole-catalogue group that `b` joins.
-fn offline_group(a: &mut Session, ap: &lcc_peer::Peer, b: &mut Session, bp: &lcc_peer::Peer) {
-    let la = a.device_sync.lib.as_mut().unwrap();
-    la.replica.start_group("g", lcc_sync::Mode::Catalogue, Some(ap.device_id.clone()), &ap.name, super::now_ms()).unwrap();
-    la.replica.invited.insert(bp.device_id.clone());
-    let g = la.replica.group.clone().unwrap();
-    let lb = b.device_sync.lib.as_mut().unwrap();
-    lb.replica.join_group(&g, &bp.name, super::now_ms()).unwrap();
-    for s in [&mut *a, &mut *b] {
-        let mut l = s.device_sync.lib.take().unwrap();
-        super::catalog::register_all(s, &mut l);
-        s.device_sync.lib = Some(l);
-    }
-    swap(a, ap, b, bp);
-}
-
-fn key_of(s: &Session, id: u64) -> Option<String> {
-    super::record::key_of(s.catalog.photo(lcc_catalog::PhotoId(id))?, &s.catalog)
-}
 
 /// Runs the SHA-1 back-fill until nothing is left to hash.
 fn hash_all(s: &mut Session) {
@@ -579,7 +566,17 @@ fn immich_albums_are_collections_each_device_takes_as_it_chose() {
         };
         names(a) && names(b)
     });
-    let v = status(&mut a);
+    // (the album's record can reach a from b before a's own listing of its photos is in: members
+    // aren't told between devices, each lists them from the server)
+    let t = Instant::now();
+    let v = loop {
+        let v = status(&mut a);
+        if immich_collection(&v, "Holiday").is_some_and(|c| c["photos"] == 1) || t.elapsed() > Duration::from_secs(30) {
+            break v;
+        }
+        a.execute("remote.pump", &json!({"sync": false})).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let c = immich_collection(&v, "Holiday").unwrap().clone();
     assert_eq!(c["photos"], 1, "{c}");
     assert_eq!(a.catalog.photos().count(), 0, "nothing comes before it is taken");
@@ -735,4 +732,683 @@ fn the_camera_roll_is_a_collection_that_follows_the_device_name() {
     assert_eq!(r["folder"], roll.to_string_lossy().as_ref(), "a folder given stays");
     assert_eq!(a.execute("sync.cameraRoll", &json!({"on": false})).unwrap()["on"], false);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A change from a device whose clock runs days ahead: the photo's fields stamped in the far future
+/// are held back (kept, not lost, tried again on later exchanges), its other fields are taken at
+/// once, and the user is told once which device's clock is wrong.
+#[test]
+fn far_future_fields_are_held_back_and_the_user_told_once() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-future");
+    let src = dir.join("x.png");
+    write_png(&src, 5);
+    let (mut a, ap) = offline(&dir, "a");
+    let (mut b, bp) = offline(&dir, "b");
+    let ib = b.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap();
+    offline_group(&mut a, &ap, &mut b, &bp);
+    let key = key_of(&b, ib).unwrap();
+    let _ = b.take_notices();
+    let now = super::now_ms();
+    let at = |t: u64| lcc_sync::clock::Stamp { t, c: 0, d: 7 };
+    let day = now + 24 * 3600 * 1000;
+    let fields = [
+        ("rating".to_string(), lcc_sync::clock::Lww::new(json!(4), at(now))),
+        ("flag".to_string(), lcc_sync::clock::Lww::new(serde_json::to_value(lcc_catalog::Flag::Pick).unwrap(), at(day))),
+    ]
+    .into_iter()
+    .collect();
+    let batch = lcc_sync::proto::Batch {
+        items: vec![lcc_sync::replica::Item::Photo { key: key.clone(), info: json!(null), fields, here: Default::default() }],
+        upto: 1,
+        more: false,
+        ..Default::default()
+    };
+    let mut l = b.device_sync.lib.take().unwrap();
+    super::catalog::apply(&mut b, &mut l, &ap, &batch).unwrap();
+    b.device_sync.lib = Some(l);
+    let p = b.catalog.photo(lcc_catalog::PhotoId(ib)).unwrap();
+    assert_eq!(p.rating, 4, "the field that is on time is taken");
+    assert_eq!(p.flag, lcc_catalog::Flag::None, "the future one waits");
+    let l = b.device_sync.lib.as_ref().unwrap();
+    assert!(l.replica.clock.last().t < day, "this device's clock didn't jump");
+    let held = l.replica.held.get(&ap.device_id).cloned().unwrap_or_default();
+    assert_eq!(held.len(), 1, "{held:?}");
+    let n = b.take_notices();
+    assert!(
+        n.iter().any(|n| matches!(n, crate::notice::Notice::SyncHeldFuture { device, minutes } if *device == ap.name && *minutes >= 23 * 60)),
+        "{n:?}"
+    );
+    // the next exchange tries it again: still held, not lost, and not told again
+    let empty = lcc_sync::proto::Batch { upto: 2, ..Default::default() };
+    let mut l = b.device_sync.lib.take().unwrap();
+    super::catalog::apply(&mut b, &mut l, &ap, &empty).unwrap();
+    b.device_sync.lib = Some(l);
+    assert_eq!(b.device_sync.lib.as_ref().unwrap().replica.held.get(&ap.device_id).map(Vec::len), Some(1));
+    assert!(b.take_notices().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Read Originals and Reload record the SHA-1 their probe computes (adaptive-I/O spec, PR 0): a
+/// never-read photo, which had no key, appears under its `sha1:` key; a Reloaded photo moves from its
+/// content-hash key to it (not as an undo step, so no undo moves it back). When a SHA-1 is cleared
+/// again (an undone Relink or Vignetting Calibration), the photo is known by its content hash again
+/// and what the replica holds for it moves back with it, not left under a key no photo here has.
+#[test]
+fn read_originals_and_reload_key_photos_by_the_sha1_they_compute() {
+    use lcc_catalog::{Op, PhotoId};
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-reload-sha1");
+    let (unread, changed) = (dir.join("unread.png"), dir.join("changed.png"));
+    write_png(&unread, 1);
+    write_png(&changed, 2);
+    let (mut a, ap) = offline(&dir, "a");
+    let r = a.execute("library.import", &json!({"paths": [unread.to_string_lossy(), changed.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    let [iu, ic] = ids[..] else { panic!("{r}") };
+    let sha1_of = |s: &Session, id: u64| s.catalog.photo(PhotoId(id)).unwrap().sha1.clone();
+    let (want_u, want_c) = (sha1_of(&a, iu).unwrap(), sha1_of(&a, ic).unwrap());
+    // one never read (a Lightroom catalog import's record), one not yet hashed
+    let p = a.catalog.photo(PhotoId(iu)).unwrap().clone();
+    let cleared = Op::SetContent {
+        id: p.id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: None,
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    for op in [cleared, Op::SetSha1 { id: PhotoId(iu), sha1: None }, Op::SetSha1 { id: PhotoId(ic), sha1: None }] {
+        a.apply_system(op).unwrap();
+    }
+    let la = a.device_sync.lib.as_mut().unwrap();
+    la.replica.start_group("g", lcc_sync::Mode::Catalogue, Some(ap.device_id.clone()), &ap.name, super::now_ms()).unwrap();
+    let scan = |s: &mut Session| {
+        let mut l = s.device_sync.lib.take().unwrap();
+        super::catalog::index(s, &mut l);
+        super::catalog::register_all(s, &mut l);
+        s.device_sync.lib = Some(l);
+    };
+    let rescan = |s: &mut Session| {
+        let mut l = s.device_sync.lib.take().unwrap();
+        super::catalog::scan(s, &mut l);
+        s.device_sync.lib = Some(l);
+    };
+    let indexed = |s: &Session, id: u64| s.device_sync.lib.as_ref().unwrap().ids.get(&PhotoId(id)).cloned();
+    scan(&mut a);
+    rescan(&mut a);
+    assert_eq!(indexed(&a, iu), None, "a never-read photo has no key");
+    let content_key = indexed(&a, ic).expect("an unhashed photo is known by its content hash");
+    assert!(!content_key.starts_with("sha1:"), "{content_key}");
+    // what the replica holds for it (its record, as a shared collection's photo has one)
+    let replica = &mut a.device_sync.lib.as_mut().unwrap().replica;
+    replica.local_photo(&content_key, &[("rating", 2, false)], lcc_sync::Depth::Full, super::now_ms());
+
+    a.execute("library.readOriginals", &json!({})).unwrap();
+    assert_eq!(sha1_of(&a, iu).as_deref(), Some(want_u.as_str()), "read-originals keeps the probe's SHA-1");
+    rescan(&mut a);
+    assert_eq!(indexed(&a, iu), Some(format!("sha1:{want_u}")));
+
+    let undo = a.undo.len();
+    let r = a.execute("photo.reload", &json!({"ids": [ic]})).unwrap();
+    assert_eq!(r["reloaded"], json!([]), "only the SHA-1 is new: the photo is not reported reloaded: {r}");
+    assert_eq!(a.undo.len(), undo, "a SHA-1 alone is no undo step");
+    assert_eq!(sha1_of(&a, ic).as_deref(), Some(want_c.as_str()));
+    rescan(&mut a);
+    assert_eq!(indexed(&a, ic), Some(format!("sha1:{want_c}")), "moved from its content key");
+    let lib = a.device_sync.lib.as_ref().unwrap();
+    assert!(!lib.replica.photos.contains_key(&content_key), "nothing is left under the old key");
+    assert!(lib.replica.photos.contains_key(&format!("sha1:{want_c}")), "its record moved to the new key");
+    assert_eq!(lib.alias.get(&content_key), Some(&format!("sha1:{want_c}")), "other devices' content key still finds it");
+
+    // the SHA-1 cleared, as undoing a Relink or a Vignetting Calibration that recorded it does
+    a.apply_system(Op::SetSha1 { id: PhotoId(ic), sha1: None }).unwrap();
+    rescan(&mut a);
+    assert_eq!(indexed(&a, ic), Some(content_key.clone()), "the photo is known by its content hash again");
+    let lib = a.device_sync.lib.as_ref().unwrap();
+    assert!(lib.replica.photos.contains_key(&content_key), "what the replica holds for it moved back");
+    assert!(!lib.replica.photos.contains_key(&format!("sha1:{want_c}")), "nothing is left under the SHA-1 key");
+    assert_eq!(super::catalog::local_key(lib, &format!("sha1:{want_c}")), content_key, "another device's SHA-1 key still finds it");
+}
+
+/// The leading device (lower id, e.g. a phone) joins a keeper whose collection is several batches long, all queued to
+/// send again after the take: one exchange moves every batch. (The leader once never acked a batch whose `upto` hadn't
+/// moved, so the keeper resent the first batch and each exchange moved one.)
+#[test]
+fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-resend-queue");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let count = lcc_sync::proto::MAX_ITEMS + 50;
+    let paths: Vec<String> = (0..count)
+        .map(|i| {
+            let p = dir.join(format!("src/p{i}.png"));
+            write_png(&p, i);
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let port = 23000 + (std::process::id() % 8000) as u16;
+    let (mut x, mut y) = (session(&dir, "x", port), session(&dir, "y", port));
+    pair_up(&mut x, &mut y);
+    // (the lower id starts the exchanges and leads their rounds)
+    let (mut keeper, mut phone) = if device_id(&mut x) < device_id(&mut y) { (y, x) } else { (x, y) };
+    let ids: Vec<u64> = keeper.execute("library.import", &json!({"paths": paths})).unwrap()["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    assert_eq!(ids.len(), count);
+    let trip = keeper.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    keeper.selection = crate::Selection::single(lcc_catalog::PhotoId(ids[0]));
+    keeper.execute("album.addPhotos", &json!({"id": trip, "ids": ids})).unwrap();
+    let (keeper_id, phone_id) = (device_id(&mut keeper), device_id(&mut phone));
+    keeper.execute("sync.setup", &json!({"device": phone_id, "mode": "collections"})).unwrap();
+    keeper.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    tick_until(&mut [&mut keeper, &mut phone], "the invitation", |all| status(all[1])["offers"].as_array().is_some_and(|o| !o.is_empty()));
+    phone.execute("sync.answer", &json!({"device": keeper_id, "accept": true})).unwrap();
+    tick_until(&mut [&mut keeper, &mut phone], "the phone to see Trip", |all| collection(&status(all[1]), "Trip").is_some());
+    let cid = collection(&status(&mut phone), "Trip").unwrap()["id"].clone();
+    phone.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+
+    // the most records the phone took in one exchange, as the status shows it once the exchange ends
+    let most = std::cell::Cell::new(0u64);
+    tick_until(&mut [&mut keeper, &mut phone], "every photo at the phone", |all| {
+        let link = status(all[1])["links"][&keeper_id].clone();
+        most.set(most.get().max(link["received"].as_u64().unwrap_or(0)));
+        all[1].catalog.photos().count() == count && link["running"] == false
+    });
+    assert!(most.get() > lcc_sync::proto::MAX_ITEMS as u64, "one exchange took only {} records: more than a batch's worth is queued", most.get());
+}
+
+/// A photo from another device is named by its file name when free, else with part of its key: also when a photo
+/// adopted earlier in the same batch, or an existing file, took the name.
+#[test]
+fn synced_names_avoid_files_taken_by_earlier_photos_of_the_batch_and_by_files_there() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-synced-names");
+    let (s, _) = offline(&dir, "a");
+    let lib = s.device_sync.lib.as_ref().unwrap();
+    let mut listed = None;
+    let first = super::catalog::synced_path(&s, lib, &mut listed, "IMG.jpg", "sha1:aaaa-bbbb");
+    assert_eq!(first, lib.dir.join("Synced").join("IMG.jpg"));
+    // (adopting it lists its path, as `adopt` does once the photo is in the catalogue)
+    listed.get_or_insert_with(Default::default).insert(first.clone());
+    let second = super::catalog::synced_path(&s, lib, &mut listed, "IMG.jpg", "sha1:aaaa-bbbb");
+    assert_eq!(second, lib.dir.join("Synced").join("IMG-sha1aaaa.jpg"));
+    // a file already there
+    std::fs::create_dir_all(lib.dir.join("Synced")).unwrap();
+    std::fs::write(lib.dir.join("Synced").join("other"), b"x").unwrap();
+    let third = super::catalog::synced_path(&s, lib, &mut listed, "other", "key1");
+    assert_eq!(third, lib.dir.join("Synced").join("other-key1"));
+}
+
+fn hub(waker: Option<super::Waker>) -> super::Hub {
+    super::Hub::new("me".into(), crate::activity::Activity::default(), waker)
+}
+
+/// A job queued from an exchange thread calls the app's waker and marks jobs pending until the tick takes them; with
+/// no waker (headless) it only marks.
+#[test]
+fn a_queued_job_wakes_the_app_and_stays_pending_until_the_tick() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc::channel};
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = woken.clone();
+    let h = Arc::new(hub(Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }))));
+    assert!(!h.pending.load(Ordering::SeqCst));
+    let h2 = h.clone();
+    std::thread::spawn(move || {
+        let (tx, _rx) = channel();
+        h2.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    })
+    .join()
+    .unwrap();
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    assert!(h.pending.load(Ordering::SeqCst));
+    assert_eq!(super::lock(&h.jobs).len(), 1);
+
+    // no waker: the old behaviour (the job waits for the tick), and nothing panics
+    let quiet = hub(None);
+    let (tx, _rx) = channel();
+    quiet.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert!(quiet.pending.load(Ordering::SeqCst));
+    assert_eq!(super::lock(&quiet.jobs).len(), 1);
+}
+
+/// The waker registered on the state reaches a hub started later; `jobs_pending` follows the hub; `sync.tick` (no
+/// service) leaves a hubless state not pending.
+#[test]
+fn the_state_hands_its_waker_to_the_hub_and_reports_pending_jobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc::channel};
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = woken.clone();
+    let mut st = super::State::default();
+    assert!(!st.jobs_pending());
+    st.set_waker(Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    })));
+    let h = Arc::new(super::Hub::new("me".into(), crate::activity::Activity::default(), st.waker.clone()));
+    st.hub = Some(h.clone());
+    assert!(!st.jobs_pending());
+    let (tx, _rx) = channel();
+    h.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    assert!(st.jobs_pending());
+    // replaced on a running hub
+    st.set_waker(None);
+    let (tx, _rx) = channel();
+    h.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert_eq!(woken.load(Ordering::SeqCst), 1, "a removed waker is not called");
+}
+
+/// `a` owns a collection holding one photo and allows previews; `b` takes it at `take`. Returns
+/// the photo's id at `a`, its key, and the photo's id at `b` once `b` lists it.
+fn shared_at(dir: &std::path::Path, take: &str) -> (Session, lcc_peer::Peer, Session, lcc_peer::Peer, u64, String, lcc_catalog::PhotoId) {
+    shared_n(dir, take, 1)
+}
+
+/// A device that takes Thumbnails asks for each photo's thumbnail into its Thumbnails folder; the
+/// device with the original serves the one it has (and nothing deeper than what was taken); once it
+/// arrives the photo holds only a thumbnail, shown as `T` and counted at the thumbnail level.
+#[test]
+fn a_device_that_takes_thumbnails_asks_for_them_and_holds_them() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-thumbs");
+    let (mut a, _ap, mut b, bp, ia, key, ib) = shared_at(&dir, "thumbnails");
+    let a_id = a.device_sync.lib.as_ref().unwrap().replica.device.clone();
+    assert!(!b.sync_thumbnail_only(ib), "nothing is here yet");
+    let wants = {
+        let mut l = b.device_sync.lib.take().unwrap();
+        let w = super::catalog::wants(&b, &mut l, &a_id);
+        b.device_sync.lib = Some(l);
+        w
+    };
+    assert_eq!(wants.len(), 1);
+    let pb = b.catalog.photo(ib).unwrap().clone();
+    assert_eq!(wants[0].depth, lcc_sync::Depth::Thumb);
+    assert_eq!(wants[0].dest, crate::smart::sharded_file_path(&crate::smart::thumb_dir(&b.device_sync.lib.as_ref().unwrap().dir), &pb));
+    // the keeper has it built (as its builder does)
+    let pa = a.catalog.photo(lcc_catalog::PhotoId(ia)).unwrap().clone();
+    let thumb = crate::smart::sharded_file_path(a.media.thumb_dir.as_ref().unwrap(), &pa);
+    std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+    std::fs::write(&thumb, crate::smart::encode_as(&lcc_scenes::demo_library()[0].render(64, 40), None, &crate::smart::THUMB).unwrap()).unwrap();
+    let found = {
+        let mut l = a.device_sync.lib.take().unwrap();
+        let f =
+            super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Thumb), (key.clone(), lcc_sync::Depth::Preview)]);
+        a.device_sync.lib = Some(l);
+        f
+    };
+    assert_eq!(found[0], Ok(thumb.clone()));
+    // (a preview is for a photo the device opened: asked for, it is made now and sent; see the opening test)
+    assert_eq!(found[1], Err(true), "a device that takes thumbnails may be sent a preview, not the original");
+    // it arrives at B
+    std::fs::create_dir_all(wants[0].dest.parent().unwrap()).unwrap();
+    std::fs::copy(&thumb, &wants[0].dest).unwrap();
+    let h = std::sync::Arc::new(hub(None));
+    super::answer_job(&mut b, &h, super::Job::Got { key: key.clone(), depth: lcc_sync::Depth::Thumb });
+    assert!(b.sync_thumbnail_only(ib));
+    assert!(b.device_sync.lib.as_ref().unwrap().wanting.is_empty(), "a thumbnail is all it takes");
+    assert_eq!(b.sync_pill(ib).map(|p| p.letters()), Some("RT".into()));
+    let v = status(&mut b);
+    assert_eq!(v["catalogue"]["progress"], json!([{"depth": "thumb", "have": 1, "want": 1}]), "{v}");
+    // and it renders from the thumbnail
+    let src = b.media.source_ref(&pb, crate::media::SourceLevel::Preview).load_source().unwrap();
+    assert!(src.from_proxy);
+}
+
+/// The device with the originals builds ahead what other devices take: a thumbnail for a device
+/// that takes thumbnails, a smart preview for one that takes previews, so serving finds them ready;
+/// planning again queues nothing. One asked for before it is built goes first and is answered
+/// "later".
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_keeper_builds_what_other_devices_take_before_they_ask() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-prebuild");
+    let (mut a, _ap, _b, bp, ia, key, _ib) = shared_at(&dir, "thumbnails");
+    let pa = a.catalog.photo(lcc_catalog::PhotoId(ia)).unwrap().clone();
+    let thumb = crate::smart::sharded_file_path(a.media.thumb_dir.as_ref().unwrap(), &pa);
+    let smart = crate::smart::sharded_file_path(a.media.smart_dir.as_ref().unwrap(), &pa);
+    let mut l = a.device_sync.lib.take().unwrap();
+    assert_eq!(super::build::plan(&mut a, &mut l), (1, false), "the one photo B takes");
+    let b = l.builder.clone().unwrap();
+    assert!(b.wait_idle(Duration::from_secs(60)));
+    assert!(crate::smart::is_current(&thumb, false), "its thumbnail is built");
+    assert!(!smart.exists(), "no smart preview: nobody takes previews");
+    assert_eq!(super::build::plan(&mut a, &mut l), (0, false), "built: planning again queues nothing");
+    let found = super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Thumb)]);
+    assert_eq!(found, vec![Ok(thumb.clone())]);
+    // B moves up to previews: asked before the plan gets to it, it is built first
+    l.replica.collections.values_mut().for_each(|e| {
+        e.c.takes.insert(
+            bp.device_id.clone(),
+            lcc_sync::clock::Lww::new(lcc_sync::Take::Previews, lcc_sync::clock::Stamp { t: u64::MAX / 2, c: 0, d: 0 }),
+        );
+    });
+    let found = super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Preview)]);
+    assert_eq!(found, vec![Err(true)], "being made: ask again");
+    assert!(b.wait_idle(Duration::from_secs(60)));
+    let found = super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Preview)]);
+    assert_eq!(found, vec![Ok(smart.clone())]);
+    assert!(crate::smart::is_current(&smart, false));
+    a.device_sync.lib = Some(l);
+}
+
+/// Opening a thumbnail-only photo wants its smart preview ahead of the bulk thumbnails, whatever the
+/// collection takes (the take is not touched); the keeper sends it though the device takes only
+/// thumbnails; when it arrives the photo is preview-held, no longer wanted, counted as before, and
+/// renders, with its edits, from the preview instead of the thumbnail (the decoded thumbnail source is
+/// dropped and the render's key changes, so the open editor renders afresh).
+#[test]
+fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-open");
+    let (mut a, _ap, mut b, bp, ia, key, _ib) = shared_n(&dir, "thumbnails", 3);
+    let a_id = a.device_sync.lib.as_ref().unwrap().replica.device.clone();
+    let id_of = |b: &Session, k: &str| *b.device_sync.lib.as_ref().unwrap().keys.get(k).unwrap();
+    let mut others: Vec<String> = b.device_sync.lib.as_ref().unwrap().keys.keys().filter(|k| **k != key).cloned().collect();
+    others.sort();
+    assert_eq!(others.len(), 2);
+    // `key` and the first of the others have their thumbnail; the last is still to come
+    let wants = wants_of(&mut b, &a_id);
+    assert_eq!(wants.len(), 3);
+    for w in wants.iter().filter(|w| w.key != others[1]) {
+        deliver(&mut b, w, &proxy_bytes(64, 40, true));
+    }
+    let (opened, bulk) = (id_of(&b, &key), id_of(&b, &others[0]));
+    assert!(b.sync_thumbnail_only(opened) && b.sync_thumbnail_only(bulk));
+    assert_eq!(b.sync_preview_state(opened), Some(super::PreviewFetch::Thumbnail), "not asked for yet");
+    let takes = |b: &Session| {
+        let l = b.device_sync.lib.as_ref().unwrap();
+        l.replica.collections.values().map(|e| (e.c.takes.clone(), e.seq)).collect::<Vec<_>>()
+    };
+    let before = takes(&b);
+
+    // opened: wanted at a preview, ahead of the third photo's thumbnail; the latest first, once each
+    b.sync_open(bulk);
+    b.sync_open(opened);
+    b.sync_open(opened);
+    let l = b.device_sync.lib.as_ref().unwrap();
+    assert_eq!(l.opened, vec![key.clone(), others[0].clone()]);
+    assert_eq!(l.depth_wanted(&key), lcc_sync::Depth::Preview);
+    assert_eq!(l.replica.depth_wanted(&key), lcc_sync::Depth::Thumb, "the collection still takes thumbnails");
+    assert_eq!(takes(&b), before, "the override is not the collection's take");
+    let order: Vec<(String, lcc_sync::Depth)> = wants_of(&mut b, &a_id).into_iter().map(|w| (w.key, w.depth)).collect();
+    assert_eq!(
+        order,
+        vec![(key.clone(), lcc_sync::Depth::Preview), (others[0].clone(), lcc_sync::Depth::Preview), (others[1].clone(), lcc_sync::Depth::Thumb)],
+        "opened photos' previews first (latest first), then the bulk"
+    );
+    assert_eq!(b.sync_preview_state(opened), Some(super::PreviewFetch::Offline), "no device is reachable");
+    b.device_sync.lib.as_mut().unwrap().online = vec![a_id.clone()];
+    assert_eq!(b.sync_preview_state(opened), Some(super::PreviewFetch::Fetching));
+    assert!(b.device_sync.lib.as_ref().unwrap().open_pending(&a_id));
+
+    // the keeper has it (a smart preview twice the thumbnail's size) and sends it, and never the original
+    let pa = a.catalog.photo(lcc_catalog::PhotoId(ia)).unwrap().clone();
+    let smart = crate::smart::sharded_file_path(a.media.smart_dir.as_ref().unwrap(), &pa);
+    std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+    std::fs::write(&smart, proxy_bytes(128, 80, false)).unwrap();
+    let found = {
+        let mut l = a.device_sync.lib.take().unwrap();
+        let f =
+            super::catalog::locate(&mut a, &mut l, &bp.device_id, &[(key.clone(), lcc_sync::Depth::Preview), (key.clone(), lcc_sync::Depth::Full)]);
+        a.device_sync.lib = Some(l);
+        f
+    };
+    assert_eq!(found, vec![Ok(smart.clone()), Err(false)]);
+
+    // the open photo renders from its thumbnail (its decoded source is held), with an edit made on it
+    let pb = b.catalog.photo(opened).unwrap().clone();
+    let thumb_src = b.media.source_ref(&pb, crate::media::SourceLevel::Preview).load_source().unwrap();
+    assert!(thumb_src.from_proxy);
+    assert_eq!(thumb_src.image.width, 64, "the thumbnail");
+    b.media.insert_source(opened, crate::media::SourceLevel::Preview, thumb_src);
+    assert!(b.media.has_source(opened, crate::media::SourceLevel::Preview));
+    let mut d = (*pb.develop).clone();
+    d.light.exposure = 0.5;
+    b.set_develop(opened, d, "test").unwrap();
+    let render_key = |b: &mut Session| b.render_job(opened, 800, 600, false, true).unwrap().key;
+    let key_before = render_key(&mut b);
+    // (the badge is read, and cached, while only the thumbnail is here)
+    assert_eq!(b.sync_pill(opened).map(|p| p.letters()), Some("RT".into()));
+
+    // the preview arrives
+    let w = wants_of(&mut b, &a_id).into_iter().find(|w| w.key == key).expect("the opened photo is asked for");
+    assert_eq!(w.depth, lcc_sync::Depth::Preview);
+    assert_eq!(w.dest, crate::smart::sharded_file_path(b.media.smart_dir.as_ref().unwrap(), &pb));
+    deliver(&mut b, &w, &std::fs::read(&smart).unwrap());
+    let l = b.device_sync.lib.as_ref().unwrap();
+    assert!(!l.opened.contains(&key) && !l.wanting.contains(&key), "held: no longer waited for");
+    // the badge shows what is held, not what the collection takes, and the cached one is refreshed
+    let pill = b.sync_pill(opened).unwrap();
+    assert_eq!((pill.letters(), pill.depth, pill.status), ("RP".into(), lcc_sync::Depth::Preview, lcc_sync::Status::Synced));
+    assert_eq!(b.sync_pill(bulk).map(|p| p.letters()), Some("RT".into()), "a photo still holding its thumbnail says so");
+    assert!(!b.sync_thumbnail_only(opened));
+    assert_eq!(b.sync_holds(opened), Some(lcc_sync::Depth::Preview), "kept while the previews fetched on open fit their budget");
+    assert!(b.device_sync.lib.as_ref().unwrap().kept.entries.contains_key(&key), "kept as one fetched on open (the collection takes thumbnails)");
+    assert_eq!(b.sync_preview_state(opened), None);
+    assert!(!b.media.has_source(opened, crate::media::SourceLevel::Preview), "the thumbnail's decoded source is dropped");
+    assert_ne!(render_key(&mut b), key_before, "the open editor renders afresh");
+    let src = b.media.source_ref(&pb, crate::media::SourceLevel::Preview).load_source().unwrap();
+    assert!(src.from_proxy);
+    assert_eq!(src.image.width, 128, "from the smart preview now");
+    assert_eq!(b.catalog.photo(opened).unwrap().develop.light.exposure, 0.5, "the edit is as it was");
+    assert_eq!(takes(&b), before);
+    // the counts are the collection's: two of its three thumbnails held (the preview is no level it takes)
+    let v = status(&mut b);
+    assert_eq!(v["catalogue"]["progress"], json!([{"depth": "thumb", "have": 2, "want": 3}]), "{v}");
+    // not asked for again, and the bulk goes on
+    let rest: Vec<(String, lcc_sync::Depth)> = wants_of(&mut b, &a_id).into_iter().map(|w| (w.key, w.depth)).collect();
+    assert_eq!(rest, vec![(others[0].clone(), lcc_sync::Depth::Preview), (others[1].clone(), lcc_sync::Depth::Thumb)]);
+
+    // offline: a device that doesn't have it is not asked again until the person opens the photo again
+    let h = std::sync::Arc::new(hub(None));
+    super::answer_job(&mut b, &h, super::Job::Missing { peer: a_id.clone(), key: others[0].clone() });
+    assert!(wants_of(&mut b, &a_id).iter().all(|w| w.key != others[0]));
+    assert_eq!(b.sync_preview_state(bulk), Some(super::PreviewFetch::Offline), "the only device lacks it");
+    assert!(!b.device_sync.lib.as_ref().unwrap().open_pending(&a_id));
+    b.device_sync.lib.as_mut().unwrap().opened.clear();
+    b.sync_open(bulk);
+    assert!(b.device_sync.lib.as_ref().unwrap().open_pending(&a_id), "opened again: asked again");
+    assert_eq!(b.sync_preview_state(bulk), Some(super::PreviewFetch::Fetching));
+}
+
+/// With no device reachable nothing blocks: the photo is edited on its thumbnail, the edit goes to the owner
+/// as any edit does, and the request stays until the preview is held; the list is bounded, latest first.
+#[test]
+fn an_unanswered_preview_request_stays_pending_while_edits_go_on_and_sync_back() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-open-offline");
+    let (mut a, ap, mut b, bp, ia, key, ib) = shared_at(&dir, "thumbnails");
+    let a_id = a.device_sync.lib.as_ref().unwrap().replica.device.clone();
+    let w = wants_of(&mut b, &a_id).remove(0);
+    deliver(&mut b, &w, &proxy_bytes(64, 40, true));
+    b.sync_open(ib);
+    assert_eq!(b.sync_preview_state(ib), Some(super::PreviewFetch::Offline), "no peer is reachable");
+    assert!(b.device_sync.lib.as_ref().unwrap().wanting.contains(&key));
+    // an edit on the thumbnail is saved and reaches the owner
+    let mut d = (*b.catalog.photo(ib).unwrap().develop).clone();
+    d.light.exposure = 0.7;
+    b.set_develop(ib, d, "test").unwrap();
+    swap(&mut a, &ap, &mut b, &bp);
+    assert_eq!(a.catalog.photo(lcc_catalog::PhotoId(ia)).unwrap().develop.light.exposure, 0.7);
+    // still pending afterwards, and a reachable device brings the exchange forward
+    let l = b.device_sync.lib.as_ref().unwrap();
+    assert_eq!(l.opened, vec![key.clone()]);
+    assert!(l.wanting.contains(&key));
+    assert!(b.sync_thumbnail_only(ib));
+    // bounded: only the latest few are kept
+    let mut l = b.device_sync.lib.take().unwrap();
+    for i in 0..40 {
+        l.push_opened(&format!("k{i}"));
+    }
+    assert_eq!(l.opened.len(), super::OPENED_KEEP);
+    assert_eq!(l.opened[0], "k39");
+    assert!(!l.opened.contains(&key), "the oldest went");
+}
+
+/// The ids and keys of `b`'s photos, by key.
+fn photos_of(b: &Session) -> Vec<(String, lcc_catalog::PhotoId)> {
+    let mut v: Vec<(String, lcc_catalog::PhotoId)> = b.device_sync.lib.as_ref().unwrap().keys.iter().map(|(k, id)| (k.clone(), *id)).collect();
+    v.sort();
+    v
+}
+
+/// Whether `b` waits for the preview of `key` (opened, and wanted).
+fn waits_for(b: &Session, key: &str) -> bool {
+    let l = b.device_sync.lib.as_ref().unwrap();
+    l.opened.iter().any(|k| k == key) && l.wanting.contains(key)
+}
+
+/// A thumbnail-only photo's preview is asked for once the photo has been on screen for the delay without a
+/// break, or at once when it is zoomed in; one swiped past sooner is never wanted, and coming back starts the
+/// wait again. A delay of 0 asks at once, as opening did before. Asking tells a fetch under way to plan again
+/// (so the photo on screen doesn't wait behind the files already planned), and planning clears that.
+#[test]
+fn a_preview_is_asked_for_once_the_photo_lingers_or_is_zoomed() {
+    use std::sync::atomic::Ordering;
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-linger");
+    let (a, _ap, mut b, _bp, _ia, _key, _ib) = shared_n(&dir, "thumbnails", 4);
+    let a_id = a.device_sync.lib.as_ref().unwrap().replica.device.clone();
+    for w in wants_of(&mut b, &a_id) {
+        deliver(&mut b, &w, &proxy_bytes(64, 40, true));
+    }
+    let h = std::sync::Arc::new(hub(None));
+    b.device_sync.hub = Some(h.clone());
+    let p = photos_of(&b);
+    let after = Duration::from_secs(2);
+
+    // on screen for less than the delay: not wanted; the app is told when to look again
+    assert_eq!(b.sync_view(p[0].1, false, after, 10.0), Some(after));
+    assert_eq!(b.sync_view(p[0].1, false, after, 11.5), Some(Duration::from_millis(500)));
+    assert!(!waits_for(&b, &p[0].0));
+    // swiped on before the delay: neither is wanted, and coming back starts the wait again
+    assert_eq!(b.sync_view(p[1].1, false, after, 11.75), Some(after));
+    assert_eq!(b.sync_view(p[0].1, false, after, 12.0), Some(after));
+    assert!(!waits_for(&b, &p[0].0) && !waits_for(&b, &p[1].0));
+    assert!(!h.replan.load(Ordering::SeqCst));
+
+    // on screen for the delay: wanted, first, and a fetch under way plans again
+    assert_eq!(b.sync_view(p[0].1, false, after, 14.0), None);
+    assert!(waits_for(&b, &p[0].0));
+    assert!(h.replan.load(Ordering::SeqCst));
+    let (tx, rx) = std::sync::mpsc::channel();
+    super::answer_job(&mut b, &h, super::Job::Wants { peer: a_id.clone(), reply: tx });
+    let planned = rx.recv().unwrap();
+    assert_eq!((planned[0].key.as_str(), planned[0].depth), (p[0].0.as_str(), lcc_sync::Depth::Preview), "the photo on screen first");
+    assert!(!h.replan.load(Ordering::SeqCst), "planned: nothing to plan again");
+    assert_eq!(b.sync_view(p[0].1, false, after, 30.0), None, "asked for already: nothing to wait for");
+
+    // zoomed in: at once
+    assert_eq!(b.sync_view(p[2].1, true, after, 30.25), None);
+    assert!(waits_for(&b, &p[2].0));
+    assert_eq!(b.device_sync.lib.as_ref().unwrap().opened[0], p[2].0);
+    // a delay of 0: at once, as opening did before
+    assert_eq!(b.sync_view(p[3].1, false, Duration::ZERO, 30.5), None);
+    assert!(waits_for(&b, &p[3].0));
+    assert!(!waits_for(&b, &p[1].0), "the photo swiped past is never wanted");
+    let first: Vec<String> = wants_of(&mut b, &a_id).into_iter().take(3).map(|w| w.key).collect();
+    assert_eq!(first, vec![p[3].0.clone(), p[2].0.clone(), p[0].0.clone()], "the latest opened first");
+}
+
+/// Previews fetched on open are kept under their budget, the least recently viewed going first: the file
+/// goes and the photo holds its thumbnail again, and it is not asked for again until it is lingered on
+/// again. The photo on screen stays, as does one whose edit a device hasn't confirmed and one the
+/// collection's take asks for. The list survives a restart, and previews held before it existed count from
+/// then, as viewed at that start.
+#[test]
+fn previews_fetched_on_open_are_evicted_least_recently_viewed_first() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-evict");
+    let (a, _ap, mut b, _bp, _ia, _key, _ib) = shared_n(&dir, "thumbnails", 4);
+    let a_id = a.device_sync.lib.as_ref().unwrap().replica.device.clone();
+    for w in wants_of(&mut b, &a_id) {
+        deliver(&mut b, &w, &proxy_bytes(64, 40, true));
+    }
+    let p = photos_of(&b);
+    let preview = proxy_bytes(128, 80, false);
+    let fetch = |b: &mut Session, key: &str| {
+        let w = wants_of(b, &a_id).into_iter().find(|w| w.key == key && w.depth == lcc_sync::Depth::Preview).expect("asked for");
+        deliver(b, &w, &preview);
+    };
+    for (k, id) in &p {
+        b.sync_open(*id);
+        fetch(&mut b, k);
+    }
+    let holds = |b: &Session, i: usize| b.sync_holds(p[i].1).unwrap();
+    let file = |b: &Session, i: usize| crate::smart::sharded_file_path(b.media.smart_dir.as_ref().unwrap(), b.catalog.photo(p[i].1).unwrap());
+    assert!((0..4).all(|i| holds(&b, i) == lcc_sync::Depth::Preview && file(&b, i).is_file()));
+    assert_eq!(b.device_sync.lib.as_ref().unwrap().kept.entries.len(), 4, "each fetched on open: the collection takes thumbnails");
+
+    // 400 MB each, viewed in the order 0, 2, 1, 3: a 900 MB budget keeps the two viewed last
+    {
+        let l = b.device_sync.lib.as_mut().unwrap();
+        for (i, viewed) in [(0, 100), (1, 300), (2, 200), (3, 400)] {
+            *l.kept.entries.get_mut(&p[i].0).unwrap() = super::kept::Entry { viewed, bytes: 400 << 20 };
+        }
+    }
+    b.device_sync.viewing = None;
+    b.set_sync_preview_keep_mb(900);
+    for i in [0, 2] {
+        assert_eq!(holds(&b, i), lcc_sync::Depth::Thumb, "photo {i} holds its thumbnail again");
+        assert!(!file(&b, i).exists(), "photo {i}'s preview is deleted");
+        assert!(b.sync_thumbnail_only(p[i].1));
+    }
+    for i in [1, 3] {
+        assert_eq!(holds(&b, i), lcc_sync::Depth::Preview);
+        assert!(file(&b, i).is_file());
+    }
+    assert_eq!(b.sync_previews_kept().map(|(used, budget, _)| (used, budget)), Some((800 << 20, 900 << 20)));
+    // not asked for again on its own
+    assert!(wants_of(&mut b, &a_id).is_empty(), "nothing is wanted beyond what the collection takes");
+    assert_eq!(b.sync_preview_state(p[0].1), Some(super::PreviewFetch::Thumbnail));
+
+    // lingered on again: asked for, and kept again
+    let after = Duration::from_secs(2);
+    assert!(b.sync_view(p[0].1, false, after, 60.0).is_some());
+    assert!(!waits_for(&b, &p[0].0));
+    assert_eq!(b.sync_view(p[0].1, false, after, 62.0), None);
+    assert!(waits_for(&b, &p[0].0));
+    fetch(&mut b, &p[0].0);
+    assert_eq!(holds(&b, 0), lcc_sync::Depth::Preview);
+    assert!(b.device_sync.lib.as_ref().unwrap().kept.entries.contains_key(&p[0].0));
+
+    // an edit a device hasn't confirmed keeps its photo's preview, and the photo on screen stays, whatever the budget
+    let mut d = (*b.catalog.photo(p[1].1).unwrap().develop).clone();
+    d.light.exposure = 0.3;
+    b.set_develop(p[1].1, d, "test").unwrap();
+    let mut l = b.device_sync.lib.take().unwrap();
+    super::catalog::scan(&b, &mut l);
+    assert!(l.replica.photo_ahead(&p[1].0));
+    b.device_sync.lib = Some(l);
+    b.sync_view(p[3].1, false, after, 70.0);
+    b.set_sync_preview_keep_mb(1);
+    assert_eq!(holds(&b, 3), lcc_sync::Depth::Preview, "on screen");
+    b.device_sync.viewing = None;
+    b.set_sync_preview_keep_mb(2);
+    assert_eq!(holds(&b, 1), lcc_sync::Depth::Preview, "its edit is still to send");
+    assert_eq!(holds(&b, 0), lcc_sync::Depth::Thumb);
+    assert_eq!(holds(&b, 3), lcc_sync::Depth::Thumb, "no longer on screen");
+
+    // a preview the collection takes is never removed
+    let v = status(&mut b);
+    let cid = collection(&v, "Trip").unwrap()["id"].clone();
+    b.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+    b.set_sync_preview_keep_mb(3);
+    assert_eq!(holds(&b, 1), lcc_sync::Depth::Preview);
+    assert_eq!(b.sync_previews_kept().map(|(used, ..)| used), Some(0), "none is held only because it was opened");
+
+    // back to thumbnails; at the next start the list is read back, and a preview it lacks counts as viewed then
+    b.execute("sync.take", &json!({"collection": cid, "take": "thumbnails"})).unwrap();
+    b.device_sync.keep_mb = 0;
+    super::flush(&mut b);
+    let lib_dir = b.device_sync.lib.as_ref().unwrap().dir.clone();
+    let saved = super::kept::Kept::load(&lib_dir).entries;
+    assert_eq!(saved, b.device_sync.lib.as_ref().unwrap().kept.entries, "written as held");
+    std::fs::remove_file(lib_dir.join("sync").join("previews.json")).unwrap();
+    let t0 = super::now_ms();
+    b.device_sync.lib = None;
+    super::ensure_lib(&mut b);
+    let l = b.device_sync.lib.as_ref().unwrap();
+    assert_eq!(l.kept.entries.keys().collect::<Vec<_>>(), vec![&p[1].0], "the preview held that no collection takes");
+    let e = l.kept.entries[&p[1].0];
+    assert!(e.viewed >= t0 && e.bytes == preview.len() as u64, "{e:?}");
 }

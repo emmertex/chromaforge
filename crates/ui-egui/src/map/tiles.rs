@@ -1,25 +1,19 @@
-//! Map tiles as textures: fetched on worker threads through `lcc_geo::fetch` (cache first), a few
-//! at a time, only for tiles on screen; decoded off the UI thread; kept as a bounded set of
-//! textures (least recently drawn go first). A headless host fetches synchronously so a snapshot
-//! shows the finished map. Without a fetcher (the web build) nothing is fetched.
-
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use lcc_geo::TileKey;
 use lcc_geo::tiles::TileServer;
 
-/// Concurrent downloads (OSM's policy asks for few connections).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_INFLIGHT: usize = 4;
-/// Textures kept.
 const MAX_TEXTURES: usize = 384;
-/// Frames before a failed tile is tried again.
 const RETRY_FRAMES: u64 = 600;
 
 type Key = (String, TileKey);
 type Decoded = Result<(u32, u32, Vec<u8>), String>;
 
 enum Slot {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Loading,
     Ready(egui::TextureHandle, u64),
     Failed(u64),
@@ -27,15 +21,14 @@ enum Slot {
 
 pub struct TileLoader {
     slots: HashMap<Key, Slot>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     tx: Sender<(Key, Decoded)>,
     rx: Receiver<(Key, Decoded)>,
     inflight: usize,
     frame: u64,
     #[cfg(not(target_arch = "wasm32"))]
     fetcher: Option<std::sync::Arc<lcc_geo::fetch::TileFetcher>>,
-    /// The last fetch error (shown in the attribution line).
     pub last_error: Option<String>,
-    /// Tiles fetched / failed since start (`map.view` reports them).
     pub loaded: u64,
     pub failed: u64,
 }
@@ -59,12 +52,10 @@ impl Default for TileLoader {
 }
 
 impl TileLoader {
-    /// Set up the fetcher with a disk cache in `cache_dir` (none: memory only).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start(&mut self, cache_dir: Option<std::path::PathBuf>) {
         let cache = cache_dir.map(lcc_geo::cache::TileCache::new);
         if let Some(c) = cache.clone() {
-            // keep the cache under its limit, off the UI thread
             let _ = std::thread::Builder::new().name("tile-cache-prune".into()).spawn(move || c.prune());
         }
         match lcc_geo::fetch::TileFetcher::new(cache) {
@@ -84,12 +75,10 @@ impl TileLoader {
         }
     }
 
-    /// Forget every texture (the style changed or the cache was cleared).
     pub fn clear(&mut self) {
         self.slots.clear();
     }
 
-    /// The disk cache's (bytes, files).
     pub fn cache_usage(&self) -> Option<(u64, usize)> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -110,7 +99,6 @@ impl TileLoader {
         Ok(())
     }
 
-    /// Start of a frame: take finished downloads.
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
         while let Ok((key, res)) = self.rx.try_recv() {
@@ -146,7 +134,6 @@ impl TileLoader {
         }
     }
 
-    /// The texture for a tile, if it is loaded (marks it as used).
     pub fn get(&mut self, server: &str, k: TileKey) -> Option<egui::TextureId> {
         let frame = self.frame;
         match self.slots.get_mut(&(server.to_string(), k)) {
@@ -158,7 +145,6 @@ impl TileLoader {
         }
     }
 
-    /// Ask for a tile that is on screen. `sync`: fetch it now (headless snapshots).
     pub fn want(&mut self, ctx: &egui::Context, server: &TileServer, k: TileKey, sync: bool) {
         let key = (server.id.clone(), k);
         match self.slots.get(&key) {
@@ -196,7 +182,6 @@ impl TileLoader {
         }
     }
 
-    /// Downloads still running.
     pub fn busy(&self) -> bool {
         self.inflight > 0
     }

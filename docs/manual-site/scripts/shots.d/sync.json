@@ -11,13 +11,10 @@
       {
         "method": "engine.execute",
         "params": {
-          "command": "app.settings"
-        }
-      },
-      {
-        "method": "ui.clickWidget",
-        "params": {
-          "id": "button:settingsTab-connections"
+          "command": "app.settings",
+          "params": {
+            "tab": "connections"
+          }
         }
       }
     ]
@@ -40,6 +37,35 @@
         "method": "ui.clickWidget",
         "params": {
           "id": "button:settingsTab-general"
+        }
+      }
+    ]
+  },
+  {
+    "name": "settings-sync",
+    "steps": [
+      {
+        "method": "engine.execute",
+        "params": {
+          "command": "module.library"
+        }
+      },
+      {
+        "method": "engine.execute",
+        "params": {
+          "command": "sync.rename",
+          "params": {
+            "name": "Studio PC"
+          }
+        }
+      },
+      {
+        "method": "engine.execute",
+        "params": {
+          "command": "app.settings",
+          "params": {
+            "tab": "sync"
+          }
         }
       }
     ]

@@ -1,4 +1,5 @@
-//! Malformed vendor raw files (NEF, ARW, PEF, ORF, RW2 of every raw format, CR2, RAF) must decode to an error, never panic.
+//! Malformed vendor raw files (NEF, ARW, PEF, ORF, RW2 of every raw format, CR2, RAF, FITS) must decode to an error,
+//! never panic.
 
 use lcc_tiff::tags as t;
 use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
@@ -231,6 +232,77 @@ fn raf() -> Vec<u8> {
     raf_file(W, H, 16, strip, Some(layout), b"\xff\xd8\xff\xd9")
 }
 
+/// A FITS file (issue #1604): `cards` each 80 columns, `END`, then big-endian `data`, in 2880-byte blocks.
+fn fits(cards: &[String], data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = cards.iter().flat_map(|c| c.as_bytes().iter().copied()).collect();
+    out.extend_from_slice(b"END");
+    out.resize(out.len().div_ceil(2880) * 2880, b' ');
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(2880) * 2880, 0);
+    out
+}
+
+/// A FITS card: 80 columns, as the standard asks (`kw`: a keyword and a right-justified numeric value).
+fn fits_card(text: &str) -> String {
+    format!("{text:<80}")
+}
+
+fn fits_kw(name: &str, value: i32) -> String {
+    fits_card(&format!("{name:<8}= {value:>20}"))
+}
+
+/// The cards an image header starts with (`NAXIS1` is the width).
+fn fits_image(bitpix: i32, axes: &[u32]) -> Vec<String> {
+    let mut cards = vec![fits_card("SIMPLE  =                    T"), fits_kw("BITPIX", bitpix), fits_kw("NAXIS", axes.len() as i32)];
+    cards.extend(axes.iter().enumerate().map(|(i, n)| fits_kw(&format!("NAXIS{}", i + 1), *n as i32)));
+    cards
+}
+
+/// FITS images: a 16-bit unsigned colour filter array with an offset and its rows bottom first, a signed 16-bit
+/// monochrome one, 32-bit floats in three colour planes, 8-bit samples with a scale, and an image behind an empty
+/// primary header.
+fn fits_files() -> Vec<Vec<u8>> {
+    let n = (W * H) as usize;
+    let file = |bitpix: i32, axes: &[u32], extra: &[String], data: Vec<u8>| {
+        let mut cards = fits_image(bitpix, axes);
+        cards.extend_from_slice(extra);
+        fits(&cards, &data)
+    };
+    let floats = || (0..n).flat_map(|i| (i as f32 / 97.0 - 0.5).to_be_bytes()).collect::<Vec<u8>>();
+    vec![
+        file(
+            16,
+            &[W, H],
+            &[fits_kw("BZERO", 32768), fits_card("BAYERPAT= 'RGGB    '"), fits_kw("XBAYOFF", 1), fits_card("ROWORDER= 'BOTTOM-UP'")],
+            (0..n).flat_map(|i| (((i * 397 % 60000 + 500) as i32 - 32768) as i16).to_be_bytes()).collect(),
+        ),
+        file(16, &[W, H], &[], (0..n).map(|i| i as i16 - 100).flat_map(|v| v.to_be_bytes()).collect()),
+        file(-32, &[W, H, 3], &[], floats().into_iter().chain(floats()).chain(floats()).collect()),
+        file(8, &[W, H], &[fits_kw("BSCALE", 2), fits_kw("BZERO", 10)], (0..n).map(|i| (i * 37 % 251) as u8).collect()),
+    ]
+    .into_iter()
+    .chain([behind_empty_primary()])
+    .collect()
+}
+
+/// A FITS file whose primary header has no data, its image in the first `IMAGE` extension.
+fn behind_empty_primary() -> Vec<u8> {
+    let mut image = vec![fits_card("XTENSION= 'IMAGE   '")];
+    image.extend(fits_image(-32, &[W, H]).into_iter().skip(1));
+    let mut out = fits(
+        &[fits_card("SIMPLE  =                    T"), fits_kw("BITPIX", 8), fits_kw("NAXIS", 0), fits_card("EXTEND  =                    T")],
+        &[],
+    );
+    let data: Vec<u8> = (0..n_of(W, H)).flat_map(|i| (i as f32 / 300.0).to_be_bytes()).collect();
+    out.extend_from_slice(&fits(&image, &data));
+    out
+}
+
+/// How many samples a `w × h` image holds.
+fn n_of(w: u32, h: u32) -> usize {
+    (w * h) as usize
+}
+
 fn samples() -> Vec<Vec<u8>> {
     vec![
         cfa_tiff("NIKON CORPORATION", 1, 12, ByteOrder::Big),
@@ -251,7 +323,22 @@ fn samples() -> Vec<Vec<u8>> {
     ]
     .into_iter()
     .chain(rw2_formats())
+    .chain(fits_files())
     .collect()
+}
+
+/// How many files [`samples`] holds: the range the mutation test chooses from.
+const SAMPLES: usize = 25;
+
+/// The FITS samples decode as they are, so the mutations above reach each of the FITS decoder's sample readers; and
+/// the count is what the mutation test chooses from (the older samples include files no decoder reads).
+#[test]
+fn fits_samples_decode_unmutated() {
+    assert_eq!(samples().len(), SAMPLES);
+    for s in fits_files() {
+        let img = lcc_raw::decode(&s).unwrap();
+        assert_eq!((img.width, img.height), (W as usize, H as usize));
+    }
 }
 
 /// One RW2 per encoding with a sample decoder of its own (formats 4, 6 at 14 and 12 bits, 8, and 16-bit words).
@@ -290,7 +377,7 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 2000, .. ProptestConfig::default() })]
 
     #[test]
-    fn mutated_vendor_files_never_panic(kind in 0usize..20, flips in proptest::collection::vec((any::<usize>(), any::<u8>()), 1..16), cut in any::<usize>()) {
+    fn mutated_vendor_files_never_panic(kind in 0usize..SAMPLES, flips in proptest::collection::vec((any::<usize>(), any::<u8>()), 1..16), cut in any::<usize>()) {
         let mut data = samples().swap_remove(kind);
         let n = data.len();
         for (i, v) in flips {

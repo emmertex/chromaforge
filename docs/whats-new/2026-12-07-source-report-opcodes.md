@@ -1,0 +1,2 @@
+### The source report says which DNG opcodes were not applied
+- `photo.sourceReport` now has an `opcodes` entry for each photo: how many of the DNG's opcodes the app runs, how many it leaves out (opcodes it does not know or implement, ones whose parameters it rejected, and ones a damaged or oversized list declared but the app did not read), and whether any left-out opcode is one the file does not mark as optional. Before, a lens or correction opcode the app skipped left no trace in the report.

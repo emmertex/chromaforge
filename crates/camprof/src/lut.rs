@@ -442,22 +442,28 @@ impl ChromaTable {
 
         let n = nodes.len();
         let size = n + 3;
-        let mut a = crate::linalg::DynMatrix::zeros(size, size);
-        for i in 0..n {
-            for j in 0..n {
+        let a = crate::linalg::DynMatrix::from_fn(size, size, |i, j| {
+            // the kernel block, with smoothing on its diagonal (a patch with more weight is followed
+            // more closely), then the affine rows and columns [1, x, y] around it
+            if i < n && j < n {
                 let dx = nodes[i][0] - nodes[j][0];
                 let dy = nodes[i][1] - nodes[j][1];
-                *a.at_mut(i, j) = tps_kernel((dx * dx + dy * dy).sqrt());
+                let smoothing = if i == j { smoothing * mean_weight / node_weights[i] } else { 0.0 };
+                return tps_kernel((dx * dx + dy * dy).sqrt()) + smoothing;
             }
-            // Smoothing: a patch with more weight is followed more closely.
-            *a.at_mut(i, i) += smoothing * mean_weight / node_weights[i];
-            *a.at_mut(i, n) = 1.0;
-            *a.at_mut(i, n + 1) = nodes[i][0];
-            *a.at_mut(i, n + 2) = nodes[i][1];
-            *a.at_mut(n, i) = 1.0;
-            *a.at_mut(n + 1, i) = nodes[i][0];
-            *a.at_mut(n + 2, i) = nodes[i][1];
-        }
+            let (node, term) = if i < n {
+                (i, j - n)
+            } else if j < n {
+                (j, i - n)
+            } else {
+                return 0.0;
+            };
+            match term {
+                0 => 1.0,
+                1 => nodes[node][0],
+                _ => nodes[node][1],
+            }
+        })?;
         let mut weights_out = vec![[0.0f64; 3]; n];
         let mut affine = [[0.0f64; 3]; 3];
         for k in 0..3 {

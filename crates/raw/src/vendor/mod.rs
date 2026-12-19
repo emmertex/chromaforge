@@ -8,6 +8,8 @@ mod arw6_curve;
 pub(crate) mod arw6_testenc;
 mod arw_lens;
 pub(crate) mod arw_lens_rm6;
+#[cfg(test)]
+mod container_robust;
 pub(crate) mod coolpix;
 pub mod cr2;
 pub mod cr3;
@@ -15,6 +17,7 @@ pub mod crw;
 pub mod crx;
 pub(crate) mod crx_wavelet;
 pub mod erf;
+pub mod fits;
 pub(crate) mod hasselblad;
 pub mod kodak;
 pub mod mef;
@@ -23,6 +26,7 @@ pub mod nef;
 mod nef_lens;
 pub mod nefc;
 mod nefhe;
+mod nefx;
 pub mod orf;
 pub mod pef;
 pub mod raf;
@@ -31,6 +35,7 @@ mod raf_superccd;
 mod rafc;
 pub mod rw2;
 mod sr2;
+mod srf;
 pub mod srw;
 mod srwc;
 
@@ -54,6 +59,17 @@ pub(crate) fn cfa_from_exif(tiff: &Tiff) -> Option<Cfa> {
         _ => return None,
     };
     (two(c0, c1) && two(r0, r1)).then(|| Cfa::bayer_static(name))
+}
+
+/// The colour-filter layout from a raw IFD's TIFF/EP tags (`CFARepeatPatternDim` 2 × 2 and `CFAPattern`, four colour
+/// indices 0 = red, 1 = green, 2 = blue, row-major), when they describe a 2×2 mosaic. `None` for a layout that is
+/// absent or malformed (another repeat, a pattern of the wrong length, an index above 2), so each decoder says what
+/// that means for its format: an error, or an assumed layout it states.
+pub(crate) fn cfa_2x2(raw: &Ifd) -> Option<Cfa> {
+    match (raw.u64s(lcc_tiff::tags::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(lcc_tiff::tags::CFA_PATTERN_EP)) {
+        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Some(Cfa { width: 2, height: 2, pattern: p.to_vec() }),
+        _ => None,
+    }
 }
 
 /// Canon maker-note `AspectInfo` (CR2 and CR3; ExifTool names `AspectRatio`, `CroppedImageWidth`,
@@ -332,7 +348,6 @@ mod tests {
         let w = white_from_data(&d, 14);
         assert!((14900.0..=15000.0).contains(&w), "{w}");
         assert_eq!(white_from_data(&[], 12), 4095.0);
-        // white plateau with strays above
         {
             let mut d: Vec<u16> = (0..100_000).map(|i| (2048 + i % 10000) as u16).collect();
             d.extend(std::iter::repeat_n(13583u16, 5000));

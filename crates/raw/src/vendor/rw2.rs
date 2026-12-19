@@ -104,6 +104,7 @@
 
 use super::pef::{Bits, Huffman, diff};
 use super::{active_rows, white_from_data};
+use crate::opcodes::OpticalFrame;
 use crate::{BlackLevel, Cfa, ColorData, MAX_SAMPLES, Mode, Opcode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::{ByteOrder, Ifd, Tiff, Value, tags as t};
@@ -703,8 +704,10 @@ fn distortion(ifd: &Ifd, active: Rect) -> Option<Opcode> {
     if k2 == 0.0 && k4 == 0.0 && k6 == 0.0 && zoom == 1.0 {
         return None;
     }
-    // DNG's normalisation: the distance from the centre to the farthest corner, in pixel-index units
-    let half_diag = (active.width as f64 - 1.0).hypot(active.height as f64 - 1.0) / 2.0;
+    // DNG's normalisation: the distance from the centre (the middle of the active area) to the farthest corner, in
+    // pixel-index units
+    let frame = OpticalFrame::new(active.width, active.height, [0.5, 0.5]);
+    let half_diag = frame.radius();
     if !(half_diag >= 1.0 && (0.5 * half_diag..=2.0 * half_diag).contains(&radius) && (0.75..=1.25).contains(&zoom)) {
         return None;
     }
@@ -716,7 +719,7 @@ fn distortion(ifd: &Ifd, active: Rect) -> Option<Opcode> {
     // work in DNG-normalised units (corner distance = 1), where the output corners sit at radius `zoom`
     let scale = radius / half_diag;
     let k = super::warp_from_forward_map(&|s| corrected(s / scale) * scale, zoom, DISTORTION_MAX_FIT_ERROR)?;
-    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: [0.5, 0.5] })
+    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre(), header: Default::default() })
 }
 
 #[cfg(test)]
@@ -1040,7 +1043,7 @@ mod tests {
             distortion_block(&w)
         };
         let ops = distorted(Some(on(&[])));
-        let [Opcode::WarpRectilinear { planes, center }] = ops.as_slice() else { panic!("{ops:?}") };
+        let [Opcode::WarpRectilinear { planes, center, .. }] = ops.as_slice() else { panic!("{ops:?}") };
         assert_eq!((planes.len(), *center), (1, [0.5, 0.5]));
         let k = planes[0];
         assert_eq!((k[4], k[5]), (0.0, 0.0), "radial only");

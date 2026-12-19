@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::denoise::{Loader, Model, PhotoState, RunOn};
 use crate::export::{ExportOptions, export_photo};
-use crate::tests_xmp::{synthetic_dng_of, temp_dir};
+use crate::tests_xmp::{synthetic_dng_cfa, synthetic_dng_of, temp_dir};
 
 /// A model that makes every output pixel half of its cell's colour: a picture that is plainly not the plain one.
 struct Dim {
@@ -138,10 +138,14 @@ struct Setup {
     s: Session,
     dir: lcc_testkit::TempDir,
     runs: Arc<AtomicUsize>,
+    /// A denoised product is named by its camera body's corrections, so no test of them may change the body maps while a
+    /// session here looks its products up ([`crate::sensor_maps::keep_generation`]).
+    _keys: std::sync::RwLockReadGuard<'static, ()>,
 }
 
 /// A session with a library on disk holding one raw photo, and the stand-in model installed and chosen.
 fn setup(tag: &str, with_model: bool) -> Setup {
+    let keys = crate::sensor_maps::keep_generation();
     let dir = temp_dir(tag);
     let originals = dir.join("originals");
     std::fs::create_dir_all(&originals).unwrap();
@@ -158,7 +162,7 @@ fn setup(tag: &str, with_model: bool) -> Setup {
         let onnx = model_files(&dir, "stand-in");
         s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
     }
-    Setup { dir, s, runs }
+    Setup { dir, s, runs, _keys: keys }
 }
 
 fn photo(s: &Session) -> lcc_catalog::PhotoId {
@@ -464,25 +468,80 @@ fn a_model_that_fails_fails_the_export_and_is_not_retried_by_the_queue() {
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
+/// Flip one bit in the last strip of the product at `path`: its header and length still look current (issue #1947).
+fn flip_one_bit(path: &Path, key: &str) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    std::fs::write(path, bytes).unwrap();
+    assert!(lcc_denoise::product::is_current(path, key), "header/length still look current");
+}
+
 #[test]
 fn a_corrupt_cache_with_a_current_header_never_silently_exports_the_plain_photo() {
     let mut x = setup("corrupt-export", true);
     let id = photo(&x.s);
     set_amount(&mut x.s, 100.0);
     let options = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
-    export_photo(&mut x.s, id, &options, 1).unwrap();
+    let decode = |bytes: &[u8]| {
+        let d = lcc_codecs::decode(bytes, lcc_codecs::DecodeOptions::fit(160, 160)).unwrap();
+        let w = d.to_working();
+        w.data.iter().map(|p| f64::from(p[0] + p[1] + p[2])).sum::<f64>() / (w.data.len() * 3) as f64
+    };
+    let good = decode(&export_photo(&mut x.s, id, &options, 1).unwrap().bytes);
     x.s.denoise_pump(crate::denoise::Pace::Pause);
     let spec = x.s.media.denoise.spec(id).unwrap().clone();
-    let mut bytes = std::fs::read(&spec.product).unwrap();
-    for byte in bytes.iter_mut().rev().take(64) {
-        *byte ^= 0xff;
-    }
-    std::fs::write(&spec.product, bytes).unwrap();
-    assert!(lcc_denoise::product::is_current(&spec.product, &spec.key), "header/length still look current");
+    flip_one_bit(&spec.product, &spec.key);
     x.s.media.forget(id);
-    let error = export_photo(&mut x.s, id, &options, 1).err().unwrap();
-    assert!(error.contains("AI Denoise picture could not be read"), "{error}");
+    // the export finds the damage, throws the file away and makes it again (as it would a missing one)
+    let runs = x.runs.load(Ordering::Relaxed);
+    let again = decode(&export_photo(&mut x.s, id, &options, 1).unwrap().bytes);
+    assert!(x.runs.load(Ordering::Relaxed) > runs, "the model ran again");
+    assert!((again - good).abs() < 1e-3, "denoised as before: {again} vs {good}");
+    assert!(lcc_denoise::product::verify(&spec.product, &spec.key).is_ok(), "the file made again is intact");
+    // the export dealt with it: the photo is not reported damaged afterwards
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
     let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Issue #1947: a cached picture damaged on disk (one bit, length and header intact) no longer counts as ready. The
+/// read that meets it reports it; the photo then says so, the file is removed (not "current" any more), nothing is
+/// made again on its own, and Try again makes it again so the Amount slider works once more.
+#[test]
+fn a_damaged_cached_picture_is_reported_and_made_again_only_when_asked() {
+    let mut x = setup("damaged-render", true);
+    let id = photo(&x.s);
+    let plain = rendered_mean(&mut x.s, id);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let denoised = rendered_mean(&mut x.s, id);
+    assert!(denoised < plain - 3.0, "denoised {denoised} vs plain {plain}");
+    let spec = x.s.media.denoise.spec(id).unwrap().clone();
+    flip_one_bit(&spec.product, &spec.key);
+    // as after a restart: the decoded pictures are gone, the index still lists the file
+    x.s.media.forget(id);
+    let _ = rendered_mean(&mut x.s, id);
+    let runs = x.runs.load(Ordering::Relaxed);
+    for _ in 0..20 {
+        x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    }
+    match x.s.denoise_photo_state(id) {
+        PhotoState::Failed { why, unsupported } => assert!(why.contains("damaged") && !unsupported, "{why}"),
+        other => panic!("a damaged picture is not ready: {other:?}"),
+    }
+    assert!(!spec.product.exists(), "the damaged file is removed, so it is not taken for current again");
+    assert_eq!(x.s.media.denoise_salt(id, &x.s.catalog.photo(id).unwrap().develop), 0, "the render no longer claims it");
+    assert!((rendered_mean(&mut x.s, id) - plain).abs() < 0.01, "honestly plain");
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs, "nothing is made again on its own");
+    assert_eq!(x.s.execute("denoise.status", &json!({})).unwrap()["ready"], 0);
+    // Try again
+    let r = x.s.execute("denoise.queue", &json!({"ids": [id.0], "retry": true})).unwrap();
+    assert_eq!(r["added"], 1, "{r}");
+    pump_until_ready(&mut x.s, 1);
+    assert!(x.runs.load(Ordering::Relaxed) > runs);
+    assert!((rendered_mean(&mut x.s, id) - denoised).abs() < 0.01, "the slider works again");
+    let _ = std::fs::remove_dir_all(&x.dir);
 }
 
 #[test]
@@ -526,6 +585,7 @@ fn files_that_cannot_be_denoised_fail_with_a_reason_and_never_a_panic() {
         loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
         parallel: 2,
         run_on: RunOn::Auto,
+        repair: Default::default(),
     };
     use crate::denoise::{MakeError, make_product};
     // not a file
@@ -591,6 +651,105 @@ fn files_that_cannot_be_denoised_fail_with_a_reason_and_never_a_panic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Only a Bayer pattern has a Bayer layout. 16 of X-Trans's 36 phases start with a 2 × 2 that reads as a Bayer cell
+/// (rows 2 and 3 at column 1 are R G / G B), so a file whose active area began at one of them would have had its
+/// X-Trans mosaic packed as Bayer.
+#[test]
+fn an_x_trans_phase_that_starts_like_a_bayer_cell_is_not_taken_for_one() {
+    use crate::denoise::layout_of;
+    use lcc_raw::Cfa;
+    let mut looks_bayer = 0;
+    for dy in 0..6 {
+        for dx in 0..6 {
+            let cfa = Cfa::xtrans().shifted(dx, dy);
+            let cell = [cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)];
+            looks_bayer += usize::from(lcc_denoise::bayer::Layout::from_cell(cell).is_some());
+            assert_eq!(layout_of(&cfa), None, "X-Trans at phase ({dx}, {dy})");
+        }
+    }
+    assert_eq!(looks_bayer, 16, "the phases this test is about");
+    for name in ["RGGB", "GRBG", "GBRG", "BGGR"] {
+        assert!(layout_of(&Cfa::bayer(name).unwrap()).is_some(), "{name}");
+    }
+}
+
+/// X-Trans (and any other non-Bayer colour filter array) reaches the model through the RGGB re-mosaic:
+/// the picture comes out whole and the right size, where before the file was refused outright.
+#[test]
+fn a_non_bayer_sensor_is_denoised_through_the_rggb_remosaic() {
+    let dir = temp_dir("xtrans");
+    let (w, h) = (192usize, 160usize);
+    let data: Vec<u16> = (0..w * h).map(|i| 600 + ((i % w) * 30 + (i / w) * 35) as u16).collect();
+    let f = dir.join("xtrans.dng");
+    std::fs::write(&f, synthetic_dng_cfa(w, h, lcc_raw::Cfa::xtrans(), data, None, Default::default())).unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let spec = crate::denoise::JobSpec {
+        path: f.to_string_lossy().into_owned(),
+        read: None,
+        product: dir.join("xtrans.lcdn"),
+        key: "k".into(),
+        manifest: manifest("stand-in"),
+        onnx: dir.join("model.onnx"),
+        model: Default::default(),
+        loader: dim_loader(&runs),
+        parallel: 2,
+        run_on: RunOn::Auto,
+        repair: Default::default(),
+    };
+    assert_eq!(crate::denoise::make_product(&spec, None), Ok(true));
+    let header = lcc_denoise::product::read_header_at(&spec.product).unwrap();
+    assert_eq!((header.width, header.height), (w, h), "the denoised picture keeps the sensor's size");
+    let rgb = lcc_denoise::product::read(&spec.product, "k", 1).unwrap();
+    assert_eq!((rgb.width, rgb.height), (w, h));
+    assert!(rgb.data.iter().flatten().all(|v| v.is_finite()), "no sample is left non-finite");
+    assert!(rgb.data.iter().any(|p| p.iter().any(|v| *v > 0.0)), "the picture is not all black");
+    assert_eq!(crate::denoise::make_product(&spec, None), Ok(false), "the product is already there");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The denoised picture of an X-Trans file is used where the photo is shown, not only made: in a preview binned 3 × 3
+/// (the only binning X-Trans allows) and at full size, from a default crop whose sides 3 does not divide. Before
+/// non-Bayer sensors could be denoised nothing ever read such a product, and a twin that does not match the plain
+/// picture's size is silently dropped, so a mismatch here would leave the Amount slider doing nothing in the loupe.
+#[test]
+fn an_x_trans_photo_shows_its_denoised_picture_binned_and_at_full_size() {
+    use crate::media::DenoiseSpec;
+    let dir = temp_dir("xtrans-twin");
+    let (w, h) = (384usize, 288usize);
+    let data: Vec<u16> = (0..w * h).map(|i| 900 + ((i % w) * 23 + (i / w) * 31 + (i * 7919) % 401) as u16).collect();
+    let mut raw = lcc_raw::decode(&synthetic_dng_cfa(w, h, lcc_raw::Cfa::xtrans(), data, None, Default::default())).unwrap();
+    raw.crop = lcc_raw::Rect::new(5, 7, 371, 271);
+    let bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert_eq!(lcc_raw::decode(&bytes).unwrap().crop, raw.crop, "the crop survives the DNG");
+    let f = dir.join("xtrans.dng");
+    std::fs::write(&f, &bytes).unwrap();
+    let spec = crate::denoise::JobSpec {
+        path: f.to_string_lossy().into_owned(),
+        read: None,
+        product: dir.join("xtrans.lcdn"),
+        key: "k".into(),
+        manifest: manifest("stand-in"),
+        onnx: dir.join("model.onnx"),
+        model: Default::default(),
+        loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
+        parallel: 2,
+        run_on: RunOn::Auto,
+        repair: Default::default(),
+    };
+    assert_eq!(crate::denoise::make_product(&spec, None), Ok(true));
+    let twin = DenoiseSpec { product: spec.product.clone(), key: "k".into(), ..Default::default() };
+    for (max_edge, binned) in [(128, true), (100_000, false)] {
+        let (plain, denoised, _) = crate::files::load_vec_pair(bytes.clone(), max_edge, &twin, crate::media::LoadOptions::default()).unwrap();
+        assert_eq!(plain.width < 371, binned, "max_edge {max_edge}: {}×{}", plain.width, plain.height);
+        let denoised = denoised.unwrap_or_else(|| panic!("max_edge {max_edge}: the denoised picture was dropped"));
+        assert_eq!((denoised.width, denoised.height), (plain.width, plain.height), "max_edge {max_edge}");
+        // the stand-in model halves every sample: the picture shown is the denoised one, not the plain one again
+        let mean = |img: &lcc_raster::Rgb32f| img.data.iter().map(|p| f64::from(p[1])).sum::<f64>() / img.data.len() as f64;
+        assert!(mean(&denoised) < 0.75 * mean(&plain), "max_edge {max_edge}: {} vs {}", mean(&denoised), mean(&plain));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn two_threads_making_the_same_picture_make_it_once() {
     let dir = temp_dir("twice");
@@ -608,6 +767,7 @@ fn two_threads_making_the_same_picture_make_it_once() {
         loader: dim_loader(&runs),
         parallel: 2,
         run_on: RunOn::Auto,
+        repair: Default::default(),
     };
     let made: Vec<bool> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..4).map(|_| sc.spawn(|| crate::denoise::make_product(&spec, None).unwrap())).collect();
@@ -709,7 +869,6 @@ fn settings_are_checked_saved_and_a_paused_pump_starts_nothing() {
     // …and cancelling forgets it
     assert_eq!(x.s.execute("denoise.cancel", &json!({})).unwrap()["cancelled"], 1);
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
-    // when the pace allows, it is made
     x.s.execute("denoise.queue", &json!({"scope": "withAmount"})).unwrap();
     assert!(x.s.denoise_busy(), "queued with a model: the headless runs wait for it");
     pump_until_ready(&mut x.s, 1);
@@ -1227,7 +1386,6 @@ fn denoise_response_v6_is_mostly_clean_at_half_and_monotone() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // finished pictures (JPEG, PNG, TIFF …): a model of their own (adapted from upstream #3279)
 
 /// A stand-in model for finished pictures: every value halved, at the same size.
@@ -1403,5 +1561,211 @@ fn choosing_the_model_for_finished_pictures_leaves_the_raw_photos_queue_alone() 
     x.s.execute("denoise.models.select", &json!({"id": null})).unwrap();
     x.s.denoise_pump(crate::denoise::Pace::Pause);
     assert!(!matches!(x.s.denoise_photo_state(raw), PhotoState::Queued { .. }), "{:?}", x.s.denoise_photo_state(raw));
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the mosaic the model reads is the plain development's (review finding F02)
+
+/// A 128 × 96 RGGB mosaic with a hot photosite at (41, 30), of a body that goes by its file name (`file:Q7`).
+fn hot_pixel_dng() -> (Vec<u8>, &'static str) {
+    let (w, h) = (128usize, 96usize);
+    let data = crate::tests_sensor::mosaic(w, h, 3, &[(41, 30, 0.7)]);
+    (synthetic_dng_of(w, h, "RGGB", data, None, crate::tests_sensor::meta(0, None)), "/nowhere/_Q7_0001.dng")
+}
+
+/// The denoiser's input and the photo's plain development must be the same mosaic under every combination of the photo's
+/// `sensor.pixelFix` and `detail.nrOutliers`: before, the denoiser always repaired pixels and never replaced outliers,
+/// so a photo with the first off and the second on (or the reverse, the default for a raw) showed its denoised twin
+/// with different photosites from its plain picture. Each side is checked against the other and against what the
+/// planted photosite must look like (repaired when either pass is on, left alone when both are off).
+#[test]
+fn the_denoise_input_is_the_plain_developments_mosaic_under_each_repair_setting() {
+    use crate::denoise::input_mosaic;
+    use crate::files::{MosaicRepair, RawOptions, repair_pixels};
+    use crate::media::LoadOptions;
+    let _maps = crate::sensor_maps::change_generation();
+    let (dng, path) = hot_pixel_dng();
+    let (w, hot) = (128usize, (41usize, 30usize));
+    for pixel_fix in [false, true] {
+        for outliers in [false, true] {
+            let what = format!("pixel_fix {pixel_fix}, outliers {outliers}");
+            let repair = MosaicRepair { pixel_fix, outliers, ..MosaicRepair::default() };
+            let mosaic = input_mosaic(dng.clone(), path, &repair).unwrap();
+            // the plain development's own definition of the mosaic: decode, correct pixels if the photo asks, replace outliers
+            // if it asks
+            let mut raw = lcc_raw::decode(&dng).unwrap();
+            if pixel_fix {
+                repair_pixels(&mut raw, &RawOptions::for_path(path, true));
+            }
+            if outliers {
+                raw.suppress_hot_pixels();
+            }
+            assert_eq!(mosaic.data, raw.normalized().unwrap().data, "{what}");
+            // the planted photosite, in the mosaic and in the picture the real plain loader develops from it
+            let sample = mosaic.data[hot.1 * w + hot.0];
+            let options = LoadOptions { path: Some(path.into()), pixel_fix, outliers, ..Default::default() };
+            let (plain, _) = crate::files::load_bytes_with(&dng, 4096, options).unwrap();
+            let (lit, around) = (plain.get(hot.0, hot.1)[1], plain.get(hot.0 + 4, hot.1)[1]);
+            let spike_in_mosaic = sample > 0.5;
+            let spike_in_plain = lit > 3.0 * around;
+            assert_eq!(spike_in_mosaic, spike_in_plain, "{what}: mosaic {sample}, plain {lit} against {around}");
+            assert_eq!(spike_in_mosaic, !(pixel_fix || outliers), "{what}: the photosite is repaired when either pass is on: {sample}");
+        }
+    }
+    let _ = crate::sensor_maps::clear("file:Q7", true, true);
+}
+
+/// A product is named by everything that changes the mosaic the model read: toggling the photo's pixel repair, its
+/// outlier pass, the decoder that reads its camera (`raw_decoder`'s tests) or its body's corrections names another
+/// product, so a cached denoised picture is never taken for one made under the old setting. The same settings give the
+/// same name.
+#[test]
+fn a_denoised_products_name_changes_with_the_settings_that_change_its_mosaic() {
+    use crate::denoise::{mosaic_of, product_key};
+    use crate::files::MosaicRepair;
+    let x = setup("mosaic-key", false);
+    let id = photo(&x.s);
+    let p = x.s.catalog.photo(id).unwrap().clone();
+    let base = MosaicRepair { pixel_fix: true, outliers: true, ..MosaicRepair::default() };
+    let key = |m: &MosaicRepair| product_key("fingerprint", &p, m);
+    assert_eq!(key(&base), key(&base), "the same settings name the same product");
+    for (what, other) in [
+        ("pixel repair", MosaicRepair { pixel_fix: false, ..base }),
+        ("outlier pass", MosaicRepair { outliers: false, ..base }),
+        ("body corrections", MosaicRepair { sensor: base.sensor.wrapping_add(1), ..base }),
+    ] {
+        assert_ne!(key(&base), key(&other), "{what}");
+    }
+    // the photo's own settings are what name it: switching the control changes the key
+    let mut s = x.s;
+    let before = product_key("fingerprint", s.catalog.photo(id).unwrap(), &mosaic_of(s.catalog.photo(id).unwrap()));
+    s.execute("develop.set", &json!({"control": "sensor.pixelFix", "value": 0})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert!(!mosaic_of(p).pixel_fix, "the control reached the mosaic settings");
+    assert_ne!(before, product_key("fingerprint", p, &mosaic_of(p)));
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// A DNG with a gain map in its `OpcodeList3` (lens shading, not a lens correction) is binned by the plain
+/// development with the map re-expressed for the block, and its denoised twin must be the same size or it is silently
+/// dropped and the Amount slider does nothing in the loupe: before, the twin was always read at full size for such a file.
+#[test]
+fn a_photo_with_a_gain_map_shows_its_denoised_picture_binned_and_at_full_size() {
+    use crate::media::DenoiseSpec;
+    let dir = temp_dir("gain-map-twin");
+    let (w, h) = (384usize, 288usize);
+    let data: Vec<u16> = (0..w * h).map(|i| 900 + ((i % w) * 23 + (i / w) * 31 + (i * 7919) % 401) as u16).collect();
+    let mut raw = lcc_raw::decode(&synthetic_dng_of(w, h, "RGGB", data, None, Default::default())).unwrap();
+    raw.crop = lcc_raw::Rect::new(6, 8, 370, 270);
+    raw.opcodes.list3 = vec![lcc_raw::Opcode::GainMap {
+        area: lcc_raw::opcodes::Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 },
+        points_v: 2,
+        points_h: 2,
+        spacing: [1.0, 1.0],
+        origin: [0.0, 0.0],
+        map_planes: 1,
+        gains: vec![1.0, 1.1, 1.05, 1.2],
+        header: Default::default(),
+    }];
+    let bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(!lcc_raw::decode(&bytes).unwrap().opcodes.list3.is_empty(), "the gain map survives the DNG");
+    let f = dir.join("gain.dng");
+    std::fs::write(&f, &bytes).unwrap();
+    let spec = crate::denoise::JobSpec {
+        path: f.to_string_lossy().into_owned(),
+        read: None,
+        product: dir.join("gain.lcdn"),
+        key: "k".into(),
+        manifest: manifest("stand-in"),
+        onnx: dir.join("model.onnx"),
+        model: Default::default(),
+        loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
+        parallel: 2,
+        run_on: RunOn::Auto,
+        repair: Default::default(),
+    };
+    assert_eq!(crate::denoise::make_product(&spec, None), Ok(true));
+    let twin = DenoiseSpec { product: spec.product.clone(), key: "k".into(), ..Default::default() };
+    for (max_edge, binned) in [(128, true), (100_000, false)] {
+        let (plain, denoised, _) = crate::files::load_vec_pair(bytes.clone(), max_edge, &twin, crate::media::LoadOptions::default()).unwrap();
+        assert_eq!(plain.width < 370, binned, "max_edge {max_edge}: {}×{}", plain.width, plain.height);
+        let denoised = denoised.unwrap_or_else(|| panic!("max_edge {max_edge}: the denoised picture was dropped"));
+        assert_eq!((denoised.width, denoised.height), (plain.width, plain.height), "max_edge {max_edge}");
+        let mean = |img: &lcc_raster::Rgb32f| img.data.iter().map(|p| f64::from(p[1])).sum::<f64>() / img.data.len() as f64;
+        assert!(mean(&denoised) < 0.75 * mean(&plain), "max_edge {max_edge}: {} vs {}", mean(&denoised), mean(&plain));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2245: while photos are edited the index looks again every couple of seconds, at the photos the edits changed
+/// only (the whole library's product names were half a second of the interface's thread on 386,000 photos), and finds
+/// what the whole look finds.
+#[test]
+fn an_edit_looks_again_only_at_the_photos_it_changed_and_finds_what_a_whole_look_finds() {
+    let mut x = setup("reindex", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    // more photos, none with a picture made
+    let originals = x.dir.join("more");
+    std::fs::create_dir_all(&originals).unwrap();
+    let paths: Vec<String> = (0..12)
+        .map(|i| {
+            let p = originals.join(format!("ramp{i}.dng"));
+            std::fs::write(&p, ramp_dng(192 + 2 * i, 160, "RGGB")).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    x.s.execute("library.import", &json!({"paths": paths})).unwrap();
+    assert!(x.s.catalog.len() > 10, "{}", x.s.catalog.len());
+    x.s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    x.s.denoise_reindex();
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+
+    // an edit of the one photo: it alone is looked at, and it keeps its picture (the edit doesn't change the picture)
+    let before = x.s.denoise.looked_at;
+    x.s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
+    x.s.denoise_reindex();
+    assert_eq!(x.s.denoise.looked_at - before, 1, "only the edited photo is looked at");
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    // nothing changed: nothing is looked at
+    let before = x.s.denoise.looked_at;
+    x.s.denoise_reindex();
+    assert_eq!(x.s.denoise.looked_at, before);
+
+    // its file replaced: the picture of what it was is not its picture, as a whole look finds too
+    let p = x.s.catalog.photo(id).unwrap().clone();
+    x.s.commit(
+        "test",
+        lcc_catalog::Op::SetContent {
+            id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size + 1,
+            content_hash: Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into()),
+            preview_only: None,
+            preview_checked: String::new(),
+        },
+    )
+    .unwrap();
+    x.s.denoise_reindex();
+    assert_eq!(x.s.media.denoise_salt(id, &x.s.catalog.photo(id).unwrap().develop), 0, "the old picture is let go");
+    x.s.denoise.touch();
+    let before = x.s.denoise.looked_at;
+    x.s.denoise_reindex();
+    assert!(x.s.denoise.looked_at - before > 10, "a whole look goes through every photo");
+    assert_eq!(x.s.media.denoise_salt(id, &x.s.catalog.photo(id).unwrap().develop), 0, "and finds the same");
+
+    // a change to more photos than are looked at one by one (each a look at a file, slow on an external disk or a
+    // share): the one listing of the whole look instead, which finds the same
+    x.s.denoise_reindex();
+    x.s.denoise.reindex_max = 3;
+    let all: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    x.s.execute("photo.rate", &json!({"ids": all, "rating": 2})).unwrap();
+    assert!(x.s.catalog.touched_since(x.s.denoise.reindexed.unwrap().0).is_some_and(|t| t.len() > 3));
+    let before = x.s.denoise.looked_at;
+    x.s.denoise_reindex();
+    assert!(x.s.denoise.looked_at - before > 10, "a change to many photos is one whole look");
     let _ = std::fs::remove_dir_all(&x.dir);
 }

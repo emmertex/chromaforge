@@ -1,6 +1,3 @@
-//! Never-crash (P6.2): a damaged or hand-edited `tether.json` is an error or a usable session,
-//! never a panic.
-
 use lcc_tether::{StudioSession, safe_session_name};
 
 #[test]
@@ -12,7 +9,7 @@ fn damaged_tether_json_never_panics() {
     s.keywords = vec!["studio".into()];
     s.collection = Some("Shoot".into());
     s.preset = Some("p1".into());
-    let listing = vec![("/watched/a.cr3".to_string(), 10u64), ("/watched/b.cr3".to_string(), 0)];
+    let listing = vec![("/watched/a.cr3".to_string(), lcc_watch::Sig::sized(10)), ("/watched/b.cr3".to_string(), lcc_watch::Sig::sized(0))];
     s.fresh(&listing);
     s.fresh(&listing);
     s.imported(&[3, 4]);

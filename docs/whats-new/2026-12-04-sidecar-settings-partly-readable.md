@@ -1,0 +1,3 @@
+### A sidecar's settings that can't be fully read no longer lose the rest
+- When a photo's XMP sidecar carries saved develop settings and one section of them can't be read (a wrong type, or a value written by a newer version), the sections that can be read are now applied, instead of the whole block being dropped. Only the section that can't be read is left as the photo has it.
+- The import report lists these photos under their own heading, **Saved settings not fully read**, and names the sections left out. Synchronize Folder, the Immich sidecar pull, the Lightroom catalog import and `calibrate-lightroom verify` report the same thing in the same way.

@@ -1,29 +1,8 @@
-//! Test tooling shared by the workspace's tests. A dev-dependency only: `cargo xtask layers`
-//! refuses it as a normal dependency. Std only, so every crate can use it at no build cost.
+//! Shared workspace test tooling (dev-dependency only, std-only).
 //!
-//! **Skips.** libtest has no "skipped" status and hides the output of passing tests, so a test that
-//! needs a GPU, a corpus file, the craft-fonts faces or a model, and returns early without them,
-//! passes silently: "all steps passed" could mean the GPU tests never ran. Such a test calls
-//! [`skip!`] before it returns:
-//!
-//! ```no_run
-//! # let gpu_available = false;
-//! if !gpu_available {
-//!     lcc_testkit::skip!(Gpu, "no GPU adapter");
-//!     return;
-//! }
-//! ```
-//!
-//! It prints the note to stderr as before and, when the [`skip_log_env`] variable names a file
-//! (`cargo xtask ci` sets it), appends one JSON line there:
-//! `{"need":"gpu","reason":"no GPU adapter","test":"equivalence::camera_tone","binary":"it","location":"crates/gpu/tests/it/equivalence.rs:22"}`.
-//! `cargo xtask ci` lists the skips by need and reason in its summary and in
-//! `target/ci/report.json`. A test that runs part of its checks (e.g. only the CPU half) records
-//! the part it could not run the same way.
-//!
-//! **Temporary folders.** A test that writes files takes a [`TempDir`]: a folder of its own in the
-//! system temp directory that is removed with everything in it when the test ends, passed or failed,
-//! so test runs don't pile folders up in Temp.
+//! - [`skip!`]: prints to stderr and appends a JSON line to `skip_log_env` (set by `cargo xtask ci`)
+//!   when a test cannot run (missing GPU, corpus, craft-fonts, or model).
+//! - [`TempDir`]: auto-cleaned per-test directory in `std::env::temp_dir()`.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -31,21 +10,11 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
-/// A test's own folder in the system temp directory, `<temp>/<name>-<process id>`: made empty when
-/// it is made (an earlier run's is removed first) and removed with everything in it when dropped,
-/// which a failed assert's unwinding does too. Derefs to the folder's [`Path`].
-///
-/// ```no_run
-/// let dir = lcc_testkit::TempDir::new("lcc-example-out");
-/// std::fs::write(dir.join("a.txt"), "x").unwrap();
-/// // the folder is gone once `dir` goes out of scope
-/// ```
+/// Auto-cleaned `<temp>/<name>-<pid>` directory (emptied on `new`, removed on `drop`).
 #[derive(Debug)]
 pub struct TempDir(std::path::PathBuf);
 
 impl TempDir {
-    /// The folder `<temp>/<name>-<process id>`, empty. A folder that can't be made shows in the
-    /// test's first use of it.
     pub fn new(name: &str) -> TempDir {
         let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -53,7 +22,6 @@ impl TempDir {
         TempDir(path)
     }
 
-    /// The folder.
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -84,16 +52,10 @@ impl Drop for TempDir {
     }
 }
 
-/// How many times [`remove_dir_retrying`] tries.
 pub const REMOVE_TRIES: u32 = 10;
-/// The pause between two of [`remove_dir_retrying`]'s tries.
 pub const REMOVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Remove `dir` and everything in it. When that fails while the folder is still there, try again
-/// up to [`REMOVE_TRIES`] times, [`REMOVE_PAUSE`] apart, then give up quietly. On Windows, a file
-/// that a background thread of the test's app still has open (a library a test opened, for
-/// example) can't be removed until that thread lets go, which is usually a moment after the app
-/// itself is dropped.
+/// Removes `dir`, retrying up to [`REMOVE_TRIES`] times (Windows background threads may still hold handles).
 pub fn remove_dir_retrying(dir: &Path) {
     for attempt in 1..=REMOVE_TRIES {
         if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
@@ -105,16 +67,11 @@ pub fn remove_dir_retrying(dir: &Path) {
     }
 }
 
-/// How long [`remove_dir_settled`] waits for a folder to stay gone.
 pub const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(500);
-/// The longest [`remove_dir_settled`] keeps at it.
 pub const SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Remove `dir` (as [`remove_dir_retrying`]), then keep watching it: if something writes it again
-/// (a background job of an app the test has already dropped, such as a thumbnail render or a
-/// cache record for a library the test opened), remove it again. Returns once the folder has
-/// stayed away for [`SETTLE_QUIET`], or after [`SETTLE_MAX`] in all. For tests that open a library
-/// in a temporary folder; costs [`SETTLE_QUIET`], so plain folders use [`TempDir`]'s drop.
+/// Removes `dir` and keeps removing it if background threads recreate it, until quiet for
+/// [`SETTLE_QUIET`] or [`SETTLE_MAX`] elapses.
 pub fn remove_dir_settled(dir: &Path) {
     let start = std::time::Instant::now();
     let mut gone_since: Option<std::time::Instant> = None;
@@ -202,6 +159,8 @@ pub enum Need {
     /// Support this build doesn't have yet (a decoder that refuses a file variant, an optional
     /// cargo feature that is off).
     Feature,
+    /// An opt-in measurement (timing probe, benchmark): runs only with `<PREFIX>_PROBES=1`, see [`probe`].
+    Probe,
 }
 
 impl Need {
@@ -215,6 +174,7 @@ impl Need {
             Need::Input => "input",
             Need::System => "system",
             Need::Feature => "feature",
+            Need::Probe => "probe",
         }
     }
 }
@@ -227,6 +187,46 @@ macro_rules! skip {
     ($need:ident, $($arg:tt)+) => {
         $crate::record($crate::Need::$need, &::std::format!($($arg)+), ::std::file!(), ::std::line!())
     };
+}
+
+/// Whether an opt-in probe or benchmark should run: true when `<PREFIX>_PROBES` is set to a non-empty value other
+/// than `0`. Otherwise records a `Probe` skip naming `what` (so `cargo xtask ci` lists it) and returns false.
+#[track_caller]
+pub fn probe(what: &str) -> bool {
+    let on = lcc_brand::env("PROBES").is_some_and(|v| !v.is_empty() && v != "0");
+    if !on {
+        let at = std::panic::Location::caller();
+        record(Need::Probe, &format!("{what}: opt-in measurement, set {}=1 to run it", lcc_brand::env_var("PROBES")), at.file(), at.line());
+    }
+    on
+}
+
+/// Whether a test that opens real LAN sockets (the mDNS multicast group, on every interface) should run:
+/// only when `<PREFIX>_LAN_TESTS` is set to a non-empty value other than `0`, else false with a `System`
+/// skip. Off by default because Windows and macOS ask "accept incoming network connections?" for each
+/// rebuilt test binary; the CI workflows set it. Every other device-sync test uses `Reach::Loopback`,
+/// which stays on 127.0.0.1. `discovery` is for a test that needs devices to find each other over mDNS:
+/// that also skips on the macOS CI runner, where discovery times out (checked in person on real Macs,
+/// see "Checked in person, not on CI" in `docs/ci.md`). Put it first in every such test.
+#[track_caller]
+pub fn lan_tests(discovery: bool) -> bool {
+    let var = lcc_brand::env("LAN_TESTS");
+    let mac_ci = cfg!(target_os = "macos") && std::env::var_os("CI").is_some();
+    let Some(why) = lan_skip_reason(var.as_deref(), discovery, mac_ci, &lcc_brand::env_var("LAN_TESTS")) else { return true };
+    let at = std::panic::Location::caller();
+    record(Need::System, &why, at.file(), at.line());
+    false
+}
+
+/// Why [`lan_tests`] skips, if it does: `var` is the opt-in variable's value, `name` its full name.
+fn lan_skip_reason(var: Option<&str>, discovery: bool, mac_ci: bool, name: &str) -> Option<String> {
+    if !var.is_some_and(|v| !v.is_empty() && v != "0") {
+        Some(format!("opens sockets on every interface, set {name}=1 to run it"))
+    } else if discovery && mac_ci {
+        Some("LAN discovery on the macOS CI runner (tested in person)".to_owned())
+    } else {
+        None
+    }
 }
 
 /// What [`skip!`] calls: print the note and append it to the skip log, if one is set. Never fails
@@ -347,6 +347,25 @@ pub fn tiff16(w: u32, h: u32, spp: u16, software: &str, extra_samples: Option<u1
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lan_tests_run_only_for_a_value_that_is_neither_empty_nor_zero() {
+        let name = "X_LAN_TESTS";
+        for on in ["1", "yes", "true"] {
+            assert_eq!(lan_skip_reason(Some(on), false, false, name), None, "{on} turns them on");
+        }
+        for off in [None, Some(""), Some("0")] {
+            let why = lan_skip_reason(off, false, false, name).expect("skipped unless asked for");
+            assert!(why.contains(name), "the skip names the variable: {why}");
+        }
+    }
+
+    #[test]
+    fn the_macos_ci_runner_skips_only_the_tests_that_need_discovery() {
+        assert!(lan_skip_reason(Some("1"), true, true, "X").is_some());
+        assert_eq!(lan_skip_reason(Some("1"), false, true, "X"), None, "a test that doesn't need discovery still runs there");
+        assert_eq!(lan_skip_reason(Some("1"), true, false, "X"), None, "and discovery runs anywhere that isn't the macOS CI runner");
+    }
+
     use super::*;
 
     #[test]

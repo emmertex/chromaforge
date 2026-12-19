@@ -26,8 +26,8 @@ Fixes #
 
 ## How it was checked
 
-- [ ] `cargo xtask ci --fast`, `cargo xtask sil` and `cargo test -p` for the touched crates pass on this branch, up to
-      date with `main` (merged in, not rebased)
+- [ ] `cargo xtask ci --quick`, `cargo xtask sil` and `cargo test -p` for the touched crates pass on this branch, up to
+      date with `staging` (merged in, not rebased)
 - [ ] A test that fails without this change (for a crash fix: a hostile-input check that the bad input gives an
       error, not a panic)
 - [ ] User-visible change: ran the app and looked at the result
@@ -50,13 +50,13 @@ Fixes #
   setting that is off by default, with an entry in docs/whats-new/. "unchanged" is fine. -->
 - **Shared numbers taken:** <!-- catalog format `VERSION` (crates/catalog/src/journal.rs), `RENDER_CACHE_VERSION`,
   `LOOK_VERSION`, process version: the number this takes. If another pull request lands with it first, take one
-  past main's when you merge main in. -->
+  past staging's when you merge staging in. -->
 - **Where it came from:** <!-- for a decoder, camera or lens data, or fitted constants: the public spec, your own
   measurements, or observed output, and the files measured. Material that forbids derivation is out (Adobe
   profiles/files, CC BY-NC/ND, no licence); anything permitting derivatives, sharing and commercial use is in —
   AGENTS.md → "Third-party sources". Name the source on a `Sources:` line. -->
 - **New dependencies, `unsafe`, build scripts, network access, spawned processes, deleted files, CI or `xtask` gate
-  changes:** <!-- each with its reason, or "none". Dependencies are pure Rust and use `workspace = true`; actions are
+  changes:** <!-- each with its reason, or "none". Dependencies are Rust (a C/C++ library only as AGENTS.md → "Rust first" allows) and use `workspace = true`; actions are
   pinned by SHA; downloads are checked against a sha256; nothing leaves the machine unless the person asked. -->
 
 ## Checklist
@@ -67,7 +67,7 @@ Fixes #
       free in `docs/library-shortcuts.md`
 - [ ] The feature's rows in `docs/parity-checklist.md` and its entry in `docs/gaps.md` are updated, honestly (🟡 when
       it is partial), in the same commit
-- [ ] User-visible change: the manual is updated in the same commit (`docs/manual-site/`, `docs/manual/`; pages: ______),
+- [ ] User-visible change: the manual is updated in the same commit (`docs/manual-site/`; pages: ______),
       and screenshots it made stale are retaken or marked `<NeedsImage>` — or this changes nothing a user sees
 - [ ] New code has a caller: no command, module or setting that nothing reaches yet
 - [ ] Every new image, icon or other asset has its entry in `assets/ATTRIBUTION.md`; no font or media files added

@@ -20,7 +20,15 @@ struct SurfaceState {
     resizing: bool,
     needs_reconfigure: bool,
     needs_recreate: bool,
+    // Patch (unconfigured surface): whether the last configure succeeded, and whether the
+    // current run of failed configures has been logged.
+    configured: bool,
+    configure_failing: bool,
 }
+
+/// Patch (unconfigured surface): how long a surface that failed to configure waits before
+/// the next try (each try is a repaint).
+const CONFIGURE_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
 ///
@@ -43,6 +51,13 @@ pub struct Painter {
     surfaces: ViewportIdMap<SurfaceState>,
     capture_tx: CaptureSender,
     capture_rx: CaptureReceiver,
+
+    // Patch (device recovery): the frames that failed in a row (see [`crate::FailureWatch`]), how the frame being
+    // painted ended (`Some(true)` failed, `Some(false)` drawn and shown, `None` skipped for a reason that is no
+    // fault of the device: occluded, resized), and how many devices the window has had after the first.
+    failure_watch: crate::FailureWatch,
+    frame_failed: Option<bool>,
+    device_generation: u64,
 }
 
 impl Painter {
@@ -83,6 +98,10 @@ impl Painter {
 
             capture_tx,
             capture_rx,
+
+            failure_watch: crate::FailureWatch::default(),
+            frame_failed: None,
+            device_generation: 0,
         }
     }
 
@@ -94,7 +113,7 @@ impl Painter {
     }
 
     fn configure_surface(
-        surface_state: &SurfaceState,
+        surface_state: &mut SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
     ) {
@@ -180,9 +199,36 @@ impl Painter {
             surf_config.desired_maximum_frame_latency = desired_maximum_frame_latency;
         }
 
+        // Patch (unconfigured surface): a failed configure (seen at launch on Metal: "Failed to
+        // wait for GPU to come idle") is caught here instead of reaching the device's
+        // uncaptured-error handler, and the surface is marked unconfigured, so no frame is
+        // acquired from it until a configure succeeds (see `acquire_frame`). A configure on a
+        // lost device reports no error at all, so it still counts as a success here.
+        let out_of_memory = render_state
+            .device
+            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = render_state
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
+        // Inner scope first: both are always popped.
+        let validation = pop_now(validation);
+        let out_of_memory = pop_now(out_of_memory);
+        if let Some(error) = validation.or(out_of_memory) {
+            if !surface_state.configure_failing {
+                log::warn!("window surface: configure failed, retrying: {error}");
+            }
+            surface_state.configured = false;
+            surface_state.configure_failing = true;
+            return;
+        }
+        if surface_state.configure_failing {
+            log::info!("window surface: configured after failing");
+        }
+        surface_state.configured = true;
+        surface_state.configure_failing = false;
         // Patch (HDR display output): the display may have changed (moved window, OS HDR
         // switch, brightness): re-query its HDR facts.
         *render_state.display_hdr_info.write() = Some(
@@ -355,6 +401,8 @@ impl Painter {
                 resizing,
                 needs_reconfigure: false,
                 needs_recreate: false,
+                configured: false,
+                configure_failing: false,
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -484,18 +532,24 @@ impl Painter {
         // See https://github.com/emilk/egui/issues/903
         #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
         {
-            // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by wgpu's
-            // Metal backend.
-            unsafe {
-                if let (Some(render_state), Some(hal_surface)) = (
-                    self.render_state.as_ref(),
-                    state.surface.as_hal::<wgpu::hal::api::Metal>(),
-                ) {
-                    hal_surface
-                        .render_layer()
-                        .lock()
-                        .setPresentsWithTransaction(resizing);
-
+            // Patch (unconfigured surface): the Metal surface is released before the configure,
+            // which now takes the surface state mutably.
+            if let Some(render_state) = self.render_state.as_ref() {
+                // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by
+                // wgpu's Metal backend.
+                let metal = unsafe {
+                    state
+                        .surface
+                        .as_hal::<wgpu::hal::api::Metal>()
+                        .map(|hal_surface| {
+                            hal_surface
+                                .render_layer()
+                                .lock()
+                                .setPresentsWithTransaction(resizing);
+                        })
+                        .is_some()
+                };
+                if metal {
                     Self::configure_surface(state, render_state, &self.config.surface);
                 }
             }
@@ -523,6 +577,31 @@ impl Painter {
         }
     }
 
+    /// Patch (unconfigured surface): the surface's next texture and the seconds spent waiting
+    /// for it, after configuring the surface when asked to or when its last configure failed;
+    /// `None` while it still can't be configured. wgpu panics when a surface that never got
+    /// configured is asked for a texture, and the panic can't unwind out of winit's callbacks,
+    /// so the app aborted (a launch with the GPU busy).
+    fn acquire_frame(
+        surface_state: &mut SurfaceState,
+        render_state: &RenderState,
+        config: &SurfaceConfig,
+    ) -> Option<(wgpu::CurrentSurfaceTexture, f32)> {
+        if surface_state.needs_reconfigure || !surface_state.configured {
+            Self::configure_surface(surface_state, render_state, config);
+            surface_state.needs_reconfigure = false;
+        }
+        if !surface_state.configured {
+            return None;
+        }
+
+        profiling::scope!("get_current_texture");
+        // This is what vsync-waiting happens on my Mac.
+        let start = web_time::Instant::now();
+        let output_frame = surface_state.surface.get_current_texture();
+        Some((output_frame, start.elapsed().as_secs_f32()))
+    }
+
     /// Returns two things:
     ///
     /// The approximate number of seconds spent on vsync-waiting (if any),
@@ -531,6 +610,86 @@ impl Painter {
     /// If `capture_data` isn't empty, a screenshot will be captured.
     #[expect(clippy::too_many_arguments)]
     pub fn paint_and_update_textures(
+        &mut self,
+        viewport_id: ViewportId,
+        pixels_per_point: f32,
+        clear_color: [f32; 4],
+        clipped_primitives: &[epaint::ClippedPrimitive],
+        textures_delta: &mut epaint::textures::TexturesDelta,
+        capture_data: Vec<UserData>,
+        window: &Arc<winit::window::Window>,
+    ) -> f32 {
+        // Patch (device recovery): a window whose device ran out of memory or was lost fails every frame; after
+        // enough of them in a row the window gets a new device (see `recover.rs`).
+        self.frame_failed = None;
+        let vsync_sec = self.paint_frame(
+            viewport_id,
+            pixels_per_point,
+            clear_color,
+            clipped_primitives,
+            textures_delta,
+            capture_data,
+            window,
+        );
+        let now = web_time::Instant::now();
+        match self.frame_failed.take() {
+            Some(true) => self.failure_watch.failed(now),
+            Some(false) => self.failure_watch.fine(),
+            None => {}
+        }
+        if self.failure_watch.should_replace(now) {
+            self.replace_device();
+            self.context.request_repaint_of(viewport_id);
+        }
+        vsync_sec
+    }
+
+    /// Patch (device recovery): give the window a new device on its adapter, and tell the app.
+    fn replace_device(&mut self) {
+        let Some(render_state) = self.render_state.as_mut() else {
+            return;
+        };
+        log::warn!(
+            "egui-wgpu: {} frames in a row could not be drawn: the window's graphics device is out of memory or lost; making a new one",
+            self.failure_watch.streak().max(crate::FAILED_FRAMES)
+        );
+        let hook = self.config.replace_device.clone();
+        let make = move |adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor<'static>| match &hook {
+            Some(hook) => hook(adapter, desc),
+            None => crate::request_device(adapter, desc),
+        };
+        let lost_textures = match render_state.replace_device(&make) {
+            Ok(lost) => lost,
+            Err(err) => {
+                log::error!("egui-wgpu: could not make a new graphics device for the window: {err}");
+                return;
+            }
+        };
+        self.device_generation += 1;
+        // The surfaces were configured for the old device: make them again, and the views made on it.
+        #[expect(clippy::iter_over_hash_type)]
+        for surface in self.surfaces.values_mut() {
+            surface.needs_recreate = true;
+        }
+        self.depth_texture_view.clear();
+        self.msaa_texture_view.clear();
+        self.screen_capture_state = None;
+        log::warn!(
+            "egui-wgpu: the window has a new graphics device (number {}); {} texture(s) the app made itself are to be made again",
+            self.device_generation,
+            lost_textures.len()
+        );
+        if let Some(on_replaced) = &self.config.on_device_replaced {
+            on_replaced(&crate::DeviceReplaced {
+                render_state: render_state.clone(),
+                lost_textures,
+                generation: self.device_generation,
+            });
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn paint_frame(
         &mut self,
         viewport_id: ViewportId,
         pixels_per_point: f32,
@@ -556,10 +715,16 @@ impl Painter {
 
         impl Drop for RendererQueueGuard<'_> {
             fn drop(&mut self) {
+                // Patch (no panic on a lost queue submit): the empty submit is guarded.
                 // Only submit an empty command buffer array if no commands were
                 // explicitly submitted.
-                if !self.commands_submitted {
-                    self.queue.submit([]);
+                if !self.commands_submitted
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.queue.submit([]);
+                    }))
+                    .is_err()
+                {
+                    log::error!("Queue::submit([]) panicked during RendererQueueGuard drop (device lost)");
                 }
             }
         }
@@ -634,28 +799,33 @@ impl Painter {
                 }
             }
 
-            renderer.update_buffers(
+            let user_cmd_bufs = renderer.update_buffers(
                 &render_state.device,
                 &render_state.queue,
                 &mut encoder,
                 clipped_primitives,
                 &screen_descriptor,
-            )
+            );
+            // Patch (device recovery): no staging buffer: the device is out of memory or lost.
+            if renderer.take_frame_failed() {
+                self.frame_failed = Some(true);
+            }
+            user_cmd_bufs
         };
 
-        if surface_state.needs_reconfigure {
-            Self::configure_surface(surface_state, render_state, &self.config.surface);
-            surface_state.needs_reconfigure = false;
-        }
-
-        let output_frame = {
-            profiling::scope!("get_current_texture");
-            // This is what vsync-waiting happens on my Mac.
-            let start = web_time::Instant::now();
-            let output_frame = surface_state.surface.get_current_texture();
-            vsync_sec += start.elapsed().as_secs_f32();
-            output_frame
+        // Patch (unconfigured surface): skip the frame while the surface can't be configured,
+        // and try again shortly.
+        let Some((output_frame, waited)) =
+            Self::acquire_frame(surface_state, render_state, &self.config.surface)
+        else {
+            // Patch (device recovery): a surface that can't be configured is a failed frame (a device that is lost
+            // refuses it); one that is only slow to configure at launch passes in a few frames.
+            self.frame_failed = Some(true);
+            self.context
+                .request_repaint_after_for(CONFIGURE_RETRY, viewport_id);
+            return vsync_sec;
         };
+        vsync_sec += waited;
 
         // Patch (device loss): tell the app a frame got its texture (see `on_frame_acquired`).
         if matches!(
@@ -672,6 +842,20 @@ impl Painter {
                 frame
             }
             other => {
+                // Patch (device recovery): a hidden, resized or slow surface is no fault of the device; anything
+                // else (Lost, Validation) is a failed frame.
+                if !matches!(
+                    other,
+                    wgpu::CurrentSurfaceTexture::Occluded
+                        | wgpu::CurrentSurfaceTexture::Outdated
+                        | wgpu::CurrentSurfaceTexture::Timeout
+                ) {
+                    self.frame_failed = Some(true);
+                }
+                // Patch (no panic on a lost queue submit): a lost surface skips the empty submit.
+                if matches!(other, wgpu::CurrentSurfaceTexture::Lost) {
+                    render_queue_guard.commands_submitted = true;
+                }
                 match (*self.config.on_surface_status)(&other) {
                     SurfaceErrorAction::Reconfigure => {
                         Self::configure_surface(surface_state, render_state, &self.config.surface);
@@ -791,10 +975,22 @@ impl Painter {
             profiling::scope!("Queue::submit");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
-            render_state
-                .queue
-                .submit(core::iter::chain(user_cmd_bufs, [encoded]));
+            // Patch (no panic on a lost queue submit): the main submit is guarded.
+            let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render_state
+                    .queue
+                    .submit(core::iter::chain(user_cmd_bufs, [encoded]));
+            }));
             vsync_sec += start.elapsed().as_secs_f32();
+            if submitted.is_err() {
+                log::error!("Queue::submit panicked (device lost)");
+                self.frame_failed = Some(true);
+                render_queue_guard.commands_submitted = true;
+                let _ = (*self.config.on_surface_status)(&wgpu::CurrentSurfaceTexture::Lost);
+                surface_state.needs_recreate = true;
+                self.context.request_repaint_of(viewport_id);
+                return vsync_sec;
+            }
         };
 
         // Ensure that the queue guard does not do unnecessary work when dropped
@@ -839,6 +1035,9 @@ impl Painter {
             vsync_sec += start.elapsed().as_secs_f32();
         }
 
+        // Patch (device recovery): drawn and shown (unless the buffers failed earlier in this frame).
+        self.frame_failed.get_or_insert(false);
+
         vsync_sec
     }
 
@@ -867,5 +1066,166 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+/// Patch (unconfigured surface): the error an error scope caught, read without blocking. Native
+/// wgpu hands the scope's result back at once; where it doesn't, the configure counts as a
+/// success, as every configure did before.
+fn pop_now(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    let mut popped = std::pin::pin!(scope.pop());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match popped.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(error) => error,
+        std::task::Poll::Pending => None,
+    }
+}
+
+// Patch (unconfigured surface): a real Metal surface, on a `CAMetalLayer` with no window.
+// Vendored crates aren't workspace members: run with `cargo test -p egui-wgpu` from the root.
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::{Painter, SurfaceState};
+    use crate::{RenderState, RendererOptions, WgpuConfiguration};
+    use core::ffi::{c_char, c_void};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    /// `[receiver selector]` for a selector that takes no arguments and returns an object.
+    unsafe fn send(receiver: *mut c_void, selector: &core::ffi::CStr) -> *mut c_void {
+        let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        unsafe { send(receiver, sel_registerName(selector.as_ptr())) }
+    }
+
+    /// A `CAMetalLayer` (QuartzCore is linked through wgpu's Metal backend), released on drop.
+    struct MetalLayer(*mut c_void);
+
+    impl MetalLayer {
+        fn new() -> Self {
+            let class = unsafe { objc_getClass(c"CAMetalLayer".as_ptr()) };
+            assert!(!class.is_null(), "CAMetalLayer should be loaded");
+            let layer = unsafe { send(class, c"new") };
+            assert!(!layer.is_null(), "a CAMetalLayer should be created");
+            Self(layer)
+        }
+    }
+
+    impl Drop for MetalLayer {
+        fn drop(&mut self) {
+            unsafe { send(self.0, c"release") };
+        }
+    }
+
+    /// Native wgpu's futures are ready at once.
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("a native wgpu future should be ready at once"),
+        }
+    }
+
+    /// A launch with the GPU busy: the window surface's first configure failed, the next frame
+    /// asked it for a texture, and wgpu panicked ("Surface is not configured for presentation"),
+    /// aborting the app. A surface whose configure fails is configured again before each frame,
+    /// is never asked for a texture meanwhile, and draws again once a configure succeeds.
+    #[test]
+    fn a_surface_that_failed_to_configure_is_retried_and_never_asked_for_a_frame() {
+        let configured = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&configured);
+        let config = WgpuConfiguration {
+            on_surface_configured: Some(Arc::new(move |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+            })),
+            ..Default::default()
+        };
+        let instance = ready(config.wgpu_setup.new_instance());
+        let layer = MetalLayer::new();
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer.0))
+        }
+        .expect("a surface on the layer");
+        let render_state = match ready(RenderState::create(
+            &config,
+            &instance,
+            Some(&surface),
+            RendererOptions::default(),
+        )) {
+            Ok(render_state) => render_state,
+            Err(e) => {
+                eprintln!("skipped: no Metal adapter ({e})");
+                return;
+            }
+        };
+        // As the app does: an error outside a scope is counted, not wgpu's default panic, so a
+        // surface left unconfigured reaches the frame path as it did in the app.
+        let uncaptured = Arc::new(AtomicUsize::new(0));
+        let errors = Arc::clone(&uncaptured);
+        render_state.device.on_uncaptured_error(Arc::new(move |_| {
+            errors.fetch_add(1, Ordering::Relaxed);
+        }));
+        // A size over the device's limit makes the configure fail, as the busy GPU did.
+        let too_wide = render_state.device.limits().max_texture_dimension_2d + 1;
+        let mut state = SurfaceState {
+            surface,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            width: too_wide,
+            height: 64,
+            resizing: false,
+            needs_reconfigure: false,
+            needs_recreate: false,
+            configured: false,
+            configure_failing: false,
+        };
+
+        Painter::configure_surface(&mut state, &render_state, &config.surface);
+        assert!(
+            !state.configured,
+            "a configure over the size limit should fail"
+        );
+        for _ in 0..2 {
+            assert!(
+                Painter::acquire_frame(&mut state, &render_state, &config.surface).is_none(),
+                "a surface that can't be configured should give no frame, not be asked for one"
+            );
+        }
+        assert_eq!(
+            configured.load(Ordering::Relaxed),
+            0,
+            "the configured hook should run only after a configure that worked"
+        );
+        assert_eq!(
+            uncaptured.load(Ordering::Relaxed),
+            0,
+            "a failed configure should be caught by the painter, not reach the device's uncaptured-error handler"
+        );
+
+        state.width = 64;
+        let frame = Painter::acquire_frame(&mut state, &render_state, &config.surface);
+        assert!(
+            state.configured,
+            "the surface should be configured again on the next frame"
+        );
+        assert!(
+            frame.is_some(),
+            "a configured surface should be asked for its frame"
+        );
+        assert_eq!(
+            configured.load(Ordering::Relaxed),
+            1,
+            "the configured hook should run once the configure works"
+        );
+        drop(frame);
+        drop(state);
+        drop(layer);
     }
 }

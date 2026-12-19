@@ -240,9 +240,9 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "resize": {"type": "object", "description": "Full Resize options; alternatively use the size helpers below"},
                     "subfolder": {"type": "string", "description": "One folder name created inside the destination folder (no `..`, `/`, `\\`)"},
                     "conflict": {"type": "string", "enum": ["unique", "overwrite", "skip"], "description": "Applies to path and dir, including sidecars: unique (default) picks the next free numbered name, skip leaves the existing file, overwrite replaces it"},
-                    "tiffCompression": {"type": "string", "enum": ["none", "lzw", "zip"]},
+                    "tiffCompression": {"type": "string", "enum": ["none", "lzw", "zip", "packBits"]},
                     "dngCompression": {"type": "string", "enum": ["lossless", "deflate", "uncompressed", "lossy"]},
-                    "format": {"type": "string", "enum": ["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "original", "dng", "rendereddng"], "description": "psd = a flat PSD (no layers); rendereddng = Render to DNG, a linear 16-bit float DNG of the rendered photo with the edit baked in; original = the file as is + an XMP sidecar with the edits; dng = raw photos as DNG with the edits embedded"},
+                    "format": {"type": "string", "enum": ["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "exr", "original", "dng", "rendereddng"], "description": "psd = a flat PSD (no layers); exr = scene-linear OpenEXR (bitDepth 16 half, default, or 32 float; exrPrimaries); rendereddng = Render to DNG, a linear 16-bit float DNG of the rendered photo with the edit baked in; original = the file as is + an XMP sidecar with the edits; dng = raw photos as DNG with the edits embedded"},
                     "longEdge": {"type": "integer", "description": "Output long edge in px. When no size param is given: 3000; 0 = full size (cropped, native resolution)"},
                     "shortEdge": {"type": "integer", "description": "Output short edge in px"},
                     "width": {"type": "integer", "description": "Output width in px (with height: fit inside width × height, either orientation, unless `fit` says otherwise)"},
@@ -253,18 +253,22 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "ppi": {"type": "integer", "description": "Print resolution written into the file (default 240)"},
                     "quality": {"type": "integer", "description": "JPEG/AVIF/lossy JPEG XL quality 1..100"},
                     "jxlLossless": {"type": "boolean", "description": "JPEG XL: mathematically lossless (quality unused); default false"},
+                    "webpLossless": {"type": "boolean", "description": "WebP: lossless instead of lossy at `quality`; default false (builds without lossy WebP, such as the web, always write lossless)"},
                     "jxlEffort": {"type": "string", "enum": ["fast", "normal"], "description": "JPEG XL encoder effort: normal (default) makes files about a quarter smaller than fast, in about twice the time"},
                     "jxlProgressive": {"type": "boolean", "description": "JPEG XL: progressive file, a coarse image first (default false)"},
+                    "exrPrimaries": {"type": "string", "enum": ["rec2020", "acescg"], "description": "OpenEXR: primaries of the linear samples, written into the file (default rec2020)"},
                     "limitKb": {"type": "integer", "description": "JPEG: largest quality that fits this many KB"},
                     "sharpen": {"type": "string", "enum": ["none", "screen", "matte", "glossy"]},
                     "sharpenAmount": {"type": "string", "enum": ["low", "standard", "high"]},
                     "texts": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Answers to the naming template's {text:Label} tags, by label (asked of the user in the app)"},
-                    "naming": {"type": "string", "description": "File-name template, e.g. {name}-{seq} or {date:%Y-%m-%d}_{title}_{seq:2} (tokens: {name} {num} {seq} {seq:N} {date} {date:%…} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext})"},
+                    "naming": {"type": "string", "description": "File-name template, e.g. {name}-{seq} or {date:%Y-%m-%d}_{title}_{seq:2} (tokens: {name} {num} {seq} {seq:N} {date} {date:%…} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each)"},
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
                     "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "copyrightContact", "none"]},
                     "removeLocation": {"type": "boolean"},
+                    "removePersonInfo": {"type": "boolean", "description": "Leave out keywords marked as a person (Lightroom's Remove Person Info)"},
                     "colorSpace": {"type": "string", "enum": ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"], "description": "Output colour space (default sRGB; AVIF is always sRGB; lossy JPEG XL writes adobeRgb/proPhoto as rec2020). adobeRgb = Adobe RGB (1998) compatible; the embedded ICC profile is generated from the published primaries"},
-                    "bitDepth": {"type": "integer", "enum": [8, 10, 16, 32], "description": "Bits per channel: PNG 8|16 (default 8), TIFF 8|16|32 (default 16; 32 = linear float with a linear profile), PSD 8|16 (default 16), AVIF 8|10, JPEG XL 8|16; JPEG/WebP are 8-bit"},
+                    // the values in words, not an `enum`: the Gemini API refuses a tool list with a non-string enum (upstream #4496)
+                    "bitDepth": {"type": "integer", "description": "Bits per channel (8, 10, 16 or 32): PNG 8|16 (default 8), TIFF 8|16|32 (default 16; 32 = linear float with a linear profile), PSD 8|16 (default 16), AVIF 8|10, JPEG XL 8|16; JPEG/WebP are 8-bit"},
                     "hdr": {"type": "boolean", "description": "HDR output for photos edited in HDR (develop.hdr): JPEG as an ISO 21496-1 gain map JPEG, AVIF as 10-bit, PNG and JPEG XL as 16-bit Rec. 2020 PQ, 32-bit TIFF with highlights above 1; other formats and SDR edits export as usual"},
                     "hdrTransfer": {"type": "string", "enum": ["pq", "hlg"], "description": "Transfer curve of HDR AVIF output (default pq): pq = SMPTE ST 2084, hlg = ITU-R BT.2100 hybrid log-gamma"},
                     "pluginDestination": {"type": "object", "description": "Send the exported files on to a plug-in export destination: {plugin, destination, args?} (see plugin.exportDestinations)"},
@@ -275,6 +279,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                 if let (Some(o), serde_json::Value::Object(v)) = (
                     props.as_object_mut(),
                     json!({
+                        "hdrMode": {"type": "string", "enum": ["hdr", "gainMap"], "description": "How AVIF and JPEG XL store HDR output (default hdr): hdr = one HDR image (10-bit / 16-bit Rec. 2020 PQ or HLG), gainMap = an 8-bit SDR image with an ISO 21496-1 gain map (looks right everywhere, HDR where the viewer reads gain maps). Only JPEG, AVIF and JPEG XL carry a gain map; its base image is 8-bit"},
                         "destinationMode": {"type": "string", "enum": ["specificFolder", "sameAsOriginal", "chooseLater"], "description": "specificFolder (default) = everything into `dir`; sameAsOriginal = each photo into the folder of its original (+ `subfolder`); a photo with no folder on disk or whose folder is gone gets an error; chooseLater = the desktop app asks for the folder when the export starts (here, as specificFolder: pass `dir`)"},
                         "customText": {"type": "string", "description": "Text of the `{custom}` naming token, e.g. naming `{custom}-{seq:1}`"},
                         "fit": {"type": "string", "enum": ["dimensions", "widthHeight"], "description": "With width + height: dimensions (default) fits either orientation (the larger number goes to the long edge); widthHeight limits the width to `width` and the height to `height` as the photo stands"},
@@ -795,7 +800,6 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     exec(b, "develop.merge", p)?;
                 }
-                // Echo the resulting values of the touched sliders.
                 let controls = exec(b, "develop.controls", json!({}))?;
                 let touched: Vec<Value> = match (values, controls) {
                     (Some(Value::Object(v)), Value::Array(all)) => all
@@ -849,6 +853,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         "dontEnlarge",
                         "ppi",
                         "quality",
+                        "jxlLossless",
+                        "jxlEffort",
+                        "jxlProgressive",
                         "limitKb",
                         "sharpen",
                         "sharpenAmount",
@@ -857,10 +864,12 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         "startNumber",
                         "metadata",
                         "removeLocation",
+                        "removePersonInfo",
                         "watermark",
                         "colorSpace",
                         "bitDepth",
                         "hdr",
+                        "hdrMode",
                         "hdrTransfer",
                         "pluginDestination",
                         "preset",

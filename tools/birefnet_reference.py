@@ -1,12 +1,11 @@
 """Reference tensors for the Rust BiRefNet port (crates/segment/tests/birefnet_reference.rs).
 
-Runs the MIT reference implementation that ships with the checkpoint (`birefnet.py` and
-`BiRefNet_config.py` of the Hugging Face repo `ZhengPeng7/BiRefNet_lite`, fp32, CPU) on one
-image and writes the pixel input, the backbone's stage outputs and the final logits.
+Runs the MIT reference implementation shipped with the checkpoint (`birefnet.py` +
+`BiRefNet_config.py` from HF repo `ZhengPeng7/BiRefNet_lite`; fp32, CPU) on one image,
+writing the pixel input, backbone stage outputs and final logits.
 Usage (needs torch, torchvision, transformers, einops, kornia, timm, safetensors, pillow):
     python tools/birefnet_reference.py <model dir with birefnet.py> [photo.jpg] ref.safetensors
-Without a photo, a procedural test image is used. The input side is 1024 (set BIREFNET_SIDE
-to change it; a multiple of 32).
+No photo: procedural test image. Input side 1024 (BIREFNET_SIDE; multiple of 32).
 """
 import importlib.util
 import os
@@ -23,7 +22,7 @@ out_path = sys.argv[-1]
 photo = sys.argv[2] if len(sys.argv) > 3 else None
 side = int(os.environ.get("BIREFNET_SIDE", "1024"))
 
-# the checkpoint's own code, imported as a package (it uses a relative import of its config)
+# checkpoint's own code, loaded as a package (birefnet.py relative-imports its config)
 pkg = types.ModuleType("birefnet_ref")
 pkg.__path__ = [model_dir]
 sys.modules["birefnet_ref"] = pkg

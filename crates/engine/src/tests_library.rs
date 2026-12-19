@@ -112,7 +112,9 @@ fn threshold_compaction_runs_in_the_background() {
 }
 
 #[test]
-fn close_writes_snapshot_and_view_state() {
+fn close_saves_the_state_and_the_view_and_the_next_open_reads_it_back() {
+    // a short session: the closing step makes the catalog log durable and leaves the store alone (a library that was not
+    // changed is not rewritten, so a backup doesn't copy it again); the next open replays the log to the state at close
     let dir = temp_dir("close");
     let mut s = open(&dir, true);
     let ids = s.visible_cloned();
@@ -120,14 +122,37 @@ fn close_writes_snapshot_and_view_state() {
     s.execute("photo.rate", &json!({"rating": 2})).unwrap();
     let expect = s.catalog.to_snapshot();
     s.close_library().unwrap();
-    assert_eq!(std::fs::metadata(dir.join("catalog.log")).unwrap().len(), 0);
+    assert!(std::fs::metadata(dir.join("catalog.log")).unwrap().len() > 0, "the edit is in the log, not in the store yet");
     drop(s); // one session per library (issue #99)
 
     let s2 = open(&dir, true);
     let r = &s2.library.as_ref().unwrap().report;
-    assert_eq!(r.replayed, 0);
+    assert!(r.replayed > 0 && r.failed == 0, "the edit is replayed from the log: {r:?}");
     assert_eq!(s2.catalog.to_snapshot(), expect);
     assert_eq!(s2.selection.active, Some(ids[3]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The long-log twin: a log that has reached the size that compacts it during a session is checkpointed by the close, and
+/// the log is empty after it, as every close used to leave it.
+#[test]
+fn close_checkpoints_a_log_that_has_reached_the_compaction_size() {
+    let dir = temp_dir("close-long");
+    let mut s = open(&dir, true);
+    let ids = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [ids[3].0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    // (the session's own limit, lowered after the edits so that the close finds the log at it)
+    s.library.as_mut().unwrap().journal_mut().policy = lcc_catalog::SnapshotPolicy { max_records: 1, max_bytes: u64::MAX };
+    let expect = s.catalog.to_snapshot();
+    s.close_library().unwrap();
+    assert_eq!(std::fs::metadata(dir.join("catalog.log")).unwrap().len(), 0, "the closing checkpoint reset the log");
+    drop(s);
+
+    let s2 = open(&dir, true);
+    assert_eq!(s2.library.as_ref().unwrap().report.replayed, 0);
+    assert_eq!(s2.catalog.to_snapshot(), expect);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -249,6 +274,47 @@ fn preset_at_import_and_hidden_marks_survive_reopen() {
     let s = open(&dir, false);
     assert_eq!(s.preset_at_import, std::slice::from_ref(&id));
     assert_eq!(s.preset_hidden, [id]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two user presets read back under one id (an older build could hand a new preset an id already in use) are both
+/// kept, the later under an id of its own; one with a built-in's id is still left out.
+#[test]
+fn user_presets_sharing_an_id_are_both_kept() {
+    use lcc_develop::{DevelopSettings, Preset};
+    let d = DevelopSettings::default();
+    let mut list = crate::presets::builtin();
+    let builtins = list.len();
+    let builtin_id = list[0].id.clone();
+    let user = vec![
+        Preset::from_settings("user.0.look", "Warm", "User Presets", &d, &[]),
+        Preset::from_settings("user.0.look", "Cool", "User Presets", &d, &[]),
+        Preset::from_settings("user.0.look-2", "Crisp", "User Presets", &d, &[]),
+        Preset::from_settings(&builtin_id, "Shadowing a built-in", "User Presets", &d, &[]),
+    ];
+    crate::presets::add_user_presets(&mut list, user);
+    let mine: Vec<(&str, &str)> = list[builtins..].iter().map(|p| (p.name.as_str(), p.id.as_str())).collect();
+    assert_eq!(mine.len(), 3, "{mine:?}");
+    assert_eq!(mine[0], ("Warm", "user.0.look"), "the first keeps its id");
+    assert_eq!(mine[2], ("Crisp", "user.0.look-2"), "a later preset keeps the id it had too");
+    assert!(mine[1].0 == "Cool" && !["user.0.look", "user.0.look-2"].contains(&mine[1].1), "{mine:?}");
+    let mut ids: Vec<_> = list.iter().map(|p| p.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), list.len(), "no two presets share an id");
+}
+
+#[test]
+fn the_memories_source_keeps_its_calendar_day_across_reopen() {
+    let dir = temp_dir("memories-day");
+    let mut s = open(&dir, true);
+    s.execute("library.memories", &json!({"day": "02-29"})).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = open(&dir, false);
+    assert_eq!(s.source, crate::LibrarySource::Memories);
+    assert_eq!(s.memories_day(), "02-29");
+    s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1027,4 +1093,149 @@ fn a_selection_restored_from_view_json_names_each_photo_once() {
     assert_eq!(s.selection.ids, [ids[1], ids[2]], "first mention kept, in order");
     assert_eq!(s.selection.active, Some(ids[1]));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library of `n` raws on disk in `dir`, the `edited`-th of them edited: its id and that of an unedited one.
+fn large_library(dir: &std::path::Path, n: usize, edited: usize) -> (lcc_catalog::PhotoId, lcc_catalog::PhotoId) {
+    let mut s = Session::new().with_fs();
+    s.open_library(dir, false).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..n {
+        let id = s.catalog.alloc_photo_id();
+        let path = format!("/photos/IMG_{i:05}.CR3");
+        let mut p =
+            lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path }, &format!("IMG_{i:05}.CR3"), "CR3", 6000, 4000, "2026-01-01T00:00:00");
+        p.kind = lcc_catalog::MediaKind::Raw;
+        p.meta.camera = "Canon EOS R5".into();
+        p.as_shot_wb = Some((5200.0, 3.0));
+        let mut d = p.camera_defaults();
+        if i == edited {
+            d.light.exposure = 0.7;
+        }
+        p.develop = std::sync::Arc::new(d);
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id);
+    }
+    s.close_library().unwrap();
+    (ids[edited], ids[(edited + 1) % n])
+}
+
+/// Issue #979: opening a large library looked at every photo's camera defaults on the thread that
+/// opens it, to find the edited photos whose previews a full cache lets go last (most of a minute
+/// for 300 000 photos). Given a library over the inline limit, when it opens, then the opening
+/// thread looks at no photo, and the edited photo's latest previews are still kept last once the
+/// background work ends (the cache pruned nothing meanwhile).
+#[test]
+fn opening_a_large_library_finds_its_edited_photos_off_the_opening_thread() {
+    use crate::library::EDITED_LOOKED_AT;
+    let dir = temp_dir("edited-bg");
+    let (edited, plain) = large_library(&dir, crate::library::INLINE_EDITED_PHOTOS + 500, 7);
+    let before = EDITED_LOOKED_AT.with(std::cell::Cell::get);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(EDITED_LOOKED_AT.with(std::cell::Cell::get) - before, 0, "no photo looked at while opening");
+    let d = s.media.rendered.disk().unwrap();
+    // (a machine busy with other tests can take a while)
+    let t0 = std::time::Instant::now();
+    while d.is_keep_last_pending() && t0.elapsed() < std::time::Duration::from_secs(120) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!d.is_keep_last_pending(), "the background work ended");
+    let p = s.catalog.photo(edited).unwrap();
+    assert!(d.is_kept_last(crate::media::latest_thumb_key(p)) && d.is_kept_last(crate::media::latest_view_key(p, true)));
+    assert!(!d.is_kept_last(crate::media::latest_thumb_key(s.catalog.photo(plain).unwrap())), "a photo as shot has its camera JPEG");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A small library still works it out as it opens (a moment), with no row in the activity stack.
+#[test]
+fn opening_a_small_library_finds_its_edited_photos_at_once() {
+    use crate::library::EDITED_LOOKED_AT;
+    let dir = temp_dir("edited-inline");
+    let (edited, _) = large_library(&dir, 20, 3);
+    let before = EDITED_LOOKED_AT.with(std::cell::Cell::get);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(EDITED_LOOKED_AT.with(std::cell::Cell::get) - before, 20);
+    assert!(s.activity.list().is_empty());
+    let d = s.media.rendered.disk().unwrap();
+    assert!(!d.is_keep_last_pending() && d.is_kept_last(crate::media::latest_thumb_key(s.catalog.photo(edited).unwrap())));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thumbnail cache left damaged (files cut short or emptied, a file where a shard folder goes,
+/// stray names) never stops a library from opening: the damaged thumbnails are misses that go.
+#[test]
+fn a_damaged_thumbnail_cache_opens_and_its_bad_files_go() {
+    let dir = temp_dir("bad-thumbs");
+    let (edited, _) = large_library(&dir, 20, 3);
+    let thumbs = dir.join("thumbs");
+    std::fs::create_dir_all(&thumbs).unwrap();
+    std::fs::write(thumbs.join("ab"), b"a file where a shard folder goes").unwrap();
+    std::fs::create_dir_all(thumbs.join("zz")).unwrap();
+    std::fs::write(thumbs.join("zz").join("not-a-key.lcthumb"), b"x").unwrap();
+    let img = lcc_raster::Rgba8 { width: 32, height: 20, data: vec![[90, 120, 150, 255]; 640] };
+    let jpeg = lcc_preview::encode_jpeg(&img).unwrap();
+    let keys: Vec<lcc_preview::Hash128> = (0..4u8).map(|i| lcc_preview::hash_bytes(&[i, 42])).collect();
+    for (k, bytes) in keys.iter().zip([&jpeg[..jpeg.len() / 3], &[][..], &[0xff, 0xd8][..], &jpeg[..]]) {
+        let hex = k.to_string();
+        std::fs::create_dir_all(thumbs.join(&hex[..2])).unwrap();
+        std::fs::write(thumbs.join(&hex[..2]).join(format!("{hex}.lcthumb")), bytes).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert!(s.catalog.photo(edited).is_some());
+    let d = s.media.rendered.disk().unwrap();
+    for k in &keys[1..3] {
+        assert!(d.get(*k).is_none());
+    }
+    assert!(d.get(keys[3]).is_some(), "a whole thumbnail is read");
+    // (a JPEG cut short may decode with its end grey or be refused: either way no panic)
+    let _ = d.get(keys[0]);
+    assert!(d.size() > 0);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log with one damaged record in the middle: the library opens at the state before it, and says so in plain words, with
+/// the file that keeps the changes after it. A sound log says nothing. (Closing no longer compacts the log, so a damaged
+/// record can cost weeks of edits; the user must not find out only from their ratings.)
+#[test]
+fn a_library_whose_log_is_damaged_part_way_tells_the_user_at_open() {
+    let dir = temp_dir("damaged-log");
+    let mut s = open(&dir, true);
+    let ids = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [ids[3].0]})).unwrap();
+    for rating in [1, 2, 3, 4, 5, 1] {
+        s.execute("photo.rate", &json!({"rating": rating})).unwrap();
+    }
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut sound = open(&dir, true);
+    assert!(sound.take_library_warnings().iter().all(|w| !w.contains("damaged part-way")), "a sound log says nothing");
+    sound.close_library().unwrap();
+    drop(sound);
+
+    // one byte flipped inside the second record
+    let log_path = dir.join(lcc_catalog::journal::LOG);
+    let mut bytes = std::fs::read(&log_path).unwrap();
+    let newlines: Vec<usize> = bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i).collect();
+    assert!(newlines.len() >= 4, "the session left several records: {}", newlines.len());
+    bytes[newlines[0] + 20] ^= 0x01;
+    std::fs::write(&log_path, &bytes).unwrap();
+
+    let mut s = open(&dir, true);
+    let report = s.library.as_ref().unwrap().report.clone();
+    let kept = report.damaged.clone().expect("the damaged log was kept under a name");
+    assert!(dir.join(&kept).exists(), "{kept}");
+    let warnings = s.take_library_warnings();
+    let said = warnings.iter().find(|w| w.contains("damaged part-way")).unwrap_or_else(|| panic!("no notice: {warnings:?}"));
+    assert!(said.contains(&kept) && said.contains("nothing was deleted"), "{said}");
+    assert!(s.take_library_warnings().is_empty(), "handed out once");
+    let info = s.execute("library.info", &json!({})).unwrap();
+    assert!(info["settingsWarnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains(&kept)))), "{info}");
+    drop(s);
 }

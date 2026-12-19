@@ -59,7 +59,7 @@ fn verify_cmd(args: &[String]) -> Result<(), String> {
     let mut list: Option<bool> = None; // Some(true) = raws, Some(false) = exports
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        match args.get(i).map_or("", String::as_str) {
             "--raws" => list = Some(true),
             "--exports" => list = Some(false),
             "--report" => report_dir = Some(take(args, &mut i, "--report")?.into()),
@@ -130,7 +130,7 @@ fn probe_cmd(args: &[String]) -> Result<(), String> {
     let mut sweeps = true;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        match args.get(i).map_or("", String::as_str) {
             "-o" | "--out" => out = Some(PathBuf::from(take(args, &mut i, "-o")?)),
             "--make" => make = Some(take(args, &mut i, "--make")?.to_string()),
             "--model" => model = Some(take(args, &mut i, "--model")?.to_string()),
@@ -172,7 +172,7 @@ fn probe_check_cmd(args: &[String]) -> Result<(), String> {
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        match args.get(i).map_or("", String::as_str) {
             "--probes" => probes = Some(PathBuf::from(take(args, &mut i, "--probes")?)),
             "--exports" => exports = Some(PathBuf::from(take(args, &mut i, "--exports")?)),
             "-o" | "--out" => out = Some(PathBuf::from(take(args, &mut i, "-o")?)),
@@ -184,6 +184,9 @@ fn probe_check_cmd(args: &[String]) -> Result<(), String> {
     let (Some(probes), Some(exports)) = (probes, exports) else {
         return Err("probe-check needs --probes DIR (from `probe`) and --exports DIR (Lightroom's exports of them)".into());
     };
+    // the app's side of the comparison is its default render, so the camera's calibration and the
+    // installed profiles apply as they do in a render (they are installed by a session, and none is made here)
+    lcc_engine::camera_profiles::install_dcps();
     let report = lcc_colourfit::probe::check(&probes, &exports).map_err(|e| e.to_string())?;
     if let Some(path) = &out {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -202,7 +205,7 @@ fn preset(args: &[String]) -> Result<(), String> {
     let mut out = None;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        match args.get(i).map_or("", String::as_str) {
             "-o" | "--out" => out = Some(take(args, &mut i, "-o")?.to_string()),
             a => return Err(format!("unknown argument `{a}`")),
         }
@@ -262,7 +265,7 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     let mut list: Option<bool> = None; // Some(true) = raws, Some(false) = exports
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        match args.get(i).map_or("", String::as_str) {
             "--raws" => list = Some(true),
             "--exports" => list = Some(false),
             "-o" | "--out" => out = take(args, &mut i, "-o")?.into(),
@@ -421,6 +424,12 @@ fn print_contents(c: &Calibration) {
         c.camera.illuminants,
         if c.camera.hue_sat_map.is_some() { ", two hue/saturation maps" } else { "" }
     );
+    if let Some(b) = c.camera.raw_baseline_exposure {
+        println!("  raw baseline exposure {b:+.2} EV (raws without colour tags of their own, as their converted DNGs carry)");
+    }
+    if let Some(b) = c.camera.dng_baseline_exposure {
+        println!("  DNG baseline exposure {b:+.2} EV (in place of a converted DNG's own; fitted on raws alone)");
+    }
     for l in &c.looks {
         println!(
             "  look \"{}\"{}: exposure offset {:+.2} EV, {}-point tone curve{}",
@@ -477,7 +486,7 @@ fn add(args: &[String]) -> Result<(), String> {
     let mut replace = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        match args.get(i).map_or("", String::as_str) {
             "--repo" => repo = take(args, &mut i, "--repo")?.into(),
             "--contributor" => contributor = Some(take(args, &mut i, "--contributor")?.to_string()),
             "--lens" => lens = Some(take(args, &mut i, "--lens")?.to_string()),
@@ -644,11 +653,19 @@ mod tests {
             aliases: vec![],
             lens: None,
             editor: Default::default(),
+            own_matrix_only: false,
             method: calibration::METHOD.into(),
             tool_version: "0".into(),
             contributor: Some("A Contributor".into()),
             licence: calibration::LICENCE.into(),
-            camera: calibration::CameraModel { illuminants: [17, 21], color_matrix: [cm, cm], forward_matrix: [fm, fm], hue_sat_map: None },
+            camera: calibration::CameraModel {
+                illuminants: [17, 21],
+                color_matrix: [cm, cm],
+                forward_matrix: [fm, fm],
+                hue_sat_map: None,
+                raw_baseline_exposure: None,
+                dng_baseline_exposure: None,
+            },
             looks: vec![],
             evidence: calibration::Evidence { photos: 24, ..Default::default() },
         }

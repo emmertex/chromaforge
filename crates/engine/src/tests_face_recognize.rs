@@ -217,7 +217,7 @@ fn naming_one_face_or_many_is_one_undo_step_and_makes_them_yours() {
         json!({"faces": [{"photo": 987_654, "index": 0}], "name": "x"}),
         json!({"faces": [{"photo": a.0, "index": 0}], "name": 7}),
         json!({"faces": [{"photo": a.0, "index": 0}], "name": "bad\u{7}name"}),
-        json!({"faces": vec![json!({"photo": a.0, "index": 0}); 5001], "name": "x"}),
+        json!({"faces": vec![json!({"photo": a.0, "index": 0}); 100_001], "name": "x"}),
     ] {
         assert!(s.execute("faces.nameFaces", &bad).is_err(), "{bad}");
     }
@@ -389,16 +389,19 @@ fn the_background_pump_saves_what_it_embeds_for_the_next_launch() {
     set_regions(&mut s, b, vec![region(0.3, None)]);
     let photos = s.catalog.photos().count();
     let searched_photos = if searching { photos - 2 } else { 0 };
+    // the demo photos have no faces where these boxes are: with the face model they are left out of matching
+    // (issue #1616), without it they are cut by their boxes and embedded
+    let faces = if searching { 0 } else { 3 };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut last = json!(null);
     while std::time::Instant::now() < deadline {
         last = s.execute("faces.pump", &json!({})).unwrap();
-        if last["pendingPhotos"] == 0 && s.faces.index.len() == 3 && s.faces.scanned.len() == searched_photos {
+        if last["pendingPhotos"] == 0 && s.faces.index.len() == faces && s.faces.scanned.len() == searched_photos {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    assert_eq!((s.faces.index.len(), s.faces.scanned.len()), (3, searched_photos), "{last}");
+    assert_eq!((s.faces.index.len(), s.faces.scanned.len()), (faces, searched_photos), "{last}");
     let (tag, path) = (s.faces.index.tag.clone(), s.faces.index.path.clone().unwrap());
     assert!(path.file_name().unwrap().to_string_lossy().starts_with("face-embeddings-custom-"), "one cache file per model: {}", path.display());
     // the first batch is written at once; whatever is left is written when the session ends, so a launch never redoes
@@ -407,7 +410,7 @@ fn the_background_pump_saves_what_it_embeds_for_the_next_launch() {
     drop(s);
     let mut again = crate::faces_index::Index::default();
     again.reset(&tag, 64, Some(path));
-    assert_eq!(again.len(), 3);
+    assert_eq!(again.len(), faces);
     let mut searched = crate::faces_index::Scanned::default();
     searched.reset(Some(lib.join("face-scanned.bin")));
     assert_eq!(searched.len(), searched_photos, "every photo without faces is remembered as searched");
@@ -489,6 +492,97 @@ fn unit64(parts: &[(usize, f32)]) -> Vec<f32> {
     v.iter().map(|x| x / n).collect()
 }
 
+/// Run a scoped maintenance pass to its end on the shared worker, and return the scan status afterwards.
+fn pump_maintenance(s: &mut Session) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.faces.maintenance.is_some() {
+        assert!(std::time::Instant::now() < deadline, "the maintenance pass did not finish in time");
+        s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+    s.execute("faces.status", &json!({})).unwrap()
+}
+
+/// Wait for the background grouping worker; queries may initially return an ungrouped page.
+fn clustered(s: &mut Session, params: Value) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let result = s.execute("faces.unnamed", &params).unwrap();
+        if result["clustering"] != true {
+            return result;
+        }
+        assert!(std::time::Instant::now() < deadline, "grouping did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn faces_person_sorts_the_confirmed_faces_its_sort_asks_for() {
+    let d = temp("person-sort");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    // the two lowest ids, then the next two (ids ascend). Ann is on all four; a is the newest photo
+    // (2024), b the oldest (2020), c in between (2022) and u has no capture time at all.
+    let (a, b) = two_photos(&s);
+    let mut rest: Vec<_> = s.catalog.photos().map(|p| p.id).filter(|id| *id != a && *id != b).collect();
+    rest.sort();
+    let (c, u) = (rest[0], rest[1]);
+    let big = Region { rect: Rect { x0: 0.05, y0: 0.1, x1: 0.55, y1: 0.7 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None };
+    // (0.25 and 0.5 so the two boxes' areas come out equal in floating point too, and the tie is
+    // decided by the photo and the region)
+    set_regions(&mut s, a, vec![region(0.25, Some("Ann")), region(0.5, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, c, vec![big]);
+    set_regions(&mut s, u, vec![region(0.1, Some("Ann"))]);
+    s.commit("setup", Op::SetCaptured { id: a, captured: Some("2024-05-01T10:00:00".into()) }).unwrap();
+    s.commit("setup", Op::SetCaptured { id: b, captured: Some("2020-01-01T09:00:00".into()) }).unwrap();
+    s.commit("setup", Op::SetCaptured { id: c, captured: Some("2022-06-01T12:00:00".into()) }).unwrap();
+    s.commit("setup", Op::SetCaptured { id: u, captured: None }).unwrap();
+    let at = |s: &mut Session, sort: &[&str]| -> Vec<(u64, u64)> {
+        let mut p = json!({"name": "Ann"});
+        if let Some(sort) = sort.first() {
+            p["sort"] = json!(sort);
+        }
+        let r = s.execute("faces.person", &p).unwrap();
+        assert_eq!(r["total"], 5, "the count does not follow the sort: {r}");
+        r["confirmed"].as_array().unwrap().iter().map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap())).collect()
+    };
+    // the default and "photo": the library's import order, the regions of a photo in their own order
+    assert_eq!(at(&mut s, &[]), vec![(a.0, 0), (a.0, 1), (b.0, 0), (c.0, 0), (u.0, 0)]);
+    assert_eq!(at(&mut s, &["photo"]), vec![(a.0, 0), (a.0, 1), (b.0, 0), (c.0, 0), (u.0, 0)]);
+    // capture time, oldest first (b 2020, c 2022, a 2024) and newest first (the other way);
+    // the photo without a capture time comes last either way
+    assert_eq!(at(&mut s, &["oldest"]), vec![(b.0, 0), (c.0, 0), (a.0, 0), (a.0, 1), (u.0, 0)]);
+    assert_eq!(at(&mut s, &["newest"]), vec![(a.0, 0), (a.0, 1), (c.0, 0), (b.0, 0), (u.0, 0)]);
+    // the largest face first (c's is much the bigger), ties by photo
+    assert_eq!(at(&mut s, &["faceSize"]), vec![(c.0, 0), (a.0, 0), (a.0, 1), (b.0, 0), (u.0, 0)]);
+    // by folder, then file name: the demo photos share no folder, so the file names decide
+    let by_name: Vec<(u64, u64)> = {
+        let mut rows: Vec<(String, u64, u64)> = s
+            .catalog
+            .photos()
+            .filter(|p| p.in_library())
+            .flat_map(|p| {
+                let id = p.id;
+                p.meta
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.name.as_deref() == Some("Ann"))
+                    .map(move |(i, _)| (p.file_name.to_lowercase(), id.0, i as u64))
+            })
+            .collect();
+        rows.sort();
+        rows.into_iter().map(|(_, photo, index)| (photo, index)).collect()
+    };
+    assert_eq!(at(&mut s, &["folder"]), by_name);
+    // a sort nobody knows is refused
+    assert!(s.execute("faces.person", &json!({"name": "Ann", "sort": "sharpness"})).is_err());
+    assert!(s.execute("faces.person", &json!({"name": "Ann", "sort": 7})).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_suggest() {
     let d = temp("unnamed");
@@ -507,7 +601,7 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     put(&mut s, b, 0.5, unit64(&[(1, 0.98), (2, 0.2)])); // like Bob
     put(&mut s, c, 0.3, unit64(&[(0, 0.95), (3, 0.3)])); // like Ann
     // (a's last face, at 0.7, is not embedded yet)
-    let r = s.execute("faces.unnamed", &json!({})).unwrap();
+    let r = clustered(&mut s, json!({}));
     assert_eq!((r["total"].clone(), r["ordered"].clone(), r["ready"].clone()), (json!(5), json!(true), json!(true)), "{r}");
     let faces = r["faces"].as_array().unwrap();
     let at = |f: &Value| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap());
@@ -519,7 +613,11 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     // a face the named ones recognise carries the name they suggest
     let like_ann = faces.iter().find(|f| at(f) == (b.0, 0)).unwrap();
     assert_eq!(like_ann["suggestion"]["name"], "Ann", "{like_ann}");
-    assert!(faces.iter().find(|f| at(f) == (b.0, 1)).unwrap()["suggestion"].is_null(), "Bob is nobody the named faces know");
+    assert!(like_ann["similarity"]["score"].is_number(), "suggested faces expose their hover score: {like_ann}");
+    let unknown_bob = faces.iter().find(|f| at(f) == (b.0, 1)).unwrap();
+    assert!(unknown_bob["suggestion"].is_null(), "Bob is nobody the named faces know");
+    assert_eq!(unknown_bob["similarity"]["name"], "Ann", "Unknown also exposes its closest confirmed-person match");
+    assert!(unknown_bob["similarity"]["score"].is_number(), "{unknown_bob}");
     // each face says which box to show it by; with no scan view it is its own box
     for k in ["x0", "y0", "x1", "y1"] {
         assert!((like_ann["view"][k].as_f64().unwrap() - like_ann["rect"][k].as_f64().unwrap()).abs() < 1e-3, "{like_ann}");
@@ -551,10 +649,15 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     for k in ["x0", "y0", "x1", "y1"] {
         assert!(groups[0]["faces"][0]["view"][k].is_number(), "{groups:?}");
     }
-    // a limited list groups only the faces it lists, and a spell of the same name is one group
+    // issue #1365: the groups are the library's suggestions, not the listed page's, so limiting the list does not hide
+    // a face the named ones recognise
     let r = s.execute("faces.unnamed", &json!({"bySuggestion": true, "limit": 1})).unwrap();
+    assert_eq!(r["faces"].as_array().unwrap().len(), 1, "{r}");
     let total: u64 = r["groups"].as_array().unwrap().iter().filter_map(|g| g["total"].as_u64()).sum();
-    assert_eq!(total, 1, "one listed face, at most one group of it: {r}");
+    assert_eq!(total, 2, "both of Ann's suggested faces are grouped though the page holds one: {r}");
+    // every unnamed face with an embedding was judged, so the answer is the library's whole one
+    assert_eq!(r["scan"]["complete"].clone(), json!(true), "{r}");
+    assert_eq!(r["scan"]["judged"].clone(), r["scan"]["total"].clone(), "{r}");
     // without asking, no groups are worked out; and not true/false is refused
     assert!(s.execute("faces.unnamed", &json!({})).unwrap().get("groups").is_none());
     for bad in [json!({"bySuggestion": "yes"}), json!({"bySuggestion": 1})] {
@@ -942,7 +1045,7 @@ fn face_review_queue_and_actions_remain_accessible_when_background_scan_is_off()
 
     // 5. Unnamed faces list and loupe hints (`faces.suggest {budgetMs: 0}`) still provide suggestions without loading ONNX
     s.execute("edit.undo", &json!({})).unwrap(); // restore ignored face
-    let unnamed_res = s.execute("faces.unnamed", &json!({})).unwrap();
+    let unnamed_res = clustered(&mut s, json!({}));
     assert_eq!(unnamed_res["ready"], true);
     assert_eq!(unnamed_res["ordered"], true);
     let suggestion = unnamed_res["faces"].as_array().unwrap().iter().find(|f| f["photo"] == b.0 && f["index"] == 0).unwrap();
@@ -996,6 +1099,27 @@ fn unnamed_and_suggested_faces_follow_the_library_filter_when_scoped() {
     assert_eq!(photos(&r, "more"), bc, "{r}");
     let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
     assert_eq!(r["more"].as_array().unwrap().len(), 3, "{r}");
+    // a collection picked in the sidebar scopes them too, not only a filter (issue #685): the album holds a and c
+    s.filter.only.clear();
+    s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    let album = s.execute("album.create", &json!({"name": "Trip", "addSelected": false})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [a.0, c.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    let mut ac = vec![a.0, c.0];
+    ac.sort();
+    let r = s.execute("faces.unnamed", &json!({"scope": "filter", "bySuggestion": true})).unwrap();
+    assert_eq!((r["total"].clone(), photos(&r, "faces")), (json!(2), ac.clone()), "{r}");
+    let grouped: Vec<u64> =
+        r["groups"].as_array().unwrap().iter().flat_map(|g| g["faces"].as_array().unwrap().iter()).map(|f| f["photo"].as_u64().unwrap()).collect();
+    assert!(!grouped.is_empty() && grouped.iter().all(|p| ac.contains(p)), "{r}");
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    let r = s.execute("faces.person", &json!({"name": "Ann", "scope": "filter"})).unwrap();
+    assert_eq!(photos(&r, "confirmed"), vec![a.0], "{r}");
+    assert_eq!(photos(&r, "more"), ac, "{r}");
+    // back to the whole library, everything again
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let r = s.execute("faces.unnamed", &json!({"scope": "filter"})).unwrap();
+    assert_eq!(r["total"], 3, "{r}");
     // an odd scope is an error, not a panic
     for bad in [json!("visible"), json!(7), json!({})] {
         assert!(s.execute("faces.unnamed", &json!({"scope": bad})).is_err(), "{bad}");
@@ -1013,4 +1137,755 @@ fn mirror_averaging_is_on_by_default_and_can_be_turned_off() {
     assert!(s.execute("faces.matching", &json!({"mirrorAverage": "no"})).is_err());
     assert_eq!(s.execute("faces.matching", &json!({})).unwrap()["mirrorAverage"], false, "the choice is kept");
     assert_eq!(s.execute("faces.matching", &json!({"mirrorAverage": true})).unwrap()["mirrorAverage"], true);
+}
+
+/// `faces.matching`: the count and Ignore a person's odd faces are kept beside the other face settings, and a refused
+/// value changes nothing (#3318).
+#[test]
+fn the_faces_a_match_is_based_on_are_kept_and_bad_values_are_refused() {
+    let d = temp("top-faces");
+    let session = |d: &std::path::Path| {
+        let mut s = Session::with_demo();
+        s.face_models_dir = Some(d.join("models"));
+        s
+    };
+    let mut s = session(&d);
+    let v = s.execute("faces.matching", &json!({})).unwrap();
+    assert_eq!((v["topFaces"].clone(), v["topFacesDefault"].clone(), v["topFacesMax"].clone()), (json!(2), json!(2), json!(8)), "{v}");
+    assert_eq!(s.execute("faces.matching", &json!({"topFaces": 4})).unwrap()["topFaces"], 4);
+    // kept with the models, beside the other face settings, which it leaves alone
+    assert_eq!(s.execute("faces.gpu", &json!({"cpuOnly": true})).unwrap()["cpuOnly"], true);
+    let mut again = session(&d);
+    let l = again.execute("faces.models.list", &json!({})).unwrap();
+    assert_eq!((l["topFaces"].clone(), l["gpu"]["cpuOnly"].clone()), (json!(4), json!(true)), "{l}");
+    for bad in [json!(0), json!(9), json!(-1), json!(2.5), json!("3")] {
+        assert!(again.execute("faces.matching", &json!({"topFaces": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(again.execute("faces.matching", &json!({})).unwrap()["topFaces"], 4, "a refused value changes nothing");
+    assert_eq!(again.execute("faces.matching", &json!({"topFaces": null})).unwrap()["topFaces"], 2, "null is the default again");
+    // a person's odd faces: off by default, kept, beside the count it leaves alone
+    assert_eq!(again.execute("faces.matching", &json!({})).unwrap()["skipOdd"], false);
+    assert_eq!(again.execute("faces.matching", &json!({"skipOdd": true})).unwrap()["skipOdd"], true);
+    assert!(again.execute("faces.matching", &json!({"skipOdd": "yes"})).is_err());
+    assert!(again.execute("faces.matching", &json!({"topFaces": 3, "skipOdd": 1})).is_err());
+    assert!(again.execute("faces.matching", &json!({"topFaces": 3, "mirrorAverage": "no"})).is_err());
+    let l = session(&d).execute("faces.models.list", &json!({})).unwrap();
+    assert_eq!(
+        (l["skipOdd"].clone(), l["topFaces"].clone(), l["mirrorAverage"].clone()),
+        (json!(true), json!(2), json!(true)),
+        "a refused call changes nothing: {l}"
+    );
+    // a hand-edited file out of range is read within range, not trusted
+    std::fs::write(d.join("models").join("settings.json"), br#"{"topFaces":1000}"#).unwrap();
+    assert_eq!(session(&d).execute("faces.matching", &json!({})).unwrap()["topFaces"], 8);
+    // and a count that is no whole number, or a switch that is no true or false, is no choice, without losing the
+    // other face settings
+    for bad in [
+        &br#"{"enabled":true,"embedder":"m","topFaces":-1}"#[..],
+        br#"{"enabled":true,"embedder":"m","topFaces":"3"}"#,
+        br#"{"enabled":true,"embedder":"m","skipOdd":"yes"}"#,
+    ] {
+        std::fs::write(d.join("models").join("settings.json"), bad).unwrap();
+        let l = session(&d).execute("faces.models.list", &json!({})).unwrap();
+        assert_eq!(
+            (l["enabled"].clone(), l["embedder"].clone(), l["topFaces"].clone(), l["skipOdd"].clone()),
+            (json!(true), json!("m"), json!(2), json!(false)),
+            "{l}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+fn more_for(s: &mut Session, name: &str) -> Vec<u64> {
+    let r = s.execute("faces.person", &json!({"name": name})).unwrap();
+    r["more"].as_array().unwrap().iter().map(|f| f["index"].as_u64().unwrap()).collect()
+}
+
+/// A face that looks like a person but even more like someone else already named (two people who look alike) is not
+/// offered on that person's page: it is offered on the other one's. A face about as much like both is offered to neither.
+#[test]
+fn a_face_that_looks_more_like_someone_else_is_offered_to_them_only() {
+    let d = temp("elsewhere");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Paul")), region(0.5, Some("Paul Jr"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    // Paul and Paul Jr look alike; the first unnamed face is Paul Jr's, the second Paul's
+    let (paul, junior) = (unit64(&[(0, 1.0), (1, 0.6)]), unit64(&[(0, 0.6), (1, 1.0)]));
+    let (like_junior, like_paul) = (unit64(&[(0, 0.55), (1, 1.0)]), unit64(&[(0, 1.0), (1, 0.55)]));
+    for (id, x, v) in [(a, 0.1, paul), (a, 0.5, junior), (b, 0.1, like_junior), (b, 0.5, like_paul)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    assert_eq!(more_for(&mut s, "Paul"), vec![1], "Paul Jr's face, alike enough to pass the bar, is not offered to Paul");
+    assert_eq!(more_for(&mut s, "Paul Jr"), vec![0]);
+    // a poor face, about as much like both, is offered to neither (it would fill both pages)
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None), region(0.7, None)]);
+    s.faces.index.insert(b.0, &region(0.7, None).rect, unit64(&[(0, 1.0), (1, 0.97)]));
+    assert_eq!(more_for(&mut s, "Paul"), vec![1]);
+    assert_eq!(more_for(&mut s, "Paul Jr"), vec![0]);
+    // someone else is judged like anyone, by the mean of their closest faces: Zed has one face even more like this one
+    // than Paul's and one nothing like it, so the face is still Paul's (judged by Zed's best face alone, it would be Zed's)
+    let near = unit64(&[(0, 1.0), (1, 0.6), (2, 0.3)]);
+    let (zed_close, zed_far) = (unit64(&[(0, 1.0), (1, 0.6), (2, 0.35)]), unit64(&[(3, 1.0)]));
+    set_regions(&mut s, a, vec![region(0.1, Some("Paul")), region(0.5, Some("Paul Jr")), region(0.7, Some("Zed")), region(0.75, Some("Zed"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None), region(0.7, None), region(0.3, None)]);
+    for (id, x, v) in [(a, 0.7, zed_close), (a, 0.75, zed_far), (b, 0.3, near)] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    assert_eq!(more_for(&mut s, "Paul"), vec![1, 3], "Zed's mean is far below Paul's score");
+    // with one face per match, Zed is judged by that close face alone, and both faces like Paul's look more like Zed's
+    s.execute("faces.matching", &json!({"topFaces": 1})).unwrap();
+    assert_eq!(more_for(&mut s, "Paul"), Vec::<u64>::new(), "the count chosen in Settings judges someone else too");
+    s.execute("faces.matching", &json!({"topFaces": null})).unwrap();
+    assert_eq!(more_for(&mut s, "Paul"), vec![1, 3]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// With Ignore a person's odd faces on, a face of a person far from their average face (from behind, someone else named
+/// by mistake) does not bring its look-alikes onto their page: every back of a head looks like every other.
+#[test]
+fn a_persons_odd_face_brings_no_look_alikes() {
+    let d = temp("odd");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let named = |x: f64| region(x, Some("Ann"));
+    set_regions(&mut s, a, vec![named(0.0), named(0.2), named(0.4), named(0.6), named(0.7)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    // four faces of Ann, one from behind; and two unnamed faces: another one of her, and another back of a head
+    for (id, x, v) in [
+        (a, 0.0, unit64(&[(0, 1.0)])),
+        (a, 0.2, unit64(&[(0, 1.0), (1, 0.1)])),
+        (a, 0.4, unit64(&[(0, 1.0), (2, 0.1)])),
+        (a, 0.6, unit64(&[(5, 1.0)])),
+        (a, 0.7, unit64(&[(0, 1.0), (4, 0.1)])),
+        (b, 0.1, unit64(&[(0, 1.0), (3, 0.2)])),
+        (b, 0.5, unit64(&[(5, 1.0), (6, 0.1)])),
+    ] {
+        s.faces.index.insert(id.0, &region(x, None).rect, v);
+    }
+    // off by default: every face of hers counts, the back of a head too
+    assert_eq!(more_for(&mut s, "Ann"), vec![0, 1]);
+    // Settings ▸ Faces ▸ Ignore a person's odd faces
+    assert_eq!(s.execute("faces.matching", &json!({"skipOdd": true})).unwrap()["skipOdd"], true);
+    assert_eq!(more_for(&mut s, "Ann"), vec![0], "her face, not the other back of a head");
+    assert_eq!(s.execute("faces.matching", &json!({"skipOdd": false})).unwrap()["skipOdd"], false);
+    assert_eq!(more_for(&mut s, "Ann"), vec![0, 1]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #1365: a face must be suggested as the person it looks like wherever it falls in the unnamed list. Here a
+/// crowd of faces that look like each other fills the page (and the look-alike order's own bound), and the one face
+/// that looks like the confirmed person Ann comes after all of them. It is not on the listed page, and it is not in
+/// the part of the order the view compares; it is still suggested as Ann, so the Suggested category has it.
+#[test]
+fn a_suggestion_is_found_beyond_the_listed_page_and_the_look_alike_bound() {
+    let d = temp("beyondpage");
+    let (mut s, _) = setup(&d, 8);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    // 1501 faces that all look alike, so they come first in the look-alike order (and fill its 1500-face bound), and
+    // last the one that looks like Ann
+    const CROWD: usize = 1501;
+    let mut regions = Vec::new();
+    for i in 0..=CROWD {
+        regions.push(region(f64::from(i as u32) * 4e-4, None));
+    }
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, regions.clone());
+    let unit = |parts: &[(usize, f32)]| {
+        let mut v = [0.0f32; 8];
+        for (i, x) in parts {
+            v[*i] = *x;
+        }
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit(&[(0, 1.0)]));
+    for r in regions.iter().take(CROWD) {
+        s.faces.index.insert(b.0, &r.rect, unit(&[(1, 1.0)]));
+    }
+    s.faces.index.insert(b.0, &regions[CROWD].rect, unit(&[(0, 0.97), (2, 0.2)]));
+    // before anything is judged the answer says so, rather than pretending the library holds no suggestion
+    let r = s.execute("faces.unnamed", &json!({"bySuggestion": true, "limit": 1, "budgetMs": 0})).unwrap();
+    assert_eq!((r["scan"]["complete"].clone(), r["scan"]["judged"].clone()), (json!(false), json!(0)), "{r}");
+    assert!(r["groups"].as_array().is_some_and(|g| g.is_empty()), "nothing judged yet: {r}");
+    // a generous budget judges the library; the page still holds only the crowd
+    let r = s.execute("faces.unnamed", &json!({"bySuggestion": true, "limit": 600, "budgetMs": 60_000})).unwrap();
+    assert_eq!(r["scan"]["complete"].clone(), json!(true), "{r}");
+    let page: Vec<(u64, u64)> = r["faces"].as_array().unwrap().iter().map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap())).collect();
+    assert_eq!(page.len(), 600, "{r}");
+    let hers = (b.0, CROWD as u64);
+    assert!(!page.contains(&hers), "the face that looks like Ann is beyond the listed page");
+    // ... and still under Ann in the Suggested category
+    let groups = r["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{r}");
+    assert_eq!((groups[0]["name"].clone(), groups[0]["total"].clone()), (json!("Ann"), json!(1)), "{r}");
+    let suggested: Vec<(u64, u64)> =
+        groups[0]["faces"].as_array().unwrap().iter().map(|f| (f["photo"].as_u64().unwrap(), f["index"].as_u64().unwrap())).collect();
+    assert_eq!(suggested, vec![hers], "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #1365: comparing the whole library holds the same bound `faces.suggest` does: a face that looks too little
+/// like anyone stays Unknown, and so does one that looks almost as much like a second person; only the closest person
+/// is named on them, for the hover caption.
+#[test]
+fn the_library_wide_comparison_keeps_faces_below_its_bound_out_of_suggested() {
+    let d = temp("bound");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let c = s.catalog.photos().map(|p| p.id).find(|id| *id != a && *id != b).unwrap();
+    set_regions(&mut s, a, vec![region(0.1, None)]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob"))]);
+    // on c: a face too little like either person, one like Ann but nearly as much like Bob, and one plainly Ann
+    set_regions(&mut s, c, vec![region(0.1, None), region(0.4, None), region(0.7, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(3, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 1.0)])); // Ann
+    s.faces.index.insert(b.0, &region(0.5, None).rect, unit64(&[(1, 1.0)])); // Bob
+    s.faces.index.insert(c.0, &region(0.1, None).rect, unit64(&[(0, 0.40), (2, 0.9165)]));
+    s.faces.index.insert(c.0, &region(0.4, None).rect, unit64(&[(0, 0.60), (1, 0.58), (2, 0.5514)]));
+    s.faces.index.insert(c.0, &region(0.7, None).rect, unit64(&[(0, 0.70), (1, 0.10)]));
+    let r = s.execute("faces.unnamed", &json!({"bySuggestion": true, "budgetMs": 60_000})).unwrap();
+    assert_eq!(r["scan"]["complete"].clone(), json!(true), "{r}");
+    let groups = r["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{r}");
+    assert_eq!((groups[0]["name"].clone(), groups[0]["total"].clone()), (json!("Ann"), json!(1)), "{r}");
+    assert_eq!(groups[0]["faces"][0]["index"].clone(), json!(2), "the face plainly Ann, and only it: {r}");
+    // the other two are Unknown, with the closest person named for the caption and no suggestion
+    let page = r["faces"].as_array().unwrap();
+    let at = |i: u64| page.iter().find(|f| f["photo"] == c.0 && f["index"] == i).unwrap();
+    assert_eq!((at(0)["suggestion"].clone(), at(1)["suggestion"].clone()), (json!(null), json!(null)), "{r}");
+    assert_eq!(
+        (at(0)["similarity"]["name"].clone(), at(1)["similarity"]["name"].clone()),
+        (json!("Ann"), json!("Ann")),
+        "the closest person is still named on them: {r}"
+    );
+    assert_eq!(at(2)["suggestion"]["name"].clone(), json!("Ann"), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #1365: what a suggestion depends on changed when a face is named, so the library-wide judging starts over
+/// (without embedding anything again) and the faces the new name recognises are suggested.
+#[test]
+fn naming_someone_judges_the_library_again_for_suggestions() {
+    let d = temp("restamp");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let c = s.catalog.photos().map(|p| p.id).find(|id| *id != a && *id != b).unwrap();
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.5, None)]);
+    // a face nobody has named yet, which the second unnamed face of b looks like
+    set_regions(&mut s, c, vec![region(0.1, None)]);
+    s.faces.index.insert(a.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(b.0, &region(0.1, None).rect, unit64(&[(0, 0.97), (2, 0.2)]));
+    s.faces.index.insert(b.0, &region(0.5, None).rect, unit64(&[(1, 1.0)]));
+    s.faces.index.insert(c.0, &region(0.1, None).rect, unit64(&[(1, 0.99), (3, 0.1)]));
+    let groups = |s: &mut Session| -> Vec<String> {
+        let r = s.execute("faces.unnamed", &json!({"bySuggestion": true})).unwrap();
+        r["groups"].as_array().unwrap().iter().map(|g| g["name"].as_str().unwrap().to_string()).collect()
+    };
+    // only Ann is known, so only her face is suggested
+    assert_eq!(groups(&mut s), vec!["Ann".to_string()]);
+    // naming the face that looks like b's second face makes it a suggestion, at the next answer
+    let faces = json!({"photo": c.0, "index": 0});
+    s.execute("faces.nameFaces", &json!({"faces": [faces], "name": "Bob"})).unwrap();
+    assert_eq!(groups(&mut s), vec!["Ann".to_string(), "Bob".to_string()]);
+    let r = s.execute("faces.unnamed", &json!({"bySuggestion": true})).unwrap();
+    let bob = r["groups"].as_array().unwrap().iter().find(|g| g["name"] == "Bob").unwrap();
+    assert_eq!(bob["faces"][0]["photo"], b.0, "{r}");
+    assert_eq!(bob["faces"][0]["index"], 1, "{r}");
+    // a person renamed: what the last comparison found under the old name is not shown, since nobody is called that now,
+    // even before the library has been judged again
+    s.execute("faces.renamePerson", &json!({"from": "Bob", "to": "Robert"})).unwrap();
+    let r = s.execute("faces.unnamed", &json!({"bySuggestion": true, "budgetMs": 0})).unwrap();
+    let names: Vec<&str> = r["groups"].as_array().unwrap().iter().map(|g| g["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Ann"], "Bob's suggestion is not shown: {r}");
+    assert_eq!(r["scan"]["complete"].clone(), json!(false), "the library is judged again under the new name: {r}");
+    // and once it has been, the face is suggested as Robert
+    let r = s.execute("faces.unnamed", &json!({"bySuggestion": true, "budgetMs": 60_000})).unwrap();
+    assert_eq!(r["scan"]["complete"].clone(), json!(true), "{r}");
+    let robert = r["groups"].as_array().unwrap().iter().find(|g| g["name"] == "Robert").unwrap();
+    assert_eq!((robert["faces"][0]["photo"].clone(), robert["faces"][0]["index"].clone()), (json!(b.0), json!(1)), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn selected_face_rebuild_does_not_forget_other_faces_on_the_photo() {
+    let d = temp("maintenance-selected-faces");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, _) = two_photos(&s);
+    let first = region(0.1, None);
+    let second = region(0.5, None);
+    set_regions(&mut s, a, vec![first.clone(), second.clone()]);
+    s.faces.index.insert(a.0, &first.rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(a.0, &second.rect, unit64(&[(1, 1.0)]));
+    let selection = json!([{ "photo": a.0, "index": 0, "rect": first.rect }]);
+    assert!(s.execute("faces.maintain", &json!({"mode": "rebuild", "faces": selection, "scope": "all"})).is_err());
+    assert!(s.faces.index.contains(a.0, &first.rect));
+    let r = s.execute("faces.maintain", &json!({"mode": "rebuild", "faces": selection})).unwrap();
+    assert_eq!(r["scope"], "selected faces");
+    assert!(!s.faces.index.contains(a.0, &first.rect));
+    assert!(s.faces.index.contains(a.0, &second.rect));
+}
+
+#[test]
+fn unnamed_cluster_offset_is_validated() {
+    let mut s = Session::with_demo();
+    for bad in [json!(0.21), json!(-0.21), json!("strict"), json!(null)] {
+        assert!(s.execute("faces.unnamed", &json!({"clusterOffset": bad})).is_err());
+    }
+    for good in [-0.2, 0.0, 0.2] {
+        assert!(s.execute("faces.unnamed", &json!({"clusterOffset": good})).is_ok());
+    }
+}
+
+#[test]
+fn selected_face_recognition_invalidates_only_its_suggestion() {
+    let d = temp("maintenance-selected-recognize");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, _) = two_photos(&s);
+    let first = region(0.1, None);
+    let second = region(0.5, None);
+    set_regions(&mut s, a, vec![first.clone(), second.clone()]);
+    s.faces.index.insert(a.0, &first.rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(a.0, &second.rect, unit64(&[(1, 1.0)]));
+    for index in [0, 1] {
+        s.faces.suggestions.judge((a.0, index), Some(("Ann".into(), 0.9)), Some(("Ann".into(), 0.9)));
+    }
+    s.execute("faces.maintain", &json!({"mode": "recognize", "faces": [{"photo": a.0, "index": 0, "rect": first.rect}]})).unwrap();
+    assert!(!s.faces.suggestions.judged.contains(&(a.0, 0)));
+    assert!(s.faces.suggestions.judged.contains(&(a.0, 1)));
+    assert!(s.faces.index.contains(a.0, &first.rect));
+    assert!(s.faces.index.contains(a.0, &second.rect));
+}
+
+#[test]
+fn a_maintenance_pass_counts_the_photos_it_leaves_out() {
+    // issue #2030: a large pass says how many photos it scanned and how many needed nothing
+    let d = temp("maintenance-skipped");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    let done = region(0.1, None);
+    let todo = region(0.5, None);
+    set_regions(&mut s, a, vec![done.clone()]);
+    set_regions(&mut s, b, vec![todo]);
+    s.faces.index.insert(a.0, &done.rect, unit64(&[(0, 1.0)]));
+    let ids = json!([a.0, b.0]);
+    let r = s.execute("faces.maintain", &json!({"mode": "recognize", "ids": ids})).unwrap();
+    assert_eq!(r["total"], 1, "only the photo with a face still to embed is queued: {r}");
+    assert_eq!(r["skipped"], 1, "the photo whose face is embedded already is skipped: {r}");
+    assert_eq!(r["unlikely"], 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn skipping_unlikely_photos_is_only_for_a_search() {
+    let d = temp("maintenance-skip-unlikely");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    for mode in ["recognize", "rebuild"] {
+        let e = s.execute("faces.maintain", &json!({"mode": mode, "skipUnlikely": true})).unwrap_err().to_string();
+        assert!(e.contains("skipUnlikely"), "{mode}: {e}");
+    }
+    assert!(s.execute("faces.maintain", &json!({"mode": "recognize", "skipUnlikely": "yes"})).is_err());
+    let r = s.execute("faces.maintain", &json!({"mode": "recognize", "skipUnlikely": false})).unwrap();
+    assert!(r["skipped"].is_u64(), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn unnamed_listing_can_request_more_than_the_default_page() {
+    let mut s = Session::with_demo();
+    let (id, _) = two_photos(&s);
+    set_regions(&mut s, id, (0..650).map(|_| region(0.1, None)).collect());
+    let default = s.execute("faces.unnamed", &json!({})).unwrap();
+    assert_eq!(default["total"], 650);
+    assert_eq!(default["faces"].as_array().unwrap().len(), 600);
+    let expanded = s.execute("faces.unnamed", &json!({"limit": 3000})).unwrap();
+    assert_eq!(expanded["faces"].as_array().unwrap().len(), 650);
+}
+
+#[test]
+fn grouping_includes_embedded_faces_beyond_the_old_limit() {
+    let d = temp("grouping-over-1500");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let regions: Vec<_> = (0..1501).map(|i| region(i as f64 / 10_000.0, None)).collect();
+    set_regions(&mut s, id, regions.clone());
+    let vector = unit64(&[(0, 1.0)]);
+    for face in &regions {
+        s.faces.index.insert(id.0, &face.rect, vector.clone());
+    }
+    let result = clustered(&mut s, json!({"limit": 3000}));
+    let faces = result["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), 1501);
+    let group = faces[0]["group"].as_u64().unwrap();
+    assert!(faces.iter().all(|face| face["group"] == group), "all embedded faces belong to the same group");
+}
+
+#[test]
+fn grouping_and_group_selection_include_members_beyond_the_page() {
+    let d = temp("cluster-cross-page");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let regions: Vec<_> = (0..650).map(|i| region(i as f64 / 10_000.0, None)).collect();
+    set_regions(&mut s, id, regions.clone());
+    for face in &regions {
+        s.faces.index.insert(id.0, &face.rect, unit64(&[(0, 1.0)]));
+    }
+    let first = clustered(&mut s, json!({"limit": 600}));
+    let second = clustered(&mut s, json!({"limit": 600, "offset": 600}));
+    assert_eq!(first["faces"].as_array().unwrap().len(), 600);
+    assert_eq!(second["faces"].as_array().unwrap().len(), 50);
+    assert_eq!(first["faces"][0]["group"], second["faces"][0]["group"]);
+    let members = first["clusterMembers"].as_array().unwrap();
+    assert_eq!(members.len(), 650);
+    assert!(members.iter().any(|face| face["index"] == 649));
+    let retained = json!([members[0].clone()]);
+    let next = clustered(&mut s, json!({"limit": 600, "offset": 600, "retainFaces": retained}));
+    assert!(next["clusterMembers"].as_array().unwrap().iter().any(|face| face["index"] == 0));
+    s.execute("faces.nameFaces", &json!({"faces": members, "name": "Alex"})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.regions.iter().all(|face| face.name.as_deref() == Some("Alex")));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().meta.regions.iter().all(|face| face.name.is_none()));
+}
+
+#[test]
+fn naming_a_stale_face_snapshot_does_not_change_any_face() {
+    let mut s = Session::with_demo();
+    let (id, _) = two_photos(&s);
+    let first = region(0.1, None);
+    let second = region(0.5, None);
+    set_regions(&mut s, id, vec![first.clone(), second.clone()]);
+    let selection = json!([
+        {"photo": id.0, "index": 0, "rect": first.rect},
+        {"photo": id.0, "index": 1, "rect": first.rect}
+    ]);
+    assert!(s.execute("faces.nameFaces", &json!({"faces": selection, "name": "Alex"})).is_err());
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.meta.regions.iter().all(|region| region.name.is_none()));
+}
+
+#[test]
+fn selected_face_clear_does_not_touch_the_other_face() {
+    let d = temp("maintenance-clear-selected");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let a = region(0.1, None);
+    let b = region(0.5, None);
+    set_regions(&mut s, id, vec![a.clone(), b.clone()]);
+    s.faces.index.insert(id.0, &a.rect, unit64(&[(0, 1.0)]));
+    s.faces.index.insert(id.0, &b.rect, unit64(&[(1, 1.0)]));
+    s.faces.suggestions.judge((id.0, 0), None, Some(("Ann".into(), 0.9)));
+    s.faces.suggestions.judge((id.0, 1), None, Some(("Ann".into(), 0.9)));
+    let selected = json!([{ "photo": id.0, "index": 0, "rect": a.rect }]);
+    let out = s.execute("faces.maintain", &json!({"mode": "clear", "faces": selected})).unwrap();
+    assert_eq!(out["cleared"], 1);
+    assert!(!s.faces.index.contains(id.0, &a.rect));
+    assert!(s.faces.index.contains(id.0, &b.rect));
+    assert!(!s.faces.suggestions.suggestions.contains_key(&(id.0, 0)));
+    assert!(s.faces.suggestions.suggestions.contains_key(&(id.0, 1)));
+    assert_eq!(s.catalog.photo(id).unwrap().meta.regions.len(), 2);
+}
+
+#[test]
+fn splitting_a_face_is_persistent_reversible_and_box_specific() {
+    let mut s = Session::with_demo();
+    let (id, _) = two_photos(&s);
+    let a = region(0.1, None);
+    set_regions(&mut s, id, vec![a.clone()]);
+    let faces = json!([{ "photo": id.0, "index": 0, "rect": a.rect }]);
+    s.execute("faces.splitUnknown", &json!({"faces": faces})).unwrap();
+    let saved = s.people_store().to_bytes();
+    let restored = crate::people_store::PeopleStore::from_bytes(&saved).unwrap();
+    assert_eq!(restored.cluster_exclusions.len(), 1);
+    assert_eq!(s.execute("faces.unnamed", &json!({})).unwrap()["faces"][0]["split"], true);
+    s.execute("faces.splitUnknown", &json!({"faces": faces, "split": false})).unwrap();
+    assert!(s.people_store().cluster_exclusions.is_empty());
+}
+
+#[test]
+fn unnamed_listing_pages_are_disjoint_and_reach_the_end() {
+    let mut s = Session::with_demo();
+    let (id, _) = two_photos(&s);
+    set_regions(&mut s, id, (0..650).map(|i| region(i as f64 / 10_000.0, None)).collect());
+    let first = s.execute("faces.unnamed", &json!({"limit": 600})).unwrap();
+    let last = s.execute("faces.unnamed", &json!({"limit": 600, "offset": 600})).unwrap();
+    assert_eq!(first["faces"].as_array().unwrap().len(), 600);
+    assert_eq!(last["offset"], 600);
+    assert_eq!(last["faces"].as_array().unwrap().len(), 50);
+    assert_eq!(last["faces"][0]["index"], 600);
+    assert!(s.execute("faces.unnamed", &json!({"offset": "bad"})).is_err());
+}
+
+#[test]
+fn split_outlier_is_removed_from_group_and_can_be_restored() {
+    let d = temp("split-group");
+    let (mut s, _) = setup(&d, 64);
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (id, _) = two_photos(&s);
+    let a = region(0.1, None);
+    let b = region(0.5, None);
+    set_regions(&mut s, id, vec![a.clone(), b.clone()]);
+    for region in [&a, &b] {
+        s.faces.index.insert(id.0, &region.rect, unit64(&[(0, 1.0)]));
+    }
+    let selected = json!([{ "photo": id.0, "index": 1, "rect": b.rect }]);
+    let initial = clustered(&mut s, json!({}));
+    assert_eq!(initial["faces"][0]["group"], initial["faces"][1]["group"]);
+    assert!(initial["faces"][0]["group"].is_number());
+    s.execute("faces.splitUnknown", &json!({"faces": selected})).unwrap();
+    let split = clustered(&mut s, json!({}));
+    let outlier = split["faces"].as_array().unwrap().iter().find(|f| f["index"] == 1).unwrap();
+    assert_eq!(outlier["split"], true);
+    assert!(outlier["group"].is_null());
+    s.execute("faces.splitUnknown", &json!({"faces": selected, "split": false})).unwrap();
+    let again = clustered(&mut s, json!({}));
+    assert_eq!(again["faces"][0]["group"], again["faces"][1]["group"]);
+}
+
+#[test]
+fn prototypes_train_from_confirmed_faces_and_are_listed_cleared_and_capped() {
+    let d = temp("prototypes-train");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    // Ann has two confirmed faces (one per photo), Bob one; the unnamed face teaches nothing
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.6, Some("Bob"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    // training without naming anyone's faces is refused, and nothing is stored
+    assert!(s.execute("faces.trainPrototypes", &json!({"people": ["Nobody"]})).is_err());
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 0);
+
+    let r = s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).unwrap();
+    assert_eq!((r["peopleUpdated"].clone(), r["trainedFaces"].clone()), (json!(2), json!(3)), "{r}");
+    assert_eq!(r["selectedFaces"], 3, "{r}");
+    assert_eq!(r["missingEmbeddings"], 0, "{r}");
+    assert_eq!(r["totalPrototypes"], 2, "{r}");
+    let names: Vec<&str> = r["prototypes"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names, vec!["Ann", "Bob"], "{r}");
+    assert!(r["prototypes"][0]["trainedAt"].is_string(), "a trained prototype says when: {r}");
+
+    // the prototype is on the person's page and in the listing, keyed by the model it was trained for
+    let person = s.execute("faces.person", &json!({"name": "ann"})).unwrap();
+    assert_eq!((person["prototype"]["faces"].clone(), person["prototype"]["selected"].clone()), (json!(2), json!(2)), "{person}");
+    let listed = s.execute("faces.prototypes", &json!({})).unwrap();
+    assert_eq!((listed["totalPeople"].clone(), listed["totalFaces"].clone()), (json!(2), json!(3)), "{listed}");
+    assert_eq!(listed["model"], s.faces.index.tag, "{listed}");
+    let bob = s.execute("faces.prototypes", &json!({"name": "BOB"})).unwrap();
+    assert_eq!(bob["prototypes"].as_array().unwrap().len(), 1, "a name finds its prototype whatever its case: {bob}");
+    assert!(s.execute("faces.prototypes", &json!({"name": 7})).is_err());
+
+    // a cap keeps the selected faces per person (the largest boxes first), while the whole scope still counts
+    let capped = s.execute("faces.trainPrototypes", &json!({"scope": "all", "maxPerPerson": 1, "recognizeAfter": false})).unwrap();
+    assert_eq!((capped["selectedFaces"].clone(), capped["trainedFaces"].clone()), (json!(2), json!(2)), "{capped}");
+    // each person keeps one face, so Ann's prototype no longer averages her second confirmed face
+    assert_eq!(capped["prototypes"][0]["selected"], 1, "{capped}");
+    assert_eq!(s.execute("faces.person", &json!({"name": "Ann"})).unwrap()["prototype"]["selected"], 1);
+    // one person at a time: clearing Bob's prototype leaves Ann's alone
+    s.execute("faces.clearPrototypes", &json!({"people": ["Bob"]})).unwrap();
+    let cleared = s.execute("faces.prototypes", &json!({})).unwrap();
+    assert_eq!(cleared["prototypes"].as_array().unwrap().len(), 1, "{cleared}");
+    assert_eq!(cleared["prototypes"][0]["name"], "Ann");
+    // and clearing everything leaves the person pages with no prototype
+    assert_eq!(s.execute("faces.clearPrototypes", &json!({})).unwrap()["clearedPeople"], 1);
+    assert!(s.execute("faces.person", &json!({"name": "Ann"})).unwrap()["prototype"].is_null());
+    assert!(s.execute("faces.trainPrototypes", &json!({"scope": "all", "maxPerPerson": 0})).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn maintenance_trains_prototypes_and_renames_and_index_drops_keep_them_in_step() {
+    let d = temp("prototypes-maintenance");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    // a capped, named-face maintenance pass embeds nothing new (the faces are indexed) and trains on finishing
+    let r = s.execute("faces.maintain", &json!({"mode": "trainPrototypes", "scope": "all", "maxPerPerson": 1, "recognizeAfter": false})).unwrap();
+    assert_eq!(r["state"], "complete", "{r}");
+    assert_eq!((r["trainedFaces"].clone(), r["peopleUpdated"].clone()), (json!(1), json!(1)), "{r}");
+    let trained = s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(trained["prototypes"][0]["selected"], 1, "{trained}");
+    // renaming a person carries the trained prototype over, so recognition does not fall back to raw faces
+    s.execute("faces.renamePerson", &json!({"from": "Ann", "to": "Anna"})).unwrap();
+    assert!(s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap()["prototypes"].as_array().unwrap().is_empty());
+    assert_eq!(s.execute("faces.prototypes", &json!({"name": "Anna"})).unwrap()["prototypes"].as_array().unwrap().len(), 1);
+    // merging two people drops the stale centroids of both, to be retrained on the combined faces
+    set_regions(&mut s, b, vec![region(0.1, Some("Bea"))]);
+    s.execute("faces.trainPrototypes", &json!({"people": ["Bea"], "recognizeAfter": false})).unwrap();
+    assert_eq!(s.faces.prototypes.len(), 2);
+    s.execute("faces.renamePerson", &json!({"from": "Anna", "to": "Bea", "merge": true})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 0, "a merge's faces are retrained from scratch");
+    // a rebuild of every named face keeps the prototypes in step with the new embeddings
+    s.execute("faces.trainPrototypes", &json!({"scope": "all", "recognizeAfter": false})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({})).unwrap()["totalPeople"], 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_face_named_after_training_is_matched_against_at_once() {
+    let d = temp("prototypes-late-name");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    // both faces are embedded while the second is still unnamed
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, None)]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    let trained = s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(trained["prototypes"][0]["faces"], 1, "{trained}");
+    // the prototype trained on one face, but a face named later teaches recognition at once: the gallery is the
+    // person's faces, not the ones their training happened to see (issue #1886)
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    let gallery = crate::face_gallery::references(&s);
+    let hers: Vec<(u64, usize)> = gallery.iter().filter(|(name, ..)| name.as_str() == "Ann").map(|(_, photo, index, _)| (*photo, *index)).collect();
+    assert_eq!(hers, vec![(a.0, 0), (b.0, 0)], "a name given after training joins the gallery: {gallery:?}");
+    let page = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(page["prototype"]["stale"], false, "a face added later leaves the prototype current: {page}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_face_given_to_someone_else_leaves_the_gallery_and_makes_the_prototype_stale() {
+    let d = temp("prototypes-moved-face");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap()["prototypes"][0]["faces"], 2);
+    // the second face becomes Bea's: Ann stops matching on it at once (the library's faces are the gallery), and
+    // her prototype says it no longer fits them
+    set_regions(&mut s, b, vec![region(0.1, Some("Bea"))]);
+    let gallery = crate::face_gallery::references(&s);
+    assert!(!gallery.iter().any(|(name, photo, ..)| name.as_str() == "Ann" && *photo == b.0), "a moved face leaves at once: {gallery:?}");
+    assert!(gallery.iter().any(|(name, photo, ..)| name.as_str() == "Bea" && *photo == b.0), "and Bea, untrained, matches on it: {gallery:?}");
+    assert!(crate::face_gallery::stale(&s).contains("ann"));
+    let page = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(page["prototype"]["stale"], true, "{page}");
+    // retraining brings the prototype back in line with the faces the library holds
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    assert!(!crate::face_gallery::stale(&s).contains("ann"));
+    assert_eq!(s.execute("faces.person", &json!({"name": "Ann"})).unwrap()["prototype"]["faces"], 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_trained_person_and_an_untrained_one_are_scored_the_same_way() {
+    let d = temp("prototypes-one-scale");
+    let (mut s, _) = setup(&d, 64);
+    // set the model up first, so the embeddings below are the ones training and recognition see
+    s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob"))]);
+    // the two people look exactly alike (the same two faces each), so one query must score them the same — whether
+    // one of them was trained or not: training narrows what is matched, it does not move them onto another scale
+    // (each has one of either face: with two identical faces a person's centroid would be that face, and the
+    // last check below could not tell a centroid score from a face score)
+    let (straight, turned) = (unit64(&[(0, 1.0)]), unit64(&[(0, 0.8), (1, 0.6)]));
+    s.faces.index.insert(a.0, &region(0.1, None).rect, straight.clone());
+    s.faces.index.insert(a.0, &region(0.5, None).rect, turned.clone());
+    s.faces.index.insert(b.0, &region(0.1, None).rect, turned);
+    s.faces.index.insert(b.0, &region(0.5, None).rect, straight);
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    assert_eq!(s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap()["prototypes"][0]["faces"], 2);
+    let gallery = crate::face_gallery::references(&s);
+    let refs: Vec<(&str, &[f32])> = gallery.iter().map(|(name, _, _, e)| (name.as_str(), &e[..])).collect();
+    let query = unit64(&[(0, 0.9), (1, 0.3)]);
+    let ranked = lcc_faces::matching::rank_top(&query, &refs, 2);
+    let score = |name: &str| ranked.iter().find(|r| r.name == name).map(|r| r.score).expect("both are in the gallery");
+    assert!((score("Ann") - score("Bob")).abs() < 1e-6, "a trained person is scored like an untrained one: {ranked:?}");
+    // and that score is the mean of their two best faces, not their centroid's: before the fix recognition compared
+    // a trained person's centroid alone, which is a different number than the faces everyone else is judged on
+    let centroid = s.faces.prototypes.get("Ann").expect("trained").centroid.clone();
+    let own: Vec<&[f32]> = gallery.iter().filter(|(name, ..)| name.as_str() == "Ann").map(|(_, _, _, e)| &e[..]).collect();
+    let by_faces: f32 = own.iter().filter_map(|e| lcc_faces::matching::cosine(&query, e)).sum::<f32>() / own.len() as f32;
+    assert!((score("Ann") - by_faces).abs() < 1e-6, "scored on their faces: {} vs {by_faces}", score("Ann"));
+    let by_centroid = lcc_faces::matching::cosine(&query, &centroid).expect("comparable");
+    assert!((score("Ann") - by_centroid).abs() > 1e-3, "and not on their centroid: {} vs {by_centroid}", score("Ann"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rebuilding_named_faces_re_embeds_every_named_face_but_trains_only_the_trained() {
+    let d = temp("prototypes-rebuild-embeds");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Bea"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    // a model or alignment change makes every named embedding stale: their photos are queued for the rebuild
+    s.faces.index.forget_region(a.0, &region(0.1, None).rect);
+    s.faces.index.forget_region(b.0, &region(0.1, None).rect);
+    let r = s.execute("faces.maintain", &json!({"mode": "rebuildNamed", "scope": "all"})).unwrap();
+    assert_eq!(r["total"], 2, "every named face in scope is rebuilt, trained or not: {r}");
+    pump_maintenance(&mut s);
+    assert!(!s.faces.index.needs(a.0, &region(0.1, None).rect), "the trained person's face is re-embedded");
+    assert!(!s.faces.index.needs(b.0, &region(0.1, None).rect), "and so is the untrained person's");
+    assert!(s.faces.prototypes.get("Bea").is_none(), "a rebuild trains nobody new");
+    assert_eq!(s.faces.prototypes.get("Ann").expect("trained").faces, 1, "and refreshes the person it does train");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rebuilding_named_faces_refreshes_the_trained_people_and_trains_no_one_new() {
+    let d = temp("prototypes-rebuild-named");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    // another face for Ann, named after her training (embedded, so the maintenance pass has nothing to re-embed)
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.5, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    // a rebuild of the named faces picks her faces up as they are now, and leaves Bob (never trained) alone
+    let r = s.execute("faces.maintain", &json!({"mode": "rebuildNamed", "scope": "all", "rebuildEmbeddings": false})).unwrap();
+    assert_eq!(r["state"], "complete", "{r}");
+    assert_eq!(s.faces.prototypes.get("Ann").unwrap().faces, 3, "the rebuild re-chooses from the faces as they are now");
+    assert!(s.faces.prototypes.get("Bob").is_none(), "a rebuild trains nobody new");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn merging_adds_a_face_to_what_a_person_was_trained_on() {
+    let d = temp("prototypes-merge");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    let one = json!([{"photo": a.0, "index": 0}]);
+    let two = json!([{"photo": b.0, "index": 0}]);
+    // one face, the rest of her confirmed faces recorded as left out of matching
+    let first = s.execute("faces.trainPrototypes", &json!({"faces": one, "recognizeAfter": false})).unwrap();
+    assert_eq!((first["selectedFaces"].clone(), first["prototypes"][0]["selected"].clone()), (json!(1), json!(1)), "{first}");
+    assert_eq!((first["excludedFaces"].clone(), first["prototypes"][0]["excluded"].clone()), (json!(1), json!(1)), "{first}");
+    let left_out = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
+    assert_eq!(left_out["prototype"]["excluded"], 1, "{left_out}");
+    // `merge` adds the chosen face to the trained one, instead of choosing again
+    let merged = s.execute("faces.trainPrototypes", &json!({"faces": two, "merge": true, "recognizeAfter": false})).unwrap();
+    assert_eq!((merged["selectedFaces"].clone(), merged["prototypes"][0]["selected"].clone()), (json!(1), json!(2)), "{merged}");
+    assert_eq!(merged["excludedFaces"], 0, "everything she has is matched now: {merged}");
+    // without `merge`, a chosen face replaces the choice: the face not chosen is left out again
+    let again = s.execute("faces.trainPrototypes", &json!({"faces": two, "recognizeAfter": false})).unwrap();
+    assert_eq!((again["selectedFaces"].clone(), again["prototypes"][0]["selected"].clone()), (json!(1), json!(1)), "{again}");
+    assert_eq!(again["excludedFaces"], 1, "{again}");
+    assert!(s.execute("faces.trainPrototypes", &json!({"faces": two, "merge": 1})).is_err());
+    let _ = std::fs::remove_dir_all(&d);
 }

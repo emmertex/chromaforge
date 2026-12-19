@@ -30,7 +30,6 @@ use crate::Rgb32f;
 use rayon::prelude::*;
 
 const TILE: usize = 128;
-const MARGIN: usize = 6;
 /// Difference of the two candidates' 3×3 homogeneity sums (each 0–36) from which the more homogeneous one is taken
 /// alone; closer sums blend the two linearly, equal sums half and half. In a flat, noisy area noise alone decides
 /// which sum is larger, and picking outright turned the noise into short horizontal and vertical strokes (a maze,
@@ -59,6 +58,33 @@ const GUIDE_DARK: (f32, f32) = (0.03, 0.12);
 const GUIDE_BRIGHT: (f32, f32) = (0.7, 0.95);
 /// Added to both sides of [`by_ratio`]'s ratio (of the white), so that it stays finite at black.
 const RATIO_FLOOR: f32 = 1e-3;
+/// Rows and columns of the mosaic a tile reads around itself (the depth of the whole chain: see above). The GPU
+/// kernels (`lcc-gpu`: `demosaic.rs`, `wgsl/demosaic.wgsl`) pad their strips by this much and must agree; a test
+/// there compares them with it.
+pub const AHD_MARGIN: usize = 6;
+use AHD_MARGIN as MARGIN;
+
+// The homogeneity metric's CIELab, copied literal for literal into `lcc-gpu/src/wgsl/demosaic.wgsl` (a test in
+// `lcc-gpu` reads that source and compares): linear camera RGB read as sRGB / D65 primaries.
+/// Rows of the linear RGB → XYZ matrix (sRGB primaries, D65).
+pub const AHD_LAB_MATRIX: [[f32; 3]; 3] = [[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]];
+/// The D65 white point's X and Z (its Y is 1).
+pub const AHD_LAB_WHITE_X: f32 = 0.95047;
+pub const AHD_LAB_WHITE_Z: f32 = 1.08883;
+/// CIELab's threshold `ε` of the cube-root branch, the slope `κ/116` of its linear branch below it, and that
+/// branch's offset `16 / 116` (numerator and denominator, which `L = 116 f(Y) − 16` shares).
+pub const AHD_LAB_EPSILON: f32 = 0.008856;
+pub const AHD_LAB_KAPPA: f32 = 7.787;
+pub const AHD_LAB_OFFSET_NUM: f32 = 16.0;
+pub const AHD_LAB_OFFSET_DEN: f32 = 116.0;
+/// The scales of `a = 500 (f(X) − f(Y))` and `b = 200 (f(Y) − f(Z))`.
+pub const AHD_LAB_A_SCALE: f32 = 500.0;
+pub const AHD_LAB_B_SCALE: f32 = 200.0;
+/// A value past this has no meaning to the metric and is clamped (keeps the cube root's bit trick in range).
+pub const AHD_LAB_CLAMP_MAX: f32 = 1.0e30;
+/// The integer added to a third of a float's bits to start the cube root: a third of the exponent bias, `bits(1.0)`
+/// being 0x3f80_0000 (so that 1 starts at 1).
+pub const AHD_CUBE_ROOT_BIAS: u32 = 0x3f80_0000 / 3 * 2;
 
 /// `blend`: blend the two candidates where their homogeneity sums are close ([`BLEND`], process V15's
 /// [`super::Method::AhdBlend`]); false: the more homogeneous one outright, the average on ties (V1-V9).
@@ -95,15 +121,17 @@ fn ahd_with(m: &Mosaic, blend: bool, clip_aware: bool) -> Rgb32f {
 /// Linear camera RGB (treated as sRGB/D65 primaries for the homogeneity metric only) → CIELab.
 #[inline]
 fn lab(p: [f32; 3]) -> [f32; 3] {
-    let x = (0.4124 * p[0] + 0.3576 * p[1] + 0.1805 * p[2]) / 0.95047;
-    let y = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-    let z = (0.0193 * p[0] + 0.1192 * p[1] + 0.9505 * p[2]) / 1.08883;
+    let row = |r: [f32; 3]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2];
+    let [mx, my, mz] = AHD_LAB_MATRIX;
+    let x = row(mx) / AHD_LAB_WHITE_X;
+    let y = row(my);
+    let z = row(mz) / AHD_LAB_WHITE_Z;
     // all three without a branch, so they run side by side (a value past 1e30 has no meaning here)
     let [fx, fy, fz] = [x, y, z].map(|t| {
-        let root = cube_root(t.clamp(0.008856, 1.0e30));
-        if t > 0.008856 { root } else { 7.787 * t + 16.0 / 116.0 }
+        let root = cube_root(t.clamp(AHD_LAB_EPSILON, AHD_LAB_CLAMP_MAX));
+        if t > AHD_LAB_EPSILON { root } else { AHD_LAB_KAPPA * t + AHD_LAB_OFFSET_NUM / AHD_LAB_OFFSET_DEN }
     });
-    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    [AHD_LAB_OFFSET_DEN * fy - AHD_LAB_OFFSET_NUM, AHD_LAB_A_SCALE * (fx - fy), AHD_LAB_B_SCALE * (fy - fz)]
 }
 
 /// The cube root of a positive, finite `t`, within three units in the last place: a third of its exponent read
@@ -111,8 +139,7 @@ fn lab(p: [f32; 3]) -> [f32; 3] {
 /// error. The library `cbrt` was the most expensive call of the whole demosaic.
 #[inline]
 fn cube_root(t: f32) -> f32 {
-    const ONE_THIRD_BIAS: u32 = 0x3f80_0000 / 3 * 2;
-    let mut y = f32::from_bits(t.to_bits() / 3 + ONE_THIRD_BIAS);
+    let mut y = f32::from_bits(t.to_bits() / 3 + AHD_CUBE_ROOT_BIAS);
     for _ in 0..2 {
         let y3 = y * y * y;
         y *= (y3 + 2.0 * t) / (2.0 * y3 + t);
@@ -160,13 +187,10 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize, blend: bool, cli
             continue;
         }
         let (l, r) = (mos[i - 1], mos[i + 1]);
-        let est = (l + r) * 0.5 + (2.0 * c - mos[i - 2] - mos[i + 2]) * 0.25;
-        gh[i] = super::clamp_between(est, l, r);
+        gh[i] = super::clamp_between(super::hamilton_adams(l, r, c, mos[i - 2], mos[i + 2]), l, r);
         let (u, d) = (mos[i - bw], mos[i + bw]);
-        let est = (u + d) * 0.5 + (2.0 * c - mos[i - 2 * bw] - mos[i + 2 * bw]) * 0.25;
-        gv[i] = super::clamp_between(est, u, d);
+        gv[i] = super::clamp_between(super::hamilton_adams(u, d, c, mos[i - 2 * bw], mos[i + 2 * bw]), u, d);
     }
-    // 2. full candidates, and 3. their Lab
     // (`p` with channel `c` set to `v`, in registers: writing channels through an index and reading the pixel
     // back for its Lab stalled on store forwarding)
     let set = |p: [f32; 3], c: u8, v: f32| [if c == 0 { v } else { p[0] }, if c == 1 { v } else { p[1] }, if c >= 2 { v } else { p[2] }];
@@ -199,13 +223,11 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize, blend: bool, cli
     };
     let (rh, lh) = complete(&gh);
     let (rv, lv) = complete(&gv);
-    // homogeneity
     let dl = |a: &[f32; 3], b: &[f32; 3]| (a[0] - b[0]).abs();
     let dc = |a: &[f32; 3], b: &[f32; 3]| (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
     let mut hh = vec![0u8; n];
     let mut hv = vec![0u8; n];
     for i in inner(MARGIN - 1) {
-        // left, right, up, down
         let (l, r, u, d) = (i - 1, i + 1, i - bw, i + bw);
         let (a, b) = (lh[i], lv[i]);
         let dlh = [dl(&a, &lh[l]), dl(&a, &lh[r]), dl(&a, &lh[u]), dl(&a, &lh[d])];
@@ -217,7 +239,6 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize, blend: bool, cli
         hh[i] = (0..4).map(|k| u8::from(dlh[k] <= eps_l && dch[k] <= eps_c)).sum();
         hv[i] = (0..4).map(|k| u8::from(dlv[k] <= eps_l && dcv[k] <= eps_c)).sum();
     }
-    // 4. choose
     let mut out = Vec::with_capacity(tw * th);
     for i in inner(MARGIN) {
         let (mut sh, mut sv) = (0u32, 0u32);
@@ -374,13 +395,13 @@ fn within_samples(mut p: [f32; 3], own: u8, mos: &[f32], col: &[u8], i: usize, b
 
 #[cfg(test)]
 mod tests {
-    use super::cube_root;
+    use super::{AHD_LAB_CLAMP_MAX, AHD_LAB_EPSILON, cube_root};
 
     /// Within three units in the last place of the true cube root, over the whole range the Lab conversion uses
     /// it for (every 997th float from its threshold up to 1e30).
     #[test]
     fn cube_root_is_float_precise() {
-        let (lo, hi) = (0.008856f32.to_bits(), 1.0e30f32.to_bits());
+        let (lo, hi) = (AHD_LAB_EPSILON.to_bits(), AHD_LAB_CLAMP_MAX.to_bits());
         for bits in (lo..hi).step_by(997) {
             let t = f32::from_bits(bits);
             let want = f64::from(t).cbrt();

@@ -1,67 +1,88 @@
-//! [`Manager`]: installed plug-ins, their grants, enabled state, logs and data.
-//!
-//! On disk (a folder, usually `<settings>/plugins`): `<id>.wasm` per plug-in, `plugins.json` with
-//! each plug-in's `{enabled, grant, denied, signer?}` (what the user allowed, what they said no to,
-//! and the author key pinned at its first signed install, [`Pin`]), `data/<id>.json`, its metadata namespace (per library), and
-//! `settings/<id>.json`, its settings and remembered dialog values (for the whole app), and
-//! `previous/<id>.wasm` + `previous/<id>.json`, the version an update replaced, its settings and
-//! its signer (checked when it goes back), to
-//! go back to ([`Manager::rollback`]; nothing loads from that folder). A manager without a folder
-//! keeps everything in memory (tests, the web build).
+//! [`Manager`]: installed plug-ins, grants, enabled state, logs, and disk layout
+//! (`<id>.wasm`, `plugins.json`, `data/<id>.json`, `settings/<id>.json`, `previous/<id>.{wasm,json}` for rollback).
+//! No folder = in-memory only (tests, web).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::background::{Background, Candidate, Planned, WatchSpec};
 use crate::context::{CallContext, HostApi, JobReporter, Unwatched};
-use crate::manifest::{Field, dialog_args, parse_version};
+use crate::manifest::{Field, dialog_args, parse_version, version_order};
 use crate::permissions::{Permissions, Request, refused_root};
-use crate::runtime::{Limits, Plugin};
+use crate::runtime::{Limits, LogLine, ManifestSource, Plugin};
 use crate::settings::{MAX_SETTINGS_BYTES, SettingsStore, command_scope, destination_scope};
 use crate::signature::{Signature, Signer};
 use crate::store::{NamespaceStore, write_atomic};
+use crate::updates::{CHECK_INTERVAL_SECS, Fetch, Net, Offer};
 use crate::{Error, Result};
 
-/// Log lines kept per plug-in.
 const MAX_LOG: usize = 500;
-/// Most plug-ins loaded from a folder.
 const MAX_PLUGINS: usize = 256;
-/// Most photos / files one hook request carries.
 const MAX_BATCH: usize = 10_000;
-/// Longest message a `prepare` hook may show.
 const MAX_PREPARE_MESSAGE: usize = 4096;
-/// Largest `previous/<id>.json` read back: the settings it keeps, and room for its version.
 const MAX_PREVIOUS_BYTES: u64 = MAX_SETTINGS_BYTES as u64 + 64 * 1024;
 
-/// One installed plug-in.
 #[derive(Debug)]
 pub struct Installed {
     pub plugin: Arc<Plugin>,
     pub enabled: bool,
-    /// What the user granted (the effective set is this ∩ the manifest's request).
     pub grant: Permissions,
-    /// What the user said no to when asked, with the date: never asked again.
     pub denied: Vec<Denial>,
-    /// Folders the manifest asks for that can't be granted, with why ([`refused_root`]).
     refused: Vec<(String, String)>,
-    pub log: VecDeque<String>,
+    pub log: VecDeque<LogLine>,
     store: Option<NamespaceStore>,
-    /// Its settings and remembered dialog values (shared with a call running off the lock).
     settings: Arc<Mutex<SettingsStore>>,
-    /// A call is running off the manager's lock ([`Manager::begin`] … [`Manager::end`]): its store
-    /// is lent to it. What it is, for the error other calls get meanwhile.
+    /// Set on uninstall (unless `keep_data`): prevents in-flight calls from writing back.
+    data_gone: Arc<AtomicBool>,
+    /// Non-None while a call runs off-lock (`begin`..`end`), holding its namespace store.
     busy: Option<String>,
-    /// [`Installed::effective`] as of the last grant change (nothing while disabled or once
-    /// uninstalled), shared with a call running off the lock, so a job's next `{continue}` call
-    /// gets a revoke, a disable or a removal made while it runs.
+    /// Live effective permissions shared with off-lock jobs so revokes/disables apply on next `{continue}`.
     live: Arc<Mutex<Permissions>>,
-    /// Its module file (`None` without a folder): `<id>.wasm`, or the file it was copied in as.
+    seen_secrets: Arc<Mutex<Vec<String>>>,
     path: Option<PathBuf>,
-    /// The author key pinned for it.
     pin: Pin,
+    /// The user turned automatic updates on for it (off by default).
+    auto_update: bool,
+    /// The version the user went back from ([`Manager::rollback`]): never installed by the automatic
+    /// pass again (a later one can be).
+    declined: Option<String>,
+    last_check: Option<LastCheck>,
+    /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
+    /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
+    order: u64,
+    /// Its background work ([`crate::background`]): shared with a call running off the lock,
+    /// which may start or stop some.
+    background: Arc<Mutex<Background>>,
+}
+
+/// A plug-in's last update check ([`Manager::record_check`]), as `plugins.json` keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastCheck {
+    /// When, in seconds since 1970 (UTC).
+    pub at: i64,
+    /// The version it found the plug-in at: a result for another version is out of date.
+    pub version: String,
+    /// The newer version the feed offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<Offer>,
+    /// Why the check failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One update check to run ([`Manager::update_checks`]): plug-in `id` at `version`, whose feed is
+/// `url`. Fetched off the manager's lock, then handed to [`Manager::record_check`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateCheck {
+    pub id: String,
+    pub version: String,
+    pub url: String,
 }
 
 impl Installed {
@@ -72,7 +93,121 @@ impl Installed {
 
     /// Its `plugins.json` entry.
     fn entry(&self) -> Entry {
-        Entry { enabled: self.enabled, grant: self.grant.clone(), denied: self.denied.clone(), signer: self.pin.stored() }
+        Entry {
+            enabled: self.enabled,
+            grant: self.grant.clone(),
+            denied: self.denied.clone(),
+            signer: self.pin.stored(),
+            auto_update: self.auto_update,
+            declined: self.declined.clone(),
+            last_check: self.last_check.clone(),
+            order: self.order,
+            background: self.background(),
+        }
+    }
+
+    /// Its background work as it stands ([`crate::background`]).
+    pub fn background(&self) -> Background {
+        self.background.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether watch `w` may run: the plug-in is enabled and declares the hook (else why not:
+    /// `disabled`, `noHook`); whether it may read the folder is checked apart
+    /// ([`crate::background::may_watch`]).
+    fn watch_hook_state(&self) -> &'static str {
+        if !self.enabled {
+            "disabled"
+        } else if !self.plugin.manifest().hooks.watch {
+            "noHook"
+        } else {
+            "active"
+        }
+    }
+
+    /// [`Installed::watch_hook_state`] for a timer.
+    fn timer_state(&self) -> &'static str {
+        if !self.enabled {
+            "disabled"
+        } else if !self.plugin.manifest().hooks.timer {
+            "noHook"
+        } else {
+            "active"
+        }
+    }
+
+    /// How `plugin.list` shows watch `w`: [`Installed::watch_hook_state`], then whether it may
+    /// read the folder ([`crate::background::shown_state`]: no filesystem look under the lock).
+    fn watch_shown(&self, w: &WatchSpec) -> &'static str {
+        match self.watch_hook_state() {
+            "active" => crate::background::shown_state(self.plugin.manifest().id.as_str(), &self.effective(), w),
+            other => other,
+        }
+    }
+
+    /// Its background work as `plugin.list` gives it: `[{kind: "watch", id, path, recursive,
+    /// patterns, state} | {kind: "timer", id, everySeconds, state}]`, `state` `active` or why it
+    /// doesn't run (`disabled`, `noHook`, `notGranted`).
+    pub fn background_info(&self) -> Vec<Value> {
+        let b = self.background();
+        let watches = b.watches.iter().map(
+            |w| json!({"kind": "watch", "id": w.id, "path": w.path, "recursive": w.recursive, "patterns": w.patterns, "state": self.watch_shown(w)}),
+        );
+        let timers = b.timers.iter().map(|t| json!({"kind": "timer", "id": t.id, "everySeconds": t.every_seconds, "state": self.timer_state()}));
+        watches.chain(timers).collect()
+    }
+
+    /// Its update feed, or why it gets no update checks: only a plug-in whose manifest names a
+    /// feed (`updateUrl`) and whose file is stamped and signed by its pinned author key, so an
+    /// update's permissions can be read before it runs and only its author can ship one.
+    pub fn update_feed(&self) -> std::result::Result<&str, String> {
+        let url = self.plugin.manifest().update_url.as_deref().ok_or("its manifest names no update feed (updateUrl)")?;
+        if !self.plugin.stamped() {
+            return Err("its file isn't stamped with its manifest".into());
+        }
+        match (self.plugin.signature().signer(), self.pin.signer()) {
+            (Some(file), Some(pinned)) if file == pinned => Ok(url),
+            _ => Err("its file isn't signed by an author key pinned for it".into()),
+        }
+    }
+
+    /// Whether automatic updates are on for it.
+    pub fn auto_update(&self) -> bool {
+        self.auto_update
+    }
+
+    /// The version the user went back from: the automatic pass never installs it again.
+    pub fn declined(&self) -> Option<&str> {
+        self.declined.as_deref()
+    }
+
+    /// The update its feed last offered, when it has a feed and the check was of the version
+    /// installed now.
+    pub fn feed_offer(&self) -> Option<&Offer> {
+        self.update_feed().ok()?;
+        self.last_check.as_ref().filter(|c| c.version == self.plugin.manifest().version)?.offer.as_ref()
+    }
+
+    /// Its feed's last check as `plugin.list` gives it: whether it has a feed (or why not), and the
+    /// last result: the version offered, with the declared permission groups it adds and the host
+    /// features `features` lacks.
+    pub fn updates_info(&self, features: &[String]) -> Value {
+        let feed = self.update_feed();
+        let mut v = json!({"auto": self.auto_update, "available": feed.is_ok(), "reason": feed.err()});
+        let current = self.last_check.as_ref().filter(|c| c.version == self.plugin.manifest().version);
+        if let Some(c) = current {
+            v["checkedAt"] = json!(c.at);
+            v["error"] = json!(c.error);
+            v["offer"] = match &c.offer {
+                Some(o) => {
+                    let mut ov = serde_json::to_value(o).unwrap_or(Value::Null);
+                    ov["adds"] = json!(o.adds(&self.plugin.manifest().permissions));
+                    ov["missing"] = json!(o.missing(features));
+                    ov
+                }
+                None => Value::Null,
+            };
+        }
+        v
     }
 
     /// Its module file in the plug-ins folder (`None` without a folder).
@@ -80,9 +215,22 @@ impl Installed {
         self.path.as_deref()
     }
 
-    /// The capabilities calls actually get.
+    /// What the user chose in its `folder` and `host` settings ([`SettingsStore::chosen`]).
+    pub fn chosen(&self) -> Permissions {
+        self.settings().chosen(&self.plugin.manifest().settings)
+    }
+
+    /// Its manifest's request, with the folders and hosts the user chose in its settings.
+    pub fn requested(&self) -> Permissions {
+        self.plugin.manifest().permissions.with_chosen(&self.chosen())
+    }
+
+    /// The capabilities calls actually get: the grant within the manifest's request, plus what
+    /// the user chose in its settings, less the folders no one may grant.
     pub fn effective(&self) -> Permissions {
-        self.grant.intersect(&self.plugin.manifest().permissions).without_refused(|p| self.refused.iter().any(|(r, _)| r == p))
+        let chosen = self.chosen();
+        let requested = self.plugin.manifest().permissions.with_chosen(&chosen);
+        self.grant.with_chosen(&chosen).intersect(&requested).without_refused(|p| self.refused.iter().any(|(r, _)| r == p))
     }
 
     /// Where `r` stands: allowed, denied (on a date), refused (a folder that can't be granted)
@@ -124,7 +272,70 @@ impl Installed {
                 }
                 v
             })
+            .chain(self.chosen_requests())
+            .chain(self.trusted_certificates())
+            .chain(self.trusted_host_keys())
+            .chain(self.lent_saved_servers())
             .collect()
+    }
+
+    /// The saved upload servers the user lent it ([`crate::Group::SavedServer`]), as `plugin.list`
+    /// → `requests` lists them: `{group: "savedServer", value: "<name>", state: "allowed"}`.
+    fn lent_saved_servers(&self) -> Vec<Value> {
+        self.effective().saved_servers.iter().map(|n| json!({"group": crate::Group::SavedServer, "value": n, "state": "allowed"})).collect()
+    }
+
+    /// The SSH host keys the user trusted for it ([`crate::Group::HostKey`]), as `plugin.list` →
+    /// `requests` lists them: `{group: "hostKey", value: "<host>:<port> SHA256:...", host, port,
+    /// fingerprint, state: "allowed"}`.
+    fn trusted_host_keys(&self) -> Vec<Value> {
+        self.effective()
+            .host_keys
+            .iter()
+            .filter_map(|k| crate::permissions::host_key_value(k).map(|(host, port, fp)| (k, host, port, fp)))
+            .map(|(k, host, port, fp)| {
+                json!({"group": crate::Group::HostKey, "value": k, "host": host, "port": port, "fingerprint": fp, "state": "allowed"})
+            })
+            .collect()
+    }
+
+    /// The server certificates the user trusted for it ([`crate::Group::Certificate`]), as
+    /// `plugin.list` → `requests` lists them: `{group: "certificate", value: "<host> <fingerprint>",
+    /// host, fingerprint, state: "allowed"}`.
+    fn trusted_certificates(&self) -> Vec<Value> {
+        self.effective()
+            .certificates
+            .iter()
+            .filter_map(|c| crate::permissions::cert_value(c).map(|(host, fp)| (c, host, fp)))
+            .map(|(c, host, fp)| json!({"group": crate::Group::Certificate, "value": c, "host": host, "fingerprint": fp, "state": "allowed"}))
+            .collect()
+    }
+
+    /// The folders and hosts chosen in its settings, as `plugin.list` → `requests` lists them:
+    /// `{group, value, write?, setting: the setting's key, state: allowed | refused, reason?}`.
+    fn chosen_requests(&self) -> Vec<Value> {
+        let s = self.settings();
+        let mut out = Vec::new();
+        for f in &self.plugin.manifest().settings {
+            let Some(v) = s.stored(&f.key).and_then(|v| f.coerce(&v).ok()) else { continue };
+            let mut row = match f.kind {
+                crate::FieldKind::Folder { .. } => {
+                    json!({"group": crate::Group::Fs, "value": v["path"], "write": v["write"].as_bool() == Some(true)})
+                }
+                crate::FieldKind::Host => json!({"group": crate::Group::Network, "value": v["host"]}),
+                _ => continue,
+            };
+            row["setting"] = json!(f.key);
+            match self.refused.iter().find(|(p, _)| f.kind != crate::FieldKind::Host && Some(p.as_str()) == row["value"].as_str()) {
+                Some((_, why)) => {
+                    row["state"] = json!("refused");
+                    row["reason"] = json!(why);
+                }
+                None => row["state"] = json!("allowed"),
+            }
+            out.push(row);
+        }
+        out
     }
 
     /// Hands [`Installed::effective`] (nothing while disabled) to calls running now: their next
@@ -134,7 +345,12 @@ impl Installed {
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = perms;
     }
 
+    /// A note of the host's.
     fn push_log(&mut self, line: String) {
+        self.push_line(LogLine::host(line));
+    }
+
+    fn push_line(&mut self, line: LogLine) {
         if self.log.len() >= MAX_LOG {
             self.log.pop_front();
         }
@@ -161,6 +377,8 @@ impl Installed {
             // a page showing the settings is out of date when either changes (an update, or a
             // value set by the plug-in or another window)
             "moduleHash": self.plugin.module_hash(), "settingsRevision": self.settings().revision(),
+            // folders it watches and timers it runs (`watch.start`, `timer.start`), with Stop
+            "background": self.background_info(),
         })
     }
 
@@ -213,6 +431,25 @@ struct Entry {
     /// The pinned author key in standard base64 ([`Pin`]); none: unsigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signer: Option<String>,
+    /// The user turned automatic updates on for it (off by default). The `checkUpdates` flag older
+    /// versions saved is read as an unknown field and dropped.
+    #[serde(default, rename = "autoUpdate", skip_serializing_if = "std::ops::Not::not")]
+    auto_update: bool,
+    /// The version the user went back from: the automatic pass leaves it alone ([`Installed::declined`]).
+    #[serde(default, rename = "declinedVersion", skip_serializing_if = "Option::is_none")]
+    declined: Option<String>,
+    #[serde(default, rename = "lastCheck", skip_serializing_if = "Option::is_none")]
+    last_check: Option<LastCheck>,
+    /// Its place in the install order ([`Installed::order`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    order: u64,
+    /// Its background work ([`crate::background`]), resumed at start.
+    #[serde(default, skip_serializing_if = "Background::is_empty", deserialize_with = "crate::background::lenient")]
+    background: Background,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Entry {
@@ -361,6 +598,41 @@ pub enum RequestState {
     Never,
 }
 
+/// What a call is lent beyond its plug-in's own roots, for that call only.
+#[derive(Default)]
+struct Lent {
+    /// Files it may read and rewrite (an export hook's written files).
+    files: Vec<PathBuf>,
+    /// Files it may read (the file a `beforeImport` hook is asked about).
+    read: Vec<PathBuf>,
+    /// Folders it may read below (a program run's folder in `program.end`).
+    dirs: Vec<PathBuf>,
+    /// Folders it may read and write below (a `beforeImport` hook's `tmpDir`).
+    write_dirs: Vec<PathBuf>,
+}
+
+/// One file a `beforeImport` hook is asked about ([`Manager::before_import_call_for`]).
+pub struct BeforeImportAsk<'a> {
+    /// The file the import would read now: the one it found, or an earlier plug-in's replacement.
+    pub path: &'a str,
+    /// The file the import found.
+    pub original: &'a str,
+    /// `path`'s size in bytes.
+    pub size: u64,
+    /// The Library source the import was started from.
+    pub source: &'a Value,
+    /// The plug-in's scratch folder for this import, lent read/write (`None`: none).
+    pub tmp_dir: Option<&'a Path>,
+    /// How the import takes files: `add` (where they are), `copy` or `move`.
+    pub mode: &'a str,
+    /// Whether someone started this import and is there for it (`false`: Auto Import, a watched
+    /// folder, tethering, a plug-in's `library.import`), so a plug-in can honour a setting such as
+    /// "convert unattended imports too".
+    pub attended: bool,
+    /// What the plug-in asked before this one answered (`{plugin, replace?, temporary?}`).
+    pub previous: Option<Value>,
+}
+
 /// A plug-in call prepared by [`Manager::begin`]: it owns what the call needs, so it can run
 /// without the manager (on another thread), and goes back with [`Manager::end`].
 pub struct PendingCall {
@@ -370,10 +642,18 @@ pub struct PendingCall {
     perms: Arc<Mutex<Permissions>>,
     store: NamespaceStore,
     settings: Arc<Mutex<SettingsStore>>,
+    /// [`Installed::data_gone`] of the install this call began on.
+    data_gone: Arc<AtomicBool>,
+    /// [`Installed::seen_secrets`]: what its log hides.
+    seen_secrets: Arc<Mutex<Vec<String>>>,
     request: Value,
     lent: Vec<PathBuf>,
+    /// Files lent for reading only (the file a `beforeImport` hook is asked about).
+    lent_read: Vec<PathBuf>,
     /// Folders lent for reading (a program run's folder in `program.end`).
     lent_dirs: Vec<PathBuf>,
+    /// Folders lent for reading and writing below them (a `beforeImport` hook's `tmpDir`).
+    lent_dirs_rw: Vec<PathBuf>,
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
     runs_root: Option<PathBuf>,
     /// A prepare step: its host calls may read, never write.
@@ -381,6 +661,9 @@ pub struct PendingCall {
     /// A job ([`crate::CommandDecl::job`]), by its command's label: its `job.*` calls reach a
     /// [`JobReporter`], and a reply `{continue: state}` calls it again.
     job: Option<String>,
+    /// One slice of a job queued with `job.spawn` ([`Manager::begin_spawned`]): [`PendingCall::run_with`]
+    /// makes one call and hands back its reply, `continue` and all; the host begins the next.
+    slice: bool,
     /// What the plug-in may be asked about: its manifest's request without the folders no one
     /// may grant.
     askable: Permissions,
@@ -391,6 +674,10 @@ pub struct PendingCall {
     asking: bool,
     /// What calls were refused for that the user was never asked about ([`PendingCall::take_needs`]).
     needs: Vec<Request>,
+    /// The plug-in's background work ([`Installed::background`]).
+    background: Arc<Mutex<Background>>,
+    /// A call changed `background`: [`Manager::end`] saves `plugins.json`.
+    background_changed: bool,
 }
 
 impl PendingCall {
@@ -422,6 +709,25 @@ impl PendingCall {
         self.job.as_deref()
     }
 
+    /// Whether the call may write `path`: below one of its writable roots (granted and asked for,
+    /// chosen folders included) or a folder lent to it read/write. A file lent to it isn't enough.
+    pub fn may_write(&self, path: &str) -> bool {
+        let manifest = self.plugin.manifest();
+        let chosen = self.settings.lock().unwrap_or_else(PoisonError::into_inner).chosen(&manifest.settings);
+        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions.with_chosen(&chosen));
+        perms.check_path_lent(path, true, &[], &[], &self.lent_dirs_rw).is_ok()
+    }
+
+    /// Whether the call may read `path`: below one of its roots (chosen folders included), a file
+    /// lent to it (for reading or writing) or below a folder lent to it.
+    pub fn may_read(&self, path: &str) -> bool {
+        let manifest = self.plugin.manifest();
+        let chosen = self.settings.lock().unwrap_or_else(PoisonError::into_inner).chosen(&manifest.settings);
+        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions.with_chosen(&chosen));
+        let files: Vec<PathBuf> = self.lent.iter().chain(&self.lent_read).cloned().collect();
+        perms.check_path_lent(path, false, &files, &self.lent_dirs, &self.lent_dirs_rw).is_ok()
+    }
+
     /// The plug-in's display name (its manifest's `name`).
     pub fn plugin_name(&self) -> &str {
         &self.plugin.manifest().name
@@ -445,11 +751,18 @@ impl PendingCall {
     /// the plug-in's namespace data is saved. A call that isn't a job ignores `job`.
     pub fn run_with(&mut self, host: &mut dyn HostApi, job: &dyn JobReporter) -> crate::Outcome {
         if self.job.is_none() {
-            return self.call_once(host, None);
+            return self.call_once(host, None, None);
         }
-        let mut logs: Vec<String> = Vec::new();
+        if self.slice {
+            let mut outcome = self.call_once(host, Some(job), None);
+            if outcome.value.is_err() && job.cancelled() {
+                outcome.value = Err(Error::Cancelled);
+            }
+            return outcome;
+        }
+        let mut logs: Vec<LogLine> = Vec::new();
         loop {
-            let outcome = self.call_once(host, Some(job));
+            let outcome = self.call_once(host, Some(job), None);
             logs.extend(outcome.logs);
             if logs.len() > MAX_LOG {
                 logs.drain(..logs.len() - MAX_LOG);
@@ -485,19 +798,35 @@ impl PendingCall {
         }
     }
 
-    fn call_once(&mut self, host: &mut dyn HostApi, job: Option<&dyn JobReporter>) -> crate::Outcome {
+    /// [`PendingCall::run`] for a non-job call (a background hook), stopped by `stop`: once it reports cancelled, the
+    /// plug-in's host calls fail ("shutting down" when [`JobReporter::shutting_down`]) and a wait in one
+    /// (`program.run`, `fs.copy`, a transfer) ends. The plug-in's own code isn't interrupted. A job runs as
+    /// [`PendingCall::run_with`].
+    pub fn run_stoppable(&mut self, host: &mut dyn HostApi, stop: &dyn JobReporter) -> crate::Outcome {
+        if self.job.is_some() {
+            return self.run_with(host, stop);
+        }
+        self.call_once(host, None, Some(stop))
+    }
+
+    fn call_once(&mut self, host: &mut dyn HostApi, job: Option<&dyn JobReporter>, stop: Option<&dyn JobReporter>) -> crate::Outcome {
         let plugin = self.plugin.clone();
         let manifest = plugin.manifest();
         // never more than this module's own manifest asks for: after an update the cell holds the
         // new version's grant, while a job still runs the old code
-        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions);
+        // the folders and hosts chosen in its settings as they are now (a choice cleared while a
+        // job runs is gone for its next call)
+        let chosen = self.settings.lock().unwrap_or_else(PoisonError::into_inner).chosen(&manifest.settings);
+        let perms = self.perms.lock().unwrap_or_else(PoisonError::into_inner).intersect(&manifest.permissions.with_chosen(&chosen));
         let mut ctx = CallContext {
             plugin: &self.id,
             plugin_name: &manifest.name,
             requested: &manifest.permissions,
             perms: &perms,
             lent: &self.lent,
+            lent_read: &self.lent_read,
             lent_dirs: &self.lent_dirs,
+            lent_dirs_rw: &self.lent_dirs_rw,
             runs_root: self.runs_root.as_deref(),
             host,
             store: &mut self.store,
@@ -506,16 +835,64 @@ impl PendingCall {
             fields: &manifest.settings,
             read_only: self.read_only,
             job,
+            stop,
             askable: &self.askable,
             denied: &self.denied,
             asking: self.asking,
             needs: &mut self.needs,
+            writes: Vec::new(),
+            next_write: 1,
+            paused: std::time::Duration::ZERO,
+            deadline: None,
+            seen_secrets: &self.seen_secrets,
+            job_handler: manifest.hooks.job,
+            max_message: plugin.limits().max_message_bytes,
+            run_dirs: Vec::new(),
+            sftp: Vec::new(),
+            background: &self.background,
+            background_changed: false,
+            user_command: self.request.get("hook").and_then(Value::as_str) == Some("command"),
+            hooks: &manifest.hooks,
         };
         let mut outcome = plugin.invoke(&self.request, &mut ctx);
         // what the host did on the plug-in's behalf that the user should see in its log
         let notes = std::mem::take(&mut ctx.notes);
-        outcome.logs.extend(notes);
+        self.background_changed |= ctx.background_changed;
+        drop(ctx);
+        outcome.logs.extend(notes.into_iter().map(LogLine::host));
+        // no secret it handled reaches its log, or the error shown for the call
+        let seen = self.seen_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if !seen.is_empty() {
+            for line in &mut outcome.logs {
+                line.text = crate::redact(&line.text, &seen);
+            }
+            if let Err(Error::Failed(e)) = &mut outcome.value {
+                *e = crate::redact(e, &seen);
+            }
+        }
         outcome
+    }
+}
+
+/// `file` as a watch hook may get it: a regular file (not a link), its real place inside `root`
+/// (resolved already) and named in UTF-8: `(real place, as text)`.
+fn confined(file: &Path, root: &Path) -> Option<(PathBuf, String)> {
+    if !std::fs::symlink_metadata(file).ok()?.file_type().is_file() {
+        return None;
+    }
+    let real = file.canonicalize().ok()?;
+    if !real.starts_with(root) || real == root {
+        return None;
+    }
+    let text = real.to_str()?.to_string();
+    Some((real, text))
+}
+
+/// Why setting `f` (a folder, host or secret field) can't be set by a command or the plug-in.
+pub(crate) fn user_only(f: &Field) -> &'static str {
+    match f.kind {
+        crate::FieldKind::Secret => "a secret: the user types it on the plug-in's Settings page, and the plug-in keeps one with secrets.set",
+        _ => "chosen by the user on the plug-in's Settings page (File ▸ Plug-ins ▸ Plug-in Manager…): what is chosen there is granted to the plug-in",
     }
 }
 
@@ -601,6 +978,8 @@ pub struct Manager {
     library: String,
     /// Where `program.start` makes run folders (`None`: [`crate::programs::runs_root`]).
     runs_root: Option<PathBuf>,
+    /// What update checks and updates download with ([`Net`]; tests serve their own).
+    fetcher: Arc<dyn Fetch>,
 }
 
 impl Default for Manager {
@@ -618,6 +997,7 @@ impl Default for Manager {
             previous: BTreeMap::new(),
             library: String::new(),
             runs_root: None,
+            fetcher: Arc::new(Net),
         }
     }
 }
@@ -713,16 +1093,40 @@ impl Manager {
             // not in plugins.json (copied in by hand): disabled, nothing granted
             let (enabled, grant, denied) =
                 state.plugins.get(&id).map_or((false, Permissions::default(), Vec::new()), |e| (e.enabled, e.grant.clone(), e.denied.clone()));
+            let (auto_update, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.auto_update, e.last_check.clone()));
+            let declined = state.plugins.get(&id).and_then(|e| e.declined.clone());
+            // (0: installed before the order was kept, so before every plug-in that has one)
+            let order = state.plugins.get(&id).map_or(0, |e| e.order);
+            let background = state.plugins.get(&id).map(|e| e.background.clone().sanitized()).unwrap_or_default();
             let mut log = VecDeque::new();
             if let Err(e) = p.manifest().semver() {
-                log.push_back(format!("loaded without a valid version ({e}); installing a new version will need one"));
+                log.push_back(LogLine::host(format!("loaded without a valid version ({e}); installing a new version will need one")));
             }
             let (settings, damaged) = m.open_settings(&id);
-            log.extend(damaged);
+            log.extend(damaged.into_iter().map(LogLine::host));
             let live = Arc::new(Mutex::new(Permissions::default()));
-            let refused = m.refused_roots(&p.manifest().permissions);
-            let installed =
-                Installed { plugin: Arc::new(p), enabled, grant, denied, refused, log, store: None, settings, busy: None, live, path: Some(f), pin };
+            let mut installed = Installed {
+                plugin: Arc::new(p),
+                enabled,
+                grant,
+                denied,
+                refused: Vec::new(),
+                log,
+                store: None,
+                settings,
+                busy: None,
+                live,
+                seen_secrets: Arc::default(),
+                path: Some(f),
+                pin,
+                auto_update,
+                declined,
+                last_check,
+                order,
+                data_gone: Arc::new(AtomicBool::new(false)),
+                background: Arc::new(Mutex::new(background)),
+            };
+            installed.refused = m.refused_roots(&installed.requested());
             installed.share_effective();
             if let Some((version, ..)) = read_previous(dir, &id) {
                 m.previous.insert(id.clone(), version);
@@ -791,7 +1195,7 @@ impl Manager {
         let new = manifest.semver();
         let old = self.installed_version(&manifest.id);
         let downgrade = match (&new, old) {
-            (Ok(new), Some(old)) => parse_version(&old).ok().filter(|o| new.cmp_precedence(o) == std::cmp::Ordering::Less).map(|_| old),
+            (Ok(new), Some(old)) => parse_version(&old).ok().filter(|o| version_order(new, o) == std::cmp::Ordering::Less).map(|_| old),
             _ => None,
         };
         (missing, new.err(), downgrade)
@@ -819,6 +1223,12 @@ impl Manager {
     /// [`crate::programs::runs_root`]).
     pub fn set_runs_root(&mut self, root: Option<PathBuf>) {
         self.runs_root = root;
+    }
+
+    /// Where run folders go: [`Manager::set_runs_root`]'s, else [`crate::programs::runs_root`]. An
+    /// import's scratch folders for its `beforeImport` hooks go there too.
+    pub fn runs_root(&self) -> PathBuf {
+        self.runs_root.clone().unwrap_or_else(crate::programs::runs_root)
     }
 
     pub fn set_limits(&mut self, limits: Limits) {
@@ -898,6 +1308,21 @@ impl Manager {
         self.install_plugin(plugin, bytes, grant, allow_downgrade, by_user, false, &SignerAnswer::None)
     }
 
+    /// `path` is where plug-in `id` is written: refuses when a module with another id is there. A
+    /// file that can't be read as a module is no one's, and is replaced as before.
+    fn check_file_free(&self, path: &Path, id: &str) -> Result<()> {
+        let Ok(bytes) = read_module(path, &self.limits) else { return Ok(()) };
+        let Ok(found) = Plugin::inspect(&bytes, self.limits.clone(), false) else { return Ok(()) };
+        let other = found.manifest.id;
+        if other != id {
+            return Err(Error::Io(format!(
+                "{} holds the plug-in {other:?}, not {id:?}; installing would replace it. Remove that module first (plugin.uninstall {{file}}) or rename it",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// `rollback`: going back to the version kept ([`Manager::rollback`]): it keeps no version to
     /// go back to, logs the rollback, and pins that version's signer (the user had installed it).
     #[allow(clippy::too_many_arguments)]
@@ -925,6 +1350,11 @@ impl Manager {
             return Err(Error::Downgrade { installed: installed.clone(), new });
         }
         let id = plugin.id().to_string();
+        // before anything is written: a module copied in under this file name holds another id, and
+        // the write would replace it while it is loaded
+        if let Some(dir) = &self.dir {
+            self.check_file_free(&dir.join(format!("{id}.wasm")), &id)?;
+        }
         // before anything is written: a file not signed by the pinned key needs the user's yes
         let old_pin = self.pin(&id);
         let pin = decide_pin(&plugin.manifest().name, old_pin.as_ref(), plugin.signature(), signer, rollback)?;
@@ -961,6 +1391,27 @@ impl Manager {
             adds_nothing(g, &plugin.manifest().permissions, &previous)?;
         }
         let denied = self.plugins.get(&id).map(|i| i.denied.clone()).or_else(|| self.kept.get(&id).map(|e| e.denied.clone())).unwrap_or_default();
+        // an update keeps its place in the install order; a fresh install goes last
+        let order = self
+            .plugins
+            .get(&id)
+            .map(|i| i.order)
+            .or_else(|| self.kept.get(&id).map(|e| e.order))
+            .filter(|o| *o > 0)
+            .unwrap_or_else(|| self.next_order());
+        // automatic updates stay as the user set them; the last check's result only for the same version
+        let (auto_update, last_check) = self
+            .plugins
+            .get(&id)
+            .map(|i| (i.auto_update, i.last_check.clone()))
+            .or_else(|| self.kept.get(&id).map(|e| (e.auto_update, e.last_check.clone())))
+            .unwrap_or_default();
+        let last_check = last_check.filter(|c| c.version == new);
+        // the version a rollback leaves is the one the user declined; any other install keeps what was recorded
+        let declined = match (rollback, self.plugins.get(&id).map(|i| i.plugin.manifest().version.clone())) {
+            (true, Some(left)) => Some(left),
+            _ => self.plugins.get(&id).map(|i| i.declined.clone()).or_else(|| self.kept.get(&id).map(|e| e.declined.clone())).flatten(),
+        };
         let grant = grant.unwrap_or_else(|| previous.clone()).intersect(&plugin.manifest().permissions);
         // a granted program whose entry the update widened is no longer allowed: say why
         let widened: Vec<String> = plugin
@@ -1038,15 +1489,18 @@ impl Manager {
         self.unloaded.remove(&id);
         let old = self.plugins.remove(&id);
         let mut log = old.as_ref().map(|i| i.log.clone()).unwrap_or_default();
-        log.extend(stale_error);
-        log.extend(kept_error);
+        log.extend(stale_error.into_iter().map(LogLine::host));
+        log.extend(kept_error.into_iter().map(LogLine::host));
         // a call still running keeps the cell, and gets the new version's grant on its next call
         let live = old.as_ref().map_or_else(|| Arc::new(Mutex::new(Permissions::default())), |i| i.live.clone());
+        let seen_secrets = old.as_ref().map(|i| i.seen_secrets.clone()).unwrap_or_default();
+        // an update keeps what the plug-in runs in the background (the new version may stop it)
+        let background = old.as_ref().map(|i| i.background.clone()).unwrap_or_default();
         let settings = match old.map(|i| i.settings) {
             Some(s) => s,
             None => {
                 let (s, damaged) = self.open_settings(&id);
-                log.extend(damaged);
+                log.extend(damaged.into_iter().map(LogLine::host));
                 s
             }
         };
@@ -1057,13 +1511,33 @@ impl Manager {
             s.save()
         };
         if let Err(e) = pruned {
-            log.push_back(format!("settings: {e}"));
+            log.push_back(LogLine::host(format!("settings: {e}")));
         }
-        let refused = self.refused_roots(&plugin.manifest().permissions);
-        let installed =
-            Installed { plugin: Arc::new(plugin), enabled: true, grant, denied, refused, log, store: None, settings, busy: None, live, path, pin };
+        let mut installed = Installed {
+            plugin: Arc::new(plugin),
+            enabled: true,
+            grant,
+            denied,
+            refused: Vec::new(),
+            log,
+            store: None,
+            settings,
+            busy: None,
+            live,
+            seen_secrets,
+            path,
+            pin,
+            auto_update,
+            declined,
+            last_check,
+            order,
+            data_gone: Arc::new(AtomicBool::new(false)),
+            background,
+        };
+        installed.refused = self.refused_roots(&installed.requested());
         installed.share_effective();
         self.plugins.insert(id.clone(), installed);
+        crate::background::bump();
         self.save()?;
         self.plugins
             .get_mut(&id)
@@ -1205,7 +1679,7 @@ impl Manager {
 
     /// [`Manager::uninstall`]; `keep_data`: its data (`data/<id>.json`) and settings stay in the
     /// folder, for a later install of the same id to pick up. Its grant and enabled state go either
-    /// way, and a call still running can't write its settings back.
+    /// way, and a call still running can't write its settings or its data back once they're gone.
     pub fn uninstall_with(&mut self, id: &str, keep_data: bool) -> Result<()> {
         let is_failed = |f: &Failed| !id.is_empty() && f.id == id;
         if !self.plugins.contains_key(id) && !self.failed.iter().any(is_failed) {
@@ -1244,6 +1718,10 @@ impl Manager {
             s.forget();
         }
         drop(store);
+        // a call still running holds its namespace store: it must not save it over the removed data
+        if !keep_data && let Some(p) = self.plugins.get(id) {
+            p.data_gone.store(true, Ordering::SeqCst);
+        }
         // a job still running gets nothing more from its next call
         if let Some(p) = self.plugins.remove(id) {
             *p.live.lock().unwrap_or_else(PoisonError::into_inner) = Permissions::default();
@@ -1279,6 +1757,176 @@ impl Manager {
         let file = p.path.as_ref().map_or_else(|| format!("{id}.wasm"), |f| f.display().to_string());
         self.failed.push(Failed { file, error, missing: Vec::new(), id: id.to_string(), path: p.path });
         true
+    }
+
+    /// What update checks and updates download with (default: the network).
+    pub fn set_fetcher(&mut self, fetcher: Arc<dyn Fetch>) {
+        self.fetcher = fetcher;
+    }
+
+    /// See [`Manager::set_fetcher`]: cloned out, so a download runs off the manager's lock.
+    pub fn fetcher(&self) -> Arc<dyn Fetch> {
+        self.fetcher.clone()
+    }
+
+    /// Turns plug-in `id`'s automatic updates on or off (off by default).
+    pub fn set_auto_update(&mut self, id: &str, on: bool) -> Result<()> {
+        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if p.auto_update != on {
+            p.auto_update = on;
+            p.push_log(if on { "automatic updates turned on".into() } else { "automatic updates turned off".into() });
+        }
+        self.save()
+    }
+
+    /// The update checks to run: plug-in `id` whatever the age of its last check (an error when
+    /// it can't have one), or, with no `id`, every plug-in that has a feed; with `due_at` (now, in seconds since 1970) only those whose last check is
+    /// a day old or more (or from another version, or from the future).
+    pub fn update_checks(&self, id: Option<&str>, due_at: Option<i64>) -> Result<Vec<UpdateCheck>> {
+        let check = |p: &Installed, url: &str| UpdateCheck {
+            id: p.plugin.id().to_string(),
+            version: p.plugin.manifest().version.clone(),
+            url: url.to_string(),
+        };
+        if let Some(id) = id {
+            let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+            let url = p.update_feed().map_err(|why| Error::Update(format!("{} gets no update checks: {why}", p.plugin.manifest().name)))?;
+            return Ok(vec![check(p, url)]);
+        }
+        let due = |p: &Installed| match (due_at, &p.last_check) {
+            (None, _) | (_, None) => true,
+            (Some(now), Some(c)) => c.version != p.plugin.manifest().version || c.at > now || now.saturating_sub(c.at) >= CHECK_INTERVAL_SECS,
+        };
+        Ok(self.plugins.values().filter(|p| due(p)).filter_map(|p| p.update_feed().ok().map(|url| check(p, url))).collect())
+    }
+
+    /// Keeps the result of `check` made at `at` (seconds since 1970): the feed as fetched, or why
+    /// it couldn't be. Nothing is kept when the plug-in changed version (or went) meanwhile.
+    pub fn record_check(&mut self, check: &UpdateCheck, at: i64, fetched: std::result::Result<Vec<u8>, String>) -> Result<()> {
+        let Some(p) = self.plugins.get_mut(&check.id) else { return Ok(()) };
+        if p.plugin.manifest().version != check.version {
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        let result = fetched.and_then(|feed| crate::updates::read_feed(&feed, &check.id, &check.version, &mut lines));
+        // a check that couldn't be made (no network, a feed that is down or unreadable) learned nothing: the update an
+        // earlier check of this version found stays on offer, with the error beside it. Only a feed that was read and
+        // no longer offers one takes it away.
+        let earlier = p.last_check.as_ref().filter(|c| c.version == check.version).and_then(|c| c.offer.clone());
+        let (offer, error) = match result {
+            Ok(offer) => (offer, None),
+            Err(e) => (earlier, Some(e)),
+        };
+        lines.extend(error.as_ref().map(|e| format!("update check failed: {e}")));
+        lines.extend(offer.as_ref().filter(|_| error.is_none()).map(|o| format!("update check: version {} is available", o.version)));
+        // a clean check leaves a record too; a feed entry that was ignored already has its own line
+        if error.is_none() && offer.is_none() && lines.is_empty() {
+            lines.push(format!("update check: up to date (version {})", check.version));
+        }
+        for line in lines {
+            p.push_log(line);
+        }
+        p.last_check = Some(LastCheck { at, version: check.version.clone(), offer, error });
+        self.save()
+    }
+
+    /// The update plug-in `id`'s last check found, when it can be installed: not one that needs
+    /// host features this version lacks.
+    pub fn update_offer(&self, id: &str) -> Result<Offer> {
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        p.update_feed().map_err(|why| Error::Update(format!("{} gets no updates: {why}", p.plugin.manifest().name)))?;
+        let offer = p
+            .last_check
+            .as_ref()
+            .filter(|c| c.version == p.plugin.manifest().version)
+            .and_then(|c| c.offer.clone())
+            .ok_or_else(|| Error::Update(format!("no update of {} was found; check for one first", p.plugin.manifest().name)))?;
+        let missing = offer.missing(&self.features);
+        if !missing.is_empty() {
+            return Err(Error::Unsupported(missing));
+        }
+        Ok(offer)
+    }
+
+    /// Installs `bytes`, downloaded from [`Manager::update_offer`]'s `url`, as plug-in `id`'s
+    /// update, through the same path as an install (`by_user` as for one): its grant cut back to
+    /// what it asks for, new permissions not granted, the version replaced kept to go back to.
+    /// Refused, installing nothing: a file whose SHA-256 isn't the feed's, that isn't stamped, is
+    /// another plug-in or version than offered, or isn't signed by the pinned key; and, unless
+    /// `accept_undeclared`, one whose manifest asks for permission groups the feed didn't declare
+    /// ([`Error::Undeclared`]).
+    pub fn install_update(&mut self, id: &str, bytes: &[u8], accept_undeclared: bool, by_user: bool) -> Result<&Installed> {
+        self.install_update_as(id, bytes, accept_undeclared, by_user, false)
+    }
+
+    /// [`Manager::install_update`], and with `auto` (the automatic pass) refused, installing
+    /// nothing, when the file asks for any permission, host, folder or program the installed
+    /// version doesn't: that update waits for the user.
+    pub fn install_update_as(&mut self, id: &str, bytes: &[u8], accept_undeclared: bool, by_user: bool, auto: bool) -> Result<&Installed> {
+        use sha2::{Digest, Sha256};
+        let offer = self.update_offer(id)?;
+        let fail = |why: String| Err(Error::Update(why));
+        let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if sha != offer.sha256 {
+            return fail(format!("the downloaded file's SHA-256 is {sha}, not the {} its update feed gives", offer.sha256));
+        }
+        // read from the stamped section and the signature without running the module: nothing
+        // runs before it is known to be the offered version, signed by the pinned key
+        let seen = Plugin::inspect(bytes, self.limits.clone(), false)?;
+        if seen.source != ManifestSource::Section {
+            return fail("the downloaded file isn't stamped with its manifest, so what it asks for can't be read before it runs".into());
+        }
+        if seen.manifest.id != id || seen.manifest.version != offer.version {
+            return fail(format!(
+                "the downloaded file is {} {}, not {id} {} as its update feed says",
+                seen.manifest.id, seen.manifest.version, offer.version
+            ));
+        }
+        if let Signature::Invalid(why) = &seen.signature {
+            return fail(format!("the downloaded file's signature doesn't hold up: {why}"));
+        }
+        let installed = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if auto {
+            if let Some(why) = &installed.busy {
+                return Err(Error::Busy(id.into(), why.clone()));
+            }
+            if installed.declined.as_deref() == Some(offer.version.as_str()) {
+                return fail(format!(
+                    "you went back from version {}, so it isn't installed automatically; install it by hand to take it",
+                    offer.version
+                ));
+            }
+        }
+        if !installed.pin.matches(&seen.signature) || seen.signature.signer().is_none() {
+            return fail(match seen.signature.signer() {
+                Some(s) => {
+                    format!("the downloaded file is signed by {}, not by the author key pinned for it; install it by hand to decide", s.fingerprint())
+                }
+                None => "the downloaded file isn't signed; install it by hand to decide".into(),
+            });
+        }
+        let had = &installed.plugin.manifest().permissions;
+        if auto && let Some(more) = seen.manifest.permissions.more_than(had) {
+            return fail(format!("version {} asks for more than the installed version does ({more})", seen.manifest.version));
+        }
+        let requests: Vec<Request> = seen.manifest.permissions.requests().into_iter().filter(|r| !had.holds(r)).collect();
+        let mut groups: Vec<String> = requests
+            .iter()
+            .filter(|r| !had.holds(&Request::group(r.group)) && !offer.permissions.iter().any(|g| g == r.group.name()))
+            .map(|r| r.group.name().to_string())
+            .collect();
+        groups.dedup();
+        if !groups.is_empty() && !accept_undeclared {
+            return Err(Error::Undeclared { groups, requests });
+        }
+        // now it runs: loading checks the section against `lcc_manifest`'s answer
+        let plugin = self.load(bytes)?;
+        self.install_plugin(plugin, bytes, None, false, by_user, false, &SignerAnswer::None)
+    }
+
+    /// The limits of plug-ins installed from now on ([`Manager::set_limits`]).
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<()> {
@@ -1320,7 +1968,7 @@ impl Manager {
     pub fn allow_by_user(&mut self, id: &str, r: &Request) -> Result<Permissions> {
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
         let requested = &p.plugin.manifest().permissions;
-        if !requested.holds(r) || (r.value.is_none() && r.group.has_values()) {
+        if !requested.asks_for(r) {
             return Err(Error::Params(format!("{id} doesn't ask for `{r}`")));
         }
         if let RequestState::Refused(why) = p.state(r) {
@@ -1340,7 +1988,7 @@ impl Manager {
     /// a command.
     pub fn deny_by_user(&mut self, id: &str, r: &Request, on: &str) -> Result<()> {
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
-        if !p.plugin.manifest().permissions.holds(r) || (r.value.is_none() && r.group.has_values()) {
+        if !p.plugin.manifest().permissions.asks_for(r) {
             return Err(Error::Params(format!("{id} doesn't ask for `{r}`")));
         }
         p.grant = p.grant.without(r);
@@ -1355,6 +2003,17 @@ impl Manager {
     /// commands. What is revoked counts as never asked: the plug-in may ask again.
     pub fn revoke(&mut self, id: &str, r: &Request) -> Result<Permissions> {
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        // a folder or host chosen in its settings goes with the choice
+        if matches!(r.group, crate::Group::Fs | crate::Group::Network) {
+            let mut s = p.settings();
+            let keys = s.chosen_keys(&p.plugin.manifest().settings, r.group, r.value.as_deref());
+            for k in &keys {
+                s.set(k, None)?;
+            }
+            if !keys.is_empty() {
+                s.save()?;
+            }
+        }
         p.grant = p.grant.without(r);
         p.share_effective();
         p.push_log(format!("revoked {r}"));
@@ -1369,7 +2028,7 @@ impl Manager {
     pub fn set_protected(&mut self, folders: Vec<PathBuf>) {
         self.protected = folders;
         let refused: Vec<(String, Vec<(String, String)>)> =
-            self.plugins.iter().map(|(id, p)| (id.clone(), self.refused_roots(&p.plugin.manifest().permissions))).collect();
+            self.plugins.iter().map(|(id, p)| (id.clone(), self.refused_roots(&p.requested()))).collect();
         for (id, r) in refused {
             if let Some(p) = self.plugins.get_mut(&id) {
                 p.refused = r;
@@ -1378,11 +2037,84 @@ impl Manager {
         }
     }
 
+    /// The user picks `value` for plug-in `id`'s `folder` or `host` setting `key` (`None` or `""`:
+    /// none, taking back what the old choice granted). A folder must be an absolute path without
+    /// `..` that may be granted ([`refused_root`]); it is kept with the `write` its field asks for.
+    /// Never reachable from a command: a chosen folder or host is granted to the plug-in.
+    /// Returns what calls get now.
+    pub fn set_chosen_by_user(&mut self, id: &str, key: &str, value: Option<&str>) -> Result<Permissions> {
+        let mut protected = self.protected.clone();
+        protected.extend(self.dir.clone());
+        let dir = self.dir.clone();
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let f = p.plugin.manifest().setting(key).ok_or_else(|| Error::Params(format!("plug-in {id} has no setting {key:?}")))?;
+        let value = value.map(str::trim).filter(|v| !v.is_empty());
+        let (stored, line) = match (&f.kind, value) {
+            (crate::FieldKind::Folder { .. } | crate::FieldKind::Host, None) => (None, format!("setting {key}: choice cleared")),
+            (crate::FieldKind::Folder { write }, Some(v)) => {
+                let path = crate::manifest::folder_setting(v)
+                    .ok_or_else(|| Error::Params(format!("{v}: a folder must be an absolute path without `..`")))?;
+                if let Some(why) = refused_root(&path, &protected, dir.as_deref()) {
+                    return Err(Error::Params(format!("{path} can't be granted: {why}")));
+                }
+                let what = if *write { "read and write" } else { "read" };
+                (Some(json!({"path": path, "write": *write})), format!("setting {key}: folder {path} chosen ({what})"))
+            }
+            (crate::FieldKind::Host, Some(v)) => {
+                let host = crate::manifest::host_setting(v)
+                    .ok_or_else(|| Error::Params(format!("{v:?} is not a host name (letters, digits, `-` and `.`; no port or wildcard)")))?;
+                (Some(json!({"host": host})), format!("setting {key}: host {host} chosen"))
+            }
+            _ => return Err(Error::Params(format!("setting {key:?} is not a folder or host setting"))),
+        };
+        {
+            let mut s = p.settings();
+            s.set(key, stored)?;
+            s.save()?;
+        }
+        let refused = self.refused_roots(&p.requested());
+        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        p.refused = refused;
+        p.share_effective();
+        p.push_log(line);
+        Ok(p.effective())
+    }
+
+    /// Notes a secret value of plug-in `id` that the user typed in its Settings, so its log hides
+    /// it ([`crate::redact`]).
+    pub fn note_secret(&self, id: &str, value: &str) {
+        if let Some(p) = self.plugins.get(id) {
+            crate::context::remember_secret(&p.seen_secrets, value);
+        }
+    }
+
+    /// Adds `line` to plug-in `id`'s log (what the app did for it: a secret set by the user).
+    pub fn log_line(&mut self, id: &str, line: String) {
+        if let Some(p) = self.plugins.get_mut(id) {
+            p.push_log(line);
+        }
+    }
+
+    /// The keys of plug-in `id`'s `secret` settings.
+    pub fn secret_keys(&self, id: &str) -> Vec<String> {
+        self.plugins.get(id).map_or_else(Vec::new, |p| {
+            p.plugin.manifest().settings.iter().filter(|f| f.kind == crate::FieldKind::Secret).map(|f| f.key.clone()).collect()
+        })
+    }
+
     /// The folders `requested` asks for that can't be granted, with why.
     fn refused_roots(&self, requested: &Permissions) -> Vec<(String, String)> {
         let mut protected = self.protected.clone();
         protected.extend(self.dir.clone());
         requested.fs.iter().filter_map(|f| refused_root(&f.path, &protected, self.dir.as_deref()).map(|why| (f.path.clone(), why))).collect()
+    }
+
+    /// A note of the host's in plug-in `id`'s log (what the Plug-in Manager tells the user about it: a refused click, a
+    /// failed update). False when nothing is installed under `id`.
+    pub fn note(&mut self, id: &str, text: impl Into<String>) -> bool {
+        let Some(p) = self.plugins.get_mut(id) else { return false };
+        p.push_log(text.into());
+        true
     }
 
     pub fn get(&self, id: &str) -> Option<&Installed> {
@@ -1402,6 +2134,8 @@ impl Manager {
     /// doesn't hold (modules past the most it loads, files it couldn't place) are written back as
     /// they were, so a save nobody asked for drops nothing.
     fn save_over(&self, base: &State) -> Result<()> {
+        // what may run in the background may have changed (an enable, a grant, a removal)
+        crate::background::bump();
         let Some(dir) = &self.dir else { return Ok(()) };
         let mut plugins = base.plugins.clone();
         plugins.extend(self.kept.iter().map(|(id, e)| (id.clone(), e.clone())));
@@ -1428,12 +2162,18 @@ impl Manager {
 
     /// [`Manager::begin`] with folders lent to the call for reading.
     pub fn begin_with_dirs(&mut self, id: &str, request: Value, lent: Vec<PathBuf>, lent_dirs: Vec<PathBuf>) -> Result<PendingCall> {
-        self.begin_as(id, request, lent, lent_dirs, None)
+        self.begin_as(id, request, Lent { files: lent, dirs: lent_dirs, ..Lent::default() }, None)
     }
 
-    /// [`Manager::begin_with_dirs`]; `job`: the call is a job with this label (named in the error
-    /// other calls of the plug-in get while it runs).
-    fn begin_as(&mut self, id: &str, request: Value, lent: Vec<PathBuf>, lent_dirs: Vec<PathBuf>, job: Option<&str>) -> Result<PendingCall> {
+    /// [`Manager::begin`] with files lent to the call for reading only (never rewritten).
+    pub fn begin_reading(&mut self, id: &str, request: Value, read: Vec<PathBuf>) -> Result<PendingCall> {
+        self.begin_as(id, request, Lent { read, ..Lent::default() }, None)
+    }
+
+    /// [`Manager::begin_with_dirs`]; `lent`: what is lent to the call; `job`: the call is a job
+    /// with this label (named in the error other calls of the plug-in get while it runs).
+    fn begin_as(&mut self, id: &str, request: Value, lent: Lent, job: Option<&str>) -> Result<PendingCall> {
+        let Lent { files: lent, read: lent_read, dirs: lent_dirs, write_dirs: lent_dirs_rw } = lent;
         let library = self.library.clone();
         let dir = self.dir.clone();
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
@@ -1459,6 +2199,9 @@ impl Manager {
         let plugin = p.plugin.clone();
         let store = p.store.take().unwrap_or_default();
         let settings = p.settings.clone();
+        let data_gone = p.data_gone.clone();
+        let seen_secrets = p.seen_secrets.clone();
+        let background = p.background.clone();
         p.busy = Some(match job {
             Some(label) => format!("its job \"{label}\" is running; wait for it to end, or stop it in the activity stack"),
             None => "an earlier call of it is still running (an export's hooks, or a program's end)".into(),
@@ -1471,16 +2214,23 @@ impl Manager {
             perms,
             store,
             settings,
+            data_gone,
+            seen_secrets,
             request,
             lent,
+            lent_read,
             lent_dirs,
+            lent_dirs_rw,
             runs_root: self.runs_root.clone(),
             read_only,
             job: job.map(str::to_string),
+            slice: false,
             askable,
             denied,
             asking: false,
             needs: Vec::new(),
+            background,
+            background_changed: false,
         })
     }
 
@@ -1497,29 +2247,141 @@ impl Manager {
         code: Option<i32>,
         dir: &Path,
     ) -> Result<PendingCall> {
-        let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": dir});
+        let req = json!({"hook": "program.end", "run": run, "program": program, "status": status.as_str(), "code": code, "tmpDir": crate::paths::shown(dir)});
         self.begin_with_dirs(id, req, Vec::new(), vec![dir.to_path_buf()])
+    }
+
+    /// Stops plug-in `id`'s watch (`timer`: timer) `name`, as the user's Stop in the Plug-in Manager
+    /// does: whether it was there. Saved at once.
+    pub fn stop_background(&mut self, id: &str, timer: bool, name: &str) -> Result<bool> {
+        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let stopped = p.background.lock().unwrap_or_else(PoisonError::into_inner).stop(timer, name);
+        if stopped {
+            p.push_log(format!("{} {name:?} stopped by the user", if timer { "timer" } else { "watch" }));
+            self.save()?;
+        }
+        Ok(stopped)
+    }
+
+    /// What should run in the background now ([`crate::background`]): per enabled plug-in, its
+    /// watches whose folder it may read and that declare the `watch` hook, and its timers when it
+    /// declares the `timer` hook. Plug-ins with nothing to run are left out. Looks at the
+    /// filesystem: a caller holding a lock others wait on takes [`Manager::background_candidates`]
+    /// under it and checks them after.
+    pub fn background_plan(&self) -> Vec<Planned> {
+        self.background_candidates().into_iter().filter_map(crate::background::Candidate::checked).collect()
+    }
+
+    /// [`Manager::background_plan`] before the folders are checked, without touching the
+    /// filesystem.
+    pub fn background_candidates(&self) -> Vec<Candidate> {
+        self.plugins
+            .iter()
+            .filter_map(|(id, p)| {
+                let b = p.background();
+                let watches = if p.watch_hook_state() == "active" { b.watches } else { Vec::new() };
+                let timers = if p.timer_state() == "active" { b.timers } else { Vec::new() };
+                let planned = Planned { plugin: id.clone(), plugin_name: p.plugin.manifest().name.clone(), watches, timers };
+                (!planned.watches.is_empty() || !planned.timers.is_empty()).then(|| Candidate { planned, perms: p.effective() })
+            })
+            .collect()
+    }
+
+    /// The `watch` call for plug-in `id`'s watch `watch`: `{"hook": "watch", "watch", "path",
+    /// "files": [{path, size}]}` (at most [`crate::background::MAX_WATCH_FILES`]; `path`: the
+    /// watched folder), the files lent for reading. Refused when the watch is no longer the
+    /// plug-in's, it doesn't declare the hook, or it may no longer read the folder where it leads
+    /// now. Only regular files (not links) whose real place is inside that folder now, with a
+    /// name in UTF-8, are lent and listed (by that real place), so a file swapped for a link after
+    /// the folder was looked at, or one left from a folder the watch no longer has, is never lent;
+    /// refused when none is left.
+    pub fn watch_call(&mut self, id: &str, watch: &str, files: &[(PathBuf, u64)]) -> Result<PendingCall> {
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if !p.plugin.manifest().hooks.watch {
+            return Err(Error::Params(format!("plug-in {id} has no watch hook (`hooks.watch`)")));
+        }
+        let spec = p.background().watches.into_iter().find(|w| w.id == watch);
+        let spec = spec.ok_or_else(|| Error::Params(format!("plug-in {id} no longer watches {watch:?}")))?;
+        // where the folder leads now, which must still be the plug-in's to read
+        let root = p.effective().check_path(&spec.path, false, &[]).map_err(|e| Error::Params(format!("plug-in {id}: watch {watch:?}: {e}")))?;
+        let files = files.get(..crate::background::MAX_WATCH_FILES).unwrap_or(files);
+        let lent: Vec<(PathBuf, String, u64)> = files.iter().filter_map(|(f, size)| confined(f, &root).map(|(real, s)| (real, s, *size))).collect();
+        if lent.is_empty() {
+            return Err(Error::Params(format!("plug-in {id}: watch {watch:?}: none of its files is still a file inside {}", spec.path)));
+        }
+        let list: Vec<Value> = lent.iter().map(|(_, path, size)| json!({"path": path, "size": size})).collect();
+        let req = json!({"hook": "watch", "watch": watch, "path": spec.path, "files": list});
+        self.begin_as(id, req, Lent { read: lent.into_iter().map(|(f, _, _)| f).collect(), ..Lent::default() }, None)
+    }
+
+    /// The `timer` call for plug-in `id`'s timer `timer`: `{"hook": "timer", "timer",
+    /// "everySeconds"}`. Refused when the timer is no longer the plug-in's, or it doesn't declare
+    /// the hook.
+    pub fn timer_call(&mut self, id: &str, timer: &str) -> Result<PendingCall> {
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if !p.plugin.manifest().hooks.timer {
+            return Err(Error::Params(format!("plug-in {id} has no timer hook (`hooks.timer`)")));
+        }
+        let spec = p.background().timers.into_iter().find(|t| t.id == timer);
+        let spec = spec.ok_or_else(|| Error::Params(format!("plug-in {id} no longer runs timer {timer:?}")))?;
+        let req = json!({"hook": "timer", "timer": timer, "everySeconds": spec.every_seconds});
+        self.begin_as(id, req, Lent::default(), None)
+    }
+
+    /// One slice of work plug-in `id` queued with `job.spawn`: `request` is the handler's request
+    /// (`{"hook": "job", "label", "state"}`; for the next slice, with the `state` its last reply
+    /// gave in `{continue: state}`). It runs as a job named `label` ([`PendingCall::run_with`]),
+    /// one call only: the host ends it with [`Manager::end`] and begins the next, so the plug-in's
+    /// hooks get in between. Refused when the plug-in has no job handler (`hooks.job`) or the
+    /// request is larger than a message may be.
+    pub fn begin_spawned(&mut self, id: &str, label: &str, request: Value) -> Result<PendingCall> {
+        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if !p.plugin.manifest().hooks.job {
+            return Err(Error::Params(format!("plug-in {id} has no job handler (`hooks.job`)")));
+        }
+        let max = p.plugin.limits().max_message_bytes;
+        let size = serde_json::to_vec(&request).map_or(usize::MAX, |b| b.len());
+        if size > max {
+            return Err(Error::Limit(format!(
+                "message size: with its state the job's next call would be {size} bytes, more than the {max} a message may have"
+            )));
+        }
+        let mut call = self.begin_as(id, request, Lent::default(), Some(label))?;
+        call.slice = true;
+        Ok(call)
+    }
+
+    /// Whether plug-in `id` is running a call now (a hook, a command, a job's slice).
+    pub fn is_busy(&self, id: &str) -> bool {
+        self.plugins.get(id).is_some_and(|p| p.busy.is_some())
     }
 
     /// Hands a call from [`Manager::begin`] back with how it went (`None`: it never ran, e.g.
     /// cancelled): its data is saved and returned to the plug-in, its log lines kept.
     pub fn end(&mut self, call: PendingCall, outcome: Option<crate::Outcome>) -> Result<Value> {
-        let PendingCall { id, mut store, request, .. } = call;
-        let saved = store.save();
+        let PendingCall { id, mut store, request, data_gone, background_changed, .. } = call;
+        // removed with its data meanwhile (and maybe installed again): its store is not saved or kept
+        let gone = data_gone.load(Ordering::SeqCst);
+        let saved = if gone { Ok(()) } else { store.save() };
         // uninstalled meanwhile: nothing to hand back to
-        let Some(p) = self.plugins.get_mut(&id) else {
+        let Some(p) = self.plugins.get_mut(&id).filter(|_| !gone) else {
             saved?;
             return outcome.map_or_else(|| Err(Error::NotFound(id.clone())), |o| o.value);
         };
         p.store = Some(store);
         p.busy = None;
+        // the watches and timers it started or stopped are kept for the next start
+        if background_changed && let Err(e) = self.save() {
+            log::warn!("plug-in {id}: its background work couldn't be saved to plugins.json: {e}");
+        }
+        let Some(p) = self.plugins.get_mut(&id) else { return Err(Error::NotFound(id)) };
         let Some(outcome) = outcome else {
             saved?;
             return Err(Error::Failed("cancelled".into()));
         };
         let what = request.get("hook").and_then(Value::as_str).unwrap_or("call");
         for l in outcome.logs {
-            p.push_log(l);
+            p.push_line(l);
         }
         match &outcome.value {
             Err(Error::Cancelled) => p.push_log(format!("{what} cancelled")),
@@ -1552,6 +2414,89 @@ impl Manager {
             out.push((id.to_string(), Some(dest.to_string()), req.map(|r| (r, lent.clone()))));
         }
         out
+    }
+
+    /// Whether any enabled plug-in's manifest satisfies `f` (nothing runs).
+    pub fn any_hook(&self, f: impl Fn(&crate::Manifest) -> bool) -> bool {
+        !self.with_hook(f).is_empty()
+    }
+
+    /// The enabled plug-ins with the `beforeImport` hook, in the order they are asked (install order).
+    pub fn before_import_plugins(&self) -> Vec<String> {
+        self.with_hook(|m| m.hooks.before_import)
+    }
+
+    /// The before-import call for one file: the first enabled plug-in with the `beforeImport`
+    /// hook ([`Manager::before_import_plugins`]) is asked `{"hook": "beforeImport", "path",
+    /// "size", "source", "mode": "add", "attended": true}`, with the file lent for reading. `None` when there is no
+    /// such plug-in; nothing runs. An import asks each of them in turn with
+    /// [`Manager::before_import_call_for`].
+    pub fn before_import_call(&mut self, path: &str, size: u64, source: &Value) -> Option<Result<PendingCall>> {
+        let id = self.before_import_plugins().into_iter().next()?;
+        Some(self.before_import_call_for(
+            &id,
+            &BeforeImportAsk { path, original: path, size, source, tmp_dir: None, mode: "add", attended: true, previous: None },
+        ))
+    }
+
+    /// The before-import call of plug-in `id` for one file ([`BeforeImportAsk`]): `{"hook":
+    /// "beforeImport", "path", "size", "source", "mode", "attended", "tmpDir"?, "original"?,
+    /// "previous"?}`
+    /// (`original` when an earlier plug-in replaced the file, `previous` once one was asked). The
+    /// file and the original are lent for reading only; `tmpDir` is lent for reading and writing
+    /// below it. Nothing runs.
+    pub fn before_import_call_for(&mut self, id: &str, ask: &BeforeImportAsk) -> Result<PendingCall> {
+        let mut req =
+            json!({"hook": "beforeImport", "path": ask.path, "size": ask.size, "source": ask.source, "mode": ask.mode, "attended": ask.attended});
+        let mut read = vec![PathBuf::from(ask.path)];
+        if ask.original != ask.path {
+            req["original"] = json!(ask.original);
+            read.push(PathBuf::from(ask.original));
+        }
+        let mut write_dirs = Vec::new();
+        if let Some(d) = ask.tmp_dir {
+            // plain: plug-ins join names to it with `/`
+            req["tmpDir"] = json!(crate::paths::shown(d));
+            write_dirs.push(d.to_path_buf());
+        }
+        if let Some(p) = &ask.previous {
+            req["previous"] = p.clone();
+        }
+        // lent for reading only: the hook may read the file, never rewrite it
+        self.begin_as(id, req, Lent { read, write_dirs, ..Lent::default() }, None)
+    }
+
+    /// The after-import calls for one committed batch: each enabled plug-in with the
+    /// `afterImport` hook gets `{"hook": "afterImport", "photos": [photo.inspect JSON],
+    /// "source"}`. One `(plugin id, its call or why it can't be made)` per plug-in; nothing runs.
+    #[allow(clippy::type_complexity)]
+    pub fn after_import_calls(&mut self, imported: &[Value], source: &Value) -> Vec<(String, Result<PendingCall>)> {
+        self.after_import_calls_lending(imported, source, &[])
+    }
+
+    /// [`Manager::after_import_calls`] with `read` (the imported files, where they came from, their
+    /// sidecars and companions) lent to each call for reading.
+    #[allow(clippy::type_complexity)]
+    pub fn after_import_calls_lending(&mut self, imported: &[Value], source: &Value, read: &[PathBuf]) -> Vec<(String, Result<PendingCall>)> {
+        self.after_import_plugins()
+            .into_iter()
+            .map(|id| {
+                let call = self.after_import_call_for(&id, imported, source, read);
+                (id, call)
+            })
+            .collect()
+    }
+
+    /// The enabled plug-ins with the `afterImport` hook, in the order they are told.
+    pub fn after_import_plugins(&self) -> Vec<String> {
+        self.with_hook(|m| m.hooks.after_import)
+    }
+
+    /// The after-import call of plug-in `id` for one committed batch (see
+    /// [`Manager::after_import_calls_lending`]); nothing runs.
+    pub fn after_import_call_for(&mut self, id: &str, imported: &[Value], source: &Value, read: &[PathBuf]) -> Result<PendingCall> {
+        let req = json!({"hook": "afterImport", "photos": imported, "source": source});
+        self.begin_as(id, req, Lent { read: read.to_vec(), ..Lent::default() }, None)
     }
 
     /// The destination's request; `args` given (not null) are remembered for its dialog.
@@ -1750,7 +2695,7 @@ impl Manager {
         if !source.is_null() {
             req["source"] = source.clone();
         }
-        self.begin_as(id, req, Vec::new(), Vec::new(), job.as_deref()).map(|c| Begun::Call(Box::new(c)))
+        self.begin_as(id, req, Lent::default(), job.as_deref()).map(|c| Begun::Call(Box::new(c)))
     }
 
     /// Plug-in `id`'s settings fields and values: the manifest's fields, prepared by the
@@ -1793,6 +2738,10 @@ impl Manager {
         let mut checked = Vec::with_capacity(values.len());
         for (k, v) in values {
             let f = fields.iter().find(|f| f.key == *k).ok_or_else(|| Error::Params(format!("plug-in {id} has no setting {k:?}")))?;
+            // choosing grants: the user does it on the plug-in's Settings page (clearing is fine)
+            if f.settings_only() && (!v.is_null() || f.kind == crate::FieldKind::Secret) {
+                return Err(Error::Params(format!("{k:?} is {}", user_only(f))));
+            }
             // a choice whose options weren't given (the prepare step failed) shows "" while unset:
             // saving the page then keeps it unset rather than refusing every other value
             let unset = v.is_null() || (f.options_at_run_time() && v.as_str() == Some(""));
@@ -1813,7 +2762,15 @@ impl Manager {
             }
         }
         s.save()?;
-        Ok(s.values(&fields))
+        let values = s.values(&fields);
+        drop(s);
+        // a folder or host cleared takes back what it granted
+        let requested = p.requested();
+        let refused = self.refused_roots(&requested);
+        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        p.refused = refused;
+        p.share_effective();
+        Ok(values)
     }
 
     /// Runs every enabled export hook on the exported files `[{path, photo?}]`. Each hook may read
@@ -1966,8 +2923,19 @@ impl Manager {
         Ok(true)
     }
 
+    /// The enabled plug-ins whose manifest `f` picks, in install order ([`Installed::order`]; ties,
+    /// plug-ins installed before the order was kept, by id).
     fn with_hook(&self, f: impl Fn(&crate::Manifest) -> bool) -> Vec<String> {
-        self.plugins.values().filter(|p| p.enabled && f(p.plugin.manifest())).map(|p| p.plugin.id().to_string()).collect()
+        let mut picked: Vec<&Installed> = self.plugins.values().filter(|p| p.enabled && f(p.plugin.manifest())).collect();
+        // (stable: the map gives them by id)
+        picked.sort_by_key(|p| p.order);
+        picked.into_iter().map(|p| p.plugin.id().to_string()).collect()
+    }
+
+    /// The place the next fresh install takes in the install order: after every plug-in, loaded or
+    /// kept.
+    fn next_order(&self) -> u64 {
+        self.plugins.values().map(|p| p.order).chain(self.kept.values().map(|e| e.order)).max().unwrap_or(0).saturating_add(1)
     }
 
     /// Enabled plug-ins that provide a publish service: `(plugin id, service)`.

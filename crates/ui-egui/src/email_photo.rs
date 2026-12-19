@@ -67,11 +67,25 @@ fn number(p: &Value, key: &str, default: u64, range: (u64, u64)) -> Result<u64, 
     }
 }
 
+/// The export the copies are made with: sRGB JPEGs of at most `edge` pixels on the long side, never enlarged, no
+/// location. A video clip in the selection is attached as its poster frame, a JPEG like the rest ([`start`], #1800): a
+/// movie, even a small one, is more than most mail providers take.
+fn options(edge: u64, quality: u64) -> Result<lcc_engine::export::ExportOptions, String> {
+    lcc_engine::export::ExportOptions::from_params(&json!({
+        "format": "jpeg",
+        "quality": quality,
+        "longEdge": edge,
+        "colorSpace": "srgb",
+        "removeLocation": true,
+    }))
+    .map_err(|e| e.to_string())
+}
+
 /// Export the photos (`ids`, else the selection) as small JPEGs into a new temporary folder in the
 /// background, then hand them to the mail program → `{background: true, total}`.
 pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     use lcc_engine::email::{self, Os, Outcome};
-    use lcc_engine::export::{Destination, ExportOptions};
+    use lcc_engine::export::Destination;
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
@@ -84,17 +98,14 @@ pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if ids.len() > email::MAX_FILES {
         return Err(format!("a message takes at most {} attachments: select fewer photos", email::MAX_FILES));
     }
-    // sRGB JPEGs; a photo's location is not sent along
-    let opts =
-        ExportOptions::from_params(&json!({"format": "jpeg", "quality": quality, "longEdge": edge, "colorSpace": "srgb", "removeLocation": true}))
-            .map_err(|e| e.to_string())?;
+    let opts = options(edge, quality)?;
     let after = app.session.after_export(&opts)?;
-    let items = lcc_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
+    let items = lcc_engine::export::prepare_batch_stills(&mut app.session, &ids, &opts)?;
     let dir = email::temp_dir(lcc_brand::BINARY)?;
-    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None, ..Default::default() };
     let desktop = app.session.desktop.clone();
     let then: crate::export_task::Then = Box::new(move |files: &[Value]| {
-        let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.get("path").and_then(Value::as_str)).map(PathBuf::from).collect();
+        let paths: Vec<PathBuf> = files.iter().filter_map(lcc_engine::export::FileOutcome::written_path).map(PathBuf::from).collect();
         if paths.is_empty() {
             return None;
         }
@@ -196,5 +207,70 @@ mod tests {
         }
         assert!(app.export.is_none());
         assert!(note(&json!({"folder": "/tmp/x", "why": "no mail program"})).contains("/tmp/x"));
+    }
+
+    /// #1800: a video clip is attached as its poster frame, a JPEG held to the long edge like a still (never enlarged),
+    /// not as a movie (FX-197 sent a smaller movie).
+    #[test]
+    fn a_video_clip_is_attached_as_its_poster_frame() {
+        let dir = lcc_testkit::TempDir::new("lcc-email-clip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        write_clip(&clip, 320, 180, 4);
+        let run = |edge: u64| -> (u64, u64) {
+            let rec = Arc::new(Recorder::default());
+            let services = crate::Services { write_shared: Some(Arc::new(lcc_engine::export::write_file)), ..Default::default() };
+            let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), services);
+            app.session.desktop = rec;
+            app.run("library.import", json!({"paths": [clip.to_string_lossy()]})).unwrap();
+            let id = app.session.catalog.photos().find(|p| p.file_name == "clip.mp4").expect("the clip is imported").id;
+            app.run("library.select", json!({"ids": [id.0], "active": id.0})).unwrap();
+            app.run("app.emailPhoto", json!({"longEdge": edge})).unwrap();
+            finish(&mut app);
+            let result = app.last_export_result.clone().expect("the batch reports");
+            let f = result["files"].as_array().unwrap()[0].clone();
+            let path = f["path"].as_str().unwrap_or_default().to_string();
+            assert!(path.ends_with(".jpg"), "{result}");
+            assert!(f.get("video").is_none(), "{result}");
+            assert!(std::fs::read(&path).unwrap().starts_with(&[0xFF, 0xD8]), "{path} is a JPEG");
+            if let Some(dir) = std::path::Path::new(&path).parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            (f["width"].as_u64().unwrap(), f["height"].as_u64().unwrap())
+        };
+        assert_eq!(run(160), (160, 90), "below the clip's size: made small");
+        assert_eq!(run(640), (320, 180), "above it: never enlarged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `w` x `h` 30 fps clip of `frames` flat frames (a test helper: clippy only exempts `#[test]` fns from the unwrap lint).
+    #[allow(clippy::unwrap_used)]
+    fn write_clip(path: &std::path::Path, w: u32, h: u32, frames: usize) {
+        use filmcraft_h264enc::{Encoder, EncoderConfig, PacketFormat, RateControl, YuvFrame};
+        use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+        let mut cfg = EncoderConfig::new(w, h, 30, 1);
+        cfg.format = PacketFormat::LengthPrefixed;
+        cfg.bframes = 0;
+        cfg.keyint = 30;
+        cfg.scenecut = false;
+        cfg.rate = RateControl::Crf(12.0);
+        cfg.threads = 1;
+        let mut enc = Encoder::new(cfg).unwrap();
+        let (wu, hu) = (w as usize, h as usize);
+        let mut packets = Vec::new();
+        for k in 0..frames {
+            let (y, u, v) = (vec![(16 + 3 * k) as u8; wu * hu], vec![128u8; wu * hu / 4], vec![128u8; wu * hu / 4]);
+            packets.extend(enc.encode(&YuvFrame { y: &y, u: &u, v: &v, y_stride: wu, uv_stride: wu / 2 }, k as i64).unwrap());
+        }
+        packets.extend(enc.flush());
+        let avcc = AvcConfig::parse(&enc.avcc()).unwrap();
+        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
+        let t = mux.add_track(TrackConfig::new(SampleEntry::avc(avcc, w as u16, h as u16), 30)).unwrap();
+        for (k, p) in packets.iter().enumerate() {
+            let off = (p.pts - k as i64) as i32;
+            mux.write_sample(t, WriteSample { data: &p.data, duration: 1, composition_offset: off, is_sync: p.keyframe }).unwrap();
+        }
+        std::fs::write(path, mux.finish().unwrap().into_inner()).unwrap();
     }
 }

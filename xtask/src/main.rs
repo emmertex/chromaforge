@@ -1,7 +1,4 @@
 //! Workspace tooling: `cargo xtask <command>`.
-//!
-//! Pure Rust (std + serde_json; flate2/brotli for the web bundle). External tools (`cargo`, `curl`, `tar`) are
-//! invoked through `std::process::Command`.
 
 mod android;
 mod apk;
@@ -13,20 +10,25 @@ mod ci_quick;
 mod ci_report;
 mod dist;
 mod docs;
+mod fuzz;
 mod i18n;
 mod ico;
 mod immich;
 mod layers;
 mod notes;
+mod onnxruntime;
+mod package_size;
 mod parity;
 mod quarantine;
 mod rename;
-mod shortcuts;
+mod skip_gate;
 mod stats;
+mod toasts;
 mod update_key;
 mod upstream;
 mod version;
 mod web;
+mod windows;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -41,12 +43,23 @@ commands:
                   name) in any source file outside the allowlist (xtask/src/brand.rs);
                   test: build the CLI with xtask/test-brand.toml and check help, UI snapshot,
                   MCP serverInfo and config/log paths show only that brand; vars: list template keys
-  bench [FILE] [--strict] [--threshold PCT]
-                  run the render benchmark, append to target/bench/history.jsonl, compare CPU time with
-                  the previous run (default input: corpus/raw/arw-sony-a7m3-compressed.arw)
+  bench [FILE] [--only render,grid,tiff,keywords,startup,wheel,export45] [--export-dir DIR] [--strict]
+                  [--threshold PCT] [--save-baseline]
+                  run the perf probes, check the budgets, append to target/bench/history.jsonl and compare
+                  with this host's baseline (target/bench/baseline.json) or previous run; --strict fails on
+                  a regression over PCT (default 20) or a budget breach (docs/perf.md)
   sil [workflow|raw|monkey] [--seed N] [--steps N]
                   software-in-the-loop: drive the real app headless through user workflows and a seeded
                   monkey, checking invariants (docs/testing-sil.md)
+  fidelity [--regen] [--baseline] [--refs DIR]
+                  render-fidelity suite: tools × processes × scenes/corpus against local references
+                  (default fidelity-refs/); --regen writes them from the current renderer; --baseline
+                  rewrites the committed process-retune gate (tests/fidelity/process-baseline.json)
+                  (docs/testing-sil.md)
+  fuzz [TARGET…|all] [--secs N] [--rng N] [--parallel] [--list]
+                  time-boxed pure-Rust fuzzing (default 60 s per target, all targets): raw, tiff, codecs,
+                  meta, develop, lightroom, peer; --parallel builds all, then runs them at once;
+                  crash inputs in target/fuzz/crashes/<target>/ (docs/testing-sil.md)
   bench-catalog [--photos N,N…] [--backend v3|v4] [--dir DIR]
                   catalog scale benchmark: import throughput, snapshot time, then (in a fresh process)
                   open time, peak RSS and filter latency (default 250000,1000000 photos, backend v4)
@@ -55,15 +68,24 @@ commands:
                   change, offers per keystroke, the first ask after an edit (default 2000 listed, 20000 photos)
   notes --check | --upstream | --release <version> [--dry-run]
                   release notes, one file per change: --check (in ci) checks docs/whats-new/ and
-                  docs/changelog/unreleased/ entries and that docs/whats-new.md is upstream's as last recorded;
-                  --upstream records it after an upstream merge; --release gathers the changelog entries into
+                  docs/changelog/unreleased/ entries and that docs/whats-new.md is frozen; --upstream is
+                  historical (provenance only); --release gathers the changelog entries into
                   docs/changelog/<version>.md and deletes them
   i18n --check | --sort
                   the fork's message catalogs (crates/ui-egui/locales/fork/*.json): --check (in ci) fails when
                   one is out of key order, not in the catalog format, or not a JSON object of strings each key
                   once; --sort rewrites them in order (docs/localization.md)
+  onnxruntime fetch --dest DIR [--platform P]
+                  ONNX Runtime and its WebGPU plug-in for a desktop package: Microsoft's PyPI builds, pinned
+                  by sha256, unpacked with their licences into DIR (docs/onnxruntime.md)
+  toasts [--check | --list]
+                  every place the app raises an on-screen message is on the list in
+                  crates/ui-egui/toasts.json, every entry still has its place, and no text that came from an
+                  error is shown by a plain toast (in ci)
+  windows [--check]
+                  every egui window in crates/ui-egui/src is listed in crates/ui-egui/windows.json as a
+                  modal or an exception with its reason, and every entry still has its window (in ci)
   deny            cargo deny check licenses sources (deny.toml), skipped with a message if cargo-deny is missing
-  shortcuts       regenerate docs/manual/keyboard-shortcuts.md from the command registry (builds lcc-cli)
   docs [--check]  render README.md.in and docs/**/*.md.in ({{app}}, {{binary}}, … from brand.toml) into
                   the .md next to each; --check fails when one is out of date
   install [--prefix DIR] [--skip-build]
@@ -72,9 +94,11 @@ commands:
   package [--skip-build] [--render-only]
                   release build + rendered packaging/**/*.in templates, branded binaries, man page and
                   completions into target/package/ (installers: packaging/<os>/package.*)
+  package-size [--update] [--budget FILE] FILE…
+                  compare release downloads with packaging/size-budget.toml; fails on > 10 % growth
   rename-crates <prefix> [--from OLD] | --upstream [--since REV]
-                  change the internal crate prefix (lcc-*) everywhere; --upstream rewrites incoming
-                  upstream crate paths (UPSTREAM_PREFIX-*) in files changed since REV (fork-base)
+                  change the internal crate prefix (lcc-*) everywhere; --upstream is historical (upstream
+                  is no longer merged)
   run [--release] [ARGS…]
                   build and run the app under its brand.binary name (target/<profile>/branded/)
   immich up | down [--volumes] | seed
@@ -87,6 +111,9 @@ commands:
                   Lightroom parity summary; --write refreshes the summary table in the document
   quarantine check|filter|test [--platform linux|macos|windows]
                   known-flaky tests (ci/quarantine.toml): validate, print the nextest filter, run the CI tests
+  skips check|write [--report FILE] [--allow FILE]
+                  the nightly skip gate: fail when target/ci/report.json has more skips per need than
+                  ci/skip-allowlist.toml allows; write sets the caps to the report's counts
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates (+ the web app)
   android check   cargo check --target aarch64-linux-android for the crates the Android app uses
                   (needs the Android NDK; skipped without it outside CI)
@@ -98,7 +125,7 @@ commands:
                   build the browser app (apps/web) into <target>/web-site/;
                   --serve serves it on http://127.0.0.1:<port> (default 8080)
   ci [--fast] [--hardware] [--summary-md] [--quick [--base REF]]
-                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, test, GPU probe, parity refs,
+                  fmt --check, brand check, docs --check, notes --check, i18n --check, clippy -D warnings, heif, stamp (sdk/stamp's fmt and clippy), test, GPU probe, parity refs,
                   layers, assets, deny, wasm (stops at first failure). Tests run under cargo test (cargo nextest
                   with the quarantine on CI or with XTASK_NEXTEST=1), without examples, then doctests with cargo
                   test --doc; after them it prints the translation gaps report (never a failure). Writes
@@ -107,30 +134,35 @@ commands:
                   --hardware also runs the GPU tests on every backend with a hardware adapter; --summary-md prints
                   the Markdown summary.
                   --quick: only what the changes since the merge base with origin/main (or REF) can
-                  break: clippy, the changed packages' tests, and heif / parity / wasm when they apply.
+                  break: clippy, the changed packages' tests, and heif / parity / wasm / stamp when they apply
+                  (stamp's fmt always, its clippy only when sdk/stamp or a root config file it reads changed).
                   One ci runs at a time per machine; others wait (<PREFIX>_CI_SLOTS=N for N at once,
                   <PREFIX>_CI_LOCK=off to skip the lock)
+  affected-tests [--base REF]
+                  the tests of the packages changed since the merge base with origin/main (or REF) and
+                  of every workspace package depending on them (all packages when a workspace-wide
+                  file changed); the PR gate's test step (docs/ci.md)
+  affected-clippy [--base REF]
+                  clippy -D warnings on the packages changed since the merge base with origin/main (or REF)
+                  and their dependents (all when a workspace-wide file changed; none for a docs-only
+                  change); the macOS / Windows PR jobs (docs/ci.md)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite, CC0 raw samples (raw.pixls.us) and public-domain / CC-BY video clips into corpus/ and checks their sha256
   upstream-review [--ref REF] | --done [REF]
-                  list the upstream commits since the last review (upstream-reviewed.txt), grouped by area, into
-                  target/upstream/upstream-review-YYYYMMDD.md for porting by hand; --done records REF as reviewed.
-                  Commit lane only: pull requests are enumerated with tools/upstream_intake.py, per
-                  docs/upstream-pr-intake.md (one PR per round, merged at a release)
+                  (retired 2026-11-30: upstream is reference-only; kept for provenance) list the upstream
+                  commits since the last review, grouped by area
   upstream-merge [--ref REF] [--no-ci]
-                  (retired: do not use, docs/upstream-pr-intake.md) merge upstream on
-                  merge/upstream-YYYYMMDD, keep owned paths, write a review list, map crate names, run ci
+                  (retired 2026-11-30: do not use) historical merge command
   upstream-pr <branch> <commit>...
-                  replay commits onto a new branch off upstream/main with upstream crate names (never pushes)
+                  (retired 2026-11-30) historical replay command
   shared-check [--strict]
-                  commits since the last upstream merge that change shared paths without `UPSTREAM-PR:`
-                  (warns; --strict fails)
+                  historical shared-path check (upstream is no longer merged; kept for provenance)
   update-key new --out FILE | sign FOLDER [--key-file FILE] | verify FOLDER
                   the key a release's SHA256SUMS.txt is signed with (the in-app updater installs
                   nothing else): new writes a private key to FILE (outside the repository) and prints
                   the public key for brand.toml [updates]; sign writes FOLDER/SHA256SUMS.txt.sig (key
                   from FILE or $UPDATE_SIGNING_KEY); verify checks it and the files present against
-                  brand.toml (docs/releasing.md)
+                  brand.toml (docs/release-process.md)
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   raw-frame [--json] FILE…
                   measure where each raw's embedded camera JPEG sits in its sensor data, which edge bands hold no
@@ -147,10 +179,14 @@ fn main() -> ExitCode {
         Some("docs") => docs::run(&root(), rest.contains(&"--check")),
         Some("notes") => notes::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
+        Some("toasts") => toasts::run(&root(), &rest),
+        Some("windows") => windows::run(&root(), &rest),
         Some("deny") => cmd_deny(),
         Some("run") => dist::cmd_run(&root(), &rest),
         Some("install") => dist::cmd_install(&root(), &rest),
         Some("package") => dist::cmd_package(&root(), &rest),
+        Some("package-size") => package_size::run(&root(), &rest),
+        Some("onnxruntime") => onnxruntime::run(&root(), &rest),
         Some("rename-crates") => rename::run(&root(), &rest),
         Some("immich") => immich::run(&root(), &rest),
         Some("ico") => ico::run(&rest),
@@ -159,6 +195,8 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("bench") => bench::run(&root(), &rest),
         Some("sil") => cmd_sil(&rest),
+        Some("fidelity") => cmd_fidelity(&rest),
+        Some("fuzz") => fuzz::run(&root(), &rest),
         Some("bench-catalog") => cmd_bench_catalog(&rest),
         Some("bench-keywords") => cmd_bench_keywords(&rest),
         Some("parity") => parity::run(&root(), rest.contains(&"--write")),
@@ -167,6 +205,9 @@ fn main() -> ExitCode {
         Some("web") => web::run(&rest),
         Some("ci") => cmd_ci_cli(&rest),
         Some("quarantine") => quarantine::run(&root(), &rest),
+        Some("affected-tests") => cmd_affected_tests(&rest),
+        Some("affected-clippy") => cmd_affected_clippy(&rest),
+        Some("skips") => skip_gate::run(&root(), &rest),
         Some("corpus") => cmd_corpus(rest.contains(&"--download")),
         Some("upstream-merge") => upstream::merge(&root(), &rest),
         Some("upstream-pr") => upstream::pr(&root(), &rest),
@@ -174,7 +215,6 @@ fn main() -> ExitCode {
         Some("shared-check") => upstream::shared_check(&root(), &rest, false),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("update-key") => update_key::run(&root(), &rest),
-        Some("shortcuts") => shortcuts::run(&root()),
         Some("raw-frame") => cmd_raw_frame(&rest),
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
@@ -354,11 +394,13 @@ fn doctests() -> (Command, String) {
     (c, "cargo test --workspace --doc".to_owned())
 }
 
-/// `ci --quick`'s tests: build every workspace test target, then run only the test binaries of
-/// `packages`. Building with `-p` instead would resolve features per selection: different
-/// artifacts from `ci`'s workspace build, so it would recompile ~130 crates. Doc tests are left to
-/// the full `ci`.
-fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, skip_log: &Path) -> Result<(), String> {
+/// The tests of `packages`: build test targets, then run only the test binaries of `packages`.
+/// `narrow` (`ci --quick`, the local pre-push check) builds only `packages` (`-p`): far less to
+/// compile in an agent's own target dir, at the cost of per-selection feature resolution, so the
+/// artifacts differ from a workspace build. Without it (`affected-tests` on CI) every workspace test
+/// target is built, sharing the artifacts of CI's workspace clippy/build. Doc tests are left to the
+/// full `ci`.
+fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, skip_log: &Path, narrow: bool) -> Result<(), String> {
     let manifests: std::collections::BTreeMap<String, String> = metadata()?["packages"]
         .as_array()
         .into_iter()
@@ -366,18 +408,43 @@ fn test_selected(root: &Path, packages: &std::collections::BTreeSet<String>, ski
         .filter_map(|p| Some((p["manifest_path"].as_str()?.to_owned(), p["name"].as_str()?.to_owned())))
         .filter(|(_, name)| packages.contains(name))
         .collect();
-    let what = "cargo test --workspace --no-run --lib --bins --tests";
+    // packages without a library (xtask, the apps): `-p` with `--lib` fails on them, so a narrow
+    // run builds them in a second cargo invocation without `--lib`
+    let has_lib: std::collections::BTreeSet<String> = metadata()?["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["targets"].as_array().into_iter().flatten().any(|t| t["kind"].as_array().into_iter().flatten().any(|k| k == "lib")))
+        .filter_map(|p| p["name"].as_str().map(str::to_owned))
+        .collect();
+    let base = ["test", "--no-run", "--message-format=json-render-diagnostics"];
+    let runs: Vec<Vec<&str>> = if narrow {
+        let (libs, bins): (Vec<&String>, Vec<&String>) = packages.iter().partition(|p| has_lib.contains(*p));
+        let mut runs = Vec::new();
+        if !libs.is_empty() {
+            let sel: Vec<&str> = base.into_iter().chain(libs.iter().flat_map(|p| ["-p", p.as_str()])).collect();
+            runs.push(with_test_targets(&sel));
+        }
+        if !bins.is_empty() {
+            runs.push(base.into_iter().chain(bins.iter().flat_map(|p| ["-p", p.as_str()])).chain(["--bins", "--tests"]).collect());
+        }
+        runs
+    } else {
+        vec![with_test_targets(&[&base[..], &["--workspace"]].concat())]
+    };
+    let what = if narrow { "cargo test -p <packages> --no-run --lib --bins --tests" } else { "cargo test --workspace --no-run --lib --bins --tests" };
     eprintln!("$ {what} (then the test binaries of {})", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
-    let out = cargo()
-        .args(with_test_targets(&["test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"]))
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .map_err(|e| format!("{what}: failed to spawn: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("{what}: exited with {}", out.status));
+    let mut stdout = String::new();
+    for args in &runs {
+        let out = cargo().args(args).stderr(std::process::Stdio::inherit()).output().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("{what}: exited with {}", out.status));
+        }
+        stdout.push_str(&String::from_utf8_lossy(&out.stdout));
+        stdout.push('\n');
     }
     let mut binaries = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in stdout.lines() {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if msg["reason"] != "compiler-artifact" || msg["profile"]["test"] != true {
             continue;
@@ -587,9 +654,68 @@ fn cmd_deny() -> Result<(), String> {
     run(c, "cargo deny check licenses sources")
 }
 
+/// `cargo xtask affected-tests [--base REF]`: the changed packages' and their dependents' tests.
+fn cmd_affected_tests(args: &[&str]) -> Result<(), String> {
+    let base = match args {
+        [] => None,
+        ["--base", r] => Some(*r),
+        _ => return Err("usage: cargo xtask affected-tests [--base REF]".into()),
+    };
+    let root = root();
+    let meta = metadata()?;
+    let (base, files) = ci_quick::changed_files(&root, base)?;
+    let plan = ci_quick::plan(&files, &ci_quick::packages(&root, &meta), base);
+    let deps = ci_quick::workspace_deps(&meta);
+    let packages = if plan.workspace_wide { deps.iter().map(|(n, _)| n.clone()).collect() } else { ci_quick::with_dependents(&plan.packages, &deps) };
+    eprintln!("=== affected-tests: {} changed file(s) since {} ===", plan.files, plan.base);
+    if packages.is_empty() {
+        println!("no package changed: no tests to run");
+        return Ok(());
+    }
+    eprintln!("  packages: {}", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
+    // not ci_report::prepare: that clears the report of the `ci --fast` run before this step
+    let skip_log = ci_report::skip_log(&root, "affected-tests");
+    if let Some(dir) = skip_log.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    test_selected(&root, &packages, &skip_log, false)
+}
+
+/// `cargo xtask affected-clippy [--base REF]`: `clippy --all-targets -D warnings` on the packages changed
+/// since REF and every package depending on them; the whole workspace when a workspace-wide file
+/// changed; nothing when no compiled file changed (a docs-only PR). The macOS / Windows PR jobs use it.
+fn cmd_affected_clippy(args: &[&str]) -> Result<(), String> {
+    let base = match args {
+        [] => None,
+        ["--base", r] => Some(*r),
+        _ => return Err("usage: cargo xtask affected-clippy [--base REF]".into()),
+    };
+    let root = root();
+    let meta = metadata()?;
+    let (base, files) = ci_quick::changed_files(&root, base)?;
+    let plan = ci_quick::plan(&files, &ci_quick::packages(&root, &meta), base);
+    eprintln!("=== affected-clippy: {} changed file(s) since {} ===", plan.files, plan.base);
+    let mut c = cargo();
+    c.arg("clippy");
+    if plan.workspace_wide {
+        eprintln!("  a workspace-wide file changed: linting every package");
+        c.arg("--workspace");
+    } else {
+        let packages = ci_quick::with_dependents(&plan.packages, &ci_quick::workspace_deps(&meta));
+        if packages.is_empty() {
+            println!("no compiled file changed: nothing to lint");
+            return Ok(());
+        }
+        eprintln!("  packages: {}", packages.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
+        c.args(packages.iter().flat_map(|n| ["-p", n.as_str()]));
+    }
+    c.args(["--all-targets", "--locked", "--", "-D", "warnings"]);
+    run(c, "cargo clippy (affected packages) --all-targets --locked -- -D warnings")
+}
+
 /// The app's environment variable `<PREFIX>_<suffix>` (`env_prefix` from brand.toml), for the
 /// child processes CI starts; the bare suffix when the brand file can't be read.
-fn env_name(suffix: &str) -> String {
+pub(crate) fn env_name(suffix: &str) -> String {
     brand::Brand::current().ok().and_then(|b| b.get("env_prefix").map(|p| format!("{p}_{suffix}"))).unwrap_or_else(|| suffix.to_string())
 }
 
@@ -675,6 +801,8 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
     };
 
     type Step<'a> = (&'static str, Box<dyn Fn() -> Result<(), String> + 'a>);
+    // the `stamp` step's clippy: a full run always, `--quick` only when `sdk/stamp` or a config it reads changed
+    let stamp_lint = plan.as_ref().is_none_or(|p| p.stamp);
     // `--quick`: which steps apply (all of them in a full run) and the packages to test
     let wants = |step: &str| match &plan {
         None => true,
@@ -682,6 +810,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
             "clippy" | "test" | "wasm" => p.rust(),
             "heif" => p.heif,
             "parity" => p.parity,
+            "toasts" => p.toasts,
             _ => true,
         },
     };
@@ -699,10 +828,22 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("docs", Box::new(|| docs::run(&root, true))),
         ("notes", Box::new(|| notes::check(&root))),
         ("i18n", Box::new(|| i18n::check(&root))),
+        ("windows", Box::new(|| windows::check(&root))),
+        ("toasts", Box::new(|| toasts::check(&root))),
         (
             "clippy",
             Box::new(|| {
                 let mut c = cargo();
+                // `--quick`: the changed packages and every package depending on them (an API change
+                // breaks callers), not the whole workspace; a workspace-wide change lints everything
+                if let Some(p) = plan.as_ref().filter(|p| !p.workspace_wide) {
+                    let deps = ci_quick::workspace_deps(&metadata()?);
+                    let pkgs = ci_quick::with_dependents(&p.packages, &deps);
+                    c.arg("clippy");
+                    c.args(pkgs.iter().flat_map(|n| ["-p", n.as_str()]));
+                    c.args(["--all-targets", "--keep-going", "--", "-D", "warnings"]);
+                    return run(c, &format!("cargo clippy -p <{} packages> --all-targets --keep-going -- -D warnings", pkgs.len()));
+                }
                 c.args(["clippy", "--workspace", "--all-targets", "--keep-going", "--", "-D", "warnings"]);
                 run(c, "cargo clippy --workspace --all-targets --keep-going -- -D warnings")
             }),
@@ -723,10 +864,27 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
             }),
         ),
         (
+            "stamp",
+            Box::new(|| {
+                // `sdk/stamp` is its own workspace (excluded from the root one), so the steps above never see
+                // it. fmt runs on every `--quick`; clippy only when a file under it changed (or in a full run)
+                let dir = root.join("sdk/stamp");
+                let mut fmt = cargo();
+                fmt.current_dir(&dir).args(["fmt", "--", "--check"]);
+                run(fmt, "cargo fmt -- --check (in sdk/stamp)")?;
+                if !stamp_lint {
+                    return Ok(());
+                }
+                let mut c = cargo();
+                c.current_dir(&dir).args(["clippy", "--all-targets", "--locked", "--", "-D", "warnings"]);
+                run(c, "cargo clippy --all-targets --locked -- -D warnings (in sdk/stamp)")
+            }),
+        ),
+        (
             "test",
             Box::new(|| {
                 if let Some(p) = plan.as_ref().filter(|p| !p.workspace_wide) {
-                    return test_selected(&root, &p.packages, &ci_report::skip_log(&root, "test"));
+                    return test_selected(&root, &p.packages, &ci_report::skip_log(&root, "test"), true);
                 }
                 // on CI (`CI=true`): cargo-nextest with retries and the quarantine (ci/quarantine.toml);
                 // locally: strict `cargo test` unless `XTASK_NEXTEST=1` asks for the CI run
@@ -2090,6 +2248,11 @@ const RAW_SAMPLES: &[(&str, &str, &str)] = &[
         "raf-fuji-finepix-s200exr.raf",
         "https://raw.pixls.us/data/Fujifilm/FinePix%20S200EXR/DSCF4754.RAF",
         "2d4549067f92b33a222d7ded9460adb5ff6ce739ed92af9890c168e37170d4ff",
+    ),
+    (
+        "srf-sony-dsc-f828.srf",
+        "https://raw.pixls.us/data/Sony/DSC-F828/DSC06227.SRF",
+        "07739f94bcab0c7e198d418ac65172d0dce04bb84a7683ecffd0bfe4b32f6d79",
     ),
     (
         "raf-fuji-finepix-s2pro.raf",
@@ -3731,7 +3894,12 @@ fn fetch_pinned(dest: &Path, samples: &[(&str, &str, &str)], bad: &mut Vec<Strin
         let out = dest.join(name);
         if !out.exists() {
             let mut curl = Command::new("curl");
-            curl.args(["-fsSL", "-o"]).arg(&out).arg(url);
+            // a stalled transfer (under 1 KB/s for a minute, or one file past 10 minutes) is retried
+            // instead of hanging the job until its time limit
+            curl.args(["-fsSL", "--retry", "5", "--retry-all-errors", "--retry-delay", "10", "--connect-timeout", "30"])
+                .args(["--speed-limit", "1024", "--speed-time", "60", "--max-time", "600", "-o"])
+                .arg(&out)
+                .arg(url);
             run(curl, &format!("curl {url}"))?;
         }
         let actual = file_sha256(&out)?;
@@ -3835,6 +4003,36 @@ mod corpus_tests {
     }
 }
 
+/// `cargo xtask fidelity`: the render-fidelity reference suite (`crates/pipeline/tests/it/fidelity.rs`,
+/// docs/testing-sil.md). `--regen` writes the local references; otherwise it compares against them.
+fn cmd_fidelity(args: &[&str]) -> Result<(), String> {
+    let mut c = cargo();
+    c.args(["test", "-p", "lcc-pipeline", "--test", "it", "fidelity::"]);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--regen" => {
+                c.env(env_name("FIDELITY_REGEN"), "1");
+            }
+            "--baseline" => {
+                c.env(env_name("FIDELITY_BASELINE"), "1");
+            }
+            "--refs" => {
+                let v = args.get(i + 1).ok_or("--refs needs a folder")?;
+                // cargo runs the test from crates/pipeline, so a relative folder is made absolute here
+                let dir = std::path::absolute(v).map_err(|e| format!("--refs {v}: {e}"))?;
+                c.env(env_name("FIDELITY_REFS"), dir);
+                i += 1;
+            }
+            other => return Err(format!("fidelity: unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    c.args(["--", "--nocapture"]);
+    let status = c.status().map_err(|e| format!("cargo test: {e}"))?;
+    if status.success() { Ok(()) } else { Err("render fidelity outside tolerance (aggregate numbers above)".into()) }
+}
+
 /// `cargo xtask sil`: the SIL harness (`apps/cli/tests/sil.rs`, docs/testing-sil.md).
 fn cmd_sil(args: &[&str]) -> Result<(), String> {
     let mut c = cargo();
@@ -3852,6 +4050,20 @@ fn cmd_sil(args: &[&str]) -> Result<(), String> {
             other => return Err(format!("sil: unknown option `{other}`")),
         }
         i += 1;
+    }
+    // the sync merge properties (crates/sync/src/proptests.rs) are part of the SIL run: no app process,
+    // but the same "nothing contradicts itself" checks for what devices exchange
+    let sync_only = filter.as_deref() == Some("sil_sync");
+    if filter.is_none() || sync_only {
+        let st = cargo().args(["test", "-p", "lcc-sync", "--lib", "proptests"]).status().map_err(|e| format!("cargo test: {e}"))?;
+        if !st.success() {
+            return Err("SIL sync properties failed (proptest prints the minimal failing case above)".into());
+        }
+        if sync_only {
+            return Ok(());
+        }
+        // the render-fidelity suite: compares when local references exist, skips otherwise
+        cmd_fidelity(&[])?;
     }
     if let Some(f) = &filter {
         c.arg(f);

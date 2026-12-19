@@ -1,15 +1,6 @@
-//! The Map module (Classic): a slippy map of the photos in view with pins and clusters,
-//! drag-to-geotag (from the filmstrip or grid, and by moving pins), track logs with Auto-Tag,
-//! saved locations (private ones keep their photos' positions out of exports), a location
-//! filter, place search and opt-in reverse geocoding.
-//!
-//! The library side is `lcc_engine::cmd::map` (`map.pins`, `map.geotag`, `map.saveLocation`, …);
-//! tiles, clustering, tracks and geocoders are `lcc_geo`. This module holds the view state
-//! (centre, zoom, style, tracks), persisted in `<settings>/map.json`, and the UI commands that
-//! drive it (`map.view`, `map.style`, `map.addServer`, `map.loadTrack`, `map.geotagAt`, …).
-
 mod info;
 mod side;
+pub(crate) use side::download_done;
 #[cfg(test)]
 mod tests;
 pub mod tiles;
@@ -29,30 +20,21 @@ use lcc_geo::tracks::Track;
 use crate::LccApp;
 use crate::module::{Module, ModuleId, ModuleKey, PanelId};
 
-/// What `map.json` keeps.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MapPrefs {
     pub lat: f64,
     pub lon: f64,
     pub zoom: f64,
-    /// Tile server id.
     pub style: String,
     pub servers: Vec<TileServer>,
-    /// Reverse geocoding: "off" | "offline" | "online".
     pub geocoder: String,
     pub endpoint: String,
-    /// The user allowed online lookups (search and reverse geocoding) — off by default.
     pub online_consent: bool,
-    /// Tile cache limit (MB).
     pub cache_mb: u64,
-    /// View ▸ Lock Markers: pins can't be dragged to a new position.
     pub lock_markers: bool,
-    /// View ▸ Show Saved Location Overlay: the saved locations' circles and names.
     pub show_saved: bool,
-    /// View ▸ Show Map Info: the box naming the centre's place, zoom and style.
     pub show_info: bool,
-    /// View ▸ Show Map Key: the legend of the map's symbols.
     pub show_key: bool,
 }
 
@@ -76,59 +58,117 @@ impl Default for MapPrefs {
     }
 }
 
-/// A loaded track log.
 pub struct LoadedTrack {
     pub path: String,
     pub track: Track,
     pub shown: bool,
 }
 
-/// Background network work the map started (search, geocoding, dataset download).
-pub enum Job {
-    Search(Receiver<Result<Vec<(String, LatLon)>, String>>),
-    Geocode(Receiver<Result<Value, String>>),
-    Download(Receiver<Result<usize, String>>),
+/// Why a place search gave no answer. The geocoding crate's messages are English, so a request it
+/// refuses before sending anything ([`lcc_geo::GeoError::Invalid`]: empty or over-long search text,
+/// a geocoding server address a search can't use) is told apart here and worded through `tr`.
+#[derive(Debug, PartialEq)]
+pub enum SearchFailure {
+    Refused,
+    Failed(String),
 }
 
-/// The Map module's state (not in `ui.json`: `map.json` beside it).
+impl From<String> for SearchFailure {
+    fn from(e: String) -> Self {
+        SearchFailure::Failed(e)
+    }
+}
+
+impl From<&str> for SearchFailure {
+    fn from(e: &str) -> Self {
+        SearchFailure::Failed(e.to_string())
+    }
+}
+
+pub enum Job {
+    Search(Receiver<Result<Vec<(String, LatLon)>, SearchFailure>>),
+    Geocode(Receiver<Result<Value, String>>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocationEditor {
+    pub original: Option<String>,
+    pub name: String,
+    pub centre: LatLon,
+    pub radius: f64,
+    pub private: bool,
+    pub km: bool,
+    pub error: Option<String>,
+}
+
+impl LocationEditor {
+    pub fn json(&self) -> Value {
+        json!({"original": self.original, "name": self.name, "lat": self.centre.lat, "lon": self.centre.lon, "radius": self.radius, "private": self.private, "error": self.error})
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocationHandle {
+    Centre,
+    Edge,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocationDrag {
+    pub name: Option<String>,
+    pub handle: LocationHandle,
+    pub grab: egui::Vec2,
+    pub centre: LatLon,
+    pub radius: f64,
+}
+
 pub struct MapUi {
     pub prefs: MapPrefs,
-    /// Where `prefs` are saved (`None`: tests and headless hosts, which never touch the user's files).
     pub prefs_path: Option<PathBuf>,
     started: bool,
     pub tiles: tiles::TileLoader,
     pub filter: LocationFilter,
     pub tracks: Vec<LoadedTrack>,
-    /// Camera clock's offset for Auto-Tag (`+02:00`).
     pub offset: String,
     pub search: String,
-    /// Map ▸ Search…: the side panel's search box takes focus on the next frame.
     pub focus_search: bool,
     pub results: Vec<(String, LatLon)>,
+    pub location_matches: Vec<String>,
     pub jobs: Vec<Job>,
-    /// The new-location form.
-    pub new_name: String,
-    pub new_radius: f64,
-    pub new_private: bool,
-    /// The add-server form.
+    pub editor: Option<LocationEditor>,
+    pub active_location: Option<String>,
+    pub dragging_location: Option<LocationDrag>,
     pub new_server: (String, String, String),
-    /// A pin being dragged: its photos.
     pub dragging_pin: Option<Vec<u64>>,
-    /// Where the open context menu was opened.
     pub menu_at: Option<LatLon>,
-    /// Pins as drawn last frame: (screen centre, photo ids) — for `map.inspect`-style queries and tests.
     pub drawn: Vec<(egui::Pos2, Vec<u64>)>,
-    /// The selection the map last saw (sorted ids): a filmstrip selection change reveals the new
-    /// pins when they lie off screen (fork #741). `None` before the first frame.
+    pub hover_card: Option<HoverCard>,
+    pub glide: Option<Glide>,
     pub last_selection: Option<Vec<u64>>,
-    /// The map canvas (screen), last frame.
     pub canvas: Option<egui::Rect>,
-    /// The offline place list (`None`: not read yet; `Some(None)`: not downloaded).
-    pub(crate) names: Option<Option<std::sync::Arc<lcc_geo::geocode::GeoNames>>>,
-    /// The place named for the centre last looked up: (centre, name).
+    /// The place names the info box shows the map centre's place from.
+    pub(crate) names: lcc_geo::geocode::GeoNamesCache,
     centre_name: Option<(LatLon, Option<String>)>,
     pins_cache: Option<(u64, usize, String, i64, std::sync::Arc<Vec<lcc_geo::Cluster<u64>>>)>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverCard {
+    pub ids: Vec<u64>,
+    pub index: usize,
+    pub anchor: egui::Pos2,
+    pub rect: Option<egui::Rect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glide {
+    pub from: (f64, f64),
+    pub to: (f64, f64),
+    pub start: f64,
+    pub last: LatLon,
+}
+
+pub const GLIDE_SECONDS: f64 = 0.45;
 
 impl Default for MapUi {
     fn default() -> Self {
@@ -143,24 +183,26 @@ impl Default for MapUi {
             search: String::new(),
             focus_search: false,
             results: Vec::new(),
+            location_matches: Vec::new(),
             jobs: Vec::new(),
-            new_name: String::new(),
-            new_radius: 200.0,
-            new_private: false,
+            editor: None,
+            active_location: None,
+            dragging_location: None,
             new_server: Default::default(),
             dragging_pin: None,
             menu_at: None,
             drawn: Vec::new(),
+            hover_card: None,
+            glide: None,
             last_selection: None,
             canvas: None,
-            names: None,
+            names: lcc_geo::geocode::GeoNamesCache::default(),
             centre_name: None,
             pins_cache: None,
         }
     }
 }
 
-/// `<settings>/` (never in tests).
 fn settings_dir() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
@@ -176,7 +218,6 @@ fn settings_dir() -> Option<PathBuf> {
 }
 
 impl MapUi {
-    /// First use: read `map.json`, start the tile fetcher with its disk cache.
     pub fn start(&mut self, headless: bool) {
         if self.started {
             return;
@@ -201,7 +242,6 @@ impl MapUi {
         }
     }
 
-    /// Keep hostile or stale prefs in range.
     fn sanitize(&mut self) {
         let p = &mut self.prefs;
         if !LatLon::new(p.lat, p.lon).is_valid() {
@@ -262,8 +302,6 @@ impl MapUi {
         }
     }
 
-    /// The map view as a rectangle of positions, from the canvas drawn last frame (`None` before
-    /// the first frame). A view wider than the world spans every longitude.
     pub fn view_bounds(&self) -> Option<lcc_engine::cmd::map::Bounds> {
         let r = self.canvas?;
         let nw = view::screen_to_geo(self, r, r.min);
@@ -277,14 +315,10 @@ impl MapUi {
         })
     }
 
-    /// The photos the filmstrip under the map shows: the photos in view that pass the Location
-    /// Filter (fork #783).
     pub fn film_ids(&self, app_session: &mut lcc_engine::Session) -> Vec<lcc_catalog::PhotoId> {
         lcc_engine::cmd::map::in_view(app_session, &self.filter, self.view_bounds())
     }
 
-    /// The pins for the photos in view at the current zoom (cached per catalog revision, filter and zoom step;
-    /// shared, so a frame doesn't copy 50k clusters — P6.1).
     pub fn pins(&mut self, app_session: &mut lcc_engine::Session) -> std::sync::Arc<Vec<lcc_geo::Cluster<u64>>> {
         let rev = app_session.catalog.revision;
         let n = app_session.visible().len();
@@ -306,12 +340,6 @@ impl MapUi {
     }
 }
 
-// ---------- revealing a selection (fork #741)
-
-/// Move the map so the selected photos' pins are on screen. Only when at least one lies off the
-/// map canvas, and then only by panning (the zoom stays, so a look around isn't yanked); `force`
-/// re-frames and zooms in on the pins even when they are already visible — a double-clicked
-/// filmstrip thumbnail. Returns whether the view moved.
 pub fn reveal_selection(app: &mut LccApp, force: bool) -> bool {
     let mut sel: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
     sel.sort_unstable();
@@ -331,13 +359,61 @@ pub fn reveal_selection(app: &mut LccApp, force: bool) -> bool {
         return false;
     }
     let Some((c, zf)) = lcc_geo::mercator::fit(&pts, f64::from(r.width()), f64::from(r.height())) else { return false };
-    // without `force`: only zoom out when the pins don't fit at the current zoom, never in
     let zoom = if force { zf } else { zf.min(app.map.prefs.zoom) };
     app.map.set_view(c, zoom);
     true
 }
 
-// ---------- the Module
+pub fn centre_on_photo(app: &mut LccApp, id: lcc_catalog::PhotoId, now: f64) -> bool {
+    let Some(to) = app.session.catalog.photo(id).and_then(|p| p.meta.gps).map(|g| LatLon::new(g.0, g.1)).filter(|g| g.is_valid()) else {
+        return false;
+    };
+    let mut sel: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
+    sel.sort_unstable();
+    app.map.last_selection = Some(sel);
+    let from = lcc_geo::mercator::project(app.map.centre());
+    let mut target = lcc_geo::mercator::project(to);
+    let dx = target.0 - from.0;
+    target.0 = from.0 + (dx - dx.round());
+    let world = lcc_geo::mercator::world_px(app.map.prefs.zoom);
+    let px = (target.0 - from.0).hypot(target.1 - from.1) * world;
+    if px < 0.5 {
+        app.map.glide = None;
+        return false;
+    }
+    let r = app.map.canvas.unwrap_or_else(|| egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0)));
+    let near = px <= 3.0 * f64::from(r.width().max(r.height()));
+    let zoom = app.map.prefs.zoom;
+    if near {
+        app.map.glide = Some(Glide { from, to: target, start: now, last: app.map.centre() });
+    } else {
+        app.map.glide = None;
+        app.map.set_view(to, zoom);
+        app.map.save();
+    }
+    true
+}
+
+pub fn glide_step(m: &mut MapUi, now: f64) -> bool {
+    let Some(g) = m.glide else { return false };
+    let c = m.centre();
+    if (c.lat - g.last.lat).abs() > 1e-9 || (c.lon - g.last.lon).abs() > 1e-9 {
+        m.glide = None;
+        return false;
+    }
+    let t = ((now - g.start) / GLIDE_SECONDS).clamp(0.0, 1.0);
+    let e = t * t * (3.0 - 2.0 * t);
+    let at = lcc_geo::mercator::unproject(g.from.0 + (g.to.0 - g.from.0) * e, g.from.1 + (g.to.1 - g.from.1) * e);
+    let zoom = m.prefs.zoom;
+    m.set_view(at, zoom);
+    if t >= 1.0 {
+        m.glide = None;
+        m.save();
+        return false;
+    }
+    m.glide = Some(Glide { last: m.centre(), ..g });
+    true
+}
 
 pub struct MapModule;
 pub static MAP: MapModule = MapModule;
@@ -347,7 +423,11 @@ impl Module for MapModule {
         ModuleId::Map
     }
     fn left_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::MAP_LEFT
+    }
+    // the window's shared columns stay away: `view::center` draws both sides
+    fn own_sides(&self) -> bool {
+        true
     }
     fn right_panels(&self) -> &'static [PanelId] {
         &[]
@@ -364,13 +444,9 @@ impl Module for MapModule {
     }
 }
 
-/// Map: `=` / `-` zoom in / out one level (Classic's Map keys).
 const MAP_KEYS: &[ModuleKey] =
     &[("Cmd+F", "map.focusSearch", "{}"), ("=", "map.view", r#"{"zoomBy": 1}"#), ("-", "map.view", r#"{"zoomBy": -1}"#), crate::help_overlay::KEY];
 
-// ---------- UI commands
-
-/// The Map module's UI commands: `(id, label, shortcut, menu)`; dispatched from `module::run`.
 pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("map.view", "Map View", None, ""),
     ("map.style", "Map Style", None, ""),
@@ -392,7 +468,99 @@ pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("map.tileCache", "Tile Cache", None, ""),
     ("map.showInfo", "Show Map Info", None, ""),
     ("map.showKey", "Show Map Key", None, ""),
+    ("map.newLocation", "New Saved Location", None, ""),
+    ("map.editLocation", "Edit Saved Location", None, ""),
+    ("map.locationEditor", "Edit Location Panel", None, ""),
 ];
+
+fn location_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+pub fn default_radius(lat: f64, zoom: f64) -> f64 {
+    let want = (lcc_geo::mercator::metres_per_px(lat, zoom) * 60.0).clamp(10.0, 100_000.0);
+    let decade = 10f64.powf(want.log10().floor());
+    [1.0, 2.0, 5.0, 10.0].into_iter().map(|k| k * decade).filter(|v| *v <= want).fold(decade, f64::max)
+}
+
+pub fn open_new_location(app: &mut LccApp, centre: LatLon, radius: Option<f64>) {
+    let mut n = app.session.catalog.saved_locations().count() + 1;
+    let mut name = crate::i18n::tr_format!("Location {n}", n = n);
+    while app.session.catalog.saved_location(&name).is_some() && n < 100_000 {
+        n += 1;
+        name = crate::i18n::tr_format!("Location {n}", n = n);
+    }
+    let radius = radius.unwrap_or_else(|| default_radius(centre.lat, app.map.prefs.zoom));
+    app.map.editor = Some(LocationEditor { original: None, name, centre, radius, private: false, km: radius >= 1000.0, error: None });
+    app.map.active_location = None;
+}
+
+pub fn open_edit_location(app: &mut LccApp, name: &str) -> Result<(), String> {
+    let l = app.session.catalog.saved_location(name).cloned().ok_or_else(|| format!("no saved location `{name}`"))?;
+    app.map.editor = Some(LocationEditor {
+        original: Some(l.name.clone()),
+        name: l.name.clone(),
+        centre: l.centre(),
+        radius: l.radius,
+        private: l.private,
+        km: l.radius >= 1000.0,
+        error: None,
+    });
+    app.map.active_location = Some(l.name);
+    Ok(())
+}
+
+pub fn save_location_editor(app: &mut LccApp) -> Result<Value, String> {
+    let ed = app.map.editor.clone().ok_or("no saved location is being edited")?;
+    let name = ed.name.trim().to_string();
+    let refuse = |app: &mut LccApp, why: String| {
+        if let Some(e) = app.map.editor.as_mut() {
+            e.error = Some(why.clone());
+        }
+        Err(why)
+    };
+    if name.is_empty() {
+        return refuse(app, crate::i18n::tr("Give the location a name").to_string());
+    }
+    let same = ed.original.as_deref().is_some_and(|o| location_key(o) == location_key(&name));
+    if !same && app.session.catalog.saved_location(&name).is_some() {
+        return refuse(app, crate::i18n::tr_format!("A saved location named “{name}” already exists", name = name));
+    }
+    let rename = ed.original.as_deref().filter(|o| *o != name);
+    let params = json!({"name": name, "lat": ed.centre.lat, "lon": ed.centre.lon, "radius": ed.radius, "private": ed.private, "rename": rename});
+    match app.run("map.saveLocation", params) {
+        Ok(v) => {
+            if let (Some(o), LocationFilter::Location(f)) = (ed.original.as_deref(), &app.map.filter)
+                && location_key(o) == location_key(f)
+            {
+                app.map.filter = LocationFilter::Location(name.clone());
+            }
+            app.map.editor = None;
+            app.map.active_location = Some(name);
+            Ok(v)
+        }
+        Err(e) => refuse(app, e),
+    }
+}
+
+pub fn delete_location_editor(app: &mut LccApp) -> Result<Value, String> {
+    let ed = app.map.editor.clone().ok_or("no saved location is being edited")?;
+    let Some(name) = ed.original else {
+        app.map.editor = None;
+        return Ok(json!({"deleted": null}));
+    };
+    let v = app.run("map.deleteLocation", json!({"name": name}))?;
+    if matches!(&app.map.filter, LocationFilter::Location(f) if location_key(f) == location_key(&name)) {
+        app.map.filter = LocationFilter::All;
+    }
+    app.map.editor = None;
+    app.map.active_location = None;
+    Ok(v)
+}
+
+pub fn radius_label(m: f64) -> String {
+    if m >= 1000.0 { format!("{:.2} km", m / 1000.0).replace(".00 km", " km") } else { format!("{} m", m.round()) }
+}
 
 fn f(p: &Value, k: &str) -> Option<f64> {
     p.get(k).and_then(Value::as_f64)
@@ -410,10 +578,10 @@ fn view_json(app: &LccApp) -> Value {
         "pins": m.drawn.iter().map(|(p, ids)| json!({"x": p.x, "y": p.y, "ids": ids})).collect::<Vec<_>>(),
         "tiles": {"loaded": m.tiles.loaded, "failed": m.tiles.failed, "error": m.tiles.last_error, "fetcher": m.tiles.has_fetcher()},
         "attribution": m.server().attribution,
+        "locationEditor": m.editor.as_ref().map(LocationEditor::json), "activeLocation": m.active_location,
     })
 }
 
-/// Run a map UI command; `None`: not one.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if !COMMANDS.iter().any(|c| c.0 == id) {
         return None;
@@ -437,6 +605,59 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 app.map.save();
             }
             Ok(view_json(app))
+        }
+        "map.newLocation" => {
+            let c = app.map.centre();
+            let at = LatLon::new(f(p, "lat").unwrap_or(c.lat), f(p, "lon").unwrap_or(c.lon));
+            if !at.is_valid() {
+                return Err(format!("{}, {} is not a position", at.lat, at.lon));
+            }
+            let radius = f(p, "radius").filter(|r| r.is_finite() && (lcc_geo::places::MIN_RADIUS_M..=lcc_geo::places::MAX_RADIUS_M).contains(r));
+            open_new_location(app, at, radius);
+            if let (Some(n), Some(e)) = (s(p, "name"), app.map.editor.as_mut()) {
+                e.name = n.to_string();
+            }
+            Ok(json!({"editor": app.map.editor.as_ref().map(LocationEditor::json)}))
+        }
+        "map.editLocation" => {
+            let name = s(p, "name").ok_or("missing `name`")?.to_string();
+            open_edit_location(app, &name)?;
+            Ok(json!({"editor": app.map.editor.as_ref().map(LocationEditor::json)}))
+        }
+        "map.locationEditor" => {
+            if let Some(e) = app.map.editor.as_mut() {
+                if let Some(n) = s(p, "name") {
+                    e.name = n.to_string();
+                }
+                if let Some(r) = f(p, "radius") {
+                    if !(r.is_finite() && (lcc_geo::places::MIN_RADIUS_M..=lcc_geo::places::MAX_RADIUS_M).contains(&r)) {
+                        return Err(format!("the radius is {}–{} m", lcc_geo::places::MIN_RADIUS_M, lcc_geo::places::MAX_RADIUS_M));
+                    }
+                    e.radius = r;
+                }
+                if let (Some(lat), Some(lon)) = (f(p, "lat"), f(p, "lon")) {
+                    let at = LatLon::new(lat, lon);
+                    if !at.is_valid() {
+                        return Err(format!("{lat}, {lon} is not a position"));
+                    }
+                    e.centre = at;
+                }
+                if let Some(v) = p.get("private").and_then(Value::as_bool) {
+                    e.private = v;
+                }
+            }
+            match s(p, "action") {
+                None => {}
+                Some("save") => {
+                    save_location_editor(app)?;
+                }
+                Some("delete") => {
+                    delete_location_editor(app)?;
+                }
+                Some("cancel") => app.map.editor = None,
+                Some(other) => return Err(format!("action is save|delete|cancel, not `{other}`")),
+            }
+            Ok(json!({"editor": app.map.editor.as_ref().map(LocationEditor::json), "active": app.map.active_location}))
         }
         "map.showInfo" | "map.showKey" => {
             let flag = if id == "map.showInfo" { &mut app.map.prefs.show_info } else { &mut app.map.prefs.show_key };
@@ -565,7 +786,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.run("photo.autoTagTracklog", params)
         }
         "map.geotagAt" => {
-            // a screen point of the map (control channel / tests): what a drop there does
             let (x, y) = (f(p, "x").ok_or("missing `x`")?, f(p, "y").ok_or("missing `y`")?);
             let r = app.map.canvas.ok_or("the map isn't on screen")?;
             let at = view::screen_to_geo(&app.map, r, egui::pos2(x as f32, y as f32));
@@ -606,7 +826,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         "map.search" => {
             let q = s(p, "query").ok_or("missing `query`")?.to_string();
             app.map.search = q.clone();
-            side::search(app, &q)
+            if p.get("online").and_then(Value::as_bool).unwrap_or(false) { side::search_online(app, &q) } else { side::search(app, &q) }
         }
         "map.geocoder" => {
             if let Some(g) = s(p, "provider") {

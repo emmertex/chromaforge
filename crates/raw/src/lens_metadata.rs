@@ -1,39 +1,33 @@
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
-//! Lens-correction data a raw file records, kept with where it came from and separately from what the app
-//! applies.
-//!
-//! A readable table is not a correction. Each component carries a [`SonyLensStatus`]: only
-//! [`SonyLensStatus::Applied`] components were converted into the image's `OpcodeList3`, and that is decided by
-//! independent validation per model, coding and component (see `docs/sony-lens-corrections.md`), never by the mere
-//! presence of a table. Everything else here is metadata for diagnostics and later validation work.
+//! Lens-correction data a raw file records, kept with provenance, separate from what the app applies. A readable
+//! table is not a correction: only [`SonyLensStatus::Applied`] components went into `OpcodeList3`, decided by
+//! independent validation per model/coding/component (see `docs/sony-lens-corrections.md`), never by table presence.
 
 use crate::Rect;
 use serde::{Deserialize, Serialize};
 
-/// Vendor lens-correction metadata of a raw file (see the module docs). Empty for formats that record none, or
-/// whose tables are read straight into opcodes.
+/// Vendor lens-correction metadata of a raw file (see module docs). Empty when the format records none, or reads
+/// its tables straight into opcodes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LensMetadata {
-    /// Sony ARW: the raw image IFD's shading, lateral chromatic aberration and distortion records, with their
-    /// encrypted `SR2SubIFD` copies. `None` when neither directory holds any of them.
+    /// Sony ARW: raw-IFD shading/CA/distortion records, with their encrypted `SR2SubIFD` copies. `None` when
+    /// neither directory holds any.
     #[serde(default)]
     pub sony: Option<SonyLensCorrections>,
 }
 
-/// Sony's in-file lens-correction record: three independent components, each a camera setting and a radial table.
+/// Sony's in-file lens-correction record: three independent components, each a camera setting + radial table.
 ///
-/// Tag identities and storage types from the ExifTool EXIF / Sony tag-name documentation: raw-IFD `0x7031` / `0x7032`
-/// (shading, "VignettingCorrection" / "VignettingCorrParams"), `0x7034` / `0x7035` (lateral chromatic aberration),
-/// `0x7036` / `0x7037` (distortion), and the `SR2SubIFD` tables `0x797d`, `0x7980`, `0x7982`. The `SR2SubIFD` setting
-/// tags `0x797c`, `0x797f`, `0x7981` are unnamed there; they sit next to the tables and equal the raw-IFD settings
-/// in every file inspected.
+/// Tags from the ExifTool EXIF/Sony tag-name documentation: raw-IFD `0x7031`/`0x7032` (shading), `0x7034`/`0x7035`
+/// (lateral CA), `0x7036`/`0x7037` (distortion), `SR2SubIFD` tables `0x797d`/`0x7980`/`0x7982`. The `SR2SubIFD`
+/// setting tags `0x797c`/`0x797f`/`0x7981` are unnamed there but sit next to the tables and equal the raw-IFD
+/// settings in every file inspected.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SonyLensCorrections {
-    /// Shading (vignetting): 16 radial samples whose gain function, radius convention and processing stage are not
-    /// established. Opaque signed data.
+    /// Shading: 16 radial samples; gain function, radius convention, processing stage not established. Opaque signed data.
     pub shading: SonyComponent<[i16; 16]>,
-    /// Lateral chromatic aberration: two 16-sample radial curves. A public analysis reads them as red, then blue,
-    /// relative to green; that is not validated here.
+    /// Lateral CA: two 16-sample radial curves, read as red then blue relative to green per a public analysis; not
+    /// validated here.
     pub chromatic_aberration: SonyComponent<[[i16; 16]; 2]>,
     /// Distortion: 16 radial samples (see `docs/sony-lens-corrections.md` for the validated interpretation).
     pub distortion: SonyComponent<[i16; 16]>,
@@ -55,18 +49,17 @@ pub struct SonyComponent<T> {
 /// One field read from the raw IFD and from the `SR2SubIFD`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SonyField<T> {
-    /// The value in use: the raw IFD's when it holds a well-formed one, else the `SR2SubIFD`'s when the raw IFD
-    /// lacks the tag. `None` when no copy is usable, and when the raw IFD's copy is malformed: a corrupt field is
-    /// reported, not silently replaced by the other copy. The raw IFD's copy is the one the TIFF reader that decodes
-    /// the image parsed (its first occurrence, within the reader's limits).
+    /// The value in use: the raw IFD's when well-formed, else the `SR2SubIFD`'s when the raw IFD lacks the tag.
+    /// `None` when no copy is usable, or the raw IFD's is malformed — a corrupt field is reported, never silently
+    /// replaced by the other copy.
     pub value: Option<T>,
     pub source: Option<SonySource>,
     pub raw_ifd: SonyCopy,
     pub sr2: SonyCopy,
     /// Whether the two copies are equal, when both are well-formed. The raw IFD's wins when they differ.
     pub copies_agree: Option<bool>,
-    /// Diagnostics: the tag occurs more than once in the raw IFD / the `SR2SubIFD`. Only the first occurrence is used,
-    /// as the TIFF reader does (the raw IFD's: the first one whose values it could read).
+    /// Diagnostics: the tag occurs more than once in the raw IFD / `SR2SubIFD`; only the first occurrence is used,
+    /// as the TIFF reader does.
     #[serde(default)]
     pub raw_ifd_repeated: bool,
     #[serde(default)]

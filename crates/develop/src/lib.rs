@@ -1,48 +1,63 @@
-//! The non-destructive edit model of the app.
-//!
-//! [`DevelopSettings`] is the complete description of a photo's look: pure, serializable data.
-//! The pipeline evaluates it; the catalog stores it; presets, copy/paste, sync, versions and history
-//! are operations on it. Numeric sliders are addressed by id through [`controls`].
+//! Non-destructive edit model: [`DevelopSettings`] is pure, serializable state; numeric sliders are addressed via [`controls`].
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod base_curve;
 pub mod brush_model;
 pub mod controls;
 pub mod levels_curve;
 mod levels_table;
+pub mod path_mask;
 pub mod presets;
 pub mod recipe;
+pub mod remove_selection;
 pub mod retouch;
 pub mod segmask;
 pub mod settings;
+pub mod tone_eq;
 pub mod vignetting_calibration;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Shade, Track};
-pub use presets::{Preset, SettingItem, SettingsGroup, SettingsPick, apply_partial, extract_groups};
+pub use path_mask::PathNode;
+pub use presets::{Preset, SettingItem, SettingsGroup, SettingsPick, apply_partial, extract_groups, try_apply_partial};
+pub use remove_selection::{RemoveSelection, SelOp, SelPart, SelStroke};
 pub use retouch::{MAX_RETOUCH_MASKS, PartRequest, Retouch, RetouchAnalysis, RetouchMask, RetouchPart, RetouchTeeth};
 pub use segmask::SegMask;
 pub use settings::*;
+pub use tone_eq::ToneEq;
 pub use vignetting_calibration::{
     DEFAULT_VIGNETTING_CALIBRATION_PERCENT, EmbeddedVignettingMap, EvCodes, VignettingMapId, VignettingMapOrigin, absorb_portable, embed_portable,
 };
 
 use serde_json::Value;
 
-/// The default look (Craft Colour): adds nothing of its own, so over a camera profile with a look of its own (a
-/// tone curve or look table) the photo develops with that look, "As profile".
+/// Default look ("As profile"): adds nothing, so camera profile look/tone curve applies.
 pub const DEFAULT_LOOK: &str = "lc.color";
 
+/// Clamps finite `v` to `lo..=hi`, else `or`; normalizes `-0.0` to `0.0`.
+pub fn clamp_finite(v: f64, lo: f64, hi: f64, or: f64) -> f64 {
+    (if v.is_finite() { v.clamp(lo, hi) } else { or }) + 0.0
+}
+
+fn unit_point(p: lcc_geom::Point) -> lcc_geom::Point {
+    let unit = |v: f64| clamp_finite(v, 0.0, 1.0, 0.0);
+    lcc_geom::Point::new(unit(p.x), unit(p.y))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadableSettings {
+    pub settings: DevelopSettings,
+    pub kept: Value,
+    pub dropped: Vec<(String, String)>,
+}
+
 impl DevelopSettings {
-    /// Whether the camera profile's own look (its tone curve and look table) applies: with the default look ("As
-    /// profile", [`DEFAULT_LOOK`]). Any other look sits on the camera profile's calibration only, so two looks are
-    /// never stacked (OneSlips, LR-PROF-LAYERS). Settings from before this rule keep their JSON: a photo on the
-    /// default look renders as it did, one on another look loses the camera profile's look under it.
+    /// True when the camera profile's own look/tone curve applies (default look only; other looks replace it, never stack).
     pub fn keeps_camera_look(&self) -> bool {
         self.profile.id.is_empty() || self.profile.id == DEFAULT_LOOK
     }
 
-    /// Settings for a freshly imported raw file (Lightroom applies capture sharpening and colour
-    /// noise reduction by default to raw files).
+    /// Raw import defaults (Lightroom capture sharpening + colour NR).
     pub fn for_raw(as_shot_temp: f64, as_shot_tint: f64) -> DevelopSettings {
         let mut s = DevelopSettings::default();
         s.wb.temp = as_shot_temp;
@@ -61,21 +76,85 @@ impl DevelopSettings {
         serde_json::from_value(v.clone())
     }
 
-    /// [`Self::from_json`] for settings from outside the app, such as a sidecar's `lc:settings`
-    /// (issue #2555): kept in range as [`Self::merged`] keeps them.
+    /// `from_json` for untrusted/sidecar input (#2555): clamps out-of-range values and deduplicates mask ids.
     pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let mut s = DevelopSettings::from_json(v)?;
         s.keep_in_range(&DevelopSettings::default());
+        s.renumber_duplicate_mask_ids();
         Ok(s)
     }
 
-    /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
-    /// names no [`WbScale`] keeps the meaning it always had (`Legacy`), whatever scale these settings were on: a
-    /// partial from before the scale existed, or one that never said, must not become Kelvin by landing on
-    /// Kelvin settings. Out-of-range values are brought back into range ([`DevelopSettings::keep_in_range`]).
-    /// A flat-field map (`optics.vignetting_calibration`, an id) named without `optics.vignetting_calibration_amount` comes at the default
-    /// amount (100); `null` removes it and keeps the amount. A portable partial's map (`optics.vignetting_calibration_map`) only
-    /// sets the id here: storing the map is the catalog's ([`vignetting_calibration::absorb_portable`]).
+    /// Assigns fresh ids past the max to any duplicate mask ids (commands address masks by id).
+    pub fn renumber_duplicate_mask_ids(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.masks.iter().map(|m| m.id).max().unwrap_or(0);
+        for m in &mut self.masks {
+            if !seen.insert(m.id) {
+                next = next.saturating_add(1);
+                m.id = next;
+                seen.insert(next);
+            }
+        }
+    }
+
+    /// Like `from_untrusted_json`, but on whole-doc failure tries each top-level key independently over defaults,
+    /// returning readable keys in `kept` and failing keys in `dropped`.
+    pub fn from_untrusted_json_keeping_readable(v: &Value) -> Result<ReadableSettings, serde_json::Error> {
+        match DevelopSettings::from_untrusted_json(v) {
+            Ok(settings) => Ok(ReadableSettings { settings, kept: v.clone(), dropped: Vec::new() }),
+            Err(whole) => {
+                let Some(object) = v.as_object() else { return Err(whole) };
+                let base = DevelopSettings::default().to_json();
+                let mut kept = serde_json::Map::new();
+                let mut dropped = Vec::new();
+                for (key, value) in object {
+                    let mut trial = base.clone();
+                    if let Some(o) = trial.as_object_mut() {
+                        o.insert(key.clone(), value.clone());
+                    }
+                    match DevelopSettings::from_json(&trial) {
+                        Ok(_) => {
+                            kept.insert(key.clone(), value.clone());
+                        }
+                        Err(e) => dropped.push((key.clone(), e.to_string())),
+                    }
+                }
+                let kept = Value::Object(kept);
+                // (each key read on its own; read together they could still not, in which case the whole error stands)
+                let mut settings = DevelopSettings::default().merged(&kept).map_err(|_| whole)?;
+                settings.renumber_duplicate_mask_ids();
+                Ok(ReadableSettings { settings, kept, dropped })
+            }
+        }
+    }
+
+    /// Applies `kept` over defaults while preserving `self`'s values for `dropped` (unreadable) keys.
+    pub fn merged_readable(&self, kept: &Value, dropped: &[String]) -> Result<DevelopSettings, serde_json::Error> {
+        let mut doc = kept.as_object().cloned().unwrap_or_default();
+        if let Some(own) = self.to_json().as_object() {
+            for key in dropped {
+                // (a key at its default is not in `own`: it is then the default, which is what these settings have)
+                if let Some(v) = own.get(key) {
+                    doc.insert(key.clone(), v.clone());
+                } else {
+                    doc.remove(key);
+                }
+            }
+        }
+        // `process` is the one field whose reading default is not `Default`'s: a document that leaves it out is V1 (saved
+        // settings leave it out while a photo is on V1), where the defaults the merge starts from are the latest process.
+        // Read as a whole the document would be V1, so it is here, and a photo on V1 whose `process` is among the
+        // unreadable keys is still on V1 (an own value that was not V1 was put in above)
+        if !doc.contains_key("process") {
+            doc.insert("process".to_string(), serde_json::to_value(ProcessVersion::legacy()).unwrap_or(Value::Null));
+        }
+        let mut merged = DevelopSettings::default().merged(&Value::Object(doc))?;
+        merged.renumber_duplicate_mask_ids();
+        Ok(merged)
+    }
+
+    /// Merge a partial JSON object into `self`, clamping out-of-range values.
+    /// Unspecified `wb.scale` stays `Legacy`; `optics.vignetting_calibration` defaults amount to 100 (`null` clears id only).
     pub fn merged(&self, partial: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let partial = vignetting_calibration::complete_partial(partial);
         let mut owned;
@@ -104,6 +183,9 @@ impl DevelopSettings {
     /// is clipped to the photo first; a turned crop may reach past 0..1 and is bounded where the photo's size is known
     /// (`CropGeometry::bounded`, applied by the pipeline).
     fn keep_in_range(&mut self, before: &DevelopSettings) {
+        if !self.profile.base_curve.is_empty() && !base_curve::is_valid_id(&self.profile.base_curve) {
+            self.profile.base_curve.clear();
+        }
         for c in controls::CONTROLS {
             if let Some(v) = controls::get(self, c.id) {
                 controls::set(self, c.id, v);
@@ -111,8 +193,49 @@ impl DevelopSettings {
         }
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
-            *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
+            *p = unit_point(*p);
         }
+        for p in &mut self.point_colors {
+            *p = p.clamped();
+        }
+        for stroke in self.lens_blur.focus_strokes.iter_mut().chain(&mut self.lens_blur.blur_strokes) {
+            stroke.keep_in_range();
+        }
+        // the masks' own sliders, curves and mixers go through the same range check: nothing else holds them, and
+        // `exposure: 1e30` reaches `exp2` as infinity (0 x inf is NaN: black pixels, NaN in a float export)
+        for m in &mut self.masks {
+            m.adjust = m.adjust.clamped();
+            // Refine Edges and Feather are 0..100 where they are used (`masks::evaluate_one`)
+            for v in [&mut m.refine, &mut m.feather] {
+                *v = clamp_finite(*v, 0.0, 100.0, 0.0);
+            }
+            for p in &mut m.point_colors {
+                *p = p.clamped();
+            }
+            for comp in &mut m.components {
+                comp.shape.keep_in_range();
+            }
+            let curve = &mut m.curve;
+            for p in [&mut curve.master, &mut curve.red, &mut curve.green, &mut curve.blue].into_iter().flatten() {
+                *p = unit_point(*p);
+            }
+            let mixer = &mut m.mixer;
+            for band in [
+                &mut mixer.red,
+                &mut mixer.orange,
+                &mut mixer.yellow,
+                &mut mixer.green,
+                &mut mixer.aqua,
+                &mut mixer.blue,
+                &mut mixer.purple,
+                &mut mixer.magenta,
+            ] {
+                for v in [&mut band.hue, &mut band.sat, &mut band.lum] {
+                    *v = clamp_finite(*v, -100.0, 100.0, 0.0);
+                }
+            }
+        }
+        self.tone_eq = self.tone_eq.sanitized();
         for ch in Levels::CHANNELS {
             if let Some(c) = self.levels.channel_mut(ch) {
                 *c = c.sanitized();
@@ -120,10 +243,11 @@ impl DevelopSettings {
         }
         let hsl = &mut self.hsl_curves;
         for p in [&mut hsl.hue, &mut hsl.sat, &mut hsl.lum].into_iter().flatten() {
-            *p = lcc_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(-1.0, 1.0));
+            let unit = |v: f64, lo: f64| clamp_finite(v, lo, 1.0, 0.0);
+            *p = lcc_geom::Point::new(unit(p.x, 0.0), unit(p.y, -1.0));
         }
         let g = &mut self.crop.geometry;
-        g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
+        g.angle = clamp_finite(g.angle, -45.0, 45.0, 0.0);
         if g.angle == 0.0 {
             g.rect = g.rect.intersect(&lcc_geom::Rect::UNIT);
         }
@@ -135,11 +259,21 @@ impl DevelopSettings {
 
     /// Stable 64-bit hash of the settings (FNV-1a over canonical JSON), for preview cache keys.
     pub fn hash64(&self) -> u64 {
-        let s = serde_json::to_string(self).unwrap_or_default();
+        // (serialization cannot fail for these settings; if it ever did, the Debug text, which differs with every setting, stands
+        // in, so no two settings share the one hash of an empty string)
+        let s = serde_json::to_string(self).unwrap_or_else(|_| format!("{self:?}"));
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in s.as_bytes() {
             h ^= *b as u64;
             h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        // a selected base curve: its file's content too (a replaced file refreshes previews); a missing one counts as 0
+        if !self.profile.base_curve.is_empty() {
+            let content = base_curve::content_hash(&self.profile.base_curve).unwrap_or(0);
+            for b in content.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
         }
         h
     }
@@ -182,7 +316,10 @@ impl DevelopSettings {
             || off("grading")
             || off("primaries")
             || off("levels")
+            || off("toneEq")
             || off("detail")
+            || (off("hsl") && !self.hsl_curves.is_neutral())
+            || (off("lensBlur") && self.lens_blur.enabled)
             || (off(PLUGIN_FILTERS_SECTION) && !self.plugin_filters.is_empty()))
         {
             return std::borrow::Cow::Borrowed(self);
@@ -216,11 +353,21 @@ impl DevelopSettings {
         if off("levels") {
             d.reset_section(Section::Levels);
         }
+        if off("toneEq") {
+            d.reset_section(Section::ToneEq);
+        }
         if off("detail") {
             d.reset_section(Section::Detail);
         }
+        // (the HSL Curves have an eye of their own in the editor; they are not controls, so no section resets them)
+        if off("hsl") {
+            d.hsl_curves = HslCurves::default();
+        }
         if off(PLUGIN_FILTERS_SECTION) {
             d.plugin_filters.clear();
+        }
+        if off("lensBlur") {
+            d.lens_blur.enabled = false;
         }
         std::borrow::Cow::Owned(d)
     }
@@ -266,6 +413,7 @@ impl DevelopSettings {
             // the Log variant is a switch, not a control: the whole group goes back to its default
             Section::Primaries => self.primaries = Primaries::default(),
             Section::Levels => self.levels = Levels::default(),
+            Section::ToneEq => self.tone_eq = ToneEq::default(),
             // the creative profile is not a control: the chosen look goes back to the default one,
             // and so does the camera's own local tone mapping
             Section::Profile => {
@@ -290,6 +438,10 @@ impl DevelopSettings {
 }
 
 #[cfg(test)]
+mod tests_base_curve;
+#[cfg(test)]
+mod tests_brightness;
+#[cfg(test)]
 mod tests_genfill;
 #[cfg(test)]
 mod tests_levels;
@@ -301,6 +453,10 @@ mod tests_levels_paths;
 mod tests_process;
 #[cfg(test)]
 mod tests_skin;
+#[cfg(test)]
+mod tests_tone_eq;
+#[cfg(test)]
+mod tests_untrusted_ranges;
 
 #[cfg(test)]
 mod tests {
@@ -443,6 +599,20 @@ mod tests {
         // within the limits, nothing changes
         let few = json!({"masks": [{"id": 3, "components": [linear.clone(), linear]}], "redEye": []});
         assert_eq!(DevelopSettings::from_json(&few).unwrap().masks[0].components.len(), 2);
+    }
+
+    /// Audit ENG-15: masks that share an id in a sidecar's settings get distinct ones.
+    #[test]
+    fn a_sidecars_duplicate_mask_ids_are_made_distinct() {
+        let mask = |id: u32, name: &str| serde_json::json!({"id": id, "name": name});
+        let v = serde_json::json!({"masks": [mask(3, "A"), mask(3, "B"), mask(4, "C"), mask(3, "D")]});
+        let s = DevelopSettings::from_untrusted_json(&v).unwrap();
+        let ids: Vec<u32> = s.masks.iter().map(|m| m.id).collect();
+        assert_eq!(ids[0], 3, "the first keeps its id");
+        assert_eq!(ids[2], 4);
+        let distinct: std::collections::HashSet<u32> = ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 4, "{ids:?}");
+        assert_eq!(s.masks.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C", "D"], "order and names kept");
     }
 
     /// `over_list_limits` and `cap_lists` cover the same lists: settings built in code past every

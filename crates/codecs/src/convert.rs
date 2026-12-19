@@ -1,5 +1,4 @@
-//! Shared tail of every decoder: interpret device samples (with ICC / container hints), linearize,
-//! split alpha, and optionally downscale in linear light.
+//! Shared decoder tail: interpret device samples (ICC/container hints), linearize, split alpha, optional linear downscale.
 
 use crate::icc::{self, IccColorModel, IccKind};
 use crate::space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
@@ -49,8 +48,7 @@ impl Buf {
     }
 }
 
-/// Divide associated alpha out of the colour samples of interleaved pixels of `ch` channels, the
-/// last of which is alpha (integer colour is capped at full scale; zero alpha leaves the colour).
+pub(crate) const VISIBLE_ALPHA: f32 = 1.0 / 1024.0;
 fn unpremultiply(buf: &mut Buf, ch: usize) {
     fn each<T: Copy>(v: &mut [T], ch: usize, f: impl Fn(T, T) -> T) {
         if ch < 2 {
@@ -70,14 +68,14 @@ fn unpremultiply(buf: &mut Buf, ch: usize) {
         // (non-finite samples clipped first, as the colour conversion and the alpha plane clip them)
         Buf::F32(v) => each(v, ch, |c, a| {
             let (c, a) = (normalize_float(c), normalize_float(a).clamp(0.0, 1.0));
-            if a > 0.0 { c / a } else { c }
+            if a >= VISIBLE_ALPHA { c / a } else { c }
         }),
     }
 }
 
 /// Clip non-finite device samples before colour conversion, preserving finite extended range.
 #[inline]
-fn normalize_float(value: f32) -> f32 {
+pub(crate) fn normalize_float(value: f32) -> f32 {
     if value == f32::INFINITY {
         1.0
     } else if value.is_finite() {
@@ -87,39 +85,35 @@ fn normalize_float(value: f32) -> f32 {
     }
 }
 
-/// Interleaved device samples as produced by a format decoder.
+/// Interleaved device samples from a format decoder.
 pub(crate) struct Raw {
     pub width: usize,
     pub height: usize,
     pub model: Model,
-    /// One extra (last) channel of alpha.
     pub alpha: bool,
-    /// Alpha is premultiplied into the colour channels.
     pub premultiplied: bool,
     pub buf: Buf,
     pub bit_depth: u8,
 }
 
-/// Metadata and colour hints gathered from the container.
 #[derive(Default)]
 pub(crate) struct Meta {
     pub icc: Option<Vec<u8>>,
-    /// An ICC profile was declared by the container but its sequence was invalid.
+    /// ICC profile declared by container, but sequence invalid.
     pub icc_invalid: bool,
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<String>,
-    /// Orientation from the container itself (e.g. TIFF tag); EXIF blob is consulted otherwise.
+    /// Container orientation (e.g. TIFF tag); falls back to EXIF.
     pub orientation: Option<u16>,
-    /// Container-level colour description (PNG cHRM/gAMA/sRGB/cICP, JXL enum encoding, …).
+    /// Container colour hint (PNG cHRM/gAMA/sRGB/cICP, JXL enum, ...).
     pub hint: Option<SourceSpace>,
-    /// `image` already went through a CMS/transform producing this space (skip interpretation).
+    /// Already converted by CMS/transform into this linear space; skip interpretation.
     pub already_linear: Option<SourceSpace>,
-    /// A film scanner's infrared pass (see [`crate::Decoded::infrared`]), the image's size, 0..1.
+    /// Film scanner infrared pass (image-sized, 0..1).
     pub infrared: Option<Plane>,
 }
 
-/// [`check_size`], and the decoder's own sample buffer of `bytes_per_pixel` a pixel against
-/// [`DecodeOptions::max_bytes`].
+/// [`check_size`] + `w * h * bytes_per_pixel <= opts.max_bytes`.
 pub(crate) fn check_budget(format: Format, w: u64, h: u64, bytes_per_pixel: u64, opts: &DecodeOptions) -> Result<()> {
     check_size(format, w, h, opts)?;
     if w.saturating_mul(h).saturating_mul(bytes_per_pixel) > opts.max_bytes {
@@ -128,8 +122,7 @@ pub(crate) fn check_budget(format: Format, w: u64, h: u64, bytes_per_pixel: u64,
     Ok(())
 }
 
-/// `n` copies of `v`, or [`Error::TooLarge`] when the allocation fails: the full-size buffers of a
-/// decode are sized by the file's header, so failing to get one is an error, not an abort.
+/// Fallibly allocate `n` copies of `v` (returns [`Error::TooLarge`] on OOM).
 pub(crate) fn try_filled<T: Clone>(n: usize, v: T, dims: (usize, usize)) -> Result<Vec<T>> {
     let mut out = Vec::new();
     out.try_reserve_exact(n).map_err(|_| Error::TooLarge(dims.0 as u64, dims.1 as u64))?;
@@ -137,7 +130,6 @@ pub(crate) fn try_filled<T: Clone>(n: usize, v: T, dims: (usize, usize)) -> Resu
     Ok(out)
 }
 
-/// A zeroed full-size image, allocated fallibly ([`try_filled`]).
 pub(crate) fn try_image<T: Copy + Default>(w: usize, h: usize) -> Result<lcc_raster::Image<T>> {
     let n = w.checked_mul(h).ok_or(Error::TooLarge(w as u64, h as u64))?;
     Ok(lcc_raster::Image { width: w, height: h, data: try_filled(n, T::default(), (w, h))? })
@@ -210,7 +202,7 @@ pub(crate) fn finish(format: Format, mut raw: Raw, meta: Meta, source_dims: (u32
                     for (p, av) in img.data.iter_mut().zip(a.data.iter_mut()) {
                         // (no colour to recover where there's next to no alpha: it stays the weighted value, ~0)
                         // (clamped at 0: a negative lobe next to an edge, divided by a small alpha, undershoots)
-                        if av.is_finite() && *av >= 1.0 / 1024.0 {
+                        if av.is_finite() && *av >= VISIBLE_ALPHA {
                             *p = p.map(|c| (c / *av).max(0.0));
                         }
                         // the filter rings a little past 0 and 1: the plane is straight alpha 0..1, as
@@ -425,4 +417,68 @@ fn cmyk(raw: &Raw, ch: usize, icc_bytes: Option<&[u8]>, info: Option<&icc::IccIn
     }
     let origin = if icc_bytes.is_some() || icc_invalid { SpaceOrigin::IccUnsupported } else { SpaceOrigin::Naive };
     Ok((from_vec(raw.width, raw.height, px), SourceSpace::named(NamedSpace::Srgb, origin)))
+}
+
+#[cfg(test)]
+mod size_limit_tests {
+    use super::*;
+
+    /// The default pixel cap is Lightroom Classic's: 512 × 2^20 pixels. At it, one pixel under and one over (the `>` is
+    /// contract: a file of exactly the cap is read), the sizes Lightroom Classic 16.0 was tried with (issue #1477) and
+    /// hostile sizes (overflowing products refuse, zero is malformed, and nothing panics).
+    #[test]
+    fn the_default_cap_is_lightroom_classics_512_times_2_to_the_20() {
+        let opts = DecodeOptions::default();
+        let cap = 512u64 * 1024 * 1024;
+        assert_eq!(opts.max_pixels, cap);
+        assert_eq!(cap, 536_870_912);
+        let ok = |w, h| check_size(Format::Tiff, w, h, &opts).is_ok();
+        // at the cap (16384 × 32768), one pixel under, one pixel over, and one row over
+        assert!(ok(16_384, 32_768));
+        assert!(ok(cap - 1, 1));
+        assert!(!ok(cap + 1, 1));
+        assert!(!ok(16_384, 32_769));
+        // the files Lightroom Classic imported or refused
+        assert!(ok(23_000, 22_800), "524.4 M px: imported");
+        assert!(ok(23_170, 23_170), "536,848,900 px: imported");
+        assert!(ok(30_092, 17_070), "513.7 M px: the scan the old 512,000,000 refused");
+        assert!(!ok(23_171, 23_171), "536,895,241 px: refused");
+        assert!(!ok(23_200, 23_200), "538.2 M px: refused");
+        assert!(!ok(28_000, 28_000), "784 M px: refused");
+        // a long edge is not limited here (Lightroom's 65,000 is not enforced)
+        assert!(ok(65_536, 1_000));
+        // hostile sizes
+        assert!(matches!(check_size(Format::Tiff, u64::MAX, u64::MAX, &opts), Err(Error::TooLarge(..))));
+        assert!(matches!(check_size(Format::Tiff, 0, 5, &opts), Err(Error::Malformed(..))));
+        assert!(matches!(check_size(Format::Tiff, u64::MAX, 0, &opts), Err(Error::Malformed(..))));
+    }
+}
+
+#[cfg(test)]
+mod unpremultiply_tests {
+    use super::*;
+
+    /// A float colour under a tiny alpha is left as it is (about 0, premultiplied) instead of being divided into a huge number: at
+    /// the floor it is divided, just under it it is not, zero alpha leaves it, and the integer arms are as before.
+    #[test]
+    fn a_float_colour_under_a_tiny_alpha_is_not_divided_out() {
+        let at = |c: f32, a: f32| {
+            let mut buf = Buf::F32(vec![c, c, c, a]);
+            unpremultiply(&mut buf, 4);
+            let Buf::F32(v) = buf else { return [0.0; 3] };
+            [v[0], v[1], v[2]]
+        };
+        assert_eq!(at(0.25, 0.5), [0.5; 3], "an ordinary alpha divides");
+        assert_eq!(at(0.001, VISIBLE_ALPHA), [0.001 / VISIBLE_ALPHA; 3], "at the floor it divides");
+        let under = VISIBLE_ALPHA * 0.999;
+        assert_eq!(at(0.001, under), [0.001; 3], "just under the floor the colour stays");
+        assert_eq!(at(0.001, 1e-30), [0.001; 3], "a tiny alpha does not make a huge colour");
+        assert_eq!(at(0.25, 0.0), [0.25; 3], "zero alpha leaves it");
+        assert_eq!(at(0.25, f32::NAN), [0.25; 3], "a NaN alpha counts as 0");
+        // the integer arms are unchanged: 8-bit alpha 1 of 255 still divides (it is above the float floor), 0 leaves
+        let mut b = Buf::U8(vec![1, 1, 1, 1, 9, 9, 9, 0]);
+        unpremultiply(&mut b, 4);
+        let Buf::U8(v) = b else { return };
+        assert_eq!(v, [255, 255, 255, 1, 9, 9, 9, 0]);
+    }
 }

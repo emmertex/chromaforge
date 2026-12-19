@@ -93,6 +93,26 @@ impl Default for HeadlessView {
     }
 }
 
+/// Whether the Plug-in Marketplace is fetching its list or downloading: a snapshot taken then
+/// would show the list half arrived.
+fn marketplace_busy() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::panels::marketplace::running();
+    #[cfg(target_arch = "wasm32")]
+    false
+}
+
+/// Whether an update check is out: its answer changes the Updates dialog's rows under a click.
+fn update_checking(session: &lcc_engine::Session) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return session.updater.checking();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = session;
+        false
+    }
+}
+
 impl HeadlessView {
     pub fn new() -> Self {
         let ctx = egui::Context::default();
@@ -237,6 +257,9 @@ pub struct Headless {
     /// The limit egui was last told. Like a native host (egui-winit) it is reported once, not in
     /// every frame's input: code that reads the raw input sees `None` from then on (issue #652).
     reported_texture_side: Option<usize>,
+    /// Focus last reported to egui ([`Self::window_focused`]); changes are announced via `Event::WindowFocused`, as a
+    /// real host does.
+    reported_focus: bool,
     /// Logical size (points) and scale.
     pub size: egui::Vec2,
     pub pixels_per_point: f32,
@@ -247,6 +270,13 @@ pub struct Headless {
     quit: bool,
     /// The simulated window is zoomed (`Maximized(true)` seen, reported back to the app like a real host).
     pub window_maximized: bool,
+    /// The simulated window has the keyboard focus (as a host reports it; on by default).
+    pub window_focused: bool,
+    /// The simulated window is covered or minimized (off by default).
+    pub window_occluded: bool,
+    /// The pretend host asks the window to close in the next frame, as the close button or the system does
+    /// (`close_requested`); the app may answer `CancelClose` ([`Self::window_commands`]).
+    pub host_close: bool,
     /// Window-management and pointer commands the app sent (`StartDrag`, `Maximized`,
     /// `CursorPosition`, …), oldest first.
     pub window_commands: Vec<ViewportCommand>,
@@ -309,6 +339,7 @@ impl Headless {
             view: HeadlessView::new(),
             max_texture_side: 16384,
             reported_texture_side: None,
+            reported_focus: true,
             size,
             pixels_per_point,
             time: 0.0,
@@ -318,6 +349,9 @@ impl Headless {
             control: tx,
             quit: false,
             window_maximized: false,
+            window_focused: true,
+            window_occluded: false,
+            host_close: false,
             window_commands: vec![],
             last_cursor: egui::CursorIcon::Default,
         }
@@ -352,12 +386,28 @@ impl Headless {
     pub fn step(&mut self) {
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
-        raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(self.window_maximized);
+        raw.focused = self.window_focused;
+        if self.reported_focus != self.window_focused {
+            self.reported_focus = self.window_focused;
+            raw.events.insert(0, egui::Event::WindowFocused(self.window_focused));
+        }
+        {
+            let info = raw.viewports.entry(ViewportId::ROOT).or_default();
+            info.maximized = Some(self.window_maximized);
+            info.focused = Some(self.window_focused);
+            info.occluded = Some(self.window_occluded);
+            if std::mem::take(&mut self.host_close) {
+                info.events.push(egui::ViewportEvent::Close);
+            }
+        }
         raw.max_texture_side = (self.reported_texture_side != Some(self.max_texture_side)).then_some(self.max_texture_side);
         self.reported_texture_side = Some(self.max_texture_side);
         raw.dropped_files =
             self.dropped.drain(..).map(|path| std::sync::Arc::new(HostFile(path)) as std::sync::Arc<dyn egui::DroppedFile + Send + Sync>).collect();
         self.app.raw_input_hook(&mut raw);
+        // (a window that opens or closes in this frame is counted at one end of it)
+        #[cfg(test)]
+        let counted = crate::keyboard::modal_open(&self.app);
         let app = &mut self.app;
         let mut cursor = egui::CursorIcon::Default;
         let commands = self.view.run(raw, |ui| {
@@ -366,6 +416,10 @@ impl Headless {
             cursor = ui.ctx().output(|output| output.cursor_icon);
         });
         self.last_cursor = cursor;
+        #[cfg(test)]
+        if !counted && !crate::keyboard::modal_open(&self.app) {
+            crate::window_list::assert_no_uncounted_modal(&self.view.ctx);
+        }
         self.time += FRAME_DT;
         self.frames += 1;
         for c in commands {
@@ -381,6 +435,7 @@ impl Headless {
                     }
                 }
                 ViewportCommand::Close => self.quit = true,
+                ViewportCommand::CancelClose | ViewportCommand::Minimized(_) | ViewportCommand::Focus => self.window_commands.push(c),
                 ViewportCommand::Maximized(on) => {
                     self.window_maximized = on;
                     self.window_commands.push(c);
@@ -406,12 +461,21 @@ impl Headless {
             || self.app.import.is_some()
             || self.app.export.is_some()
             || self.app.session.denoise_busy()
+            // (the reader of photos imported without a source colour: its row is gone once it has read them)
+            || self.app.session.source_colour_busy()
             || self.app.session.segmenter.busy()
             || self.app.session.segmenter.analyzing()
             || self.app.session.genfill.running()
+            || update_checking(&self.app.session)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
             || !self.events.is_empty()
+            // a swipe's glide moves the grid for a second after the finger lifts: a test that
+            // reads a widget's rect meanwhile would tap where it was, not where it is
+            || self.app.ui.modern.gesture_busy()
+            // (the Export screen's preview renders on its own thread)
+            || crate::export_preview::busy(&self.view.ctx)
+            || marketplace_busy()
     }
 
     /// Clicks widget `id` (as `ui.widgets` names it) as the user would: input the app doesn't mark
@@ -429,6 +493,19 @@ impl Headless {
             self.step();
         }
         self.settle(Duration::from_secs(5));
+        true
+    }
+
+    /// Presses (`pressed`) or releases the primary button over widget `id` as the user would (see
+    /// [`Self::click_as_user`]) and runs frames until taken, without settling: press and release apart, timed by the
+    /// test. False when the widget isn't on screen.
+    pub fn press_as_user(&mut self, id: &str, pressed: bool) -> bool {
+        let Some(at) = self.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| r.center()) else { return false };
+        let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+        self.app.user_events.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers });
+        while !self.app.user_events.is_empty() {
+            self.step();
+        }
         true
     }
 
@@ -598,7 +675,7 @@ mod tests {
         h.app.session.commit("setup", Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         let widgets = |h: &mut Headless| h.request("ui.widgets", json!({}), t).to_string();
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
-        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
         h.app.ui.open_sections = vec!["detail".to_string()];
         h.settle(SETTLE);
         h.step();
@@ -654,7 +731,7 @@ mod tests {
         let he = add(&mut h, 1, "DSC_0001.NEF", "NEF", MediaKind::Raw, Some("Nikon High Efficiency NEF (JPEG XS) is not decoded yet"));
         let jpeg = add(&mut h, 2, "IMG_0002.jpg", "JPEG", MediaKind::Image, None);
         let raw = add(&mut h, 3, "DSC_0003.NEF", "NEF", MediaKind::Raw, None);
-        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
         h.app.ui.open_sections = vec!["detail".to_string()];
         let shown = |h: &mut Headless, id: PhotoId| {
             h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
@@ -990,6 +1067,9 @@ mod tests {
         assert_eq!(state["selection"], json!(ids[..3]));
         assert_eq!(state["active"], ids[2]);
         h.app.ui.right = crate::state::RightPanel::Crop;
+        // the right-click's menu holds the keys until it closes
+        h.request("ui.key", json!({"key": "Escape"}), t);
+        h.settle(SETTLE);
         h.request("ui.key", json!({"key": "p"}), t);
         h.settle(SETTLE);
         let flag = h.app.session.catalog.photo(lcc_catalog::PhotoId(ids[2])).map(|p| p.flag);
@@ -1061,7 +1141,7 @@ mod tests {
         let r = h.request("ui.clickWidget", json!({"id": "button:contextDeletePhoto"}), t);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, disk_files: 0 }));
+        assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })), "{:?}", h.app.ui.dialog);
         assert!(!h.app.session.catalog.photo(id).unwrap().deleted, "not deleted before the answer");
         h.request("ui.dialog.confirm", json!({}), t);
         h.settle(SETTLE);
@@ -1464,6 +1544,55 @@ mod tests {
         assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(false), "Escape leaves the mode");
     }
 
+    /// The loupe's Add face pill (issue #1998): it shows with the face boxes, turns Draw Face Regions on and off, and a
+    /// drag inside a face box at Fit moves the box (one undo step, its size kept, the box still inside the photo).
+    #[test]
+    fn add_face_pill_draws_and_a_face_box_can_be_moved() {
+        use lcc_catalog::Op;
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let id = h.app.session.active().unwrap();
+        let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+        let rect = lcc_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.5 };
+        meta.regions = vec![lcc_meta::Region { rect, kind: lcc_meta::RegionKind::Face, name: None, description: None }];
+        h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+        h.settle(SETTLE);
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == "loupe:addFace"), "no pill while face boxes are hidden");
+        h.request("engine.execute", json!({"command": "view.faceBoxes", "params": {"show": true}}), t);
+        h.step();
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "loupe:addFace"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(true), "the pill turns drawing on");
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "loupe:addFace"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(crate::menubar::checked(&h.app, "face.drawRegions"), Some(false), "and off again");
+        // point at the box so its move area is there, then drag it right and down
+        let c = h.app.canvas_rect.expect("the loupe is on screen");
+        let box_at = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "regionMove:0").map(|(_, r)| *r);
+        let mid = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).unwrap_or(c);
+        let over = (mid.left() + mid.width() * 0.4, mid.top() + mid.height() * 0.35);
+        h.request("ui.move", json!({"x": over.0, "y": over.1}), t);
+        h.step();
+        h.step();
+        let inner = box_at(&h).expect("the move area of the box pointed at");
+        let undo = h.app.session.undo.len();
+        let (x, y) = (inner.center().x, inner.center().y);
+        let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x + 40.0, "toY": y + 30.0, "steps": 8}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let moved = h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+        assert!(moved.x0 > rect.x0 + 0.005 && moved.y0 > rect.y0 + 0.005, "the box moved: {moved:?}");
+        assert!(((moved.x1 - moved.x0) - (rect.x1 - rect.x0)).abs() < 1e-6, "its size is kept: {moved:?}");
+        assert!(((moved.y1 - moved.y0) - (rect.y1 - rect.y0)).abs() < 1e-6, "its size is kept: {moved:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    }
+
     /// Adding a face model: the dialog shows the file's terms, the model is installed only once they are
     /// accepted, and a file the app cannot use only says why.
     #[test]
@@ -1708,6 +1837,8 @@ mod tests {
         }
         let open_people = |h: &mut Headless| {
             h.request("engine.execute", json!({"command": "view.people"}), t);
+            // the people's cards are under Confirmed; the view opens on the unknown faces (issue #1050)
+            h.app.ui.people_category = crate::state::PeopleCategory::Confirmed;
             h.settle(SETTLE);
             h.step();
         };
@@ -1770,6 +1901,131 @@ mod tests {
         assert_eq!(h.request("engine.execute", json!({"command": "view.person", "params": {"name": "  "}}), t)["ok"], false);
     }
 
+    /// The person page's sort picker: the faces follow what it picks, the page is asked for again, and a sort nobody
+    /// knows is refused (issue #1691).
+    #[test]
+    fn the_sort_picker_orders_a_persons_faces() {
+        use crate::state::PersonSort;
+        use lcc_catalog::Op;
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+        let face = |x: f64, name: &str| lcc_meta::Region {
+            rect: lcc_geom::Rect { x0: x, y0: 0.2, x1: x + 0.25, y1: 0.6 },
+            kind: lcc_meta::RegionKind::Face,
+            name: Some(name.to_string()),
+            description: None,
+        };
+        for (id, regions) in [(ids[0], vec![face(0.1, "Jane Doe")]), (ids[1], vec![face(0.3, "Jane Doe")])] {
+            let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+            meta.regions = regions;
+            h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        }
+        // the first photo is the newest (2024), the second the oldest (2020)
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[0], captured: Some("2024-05-01T10:00:00".into()) }).unwrap();
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[1], captured: Some("2020-01-01T09:00:00".into()) }).unwrap();
+        h.request("engine.execute", json!({"command": "view.people"}), t);
+        h.app.ui.people_category = crate::state::PeopleCategory::Confirmed;
+        h.settle(SETTLE);
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "person:Jane Doe"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let at = |h: &Headless| h.app.caches.person_page.as_ref().unwrap().5.confirmed.iter().map(|f| f.photo).collect::<Vec<_>>();
+        assert_eq!(at(&h), vec![ids[0].0, ids[1].0], "the import order by default");
+        let widgets = h.request("ui.widgets", json!({}), t).to_string();
+        assert!(widgets.contains("\"combo:personSort\""), "the picker is there: {widgets}");
+        // oldest first: the page is asked for again with the sort, and shows the older photo first
+        let r = crate::menus::run_ui_command(&mut h.app, "person.sort", &json!({"sort": "oldest"})).unwrap().unwrap();
+        assert_eq!(r["sort"], "oldest");
+        h.step();
+        assert_eq!(h.app.ui.person_sort, PersonSort::Oldest);
+        assert_eq!(at(&h), vec![ids[1].0, ids[0].0], "the older photo's face first");
+        // newest first, then back
+        crate::menus::run_ui_command(&mut h.app, "person.sort", &json!({"sort": "newest"})).unwrap().unwrap();
+        h.step();
+        assert_eq!(at(&h), vec![ids[0].0, ids[1].0], "the newer photo's faces first");
+        crate::menus::run_ui_command(&mut h.app, "person.sort", &json!({"sort": "photo"})).unwrap().unwrap();
+        h.step();
+        assert_eq!(h.app.ui.person_sort, PersonSort::Photo);
+        assert_eq!(at(&h), vec![ids[0].0, ids[1].0]);
+        // a sort nobody knows is refused, and the choice stays
+        let r = crate::menus::run_ui_command(&mut h.app, "person.sort", &json!({"sort": "sharpness"})).unwrap();
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(h.app.ui.person_sort, PersonSort::Photo);
+        // the menu item that starts the pre-build: it runs, at the tiles' size, and finishes
+        let r = crate::menus::run_ui_command(&mut h.app, "people.buildThumbnails", &json!({})).unwrap().unwrap();
+        assert_eq!(r["total"], 2, "{r}");
+        let edge = r["edge"].as_u64().unwrap();
+        assert_eq!(edge % 16, 0, "{r}");
+        assert!((16..=512).contains(&edge), "{r}");
+        for _ in 0..600 {
+            let st = h.app.run("faces.buildThumbnails", json!({"status": true})).unwrap();
+            if st["done"] == true {
+                assert_eq!(st["failed"], 0, "{st}");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The People view's sort picker orders the person cards, `people.sort` drives it, and a sort nobody knows is
+    /// refused (issue #1691).
+    #[test]
+    fn the_people_sort_picker_orders_the_cards() {
+        use crate::state::PeopleSort;
+        use lcc_catalog::Op;
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(3).collect();
+        let face = |x: f64, name: &str| lcc_meta::Region {
+            rect: lcc_geom::Rect { x0: x, y0: 0.2, x1: x + 0.2, y1: 0.6 },
+            kind: lcc_meta::RegionKind::Face,
+            name: Some(name.to_string()),
+            description: None,
+        };
+        // Zed is in two photos, Amy in one, newer than both of his
+        for (id, regions) in [(ids[0], vec![face(0.1, "Zed")]), (ids[1], vec![face(0.1, "Zed")]), (ids[2], vec![face(0.5, "Amy")])] {
+            let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+            meta.regions = regions;
+            h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+        }
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[0], captured: Some("2020-01-01T09:00:00".into()) }).unwrap();
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[1], captured: Some("2021-01-01T09:00:00".into()) }).unwrap();
+        h.app.session.commit("setup", Op::SetCaptured { id: ids[2], captured: Some("2024-05-01T10:00:00".into()) }).unwrap();
+        h.request("engine.execute", json!({"command": "view.people"}), t);
+        h.app.ui.people_category = crate::state::PeopleCategory::Confirmed;
+        h.settle(SETTLE);
+        h.step();
+        // which card comes first: the one further left on the same row
+        let first = |h: &mut Headless| {
+            let x = |name: &str| h.app.widgets.iter().find(|(w, _)| *w == format!("person:{name}")).map(|(_, r)| r.left());
+            let (zed, amy) = (x("Zed").expect("Zed's card"), x("Amy").expect("Amy's card"));
+            if zed < amy { "Zed" } else { "Amy" }
+        };
+        let widgets = h.request("ui.widgets", json!({}), t).to_string();
+        assert!(widgets.contains("\"combo:peopleSort\""), "the picker is there: {widgets}");
+        assert_eq!(h.app.ui.people_sort, PeopleSort::Count);
+        assert_eq!(first(&mut h), "Zed", "most photos first by default");
+        let r = crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "recent"})).unwrap().unwrap();
+        assert_eq!(r["sort"], "recent");
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Amy", "the most recently photographed first");
+        crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "name"})).unwrap().unwrap();
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Amy", "by name");
+        crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "count"})).unwrap().unwrap();
+        h.step();
+        h.step();
+        assert_eq!(first(&mut h), "Zed");
+        let r = crate::menus::run_ui_command(&mut h.app, "people.sort", &json!({"sort": "sharpness"})).unwrap();
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(h.app.ui.people_sort, PeopleSort::Count, "the choice stays");
+    }
+
     /// A person's More grid confirms a score-bounded batch through either ↑ or the focused tile's A key. Both
     /// routes use one undo step and leave hidden, lower-score and already named faces alone.
     #[test]
@@ -1792,21 +2048,26 @@ mod tests {
         }
         h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), t);
         h.settle(SETTLE);
+        let rect = region(None).rect;
+        let face = |photo: u64, score: f32| crate::panels::person::Face { photo, index: 0, rect, region_rect: rect, score };
         let page = crate::panels::person::PersonPage {
             name: "Jane Doe".into(),
             total: 1,
-            confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }],
-            more: ids[1..6]
-                .iter()
-                .zip([0.95, 0.80, 0.80, 0.80, 0.60])
-                .map(|(id, score)| crate::panels::person::Face { photo: id.0, index: 0, rect: region(None).rect, score })
-                .collect(),
+            confirmed: vec![face(ids[0].0, 0.0)],
+            more: ids[1..6].iter().zip([0.95, 0.80, 0.80, 0.80, 0.60]).map(|(id, score)| face(id.0, score)).collect(),
             ready: true,
             pending: 0,
+            prototype: None,
         };
         let set_page = |h: &mut Headless| {
-            h.app.caches.person_page =
-                Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, Arc::new(page.clone())));
+            h.app.caches.person_page = Some((
+                "Jane Doe".into(),
+                h.app.session.catalog.revision,
+                h.app.caches.faces_indexed,
+                0.0,
+                crate::state::PersonSort::default(),
+                Arc::new(page.clone()),
+            ));
             h.step();
         };
         h.app.ui.dismissed_faces.insert((ids[4].0, 0));
@@ -1981,10 +2242,16 @@ mod tests {
         h.step();
         h.step();
         assert!(tiles(&mut h) < before, "ignored faces left the unnamed list");
+        // the offer to restore them is in the named people's header, under Confirmed (issue #1050)
+        h.app.ui.people_category = crate::state::PeopleCategory::Confirmed;
+        h.step();
+        h.step();
         let r = h.request("ui.clickWidget", json!({"id": "people:restoreIgnored"}), t);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         h.settle(SETTLE);
+        h.step();
+        h.app.ui.people_category = crate::state::PeopleCategory::Unknown;
         h.step();
         h.step();
         assert_eq!(tiles(&mut h), before, "restored");
@@ -2120,8 +2387,13 @@ mod tests {
         // from the engine, which has nothing to say without a model
         let put_listing = |h: &mut Headless| {
             let at = h.time();
-            h.app.caches.unnamed =
-                Some((h.app.session.catalog.revision, h.app.caches.faces_indexed, at, Arc::new(crate::panels::unnamed::parse(&list))));
+            h.app.caches.unnamed = Some((
+                h.app.session.catalog.revision,
+                h.app.caches.faces_indexed,
+                h.app.caches.faces_epoch,
+                at,
+                Arc::new(crate::panels::unnamed::parse(&list)),
+            ));
             h.step();
         };
         h.request("engine.execute", json!({"command": "view.people"}), t);
@@ -2159,7 +2431,7 @@ mod tests {
         h.step();
         assert_eq!(region(&h, ids[0], 1), (lcc_meta::RegionKind::Face, None), "nothing was suggested, so nothing is named");
         assert_eq!(h.app.session.undo.len(), undo, "and nothing to undo");
-        assert!(h.app.ui.toast().is_some_and(|t| t.0.contains("0 of 1")), "the toast says how many it took: {:?}", h.app.ui.toasts);
+        assert!(h.app.ui.toast().is_some_and(|t| t.text.contains("0 of 1")), "the toast says how many it took: {:?}", h.app.ui.toasts);
         // so does a rejection, which changes no photo either: it leaves the face a face (not ignored), and with nothing
         // remembered there is nothing to undo, so the toast carries no Undo
         put_listing(&mut h);
@@ -2169,7 +2441,7 @@ mod tests {
         h.step();
         assert_eq!(region(&h, ids[1], 1), (lcc_meta::RegionKind::Face, None), "not named, not ignored");
         assert_eq!(h.app.session.undo.len(), undo, "a rejection changes no photo");
-        assert!(h.app.ui.toast().is_some_and(|t| t.0.contains("0 of")), "the toast says how many it took: {:?}", h.app.ui.toasts);
+        assert!(h.app.ui.toast().is_some_and(|t| t.text.contains("0 of")), "the toast says how many it took: {:?}", h.app.ui.toasts);
         assert!(h.app.ui.toast_action.is_none(), "nothing was decided, so there is nothing to undo");
         // a group's own two buttons are the batch decisions, met by the same answer; they leave the listing as it is,
         // since a face whose suggestion the engine no longer gives still has one
@@ -2295,7 +2567,7 @@ mod tests {
         assert_eq!(hover.photo, id);
         let after = photo(&h);
         assert_eq!((after.develop.clone(), after.history.len()), (before.develop.clone(), before.history.len()), "hover leaves the photo alone");
-        assert_eq!(h.app.session.undo.len(), 0);
+        assert!(h.app.session.undo.iter().all(|e| e.is_navigation()), "hovering makes no step of the photo's");
         // moving away ends the preview
         h.request("ui.move", json!({"x": 5, "y": 500}), t);
         h.step();
@@ -2303,7 +2575,8 @@ mod tests {
         // click applies (one history step); the star toggles the favourite
         h.request("ui.clickWidget", json!({"id": "profileCell:lc.vivid"}), t);
         assert_eq!(photo(&h).develop.profile.id, "lc.vivid");
-        assert_eq!(photo(&h).history.len(), before.history.len() + 1);
+        // (one history step, under an Import step on a photo's first edit)
+        assert_eq!(photo(&h).history.len(), before.history.len() + if before.history.is_empty() { 2 } else { 1 });
         h.request("ui.clickWidget", json!({"id": "profileStar:lc.portrait"}), t);
         assert_eq!(h.app.session.profile_favorites, ["lc.portrait"]);
         assert_eq!(photo(&h).develop.profile.id, "lc.vivid", "the star doesn't apply");
@@ -2378,12 +2651,69 @@ mod tests {
             h.settle(SETTLE);
             h.step();
             assert_eq!(marked(&h).as_deref(), want, "on photo {photo:?}");
-            assert_eq!(has(&h, "slider:presetAmount"), want.is_some(), "the Amount slider follows the mark");
+            assert_eq!(has(&h, "slider:presetAmount"), want.is_some(), "the Amount slider follows the mark, on photo {photo:?}");
         }
         h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), t);
         h.settle(SETTLE);
         h.step();
         assert_eq!(marked(&h), None, "an edit after the preset drops the mark");
+        assert!(!has(&h, "slider:presetAmount"), "an edit after the preset takes the Amount slider away");
+    }
+
+    /// The Amount slider, back after a visit to another photo, changes the preset's own step in place: the moves of
+    /// the view stay above it, and Undo walks back through them before the preset.
+    #[test]
+    fn preset_amount_after_a_visit_replaces_the_preset_step_under_the_moves() {
+        let mut h = demo([1400.0, 900.0]);
+        let t = Duration::from_secs(10);
+        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("engine.execute", json!({"command": "panel.presets"}), t);
+        open_preset_group(&mut h, "lc.warm-glow");
+        h.settle(SETTLE);
+        let a = h.app.session.active().unwrap();
+        let b = h.app.session.visible_cloned().into_iter().find(|id| *id != a).unwrap();
+        let before = h.app.session.develop_of(a).unwrap();
+        let r = h.request("ui.clickWidget", json!({"id": "preset:lc.warm-glow"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let full = h.app.session.develop_of(a).unwrap();
+        for photo in [b, a] {
+            h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [photo.0]}}), t);
+            h.settle(SETTLE);
+            h.step();
+        }
+        let moves = |h: &Headless| h.app.session.undo.iter().filter(|e| e.is_navigation()).count();
+        let presets = |h: &Headless| h.app.session.undo.iter().filter(|e| e.label.starts_with("Preset: ")).count();
+        let (moves_before, undo_before) = (moves(&h), h.app.session.undo.len());
+        assert!(h.app.session.undo.last().is_some_and(|e| e.is_navigation()), "the visit left moves on top");
+        let r = h.request("ui.dragWidget", json!({"id": "slider:presetAmount", "dx": -60.0}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        h.step();
+        assert_ne!(h.app.session.develop_of(a).unwrap(), full, "the new amount changed the photo");
+        assert_eq!(presets(&h), 1, "one Preset step, replaced in place");
+        assert_eq!(moves(&h), moves_before, "the moves stay");
+        assert_eq!(h.app.session.undo.len(), undo_before, "no step added or lost");
+        assert!(h.app.session.undo.last().is_some_and(|e| e.is_navigation()), "the moves are still on top, in order");
+        assert!(h.app.widgets.iter().any(|(id, _)| id == "slider:presetAmount"), "the slider stays");
+        let top_moves = h.app.session.undo.iter().rev().take_while(|e| e.is_navigation()).count();
+        assert!(top_moves >= 1, "the moves are on top of the preset");
+        h.request("engine.execute", json!({"command": "edit.undo"}), t);
+        h.settle(SETTLE);
+        assert_eq!(
+            h.app.session.undo.iter().rev().take_while(|e| e.is_navigation()).count(),
+            top_moves - 1,
+            "the first Undo takes back a move, not the preset"
+        );
+        assert_eq!(presets(&h), 1, "the preset step is still there after it");
+        for _ in 0..undo_before {
+            if h.app.session.undo.iter().all(|e| e.is_navigation()) {
+                break;
+            }
+            h.request("engine.execute", json!({"command": "edit.undo"}), t);
+            h.settle(SETTLE);
+        }
+        assert_eq!(h.app.session.develop_of(a).unwrap(), before, "undo ends as it was before the preset");
     }
 
     /// A preset applied while the active photo lies outside the selection changes only the
@@ -2438,7 +2768,7 @@ mod tests {
         let after = photo(&h);
         assert_eq!(after.develop, before.develop);
         assert_eq!(after.history.len(), before.history.len(), "no history entry while hovering");
-        assert!(h.app.session.undo.is_empty());
+        assert!(h.app.session.undo.iter().all(|e| e.is_navigation()), "hovering makes no step of the photo's");
         // hovering down across group headers within the presets list retains the preview (no flicker)
         h.request("ui.hoverWidget", json!({"id": "presetGroup:Creative"}), t);
         h.step();
@@ -2880,6 +3210,28 @@ mod tests {
         let r = h.request("engine.execute", json!({"command": "app.export", "params": {"destinationMode": "chooseLater"}}), t);
         assert_eq!(r["ok"], false, "{r}");
         assert!(r["error"].as_str().is_some_and(|e| e.contains("`dir`")), "{r}");
+
+        // Export with Previous asks again (FX-192): the remembered export has a folder, the one the
+        // first export was given, but its mode is still Choose folder later, so replaying it asks
+        // for a folder and writes into the one given now, not into the earlier one
+        let again = lcc_testkit::TempDir::new("lc-choose-later-again");
+        let (a, folder) = (asked.clone(), again.to_string_lossy().into_owned());
+        h.app.services.pick_folder = Some(Box::new(move || {
+            a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(folder.clone())
+        }));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "asked once so far");
+        let r = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "Export with Previous asked for the folder again");
+        assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
+        let w = written.lock().unwrap().clone();
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert!(w[2..].iter().all(|p| std::path::Path::new(p).starts_with(&again)), "into the folder given now: {w:?}");
+        // and it keeps asking: the folder just given is no more remembered as the answer
+        h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), t);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "asked a third time");
+        assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
     }
 
     /// The Export dialog's sections fold from their headers (Lightroom Classic's order), keep a
@@ -3049,6 +3401,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
     }
 
+    /// #1800: a foreground `app.export` goes on past a photo that fails, as the MCP export does: every other photo is
+    /// written and marked exported, and the failed photo has an entry with its error (FX-187 stopped at it). A
+    /// single photo that fails is an error.
+    #[test]
+    fn a_foreground_export_goes_on_past_a_failed_photo() {
+        use lcc_catalog::{Op, Photo, PhotoId, Source};
+        let out = lcc_testkit::TempDir::new("lc-export-stopped");
+        let mut h = demo([1200.0, 900.0]);
+        let t = Duration::from_secs(10);
+        h.app.services.write = Some(Box::new(|p: &str, bytes: &[u8]| lcc_engine::export::write_file(p, bytes)));
+        let ok: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        let gone =
+            Photo::new(PhotoId(9_187), Source::File { path: "no/such/dir/gone.jpg".into() }, "gone.jpg", "JPEG", 600, 400, "2026-12-01T00:00:00");
+        h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
+        let exported = |h: &Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).unwrap().exported.is_some();
+        let dir = out.join("past");
+        let p = json!({"ids": [ok[0], 9_187, ok[1]], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let files = r["result"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3, "{r}");
+        let failed: Vec<_> = files.iter().filter(|f| f["error"].is_string()).collect();
+        assert_eq!(failed.len(), 1, "{r}");
+        assert_eq!(failed[0]["photo"].as_u64(), Some(9_187), "{r}");
+        assert!(failed[0]["error"].as_str().unwrap().contains("gone.jpg"), "{r}");
+        assert!(r["result"].get("stopped").is_none(), "{r}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "both other photos are written");
+        assert!(exported(&h, ok[0]) && exported(&h, ok[1]), "both written photos are marked exported");
+        // a single photo that fails: an error
+        let dir = out.join("single");
+        let p = json!({"ids": [9_187], "dir": dir.to_string_lossy(), "longEdge": 32, "format": "png"});
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("gone.jpg"), "{r}");
+        assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0, "nothing written");
+    }
+
     #[test]
     fn export_dialog_runs_in_the_background() {
         let mut h = demo([1200.0, 900.0]);
@@ -3075,8 +3464,13 @@ mod tests {
         assert!(h.app.export.is_some(), "running in the background");
         let running = h.request("ui.inspect", json!({}), t);
         assert_eq!(running["result"]["export"]["running"]["total"], 3, "{}", running["result"]["export"]);
-        // …and as a row in the activity stack (issue #345)
-        assert_eq!(running["result"]["activity"][0]["kind"], "export", "{}", running["result"]["activity"]);
+        // …and as a row in the activity stack (issue #345). Found by kind, not by position: the dialog's
+        // own preview can still be rendering, and its row is then on top.
+        assert!(
+            running["result"]["activity"].as_array().is_some_and(|rows| rows.iter().any(|row| row["kind"] == "export")),
+            "{}",
+            running["result"]["activity"]
+        );
         let t0 = Instant::now();
         while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(60) {
             h.step();
@@ -3183,7 +3577,7 @@ mod tests {
         let args = calls.lock().unwrap().clone();
         assert_eq!(args.len(), 1);
         assert_eq!(args[0][args[0].len() - 2..], written[..], "the files written go to Photos");
-        let toast = h.app.ui.toast().map(|t| t.0.clone()).unwrap_or_default();
+        let toast = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
         assert!(toast.contains("2 added to Apple Photos album “Trip “2026””"), "{toast}");
         // Export with Previous repeats it
         assert_eq!(h.app.session.last_export.as_ref().unwrap()["addToPhotos"], true);
@@ -3194,6 +3588,10 @@ mod tests {
     /// worker thread, whose language is always English.
     #[test]
     fn the_photos_progress_line_is_in_the_users_language() {
+        if lcc_engine::fonts::BUILD_LANGUAGE.is_some() {
+            lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
+            return;
+        }
         let out = lcc_testkit::TempDir::new("lc-photos-language");
         if !cfg!(target_os = "macos") {
             return;
@@ -3307,11 +3705,11 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(25), "answered at once: {r}");
         assert_eq!(r["result"]["running"], true, "{r}");
         go.send(()).unwrap();
-        while !h.app.ui.toast().is_some_and(|t| t.0.contains("Apple Photos")) {
+        while !h.app.ui.toast().is_some_and(|t| t.text.contains("Apple Photos")) {
             assert!(t0.elapsed() < Duration::from_secs(90), "the outcome is announced");
             h.step();
         }
-        assert_eq!(h.app.ui.toast().unwrap().0, "1 added to Apple Photos album “Slow”");
+        assert_eq!(h.app.ui.toast().unwrap().text, "1 added to Apple Photos album “Slow”");
         if cfg!(target_os = "macos") {
             let t1 = Instant::now();
             let p = json!({"dir": out.to_string_lossy(), "longEdge": 32, "addToPhotos": true});
@@ -3320,7 +3718,7 @@ mod tests {
             assert_eq!(r["result"]["applePhotos"]["running"], true, "{r}");
             assert_eq!(r["result"]["applePhotos"]["job"], 2, "{r}");
             go.send(()).unwrap();
-            while !h.app.ui.toast().is_some_and(|t| t.0.starts_with("1 added to Apple Photos") && !t.0.contains("Slow")) {
+            while !h.app.ui.toast().is_some_and(|t| t.text.starts_with("1 added to Apple Photos") && !t.text.contains("Slow")) {
                 assert!(t1.elapsed() < Duration::from_secs(20), "the outcome is announced");
                 h.step();
             }
@@ -3539,6 +3937,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
     }
 
+    /// Custom Order in a folder of the Folders panel (issue #1583): dragging a thumbnail onto the left half
+    /// of another one moves it there and the sort becomes Custom Order, as in an album; the order is saved
+    /// with the folder. It works with Show Photos in Subfolders on (the default) while nothing is below the
+    /// folder; once a photo in a folder inside it is shown with it, the same drag is no reorder.
+    #[test]
+    fn drag_photos_to_reorder_a_folder() {
+        let mut h = demo([1300.0, 900.0]);
+        let t = Duration::from_secs(10);
+        let add = |h: &mut Headless, path: &str, captured: &str| {
+            let id = h.app.session.catalog.alloc_photo_id();
+            let mut p = lcc_catalog::Photo::new(
+                id,
+                lcc_catalog::Source::File { path: path.into() },
+                path.rsplit('/').next().unwrap_or("x.jpg"),
+                "JPEG",
+                60,
+                40,
+                "2026-01-01",
+            );
+            p.captured = Some(captured.into());
+            h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            id.0
+        };
+        let ids: Vec<u64> = (0..4).map(|i| add(&mut h, &format!("/pics/trip/{i}.jpg"), &format!("2026-01-0{}T10:00:00", i + 1))).collect();
+        assert!(h.app.session.folder_subfolders, "shown with the photos of the folders inside it, the default");
+        h.request("engine.execute", json!({"command": "library.source", "params": {"kind": "libraryFolder", "path": "/pics/trip"}}), t);
+        h.request("engine.execute", json!({"command": "library.sort", "params": {"key": "fileName", "ascending": true}}), t);
+        h.settle(SETTLE);
+        let listed: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(listed, ids, "the folder's own photos, by file name");
+        let rect = |h: &mut Headless, id: &str| {
+            let w = h.request("ui.widgets", json!({"filter": id}), t);
+            let r = w["result"]
+                .as_array()
+                .and_then(|a| a.iter().find(|x| x["id"] == id))
+                .map(|x| x["rect"].clone())
+                .unwrap_or_else(|| panic!("{id}: {w}"));
+            let f = |i: usize| r[i].as_f64().unwrap();
+            (f(0), f(1), f(2), f(3))
+        };
+        let (x, y, w, hh) = rect(&mut h, &format!("thumb:{}", ids[3]));
+        let (tx, ty, _, th) = rect(&mut h, &format!("thumb:{}", ids[1]));
+        let r = h.request("ui.drag", json!({"x": x + w / 2.0, "y": y + hh / 2.0, "toX": tx + 6.0, "toY": ty + th / 2.0, "steps": 12}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.session.sort.key, lcc_catalog::SortKey::Custom);
+        let want = vec![ids[0], ids[3], ids[1], ids[2]];
+        let now: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(now, want);
+        let saved: Vec<u64> = h.app.session.catalog.folder_photo_order("/pics/trip").iter().map(|p| p.0).collect();
+        assert_eq!(saved, want, "saved with the folder");
+        assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
+
+        // a photo in a folder inside it, shown with the folder (the default): the photos of two folders
+        // have no one order, and the same drag rearranges nothing
+        add(&mut h, "/pics/trip/inside/9.jpg", "2020-01-01T10:00:00");
+        h.settle(SETTLE);
+        let with_subfolders: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(with_subfolders.len(), 5, "the folder's four and the one inside it");
+        let (x, y, w, hh) = rect(&mut h, &format!("thumb:{}", with_subfolders[4]));
+        let (tx, ty, _, th) = rect(&mut h, &format!("thumb:{}", with_subfolders[0]));
+        let r = h.request("ui.drag", json!({"x": x + w / 2.0, "y": y + hh / 2.0, "toX": tx + 6.0, "toY": ty + th / 2.0, "steps": 12}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let after: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(after, with_subfolders, "no one order for the photos of several folders");
+        let saved: Vec<u64> = h.app.session.catalog.folder_photo_order("/pics/trip").iter().map(|p| p.0).collect();
+        assert_eq!(saved, want, "the folder's own order is untouched");
+    }
+
     /// Issue #10: a raw shown from its embedded JPEG (an undecodable raw variant) says so — a badge
     /// on its grid thumbnail, a pill on the loupe, a notice in Edit and Info — and other photos
     /// show none of it.
@@ -3587,7 +4055,7 @@ mod tests {
         let r = h.request("ui.clickWidget", json!({"id": "button:reloadPreviewOnly:info"}), t);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.toast().cloned().map(|x| x.0).as_deref(), Some("This raw variant still can't be decoded"));
+        assert_eq!(h.app.ui.toast().cloned().map(|x| x.text).as_deref(), Some("This raw variant still can't be decoded"));
         // a regular photo: no notice
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [other.0]}}), t);
         h.app.ui.right = crate::state::RightPanel::Edit;
@@ -3762,6 +4230,7 @@ mod tests {
     fn browse_a_local_folder() {
         let dir = lcc_testkit::TempDir::new("lc-ui-browse");
         let mut h = demo([1300.0, 900.0]);
+        h.app.ui.settings.import_as_tab = false;
         let t = Duration::from_secs(10);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("inner")).unwrap();
@@ -3980,7 +4449,7 @@ mod tests {
         h.settle(SETTLE);
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(h.app.ui.toasts.iter().any(|t| t.0.contains(&*dir.to_string_lossy())), "the unreadable folder is reported: {:?}", h.app.ui.toasts);
+        assert!(h.app.ui.toasts.iter().any(|t| t.text.contains(&*dir.to_string_lossy())), "the unreadable folder is reported: {:?}", h.app.ui.toasts);
     }
 
     /// Local: a kept folder stays a root while its subfolders (and other locations) are
@@ -4320,6 +4789,10 @@ mod tests {
     /// File → Import from Folder… opens the import review for a folder (searched recursively).
     #[test]
     fn add_folder_opens_the_import_review() {
+        if lcc_engine::fonts::BUILD_LANGUAGE.is_some() {
+            lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
+            return;
+        }
         let dir = lcc_testkit::TempDir::new("lc-addfolder");
         let mut h = demo([1200.0, 900.0]);
         let t = Duration::from_secs(10);
@@ -4475,6 +4948,43 @@ mod tests {
         }
     }
 
+    /// The sync engine gets a repainting waker: an exchange thread queuing a job (waker called from another thread)
+    /// requests a frame, so the next pump ticks at once.
+    #[test]
+    fn a_job_queued_by_an_exchange_thread_asks_for_a_frame() {
+        let mut h = demo([1300.0, 900.0]);
+        h.settle(SETTLE);
+        let waker = h.app.session.device_sync.waker().expect("pump registers the waker");
+        let ctx = h.view.ctx.clone();
+        std::thread::spawn(move || waker()).join().unwrap();
+        assert!(ctx.has_requested_repaint(), "the waker asked for a frame from another thread");
+    }
+
+    /// The Sync screen shows how much of what this device takes it holds, for the catalog and for a
+    /// collection; a collection taking nothing shows no such line.
+    #[test]
+    fn the_sync_screen_shows_progress_for_the_catalog_and_each_collection() {
+        let mut h = demo([1300.0, 1000.0]);
+        let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "sync"}}), Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+        let group = json!({"id": "g", "mode": "collections", "keeper": null, "invited": [],
+            "devices": [{"deviceId": "me", "name": "Here", "me": true, "online": true, "paired": true, "left": false}]});
+        let progress = json!([{"depth": "preview", "have": 10, "want": 20}, {"depth": "full", "have": 0, "want": 2}]);
+        let c = |id: &str, progress: Value| {
+            json!({"id": id, "album": null, "name": id, "kind": "album", "owner": "o", "ownerName": "Phone", "mine": false,
+            "immich": false, "grant": "sync", "take": "previews", "most": "fullSync", "takes": {}, "photos": 20, "letters": "RP", "pill": null, "progress": progress})
+        };
+        h.app.peer_sync.set_status_for_test(json!({"running": true, "paired": [], "links": {"d": {"running": true}},
+            "catalogue": {"name": "Main", "photos": 5, "unkeyed": 0, "group": group, "undecided": [], "progress": progress,
+                "collections": [c("withprogress", progress.clone()), c("without", json!([]))]}}));
+        h.settle(SETTLE);
+        assert!(has(&h, "text:syncProgress"), "the catalog's line");
+        assert!(has(&h, "text:syncProgress-withprogress"), "a collection taken in part");
+        assert!(!has(&h, "text:syncProgress-without"), "nothing taken, nothing counted");
+    }
+
     /// The question about a new collection appears only while one waits for an answer, and the
     /// top bar's cloud counts it.
     #[test]
@@ -4562,7 +5072,9 @@ mod tests {
         let (g, n) = (gate.clone(), started.clone());
         h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
             n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            while !g.load(std::sync::atomic::Ordering::Relaxed) {
+            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -4688,7 +5200,9 @@ mod tests {
         let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let g = gate.clone();
         h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-            while !g.load(std::sync::atomic::Ordering::Relaxed) {
+            // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(lcc_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
@@ -4933,7 +5447,7 @@ mod tests {
                 h.step();
             }
             assert!(h.app.import.is_none(), "finished");
-            let toast = h.app.ui.toast().cloned().map(|t| t.0).unwrap_or_default();
+            let toast = h.app.ui.toast().cloned().map(|t| t.text).unwrap_or_default();
             let photos = &h.app.session.catalog;
             assert_eq!(photos.photos().filter(|p| !p.deleted).count(), 2, "{choice}");
             let old = photos.photo(lcc_catalog::PhotoId(id));
@@ -5629,7 +6143,7 @@ mod tests {
     }
 
     /// A slider drag of an HDR edit on an HDR display: the views that show the edit (the After
-    /// of a Before / After split, the second window) stay HDR and update live; what the drag
+    /// of a Before / After split, the Secondary Display) stay HDR and update live; what the drag
     /// does not change (another photo's Compare tile) is not rendered again at its start or end.
     #[test]
     fn hdr_drags_update_the_views_of_the_edit_and_leave_the_rest() {
@@ -5688,7 +6202,7 @@ mod tests {
         drag(&mut h, HDR_LOUPE, &after_hdr, "Before / After");
         assert_eq!(count(HDR_BEFORE), 0);
         h.request("ui.set", json!({"beforeAfter": "off"}), t);
-        // the second window: its HDR frame is up on every frame of the drag
+        // the Secondary Display: its HDR frame is up on every frame of the drag
         h.app.run("second.live", json!({})).unwrap();
         let second_hdr = |h: &Headless| {
             let wanted = h.app.renderer.wanted(Slot::HdrView(HDR_SECOND));
@@ -5698,9 +6212,9 @@ mod tests {
                 .get(&HDR_SECOND)
                 .is_some_and(|v| v.photo == id && wanted.is_none_or(|k| h.app.renderer.hdr_frame(HDR_SECOND, id, k).is_some()))
         };
-        assert!(h.step_until(SETTLE, |h| count(HDR_SECOND) > 0 && second_hdr(h)), "the second window shows the HDR edit");
+        assert!(h.step_until(SETTLE, |h| count(HDR_SECOND) > 0 && second_hdr(h)), "the Secondary Display shows the HDR edit");
         h.settle(SETTLE);
-        drag(&mut h, HDR_SECOND, &second_hdr, "second window");
+        drag(&mut h, HDR_SECOND, &second_hdr, "Secondary Display");
         h.app.run("view.secondWindow", json!({"show": false})).unwrap();
         // Compare: the select (not being edited) keeps its HDR render through a drag of the candidate
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0].0, vis[1].0]}}), t);
@@ -5860,6 +6374,43 @@ mod tests {
         h.settle(SETTLE);
         assert_eq!(tex(&h, thumb), thumb0, "back to the sRGB thumbnail");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #1188 (a spinning cursor on macOS when the app comes back to the front, even idle): a
+    /// frame that hides, shows or focuses the window is seen and timed, stays within a frame budget,
+    /// and the work a regained focus starts (here the folder poll) runs as an activity row on a
+    /// worker thread, never on the UI thread.
+    #[test]
+    fn regaining_focus_is_timed_and_does_no_blocking_work() {
+        let mut h = demo([1000.0, 700.0]);
+        h.app.session.folder_watch.poll = true;
+        for _ in 0..10 {
+            h.step();
+        }
+        assert!(h.step_until(SETTLE, |h| h.app.folder_poll.task.is_none()), "the first poll ends");
+        let steady = h.app.perf.update_ms;
+        let before = h.app.focus_watch.changes;
+
+        // another app comes to the front and covers the window
+        h.window_focused = false;
+        h.window_occluded = true;
+        for _ in 0..3 {
+            h.step();
+        }
+        assert_eq!(h.app.focus_watch.changes, before + 1, "hiding and unfocusing in one frame is one change");
+
+        // back to the front
+        h.window_focused = true;
+        h.window_occluded = false;
+        h.step();
+        assert_eq!(h.app.focus_watch.changes, before + 2);
+        let ms = h.app.focus_watch.last_ms.expect("the regained focus was timed");
+        assert!(ms < steady.max(50.0) + 500.0, "regaining focus took {ms:.0} ms on the UI thread (steady frame {steady:.0} ms)");
+        // the poll a regained focus starts is a background task with its activity row
+        assert!(h.app.folder_poll.task.is_some(), "a poll started on coming forward");
+        assert!(h.app.session.activity.list().iter().any(|t| t.kind == "folderPoll"), "it holds an activity row");
+        let r = h.request("ui.inspect", json!({}), Duration::from_secs(10));
+        assert!(r.to_string().contains("windowFocus"), "{r}");
     }
 
     /// With no profile chosen, previews follow the profile of the screen showing the window (the
@@ -6063,7 +6614,7 @@ mod tests {
         assert_eq!(h.app.ui.dialog, None);
         let active = h.app.session.active().unwrap();
         h.request("ui.key", json!({"key": "delete"}), t);
-        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, disk_files: 0 }));
+        assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, disk_files: 0, .. })), "{:?}", h.app.ui.dialog);
         assert!(!h.app.session.catalog.photo(active).unwrap().deleted);
         let r = h.request("ui.dialog.confirm", json!({}), t);
         assert_eq!(r["ok"], true, "{r}");
@@ -6175,6 +6726,10 @@ mod tests {
     /// #911 (toast labels only): cycling the overlay announces each mode in the UI language.
     #[test]
     fn info_overlay_toasts_are_painted_in_the_users_language() {
+        if lcc_engine::fonts::BUILD_LANGUAGE.is_some() {
+            lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
+            return;
+        }
         use crate::i18n::Locale;
 
         struct RestoreLanguage(Locale);
@@ -6195,7 +6750,7 @@ mod tests {
                 let expected = locale.tr(key);
                 assert_eq!(h.request("ui.key", json!({"key": "i", "cmd": true}), t)["ok"], true);
                 assert_eq!(serde_json::to_value(h.app.ui.info_overlay).unwrap(), json!(mode));
-                assert_eq!(h.app.ui.toast().expect("overlay toast").0, expected);
+                assert_eq!(h.app.ui.toast().expect("overlay toast").text, expected);
                 h.step();
                 let painted = h.painted_text();
                 assert!(painted.iter().any(|text| text == expected), "{painted:?}");
@@ -6537,6 +7092,9 @@ mod tests {
         use crate::state::Zoom;
         let mut h = demo([1000.0, 700.0]);
         let t = Duration::from_secs(10);
+        // zoom steps are the loupe's; in a grid Cmd+= opens the loupe at Fit (#1761)
+        h.app.run("view.loupe", json!({})).unwrap();
+        h.app.ui.zoom = Zoom::Fit;
         assert_eq!(serde_json::from_value::<Zoom>(json!({"percent": 100})).unwrap(), Zoom::Percent(100.0));
         for factor in [json!(0), json!(-1), json!(1e308), json!("big"), Value::Null] {
             let r = h.request("ui.zoom", json!({"factor": factor}), t);

@@ -6,7 +6,7 @@
 //! (`Lib::base`), so a photo another device added that isn't in the catalogue's collection yet is
 //! never mistaken for one that was taken out here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -78,8 +78,11 @@ fn reindex(s: &Session, lib: &mut Lib, id: PhotoId) {
     if let Some(k) = key
         && !lib.keys.contains_key(&k)
     {
-        // its original's SHA-1 became known: what the replica holds under the old key moves
-        if let Some(o) = old.as_deref().filter(|o| !o.starts_with(record::SHA1_KEY)) {
+        // its original's SHA-1 became known: what the replica holds under the old key moves; so it does
+        // back when the SHA-1 is gone again (an undone Relink or Vignetting Calibration), or the replica's
+        // entry and album memberships would stay under a key no photo here has
+        let lost_sha1 = p.is_some_and(|p| p.sha1.is_none()) && !k.starts_with(record::SHA1_KEY);
+        if let Some(o) = old.as_deref().filter(|o| !o.starts_with(record::SHA1_KEY) || lost_sha1) {
             lib.replica.rekey(o, &k);
             lib.alias.insert(o.to_string(), k.clone());
         }
@@ -135,13 +138,14 @@ fn incoming_key(s: &mut Session, lib: &mut Lib, key: &str, info: &Value) -> Stri
 
 /// The photos this device should hold more of than it does.
 fn wanting(lib: &mut Lib) {
-    let r = &lib.replica;
-    lib.wanting = r
-        .photos
-        .iter()
-        .filter(|(k, e)| e.ghost.is_none() && lib.keys.contains_key(*k) && e.have < r.depth_wanted(k))
-        .map(|(k, _)| k.clone())
-        .collect();
+    let (r, opened) = (&lib.replica, &lib.opened);
+    // (an opened photo is wanted at a preview at least: `Lib::depth_wanted`)
+    let wanted = |k: &String| {
+        let d = r.depth_wanted(k);
+        if opened.contains(k) { d.max(Depth::Preview) } else { d }
+    };
+    lib.wanting =
+        r.photos.iter().filter(|(k, e)| e.ghost.is_none() && lib.keys.contains_key(*k) && e.have < wanted(k)).map(|(k, _)| k.clone()).collect();
 }
 
 fn in_group(lib: &Lib) -> Option<Mode> {
@@ -207,7 +211,7 @@ fn scan_photo(s: &Session, lib: &mut Lib, key: &str, now: u64) -> bool {
         return false;
     }
     // a photo imported here holds its original (a link-only one, Immich's preview)
-    let link_only = p.preview_only.as_deref() == Some(crate::remote::LINK_ONLY);
+    let link_only = crate::remote::is_link_only(p);
     let have = if link_only { Depth::Preview } else { known.map_or(Depth::Full, |e| e.have) };
     lib.replica.local_photo(key, &record::digests(p, &s.catalog), have, now)
 }
@@ -409,11 +413,29 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
         let room = lcc_sync::proto::MAX_SHARED.saturating_sub(lib.share_in.len());
         lib.share_in.extend(batch.accounts.iter().filter(|a| a.sane()).take(room).cloned());
     }
-    for item in batch.items.iter().take(MAX_ITEMS * 2) {
+    let now = now_ms();
+    // what this device held back from `peer` earlier is tried again first (older, so the batch's
+    // own items still win where they are later)
+    let earlier = lib.replica.take_held(from);
+    let mut ahead: Option<u64> = None;
+    for whole in earlier.iter().chain(batch.items.iter().take(MAX_ITEMS * 2)) {
+        // a write stamped past this device's clock (plus the allowed skew) would beat every later
+        // edit here: that part (field by field for a photo) is held back until it is due, so the
+        // batch is still confirmed and nothing of it is lost
+        let (ready, late) = whole.split_ahead(now);
+        if let Some(late) = late {
+            ahead = ahead.max(late.ahead_of(now).map(|st| st.t));
+            let dropped = lib.replica.hold(from, late);
+            if dropped > 0 {
+                log::warn!("sync: {dropped} held-back change(s) from {} dropped (too many held)", peer.name);
+            }
+            lib.dirty = true;
+        }
+        let Some(item) = ready.as_ref() else { continue };
         if let Item::Group(g) = item {
             let asked = lib.replica.invited.contains(from) || lib.replica.group.as_ref().is_some_and(|mine| mine.devices.contains_key(from));
             if asked {
-                lib.replica.merge_group(g, from);
+                lib.replica.merge_group(g, from, now);
             }
             continue;
         }
@@ -423,11 +445,11 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
         match item {
             Item::Group(_) => {}
             Item::Coll(c) => {
-                lib.replica.merge_collection(c, from);
+                lib.replica.merge_collection(c, from, now);
             }
             Item::Member { coll, key, on } => {
                 let key = local_key(lib, key).to_string();
-                lib.replica.merge_member(coll, &key, on, from);
+                lib.replica.merge_member(coll, &key, on, from, now);
             }
             Item::Photo { key, info, fields, .. } => {
                 let key = &incoming_key(s, lib, key, info);
@@ -446,17 +468,28 @@ pub(super) fn apply(s: &mut Session, lib: &mut Lib, peer: &lcc_peer::Peer, batch
                                 continue;
                             }
                             let d = s.catalog.photo(id).map_or(0, |p| record::digest(p, &s.catalog, name));
-                            lib.replica.accept_field(key, name, d, lww.s, from);
+                            lib.replica.accept_field(key, name, d, lww.s, from, now);
                         }
                     }
                     _ => {
-                        lib.replica.merge_ghost(key, info, fields, from);
+                        lib.replica.merge_ghost(key, info, fields, from, now);
                     }
                 }
             }
         }
     }
-    reconcile(s, lib);
+    // an empty batch with nothing held back to retry merges nothing: if neither the catalogue nor anything sync shows
+    // changed since the last `reconcile`, it would find the catalogue in line
+    let idle = earlier.is_empty() && batch.items.is_empty() && lib.reconciled == Some((s.catalog.revision, lib.generation));
+    if !idle {
+        reconcile(s, lib);
+    }
+    if let Some(t) = ahead
+        && lib.held_told.insert(from.to_string())
+    {
+        let minutes = t.saturating_sub(now) / 60_000;
+        s.notify(crate::notice::Notice::SyncHeldFuture { device: peer.name.clone(), minutes });
+    }
     Ok(())
 }
 
@@ -472,26 +505,35 @@ fn display_name(lib: &Lib, c: &Collection) -> String {
 }
 
 /// Where a photo from another device goes: `<catalogue>/Synced/<file name>`, with part of its
-/// key in the name when that is taken.
-fn synced_path(s: &Session, lib: &Lib, name: &str, key: &str) -> PathBuf {
+/// Where a photo from another device goes: `<catalogue>/Synced/<file name>`, with part of its key in the name when
+/// taken. `listed` holds the files the catalogue's photos are at, built on first use and kept by the caller (a batch
+/// scans the catalogue once, not per photo); the caller adds the path once its photo is in the catalogue.
+pub(super) fn synced_path(s: &Session, lib: &Lib, listed: &mut Option<HashSet<PathBuf>>, name: &str, key: &str) -> PathBuf {
     let dir = lib.dir.join("Synced");
     let plain = dir.join(name);
-    let taken = |p: &PathBuf| {
-        p.exists() || s.catalog.photos().any(|q| matches!(&q.source, Source::File { path } if std::path::Path::new(path) == p.as_path()))
-    };
-    if !taken(&plain) {
-        return plain;
+    let listed = listed.get_or_insert_with(|| {
+        s.catalog
+            .photos()
+            .filter_map(|q| match &q.source {
+                Source::File { path } => Some(PathBuf::from(path)),
+                _ => None,
+            })
+            .collect()
+    });
+    if plain.exists() || listed.contains(&plain) {
+        let tag: String = key.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+            _ => (name, String::new()),
+        };
+        dir.join(format!("{stem}-{tag}{ext}"))
+    } else {
+        plain
     }
-    let tag: String = key.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
-        _ => (name, String::new()),
-    };
-    dir.join(format!("{stem}-{tag}{ext}"))
 }
 
 /// A photo another device told of comes into the catalogue (its file follows).
-fn adopt(s: &mut Session, lib: &mut Lib, key: &str) {
+fn adopt(s: &mut Session, lib: &mut Lib, listed: &mut Option<HashSet<PathBuf>>, key: &str) {
     let Some(ghost) = lib.replica.photos.get(key).and_then(|e| e.ghost.clone()) else { return };
     let (id, have) = match lib.keys.get(key).copied() {
         // imported here meanwhile: the same photo
@@ -502,7 +544,7 @@ fn adopt(s: &mut Session, lib: &mut Lib, key: &str) {
             let imported = (s.clock)();
             let photo = match record::photo_from(&ghost.info, key, id, "", &imported) {
                 Ok(mut p) => {
-                    p.source = Source::File { path: synced_path(s, lib, &p.file_name, key).to_string_lossy().to_string() };
+                    p.source = Source::File { path: synced_path(s, lib, listed, &p.file_name, key).to_string_lossy().to_string() };
                     p
                 }
                 Err(e) => {
@@ -511,15 +553,21 @@ fn adopt(s: &mut Session, lib: &mut Lib, key: &str) {
                     return;
                 }
             };
+            let at = match &photo.source {
+                Source::File { path } => Some(PathBuf::from(path)),
+                _ => None,
+            };
             if let Err(e) = s.apply_system(Op::AddPhoto { photo: Box::new(photo) }) {
                 log::warn!("sync: `{name}` from another device can't be listed: {e}");
                 return;
             }
+            if let (Some(at), Some(listed)) = (at, listed.as_mut()) {
+                listed.insert(at);
+            }
             lib.keys.insert(key.to_string(), id);
             lib.ids.insert(id, key.to_string());
             // a connected Immich server that has the same original links it (no upload, no second asset)
-            #[cfg(not(target_arch = "wasm32"))]
-            s.remote.link_queue.push(id);
+            crate::cmd::convert::queue_link_check(s, &[id]);
             (id, Depth::None)
         }
     };
@@ -607,11 +655,14 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
             (false, None) => {}
         }
     }
-    // photos told of that this device takes (or imported meanwhile)
+    // photos told of that this device takes (or imported meanwhile). An Immich album's photos
+    // come in from the server, as this device took them (link-only or the original); one told of
+    // by another device first waits for that import rather than coming in as the other device's.
     let ghosts: Vec<String> =
-        lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_wanted(k) >= Depth::Preview).cloned().collect();
+        lib.replica.ghosts().filter(|k| lib.keys.contains_key(*k) || lib.replica.depth_from_peers(k) >= Depth::Thumb).cloned().collect();
+    let mut listed = None;
     for key in ghosts {
-        adopt(s, lib, &key);
+        adopt(s, lib, &mut listed, &key);
     }
     // which photos are in each shared collection
     let mapped: Vec<(String, u64)> = lib.replica.albums.iter().map(|(id, a)| (id.clone(), *a)).collect();
@@ -641,20 +692,25 @@ pub(crate) fn reconcile(s: &mut Session, lib: &mut Lib) {
         if lib.base.contains_key(&id)
             && let Some(a) = s.catalog.album(AlbumId(album))
         {
-            let now = album_keys(lib, a);
+            // an album left as it was has the keys it had a moment ago
+            let now = if changed { album_keys(lib, a) } else { cur };
             lib.album_sig.insert(album, signature(a));
             lib.base.insert(id, now);
         }
     }
     wanting(lib);
+    lib.reconciled = Some((s.catalog.revision, lib.generation));
 }
 
 /// The files to ask `peer` for.
 pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
     lib.missing.retain(|_, at| at.elapsed() < ASK_AGAIN);
     let smart_dir = s.media.smart_dir.clone();
+    let thumb_dir = s.media.thumb_dir.clone();
     let mut out = Vec::new();
-    for key in &lib.wanting {
+    // photos opened in the editor first (latest first), then the rest in order
+    let opened = lib.opened.iter().filter(|k| lib.wanting.contains(*k));
+    for key in opened.chain(lib.wanting.iter().filter(|k| !lib.opened.contains(*k))) {
         if out.len() >= WANTS {
             break;
         }
@@ -663,14 +719,19 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
         }
         let Some(p) = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)) else { continue };
         let Source::File { path } = &p.source else { continue };
-        match lib.replica.depth_from_peers(key) {
+        match lib.depth_from_peers(key) {
             // (a link-only photo's original comes from Immich, and its file here is the preview)
-            Depth::Full if !path.is_empty() && p.preview_only.as_deref() != Some(crate::remote::LINK_ONLY) => {
+            Depth::Full if !path.is_empty() && !crate::remote::is_link_only(p) => {
                 out.push(Want { key: key.clone(), depth: Depth::Full, dest: PathBuf::from(path) })
             }
             Depth::Preview => {
                 if let Some(dir) = &smart_dir {
                     out.push(Want { key: key.clone(), depth: Depth::Preview, dest: crate::smart::sharded_file_path(dir, p) });
+                }
+            }
+            Depth::Thumb => {
+                if let Some(dir) = &thumb_dir {
+                    out.push(Want { key: key.clone(), depth: Depth::Thumb, dest: crate::smart::sharded_file_path(dir, p) });
                 }
             }
             _ => {}
@@ -680,13 +741,17 @@ pub(super) fn wants(s: &Session, lib: &mut Lib, peer: &str) -> Vec<Want> {
 }
 
 /// Where the files `peer` asks for are. `Err(true)`: being made, ask again; `Err(false)`: not
-/// here, or `peer` may not have it.
+/// here, or `peer` may not have it. A thumbnail or smart preview that isn't built yet, of a photo
+/// whose original is here, goes to the front of the builder's queue ([`super::build::urgent`]); the
+/// builder makes the rest ahead of their asking.
 pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(String, Depth)]) -> Vec<Result<PathBuf, bool>> {
     let smart_dir = s.media.smart_dir.clone();
-    let mut build: Vec<u64> = Vec::new();
-    let found: Vec<Result<PathBuf, bool>> = wants
-        .iter()
-        .map(|(key, depth)| {
+    let thumb_dir = s.media.thumb_dir.clone();
+    // (photo, depth, where its answer goes) of the proxies to make now
+    let mut build: Vec<(lcc_catalog::PhotoId, Depth, usize)> = Vec::new();
+    let mut found: Vec<Result<PathBuf, bool>> = Vec::with_capacity(wants.len());
+    for (i, (key, depth)) in wants.iter().enumerate() {
+        let r = (|| {
             let key = local_key(lib, key);
             if !lib.replica.may_fetch(peer, key, *depth) {
                 return Err(false);
@@ -694,29 +759,35 @@ pub(super) fn locate(s: &mut Session, lib: &mut Lib, peer: &str, wants: &[(Strin
             let have = lib.replica.photos.get(key).map_or(Depth::None, |e| e.have);
             let p = lib.keys.get(key).and_then(|id| s.catalog.photo(*id)).ok_or(false)?;
             let Source::File { path } = &p.source else { return Err(false) };
-            match depth {
-                Depth::Full if have >= Depth::Full => Ok(PathBuf::from(path)),
-                Depth::Preview => {
-                    let dir = smart_dir.as_ref().ok_or(false)?;
-                    let sp = crate::smart::sharded_file_path(dir, p);
-                    if sp.is_file() {
-                        Ok(sp)
-                    } else if have >= Depth::Full {
-                        // made from the original now; the other device asks again
-                        build.push(p.id.0);
-                        Err(true)
-                    } else {
-                        Err(false)
-                    }
-                }
-                _ => Err(false),
+            let dir = match depth {
+                Depth::Full if have >= Depth::Full => return Ok(PathBuf::from(path)),
+                Depth::Preview => smart_dir.as_ref(),
+                Depth::Thumb => thumb_dir.as_ref(),
+                _ => return Err(false),
+            };
+            let proxy = crate::smart::sharded_file_path(dir.ok_or(false)?, p);
+            if proxy.is_file() {
+                Ok(proxy)
+            } else if have >= Depth::Full {
+                // made from the original now; the other device asks again
+                build.push((p.id, *depth, i));
+                Err(true)
+            } else {
+                Err(false)
             }
-        })
-        .collect();
-    if !build.is_empty() {
+        })();
+        found.push(r);
+    }
+    for (id, depth, i) in build {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Err(e) = s.execute("library.smartPreviews", &json!({"ids": build, "background": true})) {
-            log::info!("sync: previews for another device wait: {e}");
+        let made = super::build::urgent(s, lib, id, depth).is_ok();
+        #[cfg(target_arch = "wasm32")]
+        let made = {
+            let _ = (id, depth);
+            false
+        };
+        if !made && let Some(r) = found.get_mut(i) {
+            *r = Err(false);
         }
     }
     found

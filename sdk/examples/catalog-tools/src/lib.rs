@@ -1,11 +1,4 @@
-//! Example plug-in. Build: `cargo build --release --target wasm32-unknown-unknown`, then install
-//! `target/wasm32-unknown-unknown/release/catalog_tools.wasm` from the Plug-in Manager.
-//!
-//! - **Count Photos** (menu command with a dialog): reads the catalog and reports the count.
-//! - **Mark Selected** (menu command): records a flag in the plug-in's own metadata namespace.
-//! - **Metadata provider**: suggests keywords from the words in each photo's file name.
-//! - **Export hook**: remembers where each photo was last exported (own namespace).
-//! - **Publish service** "Example Folder": pretends to upload, returning the file as the remote.
+//! Example: catalog-tools.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, export_plugin, host};
@@ -68,7 +61,6 @@ fn handle(req: &Request) -> Result<Value, String> {
     }
 }
 
-/// Lower-case words of 3+ letters in the photo's file name.
 fn keywords(photo: &Value) -> Vec<String> {
     let name = ["fileName", "name", "path", "file"].iter().find_map(|k| photo.get(*k).and_then(Value::as_str)).unwrap_or_default();
     let stem = name.rsplit(['/', '\\']).next().unwrap_or(name);

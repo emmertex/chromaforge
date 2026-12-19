@@ -1,6 +1,3 @@
-//! Headless tests of the Modern Library's extras (`crate::modern_library`): the Info card edits every
-//! selected photo, leaves mixed values alone unless edited, and the search pill narrows the grid.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -37,7 +34,6 @@ fn title(h: &Headless, id: u64) -> String {
     h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).map(|p| p.meta.title.clone()).unwrap_or_default()
 }
 
-/// Types into a field of the card and ends the edit with Return.
 fn type_into(h: &mut Headless, field: &str, text: &str) {
     assert_eq!(ask(h, "ui.clickWidget", json!({"id": field}))["ok"], true, "{field}");
     ask(h, "ui.key", json!({"key": "A", "cmd": true}));
@@ -52,11 +48,11 @@ fn type_into(h: &mut Headless, field: &str, text: &str) {
 fn the_info_card_writes_to_every_selected_photo_and_leaves_mixed_values_alone() {
     let mut h = library();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
-    // two photos share a caption, the third differs: mixed
+
     exec(&mut h, "photo.setMeta", json!({"ids": [ids[0], ids[1]], "caption": "same"}));
     exec(&mut h, "photo.setMeta", json!({"ids": [ids[2]], "caption": "other"}));
     exec(&mut h, "library.select", json!({"ids": ids}));
-    // Info lives in the second bar, opened from the top bar's button
+
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:actionsButton"}));
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:infoButton"}));
     assert!(h.app.ui.modern.info && has(&h, "modern:info"), "the card shows");
@@ -64,19 +60,75 @@ fn the_info_card_writes_to_every_selected_photo_and_leaves_mixed_values_alone() 
     for id in &ids {
         assert_eq!(title(&h, *id), "Alps", "photo {id}");
     }
-    // the mixed caption was never edited: each photo keeps its own
+
     let caption = |h: &Headless, id: u64| h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).map(|p| p.meta.caption.clone()).unwrap_or_default();
     assert_eq!((caption(&h, ids[0]), caption(&h, ids[2])), ("same".to_string(), "other".to_string()));
-    // keywords as a comma list
+
     type_into(&mut h, "modernInfo:keywords", "snow,  peak ,");
     let kw = h.app.session.catalog.photo(lcc_catalog::PhotoId(ids[1])).map(|p| p.meta.keywords.clone()).unwrap_or_default();
     assert!(kw.iter().any(|k| k.ends_with("snow")) && kw.iter().any(|k| k.ends_with("peak")), "{kw:?}");
-    // Window ▸ Panels ▸ Info (I) hides and shows this card in Modern
+
     exec(&mut h, "panel.info", json!({}));
     assert!(!h.app.ui.modern.info, "panel.info hides the card");
     exec(&mut h, "panel.info", json!({}));
     assert!(h.app.ui.modern.info, "and shows it again");
     assert_eq!(crate::menubar::checked(&h.app, "panel.info"), Some(true));
+}
+
+#[test]
+fn memories_are_available_from_view_and_the_modern_date_controls_step_days() {
+    let mut h = library();
+    let command = crate::menus::menu_entries(&h.app).into_iter().find(|entry| entry.id == "library.memories").expect("the View command");
+    assert_eq!(command.menu, vec!["View".to_string()]);
+    assert_eq!(command.label, "Open On This Day Memories");
+
+    assert_eq!(exec(&mut h, "library.memories", json!({"day": "09-30"}))["ok"], true);
+    ask(&mut h, "ui.widgets", json!({}));
+    assert!(has(&h, "button:memoriesPrevious") && has(&h, "memories:date") && has(&h, "button:memoriesNext") && has(&h, "button:memoriesSlideshow"));
+    assert_eq!(ask(&mut h, "ui.clickWidget", json!({"id": "button:memoriesNext"}))["ok"], true);
+    assert_eq!(h.app.session.memories_day(), "10-01");
+
+    // from Develop, the command shows the Library's grid
+    exec(&mut h, "library.source", json!({"kind": "all"}));
+    let first = h.app.session.visible_cloned()[0].0;
+    exec(&mut h, "library.select", json!({"ids": [first]}));
+    exec(&mut h, "module.develop", json!({}));
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
+    crate::menubar::run_item(&mut h.app, "library.memories", json!({"day": "09-30"})).unwrap();
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Library);
+    assert!(h.app.ui.view.is_grid(), "{:?}", h.app.ui.view);
+    assert_eq!(h.app.session.memories_day(), "09-30");
+}
+
+/// On This Day's controls are a row of the grid, under its header, in Classic as in Modern: they
+/// cover neither the title nor the count, and step the day.
+#[test]
+fn the_memories_controls_are_a_row_under_the_header_in_every_layout() {
+    for modern in [false, true] {
+        let mut h = library();
+        exec(&mut h, "view.modernLayout", json!({"on": modern}));
+        exec(&mut h, "library.memories", json!({"day": "12-31"}));
+        ask(&mut h, "ui.widgets", json!({}));
+        let r = |h: &Headless, id: &str| {
+            h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} (modern {modern})"))
+        };
+        let (bar, title, count) = (r(&h, "memories:bar"), r(&h, "grid:title"), r(&h, "grid:count"));
+        for what in [title, count] {
+            assert!(bar.top() >= what.bottom() - 0.5, "modern {modern}: the bar {bar:?} starts under the header {:?} {count:?}", what);
+        }
+        assert!(bar.bottom() <= h.size.y + 0.5 && bar.left() >= 0.0 && bar.right() <= h.size.x + 0.5, "modern {modern}: {bar:?}");
+        for id in ["button:memoriesPrevious", "memories:date", "button:memoriesNext", "button:memoriesSlideshow"] {
+            assert!(bar.contains_rect(r(&h, id)), "modern {modern}: {id} sits in the bar");
+        }
+        // focusing the day field and leaving it as it is changes nothing
+        ask(&mut h, "ui.clickWidget", json!({"id": "memories:date"}));
+        ask(&mut h, "ui.clickWidget", json!({"id": "memories:bar"}));
+        assert_eq!(h.app.session.memories_day(), "12-31", "modern {modern}");
+        ask(&mut h, "ui.clickWidget", json!({"id": "button:memoriesNext"}));
+        assert_eq!(h.app.session.memories_day(), "01-01", "modern {modern}: over the year's end");
+        assert_eq!(exec(&mut h, "library.source", json!({"kind": "all"}))["ok"], true);
+        assert!(!has(&h, "memories:bar"), "modern {modern}: gone with the source");
+    }
 }
 
 #[test]
@@ -89,12 +141,12 @@ fn the_search_pill_narrows_the_grid_and_takes_any_text() {
     type_into(&mut h, "modernSearch", "zebracrossing");
     let n = h.app.session.visible_cloned().len();
     assert!(n >= 1 && n < all, "narrowed: {n} of {all} (filter text {:?}, title {:?})", h.app.session.filter.text, title(&h, first));
-    // hostile text is only a search
+
     type_into(&mut h, "modernSearch", "\u{0}%%' OR 1=1 --\u{202e}🦀");
     assert!(h.app.session.visible_cloned().len() < all);
     type_into(&mut h, "modernSearch", "");
     assert_eq!(h.app.session.visible_cloned().len(), all, "cleared");
-    // the chips
+
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:search:stars"}));
     assert_eq!(h.app.session.filter.rating, 3);
     ask(&mut h, "ui.clickWidget", json!({"id": "modern:search:stars"}));
@@ -103,7 +155,6 @@ fn the_search_pill_narrows_the_grid_and_takes_any_text() {
     assert_eq!(h.app.session.filter.flag, Some(lcc_catalog::Flag::Pick));
 }
 
-/// On a phone the Info card is a sheet along the bottom (full width), and its ✕ closes it.
 #[test]
 fn on_a_phone_the_info_card_is_a_bottom_sheet() {
     let app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });

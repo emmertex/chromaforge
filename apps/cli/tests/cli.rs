@@ -475,13 +475,29 @@ fn contact_sheet_exports_pdf_and_protects_originals() {
     assert_eq!(lines[0]["result"]["pages"], 1);
     assert_eq!(lines[0]["result"]["photos"], 1);
     let bytes = std::fs::read(&out).unwrap();
-    assert!(bytes.starts_with(b"%PDF-1.4"));
-    assert!(String::from_utf8_lossy(&bytes).contains("/MediaBox [0 0 792.00 612.00]"));
+    assert!(bytes.starts_with(b"%PDF-"));
+    // US Letter turned landscape, through the Print module's page setup
+    let text = String::from_utf8_lossy(&bytes);
+    let media = text.split("/MediaBox [").nth(1).unwrap_or_default();
+    assert!(media.starts_with("0 0 792 612"), "{}", media.get(..40).unwrap_or(media));
     let before = std::fs::read(&input).unwrap();
+    // A contact sheet is always a `.pdf`, so what the originals guard has to catch is a `.pdf` path that
+    // leads to an original (a link to it): the extension rule passes it, only the guard refuses it.
+    // (The guard is by file identity through links; a hard link is not caught, but the writer replaces
+    // the link itself, never the original's data.)
+    std::fs::write(input.with_extension("xmp"), b"existing sidecar").unwrap();
+    #[cfg(unix)]
+    for (what, original) in [("original", input.to_path_buf()), ("sidecar", input.with_extension("xmp"))] {
+        let target = input.with_file_name(format!("contact-sheet-{what}-link.pdf"));
+        std::os::unix::fs::symlink(&original, &target).unwrap();
+        let (ok, lines, err) = run_cli(&["--import", input.to_str().unwrap(), "export.contactSheet", &format!("path={}", target.display())], None);
+        let said = format!("{lines:?} {err}");
+        assert!(!ok, "wrote through a link to the {what}: {said}");
+        assert!(said.contains("never writes over an original"), "the guard refused it, not another check: {said}");
+        assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink(), "{what} link left alone");
+    }
+    // the originals' own paths are refused too (by the guard, or by the .pdf rule behind it)
     for target in [input.to_path_buf(), input.with_extension("xmp")] {
-        if target != *input {
-            std::fs::write(&target, b"existing sidecar").unwrap();
-        }
         let (ok, _, _) = run_cli(&["--import", input.to_str().unwrap(), "export.contactSheet", &format!("path={}", target.display())], None);
         assert!(!ok, "overwrote protected file");
     }
@@ -493,8 +509,10 @@ fn contact_sheet_exports_pdf_and_protects_originals() {
     assert_eq!(std::fs::read(&out).unwrap(), prior, "failed export changed prior output");
 }
 
+/// #2065: the File ▸ Print dialog's `print.*` commands are gone; headless printing is the Print
+/// module's renderer (`print.render`, `export.contactSheet`).
 #[test]
-fn print_commands_chain_into_a_picture_package_pdf() {
+fn print_render_writes_a_pdf_and_the_old_dialog_commands_are_gone() {
     let input = tmp("print-input.png");
     gradient_png(&input);
     let out = tmp("print.pdf");
@@ -502,37 +520,41 @@ fn print_commands_chain_into_a_picture_package_pdf() {
         &[
             "--import",
             input.to_str().unwrap(),
-            "print.set",
-            r#"layout={"style":"picturePackage","page":{"paper":"4x6","orientation":"landscape"}}"#,
-            r#"image={"zoomToFill":true,"borderEnabled":true,"borderWidth":0.05}"#,
-            "job={\"ppi\":72}",
-            "print.cell.add",
-            "width=1.5",
-            "height=1",
-            "print.cell.add",
-            "width=1.5",
-            "height=1",
-            "print.layout.autoLayout",
-            "print.exportPdf",
+            "print.render",
+            "template=1 Large, Letter",
+            "dpi=72",
+            "cropMarks=true",
             &format!("path={}", out.display()),
         ],
         None,
     );
     assert!(ok, "{err}: {lines:?}");
-    let export = lines.last().unwrap();
-    assert_eq!((export["result"]["pages"].as_u64(), export["result"]["photos"].as_u64()), (Some(1), Some(1)));
+    let render = lines.last().unwrap();
+    assert_eq!(render["result"]["pages"][0]["pages"].as_u64(), Some(1), "{render}");
     let bytes = std::fs::read(&out).unwrap();
     assert!(bytes.starts_with(b"%PDF-"));
     let text = String::from_utf8_lossy(&bytes);
     let at = text.find("/MediaBox [").unwrap() + "/MediaBox [".len();
     let nums: Vec<f64> = text[at..].split(']').next().unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
-    assert_eq!((nums[2], nums[3]), (432.0, 288.0), "6 x 4 in");
-    // a bad setting fails the run and writes nothing new
+    assert!(nums[2] > 612.0 && nums[3] > 792.0, "Letter with room for its crop marks: {nums:?}");
+    // a bad template or an old dialog command fails the run and writes nothing new
     let before = std::fs::read(&out).unwrap();
-    let (ok, _, _) =
-        run_cli(&["--import", input.to_str().unwrap(), "print.set", "job={\"ppi\":5}", "print.exportPdf", &format!("path={}", out.display())], None);
-    assert!(!ok);
+    for args in [vec!["print.render", "template=nope"], vec!["print.set", "job={\"ppi\":72}"], vec!["print.exportPdf"]] {
+        let mut all = vec!["--import", input.to_str().unwrap()];
+        all.extend(args.iter().copied());
+        let path = format!("path={}", out.display());
+        all.push(&path);
+        let (ok, _, _) = run_cli(&all, None);
+        assert!(!ok, "{args:?}");
+    }
     assert_eq!(std::fs::read(&out).unwrap(), before);
+    // an old dialog template file: refused with what to do instead
+    let lcprint = tmp("Proofs.lcprint");
+    std::fs::write(&lcprint, b"{}").unwrap();
+    let (ok, lines, err) = run_cli(&["print.template.import", &format!("path={}", lcprint.display())], None);
+    assert!(!ok);
+    let said = format!("{err}{lines:?}");
+    assert!(said.contains("unsupported") && said.contains("Print module"), "{said}");
 }
 
 /// The path of a file or folder `name` in a Temp folder of its own, removed when the test ends.
@@ -642,7 +664,7 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
         stdin.flush().unwrap();
         let mut line = String::new();
         stdout.read_line(&mut line).unwrap();
-        let v: Value = serde_json::from_str(&line).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
         assert_eq!(v["id"], id);
         v
     };
@@ -834,6 +856,35 @@ fn render_export_options() {
     // unknown extension fails with a hint
     let o = Command::new(BIN).args(["render", input.to_str().unwrap(), "-o", tmp("x.bmp").to_str().unwrap()]).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("unknown extension"));
+}
+
+/// FX-216: `render` names an Original's sidecar as every export does (everything before the last dot is the stem), and
+/// writes a file and its sidecar or neither: a sidecar that can't be written (its name is a folder) leaves no copy of the
+/// file, and the error names it (FX-214).
+#[test]
+fn render_names_its_sidecar_like_every_export_and_writes_both_or_neither() {
+    let input = tmp("sc-in.png");
+    gradient_png(&input);
+    let dir = input.parent().unwrap().to_path_buf();
+    let render = |out: &std::path::Path| {
+        Command::new(BIN)
+            .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--set", "light.exposure=1", "--opt", "format=original"])
+            .output()
+            .unwrap()
+    };
+    // several dots: the stem is everything before the last one
+    let out = dir.join("album.v1.final.png");
+    let o = render(&out);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(dir.join("album.v1.final.xmp").is_file(), "the sidecar takes the stem");
+    assert!(!dir.join("album.xmp").exists() && !dir.join("album.v1.xmp").exists());
+    // a sidecar that can't be written: no copy without it
+    let out = dir.join("copy.png");
+    std::fs::create_dir(dir.join("copy.xmp")).unwrap();
+    let o = render(&out);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("copy.xmp"), "{err}");
+    assert!(!out.exists(), "a copy without its edits was left behind");
 }
 
 #[test]
@@ -1182,7 +1233,7 @@ fn run_cli(args: &[&str], stdin: Option<&str>) -> (bool, Vec<Value>, String) {
     }
     drop(child.stdin.take());
     let o = child.wait_with_output().unwrap();
-    let lines = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let lines = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l:?}"))).collect();
     (o.status.success(), lines, String::from_utf8_lossy(&o.stderr).to_string())
 }
 
@@ -1651,6 +1702,51 @@ fn shared_settings_gathers_presets_without_a_library() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #1768: `run --library` scans a folder of JPEGs in subfolders to the end with `wait`, in the CLI process (the
+/// next scan is not told one is in progress), and a scan started without `wait` is finished before the process ends, its
+/// scores kept in the library.
+#[test]
+fn run_quality_scan_finishes_in_the_cli_process() {
+    let base = tmp("qscan");
+    let _ = std::fs::remove_dir_all(&base);
+    let shoot = base.join("photos").join("2003");
+    let mut n = 0u64;
+    for (m, month) in ["08", "09"].into_iter().enumerate() {
+        std::fs::create_dir_all(shoot.join(month)).unwrap();
+        for k in 0..12usize {
+            // different pictures (the same bytes would import as one photo)
+            let img = lcc_raster::Rgba8::from_fn(160, 120, |x, y| [(x + k * 7) as u8, (y * 2) as u8, (k * 19 + m * 100) as u8, 255]);
+            let jpeg = lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::rgba8(&img), 85, Default::default(), &Default::default()).unwrap();
+            std::fs::write(shoot.join(month).join(format!("IMG_{k:04}.jpg")), jpeg).unwrap();
+            n += 1;
+        }
+    }
+    let lib = base.join("lib");
+    let (lib_s, shoot_s) = (lib.to_str().unwrap(), shoot.to_str().unwrap());
+    let path = serde_json::to_string(shoot_s).unwrap();
+    // import, then a background scan the process does not wait for: it is finished, not dropped, when the run ends
+    let (ok, lines, err) = run_cli(&["--library", lib_s, "--import", shoot_s, "photo.qualityScan", "scope=catalog"], None);
+    assert!(ok, "{err}");
+    assert_eq!(lines[0]["result"]["started"], true, "{lines:?}");
+    // every photo carries the score it wrote: a waited unscanned-only scan of the folder measures nothing
+    let script = format!("{{\"command\": \"photo.qualityScan\", \"params\": {{\"scope\": \"folder\", \"path\": {path}, \"wait\": true}}}}\n");
+    let (ok, lines, err) = run_cli(&["--library", lib_s, "--script", "-"], Some(&script));
+    assert!(ok, "{err}");
+    assert_eq!((lines[0]["result"]["measured"].as_u64(), lines[0]["result"]["skipped"].as_u64()), (Some(0), Some(n)), "{lines:?}");
+    // `wait` with `rescan`: every photo of the folder (subfolders included) measured here, twice in one script
+    let step = format!(
+        "{{\"command\": \"photo.qualityScan\", \"params\": {{\"scope\": \"folder\", \"path\": {path}, \"rescan\": true, \"wait\": true}}}}\n"
+    );
+    let (ok, lines, err) = run_cli(&["--library", lib_s, "--script", "-"], Some(&format!("{step}{step}")));
+    assert!(ok, "{err}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        let r = &line["result"];
+        assert_eq!((r["done"].clone(), r["measured"].as_u64(), r["failed"].as_u64()), (json!(true), Some(n), Some(0)), "{line}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A render whose input the import refuses says why (a missing file, a broken raw), not only that it is
 /// "not a readable photo": a public Panasonic sample once failed that way with nothing to go on.
 #[test]
@@ -1658,7 +1754,7 @@ fn render_of_a_refused_file_says_why() {
     let missing = tmp("no-such-photo.rw2");
     let _ = std::fs::remove_file(&missing);
     let broken = tmp("broken.rw2");
-    let mut bytes = b"IIU    ".to_vec();
+    let mut bytes = b"IIU    ".to_vec();
     bytes.resize(4096, 0);
     std::fs::write(&broken, bytes).unwrap();
     let out = tmp("refused-out.jpg");

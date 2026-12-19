@@ -60,6 +60,108 @@ impl PeopleCategory {
     }
 }
 
+/// How a person's page orders their faces (`faces.person`'s `sort`, issue #1691): the order the
+/// photos came into the library, their capture time oldest or newest first (to see someone grow up
+/// or age), by folder, or the largest face first (to pick a portrait).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersonSort {
+    #[default]
+    Photo,
+    Oldest,
+    Newest,
+    Folder,
+    FaceSize,
+}
+
+impl PersonSort {
+    /// What the control channel and the picker's widget id use.
+    pub const fn id(self) -> &'static str {
+        match self {
+            PersonSort::Photo => "photo",
+            PersonSort::Oldest => "oldest",
+            PersonSort::Newest => "newest",
+            PersonSort::Folder => "folder",
+            PersonSort::FaceSize => "faceSize",
+        }
+    }
+
+    /// The sort `id` names, if it names one.
+    pub fn parse(id: &str) -> Option<Self> {
+        [PersonSort::Photo, PersonSort::Oldest, PersonSort::Newest, PersonSort::Folder, PersonSort::FaceSize].into_iter().find(|s| s.id() == id)
+    }
+
+    /// The picker's labels, in order, in English (translated where they are shown).
+    pub const fn title(self) -> &'static str {
+        match self {
+            PersonSort::Photo => "Import Order",
+            PersonSort::Oldest => "Oldest First",
+            PersonSort::Newest => "Newest First",
+            PersonSort::Folder => "Folder",
+            PersonSort::FaceSize => "Largest Face",
+        }
+    }
+
+    /// Every sort, in the picker's order.
+    pub const ALL: [PersonSort; 5] = [PersonSort::Photo, PersonSort::Oldest, PersonSort::Newest, PersonSort::Folder, PersonSort::FaceSize];
+}
+
+/// How the People view's Confirmed category orders its person cards (`people.sort`, issue #1691): the people in the
+/// most photos first (the default, what it showed before), by name, or the people photographed most recently first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeopleSort {
+    #[default]
+    Count,
+    Name,
+    Recent,
+}
+
+impl PeopleSort {
+    /// What the control channel and the picker's widget ids use.
+    pub const fn id(self) -> &'static str {
+        match self {
+            PeopleSort::Count => "count",
+            PeopleSort::Name => "name",
+            PeopleSort::Recent => "recent",
+        }
+    }
+
+    /// The sort `id` names, if it names one.
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// The picker's labels, in English (translated where they are shown).
+    pub const fn title(self) -> &'static str {
+        match self {
+            PeopleSort::Count => "Most Photos",
+            PeopleSort::Name => "Name",
+            PeopleSort::Recent => "Most Recent",
+        }
+    }
+
+    /// Every sort, in the picker's order.
+    pub const ALL: [PeopleSort; 3] = [PeopleSort::Count, PeopleSort::Name, PeopleSort::Recent];
+
+    /// `sort`'s order for two person cards. Every way ends in the name (case aside), then the name as written, so the
+    /// order never depends on the order the library listed them in.
+    pub fn order(self, a: &lcc_catalog::Person, b: &lcc_catalog::Person) -> std::cmp::Ordering {
+        let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name));
+        match self {
+            PeopleSort::Count => b.count.cmp(&a.count).then_with(by_name),
+            PeopleSort::Name => by_name().then_with(|| b.count.cmp(&a.count)),
+            // the newest photo first; someone with no dated photo has no place on the timeline and comes last
+            PeopleSort::Recent => match (&a.latest, &b.latest) {
+                (Some(x), Some(y)) => y.cmp(x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(by_name),
+        }
+    }
+}
+
 impl ViewMode {
     /// The two Library grids ([`Self::PhotoGrid`], [`Self::SquareGrid`]).
     pub fn is_grid(self) -> bool {
@@ -172,7 +274,8 @@ impl CropOverlay {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolOverlay {
-    /// While the pointer is over the photo (hidden while a new spot or brush stroke is painted).
+    /// Remove spots: while the pointer is over the photo. Mask pins: wherever the pointer is. Both hide while a new spot
+    /// or brush stroke is painted.
     #[default]
     Auto,
     Always,
@@ -543,13 +646,19 @@ pub struct AppSettings {
     /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
     /// never throws away a dialog's choices).
     pub close_dialogs_outside: bool,
+    /// Settings ▸ Connections ▸ External Control: other programs on this machine may control the app through the
+    /// control port (a token in the settings folder lets them find and use it). Off by default; `--control` and
+    /// `<PREFIX>_CONTROL_PORT` take precedence ([`crate::control_channel`]).
+    pub external_control: bool,
+    /// The port External Control asks for (a free one is used when it is taken).
+    pub external_control_port: u16,
     /// Settings ▸ Import ▸ "Import dropped photos without review": photos and folders dropped on the
     /// window are added at once with the library's import settings (Settings ▸ Import) instead of
     /// opening the import review. Off by default: a drop opens the review, as Lightroom does.
     pub import_dropped_directly: bool,
-    /// Settings ▸ Import ▸ "Import as a tab" (OneSlips, LR-IMP-WINDOW): Import is a workspace tab
-    /// beside Library, where a browsed folder or card is culled and then imported. On by default;
-    /// off, Import… opens the import review (the dialog) as before.
+    /// Settings ▸ Import ▸ "Cull before import" (OneSlips, LR-IMP-WINDOW): Import is a workspace tab
+    /// beside Library, where a browsed folder or card is culled and then imported. Off by default,
+    /// when Import… opens the import review (the dialog). A settings file that holds a value keeps it.
     pub import_as_tab: bool,
     /// The Import tab's settings, kept between sessions ([`crate::import_tab::ImportSettings`]).
     pub import_tab: crate::import_tab::ImportSettings,
@@ -585,8 +694,20 @@ pub struct AppSettings {
     /// empty or "auto" for Automatic, "cpu" for CPU, or a card's key.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub ml_device: String,
+    /// ONNX Runtime execution preference for AI models: `auto` or preferred, cached TensorRT engines.
+    #[serde(default)]
+    pub ml_onnx_backend: String,
+    /// Path to an optional external ONNX Runtime shared library or its containing folder (never copied or bundled by the app).
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub onnx_runtime_library: String,
     /// Windows DirectComposition to prevent VRR flicker; opt-in, applies at next launch.
     pub compose_window: bool,
+    /// macOS: a click in a background window also acts on what is under the pointer, or only
+    /// brings the window forward (the default there), as Lightroom Classic does (Settings ▸
+    /// Interface; `app.backgroundClicks`). Applies at once, through the host's `background_clicks`.
+    /// Settings saved before the choice existed, and settings of earlier versions that stored the
+    /// old default, are left as they are.
+    pub accept_background_clicks: bool,
     /// An HDR (extended-range) window where the display offers one; off: always an SDR window.
     /// Applies at next launch. Off helps where the compositor resamples HDR windows on an SDR
     /// monitor (KDE with mixed scaling: small text looked stretched).
@@ -601,6 +722,9 @@ pub struct AppSettings {
     /// again shows them at once. Used only where the GPU has room for them
     /// ([`crate::render::hdr_cache_fit`]); the Settings dialog says when it hasn't.
     pub hdr_zoom_cache: bool,
+    /// How messages look and how long they stay (Settings ▸ Notifications ▸ Messages).
+    #[serde(deserialize_with = "lenient_messages")]
+    pub messages: crate::toast::MessageSettings,
     /// Edit in Other Editor: the application ("" = the system's default for the file type).
     pub external_editor: String,
     /// The file Edit in Other Editor hands over.
@@ -610,8 +734,17 @@ pub struct AppSettings {
     pub photocraft_path: String,
     /// The file Edit in PhotoCraft hands over.
     pub photocraft_file: EditFile,
+    /// Edit in Default Editor: the file handed to the operating system's application for its
+    /// file type (Photo ▸ Edit In ▸ Edit in Default Editor).
+    pub default_file: EditFile,
     /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
     pub memory_mb: u32,
+    /// Seconds a photo that holds only its thumbnail (device sync) is on screen before its full preview is
+    /// downloaded (0 = at once; zooming in always asks at once): one of [`SYNC_PREVIEW_AFTER`].
+    pub sync_preview_after_s: u32,
+    /// MB the previews downloaded for opened photos may take on this device (0 = automatic, a share of
+    /// the storage): one of [`SYNC_PREVIEW_KEEP`].
+    pub sync_preview_keep_mb: u32,
     /// Photos an export renders side by side (0 = automatic; `app.exportTuning`, "Test my machine").
     #[serde(deserialize_with = "lenient")]
     pub export_lanes: u32,
@@ -640,6 +773,10 @@ pub struct AppSettings {
     /// mask Hue so far: ±180° instead of about ±34°). Off: the standard range; values already past
     /// it are kept, never rewritten.
     pub expanded_sliders: bool,
+    /// Masking: the mask list in a window of its own over the photo instead of in the panel (#1251;
+    /// Settings ▸ Develop, `view.masksDetached`). The selected mask's Feather, Refine Edges and sliders stay
+    /// in the panel.
+    pub masks_detached: bool,
     /// Grid: when to show the rating / flag / edited badges.
     pub grid_badges: GridBadges,
     /// How far a mouse-wheel notch scrolls the grid and filmstrip, times [`crate::theme::WHEEL_STRIP_SHARE`]
@@ -655,6 +792,9 @@ pub struct AppSettings {
     pub mirror_image: bool,
     /// Reduce motion (Settings ▸ Interface): no zoom glide, widget easing or turning spinners.
     pub reduce_motion: bool,
+    /// Getting Started (`onboarding`) was finished or skipped: it no longer follows a welcome dialog
+    /// (Help ▸ Getting Started… still opens it).
+    pub onboarding_done: bool,
     /// When a brush tool is active, the mouse wheel changes its size instead of zooming.
     pub wheel_resizes_brush: bool,
     /// Turn the wheel or trackpad scroll gesture the other way when resizing a brush (Issue #1257).
@@ -666,6 +806,8 @@ pub struct AppSettings {
     pub keymap: crate::shortcuts::Keymap,
     /// The keymap set the user's changes apply over (Classic by default).
     pub keymap_set: crate::shortcuts::KeymapSet,
+    /// Speed-edit keys: hold the key and drag or scroll on the photo to move the slider (`app.setSpeedKey`).
+    pub speed_keys: crate::speed_edit::SpeedKeys,
     /// Auto (follow the system), Dark or Light.
     pub appearance_mode: AppearanceMode,
     /// The theme of the dark appearance.
@@ -695,6 +837,12 @@ pub struct AppSettings {
     pub slider_text: crate::theme::SliderText,
     /// How dragging a slider and scrubbing its value follow the pointer (Settings ▸ Interface).
     pub slider_control: crate::theme::SliderControl,
+    /// The shade behind the photo in the loupe, Compare, Survey and Reference (`view.loupeBackground`).
+    #[serde(deserialize_with = "lenient")]
+    pub loupe_background: crate::theme::CanvasShade,
+    /// The shade behind the filmstrip's thumbnails (`view.filmstripBackground`).
+    #[serde(deserialize_with = "lenient")]
+    pub filmstrip_background: crate::theme::CanvasShade,
     /// Theme shortcuts in the appearance context menu.
     #[serde(deserialize_with = "deserialize_favorite_themes")]
     pub favorite_themes: Vec<String>,
@@ -726,6 +874,14 @@ pub struct AppSettings {
     /// Presets panel: list the "User Presets" group first, after Favorites (issue #476; off by
     /// default, as Lightroom Classic keeps groups in name order).
     pub user_presets_first: bool,
+    /// Panes the user made taller or shorter by their grip (pane key → height in points; see
+    /// [`crate::panels::pane_size`]).
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pane_heights: std::collections::BTreeMap<String, f32>,
+    /// The preset groups in the order the user dragged them to in the Presets Manager (group
+    /// paths; the Presets panel and the Manager share it, see [`crate::preset_order`]).
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
+    pub preset_group_order: Vec<String>,
     /// View ▸ View Options: the lines the loupe's info overlay shows in Info 1 and Info 2.
     #[serde(deserialize_with = "lenient")]
     pub loupe_info: LoupeInfo,
@@ -790,7 +946,7 @@ pub enum LightroomImport {
     AlwaysMerge,
 }
 
-/// The graphics interface for GPU rendering (`AppSettings::gpu_backend`).
+/// The graphics interface for GPU rendering and the window (`AppSettings::gpu_backend`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuBackend {
@@ -814,6 +970,12 @@ impl GpuBackend {
     }
 }
 
+/// The default of `accept_background_clicks`: Only bring to front on macOS; elsewhere the click
+/// always passes on and the choice has no effect.
+pub(crate) fn default_accept_background_clicks() -> bool {
+    !cfg!(target_os = "macos")
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
@@ -826,8 +988,10 @@ impl Default for AppSettings {
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,
+            external_control: false,
+            external_control_port: crate::control_channel::DEFAULT_PORT,
             import_dropped_directly: false,
-            import_as_tab: true,
+            import_as_tab: false,
             import_tab: Default::default(),
             settings_tab: String::new(),
             settings_size: None,
@@ -838,16 +1002,23 @@ impl Default for AppSettings {
             gpu_card: String::new(),
             gpu_helper: String::new(),
             ml_device: String::new(),
+            ml_onnx_backend: String::new(),
+            onnx_runtime_library: String::new(),
             compose_window: false,
+            accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
             preview_limit: 0,
             high_quality_adjustment_previews: false,
             hdr_zoom_cache: true,
+            messages: crate::toast::MessageSettings::default(),
             external_editor: String::new(),
             external_file: EditFile::default(),
             photocraft_path: String::new(),
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
+            default_file: EditFile::default(),
             memory_mb: 0,
+            sync_preview_after_s: 2,
+            sync_preview_keep_mb: 0,
             export_lanes: 0,
             export_cpu_only: false,
             gpu_export_mb: 0,
@@ -857,17 +1028,20 @@ impl Default for AppSettings {
             film_names: true,
             film_badges: true,
             expanded_sliders: false,
+            masks_detached: false,
             grid_badges: GridBadges::Auto,
             wheel_scroll_speed: 1.0,
             lock_zoom: true,
             scroll_by_row: false,
             mirror_image: false,
             reduce_motion: false,
+            onboarding_done: false,
             wheel_resizes_brush: true,
             invert_brush_resize: false,
             loupe_messages: true,
             keymap: Default::default(),
             keymap_set: Default::default(),
+            speed_keys: crate::speed_edit::default_keys(),
             appearance_mode: AppearanceMode::Dark,
             dark_theme: DarkTheme::Charcoal,
             light_theme: LightTheme::Silver,
@@ -879,6 +1053,8 @@ impl Default for AppSettings {
             auto_sync: false,
             slider_text: Default::default(),
             slider_control: Default::default(),
+            loupe_background: Default::default(),
+            filmstrip_background: Default::default(),
             favorite_themes: Vec::new(),
             display_profile: String::new(),
             color_readout: Default::default(),
@@ -890,6 +1066,8 @@ impl Default for AppSettings {
             hide_filter_in_develop: false,
             metadata_target_only: false,
             user_presets_first: false,
+            pane_heights: std::collections::BTreeMap::new(),
+            preset_group_order: Vec::new(),
             loupe_info: LoupeInfo::default(),
             lightroom_import: LightroomImport::Ask,
             edit_in_mode: EditInMode::Ask,
@@ -957,6 +1135,12 @@ impl EditFile {
 
 /// Preview size limits offered in Settings → Performance (0 = Automatic).
 pub const PREVIEW_LIMITS: [u32; 5] = [0, 1600, 2560, 3840, 5120];
+
+/// Delays offered for Settings ▸ Sync ▸ "Download full preview after" (seconds; 0 = at once).
+pub const SYNC_PREVIEW_AFTER: [u32; 5] = [0, 1, 2, 3, 5];
+
+/// Sizes offered for Settings ▸ Sync ▸ "Previews kept on this device" (MB; 0 = Automatic).
+pub const SYNC_PREVIEW_KEEP: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 /// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
 pub const LOUPE_EDGE_CEILING: u32 = 8192;
@@ -1084,6 +1268,17 @@ pub fn zoom_step(cur: f32, up: bool) -> Option<f32> {
 pub const THUMB_SIZE_MIN: f32 = 90.0;
 pub const THUMB_SIZE_MAX: f32 = 480.0;
 pub const THUMB_SIZE_STEP: f32 = 30.0;
+/// The smallest thumbnail size the Modern (phone) layout takes, by pinching the grid: about eight
+/// columns on a 390 pt screen. The desktop's range starts at [`THUMB_SIZE_MIN`]; a size between
+/// the two is kept when settings load and raised to the desktop's minimum where the grid draws.
+pub const THUMB_SIZE_MIN_PHONE: f32 = 45.0;
+
+/// A thumbnail size in the range any layout takes: [`THUMB_SIZE_MIN_PHONE`] to [`THUMB_SIZE_MAX`].
+/// Nonsense (below the phone's minimum, or not a number) falls back to [`THUMB_SIZE_MIN`], as it
+/// always did.
+pub fn clamp_thumb_size(size: f32) -> f32 {
+    if size >= THUMB_SIZE_MIN_PHONE { size.min(THUMB_SIZE_MAX) } else { THUMB_SIZE_MIN }
+}
 
 /// Width limits of a side panel the user resizes (points).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1100,29 +1295,23 @@ impl PanelWidth {
     }
 }
 
+/// Width limits of every side column, left and right, in every module and layout (Classic and Compact), the Import tab's
+/// two included. Measured from the columns' narrowest width with nothing cut, wrapped or overflowing, at display scales
+/// 1.0 to 2.0, three UI font sizes and five languages: the widest column needs about 270 to 340 points in English at
+/// the default font and 400 to 440 in the longest languages at the largest font. The minimum is a floor, not a fit (a
+/// column's contents are cut at its edge, the person widens it to taste; Develop's sliders keep a usable track down to
+/// 200, and two 200-point columns leave a 900-point window 500 for the photo); the default, 290, is a little under the
+/// widest English column's need (so that a 1600-point window still leaves the Library toolbar room for its rating, flag
+/// and label group; a few of the widest columns are then cut at their edge in English at the default font); the
+/// maximum is above everything measured, and the same on both sides so Shift-drag can give equal widths.
+pub const SIDE_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 290.0, max: 520.0 };
 /// The left sidebar (sources, albums, folders).
-pub const LEFT_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 268.0, max: 480.0 };
+pub const LEFT_WIDTH: PanelWidth = SIDE_WIDTH;
+/// The right panel (Edit, Masking, Info, …).
+pub const RIGHT_WIDTH: PanelWidth = SIDE_WIDTH;
 /// The filmstrip's height (points; 142 was its fixed height): small enough for a few rows of
 /// tiny thumbnails, large enough to judge expressions on them. Its top edge drags it.
 pub const FILM_HEIGHT: PanelWidth = PanelWidth { min: 96.0, default: 142.0, max: 360.0 };
-/// The right panel (Edit, Masking, Info, …).
-pub const RIGHT_WIDTH: PanelWidth = PanelWidth { min: 250.0, default: 270.0, max: 520.0 };
-/// The right panel's default width in the Compact layout (LAYOUT-DENSE, ported from OneSlips): the
-/// tool row stands in the panel, so it gets the old strip's 48 points, and the tracks are about as
-/// long as Lightroom's.
-pub const COMPACT_RIGHT_WIDTH: f32 = 318.0;
-
-/// The right panel's width `w` after the layout turned Compact (`compact`) or Classic: a width at
-/// the other layout's default moves to this one's, any other stays.
-pub fn follow_compact_width(w: f32, compact: bool) -> f32 {
-    let (from, to) = if compact { (RIGHT_WIDTH.default, COMPACT_RIGHT_WIDTH) } else { (COMPACT_RIGHT_WIDTH, RIGHT_WIDTH.default) };
-    if (w - from).abs() < 0.5 { to } else { w }
-}
-/// The Import tab's settings column (Import Settings, on the right of the browsed photos).
-pub const IMPORT_SETTINGS_WIDTH: PanelWidth = PanelWidth { min: 260.0, default: 330.0, max: 720.0 };
-/// The Import tab's Folders panel (the cards, drives and folders on the left of the browsed photos): its right edge
-/// drags it wider to read long folder names.
-pub const IMPORT_SOURCES_WIDTH: PanelWidth = PanelWidth { min: 180.0, default: 230.0, max: 640.0 };
 /// The photo area the side panels always leave free (as far as their minimum widths allow).
 pub const MIN_PHOTO_WIDTH: f32 = 360.0;
 
@@ -1135,6 +1324,16 @@ pub enum KeywordingView {
     Keywords,
     Containing,
     WillExport,
+}
+
+/// How the library's Keyword List presents existing tags. Grouping is a read-only view; the
+/// catalog's hierarchy and photo assignments are unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeywordListGrouping {
+    #[default]
+    Tree,
+    WordCount,
 }
 
 /// Where Toggle Zoom (Space / Z) centres the zoomed photo (View ▸ Space Zooms To).
@@ -1171,8 +1370,8 @@ impl SpaceZoom {
 }
 
 /// One of the Masking brush's settings: Size (Lightroom's 1..100, a size on the screen,
-/// [`brush_core_points`]), Feather, Flow and Density (0..100). The A / B presets and the eraser's
-/// own settings are each one, like Lightroom's brush A, B and Erase.
+/// [`brush_core_points`]), Feather, Flow and Density (0..100), and Auto Mask. The A / B presets and
+/// the eraser's own settings are each one, like Lightroom's brush A, B and Erase.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BrushPreset {
@@ -1180,11 +1379,13 @@ pub struct BrushPreset {
     pub feather: f32,
     pub flow: f32,
     pub density: f32,
+    /// Auto Mask: dabs stick to areas like the one under the brush centre.
+    pub auto_mask: bool,
 }
 
 impl Default for BrushPreset {
     fn default() -> Self {
-        Self { size: BRUSH_SIZE_DEFAULT, feather: 50.0, flow: 60.0, density: 100.0 }
+        Self { size: BRUSH_SIZE_DEFAULT, feather: 50.0, flow: 60.0, density: 100.0, auto_mask: false }
     }
 }
 
@@ -1224,6 +1425,7 @@ impl BrushPreset {
             feather: fix(self.feather, 0.0, 100.0, d.feather),
             flow: fix(self.flow, 1.0, 100.0, d.flow),
             density: fix(self.density, 0.0, 100.0, d.density),
+            auto_mask: self.auto_mask,
         }
     }
 }
@@ -1251,9 +1453,22 @@ pub enum KeywordChips {
     Grouped,
 }
 
-/// A short message at the bottom of the photo view: its text, when it goes (app time, s), and the colour label it is
-/// shown in, if any.
-pub type Toast = (String, f64, Option<lcc_catalog::ColorLabel>);
+pub use crate::toast::{Toast, ToastKind};
+
+/// A command's refusal as a person reads it: the engine's prefix ("invalid parameters for `spot.update`: ",
+/// "command `x` is not available right now: ") names a command, which means nothing to the user, so only the reason is shown.
+pub fn plain_toast_text(text: String) -> String {
+    for (head, tail) in [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")] {
+        if let Some(rest) = text.strip_prefix(head)
+            && let Some((_, reason)) = rest.split_once(tail)
+            && !reason.trim().is_empty()
+        {
+            let mut chars = reason.trim().chars();
+            return chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+        }
+    }
+    text
+}
 
 /// A toast with a button (Undo…): its text, the button's label, the command the button runs and
 /// its parameters, and when it goes (app time, s). One at a time; a newer one replaces it.
@@ -1276,8 +1491,12 @@ pub fn crop_mask_alpha(percent: u8) -> u8 {
     (u16::from(percent.min(100)) * 255 / 100) as u8
 }
 
-/// The most toasts on screen at once: a newer one pushes the oldest out.
+/// The most messages that go by themselves on screen at once: a newer one pushes the oldest out. Sticky messages
+/// are not counted (`toasts_shown`).
 pub const MAX_TOASTS: usize = 3;
+
+/// The Masking panel's folding sections, top to bottom (`section:mask:<key>`).
+pub const MASK_SECTIONS: [&str; 5] = ["light", "color", "grading", "effects", "detail"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1287,6 +1506,10 @@ pub struct UiState {
     /// is not one reads as none, and never costs the other settings.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient")]
     pub window: Option<crate::window_place::WindowPlace>,
+    /// Secondary Display place and size, to reopen so (absent until it has rested at a size). Read leniently, as
+    /// `window`. In `ui.json` its record also holds whether it was open and what it showed ([`crate::window_config`]).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient_second")]
+    pub second_display: Option<crate::window_place::WindowPlace>,
     /// Shared panel arrangement; absent in legacy settings until their first layout.
     pub docking: Option<crate::docking::Workspace>,
     #[serde(default = "crate::i18n::default_language")]
@@ -1323,7 +1546,7 @@ pub struct UiState {
     /// The Modern layout (fork-owned; see [`crate::modern`]). Saved as `touch` before it replaced the touch layout.
     #[serde(alias = "touch")]
     pub modern: crate::modern::ModernUi,
-    /// The workspace tab on show, Import or Library (with Settings ▸ Import ▸ Import as a tab).
+    /// The workspace tab on show, Import or Library (with Settings ▸ Import ▸ Cull before import).
     #[serde(skip)]
     pub tab: crate::import_tab::Tab,
     /// The library view the Library tab goes back to when the Import tab browsed a folder.
@@ -1373,10 +1596,10 @@ pub struct UiState {
     pub profile_manager_size: Option<[f32; 2]>,
     pub right_width: f32,
     /// Width of the Import tab's settings column in points (its left edge is dragged to resize
-    /// it; within [`IMPORT_SETTINGS_WIDTH`]).
+    /// it; within [`RIGHT_WIDTH`]).
     pub import_settings_width: f32,
     /// Width of the Import tab's Folders panel in points (its right edge is dragged to resize it; within
-    /// [`IMPORT_SOURCES_WIDTH`]).
+    /// [`LEFT_WIDTH`]).
     pub import_sources_width: f32,
     /// Presets panel: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
@@ -1407,6 +1630,9 @@ pub struct UiState {
     pub open_flyouts: Vec<String>,
     /// Solo Mode (`view.soloSections`): opening one Edit section closes the others.
     pub single_panel: bool,
+    /// Solo Mode for the Masking panel's sections (`mask.solo`, issue #1305): opening one of
+    /// [`MASK_SECTIONS`] folds the others.
+    pub mask_solo: bool,
     pub show_clipping: bool,
     pub histogram: bool,
     /// Which distribution the Histogram panel draws and how tall its bins are, as the *names* of a
@@ -1424,6 +1650,10 @@ pub struct UiState {
     /// together (`view.histogram.second`).
     #[serde(default, deserialize_with = "lenient")]
     pub histogram_second: String,
+    /// The histogram (with its second one) floats in a window of its own over the photo instead of
+    /// sitting at the top of the right panel, which keeps a slim bar to dock it back
+    /// (`view.histogram.float`, issue #2097).
+    pub histogram_floating: bool,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lcc_engine::pipeline::Proof,
@@ -1441,12 +1671,19 @@ pub struct UiState {
     pub mask_overlay_color: [u8; 3],
     pub mask_overlay_opacity: f32,
     pub mask_pins: bool,
+    /// The Remove tool's pins and outlines on the photo (H in the Remove panel). Off, a spot shows while the pointer is
+    /// on it.
+    #[serde(default)]
+    pub spot_pins: bool,
     /// Whether unselected mask pins are shown (Alt+V / Option+V).
     #[serde(default = "yes")]
     pub mask_unselected_pins: bool,
     /// Automatically toggle mask overlay while adjusting or editing.
     #[serde(default = "yes")]
     pub mask_overlay_auto: bool,
+    /// O turned the overlay off while the automatic rule was on: it stays off (no stroke or new mask brings it
+    /// back) until O, the checkbox or the automatic rule is turned on again.
+    pub mask_overlay_hidden: bool,
     /// When the Remove tool's spot pins and the mask pins show (Shift+H cycles). Mask pins also
     /// need [`mask_pins`](Self::mask_pins).
     pub tool_overlay: ToolOverlay,
@@ -1455,9 +1692,9 @@ pub struct UiState {
     /// between sessions, so the overlay never comes back by itself.
     #[serde(skip)]
     pub mask_overlay_all: bool,
-    /// The overlay (on, mode) to go back to when Show Luminance Map is turned off.
+    /// The overlay's choice (pinned, hidden) and look to go back to when Show Luminance Map is turned off.
     #[serde(skip)]
-    pub luminance_map_restore: Option<(bool, String)>,
+    pub luminance_map_restore: Option<(bool, bool, String)>,
     /// The mask overlay was switched on with O or the eye by the Masks title: it stays on through
     /// edits (it only hides while a slider is at work). Off, the overlay shows by itself only for a
     /// mask without settings ([`crate::panels::detail::mask_has_settings`]).
@@ -1471,6 +1708,9 @@ pub struct UiState {
     /// judging by its effect takes over again (the overlay auto rule, upstream PR 2920).
     #[serde(skip)]
     pub mask_peek_until: Option<std::time::Instant>,
+    /// The (photo, mask) the peek is for: another photo or mask ends it.
+    #[serde(skip)]
+    pub mask_peek_for: Option<(u64, u32)>,
     /// The mask whose row in the Masks list is under the pointer: its overlay shows while nothing is
     /// being adjusted.
     #[serde(skip)]
@@ -1499,6 +1739,13 @@ pub struct UiState {
     /// (mask, component, the drag's start in image coordinates).
     #[serde(skip)]
     pub mask_drawing: Option<(u32, usize, lcc_geom::Point)>,
+    /// The Path tool's drag in hand (#1613): mask, component, anchor, and what is dragged
+    /// ([`crate::panels::path_tool::PathPart`]).
+    #[serde(skip)]
+    pub path_drag: Option<(u32, usize, usize, crate::panels::path_tool::PathPart)>,
+    /// The Lasso's trace while it is drawn (normalized, in the coordinates of the mask it goes into).
+    #[serde(skip)]
+    pub lasso_trace: Vec<lcc_geom::Point>,
     /// Mask IDs whose sub-actions are collapsed in the masking panel.
     #[serde(default)]
     pub collapsed_masks: std::collections::HashSet<u32>,
@@ -1537,6 +1784,10 @@ pub struct UiState {
     /// HDR edits are shown in HDR on an HDR display (View ▸ HDR Preview, `view.hdrPreview`);
     /// off, every view shows their SDR rendition, as on an SDR display.
     pub hdr_preview: bool,
+    /// The Export screen's preview shows the HDR rendition of an HDR export (SDR otherwise);
+    /// kept for the session (`export.previewMode`).
+    #[serde(skip)]
+    pub export_preview_hdr: bool,
     /// The left sidebar's sections: their order, which are hidden and which are folded shut.
     pub sidebar: crate::sidebar::SidebarLayout,
     /// The ids of other folded panels (the Classic modules' `panel:<key>` panels), saved here. Settings files
@@ -1568,6 +1819,12 @@ pub struct UiState {
     /// The person whose page the People view shows (their faces and the faces that look like them); `None`: everyone.
     #[serde(skip)]
     pub person_page: Option<String>,
+    /// How the person's page orders their faces (issue #1691).
+    #[serde(default)]
+    pub person_sort: PersonSort,
+    /// How the People view orders its person cards (issue #1691).
+    #[serde(default)]
+    pub people_sort: PeopleSort,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
     /// Escape goes back there (not to the grid).
     #[serde(skip)]
@@ -1579,6 +1836,11 @@ pub struct UiState {
     /// session; `None` until the dialog is first confirmed (then 10 s, 0.93).
     #[serde(skip)]
     pub cull_burst: Option<(f32, f32)>,
+    /// The Image Quality Scanner's cutoffs, weights, mode and whether flags are written, as last
+    /// confirmed; `None` until the dialog is first confirmed (then 70 / 25, every factor alike,
+    /// unscanned photos only, no flags).
+    #[serde(skip)]
+    pub quality_scan_settings: Option<crate::panels::dialogs::QualityScanSettings>,
     /// "More" faces the user hid with ×, for this session: (photo, region index).
     #[serde(skip)]
     pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
@@ -1592,6 +1854,12 @@ pub struct UiState {
     pub unnamed_anchor: Option<usize>,
     #[serde(skip)]
     pub unnamed_focus: bool,
+    /// Similarity adjustment relative to the active recognition model, in hundredths.
+    #[serde(default)]
+    pub unnamed_cluster_offset: i32,
+    /// First catalog-order face on the current Unknown page.
+    #[serde(skip)]
+    pub unnamed_page_offset: usize,
     /// The "More" faces selected on a person's page (photo, region), the name being typed to assign them to, the face
     /// last clicked (Shift-click selects a range from it) and whether the name box should take the keyboard.
     #[serde(skip)]
@@ -1602,6 +1870,20 @@ pub struct UiState {
     pub person_anchor: Option<usize>,
     #[serde(skip)]
     pub person_assign_focus: bool,
+    /// Confirmed faces picked on a person's page (for prototype training / Face Maintenance),
+    /// as `(photo id, region index)`. Cleared when leaving that person's page.
+    #[serde(skip)]
+    pub person_confirmed_selected: std::collections::HashSet<(u64, usize)>,
+    /// Index in the person's `confirmed` grid of the last confirmed-face click, for Shift-click ranges.
+    #[serde(skip)]
+    pub person_confirmed_anchor: Option<usize>,
+    /// People (lowercased keys) picked in the People Confirmed grid for bulk prototype training
+    /// and Face Maintenance.
+    #[serde(skip)]
+    pub people_confirmed_selected: std::collections::HashSet<String>,
+    /// Index in the visible Confirmed people grid of the last click, for Shift-click ranges.
+    #[serde(skip)]
+    pub people_confirmed_anchor: Option<usize>,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
@@ -1629,6 +1911,11 @@ pub struct UiState {
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
+    /// Frames a dragged control's interaction has stayed open with no pointer button down (a drag whose end the
+    /// window never saw: see [`LccApp::end_lost_drag`]).
+    pub drag_idle_frames: u8,
+    /// The open drag has had a pointer button down (a drag that never had one is not a pointer's to end).
+    pub drag_saw_pointer: bool,
     pub search: String,
     /// Search box uses natural-language (semantic) search (`library.filter {"semantic": …}`) instead of text match.
     #[serde(skip)]
@@ -1643,6 +1930,12 @@ pub struct UiState {
     /// (`new` mask, or `add`/`subtract`/`intersect` on the selected one) and the text typed.
     #[serde(skip)]
     pub describe: Option<(String, String)>,
+    /// The Recolor hex field's buffer and whether its edit is under way (the panel resets the
+    /// buffer to the mask's colour between edits).
+    #[serde(skip)]
+    pub mask_recolor_hex: String,
+    #[serde(skip)]
+    pub mask_recolor_hex_edit: bool,
     /// A SAM 3 download was started from the app (to report its end once).
     #[serde(skip)]
     pub sam_downloading: bool,
@@ -1650,14 +1943,23 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops.
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
+    /// The photo a waiting detail pass was asked on (`put_tools_away` drops the pass when another photo is up).
+    #[serde(skip)]
+    pub detail_due_photo: Option<u64>,
     /// A mask component being renamed inline: (mask id, component index, name).
     pub renaming_component: Option<(u32, usize, String)>,
     /// The Set Role row under a People component, while open: (role, person).
     #[serde(skip)]
     pub role_draft: Option<(String, String)>,
-    /// The People picker under Create New Mask, while open: (person, 0 = everyone; parts).
+    /// The People picker under Create New Mask, while open: (the people picked, none = everyone; parts).
     #[serde(skip)]
-    pub people_pick: Option<(u32, Vec<String>)>,
+    pub people_pick: Option<(Vec<u32>, Vec<String>)>,
+    /// The People picker's Create separate masks: a mask for each person and part picked instead of one for all.
+    #[serde(skip)]
+    pub people_separate: bool,
+    /// The photo whose faces `people_pick` counts them on: the person picked is back to Everyone on another photo.
+    #[serde(skip)]
+    pub people_pick_photo: Option<lcc_catalog::PhotoId>,
     /// The photo whose faces the People picker asked the AI worker for (asked once), and when.
     #[serde(skip)]
     pub people_asked: Option<(lcc_catalog::PhotoId, web_time::Instant)>,
@@ -1688,6 +1990,9 @@ pub struct UiState {
     /// An album or folder row being dragged in the sidebar (dropped on a folder to move it there).
     #[serde(skip)]
     pub dragging_album: Option<u64>,
+    /// A Folders row being dragged (its path): dropped on another folder, it moves there on disk.
+    #[serde(skip)]
+    pub dragging_folder: Option<String>,
     /// A sidebar section being dragged by its header (dropped between sections to move it there).
     #[serde(skip)]
     pub dragging_section: Option<crate::sidebar::SidebarSection>,
@@ -1713,7 +2018,7 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lcc_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "straighten", "remove".
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "path", "lasso", "wbPicker", "straighten", "remove".
     pub tool: String,
     /// The panel layout a picker ([`is_picker`]) was armed in: when it changes (another tab, mixer mode, curve
     /// channel or panel) the picker is put away.
@@ -1730,6 +2035,19 @@ pub struct UiState {
     pub remove_tool: String,
     /// Tools ▸ Remove Options ▸ Detect Objects: a Remove stroke picks the object under it (`spot.detectObject`).
     pub remove_detect_objects: bool,
+    /// Remove's own selection: the tool armed for the next stroke or click ("brush", "object" or "colour"), and what it
+    /// does with what it selects: + New (the default; each click or stroke is a spot of its own), Add
+    /// (`remove_sel_refine`: it grows the selected spot) or Subtract (`remove_sel_refine` and `remove_sel_subtract`).
+    /// Each stays latched until another is pressed. Never a mask tool.
+    #[serde(skip)]
+    pub remove_sel_tool: Option<String>,
+    #[serde(skip)]
+    pub remove_sel_refine: bool,
+    #[serde(skip)]
+    pub remove_sel_subtract: bool,
+    /// The colour key's tolerance, 0..100.
+    #[serde(skip)]
+    pub remove_sel_tolerance: f32,
     /// The brush's Size (Lightroom's 1..100, a size on the screen: the core is [`brush_core_points`] at
     /// every zoom; a stroke stores it in photo units as painted), Feather, Flow and Density.
     pub brush_size: f32,
@@ -1742,14 +2060,15 @@ pub struct UiState {
     /// The A and B brush presets; the slot in use is mirrored by the `brush_*` fields above and
     /// saved back when switching (`brush.preset`).
     pub brush_presets: [BrushPreset; 2],
-    /// The eraser's own Size, Feather, Flow and Density, used while erasing (Erase picked, or ⌥ /
-    /// Alt held to switch modes) and remembered beside the brush's.
+    /// The eraser's own Size, Feather, Flow, Density and Auto Mask, used while erasing (Erase picked,
+    /// or ⌥ / Alt held to switch modes) and remembered beside the brush's.
     pub erase_brush: BrushPreset,
     /// ⌥ / Alt held over the photo with the brush this frame (it switches painting and erasing).
     #[serde(skip)]
     pub brush_alt: bool,
     pub brush_erase: bool,
-    /// Brush Auto Mask: dabs stick to areas like the one under the brush centre.
+    /// The painting brush's Auto Mask: dabs stick to areas like the one under the brush centre.
+    /// The eraser has its own (`erase_brush`).
     pub brush_auto_mask: bool,
     /// Masking's "Reset settings on new mask", saved with the UI settings (the engine holds it as
     /// `Session::mask_reset_new` while the app runs).
@@ -1760,6 +2079,9 @@ pub struct UiState {
     /// Brush Auto Mask range, −100 (tight) … 0 (Lightroom's limits) … 100 (wide): kept with each stroke painted
     /// ([`lcc_develop::BrushStroke::auto_range`]), so changing it leaves the strokes already painted.
     pub brush_auto_range: f32,
+    /// Lens Blur Brush Refinement: how far a stroke refines the focus, 1..100 (size, feather,
+    /// flow, Auto Mask and pressure are the Masking brush's).
+    pub lens_blur_brush_amount: f32,
     /// Brush Pen Pressure: a pen's pressure scales each dab's size and flow (a mouse paints at full pressure).
     pub brush_pressure: bool,
     /// Remove tool brush: size (fraction of the long edge), feather and opacity (0..100).
@@ -1775,6 +2097,8 @@ pub struct UiState {
     /// variations (each is a paid result; 1 unless changed). Remembered.
     pub genfill_provider: String,
     pub genfill_variations: u32,
+    /// Whether the last generation was Generate (Generative Fill) rather than Remove: what Retry repeats.
+    pub genfill_last_fill: bool,
     /// Selected Point Color sample.
     pub point_color: usize,
     /// Selected sample of the active mask's local Point Color.
@@ -1799,6 +2123,9 @@ pub struct UiState {
     pub film_dust_view: u8,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
+    /// The filter bar over Develop's loupe (#1317): Develop's own, off until asked for, so filtering there keeps the
+    /// photo instead of going to the Library grid.
+    pub develop_filter_bar: bool,
     /// The filter bar's Metadata columns (issue #218): the field each column lists; empty = hidden.
     pub filter_columns: Vec<String>,
     /// The search box at the top of each Metadata column, by column: the text narrows that
@@ -1831,6 +2158,10 @@ pub struct UiState {
     /// kept location; it stays while browsing below it (see `panels::left::local_places`).
     #[serde(skip)]
     pub local_browse_root: Option<String>,
+    /// A folder chosen for the Export module's settings column while no Export dialog was open
+    /// (its Choose… button, or Settings ▸ Folders): the column takes it on its next frame.
+    #[serde(skip)]
+    pub export_module_folder: Option<String>,
     /// Culling: after a rating, flag or colour-label key, move to the next photo.
     pub auto_advance: bool,
     /// Caps Lock is on, as last seen from a letter key: it turns Auto Advance on while it lasts
@@ -1842,7 +2173,7 @@ pub struct UiState {
     pub alternatives_same_edit: bool,
     /// Full-screen preview (F): the photo alone on black, no chrome.
     pub fullscreen: bool,
-    /// Window ▸ Second Window.
+    /// Window ▸ Show Secondary Display.
     pub second_window: bool,
     /// The Classic module on screen, the one before it (⌘⌥↑), and every other module's saved
     /// panel layout (see [`crate::module`]).
@@ -1879,14 +2210,12 @@ pub struct UiState {
     pub identity_plate: crate::module::IdentityPlate,
     /// The Book module's book and view (Phase 3, `crate::book`).
     pub book: crate::book::BookUi,
-    /// What the secondary window shows, and the photo a locked loupe holds.
+    /// What the Secondary Display shows, and the photo a locked loupe holds.
     pub second_mode: crate::module::SecondMode,
     pub second_locked: Option<u64>,
-    /// The secondary window's own filter bar (its grid and filmstrip).
-    pub second_filter: crate::panels::second::SecondFilter,
-    /// The secondary window's filmstrip.
+    /// The Secondary Display's filmstrip.
     pub second_filmstrip: bool,
-    /// The grid cell under the pointer (the secondary window's Live loupe).
+    /// The grid cell under the pointer (the Secondary Display's Live loupe).
     #[serde(skip)]
     pub hovered_photo: Option<u64>,
     /// Painter, grid cell style, Metadata panel preset ([`crate::libtools`]).
@@ -1901,6 +2230,8 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
+    /// Whether the Keyword List stays as a tree or groups all keywords by the number of words in their names.
+    pub keyword_list_grouping: KeywordListGrouping,
     /// The Keyword List's open levels (lower-case paths).
     pub keyword_list_open: Vec<String>,
     /// The keyword picked in the Keyword List (− deletes it, Edit edits it).
@@ -1915,9 +2246,6 @@ pub struct UiState {
     /// A preset folder being dragged (its path; onto another to nest it).
     #[serde(skip)]
     pub dragging_preset_group: Option<String>,
-    /// A running slideshow (full screen; see [`crate::panels::slideshow`]).
-    #[serde(skip)]
-    pub slideshow: Option<Box<crate::panels::slideshow::Run>>,
     /// The Slideshow module (templates, saved slideshows, the slide settings).
     pub slides: crate::slideshow_ui::SlideshowState,
     /// The Web module's templates, template folders and Show Guides.
@@ -1945,9 +2273,15 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toasts: Vec<Toast>,
+    /// Sticky messages the person dismissed whose condition has not cleared yet.
+    #[serde(skip)]
+    pub toasts_dismissed: std::collections::HashSet<String>,
     /// The toast with a button, if one is showing ([`ToastAction`]).
     #[serde(skip)]
     pub toast_action: Option<ToastAction>,
+    /// How tall the toast with a button was drawn last frame (it sizes itself), so the stack can make room for it.
+    #[serde(skip)]
+    pub toast_action_h: f32,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -1965,6 +2299,9 @@ pub struct UiState {
     /// (`crate::recheck`).
     #[serde(skip)]
     pub rechecked_library: Option<u64>,
+    /// Originals still to be read in the background (`crate::read_originals`).
+    #[serde(skip)]
+    pub originals: crate::read_originals::OriginalsState,
     #[serde(skip)]
     pub status: String,
     #[serde(skip)]
@@ -1972,6 +2309,9 @@ pub struct UiState {
     /// A Settings section to bring into view once (`app.settings {section}`), e.g. `lensProfiles`.
     #[serde(skip)]
     pub settings_section: Option<String>,
+    /// How many times Help ▸ What's New was opened: each opening starts its entries over (the newest open, the rest closed).
+    #[serde(skip)]
+    pub whats_new_opens: u64,
     /// Develop ▸ Lens Corrections: the lens maker picked in the lens picker before a model (issue #307).
     #[serde(skip)]
     pub lens_pick_make: Option<String>,
@@ -2001,9 +2341,6 @@ pub struct UiState {
     /// The start-up update check is currently in flight.
     #[serde(skip)]
     pub startup_update_checking: bool,
-    /// The Print dialog's page, selection and drag.
-    #[serde(skip)]
-    pub print: crate::print_view::PrintUi,
 }
 
 /// Settings group ids (`SettingsGroup` serde names) a new preset includes by default: everything
@@ -2014,6 +2351,10 @@ pub fn default_preset_groups() -> Vec<String> {
 
 fn default_true() -> bool {
     true
+}
+
+fn cull_scope_default() -> String {
+    "auto".to_string()
 }
 
 impl Dialog {
@@ -2036,6 +2377,42 @@ impl Dialog {
     pub fn create_preset_folder(parent: Option<String>) -> Dialog {
         Dialog::CreatePresetFolder { name: String::new(), parent }
     }
+    /// A fresh face-maintenance dialog scoped to the user's current selection, album, or folder when possible.
+    pub fn face_maintenance(s: &lcc_engine::Session) -> Dialog {
+        let scope = if !s.selected().is_empty() {
+            "selected"
+        } else {
+            match s.source {
+                lcc_engine::LibrarySource::Album(_) => "album",
+                lcc_engine::LibrarySource::Folder | lcc_engine::LibrarySource::LibraryFolder => "folder",
+                _ => "visible",
+            }
+        };
+        let (folders, album_ids) = match s.source {
+            lcc_engine::LibrarySource::Folder => (s.browse.as_ref().map(|b| b.path.clone()).unwrap_or_default(), Vec::new()),
+            lcc_engine::LibrarySource::LibraryFolder => (s.library_folder.clone().unwrap_or_default(), Vec::new()),
+            lcc_engine::LibrarySource::Album(album) => (String::new(), vec![album.0]),
+            _ => (String::new(), Vec::new()),
+        };
+        Dialog::FaceMaintenance {
+            mode: face_mode_default(),
+            scope: scope.to_string(),
+            folders,
+            album_ids,
+            album_choice: None,
+            include_subfolders: true,
+            min_score: face_score_default(),
+            behavior: face_behavior_default(),
+            confirm_reset: false,
+            confirmed_faces: Vec::new(),
+            people: Vec::new(),
+            confirmed_count: 0,
+            max_per_person: 0,
+            rebuild_embeddings: false,
+            recognize_after: true,
+            skip_unlikely: false,
+        }
+    }
 }
 
 /// A face's name being typed in the loupe: which face, and what has been typed so far.
@@ -2049,8 +2426,42 @@ pub struct NameEdit {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct KeywordCategoryMember {
+    pub path: String,
+    pub included: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct KeywordCategoryProposal {
+    pub name: String,
+    pub included: bool,
+    pub keywords: Vec<KeywordCategoryMember>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// Publish Services ▸ Edit Settings… / Set Up Publish Service…: the service's own settings and the export
+    /// settings of what it sends (Lightroom Classic's Publishing Manager).
+    #[cfg(not(target_arch = "wasm32"))]
+    PublishService {
+        form: Box<crate::panels::publish::Form>,
+        opts: lcc_engine::export::ExportOptions,
+        full_size: bool,
+        resize: lcc_engine::export::Resize,
+        limit_kb: u32,
+        /// The export settings as the dialog opened with them (`app.export` params): Save asks to republish when
+        /// they changed.
+        was: serde_json::Value,
+    },
+    /// After a publish service's export settings changed: send its published photos again with them (Lightroom
+    /// Classic asks the same when its Publishing Manager's settings change).
+    #[cfg(not(target_arch = "wasm32"))]
+    PublishRepublish {
+        service: String,
+        name: String,
+        photos: usize,
+    },
     /// Tools ▸ Crop Guide Overlay ▸ Choose Overlays to Cycle…: the guides `view.cropOverlay` visits.
     CropOverlays {
         picked: Vec<CropOverlay>,
@@ -2069,6 +2480,10 @@ pub enum Dialog {
         prores: bool,
         quality: u8,
     },
+    /// File ▸ More Exports ▸ Export with Several Presets… (`crate::run_presets_ui`): the presets ticked.
+    RunPresets {
+        picked: Vec<String>,
+    },
     /// File ▸ Email Photo… (`crate::email_photo`): the long edge (pixels) and JPEG quality of the copies.
     EmailPhoto {
         long_edge: u32,
@@ -2083,15 +2498,8 @@ pub enum Dialog {
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
     },
-    /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
-    /// and the selected cell are [`UiState::print`].
-    Print,
     ContactSheet {
-        options: lcc_engine::contact_sheet::Options,
-    },
-    /// View ▸ Export Slideshow…: format, size, quality, frame rate, container.
-    SlideshowExport {
-        settings: lcc_engine::slideshow_export::ExportSettings,
+        options: lcc_engine::creations::ContactSheetOptions,
     },
     /// `parent`: the folder to create it in (none: the top level). `include_selected`: the new album
     /// holds the selected photos (Lightroom's "Include selected photos"; folders hold none).
@@ -2198,6 +2606,10 @@ pub enum Dialog {
         #[serde(default)]
         as_new: bool,
     },
+    /// Suggested keyword categories based on co-occurrence, reviewed before one atomic catalog edit.
+    KeywordCategories {
+        groups: Vec<KeywordCategoryProposal>,
+    },
     /// Move a keyword inside `parent` (`None`: the top level) where one of its name is already:
     /// asks before merging the two.
     MoveKeyword {
@@ -2215,9 +2627,12 @@ pub enum Dialog {
         from: Vec<String>,
         into: String,
     },
-    /// Auto-stack by capture time: the largest gap between consecutive shots, in seconds.
+    /// Auto-stack by capture time: the largest gap between consecutive shots, in seconds, and
+    /// which file type goes on top of each stack.
     AutoStack {
         gap: f32,
+        #[serde(default)]
+        top: lcc_catalog::StackTop,
     },
     /// Library ▸ Advanced Search…: the structured query panel (`crate::advanced_search`), shown
     /// over the grid it filters.
@@ -2260,6 +2675,117 @@ pub enum Dialog {
         /// flagged are left alone).
         #[serde(default)]
         suggest_flags: bool,
+        /// Target scope: `auto` (selection if >1 else view), `selection`, `view`, `folder`,
+        /// `collection`, or `catalog` (issue #1996).
+        #[serde(default = "cull_scope_default")]
+        scope: String,
+        /// Target collection id when `scope` is `collection`.
+        #[serde(default)]
+        collection: Option<u64>,
+        /// Select / eye / reject-category strictness and sensitivity thresholds.
+        #[serde(default)]
+        thresholds: lcc_catalog::CullThresholds,
+        /// Group detected bursts / look-alike sequences into real catalog stacks with best on top.
+        #[serde(default)]
+        stack_bursts: bool,
+        /// Group visually similar shots regardless of capture timestamp.
+        #[serde(default)]
+        ignore_timestamp: bool,
+        /// Ignore cached per-photo catalog reports and re-decode images.
+        #[serde(default)]
+        rescan: bool,
+        /// Optional color label applied to Select / Review / Reject photos (`""` = leave alone).
+        #[serde(default)]
+        select_label: String,
+        #[serde(default)]
+        review_label: String,
+        #[serde(default)]
+        reject_label: String,
+        /// Optional regular collections to route Select, Reject, or Document/Receipt photos into.
+        #[serde(default)]
+        select_collection: Option<u64>,
+        #[serde(default)]
+        reject_collection: Option<u64>,
+        #[serde(default)]
+        document_collection: Option<u64>,
+        /// When routing out of an active/target regular collection, remove routed photos from it.
+        #[serde(default)]
+        move_from_collection: bool,
+    },
+    FaceMaintenance {
+        /// `detect`, `recognize`, `new`, `rebuild`, `rebuildNamed`, `trainPrototypes`, `rescan` or `reset`.
+        #[serde(default = "face_mode_default")]
+        mode: String,
+        /// `all`, `visible`, `selected`, `confirmed`, `folder` or `album`.
+        #[serde(default = "face_scope_default")]
+        scope: String,
+        /// One or more folder paths, separated by newlines or semicolons.
+        #[serde(default)]
+        folders: String,
+        /// Selected regular or smart albums, when `scope` is `album`.
+        #[serde(default)]
+        album_ids: Vec<u64>,
+        /// The album currently highlighted in the picker, before it is added to `album_ids`.
+        #[serde(default)]
+        album_choice: Option<u64>,
+        #[serde(default = "yes")]
+        include_subfolders: bool,
+        #[serde(default = "face_score_default")]
+        min_score: f32,
+        /// `merge` or `replace` earlier automatic detections.
+        #[serde(default = "face_behavior_default")]
+        behavior: String,
+        /// Explicit acknowledgement for the destructive reset action.
+        #[serde(default)]
+        confirm_reset: bool,
+        /// Explicit confirmed faces `[{photo, index, rect}]` passed from a person's page selection.
+        #[serde(default)]
+        confirmed_faces: Vec<serde_json::Value>,
+        /// Explicit people names passed from the People Confirmed multi-select grid.
+        #[serde(default)]
+        people: Vec<String>,
+        /// Total confirmed face count represented by `confirmed_faces` or `people`.
+        #[serde(default)]
+        confirmed_count: usize,
+        /// Optional per-person cap (0 = all matching confirmed faces; > 0 = top N largest faces per person).
+        #[serde(default)]
+        max_per_person: usize,
+        /// Also re-embed selected confirmed faces when training prototypes (instead of reusing cached embeddings).
+        #[serde(default)]
+        rebuild_embeddings: bool,
+        /// Run a suggestion recognition pass immediately after prototype training completes.
+        #[serde(default = "default_true")]
+        recognize_after: bool,
+        /// Leave out the detailed search where a quick look at the whole photo finds no face (issue #2030).
+        #[serde(default)]
+        skip_unlikely: bool,
+    },
+    /// Library ▸ Image Quality Scanner… (issue #1313): score photos for technical
+    /// quality (blur, noise, exposure, JPEG blockiness) in the background and flag them Pick /
+    /// Reject by two cutoffs; the scores stay on the photos for the Library's quality filter and
+    /// sort. Also assigns the star ratings the scores ask for (issue #1362).
+    QualityScanner {
+        /// The scope: `selection`, `folder` or `catalog` (`photo.qualityScan`'s `scope`).
+        scope: String,
+        /// The score at or above which a photo is a Pick, 0..100.
+        accepted: f32,
+        /// The score at or below which a photo is a Reject, 0..100.
+        rejected: f32,
+        /// Write the flags the scores ask for (photos the user flagged are left alone).
+        apply_flags: bool,
+        /// Measure photos that carry a score already.
+        rescan: bool,
+        /// The factors measured, as `photo.qualityScan`'s `weights`: blur, noise, exposure, compression.
+        weights: [f32; 4],
+        /// Measure sharpness inside detected faces so background bokeh doesn't lower the score
+        /// (`photo.qualityScan`'s `faceAware`, on by default; photos without faces use the whole frame).
+        face_aware: bool,
+        /// Write the star ratings the scores ask for (photos the user never rated themselves).
+        auto_rate: bool,
+        /// “Overwrite existing”: write the ratings and flags even onto photos the user set.
+        overwrite_metadata: bool,
+        /// The scores at which a star steps up (0★→1★ … 4★→5★), non-decreasing.
+        star_breaks: [f32; 5],
     },
     /// Help ▸ System Info: (label, value) rows.
     DenoiseModel {
@@ -2300,6 +2826,10 @@ pub enum Dialog {
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
+        /// The publish service a new smart collection is published by (a smart published collection; ignored when
+        /// editing).
+        #[serde(default)]
+        publish: Option<String>,
     },
     /// `groups`: the settings groups the preset includes (`SettingsGroup` ids).
     CreatePreset {
@@ -2313,8 +2843,12 @@ pub enum Dialog {
         name: String,
         parent: Option<String>,
     },
+    /// `masks_off`: the active photo's masks left unticked under Masking (issue #1268; empty: all
+    /// of them, as before).
     CopySettings {
         groups: Vec<String>,
+        #[serde(default)]
+        masks_off: Vec<u32>,
     },
     /// Synchronize Settings (Lightroom Classic's Sync…): the groups the active photo's settings
     /// carry to the other selected photos, plus single Basic Tone controls when Light is unchecked.
@@ -2351,6 +2885,11 @@ pub enum Dialog {
         preset_name: String,
         limit_kb: u32,
         dir: String,
+        /// The photos it was opened for (the selection in grid order, else the active photo): the export writes these,
+        /// whatever is selected by the time Export is clicked (a background import, an agent or a sync may change
+        /// the selection meanwhile).
+        #[serde(default)]
+        ids: Vec<u64>,
     },
     /// Photo ▸ Enhance… options; the preview lives in the app (`crate::enhance_ui`).
     Enhance {
@@ -2359,6 +2898,17 @@ pub enum Dialog {
     /// Photo Merge (HDR / Panorama / HDR Panorama) options; the preview lives in the app.
     Merge {
         opts: crate::merge::MergeDialog,
+    },
+    /// The selection is one complete pixel-shift series, and `command` (another kind of merge) was chosen: merge it
+    /// as Pixel Shift instead, go on with `command`, or cancel.
+    PixelShiftOffer {
+        command: String,
+    },
+    /// Photo ▸ Photo Merge ▸ Delete Merge Sources with "Confirm before deleting" on: the merged photo `id`, whose other
+    /// frames (`count` of them in the library) would go to Recently Deleted.
+    ConfirmDeleteSources {
+        id: u64,
+        count: usize,
     },
     /// Settings (preferences): `tab` = general | import | performance | interface.
     Settings {
@@ -2457,6 +3007,8 @@ pub enum Dialog {
         provider: String,
         index: usize,
         prompt: String,
+        /// Generative Fill (invent what the prompt says) rather than Remove.
+        fill: bool,
         variations: u32,
     },
     /// Stop a task whose stop throws work away (a plug-in's wait for a program: "Stop Waiting…" in the activity list).
@@ -2484,12 +3036,24 @@ pub enum Dialog {
         /// How many originals would be moved to the trash by "Delete from Disk".
         #[serde(default)]
         disk_files: usize,
+        /// The photos the dialog asks about. Its buttons act on these, not on whatever is
+        /// selected when they are clicked: a background import or an agent can change the
+        /// selection while the dialog is open (issue #1588, entry 4).
+        #[serde(default)]
+        ids: Vec<u64>,
     },
     /// Confirm removing photos from the library for good: the selection in Recently Deleted
     /// (`photo.deletePermanently`), or `all` of it (`library.emptyRecentlyDeleted`).
     ConfirmPurge {
         count: usize,
         all: bool,
+    },
+    /// Confirm a removal that takes a big part of the photo, or from a mask nobody named
+    /// (`spot.fromMask` with `confirm`): `question` names the mask and its share.
+    ConfirmRemoval {
+        mask: u32,
+        mode: String,
+        question: String,
     },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
@@ -2501,6 +3065,15 @@ pub enum Dialog {
         /// The library the photos were dropped in (`Session::library_generation`): ids are
         /// numbered per library, so in another one they name other photos.
         library: u64,
+    },
+    /// Confirm moving a folder dropped on another Folders row into that folder on disk
+    /// (`folder.move`). `name` and `into_name`: what the question calls the two.
+    MoveFolder {
+        path: String,
+        into: String,
+        name: String,
+        into_name: String,
+        dont_ask: bool,
     },
     /// Photo ▸ Delete Rejected Photos…: how many rejects the view has, and whether their files go
     /// to the system trash too (`library.deleteRejected`).
@@ -2561,6 +3134,22 @@ fn yes() -> bool {
     true
 }
 
+fn face_mode_default() -> String {
+    "detect".into()
+}
+
+fn face_scope_default() -> String {
+    "visible".into()
+}
+
+fn face_score_default() -> f32 {
+    0.6
+}
+
+fn face_behavior_default() -> String {
+    "merge".into()
+}
+
 /// How many changes a Synchronize Folder scan found, by kind.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -2604,13 +3193,14 @@ impl SyncCounts {
 /// (Point Color, Color Range). The white balance picker is left out: it puts itself away after one pick and keeps
 /// working across panels (W).
 pub fn is_picker(tool: &str) -> bool {
-    tool.starts_with("tat:") || matches!(tool, "pointColor" | "colorRange" | "levelsBlack" | "levelsWhite")
+    tool.starts_with("tat:") || matches!(tool, "pointColor" | "colorRange" | "levelsBlack" | "levelsWhite" | "lensFocus")
 }
 
 impl Default for UiState {
     fn default() -> Self {
         UiState {
             window: None,
+            second_display: None,
             docking: None,
             eye_focus: false,
             eye_focus_import: true,
@@ -2622,8 +3212,10 @@ impl Default for UiState {
             frame_rate: lcc_brand::env("FPS").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             luminance_map_restore: None,
             mask_overlay_pinned: false,
+            mask_overlay_hidden: false,
             mask_adjusting_until: None,
             mask_peek_until: None,
+            mask_peek_for: None,
             mask_pin_hover: None,
             mask_menu_for: None,
             mask_hover: None,
@@ -2632,6 +3224,8 @@ impl Default for UiState {
             tool_photo: None,
             mask_held: None,
             mask_drawing: None,
+            path_drag: None,
+            lasso_trace: Vec::new(),
             collapsed_masks: Default::default(),
             expanded_masks: Default::default(),
             view: ViewMode::Detail,
@@ -2647,8 +3241,8 @@ impl Default for UiState {
             presets_manager_size: None,
             profile_manager_size: None,
             right_width: RIGHT_WIDTH.default,
-            import_settings_width: IMPORT_SETTINGS_WIDTH.default,
-            import_sources_width: IMPORT_SOURCES_WIDTH.default,
+            import_settings_width: RIGHT_WIDTH.default,
+            import_sources_width: LEFT_WIDTH.default,
             right: RightPanel::Edit,
             toggle_return: None,
             tool_return: None,
@@ -2671,11 +3265,13 @@ impl Default for UiState {
             open_sections: vec!["light".into(), "primaries".into()],
             open_flyouts: vec![],
             single_panel: false,
+            mask_solo: false,
             show_clipping: false,
             histogram: true,
             histogram_mode: lcc_raster::HistogramMode::default().name().into(),
             histogram_scale: lcc_raster::HistogramScale::default().name().into(),
             histogram_second: String::new(),
+            histogram_floating: false,
             soft_proof: false,
             proof: lcc_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
@@ -2686,6 +3282,7 @@ impl Default for UiState {
             mask_overlay_color: [230, 30, 40],
             mask_overlay_opacity: 50.0,
             mask_pins: true,
+            spot_pins: false,
             mask_unselected_pins: true,
             mask_overlay_auto: true,
             tool_overlay: ToolOverlay::Auto,
@@ -2702,6 +3299,7 @@ impl Default for UiState {
             face_boxes: false,
             draw_faces: false,
             hdr_preview: true,
+            export_preview_hdr: false,
             sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
             group_open: Default::default(),
@@ -2710,20 +3308,31 @@ impl Default for UiState {
             name_edit: None,
             face_focus: None,
             person_page: None,
+            person_sort: PersonSort::default(),
+            people_sort: PeopleSort::default(),
             person_from: None,
             last_person: None,
             cull_burst: None,
+            quality_scan_settings: None,
             dismissed_faces: Default::default(),
             unnamed_selected: Default::default(),
             unnamed_name: String::new(),
             unnamed_anchor: None,
             unnamed_focus: false,
+            unnamed_cluster_offset: 0,
+            unnamed_page_offset: 0,
             person_selected: Default::default(),
             person_assign: String::new(),
             person_anchor: None,
             person_assign_focus: false,
+            person_confirmed_selected: Default::default(),
+            person_confirmed_anchor: None,
+            people_confirmed_selected: Default::default(),
+            people_confirmed_anchor: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
+            drag_idle_frames: 0,
+            drag_saw_pointer: false,
             external_edits: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
@@ -2736,13 +3345,18 @@ impl Default for UiState {
             focus_search: false,
             renaming_mask: None,
             describe: None,
+            mask_recolor_hex: String::new(),
+            mask_recolor_hex_edit: false,
             detail_due: None,
+            detail_due_photo: None,
             sam_downloading: false,
             renaming_component: None,
             roles_window: false,
             show_people_who: false,
             role_draft: None,
             people_pick: None,
+            people_separate: false,
+            people_pick_photo: None,
             people_asked: None,
             concept_pick: false,
             quit: false,
@@ -2751,6 +3365,7 @@ impl Default for UiState {
             reveal_keyword: None,
             reveal_folder: None,
             dragging_album: None,
+            dragging_folder: None,
             dragging_section: None,
             curve_channel: "parametric".into(),
             mask_curve_channel: "master".into(),
@@ -2766,12 +3381,16 @@ impl Default for UiState {
             wb_sample: 5,
             remove_tool: "remove".into(),
             remove_detect_objects: false,
+            remove_sel_tool: None,
+            remove_sel_refine: false,
+            remove_sel_subtract: false,
+            remove_sel_tolerance: 30.0,
             brush_size: BRUSH_SIZE_DEFAULT,
             brush_feather: 50.0,
             brush_flow: 60.0,
             brush_density: 100.0,
             brush_slot: 0,
-            brush_presets: [BrushPreset::default(), BrushPreset { size: 5.0, feather: 20.0, flow: 100.0, density: 100.0 }],
+            brush_presets: [BrushPreset::default(), BrushPreset { size: 5.0, feather: 20.0, flow: 100.0, ..BrushPreset::default() }],
             erase_brush: BrushPreset { flow: 100.0, ..BrushPreset::default() },
             brush_alt: false,
             brush_erase: false,
@@ -2779,6 +3398,7 @@ impl Default for UiState {
             mask_reset_new: false,
             mask_reset_seen: None,
             brush_auto_range: 0.0,
+            lens_blur_brush_amount: 100.0,
             brush_pressure: true,
             remove_size: 0.02,
             remove_feather: 50.0,
@@ -2787,6 +3407,7 @@ impl Default for UiState {
             genfill: Default::default(),
             genfill_provider: String::new(),
             genfill_variations: 1,
+            genfill_last_fill: false,
             point_color: 0,
             mask_point_color: 0,
             mask_mixer_group: "hue".into(),
@@ -2802,7 +3423,6 @@ impl Default for UiState {
             caps_lock: false,
             alternatives_same_edit: true,
             fullscreen: false,
-            slideshow: None,
             slides: Default::default(),
             web: Default::default(),
             second_window: false,
@@ -2829,13 +3449,13 @@ impl Default for UiState {
             book: Default::default(),
             second_mode: Default::default(),
             second_locked: None,
-            second_filter: Default::default(),
             second_filmstrip: true,
             hovered_photo: None,
             lib: Default::default(),
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
+            keyword_list_grouping: KeywordListGrouping::default(),
             keyword_list_open: Vec::new(),
             keyword_list_selected: None,
             dragging_keyword: None,
@@ -2849,6 +3469,7 @@ impl Default for UiState {
             window_fullscreen: None,
             // Lightroom Classic shows the Library Filter bar over the Grid (the fork's default)
             filter_bar: true,
+            develop_filter_bar: false,
             filter_columns: Vec::new(),
             filter_column_search: Vec::new(),
             people_search: String::new(),
@@ -2857,19 +3478,24 @@ impl Default for UiState {
             confirmed_suggestions: Default::default(),
             local_roots: Vec::new(),
             local_browse_root: None,
+            export_module_folder: None,
             compare: None,
             reference: None,
             toasts: Vec::new(),
+            toasts_dismissed: std::collections::HashSet::new(),
             toast_action: None,
+            toast_action_h: 0.0,
             last_dng_validation: None,
             last_find_missing: None,
             last_find_missing_result: None,
             #[cfg(test)]
             find_missing_test_delay: None,
             rechecked_library: None,
+            originals: Default::default(),
             status: String::new(),
             dialog: None,
             settings_section: None,
+            whats_new_opens: 0,
             lens_pick_make: None,
             vignetting_calibration_info: None,
             vignetting_calibration_creating: None,
@@ -2879,12 +3505,21 @@ impl Default for UiState {
             update_checked_at: 0.0,
             update_pending: None,
             startup_update_checking: false,
-            print: Default::default(),
         }
     }
 }
 
 impl UiState {
+    /// Whether this view is Develop's loupe, which carries its own filter bar (#1317).
+    pub fn develop_filter_shown_here(&self) -> bool {
+        self.module == crate::module::ModuleId::Develop && self.view == ViewMode::Detail
+    }
+
+    /// Whether the filter bar this view would show is on: Develop's own over its loupe, else the Library's.
+    pub fn filter_bar_shown(&self) -> bool {
+        if self.develop_filter_shown_here() { self.develop_filter_bar } else { self.filter_bar }
+    }
+
     /// The newest toast on screen.
     pub fn toast(&self) -> Option<&Toast> {
         self.toasts.last()
@@ -2896,23 +3531,78 @@ impl UiState {
     }
 
     /// Show a toast below those already showing: one no longer hides another (upstream #1936). The same message again
-    /// (same text and label) is not shown twice: it moves to the newest place and stays until the later of its times.
+    /// (same text) is not shown twice: it moves to the newest place and stays until the later of its times.
     /// Past [`MAX_TOASTS`] the oldest goes.
-    pub fn show_toast(&mut self, toast: Toast) {
-        let (text, until, label) = toast;
-        let until = match self.toasts.iter().position(|t| t.0 == text && t.2 == label) {
-            Some(at) => self.toasts.remove(at).1.max(until),
-            None => until,
-        };
-        self.toasts.push((text, until, label));
-        if self.toasts.len() > MAX_TOASTS {
-            self.toasts.drain(..self.toasts.len() - MAX_TOASTS);
+    pub fn show_toast(&mut self, mut toast: Toast) {
+        toast.text = plain_toast_text(std::mem::take(&mut toast.text));
+        // how long it stays is the policy's, with the Information time the person chose
+        if toast.key.is_none() {
+            toast.until = toast.at + crate::toast::stay_seconds(toast.kind, &toast.text, self.settings.messages.info_seconds());
         }
+        if let Some(key) = toast.key.clone() {
+            // a sticky message belongs to its condition: raised again it keeps one place, with the newest text, and
+            // one the person dismissed stays away until the condition clears
+            if self.toasts_dismissed.contains(&key) {
+                return;
+            }
+            match self.toasts.iter_mut().find(|t| t.key.as_deref() == Some(&key)) {
+                Some(shown) => *shown = toast,
+                None => self.toasts.push(toast),
+            }
+            return;
+        }
+        if let Some(at) = self.toasts.iter().position(|t| t.key.is_none() && t.text == toast.text) {
+            let older = self.toasts.remove(at);
+            toast.until = older.until.max(toast.until);
+            // a failure stays a failure when the same text comes again as a plain message
+            if older.kind == ToastKind::Error {
+                toast.kind = ToastKind::Error;
+            }
+        }
+        self.toasts.push(toast);
+        // only messages that go by themselves are counted: a sticky one is not pushed out by them
+        let transient = |t: &Toast| t.key.is_none();
+        while self.toasts.iter().filter(|t| transient(t)).count() > MAX_TOASTS {
+            if let Some(at) = self.toasts.iter().position(transient) {
+                self.toasts.remove(at);
+            }
+        }
+    }
+
+    /// The sticky condition `key` ended (or the person dismissed its message): its message goes, and a later raise of
+    /// the same key shows again.
+    pub fn clear_toast(&mut self, key: &str) {
+        self.toasts.retain(|t| t.key.as_deref() != Some(key));
+        self.toasts_dismissed.remove(key);
+    }
+
+    /// The person dismissed the sticky message `key`: it goes and stays away until the condition clears.
+    pub fn dismiss_toast(&mut self, key: &str) {
+        self.toasts.retain(|t| t.key.as_deref() != Some(key));
+        self.toasts_dismissed.insert(key.to_string());
+    }
+
+    /// The messages to draw, oldest first: those that go by themselves and as many sticky ones as
+    /// [`crate::toast::sticky_slots`] gives room (the oldest first).
+    pub fn toasts_shown(&self) -> Vec<&Toast> {
+        let stickies = self.toasts.iter().filter(|t| t.key.is_some()).count();
+        let mut room = crate::toast::sticky_slots(self.toasts.len() - stickies, stickies);
+        let mut shown = Vec::with_capacity(self.toasts.len());
+        for t in &self.toasts {
+            if t.key.is_some() {
+                if room == 0 {
+                    continue;
+                }
+                room -= 1;
+            }
+            shown.push(t);
+        }
+        shown
     }
 
     /// Let go of the toasts whose time is over at `now`.
     pub fn expire_toasts(&mut self, now: f64) {
-        self.toasts.retain(|t| t.1 >= now);
+        self.toasts.retain(|t| t.until >= now);
     }
 
     /// Which colour grading wheels (shadows, midtones, highlights) are hidden for viewing `photo`.
@@ -3015,6 +3705,22 @@ impl UiState {
             self.folded_sections.retain(|s| s != id);
         } else {
             self.folded_sections.push(id.to_string());
+        }
+    }
+
+    /// Opens the mask section `key` (one of [`MASK_SECTIONS`]) and folds every other one.
+    pub fn solo_mask_section(&mut self, key: &str) {
+        self.folded_sections.retain(|s| s.strip_prefix("mask:").is_none_or(|k| !MASK_SECTIONS.contains(&k)));
+        for k in MASK_SECTIONS.iter().filter(|k| **k != key) {
+            self.folded_sections.push(format!("mask:{k}"));
+        }
+    }
+    /// Turns the Masking panel's Solo Mode on or off. Turning it on keeps only the first open
+    /// section open.
+    pub fn set_mask_solo(&mut self, on: bool) {
+        self.mask_solo = on;
+        if on && let Some(k) = MASK_SECTIONS.iter().find(|k| !self.section_folded(&format!("mask:{k}"))) {
+            self.solo_mask_section(k);
         }
     }
 
@@ -3162,7 +3868,13 @@ impl UiState {
         if erase {
             self.erase_brush
         } else {
-            BrushPreset { size: self.brush_size, feather: self.brush_feather, flow: self.brush_flow, density: self.brush_density }
+            BrushPreset {
+                size: self.brush_size,
+                feather: self.brush_feather,
+                flow: self.brush_flow,
+                density: self.brush_density,
+                auto_mask: self.brush_auto_mask,
+            }
         }
     }
 
@@ -3173,6 +3885,7 @@ impl UiState {
             self.erase_brush = s;
         } else {
             (self.brush_size, self.brush_feather, self.brush_flow, self.brush_density) = (s.size, s.feather, s.flow, s.density);
+            self.brush_auto_mask = s.auto_mask;
         }
     }
 
@@ -3181,14 +3894,19 @@ impl UiState {
         FILM_HEIGHT.clamp(self.film_height)
     }
 
+    /// Store a drag of the left or right side column's edge: the column takes the width.
+    pub fn set_side_width(&mut self, left: bool, drag: crate::panels::SideDrag) {
+        if left { self.left_width = drag.width } else { self.right_width = drag.width }
+    }
+
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
     /// settings file ([`Self::sanitized`]) and `ui.set`, which merges values from a script.
     pub fn clamp_ranges(&mut self) {
-        self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
+        self.thumb_size = clamp_thumb_size(self.thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
-        self.import_settings_width = IMPORT_SETTINGS_WIDTH.clamp(self.import_settings_width);
-        self.import_sources_width = IMPORT_SOURCES_WIDTH.clamp(self.import_sources_width);
+        self.import_settings_width = RIGHT_WIDTH.clamp(self.import_settings_width);
+        self.import_sources_width = LEFT_WIDTH.clamp(self.import_sources_width);
         self.film_height = FILM_HEIGHT.clamp(self.film_height);
         // a histogram mode or scale another build wrote (or a hand-edited file) is the default
         if lcc_raster::HistogramMode::parse(&self.histogram_mode).is_none() {
@@ -3202,11 +3920,17 @@ impl UiState {
         }
         self.brush_slot = self.brush_slot.min(1);
         self.brush_presets = self.brush_presets.map(BrushPreset::sanitized);
-        let cur = BrushPreset { size: self.brush_size, feather: self.brush_feather, flow: self.brush_flow, density: self.brush_density }.sanitized();
+        let cur = self.brush_set(false).sanitized();
         (self.brush_size, self.brush_feather, self.brush_flow, self.brush_density) = (cur.size, cur.feather, cur.flow, cur.density);
         self.erase_brush = self.erase_brush.sanitized();
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
+        }
+        if !SYNC_PREVIEW_AFTER.contains(&self.settings.sync_preview_after_s) {
+            self.settings.sync_preview_after_s = AppSettings::default().sync_preview_after_s;
+        }
+        if !SYNC_PREVIEW_KEEP.contains(&self.settings.sync_preview_keep_mb) {
+            self.settings.sync_preview_keep_mb = AppSettings::default().sync_preview_keep_mb;
         }
     }
 }
@@ -3226,6 +3950,11 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::Deserialize
 }
 
 /// A list of ids read leniently: what isn't a list is none, and what isn't text in it is left out.
+/// The message settings read leniently, each value kept inside its range.
+fn lenient_messages<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::toast::MessageSettings, D::Error> {
+    lenient::<D, crate::toast::MessageSettings>(d).map(crate::toast::MessageSettings::clamped)
+}
+
 fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -3251,14 +3980,27 @@ mod loupe_info_tests {
     /// keeps the rest of its settings.
     #[test]
     fn view_options_lines_are_saved_with_the_settings() {
-        let mut settings = AppSettings::default();
-        settings.loupe_info.info2 = [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName];
-        settings.loupe_info.briefly = InfoOverlay::Exposure;
+        let settings = AppSettings {
+            ml_onnx_backend: "tensorrt".into(),
+            onnx_runtime_library: "/opt/onnxruntime/libonnxruntime.so".into(),
+            loupe_info: LoupeInfo {
+                info2: [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName],
+                briefly: InfoOverlay::Exposure,
+                ..LoupeInfo::default()
+            },
+            ..AppSettings::default()
+        };
         let saved = serde_json::to_value(&settings).unwrap();
         assert_eq!(saved["loupeInfo"]["info2"], serde_json::json!(["lens", "none", "fileName"]));
         assert_eq!(saved["loupeInfo"]["briefly"], "exposure");
+        assert_eq!(saved["mlOnnxBackend"], "tensorrt");
+        assert_eq!(saved["onnxRuntimeLibrary"], "/opt/onnxruntime/libonnxruntime.so");
         let read: AppSettings = serde_json::from_value(saved).unwrap();
         assert_eq!(read.loupe_info, settings.loupe_info);
+        assert_eq!(read.ml_onnx_backend, "tensorrt");
+        assert_eq!(read.onnx_runtime_library, "/opt/onnxruntime/libonnxruntime.so");
+        let older: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(older.ml_onnx_backend.is_empty(), "older settings safely default to automatic provider selection");
 
         let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
         assert_eq!(old.loupe_info, LoupeInfo::default());
@@ -3275,27 +4017,104 @@ mod loupe_info_tests {
 
 #[cfg(test)]
 mod toast_tests {
-    use super::{MAX_TOASTS, UiState};
+    use super::{MAX_TOASTS, Toast, ToastKind, UiState, plain_toast_text};
+
+    /// A refused command reaches the user as its reason, never as the command's name and parameters.
+    #[test]
+    fn a_toast_never_shows_the_command_that_refused() {
+        assert_eq!(
+            plain_toast_text("invalid parameters for `spot.update`: a generated fill stays where it was made".into()),
+            "A generated fill stays where it was made"
+        );
+        assert_eq!(plain_toast_text("command `edit.undo` is not available right now: nothing to undo".into()), "Nothing to undo");
+        assert_eq!(plain_toast_text("Nothing to undo".into()), "Nothing to undo");
+        assert_eq!(plain_toast_text("invalid parameters for `x`: ".into()), "invalid parameters for `x`: ", "no reason: left alone");
+    }
 
     /// Two messages close together both stay on screen; the same one again is not shown twice; past the limit the
     /// oldest goes; each expires at its own time.
     #[test]
     fn toasts_stack_instead_of_replacing_one_another() {
+        // a message stays 1.4 s from when it was raised, so `at` places its end
+        let message = |text: String, ends: f64| Toast { text, until: 0.0, kind: ToastKind::Message, key: None, at: ends - 1.4 };
         let mut ui = UiState::default();
-        ui.show_toast(("Red Label".into(), 2.0, None));
-        ui.show_toast(("Cache cleared".into(), 3.0, None));
+        ui.show_toast(message("Red Label".into(), 2.0));
+        ui.show_toast(message("Cache cleared".into(), 3.0));
         assert_eq!(ui.toasts.len(), 2);
-        assert_eq!(ui.toast().map(|t| t.0.as_str()), Some("Cache cleared"));
-        ui.show_toast(("Red Label".into(), 4.0, None));
+        assert_eq!(ui.toast().map(|t| t.text.as_str()), Some("Cache cleared"));
+        ui.show_toast(message("Red Label".into(), 4.0));
         assert_eq!(ui.toasts.len(), 2, "the same message is shown once");
-        assert_eq!(ui.toast().map(|t| (t.0.as_str(), t.1)), Some(("Red Label", 4.0)));
+        assert_eq!(ui.toast().map(|t| (t.text.as_str(), (t.until - 4.0).abs() < 1e-9)), Some(("Red Label", true)));
         for i in 0..5 {
-            ui.show_toast((format!("m{i}"), 10.0, None));
+            ui.show_toast(message(format!("m{i}"), 10.0));
         }
         assert_eq!(ui.toasts.len(), MAX_TOASTS);
-        assert_eq!(ui.toasts.first().map(|t| t.0.as_str()), Some("m2"));
-        ui.show_toast(("short".into(), 1.0, None));
+        assert_eq!(ui.toasts.first().map(|t| t.text.as_str()), Some("m2"));
+        ui.show_toast(message("short".into(), 1.0));
         ui.expire_toasts(5.0);
-        assert!(ui.toasts.iter().all(|t| t.0 != "short"));
+        assert!(ui.toasts.iter().all(|t| t.text != "short"));
+    }
+
+    /// A failure said again as a plain message is still a failure, and the longer time wins.
+    #[test]
+    fn the_same_text_again_keeps_the_error_kind() {
+        let mut ui = UiState::default();
+        ui.show_toast(Toast { text: "Disk full".into(), until: 0.0, kind: ToastKind::Error, key: None, at: 0.0 });
+        ui.show_toast(Toast { text: "Disk full".into(), until: 0.0, kind: ToastKind::Message, key: None, at: 0.0 });
+        assert_eq!(ui.toasts, vec![Toast { text: "Disk full".into(), until: 6.0, kind: ToastKind::Error, key: None, at: 0.0 }]);
+    }
+
+    /// A sticky message belongs to its key: raised again it stays one, with the newest text; clearing the key takes it
+    /// down; one the person dismissed stays away until the key is cleared.
+    #[test]
+    fn a_sticky_message_is_one_per_key_until_cleared_or_dismissed() {
+        let mut ui = UiState::default();
+        // a note with a sticky message's text does not merge into it
+        ui.show_toast(Toast::sticky("save-failed", "2 changes not written"));
+        ui.show_toast(Toast::new(ToastKind::Message, "2 changes not written", 0.0));
+        assert!(ui.toasts.iter().any(|t| t.key.is_some()) && ui.toasts.len() == 2, "{:?}", ui.toasts);
+        ui.toasts.retain(|t| t.key.is_some());
+        ui.show_toast(Toast::sticky("save-failed", "3 changes not written"));
+        ui.show_toast(Toast::sticky("sidecars-waiting", "sidecars"));
+        assert_eq!(ui.toasts.len(), 2, "{:?}", ui.toasts);
+        assert_eq!(ui.toasts.iter().find(|t| t.key.as_deref() == Some("save-failed")).map(|t| t.text.as_str()), Some("3 changes not written"));
+        ui.expire_toasts(1e9);
+        assert_eq!(ui.toasts.len(), 2, "a sticky message has no end");
+
+        ui.clear_toast("sidecars-waiting");
+        assert_eq!(ui.toasts.len(), 1);
+        ui.dismiss_toast("save-failed");
+        ui.show_toast(Toast::sticky("save-failed", "still failing"));
+        assert!(ui.toasts.is_empty(), "a dismissed message stays away while its condition lasts: {:?}", ui.toasts);
+        ui.clear_toast("save-failed");
+        ui.show_toast(Toast::sticky("save-failed", "failing again"));
+        assert_eq!(ui.toasts.len(), 1, "the cleared condition can be raised again");
+    }
+
+    /// Sticky messages take the free slots of the stack and one always shows; transient messages are neither pushed
+    /// out by them nor counted with them.
+    #[test]
+    fn a_sticky_message_never_pushes_out_a_transient_one() {
+        let mut ui = UiState::default();
+        for n in 0..MAX_TOASTS {
+            ui.show_toast(Toast::new(ToastKind::Message, format!("note {n}"), 0.0));
+        }
+        for key in ["a", "b", "c"] {
+            ui.show_toast(Toast::sticky(key, format!("sticky {key}")));
+        }
+        let transient = |ui: &UiState| ui.toasts.iter().filter(|t| t.key.is_none()).count();
+        assert_eq!(transient(&ui), MAX_TOASTS, "a full stack keeps its messages");
+        let shown = ui.toasts_shown();
+        assert_eq!(shown.iter().filter(|t| t.key.is_some()).count(), 1, "one slot for the sticky ones: {shown:?}");
+        assert_eq!(shown.iter().filter(|t| t.key.is_none()).count(), MAX_TOASTS);
+
+        // more notes come: the oldest note goes, never a sticky message
+        ui.show_toast(Toast::new(ToastKind::Message, "another", 0.0));
+        assert_eq!(transient(&ui), MAX_TOASTS);
+        assert_eq!(ui.toasts.iter().filter(|t| t.key.is_some()).count(), 3, "the conditions are kept");
+
+        // with the notes gone the sticky ones fill the room
+        ui.expire_toasts(1e9);
+        assert_eq!(ui.toasts_shown().len(), MAX_TOASTS);
     }
 }

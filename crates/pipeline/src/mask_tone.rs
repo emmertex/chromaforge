@@ -15,7 +15,7 @@ use lcc_raster::{Plane, Rgb32f};
 use crate::SourceInfo;
 use crate::finish::DEFAULT_MASK_TONE;
 use crate::geometry::Frame;
-use crate::local::{frame_proxy, log_lum, white_balance};
+use crate::local::log_lum;
 use crate::masks::{self, Mattes};
 
 /// Long edge of the render the tones are measured on.
@@ -48,10 +48,11 @@ fn wants(m: &Mask) -> bool {
     m.adjust.whites != 0.0 || m.adjust.blacks != 0.0
 }
 
-/// One range per visible mask (the order [`masks::evaluate`] uses), or nothing when no visible mask has Whites or
-/// Blacks. A mask without them, or with too little under it to measure, keeps [`DEFAULT_MASK_TONE`].
-pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>) -> Vec<[f32; 4]> {
-    let visible: Vec<&Mask> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).collect();
+/// One range per kept mask (the first `cap` visible masks with components, [`masks::kept_within`]: the order
+/// [`masks::evaluate_capped`] uses), or nothing when no kept mask has Whites or Blacks. A mask without them, or with
+/// too little under it to measure, keeps [`DEFAULT_MASK_TONE`].
+pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, cap: usize) -> Vec<[f32; 4]> {
+    let visible: Vec<&Mask> = masks::kept_within(&s.masks, cap).collect();
     if !visible.iter().any(|m| wants(m)) {
         return Vec::new();
     }
@@ -78,6 +79,8 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
             crate::local::white_balance_key(info, s),
             ev.to_bits(),
             exposures,
+            // (the proxy the tones are measured on: the camera's local tone map, Smooth Skin, the retouch, the Tone Equalizer)
+            crate::reference_proxy_key(info, s),
         ))
     };
     if let Some((k, v)) = LAST.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
@@ -86,8 +89,7 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
     {
         return v.clone();
     }
-    let mut img = Rgb32f::clone(&frame_proxy(src, frame, w, h));
-    white_balance(&mut img, info, s);
+    let img = crate::reference_proxy(src, info, s, frame, w, h);
     let log_l = img.map(log_lum);
     let out: Vec<[f32; 4]> = visible
         .iter()

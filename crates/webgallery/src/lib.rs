@@ -1,16 +1,5 @@
 //! Web gallery generator (L1): the Web module's static sites.
 //!
-//! - [`settings`]: everything the Web module's panels edit (template, site info, colour palette,
-//!   appearance, image info tokens, output settings), serialisable for saved galleries.
-//! - [`tokens`]: `{title}` / `{caption}` / `{filename}` … caption templates.
-//! - [`site`]: turns settings + a list of photos into the files of a static site (HTML, CSS and a
-//!   small script; no external CDN, no web fonts). The images themselves are rendered by the caller
-//!   (the engine's export) at the sizes [`site::Site::images`] asks for.
-//! - `sftp` (feature `sftp`, native only): upload a generated site over SFTP (pure Rust, russh).
-//!
-//! The templates are our own work (Sources: own design). They are responsive (CSS grid and
-//! `srcset`-free fixed sizes chosen by the settings), keyboard navigable (arrow keys, Home/End,
-//! Escape in the viewer) and every `<img>` carries alt text from the caption.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -21,6 +10,11 @@ pub mod tokens;
 
 #[cfg(all(feature = "sftp", not(target_arch = "wasm32")))]
 pub mod sftp;
+#[cfg(all(not(feature = "sftp"), not(target_arch = "wasm32")))]
+#[path = "sftp_off.rs"]
+pub mod sftp;
+#[cfg(all(feature = "sftp", any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+pub mod sftp_testserver;
 
 pub use settings::{Appearance, GallerySettings, ImageInfo, MetadataMode, Output, Palette, Server, SiteInfo, Template};
 pub use site::{GalleryPhoto, ImageRequest, Site, SiteFile, generate};

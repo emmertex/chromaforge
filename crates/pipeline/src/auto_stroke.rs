@@ -101,6 +101,13 @@ pub(super) fn stroke_key(bd: &BrushDabs, w: usize, h: usize, pixels: u64) -> u64
     hash((pixels, w, h, dabs, pressure, lrc, brush, bd.erase, bd.auto))
 }
 
+/// How far (px) past its dabs' extent an Auto Mask stroke's refine of `sigma` px can change a pixel: six sigmas (the guided
+/// filter blurs twice, each blur reaching three) and two pixels. The one number [`refine_reach`] and a window's growth
+/// ([`crate::spots::window_for_reads_checked_with`], through [`crate::masks::auto_stroke_margin`]) both read.
+pub(super) fn refine_margin(sigma: f32) -> f64 {
+    6.0 * f64::from(sigma) + 2.0
+}
+
 /// The pixels (x0, y0, x1, y1; exclusive ends) of a `w × h` plane an Auto Mask stroke's refine can
 /// change: its dabs' extent plus six sigmas (the guided filter blurs twice, each blur reaching
 /// three), clipped to the plane; `None` when it reaches none.
@@ -117,7 +124,7 @@ pub(super) fn refine_reach(bd: &BrushDabs, origin: (f64, f64), w: usize, h: usiz
         x1 = x1.max(x + r);
         y1 = y1.max(y + r);
     }
-    let m = 6.0 * f64::from(sigma) + 2.0;
+    let m = refine_margin(sigma);
     let clip = |v: f64, n: usize| v.clamp(0.0, n as f64) as usize;
     let (x0, y0, x1, y1) = (clip((x0 - m).floor(), w), clip((y0 - m).floor(), h), clip((x1 + m).ceil(), w), clip((y1 + m).ceil(), h));
     (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))

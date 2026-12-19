@@ -24,6 +24,10 @@ pub enum PreviewColorSpace {
 pub fn embedded_preview_color_space(bytes: &[u8]) -> Option<PreviewColorSpace> {
     let Ok(tiff) = Tiff::parse(bytes) else { return cr3_color_space(bytes) };
     let make = tiff.ifds.first()?.string(t::MAKE).unwrap_or_default();
+    // a pixel-shift merge made by this app keeps its first frame's JPEG as its preview and says which space it is in
+    if let Some(space) = merged_preview_space(&tiff) {
+        return Some(space);
+    }
     let exif = tiff.exif()?;
     if make.to_ascii_uppercase().starts_with("NIKON")
         && let Some(space) = nikon_color_space(bytes, &tiff, exif, &make)
@@ -46,6 +50,19 @@ pub fn embedded_preview_color_space(bytes: &[u8]) -> Option<PreviewColorSpace> {
         0xFFFF if exif.interop.as_deref()?.bytes(0x0001)?.starts_with(b"R03") => Some(PreviewColorSpace::AdobeRgb),
         _ => None,
     }
+}
+
+/// The colour space a pixel-shift merge's preview says it is in (`PreviewColorSpace` of its preview IFD, DNG tag
+/// 50970: 2 = sRGB, 3 = Adobe RGB); `None` for any other file, DNGs of other writers included.
+fn merged_preview_space(tiff: &Tiff) -> Option<PreviewColorSpace> {
+    if !tiff.ifds.first()?.bytes(t::XMP).is_some_and(crate::merge_provenance::is_valid) {
+        return None;
+    }
+    tiff.all_ifds().into_iter().find_map(|ifd| match ifd.u16(t::PREVIEW_COLOR_SPACE)? {
+        2 => Some(PreviewColorSpace::Srgb),
+        3 => Some(PreviewColorSpace::AdobeRgb),
+        _ => None,
+    })
 }
 
 /// A CR3 keeps its EXIF and maker note in `CMT2`/`CMT3` TIFF blocks and its JPEGs carry no EXIF; a body shot in
@@ -127,8 +144,30 @@ fn is_dct_jpeg(b: &[u8]) -> bool {
     first_frame(b).is_some_and(|(m, _)| matches!(m, 0xc0..=0xc2))
 }
 
+/// What the first bytes of a candidate JPEG say about whether [`embedded_preview`] takes it as a displayable (DCT) picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameKind {
+    /// Its first frame header is a baseline or progressive DCT one: a preview.
+    Dct,
+    /// Not a JPEG, or its first frame header is another coding (a lossless raw's): never a preview.
+    Other,
+    /// Starts like a JPEG but its first frame header is not within these bytes: they cannot say.
+    Undetermined,
+}
+
+/// [`FrameKind`] of a JPEG from its first bytes `head` (a prefix of it, whole or not): what [`is_dct_jpeg`] finds in the
+/// whole JPEG when its first frame header lies within `head`.
+pub(crate) fn frame_kind(head: &[u8]) -> FrameKind {
+    match first_frame(head) {
+        Some((0xc0..=0xc2, _)) => FrameKind::Dct,
+        Some(_) => FrameKind::Other,
+        None if head.starts_with(&[0xff, 0xd8]) => FrameKind::Undetermined,
+        None => FrameKind::Other,
+    }
+}
+
 /// Width, height and component count of a displayable (DCT) JPEG, from its frame header.
-fn jpeg_frame(b: &[u8]) -> Option<(u32, u32, u8)> {
+pub(crate) fn jpeg_frame(b: &[u8]) -> Option<(u32, u32, u8)> {
     let (_, i) = first_frame(b).filter(|(m, _)| matches!(m, 0xc0..=0xc2))?;
     let at = |k: usize| b.get(i.checked_add(k)?).copied();
     let be16 = |k: usize| Some(u32::from(u16::from_be_bytes([at(k)?, at(k + 1)?])));
@@ -138,44 +177,239 @@ fn is_jxl(b: &[u8]) -> bool {
     b.starts_with(&[0xff, 0x0a]) || b.starts_with(&[0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a])
 }
 
-fn candidates<'a>(data: &'a [u8], ifd: &Ifd, base: u64, out: &mut Vec<&'a [u8]>) {
-    // whole JPEG files stored as an undefined-type tag value (e.g. Panasonic `JpgFromRaw` 0x002e)
+/// Why a byte range of the file is a candidate for [`embedded_preview`], which decides what its first bytes must look like for
+/// it to be taken ([`Source::bytes`], [`Source::verdict`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceKind {
+    /// A whole JPEG file stored as an undefined-type tag value of more than 1024 bytes (Panasonic's `JpgFromRaw` 0x002e,
+    /// Sony's maker-note preview): taken when it starts like a JPEG.
+    TagValue,
+    /// What a `JPEGInterchangeFormat` / `JPEGInterchangeFormatLength` pair points at.
+    Interchange,
+    /// The one chunk of an image coded as JPEG (compression 6, 7 or the lossy DNG's 34892) that is not a mask or depth map,
+    /// whatever its photometric interpretation.
+    Chunk,
+    /// The one chunk of a rendered (grey or RGB) JPEG XL image (DNG 1.7): taken when it starts like a JPEG XL file.
+    JxlChunk,
+    /// Olympus's CameraSettings preview (maker note, `PreviewImageStart` / `PreviewImageLength`).
+    CameraSettings,
+    /// The strips of an uncompressed RGB image, a Hasselblad 3FR / FFF's only preview ([`crate::vendor::hasselblad`]): read
+    /// only for that format, never as a JPEG.
+    RgbStrips,
+}
+
+/// A byte range `[start, end)` of the file that [`embedded_preview`] may take a preview from (`end` cut to the file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Source {
+    pub kind: SourceKind,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// What a plan makes of a [`Source`] from the first bytes it keeps of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// [`embedded_preview`] may take it as a preview: it must be loaded whole.
+    Taken,
+    /// It never is one (not a JPEG, a lossless raw's coding): it may be held back.
+    Skipped,
+    /// The bytes cannot say (a JPEG whose frame header is not in them).
+    Undetermined,
+}
+
+impl Source {
+    /// The candidate's bytes, when its range lies in `data` and its first bytes are what its kind needs (the reader's side of
+    /// [`Source::verdict`]: the judgement a candidate has to pass before the largest is chosen).
+    fn bytes<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
+        let s = data.get(usize::try_from(self.start).ok()?..usize::try_from(self.end).ok()?)?;
+        let taken = match self.kind {
+            SourceKind::TagValue => s.starts_with(&[0xff, 0xd8]),
+            SourceKind::JxlChunk => is_jxl(s),
+            SourceKind::Interchange | SourceKind::Chunk | SourceKind::CameraSettings => true,
+            SourceKind::RgbStrips => false,
+        };
+        taken.then_some(s)
+    }
+
+    /// Whether [`embedded_preview`] takes this source as a displayable picture, from the first bytes `head` of its range (a
+    /// prefix of it, whole or not): the planner's side of the same rule [`Source::bytes`] and the choice of the largest apply
+    /// to the whole range.
+    pub(crate) fn verdict(&self, head: &[u8]) -> Verdict {
+        // a candidate is chosen when it is a DCT JPEG or a JPEG XL file
+        let picture = |head: &[u8]| match frame_kind(head) {
+            FrameKind::Dct => Verdict::Taken,
+            FrameKind::Other if is_jxl(head) => Verdict::Taken,
+            FrameKind::Other => Verdict::Skipped,
+            FrameKind::Undetermined => Verdict::Undetermined,
+        };
+        match self.kind {
+            SourceKind::RgbStrips => Verdict::Taken,
+            SourceKind::JxlChunk if is_jxl(head) => Verdict::Taken,
+            SourceKind::JxlChunk => Verdict::Skipped,
+            SourceKind::TagValue if !head.starts_with(&[0xff, 0xd8]) => Verdict::Skipped,
+            SourceKind::TagValue | SourceKind::Interchange | SourceKind::Chunk | SourceKind::CameraSettings => picture(head),
+        }
+    }
+}
+
+/// What [`find_sources`] found: the ranges a preview may be taken from, and the ranges it had to read to find them.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    /// In the order [`embedded_preview`] considers them.
+    pub sources: Vec<Source>,
+    /// What looking for the sources read of the file beyond its TIFF directories (a maker note's bytes, the directories it
+    /// holds and the values of their entries): a plan that has not loaded them has not seen the sources.
+    pub reads: Vec<(u64, u64)>,
+}
+
+/// The sources one directory holds (`base`: what its offsets are relative to; `data_len`: the file's length), appended to
+/// `out`: every undefined-type tag value of more than 1024 bytes, the range `JPEGInterchangeFormat` points at, the one chunk
+/// of an image coded as JPEG, and the one chunk of a rendered JPEG XL image.
+fn ifd_sources(ifd: &Ifd, base: u64, data_len: u64, out: &mut Vec<Source>) {
     for e in &ifd.entries {
-        if matches!(e.value, lcc_tiff::Value::Undefined(_))
-            && e.count() > 1024
-            && let Some(s) = data.get(e.offset as usize..(e.offset.saturating_add(e.count() as u64) as usize).min(data.len()))
-            && s.starts_with(&[0xff, 0xd8])
-        {
-            out.push(s);
+        if matches!(e.value, lcc_tiff::Value::Undefined(_)) && e.count() > 1024 {
+            let end = e.offset.saturating_add(e.count() as u64).min(data_len);
+            if e.offset <= end {
+                out.push(Source { kind: SourceKind::TagValue, start: e.offset, end });
+            }
         }
     }
     if let (Some(off), Some(len)) = (ifd.u64(t::JPEG_INTERCHANGE_FORMAT), ifd.u64(t::JPEG_INTERCHANGE_FORMAT_LENGTH)) {
-        let off = off.saturating_add(base);
-        if let Some(s) = data.get(off as usize..(off.saturating_add(len) as usize).min(data.len())) {
-            out.push(s);
+        let start = off.saturating_add(base);
+        let end = start.saturating_add(len).min(data_len);
+        if start <= end {
+            out.push(Source { kind: SourceKind::Interchange, start, end });
         }
     }
+    let one_chunk = || {
+        let info = ifd.image().ok()?;
+        let chunk = info.single_chunk(data_len)?;
+        (chunk.offset < data_len).then(|| (chunk.offset, chunk.offset.saturating_add(chunk.len).min(data_len)))
+    };
     if matches!(ifd.u16(t::COMPRESSION), Some(6) | Some(7) | Some(34892))
-        && let Ok(info) = ifd.image()
-        && let Some(chunk) = info.single_chunk(data.len() as u64)
-        && let Some(s) = chunk_bytes(data, &chunk)
+        && !is_mask_or_depth(ifd)
+        && let Some((start, end)) = one_chunk()
     {
-        out.push(s);
+        out.push(Source { kind: SourceKind::Chunk, start, end });
     }
     // a rendered (RGB or grey, never CFA/LinearRaw/mask) JPEG XL preview in one chunk
     if ifd.u16(t::COMPRESSION) == Some(t::compression::JPEG_XL)
         && matches!(ifd.u16(t::PHOTOMETRIC), Some(t::photometric::BLACK_IS_ZERO | t::photometric::RGB))
-        && let Ok(info) = ifd.image()
-        && let Some(chunk) = info.single_chunk(data.len() as u64)
-        && let Some(s) = chunk_bytes(data, &chunk)
-        && is_jxl(s)
+        && let Some((start, end)) = one_chunk()
     {
-        out.push(s);
+        out.push(Source { kind: SourceKind::JxlChunk, start, end });
     }
 }
 
+/// The ranges a parse of `ifd` (whose entries `order` read) looked at: its entry table, the values of its entries that do not
+/// fit the entry, and the same of the directories under it.
+fn ifd_reads(bytes: &[u8], ifd: &Ifd, order: lcc_tiff::ByteOrder, out: &mut Vec<(u64, u64)>) {
+    let len = bytes.len() as u64;
+    if let Ok(dir) = lcc_tiff::directory_entries(bytes, ifd.offset, order, false, usize::MAX) {
+        // the count, the entries read, and the next-directory pointer
+        let table = (dir.read() as u64).saturating_mul(12).saturating_add(2 + 4);
+        out.push((ifd.offset, ifd.offset.saturating_add(table).min(len)));
+    }
+    for e in &ifd.entries {
+        let size = (e.count() as u64).saturating_mul(e.field_type().size() as u64);
+        if size > 4 {
+            out.push((e.offset, e.offset.saturating_add(size).min(len)));
+        }
+    }
+    let children = ifd.sub_ifds.iter().chain(ifd.exif.as_deref()).chain(ifd.gps.as_deref()).chain(ifd.interop.as_deref());
+    for child in children {
+        ifd_reads(bytes, child, order, out);
+    }
+}
+
+/// The maker note of `tiff`'s Exif directory: where its bytes are (cut to the file), and what the maker-note parser
+/// ([`makernote::parse_makernote`]) makes of them, if it makes anything.
+fn maker_note_of(bytes: &[u8], tiff: &Tiff) -> Option<((u64, u64), Option<makernote::MakerNote>)> {
+    let e = tiff.exif()?.get(t::MAKER_NOTE)?;
+    let span = (e.offset, e.offset.saturating_add(e.count() as u64).min(bytes.len() as u64));
+    let make = tiff.find(t::MAKE).and_then(|e| e.value.as_str()).unwrap_or_default();
+    Some((span, makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make)))
+}
+
+/// What reading `tiff`'s maker note looks at in the file: its bytes, and where the note's parse went from them (its directory,
+/// the values of its entries, the directories under it), which for a note whose offsets point outside its own bytes is more than
+/// the note. The ranges a reader of the note's tags (Nikon's sensor window) needs loaded; [`find_sources`] lists the same.
+pub(crate) fn maker_note_reads(bytes: &[u8], tiff: &Tiff) -> Vec<(u64, u64)> {
+    let mut reads = Vec::new();
+    if let Some((span, parsed)) = maker_note_of(bytes, tiff) {
+        reads.push(span);
+        if let Some(mn) = parsed {
+            ifd_reads(bytes, &mn.ifd, mn.order, &mut reads);
+        }
+    }
+    reads
+}
+
+/// Every byte range [`embedded_preview`] may take a preview from in the TIFF-structured file `bytes` (`tiff` its parse, `format`
+/// its probe), and what it read to find them. The one list the reader chooses from and the byte-range planner
+/// ([`crate::sparse`]) asks, so the plan keeps loaded whatever a preview may be taken from: the directories' own sources
+/// ([`ifd_sources`]), the same in the maker note's directory (offsets relative to the note's base) and in Nikon's PreviewIFD
+/// (maker-note tag 0x0011, also relative to it), Olympus's CameraSettings preview, and for a Hasselblad's plain TIFF its
+/// uncompressed RGB strips. (The preview this app's Update DNG wrote is one of the directories' chunks; a whole-file scan for a
+/// JPEG, the last resort for formats no reader here decodes, is no range and is never planned in part.)
+pub(crate) fn find_sources(bytes: &[u8], tiff: &Tiff, format: Option<crate::RawFormat>) -> Found {
+    let len = bytes.len() as u64;
+    let mut found = Found::default();
+    for ifd in tiff.all_ifds() {
+        ifd_sources(ifd, 0, len, &mut found.sources);
+    }
+    // maker-note preview IFDs (e.g. Nikon PreviewIFD 0x0011 holds JPEGInterchangeFormat relative to the note base)
+    found.reads.extend(maker_note_reads(bytes, tiff));
+    if let Some((_, Some(mn))) = maker_note_of(bytes, tiff) {
+        ifd_sources(&mn.ifd, mn.base, len, &mut found.sources);
+        if let Some(at) = mn.ifd.u64(0x0011).and_then(|off| mn.base.checked_add(off))
+            && let Ok((pifd, _)) = lcc_tiff::parse_ifd_at(bytes, at, mn.order, mn.base, false, &Default::default())
+        {
+            ifd_sources(&pifd, mn.base, len, &mut found.sources);
+            ifd_reads(bytes, &pifd, mn.order, &mut found.reads);
+        }
+    }
+    // Olympus: CameraSettings preview
+    if let Some((start, end, settings)) = crate::vendor::orf::preview_range(bytes, tiff) {
+        found.sources.push(Source { kind: SourceKind::CameraSettings, start, end });
+        ifd_reads(bytes, &settings, tiff.order, &mut found.reads);
+    }
+    // a Hasselblad's uncompressed RGB images (the preview `hasselblad::rgb_preview` picks among them, wrapped as a TIFF)
+    if format == Some(crate::RawFormat::CfaTiff) {
+        for ifd in tiff.all_ifds() {
+            let Ok(info) = ifd.image() else { continue };
+            if info.photometric == t::photometric::RGB && info.compression == t::compression::NONE {
+                for c in info.chunks(len) {
+                    found.sources.push(Source { kind: SourceKind::RgbStrips, start: c.offset, end: c.offset.saturating_add(c.len).min(len) });
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A transparency or semantic mask (an iPhone ProRAW DNG's sky or skin matte, a grey JPEG of the picture's shape) or a
+/// DNG depth map: not a picture of the photo, so never its preview (#1391: a ProRAW DNG whose only other JPEG is its
+/// sky matte showed the matte as its thumbnail).
+fn is_mask_or_depth(ifd: &Ifd) -> bool {
+    const MASK_BITS: u32 = 0x4 | 0x8; // NewSubFileType: transparency mask, depth map (DNG 1.5)
+    const PHOTOMETRIC_DEPTH: u16 = 51177;
+    ifd.u32(t::NEW_SUBFILE_TYPE).is_some_and(|k| k & MASK_BITS != 0)
+        || matches!(ifd.u16(t::PHOTOMETRIC), Some(t::photometric::MASK | PHOTOMETRIC_DEPTH))
+}
+
+/// The JPEG of a preview this app's Update DNG wrote into the file ([`crate::dngupdate`]), if there is one.
+fn own_preview<'a>(bytes: &'a [u8], tiff: &Tiff) -> Option<&'a [u8]> {
+    tiff.all_ifds().into_iter().filter(|i| crate::dngupdate::is_ours(i)).find_map(|i| {
+        let info = i.image().ok()?;
+        let chunk = info.single_chunk(bytes.len() as u64)?;
+        chunk_bytes(bytes, &chunk).filter(|s| is_dct_jpeg(s))
+    })
+}
+
 /// The largest embedded preview, if any: a JPEG, or (DNG 1.7) a JPEG XL file, or for a Hasselblad 3FR / FFF, which
-/// has no JPEG, its uncompressed RGB preview wrapped as a baseline TIFF — all decode with `lcc_codecs::decode`.
+/// has no JPEG, its uncompressed RGB preview wrapped as a baseline TIFF — all decode with `lcc_codecs::decode`. A
+/// preview this app's Update DNG wrote is taken first.
 pub fn embedded_preview(bytes: &[u8]) -> Option<Vec<u8>> {
     preview_covering(bytes, None)
 }
@@ -187,7 +421,8 @@ pub(crate) fn embedded_preview_size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// The smallest embedded JPEG whose long edge is at least `min_edge` and that looks like a copy of the largest preview
 /// (its aspect ratio within 1 %, so not a letterboxed or cropped thumbnail, and as many colour components, so not a
-/// grey mask or depth map), else [`embedded_preview`]. Only TIFF-based raws keep several: an A7R VI's 1616 × 1080
+/// grey mask or depth map), else [`embedded_preview`]; a preview this app's Update DNG wrote is taken first when
+/// its long edge is at least `min_edge`. Only TIFF-based raws keep several: an A7R VI's 1616 × 1080
 /// preview is 0.3 MB beside its 9984 × 6656 one (5.6 MB), so a stand-in up to 1616 px decodes about a twentieth of the data.
 pub fn embedded_preview_covering(bytes: &[u8], min_edge: u32) -> Option<Vec<u8>> {
     preview_covering(bytes, Some(min_edge))
@@ -233,29 +468,16 @@ fn preview_covering(bytes: &[u8], min_edge: Option<u32>) -> Option<Vec<u8>> {
         return scan_for_jpeg(bytes);
     }
     let tiff = Tiff::parse(bytes).ok()?;
-    let mut found: Vec<&[u8]> = Vec::new();
-    for ifd in tiff.all_ifds() {
-        candidates(bytes, ifd, 0, &mut found);
-    }
-    // maker-note preview IFDs (e.g. Nikon PreviewIFD 0x0011 holds JPEGInterchangeFormat relative to the note base)
-    if let Some(exif) = tiff.exif()
-        && let Some(e) = exif.get(t::MAKER_NOTE)
-    {
-        let make = tiff.find(t::MAKE).and_then(|e| e.value.as_str()).unwrap_or_default();
-        if let Some(mn) = makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make) {
-            candidates(bytes, &mn.ifd, mn.base, &mut found);
-            if let Some(at) = mn.ifd.u64(0x0011).and_then(|off| mn.base.checked_add(off))
-                && let Ok((pifd, _)) = lcc_tiff::parse_ifd_at(bytes, at, mn.order, mn.base, false, &Default::default())
-            {
-                candidates(bytes, &pifd, mn.base, &mut found);
-            }
-        }
-    }
-    // Olympus: CameraSettings preview
-    if let Some(p) = crate::vendor::orf::preview(bytes) {
-        found.push(p);
-    }
+    let mut found: Vec<&[u8]> = find_sources(bytes, &tiff, format).sources.iter().filter_map(|s| s.bytes(bytes)).collect();
     bound_candidates(&mut found, bytes.len());
+    // the preview Update DNG Preview & Metadata wrote shows the photo as it was edited: it is the one shown whenever
+    // it is large enough for what is asked, even beside a larger camera preview (which shows the photo as shot)
+    if let Some(ours) = own_preview(bytes, &tiff)
+        && found.contains(&ours)
+        && min_edge.is_none_or(|min| jpeg_frame(ours).is_some_and(|(w, h, _)| w.max(h) >= min))
+    {
+        return Some(trim_eoi(ours).to_vec());
+    }
     let largest = found.iter().copied().filter(|s| is_dct_jpeg(s) || is_jxl(s)).max_by_key(|s| s.len());
     let best = min_edge
         .zip(largest)
@@ -292,12 +514,6 @@ fn bound_candidates(found: &mut Vec<&[u8]>, file_len: usize) {
 /// walking the marker segments and the entropy-coded data. `None` when it is not a complete, displayable
 /// (baseline or progressive) JPEG, so a stray `D8 FF` in other data is rejected. `*reach` is left at
 /// the furthest byte looked at (what the walk cost; see [`scan_for_jpeg`]).
-/// Where a preview lives in a file, so a caller with a seekable file can read just that part of it.
-///
-/// Why it exists: a 56 MB Fuji RAF keeps its JPEG in the first 5.6 MB (measured: DSCF9492.RAF at
-/// 5.6 MB), so a grid thumbnail or a loupe preview has no reason to pull the remaining 50 MB —
-/// which on a network share is the difference between a moment and half a minute. A caller that has
-/// only bytes (`wasm`, tests) keeps using [`embedded_preview`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewRange {
     /// Byte offset of the preview in the file.
@@ -596,6 +812,90 @@ mod tests {
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(None), "no PRVW candidate is a JPEG");
     }
 
+    /// Nikon's PreviewIFD (maker-note tag 0x0011) holds its `JPEGInterchangeFormat` relative to the note's own TIFF header,
+    /// which is not the file's start: a NEF whose maker note sits well into the file shows that preview only when the offset
+    /// is taken from the note's base. `jpeg` is placed inside the note after its two directories; returns the file.
+    fn nikon_note_with_preview_ifd(jpeg: &[u8]) -> Vec<u8> {
+        // the note: `Nikon\0`, a version, then a TIFF header at 10 (the base every offset in it is relative to), the note's IFD
+        // (one entry, the PreviewIFD pointer), the PreviewIFD (two entries) and the JPEG
+        let (preview_ifd, jpeg_at) = (26u32, 56u32);
+        let mut note = b"Nikon\0\x02\x10\0\0".to_vec();
+        note.extend_from_slice(b"II*\0");
+        note.extend_from_slice(&8u32.to_le_bytes());
+        note.extend_from_slice(&1u16.to_le_bytes());
+        note.extend_from_slice(&0x0011u16.to_le_bytes());
+        note.extend_from_slice(&4u16.to_le_bytes());
+        note.extend_from_slice(&1u32.to_le_bytes());
+        note.extend_from_slice(&preview_ifd.to_le_bytes());
+        note.extend_from_slice(&0u32.to_le_bytes());
+        note.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [(t::JPEG_INTERCHANGE_FORMAT, jpeg_at), (t::JPEG_INTERCHANGE_FORMAT_LENGTH, jpeg.len() as u32)] {
+            note.extend_from_slice(&tag.to_le_bytes());
+            note.extend_from_slice(&4u16.to_le_bytes());
+            note.extend_from_slice(&1u32.to_le_bytes());
+            note.extend_from_slice(&value.to_le_bytes());
+        }
+        note.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(note.len() as u32, 10 + jpeg_at, "the layout the offsets above name");
+        note.extend_from_slice(jpeg);
+        let mut exif = IfdBuilder::new();
+        exif.set(t::MAKER_NOTE, Value::Undefined(note));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
+        ifd0.set_child(t::EXIF_IFD, exif);
+        TiffWriter::default().write(&[ifd0]).unwrap()
+    }
+
+    /// The preview a Nikon maker note's PreviewIFD names comes from the note's base: offsets in it are not the file's
+    /// (T02: with the base left out the candidate lands on other bytes and the NEF shows no preview).
+    #[test]
+    fn a_nikon_preview_ifd_offset_is_relative_to_the_maker_note() {
+        let jpeg = sized_jpeg(160, 120, 3, 300);
+        let file = nikon_note_with_preview_ifd(&jpeg);
+        let tiff = Tiff::parse(&file).unwrap();
+        let e = tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).expect("a maker note");
+        let mn = makernote::parse_makernote(&file, e.offset, e.count() as u64, tiff.order, "NIKON CORPORATION").expect("a Nikon note");
+        assert!(mn.base >= 10, "the premise: the note's base is {} (not the file's start)", mn.base);
+        assert_eq!(embedded_preview(&file).as_deref(), Some(&jpeg[..]), "the JPEG at the PreviewIFD's pointer from the note's base");
+        assert_eq!(embedded_preview_covering(&file, 100).as_deref(), Some(&jpeg[..]));
+        // a note whose pointer is relative to the file's start instead would name other bytes: no preview there
+        let mut wrong = file.clone();
+        let at = mn.base as usize + 56;
+        wrong[at..at + jpeg.len()].fill(0);
+        assert_eq!(embedded_preview(&wrong), None, "the preview is read from where the pointer says, not found by scanning");
+    }
+
+    /// A `JPEGInterchangeFormat` whose length runs past the end of the file is a truncated file with a partial JPEG at its
+    /// end: the preview is what is there, as it was before the candidate ranges were one function (T08: without the cut to the
+    /// file's end the range lies outside it and the partial preview is lost).
+    #[test]
+    fn an_interchange_length_past_the_end_of_the_file_gives_the_partial_jpeg() {
+        let jpeg = sized_jpeg(160, 120, 3, 300);
+        let partial = &jpeg[..jpeg.len() / 2];
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::JPEG_INTERCHANGE_FORMAT, Value::Long(vec![0]));
+        ifd0.set(t::JPEG_INTERCHANGE_FORMAT_LENGTH, Value::Long(vec![u32::try_from(jpeg.len() + 50_000).unwrap()]));
+        let mut file = TiffWriter::default().write(&[ifd0]).unwrap();
+        let tiff = Tiff::parse(&file).unwrap();
+        let at = file.len() as u32;
+        let pos = usize::try_from(tiff.find(t::JPEG_INTERCHANGE_FORMAT).expect("the entry").offset).unwrap();
+        let mut field = Vec::new();
+        tiff.order.put_u32(&mut field, at);
+        file[pos..pos + 4].copy_from_slice(&field);
+        file.extend_from_slice(partial);
+        assert_eq!(embedded_preview(&file).as_deref(), Some(partial), "the partial JPEG, cut at the file's end");
+        // the same length with the JPEG whole and the file ending after it: the whole JPEG
+        let mut whole = file[..at as usize].to_vec();
+        whole.extend_from_slice(&jpeg);
+        assert_eq!(embedded_preview(&whole).as_deref(), Some(&jpeg[..]));
+        // an offset past the end of the file names nothing
+        let mut beyond = file.clone();
+        let mut field = Vec::new();
+        tiff.order.put_u32(&mut field, at + 10_000);
+        beyond[pos..pos + 4].copy_from_slice(&field);
+        assert_eq!(embedded_preview(&beyond), None);
+    }
+
     /// A minimal RAF: the fixed header (JPEG offset/length at 84/88), the JPEG, then a raw tail the
     /// caller must not have to read. `jpeg_len` is written as declared, so a test can claim more than
     /// the JPEG holds the way a padded container does.
@@ -784,6 +1084,39 @@ mod tests {
             ifd0.add_sub_ifd(ifd(j));
         }
         TiffWriter::default().write(&[ifd0]).unwrap()
+    }
+
+    /// #1391: an iPhone ProRAW DNG keeps no preview, only its tiled raw image and a grey sky matte (a one-strip JPEG
+    /// in a semantic-mask IFD); the matte is not the photo's preview, so the thumbnail renders the raw instead.
+    #[test]
+    fn a_semantic_mask_or_depth_map_is_never_the_preview() {
+        let photo = sized_jpeg(1008, 756, 3, 40);
+        let matte = sized_jpeg(2016, 1512, 1, 60);
+        let tagged = |j: &[u8], subfile: u32, photometric: u16| {
+            let mut ifd = IfdBuilder::new();
+            ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![subfile]));
+            ifd.set(t::COMPRESSION, Value::Short(vec![34892]));
+            ifd.set(t::PHOTOMETRIC, Value::Short(vec![photometric]));
+            ifd.set(t::IMAGE_WIDTH, Value::Long(vec![1]));
+            ifd.set(t::IMAGE_LENGTH, Value::Long(vec![1]));
+            ifd.set_image(ImageData::Strips { rows_per_strip: 1, strips: vec![j.to_vec()] });
+            ifd
+        };
+        let write = |subs: Vec<IfdBuilder>| {
+            let mut ifd0 = IfdBuilder::new();
+            ifd0.set(t::IMAGE_WIDTH, Value::Long(vec![1]));
+            for s in subs {
+                ifd0.add_sub_ifd(s);
+            }
+            TiffWriter::default().write(&[ifd0]).unwrap()
+        };
+        let only_matte = write(vec![tagged(&matte, t::SUBFILE_SEMANTIC_MASK, t::photometric::MASK)]);
+        assert_eq!(embedded_preview(&only_matte), None, "the sky matte is not a preview");
+        assert_eq!(embedded_preview_covering(&only_matte, 100), None);
+        let depth = write(vec![tagged(&matte, 8, 51177)]);
+        assert_eq!(embedded_preview(&depth), None, "nor is a depth map");
+        let both = write(vec![tagged(&matte, t::SUBFILE_SEMANTIC_MASK, t::photometric::MASK), tagged(&photo, 1, 6)]);
+        assert_eq!(embedded_preview(&both).unwrap(), photo, "a real preview beside it still wins, though smaller");
     }
 
     /// A stand-in decodes the smallest JPEG that covers its box and shows the same picture as the largest: not a

@@ -1,17 +1,4 @@
-//! Denoise networks on the GPU: a [`NetRunner`] executes a [`Net`] (the plain description of a U-Net's layers) with
-//! WGSL compute kernels, one tile at a time, behind the same [`TileRunner`] interface the CPU runner has.
-//!
-//! The runner has a device of its own, so a denoise job and the interactive renders are separate contexts that the
-//! driver time-slices, and a failure of one never takes the other down. There is one such device on each card AI Denoise
-//! uses ([`Card`]: the second graphics card, the card for editing), so a batch makes a photo on each at once; a device
-//! that fails stops being used on its card only. It respects the same switches as GPU rendering
-//! (`{ENV_PREFIX}_GPU`, `{ENV_PREFIX}_GPU_BACKEND`, the GPU preference) and the same crash sentinel around device creation.
-//! `{ENV_PREFIX}_GPU_ADAPTER` picks an adapter by (part of) its name, e.g. to try another card (`backend::pick_adapter`,
-//! shared with the render device).
-//!
-//! Every failure is an `Err` (never a panic), and a device that errs or is lost stops being used: callers then run the
-//! CPU runner. The kernels (`wgsl/nn_conv.wgsl`, `wgsl/nn_pool.wgsl`) are tested against the plain-loop reference
-//! interpreter in `lcc_denoise::reference` and, with the real model, against the pure-Rust CPU runner.
+//! GPU denoise U-Net runner (`wgsl/nn_conv.wgsl`, `wgsl/nn_pool.wgsl`) implementing `TileRunner`; isolated per-card devices, CPU fallback on error.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,13 +9,10 @@ use bytemuck::{Pod, Zeroable};
 use lcc_denoise::net::{Activation, Net, Op};
 use lcc_denoise::run::{Error, TileRunner};
 
-/// Longest wait for one tile's GPU work before the device is given up on.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
-/// The largest tile side (in input cells) the dispatch sizes and 32-bit indexing are checked for.
 const MAX_TILE: usize = 1024;
-/// The largest single buffer used: indices in the kernels are 32-bit element offsets.
+/// Kernels use 32-bit element offsets.
 const MAX_BUFFER: u64 = 2 << 30;
-/// Tiles that can be on the GPU at once (each has buffers of its own).
 const WORKSPACES: usize = 2;
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -97,7 +81,7 @@ pub(crate) fn dev() -> Result<&'static Dev, String> {
 /// `card`'s denoise device, made on first use; `Err` when it can't be used (GPU switched off, no such card, it failed).
 pub(crate) fn dev_on(card: Card) -> Result<&'static Dev, String> {
     if let Some(why) = broken_reason_on(card) {
-        return Err(format!("stopped after a GPU failure: {why}"));
+        return Err(crate::Unavailable::Stopped(why).to_string());
     }
     if let Some(why) = crate::switched_off() {
         return Err(why);
@@ -106,7 +90,7 @@ pub(crate) fn dev_on(card: Card) -> Result<&'static Dev, String> {
     // creating the device is GPU work too: not once the process is ending (issue #620)
     let _work = match slot.get() {
         Some(_) => None,
-        None => Some(crate::exit::enter().ok_or(CLOSING)?),
+        None => Some(crate::exit::enter().ok_or(crate::CLOSING)?),
     };
     slot.get_or_init(|| create_device(card)).as_ref().map_err(|e| e.clone())
 }
@@ -152,11 +136,8 @@ fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     crate::new_instance(desc)
 }
 
-/// Why nothing runs on the GPU once [`crate::begin_shutdown`] was called.
-pub(crate) const CLOSING: &str = "the app is closing";
-
 fn create_device(card: Card) -> Result<Dev, String> {
-    let Some(backends) = crate::backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+    let backends = crate::backend::compute_backends_or_off()?;
     // on a thread of its own, under the crash sentinel, with a time limit (#3068, `init.rs`)
     crate::init::create(backends, move || make_device(backends, card))
 }
@@ -956,7 +937,7 @@ pub fn runner_on(card: Card, net: &Net, tile: usize) -> Result<NetRunner, String
 }
 
 fn runner_with(dev: impl FnOnce() -> Result<&'static Dev, String>, net: &Net, tile: usize) -> Result<NetRunner, String> {
-    let _work = crate::exit::enter().ok_or(CLOSING)?;
+    let _work = crate::exit::enter().ok_or(crate::CLOSING)?;
     let d = dev()?;
     let max_binding = d.limits.max_storage_buffer_binding_size.min(d.limits.max_buffer_size).min(MAX_BUFFER);
     let (layout, layers) = plan(net, tile, max_binding)?;
@@ -1062,6 +1043,13 @@ impl NetRunner {
             let Some(pipe) = pipe else { return Err(Error::Runtime("a kernel is missing".into())) };
             calls.push((pipe, groups, bg));
         }
+        // (a dispatch past the device's limit is this tile's failure, not a validation error that retires the device)
+        let max = d.limits.max_compute_workgroups_per_dimension;
+        let calls = calls
+            .into_iter()
+            .map(|(pipe, groups, bg)| Ok((pipe, crate::ctx::Groups::new(max, "denoise tile", *groups)?, bg)))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(Error::Runtime)?;
         let scopes = [
             d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
@@ -1074,18 +1062,19 @@ impl NetRunner {
             for (pipe, groups, bg) in calls {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                groups.dispatch(&mut pass);
             }
         }
         let bytes = (self.shared.layout.out_floats * 4) as u64;
         enc.copy_buffer_to_buffer(&w.output, 0, &w.staging, 0, bytes);
         d.queue.submit([enc.finish()]);
+        crate::busy::submitted(&d.queue);
         let slice = w.staging.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        let waited = d.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
+        let waited = crate::ctx::poll_device(&d.device, wgpu::PollType::Wait { submission_index: None, timeout: Some(TIMEOUT) });
         let [oom, validation, internal] = scopes;
         let errors = [pollster::block_on(internal.pop()), pollster::block_on(validation.pop()), pollster::block_on(oom.pop())];
         let [internal, validation, oom] = errors;
@@ -1097,10 +1086,7 @@ impl NetRunner {
             mark_broken(d.card, &format!("device error: {e}"));
             return Err(Error::Runtime(format!("the GPU reported an error: {e}")));
         }
-        if let Err(e) = waited {
-            mark_broken(d.card, &format!("the GPU did not finish a tile: {e}"));
-            return Err(Error::Runtime(format!("the GPU did not finish: {e}")));
-        }
+        crate::ctx::wait_outcome(waited, "a tile", |why| mark_broken(d.card, why)).map_err(Error::Runtime)?;
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(Error::Runtime(format!("reading the result back failed: {e}"))),
@@ -1126,7 +1112,7 @@ impl TileRunner for NetRunner {
         }
         background_turn(card);
         // one tile is one piece of GPU work: a photo's worth would outlast any wait at exit
-        let Some(_work) = crate::exit::enter() else { return Err(Error::Runtime(CLOSING.into())) };
+        let Some(_work) = crate::exit::enter() else { return Err(Error::Runtime(crate::CLOSING.into())) };
         let w = self.take()?;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.execute(&w, input)));
         match r {
@@ -1249,6 +1235,48 @@ mod tests {
         let Some(g) = gpu(&n, 6) else { return };
         let x: Vec<f32> = (1..=144).map(|i| i as f32).collect();
         assert_eq!(g.run(&x).unwrap(), reference::run(&n, 6, &x).unwrap());
+    }
+
+    /// The wait of a tile: a timeout or another poll error fails the tile and leaves the card in service, a poll that
+    /// panics fails it and retires the card (REVIEW2-190). The retirement is real (REVIEW3-23, -37), so it runs in a
+    /// process of its own.
+    #[test]
+    fn a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost() {
+        if crate::ctx::run_test_in_child("nn::tests::a_tile_whose_wait_failed_child").is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU for the denoise network");
+        }
+    }
+
+    #[test]
+    #[ignore = "run in its own process by a_tile_whose_wait_failed_retires_the_card_only_when_it_is_lost"]
+    fn a_tile_whose_wait_failed_child() {
+        let n = net(6, 4, 1, 9);
+        let Some(g) = gpu(&n, 6) else {
+            println!("CHILD: no GPU");
+            return;
+        };
+        let x = picture(4 * 36, 9);
+        let card = g.card();
+        crate::ctx::check_the_wait_of_a_module(
+            "denoise",
+            || broken_reason_on(card),
+            || broken_reason_on(card.other()),
+            || g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}")),
+        );
+        println!("CHILD: survived");
+    }
+
+    /// A tile whose dispatch the device's workgroup limit refuses fails that tile, not the card (REVIEW2-189).
+    #[test]
+    fn a_tile_over_the_workgroup_limit_fails_the_tile_not_the_card() {
+        let n = net(6, 4, 1, 9);
+        let Some(g) = gpu(&n, 6) else { return };
+        let x = picture(4 * 36, 9);
+        let card = g.card();
+        let why = crate::ctx::check_the_limit_of_a_module("denoise", Some(&|| broken_reason_on(card).is_none()), || {
+            g.run(&x).map(|_| ()).map_err(|e| format!("{e:?}"))
+        });
+        assert!(why.contains("denoise tile") && why.contains("over the device's limit of 0"), "{why}");
     }
 
     #[test]

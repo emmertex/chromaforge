@@ -2,23 +2,24 @@
 name = "lcc-segment"
 version.workspace = true
 edition.workspace = true
-license = "Apache-2.0 OR GPL-3.0-or-later"
+# The project distribution is GPL-3.0-or-later; Apache-2.0 portions keep their notices (NOTICE).
+license = "GPL-3.0-or-later OR Apache-2.0"
 description = "Segmentation: SAM 3 (Segment Anything with Concepts) inference in pure Rust (L3)"
 
 [lints]
 workspace = true
 
 [dependencies]
-lcc-brand = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-log = { workspace = true }
-# the remote worker's handshake (HMAC-SHA256 challenge-response over a shared token)
-sha2 = { workspace = true }
 
 # the model runs natively only (the web build has no AI masks)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+lcc-brand = { workspace = true }
+serde = { workspace = true }
+log = { workspace = true }
+# the remote worker's handshake (HMAC-SHA256 challenge-response over a shared token)
+sha2 = { workspace = true }
 candle-core = { workspace = true }
 candle-nn = { workspace = true }
 lcc-fetch = { workspace = true }
@@ -33,3 +34,8 @@ candle-nn = { workspace = true, features = ["metal"] }
 [dev-dependencies]
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
+# procedural photos for tests/model_reference.rs
+lcc-scenes = { workspace = true }
+# tests/it/mesh_tables.rs: the blemish detector's FaceMesh index tables against `lcc_tflite::mediapipe`'s (the pipeline
+# sits below this crate, the tflite crate beside it: this is the crate that sees both)
+lcc-pipeline = { workspace = true }

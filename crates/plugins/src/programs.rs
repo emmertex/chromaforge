@@ -1,22 +1,6 @@
-//! Programs a plug-in may start (`permissions.programs`), and the runs it starts.
-//!
-//! A plug-in names a program by identity ([`ProgramDecl`]: macOS bundle ids, a Windows or Linux
-//! executable name), never by path; the app finds the installed program itself
-//! ([`crate::HostApi::find_program`]). Starting one is `program.start`:
-//!
-//! 1. the program must be declared, granted (only the user can grant it: see
-//!    [`crate::Manager::set_grant_by_user`]) and installed;
-//! 2. one run per program per plug-in at a time ([`Reservation`]);
-//! 3. a fresh private folder for the run ([`RunDir`]) gets the plug-in's `files`, and `{tmpDir}`
-//!    in the arguments becomes its path;
-//! 4. the app starts the program with that folder as its temp folder and watches it
-//!    ([`crate::HostApi::start_program`]); when it exits, or the user stops waiting, the plug-in's
-//!    `program.end` hook gets the folder lent for reading ([`crate::Manager::program_end_call`]).
-//!    The folder goes once the hook has returned and the program has exited.
-//!
-//! Run folders live under one parent in the system temp folder, so a start can sweep the ones an
-//! earlier session left behind ([`sweep_old_runs`]). Each has a lock file beside it, locked while
-//! its run lasts, so a sweep never takes the folder of a run another app instance is watching.
+//! External programs (`permissions.programs`), resolved by identity (bundle ID / exe name), never path.
+//! `program.start`: 1 concurrent run per `(plugin, program)` (`Reservation`), private `RunDir` with lockfile
+//! (prevents `sweep_old_runs` from deleting active runs of other instances), `program.end` gets `RunDir` read-only.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -27,36 +11,34 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Most programs one plug-in may declare.
 pub const MAX_PROGRAMS: usize = 8;
-/// Most bundle ids one program may list (its versions).
 pub const MAX_BUNDLE_IDS: usize = 8;
-/// Most arguments `program.start` passes, and the longest one.
 pub const MAX_ARGS: usize = 256;
 pub const MAX_ARG_BYTES: usize = 4096;
-/// Most files `program.start` writes into the run's folder, and their total size.
 pub const MAX_FILES: usize = 64;
 pub const MAX_FILES_BYTES: usize = crate::context::MAX_IO_BYTES;
-/// A run folder an earlier session left behind is removed once it is this old.
 pub const STALE_RUN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// A program a plug-in may ask to start: an entry of `permissions.programs`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgramDecl {
-    /// `[A-Za-z0-9._-]{1,64}`, unique within the plug-in; what `program.start` names.
+    /// `[A-Za-z0-9._-]{1,64}`, unique per plug-in.
     pub id: String,
-    /// Display name ("DxO PureRAW").
     pub name: String,
-    /// macOS: the bundle ids of the product's versions, newest first.
+    /// macOS bundle IDs, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mac_bundle_ids: Vec<String>,
-    /// Windows: the executable's file name (`PureRAW.exe`), found through App Paths, then `PATH`.
+    /// Windows exe name (App Paths, then `PATH`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_exe: Option<String>,
-    /// Linux and other systems: a command name found on `PATH`.
+    /// Linux/POSIX command name (`PATH`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_exe: Option<String>,
+    /// The program may also be run from hooks and background jobs (`program.run`; `program.start`
+    /// from a hook), with nobody there to choose it each time: a standing grant the Plug-in
+    /// Manager spells out. Needs `"programRun"` in `requires`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hooks: bool,
 }
 
 fn valid_bundle_id(id: &str) -> bool {
@@ -84,10 +66,12 @@ impl ProgramDecl {
     /// Does this entry name only what `granted` names? Its bundle ids are among `granted`'s, and
     /// each executable is `granted`'s or none. The name and the order don't count, so an update
     /// that renames, reorders or narrows a granted entry keeps the grant; one that widens it
-    /// (another bundle id, another executable) doesn't: the user granted particular programs.
+    /// (another bundle id, another executable, `hooks` where the grant had none) doesn't: the
+    /// user granted particular programs, run in particular ways.
     pub fn within(&self, granted: &ProgramDecl) -> bool {
         let exe = |mine: &Option<String>, theirs: &Option<String>| mine.is_none() || mine == theirs;
         self.id == granted.id
+            && (!self.hooks || granted.hooks)
             && self.mac_bundle_ids.iter().all(|b| granted.mac_bundle_ids.contains(b))
             && exe(&self.windows_exe, &granted.windows_exe)
             && exe(&self.linux_exe, &granted.linux_exe)
@@ -174,6 +158,15 @@ impl StartRequest {
     }
 }
 
+/// A run `program.run` waited for ([`crate::HostApi::run_program`]): the program exited.
+#[derive(Debug)]
+pub struct Ran {
+    /// Its exit code, when the app knows it ([`Exit::code`]).
+    pub code: Option<i32>,
+    /// The run's folder, lent to the rest of the call for reading and deleted when it ends.
+    pub dir: RunDir,
+}
+
 /// How a program exited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exit {
@@ -198,6 +191,8 @@ pub enum EndStatus {
     Cancelled,
     /// The app lost track of it (waiting failed).
     Failed,
+    /// The app is quitting (Quit Anyway) and stopped waiting; the program keeps running.
+    Quit,
 }
 
 impl EndStatus {
@@ -206,6 +201,7 @@ impl EndStatus {
             EndStatus::Exited => "exited",
             EndStatus::Cancelled => "cancelled",
             EndStatus::Failed => "failed",
+            EndStatus::Quit => "quit",
         }
     }
 }
@@ -335,7 +331,9 @@ pub fn runs_root() -> PathBuf {
 /// Makes `root` (when missing) and checks only this user can use it: a real folder, not a link,
 /// that the user can make private (only its owner can change its mode). Another user's folder
 /// at that path, or a link, is refused, so no one else can reach into a run. Returns the folder's
-/// canonical path, checked again, so swapping `root` for a link afterwards changes nothing.
+/// canonical path, checked again, so swapping `root` for a link afterwards changes nothing; on
+/// Windows in its plain form ([`crate::paths::plain`]: the same folder, without the verbatim
+/// prefix), as it is lent to plug-ins, which join names to it with `/`.
 fn private_root(root: &Path) -> std::result::Result<PathBuf, String> {
     let refuse = |why: &str| format!("the run folder parent {} {why}", root.display());
     if let Some(parent) = root.parent() {
@@ -362,7 +360,7 @@ fn private_root(root: &Path) -> std::result::Result<PathBuf, String> {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| refuse(&format!("belongs to someone else ({e})")))?;
         }
     }
-    Ok(real)
+    Ok(crate::paths::plain(&real))
 }
 
 /// A run's private folder: the program's temp folder, the plug-in's handoff files. Deleted when
@@ -482,6 +480,7 @@ pub(crate) fn checked_files(files: &Map<String, Value>) -> std::result::Result<V
 }
 
 /// The arguments with `{tmpDir}` replaced by `dir`, or why they can't be passed.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn expand_args(args: &Value, dir: &Path) -> std::result::Result<Vec<String>, String> {
     let list = match args {
         Value::Null => return Ok(Vec::new()),
@@ -561,6 +560,7 @@ mod tests {
             mac_bundle_ids: vec!["com.example.tool3".into(), "com.example.tool2".into()],
             windows_exe: Some("Tool.exe".into()),
             linux_exe: None,
+            hooks: false,
         }
     }
 

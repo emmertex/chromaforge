@@ -1,18 +1,4 @@
-//! Smart albums that would include themselves, through the albums they test.
-//!
-//! The rule is the catalog's: a new edit that would put a smart album on such a loop is refused
-//! (`Catalog::apply_new`), whoever makes it and however it is packed (alone, in a batch, as a
-//! new album). A library that already holds a loop opens and keeps working (`Catalog::apply`,
-//! `replay` and snapshots take it).
-//!
-//! Scenarios:
-//! - When a new edit (adding a smart album, changing rules, alone or in a batch) would put a
-//!   smart album on a loop, then it is refused, names the album, and nothing changed.
-//! - When a new edit makes no loop, then it goes through, whatever else is in the library.
-//! - Given a library that already holds a loop, then it opens, and edits that add no loop go
-//!   through (also to the albums on it), and the loop can be mended.
-//! - Given a ring of thousands of smart albums, then the edit that closes it is refused without
-//!   running out of stack.
+//! Smart-album cycle detection: `apply_new` rejects new cycles; existing cycles still load/apply/repair; large rings don't stack-overflow.
 
 use crate::*;
 
@@ -28,13 +14,11 @@ fn plain(c: &mut Catalog, name: &str) -> AlbumId {
     id
 }
 
-/// Rules of Album rules: `(op, album)` joined by `all`.
 fn tests(rules: &[(&str, AlbumId)]) -> Filter {
     let rules: Vec<serde_json::Value> = rules.iter().map(|(op, a)| serde_json::json!({"field": "album", "op": op, "value": a.0})).collect();
     serde_json::from_value(serde_json::json!({"ruleSet": {"match": "all", "rules": rules}})).unwrap()
 }
 
-/// The same, with the albums in a group of the rules.
 fn tests_in_a_group(album: AlbumId) -> Filter {
     serde_json::from_value(serde_json::json!({"ruleSet": {"match": "all", "rules": [
         {"field": "rating", "op": "is", "value": 3},
@@ -51,7 +35,6 @@ fn rated(rating: u8) -> Filter {
     Filter { rating, ..Default::default() }
 }
 
-/// What the albums are: the whole library as saved.
 fn saved(c: &Catalog) -> String {
     c.to_snapshot()
 }

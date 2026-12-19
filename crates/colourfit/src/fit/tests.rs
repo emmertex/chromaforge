@@ -31,7 +31,7 @@ fn truth() -> (Model, Vec<[f32; 2]>) {
             [x, y]
         }))
         .collect();
-    (Model { cm: [cm1, cm2], fm: Some(fm), hsm: Some([t.clone(), t]) }, tone)
+    (Model { cm: [cm1, cm2], fm: Some(fm), hsm: Some([t.clone(), t]), raw_baseline: 0.0, dng_baseline: None }, tone)
 }
 
 fn synthetic(model: &Model, lut: &pipe::Lut) -> Vec<PhotoSamples> {
@@ -46,7 +46,8 @@ fn synthetic(model: &Model, lut: &pipe::Lut) -> Vec<PhotoSamples> {
             let cm = Mat3(std::array::from_fn(|r| std::array::from_fn(|c| g * model.cm[0].0[r][c] + (1.0 - g) * model.cm[1].0[r][c])));
             let n = cm.apply(xy.to_xyz());
             let n = n.map(|v| v / n[1]);
-            let dec = model.photo(&LookModel::default(), 0.0, n);
+            // Lightroom renders every photo with the camera's baseline (a raw's own, a DNG's from its file)
+            let dec = model.photo(&LookModel::default(), model.raw_baseline, n);
             let samples = (0..300)
                 .map(|_| {
                     let k = 0.02 + 0.6 * rng.next().powi(2);
@@ -86,6 +87,43 @@ fn fit_recovers_a_known_profile() {
     assert!(e.after.median < e.before.median);
     let json = cal.to_json().unwrap();
     assert!(!json.contains("TESTCAM/") && !json.contains("raw_path"));
+}
+
+/// Issue #1485: Lightroom renders a raw without colour tags (a CR2) as bright as the converted DNG of the same camera,
+/// whose `BaselineExposure` carries the converter's per-model baseline. Fitted on both kinds, the calibration carries
+/// that baseline for the raws; fitted on raws alone it can't tell it from the tone curve, carries none, and has
+/// converted DNGs drop their own instead (the tone holds it already).
+#[test]
+fn fit_finds_the_raw_baseline_from_dngs_and_raws() {
+    let (model, tone) = truth();
+    let lut = lut_for(&tone).unwrap();
+    const BASELINE: f64 = 0.35;
+    let lr = Model { raw_baseline: BASELINE, ..model.clone() };
+    let mut photos = synthetic(&lr, &lut);
+    for (i, p) in photos.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            // a converted DNG: its own matrices and the baseline in the file
+            p.white.baseline_exposure = BASELINE;
+            p.dng = Some(DngMatrices {
+                illuminant: [17, 21],
+                color_matrix: model.cm.map(Some),
+                forward_matrix: model.fm.map_or([None, None], |f| f.map(Some)),
+            });
+        }
+    }
+    let cal = fit(&photos, &FitOptions { contributor: Some("Test".into()), rounds: 2, ..Default::default() }).unwrap();
+    cal.validate().unwrap();
+    let b = cal.camera.raw_baseline_exposure.expect("a raw baseline from a mixed set");
+    assert!((b - BASELINE).abs() <= 0.05, "fitted {b}, want {BASELINE}");
+    assert_eq!(cal.camera.dng_baseline_exposure, None, "a mixed set's DNGs keep their own baseline");
+    let e = &cal.evidence.looks[0];
+    assert!(e.after.median < 1.5, "{e:?}");
+    // raws only: no baseline
+    let raws: Vec<PhotoSamples> = synthetic(&lr, &lut);
+    let cal = fit(&raws, &FitOptions { contributor: Some("Test".into()), rounds: 1, ..Default::default() }).unwrap();
+    assert_eq!(cal.camera.raw_baseline_exposure, None);
+    assert_eq!(cal.camera.dng_baseline_exposure, Some(0.0), "DNGs drop the baseline the tone holds already");
+    cal.validate().unwrap();
 }
 
 #[test]
@@ -176,4 +214,19 @@ fn fit_on_base_with_a_process_adds_an_entry_and_keeps_the_look_for_older_process
     assert!(cal.evidence.looks.iter().any(|e| e.since_process == Some(8) && e.held_out > 0));
     let again = fit_on_base(&other_look(&model, "Adobe Standard"), &cal, false, &opts).unwrap_err();
     assert!(again.0.contains("--replace-looks"), "{again}");
+}
+
+/// Issue #1119: the gate keeps a fit that beats the current colour for every file, one that loses to it (on raws,
+/// the per-photo JPEG fit) but beats the plain colour for files with matrices of their own only, and refuses the rest.
+#[test]
+fn gate_verdict_scopes_a_fit_that_loses_to_the_per_photo_fit() {
+    let d = |median: f32, p95: f32| DeltaE { median, p95 };
+    // the issue's numbers: fitted 1.84 / 6.11 against the CR2s' JPEG fit 1.63 / 4.31; far better than plain colour
+    assert_eq!(gate_verdict((d(1.63, 4.31), d(1.84, 6.11)), (d(4.0, 10.0), d(1.9, 6.0))), Verdict::OwnMatrixOnly);
+    assert_eq!(gate_verdict((d(3.0, 8.0), d(1.5, 4.0)), (d(4.0, 10.0), d(1.9, 6.0))), Verdict::Beats);
+    assert_eq!(gate_verdict((d(1.63, 4.31), d(1.84, 6.11)), (d(1.5, 4.0), d(1.9, 6.0))), Verdict::Fails);
+    // both the median and p95 must improve
+    assert_eq!(gate_verdict((d(2.0, 4.0), d(1.0, 5.0)), (d(2.0, 4.0), d(1.0, 5.0))), Verdict::Fails);
+    // hostile numbers never pass
+    assert_eq!(gate_verdict((d(f32::NAN, 4.0), d(1.0, 1.0)), (d(f32::NAN, f32::NAN), d(1.0, 1.0))), Verdict::Fails);
 }

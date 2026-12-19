@@ -1,0 +1,4 @@
+### More metadata fields in file names
+
+- Export, Rename Photos and import renaming accept the photo's other metadata fields as tokens (#1584): `{caption}`, `{headline}`, `{category}`, `{keywords}`, `{copyright}`, `{job_title}`, `{location}`, `{city}`, `{state}`, `{country}`, `{serial}`, `{alt_text}`, `{extended_description}`, `{description_writer}`, `{shutter}`, `{aperture}` and `{focal}`. A marker you keep in a field (a collection number in **Headline**, a SKU in **Alt Text**) can now be part of the file name for people who don't use the library; the **Tags** picker in Export and the tag help lists each field with an example.
+- `{keywords}` joins the keywords with spaces, `{aperture}` is the number only (`8`, `2.8`) so the name keeps no forbidden `/`, and `{focal}` is `24mm`. A field the photo doesn't have stays empty, as the other metadata tokens do.

@@ -1,22 +1,5 @@
-<#
-.SYNOPSIS
-  Authenticode-sign files with signtool, using whichever signing material is configured.
-
-.DESCRIPTION
-  Tries, in order:
-    1. A code-signing certificate file:   WINDOWS_CERTIFICATE (base64 .pfx), WINDOWS_CERTIFICATE_PASSWORD
-    2. Azure Trusted Signing:             AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
-                                          AZURE_SIGNING_ENDPOINT (e.g. https://eus.codesigning.azure.net),
-                                          AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE
-  With neither, it prints a warning and leaves the files unsigned (exit code 0), so test builds
-  still produce installers.
-
-  This is the one place to adapt when the signing setup changes (an HSM/cloud key, a different
-  timestamp server, ...). Optional overrides: WINDOWS_TIMESTAMP_URL, SIGNTOOL (path to signtool.exe).
-
-.EXAMPLE
-  pwsh packaging/windows/sign.ps1 dist/app.exe dist/app.msi
-#>
+# Authenticode-sign via WINDOWS_CERTIFICATE (+PASSWORD) or AZURE_{TENANT_ID,CLIENT_ID,CLIENT_SECRET,SIGNING_ENDPOINT,SIGNING_ACCOUNT,CERT_PROFILE}.
+# Exits 0 unsigned if neither is set. Overrides: WINDOWS_TIMESTAMP_URL, SIGNTOOL.
 param(
   [Parameter(Mandatory = $true, ValueFromRemainingArguments = $true)]
   [string[]] $Files
@@ -72,8 +55,7 @@ try {
   }
   else {
     Write-Output "Signing with Azure Trusted Signing ($env:AZURE_SIGNING_ACCOUNT / $env:AZURE_CERT_PROFILE): $($Files -join ', ')"
-    # The dlib authenticates with DefaultAzureCredential, which reads AZURE_TENANT_ID,
-    # AZURE_CLIENT_ID and AZURE_CLIENT_SECRET from the environment.
+    # DefaultAzureCredential reads AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET
     $trustedSigningVersion = '1.0.95'
     $trustedSigningSha256 = '3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f'
     $pkg = Join-Path $tmp 'trusted-signing.zip'

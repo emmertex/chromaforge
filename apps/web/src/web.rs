@@ -32,9 +32,6 @@ fn accept_list() -> String {
 /// After a failed save, wait this long before trying again (ms).
 const SAVE_RETRY_MS: f64 = 2000.0;
 
-/// How long a notice stays on screen (s).
-const NOTICE_SECS: f64 = 8.0;
-
 /// How often view state, UI prefs and the thumbnail index are saved (ms).
 const SAVE_EVERY_MS: f64 = 1000.0;
 
@@ -179,6 +176,7 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         dialog_errors: None,
         pick_display_profile: None,
         screen_profile: None,
+        background_clicks: None,
         backup_library: Some(Box::new(move |session: &mut Session| {
             let Some(b) = backup_backend.clone() else { return Err("nothing is stored in this browser session (?store=memory)".into()) };
             if let Some(why) = crate::backup::unsaved_refusal(session.unsaved()) {
@@ -234,19 +232,24 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         save_list_file: None,
         pick_slideshow_templates: None,
         save_slideshow_template: None,
-        pick_print_templates: None,
-        save_print_template: None,
         write: Some(Box::new(download)),
+        // a download is named by the browser: there is no folder of ours for a file to appear in
+        write_new: None,
         // downloads happen on the main thread: exports run in the foreground on the web
         write_shared: None,
         png: Some(Box::new(|img: &lcc_raster::Rgba8| {
             lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(img), &lcc_codecs::EncodeMeta::default()).unwrap_or_default()
         })),
         reveal: None,
+        reveal_many: None,
         log_file: None,
         open_with: None,
         open_all_with: None,
+        open_preset: None,
         check_editor: None,
+        pick_executable: None,
+        detect_editors: None,
+        resolve_editor: None,
         storage_access: None,
         camera_roll: None,
         save_to_gallery: None,
@@ -265,6 +268,7 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         pick_surface_file: None,
         save_surface_file: None,
         surface_listener: None,
+        control_listener: None,
         surface_plugin: None,
     }
 }
@@ -574,7 +578,7 @@ impl WebApp {
                 }
                 Err(e) => {
                     log::warn!("import: {e}");
-                    self.app.toast(ctx, lcc_ui_egui::i18n::dropped_import_failed(&e));
+                    self.app.toast_error(ctx, lcc_ui_egui::i18n::dropped_import_failed(&e));
                 }
             }
         }
@@ -769,7 +773,7 @@ impl eframe::App for WebApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for text in safety::take_notices() {
             let now = ctx.input(|i| i.time);
-            self.app.ui.show_toast((text, now + NOTICE_SECS, None));
+            self.app.ui.show_toast(lcc_ui_egui::Toast::new(lcc_ui_egui::ToastKind::Error, text, now));
         }
         self.run_inbox();
         settle_requests();

@@ -219,7 +219,10 @@ impl Drop for InstallCleanup {
     fn drop(&mut self) {
         if self.armed {
             for name in ["model.onnx.part", "model.onnx", "denoise-model.json", "installed.json"] {
-                let _ = std::fs::remove_file(self.home.join(name));
+                let path = self.home.join(name);
+                // each file is written through a staged copy (`lcc_denoise::staging`); a panic mid-write leaves that behind
+                let _ = std::fs::remove_file(lcc_denoise::staging::temp_name(&path));
+                let _ = std::fs::remove_file(path);
             }
             let _ = std::fs::remove_dir(&self.home);
         }
@@ -741,4 +744,31 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "denoise.pump", "Denoise Pump", [], None, "{pace?: pause | light | normal | full} → {active, running, queued, ready, generation, downloading}: called every frame by the app: takes in finished work and keeps one photo going", always, pump),
         cmd!(query "denoise.clear", "Clear Denoise Cache", [], None, "{} → {deleted, bytes}: delete every cached denoised picture of this library (they are made again when wanted)", always, clear),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An install that stops while its model is being unpacked leaves the staged copy (`model.onnx.part.tmp`) next to the
+    /// partial file; the folder is only removed when it is empty, so the cleanup has to take that file too.
+    #[test]
+    fn a_failed_install_takes_its_staged_files_and_its_folder_with_it() {
+        let dir = crate::tests_xmp::temp_dir("install-cleanup");
+        let home = dir.join("m");
+        std::fs::create_dir_all(&home).unwrap();
+        for name in ["model.onnx.part", "model.onnx.part.tmp", "model.onnx", "model.onnx.tmp", "denoise-model.json.tmp"] {
+            std::fs::write(home.join(name), b"x").unwrap();
+        }
+        drop(InstallCleanup { home: home.clone(), armed: true });
+        assert!(!home.exists(), "{:?}", std::fs::read_dir(&home).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
+        // a finished install (disarmed) keeps everything, and a file that is not this install's is never taken
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("model.onnx"), b"kept").unwrap();
+        drop(InstallCleanup { home: home.clone(), armed: false });
+        assert_eq!(std::fs::read(home.join("model.onnx")).unwrap(), b"kept");
+        std::fs::write(home.join("notes.txt"), b"mine").unwrap();
+        drop(InstallCleanup { home: home.clone(), armed: true });
+        assert_eq!(std::fs::read(home.join("notes.txt")).unwrap(), b"mine", "an unrelated file stays, and so does the folder");
+    }
 }

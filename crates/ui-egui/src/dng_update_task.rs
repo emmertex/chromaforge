@@ -1,11 +1,4 @@
-//! Metadata ▸ Update DNG Preview & Metadata in the background: the previews are set up on the UI
-//! thread ([`lcc_engine::dng_update::prepare`]), and the files are read, rendered and rewritten on a
-//! worker ([`lcc_engine::dng_update::UpdateJob::run`]) while the window keeps drawing; back on the
-//! UI thread the session drops what it cached of them ([`lcc_engine::dng_update::finish`]). Its row
-//! in the activity stack shows the count and ✕ (cancel between photos).
-//!
-//! Sources: own design, after `render_dng_task`.
-
+use crate::json_ext::JsonExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -24,7 +17,6 @@ pub struct DngUpdateTask {
     library_generation: u64,
 }
 
-/// Start the update for `p` on a worker → `{background: true, total}`.
 pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     if app.dng_update.is_some() {
         return Some(Err("an update of DNG previews is already running".into()));
@@ -48,7 +40,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
                 !c.load(Ordering::Relaxed)
             })
         };
-        // a panicking rewrite reports as cancelled with nothing done instead of leaving the row up
+
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| (Vec::new(), true));
         let _ = tx.send(r);
     };
@@ -62,7 +54,6 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     Some(Ok(json!({"background": true, "total": total})))
 }
 
-/// The toast's account of a finished update (`dng_update::finish`'s result).
 pub fn note(r: &Value, total: usize) -> String {
     let ok = r["updated"].as_array().map_or(0, Vec::len);
     let mut m = crate::i18n::tr_format!("DNG previews updated: {ok} of {total}", ok = ok, total = total);
@@ -79,7 +70,6 @@ pub fn note(r: &Value, total: usize) -> String {
     m
 }
 
-/// Per frame: keep the activity row up to date; when the worker is done, report.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let Some(task) = &app.dng_update else { return };
     match task.rx.try_recv() {
@@ -92,12 +82,16 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             }
             match dng_update::finish(&mut app.session, done, cancelled) {
                 Ok(r) => {
-                    let failed = r["failed"].as_array().is_some_and(|f| !f.is_empty());
+                    let failed = r.field("failed").as_array().is_some_and(|f| !f.is_empty());
                     let msg = note(&r, total);
                     app.last_dng_update = Some(r);
-                    app.toast_for(ctx, msg, if failed { 15.0 } else { crate::TOAST_SECONDS });
+                    if failed {
+                        app.toast_error(ctx, msg);
+                    } else {
+                        app.toast(ctx, msg);
+                    }
                 }
-                Err(e) => app.toast_for(ctx, e.to_string(), 15.0),
+                Err(e) => app.toast_error(ctx, e.to_string()),
             }
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -106,7 +100,26 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             app.dng_update = None;
-            app.toast(ctx, crate::i18n::tr("Updating the DNG previews stopped unexpectedly"));
+            app.toast_error(ctx, crate::i18n::tr("Updating the DNG previews stopped unexpectedly"));
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn an_update_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = channel::<(Vec<Updated>, bool)>();
+        drop(tx);
+        let guard = app.session.activity.start("dngUpdate", "Updating DNG previews", Cancel::Flag(Arc::new(AtomicBool::new(false))));
+        let library_generation = app.session.library_generation();
+        app.dng_update = Some(DngUpdateTask { total: 1, done: Arc::new(AtomicUsize::new(0)), rx, guard, library_generation });
+        poll(&mut app, &ctx);
+        assert!(app.dng_update.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

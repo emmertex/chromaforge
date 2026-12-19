@@ -1,8 +1,3 @@
-//! Grid cell extras: the expanded Square Grid cell header, index numbers and thumbnail badges
-//! (keywords, collections, cropped, rotated, metadata out of step with the XMP sidecar, remote /
-//! Immich link), placed on the photo itself; and the View Options dialog.
-//! Styles are set with `view.gridCellStyle` ([`crate::libtools`]).
-
 use std::collections::HashMap;
 
 use egui::{Align2, Color32, Rect, Sense, pos2, vec2};
@@ -15,19 +10,15 @@ use crate::libtools::CellStyle;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Height of the expanded cell's header (two lines).
 const EXPANDED_HEADER: f32 = 40.0;
 
-/// The image area of a Square Grid cell.
 pub fn image_rect(app: &LccApp, r: Rect) -> Rect {
     let top = if app.ui.lib.cell_style == CellStyle::Expanded { EXPANDED_HEADER } else { 24.0 };
     let min = r.min + vec2(10.0, top);
     let max = r.max - vec2(10.0, 10.0);
-    // tiny cells: never an inverted rectangle
     Rect::from_min_max(min, pos2(max.x.max(min.x), max.y.max(min.y)))
 }
 
-/// Expanded header: index · file name · format, then dimensions and exposure.
 pub fn expanded_header(app: &LccApp, ui: &egui::Ui, p: &Photo, r: Rect, index: usize) {
     let t = Tokens::get(ui.ctx());
     let painter = ui.painter().with_clip_rect(r);
@@ -54,7 +45,6 @@ pub fn expanded_header(app: &LccApp, ui: &egui::Ui, p: &Photo, r: Rect, index: u
     painter.text(pos2(r.left() + 8.0, r.top() + 28.0), Align2::LEFT_CENTER, line, t.font(10.0), t.text_dim);
 }
 
-/// Index number (compact cells: large and faint in the corner) and the thumbnail badges.
 pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: bool, index: usize, albums: Option<&HashMap<PhotoId, usize>>) {
     let t = Tokens::get(ui.ctx());
     let Some(p) = app.session.catalog.photo(id).cloned() else { return };
@@ -69,12 +59,19 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         let g = ui.painter().text(at, align, (index + 1).to_string(), t.semibold(size), color);
         register(ui.ctx(), format!("cellIndex:{}", id.0), g);
     }
-    // on the photo itself, not the square around it (a portrait photo leaves bands at the sides)
     let img = if square { super::detail::fit_texture_rect(image_rect(app, r), shown_size(&p)) } else { r };
-    // the decorative badges follow the cell-badges setting (`albums` is what carries it); the
-    // In library badge is functional — a browsed file the library has already — and always shows
     let cell_badges = albums.is_some();
     let mut badges: Vec<(&str, Icon, String, Color32)> = Vec::new();
+    if let Some(badge) = p.cull_report.as_deref().and_then(|r| r.effective_badge())
+        && let Some(report) = p.cull_report.as_deref()
+    {
+        let (icon, color) = match badge {
+            lcc_catalog::CullBadge::Select => (Icon::Check, t.pick),
+            lcc_catalog::CullBadge::Review => (Icon::Eye, t.caution),
+            lcc_catalog::CullBadge::Reject => (Icon::Close, t.reject),
+        };
+        badges.push(("cull", icon, super::metadata::cull_tooltip(report), color));
+    }
     if cell_badges {
         if cropped(&p.develop) {
             badges.push(("cropped", Icon::Crop, crate::i18n::tr("Cropped").to_string(), Color32::WHITE));
@@ -82,14 +79,23 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         if p.develop.orientation != lcc_geom::Orientation::Normal {
             badges.push(("rotated", Icon::RotateRight, crate::i18n::tr("Rotated or flipped").to_string(), Color32::WHITE));
         }
+        if p.meta.gps.is_some() {
+            badges.push(("gps", Icon::MapPin, crate::i18n::tr("Has a GPS position (click to show it on the map)").to_string(), Color32::WHITE));
+        }
         if !p.meta.keywords.is_empty() {
             let names: Vec<&str> = p.meta.keywords.iter().map(|k| k.rsplit('|').next().unwrap_or(k)).collect();
             badges.push(("keywords", Icon::Tag, format!("{}: {}", crate::i18n::tr("Keywords"), names.join(", ")), Color32::WHITE));
         }
-        // a Vignetting Calibration reference in use (derived from the catalog's map table, kept per change: a lookup;
-        // a withdrawn one is a normal photo again)
         if app.session.catalog.is_vignetting_reference(id) {
             badges.push(("vignettingReference", Icon::Radial, crate::i18n::tr("Vignetting reference").to_string(), Color32::WHITE));
+        }
+        if p.companion_jpeg.is_some() {
+            badges.push((
+                "companion",
+                Icon::Photos,
+                crate::i18n::tr("Has a companion JPEG (click to open the Info panel)").to_string(),
+                Color32::WHITE,
+            ));
         }
     }
     if app.session.source == lcc_engine::LibrarySource::Folder && p.in_library() {
@@ -101,7 +107,12 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
     if let Some(why) = xmp_badge(app, ui, &p) {
         badges.push(("metadataConflict", Icon::Info, crate::i18n::tr(why).to_string(), t.caution));
     }
-    let remote: Vec<String> = app.session.catalog.remote_of(id).map(|l| l.service.clone()).collect();
+    // published (a publish service sent a copy) and linked (Immich sync, other services) are told apart
+    if let Some(tip) = published_tip(&app.session.catalog, id) {
+        badges.push(("published", Icon::Share, tip, Color32::WHITE));
+    }
+    let remote: Vec<String> =
+        app.session.catalog.remote_of(id).filter(|l| l.service != lcc_catalog::remote::PUBLISH_SERVICE).map(|l| l.service.clone()).collect();
     if !remote.is_empty() {
         let immich = remote.iter().any(|s| s.eq_ignore_ascii_case("immich"));
         let tip =
@@ -111,7 +122,6 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
     if badges.is_empty() {
         return;
     }
-    // a row of small badges at the image's top right (below the virtual-copy tag)
     let size = 18.0;
     let top = img.top() + if p.virtual_copy_name().is_some() { 30.0 } else { 6.0 };
     let mut x = img.right() - 6.0;
@@ -129,20 +139,134 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         if resp.clicked() {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
             let panel = match key {
+                "cull" => Some("panel.info"),
                 "keywords" => Some("panel.keywords"),
                 "metadataConflict" => Some("panel.info"),
+                "companion" => Some("panel.info"),
                 "cropped" => Some("panel.crop"),
                 _ => None,
             };
             if let Some(cmd) = panel {
                 let _ = app.run(cmd, json!({}));
             }
+            if key == "gps" {
+                let _ = app.run("module.map", json!({}));
+                crate::map::reveal_selection(app, true);
+            }
+            // one place it's published: open it (the Immich page, the published file); several: the menu below
+            #[cfg(not(target_arch = "wasm32"))]
+            if key == "published"
+                && let [only] = destinations(app, ui.ctx(), id).as_slice()
+            {
+                open_destination(app, only);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if key == "published" && published_count(&app.session.catalog, id) > 1 {
+            egui::Popup::menu(&resp).show(|ui| {
+                for (i, d) in destinations(app, ui.ctx(), id).iter().enumerate() {
+                    let item = ui.add_enabled(d.url.is_some() || d.file.is_some(), egui::Button::new(destination_label(d)));
+                    register(ui.ctx(), format!("published:{}:{i}", id.0), item.rect);
+                    if item.clicked() {
+                        open_destination(app, d);
+                        ui.close();
+                    }
+                }
+            });
         }
         x -= size + 4.0;
     }
 }
 
-/// Whether the edit crops or straightens the photo.
+/// How many publish links `id` has (a grid cell asks every frame: a count of the catalog's links).
+#[cfg(not(target_arch = "wasm32"))]
+fn published_count(cat: &lcc_catalog::Catalog, id: PhotoId) -> usize {
+    cat.remote_of(id).filter(|l| l.service == lcc_catalog::remote::PUBLISH_SERVICE).count()
+}
+
+/// The published badge's tooltip, "Published to Immich: Óscar, Australia", from the catalog alone (asked every
+/// frame): each link's account is `<service id>/<album id>`, named by the catalog's publish services and albums.
+/// Services in the order they were made (`svc-1`, `svc-2`, …: the catalog doesn't hold the panel's order), each
+/// one's collections by name, as the panel and the badge's menu list them.
+fn published_tip(cat: &lcc_catalog::Catalog, id: PhotoId) -> Option<String> {
+    let mut links: Vec<(u64, &str, String)> = cat
+        .remote_of(id)
+        .filter(|l| l.service == lcc_catalog::remote::PUBLISH_SERVICE)
+        .map(|l| {
+            let (svc, album) = l.account_id.split_once('/').unwrap_or((l.account_id.as_str(), ""));
+            let made = svc.rsplit_once('-').and_then(|(_, n)| n.parse().ok()).unwrap_or(u64::MAX);
+            let collection = album.parse().ok().and_then(|a| cat.album(lcc_catalog::AlbumId(a))).map(|a| a.name.clone()).unwrap_or_default();
+            (made, svc, collection)
+        })
+        .collect();
+    links.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)).then_with(|| lcc_catalog::names::name_order(&a.2, &b.2)));
+    let mut by_service: Vec<(String, Vec<String>)> = Vec::new();
+    for (_, svc, collection) in links {
+        let service = cat.publish_service_name(svc).unwrap_or(svc).to_string();
+        match by_service.iter_mut().find(|(s, _)| *s == service) {
+            Some((_, c)) => c.push(collection),
+            None => by_service.push((service, vec![collection])),
+        }
+    }
+    if by_service.is_empty() {
+        return None;
+    }
+    let places: Vec<String> = by_service
+        .into_iter()
+        .map(|(s, c)| {
+            let c: Vec<String> = c.into_iter().filter(|c| !c.is_empty()).collect();
+            if c.is_empty() { s } else { format!("{s}: {}", c.join(", ")) }
+        })
+        .collect();
+    Some(crate::i18n::tr_format!("Published to {places}", places = places.join("; ")))
+}
+
+/// Where `id` is published, for the badge's click and the Metadata panel: kept for two seconds per photo and
+/// catalog revision (it reads `publish.json`, and the Metadata panel asks every frame).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn destinations(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) -> Vec<lcc_engine::cmd::publish::Destination> {
+    type Kept = (u64, u64, f64, Vec<lcc_engine::cmd::publish::Destination>);
+    let key = egui::Id::new("published-destinations");
+    let (rev, now) = (app.session.catalog.revision, ctx.input(|i| i.time));
+    if let Some((p, r, t, v)) = ctx.data(|d| d.get_temp::<Kept>(key))
+        && p == id.0
+        && r == rev
+        && now - t < 2.0
+    {
+        return v;
+    }
+    let v = lcc_engine::cmd::publish::destinations(&mut app.session, id);
+    ctx.data_mut(|d| d.insert_temp(key, (id.0, rev, now, v.clone())));
+    v
+}
+
+/// "Open in Immich: Óscar" / "Show in Finder: Portfolio" / "Hard Drive: Portfolio" (nothing to open).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn destination_label(d: &lcc_engine::cmd::publish::Destination) -> String {
+    let (service, collection) = (d.service_name.as_str(), d.collection_name.as_str());
+    if d.url.is_some() {
+        crate::i18n::tr_format!("Open in {service}: {collection}", service = service, collection = collection)
+    } else if d.file.is_some() {
+        crate::i18n::tr_format!("{reveal}: {collection}", reveal = crate::i18n::tr(crate::menus::reveal_label()), collection = collection)
+    } else {
+        format!("{service}: {collection}")
+    }
+}
+
+/// Open a published copy: its page in the browser, or its file in the system file manager.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_destination(app: &mut LccApp, d: &lcc_engine::cmd::publish::Destination) {
+    let r = match (&d.url, &d.file) {
+        // an Immich server at an http:// address opens too (only a connected account's)
+        (Some(url), _) if app.services.open_url.is_some() => Some(crate::links::open_server_page(app, url).map(|_| ())),
+        (None, Some(file)) => app.services.reveal.as_mut().map(|f| f(&file.to_string_lossy())),
+        _ => None,
+    };
+    if let Some(Err(e)) = r {
+        log::warn!("open the published copy: {e}");
+    }
+}
+
 pub fn cropped(d: &lcc_develop::DevelopSettings) -> bool {
     let g = &d.crop.geometry;
     let r = &g.rect;
@@ -150,7 +274,6 @@ pub fn cropped(d: &lcc_develop::DevelopSettings) -> bool {
     off(r.x0, 0.0) || off(r.y0, 0.0) || off(r.x1, 1.0) || off(r.y1, 1.0) || off(g.angle, 0.0)
 }
 
-/// The photo's size as shown: oriented and cropped (for placing badges on it).
 fn shown_size(p: &Photo) -> [usize; 2] {
     let d = &p.develop;
     let (mut w, mut h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
@@ -166,8 +289,6 @@ fn shown_size(p: &Photo) -> [usize; 2] {
     [w.clamp(1.0, 1e6) as usize, h.clamp(1.0, 1e6) as usize]
 }
 
-/// Library ▸ View Options (⌘J): the grid cell style, index numbers and badges, the same settings
-/// as `view.gridCellStyle` and the View ▸ Grid View Style menu.
 pub fn view_options(app: &mut LccApp, ui: &mut egui::Ui) {
     ui.set_min_width(320.0);
     let lib = &app.ui.lib;
@@ -200,13 +321,8 @@ pub fn view_options(app: &mut LccApp, ui: &mut egui::Ui) {
     app.ui.show_filenames = names;
 }
 
-/// How often a sidecar is looked at again (seconds).
 const STAT_TTL: f64 = 5.0;
 
-/// The metadata-vs-XMP badge text, if the photo is out of step with its sidecar. Only photos that
-/// were read from / written to a sidecar have a stamp. The sidecar is looked at off the UI thread
-/// ([`stat_worker`]; on a network share that is a round trip per file, for every cell on screen),
-/// at most every [`STAT_TTL`] seconds per photo; until the first look comes back, no badge.
 fn xmp_badge(app: &mut LccApp, ui: &egui::Ui, p: &Photo) -> Option<&'static str> {
     p.xmp?;
     let lcc_catalog::Source::File { path } = &p.source else { return None };
@@ -229,7 +345,6 @@ fn xmp_badge(app: &mut LccApp, ui: &egui::Ui, p: &Photo) -> Option<&'static str>
     }
     let (_, stat) = cached?;
     let status = p.xmp_status(stat);
-    // another app changed the sidecar of a photo unchanged here: read it (once per file version)
     if status == XmpStatus::ChangedOnDisk && app.session.xmp.auto_read && app.ui.lib.auto_read_tried.get(&p.id) != Some(&stat) {
         if app.ui.lib.auto_read_tried.len() > 4096 {
             app.ui.lib.auto_read_tried.clear();
@@ -246,10 +361,6 @@ fn xmp_badge(app: &mut LccApp, ui: &egui::Ui, p: &Photo) -> Option<&'static str>
     }
 }
 
-/// Once a frame: read the sidecars the grid's (background) sidecar looks found changed by another
-/// app on photos unchanged here, through `photo.autoReadMetadata` (Read Metadata from File: one
-/// undo step, journaled). Conflicts are left to the badge; a broken file is logged, tried again
-/// only when it changes.
 pub fn auto_read(app: &mut LccApp) {
     if app.ui.lib.auto_read.is_empty() {
         return;
@@ -268,13 +379,10 @@ pub fn auto_read(app: &mut LccApp) {
     }
 }
 
-/// The size and time of the sidecar of the original at `path`, if it has one.
 fn stat_of(path: &str, naming: lcc_engine::sidecar::SidecarNaming) -> Option<SidecarStat> {
-    lcc_engine::sidecar::find_sidecar(path, naming).and_then(|f| std::fs::metadata(f).ok()).map(|m| SidecarStat { mtime: mtime(&m), size: m.len() })
+    lcc_engine::sidecar::find_sidecar(path, naming).and_then(|f| SidecarStat::at(&f))
 }
 
-/// The badges' sidecar lookups, made one at a time on a thread of their own so a slow or offline
-/// network share never holds up a frame.
 #[cfg(not(target_arch = "wasm32"))]
 mod stat_worker {
     use std::collections::HashSet;
@@ -298,8 +406,6 @@ mod stat_worker {
         W.get_or_init(Worker::default)
     }
 
-    /// Look at photo `id`'s sidecar (unless a look is already on its way); the frame is repainted
-    /// when it comes back.
     pub fn ask(id: PhotoId, path: &str, naming: SidecarNaming, ctx: &egui::Context) {
         let w = worker();
         if !w.pending.lock().unwrap_or_else(PoisonError::into_inner).insert(id) {
@@ -316,7 +422,6 @@ mod stat_worker {
         }
     }
 
-    /// The looks that came back since the last call.
     pub fn take() -> Vec<(PhotoId, Option<SidecarStat>)> {
         std::mem::take(&mut *worker().done.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -344,15 +449,35 @@ mod stat_worker {
     }
 }
 
-fn mtime(m: &std::fs::Metadata) -> i64 {
-    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A badge's sidecar look happens on the worker thread and comes back through `take`.
+    /// The badge compares the grid's look at a sidecar with the stamp the engine wrote (`SidecarStat::at`): they must be
+    /// the same value for the same file, including a modification time with a fraction of a second.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_grids_look_at_a_sidecar_is_the_one_the_engine_stamps() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let d = lcc_testkit::TempDir::new("cells-stat-parity");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let original = d.join("DSC_0002.NEF");
+        std::fs::write(&original, b"raw").unwrap();
+        let sidecar = d.join("DSC_0002.xmp");
+        std::fs::write(&sidecar, b"<x:xmpmeta/>").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&sidecar).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs_f64(1_700_000_000.75)).unwrap();
+        drop(file);
+        let engine = SidecarStat::at(&sidecar);
+        assert_eq!(engine, Some(SidecarStat { mtime: 1_700_000_000, size: 12 }));
+        assert_eq!(stat_of(&original.to_string_lossy(), lcc_engine::sidecar::SidecarNaming::Stem), engine);
+        // no sidecar: no look, on both sides
+        std::fs::remove_file(&sidecar).unwrap();
+        assert_eq!(stat_of(&original.to_string_lossy(), lcc_engine::sidecar::SidecarNaming::Stem), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn sidecar_looks_come_back_from_the_worker() {
@@ -374,5 +499,84 @@ mod tests {
         let (_, stat) = got.expect("the look came back");
         assert_eq!(stat.map(|s| s.size), Some(12));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A published photo's badge says where it's published and opens it: its one place straight away, a menu when
+    /// it's in several. A published photo isn't shown as linked (the cloud is for sync links).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_published_badge_says_where_and_opens_the_published_copy() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-published-badge");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..2u8 {
+            let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 120 + i * 40, 150, 255]; 64] };
+            let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+            let p = src.join(format!("p{i}.png"));
+            std::fs::write(&p, png).unwrap();
+            paths.push(p.to_string_lossy().to_string());
+        }
+        let mut session = lcc_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib"), false).unwrap();
+        let revealed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = revealed.clone();
+        let services = crate::Services {
+            png: None,
+            reveal: Some(Box::new(move |p: &str| {
+                seen.lock().unwrap().push(p.to_string());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let app = LccApp::new(session, services);
+        let mut h = crate::headless::Headless::new(app, [1400.0, 1000.0], 1.0);
+        let ids: Vec<u64> =
+            h.app.run("library.import", json!({"paths": paths})).unwrap()["imported"].as_array().unwrap().iter().filter_map(|v| v.as_u64()).collect();
+        let out = dir.join("out");
+        h.app
+            .run(
+                "publish.createService",
+                json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+            )
+            .unwrap();
+        h.app.run("library.select", json!({"ids": ids})).unwrap();
+        let web = h.app.run("publish.createCollection", json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+            .as_u64()
+            .unwrap();
+        h.app.run("library.select", json!({"ids": [ids[0]]})).unwrap();
+        h.app.run("publish.createCollection", json!({"service": "Disk", "name": "Best", "addSelected": true})).unwrap();
+        h.app.run("publish.run", json!({"service": "Disk"})).unwrap();
+
+        assert_eq!(published_tip(&h.app.session.catalog, PhotoId(ids[0])).as_deref(), Some("Published to Disk: Best, Web"));
+        assert_eq!(published_tip(&h.app.session.catalog, PhotoId(ids[1])).as_deref(), Some("Published to Disk: Web"));
+
+        let t = std::time::Duration::from_secs(20);
+        h.settle(std::time::Duration::from_secs(120));
+        h.request("engine.execute", json!({"command": "module.library", "params": {}}), t);
+        h.request("ui.set", json!({"view": "photoGrid"}), t);
+        h.app.run("library.source", json!({"kind": "album", "id": web})).unwrap();
+        for _ in 0..4 {
+            h.step();
+        }
+        let has = |h: &crate::headless::Headless, w: &str| h.app.widgets.iter().any(|(id, _)| id == w);
+        assert!(has(&h, &format!("badge:published:{}", ids[0])) && !has(&h, &format!("badge:remote:{}", ids[0])), "published, not linked");
+
+        // one place: straight there
+        h.request("ui.clickWidget", json!({"id": format!("badge:published:{}", ids[1])}), t);
+        h.step();
+        assert_eq!(revealed.lock().unwrap().clone(), vec![out.join("Web").join("p1.jpg").to_string_lossy().to_string()]);
+        // two places: the menu, then the one picked
+        h.request("ui.clickWidget", json!({"id": format!("badge:published:{}", ids[0])}), t);
+        for _ in 0..3 {
+            h.step();
+        }
+        h.request("ui.clickWidget", json!({"id": format!("published:{}:1", ids[0])}), t);
+        h.step();
+        assert_eq!(
+            revealed.lock().unwrap().last().cloned(),
+            Some(out.join("Web").join("p0.jpg").to_string_lossy().to_string()),
+            "Best, Web: the second is Web"
+        );
     }
 }

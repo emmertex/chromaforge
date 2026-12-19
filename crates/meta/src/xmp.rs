@@ -24,12 +24,14 @@ fn xml_legal(s: &str) -> std::borrow::Cow<'_, str> {
     if s.chars().all(xml_char) { std::borrow::Cow::Borrowed(s) } else { std::borrow::Cow::Owned(s.chars().filter(|c| xml_char(*c)).collect()) }
 }
 
+// A literal carriage return reads back as a line feed (XML end-of-line handling), so it is written as `&#13;`
+// (adapted from craft-libs #1042, from upstream #4119).
 fn escape(s: &str) -> String {
-    xml_escape(xml_legal(s)).into_owned()
+    xml_escape(xml_legal(s)).replace('\r', "&#13;")
 }
 
 fn partial_escape(s: &str) -> String {
-    xml_partial_escape(xml_legal(s)).into_owned()
+    xml_partial_escape(xml_legal(s)).replace('\r', "&#13;")
 }
 use quick_xml::events::Event;
 use std::collections::BTreeMap;
@@ -107,6 +109,26 @@ impl XmpData {
         let regions = self.values.get("mwg-rs:Regions")?;
         let turned = regions.field("mwg-rs:RegionList").is_some_and(|l| l.items().iter().any(|r| r.field("mwg-rs:Rotation").is_some()));
         if turned { None } else { applied_to(regions) }
+    }
+
+    /// Which way to turn the regions of a photo whose pixels were turned a quarter turn after they were drawn
+    /// ([`crate::regions_onto_turned_pixels`]). Apple's face regions say how each face leans on the frame they were
+    /// drawn on (`apple-fi:AngleInfoRoll`, degrees): about 270 is a photo shot upright on a phone held the usual way
+    /// (Exif orientation 6), about 90 one held the other way (8). Without that, the usual way.
+    pub fn regions_turn(&self) -> crate::Orientation {
+        let rolls = self.values.get("mwg-rs:Regions").and_then(|r| r.field("mwg-rs:RegionList")).map_or(&[][..], XmpValue::items);
+        let roll = rolls.iter().find_map(|r| {
+            let XmpValue::Struct(ext) = r.field("mwg-rs:Extensions")? else { return None };
+            ext.iter()
+                .find(|(k, _)| k.ends_with(":AngleInfoRoll"))
+                .and_then(|(_, v)| v.text())
+                .and_then(|t| t.trim().parse::<f64>().ok())
+                .filter(|r| r.is_finite())
+        });
+        match roll.map(|r| r.rem_euclid(360.0)) {
+            Some(r) if (45.0..135.0).contains(&r) => crate::Orientation::Rotate270,
+            _ => crate::Orientation::Rotate90,
+        }
     }
 }
 
@@ -467,9 +489,9 @@ fn collect_property(p: &Node, prefix: &str, props: &mut BTreeMap<String, Vec<Str
         return;
     }
     if p.attr("rdf:parseType") == Some("Resource") {
-        for c in &p.children {
-            collect_property(c, &struct_prefix, props, budget);
-        }
+        // the struct's fields may be attributes of the property as well as elements, as in an rdf:Description
+        // (adapted from craft-libs #967, from upstream #1226)
+        collect_description(p, &struct_prefix, props, budget);
         return;
     }
     if let Some(d) = p.children.iter().find(|c| c.name == "rdf:Description") {
@@ -585,12 +607,84 @@ fn parse_one_region(item: &XmpValue, px_dims: Option<(f64, f64)>) -> Option<Regi
     let description = item.field("mwg-rs:Description").and_then(XmpValue::text).map(str::to_string).filter(|s| !s.is_empty());
     let kind = match item.field("mwg-rs:Type").and_then(XmpValue::text).unwrap_or("") {
         t if t.eq_ignore_ascii_case("face") => RegionKind::Face,
+        // the app's own marker for a face the user ignored (issue #1799); MWG has no such type
+        t if t.eq_ignore_ascii_case(IGNORED_FACE_TYPE) => RegionKind::IgnoredFace,
         t if t.eq_ignore_ascii_case("pet") => RegionKind::Pet,
         t if t.eq_ignore_ascii_case("focus") => RegionKind::Focus,
         t if t.eq_ignore_ascii_case("barcode") => RegionKind::BarCode,
         t => RegionKind::Other(t.to_string()),
     };
     Some(Region { rect, kind, name, description })
+}
+
+/// The `mwg-rs:Type` the app writes for a face the user ignored, and reads back as [`RegionKind::IgnoredFace`]
+/// (any case). MWG has no type for it; other apps keep it as an unknown type.
+pub const IGNORED_FACE_TYPE: &str = "IgnoredFace";
+
+/// The `mwg-rs:Type` the app writes for a region kind; `None` for an unknown kind read without a type.
+fn region_type(kind: &RegionKind) -> Option<&str> {
+    match kind {
+        RegionKind::Face => Some("Face"),
+        RegionKind::IgnoredFace => Some(IGNORED_FACE_TYPE),
+        RegionKind::Pet => Some("Pet"),
+        RegionKind::Focus => Some("Focus"),
+        RegionKind::BarCode => Some("BarCode"),
+        RegionKind::Other(t) => Some(t.as_str()).filter(|t| !t.trim().is_empty()),
+    }
+}
+
+/// `regions` as an `mwg-rs:Regions` element (MWG Region Guidelines, element form), for a packet's
+/// `rdf:Description` that declares the `mwg-rs`, `stArea` and `stDim` namespaces ([`write_xmp_filters`] does). Each
+/// box is written by its center, normalized to the upright frame the regions are kept in; `upright` (the photo's
+/// upright pixel size) goes in `mwg-rs:AppliedToDimensions`, so a reader never takes the boxes for ones drawn on the
+/// pixels as stored. Boxes that are not finite or empty are left out. `None` when there is no region to write.
+pub fn regions_element(regions: &[Region], upright: Option<(u32, u32)>) -> Option<String> {
+    let num = |v: f64| {
+        let t = format!("{:.6}", v.clamp(0.0, 1.0));
+        let t = t.trim_end_matches('0').trim_end_matches('.');
+        if t.is_empty() || t == "-" { "0".to_string() } else { t.to_string() }
+    };
+    let mut items = String::new();
+    for r in regions {
+        // (checked before clipping: `f64::max` takes a NaN for the other side)
+        if ![r.rect.x0, r.rect.y0, r.rect.x1, r.rect.y1].iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let rect = r.rect.intersect(&Rect::UNIT);
+        if rect.is_empty() {
+            continue;
+        }
+        let c = rect.center();
+        items.push_str("      <rdf:li rdf:parseType=\"Resource\">\n");
+        items.push_str(&format!(
+            "       <mwg-rs:Area rdf:parseType=\"Resource\" stArea:x=\"{}\" stArea:y=\"{}\" stArea:w=\"{}\" stArea:h=\"{}\" stArea:unit=\"normalized\"/>\n",
+            num(c.x),
+            num(c.y),
+            num(rect.width()),
+            num(rect.height())
+        ));
+        if let Some(t) = region_type(&r.kind) {
+            items.push_str(&format!("       <mwg-rs:Type>{}</mwg-rs:Type>\n", escape(t)));
+        }
+        if let Some(n) = r.name.as_deref().filter(|n| !n.trim().is_empty()) {
+            items.push_str(&format!("       <mwg-rs:Name>{}</mwg-rs:Name>\n", escape(n)));
+        }
+        if let Some(d) = r.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            items.push_str(&format!("       <mwg-rs:Description>{}</mwg-rs:Description>\n", escape(d)));
+        }
+        items.push_str("      </rdf:li>\n");
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut x = String::from("   <mwg-rs:Regions rdf:parseType=\"Resource\">\n");
+    if let Some((w, h)) = upright.filter(|(w, h)| *w > 0 && *h > 0) {
+        x.push_str(&format!("    <mwg-rs:AppliedToDimensions rdf:parseType=\"Resource\" stDim:w=\"{w}\" stDim:h=\"{h}\" stDim:unit=\"pixel\"/>\n"));
+    }
+    x.push_str("    <mwg-rs:RegionList>\n     <rdf:Bag>\n");
+    x.push_str(&items);
+    x.push_str("     </rdf:Bag>\n    </mwg-rs:RegionList>\n   </mwg-rs:Regions>\n");
+    Some(x)
 }
 
 /// A finite, whole, non-negative number that fits `u32`; anything else (fractional, huge, NaN) is not a
@@ -758,7 +852,7 @@ pub fn plugin_fields_ns() -> String {
 pub const FILTERS_PREFIX: &str = "lcpx";
 
 /// Namespace of a photo's pixel-filter plug-in stack in sidecars (prefix [`FILTERS_PREFIX`]): `lcpx:filters`, a
-/// seq of `{lcpx:plugin, lcpx:moduleHash, lcpx:name, lcpx:enabled, lcpx:stage, lcpx:params, lcpx:analysis}`
+/// seq of `{lcpx:plugin, lcpx:moduleHash, lcpx:name, lcpx:enabled, lcpx:stage, lcpx:params, lcpx:analysis, lcpx:mask}`
 /// (`params` and `analysis` as JSON text). Under the app's homepage: `<homepage>/ns/plugin-filters/1.0/`.
 pub fn plugin_filters_ns() -> String {
     format!("{}/ns/plugin-filters/1.0/", lcc_brand::HOMEPAGE.trim_end_matches('/'))
@@ -778,6 +872,8 @@ pub struct XmpPluginFilter {
     pub params: String,
     /// JSON text; empty when the filter has no analysis.
     pub analysis: String,
+    /// JSON text (`{"id":…,"invert":…}`); empty when the filter applies to the whole frame.
+    pub mask: String,
 }
 
 /// Longest text one stack entry part may have when read ([`plugin_filters`]); longer entries are skipped.
@@ -805,6 +901,7 @@ pub fn plugin_filters(d: &XmpData, max: usize) -> Option<Vec<XmpPluginFilter>> {
                 stage: part("stage")?,
                 params: part("params")?,
                 analysis: part("analysis")?,
+                mask: part("mask")?,
             };
             (!e.plugin.is_empty()).then_some(e)
         })
@@ -1045,6 +1142,7 @@ pub fn write_xmp_filters(
                 ("stage", &f.stage),
                 ("params", &f.params),
                 ("analysis", &f.analysis),
+                ("mask", &f.mask),
             ] {
                 if !v.is_empty() {
                     x.push_str(&format!("      <{p}:{k}>{}</{p}:{k}>\n", partial_escape(v.as_str())));
@@ -1256,9 +1354,7 @@ mod tests {
         assert_eq!(m.category.as_deref(), Some("CAT"));
         assert_eq!(m.supplemental_categories, vec!["Sports".to_string(), "Nature".to_string()]);
         assert_eq!(m.subject_code, vec!["01001000".to_string(), "02002000".to_string()]);
-        // a packet without them keeps them empty
         assert_eq!(parse_xmp(&write_xmp(&Metadata::default(), None)).unwrap().metadata.supplemental_categories, Vec::<String>::new());
-        // written back into another packet and read again
         let back = parse_xmp(&write_xmp(&m, None)).unwrap().metadata;
         assert_eq!(back.headline, m.headline);
         assert_eq!(back.description_writer, m.description_writer);
@@ -1340,7 +1436,6 @@ mod tests {
         assert_eq!(read(r#"exif:ISOSpeedRatings="NaN""#), None);
         assert_eq!(read(r#"exif:ISOSpeedRatings="100.5" exifEX:PhotographicSensitivity="400""#), Some(400));
         assert_eq!(read(r#"exif:ISOSpeedRatings="200.0""#), Some(200));
-        // non positive iso is ignored
         // A zero or negative `exif:ISOSpeedRatings` is "no ISO" (as in the EXIF reader), not `Some(0)`, and
         // must not hide a valid `exifEX:PhotographicSensitivity`.
         {
@@ -1376,7 +1471,6 @@ mod tests {
         }
         assert_eq!(read(r#"tiff:ImageWidth="640.5" exif:PixelXDimension="800""#), Some(800));
         assert_eq!(read(r#"tiff:ImageWidth="640""#), Some(640));
-        // negative xmp pixel width is ignored
         {
             let read = |attrs: &str| {
                 let x = format!(
@@ -1426,7 +1520,6 @@ mod tests {
             assert_eq!(parsed.properties["tiff:Orientation"], vec![value.to_string()], "{value}");
             assert!(!write_xmp(&parsed.metadata, None).contains("tiff:Orientation"), "rejected {value} must not become a written orientation");
         }
-        // xmp orientation rejects out of range values
         {
             for value in ["0", "9", "-1", "nan", "inf"] {
                 let parsed = parse_xmp(&orientation_packet(value)).unwrap();
@@ -1528,7 +1621,6 @@ mod tests {
 
         assert_eq!(parse("95,0N", "7,0E").metadata.gps, None, "combined latitude range remains checked");
         assert_eq!(parse("45,0N", "200,0E").metadata.gps, None, "combined longitude range remains checked");
-        // xmp gps out of range rejected
         // Like the EXIF and GPX readers, XMP drops a position outside latitude ±90° / longitude ±180°.
         {
             let gps = |lat: &str, lon: &str| {
@@ -1545,6 +1637,47 @@ mod tests {
             assert_eq!(gps("90,0N", "180,0E"), Some(Gps { latitude: 90.0, longitude: 180.0, altitude: None }));
             assert_eq!(gps("90,0S", "180,0W"), Some(Gps { latitude: -90.0, longitude: -180.0, altitude: None }));
         }
+    }
+
+    /// The app's regions written as `mwg-rs:Regions` read back as they were (issue #1799): kinds (an ignored face as
+    /// `IgnoredFace`), names with markup in them, boxes; boxes that are not finite or are empty are left out, and a list
+    /// with nothing to write is no element at all.
+    #[test]
+    fn regions_element_round_trips_and_skips_bad_boxes() {
+        let region = |x0, y0, x1, y1, kind: RegionKind, name: Option<&str>| Region {
+            rect: Rect::new(x0, y0, x1, y1),
+            kind,
+            name: name.map(str::to_string),
+            description: None,
+        };
+        let good = vec![
+            region(0.1, 0.2, 0.3, 0.5, RegionKind::Face, Some("Zoë </x> & \"co\"")),
+            region(0.5, 0.5, 0.9, 0.9, RegionKind::IgnoredFace, None),
+            region(0.0, 0.0, 1.0, 1.0, RegionKind::Pet, Some("Rex")),
+            region(0.2, 0.2, 0.4, 0.4, RegionKind::Other("Thing".into()), None),
+        ];
+        let mut all = good.clone();
+        all.push(region(f64::NAN, 0.0, 0.5, 0.5, RegionKind::Face, None));
+        all.push(region(0.5, 0.5, 0.5, 0.9, RegionKind::Face, None));
+        all.push(region(2.0, 2.0, 3.0, 3.0, RegionKind::Face, None));
+        all.push(region(0.0, 0.0, f64::INFINITY, 0.5, RegionKind::Face, None));
+        let el = regions_element(&all, Some((4000, 3000))).unwrap();
+        let x = write_xmp(&Metadata::default(), None).replace("  </rdf:Description>", &format!("{el}  </rdf:Description>"));
+        let d = parse_xmp(&x).unwrap();
+        assert_eq!(d.regions_drawn_on(), Some((4000.0, 3000.0)));
+        let back = &d.metadata.regions;
+        assert_eq!(back.len(), good.len(), "{x}");
+        for (b, g) in back.iter().zip(&good) {
+            assert_eq!((&b.kind, &b.name), (&g.kind, &g.name));
+            let (r, w) = (b.rect, g.rect);
+            assert!([r.x0 - w.x0, r.y0 - w.y0, r.x1 - w.x1, r.y1 - w.y1].iter().all(|v| v.abs() < 1e-6), "{r:?} vs {w:?}");
+        }
+        assert!(regions_element(&[], None).is_none());
+        assert!(regions_element(&all[good.len()..], Some((0, 0))).is_none(), "only bad boxes: nothing to write");
+        // any case of the marker reads as an ignored face
+        assert!(x.contains("<mwg-rs:Type>IgnoredFace</mwg-rs:Type>"));
+        let lower = parse_xmp(&x.replace(">IgnoredFace<", ">ignoredface<")).unwrap();
+        assert_eq!(lower.metadata.regions[1].kind, RegionKind::IgnoredFace);
     }
 
     /// MWG Region Guidelines v2.0, element form (`rdf:parseType="Resource"`, self-closing `Area`) — how
@@ -1642,6 +1775,32 @@ mod tests {
 
     /// The size a packet's boxes were drawn on is its `AppliedToDimensions`, unless a box says how the photo was turned
     /// (Lightroom's `mwg-rs:Rotation`: those are upright already) or there is no size to go by.
+    /// Upstream #4378: `AngleInfoRoll` is input, so any text in it picks a turn without panicking: near 90 is
+    /// Rotate270, anything else (near 270, NaN, junk, none) the usual Rotate90.
+    #[test]
+    fn regions_turn_reads_any_roll_without_panicking() {
+        let packet = |roll: &str| {
+            format!(
+                r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"
+                    xmlns:apple-fi="http://ns.apple.com/faceinfo/1.0/">
+                  <mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Seq><rdf:li><rdf:Description mwg-rs:Type="Face">
+                    <mwg-rs:Extensions apple-fi:AngleInfoRoll="{roll}"/>
+                  </rdf:Description></rdf:li></rdf:Seq></mwg-rs:RegionList></mwg-rs:Regions>
+                </rdf:Description></rdf:RDF>"#
+            )
+        };
+        let turn = |roll: &str| parse_xmp(&packet(roll)).map(|d| d.regions_turn());
+        assert_eq!(turn("88").unwrap(), crate::Orientation::Rotate270);
+        assert_eq!(turn("-270").unwrap(), crate::Orientation::Rotate270);
+        for roll in ["261", "NaN", "inf", "", "junk", "0"] {
+            assert_eq!(turn(roll).unwrap(), crate::Orientation::Rotate90, "{roll}");
+        }
+        for roll in ["-1e308", "1e308", "1e400"] {
+            assert!(turn(roll).is_ok(), "{roll}: some turn, no panic");
+        }
+    }
+
     #[test]
     fn regions_drawn_on_is_the_applied_to_size_unless_a_box_says_how_it_was_turned() {
         let packet = |dims: &str, rotation: &str| {
@@ -1794,6 +1953,33 @@ mod tests {
         assert!(plugin_fields(&parse_xmp(&write_xmp_ext(&Metadata::default(), &[], &[])).unwrap()).is_empty());
     }
 
+    /// craft-libs #967 (upstream #1226): a `rdf:parseType="Resource"` struct's attribute fields flatten like an
+    /// rdf:Description's, in all four equivalent forms.
+    #[test]
+    fn resource_struct_attributes_and_elements_flatten_like_description_fields() {
+        let forms = [
+            r#"<c:Parameters rdf:parseType="Resource" c:ConvertToGrayscale="True"><c:Version>1</c:Version></c:Parameters>"#,
+            r#"<c:Parameters><rdf:Description c:ConvertToGrayscale="True"><c:Version>1</c:Version></rdf:Description></c:Parameters>"#,
+            r#"<c:Parameters rdf:parseType="Resource"><c:ConvertToGrayscale>True</c:ConvertToGrayscale><c:Version>1</c:Version></c:Parameters>"#,
+            r#"<c:Parameters rdf:parseType="Resource" c:ConvertToGrayscale="True" c:Version="1"/>"#,
+        ];
+        let mut previous = None;
+        for form in forms {
+            let xml = format!(
+                r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:c="http://ns.adobe.com/camera-raw-settings/1.0/"><c:Look rdf:parseType="Resource">{form}</c:Look></rdf:Description>"#
+            );
+            let packet = parse_xmp(&xml).unwrap();
+            assert_eq!(packet.properties["crs:Look/crs:Parameters/crs:ConvertToGrayscale"], vec!["True"], "{form}");
+            assert_eq!(packet.properties["crs:Look/crs:Parameters/crs:Version"], vec!["1"], "{form}");
+            assert!(packet.properties.keys().all(|key| !key.contains("rdf:")), "{form}");
+            if let Some((properties, values)) = previous {
+                assert_eq!(packet.properties, properties);
+                assert_eq!(packet.values, values);
+            }
+            previous = Some((packet.properties, packet.values));
+        }
+    }
+
     #[test]
     fn writer_drops_characters_xml_1_0_forbids() {
         let bad = "a\u{1}b\u{0}c\u{FFFE}d\u{FFFF}e\u{1F}\tf\ng\rh";
@@ -1802,7 +1988,10 @@ mod tests {
         let illegal: Vec<char> =
             x.chars().filter(|&c| (c < '\u{20}' && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{FFFE}' || c == '\u{FFFF}').collect();
         assert!(illegal.is_empty(), "illegal XML chars in output: {illegal:?}");
-        assert!(x.contains(">abcde\tf\ng\rh<"), "allowed characters must survive: {x}");
+        assert!(x.contains(">abcde\tf\ng&#13;h<"), "allowed characters must survive: {x}");
+        // a carriage return survives the round trip: a literal one would read back as a line feed (craft-libs #1042)
+        let back = parse_xmp(&x).unwrap();
+        assert!(back.properties.values().flatten().any(|v| v == "abcde\tf\ng\rh"), "{:?}", back.properties);
     }
 
     #[test]

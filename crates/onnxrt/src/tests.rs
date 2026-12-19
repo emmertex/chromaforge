@@ -1,0 +1,427 @@
+use super::*;
+
+/// Protobuf writers for a tiny ONNX model (the field numbers are ONNX's `onnx.proto`).
+mod proto {
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    pub fn int(out: &mut Vec<u8>, field: u64, v: u64) {
+        varint(out, field << 3);
+        varint(out, v);
+    }
+
+    pub fn bytes(out: &mut Vec<u8>, field: u64, v: &[u8]) {
+        varint(out, (field << 3) | 2);
+        varint(out, v.len() as u64);
+        out.extend_from_slice(v);
+    }
+
+    /// A float32 value-info for `name`, every dimension dynamic.
+    fn value_info(name: &str, rank: usize) -> Vec<u8> {
+        typed_info(name, rank, 1)
+    }
+
+    /// A value-info for `name` of ONNX element type `elem` (1 float, 7 int64, 10 float16), every dimension dynamic.
+    fn typed_info(name: &str, rank: usize, elem: u64) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for i in 0..rank {
+            let mut dim = Vec::new();
+            bytes(&mut dim, 2, format!("d{i}").as_bytes());
+            bytes(&mut shape, 1, &dim);
+        }
+        let mut tensor = Vec::new();
+        int(&mut tensor, 1, elem);
+        bytes(&mut tensor, 2, &shape);
+        let mut ty = Vec::new();
+        bytes(&mut ty, 1, &tensor);
+        let mut vi = Vec::new();
+        bytes(&mut vi, 1, name.as_bytes());
+        bytes(&mut vi, 2, &ty);
+        vi
+    }
+
+    fn node(inputs: &[&str], output: &str, op: &str) -> Vec<u8> {
+        let mut n = Vec::new();
+        for i in inputs {
+            bytes(&mut n, 1, i.as_bytes());
+        }
+        bytes(&mut n, 2, output.as_bytes());
+        bytes(&mut n, 4, op.as_bytes());
+        n
+    }
+
+    /// `y = h · f16(n) · w` for a half-precision vector `h` and an int64 vector `n`; `w` (3.0) is kept in the file
+    /// `w.data` beside the model (external data), so only a session that opens the model file finds it.
+    pub fn mixed_external() -> Vec<u8> {
+        let mut w = Vec::new();
+        int(&mut w, 2, 10); // FLOAT16, a scalar
+        bytes(&mut w, 8, b"w");
+        for (k, v) in [("location", "w.data"), ("offset", "0"), ("length", "2")] {
+            let mut e = Vec::new();
+            bytes(&mut e, 1, k.as_bytes());
+            bytes(&mut e, 2, v.as_bytes());
+            bytes(&mut w, 13, &e);
+        }
+        int(&mut w, 14, 1); // EXTERNAL
+        let mut to = Vec::new();
+        bytes(&mut to, 1, b"to");
+        int(&mut to, 3, 10);
+        int(&mut to, 20, 2); // INT
+        let mut cast = node(&["n"], "c", "Cast");
+        bytes(&mut cast, 5, &to);
+        let mut graph = Vec::new();
+        bytes(&mut graph, 1, &cast);
+        bytes(&mut graph, 1, &node(&["h", "c"], "m", "Mul"));
+        bytes(&mut graph, 1, &node(&["m", "w"], "y", "Mul"));
+        bytes(&mut graph, 2, b"mixed");
+        bytes(&mut graph, 5, &w);
+        bytes(&mut graph, 11, &typed_info("h", 1, 10));
+        bytes(&mut graph, 11, &typed_info("n", 1, 7));
+        bytes(&mut graph, 12, &typed_info("y", 1, 10));
+        let mut opset = Vec::new();
+        int(&mut opset, 2, 17);
+        let mut model = Vec::new();
+        int(&mut model, 1, 8);
+        bytes(&mut model, 7, &graph);
+        bytes(&mut model, 8, &opset);
+        model
+    }
+
+    /// `y = Relu(x · 2)` for a rank-`rank` float tensor `x`.
+    pub fn relu_double(rank: usize) -> Vec<u8> {
+        let mut two = Vec::new();
+        int(&mut two, 2, 1); // FLOAT, a scalar
+        bytes(&mut two, 8, b"two");
+        bytes(&mut two, 9, &2f32.to_le_bytes());
+        let mut graph = Vec::new();
+        bytes(&mut graph, 1, &node(&["x", "two"], "m", "Mul"));
+        bytes(&mut graph, 1, &node(&["m"], "y", "Relu"));
+        bytes(&mut graph, 2, b"relu_double");
+        bytes(&mut graph, 5, &two);
+        bytes(&mut graph, 11, &value_info("x", rank));
+        bytes(&mut graph, 12, &value_info("y", rank));
+        let mut opset = Vec::new();
+        int(&mut opset, 2, 17);
+        let mut model = Vec::new();
+        int(&mut model, 1, 8);
+        bytes(&mut model, 7, &graph);
+        bytes(&mut model, 8, &opset);
+        model
+    }
+}
+
+#[test]
+fn shapes_are_checked() {
+    assert!(Tensor::new(vec![1, 2, 3], vec![0.0; 6]).is_ok());
+    assert!(Tensor::new(vec![1, 2, 3], vec![0.0; 5]).is_err());
+    assert!(Tensor::new(vec![], vec![]).is_err());
+    assert!(Tensor::new(vec![0, 3], vec![]).is_err());
+    assert!(Tensor::new(vec![1; MAX_RANK + 1], vec![0.0]).is_err());
+    assert!(check_shape(&[usize::MAX, 2], 4).is_err());
+    assert!(check_shape(&[MAX_ELEMENTS + 1], MAX_ELEMENTS + 1).is_err());
+}
+
+#[test]
+fn candidates_follow_the_setting() {
+    let names = ["libonnxruntime.so"];
+    assert!(candidates(Some(std::ffi::OsStr::new("off")), None, &names, true).is_empty());
+    assert!(candidates(Some(std::ffi::OsStr::new(" OFF ")), None, &names, true).is_empty());
+    assert_eq!(candidates(Some(std::ffi::OsStr::new("/x/libort.so")), None, &names, true), vec![PathBuf::from("/x/libort.so")]);
+    // nothing set, no executable folder: only the bare names, and those only where allowed
+    assert_eq!(candidates(None, None, &names, true), vec![PathBuf::from("libonnxruntime.so")]);
+    assert!(candidates(None, None, &names, false).is_empty());
+    // a folder that has the library
+    let dir = std::env::temp_dir().join(format!("onnxrt-candidates-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(dir.join("lib").join("libonnxruntime.so"), b"").unwrap();
+    let found = candidates(None, Some(&dir), &names, false);
+    assert_eq!(found, vec![dir.join("lib").join("libonnxruntime.so")]);
+    std::fs::write(dir.join("libonnxruntime.so"), b"").unwrap();
+    let override_folder = candidates(Some(dir.as_os_str()), None, &names, false);
+    assert_eq!(override_folder, vec![dir.join("libonnxruntime.so")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn providers_have_names_and_gpu_candidates() {
+    for p in Provider::gpu_candidates() {
+        assert!(p.is_gpu());
+        assert!(!p.label().is_empty());
+    }
+    assert_eq!(Provider::TensorRt.id(), "tensorrt");
+    assert_eq!(Provider::TensorRt.label(), "TensorRT");
+    assert!(Provider::TensorRt.is_gpu());
+    assert!(!Provider::Cpu.is_gpu());
+}
+
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+#[test]
+fn tensorrt_engine_cache_key_tracks_model_shape_runtime_device_and_precision() {
+    let base = imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, true);
+    assert_eq!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v2", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 256, 256], "0", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.33.0", &[], &[1, 3, 224, 224], "0", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "1", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 1, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, false));
+    let fixed = vec![("height".to_string(), 224)];
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &fixed, &[1, 3, 224, 224], "0", 0, true));
+}
+
+#[test]
+fn version_comes_from_the_build_info() {
+    if !compiled_in() {
+        return;
+    }
+    assert_eq!(imp::parse_version("ORT Build Info: git-branch=rel-1.32.0, git-commit-id=abc").as_deref(), Some("1.32.0"));
+    assert_eq!(imp::parse_version("garbage"), None);
+    // Microsoft's PyPI 1.32.0 build names no branch
+    assert_eq!(imp::parse_version("ORT Build Info: git-branch=HEAD, git-commit-id=fab30a4, build type=Release"), None);
+    assert_eq!(imp::parse_version("rel-"), None);
+}
+
+#[test]
+fn hostile_model_files_are_errors() {
+    let dir = std::env::temp_dir().join(format!("onnxrt-hostile-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let empty = dir.join("empty.onnx");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(Session::load(&empty, Want::Cpu { threads: 1 }).is_err());
+    assert!(Session::load(&dir.join("missing.onnx"), Want::Cpu { threads: 1 }).is_err());
+    assert!(Session::from_bytes(&[], Want::Cpu { threads: 1 }).is_err());
+    // whatever the runtime: garbage, a truncated model, a model with a byte flipped are errors, never a panic
+    let good = proto::relu_double(2);
+    let mut cases: Vec<Vec<u8>> = vec![vec![0xff; 64], good[..good.len() / 2].to_vec(), b"not an onnx file".to_vec()];
+    for i in (0..good.len()).step_by(7) {
+        let mut flipped = good.clone();
+        flipped[i] ^= 0x5a;
+        cases.push(flipped);
+    }
+    for bytes in cases {
+        let _ = Session::from_bytes(&bytes, Want::Cpu { threads: 1 }).and_then(|s| s.run_one(Tensor::new(vec![1, 2], vec![1.0, -1.0])?));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The library for the tests that run a model, or a skip.
+fn library() -> Option<&'static Runtime> {
+    if !compiled_in() {
+        lcc_testkit::skip!(Feature, "built without the `ort` feature");
+        return None;
+    }
+    match runtime() {
+        Ok(rt) => Some(rt),
+        Err(e) => {
+            lcc_testkit::skip!(Model, "no ONNX Runtime library ({e}); set {} to one", lcc_brand::env_var("ONNXRUNTIME"));
+            None
+        }
+    }
+}
+
+#[test]
+fn a_model_runs_on_the_cpu() {
+    let Some(rt) = library() else { return };
+    assert!(rt.providers.contains(&Provider::Cpu));
+    let s = Session::from_bytes(&proto::relu_double(2), Want::Cpu { threads: 1 }).unwrap();
+    assert_eq!(s.provider(), Provider::Cpu);
+    assert_eq!(s.inputs(), ["x"]);
+    assert_eq!(s.outputs(), ["y"]);
+    let y = s.run_one(Tensor::new(vec![2, 3], vec![1.0, -1.0, 0.5, -0.5, 3.0, 0.0]).unwrap()).unwrap();
+    assert_eq!(y.shape, vec![2, 3]);
+    assert_eq!(y.data, vec![2.0, 0.0, 1.0, 0.0, 6.0, 0.0]);
+    assert!(s.describe().starts_with("ONNX Runtime"));
+    if let Some(v) = &rt.version {
+        assert!(s.describe().contains(v.as_str()));
+    }
+}
+
+/// `y = float(ids) + x`: an int64 input beside a float32 one, as a language model's token ids and embeddings.
+fn mixed_inputs() -> Vec<u8> {
+    use crate::graph::{Attr, Dim, Graph};
+    let mut g = Graph::new();
+    g.input_i64("ids", &[Dim::Fixed(1), Dim::Named("n")]);
+    g.input("x", &[Dim::Fixed(1), Dim::Named("n")]);
+    let f = g.node("Cast", &["ids"], &[Attr::Int("to", 1)]);
+    g.node_named("Add", &[&f, "x"], &[], "y");
+    g.output("y", &[Dim::Fixed(1), Dim::Named("n")]);
+    g.finish("mixed", 17).unwrap()
+}
+
+#[test]
+fn int64_inputs_run_and_the_wrong_type_is_refused() {
+    let Some(_) = library() else { return };
+    let s = Session::from_bytes(&mixed_inputs(), Want::Cpu { threads: 1 }).unwrap();
+    assert_eq!(s.inputs(), ["ids", "x"]);
+    assert_eq!(s.input_types(), [crate::Elem::I64, crate::Elem::F32]);
+    let ids = crate::Input::i64(vec![1, 3], vec![1, 2, 40_000]).unwrap();
+    let x = crate::Input::F32(Tensor::new(vec![1, 3], vec![0.5, 0.5, 0.5]).unwrap());
+    let y = s.run_inputs(&[ids.clone(), x.clone()]).unwrap();
+    assert_eq!(y[0].data, vec![1.5, 2.5, 40_000.5]);
+    // the types swapped, or f32 everywhere: refused before the runtime sees them
+    assert!(s.run_inputs(&[x.clone(), ids]).is_err());
+    assert!(s.run(&[Tensor::new(vec![1, 3], vec![0.0; 3]).unwrap(), Tensor::new(vec![1, 3], vec![0.0; 3]).unwrap()]).is_err());
+    assert!(crate::Input::i64(vec![2, 2], vec![1]).is_err());
+}
+
+#[test]
+fn half_and_integer_inputs_and_weights_beside_the_model_work() {
+    let Some(_) = library() else { return };
+    let dir = std::env::temp_dir().join(format!("lcc-onnxrt-external-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = proto::mixed_external();
+    std::fs::write(dir.join("mixed.onnx"), &model).unwrap();
+    std::fs::write(dir.join("w.data"), half::f16::from_f32(3.0).to_le_bytes()).unwrap();
+    // read into memory, the weight file can't be found
+    assert!(Session::from_bytes(&model, Want::Cpu { threads: 1 }).is_err());
+    let s = Session::load_file(&dir.join("mixed.onnx"), Want::Cpu { threads: 1 }).unwrap();
+    assert_eq!(s.input_types(), [Elem::F16, Elem::I64]);
+    assert_eq!(s.input_dims("h"), Some(&[-1i64][..]));
+    assert_eq!(s.input_dims("nothing"), None);
+    let y = s.run_inputs(&[Input::F32(Tensor::new(vec![3], vec![1.0, -0.5, 2.0]).unwrap()), Input::i64(vec![3], vec![1, 2, -1]).unwrap()]).unwrap();
+    assert_eq!(y.len(), 1);
+    assert_eq!(y[0].shape, vec![3]);
+    assert_eq!(y[0].data, vec![3.0, -3.0, -6.0]);
+    // the wrong type for an input is refused before the runtime sees it
+    let e = s.run_inputs(&[Input::i64(vec![1], vec![1]).unwrap(), Input::i64(vec![1], vec![1]).unwrap()]).unwrap_err();
+    assert!(e.to_string().contains("`h`"), "{e}");
+    let e = s.run(&[Tensor::new(vec![1], vec![1.0]).unwrap(), Tensor::new(vec![1], vec![1.0]).unwrap()]).unwrap_err();
+    assert!(e.to_string().contains("`n`"), "{e}");
+    // no file, a folder, an empty file
+    assert!(Session::load_file(&dir.join("missing.onnx"), Want::Cpu { threads: 1 }).is_err());
+    assert!(Session::load_file(&dir, Want::Cpu { threads: 1 }).is_err());
+    std::fs::write(dir.join("empty.onnx"), b"").unwrap();
+    assert!(Session::load_file(&dir.join("empty.onnx"), Want::Cpu { threads: 1 }).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bad_inputs_are_errors() {
+    let Some(_) = library() else { return };
+    let s = Session::from_bytes(&proto::relu_double(2), Want::Cpu { threads: 1 }).unwrap();
+    // the wrong number of inputs, the wrong rank
+    assert!(s.run(&[]).is_err());
+    let t = Tensor::new(vec![2], vec![1.0, 2.0]).unwrap();
+    assert!(s.run(&[t.clone(), t.clone()]).is_err());
+    assert!(s.run_one(t).is_err());
+    // a tensor whose data does not fill its shape never reaches the runtime
+    assert!(s.run(&[Tensor { shape: vec![2, 2], data: vec![1.0] }]).is_err());
+    // still works afterwards
+    assert!(s.run_one(Tensor::new(vec![1, 1], vec![1.0]).unwrap()).is_ok());
+}
+
+#[test]
+fn the_gpu_is_tried_and_says_why_not() {
+    let Some(rt) = library() else { return };
+    match Session::from_bytes(&proto::relu_double(4), Want::Gpu) {
+        Ok(s) => {
+            assert!(s.provider().is_gpu());
+            let y = s.run_one(Tensor::new(vec![1, 1, 1, 2], vec![-1.0, 1.5]).unwrap()).unwrap();
+            assert_eq!(y.data, vec![0.0, 3.0]);
+        }
+        Err(e) => {
+            assert!(!e.to_string().is_empty());
+            lcc_testkit::skip!(Gpu, "no ONNX Runtime GPU provider here ({e}); {} has {:?}", rt.library.display(), rt.providers);
+        }
+    }
+}
+
+#[test]
+fn sessions_run_from_many_threads() {
+    let Some(_) = library() else { return };
+    let s = std::sync::Arc::new(Session::from_bytes(&proto::relu_double(1), Want::Cpu { threads: 1 }).unwrap());
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let s = s.clone();
+            std::thread::spawn(move || s.run_one(Tensor::new(vec![1], vec![i as f32]).unwrap()).unwrap().data[0])
+        })
+        .collect();
+    let got: Vec<f32> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(got, vec![0.0, 2.0, 4.0, 6.0]);
+}
+
+#[test]
+fn a_fixed_input_shape_names_its_free_dimensions() {
+    let Some(_) = library() else { return };
+    let model = proto::relu_double(2);
+    for want in [Want::Cpu { threads: 1 }, Want::Gpu] {
+        let s = match Session::from_bytes_for_shape(&model, want, &[2, 3]) {
+            Ok(s) => s,
+            Err(e) if matches!(want, Want::Gpu) => {
+                lcc_testkit::skip!(Gpu, "no ONNX Runtime GPU provider here ({e})");
+                continue;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let y = s.run_one(Tensor::new(vec![2, 3], vec![1.0, -1.0, 0.5, -0.5, 3.0, 0.0]).unwrap()).unwrap();
+        assert_eq!(y.data, vec![2.0, 0.0, 1.0, 0.0, 6.0, 0.0], "{}", s.describe());
+    }
+    // a shape of the wrong rank, or one beyond any tensor, is refused at load
+    assert!(Session::from_bytes_for_shape(&model, Want::Cpu { threads: 1 }, &[2, 3, 4]).is_err());
+    assert!(Session::from_bytes_for_shape(&model, Want::Cpu { threads: 1 }, &[1; 64]).is_err());
+    // an empty shape fixes nothing
+    let s = Session::from_bytes_for_shape(&model, Want::Cpu { threads: 1 }, &[]).unwrap();
+    assert_eq!(s.run_one(Tensor::new(vec![1, 1], vec![1.0]).unwrap()).unwrap().data, vec![2.0]);
+}
+
+/// A file with a `VS_VERSION_INFO` resource for `version`, laid out as in the plug-in's DLLs (two bytes of padding
+/// between the key's terminator and the fixed-info signature).
+fn version_resource(version: [u16; 4]) -> Vec<u8> {
+    let mut b = b"MZ\x90\x00 some header bytes".to_vec();
+    b.extend("VS_VERSION_INFO".encode_utf16().flat_map(u16::to_le_bytes));
+    b.extend([0, 0, 0, 0]);
+    b.extend(0xFEEF_04BDu32.to_le_bytes());
+    b.extend(0x0001_0000u32.to_le_bytes());
+    b.extend(((u32::from(version[0]) << 16) | u32::from(version[1])).to_le_bytes());
+    b.extend(((u32::from(version[2]) << 16) | u32::from(version[3])).to_le_bytes());
+    b.extend([0; 40]);
+    b
+}
+
+#[test]
+fn file_versions_are_read_from_the_resource() {
+    assert_eq!(file_version_in(&version_resource([1, 32, 0, 1116])), Some([1, 32, 0, 1116]));
+    assert_eq!(file_version_in(&version_resource([1, 31, 0, 1029])), Some([1, 31, 0, 1029]));
+    // hostile: nothing, no key, a key with no signature, a file cut short anywhere
+    assert_eq!(file_version_in(&[]), None);
+    assert_eq!(file_version_in(b"MZ just bytes"), None);
+    let mut no_sig = version_resource([1, 32, 0, 0]);
+    let sig = no_sig.len() - 40 - 16; // the signature's first byte
+    no_sig[sig] ^= 0xff;
+    assert_eq!(file_version_in(&no_sig), None);
+    let full = version_resource([1, 32, 0, 0]);
+    for cut in 0..full.len() {
+        let _ = file_version_in(&full[..cut]);
+    }
+}
+
+#[test]
+fn a_newer_windows_webgpu_plug_in_is_refused() {
+    let dir = std::env::temp_dir().join(format!("onnxrt-webgpu-version-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let newer = dir.join("newer.dll");
+    let tested = dir.join("tested.dll");
+    let unversioned = dir.join("unversioned.dll");
+    std::fs::write(&newer, version_resource([1, 32, 0, 1116])).unwrap();
+    std::fs::write(&tested, version_resource([1, 31, 0, 1029])).unwrap();
+    std::fs::write(&unversioned, b"MZ").unwrap();
+    let why = webgpu_refusal(&newer, true, false).unwrap();
+    assert!(why.contains("1.32") && why.contains(&lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED")), "{why}");
+    // the setting allows it, other systems don't care, the tested one and an unreadable one go ahead
+    assert!(webgpu_refusal(&newer, true, true).is_none());
+    assert!(webgpu_refusal(&newer, false, false).is_none());
+    assert!(webgpu_refusal(&tested, true, false).is_none());
+    assert!(webgpu_refusal(&unversioned, true, false).is_none());
+    assert!(webgpu_refusal(&dir.join("missing.dll"), true, false).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

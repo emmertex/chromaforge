@@ -42,9 +42,14 @@ impl Target {
     /// `fileFormat` name) shot on `camera` (Exif make and model as the catalog keeps them, or
     /// empty when unknown); `preview_only` for a raw that can't be decoded yet.
     pub fn for_file(kind: lcc_catalog::MediaKind, format: &str, preview_only: bool, camera: &str) -> Target {
+        Target::for_file_as(kind, format, preview_only, camera, "")
+    }
+    /// [`Target::for_file`] for a photo whose camera-profile choice (`profile.camera`) is `choice`: the choice decides
+    /// whether the raw is developed in Kelvin or relative to its as-shot look ([`lcc_catalog::relative_wb_camera_as`]).
+    pub fn for_file_as(kind: lcc_catalog::MediaKind, format: &str, preview_only: bool, camera: &str, choice: &str) -> Target {
         if kind != lcc_catalog::MediaKind::Raw || preview_only {
             Target::Rendered
-        } else if lcc_catalog::relative_wb_camera(format, camera) {
+        } else if lcc_catalog::relative_wb_camera_as(format, camera, choice) {
             Target::RawRelative
         } else {
             Target::RawAbsolute
@@ -53,6 +58,10 @@ impl Target {
     /// The target for a photo in the catalog.
     pub fn for_photo(p: &lcc_catalog::Photo) -> Target {
         Target::for_file(p.kind, &p.format, p.preview_only.is_some(), &p.meta.camera)
+    }
+    /// The target for a photo in the catalog once its camera-profile choice is `choice`.
+    pub fn for_photo_as(p: &lcc_catalog::Photo, choice: &str) -> Target {
+        Target::for_file_as(p.kind, &p.format, p.preview_only.is_some(), &p.meta.camera, choice)
     }
 }
 
@@ -120,7 +129,6 @@ pub fn has_adjustments(props: &Props) -> bool {
 }
 
 thread_local! {
-    /// Keys read by [`to_partial`] while [`to_partial_report`] runs.
     static READ: std::cell::RefCell<Option<std::collections::BTreeSet<String>>> = const { std::cell::RefCell::new(None) };
     /// Adjustments [`to_partial`] read but deliberately left out, for the report.
     static SKIPPED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
@@ -229,7 +237,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
             put(o, path, json!(v));
         }
     };
-    // ---- Light (process version 2012+ names)
     n(o, "Exposure2012", "light.exposure");
     n(o, "Contrast2012", "light.contrast");
     n(o, "Highlights2012", "light.highlights");
@@ -287,7 +294,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     old(o, "FillLight", "light.shadows", &|v| v);
     old(o, "Shadows", "light.blacks", &|v| -(v - 5.0) * 4.0);
     old(o, "Brightness", "light.whites", &|v| (v - 50.0) * 0.6);
-    // ---- Presence
     n(o, "Texture", "effects.texture");
     n(o, "Clarity2012", "effects.clarity");
     old(o, "Clarity", "effects.clarity", &|v| v);
@@ -295,7 +301,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "Vibrance", "color.vibrance");
     n(o, "Saturation", "color.saturation");
 
-    // ---- White balance
     let mode = first(props, "crs:WhiteBalance").map(|m| match m.to_ascii_lowercase().replace(' ', "").as_str() {
         "asshot" => "asShot",
         "auto" => "auto",
@@ -355,7 +360,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         (None, None) => {}
     }
 
-    // ---- Treatment + B&W mix
     if let Some(bw) = boolean(props, "crs:ConvertToGrayscale") {
         put(o, "treatment", json!(if bw { "bw" } else { "color" }));
     }
@@ -366,7 +370,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         n(o, &format!("GrayMixer{crs}"), &format!("bw_mix.{band}"));
     }
 
-    // ---- Point Color (empty slots are all -1; variance is stored apart, one per sample)
     if let Some(lines) = props.get("crs:PointColors") {
         let var = crate::crs_point_color::variances(props.get("crs:ColorVariance").into_iter().flatten().map(String::as_str));
         let samples = crate::crs_point_color::read(lines.iter().map(String::as_str), &var);
@@ -381,7 +384,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
 
-    // ---- Tone curve: parametric regions + point curves
     n(o, "ParametricShadows", "curve.shadows");
     n(o, "ParametricDarks", "curve.darks");
     n(o, "ParametricLights", "curve.lights");
@@ -390,9 +392,14 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "ParametricMidtoneSplit", "curve.split_mid");
     n(o, "ParametricHighlightSplit", "curve.split_highlights");
     n(o, "CurveRefineSaturation", "curve.refine_saturation");
+    // Under the older process versions an untouched photo's curve is the one named "Medium
+    // Contrast", as Contrast 25, Blacks 5 and Brightness 50 are its sliders' defaults (read
+    // relative to them above): it is no edit, and our rendering has its own base contrast, so it
+    // is not applied. A changed curve is named otherwise ("Custom", "Strong Contrast").
+    let old_default_curve = first(props, "crs:ToneCurveName").is_some_and(|n| n.eq_ignore_ascii_case("Medium Contrast"));
     if let Some(c) = curve(props, "crs:ToneCurve").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())) {
         // the older single curve, used when no 2012 curve is present
-        if !props.contains_key("crs:ToneCurvePV2012") {
+        if !props.contains_key("crs:ToneCurvePV2012") && !old_default_curve {
             put(o, "curve.master", c);
         }
     }
@@ -413,7 +420,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
 
-    // ---- Color grading (split toning fields are shared with the older split-toning panel)
     n(o, "SplitToningShadowHue", "grading.shadows.hue");
     n(o, "SplitToningShadowSaturation", "grading.shadows.sat");
     n(o, "ColorGradeShadowLum", "grading.shadows.lum");
@@ -429,8 +435,13 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "ColorGradeBlending", "grading.blending");
     n(o, "SplitToningBalance", "grading.balance");
 
-    // ---- Detail
-    n(o, "Sharpness", "detail.sharpen_amount");
+    // An older process version's raw sharpening default (25) is an untouched photo's, like its
+    // tone sliders' defaults above: the photo keeps our own raw default. (Rendered files defaulted
+    // to 0 there, and 25 under the 2012 process is a choice: both are read as written.)
+    let raw = matches!(target, Target::RawAbsolute | Target::RawRelative);
+    if !(raw && !pv2012 && num(props, "crs:Sharpness") == Some(25.0)) {
+        n(o, "Sharpness", "detail.sharpen_amount");
+    }
     n(o, "SharpenRadius", "detail.sharpen_radius");
     n(o, "SharpenDetail", "detail.sharpen_detail");
     n(o, "SharpenEdgeMasking", "detail.sharpen_masking");
@@ -441,7 +452,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "ColorNoiseReductionDetail", "detail.nr_color_detail");
     n(o, "ColorNoiseReductionSmoothness", "detail.nr_color_smoothness");
 
-    // ---- Effects: post-crop vignette + grain
     n(o, "PostCropVignetteAmount", "vignette.amount");
     n(o, "PostCropVignetteMidpoint", "vignette.midpoint");
     n(o, "PostCropVignetteRoundness", "vignette.roundness");
@@ -462,7 +472,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         put(o, "grain.seed", json!(seed as u32));
     }
 
-    // ---- Camera profile: Lightroom's profile name picks the camera's calibrated look of that name
     // (`cal:<slug>`); a camera without one falls back to its default (`lcc_raw::dcp::resolve`). Photos only: a
     // preset (`Target::Any`) leaves each photo's camera profile as it is, and reports the field
     // Lightroom keeps the camera profile and the creative profile apart: with "Adobe Color" chosen it writes
@@ -477,7 +486,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
 
-    // ---- Optics (manual corrections; lens profiles are ours, only the switch carries over).
     // Our profile corrections are the file's own embedded ones. A photo's own edit (sidecar or
     // catalog) with "Enable Profile Corrections" off renders without them in Lightroom Classic:
     // measured on Canon R5 C CR3 exports (8 Nov 2026), whose corners stayed dark and whose framing
@@ -505,7 +513,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "DefringeGreenHueLo", "optics.defringe_green_hue_lo");
     n(o, "DefringeGreenHueHi", "optics.defringe_green_hue_hi");
 
-    // ---- Calibration
     n(o, "ShadowTint", "calibration.shadows_tint");
     n(o, "RedHue", "calibration.red_hue");
     n(o, "RedSaturation", "calibration.red_sat");
@@ -514,7 +521,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "BlueHue", "calibration.blue_hue");
     n(o, "BlueSaturation", "calibration.blue_sat");
 
-    // ---- Geometry
     n(o, "PerspectiveVertical", "geometry.vertical");
     n(o, "PerspectiveHorizontal", "geometry.horizontal");
     n(o, "PerspectiveRotate", "geometry.rotate");
@@ -546,7 +552,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
     }
 
-    // ---- Crop (normalized edges of the unrotated image + straighten angle)
     // Catalogs and some sidecars omit HasCrop: any crop edge or angle still supplies a crop. Presets
     // (`Target::Any`) keep requiring HasCrop, so a preset without it never sets or resets a photo's crop.
     // The full-frame rectangle with angle zero is already our identity (no crop).
@@ -617,12 +622,36 @@ pub fn to_partial_report(props: &Props, values: Option<&crate::crs_masks::Values
     // Point Color slots that are all empty (-1)
     let value_is = |k: &str, f: &dyn Fn(&[String]) -> bool| props.get(&format!("crs:{k}")).is_some_and(|v| f(v));
     let empty_points = |v: &[String]| v.iter().all(|s| s.split(',').all(|n| n.trim().parse::<f64>().is_ok_and(|x| x == -1.0) || n.trim().is_empty()));
+    // a channel curve that is the identity: ascending points from x = 0 to 255, each with y == x (upstream #4747)
+    let identity_curve = |v: &[String]| {
+        let mut previous = None;
+        for point in v {
+            let Some((x, y)) = point.split_once(',') else { return false };
+            let (Ok(x), Ok(y)) = (x.trim().parse::<f64>(), y.trim().parse::<f64>()) else {
+                return false;
+            };
+            let ascending = match previous {
+                None => x == 0.0,
+                Some(prior) => x > prior,
+            };
+            if !ascending || !(0.0..=255.0).contains(&x) || x != y {
+                return false;
+            }
+            previous = Some(x);
+        }
+        previous == Some(255.0)
+    };
     let quiet = |k: &str| {
         k.starts_with("Enable")
             || k.starts_with("ToneCurveName")
             || k == "AutoTone"
             || k == "AutoGrayscaleMix"
+            || k == "AutoWhiteVersion"
             || (k == "PointColors" && value_is(k, &empty_points))
+            // inactive legacy optics fields at zero, and identity channel curves (upstream #4747)
+            || (matches!(k, "ChromaticAberrationB" | "ChromaticAberrationR" | "Defringe")
+                && value_is(k, &|v| v.len() == 1 && v.iter().all(|s| s.trim().parse::<f64>().is_ok_and(|n| n == 0.0))))
+            || (matches!(k, "ToneCurveRed" | "ToneCurveGreen" | "ToneCurveBlue") && value_is(k, &identity_curve))
             // Point Color's variance means nothing without a used slot
             || (k == "ColorVariance" && (!props.contains_key("crs:PointColors") || value_is("PointColors", &empty_points)))
             // the lens profile's strength, written at its default (100 %) next to every profile
@@ -1091,6 +1120,79 @@ mod tests {
         // all four: read
         let all = partial(&[master, red, green, blue]);
         assert!(["/curve/master", "/curve/red", "/curve/green", "/curve/blue"].iter().all(|p| all.pointer(p).is_some()), "{all}");
+    }
+
+    /// An older-process packet (written for this test, as old DNGs, sidecars and catalogs carry it) of
+    /// a photo nobody edited: its sliders and raw sharpening at their old defaults and its curve named
+    /// as the old default one. `extra`: more attributes.
+    fn old_process_packet(curve_name: &str, sharpness: &str, extra: &str) -> String {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+              <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+                 crs:Exposure="0.00" crs:HighlightRecovery="0" crs:FillLight="0" crs:Shadows="5" crs:Brightness="+50"
+                 crs:Contrast="+25" crs:Sharpness="{sharpness}" crs:ToneCurveName="{curve_name}" {extra}>
+                <crs:ToneCurve><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>70, 58</rdf:li><rdf:li>180, 190</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurve>
+              </rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    }
+
+    /// An untouched raw from an older process version keeps the look it is imported with (so it isn't
+    /// taken for an edited one, whose thumbnails need the whole raw decoded); what was changed there
+    /// still comes in, and so does a sharpening of 25 where it isn't that version's raw default.
+    #[test]
+    fn the_older_process_defaults_are_no_edit() {
+        let raw = DevelopSettings::for_raw(5000.0, 0.0);
+        let read = |base: &DevelopSettings, packet: String, target| apply_partial(base, &to_partial(&props(&packet), target), 1.0);
+        let untouched = old_process_packet("Medium Contrast", "25", "");
+        assert_eq!(read(&raw, untouched.clone(), Target::RawAbsolute), raw, "an untouched older-process raw is unchanged");
+        assert_eq!(read(&raw, untouched, Target::RawRelative), raw);
+        for changed in ["Custom", "Strong Contrast"] {
+            assert!(!read(&raw, old_process_packet(changed, "25", ""), Target::RawAbsolute).curve.master.is_empty(), "{changed}: the curve is read");
+        }
+        let sharpening = |packet: String, base: &DevelopSettings, target| read(base, packet, target).detail.sharpen_amount;
+        assert_eq!(sharpening(old_process_packet("Medium Contrast", "50", ""), &raw, Target::RawAbsolute), 50.0, "a changed amount is read");
+        let current = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0" crs:Contrast2012="0""#);
+        assert_eq!(sharpening(current, &raw, Target::RawAbsolute), 25.0, "25 under the 2012 process is a choice");
+        let rendered = DevelopSettings::default();
+        assert_eq!(
+            sharpening(old_process_packet("Medium Contrast", "25", ""), &rendered, Target::Rendered),
+            25.0,
+            "a rendered file's old default was 0"
+        );
+    }
+
+    #[test]
+    fn legacy_optics_defaults_and_identity_channel_curves_do_not_warn() {
+        let attrs = r#"crs:AutoWhiteVersion="134348800" crs:ChromaticAberrationR="+0" crs:ChromaticAberrationB="0.0" crs:Defringe="0""#;
+        let curve = r#"<crs:ToneCurveRed><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurveRed>"#;
+        assert!(unmapped(&preset_packet(attrs, curve)).is_empty());
+
+        let collinear = curve.replace("<rdf:li>255, 255", "<rdf:li>128, 128</rdf:li><rdf:li>255, 255");
+        assert!(unmapped(&preset_packet(attrs, &collinear)).is_empty());
+        let unordered = collinear.replace("<rdf:li>255, 255", "<rdf:li>64, 64</rdf:li><rdf:li>255, 255");
+        assert_eq!(unmapped(&preset_packet(attrs, &unordered)), ["ToneCurveRed"]);
+
+        let attrs = attrs.replace(r#"crs:Defringe="0""#, r#"crs:Defringe="1""#);
+        let curve = curve.replace("255, 255", "255, 220");
+        assert_eq!(unmapped(&preset_packet(&attrs, &curve)), ["Defringe", "ToneCurveRed"]);
+    }
+
+    #[test]
+    fn auto_white_version_preserves_an_explicit_crop_reset() {
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+              crs:AutoWhiteVersion="134348800" crs:HasCrop="False"/>
+          </rdf:RDF></x:xmpmeta>"#;
+        let target = Target::RawAbsolute;
+        let defaults = DevelopSettings::default();
+        let cropped = apply_partial(&defaults, &to_partial(&props(SIDECAR), target), 1.0);
+        assert_ne!(cropped.crop.geometry, defaults.crop.geometry);
+
+        let sidecar = crate::sidecar::parse_sidecar(packet, target).unwrap();
+        assert!(sidecar.warnings.is_empty());
+        let Some(crate::sidecar::DevelopPatch::Partial(patch)) = sidecar.develop else { panic!("expected a crop reset") };
+        assert_eq!(apply_partial(&cropped, &patch, 1.0).crop.geometry, defaults.crop.geometry);
     }
 
     fn unmapped(x: &str) -> Vec<String> {

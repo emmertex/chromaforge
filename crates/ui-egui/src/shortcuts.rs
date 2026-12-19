@@ -1,6 +1,7 @@
 //! Keyboard shortcuts: parse `Cmd+Shift+X` style strings, apply the user's keymap (Help ▸
 //! Keyboard Shortcuts, `app.setShortcut`) and dispatch UI and engine commands.
 
+use crate::json_ext::JsonExt as _;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -8,6 +9,7 @@ use egui::{Key, Modifiers};
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::keyboard::Owner;
 
 /// The Classic keymap set and keymap files (fork-owned).
 #[path = "keymap_classic.rs"]
@@ -94,7 +96,7 @@ pub fn bindable() -> &'static [Bindable] {
 /// Control key, so `Ctrl+Alt+N` and `Cmd+Alt+N` are the same press there (on macOS they differ).
 /// Conflicts between shortcuts are judged on this, so giving one command `Ctrl+Alt+N` there takes
 /// `Cmd+Alt+N` from another.
-fn same_key((m, k): (Modifiers, Key)) -> (Modifiers, Key) {
+pub(crate) fn same_key((m, k): (Modifiers, Key)) -> (Modifiers, Key) {
     if cfg!(target_os = "macos") || !m.ctrl {
         return (m, k);
     }
@@ -302,9 +304,8 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Shift+E", "file.export", "{}"),
     ("Cmd+E", "app.exportPrevious", "{}"),
     ("Space", "view.zoomToggle", "{}"),
-    // Lightroom Classic: F6 toggles the filmstrip, F7 the left library panel.
+    // Lightroom Classic: F7 toggles the left library panel (F6, the filmstrip, is `panel.bottom`'s own key).
     // Keep existing primary shortcuts and honour custom keymap assignments.
-    ("F6", "view.filmstrip", "{}"),
     ("F7", "view.leftPanel", "{}"),
     // and F8 the right panel
     ("F8", "view.rightPanel", "{}"),
@@ -387,6 +388,29 @@ const DIGIT_COMMANDS: [(Key, &str); 10] = [
     (Key::Num8, "photo.labelGreen"),
     (Key::Num9, "photo.labelBlue"),
 ];
+
+/// Shift+← / Shift+→ in a grid: the neighbour of the active photo joins the selection and becomes the
+/// active one. At either end of the view the key does nothing.
+fn extend_by_step(app: &mut LccApp, step: i64) {
+    let vis = app.session.visible_cloned();
+    let neighbour = app
+        .session
+        .active()
+        .and_then(|active| vis.iter().position(|p| *p == active))
+        .and_then(|pos| i64::try_from(pos).ok())
+        .and_then(|pos| pos.checked_add(step))
+        .and_then(|pos| usize::try_from(pos).ok())
+        .and_then(|pos| vis.get(pos));
+    if let Some(id) = neighbour {
+        let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
+    }
+}
+
+/// Shift+↑ / Shift+↓ in a grid's top or bottom row: the grid is laid out and no cell lies above or below
+/// the active photo (`row_distance` is 0 there; None while the grid isn't laid out).
+fn grid_extend_sideways(app: &mut LccApp, f: &str) -> bool {
+    matches!(f, "grid:extend:up" | "grid:extend:down") && crate::panels::grid::row_distance(app, f == "grid:extend:down") == Some(0)
+}
 
 /// The id the culling path takes for a rating or label command (`rate:3:0`, `label:red`).
 fn culling_id(id: &str) -> Option<String> {
@@ -477,7 +501,7 @@ fn grid_key_command(keymap: &Keymap, grid: bool, fullscreen: bool, id: &'static 
 
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
-fn keyboard_owned(app: &LccApp, ctx: &egui::Context) -> bool {
+pub(crate) fn keyboard_owned(app: &LccApp, ctx: &egui::Context) -> bool {
     if !ctx.egui_wants_keyboard_input() {
         // Escape drops egui focus before shortcuts run; keep the numeric edit's whole input batch.
         return ctx.input(|input| input.key_pressed(Key::Escape))
@@ -575,23 +599,34 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     if !classic::records_shortcuts(app.ui.dialog.as_ref()) {
         app.recording_shortcut = None;
     }
-    // Dialogs own their keys (including Esc and text editing); background photo actions wait.
-    if app.ui.dialog.is_some() {
+    let owner = crate::keyboard::owner(app, ctx);
+    // A modal (a dialog, Settings, the shortcuts overlay) owns its keys, Esc and text editing
+    // included, and so does the keymap editor recording a shortcut: background photo actions wait.
+    // An open dropdown or menu takes the keys the same way, until it closes.
+    if matches!(owner, Owner::Recorder | Owner::Modal | Owner::Popup) {
         return;
     }
-    if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
+    if app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
     }
-    // don't steal keys from text fields or from the keymap editor recording a shortcut
-    if keyboard_owned(app, ctx) || app.recording_shortcut.is_some() || app.ui.name_edit.is_some() {
+    // don't steal keys from text fields
+    if owner == Owner::Widget {
         return;
     }
     // a paste key press the windowing layer dropped (no text on the clipboard): run it as one
     if let Some(modifiers) = orphan {
         ctx.input_mut(|i| i.events.push(egui::Event::Key { key: Key::V, physical_key: None, pressed: true, repeat: false, modifiers }));
     }
-    // a video in the loupe: Space plays / pauses, ←/→ step frames while paused
-    crate::video_ui::handle_keys(app, ctx);
+    // a clip in the loupe: Return gives its playback controls Space and ←/→ (Esc takes them back), unless a tool
+    // panel's Done or a user-bound command takes Return
+    set_active(app.ui.settings.keymap_set);
+    let enter = (Modifiers::NONE, Key::Enter);
+    let enter_free = !app.native_shortcuts.contains("Enter")
+        && !crate::menus::tool_done_acts(app)
+        && !bindable().iter().any(|b| b.id != "tool.done" && binding(&app.ui.settings.keymap, b.id, b.default()).and_then(parse) == Some(enter));
+    crate::video_ui::handle_keys(app, ctx, enter_free);
+    // a held speed-edit key (Develop) keeps its press until it's let go without adjusting anything
+    crate::speed_edit::intercept(app, ctx);
     canvas_nudge(app, ctx);
     let mut fire: Vec<String> = Vec::new();
     // shortcuts the native menu bar handles (it consumes those key presses itself)
@@ -615,6 +650,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     let popup_open = popup_open || app.ui.dragging_section.is_some();
     // the activity list (`panels::activity`) is a popup too: Esc closes it, and only it; Enter waits
     let popup_open = popup_open || app.activity_list;
+    // so is the Map's list of saved locations a search matched (`map::side`): Esc closes it, not the module
+    let popup_open = popup_open || !app.map.location_matches.is_empty();
     let (module_keys, mut consumed) = (classic::module_keys(app.ui.module), Vec::new());
     classic::deferred_tabs(&mut app.deferred_tabs, keymap, &mut fire);
     // the mouse's Back / Forward buttons: the previous / next photo, as ← / → (issue #3303)
@@ -722,6 +759,15 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
         let _ = app.run("view.maskPins", json!({}));
         fire.retain(|f| f != "panel.remove");
     }
+    // the same in the Remove panel, for its spot pins
+    if h_press
+        && tool_panel(app) == crate::state::RightPanel::Remove
+        && !app.ui.fullscreen
+        && crate::docking::exposed(app, crate::docking::Panel::Tools)
+    {
+        let _ = app.run("view.spotPins", json!({}));
+        fire.retain(|f| f != "panel.remove");
+    }
     use crate::panels::compare;
     // rating/flag/label keys: in Compare/Survey they act on the active photo only; Shift+key or
     // Auto Advance then moves on (next candidate in Compare, next photo elsewhere)
@@ -734,13 +780,6 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
         }
     };
     for (id, params) in aliased {
-        // a slideshow: Space pauses / resumes
-        if id == "view.zoomToggle" && app.ui.slideshow.is_some() {
-            if let Ok(v) = app.run("slideshow.togglePause", json!({})) {
-                app.toast(ctx, crate::i18n::tr(if v["paused"] == true { "Slideshow paused" } else { "Slideshow resumed" }));
-            }
-            continue;
-        }
         // over a tool on the photo, held Space is the view's hand; a tap toggles on its release
         if id == "view.zoomToggle" && crate::space_hand::begin(app, ctx) {
             continue;
@@ -762,23 +801,18 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             && matches!(id, "app.export" | "app.exportPrevious")
         {
             // an export that can't start (e.g. no folder) says why instead of doing nothing
-            app.toast(ctx, e);
+            app.toast_error(ctx, e);
         }
     }
     classic::keep_focus_on_panel_toggle(ctx, &fire);
     // X is both reject and swap crop aspect: when both fire in one press the swap runs once (issue #293)
     let rotate_fired = fire.iter().any(|f| f == "crop.rotateAspect");
     for f in fire {
-        // a slideshow: ←/→ step (a cut)
-        if app.ui.slideshow.is_some() && matches!(f.as_str(), "library.next" | "library.previous") {
-            let _ = app.run(if f == "library.next" { "slideshow.next" } else { "slideshow.previous" }, json!({}));
-            continue;
-        }
         if let Some(plugin) = f.strip_prefix(PLUGIN_ADD) {
             // Add <filter>: on every selected photo that has none; the Develop panel's section opens
             match app.run("develop.pluginFilter.addTo", json!({"plugin": plugin})) {
                 Ok(r) => {
-                    let (added, had) = (r["added"].as_u64().unwrap_or(0), r["had"].as_u64().unwrap_or(0));
+                    let (added, had) = (r.field("added").as_u64().unwrap_or(0), r.field("had").as_u64().unwrap_or(0));
                     let name = find_bindable(&f).map_or(plugin, |b| b.label.strip_prefix("Add ").unwrap_or(b.label));
                     let text = match (added, had) {
                         (0, _) => crate::i18n::tr_format!("{name} is already on the selected photos", name = name),
@@ -790,7 +824,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                         app.ui.toggle_section(lcc_develop::PLUGIN_FILTERS_SECTION);
                     }
                 }
-                Err(e) => app.toast(ctx, e),
+                Err(e) => app.toast_error(ctx, e),
             }
         } else if let Some(rest) = f.strip_prefix("rate:") {
             let (n, adv) = rest.split_once(':').unwrap_or(("0", "0"));
@@ -809,11 +843,15 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             if let Some(id) = edge {
                 let _ = app.run("library.select", json!({"ids": [id.0], "active": id.0}));
             }
+        } else if grid_extend_sideways(app, &f) {
+            // Shift+↑ / Shift+↓ in the top / bottom row: no cell lies above / below, so the key steps
+            // sideways like Shift+← / Shift+→, toward the end of the view
+            extend_by_step(app, if f == "grid:extend:down" { 1 } else { -1 });
         } else if f == "grid:extend:up" || f == "grid:extend:down" {
             // Shift+↑ / Shift+↓ in a grid: every photo from the active one to the cell above / below it
             // (the layout's nearest cell, as plain ↑ / ↓ move to) joins the selection; the cell reached
-            // becomes the active photo. In the top / bottom row, or while the grid isn't laid out for the
-            // photos in view, the key does nothing.
+            // becomes the active photo. While the grid isn't laid out for the photos in view, the key
+            // does nothing.
             let down = f == "grid:extend:down";
             let reach = crate::panels::grid::row_distance(app, down).and_then(|d| usize::try_from(d).ok()).unwrap_or(0);
             let vis = app.session.visible_cloned();
@@ -836,28 +874,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                 let _ = app.run("library.select", json!({"ids": run, "mode": "add"}));
             }
         } else if let Some(step) = f.strip_prefix("grid:extend:") {
-            // Shift+← / Shift+→ in a grid: the neighbour of the active photo joins the selection and
-            // becomes the active one. At either end of the view the key does nothing.
-            let step = step.parse::<i64>().unwrap_or(0);
-            let vis = app.session.visible_cloned();
-            let neighbour = app
-                .session
-                .active()
-                .and_then(|active| vis.iter().position(|p| *p == active))
-                .and_then(|pos| i64::try_from(pos).ok())
-                .and_then(|pos| pos.checked_add(step))
-                .and_then(|pos| usize::try_from(pos).ok())
-                .and_then(|pos| vis.get(pos));
-            if let Some(id) = neighbour {
-                let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
-            }
+            extend_by_step(app, step.parse::<i64>().unwrap_or(0));
         } else if compare::culling(app) && matches!(f.as_str(), "library.next" | "library.previous" | "library.down" | "library.up") {
             // ↑ / ↓ step like → / ←: run as the grid's Photo Below / Above, they would leave one photo
             // of the survey (or the pair) selected (upstream #3640)
             let d = if matches!(f.as_str(), "library.next" | "library.down") { 1 } else { -1 };
             let _ = if app.ui.view == crate::state::ViewMode::Compare { compare::compare_step(app, d) } else { compare::survey_step(app, d) };
         } else if matches!(f.as_str(), "photo.cycleFlag" | "photo.increaseFlag" | "photo.decreaseFlag") {
-            // `, ⌘↑, ⌘↓: step the flag; the toast is the command's own (`cull_toast`, shown by `run`)
+            // `, ⌘↑, ⌘↓: step the flag; the overlay reports it
             cull(app, &f, json!({}), false);
         } else if matches!(f.as_str(), "photo.pick" | "photo.unflag") || (f == "photo.reject" && tool_panel(app) != crate::state::RightPanel::Crop) {
             // P and U flag with Crop open too; X there swaps the crop aspect (#1866)
@@ -885,9 +909,10 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                         }
                         continue;
                     }
-                    R::Crop if app.ui.tool == "guidedUpright" => {
+                    R::Crop | R::Edit if app.ui.tool == "guidedUpright" => {
                         // Delete removes the selected guide alone; with none selected it removes
-                        // nothing (the photo itself is never deleted while the tool is open)
+                        // nothing (the photo itself is never deleted while the tool is open, over the
+                        // Crop panel or the Edit panel's Transform section, issue #1684)
                         if let (Some((photo, i)), Some(active)) = (app.ui.selected_guide, app.session.active()) {
                             if photo == active.0
                                 && let Some(d) = app.session.develop_of(active)
@@ -919,18 +944,28 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                     continue;
                 }
             }
+            // The mask tool keys (Classic: M, K, Shift+M; Default: L, B, R) open Masking with their
+            // tool armed; pressed again while that tool is the armed one, they close Masking.
+            if let Some(tool) = f.strip_prefix("tool.").filter(|t| matches!(*t, "brush" | "linear" | "radial"))
+                && tool_panel(app) == crate::state::RightPanel::Masking
+                && app.ui.tool == tool
+            {
+                crate::panels::masking::disarm(app);
+                let _ = app.run("panel.masking", json!({}));
+                continue;
+            }
             // B: the brush while editing; in the grids, add to the target album (Quick Collection)
             if f == "album.toggleTarget"
                 || (f == "tool.brush" && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid))
             {
                 // `added` is null when nothing was left to toggle (the selected photos are gone): nothing to say
                 if let Some(r) = app.run("album.toggleTarget", json!({})).ok().filter(|r| r["added"].is_boolean()) {
-                    let n = r["toggled"].as_u64().unwrap_or(0);
+                    let n = r.field("toggled").as_u64().unwrap_or(0);
                     let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
-                    let name = r["name"].as_str().unwrap_or("Quick Collection").to_string();
+                    let name = r.field("name").as_str().unwrap_or("Quick Collection").to_string();
                     app.toast(
                         ctx,
-                        if r["added"] == true {
+                        if r.field("added") == true {
                             crate::i18n::tr_format!("Added {what} to {name}", name = name, what = what)
                         } else {
                             crate::i18n::tr_format!("Removed {what} from {name}", name = name, what = what)
@@ -1020,29 +1055,17 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             if let Err(e) = app.run(&f, json!({}))
                 && matches!(f.as_str(), "app.export" | "app.exportPrevious")
             {
-                app.toast(ctx, e);
-            }
-            match f.as_str() {
-                "edit.undo" => change_toast(app, ctx, crate::i18n::tr("Undo")),
-                "edit.redo" => change_toast(app, ctx, crate::i18n::tr("Redo")),
-                _ => {}
+                app.toast_error(ctx, e);
             }
         }
     }
 }
 
-/// The toast a flag, undo or redo key gives: skipped while the on-screen overlay already reports
-/// every change (Settings ▸ Interface ▸ Overlay: Always), so one press shows one note, not two.
-fn change_toast(app: &mut LccApp, ctx: &egui::Context, text: impl Into<String>) {
-    if overlay_reports_changes(app) {
-        return;
-    }
-    app.toast(ctx, text);
-}
-
 /// Whether the on-screen overlay (`panels::surface_osd`) reports the changes keys make.
 pub(crate) fn overlay_reports_changes(app: &LccApp) -> bool {
-    app.surface.settings().osd.effective_mode() == lcc_surface::settings::OsdMode::Always
+    use lcc_surface::settings::OsdArea;
+    let osd = &app.surface.settings().osd;
+    osd.allows(OsdArea::Develop, false) || osd.allows(OsdArea::Elsewhere, false)
 }
 
 /// Whether a right-panel tool can be on screen: the single-photo view, not full screen.
@@ -1058,17 +1081,16 @@ fn tool_panel(app: &LccApp) -> crate::state::RightPanel {
 }
 
 /// Arrow keys reach the canvas tools from the keyboard (accessibility; the tools are otherwise
-/// pointer-only): while cropping they move the crop frame and with ⌥ move its right / bottom edge;
-/// in Remove they move the selected spot. 1 % of the image per press, ⇧ ×10; one undo step each.
-/// Outside these tools ← / → keep stepping through photos.
+/// pointer-only): while cropping they move the crop frame and with ⌥ move its right / bottom edge.
+/// 1 % of the image per press, ⇧ ×10; one undo step each. Spots, masks and their pins are never moved by
+/// the arrows (only by a handle the user Tabbed onto): ← / → step through photos in every other tool.
 fn canvas_nudge(app: &mut LccApp, ctx: &egui::Context) {
     use crate::state::RightPanel as R;
     if app.ui.view != crate::state::ViewMode::Detail {
         return;
     }
     let crop = app.ui.right == R::Crop;
-    let spot = app.ui.right == R::Remove && app.session.active_spot.is_some();
-    if !crop && !spot {
+    if !crop {
         return;
     }
     let arrows = [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)];
@@ -1082,25 +1104,20 @@ fn canvas_nudge(app: &mut LccApp, ctx: &egui::Context) {
                 (Modifiers::SHIFT, 0.1, false),
                 (Modifiers::NONE, 0.01, false),
             ] {
-                if (crop || !edge) && i.consume_key(m, key) {
+                if i.consume_key(m, key) {
                     moves.push((dx * step, dy * step, edge));
                 }
             }
         }
     });
     for (dx, dy, edge) in moves {
-        let r = if crop {
-            let handle = match (edge, dx != 0.0) {
-                (false, _) => "move",
-                (true, true) => "right",
-                (true, false) => "bottom",
-            };
-            app.run("crop.drag", json!({"handle": handle, "from": [0.5, 0.5], "to": [0.5 + dx, 0.5 + dy]}))
-        } else {
-            app.run("spot.update", json!({"move": [dx, dy]}))
+        let handle = match (edge, dx != 0.0) {
+            (false, _) => "move",
+            (true, true) => "right",
+            (true, false) => "bottom",
         };
-        if let Err(e) = r {
-            app.toast(ctx, e);
+        if let Err(e) = app.run("crop.drag", json!({"handle": handle, "from": [0.5, 0.5], "to": [0.5 + dx, 0.5 + dy]})) {
+            app.toast_error(ctx, e);
         }
     }
 }
@@ -1183,8 +1200,18 @@ mod tests {
             select_only_active_chord(&mut h);
             assert_eq!(h.app.session.selection.ids, vec![PhotoId(2)]);
             assert_eq!(h.app.session.active(), Some(PhotoId(2)));
-            // Narrowing the selection does not replace the last photo-edit undo step.
+            // Narrowing the selection is a step of its own (Undo brings the three photos back) and does not replace the
+            // photo-edit step under it.
             h.app.session.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(h.app.session.selection.ids, vec![PhotoId(1), PhotoId(2), PhotoId(3)]);
+            assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().rating, 4, "the edit is still there");
+            // (the loupe is the Develop module: entering it is a step between the edit and the narrowing)
+            for _ in 0..3 {
+                if h.app.session.catalog.photo(PhotoId(1)).unwrap().rating == 0 {
+                    break;
+                }
+                h.app.session.execute("edit.undo", &json!({})).unwrap();
+            }
             for id in 1..=3 {
                 assert_eq!(h.app.session.catalog.photo(PhotoId(id)).unwrap().rating, 0);
             }
@@ -1225,12 +1252,104 @@ mod tests {
     #[test]
     fn select_only_active_without_active_photo_does_not_change_selection() {
         let mut h = library();
-        // Deselect All keeps the active photo selected, so clear the whole selection state instead.
+        // a fresh state with no selection and no active photo (Cmd+D leaves the same one)
         h.app.session.selection = Default::default();
         assert!(!crate::menus::ui_enabled(&h.app, "library.selectOnlyActive"));
         assert!(h.app.run("library.selectOnlyActive", json!({})).is_err());
         select_only_active_chord(&mut h);
         assert!(h.app.session.selection.ids.is_empty());
+    }
+
+    /// Press the Select None chord (Cmd+D, the secondary binding; see `ALIASES`).
+    fn select_none_chord(h: &mut crate::headless::Headless) {
+        let r = h.request("ui.key", json!({"key": "D", "cmd": true}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    #[test]
+    fn select_none_clears_every_selected_photo_and_the_active_photo() {
+        use lcc_catalog::PhotoId;
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2, 3], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty(), "no photo stays selected: {:?}", h.app.session.selection.ids);
+        assert_eq!(h.app.session.active(), None, "no photo is active afterwards");
+        assert!(!h.app.session.selection.contains(PhotoId(2)));
+    }
+
+    #[test]
+    fn select_none_with_one_photo_selected_leaves_nothing_selected() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [3]})).unwrap();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn select_none_with_nothing_selected_does_nothing_and_raises_no_error() {
+        let mut h = library();
+        h.app.session.selection = Default::default();
+        select_none_chord(&mut h);
+        assert!(h.app.session.selection.ids.is_empty());
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn select_only_active_still_keeps_only_the_active_photo() {
+        use lcc_catalog::PhotoId;
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2, 3], "active": 2})).unwrap();
+        select_only_active_chord(&mut h);
+        assert_eq!(h.app.session.selection.ids, vec![PhotoId(2)]);
+        assert_eq!(h.app.session.active(), Some(PhotoId(2)));
+    }
+
+    #[test]
+    fn select_none_stays_cleared_across_settled_frames() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        // a few frames later the grid and filmstrip still draw nothing selected
+        for _ in 0..3 {
+            h.settle(std::time::Duration::from_secs(5));
+        }
+        assert!(h.app.session.selection.ids.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.session.active(), None);
+    }
+
+    #[test]
+    fn after_select_none_the_down_arrow_takes_the_last_photo_of_the_view() {
+        let mut h = library();
+        h.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+        select_none_chord(&mut h);
+        let last = *h.app.session.visible_cloned().last().expect("the view has photos");
+        let r = h.request("ui.key", json!({"key": "down"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(last), "↓ after Cmd+D starts from the last photo");
+        assert_eq!(h.app.session.selection.ids, vec![last]);
+    }
+
+    #[test]
+    fn after_select_none_the_up_arrow_takes_the_first_photo_of_the_view() {
+        let mut h = library();
+        // a photo well down the view, so a step up from it (the old behaviour) would not land on the first
+        let vis = h.app.session.visible_cloned();
+        let (first, active) = (vis[0], vis[vis.len() - 1]);
+        h.app.session.execute("library.select", &json!({"ids": [active.0], "active": active.0})).unwrap();
+        select_none_chord(&mut h);
+        let r = h.request("ui.key", json!({"key": "up"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.active(), Some(first), "↑ after Cmd+D starts from the first photo");
+        assert_eq!(h.app.session.selection.ids, vec![first]);
+    }
+
+    #[test]
+    fn select_none_is_listed_as_cmd_d_in_the_classic_set() {
+        super::set_active(super::KeymapSet::Classic);
+        let h = library();
+        // the Edit menu's "Select None" item shows the key that works: Cmd+D, not the engine's declared Cmd+Shift+A
+        assert_eq!(super::shortcut_of(&h.app.ui.settings.keymap, "library.selectNone"), Some("Cmd+D"));
     }
 
     #[test]
@@ -1460,6 +1579,30 @@ mod tests {
     }
 
     #[test]
+    fn a_culling_key_with_auto_advance_is_one_step_whatever_the_move() {
+        // the move to the next photo is the app's, not a "Selection" step (Edit reads Undo Set Flag)
+        use lcc_catalog::PhotoId;
+        let mut h = library();
+        h.app.ui.auto_advance = true;
+        let steps = h.app.session.undo.len();
+        key(&mut h, "P", false);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "a plain key: the flag is the only step");
+        key(&mut h, "P", true);
+        assert_eq!(h.app.session.undo.len(), steps + 2, "Shift+key: the same");
+        // a rating that takes the photo out of the filter: the next photo is active already, and still only the rating is a step
+        let mut h = library();
+        h.app.session.execute("library.selectAll", &json!({})).unwrap();
+        h.app.session.execute("photo.rate", &json!({"rating": 1})).unwrap();
+        h.app.session.execute("library.filter", &json!({"rating": 1, "ratingOp": "exactly"})).unwrap();
+        h.app.session.execute("library.select", &json!({"ids": [2]})).unwrap();
+        h.app.ui.auto_advance = true;
+        let steps = h.app.session.undo.len();
+        key(&mut h, "0", false);
+        assert_eq!(h.app.session.active(), Some(PhotoId(3)));
+        assert_eq!(h.app.session.undo.len(), steps + 1, "the rating that left the filter: its own step, no Selection step");
+    }
+
+    #[test]
     fn culling_keys_go_on_from_a_photo_that_leaves_the_filter() {
         // #2312: the filter shows one-star photos; taking photo 2's star off makes photo 3 active, once, with or
         // without Shift and Auto Advance, and → goes on from there instead of from the first photo
@@ -1492,36 +1635,29 @@ mod tests {
     }
 
     #[test]
-    fn color_label_actions_show_feedback_only_after_success() {
+    fn color_label_actions_change_the_label_and_leave_the_saying_to_the_overlay() {
         use lcc_catalog::PhotoId;
         let mut h = library();
+        let label = |h: &crate::headless::Headless| h.app.session.catalog.photo(PhotoId(1)).unwrap().label;
         for shift in [false, true] {
-            for (k, name) in [("6", "Red"), ("7", "Yellow"), ("8", "Green"), ("9", "Blue")] {
+            for (k, name) in [("6", "red"), ("7", "yellow"), ("8", "green"), ("9", "blue")] {
                 h.app.session.execute("library.select", &json!({"ids": [1]})).unwrap();
                 h.app.ui.toasts.clear();
                 key(&mut h, k, shift);
-                assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some(format!("{name} Label").as_str()));
-                assert_eq!(h.app.ui.toast().and_then(|t| t.2), h.app.session.catalog.photo(PhotoId(1)).unwrap().label);
+                assert_eq!(label(&h).map(|l| format!("{l:?}").to_lowercase()).as_deref(), Some(name));
+                assert!(h.app.ui.toast().is_none(), "no toast: the overlay names the label: {:?}", h.app.ui.toasts);
                 assert_eq!(h.app.session.active(), Some(PhotoId(if shift { 2 } else { 1 })));
             }
         }
         // Menus and the Info-panel swatches dispatch the same command, including purple/clear.
+        let active = h.app.session.active().unwrap();
+        let label_of = |h: &crate::headless::Headless| h.app.session.catalog.photo(active).unwrap().label;
         h.app.run("photo.label", json!({"label": "purple"})).unwrap();
-        assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("Purple Label"));
+        assert_eq!(label_of(&h), Some(lcc_catalog::ColorLabel::Purple));
         h.app.run("photo.label", json!({"label": "none"})).unwrap();
-        assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("Color label cleared"));
-        assert!(h.app.ui.toast().is_some_and(|t| t.2.is_none()), "clear uses neutral feedback");
-        h.app.session.execute("label.setNames", &json!({"names": {"red": "Needs review"}})).unwrap();
-        key(&mut h, "6", false);
-        assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("Needs review Label"));
-        // Native menu callbacks run before logic() catches up to the current frame's clock.
-        let now = h.view.ctx.input(|i| i.time);
-        h.app.last_time = now - 10.0;
-        h.app.run("photo.label", json!({"label": "blue"})).unwrap();
-        assert!(h.app.ui.toast().is_some_and(|t| t.1 > now), "menu feedback must survive an idle gap");
-        h.app.ui.toasts.clear();
+        assert_eq!(label_of(&h), None);
+        assert!(h.app.ui.toast().is_none(), "{:?}", h.app.ui.toasts);
         assert!(h.app.run("photo.label", json!({"label": "invalid"})).is_err());
-        assert!(h.app.ui.toast().is_none(), "failed actions must not announce success");
     }
 
     #[test]
@@ -1534,23 +1670,18 @@ mod tests {
         // Press 6 to assign Red
         key(&mut h, "6", false);
         assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().label, Some(ColorLabel::Red));
-        assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("Red Label"));
 
         // Press 6 again to toggle off (issue #412)
         key(&mut h, "6", false);
         assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().label, None);
-        assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("Color label cleared"));
-        assert!(h.app.ui.toast().is_some_and(|t| t.2.is_none()));
 
         // Press 7 to assign Yellow
         key(&mut h, "7", false);
         assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().label, Some(ColorLabel::Yellow));
-        assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("Yellow Label"));
 
         // Press 7 again to toggle off
         key(&mut h, "7", false);
         assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().label, None);
-        assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("Color label cleared"));
 
         // Shift+8 (Green) assigns Green and advances to photo 2
         key(&mut h, "8", true);
@@ -1561,7 +1692,6 @@ mod tests {
         h.app.session.execute("library.select", &json!({"ids": [1]})).unwrap();
         key(&mut h, "8", true);
         assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().label, None);
-        assert_eq!(h.app.ui.toast().map(|t| t.0.as_str()), Some("Color label cleared"));
         assert_eq!(h.app.session.active(), Some(PhotoId(2)));
     }
 
@@ -1590,29 +1720,23 @@ mod tests {
         assert_eq!(rating(&h), 3, "the new key does");
     }
 
-    /// Every rating and flag change confirms with a toast, with the count when several photos change, and a
-    /// refused change says nothing.
+    /// A rating, flag or label change, by key or command, shows no toast in any overlay mode: the overlay says it
+    /// (or, when I have turned it off, nothing does). A refused change says nothing either.
     #[test]
-    fn rating_and_flag_changes_confirm_with_the_count() {
+    fn rating_flag_and_label_changes_never_toast() {
         let mut h = library();
-        let toast = |h: &crate::headless::Headless| h.app.ui.toast().map(|t| t.0.clone());
-        h.app.session.execute("library.select", &json!({"ids": [1]})).unwrap();
-        key(&mut h, "3", false);
-        assert_eq!(toast(&h).as_deref(), Some("Rated ★★★"));
-        h.app.session.execute("library.select", &json!({"ids": [1, 2, 3]})).unwrap();
-        key(&mut h, "2", false);
-        assert_eq!(toast(&h).as_deref(), Some("Rated ★★ · 3 photos"));
-        h.app.run("photo.decreaseRating", json!({})).unwrap();
-        assert_eq!(toast(&h).as_deref(), Some("Rated ★ · 3 photos"));
-        // (flag changes are reported by the on-screen overlay instead while it is on for the window)
-        h.app.run("osd.settings", json!({"mode": "surface"})).unwrap();
-        key(&mut h, "P", false);
-        assert_eq!(toast(&h).as_deref(), Some("Flagged as Pick · 3 photos"));
-        key(&mut h, "6", false);
-        assert_eq!(toast(&h).as_deref(), Some("Red Label · 3 photos"));
-        h.app.ui.toasts.clear();
-        assert!(h.app.run("photo.rate", json!({"rating": 9})).is_err());
-        assert_eq!(toast(&h), None, "a refused rating shows no toast");
+        for mode in ["always", "surface", "off"] {
+            h.app.run("osd.settings", json!({"mode": mode})).unwrap();
+            h.app.ui.toasts.clear();
+            h.app.session.execute("library.select", &json!({"ids": [1, 2, 3]})).unwrap();
+            for k in ["3", "2", "P", "6"] {
+                key(&mut h, k, false);
+            }
+            h.app.run("photo.decreaseRating", json!({})).unwrap();
+            assert!(h.app.ui.toast().is_none(), "{mode}: {:?}", h.app.ui.toasts);
+            assert!(h.app.run("photo.rate", json!({"rating": 9})).is_err());
+            assert!(h.app.ui.toast().is_none(), "{mode}: a refused rating shows no toast");
+        }
     }
 
     #[test]

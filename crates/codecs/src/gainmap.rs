@@ -1,20 +1,11 @@
-//! Gain map HDR images (ISO 21496-1): an SDR base image plus a gain map that a decoder uses to
-//! rebuild the HDR rendition, so the file looks right everywhere and lights up on HDR displays.
+//! ISO 21496-1 HDR gain maps: SDR base + log2 gain map -> HDR rendition.
 //!
-//! - [`compute`] measures a gain map from an SDR and an HDR rendition of the same picture (linear
-//!   light, same primaries). Measure it against the base *as written* (decoded from its 8-bit
-//!   codes), so quantisation in the base is handed back by the gain map.
-//! - [`apply`] rebuilds the HDR rendition from a base and its gain map.
-//! - [`encode_jpeg`] writes a gain map JPEG: the base with an MPF index (CIPA DC-007), the ISO
-//!   21496-1 marker and Adobe/Google container XMP, followed by the gain map JPEG carrying the ISO
-//!   21496-1 metadata, the Adobe `hdrgm` XMP (Android, Chrome) and Apple's description of the same
-//!   map (what survives an iMessage send).
-//! - [`read_jpeg`] finds and decodes the gain map of a gain map JPEG (ours, cameras, Lightroom),
-//!   from its ISO 21496-1 metadata or, failing that, its `hdrgm` XMP.
+//! - [`compute`]: measures log2 gain from linear SDR/HDR (measure against decoded 8-bit base to absorb quantisation).
+//! - [`apply`]: reconstructs HDR from base + gain map at display headroom weight in 0..1.
+//! - [`encode_jpeg`]: base (MPF + ISO 21496-1 + `hdrgm` Container XMP) + gain map JPEG (ISO + `hdrgm` + Apple XMP).
+//! - [`read_jpeg`]: decodes gain map via ISO 21496-1 or `hdrgm` XMP.
 //!
-//! All gains are log2. A decoder recovers `log2(hdr + offset_hdr) − log2(sdr + offset_sdr)` as
-//! `min + (max − min) · (code / 255)^(1 / gamma)`, scaled by a weight in 0..1 that depends on how
-//! much headroom the display has between `base_headroom` and `alternate_headroom`.
+//! Gain formula: `log2(hdr + offset_hdr) - log2(sdr + offset_sdr) = min + (max - min) * (code / 255)^(1 / gamma)`.
 
 /// Legacy Apple gain-map reconstruction (separate from ISO / Ultra HDR).
 pub mod apple;
@@ -118,9 +109,8 @@ impl GainMapMeta {
         p
     }
 
-    /// Parse an ISO 21496-1 payload (the bytes after [`ISO_URN`]). `None` for the versions-only
-    /// marker a primary image carries, unknown versions, a base that is the HDR rendition, or
-    /// values no decoder could use.
+    /// Parse ISO 21496-1 payload (bytes after [`ISO_URN`]). Returns `None` for versions-only primary
+    /// markers, unknown versions, HDR base renditions, or invalid values.
     pub fn from_iso(p: &[u8]) -> Option<GainMapMeta> {
         let mut r = Reader { b: p, at: 0 };
         let min_version = r.u16()?;
@@ -172,8 +162,7 @@ impl GainMapMeta {
         }
     }
 
-    /// The gain parameters from Adobe `hdrgm` XMP (the gain map image's packet), for files
-    /// without ISO 21496-1 metadata (the first Ultra HDR files). Attributes or `rdf:Seq` lists.
+    /// Parse Adobe `hdrgm` XMP (attributes or `rdf:Seq` lists) for legacy Ultra HDR files without ISO 21496-1.
     pub fn from_hdrgm_xmp(xmp: &str) -> Option<GainMapMeta> {
         if !xmp.contains("hdrgm:") {
             return None;
@@ -216,8 +205,7 @@ impl GainMapMeta {
         m.is_valid().then_some(m)
     }
 
-    /// The gain map image's XMP: the Adobe `hdrgm` parameters (read by Android and Chrome, which
-    /// ignore the ISO payload) and Apple's description of the same map (what iMessage keeps).
+    /// Gain map XMP: Adobe `hdrgm` (Android/Chrome) + Apple description (survives iMessage).
     pub fn to_gain_map_xmp(&self) -> String {
         let names = ["GainMapMin", "GainMapMax", "Gamma", "OffsetSDR", "OffsetHDR"];
         let values = [&self.min, &self.max, &self.gamma, &self.base_offset, &self.alternate_offset];
@@ -366,6 +354,12 @@ pub struct GainImage {
 }
 
 impl GainImage {
+    /// Whether `data` holds `width × height × channels` codes. The product of input-derived sizes
+    /// is checked: one that overflows `usize` is not held by any buffer.
+    fn has_samples(&self) -> bool {
+        self.width.checked_mul(self.height).and_then(|n| n.checked_mul(self.channels)).is_some_and(|n| self.data.len() >= n)
+    }
+
     /// Bilinear code of channel `c` at gain map coordinates (`x`, `y`) (pixel centres at +0.5).
     fn sample(&self, x: f32, y: f32, c: usize) -> f32 {
         let (w, h) = (self.width, self.height);
@@ -488,17 +482,10 @@ pub fn compute(
     Ok((GainImage { width: gw, height: gh, channels: ch, data }, m))
 }
 
-/// Rebuild the HDR rendition in place: `base` (`width × height` linear RGB) is replaced by the
-/// rendition at `weight` (0 = the base, 1 = the full alternate rendition; a display with headroom
-/// `H` uses `(H − base_headroom) / (alternate_headroom − base_headroom)`, clamped).
+/// Reconstruct HDR rendition in place at `weight` in 0..1 (`(H - base_headroom) / (alternate_headroom - base_headroom)`).
 pub fn apply(base: &mut [[f32; 3]], width: usize, height: usize, gain: &GainImage, m: &GainMapMeta, weight: f32) -> Result<()> {
     let n = width.checked_mul(height).ok_or_else(|| Error::Encode("gain map: image too large".into()))?;
-    if base.len() < n
-        || gain.width == 0
-        || gain.height == 0
-        || !matches!(gain.channels, 1 | 3)
-        || gain.data.len() < gain.width * gain.height * gain.channels
-    {
+    if base.len() < n || gain.width == 0 || gain.height == 0 || !matches!(gain.channels, 1 | 3) || !gain.has_samples() {
         return Err(Error::Encode("gain map: base and gain map sizes don't match".into()));
     }
     if !m.is_valid() {
@@ -538,6 +525,10 @@ fn primary_description(gain_len: usize) -> String {
         gain_len
     )
 }
+
+/// Bytes [`encode_with_gain`] adds to the primary image's XMP packet (the gain map container description), so a caller
+/// fitting its own packet to [`crate::encode::JPEG_MAX_XMP`] leaves this much room.
+pub const XMP_RESERVE: usize = 1024;
 
 /// `xmp` with `description` added as another `rdf:Description` (a fresh packet when there is
 /// none, or when it has no `rdf:RDF` to add to).
@@ -589,10 +580,9 @@ pub fn encode_jpeg(base: &EncodeImage, gain: &GainImage, m: &GainMapMeta, qualit
 /// joined to its primary image by [`encode_with_gain`] (an export that fits a file size limit
 /// encodes the primary again, never the map).
 pub fn encode_gain(gain: &GainImage, m: &GainMapMeta, quality: u8) -> Result<Vec<u8>> {
-    if !matches!(gain.channels, 1 | 3) || gain.width == 0 || gain.height == 0 || gain.data.len() < gain.width * gain.height * gain.channels {
+    if !matches!(gain.channels, 1 | 3) || gain.width == 0 || gain.height == 0 || !gain.has_samples() {
         return Err(Error::Encode("gain map image is malformed".into()));
     }
-    // (jpeg_par::encode gives an empty JPEG past this, which would be appended as a size-0 gain map)
     if gain.width > u16::MAX as usize || gain.height > u16::MAX as usize {
         return Err(Error::Encode("JPEG dimensions are limited to 65535".into()));
     }
@@ -600,7 +590,7 @@ pub fn encode_gain(gain: &GainImage, m: &GainMapMeta, quality: u8) -> Result<Vec
         return Err(Error::Encode("gain map metadata doesn't match the map".into()));
     }
     let gain_segs = vec![(0xE1, xmp_segment(&m.to_gain_map_xmp())?), (0xE2, m.to_iso())];
-    Ok(jpeg_par::encode(&gain.data, gain.width, gain.height, gain.channels, quality, ChromaSubsampling::S444, &gain_segs))
+    jpeg_par::encode(&gain.data, gain.width, gain.height, gain.channels, quality, ChromaSubsampling::S444, &gain_segs)
 }
 
 /// A gain map JPEG of `base` at `quality` with the gain map `gain_jpeg` from [`encode_gain`].
@@ -609,14 +599,13 @@ pub fn encode_with_gain(base: &EncodeImage, gain_jpeg: &[u8], quality: u8, sub: 
         return Err(Error::Encode("gain map JPEG needs an 8-bit base image".into()));
     };
     let (w, h) = (base.width as usize, base.height as usize);
-    if !matches!(base.channels, 3 | 4) || data.len() < w * h * base.channels as usize {
-        return Err(Error::Encode("gain map JPEG needs an RGB base image".into()));
-    }
     if w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
         return Err(Error::Encode("JPEG dimensions are limited to 65535".into()));
     }
-    // jpeg_par writes 4:4:4 or 4:2:0
-    let sub = if sub == ChromaSubsampling::S422 { ChromaSubsampling::S420 } else { sub };
+    let base_len = w.checked_mul(h).and_then(|n| n.checked_mul(base.channels as usize));
+    if !matches!(base.channels, 3 | 4) || base_len.is_none_or(|n| data.len() < n) {
+        return Err(Error::Encode("gain map JPEG needs an RGB base image".into()));
+    }
 
     let xmp = merge_xmp(meta.xmp, &primary_description(gain_jpeg.len()));
     let mut segs = jpeg_app_segments(&EncodeMeta { xmp: Some(&xmp), ..*meta })?;
@@ -624,7 +613,7 @@ pub fn encode_with_gain(base: &EncodeImage, gain_jpeg: &[u8], quality: u8, sub: 
     iso_marker.extend_from_slice(&[0, 0, 0, 0]); // versions only: "this image has a gain map"
     segs.push((0xE2, iso_marker));
     segs.push((0xE2, mpf_placeholder()));
-    let mut primary = jpeg_par::encode(data, w, h, base.channels as usize, quality, sub, &segs);
+    let mut primary = jpeg_par::encode(data, w, h, base.channels as usize, quality, sub, &segs)?;
 
     // patch the MPF index: sizes, and the gain map's offset from the MPF endian field
     let markers = jpeg::parse_markers(&primary).ok_or_else(|| Error::Encode("gain map JPEG: primary image unreadable".into()))?;
@@ -677,6 +666,86 @@ pub fn read_jpeg(bytes: &[u8]) -> Option<JpegGainMap> {
     None
 }
 
+/// A gain map of a gain-map AVIF or JPEG XL file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileGainMap {
+    pub gain: GainImage,
+    pub meta: GainMapMeta,
+}
+
+/// The ISO 21496-1 metadata of a `tmap` payload or a `jhgm` bundle (`None` when it is unusable):
+/// the versions and fields, with or without the leading URN.
+fn meta_of_file(payload: &[u8]) -> Option<GainMapMeta> {
+    // `from_iso` reads exactly the fields the channel count calls for, so trailing bytes are fine
+    GainMapMeta::from_iso(payload.strip_prefix(ISO_URN).unwrap_or(payload))
+}
+
+/// Find and decode the gain map of a gain-map AVIF (`None` when it has none or it's unusable).
+/// The primary image is decoded as usual ([`crate::decode`]); combine the two with [`apply`].
+pub fn read_avif(bytes: &[u8]) -> Option<FileGainMap> {
+    if crate::sniff(bytes) != Some(Format::Avif) {
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (payload, w, h, codes) = crate::avif::gain_map(bytes)?;
+        // version (u8) then the metadata
+        if payload.first() != Some(&0) {
+            return None;
+        }
+        let meta = meta_of_file(payload.get(1..)?)?;
+        let mut meta = meta;
+        if meta.multichannel {
+            // a single-channel map under three-channel metadata: use the first channel's parameters
+            meta.multichannel = false;
+            meta.fill_from_first();
+        }
+        Some(FileGainMap { gain: GainImage { width: w, height: h, channels: 1, data: codes }, meta })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// Find and decode the gain map of a gain-map JPEG XL (`None` when it has none or it's unusable).
+/// The base image is decoded as usual ([`crate::decode`]); combine the two with [`apply`]. The
+/// gain map's codes come back from a lossy codestream approximately, as they were reconstructed.
+pub fn read_jxl(bytes: &[u8]) -> Option<FileGainMap> {
+    #[cfg(feature = "jxl")]
+    {
+        let bundle = crate::jxl::gain_map_bundle(bytes)?;
+        let codestream = crate::jxl::gain_map_codestream(bundle)?;
+        let (w, h, ch, samples) = crate::jxl::gain_map_samples(codestream)?;
+        let meta = meta_of_file(crate::jxl::gain_map_metadata(bundle)?)?;
+        let channels = if meta.multichannel { 3 } else { 1 };
+        // a map stored with another channel count than its metadata says: take what the image has
+        let (channels, meta) = match (ch, channels) {
+            (3, 1) => (1, meta),
+            (1, 3) => {
+                let mut meta = meta;
+                meta.multichannel = false;
+                meta.fill_from_first();
+                (1, meta)
+            }
+            (1, 1) | (3, 3) => (channels, meta),
+            _ => return None,
+        };
+        let code = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let data = if ch == 3 && channels == 1 {
+            // a single-channel map stored as RGB: its first channel
+            samples.as_chunks::<3>().0.iter().filter_map(|c| c.first()).map(|&v| code(v)).collect()
+        } else {
+            samples.iter().map(|&v| code(v)).collect()
+        };
+        Some(FileGainMap { gain: GainImage { width: w, height: h, channels, data }, meta })
+    }
+    #[cfg(not(feature = "jxl"))]
+    {
+        None
+    }
+}
+
 /// Whether `bytes` is a gain map JPEG with a usable gain map (cheap: no pixel decode).
 pub fn is_gain_map_jpeg(bytes: &[u8]) -> bool {
     crate::sniff(bytes) == Some(Format::Jpeg)
@@ -688,9 +757,71 @@ pub fn is_gain_map_jpeg(bytes: &[u8]) -> bool {
         })
 }
 
+/// Shared test material for the gain map container writers.
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// A base with a highlight the gain map brings back (sRGB codes, `w × h × 3`), the HDR
+    /// rendition it rebuilds (linear, SDR white = 1), and the map between the two: its top
+    /// quarter is clipped to white in the base and at 4 × white in HDR, the rest a grey ramp.
+    #[allow(clippy::type_complexity)]
+    pub fn fixture(w: usize, h: usize) -> std::result::Result<(Vec<u8>, Vec<f32>, super::GainImage, super::GainMapMeta), crate::Error> {
+        let ramp = |i: usize| if i / w < h / 4 { 255 } else { (i % w * 255 / (w - 1)) as u8 };
+        let lin = |i: usize| if i / w < h / 4 { 4.0 } else { lcc_color::transfer::srgb_to_linear(f32::from(ramp(i)) / 255.0) };
+        let base: Vec<u8> = (0..w * h).flat_map(|i| [ramp(i); 3]).collect();
+        let hdr: Vec<f32> = (0..w * h).flat_map(|i| [lin(i); 3]).collect();
+        let sdr: Vec<[f32; 3]> = (0..w * h).map(|i| [lcc_color::transfer::srgb_to_linear(f32::from(ramp(i)) / 255.0); 3]).collect();
+        let want: Vec<[f32; 3]> = (0..w * h).map(|i| [lin(i); 3]).collect();
+        let (gain, meta) = super::compute(&sdr, &want, w, h, [0.2126, 0.7152, 0.0722], &super::GainMapOptions::default())?;
+        Ok((base, hdr, gain, meta))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the primary image's packet gains in `encode_with_gain` stays within the room callers leave for it.
+    #[test]
+    fn the_container_description_fits_the_reserve() {
+        let added = primary_description(usize::MAX).len();
+        assert!(added <= XMP_RESERVE, "the container description is {added} bytes, the reserve {XMP_RESERVE}");
+        // and a packet of exactly the room left is written whole
+        let room = crate::encode::JPEG_MAX_XMP - XMP_RESERVE;
+        let px = vec![128u8; 8 * 8 * 3];
+        let base = EncodeImage::new(8, 8, 3, Samples::U8(&px));
+        let gain = encode_gain(&GainImage { width: 4, height: 4, channels: 3, data: vec![100u8; 48] }, &meta3(), 90).unwrap();
+        let open = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">";
+        let close = "</rdf:RDF></x:xmpmeta>";
+        let pad = |len: usize| format!("{open}{}{close}", " ".repeat(len - open.len() - close.len()));
+        let ok = pad(room);
+        assert!(encode_with_gain(&base, &gain, 90, ChromaSubsampling::S444, &EncodeMeta { xmp: Some(&ok), ..Default::default() }).is_ok());
+    }
+
+    /// Dimensions whose product overflows `usize` (or `u32` base sizes whose product does) are an error, never a panic
+    /// or a wrapped size check, and nothing is allocated for them.
+    #[test]
+    fn overflowing_dimensions_are_refused_without_allocating() {
+        let m = GainMapMeta::default();
+        for (width, height, channels) in [
+            (usize::MAX, 2, 1),
+            (2, usize::MAX, 1),
+            (usize::MAX, usize::MAX, 3),
+            (1 << 40, 1 << 40, 1),
+            (usize::MAX / 3 + 1, 1, 3),
+            (usize::MAX, 1, 1), // does not overflow: still refused (over 65535 and no data)
+        ] {
+            let gain = GainImage { width, height, channels, data: vec![0; 4] };
+            let e = encode_gain(&gain, &m, 90).unwrap_err();
+            assert!(matches!(e, Error::Encode(_)), "{width} x {height} x {channels}: {e:?}");
+            let mut base = vec![[0.0f32; 3]; 4];
+            assert!(apply(&mut base, 2, 2, &gain, &m, 1.0).is_err(), "{width} x {height} x {channels}");
+        }
+        // a base image of u32::MAX x u32::MAX is a size error as well
+        let px = [0u8; 4];
+        let base = EncodeImage::new(u32::MAX, u32::MAX, 4, Samples::U8(&px));
+        let e = encode_with_gain(&base, &[], 90, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap_err();
+        assert!(matches!(e, Error::Encode(_)), "{e:?}");
+    }
 
     fn meta3() -> GainMapMeta {
         GainMapMeta {

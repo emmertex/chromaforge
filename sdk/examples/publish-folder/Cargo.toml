@@ -1,7 +1,7 @@
 [package]
 name = "publish-folder"
-description = "Example plug-in: a publish service that publishes into a local gallery folder"
-version = "0.1.0"
+description = "Example plug-in: a publish service that publishes into a gallery folder the user chooses, with an index written once per run"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false

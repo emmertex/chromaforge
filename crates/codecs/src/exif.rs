@@ -1,7 +1,6 @@
-//! Minimal, bounds-checked TIFF/EXIF walking: just what decoding needs (orientation, embedded
-//! thumbnail, colour-space hint). Full EXIF parsing lives in `lcc-meta`.
+//! Minimal, bounds-checked TIFF/EXIF walking (orientation, thumbnail, colour-space hint).
+//! Directory entry limit matches `lcc-tiff` (`DEFAULT_MAX_ENTRIES`, FX-240).
 
-/// Byte-order aware reader over a TIFF-structured blob.
 #[derive(Clone, Copy)]
 pub(crate) struct Tiff<'a> {
     pub data: &'a [u8],
@@ -42,19 +41,28 @@ impl<'a> Tiff<'a> {
         }
         Some(self.u32_at(4)? as usize)
     }
-    /// Entries of the IFD at `pos` and the offset of the next IFD (0 = none).
+    /// IFD entries at `pos` and next-IFD offset (0 = none), capped at `lcc_tiff::DEFAULT_MAX_ENTRIES`.
+    /// Next IFD is followed only when the full table was read.
     pub fn ifd(&self, pos: usize) -> Option<(Vec<Entry>, usize)> {
-        let n = self.u16_at(pos)? as usize;
-        if n > 4096 {
-            return None;
-        }
-        let mut v = Vec::with_capacity(n);
-        for i in 0..n {
-            let e = pos + 2 + i * 12;
-            v.push(Entry { tag: self.u16_at(e)?, typ: self.u16_at(e + 2)?, count: self.u32_at(e + 4)?, value_pos: e + 8 });
-        }
-        let next = self.u32_at(pos + 2 + n * 12).unwrap_or(0) as usize;
-        Some((v, next))
+        let order = if self.le { lcc_tiff::ByteOrder::Little } else { lcc_tiff::ByteOrder::Big };
+        let dir = lcc_tiff::directory_entries(self.data, u64::try_from(pos).ok()?, order, false, lcc_tiff::DEFAULT_MAX_ENTRIES).ok()?;
+        let entries = dir
+            .positions()
+            .map(|e| {
+                Some(Entry {
+                    tag: self.u16_at(e)?,
+                    typ: self.u16_at(e.checked_add(2)?)?,
+                    count: self.u32_at(e.checked_add(4)?)?,
+                    value_pos: e.checked_add(8)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let whole = u64::try_from(entries.len()).is_ok_and(|n| n == dir.declared());
+        let next = match whole.then(|| pos.checked_add(2)?.checked_add(entries.len().checked_mul(12)?)).flatten() {
+            Some(at) => self.u32_at(at).unwrap_or(0) as usize,
+            None => 0,
+        };
+        Some((entries, next))
     }
     /// First value of a SHORT/LONG entry.
     pub fn uint(&self, e: &Entry) -> Option<u32> {
@@ -130,8 +138,7 @@ pub(crate) fn summarize(blob: &[u8]) -> ExifSummary {
     s
 }
 
-/// Build a tiny EXIF blob (little-endian TIFF) with just an orientation tag. Used by tests and by
-/// callers that need to stamp orientation on export when no source EXIF exists.
+/// Build a tiny little-endian TIFF EXIF blob with only an orientation tag.
 pub fn minimal_exif(orientation: u16) -> Vec<u8> {
     let mut v = Vec::with_capacity(26);
     v.extend_from_slice(b"II");
@@ -160,6 +167,93 @@ mod tests {
         {
             assert_eq!(summarize(b"II*\0\xff\xff\xff\xff"), ExifSummary::default());
             assert_eq!(summarize(&[]), ExifSummary::default());
+        }
+    }
+
+    /// Little-endian TIFF with `declared` IFD0 entries and `present` actual entries (`at` = Orientation 6, rest ImageWidth).
+    fn tiff_with_ifd0(declared: u16, present: usize, at: Option<usize>, next: u32) -> Vec<u8> {
+        let mut v = b"II*\0\x08\0\0\0".to_vec();
+        v.extend_from_slice(&declared.to_le_bytes());
+        for i in 0..present {
+            let (tag, value) = if Some(i) == at { (0x0112u16, 6u16) } else { (0x0100, 0) };
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&3u16.to_le_bytes());
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&value.to_le_bytes());
+            v.extend_from_slice(&[0, 0]);
+        }
+        v.extend_from_slice(&next.to_le_bytes());
+        v
+    }
+
+    fn tiff_with_thumbnail(entries: u16, at: Option<usize>) -> Vec<u8> {
+        let ifd1 = 8 + 2 + entries as usize * 12 + 4;
+        let mut v = tiff_with_ifd0(entries, entries as usize, at, ifd1 as u32);
+        let thumb = ifd1 + 2 + 2 * 12 + 4;
+        v.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [(0x0201u16, thumb as u32), (0x0202, 6)] {
+            v.extend_from_slice(&tag.to_le_bytes());
+            v.extend_from_slice(&4u16.to_le_bytes());
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&value.to_le_bytes());
+        }
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9, 0, 0]);
+        v
+    }
+
+    #[test]
+    fn the_entry_limit_is_lcc_tiffs_at_below_and_above() {
+        let limit = lcc_tiff::DEFAULT_MAX_ENTRIES;
+        assert_eq!(limit, 8192, "the boundaries below are written for this limit");
+        for n in [1usize, 4095, 4096, 4097, 8191, 8192, 8193, 9000, 65_535] {
+            // Orientation last in the table: read when the table is read to its end, else cut off
+            let blob = tiff_with_ifd0(n as u16, n, Some(n - 1), 0);
+            let want = (n <= limit).then_some(6);
+            assert_eq!(summarize(&blob).orientation, want, "{n} entries, orientation last");
+            // Orientation first: read whatever the count
+            let blob = tiff_with_ifd0(n as u16, n, Some(0), 0);
+            assert_eq!(summarize(&blob).orientation, Some(6), "{n} entries, orientation first");
+            // the entries read are as many as `lcc-tiff` reads from the same bytes
+            let t = Tiff::new(&blob).unwrap();
+            let (entries, _) = t.ifd(8).unwrap();
+            let shared = lcc_tiff::directory_entries(&blob, 8, lcc_tiff::ByteOrder::Little, false, limit).unwrap();
+            assert_eq!((entries.len(), shared.read()), (n.min(limit), n.min(limit)), "{n} entries");
+        }
+    }
+
+    #[test]
+    fn the_next_ifd_follows_a_table_read_whole_and_not_one_that_was_cut() {
+        for (n, thumb) in [(4097u16, true), (8192, true), (8193, false)] {
+            let blob = tiff_with_thumbnail(n, Some(0));
+            let s = summarize(&blob);
+            assert_eq!((s.orientation, s.thumbnail.is_some()), (Some(6), thumb), "{n} entries");
+        }
+    }
+
+    #[test]
+    fn hostile_directories_are_bounded_and_do_not_panic() {
+        // 65535 declared, three present: what the data holds is read, no next IFD
+        let blob = tiff_with_ifd0(65_535, 3, Some(2), 8);
+        assert_eq!(summarize(&blob).orientation, Some(6));
+        // declared but no room for any entry, an empty table, a table starting past the data
+        assert_eq!(summarize(&tiff_with_ifd0(5, 0, None, 0)), ExifSummary::default());
+        assert_eq!(summarize(&tiff_with_ifd0(0, 0, None, 0)), ExifSummary::default());
+        assert_eq!(summarize(b"II*\0\xff\xff\xff\xff"), ExifSummary::default());
+        assert_eq!(summarize(b"II*\0\xfe\xff\xff\xff\x01\0"), ExifSummary::default());
+        // the next pointer names IFD0 itself, and IFD0's own Exif IFD pointer does: no loop
+        let mut blob = tiff_with_ifd0(2, 2, Some(0), 8);
+        blob[8 + 2 + 12 - 12..8 + 2 + 12].copy_from_slice(&[0x69, 0x87, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0]);
+        let s = summarize(&blob);
+        assert_eq!(s.thumbnail, None);
+        // a table truncated mid-entry reads the whole entries before it
+        let mut blob = tiff_with_ifd0(4, 3, Some(1), 0);
+        blob.truncate(blob.len() - 4 - 5);
+        assert_eq!(summarize(&blob).orientation, Some(6));
+        // every prefix of a valid blob is nothing or a partial read
+        let whole = tiff_with_thumbnail(40, Some(7));
+        for cut in 0..whole.len() {
+            let _ = summarize(&whole[..cut]);
         }
     }
 }

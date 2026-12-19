@@ -1,24 +1,12 @@
-//! The playback grade of a video frame on the GPU (M14.4): the twin of
-//! [`GradeLut::apply`](lcc_pipeline::grade::GradeLut::apply). A decoded linear frame is uploaded
-//! as-is (`f32` RGB, no CPU conversion), looked up in the clip's baked [`LUT_SIZE`]³ grade with
-//! tetrahedral interpolation by one small compute shader, and written straight into an RGBA8
-//! texture the window can draw ([`LutTarget::view`], an `Rgba8UnormSrgb` view, the format
-//! egui's own textures use). Takes a borrowed device and queue so the window's renderer
-//! (egui-wgpu) can draw the result without a copy or a readback.
-//!
-//! Errors (validation, out of memory, a lost device) come back as `Err`: the caller falls back to
-//! the CPU LUT. Sources: own design; tetrahedral interpolation after Kasson, Nin, Plouffe &
-//! Hafner, "Performing color space conversions with three-dimensional linear interpolation"
-//! (J. Electronic Imaging, 1995).
+//! GPU video-frame grading (M14.4, twin of `GradeLut::apply`) via tetrahedral 3D LUT into an `Rgba8UnormSrgb` view for zero-copy egui display.
+//! Sources: own design; tetrahedral interpolation after Kasson, Nin, Plouffe & Hafner (J. Electronic Imaging, 1995).
 
 use lcc_pipeline::grade::{GradeLut, LUT_SIZE};
 use lcc_raster::{Rgb32f, Rgba8};
 
 const SHADER: &str = include_str!("wgsl/video_lut.wgsl");
-/// Largest frame side graded here (the window's texture limit is checked by wgpu as well).
 const MAX_SIDE: usize = 8192;
 
-/// The RGBA8 texture a graded frame lands in.
 pub struct LutTarget {
     texture: wgpu::Texture,
     store: wgpu::TextureView,
@@ -27,7 +15,6 @@ pub struct LutTarget {
 }
 
 impl LutTarget {
-    /// A `w × h` target (`Rgba8Unorm` storage, drawn through an `Rgba8UnormSrgb` view).
     pub fn new(device: &wgpu::Device, w: usize, h: usize) -> Result<LutTarget, String> {
         if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
             return Err(format!("video frame of {w}×{h} can't be graded on the GPU"));
@@ -53,17 +40,14 @@ impl LutTarget {
         Ok(LutTarget { texture, store, view, size: [w, h] })
     }
 
-    /// The view to draw (sRGB-decoding, as egui expects of its textures).
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
 
-    /// `[width, height]`.
     pub fn size(&self) -> [usize; 2] {
         self.size
     }
 
-    /// Read the frame back (tests and benchmarks; playback never reads back).
     pub fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Rgba8, String> {
         let [w, h] = self.size;
         let row = (w * 4).div_ceil(256) * 256;
@@ -88,8 +72,7 @@ impl LutTarget {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(10)) })
+        crate::ctx::poll_device(device, wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(10)) })
             .map_err(|e| format!("GPU readback: {e}"))?;
         rx.recv_timeout(std::time::Duration::from_secs(10)).map_err(|e| format!("GPU readback: {e}"))?.map_err(|e| format!("GPU readback: {e}"))?;
         let data = slice.get_mapped_range().map_err(|e| format!("GPU readback: {e:?}"))?;
@@ -104,20 +87,16 @@ impl LutTarget {
     }
 }
 
-/// The compute pipeline and its buffers (one per window; reused frame to frame).
 pub struct VideoLut {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     lut: wgpu::Buffer,
-    /// The key of the LUT in [`Self::lut`].
     lut_key: Option<u64>,
-    /// The frame upload buffer and its size in bytes.
     src: Option<(wgpu::Buffer, u64)>,
 }
 
 impl VideoLut {
-    /// Build the shader on `device`.
     pub fn new(device: &wgpu::Device) -> Result<VideoLut, String> {
         let scopes = Scopes::push(device);
         let module =
@@ -178,8 +157,7 @@ impl VideoLut {
         Ok(VideoLut { pipeline, layout, params, lut, lut_key: None, src: None })
     }
 
-    /// Grade `img` through `lut` (identified by `lut_key`: re-uploaded only when it changes)
-    /// into `target`, which must be the frame's size. Submits; doesn't wait.
+    /// Grades `img` through `lut` (re-uploaded only when `lut_key` changes) into `target`; submits without waiting.
     pub fn grade(
         &mut self,
         device: &wgpu::Device,
@@ -193,6 +171,8 @@ impl VideoLut {
         if [img.width, img.height] != target.size || img.data.len() != w.saturating_mul(h) {
             return Err(format!("video frame of {}×{} for a {w}×{h} target", img.width, img.height));
         }
+        // (a frame whose dispatch is past the device's limit fails this frame, not the device)
+        let groups = crate::ctx::Groups::of(device.limits().max_compute_workgroups_per_dimension, "video_lut", [w.div_ceil(16), h.div_ceil(16), 1])?;
         let scopes = Scopes::push(device);
         if self.lut_key != Some(lut_key) {
             let table: Vec<[f32; 4]> = lut.table().iter().map(|c| [c[0], c[1], c[2], 1.0]).collect();
@@ -232,19 +212,20 @@ impl VideoLut {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("video_lut"), timestamp_writes: None });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16) as u32, h.div_ceil(16) as u32, 1);
+            groups.dispatch(&mut pass);
         }
         queue.submit([enc.finish()]);
         let r = scopes.pop();
         if r.is_err() {
-            // the upload may not have happened: upload the table again next time
+            // the upload may not have happened: upload the table again next time (and the frame buffer made under the
+            // scope: kept, an invalid one failed every later frame of its size until a larger one arrived)
             self.lut_key = None;
+            self.src = None;
         }
         r
     }
 }
 
-/// Validation / out-of-memory / internal error scopes around a few calls.
 struct Scopes([wgpu::ErrorScopeGuard; 3]);
 
 impl Scopes {
@@ -271,14 +252,10 @@ mod tests {
     use super::*;
     use lcc_pipeline::Quality;
 
-    // on a thread of its own with a time limit (#3068, `init.rs`): a driver or display server
-    // that never answers skips the test instead of hanging it
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         crate::init::create(wgpu::Backends::all(), || {
             let instance = crate::new_instance(wgpu::InstanceDescriptor::new_without_display_handle());
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| e.to_string())?;
-            // the sRGB view of the frame needs view formats, which downlevel (GL) adapters lack;
-            // the app grades on the CPU there
             if !adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VIEW_FORMATS) {
                 return Err("no view formats".into());
             }
@@ -304,10 +281,11 @@ mod tests {
         s.grading.shadows.sat = 30.0;
         let lut = GradeLut::bake(&s).unwrap();
         let mut img = lcc_scenes::demo_library()[0].render(333, 187);
-        // out-of-range, NaN and the lattice's edges too
         img.data[0] = [f32::NAN, 2.0, -1.0];
         img.data[1] = [1.0, 1.0, 1.0];
         img.data[2] = [0.0, 0.0, 0.0];
+        // +inf is black on the CPU (not finite: 0), where the kernel clamped it to white
+        img.data[3] = [f32::INFINITY, 0.5, f32::NEG_INFINITY];
         let cpu = lut.apply(&img, Quality::Full);
         let mut g = VideoLut::new(&device).unwrap();
         let target = LutTarget::new(&device, img.width, img.height).unwrap();
@@ -316,15 +294,29 @@ mod tests {
         assert_eq!((gpu.width, gpu.height), (cpu.width, cpu.height));
         let worst = cpu.data.iter().zip(&gpu.data).flat_map(|(a, b)| (0..4).map(move |k| a[k].abs_diff(b[k]))).max().unwrap();
         assert!(worst <= 2, "GPU LUT differs from the CPU LUT by {worst} codes");
-        // a new key uploads the new table
         let lut2 = GradeLut::bake(&lcc_develop::DevelopSettings::default()).unwrap();
         g.grade(&device, &queue, &img, 2, &lut2, &target).unwrap();
         let gpu2 = target.read(&device, &queue).unwrap();
         let cpu2 = lut2.apply(&img, Quality::Full);
         let worst2 = cpu2.data.iter().zip(&gpu2.data).flat_map(|(a, b)| (0..4).map(move |k| a[k].abs_diff(b[k]))).max().unwrap();
         assert!(worst2 <= 2, "after a LUT change: {worst2} codes");
-        // a frame of the wrong size is an error, not a panic
         assert!(g.grade(&device, &queue, &lcc_scenes::demo_library()[0].render(10, 10), 2, &lut2, &target).is_err());
         assert!(LutTarget::new(&device, 0, 10).is_err());
+    }
+
+    /// A frame whose dispatch the device's workgroup limit refuses fails that frame, with the limit's text, and the grader
+    /// grades the next one (REVIEW2-189): the counts checked are the counts dispatched.
+    #[test]
+    fn a_frame_over_the_workgroup_limit_fails_the_frame_not_the_grader() {
+        let Some((device, queue)) = device() else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter with view formats");
+            return;
+        };
+        let lut = GradeLut::bake(&lcc_develop::DevelopSettings::default()).unwrap();
+        let img = lcc_scenes::demo_library()[0].render(64, 48);
+        let mut g = VideoLut::new(&device).unwrap();
+        let target = LutTarget::new(&device, img.width, img.height).unwrap();
+        let why = crate::ctx::check_the_limit_of_a_module("video_lut", None, || g.grade(&device, &queue, &img, 1, &lut, &target));
+        assert!(why.contains("video_lut") && why.contains("over the device's limit of 0"), "{why}");
     }
 }

@@ -15,7 +15,6 @@ use crate::eyes::EyeJob;
 use crate::{Result, Session};
 
 const C: &str = "eyes.analyze";
-/// The activity row's label (translated by the frontend).
 pub const LABEL: &str = "Finding eyes for culling";
 
 /// A run in the background, and what it has done so far.
@@ -66,7 +65,6 @@ fn photos(s: &mut Session, p: &Value) -> Result<Vec<PhotoId>> {
     if p.get("ids").is_some() || s.selection.ids.len() > 1 { s.targets(p) } else { Ok(s.visible_cloned()) }
 }
 
-/// `eyes.analyze`.
 pub fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let running = s.eye_prep.as_ref().filter(|r| !r.finished.load(Ordering::Relaxed));
     if p.get("status").and_then(Value::as_bool).unwrap_or(false) {

@@ -1,9 +1,4 @@
-//! Settings ▸ Develop (fork-owned, own design): the Develop tool profiles ([`crate::tool_profiles`]). Pick the
-//! profile in use, make, duplicate, rename and delete the user's own; give one a Custom group of chosen sliders in a
-//! chosen order; switch the panel's groups on and off and hide the sliders and options of each. The built-in
-//! profiles (Default, Witchcraft) show what they hold but can't be changed. Every change runs
-//! `view.toolProfile` / `view.toolProfileEdit`, so agents and the CLI can do the same.
-
+use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
 
 use super::settings::{check, heading, hint, row};
@@ -13,11 +8,9 @@ use crate::theme::Tokens;
 use crate::tool_profiles::{GROUPS, options_of, sliders_of};
 use crate::widgets::{register, text_button};
 
-/// Runs a tool profile command; a refusal is said in a toast.
 fn edit(app: &mut LccApp, ctx: &egui::Context, params: Value) {
-    if let Err(e) = app.run("view.toolProfileEdit", params) {
-        app.toast(ctx, e);
-    }
+    let result = app.run("view.toolProfileEdit", params);
+    app.report(ctx, result);
 }
 
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -35,7 +28,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         let mut chosen = profile.id.clone();
         let combo = crate::widgets::combo_box("toolProfileSettings").width(220.0).selected_text(profile.label()).show_ui(ui, |ui| {
             for (id, label) in &all {
-                let r = ui.selectable_value(&mut chosen, id.clone(), label);
+                let r = ui.pick_value(&mut chosen, id.clone(), label);
                 register(ui.ctx(), format!("toolProfileSettings:{id}"), r.rect);
             }
         });
@@ -43,7 +36,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         if chosen != profile.id
             && let Err(e) = app.run("view.toolProfile", json!({"id": chosen}))
         {
-            app.toast(&ctx, e);
+            app.toast_error(&ctx, e);
         }
     });
     crate::dialog_frame::control_row(ui, |ui| {
@@ -75,7 +68,7 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 if name.trim() != profile.name
                     && let Err(e) = app.run("view.toolProfileEdit", json!({"op": "rename", "id": profile.id, "name": name}))
                 {
-                    app.toast(&ctx, e);
+                    app.toast_error(&ctx, e);
                 }
                 ui.data_mut(|d| d.remove::<String>(key));
             } else if r.cancelled() {
@@ -85,14 +78,31 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     }
-    // everything below changes the profile: shown greyed for a built-in one
     ui.add_enabled_ui(!builtin, |ui| {
         custom_group(app, ui, t, &profile);
         groups(app, ui, t, &profile);
     });
+    tool_row(app, ui, t);
 }
 
-/// The Custom group: its sliders in order, each with Move Up / Move Down / Remove, and a menu to add one.
+fn tool_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    heading(ui, t, "Tool Row");
+    hint(ui, t, "The buttons under the histogram. Right-click the row to move them.");
+    for p in crate::panels::strip::strip_declared(crate::module::ModuleId::Develop).iter().filter(|p| **p != crate::module::PanelId::Edit) {
+        let mut on = !app.ui.hidden_panels.contains(p);
+        let label = if *p == crate::module::PanelId::Reset { "Reset (Compact layout)" } else { crate::panels::classic::title(*p) };
+        if check(ui, &format!("toolRow:{}", p.key()), &mut on, label) {
+            let _ = app.run("panel.show", json!({"panel": p.key(), "visible": on}));
+        }
+    }
+    heading(ui, t, "Masking");
+    let mut detached = app.ui.settings.masks_detached;
+    if check(ui, "settings.masksDetached", &mut detached, "Detach the mask list") {
+        let _ = app.run("view.masksDetached", json!({"on": detached}));
+    }
+    hint(ui, t, "The masks show in a window of their own over the photo; Feather, Refine Edges and the mask's sliders stay in the panel.");
+}
+
 fn custom_group(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, profile: &crate::tool_profiles::ToolProfile) {
     let ctx = ui.ctx().clone();
     heading(ui, t, "Custom");
@@ -132,7 +142,7 @@ fn custom_group(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, profile: &crate
                     }
                     ui.label(egui::RichText::new(crate::i18n::tr(title)).small().weak());
                     for s in sliders {
-                        let r = ui.selectable_label(false, crate::i18n::tr(s.label));
+                        let r = ui.pick_label(false, crate::i18n::tr(s.label));
                         register(ui.ctx(), format!("toolCustomAdd:{}", s.id), r.rect);
                         if r.clicked() {
                             add = Some(s.id.to_string());
@@ -147,7 +157,6 @@ fn custom_group(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, profile: &crate
     });
 }
 
-/// The panel's groups: each switched on or off, and when on, its sliders and options one by one.
 fn groups(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, profile: &crate::tool_profiles::ToolProfile) {
     let ctx = ui.ctx().clone();
     heading(ui, t, "Groups");

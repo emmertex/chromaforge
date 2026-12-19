@@ -14,11 +14,15 @@ use std::sync::{Arc, Mutex};
 
 const MAX_PAGE_ID: u32 = 16_777_216;
 const MAX_COLUMNS: usize = 16_384;
+/// How many unusable table names the schema read keeps, so a hostile schema can't make the list grow without bound.
+const MAX_UNREADABLE_TABLES: usize = 256;
+/// The rows a whole-table read (the schema, a test's) collects.
 const MAX_ROWS: usize = 1_000_000;
 const MAX_CELLS: usize = 4_000_000;
 pub(crate) const MAX_WAL_BYTES: u64 = 1 << 30;
 const MAX_VISITED_BTREE_PAGES: usize = MAX_CELLS;
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+/// The payload a whole-table read (the schema, a test's) collects.
 const MAX_TABLE_PAYLOAD: usize = 256 * 1024 * 1024;
 const MAX_OVERFLOW_PAGES: usize = 1_048_576;
 const MAX_BTREE_DEPTH: usize = 64;
@@ -57,6 +61,8 @@ pub struct Database {
     page_count: u32,
     tables: Vec<LiveTable>,
     rowid_aliases: HashMap<u32, usize>,
+    /// Tables the schema names whose definition can't be used, at most [`MAX_UNREADABLE_TABLES`].
+    unreadable_tables: Vec<String>,
 }
 
 enum MainPages {
@@ -342,14 +348,67 @@ enum TextEncoding {
 
 /// Walk state: pages visited (cycle guard and visited-page budget), the payload decoded so far, and the consumer
 /// each row is handed to as it is decoded, so a table's memory is what the consumer keeps, not the table's size.
-/// `payload_budget` caps the total payload: `MAX_TABLE_PAYLOAD` for walks whose consumer keeps every row, and for
-/// every walk the database's own size. An honest table's payloads never add up to more than the database; a hostile
+/// `payload_budget` caps the total payload: `MAX_TABLE_PAYLOAD` for the schema walk, and for every walk the
+/// database's own size. An honest table's payloads never add up to more than the database; a hostile
 /// one can point many cells at the same record or overflow chain, and a streaming walk must not decode that forever.
+/// `strict` walks (the schema) fail on the first bad record; the others skip it and count it in `stats`, so one
+/// oversized or malformed record costs that record, never the whole table (issue #1311).
 struct WalkState<'f> {
     seen: HashSet<u32>,
     payload_total: usize,
     payload_budget: usize,
+    strict: bool,
+    stats: WalkStats,
     sink: &'f mut dyn FnMut(Record) -> Result<(), String>,
+    /// Reads a record past `MAX_PAYLOAD` instead of skipping it: each of its large values goes, piece by piece, to the
+    /// filter this gives for its column (`None`: the record is skipped as before).
+    large: Option<LargeValues<'f>>,
+}
+
+/// A consumer of one large text or blob value, fed a piece at a time (issue #1311): it keeps what it needs and gives
+/// the value the record carries in its place.
+pub(crate) trait ValueFilter {
+    fn feed(&mut self, piece: &[u8]) -> Result<(), String>;
+    fn finish(self: Box<Self>) -> Result<Value, String>;
+}
+
+/// The filter for column `index` of a large record (`text`: a text value, else a blob), or `None` for a column whose
+/// large value can't be read in pieces.
+pub(crate) type LargeValues<'f> = &'f dyn Fn(usize, bool) -> Option<Box<dyn ValueFilter>>;
+
+/// A value of a large record bigger than this goes to its column's filter; smaller ones are read as usual.
+const LARGE_VALUE: usize = 1 << 20;
+/// The most header a large record may have (a few bytes per column).
+const MAX_LARGE_HEADER: usize = 1 << 20;
+
+/// What a table walk left out or read approximately: records it could not read (with the first reason), and text
+/// values that were not valid UTF-8 and were read with replacement characters.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct WalkStats {
+    pub(crate) skipped: usize,
+    pub(crate) first_skip: Option<String>,
+    pub(crate) lossy_text: usize,
+}
+
+impl WalkStats {
+    /// Plain-words notes for the import's warnings about table `name`, empty when nothing was left out.
+    pub(crate) fn notes(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.skipped > 0 {
+            let why = self.first_skip.as_deref().unwrap_or("unreadable record");
+            let records = if self.skipped == 1 { "1 record".to_string() } else { format!("{} records", self.skipped) };
+            out.push(format!(
+                "Lightroom table {name}: {records} could not be read and were left out (first: {why}); the rest of the table was imported"
+            ));
+        }
+        if self.lossy_text > 0 {
+            out.push(format!(
+                "Lightroom table {name}: {} text values were not valid UTF-8 and were read with replacement characters",
+                self.lossy_text
+            ));
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +422,7 @@ struct WalOverlay {
 struct SchemaInfo {
     tables: Vec<LiveTable>,
     aliases: HashMap<u32, usize>,
+    unreadable: Vec<String>,
 }
 
 impl Database {
@@ -487,10 +547,21 @@ impl Database {
             _ => return Err("unsupported SQLite text encoding".into()),
         };
 
-        let mut db = Self { main, wal, page_size, reserved, encoding, page_count, tables: Vec::new(), rowid_aliases: HashMap::new() };
+        let mut db = Self {
+            main,
+            wal,
+            page_size,
+            reserved,
+            encoding,
+            page_count,
+            tables: Vec::new(),
+            rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
+        };
         let schema = db.parse_schema(cancel)?;
         db.tables = schema.tables;
         db.rowid_aliases = schema.aliases;
+        db.unreadable_tables = schema.unreadable;
         Ok(db)
     }
 
@@ -509,6 +580,13 @@ impl Database {
             }
         }
         Ok(None)
+    }
+
+    /// Whether the schema names a table `name` whose definition this reader can't use (`WITHOUT ROWID`, a definition
+    /// it can't parse, too many columns): such a table reads as absent, so a caller says why instead of importing
+    /// every photo without what it holds (issue #1590).
+    pub(crate) fn is_unreadable_table(&self, name: &str) -> bool {
+        self.unreadable_tables.iter().any(|t| t == name)
     }
 
     pub(crate) fn has_observed_source_failure(&self) -> bool {
@@ -549,40 +627,46 @@ impl Database {
         visited_page_budget: usize,
     ) -> Result<Vec<Record>, String> {
         let mut out = Vec::new();
-        self.walk_rows(rootpage, ncols, cancel, visited_page_budget, Some(MAX_TABLE_PAYLOAD), &mut |record| keep_row(&mut out, record))?;
+        let stats =
+            self.walk_rows(rootpage, ncols, cancel, visited_page_budget, Some(MAX_TABLE_PAYLOAD), None, &mut |record| keep_row(&mut out, record))?;
+        if let Some(why) = stats.first_skip {
+            return Err(why);
+        }
         Ok(out)
     }
 
     /// Stream a table B-tree's rows to `sink` in rowid order, decoding up to `ncols` values per record. Only one
     /// record (bounded by `MAX_PAYLOAD`) is held at a time, so a table of any size costs what `sink` keeps; pages are
-    /// read from the file one at a time. An error from `sink` (or cancellation) stops the walk and is returned.
+    /// read from the file one at a time. An error from `sink` (or cancellation) stops the walk and is returned. What
+    /// the caller keeps of the rows is its to bound (the catalog reader charges a memory budget, issue #1361); the
+    /// walk itself may visit as many pages as the file has, each once.
     pub(crate) fn for_each_row_with_cancel(
         &self,
         rootpage: u32,
         ncols: usize,
         cancel: &std::sync::atomic::AtomicBool,
         sink: &mut dyn FnMut(Record) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.walk_rows(rootpage, ncols, cancel, MAX_VISITED_BTREE_PAGES, None, sink)
+    ) -> Result<WalkStats, String> {
+        self.walk_rows(rootpage, ncols, cancel, self.visited_page_budget(), None, None, sink)
     }
 
-    /// [`Database::for_each_row_with_cancel`] for consumers that keep every row: the walk stops past a million rows
-    /// or `MAX_TABLE_PAYLOAD` bytes of payload.
-    pub(crate) fn for_each_kept_row_with_cancel(
+    /// The pages one table walk may visit: every page of the file, and never fewer than `MAX_VISITED_BTREE_PAGES`
+    /// (issue #1361: a catalog's large tables have no row cap).
+    fn visited_page_budget(&self) -> usize {
+        usize::try_from(self.page_count).unwrap_or(usize::MAX).max(MAX_VISITED_BTREE_PAGES)
+    }
+
+    /// [`Database::for_each_row_with_cancel`] that also reads records past `MAX_PAYLOAD`, handing each of their large
+    /// values to `large`'s filter for its column, in constant memory (issue #1311).
+    pub(crate) fn for_each_row_with_large(
         &self,
         rootpage: u32,
         ncols: usize,
         cancel: &std::sync::atomic::AtomicBool,
+        large: LargeValues<'_>,
         sink: &mut dyn FnMut(Record) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let mut rows = 0usize;
-        self.walk_rows(rootpage, ncols, cancel, MAX_VISITED_BTREE_PAGES, Some(MAX_TABLE_PAYLOAD), &mut |record| {
-            if rows >= MAX_ROWS {
-                return Err("SQLite table contains more than one million records".into());
-            }
-            rows += 1;
-            sink(record)
-        })
+    ) -> Result<WalkStats, String> {
+        self.walk_rows(rootpage, ncols, cancel, self.visited_page_budget(), None, Some(large), sink)
     }
 
     fn walk_rows(
@@ -592,8 +676,9 @@ impl Database {
         cancel: &std::sync::atomic::AtomicBool,
         visited_page_budget: usize,
         payload_budget: Option<usize>,
+        large: Option<LargeValues<'_>>,
         sink: &mut dyn FnMut(Record) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<WalkStats, String> {
         check_cancelled(cancel)?;
         if !(1..=MAX_PAGE_ID).contains(&rootpage) || rootpage > self.page_count {
             return Err("table root page is outside database".into());
@@ -604,9 +689,46 @@ impl Database {
         let alias = self.rowid_aliases.get(&rootpage).copied();
         let database_size = usize::try_from(self.page_count).unwrap_or(usize::MAX).saturating_mul(self.page_size);
         let payload_budget = payload_budget.map_or(database_size, |budget| budget.min(database_size));
-        let mut state = WalkState { seen: HashSet::new(), payload_total: 0, payload_budget, sink };
+        let mut state = WalkState { seen: HashSet::new(), payload_total: 0, payload_budget, strict: false, stats: WalkStats::default(), sink, large };
         self.visit_table(rootpage, ncols, alias, 0, cancel, visited_page_budget, &mut state)?;
-        check_cancelled(cancel)
+        check_cancelled(cancel)?;
+        Ok(state.stats)
+    }
+
+    /// One leaf cell's record: its values, or an error that concerns this record alone (too large, a broken overflow
+    /// chain, a malformed header). `lossy` counts its text values that were not valid UTF-8.
+    #[allow(clippy::too_many_arguments)]
+    fn leaf_record(
+        &self,
+        page: &[u8],
+        at: usize,
+        payload_len: usize,
+        rowid: i64,
+        ncols: usize,
+        alias: Option<usize>,
+        cancel: &std::sync::atomic::AtomicBool,
+        lossy: &mut usize,
+        large: Option<LargeValues<'_>>,
+    ) -> Result<Vec<Value>, String> {
+        let mut values = if payload_len <= MAX_PAYLOAD {
+            let payload = self.payload(page, at, payload_len, cancel)?;
+            decode_record(&payload, ncols, self.encoding, lossy)?
+        } else if let Some(large) = large {
+            let mut reader = LargeRecord::new(ncols, self.encoding, large);
+            self.payload_chunks(page, at, payload_len, cancel, &mut |_| Ok(()), &mut |piece| reader.feed(piece, lossy))?;
+            reader.finish()?
+        } else {
+            return Err("SQLite record payload is too large".into());
+        };
+        if let Some(index) = alias {
+            if index >= values.len() {
+                return Err("INTEGER PRIMARY KEY column is missing from record".into());
+            }
+            if let Some(value @ Value::Null) = values.get_mut(index) {
+                *value = Value::Integer(rowid);
+            }
+        }
+        Ok(values)
     }
 
     fn page(&self, page_id: u32, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, String> {
@@ -684,25 +806,32 @@ impl Database {
                     }
                     let mut at = cell;
                     let payload_len = usize_from_u64(read_varint(content, &mut at)?, "payload length")?;
-                    if payload_len > MAX_PAYLOAD {
-                        return Err("SQLite record payload is too large".into());
-                    }
                     let rowid = i64::from_be_bytes(read_varint(content, &mut at)?.to_be_bytes());
-                    state.payload_total = state.payload_total.checked_add(payload_len).ok_or("SQLite table payload total overflow")?;
-                    if state.payload_total > state.payload_budget {
-                        return Err("SQLite table payload exceeds bounded import size".into());
+                    // An oversized record is never read, so it is not charged; every record read is, before reading.
+                    if payload_len <= MAX_PAYLOAD {
+                        state.payload_total = state.payload_total.checked_add(payload_len).ok_or("SQLite table payload total overflow")?;
+                        if state.payload_total > state.payload_budget {
+                            return Err("SQLite table payload exceeds bounded import size".into());
+                        }
                     }
-                    let payload = self.payload(&page, at, payload_len, cancel)?;
-                    let mut values = decode_record(&payload, ncols, self.encoding)?;
+                    let mut lossy = 0usize;
+                    let values = match self.leaf_record(&page, at, payload_len, rowid, ncols, alias, cancel, &mut lossy, state.large) {
+                        Ok(values) => values,
+                        Err(error) => {
+                            // cancellation, a failing source file, and schema walks still stop the walk
+                            check_cancelled(cancel)?;
+                            if state.strict || self.has_observed_source_failure() {
+                                return Err(error);
+                            }
+                            state.stats.skipped = state.stats.skipped.saturating_add(1);
+                            if state.stats.first_skip.is_none() {
+                                state.stats.first_skip = Some(format!("row {rowid}: {error}"));
+                            }
+                            continue;
+                        }
+                    };
+                    state.stats.lossy_text = state.stats.lossy_text.saturating_add(lossy);
                     check_cancelled(cancel)?;
-                    if let Some(index) = alias {
-                        if index >= values.len() {
-                            return Err("INTEGER PRIMARY KEY column is missing from record".into());
-                        }
-                        if let Some(value @ Value::Null) = values.get_mut(index) {
-                            *value = Value::Integer(rowid);
-                        }
-                    }
                     (state.sink)(Record { values })?;
                 }
                 Ok(())
@@ -742,6 +871,32 @@ impl Database {
     }
 
     fn payload(&self, page: &[u8], cell_at: usize, payload_len: usize, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, String> {
+        let out = std::cell::RefCell::new(Vec::new());
+        self.payload_chunks(
+            page,
+            cell_at,
+            payload_len,
+            cancel,
+            &mut |capacity| out.borrow_mut().try_reserve_exact(capacity).map_err(|_| "unable to reserve bounded SQLite payload".to_string()),
+            &mut |piece| {
+                out.borrow_mut().extend_from_slice(piece);
+                Ok(())
+            },
+        )?;
+        Ok(out.into_inner())
+    }
+
+    /// A record's payload handed to `piece` a page at a time (the cell's local part, then each overflow page's), so a
+    /// record of any size is read in constant memory. `reserve` is told first how many bytes will come at most.
+    fn payload_chunks(
+        &self,
+        page: &[u8],
+        cell_at: usize,
+        payload_len: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        reserve: &mut dyn FnMut(usize) -> Result<(), String>,
+        piece: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         check_cancelled(cancel)?;
         let usable = self.page_size.checked_sub(self.reserved).ok_or("invalid usable page size")?;
         if usable < 8 {
@@ -775,12 +930,11 @@ impl Database {
             .checked_mul(usable.checked_sub(4).ok_or("SQLite usable page size is too small")?)
             .ok_or("SQLite overflow capacity overflow")?;
         let capacity = local.checked_add(overflow_bytes).ok_or("SQLite payload capacity overflow")?.min(payload_len);
-        let mut out = Vec::new();
-        out.try_reserve_exact(capacity).map_err(|_| "unable to reserve bounded SQLite payload")?;
-        out.extend_from_slice(page.get(cell_at..local_end).ok_or("truncated SQLite cell payload")?);
+        reserve(capacity)?;
+        piece(page.get(cell_at..local_end).ok_or("truncated SQLite cell payload")?)?;
         let mut remaining = payload_len.checked_sub(local).ok_or("SQLite payload length is too small")?;
         if remaining == 0 {
-            return Ok(out);
+            return Ok(());
         }
         let overflow_at = local_end;
         match overflow_at.checked_add(4) {
@@ -800,14 +954,14 @@ impl Database {
             let overflow = self.page(next, cancel)?;
             let take = remaining.min(usable.checked_sub(4).ok_or("SQLite usable page size is too small")?);
             let end = 4usize.checked_add(take).ok_or("overflow payload offset")?;
-            out.extend_from_slice(overflow.get(4..end).ok_or("truncated SQLite overflow page")?);
+            piece(overflow.get(4..end).ok_or("truncated SQLite overflow page")?)?;
             remaining -= take;
             check_cancelled(cancel)?;
             if remaining > 0 {
                 next = be_u32_at(&overflow, 0)?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn parse_schema(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<SchemaInfo, String> {
@@ -815,9 +969,17 @@ impl Database {
         let mut tables = Vec::new();
         let mut roots = HashSet::new();
         let mut aliases = HashMap::new();
+        let mut unreadable = Vec::new();
         let mut rows = Vec::new();
-        let mut state =
-            WalkState { seen: HashSet::new(), payload_total: 0, payload_budget: MAX_TABLE_PAYLOAD, sink: &mut |record| keep_row(&mut rows, record) };
+        let mut state = WalkState {
+            seen: HashSet::new(),
+            payload_total: 0,
+            payload_budget: MAX_TABLE_PAYLOAD,
+            strict: true,
+            stats: WalkStats::default(),
+            sink: &mut |record| keep_row(&mut rows, record),
+            large: None,
+        };
         self.visit_table(1, 5, None, 0, cancel, MAX_VISITED_BTREE_PAGES, &mut state)?;
         for record in rows {
             check_cancelled(cancel)?;
@@ -838,16 +1000,33 @@ impl Database {
             if !kind.eq_ignore_ascii_case("table") {
                 continue;
             }
+            let mut note_unreadable = |name: String| -> Result<(), String> {
+                if unreadable.len() < MAX_UNREADABLE_TABLES {
+                    unreadable.try_reserve(1).map_err(|_| "unable to reserve bounded SQLite schema tables")?;
+                    unreadable.push(name);
+                }
+                Ok(())
+            };
             let rootpage = match record.values.get(3) {
                 Some(Value::Integer(n)) if *n > 0 => u32::try_from(*n).map_err(|_| "sqlite_schema root page is invalid")?,
-                _ => continue,
+                _ => {
+                    note_unreadable(name)?;
+                    continue;
+                }
             };
             let sql = match record.values.get(4) {
                 Some(Value::Text(s)) => s,
-                _ => continue,
+                _ => {
+                    note_unreadable(name)?;
+                    continue;
+                }
             };
-            let Ok((column_names, alias)) = parse_create_table(sql) else { continue };
+            let Ok((column_names, alias)) = parse_create_table(sql) else {
+                note_unreadable(name)?;
+                continue;
+            };
             if column_names.len() > MAX_COLUMNS {
+                note_unreadable(name)?;
                 continue;
             }
             if !roots.insert(rootpage) {
@@ -861,7 +1040,7 @@ impl Database {
             tables.push(LiveTable { name, rootpage, column_names: Some(column_names) });
         }
         check_cancelled(cancel)?;
-        Ok(SchemaInfo { tables, aliases })
+        Ok(SchemaInfo { tables, aliases, unreadable })
     }
 }
 
@@ -945,7 +1124,176 @@ fn parse_wal(wal: &[u8], page_size: usize) -> Result<WalOverlay, String> {
     Ok(WalOverlay { page_size, frame_count, pages: overlay, page_count })
 }
 
-fn decode_record(payload: &[u8], ncols: usize, encoding: TextEncoding) -> Result<Vec<Value>, String> {
+/// A record past `MAX_PAYLOAD`, read from its payload's pieces (issue #1311): its header and small values are held as
+/// usual, each large text or blob value goes to its column's [`ValueFilter`] as it comes, so the record costs what
+/// the filters keep.
+struct LargeRecord<'f> {
+    ncols: usize,
+    encoding: TextEncoding,
+    large: LargeValues<'f>,
+    /// The header while it is read; then empty.
+    header: Vec<u8>,
+    serials: Option<Vec<u64>>,
+    /// The value being read: its index, its bytes still to come, and where they go.
+    column: usize,
+    left: usize,
+    small: Vec<u8>,
+    filter: Option<Box<dyn ValueFilter>>,
+    values: Vec<Value>,
+}
+
+/// A serial type's value kind (12 blob, 13 text, else the number kinds) and length in bytes.
+fn serial_len(serial: u64) -> Result<(u8, usize), String> {
+    Ok(match serial {
+        0 | 8 | 9 => (0, 0),
+        1 => (1, 1),
+        2 => (2, 2),
+        3 => (3, 3),
+        4 => (4, 4),
+        5 => (5, 6),
+        6 | 7 => (6, 8),
+        10 | 11 => return Err("reserved SQLite serial type".into()),
+        n => {
+            let text = n % 2 == 1;
+            (if text { 13 } else { 12 }, usize_from_u64((n - if text { 13 } else { 12 }) / 2, "SQLite field length")?)
+        }
+    })
+}
+
+impl<'f> LargeRecord<'f> {
+    fn new(ncols: usize, encoding: TextEncoding, large: LargeValues<'f>) -> Self {
+        LargeRecord {
+            ncols,
+            encoding,
+            large,
+            header: Vec::new(),
+            serials: None,
+            column: 0,
+            left: 0,
+            small: Vec::new(),
+            filter: None,
+            values: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, mut piece: &[u8], lossy: &mut usize) -> Result<(), String> {
+        while !piece.is_empty() {
+            let Some(serials) = &self.serials else {
+                piece = self.feed_header(piece)?;
+                continue;
+            };
+            if self.left == 0 && self.filter.is_none() && self.small.is_empty() {
+                // the next value starts
+                let Some(&serial) = serials.get(self.column) else {
+                    return Err("SQLite record body is longer than its header says".into());
+                };
+                let (kind, len) = serial_len(serial)?;
+                self.left = len;
+                if len > LARGE_VALUE {
+                    let filter = (self.large)(self.column, kind == 13).ok_or("SQLite record value is too large")?;
+                    self.filter = Some(filter);
+                } else {
+                    self.small.try_reserve_exact(len).map_err(|_| "unable to reserve SQLite value")?;
+                }
+                if len == 0 {
+                    self.end_value(lossy)?;
+                    continue;
+                }
+            }
+            let take = self.left.min(piece.len());
+            let (now, rest) = piece.split_at(take);
+            match &mut self.filter {
+                Some(f) => f.feed(now)?,
+                None => self.small.extend_from_slice(now),
+            }
+            self.left -= take;
+            piece = rest;
+            if self.left == 0 {
+                self.end_value(lossy)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take header bytes from `piece`; returns what follows the header.
+    fn feed_header<'p>(&mut self, piece: &'p [u8]) -> Result<&'p [u8], String> {
+        let mut at = 0;
+        let want = match read_varint(&self.header, &mut at) {
+            Ok(n) if self.header.len() >= at => usize_from_u64(n, "record header length")?,
+            _ => {
+                // the header's length is still to come: a byte at a time (a varint is at most 9)
+                let (first, rest) = piece.split_at(1);
+                self.header.extend_from_slice(first);
+                if self.header.len() > 9 {
+                    return Err("SQLite record header is malformed".into());
+                }
+                return Ok(rest);
+            }
+        };
+        if want > MAX_LARGE_HEADER || want < at {
+            return Err("invalid SQLite record header length".into());
+        }
+        let take = want.saturating_sub(self.header.len()).min(piece.len());
+        let (now, rest) = piece.split_at(take);
+        self.header.extend_from_slice(now);
+        if self.header.len() == want {
+            let mut serials = Vec::new();
+            while at < want {
+                if serials.len() >= self.ncols {
+                    return Err("SQLite record has more columns than table schema".into());
+                }
+                serials.push(read_varint(&self.header, &mut at)?);
+            }
+            if at != want {
+                return Err("SQLite record header is malformed".into());
+            }
+            self.header = Vec::new();
+            // values of no length (NULL, 0, 1) are taken at once
+            self.serials = Some(serials);
+            self.take_empty_values()?;
+        }
+        Ok(rest)
+    }
+
+    fn take_empty_values(&mut self) -> Result<(), String> {
+        while let Some(&serial) = self.serials.as_ref().and_then(|s| s.get(self.column)) {
+            if serial_len(serial)?.1 != 0 {
+                break;
+            }
+            let mut body = 0;
+            let mut lossy = 0;
+            self.values.push(serial_value(&[], &mut body, serial, self.encoding, &mut lossy)?.0);
+            self.column += 1;
+        }
+        Ok(())
+    }
+
+    fn end_value(&mut self, lossy: &mut usize) -> Result<(), String> {
+        let serial = self.serials.as_ref().and_then(|s| s.get(self.column)).copied().ok_or("SQLite record header is malformed")?;
+        let value = match self.filter.take() {
+            Some(f) => f.finish()?,
+            None => {
+                let mut body = 0;
+                let bytes = std::mem::take(&mut self.small);
+                serial_value(&bytes, &mut body, serial, self.encoding, lossy)?.0
+            }
+        };
+        self.values.push(value);
+        self.column += 1;
+        self.take_empty_values()
+    }
+
+    fn finish(mut self) -> Result<Vec<Value>, String> {
+        let n = self.serials.as_ref().map_or(0, Vec::len);
+        if self.serials.is_none() || self.column < n || self.left > 0 {
+            return Err("SQLite record body is truncated".into());
+        }
+        self.values.resize(self.ncols, Value::Null);
+        Ok(self.values)
+    }
+}
+
+fn decode_record(payload: &[u8], ncols: usize, encoding: TextEncoding, lossy: &mut usize) -> Result<Vec<Value>, String> {
     let mut at = 0;
     let header_len = usize_from_u64(read_varint(payload, &mut at)?, "record header length")?;
     if header_len < at || header_len > payload.len() {
@@ -964,7 +1312,7 @@ fn decode_record(payload: &[u8], ncols: usize, encoding: TextEncoding) -> Result
     let mut body = header_len;
     let mut values = Vec::with_capacity(ncols);
     for serial in serials {
-        let (value, size) = serial_value(payload, &mut body, serial, encoding)?;
+        let (value, size) = serial_value(payload, &mut body, serial, encoding, lossy)?;
         values.push(value);
         if values.len() > MAX_COLUMNS {
             return Err("SQLite record has too many columns".into());
@@ -978,7 +1326,7 @@ fn decode_record(payload: &[u8], ncols: usize, encoding: TextEncoding) -> Result
     Ok(values)
 }
 
-fn serial_value(payload: &[u8], body: &mut usize, serial: u64, encoding: TextEncoding) -> Result<(Value, usize), String> {
+fn serial_value(payload: &[u8], body: &mut usize, serial: u64, encoding: TextEncoding, lossy: &mut usize) -> Result<(Value, usize), String> {
     let (kind, len) = match serial {
         0 => (0, 0),
         1 => (1, 1),
@@ -1028,16 +1376,27 @@ fn serial_value(payload: &[u8], body: &mut usize, serial: u64, encoding: TextEnc
         8 => Value::Integer(0),
         9 => Value::Integer(1),
         12 => Value::Blob(bytes.to_vec()),
-        13 => Value::Text(decode_text(bytes, encoding)?),
+        13 => {
+            let (text, replaced) = decode_text(bytes, encoding)?;
+            if replaced {
+                *lossy = lossy.saturating_add(1);
+            }
+            Value::Text(text)
+        }
         _ => return Err("invalid SQLite field type".into()),
     };
     *body = end;
     Ok((value, len))
 }
 
-fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String, String> {
+/// A text value, and whether invalid UTF-8 or UTF-16 in it was replaced with U+FFFD (Lightroom catalogs hold text
+/// written by many tools over many years; one bad byte must not cost the record).
+fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<(String, bool), String> {
     match encoding {
-        TextEncoding::Utf8 => String::from_utf8(bytes.to_vec()).map_err(|_| "invalid UTF-8 SQLite text".into()),
+        TextEncoding::Utf8 => match std::str::from_utf8(bytes) {
+            Ok(text) => Ok((text.to_string(), false)),
+            Err(_) => Ok((String::from_utf8_lossy(bytes).into_owned(), true)),
+        },
         TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
             if !bytes.len().is_multiple_of(2) {
                 return Err("odd-length UTF-16 SQLite text".into());
@@ -1056,7 +1415,11 @@ fn decode_text(bytes: &[u8], encoding: TextEncoding) -> Result<String, String> {
                     })
                 })
                 .collect();
-            String::from_utf16(&units?).map_err(|_| "invalid UTF-16 SQLite text".into())
+            let units = units?;
+            match String::from_utf16(&units) {
+                Ok(text) => Ok((text, false)),
+                Err(_) => Ok((String::from_utf16_lossy(&units), true)),
+            }
         }
     }
 }
@@ -1802,6 +2165,7 @@ mod tests {
             page_count: 5,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         CANCEL_AFTER_OVERFLOW_TEST.store(false, Ordering::Relaxed);
         OVERFLOW_PAGE_READS_TEST.store(0, Ordering::Relaxed);
@@ -1839,6 +2203,7 @@ mod tests {
             page_count: 4,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         assert_eq!(db.read_table(2, 1).unwrap().len(), 2);
     }
@@ -1869,6 +2234,7 @@ mod tests {
             page_count: 7,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let rows = db.read_table(1, 1).expect("valid five-page tree must use the production page budget in unit tests");
         assert_eq!(rows.len(), 3);
@@ -1900,6 +2266,7 @@ mod tests {
             page_count: 7,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = std::sync::atomic::AtomicBool::new(false);
         let error = db.read_table_with_page_budget(1, 1, &never_cancel, 3).expect_err("a five-page traversal must exceed its injected test budget");
@@ -2185,6 +2552,7 @@ mod tests {
             page_count: 1,
             tables: Vec::new(),
             rowid_aliases: aliases,
+            unreadable_tables: Vec::new(),
         };
         let rows = db.read_table(1, 1).unwrap();
         assert_eq!(rows.first().and_then(|row| row.values.first()), Some(&Value::Integer(-1)));
@@ -2205,6 +2573,7 @@ mod tests {
             page_count: 1,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         assert!(db.read_table(1, 1).is_err());
     }
@@ -2212,10 +2581,10 @@ mod tests {
     #[test]
     fn utf16_and_overflow_payloads_are_supported() {
         let mut payload = vec![2, 17, b'A', 0];
-        assert_eq!(decode_record(&payload, 1, TextEncoding::Utf16Le).unwrap(), vec![Value::Text("A".into())]);
+        assert_eq!(decode_record(&payload, 1, TextEncoding::Utf16Le, &mut 0).unwrap(), vec![Value::Text("A".into())]);
         payload.clear();
         payload.extend([2, 17, 0, b'A']);
-        assert_eq!(decode_record(&payload, 1, TextEncoding::Utf16Be).unwrap(), vec![Value::Text("A".into())]);
+        assert_eq!(decode_record(&payload, 1, TextEncoding::Utf16Be, &mut 0).unwrap(), vec![Value::Text("A".into())]);
 
         let mut main = vec![0u8; 2 * 512];
         let db = Database {
@@ -2227,6 +2596,7 @@ mod tests {
             page_count: 2,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let mut cell_page = vec![b'x'; 512];
         // For a 512-byte table leaf & 600-byte payload, SQLite stores 92
@@ -2275,6 +2645,7 @@ mod tests {
             page_count: 1,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = std::sync::atomic::AtomicBool::new(false);
         assert!(db.payload(&page, 0, 600, &never_cancel).is_err());
@@ -2319,6 +2690,7 @@ mod tests {
             page_count: u32::try_from(2 + leaves).unwrap(),
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = AtomicBool::new(false);
         let (mut count, mut sum) = (0u64, 0i64);
@@ -2332,7 +2704,6 @@ mod tests {
         .unwrap();
         assert_eq!((count, sum), (ROWS, 7 * ROWS as i64));
         assert!(db.read_table(2, 1).is_err(), "collecting a whole table stays capped");
-        assert!(db.for_each_kept_row_with_cancel(2, 1, &never_cancel, &mut |_| Ok(())).is_err(), "a kept walk stays capped");
         // A sink error stops the walk and is returned.
         let mut seen = 0;
         let stopped = db.for_each_row_with_cancel(2, 1, &never_cancel, &mut |_| {
@@ -2370,6 +2741,7 @@ mod tests {
             page_count: 2,
             tables: Vec::new(),
             rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
         };
         let never_cancel = AtomicBool::new(false);
         let mut rows = 0;
@@ -2378,6 +2750,69 @@ mod tests {
             Ok(())
         });
         assert!(walked.is_err() && rows > 0 && rows < 100, "{walked:?} after {rows} rows");
+    }
+
+    /// Hostile records each cost only themselves (issue #1311): a record claiming more than `MAX_PAYLOAD`, one whose
+    /// header is malformed and one with a reserved serial type are left out and
+    /// counted; invalid UTF-8 is read with replacement characters and counted; the good rows around them all arrive.
+    #[test]
+    fn bad_records_are_skipped_and_counted_not_the_table() {
+        const PAGE: usize = 4096;
+        let mut main = vec![0u8; PAGE * 2];
+        let mut cells: Vec<Vec<u8>> = Vec::new();
+        let record = |rowid: u64, payload: &[u8]| {
+            let mut cell = varint(payload.len() as u64);
+            cell.extend(varint(rowid));
+            cell.extend(payload);
+            cell
+        };
+        cells.push(record(1, &[2, 1, 7])); // good: integer 7
+        let mut oversized = varint(MAX_PAYLOAD as u64 + 1);
+        oversized.extend(varint(2));
+        oversized.extend([0u8; 8]);
+        cells.push(oversized);
+        cells.push(record(3, &[9, 1, 7])); // header length past the payload
+        cells.push(record(4, &[2, 10])); // reserved serial type
+        cells.push(record(6, &[2, 0x13, 0xff, 0xfe, b'a'])); // text "\xff\xfea" (invalid UTF-8)
+        cells.push(record(7, &[2, 1, 9])); // good: integer 9
+        let leaf = &mut main[PAGE..];
+        leaf[0] = 0x0d;
+        leaf[3..5].copy_from_slice(&u16::try_from(cells.len()).unwrap().to_be_bytes());
+        let mut end = PAGE;
+        for (i, cell) in cells.iter().enumerate() {
+            end -= cell.len();
+            leaf[end..end + cell.len()].copy_from_slice(cell);
+            leaf[8 + i * 2..10 + i * 2].copy_from_slice(&u16::try_from(end).unwrap().to_be_bytes());
+        }
+        let db = Database {
+            main: MainPages::Bytes(main),
+            wal: None,
+            page_size: PAGE,
+            reserved: 0,
+            encoding: TextEncoding::Utf8,
+            page_count: 2,
+            tables: Vec::new(),
+            rowid_aliases: HashMap::new(),
+            unreadable_tables: Vec::new(),
+        };
+        let never_cancel = AtomicBool::new(false);
+        let mut got = Vec::new();
+        let stats = db
+            .for_each_row_with_cancel(2, 1, &never_cancel, &mut |r| {
+                got.push(r.values);
+                Ok(())
+            })
+            .expect("bad records never fail the walk");
+        assert_eq!(got, vec![vec![Value::Integer(7)], vec![Value::Text("\u{fffd}\u{fffd}a".into())], vec![Value::Integer(9)]]);
+        assert_eq!((stats.skipped, stats.lossy_text), (3, 1));
+        assert!(stats.first_skip.as_deref().is_some_and(|why| why.contains("row 2") && why.contains("too large")), "{stats:?}");
+        let notes = stats.notes("T");
+        assert!(notes.iter().any(|n| n.contains("3 records") && n.contains("left out")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("replacement characters")), "{notes:?}");
+        // a kept walk skips the same way; a cancelled one still stops
+        assert_eq!(db.for_each_row_with_cancel(2, 1, &never_cancel, &mut |_| Ok(())).map(|s| s.skipped), Ok(3));
+        assert!(db.for_each_row_with_cancel(2, 1, &AtomicBool::new(true), &mut |_| Ok(())).is_err());
+        assert!(WalkStats::default().notes("T").is_empty(), "a clean walk adds no warning");
     }
 }
 
@@ -2394,5 +2829,77 @@ mod column_limit_tests {
         assert!(parse_create_table(&sql).unwrap_err().contains("too many columns"));
         assert!(parse_create_table("CREATE TABLE t (a TEXT, a INTEGER)").unwrap_err().contains("duplicate"));
         assert!(parse_create_table("CREATE TABLE t (a TEXT, A INTEGER)").unwrap_err().contains("duplicate"));
+    }
+}
+
+#[cfg(test)]
+mod large_record_tests {
+    use super::*;
+
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = vec![(value & 0x7f) as u8];
+        value >>= 7;
+        while value != 0 {
+            out.push((value & 0x7f) as u8 | 0x80);
+            value >>= 7;
+        }
+        out.reverse();
+        out
+    }
+
+    /// Keeps the length and the first byte of what it is fed.
+    struct Count(usize, Option<u8>);
+    impl ValueFilter for Count {
+        fn feed(&mut self, piece: &[u8]) -> Result<(), String> {
+            self.1 = self.1.or(piece.first().copied());
+            self.0 += piece.len();
+            Ok(())
+        }
+        fn finish(self: Box<Self>) -> Result<Value, String> {
+            Ok(Value::Text(format!("{} {:?}", self.0, self.1)))
+        }
+    }
+
+    /// Issue #1311: a record past the size limit is read in pieces, however they split, its large value through the
+    /// column's filter, its small ones as usual; a large value of a column without a filter, or a cut record, fails.
+    #[test]
+    fn a_large_record_is_read_in_pieces() {
+        let big = vec![7u8; LARGE_VALUE + 10];
+        let text = b"hello";
+        // id (1-byte int), a large blob, NULL, a text
+        let serials = [varint(1), varint(12 + 2 * big.len() as u64), varint(0), varint(13 + 2 * text.len() as u64)].concat();
+        let header_len = serials.len() + 1;
+        let mut payload = [varint(header_len as u64), serials].concat();
+        payload.push(42);
+        payload.extend(&big);
+        payload.extend(text);
+        let filters = |i: usize, is_text: bool| (i == 1 && !is_text).then(|| Box::new(Count(0, None)) as Box<dyn ValueFilter>);
+        for split in [1usize, 3, 4096, payload.len()] {
+            let mut r = LargeRecord::new(5, TextEncoding::Utf8, &filters);
+            let mut lossy = 0;
+            for piece in payload.chunks(split) {
+                r.feed(piece, &mut lossy).unwrap();
+            }
+            let values = r.finish().unwrap();
+            assert_eq!(
+                values,
+                vec![Value::Integer(42), Value::Text(format!("{} Some(7)", big.len())), Value::Null, Value::Text("hello".into()), Value::Null],
+                "split {split}"
+            );
+        }
+        // no filter for the column
+        let none = |_: usize, _: bool| None;
+        let mut r = LargeRecord::new(5, TextEncoding::Utf8, &none);
+        assert!(r.feed(&payload, &mut 0).is_err());
+        // cut short
+        let mut r = LargeRecord::new(5, TextEncoding::Utf8, &filters);
+        r.feed(payload.get(..payload.len() - 2).unwrap(), &mut 0).unwrap();
+        assert!(r.finish().is_err());
+        // hostile headers: never a panic
+        for bad in [vec![0x80u8; 12], vec![0x81, 0x80, 0x80, 0x80, 0x80], vec![2, 10], vec![3, 0xff, 0xff]] {
+            let mut r = LargeRecord::new(5, TextEncoding::Utf8, &filters);
+            let fed = r.feed(&bad, &mut 0);
+            assert!(fed.is_err() || r.finish().is_err(), "{bad:?}");
+        }
     }
 }

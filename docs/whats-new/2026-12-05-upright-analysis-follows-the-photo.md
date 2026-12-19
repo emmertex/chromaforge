@@ -1,0 +1,3 @@
+### A pending Upright analysis no longer lands a correction for a photo that has changed
+- In the desktop app, an automatic Upright mode that reaches a photo by Auto Sync, Sync or Paste is analysed in the background. If you rotated that photo, switched its lens profile or changed its Optics settings meanwhile, the result used to be a correction for the wrong frame and then stayed as the photo's correction. The result is now dropped and the photo analysed again as it is now.
+- Toggling the Optics section's switch or the file's embedded lens is now noticed, so one setting's analysis is no longer answered from the other's.

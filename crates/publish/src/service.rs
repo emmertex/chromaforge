@@ -1,4 +1,4 @@
-//! The interface every publish service implements (the built-in ones, Immich and plugin services).
+//! Publish service trait and built-in service factory.
 
 use lcc_catalog::PhotoId;
 use serde::Serialize;
@@ -6,16 +6,11 @@ use serde::Serialize;
 use crate::ServiceConfig;
 use crate::config::CollectionConfig;
 
-/// Why publishing failed, in words a user can act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishError {
-    /// The service's settings are missing or wrong (no folder, unknown kind, …).
     Config(String),
-    /// Reading or writing a file failed.
     Io(String),
-    /// The service refused or failed (network, permission, …).
     Service(String),
-    /// The service can't do this.
     Unsupported(String),
 }
 
@@ -29,60 +24,92 @@ impl std::fmt::Display for PublishError {
 
 impl std::error::Error for PublishError {}
 
-/// What a service can do besides publishing and removing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
-    /// Remote comments ([`PublishService::comments`]).
     pub comments: bool,
-    /// Remote likes / favourites.
     pub likes: bool,
 }
 
-/// A remote comment on a published photo.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Comment {
     pub author: String,
     pub text: String,
-    /// ISO 8601, when known.
+    /// ISO 8601.
     pub date: Option<String>,
 }
 
-/// One rendered photo to send.
 pub struct Upload<'a> {
     pub photo: PhotoId,
-    /// The file name the export settings gave it.
     pub file_name: &'a str,
     pub bytes: &'a [u8],
-    /// Files that go with it, named like it with another extension (an XMP sidecar).
     pub sidecars: &'a [(&'static str, Vec<u8>)],
-    /// The remote id of its previous publication in this collection (a re-publish replaces it).
+    /// Remote ID of previous publication in this collection (replaced on re-publish).
     pub previous: Option<&'a str>,
 }
 
-/// Where a photo was published.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Published {
     pub remote_id: String,
+    /// Sidecar files written beside it; only these are removed with it.
+    pub sidecars: Vec<String>,
 }
 
-/// A publish service, opened for one collection.
+impl Published {
+    pub fn new(remote_id: String) -> Self {
+        Published { remote_id, sidecars: Vec::new() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInfo {
+    pub new: usize,
+    pub update: usize,
+    pub remove: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunResult {
+    pub photo: PhotoId,
+    /// `None` for removal or failure.
+    pub remote_id: Option<String>,
+    pub removed: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSummary {
+    /// Failures first, then removals, then publications; unreached photos omitted.
+    pub results: Vec<RunResult>,
+    pub cancelled: bool,
+}
+
+/// Publish service opened for one collection.
+///
+/// Lifecycle: `begin` -> `publish`/`remove` per photo -> `finish` (called even on cancel/all-fail,
+/// only if `begin` succeeded).
 pub trait PublishService: Send {
     fn kind(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
     }
-    /// Send (or replace, when `up.previous` is set) one photo.
     fn publish(&mut self, up: &Upload<'_>) -> Result<Published, PublishError>;
-    /// Take a published photo off the service. Already gone is not an error.
+    /// Already gone is not an error.
     fn remove(&mut self, remote_id: &str) -> Result<(), PublishError>;
-    /// Remote comments on a published photo (none for services without them).
     fn comments(&mut self, _remote_id: &str) -> Result<Vec<Comment>, PublishError> {
         Ok(Vec::new())
     }
+    /// Error fails every photo of the run.
+    fn begin(&mut self, _run: &RunInfo) -> Result<(), PublishError> {
+        Ok(())
+    }
+    /// Error is reported, but published photos stay published. Returns optional collection URL.
+    fn finish(&mut self, _summary: &RunSummary) -> Result<Option<String>, PublishError> {
+        Ok(None)
+    }
 }
 
-/// Open a built-in service for one of its collections.
 pub fn open_service(svc: &ServiceConfig, coll: &CollectionConfig) -> Result<Box<dyn PublishService>, PublishError> {
     match svc.kind.as_str() {
         crate::KIND_HARD_DRIVE => Ok(Box::new(crate::hard_drive::HardDrive::open(svc, coll)?)),

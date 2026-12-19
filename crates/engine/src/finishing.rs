@@ -11,7 +11,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use lcc_catalog::PhotoId;
 use serde::{Deserialize, Serialize};
 
 use crate::Session;
@@ -37,6 +36,8 @@ pub struct FinishPlan {
 pub struct Finishing {
     pub plan: FinishPlan,
     build: Option<Arc<PreviewBuild>>,
+    /// The plan's photos, looked up by every frame's [`Session::finishing_tick`] (a plan can name 300,000).
+    ids: std::collections::HashSet<u64>,
 }
 
 impl Session {
@@ -50,12 +51,14 @@ impl Session {
         }
         self.finish_pending = None;
         self.save_finishing(Some(&plan));
-        self.finishing = Some(Finishing { plan, build });
+        let ids = plan.ids.iter().copied().collect();
+        self.finishing = Some(Finishing { plan, build, ids });
     }
 
     /// Advance the finish (cheap; call every frame): take up a plan the library kept, and forget
     /// the plan once its work is done or the user stopped it. → whether a finish is at work.
     pub fn finishing_tick(&mut self) -> bool {
+        self.poll_smart_scan();
         if self.finishing.is_none() && self.finish_pending.is_some() {
             // someone else's preview build: wait for it, then build ours
             if self.preview_build.as_ref().is_some_and(|b| !b.finished.load(Ordering::Relaxed)) {
@@ -75,9 +78,10 @@ impl Session {
             }
         }
         let Some(f) = &self.finishing else { return false };
-        let stopped = f.build.as_ref().is_some_and(|b| b.cancel.load(Ordering::Relaxed));
+        // stopped from any of its rows (the previews', the AI masks', the skin queue's ✕, or Stop all)
+        let stopped = f.build.as_ref().is_some_and(|b| b.cancel.load(Ordering::Relaxed)) | self.segmenter.stopped_by_user();
         let built = f.build.as_ref().is_none_or(|b| b.finished.load(Ordering::Relaxed));
-        if !stopped && !(built && !self.finishing_analyses(&f.plan.ids)) {
+        if !stopped && !(built && !self.finishing_analyses(&f.ids)) {
             return true;
         }
         if stopped {
@@ -88,9 +92,46 @@ impl Session {
         false
     }
 
+    /// Stop every background action at once (Stop all, `activity.cancel` with `all`): the import finish (previews, AI
+    /// masks, skin), every analysis queue and every other cancellable task. What waits is dropped now, what runs stops
+    /// at its next photo or step. A stopped finish is forgotten in memory and in the library's file (a restart doesn't
+    /// resume it). Never waits for the work: only sets flags and empties queues. → how many tasks and requests were
+    /// stopped.
+    pub fn stop_background(&mut self) -> usize {
+        let mut n = self.stop_finishing();
+        n += self.segmenter.stop_queues();
+        // the scans that keep their queue (the face scan, search indexing) stop by pausing: Resume picks them up
+        for t in self.activity.list() {
+            if let Ok(Some(c)) = self.activity.controls(t.id)
+                && !c.paused
+                && self.execute(c.pause, &serde_json::json!({})).is_ok()
+            {
+                n += 1;
+            }
+        }
+        n + self.activity.cancel_all()
+    }
+
+    /// Forget the finish at work or waiting to be taken up, and stop its preview build. → 1 if there was one.
+    fn stop_finishing(&mut self) -> usize {
+        let had = self.finishing.is_some() || self.finish_pending.is_some();
+        if let Some(f) = self.finishing.take()
+            && let Some(b) = &f.build
+        {
+            b.cancel.store(true, Ordering::Relaxed);
+        }
+        self.finish_pending = None;
+        if had {
+            log::info!("finishing import: stopped by Stop all; not taken up again");
+            self.save_finishing(None);
+        }
+        usize::from(had)
+    }
+
     /// Whether the AI masks or the Smooth Skin analysis of photos `ids` are still being worked out.
-    fn finishing_analyses(&self, ids: &[u64]) -> bool {
-        self.segmenter.recomputing() || ids.iter().any(|id| self.skin_pending(PhotoId(*id)))
+    /// (by the skin requests waiting, a few: not by the plan's photos, which every frame would walk)
+    fn finishing_analyses(&self, ids: &std::collections::HashSet<u64>) -> bool {
+        self.segmenter.recomputing() || self.segmenter.skin.pending.iter().any(|k| ids.contains(&k.photo.0))
     }
 
     /// Keep (`Some`) or clear the plan in the library, for a restart. (Cleared by an empty plan: the

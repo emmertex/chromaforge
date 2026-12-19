@@ -250,7 +250,7 @@ fn a_cancel_stops_the_job_between_calls() {
     let e = run_job(&mut m, &mut NoHost, &rep).unwrap_err();
     assert_eq!(e, Error::Cancelled);
     assert_eq!(rep.items.get(), 1, "no call after the cancel, though the reply asked to continue");
-    assert!(m.get("test.job").unwrap().log.iter().any(|l| l == "command cancelled"), "{:?}", m.get("test.job").unwrap().log);
+    assert!(m.get("test.job").unwrap().log.iter().any(|l| l.text == "command cancelled"), "{:?}", m.get("test.job").unwrap().log);
 }
 
 #[test]
@@ -272,14 +272,70 @@ fn after_a_cancel_only_job_cancelled_answers() {
     assert_eq!(run_job(&mut m, &mut Host::default(), &rep).unwrap(), json!({"message": "stopped"}), "its own final reply stands");
 }
 
+/// Stopped from the start: by the user, or because the app is quitting.
+struct Stopped {
+    shutdown: bool,
+}
+
+impl JobReporter for Stopped {
+    fn progress(&self, _: u64, _: u64, _: JobUnit) {}
+    fn detail(&self, _: &str) {}
+    fn item_done(&self) {}
+    fn item_failed(&self, _: &str) {}
+    fn cancelled(&self) -> bool {
+        true
+    }
+    fn shutting_down(&self) -> bool {
+        self.shutdown
+    }
+}
+
+/// Sends `request`, then replies `{"ok": <the host's answer envelope>}`: what the plug-in got back.
+fn echo(request: &str) -> Vec<u8> {
+    let body = format!(
+        "(local.set $n (call $call (i32.const 8192) (i32.const {l})))
+         (call $response (i32.const 32768))
+         (i32.store8 (i32.add (i32.const 32768) (local.get $n)) (i32.const 125))
+         (i64.or (i64.shl (i64.extend_i32_u (i32.add (local.get $n) (i32.const 7))) (i64.const 32)) (i64.const 32762))",
+        l = request.len()
+    );
+    module(&manifest(true), &[(8192, request), (32762, r#"{"ok":"#)], &body)
+}
+
 #[test]
-fn a_job_reads_the_catalog_but_never_writes_it() {
+fn a_job_learns_why_it_was_stopped_and_its_calls_say_so() {
+    let reason = r#"{"method":"job.stopReason","params":{}}"#;
+    let stats = r#"{"method":"catalog.stats","params":{}}"#;
+    for (rep, why, error) in [(Stopped { shutdown: true }, "shutdown", "shutting down"), (Stopped { shutdown: false }, "user", "cancelled")] {
+        let mut m = installed(&echo(reason), Limits::default());
+        assert_eq!(run_job(&mut m, &mut NoHost, &rep).unwrap(), json!({"ok": why}), "job.stopReason answers, never fails");
+        let mut m = installed(&echo(stats), Limits::default());
+        let mut host = Host::default();
+        assert_eq!(run_job(&mut m, &mut host, &rep).unwrap(), json!({"error": error}), "the next host call fails with why");
+        assert_eq!(host.calls, 0, "refused before it reached the host");
+    }
+    // while it runs there is no reason
+    let mut m = installed(&echo(reason), Limits::default());
+    assert_eq!(run_job(&mut m, &mut NoHost, &Rec::default()).unwrap(), json!({"ok": null}));
+}
+
+#[test]
+fn a_job_reads_the_catalog_hands_its_two_held_writes_to_its_host_and_refuses_the_other_writes() {
     let mut m = installed(&sequence(true, &[r#"{"method":"catalog.stats","params":{}}"#], None), Limits::default());
     let mut host = Host::default();
     assert_eq!(run_job(&mut m, &mut host, &Rec::default()).unwrap(), json!({"photos": 3}));
+    // `metadata.setStandard` and `library.add` reach the host, which holds them until the job ends
     for req in [
         r#"{"method":"metadata.setStandard","params":{"ids":["1"],"title":"x"}}"#,
         r#"{"method":"library.add","params":{"path":"/x/a.tif","from":"1"}}"#,
+    ] {
+        let mut m = installed(&sequence(true, &[req], None), Limits::default());
+        let mut host = Host::default();
+        run_job(&mut m, &mut host, &Rec::default()).unwrap_or_else(|e| panic!("{req}: {e}"));
+        assert_eq!(host.calls, 1, "{req}: reached the host");
+    }
+    for req in [
+        r#"{"method":"library.remove","params":{"ids":["1"]}}"#,
         r#"{"method":"develop.setCrop","params":{"photo":"1","rect":[0.1,0.1,0.9,0.9]}}"#,
         r#"{"method":"photo.virtualCopy","params":{"photo":"1"}}"#,
         r#"{"method":"program.start","params":{"program":"p"}}"#,

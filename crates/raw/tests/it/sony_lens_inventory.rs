@@ -12,8 +12,8 @@
 //! `_setting_raw` and `_setting` (a label: `Off`, `Auto`, `Auto (ILCE-1)`, `Auto fixed by lens`, `No correction
 //! params available`). A file that doesn't decode must still have a row, and fails the check when it has one.
 //!
-//! Any decode error fails the check except an unsupported variant (`RawError::Unsupported`, e.g. the 12-bit mode of
-//! the ARW6 compression): those are counted, and the count must equal `<PREFIX>_SONY_LENS_UNSUPPORTED` (default 0).
+//! Any decode error fails the check except an unsupported variant (`RawError::Unsupported`, e.g. an ARW6 file with an
+//! unknown BitsPerSample): those are counted, and the count must equal `<PREFIX>_SONY_LENS_UNSUPPORTED` (default 0).
 //!
 //! `<PREFIX>_SONY_LENS_DIR=… <PREFIX>_SONY_LENS_INVENTORY=….csv cargo test -p lcc-raw --release --test
 //! sony_lens_inventory -- --nocapture`
@@ -290,7 +290,7 @@ impl Drop for Scratch {
 }
 
 /// A small Sony CFA file with a distortion setting (a lens record), or, `unsupported`, a variant the decoder refuses
-/// as unsupported: the ARW6 compression (32766) in its 12-bit mode. (The 12-bit ARW version 1 strip this used to be
+/// as unsupported: the ARW6 compression (32766) with a BitsPerSample other than 12 or 14. (The 12-bit ARW version 1 strip this used to be
 /// now decodes, see `vendor/arw1.rs`.)
 fn synthetic_arw(unsupported: bool) -> Vec<u8> {
     use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
@@ -303,7 +303,7 @@ fn synthetic_arw(unsupported: bool) -> Vec<u8> {
     raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
     raw.set(0x7036, Value::Short(vec![0]));
     if unsupported {
-        raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![12]));
+        raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![10]));
         raw.set(t::COMPRESSION, Value::Short(vec![32766]));
         raw.set(0x7010, Value::Short(vec![8000, 10400, 12900, 14100]));
         raw.set_image(ImageData::Strips { rows_per_strip: 4, strips: vec![vec![0; 32 * 4 + 8]] });
@@ -318,13 +318,11 @@ fn synthetic_arw(unsupported: bool) -> Vec<u8> {
 
 #[test]
 fn files_that_fail_to_decode_fail_the_check() {
-    // a file that is no raw at all fails the check, whatever is expected
     let dir = Scratch::new("decode-error");
     std::fs::write(dir.0.join("not-a-raw.arw"), b"not a raw file").unwrap();
     let report = check(&dir.0, None, false, 0);
     assert!(!report.problems.is_empty(), "an ARW that does not decode passed the check");
     assert!(!check(&dir.0, None, false, 1).problems.is_empty(), "a decode error counted as an unsupported variant");
-    // an unsupported variant is counted, and must be expected
     let dir = Scratch::new("unsupported");
     std::fs::write(dir.0.join("good.arw"), synthetic_arw(false)).unwrap();
     std::fs::write(dir.0.join("arw6-12bit.arw"), synthetic_arw(true)).unwrap();
@@ -340,7 +338,6 @@ fn files_that_fail_to_decode_fail_the_check() {
     report.problems.sort();
     assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
     assert!(report.problems[0].contains("arw6-12bit.arw") && report.problems[0].contains("not in the inventory"), "{:?}", report.problems);
-    // listed but failing, and listed and decoding
     std::fs::write(&csv, "file,distortion_setting_raw\ngood.arw,0\narw6-12bit.arw,0\n").unwrap();
     let report = check(&dir.0, Some(&csv), false, 1);
     assert!(report.problems.len() == 1 && report.problems[0].contains("arw6-12bit.arw: does not decode"), "{:?}", report.problems);

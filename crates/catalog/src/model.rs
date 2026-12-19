@@ -1,5 +1,3 @@
-//! Catalog records.
-
 use std::sync::Arc;
 
 use lcc_develop::{DevelopSettings, WbMode};
@@ -17,20 +15,22 @@ pub struct AlbumId(pub u64);
 #[serde(transparent)]
 pub struct StackId(pub u64);
 
-/// A stack: photos grouped under a top photo (bursts, brackets, merge results with their sources).
+/// Grouped under `photos[0]` (top).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stack {
     pub id: StackId,
-    /// Members in stack order; `photos[0]` is the top of the stack. At least two.
+    /// `photos[0]` = top; >= 2 members.
     pub photos: Vec<PhotoId>,
-    /// Collapsed stacks show only their top photo in the grid.
+    /// Collapsed shows only top photo in grid.
     #[serde(default)]
     pub collapsed: bool,
 }
 
 impl Stack {
-    pub fn top(&self) -> PhotoId {
-        self.photos[0]
+    /// The photo on top of the stack; `None` for a stack without members (none is kept: [`crate::Catalog::repair`] takes it
+    /// off when a catalog loads).
+    pub fn top(&self) -> Option<PhotoId> {
+        self.photos.first().copied()
     }
     pub fn position(&self, id: PhotoId) -> Option<usize> {
         self.photos.iter().position(|p| *p == id)
@@ -83,32 +83,28 @@ impl ColorLabel {
     }
 }
 
-/// Where the pixels come from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Source {
-    /// A file on disk (native) or in the browser's storage (web).
+    /// Disk (native) or browser storage (web).
     File { path: String },
-    /// A procedurally generated demo scene (by `lcc-scenes` id).
+    /// Procedural `lcc-scenes` id.
     Demo { scene: u32 },
 }
 
-/// Copyright status (IPTC / XMP Rights Management `xmpRights:Marked`).
+/// IPTC / XMP `xmpRights:Marked`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CopyrightStatus {
-    /// Not stated (no `xmpRights:Marked`).
     #[default]
     Unknown,
-    /// `xmpRights:Marked` = True.
     Copyrighted,
-    /// `xmpRights:Marked` = False.
     PublicDomain,
 }
 
 impl CopyrightStatus {
     pub const ALL: [CopyrightStatus; 3] = [CopyrightStatus::Unknown, CopyrightStatus::Copyrighted, CopyrightStatus::PublicDomain];
-    /// `unknown` / `copyrighted` / `publicDomain` (also `public domain`, `public-domain`).
+    /// Accepts `unknown`, `copyrighted`, `publicDomain` (with spaces/hyphens/underscores).
     pub fn parse(s: &str) -> Option<CopyrightStatus> {
         match s.trim().to_ascii_lowercase().replace([' ', '-', '_'], "").as_str() {
             "unknown" | "" => Some(CopyrightStatus::Unknown),
@@ -117,7 +113,7 @@ impl CopyrightStatus {
             _ => None,
         }
     }
-    /// The id used by commands (`photo.setMeta`'s `copyrightStatus`).
+    /// Command id (`photo.setMeta` `copyrightStatus`).
     pub fn id(self) -> &'static str {
         match self {
             CopyrightStatus::Unknown => "unknown",
@@ -132,7 +128,6 @@ impl CopyrightStatus {
             CopyrightStatus::PublicDomain => "Public Domain",
         }
     }
-    /// As `xmpRights:Marked`: `Some(true)` copyrighted, `Some(false)` public domain.
     pub fn marked(self) -> Option<bool> {
         match self {
             CopyrightStatus::Unknown => None,
@@ -152,9 +147,7 @@ impl CopyrightStatus {
     }
 }
 
-/// A shutter speed as cameras write it (`1/250`, `0.5`, `2″`, `2"`, `30s`) in seconds; `None` for
-/// anything that isn't a positive, finite time. Both primes of a whole second parse: `″` (U+2033) is what
-/// [`lcc_meta::Metadata::exposure_display`] writes into the catalog, `"` what a user types.
+/// Parse shutter speed (`1/250`, `0.5`, `2″`, `2"`, `30s`) in seconds; `None` if not positive/finite.
 pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
     let s = s.trim().trim_end_matches(['s', 'S']).trim().trim_end_matches(['″', '"', '\'', '”']).trim();
     match s.split_once('/') {
@@ -168,8 +161,7 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
 }
 
 impl Meta {
-    /// Shutter speed in seconds: the exact [`Meta::exposure_time`] while `shutter` still shows it, otherwise
-    /// whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
+    /// Exact `exposure_time` if `shutter` still matches it, else parsed `shutter`.
     pub fn shutter_seconds(&self) -> Option<f64> {
         self.exposure_time
             .filter(|t| lcc_meta::exposure_display_of(*t).is_some_and(|text| text == self.shutter.trim()))
@@ -177,8 +169,7 @@ impl Meta {
     }
 }
 
-/// The library label for a camera: the model alone when it already names the maker ("Canon IXUS
-/// 185"), otherwise "Make Model" ("Sony A7 IV"). Exports keep the two parts as read.
+/// Omit `make` if `model` already starts with it.
 pub fn camera_label(make: &str, model: &str) -> String {
     let (make, model) = (make.trim(), model.trim());
     if make.is_empty() {
@@ -193,7 +184,6 @@ pub fn camera_label(make: &str, model: &str) -> String {
     }
 }
 
-/// Descriptive + capture metadata.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meta {
@@ -293,6 +283,12 @@ pub struct Meta {
     /// Catalog format 12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<lcc_meta::FocusPoint>,
+    /// What the source file says about its colour (bits per channel, colour model, ICC profile name), read from
+    /// its header at import and by the background pass for photos from before; `None` = not read yet, a value
+    /// with empty parts = read and nothing found. Read-only: never written to XMP. Left out of the catalog JSON
+    /// when unread, so older catalogs read unchanged. Catalog format 25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_colour: Option<lcc_meta::SourceColour>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -303,6 +299,25 @@ pub struct Version {
     pub settings: Arc<DevelopSettings>,
     #[serde(default)]
     pub auto: bool,
+}
+
+/// The History label prefix of a step that applied a preset.
+pub const PRESET_STEP_PREFIX: &str = "Preset: ";
+
+/// Whether a history step labelled `label` applied a named preset.
+pub fn is_preset_step(label: &str) -> bool {
+    label.strip_prefix(PRESET_STEP_PREFIX).is_some_and(|n| !n.trim().is_empty())
+}
+
+/// Where a photo's settings stand against the presets applied to it ([`Photo::develop_preset`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevelopPreset {
+    /// No preset applied.
+    Default,
+    /// A named preset is the latest change.
+    Specified,
+    /// Adjusted after a preset.
+    Custom,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -377,6 +392,18 @@ pub struct Photo {
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// A raw imported with "treat JPEGs next to raw files as companions" (issue #1692): the JPEG
+    /// twin the import found beside it (same name, same folder). The companion is not a photo of
+    /// its own — no separate thumbnail, no second face scan, one set of metadata (this photo's) —
+    /// and travels with the raw through Copy / Move and Rename. `None` for every other photo.
+    /// Catalog format 24.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_jpeg: Option<String>,
+    /// A raw's sensor noise, measured on its mosaic by the decode for the colour noise reduction of process V14 on
+    /// (`lcc_pipeline::sensor_noise`), so the file is measured once. Written for the photo and its virtual copies (they
+    /// share the file); a fact of the file, not an edit (no undo step). Catalog format 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_noise: Option<SensorNoiseRecord>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,9 +434,18 @@ pub struct Photo {
     /// or cleared by Photo ▸ Reset Export Status). Catalog format 17.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exported: Option<String>,
+    /// A pixel-shift merge: the frames it was made from and which one is the reference. `None` for every other photo.
+    /// Catalog format 19.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_sources: Option<Box<MergeSources>>,
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
+    /// Detailed Assisted Culling report: face-aware focus, per-face eye focus/openness,
+    /// reject categories (misfires, exposure issues, documents/receipts), cached burst signature,
+    /// thresholds, and manual badge overrides (`None` until evaluated). Catalog format 26.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_report: Option<Box<CullReport>>,
     /// A raw file whose sensor data can't be decoded yet (an unsupported raw variant): why (the
     /// raw decoder's reason, e.g. "Nikon Huffman-compressed NEF …"). The photo is shown and
     /// edited from the camera's embedded JPEG preview — a rendered image with the camera's
@@ -531,7 +567,10 @@ pub struct Analysis {
     pub group: Option<u32>,
     /// The best photo of its group.
     pub best: bool,
-    /// Eyes-open 0..1 when faces were measured (YuNet landmark heuristic). Absent when no faces.
+    /// Eyes-open 0..1 from the face landmarker's eye landmarks (MediaPipe FaceMesh through the face model; a local-contrast
+    /// heuristic, not an eyelid-gap measurement). Absent when no face was found, when the model was missing or failed
+    /// (`photo.analyze` says which: `eyesUnavailable`), and on photos analysed before the landmarker, whose stored value
+    /// came from a guess off a face box; a new `photo.analyze` replaces it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eyes_open: Option<f32>,
     /// Aesthetic 1..10 (classical heuristic, not a NIMA head).
@@ -540,10 +579,624 @@ pub struct Analysis {
     /// Combined 0..1 cull score from classical measures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cull_score: Option<f32>,
+    /// AI aesthetic score 1..10 (issue #488; catalog format 27): the photo's CLIP embedding through a linear head
+    /// (zero-shot from caption pairs, or fitted to the user's ratings). Absent until the photo is indexed and scored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_aesthetic: Option<f32>,
     /// Suggested star rating 1..=5 from the cull score (bulk culling's starting point; the engine
     /// never applies it over a rating the user set). Absent until a run suggested one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggested: Option<u8>,
+    /// The Image Quality Scanner's verdict on the photo (issue #1313): the factors it measured and
+    /// the score it made of them, and the Pick Flag that score asked for. `None` until a scan
+    /// scored the photo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityScan>,
+}
+
+/// What the Image Quality Scanner measured on a photo, and what it asked its flag and its star
+/// rating to be (issue #1313; catalog format 20; format 21 added `rating_written`). The factors
+/// are 0..100 where 100 is clean; `None` where a factor wasn't measured (compression on a raw
+/// photo).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QualityScan {
+    /// Sharpness (blur's inverse), 0..100 (assisted culling's focus measure).
+    pub sharpness: f32,
+    /// Freedom from noise, 0..100.
+    pub noise: f32,
+    /// Exposure, 0..100.
+    pub exposure: f32,
+    /// Freedom from JPEG blockiness, 0..100; absent for a raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<f32>,
+    /// The combined 0..100 score the thresholds read. Always there; 0 with a `Pending` verdict when no factor was both
+    /// weighted and measured for the photo (only compression weighted, and not measured for a raw or a JPEG over the thumbnail
+    /// size): nothing was scored, and that is not a bad score. Read it through [`QualityScan::has_score`], which says so.
+    pub score: f32,
+    /// What the score asked the Pick Flag to be when it was scored (the engine writes the flag
+    /// with this); kept so the Library can filter and sort by it without a run.
+    pub verdict: QualityVerdict,
+    /// The flag a scan wrote onto the photo, when it did: the engine's record of its own flag, so
+    /// a later scan may change it while a flag the user set is never touched. Absent when the scan
+    /// wrote none (it wasn't asked to, the photo was already flagged, or the verdict asked for no
+    /// flag).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_written: Option<Flag>,
+    /// The star rating (0–5) a scan wrote onto the photo, when it did (issue #1362): the
+    /// engine's record of its own rating, so a later scan may change it while a rating the user
+    /// set is never touched. Absent when the scan wrote none (it wasn't asked to write ratings,
+    /// the photo carried one, or the scan kept the user's). Catalog format 21.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating_written: Option<u8>,
+}
+
+impl QualityScan {
+    /// Whether the scan has a score to read (the one reading every consumer of [`QualityScan::score`] shares: the Library's
+    /// quality filter and sort, the `qualityScore` rule, a run's summary). `false` for the scan of a photo nothing could be
+    /// scored for (no factor both weighted and measured), which is stored as score 0 with a `Pending` verdict so that it is
+    /// never rejected for it. A measured score of 0 is never `Pending`: it is at or below every rejected cutoff (0..100), so
+    /// its verdict is `Rejected`; that is what makes the pair an unambiguous mark without a new stored field (which would
+    /// be a catalog format bump). A scan built by hand with score 0 and the default verdict reads as unscored.
+    pub fn has_score(&self) -> bool {
+        !(self.verdict == QualityVerdict::Pending && self.score == 0.0)
+    }
+}
+
+/// What a photo's quality score asked of its Pick Flag: picked at or above the accepted cutoff,
+/// rejected at or below the rejected one, left alone between them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QualityVerdict {
+    /// Between the thresholds: the photo keeps its own flag (an unflagged photo stays Unflagged).
+    #[default]
+    Pending,
+    /// At or above the accepted threshold: a Pick.
+    Accepted,
+    /// At or below the rejected threshold: a Reject.
+    Rejected,
+}
+
+impl QualityVerdict {
+    /// The verdict's name as commands and the Library use it: `accepted`, `pending`, `rejected`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QualityVerdict::Accepted => "accepted",
+            QualityVerdict::Rejected => "rejected",
+            QualityVerdict::Pending => "pending",
+        }
+    }
+
+    /// The verdict of a score against the two cutoffs (each 0..100), as the scan reads them: at or
+    /// above `accepted` is Accepted, at or below `rejected` is Rejected (the rejected cutoff
+    /// winning a tie only when the two cross, which the scan refuses to store), else Pending.
+    pub fn of(score: f32, accepted: f32, rejected: f32) -> QualityVerdict {
+        if !score.is_finite() {
+            return QualityVerdict::Pending;
+        }
+        if score <= rejected {
+            QualityVerdict::Rejected
+        } else if score >= accepted {
+            QualityVerdict::Accepted
+        } else {
+            QualityVerdict::Pending
+        }
+    }
+
+    /// The Pick Flag a scan writes for this verdict: what the photo had (a Pick for Accepted, a
+    /// Reject for Rejected), or none at all for Pending (`None`: write the photo's own).
+    pub fn flag(self) -> Option<Flag> {
+        match self {
+            QualityVerdict::Accepted => Some(Flag::Pick),
+            QualityVerdict::Rejected => Some(Flag::Reject),
+            QualityVerdict::Pending => None,
+        }
+    }
+}
+
+/// Current schema/scoring version written into [`CullReport::version`].
+pub const CULL_REPORT_VERSION: u16 = 1;
+
+/// Assisted Culling review badge (issue #1996).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CullBadge {
+    /// Keeper candidate meeting the active focus, eye, and reject criteria.
+    Select,
+    /// Borderline, uncertain eyes (`Can't Tell`), or non-top burst candidate needing user review.
+    #[default]
+    Review,
+    /// Flagged by one or more active reject criteria (soft subject/eyes, closed eyes, misfire,
+    /// exposure issue, or document/receipt).
+    Reject,
+}
+
+impl CullBadge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CullBadge::Select => "select",
+            CullBadge::Review => "review",
+            CullBadge::Reject => "reject",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<CullBadge> {
+        if s.eq_ignore_ascii_case("select") {
+            Some(CullBadge::Select)
+        } else if s.eq_ignore_ascii_case("review") {
+            Some(CullBadge::Review)
+        } else if s.eq_ignore_ascii_case("reject") {
+            Some(CullBadge::Reject)
+        } else {
+            None
+        }
+    }
+
+    /// Priority when choosing the best candidate for the top of a burst stack (higher is better).
+    pub const fn rank(self) -> u8 {
+        match self {
+            CullBadge::Select => 3,
+            CullBadge::Review => 2,
+            CullBadge::Reject => 0,
+        }
+    }
+}
+
+/// Eye-openness classification for a face or aggregated across a photo's subjects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EyesState {
+    /// No faces were detected in the photo.
+    None,
+    /// Eyes appear open.
+    Open,
+    /// Eyes appear closed (or blinking).
+    Closed,
+    /// Could not determine reliably (`Can't Tell`: sunglasses, occlusion, small face, borderline score, or no eye landmarks).
+    #[default]
+    Uncertain,
+}
+
+impl EyesState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EyesState::None => "none",
+            EyesState::Open => "open",
+            EyesState::Closed => "closed",
+            EyesState::Uncertain => "uncertain",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<EyesState> {
+        if s.eq_ignore_ascii_case("none") {
+            Some(EyesState::None)
+        } else if s.eq_ignore_ascii_case("open") {
+            Some(EyesState::Open)
+        } else if s.eq_ignore_ascii_case("closed") {
+            Some(EyesState::Closed)
+        } else if s.eq_ignore_ascii_case("uncertain") {
+            Some(EyesState::Uncertain)
+        } else {
+            None
+        }
+    }
+}
+
+/// Explicit user override on a photo's Assisted Culling badge (`cull.setBadge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CullOverride {
+    Select,
+    Reject,
+    /// Badge cleared explicitly by the user; preserved across threshold re-evaluation until changed.
+    Cleared,
+}
+
+impl CullOverride {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CullOverride::Select => "select",
+            CullOverride::Reject => "reject",
+            CullOverride::Cleared => "cleared",
+        }
+    }
+}
+
+/// Which criteria triggered a photo's Assisted Culling `Reject` or `Review` state under the active thresholds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CullReasons {
+    pub soft_subject: bool,
+    pub soft_eyes: bool,
+    pub closed_eyes: bool,
+    pub eyes_uncertain: bool,
+    pub misfire: bool,
+    pub underexposed: bool,
+    pub overexposed: bool,
+    pub document: bool,
+    pub burst_duplicate: bool,
+}
+
+impl CullReasons {
+    /// Any active hard-reject criterion.
+    pub const fn has_hard_reject(&self) -> bool {
+        self.soft_subject || self.soft_eyes || self.closed_eyes || self.misfire || self.underexposed || self.overexposed || self.document
+    }
+
+    pub const fn any(&self) -> bool {
+        self.has_hard_reject() || self.eyes_uncertain || self.burst_duplicate
+    }
+
+    /// Match a filter key from `Filter::cull_reason` (`"exposure"` matches either under- or over-exposed).
+    pub fn matches_key(&self, key: &str) -> bool {
+        match key {
+            "softSubject" => self.soft_subject,
+            "softEyes" => self.soft_eyes,
+            "closedEyes" => self.closed_eyes,
+            "eyesUncertain" => self.eyes_uncertain,
+            "misfire" => self.misfire,
+            "underexposed" => self.underexposed,
+            "overexposed" => self.overexposed,
+            "exposure" => self.underexposed || self.overexposed,
+            "document" => self.document,
+            "burstDuplicate" => self.burst_duplicate,
+            _ => false,
+        }
+    }
+
+    /// Canonical camelCase keys for all active criteria (stable order).
+    pub fn keys(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.soft_subject {
+            out.push("softSubject");
+        }
+        if self.soft_eyes {
+            out.push("softEyes");
+        }
+        if self.closed_eyes {
+            out.push("closedEyes");
+        }
+        if self.eyes_uncertain {
+            out.push("eyesUncertain");
+        }
+        if self.misfire {
+            out.push("misfire");
+        }
+        if self.underexposed {
+            out.push("underexposed");
+        }
+        if self.overexposed {
+            out.push("overexposed");
+        }
+        if self.document {
+            out.push("document");
+        }
+        if self.burst_duplicate {
+            out.push("burstDuplicate");
+        }
+        out
+    }
+}
+
+/// Per-face focus and eye inspection score kept inside [`CullReport::faces`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceCullScore {
+    /// Normalized bounding box `[x0, y0, x1, y1]` (0..1, origin top-left).
+    pub rect: [f32; 4],
+    /// Person name matched from the photo's catalog face regions, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// True when this face is at least half as wide as the largest face in the frame.
+    #[serde(default)]
+    pub main_subject: bool,
+    /// Focus score measured inside this face box (0..100).
+    pub face_sharpness: f32,
+    /// Focus score measured specifically around this face's eye(s) (0..100), when measurable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_sharpness: Option<f32>,
+    /// Eye-openness classification for this face (`Open`, `Closed`, or `Uncertain`).
+    pub eyes: EyesState,
+    /// Raw openness estimate (0..1), when measurable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_openness: Option<f32>,
+    /// Sunglasses detected by the optional eye model.
+    #[serde(default)]
+    pub sunglasses: bool,
+    /// True when populated from the optional MediaPipe eye report cache (`eye_store`).
+    #[serde(default)]
+    pub from_eye_model: bool,
+}
+
+/// Adjustable strictness and sensitivity thresholds for Assisted Culling evaluation.
+/// Every number is in `0..=100`; higher sensitivity catches more borderline rejects.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CullThresholds {
+    /// Minimum subject focus (0..100); `0` disables subject-focus rejection.
+    pub subject_focus: f32,
+    /// Minimum eye focus (0..100) when eye sharpness is measured; `0` disables eye-focus rejection.
+    pub eye_focus: f32,
+    /// Flag photos with closed eyes as Reject (and uncertain eyes as Review).
+    pub require_eyes_open: bool,
+    /// Evaluate eye focus and eyes-open only on main subjects (faces >= half the largest face width).
+    pub main_subjects_only: bool,
+    /// Detect accidental captures (lens cap, pocket, blank, uniform motion smear).
+    pub detect_misfires: bool,
+    /// Sensitivity (0..100) for misfire detection; higher flags more frames.
+    pub misfire_sensitivity: f32,
+    /// Detect severe underexposure and highlight clipping.
+    pub detect_exposure: bool,
+    /// Sensitivity (0..100) for exposure issues; higher flags milder deviations.
+    pub exposure_sensitivity: f32,
+    /// Detect photos of documents, receipts, whiteboards, or screens (with face guard).
+    pub detect_documents: bool,
+    /// Sensitivity (0..100) for document/receipt detection; higher flags more frames.
+    pub document_sensitivity: f32,
+    /// Minimum overall keeper score (0..100) required for an automatic `Select` badge.
+    pub select_min: f32,
+}
+
+impl Default for CullThresholds {
+    fn default() -> Self {
+        Self {
+            subject_focus: 35.0,
+            eye_focus: 35.0,
+            require_eyes_open: true,
+            main_subjects_only: true,
+            detect_misfires: true,
+            misfire_sensitivity: 50.0,
+            detect_exposure: true,
+            exposure_sensitivity: 50.0,
+            detect_documents: true,
+            document_sensitivity: 50.0,
+            select_min: 60.0,
+        }
+    }
+}
+
+#[inline]
+fn finite_or(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+}
+
+impl CullThresholds {
+    /// Convert a 0..100 sensitivity slider into the raw-score cutoff (20..95) that triggers a flag.
+    /// Sensitivity 50 → cutoff 65; sensitivity 100 → cutoff 30; sensitivity 0 → disabled by caller.
+    pub fn cutoff(sensitivity: f32) -> f32 {
+        let s = finite_or(sensitivity, 50.0, 0.0, 100.0);
+        (100.0 - 0.7 * s).clamp(20.0, 95.0)
+    }
+
+    /// Return a copy with every float finite and clamped to `0..=100`.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        Self {
+            subject_focus: finite_or(self.subject_focus, d.subject_focus, 0.0, 100.0),
+            eye_focus: finite_or(self.eye_focus, d.eye_focus, 0.0, 100.0),
+            require_eyes_open: self.require_eyes_open,
+            main_subjects_only: self.main_subjects_only,
+            detect_misfires: self.detect_misfires,
+            misfire_sensitivity: finite_or(self.misfire_sensitivity, d.misfire_sensitivity, 0.0, 100.0),
+            detect_exposure: self.detect_exposure,
+            exposure_sensitivity: finite_or(self.exposure_sensitivity, d.exposure_sensitivity, 0.0, 100.0),
+            detect_documents: self.detect_documents,
+            document_sensitivity: finite_or(self.document_sensitivity, d.document_sensitivity, 0.0, 100.0),
+            select_min: finite_or(self.select_min, d.select_min, 0.0, 100.0),
+        }
+    }
+}
+
+/// Cached per-photo Assisted Culling scores, criteria breakdown, burst signature, and manual override.
+/// Stored as `Option<Box<CullReport>>` on [`Photo`] (Catalog format 26) so threshold changes
+/// re-evaluate badges without re-decoding image pixels.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CullReport {
+    /// Scoring version ([`CULL_REPORT_VERSION`]); `0` marks a manual-only badge with no scan yet.
+    #[serde(default)]
+    pub version: u16,
+    /// Fingerprint of the photo's source identity so relinked or replaced files invalidate the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_stamp: Option<String>,
+    /// Face-aware subject focus (0..100); matches `frame_focus` when no face box was measurable.
+    pub subject_focus: f32,
+    /// Whole-frame 90th-percentile focus score (0..100).
+    pub frame_focus: f32,
+    /// True when `subject_focus` was measured inside detected face boxes (ignoring bokeh background).
+    #[serde(default)]
+    pub face_aware: bool,
+    /// Lowest eye-focus score (0..100) across the evaluated subject faces, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_focus: Option<f32>,
+    /// Aggregate eye state across the evaluated subject faces (`None` when no faces exist).
+    pub eyes: EyesState,
+    /// Accidental-capture likelihood (0..100; lens cap, pocket, blank, severe uniform smear).
+    pub misfire: f32,
+    /// Underexposure severity (0..100).
+    pub underexposed: f32,
+    /// Overexposure / highlight-clipping severity (0..100).
+    pub overexposed: f32,
+    /// Document / receipt / screen likelihood (0..100; dampened when faces exist).
+    pub document: f32,
+    /// Share of clipped pixels (0..1).
+    pub clipped: f32,
+    /// Classical aesthetic heuristic (1..10).
+    pub aesthetic: f32,
+    /// Combined overall keeper score (0..100).
+    pub overall: f32,
+    /// Burst/similarity group number from the latest run (`None` when ungrouped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_group: Option<u32>,
+    /// True when this photo ranked best in its `burst_group`.
+    #[serde(default)]
+    pub burst_best: bool,
+    /// Quantized 8 × 8 luminance signature (64 bytes) cached for zero-decode burst re-stacking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signature_q: Vec<u8>,
+    /// Per-face focus and eye breakdown (sorted largest face first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<FaceCullScore>,
+    /// Automatic badge calculated from raw scores against `thresholds`.
+    pub auto_badge: CullBadge,
+    /// User's explicit override (`Select`, `Reject`, or `Cleared`), taking precedence over `auto_badge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual: Option<CullOverride>,
+    /// Criteria triggered under `thresholds`.
+    #[serde(default)]
+    pub reasons: CullReasons,
+    /// Thresholds that produced `auto_badge` and `reasons`.
+    #[serde(default)]
+    pub thresholds: CullThresholds,
+}
+
+impl CullReport {
+    /// Minimal placeholder report created when the user assigns a manual badge to an unscanned photo.
+    pub fn manual_only(manual: CullOverride) -> Self {
+        let auto_badge = match manual {
+            CullOverride::Select => CullBadge::Select,
+            CullOverride::Reject => CullBadge::Reject,
+            CullOverride::Cleared => CullBadge::Review,
+        };
+        Self {
+            version: 0,
+            content_stamp: None,
+            subject_focus: 0.0,
+            frame_focus: 0.0,
+            face_aware: false,
+            eye_focus: None,
+            eyes: EyesState::None,
+            misfire: 0.0,
+            underexposed: 0.0,
+            overexposed: 0.0,
+            document: 0.0,
+            clipped: 0.0,
+            aesthetic: 1.0,
+            overall: 0.0,
+            burst_group: None,
+            burst_best: false,
+            signature_q: Vec::new(),
+            faces: Vec::new(),
+            auto_badge,
+            manual: Some(manual),
+            reasons: CullReasons::default(),
+            thresholds: CullThresholds::default(),
+        }
+    }
+
+    /// True when this report carries measured pixel scores (not only a manual badge placeholder).
+    pub const fn is_measured(&self) -> bool {
+        self.version > 0
+    }
+
+    /// The visible badge, honoring any manual override (`None` when explicitly cleared).
+    pub const fn effective_badge(&self) -> Option<CullBadge> {
+        match self.manual {
+            Some(CullOverride::Select) => Some(CullBadge::Select),
+            Some(CullOverride::Reject) => Some(CullBadge::Reject),
+            Some(CullOverride::Cleared) => None,
+            None => Some(self.auto_badge),
+        }
+    }
+
+    /// Filter/rule key: `"select"`, `"review"`, `"reject"`, or `"cleared"`.
+    pub const fn badge_key(&self) -> &'static str {
+        match self.effective_badge() {
+            Some(b) => b.as_str(),
+            None => "cleared",
+        }
+    }
+
+    /// Ensure every stored float is finite and clamped into its documented domain so the catalog's
+    /// finite-number check always accepts the record.
+    pub fn sanitize(&mut self) {
+        self.subject_focus = finite_or(self.subject_focus, 0.0, 0.0, 100.0);
+        self.frame_focus = finite_or(self.frame_focus, 0.0, 0.0, 100.0);
+        self.eye_focus = self.eye_focus.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+        self.misfire = finite_or(self.misfire, 0.0, 0.0, 100.0);
+        self.underexposed = finite_or(self.underexposed, 0.0, 0.0, 100.0);
+        self.overexposed = finite_or(self.overexposed, 0.0, 0.0, 100.0);
+        self.document = finite_or(self.document, 0.0, 0.0, 100.0);
+        self.clipped = finite_or(self.clipped, 0.0, 0.0, 1.0);
+        self.aesthetic = finite_or(self.aesthetic, 1.0, 1.0, 10.0);
+        self.overall = finite_or(self.overall, 0.0, 0.0, 100.0);
+        for f in &mut self.faces {
+            for edge in &mut f.rect {
+                *edge = finite_or(*edge, 0.0, 0.0, 1.0);
+            }
+            f.face_sharpness = finite_or(f.face_sharpness, 0.0, 0.0, 100.0);
+            f.eye_sharpness = f.eye_sharpness.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+            f.eye_openness = f.eye_openness.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+        }
+        self.thresholds = self.thresholds.sanitized();
+    }
+
+    /// Re-evaluate `eyes`, `eye_focus`, `reasons`, and `auto_badge` directly from the cached raw
+    /// scores under `thresholds`. Never alters `self.manual`.
+    pub fn evaluate(&mut self, thresholds: CullThresholds) {
+        let t = thresholds.sanitized();
+        self.sanitize();
+        self.thresholds = t;
+        if !self.is_measured() {
+            return;
+        }
+        let has_main = self.faces.iter().any(|f| f.main_subject);
+        let mut any_face = false;
+        let mut any_closed = false;
+        let mut any_uncertain = false;
+        let mut min_eye: Option<f32> = None;
+        for face in &self.faces {
+            if t.main_subjects_only && has_main && !face.main_subject {
+                continue;
+            }
+            any_face = true;
+            match face.eyes {
+                EyesState::Closed => any_closed = true,
+                EyesState::Uncertain => any_uncertain = true,
+                EyesState::Open | EyesState::None => {}
+            }
+            if let Some(es) = face.eye_sharpness {
+                min_eye = Some(min_eye.map_or(es, |cur| cur.min(es)));
+            }
+        }
+        self.eyes = if !any_face {
+            EyesState::None
+        } else if any_closed {
+            EyesState::Closed
+        } else if any_uncertain {
+            EyesState::Uncertain
+        } else {
+            EyesState::Open
+        };
+        self.eye_focus = min_eye;
+
+        let reasons = CullReasons {
+            soft_subject: t.subject_focus > 0.0 && self.subject_focus < t.subject_focus,
+            soft_eyes: t.eye_focus > 0.0 && self.eye_focus.is_some_and(|e| e < t.eye_focus),
+            closed_eyes: t.require_eyes_open && self.eyes == EyesState::Closed,
+            eyes_uncertain: t.require_eyes_open && self.eyes == EyesState::Uncertain,
+            misfire: t.detect_misfires && t.misfire_sensitivity > 0.0 && self.misfire >= CullThresholds::cutoff(t.misfire_sensitivity),
+            underexposed: t.detect_exposure && t.exposure_sensitivity > 0.0 && self.underexposed >= CullThresholds::cutoff(t.exposure_sensitivity),
+            overexposed: t.detect_exposure && t.exposure_sensitivity > 0.0 && self.overexposed >= CullThresholds::cutoff(t.exposure_sensitivity),
+            document: t.detect_documents && t.document_sensitivity > 0.0 && self.document >= CullThresholds::cutoff(t.document_sensitivity),
+            burst_duplicate: self.burst_group.is_some() && !self.burst_best,
+        };
+        self.auto_badge = if reasons.has_hard_reject() {
+            CullBadge::Reject
+        } else if reasons.eyes_uncertain || reasons.burst_duplicate || self.overall < t.select_min {
+            CullBadge::Review
+        } else {
+            CullBadge::Select
+        };
+        self.reasons = reasons;
+    }
+
+    /// Sorting rank tuple for picking the best shot in a burst stack (higher is better).
+    pub fn burst_rank(&self) -> (u8, i32) {
+        let badge_r = self.effective_badge().map_or(1, CullBadge::rank);
+        let score_r = (finite_or(self.overall, 0.0, 0.0, 100.0) * 100.0).round() as i32;
+        (badge_r, score_r)
+    }
 }
 
 /// Raw formats whose files carry vendor white-balance multipliers but no colour matrices: their starting
@@ -552,7 +1205,7 @@ pub struct Analysis {
 /// file's white balance is edited relative to its as-shot look or in Kelvin depends on the camera:
 /// [`relative_wb_camera`].
 pub fn relative_wb_format(format: &str) -> bool {
-    ["ARW", "NEF", "NRW", "RW2", "RWL", "RAW", "RAF", "CR3", "CR2", "PEF", "SRW", "ORF", "ERF", "CRW", "MRW"]
+    ["ARW", "NEF", "NEFX", "NRW", "RW2", "RWL", "RAW", "RAF", "CR3", "CR2", "PEF", "SRW", "ORF", "ERF", "CRW", "MRW"]
         .iter()
         .any(|f| format.eq_ignore_ascii_case(f))
 }
@@ -593,6 +1246,16 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// when the photo is preview-only, empty otherwise.
 pub fn preview_stamp(preview_only: &Option<String>) -> String {
     if preview_only.is_some() { APP_VERSION.to_string() } else { String::new() }
+}
+
+/// Whether `s` is a SHA-1 as [`Photo::sha1`] holds it: exactly 40 hex digits (either case, nothing
+/// around them). [`crate::Op::SetSha1`] refuses anything else, so a caller filtering a probed value
+/// before building the op asks this, not its own copy of the rule. It is the catalog's storage
+/// rule; reading a stored value back (device sync's keys) goes through `lcc_hash::Sha1Digest`,
+/// whose parser is looser (it trims, and also takes base64), so whatever this accepts parses there
+/// to the same digest — the engine's `tests_reload_sha1` pins that.
+pub fn is_sha1_hex(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl Photo {
@@ -640,6 +1303,8 @@ impl Photo {
             duration: None,
             as_shot_wb: None,
             content_hash: None,
+            companion_jpeg: None,
+            sensor_noise: None,
             embedded_lens: None,
             copy_of: None,
             copy_name: None,
@@ -647,7 +1312,9 @@ impl Photo {
             import_state: None,
             before: None,
             exported: None,
+            merge_sources: None,
             analysis: None,
+            cull_report: None,
             preview_only: None,
             preview_checked: String::new(),
             local_baseline: None,
@@ -677,20 +1344,30 @@ impl Photo {
     pub fn develops_raw(&self) -> bool {
         self.kind == MediaKind::Raw && self.preview_only.is_none()
     }
+    /// The format that decides how the photo's colour starts ([`relative_wb_format`], [`Photo::fitted_look`]): its own,
+    /// except for a pixel-shift merge (a DNG that remembers its frames), whose colour is the camera's and is read like
+    /// the NEFX of the same series: a NEF.
+    pub fn colour_format(&self) -> &str {
+        if self.merge_sources.is_some() { "NEF" } else { &self.format }
+    }
     /// A raw developed from a look fitted to its own JPEG (ARW, NEF, RW2, RAF, CR3, CR2, PEF, SRW, ORF: vendor
     /// WB multipliers, no colour matrices in the file; RWL and RAW are Leica's and the oldest Panasonic bodies'
     /// names for RW2 files). The engine's `camera_preview::file_local_look` covers the same formats.
     pub fn fitted_look(&self) -> bool {
         // (a raw developed through a `.dcp` takes its colour from the profile instead)
         self.develops_raw()
-            && relative_wb_format(&self.format)
+            && relative_wb_format(self.colour_format())
             && lcc_raw::dcp::resolve_camera(&self.develop.profile.camera, &self.meta.camera).is_none()
     }
     /// White balance relative to the camera's as-shot look, as for rendered photographs: a
     /// [`Photo::fitted_look`] raw whose camera has no colour matrices measured either
     /// ([`relative_wb_camera`]). Other raws edit white balance in Kelvin.
     pub fn relative_wb(&self) -> bool {
-        self.develops_raw() && relative_wb_camera_as(&self.format, &self.meta.camera, &self.develop.profile.camera)
+        self.develops_raw() && relative_wb_camera_as(self.colour_format(), &self.meta.camera, &self.develop.profile.camera)
+    }
+    /// What [`Self::relative_wb`] depends on: photos with equal keys have the same answer.
+    pub fn relative_wb_key(&self) -> (bool, &str, &str, &str) {
+        (self.develops_raw(), self.colour_format(), &self.meta.camera, &self.develop.profile.camera)
     }
     /// The settings the Before view starts from: the one set by the user, else the photo as it
     /// came into the library (its import state), else its import defaults.
@@ -717,7 +1394,12 @@ impl Photo {
     /// process a photo renders with is not an edit, so comparisons with its defaults (edited?
     /// still as imported?) don't change when a newer process exists. A new photo has the latest.
     pub fn camera_defaults(&self) -> DevelopSettings {
-        let relative = self.relative_wb();
+        self.camera_defaults_as(self.relative_wb())
+    }
+    /// [`Self::camera_defaults`] of a photo whose [`Self::relative_wb`] is `relative`: that looks the
+    /// camera up by name in the camera tables and profiles, so a pass over many photos asks it once
+    /// per camera ([`Self::relative_wb_key`]) instead of once per photo (issue #979).
+    pub fn camera_defaults_as(&self, relative: bool) -> DevelopSettings {
         let wb = if relative { Some((6500.0, 0.0)) } else { self.as_shot_wb };
         let mut d = match wb {
             Some((t, tint)) => DevelopSettings::for_raw(t, tint),
@@ -753,12 +1435,16 @@ impl Photo {
     pub fn extension(&self) -> &str {
         self.file_name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map_or("", |(_, ext)| ext)
     }
+    /// Width and height in pixels of the whole frame, turned by the photo's orientation and not cut by its crop.
+    pub fn uncropped_size(&self) -> (f64, f64) {
+        let (w, h) = (self.width as f64, self.height as f64);
+        if self.develop.orientation.swaps_axes() { (h, w) } else { (w, h) }
+    }
     /// Width and height in pixels as the photo is shown: turned by its orientation and cut by its
     /// crop. Straightening and Constrain Crop shrink the crop without changing its shape, so the
     /// aspect is exact and the edges can read a little larger than an export.
     pub fn shown_size(&self) -> (f64, f64) {
-        let (w, h) = (self.width as f64, self.height as f64);
-        let (w, h) = if self.develop.orientation.swaps_axes() { (h, w) } else { (w, h) };
+        let (w, h) = self.uncropped_size();
         let r = self.develop.crop.geometry.rect;
         // a crop read from a file or an agent is hostile: no NaN, nothing outside the frame
         let part = |len: f64| if len.is_finite() { len.clamp(0.0, 1.0) } else { 1.0 };
@@ -808,10 +1494,21 @@ impl Photo {
             defaults.wb = self.develop.wb;
         }
     }
-    /// Edited by the user: settings differ from what import gave the photo.
+    /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers and Remove Hot
+    /// Pixels aside.
     pub fn is_edited(&self) -> bool {
-        let mut defaults = self.import_defaults();
+        self.differs_from(self.import_defaults())
+    }
+    /// Has adjustments: settings differ from the camera defaults, so a default preset import applied counts, which
+    /// [`Photo::is_edited`] does not.
+    pub fn has_adjustments(&self) -> bool {
+        self.differs_from(self.camera_defaults())
+    }
+    fn differs_from(&self, mut defaults: DevelopSettings) -> bool {
         self.as_shot_normalised(&mut defaults);
+        // Remove Hot Pixels is on for raws imported since the box exists and off for older ones
+        // (upstream #4390); a photo doesn't record which it had, so neither is an edit.
+        defaults.detail.nr_outliers = self.develop.detail.nr_outliers;
         // Before lens corrections started off, import turned them on for every raw with lens data
         // (a database match too): a photo with no history that differs from its defaults only
         // there is still as imported.
@@ -819,6 +1516,15 @@ impl Photo {
             defaults.optics.lens_profile = true;
         }
         *self.develop != defaults && !self.develop.is_unedited()
+    }
+    /// Which preset the photo's develop settings come from, read from its history (`Preset: <name>` steps, as the
+    /// preset commands and import write them).
+    pub fn develop_preset(&self) -> DevelopPreset {
+        match self.history.iter().rposition(|s| is_preset_step(&s.label)) {
+            None => DevelopPreset::Default,
+            Some(i) if i + 1 == self.history.len() => DevelopPreset::Specified,
+            Some(_) => DevelopPreset::Custom,
+        }
     }
     /// The name a virtual copy is shown with (its Copy Name), and `None` for a photo that isn't one, whatever Copy
     /// Name it carries.
@@ -928,6 +1634,26 @@ mod edited_tests {
     use super::*;
     use lcc_develop::WbScale;
 
+    /// Upstream #4390 (issue #4255): a raw imported before Remove Hot Pixels existed has the box off, one imported
+    /// since has it on: neither is an edit, and a real edit on top of either still is one.
+    #[test]
+    fn remove_hot_pixels_on_or_off_is_not_an_edit() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.arw", "ARW", 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        let now = p.import_defaults();
+        assert!(now.detail.nr_outliers, "a raw imported now has the box on");
+        let mut before = now.clone();
+        before.detail.nr_outliers = false;
+        for (settings, what) in [(before, "imported before the box"), (now, "imported now")] {
+            p.develop = Arc::new(settings.clone());
+            assert!(!p.is_edited(), "{what}");
+            let mut edited = settings;
+            edited.light.exposure = 0.5;
+            p.develop = Arc::new(edited);
+            assert!(p.is_edited(), "{what}: an edit still is one");
+        }
+    }
+
     #[test]
     fn shutter_seconds_prefers_the_exact_time_while_the_text_still_shows_it() {
         let mut m = Meta { shutter: "0.3571".into(), exposure_time: Some(1.0 / 2.8), ..Default::default() };
@@ -989,12 +1715,36 @@ mod edited_tests {
         assert!(p.is_edited(), "an edit still is one");
     }
 
+    /// NEFX joined the relative-WB formats; no other format moved, and a NEFX decides as a NEF of the same body does
+    /// (what white balance a camera NEF gets in a catalog import is the same as before).
+    #[test]
+    fn nefx_joins_the_relative_formats_without_moving_any_other_format() {
+        for format in ["ARW", "NEF", "NRW", "RW2", "RWL", "RAW", "RAF", "CR3", "CR2", "PEF", "SRW", "ORF", "ERF", "CRW", "MRW"] {
+            assert!(relative_wb_format(format), "{format}");
+        }
+        for format in ["DNG", "MEF", "IIQ", "3FR", "FFF", "X3F", "KDC", "MOS", "JPG", "TIF", "NEFS", "NE", ".NEF", ""] {
+            assert!(!relative_wb_format(format), "{format}");
+        }
+        assert!(relative_wb_format("nefx") && relative_wb_format("NeFx"));
+        for camera in [
+            "NIKON CORPORATION NIKON Z 8",
+            "NIKON CORPORATION NIKON D850",
+            "NIKON CORPORATION NIKON Z5_2",
+            "NIKON CORPORATION NIKON Z 6_2",
+            "NIKON CORPORATION NIKON Z f",
+            "Acme X-1",
+        ] {
+            assert_eq!(relative_wb_camera("NEFX", camera), relative_wb_camera("NEF", camera), "{camera}");
+        }
+    }
+
     #[test]
     fn supported_raws_use_relative_white_balance() {
         for (name, format, relative) in [
             ("a.arw", "ARW", true),
             ("a.nef", "NEF", true),
             ("a.nrw", "nrw", true),
+            ("a.nefx", "NeFx", true),
             ("a.rw2", "RW2", true),
             ("a.rwl", "RWL", true),
             ("a.raw", "RAW", true),
@@ -1110,5 +1860,122 @@ mod edited_tests {
         // nor does a rendered photo
         let jpeg = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 10, 10, "2026-10-01T00:00:00");
         assert_eq!(jpeg.camera_defaults(), DevelopSettings::default());
+    }
+}
+
+/// What a merged photo was made from (Photo Merge ▸ Pixel Shift). The merged DNG carries the same facts in its XMP
+/// (`lcc_raw::merge_provenance`), so a merge imported without the catalog entry can be linked again to frames that are
+/// in the library.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeSources {
+    /// Version of the merge engine that made the file.
+    pub engine: u32,
+    /// Shots in the series.
+    pub shot_count: u16,
+    /// The series number (1-based) of the reference frame: the one whose metadata, colour and lens data the merge carries
+    /// and which stays when the other sources are deleted. Always 1 for now.
+    pub reference: u16,
+    /// Merged pixels per sensor pixel (per side).
+    pub scale: u16,
+    pub frames: Vec<MergeSource>,
+    /// How the image was merged (registered or plain, and why plain). `None` for a merge made before registration
+    /// existed, whose file says nothing either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<MergeRegistration>,
+}
+
+/// How a pixel-shift merge was made (the DNG's own XMP says the same, with the per-frame models besides).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeRegistration {
+    /// The positions of the frames were measured and the image reconstructed from them (false: the camera's own pattern).
+    pub registered: bool,
+    /// The hold-out test of the measured positions against the camera's own pattern: `better`, `equal` or `worse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// Why the plain merge was used, as a short code (`noTexture`, `measuredWorse`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Per-frame brightness gains were applied.
+    #[serde(default)]
+    pub gains: bool,
+}
+
+/// One frame of a merge.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeSource {
+    /// The frame's photo in the library, when it is (still) there.
+    pub photo: Option<PhotoId>,
+    /// Number in the series, 1-based.
+    pub index: u16,
+    pub file_name: String,
+    /// Capture time (ISO 8601, local).
+    pub captured: String,
+    /// The camera's exposure counter of the frame.
+    pub counter: u32,
+}
+
+impl MergeSources {
+    /// The photo of the reference frame, when it is in the library.
+    pub fn reference_photo(&self) -> Option<PhotoId> {
+        self.frames.iter().find(|f| f.index == self.reference).and_then(|f| f.photo)
+    }
+    /// The photos of the frames other than the reference, in series order.
+    pub fn other_photos(&self) -> Vec<PhotoId> {
+        self.frames.iter().filter(|f| f.index != self.reference).filter_map(|f| f.photo).collect()
+    }
+}
+
+#[cfg(test)]
+mod merged_colour_tests {
+    use super::*;
+
+    fn raw(format: &str, camera: &str) -> Photo {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.raw", format, 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        p.meta.camera = camera.into();
+        p
+    }
+
+    /// A pixel-shift merge (a DNG that remembers its frames) starts its colour as the NEFX of its series does; every other
+    /// DNG, and every NEF, is as it was.
+    #[test]
+    fn a_pixel_shift_merge_starts_its_colour_like_the_cameras_nef_and_other_dngs_do_not() {
+        // a body no camera table names: its NEF edits white balance relative to as shot, which is what a merge has
+        // to follow (a body with measured or tabled matrices edits in Kelvin, and so would its merge)
+        let camera = "NIKON CORPORATION NIKON Z 0";
+        let nef = raw("NEF", camera);
+        let mut merged = raw("DNG", camera);
+        merged.merge_sources = Some(Box::new(MergeSources { engine: 1, shot_count: 16, reference: 1, scale: 2, frames: vec![], registration: None }));
+        let dng = raw("DNG", camera);
+        assert!(nef.fitted_look() && nef.relative_wb(), "the camera's NEF");
+        assert!(!dng.fitted_look() && !dng.relative_wb(), "a DNG of any other origin");
+        assert_eq!((merged.fitted_look(), merged.relative_wb()), (nef.fitted_look(), nef.relative_wb()));
+        assert_eq!(merged.relative_wb_key().1, nef.relative_wb_key().1);
+        assert_ne!(dng.relative_wb_key().1, nef.relative_wb_key().1);
+        assert_eq!(merged.camera_defaults().wb, nef.camera_defaults().wb);
+        // the format the library shows and the lens correction it starts with are the DNG's own
+        assert_eq!(merged.format, "DNG");
+        assert_eq!(dng.colour_format(), "DNG");
+    }
+}
+
+/// A raw's sensor noise as the catalog keeps it ([`Photo::sensor_noise`]): the variance of a black-subtracted sample
+/// `x` (white 1) of its mosaic is `a · x + b`, by the measurement of `version` (the decode measures again when its own
+/// version is newer).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SensorNoiseRecord {
+    pub a: f32,
+    pub b: f32,
+    pub version: u32,
+}
+
+impl SensorNoiseRecord {
+    /// Whether the numbers can be a measurement: finite, not negative, below 1, not both 0.
+    pub fn is_valid(&self) -> bool {
+        let ok = |v: f32| v.is_finite() && (0.0..1.0).contains(&v);
+        ok(self.a) && ok(self.b) && (self.a > 0.0 || self.b > 0.0)
     }
 }

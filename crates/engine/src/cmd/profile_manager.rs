@@ -706,6 +706,8 @@ mod tests {
     fn camera_profiles_can_be_hidden() {
         let mut s = Session::with_demo();
         // a bundled calibration of a camera of its own (the registry is process-wide: add one and take it out again)
+        // (under the lock: another test's save-and-restore of the registry would otherwise drop or revive this entry)
+        let _lock = crate::camera_profiles::test_library_lock();
         let dcp = std::sync::Arc::new(lcc_raw::dcp::Dcp {
             model: "PMHIDE ONE".into(),
             name: "Hide Me".into(),
@@ -721,6 +723,7 @@ mod tests {
             looks: vec![("cal:pmhide-me".into(), dcp)],
             gated: Vec::new(),
             default: None,
+            own_matrix_only: false,
         });
         lcc_raw::dcp::install_calibrated(list);
         let hidden = s.execute("profile.hide", &json!({"id": "cal:pmhide-me", "hidden": true}));

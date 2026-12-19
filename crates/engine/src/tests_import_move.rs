@@ -187,6 +187,76 @@ fn copies_are_written_in_large_chunks() {
     }
 }
 
+/// A job state for the thread, on a fake clock.
+fn io_job() -> std::sync::Arc<crate::io_sched::JobState> {
+    let clock: std::sync::Arc<dyn crate::io_sched::clock::Clock> = std::sync::Arc::new(crate::io_sched::clock::FakeClock::default());
+    let key = lcc_catalog::folders::volume_key("/a", &lcc_catalog::folders::Mounts::none());
+    std::sync::Arc::new(crate::io_sched::JobState::new(1, key, clock, std::sync::Weak::new()))
+}
+
+/// A reader and a writer that note the side the thread's job says it is on at each call.
+struct Noting<'a, T> {
+    inner: T,
+    job: &'a crate::io_sched::JobState,
+    seen: &'a std::sync::Mutex<Vec<Option<crate::io_sched::job::Side>>>,
+}
+
+impl<T: std::io::Read> std::io::Read for Noting<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.seen.lock().unwrap().push(self.job.on());
+        self.inner.read(buf)
+    }
+}
+
+impl<T: std::io::Write> std::io::Write for Noting<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.seen.lock().unwrap().push(self.job.on());
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A copy tells its I/O job, before every call, which volume the call is on (each read on the
+/// source, each write on the destination: a call that hangs then names its volume to the
+/// scheduler), and counts each byte as what it was: read, written, read back. Verified against
+/// the probe's hash, a copy reads the source once and reads the copy back once; verified byte for
+/// byte, it reads the source twice.
+#[test]
+fn a_copy_tells_its_job_which_volume_each_call_is_on() {
+    use crate::import_move::{COPY_CHUNK, copy_in_chunks, copy_verified};
+    use crate::io_sched::job::Side;
+    let job = io_job();
+    let len = 2 * COPY_CHUNK + 5;
+    let src: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+    let (reads, writes) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(Vec::new()));
+    let n = crate::memory::with_job(Some(job.clone()), || {
+        let mut from = Noting { inner: Trickle(&src), job: &job, seen: &reads };
+        let mut to = Noting { inner: CountedWrites::default(), job: &job, seen: &writes };
+        copy_in_chunks(&mut from, &mut to).unwrap()
+    });
+    assert_eq!(n, len as u64);
+    let (reads, writes) = (reads.into_inner().unwrap(), writes.into_inner().unwrap());
+    assert!(!reads.is_empty() && reads.iter().all(|s| *s == Some(Side::Source)), "{reads:?}");
+    assert!(!writes.is_empty() && writes.iter().all(|s| *s == Some(Side::Dest)), "{writes:?}");
+    let m = job.moved();
+    assert_eq!((m.read, m.written, m.read_back), (len as u64, len as u64, 0));
+
+    let base = temp_dir("sides");
+    let path = base.join("a.bin");
+    std::fs::write(&path, &src).unwrap();
+    let hash = lcc_preview::hash_bytes(&src);
+    for (expect, reads) in [(Some(hash), 1u64), (None, 2)] {
+        let job = io_job();
+        let dst = base.join(format!("copy-{reads}.bin"));
+        crate::memory::with_job(Some(job.clone()), || copy_verified(&path, &dst, expect)).unwrap();
+        let m = job.moved();
+        assert_eq!((m.read, m.written, m.read_back), (reads * len as u64, len as u64, len as u64), "expect {:?}", expect.is_some());
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
 /// A copy that fails while writing, or comes out different, leaves nothing behind and keeps the
 /// source; nothing is catalogued.
 #[test]
@@ -370,6 +440,47 @@ fn the_original_stays_when_the_copys_folder_cannot_be_synced() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Import → Copy syncs the copy's folder entry to disk before it counts as imported, as a move does (#1501): a card
+/// may be wiped on the strength of the copy. When that sync fails the photo is reported failed and nothing is left at
+/// the destination; with the sync working, the same file is imported, into new nested folders too.
+#[test]
+fn a_copy_whose_folder_cannot_be_synced_is_not_imported() {
+    let base = temp_dir("copydirsync");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    write_png(&card.join("a.png"), 1);
+    std::fs::create_dir_all(&dest).unwrap();
+    let mut s = session();
+    let copy = |s: &mut Session, dest: &Path, organize: &str| {
+        s.execute(
+            "library.import",
+            &json!({"paths": [card.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": organize}),
+        )
+        .unwrap()
+    };
+    inject(Fault::FailDirSync);
+    let r = copy(&mut s, &dest, "flat");
+    inject(Fault::None);
+    assert_eq!(len(&r, "imported"), 0, "{r}");
+    assert_eq!(len(&r, "failed"), 1, "{r}");
+    assert!(r.to_string().contains("durable"), "{r}");
+    assert_eq!(files_under(&dest), Vec::<String>::new());
+    assert!(card.join("a.png").is_file());
+    // folders made for a copy whose folder can't be synced are taken away again
+    let fresh = base.join("out3");
+    inject(Fault::FailDirSync);
+    let r = copy(&mut s, &fresh, "day");
+    inject(Fault::None);
+    assert_eq!(len(&r, "imported"), 0, "{r}");
+    assert!(!fresh.exists(), "the folders made for the failed copy are gone");
+    // and with the sync working, the copy is imported, nested new folders and all
+    let deep = base.join("out2");
+    let r = copy(&mut s, &deep, "day");
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    assert_eq!(files_under(&deep).len(), 1, "{r}");
+    assert!(card.join("a.png").is_file(), "a copy leaves the original");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// On an SMB share mounted by macOS a folder's full flush fails with ENOTSUP, as a file's does (issue #1407), so a
 /// move into a folder on the share kept every original: the folder is synced with a plain `fsync` instead. (Windows
 /// journals folder entries itself and syncs nothing.)
@@ -481,6 +592,51 @@ fn move_into_the_library_is_saved_before_sources_go() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Issue #1588 (entry 7): the card originals go only once the import's records are on disk. The
+/// catalog log is written by a thread of its own, and the desktop doesn't wait for it after each
+/// command (`wait_for_catalog_log` off). With that thread stalled (a slow share), the originals
+/// must still be there for as long as it holds the import's records; and when its write fails,
+/// they stay.
+#[test]
+fn move_keeps_the_card_originals_until_the_import_is_on_disk() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let base = temp_dir("lib-durable");
+    let (card, lib) = (base.join("card"), base.join("lib"));
+    write_png(&card.join("a.png"), 1);
+    let mut s = session();
+    s.wait_for_catalog_log = false;
+    s.open_library(&lib, false).unwrap();
+    // the log writer stalls for a while, then goes on
+    let hold = lcc_catalog::hold_log_writes_under(&lib);
+    let released = Arc::new(AtomicBool::new(false));
+    let release = {
+        let released = released.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            released.store(true, Ordering::SeqCst);
+            drop(hold);
+        })
+    };
+    let r = s.execute("library.import", &json!({"paths": [card.to_string_lossy()], "mode": "move"})).unwrap();
+    let gone = !card.join("a.png").exists();
+    assert!(!gone || released.load(Ordering::SeqCst), "the original was removed while the import was still waiting to be written: {r}");
+    release.join().unwrap();
+    assert_eq!(len(&r, "moved"), 1, "{r}");
+
+    // a log write that fails keeps the original, unless a snapshot saved the import after all
+    write_png(&card.join("b.png"), 2);
+    let fault = lcc_catalog::fail_log_writes_under(&lib);
+    let r = s.execute("library.import", &json!({"paths": [card.to_string_lossy()], "mode": "move"}));
+    if !card.join("b.png").exists() {
+        assert!(s.flush_catalog().is_ok(), "the original was removed while the import isn't on disk: {r:?}");
+    } else if let Ok(r) = &r {
+        assert!(r["kept"].to_string().contains("could not be saved"), "{r}");
+    }
+    drop(fault);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Issue #367: Import → Copy wrote and verified one file after another on one thread. The copies
 /// now run side by side, with the names, order, duplicates and reports a one-by-one copy gives:
 /// like-named files take -1, -2… in file order (also against a file already there and a literal
@@ -571,6 +727,51 @@ fn finish_keeps_the_original_when_the_copy_changed_to_the_same_length() {
     std::fs::write(&src, b"edited  bytes!").unwrap();
     assert!(finish(&placed).is_err());
     assert_eq!(std::fs::read(&src).unwrap(), b"edited  bytes!");
+    inject(Fault::None);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Issue #1588 (entry 9): the guards that keep the card original. A copy that is gone, or differs
+/// past the first MiB, keeps it; a failed move removes only the sidecars it made at the
+/// destination, never one that was there before.
+#[test]
+fn move_guards_keep_the_original_and_sidecars_already_there() {
+    use crate::import_move::{finish, place, rollback};
+    let base = temp_dir("guards");
+    let (card, dest) = (base.join("card"), base.join("dest"));
+    std::fs::create_dir_all(&card).unwrap();
+    inject(Fault::NoLink);
+    // the library copy is gone
+    let src = card.join("IMG_1.jpg");
+    std::fs::write(&src, b"original bytes").unwrap();
+    let placed = place(&src, &dest, "IMG_1.jpg").unwrap();
+    std::fs::remove_file(&placed.dst).unwrap();
+    assert!(finish(&placed).is_err());
+    assert_eq!(std::fs::read(&src).unwrap(), b"original bytes");
+    // the copy differs only in its last byte, past the first MiB
+    let big = card.join("IMG_2.jpg");
+    let mut bytes = vec![7u8; 3 << 20];
+    std::fs::write(&big, &bytes).unwrap();
+    let placed = place(&big, &dest, "IMG_2.jpg").unwrap();
+    if let Some(last) = bytes.last_mut() {
+        *last = 8;
+    }
+    std::fs::write(&placed.dst, &bytes).unwrap();
+    assert!(finish(&placed).is_err());
+    assert!(big.is_file(), "a copy that differs at its end keeps the original");
+    // an identical sidecar already at the destination (the other half of a raw + JPEG pair) stays
+    // when the move is taken back
+    let (raw, sc) = (card.join("IMG_3.jpg"), card.join("IMG_3.xmp"));
+    std::fs::write(&raw, b"raw").unwrap();
+    std::fs::write(&sc, xmp(3)).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("IMG_3.xmp"), xmp(3)).unwrap();
+    let placed = place(&raw, &dest, "IMG_3.jpg").unwrap();
+    assert!(placed.sidecars.iter().all(|s| !s.created), "{placed:?}");
+    rollback(&placed);
+    assert!(!placed.dst.exists());
+    assert_eq!(std::fs::read_to_string(dest.join("IMG_3.xmp")).unwrap(), xmp(3), "the sidecar that was there stays");
+    assert!(raw.is_file() && sc.is_file());
     inject(Fault::None);
     let _ = std::fs::remove_dir_all(&base);
 }

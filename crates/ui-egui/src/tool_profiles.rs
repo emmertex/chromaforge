@@ -1,14 +1,3 @@
-//! Develop tool profiles (fork-owned, own design): which of the Edit panel's groups and sliders
-//! the right panel shows. Two built-in profiles that never change — Default (every group, as the
-//! panel always was) and Witchcraft (the colourist's Primaries and HSL Curves, without Eboda's
-//! Color Grading) — and the user's own, made in Settings ▸ Develop: any group switched off, any
-//! slider or option of a group hidden, and one Custom group of chosen sliders in a chosen order.
-//!
-//! Saved with the app's settings (`ui.json`, `settings.toolProfiles`). A stored profile naming a
-//! group, slider or option this build doesn't know keeps the rest: the unknown ids are dropped
-//! when the settings are read, never an error. `view.toolProfile` picks the profile in use,
-//! `view.toolProfileEdit` changes the user's own (the Settings page and the panel's row run them).
-
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
@@ -17,26 +6,26 @@ use serde_json::{Value, json};
 use crate::LccApp;
 use crate::menus::UiCommand;
 
-/// The Default profile's id: every group and slider, as the Edit panel always had them.
 pub const DEFAULT: &str = "default";
-/// The Witchcraft profile's id: the colourist's palettes, Eboda's Color Grading away.
+
 pub const WITCHCRAFT: &str = "witchcraft";
-/// The Custom group's section id in the Edit panel.
+
+pub const ALCHEMY: &str = "alchemy";
+
 pub const CUSTOM: &str = "custom";
 
-/// At most this many profiles of the user's (a hand-edited file can't make the menu endless).
 const MAX_PROFILES: usize = 100;
-/// At most this many sliders in a Custom group.
+
 const MAX_CUSTOM: usize = 200;
-/// A profile name's longest, in characters.
+
 const MAX_NAME: usize = 64;
 
-/// The Edit panel's groups a profile switches on and off (section id, title), in the panel's order.
 pub const GROUPS: &[(&str, &str)] = &[
     ("light", "Basic"),
     ("primaries", "Primaries"),
     ("hsl", "HSL Curves"),
     ("levels", "Levels"),
+    ("toneEq", "Tone Equalizer"),
     ("curve", "Tone Curve"),
     ("mixer", "Color Mixer"),
     ("grading", "Color Grading"),
@@ -49,28 +38,28 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("pluginFilters", "Plug-in Filters"),
 ];
 
-/// The options (rows that aren't sliders) a profile can hide: id, its group, label.
 pub const OPTIONS: &[(&str, &str, &str)] = &[
     ("option:treatment", "light", "Auto · B&W · HDR"),
     ("option:wbSelector", "light", "White Balance Selector"),
     ("option:contrastMode", "light", "Contrast Mode"),
+    ("option:baseCurve", "light", "Base curve"),
     ("option:aiDenoise", "detail", "AI Denoise"),
     ("option:hotPixels", "detail", "Remove Hot Pixels"),
     ("option:newPhotoDefault", "optics", "New photos start from"),
     ("option:vignetteStyle", "effects", "Vignette Style"),
+    ("option:glowComposite", "effects", "Glow Composite"),
 ];
 
-/// The group of the Edit panel a develop control's slider sits in (`None`: not a slider of the
-/// panel's groups, e.g. the crop angle).
 pub fn group_of(control: &str) -> Option<&'static str> {
     let prefix = control.split('.').next().unwrap_or_default();
-    // (the retouch person pickers are menus, not sliders)
+
     if control.ends_with("Person") {
         return None;
     }
     Some(match prefix {
         "profile" | "wb" | "light" | "hdr" | "color" | "effects" => "light",
         "levels" => "levels",
+        "toneEq" => "toneEq",
         "curve" => "curve",
         "mixer" | "bw" => "mixer",
         "grading" => "grading",
@@ -79,56 +68,48 @@ pub fn group_of(control: &str) -> Option<&'static str> {
         "detail" | "enhance" => "detail",
         "optics" => "optics",
         "geometry" => "geometry",
-        "vignette" | "grain" => "effects",
+        "vignette" | "glow" | "grain" => "effects",
         "calibration" => "calibration",
         _ => return None,
     })
 }
 
-/// The sliders of a group, in the panel's order (the develop control specs).
 pub fn sliders_of(group: &str) -> impl Iterator<Item = &'static lcc_develop::ControlSpec> + '_ {
     lcc_develop::controls::CONTROLS.iter().filter(move |c| group_of(c.id) == Some(group))
 }
 
-/// The options of a group (id, label).
 pub fn options_of(group: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
     OPTIONS.iter().filter(move |(_, g, _)| *g == group).map(|(id, _, label)| (*id, *label))
 }
 
-/// Whether `id` is one of the panel's groups.
 pub fn is_group(id: &str) -> bool {
     GROUPS.iter().any(|(g, _)| *g == id)
 }
 
-/// Whether `id` is a slider or option a profile can hide.
 pub fn is_item(id: &str) -> bool {
     OPTIONS.iter().any(|(o, _, _)| *o == id) || is_slider(id)
 }
 
-/// Whether `id` is a slider of one of the panel's groups (what a Custom group can hold).
 pub fn is_slider(id: &str) -> bool {
     lcc_develop::controls::CONTROLS.iter().any(|c| c.id == id) && group_of(id).is_some()
 }
 
-/// One tool profile.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolProfile {
     pub id: String,
     pub name: String,
-    /// The groups switched off (section ids of [`GROUPS`]).
+
     pub groups_off: Vec<String>,
-    /// The sliders (control ids) and options ([`OPTIONS`]) hidden in their groups.
+
     pub hidden: Vec<String>,
-    /// The Custom group's sliders, in order (empty: no Custom group).
+
     pub custom: Vec<String>,
-    /// The Witchcraft palettes (Primaries, HSL Curves) show in either grading mode.
+
     pub witchcraft: bool,
 }
 
 impl ToolProfile {
-    /// A stored profile, read field by field: a field of the wrong kind is left empty, an entry that
-    /// isn't a string dropped (`None`: not an object).
     fn from_value(v: &Value) -> Option<Self> {
         let o = v.as_object()?;
         let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -149,22 +130,18 @@ impl ToolProfile {
         is_builtin(&self.id)
     }
 
-    /// Whether the group shows (its own switch; the Witchcraft palettes also follow the grading mode).
     pub fn shows_group(&self, group: &str) -> bool {
         !self.groups_off.iter().any(|g| g == group)
     }
 
-    /// Whether a slider or option shows in its group.
     pub fn shows_item(&self, item: &str) -> bool {
         !self.hidden.iter().any(|h| h == item)
     }
 
-    /// The name shown for it (a built-in's translated).
     pub fn label(&self) -> String {
         if self.builtin() { crate::i18n::tr(&self.name).to_string() } else { self.name.clone() }
     }
 
-    /// Unknown groups, sliders and options dropped, repeats removed, the name kept short.
     fn sanitize(&mut self) {
         let mut seen = std::collections::BTreeSet::new();
         self.groups_off.retain(|g| is_group(g) && seen.insert(g.clone()));
@@ -177,38 +154,41 @@ impl ToolProfile {
     }
 }
 
-/// The built-in profiles: Default, then Witchcraft.
-static BUILTINS: LazyLock<[ToolProfile; 2]> = LazyLock::new(|| {
+static BUILTINS: LazyLock<[ToolProfile; 3]> = LazyLock::new(|| {
+    let base_curve = || vec!["option:baseCurve".to_string()];
     [
-        ToolProfile { id: DEFAULT.into(), name: "Default".into(), ..Default::default() },
-        ToolProfile { id: WITCHCRAFT.into(), name: "Witchcraft".into(), groups_off: vec!["grading".into()], witchcraft: true, ..Default::default() },
+        ToolProfile { id: DEFAULT.into(), name: "Default".into(), hidden: base_curve(), ..Default::default() },
+        ToolProfile {
+            id: WITCHCRAFT.into(),
+            name: "Witchcraft".into(),
+            groups_off: vec!["grading".into()],
+            hidden: base_curve(),
+            witchcraft: true,
+            ..Default::default()
+        },
+        ToolProfile { id: ALCHEMY.into(), name: "Alchemy".into(), groups_off: vec!["toneEq".into()], ..Default::default() },
     ]
 });
 
 pub fn is_builtin(id: &str) -> bool {
-    id == DEFAULT || id == WITCHCRAFT
+    id == DEFAULT || id == WITCHCRAFT || id == ALCHEMY
 }
 
-/// A name as typed, trimmed and cut to [`MAX_NAME`] characters; `None` when nothing is left.
 fn clean_name(name: &str) -> Option<String> {
     let name: String = name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
     let name = name.trim().to_string();
     (!name.is_empty()).then_some(name)
 }
 
-/// Every tool profile and the one in use (the app's settings, `toolProfiles`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolProfiles {
-    /// The profile in use (empty or unknown: Default).
     pub active: String,
-    /// The user's own profiles, in the order they were made.
+
     pub user: Vec<ToolProfile>,
 }
 
 impl<'de> Deserialize<'de> for ToolProfiles {
-    /// Read leniently: a profile that isn't one is skipped, unknown ids inside one are dropped, and
-    /// an unknown profile in use falls back to Default — a settings file never fails over them.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         Ok(Self::from_value(&v))
@@ -216,7 +196,6 @@ impl<'de> Deserialize<'de> for ToolProfiles {
 }
 
 impl Default for ToolProfiles {
-    /// Default in use and no profiles of the user's: what a settings file without any reads as.
     fn default() -> Self {
         ToolProfiles { active: DEFAULT.into(), user: Vec::new() }
     }
@@ -243,9 +222,9 @@ impl ToolProfiles {
         }
     }
 
-    /// The profile in use.
     pub fn active(&self) -> &ToolProfile {
-        self.find(&self.active).unwrap_or(&BUILTINS[0])
+        let [default, ..] = &*BUILTINS;
+        self.find(&self.active).unwrap_or(default)
     }
 
     pub fn find(&self, id: &str) -> Option<&ToolProfile> {
@@ -259,17 +238,14 @@ impl ToolProfiles {
         self.user.iter_mut().find(|p| p.id == id).ok_or_else(|| format!("no tool profile `{id}`"))
     }
 
-    /// Every profile, built-ins first.
     pub fn all(&self) -> impl Iterator<Item = &ToolProfile> {
         BUILTINS.iter().chain(self.user.iter())
     }
 
-    /// An id no profile has yet.
     fn new_id(&self) -> String {
         (1..).map(|n| format!("user-{n}")).find(|id| self.find(id).is_none()).unwrap_or_else(|| "user".into())
     }
 
-    /// `base`, or `base 2`, `base 3`… — the first name no profile has.
     fn free_name(&self, base: &str) -> String {
         let taken = |n: &str| self.all().any(|p| p.name.eq_ignore_ascii_case(n) || p.label().eq_ignore_ascii_case(n));
         if !taken(base) {
@@ -278,7 +254,6 @@ impl ToolProfiles {
         (2..).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
     }
 
-    /// A summary for the commands' results.
     pub fn to_json(&self) -> Value {
         let profiles: Vec<Value> = self
             .all()
@@ -291,8 +266,6 @@ impl ToolProfiles {
     }
 }
 
-/// Whether the Edit panel shows a group under the profile in use (`grading_witchcraft`: the grading mode is Witchcraft,
-/// which brings the Primaries and HSL Curves).
 pub fn group_shown(app: &LccApp, group: &str) -> bool {
     let p = app.ui.settings.tool_profiles.active();
     if matches!(group, "primaries" | "hsl") && !(app.ui.settings.grading_mode == crate::state::GradingMode::Witchcraft || p.witchcraft) {
@@ -301,19 +274,16 @@ pub fn group_shown(app: &LccApp, group: &str) -> bool {
     p.shows_group(group)
 }
 
-/// Whether the Witchcraft palettes take their place in the Edit panel (either one may still be switched off).
 pub fn witchcraft_shown(app: &LccApp) -> bool {
     app.ui.settings.grading_mode == crate::state::GradingMode::Witchcraft || app.ui.settings.tool_profiles.active().witchcraft
 }
 
-/// Whether the Edit panel shows a slider or option under the profile in use.
 pub fn item_shown(app: &LccApp, item: &str) -> bool {
     let p = app.ui.settings.tool_profiles.active();
-    // a slider in the Custom group moved there: it isn't drawn twice
+
     p.shows_item(item) && !p.custom.iter().any(|c| c == item)
 }
 
-/// The tool profile commands: pick one (also the Edit panel's row), and change the user's own.
 pub const COMMANDS: &[UiCommand] = &[
     ("view.toolProfile", "Tool Profile", None, ""),
     ("view.toolProfileEdit", "Edit Tool Profiles", None, ""),
@@ -325,7 +295,10 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         "view.toolProfile" => select(app, p),
         "view.toolProfileEdit" => edit(app, p),
         "section.custom" => {
-            app.ui.right = crate::state::RightPanel::Edit;
+            // in Library there is no Edit panel to open a section of
+            if !crate::module::show_edit_for_section(app) {
+                return Some(Ok(Value::Null));
+            }
             if p.get("solo").and_then(Value::as_bool) == Some(true) {
                 app.ui.solo_section(CUSTOM);
             } else {
@@ -337,7 +310,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     })
 }
 
-/// `view.toolProfile {id?}`: with an id, use that profile; the profiles and the one in use either way.
 fn select(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if let Some(v) = p.get("id").filter(|v| !v.is_null()) {
         let Some(id) = v.as_str() else { return Err("view.toolProfile: id must be a string".into()) };
@@ -354,7 +326,7 @@ fn use_profile(app: &mut LccApp, id: &str) -> Result<(), String> {
     };
     let custom = !profile.custom.is_empty();
     profiles.active = id.to_string();
-    // a Custom group is the profile's reason to be: it opens with it
+
     if custom && !app.ui.section_open(CUSTOM) {
         app.ui.open_sections.insert(0, CUSTOM.to_string());
     }
@@ -369,10 +341,6 @@ fn bool_param(p: &Value, key: &str) -> Result<bool, String> {
     p.get(key).and_then(Value::as_bool).ok_or_else(|| format!("view.toolProfileEdit: `{key}` (true|false) is required"))
 }
 
-/// `view.toolProfileEdit {op, …}`: `new {name?}`, `duplicate {id?, name?}` (both make the new profile the one in
-/// use), `rename {id, name}`, `delete {id}`, `group {id, group, on}`, `item {id, item, on}`, `custom {id, add | remove
-/// | up | down | items}`, `witchcraft {id, on}`. A built-in profile is refused: duplicate it first. `id` defaults to
-/// the profile in use.
 fn edit(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let op = str_param(p, "op")?;
     let profiles = &mut app.ui.settings.tool_profiles;
@@ -390,7 +358,7 @@ fn edit(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             let base = match p.get("name").and_then(Value::as_str).and_then(clean_name) {
                 Some(n) => n,
                 None if op == "new" => crate::i18n::tr("My Tools").to_string(),
-                // (a copy takes its source's name and the first free number: "Witchcraft 2")
+
                 None => profile.label(),
             };
             profile.id = profiles.new_id();

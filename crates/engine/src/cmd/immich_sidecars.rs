@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use super::{account_param, failure};
 use crate::cmd::{CommandSpec, always, bad, bool_or, cmd};
 use crate::remote::{FullSidecar, Msg, SidecarDirection, SidecarItem, SidecarPull, SidecarPush, SidecarsDone};
-use crate::sidecar::StemOwners;
+use crate::sidecar::{ForeignChange, LEFT_AS_IS_REASON, SidecarSaveOutcome, StemOwners};
 use crate::{Result, Session};
 
 fn excluded(c: &lcc_catalog::Catalog) -> impl Fn(&str) -> bool + '_ {
@@ -56,11 +56,19 @@ fn linked(s: &Session, account: &str) -> BTreeSet<PhotoId> {
         .collect()
 }
 
+/// Whether the params name the photos (`ids` or `id` given, whatever they hold). A value that is not
+/// photo ids is then refused by [`Session::targets`], never read as "no target": that would turn a
+/// command meant for one photo into one for the selection, or for every linked photo.
+pub(crate) fn has_explicit_target(p: &Value) -> bool {
+    let given = |k: &str| !matches!(p.get(k), None | Some(Value::Null));
+    given("ids") || given("id")
+}
+
 /// The photos a sidecar run covers: `ids` / `id` when given, else `all`, else the selection, else
 /// every photo linked to the account. Only linked photos are ever touched.
 fn targets(s: &Session, p: &Value, account: &str) -> Result<Vec<PhotoId>> {
     let linked = linked(s, account);
-    let explicit = matches!(p.get("ids"), Some(Value::Array(_))) || matches!(p.get("id"), Some(Value::Number(_)));
+    let explicit = has_explicit_target(p);
     if explicit {
         let ids = s.targets(p)?;
         return Ok(ids.into_iter().filter(|id| linked.contains(id)).collect());
@@ -150,6 +158,7 @@ fn pull(s: &mut Session, p: &Value) -> Result<Value> {
         local_written: Vec::new(),
         local_failed: Vec::new(),
         local_skipped: Vec::new(),
+        stopped: false,
     };
     start(s, account, done, Work::Pull(items), client, bool_or(p, "background", false))
 }
@@ -230,7 +239,7 @@ fn push_targets(s: &Session, p: &Value, account: &str, maps: &[extlib::PathMap])
         .map(|ph| ph.id)
         .collect();
     let all: BTreeSet<PhotoId> = linked.union(&mapped).copied().collect();
-    let explicit = matches!(p.get("ids"), Some(Value::Array(_))) || matches!(p.get("id"), Some(Value::Number(_)));
+    let explicit = has_explicit_target(p);
     let selection = if explicit {
         Some(s.targets(p)?)
     } else if bool_or(p, "all", false) {
@@ -268,6 +277,8 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
     let mut written: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
+    // the external-library photos whose sidecar file is the push: (photo, file name, its asset)
+    let mut to_save: Vec<(PhotoId, String, Option<String>)> = Vec::new();
     for photo in ids {
         let Some(ph) = s.catalog.photo(photo) else { continue };
         let file_name = ph.file_name.clone();
@@ -294,13 +305,8 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
                 external.extend(asset);
                 continue;
             }
-            match s.save_sidecar_with(photo, &owners) {
-                Ok(r) => {
-                    written.push(r.path.display().to_string());
-                    external.extend(asset);
-                }
-                Err(e) => failed.push(json!({"id": photo.0, "file": file_name, "error": e.to_string()})),
-            }
+            // (saved together after the loop: the queued automatic writes are settled once, and each photo recorded in step)
+            to_save.push((photo, file_name, asset));
         } else if external_only {
             skipped.push(json!({"id": photo.0, "file": file_name, "reason": "notInExternalLibrary"}));
         } else {
@@ -311,18 +317,14 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
             // a managed asset: the fields Immich keeps in its sidecar, merged into the one it holds
             let Some(ph) = s.catalog.photo(photo) else { continue };
             let snap = merge::local(ph, &cfg, &excluded(&s.catalog));
-            let fields: BTreeSet<merge::Field> = [
-                merge::Field::Rating,
-                merge::Field::Favorite,
-                merge::Field::Description,
-                merge::Field::Keywords,
-                merge::Field::Location,
-                merge::Field::Captured,
-            ]
-            .into_iter()
-            .collect();
+            // the account's per-field rules decide what the push may write, and it never clears a value
+            let fields = merge::push_fields(&snap, &cfg);
             let update: AssetUpdate = merge::remote_update(&snap, &fields, &cfg, None);
-            let tags: Vec<String> = snap.keywords.iter().map(|k| merge::keyword_to_tag(k)).filter(|t| !t.is_empty()).collect();
+            let tags: Vec<String> = if fields.contains(&merge::Field::Keywords) {
+                snap.keywords.iter().map(|k| merge::keyword_to_tag(k)).filter(|t| !t.is_empty()).collect()
+            } else {
+                Vec::new()
+            };
             // full: the whole XMP, merged into the sidecar Immich holds, through a temporary asset
             let full = if full_mode {
                 made = made.wrapping_add(1);
@@ -331,7 +333,7 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
                     ^ made.wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 match placeholder_png(seed) {
                     Some(placeholder) => Some(FullSidecar {
-                        packet: crate::sidecar::Packets::of(ph, &s.catalog).with_gps.into_bytes(),
+                        save: crate::sidecar::SavePacket::of(ph, &s.catalog),
                         placeholder,
                         file_name: format!("cf-sidecar-{}-{made}.png", photo.0),
                         device_asset_id: format!("cf-sidecar-{}-{seed:016x}", photo.0),
@@ -348,6 +350,27 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
             work.push(SidecarPush { photo, asset, update, tags, captured: snap.captured.clone(), full });
         }
     }
+    if !to_save.is_empty() {
+        let save_ids: Vec<PhotoId> = to_save.iter().map(|(id, _, _)| *id).collect();
+        match s.save_sidecars_settled(&save_ids, &owners, ForeignChange::Overwrite) {
+            Ok(results) => {
+                for ((photo, file_name, asset), (_, result)) in to_save.into_iter().zip(results) {
+                    match result {
+                        Ok(SidecarSaveOutcome::Written(r)) => {
+                            written.push(r.path.display().to_string());
+                            external.extend(asset);
+                        }
+                        Ok(SidecarSaveOutcome::LeftAsIs) => failed.push(json!({"id": photo.0, "file": file_name, "error": LEFT_AS_IS_REASON})),
+                        Err(e) => failed.push(json!({"id": photo.0, "file": file_name, "error": e.to_string()})),
+                    }
+                }
+            }
+            // (a queued automatic write is stuck: it would land after these)
+            Err(e) => {
+                failed.extend(to_save.into_iter().map(|(photo, file_name, _)| json!({"id": photo.0, "file": file_name, "error": e.to_string()})))
+            }
+        }
+    }
     let done = SidecarsDone {
         direction: SidecarDirection::Push,
         items: Vec::new(),
@@ -361,6 +384,7 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
         local_written: written,
         local_failed: failed,
         local_skipped: skipped,
+        stopped: false,
     };
     let (_, client) = match s.immich_client(&account) {
         Ok(x) => x,
@@ -385,19 +409,22 @@ fn start(s: &mut Session, account: String, done: SidecarsDone, work: Work, clien
     };
     s.remote.sidecars.active = true;
     s.remote.sidecars.direction = done.direction.name();
-    let task = s.activity.start("immich", label, crate::activity::Cancel::No);
+    // stops between photos: each photo's sidecar is pulled or pushed whole
+    let task = s.activity.start("immich", label, crate::activity::Cancel::Yes);
     let run = move || {
+        let stopped = || task.is_cancelled();
         let d = match work {
-            Work::Pull(items) => pull_work(&client, items, done),
-            Work::Push(items) => push_work(&client, items, done),
+            Work::Pull(items) => pull_work(&client, items, done, &stopped),
+            Work::Push(items) => push_work(&client, items, done, &stopped),
         };
         drop(task);
         d
     };
     if background {
         let tx = s.remote.sender();
+        let library = std::sync::Arc::clone(&s.library_identity);
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Sidecars(Box::new(run())));
+            let _ = tx.send(crate::remote::State::tag(&library, Msg::Sidecars(Box::new(run()))));
         });
         Ok(json!({"started": true, "account": account}))
     } else {
@@ -407,9 +434,13 @@ fn start(s: &mut Session, account: String, done: SidecarsDone, work: Work, clien
 }
 
 /// The pull's worker: download the sidecars (the catalog is touched in [`finish`]).
-fn pull_work(c: &lcc_immich::Client, work: Vec<SidecarPull>, mut done: SidecarsDone) -> SidecarsDone {
+fn pull_work(c: &lcc_immich::Client, work: Vec<SidecarPull>, mut done: SidecarsDone, stopped: &dyn Fn() -> bool) -> SidecarsDone {
     let mut total = 0u64;
     for it in work {
+        if stopped() {
+            done.stopped = true;
+            break;
+        }
         let item = pull_item(c, it, &mut total);
         let stop = item.fatal.is_some();
         if let Some(e) = &item.fatal {
@@ -424,9 +455,14 @@ fn pull_work(c: &lcc_immich::Client, work: Vec<SidecarPull>, mut done: SidecarsD
 }
 
 /// The push's worker: send the metadata updates and tags, then ask Immich to re-read the
-/// external-library sidecars just written by the session.
-fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsDone) -> SidecarsDone {
+/// external-library sidecars just written by the session (also when stopped: those files are written).
+fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsDone, stopped: &dyn Fn() -> bool) -> SidecarsDone {
+    let pending: Vec<(PhotoId, String)> = work.iter().map(|w| (w.photo, w.asset.clone())).collect();
     for it in work {
+        if stopped() {
+            done.stopped = true;
+            break;
+        }
         let mut item = SidecarItem { photo: it.photo, asset: it.asset.clone(), ..SidecarItem::default() };
         let a = match c.asset(&it.asset) {
             Ok(a) => a,
@@ -474,8 +510,10 @@ fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsD
             continue;
         }
         let mut update = it.update;
+        // the zone of the asset's own capture time, as the sync takes it (`localDateTime` is local wall
+        // time with a literal `Z`: labelling the catalog's time with that would send local time as UTC)
         if let Some(cap) = &it.captured
-            && let Some(zone) = merge::zone_of(a.local_date_time.as_deref().unwrap_or_default())
+            && let Some(zone) = a.exif_info.as_ref().and_then(|e| e.date_time_original.as_deref()).and_then(merge::zone_of)
         {
             update.date_time_original = Some(format!("{cap}{zone}"));
         }
@@ -507,18 +545,32 @@ fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsD
                                 if fatal(&e) {
                                     done.fatal = Some(e);
                                 } else {
-                                    done.errors.push(format!("{}: {e}", a.original_file_name));
+                                    item.error = Some(format!("tags: {e}"));
                                 }
                                 break;
                             }
                         }
                     }
-                    Err(e) => done.errors.push(format!("{}: tags: {e}", a.original_file_name)),
+                    Err(e) if fatal(&e) => done.fatal = Some(e),
+                    Err(e) => item.error = Some(format!("tags: {e}")),
                 }
             }
         }
+        // (a tag that did not go set `item.error`: the summary counts that photo as failed, not pushed)
         item.pushed = pushed;
         done.items.push(item);
+        if done.fatal.is_some() {
+            break;
+        }
+    }
+    if done.fatal.is_some() {
+        // what the run did not reach is said, not left out of every count
+        let reached: BTreeSet<PhotoId> = done.items.iter().map(|i| i.photo).collect();
+        for (photo, asset) in pending {
+            if !reached.contains(&photo) {
+                done.items.push(SidecarItem { photo, asset, skipped: Some("notReached"), ..SidecarItem::default() });
+            }
+        }
     }
     if !done.dry_run && !done.refresh.is_empty() {
         if let Err(e) = c.discover_sidecars() {
@@ -563,8 +615,7 @@ fn replace_sidecar(c: &lcc_immich::Client, target: &str, full: &FullSidecar, err
         }
         None => String::new(),
     };
-    let fresh = String::from_utf8(full.packet.clone()).map_err(|_| ImmichError::Protocol("the app's packet is not UTF-8 text".into()))?;
-    let merged = crate::sidecar::merge_packet(&existing, &fresh).map_err(ImmichError::Protocol)?;
+    let merged = full.save.merge_into(&existing).map_err(ImmichError::Protocol)?;
     let (temp, duplicate) = c.upload(&NewAsset {
         data: UploadData::Bytes(&full.placeholder),
         file_name: &full.file_name,
@@ -599,12 +650,14 @@ pub(crate) fn finish(s: &mut Session, d: SidecarsDone) -> Value {
     s.remote.sidecars.active = false;
     s.remote.sidecars.direction = d.direction.name();
     let direction = d.direction.name();
+    let stopped = d.stopped;
     let now = (s.clock)();
     let mut out = match d.direction {
         SidecarDirection::Pull => finish_pull(s, d),
         SidecarDirection::Push => summarize_push(d),
     };
     out["direction"] = json!(direction);
+    out["stopped"] = json!(stopped);
     s.remote.sidecars.last = Some(summary(&out, &now));
     out
 }
@@ -646,7 +699,7 @@ fn finish_pull(s: &mut Session, d: SidecarsDone) -> Value {
                 continue;
             }
         };
-        let detail = json!({
+        let mut detail = json!({
             "id": item.photo.0,
             "file": item.file_name,
             "assetId": item.asset,
@@ -657,6 +710,14 @@ fn finish_pull(s: &mut Session, d: SidecarsDone) -> Value {
             "gps": parsed.gps.is_some(),
             "captured": parsed.captured,
         });
+        // (the saved develop settings that could not be read: "develop" says only whether any were taken. `warnings` is the
+        // typed warning every reader of a sidecar makes, as library.import's; `settingsDropped` its names and
+        // `settingsError` what the parser said, kept for scripts that read them)
+        if let Some(w) = parsed.settings_warning(|| format!("immich {}", item.file_name)) {
+            detail["settingsDropped"] = json!(parsed.settings_dropped);
+            detail["settingsError"] = json!(parsed.settings_error);
+            detail["warnings"] = json!([w]);
+        }
         match s.sidecar_op(item.photo, parsed) {
             Ok(Op::Batch { ops }) => {
                 planned.extend(ops);
@@ -684,17 +745,18 @@ fn finish_pull(s: &mut Session, d: SidecarsDone) -> Value {
     if committed && !d.dry_run && d.write_files && !applied.is_empty() {
         let ids: Vec<PhotoId> = applied.iter().copied().collect();
         let owners = StemOwners::among(&s.catalog, &ids);
-        let mut stamped = Vec::new();
-        for id in ids {
-            match s.save_sidecar_with(id, &owners) {
-                Ok(_) => {
-                    written += 1;
-                    stamped.push(id);
+        match s.save_sidecars_settled(&ids, &owners, ForeignChange::Overwrite) {
+            Ok(results) => {
+                for (id, result) in results {
+                    match result {
+                        Ok(SidecarSaveOutcome::Written(_)) => written += 1,
+                        Ok(SidecarSaveOutcome::LeftAsIs) => write_failed.push(json!({"id": id.0, "error": LEFT_AS_IS_REASON})),
+                        Err(e) => write_failed.push(json!({"id": id.0, "error": e.to_string()})),
+                    }
                 }
-                Err(e) => write_failed.push(json!({"id": id.0, "error": e.to_string()})),
             }
+            Err(e) => write_failed.extend(ids.iter().map(|id| json!({"id": id.0, "error": e.to_string()}))),
         }
-        s.record_xmp_stamps(&stamped, false);
     }
     if let Some(e) = &d.fatal {
         failed.push(json!({"error": e.to_string()}));
@@ -746,9 +808,11 @@ fn summarize_push(d: SidecarsDone) -> Value {
 
 /// What `remote.pump` and the panel keep: counts and the first errors, never every item (a run
 /// can cover thousands of photos).
-fn summary(out: &Value, now: &str) -> Value {
+pub(crate) fn summary(out: &Value, now: &str) -> Value {
     let len = |k: &str| out.get(k).and_then(Value::as_array).map(|a| a.len() as u64).unwrap_or(0);
-    let errors: Vec<Value> = out.get("failed").and_then(Value::as_array).map(|a| a.iter().take(5).cloned().collect()).unwrap_or_default();
+    // what failed per photo, then what ended or spoiled the run (a fatal error, tag and refresh errors)
+    let list = |k: &str| out.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let errors: Vec<Value> = list("failed").into_iter().chain(list("errors")).chain(list("refreshErrors")).take(5).collect();
     json!({
         "direction": out.get("direction").and_then(Value::as_str).unwrap_or_default(),
         "pulled": out.get("pulled").and_then(Value::as_u64).unwrap_or(0),
@@ -758,10 +822,11 @@ fn summary(out: &Value, now: &str) -> Value {
         "unchanged": out.get("unchanged").and_then(Value::as_u64).unwrap_or(0),
         "skipped": len("skipped"),
         "noSidecar": len("noSidecar"),
-        "failed": len("failed") + len("writeFailed"),
+        "failed": len("failed") + len("writeFailed") + len("errors") + len("refreshErrors"),
         "errors": errors,
         "dryRun": out.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
         "truncated": out.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        "stopped": out.get("stopped").and_then(Value::as_bool).unwrap_or(false),
         "finishedAt": now,
     })
 }
@@ -782,7 +847,8 @@ managed assets, which Immich merges into the sidecar it holds; `full` replaces a
 instead: Immich's sidecar is read and the app's packet merged into it, uploaded on a temporary placeholder, copied \
 onto the asset (`PUT /assets/copy`) and the placeholder deleted (needs assetFile.read, asset.upload, asset.copy, \
 asset.delete; creates and removes one tiny asset per photo). `externalOnly` writes only the external-library files \
-→ {written, paths, pushed, unchanged, skipped, failed, refreshErrors} or {started}",
+→ {written, paths, pushed, unchanged, skipped, failed, refreshErrors, stopped: a background run's row ✕ ended it \
+between photos, the rest left as they were} or {started}",
             always,
             push
         ),
@@ -795,7 +861,9 @@ asset.delete; creates and removes one tiny asset per photo). `externalOnly` writ
 download each linked asset's XMP sidecar (v3.2.0+; the one Immich stored, with the app's `lc:settings` when it was \
 sent), apply it to the catalog as one undo step and write it beside the original; a photo edited here after the \
 asset changed is left alone unless `overwrite` (needs `assetFile.read`) → {pulled, applied, written, skipped, \
-noSidecar, failed, items, dryRun} or {started}",
+noSidecar, failed, items, dryRun, stopped: a background run's row ✕ ended it between photos, the rest left as they \
+were} or {started}; an item whose sidecar's saved develop settings could not be read whole also has \
+`warnings` ([{code: settingsUnreadable, fields}]), `settingsDropped` and `settingsError`",
             always,
             pull
         ),

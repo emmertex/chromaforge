@@ -1,7 +1,7 @@
 //! Which release artifact belongs to this machine.
 //!
 //! The release pipeline names every artifact `<binary>-<version>-<os>-<arch>[-portable]<ext>`
-//! (see `docs/releasing.md` and `packaging/`). This module turns the running platform into that
+//! (see `docs/release-process.md` and `packaging/`). This module turns the running platform into that
 //! shape and classifies the assets a release offers, so the update check can pick the one file
 //! that applies — and say so in words first ([`Target::describe`]).
 
@@ -88,6 +88,10 @@ impl Kind {
     }
 }
 
+/// The extensions an installable artifact ends with (lower case), longest first so `.tar.gz` is
+/// not read as `.gz`. Keep in step with [`Kind::of`].
+const INSTALL_EXTENSIONS: &[&str] = &[".tar.gz", ".appimage", ".flatpak", ".msi", ".dmg", ".tgz", ".zip"];
+
 /// One asset of a release, as the feed describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asset {
@@ -143,35 +147,37 @@ impl Target {
         Some(Target { os, arch })
     }
 
-    /// Whether `name` names an artifact for this platform: it carries the OS and architecture slug.
+    /// Whether `name` names an artifact for this platform: `<binary>-<version>-<os>-<arch><ext>`,
+    /// with this OS and architecture exactly before a known extension (anchored, so
+    /// `-windows-x86` is not `-windows-x86_64`, and a `-debug` or renamed file is not ours).
     /// The portable Windows zip is deliberately not matched (installing it is a manual unpack).
     pub fn matches_name(&self, name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("portable") {
-            return false;
-        }
-        if !lower.contains(&format!("-{}-", self.os.slug())) {
-            return false;
-        }
-        lower.contains(&format!("-{}-{}", self.os.slug(), self.arch)) || self.is_fallback(&lower)
-    }
-
-    /// Whether `name` is a file this platform takes only when the release has none for its own
-    /// architecture: on macOS, the universal image (Apple silicon and Intel in one app).
-    ///
-    /// The per-architecture images are `-macos-arm64` and `-macos-x64`, not `-macos-aarch64` and
-    /// `-macos-x86_64`: builds before them took any of `-macos-universal`, `-macos-aarch64` and
-    /// `-macos-x86_64` as the one macOS file and picked the smallest, so they would install the
-    /// Apple silicon image on an Intel Mac.
-    pub fn is_fallback(&self, name: &str) -> bool {
-        self.os == Os::Macos && name.to_ascii_lowercase().contains("-macos-universal")
+        matches!(self.platform_part(name), Some(false))
     }
 
     /// [`Target::matches_name`] for a portable copy: the portable zip is its file, and an installer
     /// is not (it would install the app somewhere else and leave this folder as it was).
     pub fn matches_portable(&self, name: &str) -> bool {
-        let plain = name.to_ascii_lowercase().replace("-portable", "");
-        Kind::of(&plain) != Some(Kind::Msi) && self.matches_name(&plain)
+        match self.platform_part(name) {
+            Some(true) => true,
+            Some(false) => Kind::of(name) != Some(Kind::Msi),
+            None => false,
+        }
+    }
+
+    /// `Some(portable)` when `name` is `<something>-<os>-<arch>[-portable]<ext>` for this platform,
+    /// with `<ext>` one [`Kind::of`] installs from; `None` otherwise.
+    fn platform_part(&self, name: &str) -> Option<bool> {
+        let lower = name.to_ascii_lowercase();
+        let stem = INSTALL_EXTENSIONS.iter().find_map(|ext| lower.strip_suffix(ext))?;
+        let (stem, portable) = match stem.strip_suffix("-portable") {
+            Some(stem) => (stem, true),
+            None => (stem, false),
+        };
+        let front = stem.strip_suffix(&format!("-{}-{}", self.os.slug(), self.arch))?;
+        // `<binary>-<version>` before it: at least one character of each
+        front.split_once('-').filter(|(binary, version)| !binary.is_empty() && !version.is_empty())?;
+        Some(portable)
     }
 
     /// What the update will do, in one line, before anything is downloaded.
@@ -250,14 +256,12 @@ mod tests {
             assert!(mac.matches_name("app-1.2.3-macos-arm64.dmg"));
             assert!(mac.matches_name("app-1.2.3-rc.1-macos-arm64.dmg"));
             assert!(!mac.matches_name("app-1.2.3-macos-x64.dmg"), "the Intel image is not Apple silicon's");
-            assert!(mac.matches_name("app-1.2.3-macos-universal.dmg"), "the universal image runs on both");
-            assert!(mac.is_fallback("app-1.2.3-macos-universal.dmg") && !mac.is_fallback("app-1.2.3-macos-arm64.dmg"));
+            assert!(!mac.matches_name("app-1.2.3-macos-universal.dmg"), "there is no universal image to take (#1269)");
             assert!(!mac.matches_name("app-1.2.3-windows-x64.msi"));
             let intel = Target { os: Os::Macos, arch: "x64" };
             assert!(intel.matches_name("app-1.2.3-macos-x64.dmg"));
             assert!(!intel.matches_name("app-1.2.3-macos-arm64.dmg"), "an Intel Mac can't run the Apple silicon image");
-            assert!(intel.matches_name("app-1.2.3-macos-universal.dmg"));
-            assert!(!win.is_fallback("app-1.2.3-macos-universal.dmg"), "only macOS has a universal file");
+            assert!(!intel.matches_name("app-1.2.3-macos-universal.dmg"));
             let lin = Target { os: Os::Linux, arch: "aarch64" };
             assert!(lin.matches_name("app-1.2.3-linux-aarch64.AppImage"));
             assert!(!lin.matches_name("app-1.2.3-linux-x86_64.AppImage"));

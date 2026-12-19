@@ -60,6 +60,8 @@ fn session(dir: &Path) -> (Session, Arc<AtomicU64>) {
     let m = ms.clone();
     s.video.clock = Box::new(move || m.load(Ordering::SeqCst) as f64 / 1000.0);
     select(&mut s, 900);
+    // the tests look at the history of the clip's own changes, not at the selecting
+    s.undo.clear();
     (s, ms)
 }
 
@@ -291,7 +293,7 @@ fn capture_frame_writes_a_jpeg_imports_and_stacks_it() {
     let id = PhotoId(r["id"].as_u64().unwrap());
     assert!(s.catalog.photo(id).is_some());
     let st = s.catalog.stack_of(id).expect("stacked");
-    assert!(st.photos.contains(&PhotoId(900)) && st.top() == PhotoId(900));
+    assert!(st.photos.contains(&PhotoId(900)) && st.top() == Some(PhotoId(900)));
     assert_eq!(s.undo.last().map(|e| e.label.as_str()), Some("Capture Frame"));
     assert!(s.activity.list().is_empty(), "the task row is gone when done");
     // a second capture at the same time never overwrites
@@ -390,6 +392,21 @@ fn a_clip_keeps_its_crop() {
     assert_eq!(lcc_pipeline::grade::video_develop(&d).crop, d.crop);
     // the grade itself never sees the crop
     assert_eq!(lcc_pipeline::grade::video_settings(&d).crop, lcc_develop::DevelopSettings::default().crop);
+}
+
+// Feature (7.11): a clip takes lens corrections, Upright and Transform (stored, applied to every frame).
+#[test]
+fn a_clip_keeps_lens_corrections_upright_and_transform() {
+    let dir = tmp("lens");
+    let (mut s, _) = session(&dir);
+    s.execute("develop.set", &json!({"values": {"optics.distortion": 20.0, "geometry.vertical": -15.0}})).unwrap();
+    let d = s.develop_of(PhotoId(900)).unwrap();
+    assert_eq!((d.optics.distortion, d.geometry.vertical), (20.0, -15.0), "kept on the clip");
+    assert!(lcc_pipeline::grade::video_is_framed(&d));
+    // Capture Frame carries the transform: still decodable and the frame's size
+    let r = run(&mut s, "video.captureFrame", json!({"time": 2.0}));
+    let img = lcc_codecs::decode(&std::fs::read(r["path"].as_str().unwrap()).unwrap(), Default::default()).unwrap().to_srgb8();
+    assert!(img.width > 0 && img.height > 0);
 }
 
 #[test]

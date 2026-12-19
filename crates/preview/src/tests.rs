@@ -218,17 +218,13 @@ fn pool_priorities_dedupe_and_drop() {
         1000,
         Box::new(move || {
             let (m, cv) = &*g;
-            let mut open = m.lock().unwrap();
-            while !*open {
-                open = cv.wait(open).unwrap();
-            }
+            let (_open, waited) = cv.wait_timeout_while(m.lock().unwrap(), std::time::Duration::from_secs(60), |open| !*open).unwrap();
+            assert!(!waited.timed_out(), "the test never opened the gate");
             999
         }),
     );
     // wait until the worker took the gate job
-    while p.queued() > 0 {
-        std::thread::yield_now();
-    }
+    assert!(eventually(30, || p.queued() == 0), "the worker never took the gate job");
     p.submit(1, 1, 5, Box::new(|| 1)); // off-screen thumb
     p.submit(2, 1, 10, Box::new(|| 2)); // visible thumb
     p.submit(3, 1, 100, Box::new(|| 3)); // loupe
@@ -243,13 +239,11 @@ fn pool_priorities_dedupe_and_drop() {
         cv.notify_all();
     }
     let mut order = Vec::new();
-    while order.len() < 4 {
-        if let Some(d) = p.try_recv() {
-            order.push((d.slot, d.key, d.result));
-        } else {
-            std::thread::yield_now();
-        }
-    }
+    let all_done = eventually(30, || {
+        order.extend(std::iter::from_fn(|| p.try_recv()).map(|d| (d.slot, d.key, d.result)));
+        order.len() >= 4
+    });
+    assert!(all_done, "four jobs done: {order:?}");
     assert_eq!(order, vec![(999, 0, 999), (3, 1, 3), (2, 2, 22), (1, 1, 1)]);
 }
 
@@ -279,7 +273,7 @@ fn pool_with_a_running_job() -> (JobPool<u8, ()>, std::sync::mpsc::Sender<()>) {
             let _ = released.recv_timeout(std::time::Duration::from_secs(60));
         }),
     );
-    has_started.recv().unwrap();
+    has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("the job starts");
     (p, release)
 }
 
@@ -301,7 +295,7 @@ fn pool_drop_waits_for_running_job() {
             f.store(true, Ordering::SeqCst);
         }),
     );
-    has_started.recv().unwrap();
+    has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("the job starts");
     let q = queued_ran.clone();
     p.submit(2, 0, 1, Box::new(move || q.store(true, Ordering::SeqCst)));
     drop(p);
@@ -347,9 +341,7 @@ fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
     // a worker that unwound is not waited for
     let mut p: JobPool<u8, ()> = JobPool::new(1);
     p.submit(1, 0, 1, Box::new(|| panic!("a job panics (expected in this test)")));
-    while p.live_workers() > 0 {
-        std::thread::yield_now();
-    }
+    assert!(eventually(30, || p.live_workers() == 0), "the worker that panicked is still counted");
     assert!(p.shutdown(std::time::Duration::from_secs(30)));
 
     // the last owner of a pool is one of its jobs: the worker must not wait for (or join) itself
@@ -785,7 +777,7 @@ fn a_slot_runs_one_job_at_a_time() {
         })
     };
     p.submit(1, 1, 9, job(1, Some(released)));
-    assert_eq!(has_started.recv().unwrap(), 1);
+    assert_eq!(has_started.recv_timeout(std::time::Duration::from_secs(30)).expect("slot 1's first job starts"), 1);
     // two newer requests for the busy slot: the second replaces the first, neither starts
     p.submit(1, 2, 9, job(2, None));
     p.submit(1, 3, 9, job(3, None));
@@ -1214,5 +1206,77 @@ fn disk_cache_entry_that_is_not_a_regular_file_is_a_miss() {
     let d = DiskCache::new(&dir, 1 << 20);
     assert!(d.get(key).is_none());
     assert!(d.get_data(key).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While the pictures to keep last are still being worked out (in the background as a large
+/// library opens, issue #979), a full cache lets nothing go; once they are known, the next write
+/// prunes and keeps them. Keys added one by one meanwhile stay in the set.
+#[test]
+fn a_full_cache_waits_for_the_pictures_to_keep_last() {
+    let dir = temp_dir("keep-last-pending");
+    let disk = DiskCache::new(&dir, 1 << 30);
+    disk.keep_last_pending();
+    let keys: Vec<Hash128> = (0..10u8).map(|i| hash_bytes(&[i, 7])).collect();
+    disk.put(keys[0], &gradient(32, 32, 0));
+    let one = disk.size();
+    disk.set_budget(one * 4);
+    for (i, k) in keys.iter().enumerate().skip(1) {
+        disk.put(*k, &gradient(32, 32, i as u8));
+    }
+    assert_eq!(keys.iter().filter(|k| disk.modified(**k).is_some()).count(), 10, "nothing let go while the set is unknown");
+    disk.keep_last_one(keys[9]);
+    disk.keep_last([keys[0]]);
+    assert!(!disk.is_keep_last_pending());
+    assert!(disk.is_kept_last(keys[0]) && disk.is_kept_last(keys[9]), "the key added meanwhile stays in the set");
+    disk.put(hash_bytes(b"one more"), &gradient(32, 32, 11));
+    assert!(disk.modified(keys[0]).is_some() && disk.modified(keys[9]).is_some(), "the pictures to keep last stay");
+    assert!(keys.iter().filter(|k| disk.modified(**k).is_some()).count() <= 4, "the next write pruned");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stopped search for the pictures to keep last lets the cache prune again as it fills.
+#[test]
+fn a_cache_whose_keep_last_search_stopped_prunes_again() {
+    let dir = temp_dir("keep-last-unknown");
+    let disk = DiskCache::new(&dir, 1 << 30);
+    disk.keep_last_pending();
+    disk.keep_last_unknown();
+    let keys: Vec<Hash128> = (0..10u8).map(|i| hash_bytes(&[i, 8])).collect();
+    disk.put(keys[0], &gradient(32, 32, 0));
+    disk.set_budget(disk.size() * 4);
+    for (i, k) in keys.iter().enumerate().skip(1) {
+        disk.put(*k, &gradient(32, 32, i as u8));
+    }
+    assert!(keys.iter().filter(|k| disk.modified(**k).is_some()).count() <= 4);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Cache files cut short or emptied (a disk that filled, a crash mid-copy) are misses that go,
+/// never a panic: an empty file, a file holding only a JPEG's first marker, a JPEG cut before its
+/// frame header. One cut in its picture data decodes with its end grey, or is a miss.
+#[test]
+fn truncated_cache_files_are_misses_that_go() {
+    let dir = temp_dir("truncated");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let img = gradient(160, 100, 3);
+    let full = encode_jpeg(&img).unwrap();
+    let k = hash_bytes(b"cut in its data");
+    d.put(k, &img);
+    let hex = k.to_string();
+    std::fs::write(dir.join(&hex[..2]).join(format!("{hex}.lcthumb")), full.get(..full.len() / 2).unwrap()).unwrap();
+    if let Some(back) = d.get(k) {
+        assert_eq!((back.width, back.height), (160, 100));
+    }
+    for (i, bytes) in [&[][..], &[0xff, 0xd8][..], full.get(..20).unwrap()].into_iter().enumerate() {
+        let k = hash_bytes(&[i as u8, 9]);
+        d.put(k, &img);
+        let hex = k.to_string();
+        let p = dir.join(&hex[..2]).join(format!("{hex}.lcthumb"));
+        std::fs::write(&p, bytes).unwrap();
+        assert!(d.get(k).is_none(), "case {i}");
+        assert!(!p.exists(), "case {i}: dropped, to be rendered again");
+        assert!(d.dims(k).is_none());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

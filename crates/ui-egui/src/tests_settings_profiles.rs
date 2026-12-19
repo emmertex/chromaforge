@@ -1,5 +1,4 @@
 //! Settings ▸ Profiles (ported from OneSlips): each camera body of the library has a row for its own
-//! camera profile, and the Profile Manager opens from there (its own tests: `tests_profile_manager`).
 
 use serde_json::json;
 
@@ -19,7 +18,7 @@ fn the_profile_manager_hides_profiles_and_sets_body_profiles() {
     h.step();
     h.step();
     assert!(has(&h, "combo:bodyProfile:ILCE-9|4012345"), "the body has a row");
-    // the dialog's content slides into place over its first frames: click once it has settled
+
     h.settle(std::time::Duration::from_secs(60));
     click(&mut h, "button:profilesOpenManager");
     h.step();

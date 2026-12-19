@@ -73,7 +73,7 @@ fn failure_of(s: &Service) -> Option<String> {
 }
 
 fn start(dir: &std::path::Path, name: &str, k: u16) -> Service {
-    let s = Service::start(dir.join(format!("{}.json", name.to_lowercase())), name, test_port(k)).unwrap();
+    let s = Service::start(dir.join(format!("{}.json", name.to_lowercase())), name, test_port(k), Reach::Loopback).unwrap();
     s.set_finding(true);
     s
 }
@@ -109,24 +109,11 @@ fn paired_entry(s: &Service, device_id: &str) -> Option<PairedDevice> {
     s.status().paired.into_iter().find(|p| p.device_id == device_id)
 }
 
-/// Two services on this machine find each other over mDNS and pair; then each knows the
-/// other as paired, and a third party's attempt is refused while they aren't looking.
-#[test]
-fn two_devices_find_each_other_and_pair() {
-    // macOS LAN pairing check: discovery times out on the macOS CI runner; checked in person on
-    // real Macs instead (see "Checked in person, not on CI" in docs/ci.md)
-    if cfg!(target_os = "macos") && std::env::var_os("CI").is_some() {
-        lcc_testkit::skip!(System, "LAN discovery on the macOS CI runner (macOS LAN pairing check, tested in person)");
-        return;
-    }
-    let dir = temp_dir("svc");
-    let port = test_port(0);
-    if !multicast_loops_back(port) {
-        lcc_testkit::skip!(System, "multicast doesn't loop back here");
-        return;
-    }
-    let a = Service::start(dir.join("a.json"), "Desk", port).unwrap();
-    let b = Service::start(dir.join("b.json"), "Tablet", port).unwrap();
+/// Two services find each other by their adverts and pair; then each knows the other as paired.
+fn find_and_pair(reach: Reach, tag: &str, port: u16) {
+    let dir = temp_dir(tag);
+    let a = Service::start(dir.join("a.json"), "Desk", port, reach).unwrap();
+    let b = Service::start(dir.join("b.json"), "Tablet", port, reach).unwrap();
     a.set_finding(true);
     b.set_finding(true);
     let b_id = b.status().device_id;
@@ -145,6 +132,42 @@ fn two_devices_find_each_other_and_pair() {
     let store = Store::load_or_create(&dir.join("a.json"), "x").unwrap();
     assert!(store.peer(&b_id).is_some());
     drop(b);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_devices_find_each_other_and_pair() {
+    find_and_pair(Reach::Loopback, "svc", test_port(0));
+}
+
+/// The same over the real multicast group (opt-in: it opens sockets on every interface).
+#[test]
+fn two_devices_find_each_other_over_the_network() {
+    if !lcc_testkit::lan_tests(true) {
+        return;
+    }
+    let port = test_port(15);
+    if !multicast_loops_back(port) {
+        lcc_testkit::skip!(System, "multicast doesn't loop back here");
+        return;
+    }
+    find_and_pair(Reach::Lan, "svc-lan", port);
+}
+
+/// What tests start is reachable from this machine only: a listener on any other address makes the
+/// system's firewall ask about every rebuilt test binary.
+#[test]
+fn a_loopback_service_listens_on_127_0_0_1_only() {
+    let dir = temp_dir("loop");
+    let s = start(&dir, "Desk", 16);
+    let bound = s.listening_on();
+    assert!(bound.iter().all(|a| a.ip() == LOCALHOST && a.port() != 0), "{bound:?}");
+    assert_eq!(s.inner.reach.advert_ip(), Some(Ipv4Addr::LOCALHOST));
+    assert_eq!(Reach::default(), Reach::Loopback, "the network is only ever asked for");
+    let seats = || lock(&LOOPBACK_GROUP).iter().filter(|(port, _)| *port == test_port(16)).count();
+    assert_eq!(seats(), 1);
+    drop(s);
+    assert_eq!(seats(), 0, "a stopped service leaves the group");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -212,7 +235,7 @@ fn pairing_checks_who_answered() {
 
     // a knows b under a key that isn't b's: neither direction pairs over it
     let stranger = Identity::generate("S").unwrap().public_key().unwrap();
-    lock(&a.inner.store).add_peer(Peer { device_id: b_id.clone(), name: "Tablet".into(), public_key: stranger.clone(), paired_at: 1 });
+    lock(&a.inner.store).add_peer(Peer { device_id: b_id.clone(), name: "Tablet".into(), public_key: stranger.clone(), paired_at: 1, address: None });
     lock(&a.inner.state).not_paired_there.insert(b_id.clone());
     introduce(&a, &b);
     a.pair(&b_id).unwrap();
@@ -393,7 +416,15 @@ fn a_paired_devices_new_name_is_stored_once_authenticated() {
     {
         let paired: HashSet<String> = [a_id.clone()].into();
         let mut st = lock(&b.inner.state);
-        take_answers(&mut st.found, &advert(&spoof, &beacon::service_type(), 10), LOCALHOST, &beacon::service_type(), &b_id, &paired, Instant::now());
+        take_answers(
+            &mut st.found,
+            &advert(&spoof, &beacon::service_type(), 10, None),
+            LOCALHOST,
+            &beacon::service_type(),
+            &b_id,
+            &paired,
+            Instant::now(),
+        );
         assert_eq!(st.found.get(&a_id).unwrap().beacon.name, "Evil");
     }
     assert_eq!(paired_entry(&b, &a_id).unwrap().name, "Studio");
@@ -448,13 +479,13 @@ fn a_damaged_store_is_set_aside_at_start() {
     let dir = temp_dir("lost");
     let path = dir.join("peers.json");
     std::fs::write(&path, b"{\"identity\": 7").unwrap();
-    let s = Service::start(path.clone(), "Desk", test_port(11)).unwrap();
+    let s = Service::start(path.clone(), "Desk", test_port(11), Reach::Loopback).unwrap();
     assert_eq!(s.pairings_lost(), Some(dir.join("peers.json.corrupt")));
     assert!(s.status().pairings_lost);
     assert!(dir.join("peers.json.corrupt").is_file());
     let id = s.device_id();
     drop(s);
-    let s = Service::start(path, "Desk", test_port(11)).unwrap();
+    let s = Service::start(path, "Desk", test_port(11), Reach::Loopback).unwrap();
     assert!(s.pairings_lost().is_none() && !s.status().pairings_lost);
     assert_eq!(s.device_id(), id);
     let _ = std::fs::remove_dir_all(&dir);
@@ -590,7 +621,7 @@ fn advert_of(id: &str, pairing: bool, ttl: u32) -> Message {
         pairing,
         proto: beacon::PROTO,
     };
-    advert(&b, &beacon::service_type(), ttl)
+    advert(&b, &beacon::service_type(), ttl, None)
 }
 
 /// A sender address of its own for each `i`.
@@ -718,6 +749,9 @@ fn the_group_is_joined_again_on_a_schedule_and_soon_after_a_failure() {
 /// also when the membership was lost in between (the interface went away and came back).
 #[test]
 fn joining_the_group_again_keeps_it_audible() {
+    if !lcc_testkit::lan_tests(false) {
+        return;
+    }
     let port = test_port(14);
     let audible = multicast_loops_back(port);
     let rx = mdns_socket(port).unwrap();
@@ -749,7 +783,19 @@ fn bare_inner(tag: &str) -> Arc<Inner> {
     let path = std::env::temp_dir().join(format!("lcc-peer-{tag}-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = Store::load_or_create(&path, "Test").unwrap();
-    Arc::new(Inner::new(store, path, 0, None))
+    Arc::new(Inner::new(Reach::Loopback, store, path, 0, None))
+}
+
+#[test]
+fn only_a_lan_service_asks_to_join_the_group_again() {
+    let loopback = bare_inner("rejoin");
+    loopback.join_again_soon();
+    assert!(!loopback.rejoin.load(Ordering::Relaxed), "loopback has no group, and nothing would clear the flag");
+    // the state alone: no socket is opened
+    let store = lock(&loopback.store).clone();
+    let lan = Inner::new(Reach::Lan, store, loopback.store_path.clone(), 0, None);
+    lan.join_again_soon();
+    assert!(lan.rejoin.load(Ordering::Relaxed));
 }
 
 /// Past the cap, a new connection is closed at once instead of getting a thread.
@@ -810,7 +856,7 @@ fn idle_strangers_cant_hold_every_connection_slot() {
     // which address counts as a paired device's: one a paired device was heard at, lately
     let paired_ip: IpAddr = Ipv4Addr::new(192, 168, 1, 7).into();
     let other_ip: IpAddr = Ipv4Addr::new(192, 168, 1, 8).into();
-    lock(&inner.store).add_peer(Peer { device_id: "aa01".into(), name: "Tablet".into(), public_key: "k".into(), paired_at: 1 });
+    lock(&inner.store).add_peer(Peer { device_id: "aa01".into(), name: "Tablet".into(), public_key: "k".into(), paired_at: 1, address: None });
     {
         let stype = beacon::service_type();
         let paired: HashSet<String> = ["aa01".to_string()].into();
@@ -844,4 +890,210 @@ fn idle_strangers_cant_hold_every_connection_slot() {
     inner.stop.store(true, Ordering::Relaxed);
     t.join().unwrap();
     let _ = std::fs::remove_file(&inner.store_path);
+}
+
+/// A test that opens LAN sockets makes the system's firewall ask about each rebuilt test binary: it
+/// must open with `lcc_testkit::lan_tests`, so it runs only where someone asked for it.
+#[test]
+fn every_test_that_opens_the_network_asks_first() {
+    // `find_and_pair(Reach::Lan` is how a test starts a service on the network; the others open the
+    // multicast socket themselves
+    const OPENS: [&str; 5] = ["find_and_pair(Reach::Lan", "\"Desk\", port, Reach::Lan", "multicast_loops_back(", "mdns_socket(", "hears_the_group("];
+    let source = include_str!("tests.rs");
+    // each test: from its attribute to the closing brace at the start of a line, whatever sits between (doc
+    // comments, more attributes, `pub`/`async`)
+    let unchecked: Vec<&str> = source
+        .split(concat!("#[", "test]"))
+        .skip(1)
+        .map(|t| t.split("\n}\n").next().unwrap_or(t))
+        .filter(|t| !t.contains("fn every_test_that_opens_the_network_asks_first"))
+        .filter(|t| OPENS.iter().any(|s| t.contains(s)) && !t.contains("lan_tests("))
+        .filter_map(|t| t.split("fn ").nth(1)?.split('(').next())
+        .collect();
+    assert!(unchecked.is_empty(), "these tests open the network without `if !lcc_testkit::lan_tests(..) {{ return; }}`: {unchecked:?}");
+}
+
+/// A free TCP port (briefly bound, then released).
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
+}
+
+/// A device started with `listen_port` in its stored config (the port it remembered).
+fn start_listening(dir: &std::path::Path, name: &str, k: u16, port: u16) -> Service {
+    let path = dir.join(format!("{}.json", name.to_lowercase()));
+    let mut store = Store::load_or_create(&path, name).unwrap();
+    store.listen_port = Some(port);
+    store.save(&path).unwrap();
+    start(dir, name, k)
+}
+
+#[test]
+fn old_peers_json_loads_and_is_written_back_unchanged() {
+    let dir = temp_dir("oldjson");
+    let path = dir.join("peers.json");
+    let mut store = Store::load_or_create(&path, "Desk").unwrap();
+    store.add_peer(Peer { device_id: "aa".into(), name: "Tablet".into(), public_key: "k".into(), paired_at: 1, address: None });
+    store.save(&path).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(!before.contains("address") && !before.contains("listenPort"), "{before}");
+    let loaded = Store::load_or_create(&path, "x").unwrap();
+    assert_eq!((loaded.listen_port, loaded.peers[0].address.clone()), (None, None));
+    loaded.save(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    // with the fields set, they are kept
+    let mut set = loaded;
+    set.listen_port = Some(4711);
+    set.peers[0].address = Some("tablet.example.ts.net:4711".into());
+    set.save(&path).unwrap();
+    let again = Store::load_or_create(&path, "x").unwrap();
+    assert_eq!((again.listen_port, again.peers[0].address.as_deref()), (Some(4711), Some("tablet.example.ts.net:4711")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_listen_port_is_remembered_and_a_taken_one_is_replaced() {
+    let dir = temp_dir("portfallback");
+    let path = dir.join("desk.json");
+    let stored = || Store::load_or_create(&path, "x").unwrap().listen_port;
+    // a first run picks a port and saves it; every start after that binds the same one
+    let a = start(&dir, "Desk", 5);
+    let port = a.inner.tcp_port;
+    assert_eq!(stored(), Some(port));
+    assert_eq!(a.status().port, port);
+    drop(a);
+    let b = start(&dir, "Desk", 5);
+    assert_eq!((b.inner.tcp_port, stored()), (port, Some(port)));
+    drop(b);
+    // taken by something else now: a new free port, remembered in its place
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let c = start(&dir, "Desk", 5);
+    assert_ne!(c.inner.tcp_port, port);
+    assert_eq!(stored(), Some(c.inner.tcp_port));
+    let new_port = c.inner.tcp_port;
+    drop((c, taken));
+    // and the new one is the one that is kept
+    let d = start(&dir, "Desk", 5);
+    assert_eq!(d.inner.tcp_port, new_port);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_addresses_listed_are_reachable_ones_with_the_port() {
+    let dir = temp_dir("addresses");
+    let a = start(&dir, "Desk", 10);
+    let port = a.inner.tcp_port;
+    for addr in a.status().addresses {
+        let sa: SocketAddr = addr.parse().unwrap();
+        assert_eq!(sa.port(), port, "{addr}");
+        match sa.ip() {
+            IpAddr::V4(ip) => assert!(!ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(), "{addr}"),
+            IpAddr::V6(ip) => assert!(ip.segments()[0] & 0xe000 == 0x2000, "{addr}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_peer_with_an_address_is_online_without_mdns() {
+    let dir = temp_dir("address");
+    let port = free_port();
+    let a = start(&dir, "Desk", 7);
+    let b = start_listening(&dir, "Tablet", 8, port);
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    let key = |s: &Service| lock(&s.inner.store).identity.public_key().unwrap();
+    let (a_key, b_key) = (key(&a), key(&b));
+    lock(&b.inner.store).add_peer(Peer { device_id: a_id.clone(), name: "Desk".into(), public_key: a_key, paired_at: 1, address: None });
+    lock(&a.inner.store).add_peer(Peer {
+        device_id: b_id.clone(),
+        name: "Tablet".into(),
+        public_key: b_key,
+        paired_at: 1,
+        address: Some(format!("localhost:{port}")),
+    });
+    // the periodic check reaches b at its address
+    wait("b to be online at its address", || {
+        check_one_due(&a.inner);
+        !a.online_peers().is_empty()
+    });
+    assert_eq!(a.online_peers()[0].device_id, b_id);
+    a.connect(&b_id).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unreachable_address_leaves_the_peer_offline() {
+    let dir = temp_dir("badaddress");
+    let a = start(&dir, "Desk", 9);
+    let dead = free_port();
+    for address in [format!("127.0.0.1:{dead}"), "no-such-host.invalid:1".to_string(), "garbage".to_string()] {
+        lock(&a.inner.store).add_peer(Peer {
+            device_id: "bb".into(),
+            name: "Tablet".into(),
+            public_key: "k".into(),
+            paired_at: 1,
+            address: Some(address),
+        });
+        lock(&a.inner.state).checked.clear();
+        check_one_due(&a.inner);
+        wait("the check to end", || !a.inner.checking.load(Ordering::Relaxed));
+        assert!(a.online_peers().is_empty());
+        assert!(a.connect("bb").is_err());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_slow_hostname_lookup_times_out_without_waiting_for_it() {
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    let t = Instant::now();
+    let r = resolve_within("slow.example:1234", Duration::from_millis(100), &OUT, |_| {
+        std::thread::sleep(Duration::from_secs(5));
+        Ok(vec![])
+    });
+    assert!(t.elapsed() < Duration::from_secs(2), "waited {:?}", t.elapsed());
+    assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn an_ip_literal_is_not_looked_up() {
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    let never = |_: &str| -> std::io::Result<Vec<SocketAddr>> { panic!("looked up an IP literal") };
+    let v4 = resolve_within("192.168.1.5:7000", Duration::from_secs(1), &OUT, never);
+    assert_eq!(v4.ok(), Some(SocketAddr::from(([192, 168, 1, 5], 7000))));
+    let v6 = resolve_within("[::1]:7000", Duration::from_secs(1), &OUT, never);
+    assert_eq!(v6.ok(), Some(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 7000))));
+    assert_eq!(OUT.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn a_hostname_resolves_ipv4_first() {
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 9));
+    let v4 = SocketAddr::from(([10, 0, 0, 2], 9));
+    let r = resolve_within("host:9", Duration::from_secs(2), &OUT, move |_| Ok(vec![v6, v4]));
+    assert_eq!(r.ok(), Some(v4));
+}
+
+#[test]
+fn hostname_lookups_left_running_are_capped() {
+    static OUT: AtomicUsize = AtomicUsize::new(0);
+    let (release, hold) = channel::<()>();
+    let hold = Arc::new(Mutex::new(hold));
+    for _ in 0..MAX_LOOKUPS {
+        let hold = hold.clone();
+        let r = resolve_within("stuck:1", Duration::from_millis(20), &OUT, move |_| {
+            let _ = hold.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            Ok(vec![])
+        });
+        assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
+    }
+    // all slots are taken: the next one fails at once, without running its lookup
+    let t = Instant::now();
+    let r = resolve_within("another:1", Duration::from_secs(5), &OUT, |_| panic!("started a lookup over the cap"));
+    assert!(r.is_err() && t.elapsed() < Duration::from_secs(1));
+    // once the stuck ones finish, lookups work again
+    drop(release);
+    wait("the stuck lookups to end", || OUT.load(Ordering::Acquire) == 0);
+    let ok = SocketAddr::from(([10, 0, 0, 3], 1));
+    assert_eq!(resolve_within("fine:1", Duration::from_secs(2), &OUT, move |_| Ok(vec![ok])).ok(), Some(ok));
 }

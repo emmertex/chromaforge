@@ -2,6 +2,8 @@
 //! upstream's "My Photos" sidebar (library sources, albums tree, date groups), which Develop keeps
 //! as one of its panels.
 
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use lcc_catalog::{Album, AlbumId, FolderNode, KeywordNode};
 use lcc_engine::LibrarySource;
@@ -128,7 +130,8 @@ fn row_sensed(
     sense: Sense,
     mark: Option<egui::Color32>,
 ) -> egui::Response {
-    let label = if matches!(id, "all" | "recentlyAdded" | "previousImport" | "quickCollection" | "picks" | "missing" | "recentlyDeleted") {
+    let label = if matches!(id, "all" | "recentlyAdded" | "previousImport" | "quickCollection" | "picks" | "memories" | "missing" | "recentlyDeleted")
+    {
         crate::i18n::tr(label)
     } else {
         label
@@ -490,7 +493,7 @@ fn section_drag(app: &mut LccApp, ui: &mut egui::Ui, placed: &[PlacedSection]) {
         app.ui.dragging_section = None;
         let before = before.map_or(serde_json::Value::Null, |b| json!(b.id()));
         if let Err(e) = app.run("view.sidebarMoveSection", json!({"section": dragged.id(), "before": before})) {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
         return;
     }
@@ -678,7 +681,7 @@ fn sections_menu(app: &mut LccApp, ui: &mut egui::Ui, on: Option<SidebarSection>
         ui.separator();
     }
     for s in app.ui.sidebar.sections().iter().filter(|s| s.id.available()) {
-        let shown = ui.selectable_label(!s.hidden, crate::i18n::tr(s.id.title()));
+        let shown = ui.pick_label(!s.hidden, crate::i18n::tr(s.id.title()));
         register(ui.ctx(), format!("sidebarMenu:section:{}", s.id.id()), shown.rect);
         if shown.clicked() {
             run = Some(("view.sidebarSection", json!({"section": s.id.id(), "show": s.hidden})));
@@ -691,9 +694,8 @@ fn sections_menu(app: &mut LccApp, ui: &mut egui::Ui, on: Option<SidebarSection>
         run = Some(("view.sidebarReset", json!({})));
     }
     if let Some((command, params)) = run {
-        if let Err(e) = app.run(command, params) {
-            app.toast(ui.ctx(), e);
-        }
+        let result = app.run(command, params);
+        app.report(ui.ctx(), result);
         ui.close();
     }
 }
@@ -709,6 +711,7 @@ fn new_album_menu(app: &mut LccApp, ui: &mut egui::Ui) {
             name: String::new(),
             rules: lcc_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
             parent: None,
+            publish: None,
         });
     }
     if ui.button(crate::i18n::tr("Create Smart Collection from Filter…")).clicked() {
@@ -737,8 +740,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         // Versions, History and Collections. What is left below is upstream's My Photos column,
         // which Develop offers as its hidden "My Photos" panel (`classic_left::columns`).
         match app.ui.module {
-            crate::module::ModuleId::Library => return classic::show(app, ui, crate::module::LIBRARY_LEFT),
-            crate::module::ModuleId::Develop => return classic::show(app, ui, crate::module::DEVELOP_LEFT),
+            crate::module::ModuleId::Library => return classic::show(app, ui, crate::module::LIBRARY_LEFT, Some(classic::library_bar(app))),
+            crate::module::ModuleId::Develop => return classic::show(app, ui, crate::module::DEVELOP_LEFT, Some(classic::DEVELOP_BAR)),
             _ => {}
         }
         my_photos_column(app, ui);
@@ -1039,10 +1042,10 @@ fn local_rows(app: &mut LccApp, ui: &mut egui::Ui, now: &LocalNow) {
             match app.run("library.browse", json!({"path": path, "show": "all"})) {
                 // the picked folder stays in Local (and comes back if it was hidden)
                 Ok(r) => {
-                    let dir = r["path"].as_str().unwrap_or(&path).to_string();
+                    let dir = r.field("path").as_str().unwrap_or(&path).to_string();
                     let _ = app.run("local.addRoot", json!({"path": dir}));
                 }
-                Err(e) => app.toast(ui.ctx(), e),
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
     }
@@ -1172,7 +1175,7 @@ fn list_subfolders(path: &str) -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default();
-    v.sort_by_key(|(n, _)| n.to_lowercase());
+    v.sort_by_cached_key(|(n, _)| lcc_catalog::names::name_key(n));
     v
 }
 
@@ -1311,7 +1314,7 @@ pub(crate) fn folder_tree(
         // that tab's alone, and kept it would hide a library folder's photos here (#881)
         && let Err(e) = app.run("library.browse", json!({"path": path, "show": "all"}))
     {
-        app.toast(ui.ctx(), e);
+        app.toast_error(ui.ctx(), e);
     }
     disk_folder_menu(app, &resp, FolderRow::Local { top: indent == 0.0, transient }, path, None);
     if open && indent < INDENT_STEP * 8.0 {
@@ -1367,9 +1370,10 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 open = true;
                 set_tree_open(app, ui, &key, open_id, true);
             }
+            let sel = app.session.source == LibrarySource::Album(a.id);
             let resp =
-                row_sensed(app, ui, &format!("folder:{}", a.id.0), Icon::Folder, &a.name, None, None, false, indent, Sense::click_and_drag(), None);
-            // a folder is no source, so its row folds it too; the triangle is the same click, aimed
+                row_sensed(app, ui, &format!("folder:{}", a.id.0), Icon::Folder, &a.name, None, None, sel, indent, Sense::click_and_drag(), None);
+            // the name shows the photos of the set's collections; only the triangle folds it
             let has_children = all.get(&Some(a.id)).is_some_and(|v| !v.is_empty());
             if resp.drag_started() {
                 app.ui.dragging_album = Some(a.id.0);
@@ -1386,9 +1390,9 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 // the triangle sits on the row and takes its clicks: the menu opens from it too
                 folder_menu(app, &tri, a);
             }
-            // one click, one toggle: the triangle's is not the row's as well
+            // the triangle's click is not the row's as well
             if resp.clicked() && !toggled {
-                set_tree_open(app, ui, &key, open_id, !open);
+                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
             }
             folder_menu(app, &resp, a);
             if draw_open {
@@ -1488,7 +1492,7 @@ pub fn auto_scroll_speed(y: f32, top: f32, bottom: f32) -> f32 {
 /// pointer is near its top or bottom edge, so rows beyond the visible part can be reached. Call
 /// inside the scroll area.
 fn drag_auto_scroll(app: &LccApp, ui: &egui::Ui) {
-    if app.ui.dragging_album.is_none() && app.ui.dragging_photos.is_none() && app.ui.dragging_section.is_none() {
+    if app.ui.dragging_album.is_none() && app.ui.dragging_photos.is_none() && app.ui.dragging_section.is_none() && app.ui.dragging_folder.is_none() {
         return;
     }
     let view = ui.clip_rect();
@@ -1534,7 +1538,7 @@ fn finish_drop(app: &mut LccApp, ui: &egui::Ui, dragged: AlbumId, result: Result
             app.ui.reveal_album = Some(dragged.0);
             ui.ctx().request_repaint();
         }
-        Err(e) => app.toast(ui.ctx(), e),
+        Err(e) => app.toast_error(ui.ctx(), e),
     }
     app.ui.dragging_album = None;
 }
@@ -1747,7 +1751,7 @@ fn drop_target(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, a: &A
                 }
                 app.toast(ui.ctx(), msg);
             }
-            Err(e) => app.toast(ui.ctx(), e),
+            Err(e) => app.toast_error(ui.ctx(), e),
         }
         app.ui.dragging_photos = None;
     }
@@ -1786,7 +1790,7 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
             if b.clicked() {
                 match app.run("album.addPhotos", json!({"id": a.id.0})) {
                     Ok(r) => super::grid::toast_skipped(app, ui.ctx(), &r),
-                    Err(e) => app.toast(ui.ctx(), e),
+                    Err(e) => app.toast_error(ui.ctx(), e),
                 }
             }
             // File ▸ Import's ways in; the import review opens with this album chosen
@@ -1795,9 +1799,8 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
                     let r = ui.button(label);
                     crate::widgets::register(ui.ctx(), widget, r.rect);
                     if r.clicked() {
-                        if let Err(e) = app.run(command, params) {
-                            app.toast(ui.ctx(), e);
-                        }
+                        let result = app.run(command, params);
+                        app.report(ui.ctx(), result);
                         ui.close();
                     }
                 };
@@ -1822,23 +1825,34 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
             });
             crate::widgets::register(ui.ctx(), "button:albumImport", menu.response.rect);
         }
-        if !a.folder
-            && !a.is_smart()
-            && !a.quick
-            && ui
-                .button(crate::i18n::tr("Duplicate Collection"))
-                .on_hover_text(crate::i18n::tr("Another collection with the same photos, to arrange in its own order"))
-                .clicked()
-        {
-            match app.run("album.duplicate", json!({"id": a.id.0})) {
-                Ok(r) => {
-                    if let Some(n) = r["id"].as_u64() {
-                        let _ = app.run("library.source", json!({"kind": "album", "id": n}));
-                    }
-                }
-                Err(e) => app.toast(ui.ctx(), e),
+        if !a.quick {
+            let label = if a.folder {
+                "Duplicate Collection Set"
+            } else if a.is_smart() {
+                "Duplicate Smart Collection"
+            } else {
+                "Duplicate Collection"
+            };
+            let mut b = ui.button(crate::i18n::tr(label));
+            register(ui.ctx(), format!("albumDuplicate:{}", a.id.0), b.rect);
+            if label == "Duplicate Collection" {
+                b = b.on_hover_text(crate::i18n::tr("Another collection with the same photos, to arrange in its own order"));
             }
-            ui.close();
+            if b.clicked() {
+                match app.run("album.duplicate", json!({"id": a.id.0})) {
+                    Ok(r) => {
+                        // a set isn't a source of its own: only a collection is shown
+                        if let Some(n) = r.field("id").as_u64().filter(|_| !a.folder) {
+                            let _ = app.run("library.source", json!({"kind": "album", "id": n}));
+                        }
+                        if let Some(n) = r.field("skipped").as_u64().filter(|n| *n > 0) {
+                            app.toast(ui.ctx(), crate::i18n::tr_format!("Saved creations not copied: {n}", n = n));
+                        }
+                    }
+                    Err(e) => app.toast_error(ui.ctx(), e),
+                }
+                ui.close();
+            }
         }
         if !a.folder && !a.is_smart() {
             let is_target = app.session.target_album == Some(a.id) || (app.session.target_album.is_none() && a.quick);
@@ -1860,7 +1874,7 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
         if a.is_smart() && ui.button(crate::i18n::tr("Update Rules from Current Filter")).clicked() {
             // refused when the view would make the album test itself: say why
             if let Err(e) = app.run("album.setRules", json!({"id": a.id.0, "fromView": true})) {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
         }
         if !a.folder {
@@ -1880,7 +1894,7 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
                         if ui.button(&p.name).clicked() {
                             show_all(app);
                             if let Err(e) = app.run("app.export", json!({"preset": p.name, "background": true})) {
-                                app.toast(ui.ctx(), e);
+                                app.toast_error(ui.ctx(), e);
                             }
                         }
                     }
@@ -1891,7 +1905,7 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
         // move into another folder (not into itself or one of its own subfolders)
         let mut folders: Vec<(u64, String)> =
             app.session.catalog.albums().filter(|f| f.folder && !is_within(app, f.id, a.id)).map(|f| (f.id.0, f.name.clone())).collect();
-        folders.sort_by_key(|(_, n)| n.to_lowercase());
+        folders.sort_by_cached_key(|(_, n)| lcc_catalog::names::name_key(n));
         super::collections::export_item(app, ui, a.id.0, &a.name);
         // how this collection syncs with other devices: Settings ▸ Sync
         #[cfg(not(target_arch = "wasm32"))]
@@ -1924,12 +1938,31 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
         let delete =
             delete.on_hover_text(crate::i18n::tr("Photos stay in All Photos. Deleting a folder also deletes its albums. You can undo this."));
         if delete.clicked() {
-            if let Err(e) = app.run("album.delete", json!({"id": a.id.0})) {
-                app.toast(ui.ctx(), e);
+            match app.run("album.delete", json!({"id": a.id.0})) {
+                // smart collections that tested what went list fewer photos now: say which, with Undo at hand
+                Ok(done) => {
+                    if let Some(text) = smart_collections_affected_text(&done) {
+                        app.toast_with_action(ui.ctx(), text, crate::i18n::tr("Undo"), "edit.undo", json!({}));
+                    }
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
             ui.close();
         }
     });
+}
+
+/// What `album.delete` tells the user when smart collections that stay tested what it deleted (the first few by
+/// name; nothing when there are none).
+pub(crate) fn smart_collections_affected_text(done: &serde_json::Value) -> Option<String> {
+    const SHOWN: usize = 3;
+    let names: Vec<&str> = done.get("smartCollectionsAffected")?.as_array()?.iter().filter_map(|a| a.get("name")?.as_str()).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let more = if names.len() > SHOWN { "…" } else { "" };
+    let shown = format!("{}{more}", names.iter().take(SHOWN).map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", "));
+    Some(crate::i18n::tr_format!("Deleted. These smart collections tested it and now list fewer photos: {names}", names = shown))
 }
 
 /// Whether `id` is `ancestor` or lies inside it.
@@ -2051,7 +2084,7 @@ fn shape_folders(mut nodes: Vec<FolderNode>, lift: bool, shown: &std::collection
     };
     nodes = nodes.into_iter().map(shape).collect();
     disambiguate(&mut nodes);
-    nodes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    nodes.sort_by(|a, b| lcc_catalog::names::name_order(&a.name, &b.name));
     nodes
 }
 
@@ -2059,19 +2092,22 @@ fn shape_folders(mut nodes: Vec<FolderNode>, lift: bool, shown: &std::collection
 /// if that is the same too, the whole path.
 fn disambiguate(nodes: &mut [FolderNode]) {
     let clash = |nodes: &[FolderNode], i: usize| {
-        let n = &nodes[i];
+        let Some(n) = nodes.get(i) else { return false };
         !n.volume && nodes.iter().enumerate().any(|(j, m)| j != i && !m.volume && m.name.to_lowercase() == n.name.to_lowercase())
     };
     let clashing: Vec<usize> = (0..nodes.len()).filter(|&i| clash(nodes, i)).collect();
     for &i in &clashing {
-        let parent = std::path::Path::new(&nodes[i].path).parent().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string());
+        let Some(node) = nodes.get_mut(i) else { continue };
+        let parent = std::path::Path::new(&node.path).parent().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string());
         if let Some(parent) = parent {
-            nodes[i].name = format!("{} ({parent})", nodes[i].name);
+            node.name = format!("{} ({parent})", node.name);
         }
     }
     let still: Vec<usize> = clashing.into_iter().filter(|&i| clash(nodes, i)).collect();
     for i in still {
-        nodes[i].name = nodes[i].path.clone();
+        if let Some(node) = nodes.get_mut(i) {
+            node.name = node.path.clone();
+        }
     }
 }
 
@@ -2124,8 +2160,15 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, nam
         Some(b) => (b.as_str(), format!("{spoken}, {b}")),
         None => (name, spoken),
     };
-    let resp = row_sensed(app, ui, id, Icon::Folder, name, Some(&spoken), Some(n.count), sel, indent, Sense::click(), mark);
+    // a folder (not a disk, nor a row covering several) can be dragged onto another to move it there
+    let movable = n.selectable && !n.volume;
+    let sense = if movable { Sense::click_and_drag() } else { Sense::click() };
+    let resp = row_sensed(app, ui, id, Icon::Folder, name, Some(&spoken), Some(n.count), sel, indent, sense, mark);
+    if movable && resp.drag_started_by(egui::PointerButton::Primary) {
+        app.ui.dragging_folder = Some(n.path.clone());
+    }
     folder_drop_target(app, ui, &resp, n, key, open_id, open);
+    folder_onto_folder(app, ui, &resp, n, key, open_id, open);
     let mut toggled = false;
     if !n.children.is_empty() {
         let tr = tree_toggle(app, ui, &resp, indent, key, open_id, open, format!("libraryFolderToggle:{}", n.path));
@@ -2239,13 +2282,120 @@ fn spring_open(app: &mut LccApp, ui: &egui::Ui, n: &FolderNode, key: &str, open_
     }
 }
 
+/// Why the folder `dragged` can't be dropped on the Folders row `target`, translated: a row covering
+/// several disks, the folder itself or one inside it, or the folder it is in already. `None`: it can.
+pub(crate) fn folder_drop_refused(dragged: &str, target: &FolderNode) -> Option<String> {
+    let parent = std::path::Path::new(dragged).parent().map(|p| p.to_string_lossy().to_string());
+    if !target.selectable {
+        Some(crate::i18n::tr("This row covers more than one disk: drop on a folder inside it").to_string())
+    } else if lcc_catalog::query::folder_within(&target.path, dragged) {
+        Some(crate::i18n::tr("A folder can't move into itself").to_string())
+    } else if parent.is_some_and(|p| same_folder(&p, &target.path)) {
+        Some(crate::i18n::tr_format!("Already in “{}”", target.name))
+    } else {
+        None
+    }
+}
+
+/// A Folders row while another folder is dragged (issue #2000): a release moves the dragged folder
+/// into this one on disk (`folder.move`, one undo step), asked first as a drop of photos is
+/// (Settings → Confirm before moving). Held over a closed row, it opens; a row it can't go into
+/// stays dark and a release there says why.
+fn folder_onto_folder(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, n: &FolderNode, key: &str, open_id: egui::Id, open: &mut bool) {
+    let Some(dragged) = app.ui.dragging_folder.clone() else { return };
+    if !pointer_over_row(ui, resp.rect) {
+        return;
+    }
+    let released = ui.input(|i| i.pointer.primary_released());
+    // the row it was picked up from: nothing to say there
+    if same_folder(&dragged, &n.path) {
+        if released {
+            app.ui.dragging_folder = None;
+        }
+        return;
+    }
+    spring_open(app, ui, n, key, open_id, open);
+    let leaf = |p: &str| std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string());
+    let (name, into_name) = (leaf(&dragged), leaf(&n.path));
+    if let Some(why) = folder_drop_refused(&dragged, n) {
+        super::grid::drag_hint(ui.ctx(), crate::i18n::tr("Can't be moved here").to_string());
+        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        if released {
+            app.ui.dragging_folder = None;
+            app.toast(ui.ctx(), why);
+        }
+        return;
+    }
+    super::grid::drag_hint(ui.ctx(), crate::i18n::tr_format!("Move “{}” into “{}”", name, into_name));
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_stroke(resp.rect.shrink2(vec2(8.0, 1.0)), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    if released {
+        app.ui.dragging_folder = None;
+        if app.ui.settings.ask_before_move {
+            app.ui.dialog = Some(crate::state::Dialog::MoveFolder { path: dragged, into: n.path.clone(), name, into_name, dont_ask: false });
+        } else if let Err(e) = move_folder(app, &dragged, &n.path) {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+}
+
+/// While a Folders row is dragged: its name (or where a drop would put it) at the pointer; the
+/// drag ends when the button is up or on Esc (the drop targets act on the release frame, before
+/// this runs).
+pub fn folder_drag_feedback(app: &mut LccApp, ctx: &egui::Context) {
+    let Some(path) = app.ui.dragging_folder.clone() else { return };
+    let (released, down, pos, esc) =
+        ctx.input(|i| (i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.latest_pos(), i.key_pressed(egui::Key::Escape)));
+    if released || !down || esc {
+        app.ui.dragging_folder = None;
+        return;
+    }
+    let Some(pos) = pos else { return };
+    let frame = ctx.cumulative_frame_nr();
+    let hint = ctx.data(|d| d.get_temp::<(u64, String)>(egui::Id::new("drag-photos-hint"))).filter(|(f, _)| *f == frame).map(|(_, text)| text);
+    let text = hint.unwrap_or_else(|| lcc_catalog::folders::folder_label(&path));
+    let t = Tokens::get(ctx);
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    egui::Area::new(egui::Id::new("drag-folder")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(ctx, |ui| {
+        egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
+            let label = ui.add(egui::Label::new(egui::RichText::new(text).color(egui::Color32::WHITE).font(t.semibold(12.0))).extend());
+            register(ui.ctx(), "dragFolder", label.rect);
+        });
+    });
+}
+
+/// Move the folder `path` into the folder `into` on disk (`folder.move`, one undo step), then
+/// bring its row into view in its new place (what the grid shows stays as it was).
+pub(crate) fn move_folder(app: &mut LccApp, path: &str, into: &str) -> Result<serde_json::Value, String> {
+    let r = app.run("folder.move", json!({"path": path, "into": into}))?;
+    let tree = app.caches.folder_tree(&app.session.catalog);
+    if let Some(row) = r.field("path").as_str().and_then(|to| folder_row_of(&tree, to)) {
+        app.ui.reveal_folder = Some(row.path.clone());
+    }
+    Ok(r)
+}
+
+/// Show the folder `dir` as a click on its Folders row does, and bring the row into view (the
+/// folders above it open and the sidebar scrolls to it). Nothing when Folders has no row for it.
+/// The app does it, not the person: it is no step of Undo, whose next step stays what made the
+/// folder.
+pub(crate) fn show_folder(app: &mut LccApp, dir: &str) {
+    let tree = app.caches.folder_tree(&app.session.catalog);
+    let Some(path) = folder_row_of(&tree, dir).map(|n| n.path.clone()) else { return };
+    let shown = app.without_view_steps(|app| app.run("library.source", json!({"kind": "libraryFolder", "path": path})));
+    if shown.is_ok() {
+        app.ui.left_panel = true;
+        app.ui.reveal_folder = Some(path);
+    }
+}
+
 /// Move photos (`ids`, else the selection) into the folder `path` on disk (`photo.moveToFolder`).
 /// Photos that leave the view leave the selection, so nothing done next (Delete, an edit) reaches
 /// photos no longer on screen. How many moved, or why none did.
 pub(crate) fn move_photos(app: &mut LccApp, ids: Option<&[u64]>, path: &str) -> Result<u64, String> {
     let mut params = json!({"folder": path});
     if let Some(ids) = ids {
-        params["ids"] = json!(ids);
+        *params.field_mut("ids") = json!(ids);
     }
     let r = app.run("photo.moveToFolder", params)?;
     let visible: std::collections::HashSet<lcc_catalog::PhotoId> = app.session.visible_cloned().into_iter().collect();
@@ -2254,24 +2404,22 @@ pub(crate) fn move_photos(app: &mut LccApp, ids: Option<&[u64]>, path: &str) -> 
     if sel.active.is_some_and(|a| !visible.contains(&a)) {
         sel.active = sel.ids.first().copied();
     }
-    Ok(r["moved"].as_u64().unwrap_or(0))
+    Ok(r.field("moved").as_u64().unwrap_or(0))
 }
 
-/// What a move of `n` photos into the folder `name` says: how many moved and that Undo moves them
-/// back, or that they were there already.
-pub(crate) fn moved_text(n: u64, name: &str) -> String {
+/// What a move that changed nothing says: the overlay reports a move that happened (and Undo moves it back), so
+/// only "they were there already" is a toast.
+pub(crate) fn say_nothing_moved(app: &mut LccApp, ctx: &egui::Context, n: u64, name: &str) {
     if n == 0 {
-        crate::i18n::tr_format!("Already in “{}”", name)
-    } else {
-        crate::i18n::tr_format!("Moved {n} photo{} to “{}”. Edit → Undo moves them back.", if n == 1 { "" } else { "s" }, name, n = n)
+        app.toast(ctx, crate::i18n::tr_format!("Already in “{}”", name));
     }
 }
 
-/// [`move_photos`], saying how it went in a toast.
+/// [`move_photos`], saying so in a toast when nothing moved.
 fn move_photos_here(app: &mut LccApp, ctx: &egui::Context, ids: Option<&[u64]>, path: &str, name: &str) {
     match move_photos(app, ids, path) {
-        Ok(n) => app.toast(ctx, moved_text(n, name)),
-        Err(e) => app.toast(ctx, e),
+        Ok(n) => say_nothing_moved(app, ctx, n, name),
+        Err(e) => app.toast_error(ctx, e),
     }
 }
 
@@ -2291,7 +2439,7 @@ fn locate_missing_item(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode) {
     register(ui.ctx(), "folderLocateMissing", r.rect);
     if r.clicked() {
         if let Err(e) = app.run("file.findMissing", json!({"within": n.path})) {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
         ui.close();
     }
@@ -2337,7 +2485,7 @@ fn add_new_item(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, name: &str)
         crate::widgets::register(ui.ctx(), "folderAddNew", r.rect);
         if r.clicked() {
             if let Err(e) = crate::sync::open(app, &n.path, name, n.volume || !n.selectable) {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
             ui.close();
         }
@@ -2358,7 +2506,7 @@ fn synchronize_item(app: &mut LccApp, ui: &mut egui::Ui, target: Option<(&Folder
     {
         // a disk, or a folder holding disks, was chosen as such
         if let Err(e) = crate::sync::open(app, &n.path, name, n.volume || !n.selectable) {
-            app.toast(ui.ctx(), e);
+            app.toast_error(ui.ctx(), e);
         }
         ui.close();
     }
@@ -2398,7 +2546,7 @@ fn export_folder_item(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, with_
         register(ui.ctx(), "folderExport", r.rect);
         if r.clicked() {
             if let Err(e) = show_all(app).and_then(|()| app.run("file.export", json!({})).map(|_| ())) {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
             ui.close();
         }
@@ -2411,7 +2559,7 @@ fn export_folder_item(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, with_
                 register(ui.ctx(), format!("folderExportPreset:{}", p.name), r.rect);
                 if r.clicked() {
                     if let Err(e) = show_all(app).and_then(|()| app.run("app.export", json!({"preset": p.name, "background": true})).map(|_| ())) {
-                        app.toast(ui.ctx(), e);
+                        app.toast_error(ui.ctx(), e);
                     }
                     ui.close();
                 }
@@ -2431,7 +2579,7 @@ fn folder_label_menu(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode) {
     let menu = crate::widgets::menu_button(ui, crate::i18n::tr("Set Color Label"), |ui| {
         if let Some(l) = crate::panels::grid::label_items(app, ui, n.label, "folderLabel") {
             if let Err(e) = app.run("folder.label", json!({"path": n.path, "label": crate::panels::grid::label_param(l)})) {
-                app.toast(ui.ctx(), e);
+                app.toast_error(ui.ctx(), e);
             }
             ui.close();
         }
@@ -2458,6 +2606,7 @@ pub(crate) enum FolderItem {
     AddToMyPhotos,
     AddNew,
     Synchronize,
+    ScanFaces,
     LocateMissing,
     UpdateLocation,
     ExportFolder,
@@ -2484,20 +2633,22 @@ pub(crate) fn folder_menu_groups(row: FolderRow) -> &'static [&'static [FolderIt
     use FolderItem::*;
     match row {
         FolderRow::Library => &[
-            &[ImportHere, AddNew, Synchronize, LocateMissing, UpdateLocation, ExportFolder, ExportFolderWithPreset],
+            &[ImportHere, AddNew, Synchronize, ScanFaces, LocateMissing, UpdateLocation, ExportFolder, ExportFolderWithPreset],
             &[NewFolder, Rename, Move, MovePhotosHere],
             &[ColorLabel],
             &[Reveal, CopyPath, ShowParent],
             &[RemoveFromLibrary],
         ],
         FolderRow::Disk => &[
-            &[AddNew, Synchronize, LocateMissing, ExportFolder, ExportFolderWithPreset],
+            &[AddNew, Synchronize, ScanFaces, LocateMissing, ExportFolder, ExportFolderWithPreset],
             &[NewFolder],
             &[ColorLabel],
             &[Reveal, CopyPath],
             &[RemoveDisk],
         ],
-        FolderRow::Local { .. } => &[&[AddToMyPhotos, Synchronize], &[NewFolder, Rename, Move], &[Reveal, CopyPath], &[KeepInLocal, RemoveFromLocal]],
+        FolderRow::Local { .. } => {
+            &[&[AddToMyPhotos, Synchronize, ScanFaces], &[NewFolder, Rename, Move], &[Reveal, CopyPath], &[KeepInLocal, RemoveFromLocal]]
+        }
     }
 }
 
@@ -2590,7 +2741,7 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
             if r.clicked() {
                 // the folder picker, then the Import review copying into this folder
                 if let Err(e) = app.run("file.addFolder", json!({"destination": path})) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
                 ui.close();
             }
@@ -2603,7 +2754,7 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
             register(ui.ctx(), "folderAddToMyPhotos", r.rect);
             if r.clicked() {
                 if let Err(e) = app.run("file.addFolder", json!({"path": path})) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
                 ui.close();
             }
@@ -2623,6 +2774,16 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
                 synchronize_item(app, ui, held.as_ref().map(|(n, name)| (n, name.as_str())));
             }
         },
+        FolderItem::ScanFaces => {
+            let r = ui.button(crate::i18n::tr("Scan Folder for Faces…"));
+            register(ui.ctx(), "folderScanFaces", r.rect);
+            if r.clicked() {
+                if let Err(e) = app.run("dialog.faceMaintenance", json!({"mode": "detect", "scope": "folder", "folder": path})) {
+                    app.toast_error(ui.ctx(), e);
+                }
+                ui.close();
+            }
+        }
         FolderItem::LocateMissing => {
             if let Some(n) = node {
                 locate_missing_item(app, ui, n);
@@ -2642,8 +2803,12 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
                 let picked = app.services.pick_folder.as_mut().and_then(|f| f());
                 if let Some(to) = picked {
                     match app.run("folder.relocate", json!({"path": path, "to": to})) {
-                        Ok(r) => app.toast(ui.ctx(), crate::i18n::tr_format!("{n} photos relinked", n = r["relinked"].as_u64().unwrap_or(0))),
-                        Err(e) => app.toast(ui.ctx(), e),
+                        // the overlay says it ("Update Folder Location"); only a relink that found nothing is a toast
+                        Ok(r) if r.field("relinked").as_u64().unwrap_or(0) == 0 => {
+                            app.toast(ui.ctx(), crate::i18n::tr_format!("{n} photos relinked", n = 0))
+                        }
+                        Ok(_) => {}
+                        Err(e) => app.toast_error(ui.ctx(), e),
                     }
                 }
                 ui.close();
@@ -2692,11 +2857,9 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
                     crate::pick::ask(app, "folder.move", &params, "into", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x]));
                 if let crate::pick::Picked::Now(v) = picked
                     && let Some(into) = v.into_iter().next()
+                    && let Err(e) = move_folder(app, path, &into)
                 {
-                    match app.run("folder.move", json!({"path": path, "into": into})) {
-                        Ok(r) => app.toast(ui.ctx(), crate::pick::answered_message("folder.move", &r).unwrap_or_default()),
-                        Err(e) => app.toast(ui.ctx(), e),
-                    }
+                    app.toast_error(ui.ctx(), e);
                 }
                 ui.close();
             }
@@ -2722,7 +2885,7 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
             register(ui.ctx(), "folderReveal", r.rect);
             if r.clicked() {
                 if let Some(Err(e)) = app.services.reveal.as_mut().map(|f| f(path)) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
                 ui.close();
             }
@@ -2746,7 +2909,7 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
                 // photo itself; choosing it then opens the rows above it
                 app.caches.show_folder(&parent);
                 if let Err(e) = app.run("library.source", json!({"kind": "libraryFolder", "path": parent})) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
                 ui.close();
             }
@@ -2764,7 +2927,7 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
             register(ui.ctx(), "folderKeepInLocal", r.rect);
             if r.clicked() {
                 if let Err(e) = app.run("local.addRoot", json!({"path": path})) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
                 ui.close();
             }
@@ -2778,7 +2941,7 @@ fn folder_item(app: &mut LccApp, ui: &mut egui::Ui, row: FolderRow, item: Folder
             register(ui.ctx(), "folderRemoveFromLocal", r.rect);
             if r.clicked() {
                 if let Err(e) = app.run("local.hide", json!({"path": path})) {
-                    app.toast(ui.ctx(), e);
+                    app.toast_error(ui.ctx(), e);
                 }
                 ui.close();
             }
@@ -3002,5 +3165,33 @@ mod tests {
         let listed = super::list_subfolders(&dir.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(listed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[cfg(test)]
+mod tests_delete_notice {
+    use serde_json::json;
+
+    use super::smart_collections_affected_text;
+
+    fn affected(names: &[&str]) -> serde_json::Value {
+        json!({"ok": true, "smartCollectionsAffected": names.iter().enumerate().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()})
+    }
+
+    /// Deleting a collection says which smart collections that tested it list fewer photos now: nothing when there are
+    /// none (or the answer has no list: an older engine), the first few names otherwise, and "…" after them when more.
+    #[test]
+    fn the_delete_notice_names_the_first_few_smart_collections_and_only_when_there_are_some() {
+        assert_eq!(smart_collections_affected_text(&affected(&[])), None);
+        assert_eq!(smart_collections_affected_text(&json!({"ok": true})), None, "no list: nothing to say");
+        assert_eq!(smart_collections_affected_text(&json!({"smartCollectionsAffected": "x"})), None);
+        let one = smart_collections_affected_text(&affected(&["Picks"])).unwrap();
+        assert!(one.contains("“Picks”") && !one.contains('…'), "{one}");
+        let three = smart_collections_affected_text(&affected(&["A", "B", "C"])).unwrap();
+        assert!(three.contains("“A”, “B”, “C”") && !three.contains('…'), "exactly the limit: all of them, no ellipsis: {three}");
+        let four = smart_collections_affected_text(&affected(&["A", "B", "C", "D"])).unwrap();
+        assert!(four.contains("“A”, “B”, “C”…") && !four.contains("“D”"), "past the limit: the first three and an ellipsis: {four}");
+        let nameless = smart_collections_affected_text(&json!({"smartCollectionsAffected": [{"id": 1}]}));
+        assert_eq!(nameless, None, "an entry with no name is not named");
     }
 }

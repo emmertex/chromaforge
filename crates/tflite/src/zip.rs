@@ -1,10 +1,3 @@
-//! A tiny, bounded reader of uncompressed ("stored") zip entries, for MediaPipe `.task` bundles
-//! (a zip of `.tflite` files written without compression).
-//!
-//! Written from the public ZIP format description (PKWARE APPNOTE.TXT, sections 4.3.7 local file
-//! header, 4.3.12 central directory header and 4.3.16 end of central directory record). Only
-//! stored entries without ZIP64 are read; anything else, or a malformed archive, is `None`.
-
 const EOCD_SIG: u32 = 0x0605_4b50;
 const CENTRAL_SIG: u32 = 0x0201_4b50;
 const LOCAL_SIG: u32 = 0x0403_4b50;
@@ -19,14 +12,12 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// The end of central directory record: the last signature within the final 64 KiB + 22 bytes.
 fn eocd(zip: &[u8]) -> Option<usize> {
     let last = zip.len().checked_sub(22)?;
     let first = last.saturating_sub(u16::MAX as usize);
     (first..=last).rev().find(|&p| u32_at(zip, p) == Some(EOCD_SIG))
 }
 
-/// The bytes of the stored entry `name` (exact path inside the archive), if there is one.
 pub fn entry<'a>(zip: &'a [u8], name: &str) -> Option<&'a [u8]> {
     let e = eocd(zip)?;
     let count = u16_at(zip, e + 10)?;
@@ -61,14 +52,13 @@ pub fn entry<'a>(zip: &'a [u8], name: &str) -> Option<&'a [u8]> {
 mod tests {
     use super::*;
 
-    /// A stored zip with the given entries, as `zip -0` writes it (no data descriptors).
     fn build(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
         for (name, data) in entries {
             let off = out.len() as u32;
             out.extend_from_slice(&LOCAL_SIG.to_le_bytes());
-            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // version, flags, method, time, date, crc
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -81,7 +71,7 @@ mod tests {
             central.extend_from_slice(&(data.len() as u32).to_le_bytes());
             central.extend_from_slice(&(data.len() as u32).to_le_bytes());
             central.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            central.extend_from_slice(&[0; 12]); // extra, comment, disk, attributes
+            central.extend_from_slice(&[0; 12]);
             central.extend_from_slice(&off.to_le_bytes());
             central.extend_from_slice(name.as_bytes());
         }
@@ -114,9 +104,8 @@ mod tests {
         }
         let mut bad = z.clone();
         let len = bad.len();
-        bad[len - 6..len - 2].copy_from_slice(&u32::MAX.to_le_bytes()); // central directory offset
+        bad[len - 6..len - 2].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(entry(&bad, "a.tflite"), None);
-        // a deflated entry is not returned
         let mut deflated = z.clone();
         let cd = u32_at(&z, len - 6).unwrap() as usize;
         deflated[cd + 10] = 8;

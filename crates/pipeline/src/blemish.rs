@@ -44,7 +44,8 @@ pub mod mesh {
 
 /// A face in fractions of the image (0..1, y down): its box, its eyes, nose tip and mouth centre
 /// (BlazeFace's keypoints: the right eye, on the image's left, first), and FaceMesh's landmarks
-/// when it placed them.
+/// when it placed them. As the models found it, a face is on the oriented photo before any flip or lens or perspective
+/// correction (`segment_key` strips them); [`FaceBox::in_render`] puts it on the picture [`detect`] searches.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceBox {
     pub x0: f64,
@@ -53,6 +54,31 @@ pub struct FaceBox {
     pub y1: f64,
     pub keypoints: [(f64, f64); 4],
     pub mesh: Option<Vec<(f64, f64)>>,
+}
+
+impl FaceBox {
+    /// This face (on the oriented photo before the warp) in fractions of the render of `frame` (its flips, lens and
+    /// perspective correction included): every point through the frame's mask seam. The box is the bounds of the
+    /// mapped outline of the face's box ([`crate::geometry::Frame::photo_rect_in_output`]: its sides are walked, so a
+    /// lens or keystone that bows them out is covered), axis-aligned in the render: under a turn or a keystone it is
+    /// wider than the face. The keypoints and the mesh points are mapped one by one and keep the models' order, which
+    /// is the subject's, not the render's: under Flip H `keypoints[0]` (the right eye) is on the render's right. A point
+    /// the correction cannot place (far outside a strong one) is not a number; a face with such a landmark has no mesh,
+    /// as one the models placed none for.
+    pub fn in_render(&self, frame: &crate::geometry::Frame) -> FaceBox {
+        let to_out = frame.for_mask(true).mask_to_out(1, 1);
+        let map = |p: (f64, f64)| to_out(lcc_geom::Point::new(p.0, p.1)).filter(|q| q.x.is_finite() && q.y.is_finite()).map(|q| (q.x, q.y));
+        let [x0, y0, x1, y1] = frame.photo_rect_in_output([self.x0, self.y0, self.x1, self.y1], 1, 1).map_or([f64::NAN; 4], |r| r.bounds);
+        let nan = (f64::NAN, f64::NAN);
+        FaceBox {
+            x0,
+            y0,
+            x1,
+            y1,
+            keypoints: self.keypoints.map(|k| map(k).unwrap_or(nan)),
+            mesh: self.mesh.as_ref().and_then(|m| m.iter().map(|p| map(*p)).collect()),
+        }
+    }
 }
 
 /// A found blemish: which face, centre (0..1 of the image's width / height), radius (fraction
@@ -66,6 +92,16 @@ pub struct Blemish {
     pub radius: f64,
     pub strength: f32,
     pub body: bool,
+}
+
+impl Blemish {
+    /// This blemish (found on the render of `frame`: its centre is a fraction of that picture) in spot coordinates: where
+    /// a spot is stored, on the transformed image, the render without its flips. `None` when that is not a place (a frame
+    /// that gives no finite position): nothing not finite is stored as a heal spot.
+    pub fn in_spots(self, frame: &crate::geometry::Frame) -> Option<Blemish> {
+        let at = frame.out_to_transformed(lcc_geom::Point::new(self.x, self.y))?;
+        Some(Blemish { x: at.x, y: at.y, ..self })
+    }
 }
 
 /// What to look for.
@@ -97,14 +133,12 @@ pub const MAX_PER_FACE: usize = 6;
 /// Skin coverage below this is not skin to search (the soft edges of the skin mask).
 const SKIN_CORE: f32 = 0.85;
 
-/// The coverage (0..1) of a stored skin segmentation at each pixel of a `w × h` image of the
-/// whole, uncropped photo it was made for; `None` when the data is damaged.
-pub fn skin_plane(seg: &SegMask, w: usize, h: usize) -> Option<Plane> {
+/// The coverage (0..1) of a stored skin segmentation at each pixel of a `w × h` render of `frame` (the whole, uncropped
+/// photo it was made for); `None` when the data is damaged. The grid is on the photo before the warp (the oriented
+/// photo, no flips, no lens or perspective correction), so each pixel is looked up through the frame's mask seam.
+pub fn skin_plane(seg: &SegMask, frame: &crate::geometry::Frame, w: usize, h: usize) -> Option<Plane> {
     let grid = crate::masks::SegGrid::new(seg)?;
-    Some(Plane::from_fn(w, h, |x, y| {
-        let n = lcc_geom::Point::new((x as f64 + 0.5) / w.max(1) as f64, (y as f64 + 0.5) / h.max(1) as f64);
-        1.0 / (1.0 + (-grid.logit(n)).exp())
-    }))
+    Some(crate::skin::grid_coverage(&grid, frame, w, h, (0, w, 0, h)))
 }
 
 /// Whether `p` lies inside the closed polygon `poly` (even–odd rule).
@@ -571,9 +605,340 @@ mod tests {
         // a skin plane of the wrong size is ignored, not indexed
         let (img, face) = scene(800, 600, 300.0, &[(-0.28, 0.08)]);
         assert_eq!(detect(&img, &[face], Some(&Plane::new(3, 3)), &Options::default()).len(), 1);
-        assert!(skin_plane(&SegMask { side: 4, data: "bad".into(), rect: None }, 10, 10).is_none());
+        assert!(
+            skin_plane(
+                &SegMask { side: 4, data: "bad".into(), rect: None },
+                &crate::geometry::Frame::new(10, 10, &lcc_develop::DevelopSettings::default(), false),
+                10,
+                10
+            )
+            .is_none()
+        );
         assert_eq!(hull(vec![(0.0, 0.0)]).len(), 1);
         let square = hull(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.5, 0.5)]);
         assert_eq!(square.len(), 4, "{square:?}");
+    }
+
+    /// Cheek positions (face sizes from the centre) that are clear of the eye, brow, nose and mouth cut-outs.
+    fn cheek_dots(n: usize) -> Vec<(f64, f64)> {
+        [-0.42, -0.32, -0.22, 0.22, 0.32, 0.42].iter().flat_map(|&dx| (0..4).map(move |j| (dx, 0.08 * j as f64))).take(n).collect()
+    }
+
+    fn count(img: &Rgba8, face: &FaceBox, opts: &Options) -> usize {
+        detect(img, std::slice::from_ref(face), None, opts).len()
+    }
+
+    /// A face is searched from [`MIN_FACE_PX`] wide (the oval's width, 0.96 of the scene's `fw`) and not under it.
+    #[test]
+    fn faces_are_searched_from_the_size_floor_up() {
+        let at = |oval_px: f64| {
+            let (img, face) = scene(800, 600, oval_px / 0.96, &[(-0.28, 0.08), (0.3, 0.12)]);
+            count(&img, &face, &Options::default())
+        };
+        assert_eq!(at(MIN_FACE_PX - 1.0), 0, "a pixel under the floor");
+        assert_eq!(at(MIN_FACE_PX + 1.0), 2, "a pixel over it");
+        assert_eq!(at(MIN_FACE_PX * 1.5), 2);
+    }
+
+    /// A face is blemishes up to [`MAX_CANDIDATES_PER_FACE`] candidates and texture past it; of the blemishes at most
+    /// `max_per_face` are kept, the strongest first.
+    #[test]
+    fn the_candidate_cap_and_max_per_face_are_pinned() {
+        let all = Options { max_per_face: 50, ..Options::default() };
+        for (n, want) in [(13, 13), (14, 14), (15, 0), (16, 0)] {
+            let (img, face) = scene(800, 600, 300.0, &cheek_dots(n));
+            assert_eq!(count(&img, &face, &all), want, "{n} spots on one face");
+        }
+        // the default keeps six, and the strongest six: spots of rising depth, the weakest left out
+        let (mut img, face) = scene(800, 600, 300.0, &cheek_dots(8));
+        let dots = cheek_dots(8);
+        for (k, (dx, dy)) in dots.iter().enumerate() {
+            // (a darker spot is a stronger one: redo each spot with its own depth)
+            let (cx, cy) = (400.0 + dx * 300.0, 300.0 + dy * 390.0);
+            let g = 150 - 6 * k as i32;
+            for y in 0..600 {
+                for x in 0..800 {
+                    if (x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2) <= 3.6f64.powi(2) {
+                        img.data[y * 800 + x] = [g as u8, (g - 60) as u8, (g - 65) as u8, 255];
+                    }
+                }
+            }
+        }
+        for (max, want) in [(0usize, 0usize), (1, 1), (6, 6), (7, 7), (8, 8), (9, 8)] {
+            let found = detect(&img, std::slice::from_ref(&face), None, &Options { max_per_face: max, ..Options::default() });
+            assert_eq!(found.len(), want, "max_per_face {max}");
+            assert!(found.windows(2).all(|w| w[0].strength >= w[1].strength), "strongest first: {found:?}");
+        }
+        // (the default is the constant: a retune changes both)
+        assert_eq!(Options::default().max_per_face, MAX_PER_FACE);
+    }
+
+    /// The same for the skin outside the faces: ten spots are blemishes, eleven are freckles or moles.
+    #[test]
+    fn the_body_candidate_cap_is_pinned() {
+        let body = |n: usize| {
+            let (w, h) = (800, 1000);
+            let (mut img, face) = scene_at(w, h, 400.0, 250.0, 240.0, &[]);
+            for y in 650..1000 {
+                for x in 100..700 {
+                    img.data[y * w + x] = [222, 180, 160, 255];
+                }
+            }
+            for k in 0..n {
+                spot(&mut img, 150.0 + 100.0 * (k % 5) as f64, 700.0 + 100.0 * (k / 5) as f64, 4.0);
+            }
+            let skin = skin_of(&img);
+            detect(&img, &[face], Some(&skin), &Options { body: true, max_per_face: 50, ..Options::default() }).len()
+        };
+        assert_eq!((body(9), body(10), body(11), body(12)), (9, 10, 0, 0));
+    }
+
+    /// A streak is not a blemish: a dark line several times longer than wide is left alone, a roundish spot of the
+    /// same darkness is found.
+    #[test]
+    fn a_streak_is_not_a_blemish() {
+        let (mut img, face) = scene(800, 600, 300.0, &[]);
+        assert_eq!(count(&img, &face, &Options::default()), 0);
+        let put = |img: &mut Rgba8, x0: usize, y0: usize, w: usize, h: usize| {
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    img.data[y * 800 + x] = [150, 90, 85, 255];
+                }
+            }
+        };
+        // 4 x 4: a spot
+        put(&mut img, 316, 330, 4, 4);
+        assert_eq!(count(&img, &face, &Options::default()), 1);
+        // 26 x 3: a streak, on the other cheek
+        put(&mut img, 440, 330, 26, 3);
+        assert_eq!(count(&img, &face, &Options::default()), 1, "the streak is not counted");
+    }
+
+    /// The sensitivity moves the threshold: a faint spot is found at 100 and not at 0.
+    #[test]
+    fn sensitivity_sets_how_faint_a_spot_may_be() {
+        let (mut img, face) = scene(800, 600, 300.0, &[]);
+        // a spot a little darker than the skin
+        for y in 329..335 {
+            for x in 313..319 {
+                img.data[y * 800 + x] = [200, 156, 138, 255];
+            }
+        }
+        let at = |sensitivity: f32| count(&img, &face, &Options { sensitivity, ..Options::default() });
+        assert_eq!(at(0.0), 0, "not at the least sensitive");
+        assert_eq!(at(100.0), 1, "at the most");
+        assert_eq!(at(-50.0), 0, "below the range is the least sensitive");
+        assert_eq!(at(500.0), 1, "above it the most");
+    }
+
+    /// Skin is searched where the models' coverage, softened, is at least [`SKIN_CORE`]: a spot a few pixels inside the
+    /// edge of the skin mask (the hairline, a hand) is left alone, one well inside it is found.
+    #[test]
+    fn a_spot_on_the_soft_edge_of_the_skin_is_left_alone() {
+        let (img, face) = scene(800, 600, 300.0, &[(-0.28, 0.08)]);
+        // the spot is at x = 316, y = 331: the mask ends 5 px to its right, then 60 px
+        for (edge, want) in [(321usize, 0usize), (376, 1)] {
+            let skin = Plane::from_fn(800, 600, |x, _| if x < edge { 1.0 } else { 0.0 });
+            assert_eq!(detect(&img, std::slice::from_ref(&face), Some(&skin), &Options::default()).len(), want, "mask edge at {edge}");
+        }
+    }
+
+    /// The faces and the skin the models found are on the oriented photo before the flips and the corrections, the search
+    /// is on the picture that has them, and the spots are stored on the picture without the flips: under flips, turns, a lens
+    /// correction and a keystone the blemishes are found (the face's landmarks cut out the right features and the skin is
+    /// the right skin) and come out at the spot coordinates of the shadows' content.
+    #[test]
+    fn blemishes_are_found_and_placed_through_flips_turns_and_corrections() {
+        use crate::geometry::Frame;
+        use lcc_develop::DevelopSettings;
+        use lcc_raster::Rgb32f;
+        let (pw, ph) = (800usize, 600usize);
+        let dots = [(-0.28, 0.08), (0.3, 0.12), (-0.2, 0.3)];
+        // (off-centre, so a mirrored or displaced face misses the one in the picture)
+        let (cx, cy, fw) = (280.0, 300.0, 300.0);
+        let (photo, face) = scene_at(pw, ph, cx, cy, fw, &dots);
+        let skin = skin_of(&photo);
+        let src = Rgb32f::from_fn(pw, ph, |x, y| {
+            let p = photo.data[y * pw + x];
+            [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0]
+        });
+        let cases: [(&str, fn(&mut DevelopSettings)); 6] = [
+            ("none", |_| {}),
+            ("flip h", |s| s.crop.flip_h = true),
+            ("flip v", |s| s.crop.flip_v = true),
+            ("lens distortion", |s| s.optics.distortion = 40.0),
+            ("keystone", |s| {
+                s.geometry.vertical = 25.0;
+                s.geometry.rotate = 3.0;
+            }),
+            ("quarter turn, flip h, distortion", |s| {
+                s.orientation = lcc_geom::Orientation::Rotate90;
+                s.crop.flip_h = true;
+                s.optics.distortion = -30.0;
+            }),
+        ];
+        for (name, edit) in cases {
+            let mut s = DevelopSettings::default();
+            edit(&mut s);
+            let frame = Frame::new(pw, ph, &s, false);
+            let (nw, nh) = frame.native_size();
+            let (w, h) = (nw.round() as usize, nh.round() as usize);
+            let render = frame.sample(&src, w, h);
+            let img = Rgba8 {
+                width: w,
+                height: h,
+                data: render
+                    .data
+                    .iter()
+                    .map(|p| [0, 1, 2].map(|k| (p[k] * 255.0).round().clamp(0.0, 255.0) as u8))
+                    .map(|p| [p[0], p[1], p[2], 255])
+                    .collect(),
+            };
+            // what the models stored: on the oriented photo (the source with the user's orientation, nothing else)
+            let to_photo = |p: (f64, f64)| {
+                let q = frame.source_to_photo(lcc_geom::Point::new(p.0, p.1));
+                (q.x, q.y)
+            };
+            let stored = FaceBox {
+                x0: face.x0,
+                y0: face.y0,
+                x1: face.x1,
+                y1: face.y1,
+                keypoints: face.keypoints.map(to_photo),
+                mesh: face.mesh.as_ref().map(|m| m.iter().map(|p| to_photo(*p)).collect()),
+            };
+            let side = 256;
+            let logits: Vec<f32> = (0..side * side)
+                .map(|i| {
+                    let n = lcc_geom::Point::new(((i % side) as f64 + 0.5) / side as f64, ((i / side) as f64 + 0.5) / side as f64);
+                    let q = frame.photo_to_source(n);
+                    let (x, y) = (((q.x * pw as f64) as usize).min(pw - 1), ((q.y * ph as f64) as usize).min(ph - 1));
+                    if skin.data[y * pw + x] > 0.5 { 12.0 } else { -12.0 }
+                })
+                .collect();
+            let seg = SegMask::from_logits(side, &logits);
+            let plane = skin_plane(&seg, &frame, w, h).expect("a skin plane");
+            let faces = [stored.in_render(&frame)];
+            let found: Vec<Blemish> =
+                detect(&img, &faces, Some(&plane), &Options::default()).into_iter().filter_map(|b| b.in_spots(&frame)).collect();
+            assert_eq!(found.len(), 3, "{name}: {found:?}");
+            for (dx, dy) in dots {
+                let at = lcc_geom::Point::new((cx + dx * fw) / pw as f64, (cy + dy * fw * 1.3) / ph as f64);
+                let want = frame.source_to_transformed(at).expect("on the picture");
+                assert!(found.iter().any(|b| (b.x - want.x).abs() < 0.012 && (b.y - want.y).abs() < 0.012), "{name}: nothing at {want:?}: {found:?}");
+            }
+        }
+    }
+
+    /// The skin plane of a stored grid follows the photo's content through the corrections: a skin found on a bright dot
+    /// is on the dot in the render (the grid is on the photo before the warp).
+    #[test]
+    fn the_skin_plane_follows_the_photo_through_the_warp() {
+        let at = (310.0, 70.0);
+        for (name, edit) in crate::tests_skin::warped_edits() {
+            let mut s = lcc_develop::DevelopSettings::default();
+            edit(&mut s);
+            let (frame, w, h, dot) = crate::tests_skin::dot_in_render(&s, at);
+            let p = frame.source_to_photo(lcc_geom::Point::new(at.0 / 400.0, at.1 / 300.0));
+            let (ow, oh) = (frame.ow, frame.oh);
+            let side = 256;
+            let logits: Vec<f32> = (0..side * side)
+                .map(|i| {
+                    let (x, y) = (((i % side) as f64 + 0.5) / side as f64, ((i / side) as f64 + 0.5) / side as f64);
+                    if ((x - p.x) * ow).hypot((y - p.y) * oh) < 20.0 { 12.0 } else { -12.0 }
+                })
+                .collect();
+            let plane = skin_plane(&SegMask::from_logits(side, &logits), &frame, w, h).expect("a plane");
+            let (mut n, mut cx, mut cy) = (0.0f64, 0.0f64, 0.0f64);
+            for i in (0..plane.data.len()).filter(|i| plane.data[*i] > 0.5) {
+                n += 1.0;
+                cx += (i % w) as f64 + 0.5;
+                cy += (i / w) as f64 + 0.5;
+            }
+            assert!(n > 100.0, "{name}: the skin is in the render");
+            let (cx, cy) = (cx / n, cy / n);
+            assert!(
+                (cx - dot.x).hypot(cy - dot.y) < 3.0,
+                "{name}: the skin is centred at ({cx:.1}, {cy:.1}), the dot is at ({:.1}, {:.1})",
+                dot.x,
+                dot.y
+            );
+        }
+    }
+
+    /// The face's box in the render holds the whole face even where a strong lens correction bows its sides out past its
+    /// corners (a corners-only box under-covers them: a face near the edge is then too narrow for [`MIN_FACE_PX`] or
+    /// misses its edge), and its landmarks keep the models' order: under Flip H the right eye is on the render's right.
+    #[test]
+    fn a_face_box_in_the_render_holds_the_whole_face_under_a_strong_lens() {
+        use crate::geometry::Frame;
+        let mut s = lcc_develop::DevelopSettings::default();
+        s.optics.distortion = -100.0;
+        let frame = Frame::new(400, 300, &s, false);
+        // a wide box along the top edge of the photo: its middle bows away from the corners' line
+        let r = [0.05, 0.02, 0.95, 0.12];
+        let mut face = FaceBox { x0: r[0], y0: r[1], x1: r[2], y1: r[3], keypoints: [(0.3, 0.07), (0.7, 0.07), (0.5, 0.1), (0.5, 0.12)], mesh: None };
+        let b = face.in_render(&frame);
+        let (w, h) = (400, 300);
+        let to_photo = frame.for_mask(true).out_to_mask(w, h);
+        let mut outside = 0;
+        let mut inside = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let n = to_photo.apply(lcc_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                if n.x >= r[0] && n.x <= r[2] && n.y >= r[1] && n.y <= r[3] {
+                    inside += 1;
+                    let (fx, fy) = ((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+                    if fx < b.x0 || fx > b.x1 || fy < b.y0 || fy > b.y1 {
+                        outside += 1;
+                    }
+                }
+            }
+        }
+        assert!(inside > 1000, "the face is in the render ({inside} px)");
+        assert_eq!(outside, 0, "pixels of the face outside its box {b:?}");
+        // the keypoints keep the models' order: the right eye (first) is on the image's left, and under Flip H on its right
+        assert!(b.keypoints[0].0 < b.keypoints[1].0);
+        face.keypoints = [(0.3, 0.07), (0.7, 0.07), (0.5, 0.1), (0.5, 0.12)];
+        s.crop.flip_h = true;
+        let flipped = face.in_render(&Frame::new(400, 300, &s, false));
+        assert!(flipped.keypoints[0].0 > flipped.keypoints[1].0, "{:?}", flipped.keypoints);
+    }
+
+    /// A heal spot is only stored where it is a place: a frame that gives no finite position gives no spot.
+    #[test]
+    fn a_blemish_is_stored_only_where_the_frame_gives_a_finite_place() {
+        let b = Blemish { face: 0, x: 0.25, y: 0.5, radius: 0.01, strength: 0.5, body: false };
+        let mut frame = crate::geometry::Frame::new(400, 300, &lcc_develop::DevelopSettings::default(), false);
+        let at = b.in_spots(&frame).expect("a spot");
+        assert!((at.x - 0.25).abs() < 1e-9 && (at.y - 0.5).abs() < 1e-9 && at.face == 0 && at.radius == 0.01, "{at:?}");
+        for (what, poke) in [
+            ("no width", (|f: &mut crate::geometry::Frame| f.ow = f64::NAN) as fn(&mut crate::geometry::Frame)),
+            ("no height", |f| f.oh = f64::INFINITY),
+        ] {
+            poke(&mut frame);
+            assert!(b.in_spots(&frame).is_none(), "{what}");
+            frame = crate::geometry::Frame::new(400, 300, &lcc_develop::DevelopSettings::default(), false);
+        }
+        let outside = Blemish { x: f64::NAN, ..b };
+        assert!(outside.in_spots(&frame).is_none(), "a centre that is not a number");
+    }
+
+    /// A region of the image under 16 pixels (with its margin) either way is not searched at all.
+    #[test]
+    fn a_crop_under_sixteen_pixels_is_not_searched() {
+        let mut img = Rgba8::filled(100, 100, [222, 180, 160, 255]);
+        for y in 49..52 {
+            for x in 49..52 {
+                img.data[y * 100 + x] = [150, 90, 85, 255];
+            }
+        }
+        let opts = Options::default();
+        // a face 30 px wide: the margin is 3 px a side
+        let at = |half: f64| search(&img, None, [50.5 - half, 50.5 - half, 50.5 + half, 50.5 + half], 30.0, &opts, |_| true, 0, false);
+        assert!(at(4.0).is_empty(), "8 + 6 = 14 px");
+        assert!(at(4.4).is_empty(), "8.8 + 6 -> 14 px");
+        assert_eq!(at(5.0).len(), 1, "10 + 6 = 16 px is searched");
+        assert!(at(5.0).iter().all(|b| b.x.is_finite() && !b.body));
     }
 }

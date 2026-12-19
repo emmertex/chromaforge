@@ -9,8 +9,11 @@
 //! catalog between frames, with a row and ✕ in the activity stack (issue #345); the whole import is
 //! one undo step.
 
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lcc_engine::import::{ImportCandidate, ImportWarning, ScanInput, ScanOutput, ScanProgress, scan_with_subfolders};
+use lcc_engine::rename::TemplateKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -50,6 +53,9 @@ pub(crate) fn note_dialog_bottom(ui: &egui::Ui) {
         ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(CONTENT_BOTTOM), y));
     }
 }
+
+/// The largest number the import dialog's "Start at" takes (as Rename Photos').
+pub(crate) const RENAME_START_MAX: u32 = 999_999;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -98,6 +104,9 @@ pub struct ImportDialog {
     pub folder_template: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
+    /// Copy, with a rename template: the number `{seq}` starts at (0 = 1, the engine's default). The
+    /// last import with renaming leaves the next number here; an import preset does not keep it.
+    pub rename_start: u32,
     /// Metadata preset name ("" = none).
     pub metadata_preset: String,
     /// When true, an inline creator for a new metadata preset is shown.
@@ -127,6 +136,16 @@ pub struct ImportDialog {
     /// "Don't Import Suspected Duplicates" unchecked: files whose content the library already has
     /// can be checked and come in as new photos (the `importDuplicates` param).
     pub import_duplicates: bool,
+    /// Treat JPEGs next to raw files as companions of the raw (issue #1692): the review shows
+    /// them attached to their raw and the import is asked to attach them. Not persisted: the
+    /// library setting (`catalog.settings`' `rawJpegCompanions`) is the starting point of every
+    /// session ([`ImportDialog::companions_touched`]).
+    #[serde(skip)]
+    pub companions: bool,
+    /// Whether [`ImportDialog::companions`] was already given the library setting's value in
+    /// this session (the Import tab's options persist; their starting point is the setting).
+    #[serde(skip)]
+    pub companions_touched: bool,
     /// The candidate clicked last: where a Shift-click range starts ([`ImportDialog::click`]).
     #[serde(skip)]
     pub last_clicked: Option<usize>,
@@ -219,13 +238,19 @@ impl ImportDialog {
     pub fn is_browsed(&self, i: usize) -> bool {
         self.candidates.get(i).is_some_and(|c| c.error.is_none() && c.duplicate.is_none() && c.local)
     }
+    /// Candidate `i` is a JPEG the companions setting takes as its raw's (`companionOf`): the
+    /// review shows it attached to the raw, not as a photo of its own.
+    pub fn is_companion(&self, i: usize) -> bool {
+        self.companions && self.candidates.get(i).is_some_and(|c| c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some())
+    }
     /// Candidate `i` can be checked: a readable file the library doesn't have, or one whose photo
     /// is in Recently Deleted — even with "Leave them", a click picks it (issue #1285). A browsed
     /// photo can't be copied or moved: the engine would add it in place, so copying leaves it out.
     pub fn importable(&self, i: usize) -> bool {
-        self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
-            && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
-            || (self.import_duplicates && self.is_suspected_duplicate(i))
+        !self.is_companion(i)
+            && (self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
+                && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
+                || (self.import_duplicates && self.is_suspected_duplicate(i)))
     }
     /// Candidate `i` has the same content as a photo the library has (not in Recently Deleted) or
     /// as a file earlier in the list: Lightroom's "suspected duplicate".
@@ -329,47 +354,48 @@ impl ImportDialog {
         };
         let mut params = json!({"mode": mode, "keywords": self.keywords()});
         if !self.recipe.is_empty() {
-            params["recipe"] = recipe_items(&self.recipe);
+            *params.field_mut("recipe") = recipe_items(&self.recipe);
         }
         if !self.on_deleted.is_empty() {
-            params["onDeleted"] = json!(self.on_deleted);
+            *params.field_mut("onDeleted") = json!(self.on_deleted);
         }
         if self.import_duplicates {
-            params["importDuplicates"] = json!(true);
+            *params.field_mut("importDuplicates") = json!(true);
         }
+        *params.field_mut("companions") = json!(self.companions);
         if !self.preset.is_empty() {
-            params["preset"] = json!(self.preset);
+            *params.field_mut("preset") = json!(self.preset);
         }
         if !self.presets.is_empty() {
-            params["presets"] = json!(self.presets);
+            *params.field_mut("presets") = json!(self.presets);
         }
         if self.preset_profile {
-            params["presetProfile"] = json!(true);
+            *params.field_mut("presetProfile") = json!(true);
         }
         if !self.camera_profile.is_empty() {
-            params["cameraProfile"] = json!({"all": self.camera_profile});
+            *params.field_mut("cameraProfile") = json!({"all": self.camera_profile});
         } else if !self.per_body.is_empty() {
-            params["cameraProfile"] = json!({"perBody": self.per_body});
+            *params.field_mut("cameraProfile") = json!({"perBody": self.per_body});
         }
         if !self.metadata_preset.is_empty() {
-            params["metadataPreset"] = json!(self.metadata_preset);
+            *params.field_mut("metadataPreset") = json!(self.metadata_preset);
         }
         if let Some(a) = self.album {
-            params["album"] = json!(a);
+            *params.field_mut("album") = json!(a);
         }
         if self.copy {
             if !self.destination.trim().is_empty() {
-                params["destination"] = json!(self.destination.trim());
+                *params.field_mut("destination") = json!(self.destination.trim());
             }
             if let Some(o) = self.organize_param()? {
-                params["organize"] = json!(o);
+                *params.field_mut("organize") = json!(o);
             }
             if !self.rename.trim().is_empty() {
-                params["rename"] = json!(self.rename.trim());
-                params["renameStart"] = json!(1);
+                *params.field_mut("rename") = json!(self.rename.trim());
+                *params.field_mut("renameStart") = json!(self.rename_start.clamp(1, RENAME_START_MAX));
             }
             if self.dng && !self.move_files {
-                params["dng"] = json!(true);
+                *params.field_mut("dng") = json!(true);
             }
         }
         Ok(params)
@@ -412,12 +438,27 @@ pub struct ImportTask {
     pub done: usize,
     params: Value,
     pub imported: usize,
+    /// With a rename template: the number the next file would get for `{seq}`, as the batches added so far
+    /// left it ([`lcc_engine::import::ImportReport::rename_next`]).
+    pub rename_next: Option<u32>,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
     pub duplicates: usize,
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
+    /// Files that couldn't be read, copied or moved (their own failure).
     pub failed: usize,
+    /// Files not imported because a drive they need stopped responding.
+    pub not_responding: usize,
+    /// Files not imported because the app's file reader stopped (an internal error) first.
+    pub reader_stopped: usize,
+    /// Copies or moves left unfinished (a drive stopped responding, or Cancel, while they were
+    /// under way): a file may still appear in their destination folders, `unfinished_in`.
+    pub unfinished: usize,
+    unfinished_in: Vec<String>,
+    /// Files of batches the library couldn't add (a commit or save error), and the first error.
+    pub not_added: usize,
+    not_added_why: Option<String>,
     /// Move: originals moved, and sources left in place (reported by the engine with a reason).
     pub moved: usize,
     pub kept: usize,
@@ -431,9 +472,14 @@ pub struct ImportTask {
     /// Cancel was pressed: no further files are started; batches already readied are added.
     pub cancelled: bool,
     /// Auto Import (the watched folder): the selection stays as it is, a short toast when done.
-    auto: bool,
+    pub(crate) auto: bool,
     /// Android's watched camera roll: like `auto`, and the toast says where the photos came from.
     camera_roll: bool,
+    /// Auto Import: the files it was handed (tried again later when the import can't start).
+    auto_paths: Vec<String>,
+    /// Auto Import: files the import left undone for a reason outside the file (still being copied in,
+    /// a drive that stopped responding): offered again by a later scan when it ends.
+    auto_unfinished: Vec<String>,
     /// Auto Import: the selection to keep.
     keep_selection: Option<lcc_engine::Selection>,
     /// The selection and source as the import last left them: a change between frames is the
@@ -443,7 +489,7 @@ pub struct ImportTask {
     moved_on: bool,
     run: Option<ImportRun>,
     /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
-    guard: Option<lcc_engine::activity::TaskGuard>,
+    pub(crate) guard: Option<lcc_engine::activity::TaskGuard>,
     /// The Import tab's: once the photos are in, their previews are built unattended
     /// (`none` | `standard` | `full`: `library.finishImport`).
     pub finish_previews: Option<String>,
@@ -498,6 +544,10 @@ struct ImportRun {
     now: String,
     album: Option<u64>,
     album_name: Option<String>,
+    /// The plug-ins' `beforeImport` hook, kept until the last batch is committed: it holds the
+    /// import's scratch folder, which the `afterImport` hooks may still read from (the worker drops
+    /// its job, and its own hold, once it has prepared the last batch).
+    _before_import: Option<std::sync::Arc<lcc_engine::cmd::plugins::BeforeImportHook>>,
 }
 
 impl std::fmt::Debug for ImportRun {
@@ -524,8 +574,9 @@ impl ImportRun {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
+        let before_import = job.before_import.clone();
         let runner = Self::spawn(job, queue, cancel.clone(), ctx)?;
-        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name })
+        Ok(ImportRun { runner, cancel, total, done, opts, now, album, album_name, _before_import: before_import })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -539,21 +590,24 @@ impl ImportRun {
         let ctx = ctx.clone();
         let work = move || {
             let files = job.expand(&queue);
-            for chunk in files.chunks(lcc_engine::import::batch_size()) {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let prepared = match lcc_engine::guard::catch("import", || job.prepare_files(chunk.to_vec(), &cancel)) {
-                    Ok(p) => p,
-                    Err(_) => break, // logged; the files readied so far are added
-                };
-                if let Err(unsent) = tx.send(prepared) {
-                    // the import was dropped: nothing will add these, so take back what a Move placed
-                    unsent.0.rollback();
-                    break;
-                }
-                ctx.request_repaint();
-            }
+            // batch by batch, in order, while every source's reads and copies run at once
+            let streamed = lcc_engine::guard::catch("import", || {
+                job.prepare_stream(files, &cancel, |prepared| match tx.send(prepared) {
+                    Ok(()) => {
+                        ctx.request_repaint();
+                        true
+                    }
+                    Err(unsent) => {
+                        // the import was dropped: nothing will add these, so take back what a Move
+                        // placed (the batches not handed over yet are taken back the same way)
+                        unsent.0.rollback();
+                        false
+                    }
+                })
+            });
+            // (a panic is logged; the batches handed over are added, the ones planned after them
+            // taken back as a refused batch is)
+            drop(streamed);
             ctx.request_repaint();
         };
         std::thread::Builder::new().name("lc-import".into()).spawn(work).map(|_| Runner::Thread(rx)).map_err(|e| format!("could not start: {e}"))
@@ -737,7 +791,7 @@ pub fn browse(app: &mut LccApp, path: &str, subfolders: Option<bool>, show: Opti
     if app.scan.as_ref().is_some_and(|t| !t.browse) || app.import.as_ref().is_some_and(|t| !t.browse) {
         return Err("an import is running".into());
     }
-    let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+    let dir_s = lcc_engine::import::browse_folder_string(&dir);
     // subfolders: given, it wins; left out, a re-browse of the same folder keeps the choice and a
     // new folder starts with subfolders in — a folder picked to import means the tree under it
     // (the engine's library.browse applies the same rule)
@@ -856,7 +910,7 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
         }
         Err(_) => {
             app.scan = None;
-            app.toast(ctx, crate::i18n::tr("Scan failed"));
+            app.toast_error(ctx, crate::i18n::tr("Scan failed"));
             return;
         }
     };
@@ -871,7 +925,7 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
             && let [c] = out.candidates.as_slice()
             && let Some(e) = &c.error
         {
-            app.toast(ctx, crate::i18n::tr_format!("Could not read {name}: {e}", name = c.path, e = e));
+            app.toast_error(ctx, crate::i18n::tr_format!("Could not read {name}: {e}", name = c.path, e = e));
             return;
         }
         let mut lap = crate::now_ms();
@@ -915,6 +969,8 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
             let mut d = ImportDialog::new(out.candidates);
             // the preset stack and camera profiles used last (the Import tab's, kept between sessions)
             d.take_stack_of(&app.ui.settings.import_tab.opts);
+            // and where the last import with renaming left the numbering
+            d.rename_start = app.ui.settings.import_tab.opts.rename_start;
             d
         }
     };
@@ -1052,11 +1108,11 @@ pub fn start(app: &mut LccApp, d: &ImportDialog) -> Result<Value, String> {
     let mut album = d.album;
     if album.is_none() && !d.new_album.trim().is_empty() {
         let r = app.session.execute("album.create", &json!({"name": d.new_album.trim()})).map_err(|e| e.to_string())?;
-        album = r["id"].as_u64();
+        album = r.field("id").as_u64();
     }
     let mut params = d.params()?;
     if let Some(a) = album {
-        params["album"] = json!(a);
+        *params.field_mut("album") = json!(a);
     }
     let mut meta_preset = d.metadata_preset.clone();
     if d.creating_meta_preset && !d.new_meta_name.trim().is_empty() {
@@ -1078,7 +1134,7 @@ pub fn start(app: &mut LccApp, d: &ImportDialog) -> Result<Value, String> {
         meta_preset = name;
     }
     if !meta_preset.is_empty() {
-        params["metadataPreset"] = json!(meta_preset);
+        *params.field_mut("metadataPreset") = json!(meta_preset);
     }
     let total = queue.len();
     app.import = Some(ImportTask::new(queue, params, undo0, false));
@@ -1151,7 +1207,7 @@ fn dropped_import_params(app: &LccApp) -> Value {
     if let Some(mp) = &app.session.import_defaults.metadata_preset
         && app.session.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(mp))
     {
-        p["metadataPreset"] = json!(mp);
+        *p.field_mut("metadataPreset") = json!(mp);
     }
     p
 }
@@ -1184,8 +1240,41 @@ pub fn drop_paths(app: &mut LccApp, ctx: &egui::Context, paths: Vec<String>) {
     };
     if let Err(e) = r {
         log::warn!("drop: {e}");
-        app.toast(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
     }
+}
+
+/// Photos or folders dropped while the import dialog is open: they replace its source, exactly as Choose Folder… /
+/// Choose Files… do (`file.addPhotos` with the paths, the dialog's Include subfolders setting), and always go through
+/// the review, since the dialog is already open. Returns false when the drop is not only photos (a preset, a face
+/// model), which the caller refuses like any other dialog's drop.
+pub fn take_drop_on_dialog(app: &mut LccApp, ctx: &egui::Context, dropped: &[String]) -> bool {
+    let drop = crate::drop_overlay::classify(dropped.to_vec());
+    if drop.photos.is_empty() || !drop.models.is_empty() || !drop.presets.is_empty() {
+        return false;
+    }
+    ctx.request_repaint();
+    if app.lightroom.is_some() {
+        app.toast(ctx, crate::i18n::tr("Finish the catalog import before adding photos"));
+        return true;
+    }
+    if running(app) {
+        app.toast(ctx, crate::i18n::tr("An import is running"));
+        return true;
+    }
+    // dropped files are shown under Files & folders, so the dialog leaves its Immich source
+    let subfolders = match &mut app.ui.dialog {
+        Some(crate::state::Dialog::Import { opts }) => {
+            opts.immich = false;
+            opts.subfolders
+        }
+        _ => true,
+    };
+    if let Err(e) = app.run("file.addPhotos", json!({"paths": drop.photos, "subfolders": subfolders})) {
+        log::warn!("drop: {e}");
+        app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+    }
+    true
 }
 
 /// The activity kind of a browse's folder read (`library.browse` in the Import tab): a scan, not
@@ -1198,11 +1287,25 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut task) = app.import.take() else { return };
     if task.run.is_none() {
         let mut p = task.params.clone();
-        p["paths"] = json!(task.queue);
+        *p.field_mut("paths") = json!(task.queue);
+        if task.auto {
+            task.auto_paths = task.queue.clone();
+        }
         let started = lcc_engine::cmd::library::import_params(&app.session, &p)
             .and_then(|req| Ok((lcc_engine::import::ImportJob::new(&mut app.session, req.opts)?, req.album, req.album_name)))
             .map_err(|e| e.to_string())
-            .and_then(|(job, album, name)| ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ctx));
+            .and_then(|(mut job, album, name)| {
+                // the beforeImport hooks are asked on the worker that prepares the files (the
+                // session's thread answers their catalog requests in the poll), never about a
+                // browsed folder; an Auto Import or a camera roll is unattended, so its hooks may
+                // not start programs
+                if job.opts.plugin_hooks && !task.browse {
+                    let source = lcc_engine::cmd::plugins::import_source(&app.session);
+                    let attended = !task.auto && !task.camera_roll;
+                    job.before_import = lcc_engine::cmd::plugins::before_import_hook(&app.session, source, attended);
+                }
+                ImportRun::start(job, std::mem::take(&mut task.queue), album, name, ctx)
+            });
         if task.auto {
             task.keep_selection = Some(app.session.selection.clone());
         }
@@ -1217,7 +1320,11 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 log::warn!("import: {e}");
-                app.toast(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+                // Auto Import's files weren't read: the next scans try them again (#1302)
+                if task.auto {
+                    app.session.auto_import_retry(&task.auto_paths);
+                }
+                app.toast_error(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
                 return;
             }
         }
@@ -1263,6 +1370,8 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
 fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
+    // should the library fail to add the batch: the files of it Auto Import offers again
+    let retry_if_not_added = if task.auto { prepared.retry_if_not_added() } else { Vec::new() };
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     let r = app.session.execute_fn("library.import", |s| {
         let report = lcc_engine::import::commit_prepared(s, opts, now, prepared)?;
@@ -1271,36 +1380,141 @@ fn commit_batch(app: &mut LccApp, task: &mut ImportTask, prepared: lcc_engine::i
     match r {
         Ok(v) => {
             // a new album (named in the params) is created with the first photos; later batches join it
-            if let (Some(a), Some(run)) = (v["album"].as_u64(), task.run.as_mut()) {
+            if let (Some(a), Some(run)) = (v.field("album").as_u64(), task.run.as_mut()) {
                 run.album = Some(a);
             }
-            let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
+            let len = |k: &str| v.field(k).as_array().map_or(0, Vec::len);
             task.imported += len("imported");
+            // the number the next file would get: the highest the import has given out, plus one
+            if let Some(next) = v.field("renameNext").as_u64().and_then(|n| u32::try_from(n).ok()) {
+                task.rename_next = task.rename_next.max(Some(next));
+            }
             task.restored += len("restored");
             task.duplicates += len("duplicates");
-            task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
-            task.failed += len("failed");
+            task.existing.extend(v.field("duplicates").as_array().into_iter().flatten().filter_map(|d| d.field("existing").as_u64()));
+            tally_failures(task, &v);
+            if task.auto {
+                task.auto_unfinished.extend(lcc_engine::cmd::library::retryable_files(&v));
+            }
             task.moved += len("moved");
             task.kept += len("kept");
-            task.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()));
-            for k in v["kept"].as_array().into_iter().flatten() {
+            task.warnings
+                .extend(v.field("warnings").as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()));
+            for k in v.field("kept").as_array().into_iter().flatten() {
                 log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
             }
-            task.ids.extend(["imported", "restored"].iter().flat_map(|k| v[*k].as_array().into_iter().flatten().filter_map(Value::as_u64)));
+            task.ids.extend(["imported", "restored"].iter().flat_map(|k| v.field(k).as_array().into_iter().flatten().filter_map(Value::as_u64)));
             if task.first.is_none() {
-                task.first = ["imported", "restored"].iter().find_map(|k| v[*k].as_array().and_then(|a| a.first()).and_then(Value::as_u64));
+                task.first = ["imported", "restored"].iter().find_map(|k| v.field(k).as_array().and_then(|a| a.first()).and_then(Value::as_u64));
             }
         }
         Err(e) => {
-            log::warn!("import: {e}");
-            task.failed += n;
+            not_added(task, n, &e.to_string());
+            task.auto_unfinished.extend(retry_if_not_added);
         }
     }
+}
+
+/// `paths` without repeats, in order: a file is charged one failed try however often it was noted.
+fn once_each(paths: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths.iter().filter(|p| seen.insert(p.as_str())).cloned().collect()
+}
+
+/// A batch of `n` files the library couldn't add (a commit or save error `e`): the files
+/// themselves are fine, so they aren't counted as unreadable; the toast says why.
+fn not_added(task: &mut ImportTask, n: usize, e: &str) {
+    log::warn!("import: {n} files not added: {e}");
+    task.not_added += n;
+    task.not_added_why.get_or_insert_with(|| e.to_string());
+}
+
+/// Count a committed batch's failures (`v`, its report): `failed` lists every failure,
+/// `interrupted` says which were a drive's that stopped responding, a copy left unfinished (with
+/// its folder) or the app's file reader stopping, not the file's own. A reason this build doesn't
+/// know is counted as a failure (and logged), never as another reason.
+fn tally_failures(task: &mut ImportTask, v: &Value) {
+    use lcc_engine::import::Interruption;
+    let interrupted = v.field("interrupted").as_array().map_or(&[][..], Vec::as_slice);
+    task.failed += v.field("failed").as_array().map_or(0, Vec::len).saturating_sub(interrupted.len());
+    for i in interrupted {
+        match serde_json::from_value::<Interruption>(i.field("why").clone()) {
+            Ok(Interruption::OutcomeUnknown) => {
+                task.unfinished += 1;
+                if let Some(folder) = i.field("folder").as_str()
+                    && !task.unfinished_in.iter().any(|f| f == folder)
+                {
+                    task.unfinished_in.push(folder.to_string());
+                }
+            }
+            Ok(Interruption::VolumeNotResponding) => task.not_responding += 1,
+            Ok(Interruption::SchedulerStopped) => task.reader_stopped += 1,
+            Err(e) => {
+                log::warn!("import: {}: an interruption of an unknown kind ({e}): counted as a failure", i.field("path"));
+                task.failed += 1;
+            }
+        }
+    }
+}
+
+/// What an import couldn't do that isn't a file's own failure, as toast parts (" · …"): files a
+/// drive that stopped responding kept out, copies left unfinished (where a stray file may
+/// appear), batches the library couldn't add (and why).
+fn interruptions(task: &ImportTask) -> String {
+    let mut msg = String::new();
+    if task.not_responding > 0 {
+        msg.push_str(&crate::i18n::tr_format!(" · {n} not imported: a drive stopped responding", n = task.not_responding));
+    }
+    if task.reader_stopped > 0 {
+        msg.push_str(&crate::i18n::tr_format!(" · {n} not imported: the app's file reader stopped; import them again", n = task.reader_stopped));
+    }
+    if task.unfinished > 0 {
+        msg.push_str(&match task.unfinished_in.as_slice() {
+            [folder] => crate::i18n::tr_format!(
+                " · copies left unfinished: {n} (a file may still appear in {folder}, outside the library)",
+                n = task.unfinished,
+                folder = folder
+            ),
+            _ => crate::i18n::tr_format!(
+                " · copies left unfinished: {n} (files may still appear in their destination folders, outside the library)",
+                n = task.unfinished
+            ),
+        });
+    }
+    if task.not_added > 0 {
+        let e = task.not_added_why.as_deref().unwrap_or_default();
+        msg.push_str(&crate::i18n::tr_format!(" · {n} not added to the library: {e}", n = task.not_added, e = e));
+    }
+    msg
 }
 
 /// The import is done (or cancelled): one undo step, show and select the first photo (unless the
 /// user chose another meanwhile), say what happened.
 fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
+    // a cancelled Auto Import: the files it never read are tried again by the next scans (#1302)
+    if task.auto && task.cancelled {
+        app.session.auto_import_release(&task.auto_paths);
+    }
+    // files it left undone for a reason outside the file (still being copied, a drive that stopped
+    // responding), and the files of a batch the library couldn't add that would have come in: tried
+    // again after a wait, and given up on after a few tries (not for ever). Each file is charged one
+    // failure a round, and a file that failed for its own reasons is not offered again.
+    if task.auto && !task.cancelled {
+        let gave_up = app.session.auto_import_retry(&once_each(&task.auto_unfinished)).len();
+        if gave_up > 0 {
+            log::warn!("import: auto import gave up on {gave_up} files that were never imported; they are tried again when they change");
+        }
+    }
+    // renaming: the next import starts where this one stopped (not after a cancel, nor when nothing
+    // was added, nor for an Auto Import: its numbering is its own and starts at 1, so storing it
+    // would move the Import dialog's Start at, possibly backwards)
+    if !task.cancelled
+        && !task.auto
+        && task.imported > 0
+        && let Some(next) = task.rename_next
+    {
+        app.ui.settings.import_tab.opts.rename_start = next.clamp(1, RENAME_START_MAX);
+    }
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let label = if task.imported == 0 && task.restored > 0 {
@@ -1321,10 +1535,9 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     if task.auto {
         if !task.warnings.is_empty() {
             let line = crate::import_report::record(app, task.imported + task.restored, &task.warnings, false);
-            app.toast_for(
+            app.toast_error(
                 ctx,
                 format!("{} {line} · {}", crate::i18n::tr("Auto Import:"), crate::i18n::tr("File ▸ More Imports ▸ Import Warnings…")),
-                8.0,
             );
         } else if task.imported > 0 {
             let msg = if task.camera_roll {
@@ -1336,22 +1549,32 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
         }
         return;
     }
+    let interrupted = interruptions(&task);
     if task.browse {
         if !task.warnings.is_empty() {
             let line = crate::import_report::record(app, task.imported + task.restored, &task.warnings, false);
-            app.toast_for(ctx, format!("{line} · {}", crate::i18n::tr("File ▸ More Imports ▸ Import Warnings…")), 8.0);
-        } else if task.failed > 0 {
-            app.toast(ctx, crate::i18n::tr_format!("{} photo{} not readable", task.failed, if task.failed == 1 { "" } else { "s" }));
+            app.toast_error(ctx, format!("{line} · {}", crate::i18n::tr("File ▸ More Imports ▸ Import Warnings…")));
+        } else if task.failed > 0 || !interrupted.is_empty() {
+            let mut msg = if task.failed > 0 {
+                crate::i18n::tr_format!("{} photo{} not readable", task.failed, if task.failed == 1 { "" } else { "s" })
+            } else {
+                String::new()
+            };
+            msg.push_str(&interrupted);
+            // (the parts start " · ", or "・" in Japanese: none before the first)
+            app.toast(ctx, msg.trim_start_matches([' ', '·', '・']).to_string());
         }
         return;
     }
     if let Some(f) = task.first.filter(|_| !task.moved_on) {
         // a view the new photos aren't in (an album, Picks, a Local folder) would leave the active
         // photo off screen: show All Photos, as Lightroom shows the import's own collection (#1446)
-        if !app.session.visible().contains(&lcc_catalog::PhotoId(f)) {
-            let _ = app.run("library.source", json!({"kind": "all"}));
-        }
-        let _ = app.run("library.select", json!({"ids": [f]}));
+        app.without_view_steps(|app| {
+            if !app.session.visible().contains(&lcc_catalog::PhotoId(f)) {
+                let _ = app.run("library.source", json!({"kind": "all"}));
+            }
+            let _ = app.run("library.select", json!({"ids": [f]}));
+        });
     }
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     // nothing new, only files the library already has: show where they are (Recently Deleted is
@@ -1359,6 +1582,7 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     if task.imported == 0
         && task.restored == 0
         && task.failed == 0
+        && interrupted.is_empty()
         && task.warnings.is_empty()
         && !task.cancelled
         && show_existing(app, ctx, &task.existing)
@@ -1375,7 +1599,7 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     if task.restored > 0 && (task.imported > 0 || task.cancelled) {
         msg.push_str(&crate::i18n::tr_format!(" · {} restored from Recently Deleted", task.restored));
     }
-    if task.params["mode"] == "move" {
+    if task.params.field("mode") == "move" {
         msg.push_str(&crate::i18n::tr_format!(" · {} moved", task.moved));
         if task.kept > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {} original{} left at the source", task.kept, plural(task.kept)));
@@ -1391,6 +1615,7 @@ fn finish(app: &mut LccApp, ctx: &egui::Context, task: ImportTask) {
     if task.failed > 0 {
         msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
     }
+    msg.push_str(&interrupted);
     if !task.warnings.is_empty() {
         // the details open in their own window; the toast stays one line
         let line = crate::import_report::record(app, task.imported + task.restored, &task.warnings, true);
@@ -1416,10 +1641,16 @@ fn show_existing(app: &mut LccApp, ctx: &egui::Context, existing: &[u64]) -> boo
     ids.sort_unstable();
     ids.dedup();
     ids.retain(|&id| app.session.catalog.photo(lcc_catalog::PhotoId(id)).is_some());
-    if ids.is_empty() || app.run("library.source", json!({"kind": kind})).is_err() {
+    let shown = app.without_view_steps(|app| {
+        if ids.is_empty() || app.run("library.source", json!({"kind": kind})).is_err() {
+            return false;
+        }
+        let _ = app.run("library.select", json!({"ids": ids}));
+        true
+    });
+    if !shown {
         return false;
     }
-    let _ = app.run("library.select", json!({"ids": ids}));
     app.ui.left_panel = true;
     let n = ids.len();
     let plural = if n == 1 { "" } else { "s" };
@@ -1432,7 +1663,7 @@ fn show_existing(app: &mut LccApp, ctx: &egui::Context, existing: &[u64]) -> boo
             plural
         )
     };
-    app.toast_for(ctx, msg, 6.0);
+    app.toast(ctx, msg);
     true
 }
 
@@ -1511,13 +1742,25 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
         if trashed > 0 {
             ui.label(egui::RichText::new(crate::i18n::tr_format!("· {trashed} in Recently Deleted", trashed = trashed)).color(t.text_dim));
         }
+        let companions = if d.companions {
+            d.candidates.iter().filter(|c| c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some()).count()
+        } else {
+            0
+        };
+        if companions > 0 {
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("· {companions} kept with their RAWs", companions = companions)).color(t.text_dim))
+                .on_hover_text(crate::i18n::tr(
+                    "A JPEG with a raw's name beside it is the raw's companion: one photo, one face scan, one set of metadata. Uncheck the companions option to import JPEGs as photos of their own.",
+                ));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if crate::widgets::text_button(ui, "importNone", crate::i18n::tr("Uncheck All"), false).clicked() {
                 d.checked.iter_mut().for_each(|c| *c = false);
             }
             if crate::widgets::text_button(ui, "importAll", crate::i18n::tr("Check All"), false).clicked() {
-                for i in 0..n {
-                    d.checked[i] = d.checked_by_default(i);
+                let defaults: Vec<bool> = (0..n).map(|i| d.checked_by_default(i)).collect();
+                for (c, v) in d.checked.iter_mut().zip(defaults) {
+                    *c = v;
                 }
             }
         });
@@ -1655,7 +1898,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             let cur = opts.iter().find(|o| o.0 == key).map_or(opts[0].1, |o| o.1);
             let combo = crate::widgets::combo_box("import-organize").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (k, label) in opts {
-                    let r = ui.selectable_label(key == k, crate::i18n::tr(label));
+                    let r = ui.pick_label(key == k, crate::i18n::tr(label));
                     register(ui.ctx(), format!("button:importOrganize-{k}"), r.rect);
                     if r.clicked() {
                         d.organize = k.to_string();
@@ -1677,14 +1920,14 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
                 tag_toggle(ui, "importFolders")
             });
             if tags_open {
-                tag_help(ui, "importFolders", &mut d.folder_template, folders_id);
+                tag_help(ui, "importFolders", &mut d.folder_template, folders_id, TemplateKind::Rename);
             }
             let t = Tokens::get(ui.ctx());
             match lcc_engine::rename::folder_template_error(&d.folder_template) {
                 Some(e) => {
                     ui.label(egui::RichText::new(e).color(t.caution));
                 }
-                None => unknown_tags_warning(ui, &d.folder_template),
+                None => unknown_tags_warning(ui, &d.folder_template, TemplateKind::Rename),
             }
             ui.label(
                 egui::RichText::new(crate::i18n::tr(
@@ -1714,9 +1957,17 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             tag_toggle(ui, "importRename")
         });
         if tags_open {
-            tag_help(ui, "importRename", &mut d.rename, rename_id);
+            tag_help(ui, "importRename", &mut d.rename, rename_id, TemplateKind::Rename);
         }
-        unknown_tags_warning(ui, &d.rename);
+        unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
+        // where {seq} starts; the last import with renaming leaves the next number here
+        if !d.rename.trim().is_empty() {
+            d.rename_start = d.rename_start.clamp(1, RENAME_START_MAX);
+            field(ui, "Start at", |ui| {
+                let r = ui.add(egui::DragValue::new(&mut d.rename_start).range(1..=RENAME_START_MAX));
+                register(ui.ctx(), "field:importRenameStart", r.rect);
+            });
+        }
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
@@ -1754,7 +2005,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             let mut pick = None;
             crate::widgets::combo_box("import-on-deleted").selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
                 for (v, label) in [("restore", "Restore them"), ("fresh", "Import as new"), ("", "Leave them")] {
-                    if ui.selectable_label(d.on_deleted == v, crate::i18n::tr(label)).clicked() {
+                    if ui.pick_label(d.on_deleted == v, crate::i18n::tr(label)).clicked() {
                         pick = Some(v);
                     }
                 }
@@ -1783,12 +2034,12 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
                 .width(ui.available_width())
                 .empty_text(empty)
                 .show_with_choices(ui, |ui| {
-                    let none = ui.selectable_label(d.album.is_none() && d.new_album.is_empty(), crate::i18n::tr("None"));
+                    let none = ui.pick_label(d.album.is_none() && d.new_album.is_empty(), crate::i18n::tr("None"));
                     register(ui.ctx(), "importAlbum:none", none.rect);
                     if none.clicked() {
                         extra = Some(false);
                     }
-                    let new = ui.selectable_label(d.album.is_none() && !d.new_album.is_empty(), crate::i18n::tr("New collection…"));
+                    let new = ui.pick_label(d.album.is_none() && !d.new_album.is_empty(), crate::i18n::tr("New collection…"));
                     register(ui.ctx(), "importAlbum:new", new.rect);
                     if new.clicked() {
                         extra = Some(true);
@@ -1927,14 +2178,14 @@ pub(crate) fn metadata_preset_picker(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
                 d.metadata_preset.clone()
             };
             let combo = crate::widgets::combo_box("import-metadata").selected_text(cur).height(300.0).show_ui(ui, |ui| {
-                let none_btn = ui.selectable_label(!d.creating_meta_preset && d.metadata_preset.is_empty(), crate::i18n::tr("None"));
+                let none_btn = ui.pick_label(!d.creating_meta_preset && d.metadata_preset.is_empty(), crate::i18n::tr("None"));
                 register(ui.ctx(), "button:importMetaNone", none_btn.rect);
                 if none_btn.clicked() {
                     d.metadata_preset.clear();
                     d.creating_meta_preset = false;
                 }
                 for m in &app.session.metadata_presets {
-                    let r = ui.selectable_label(!d.creating_meta_preset && d.metadata_preset == m.name, &m.name);
+                    let r = ui.pick_label(!d.creating_meta_preset && d.metadata_preset == m.name, &m.name);
                     register(ui.ctx(), format!("button:importMetaPreset-{}", m.name), r.rect);
                     if r.clicked() {
                         d.metadata_preset = m.name.clone();
@@ -1942,7 +2193,7 @@ pub(crate) fn metadata_preset_picker(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
                     }
                 }
                 ui.separator();
-                let new_btn = ui.selectable_label(d.creating_meta_preset, crate::i18n::tr("New Preset…"));
+                let new_btn = ui.pick_label(d.creating_meta_preset, crate::i18n::tr("New Preset…"));
                 register(ui.ctx(), "button:importMetaNewPreset", new_btn.rect);
                 if new_btn.clicked() {
                     d.creating_meta_preset = true;
@@ -2022,7 +2273,7 @@ pub(crate) fn metadata_preset_picker(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
 
 pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, i: usize, rect: Rect) {
     let t = Tokens::get(ui.ctx());
-    let c = d.candidates[i].clone();
+    let Some(c) = d.candidates.get(i).cloned() else { return };
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
     let resp = ui.interact(img, egui::Id::new(("import-cell", i)), Sense::click());
@@ -2044,7 +2295,7 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
         let tint = if ok { Color32::WHITE } else { Color32::from_gray(110) };
         p.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     }
-    let on = d.checked[i] && ok;
+    let on = d.checked.get(i).copied().unwrap_or(false) && ok;
     if on {
         p.rect_stroke(img, 3.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
     }
@@ -2061,6 +2312,7 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
         (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
         (Some(_), _) if in_trash => Some("In Recently Deleted"),
         (Some(r), _) if r == "path" => Some("In catalog"),
+        (None, None) if d.is_companion(i) => Some("Companion"),
         (None, None) if d.copy && d.is_browsed(i) => Some("In catalog"),
         (Some(_), _) if on => Some("Will be copied"),
         (Some(_), _) => Some("Duplicate"),
@@ -2091,7 +2343,13 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
             ))
             .unwrap_or_default()
     );
-    let resp = resp.on_hover_text(tip);
+    let resp = resp.on_hover_text(if let Some(raw) = &c.companion_of {
+        // the JPEG is shown as its raw's companion (issue #1692): the raw is named
+        let name = std::path::Path::new(raw).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| raw.clone());
+        format!("{}\n\n{}", crate::i18n::tr_format!("Kept with {raw} as its companion: not a photo of its own.", raw = name), tip)
+    } else {
+        tip
+    });
     if resp.clicked() && ok {
         let shift = ui.input(|input| input.modifiers.shift);
         d.click(i, shift);
@@ -2128,9 +2386,9 @@ pub(crate) fn tag_toggle(ui: &mut egui::Ui, key: &str) -> bool {
     open
 }
 
-/// "Unknown tag {x} stays as typed" under a template field, when it has one.
-pub(crate) fn unknown_tags_warning(ui: &mut egui::Ui, template: &str) {
-    let unknown = lcc_engine::rename::unknown_tokens(template);
+/// "Unknown tag {x} stays as typed" under a template field, when it has one (`kind`: where the template is used).
+pub(crate) fn unknown_tags_warning(ui: &mut egui::Ui, template: &str, kind: TemplateKind) {
+    let unknown = kind.unknown_tokens(template);
     if !unknown.is_empty() {
         let s = if unknown.len() == 1 { "" } else { "s" };
         let text = crate::i18n::tr_format!(
@@ -2161,11 +2419,11 @@ pub(crate) fn insert_at_cursor(ctx: &egui::Context, edit_id: egui::Id, text: &mu
     ctx.memory_mut(|m| m.request_focus(edit_id));
 }
 
-/// The template tag help: every tag (from the engine's one list, `rename::TOKENS`) with its
-/// meaning and an example, the `{date:…}` directives and how templates behave. Clicking a tag
+/// The template tag help: every tag (from the engine's one list for `kind`, `TemplateKind::tokens`) with its
+/// meaning and an example, the `{date:…}` directives and how templates behave there. Clicking a tag
 /// (`button:<key>Tag-<i>`) inserts it at the cursor of the field `edit_id`.
-pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id: egui::Id) {
-    use lcc_engine::rename::{DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, token_example};
+pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id: egui::Id, kind: TemplateKind) {
+    use lcc_engine::rename::DATE_DIRECTIVES;
     let t = Tokens::get(ui.ctx());
     egui::Frame::new().fill(t.inset).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
         ui.label(
@@ -2175,7 +2433,7 @@ pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id:
         );
         egui::ScrollArea::vertical().id_salt((key, "tags")).max_height(170.0).show(ui, |ui| {
             egui::Grid::new((key, "tag-grid")).num_columns(3).spacing([10.0, 2.0]).show(ui, |ui| {
-                for (i, tok) in TOKENS.iter().enumerate() {
+                for (i, tok) in kind.tokens().iter().enumerate() {
                     let r = ui.add(egui::Button::new(egui::RichText::new(tok.tag).monospace().color(t.text)).small()).on_hover_text(
                         if tok.aliases.is_empty() {
                             crate::i18n::tr("Insert at the cursor").to_string()
@@ -2188,13 +2446,13 @@ pub(crate) fn tag_help(ui: &mut egui::Ui, key: &str, text: &mut String, edit_id:
                         insert_at_cursor(ui.ctx(), edit_id, text, tok.tag);
                     }
                     ui.label(egui::RichText::new(crate::i18n::tr(tok.meaning)).color(t.text_label));
-                    ui.label(egui::RichText::new(token_example(tok.tag)).monospace().color(t.text_dim));
+                    ui.label(egui::RichText::new(kind.example(tok.tag)).monospace().color(t.text_dim));
                     ui.end_row();
                 }
             });
             let directives: Vec<String> = DATE_DIRECTIVES.iter().map(|(d, m)| format!("{d} {}", crate::i18n::tr(m))).collect();
             ui.label(egui::RichText::new(crate::i18n::tr_format!("{{date:…}} directives: {}", directives.join(" · "))).color(t.text_dim).small());
-            for n in TEMPLATE_NOTES {
+            for n in kind.notes() {
                 ui.label(egui::RichText::new(format!("• {}", crate::i18n::tr(n))).color(t.text_dim).small());
             }
         });
@@ -2227,7 +2485,11 @@ pub fn example_destination(app: &LccApp, d: &ImportDialog) -> Option<String> {
     if let Some(info) = app.session.import_probes.get(&c.path) {
         q.meta = info.meta.clone();
     }
-    let name = if d.rename.trim().is_empty() { c.name.clone() } else { lcc_engine::rename::expand(d.rename.trim(), &q, 1) };
+    let name = if d.rename.trim().is_empty() {
+        c.name.clone()
+    } else {
+        lcc_engine::rename::expand(d.rename.trim(), &q, d.rename_start.clamp(1, RENAME_START_MAX) as usize)
+    };
     let root = if d.destination.trim().is_empty() {
         app.session.library.as_ref().map_or_else(|| "Originals".to_string(), |l| l.dir.join("Originals").to_string_lossy().to_string())
     } else {
@@ -2341,7 +2603,7 @@ fn profile_combo(ui: &mut egui::Ui, id: &str, options: &[(String, String)], valu
     let combo = crate::widgets::combo_box(id.to_string()).selected_text(cur).width(width).height(300.0).show_ui(ui, |ui| {
         ui.set_min_width(list_w);
         for (o, name) in options {
-            ui.selectable_value(value, o.clone(), name);
+            ui.pick_value(value, o.clone(), name);
         }
     });
     register(ui.ctx(), format!("combo:{id}"), combo.response.rect);
@@ -2369,7 +2631,7 @@ pub(crate) fn camera_profile_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mu
         }
     };
     row(ui, "Camera Profile", &mut |ui| profile_combo(ui, "importCameraProfile", &camera_profile_options(None), &mut d.camera_profile));
-    // browsed photos preview the choice as the import will apply it (`Session::browse_profile`)
+    // for Add to My Photos; browsed photos never render with it (`Session::browse_profile`)
     app.session.import_profile_choice = if d.camera_profile.is_empty() {
         lcc_engine::profile_bodies::ImportProfile::PerBody(d.per_body.clone())
     } else {
@@ -2506,7 +2768,7 @@ pub(crate) fn preset_stack_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut 
         }
     });
     if manage && let Err(e) = app.run("dialog.presetsManager", serde_json::json!({})) {
-        app.toast(ui.ctx(), e);
+        app.toast_error(ui.ctx(), e);
     }
     if let Some(pid) = added {
         d.presets.push(pid);
@@ -2531,6 +2793,26 @@ pub(crate) fn preset_stack_section(app: &mut LccApp, ui: &mut egui::Ui, d: &mut 
     }
 }
 
+/// Start the Auto Import a `library.autoImportScan` result `r` asks for, or, when another import
+/// took `app.import` meanwhile, release the files the scan marked as tried so the next scan offers
+/// them again rather than dropping them until a Synchronize Folder (#1302).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn auto_import_take(app: &mut LccApp, r: &Value) {
+    let Some(mut params) = r.get("import").cloned() else { return };
+    let paths: Vec<String> =
+        params.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    if app.import.is_some() {
+        // (no failure: another import was running)
+        app.session.auto_import_release(&paths);
+        return;
+    }
+    if let Some(o) = params.as_object_mut() {
+        o.remove("paths");
+    }
+    let undo0 = app.session.undo.len();
+    app.import = Some(ImportTask::new(paths, params, undo0, false).auto());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2546,6 +2828,55 @@ mod tests {
         assert_eq!(grid_height(700.0, -50.0, 142.0), 700.0);
         assert_eq!(grid_height(700.0, f32::NAN, 142.0), 700.0);
         assert_eq!(grid_height(f32::INFINITY, 300.0, 142.0), DIALOG_SIZE[1] - DEFAULT_BELOW_GRID);
+    }
+
+    /// A batch's failures are told apart: a file's own failure is "not readable"; one a drive that
+    /// stopped responding kept out, a copy left unfinished (with the folder a stray file may
+    /// appear in), and one the app's stopped file reader never read, are said as such; a batch the library couldn't add is "not added" with why,
+    /// never "not readable". Nothing of the kind: no part at all.
+    #[test]
+    fn a_batchs_failures_are_told_apart() {
+        let mut task = ImportTask::default();
+        assert_eq!(interruptions(&task), "");
+        tally_failures(
+            &mut task,
+            &json!({
+                "failed": [["/card/a.nef", "volume not responding (/card)"], ["/card/b.nef", "outcome unknown: …"], ["/card/c.nef", "not a photo"]],
+                "interrupted": [
+                    {"path": "/card/a.nef", "why": "volumeNotResponding", "volume": "/card"},
+                    {"path": "/card/b.nef", "why": "outcomeUnknown", "volume": "/lib", "folder": "/lib/2026"},
+                ],
+            }),
+        );
+        assert_eq!((task.failed, task.not_responding, task.unfinished), (1, 1, 1));
+        let msg = interruptions(&task);
+        assert!(msg.contains("1 not imported: a drive stopped responding"), "{msg}");
+        assert!(msg.contains("a file may still appear in /lib/2026"), "{msg}");
+        // a second folder: the message no longer names one
+        tally_failures(
+            &mut task,
+            &json!({"failed": [["/card/d.nef", "…"]], "interrupted": [{"path": "/card/d.nef", "why": "outcomeUnknown", "folder": "/lib/2027"}]}),
+        );
+        assert!(interruptions(&task).contains("copies left unfinished: 2 (files may still appear in their destination folders"));
+        // the app's file reader stopped before it read a file: neither unreadable nor a drive's; a
+        // reason this build doesn't know is a failure, not some other reason
+        tally_failures(
+            &mut task,
+            &json!({
+                "failed": [["/card/f.nef", "not read: the I/O scheduler stopped"], ["/card/g.nef", "…"]],
+                "interrupted": [{"path": "/card/f.nef", "why": "schedulerStopped"}, {"path": "/card/g.nef", "why": "somethingNew"}],
+            }),
+        );
+        assert_eq!((task.failed, task.not_responding, task.unfinished, task.reader_stopped), (2, 1, 2, 1));
+        assert!(interruptions(&task).contains(" · 1 not imported: the app's file reader stopped; import them again"), "{}", interruptions(&task));
+        // a report with no `interrupted` (none): every failure is the file's own
+        tally_failures(&mut task, &json!({"failed": [["/card/e.nef", "bad"]]}));
+        assert_eq!(task.failed, 3);
+        assert_eq!(once_each(&["/a".into(), "/b".into(), "/a".into()]), vec!["/a".to_string(), "/b".to_string()]);
+        not_added(&mut task, 64, "disk full");
+        not_added(&mut task, 3, "another error");
+        assert_eq!((task.failed, task.not_added), (3, 67), "not counted as unreadable");
+        assert!(interruptions(&task).ends_with(" · 67 not added to the library: disk full"), "{}", interruptions(&task));
     }
 
     /// Six candidates, all checked; candidate 3 is a duplicate (unchecked, not importable).
@@ -2778,5 +3109,35 @@ mod tests {
         d.last_clicked = Some(99);
         d.click(2, true);
         assert_eq!(d.checked, [true, true, false, false, true, true]);
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_scan_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<ScanOutput>();
+        drop(tx);
+        let progress = std::sync::Arc::new(ScanProgress::default());
+        let guard = scan_guard(&app, &progress, false);
+        app.scan = Some(ScanTask {
+            progress,
+            rx,
+            copy: false,
+            destination: None,
+            album: None,
+            browse: false,
+            sources: vec!["/folder".into()],
+            guard,
+            subfolders: true,
+            camera_roll: false,
+        });
+        poll_scan(&mut app, &ctx);
+        assert!(app.scan.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

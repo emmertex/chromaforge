@@ -34,20 +34,16 @@ pub(crate) fn white_balance_key(info: &SourceInfo, s: &DevelopSettings) -> impl 
         .as_ref()
         .filter(|c| c.deferred_tables_gain.is_some())
         .map(|c| (Arc::as_ptr(c) as usize, c.deferred_tables_gain.map(f32::to_bits), [c.developed_for.x.to_bits(), c.developed_for.y.to_bits()]));
-    (m, tables, prophoto_floor(info, s).is_some())
+    (m, tables, prophoto_floor(info, s).is_some(), wb_floors(s.process.process()))
 }
 
-/// The white-balance matrix (linear Rec.2020) for the settings, or `None` when the as-shot white
-/// is kept. A raw source with its camera colour model ([`crate::CameraColor`]) is re-developed for
-/// the new white in camera space, as Lightroom does (so a neutral under the chosen white renders
-/// neutral and saturated colours move as the camera's matrices say); other sources are adapted
-/// with Bradford, luminance-preserving.
 /// The matrices into and out of linear ProPhoto when the white-balance stage clips the scene colour at ProPhoto's edge
 /// instead of Rec.2020's (`finish::prophoto_floor`); `None` clips each Rec.2020 channel at 0. The GPU follows it.
 pub fn prophoto_floor(info: &SourceInfo, s: &DevelopSettings) -> Option<[[[f32; 3]; 3]; 2]> {
     crate::finish::prophoto_floor(s, info)
 }
 
+/// Linear Rec.2020 WB matrix, or `None` if as-shot. Raw with [`crate::CameraColor`] re-balances in camera space; others use luminance-preserving Bradford.
 pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
     let (t, tint) = effective_wb(info, s);
     if (t - info.as_shot_temp).abs() < 1e-6 && (tint - info.as_shot_tint).abs() < 1e-6 {
@@ -81,15 +77,58 @@ pub fn deferred_tables(info: &SourceInfo, s: &DevelopSettings) -> Option<(lcc_ra
     Some((tables, gain))
 }
 
+/// What a base curve divides the scene value by under the photo's white balance: the luminance the render gives a
+/// neutral whose raw green is 1, so a neutral of raw green `g` meets the curve at `g` at any white balance (the curve is
+/// green-anchored; the multipliers here are normalised to their minimum, and a white balance change moves the
+/// pixels afterwards, so sensor white's luminance is not constant). A source that does not know its colour model
+/// (`green_probe` unset) keeps the as-shot `white_scale`.
+pub fn film_white_scale(info: &SourceInfo, s: &DevelopSettings) -> f32 {
+    let as_shot = info.white_scale.unwrap_or(1.0);
+    let Some(p) = info.green_probe.filter(|p| p.iter().all(|v| v.is_finite())) else { return as_shot };
+    // the neutral of the white balance in effect, as developed for the shot's white: m⁻¹ · (1, 1, 1)
+    let neutral = match wb_matrix_for(info, s) {
+        None => Some([1.0f64; 3]),
+        Some(m) => lcc_color::Mat3(m.map(|r| r.map(f64::from))).inverse().map(|i| i.apply([1.0; 3])),
+    };
+    let green = neutral.map_or(0.0, |n| (0..3).map(|i| f64::from(p[i]) * n[i]).sum::<f64>());
+    let scale = (1.0 / green) as f32;
+    if green.is_finite() && green > 0.0 && scale.is_finite() { scale } else { as_shot }
+}
+
+/// Whether the white balance floors each channel at zero on every pixel: V1–V12 do. That turns zero-mean sensor noise
+/// into a positive bias, largest in the channels with the most noise after the white balance (red and blue), so
+/// high-ISO shadows render magenta (fork issue #1718); from V13 negative values pass through, as they do out of raw
+/// decoding and the colour model, and the stages that need positive values guard their own input.
+pub fn wb_floors(p: Process) -> bool {
+    match p {
+        Process::V1
+        | Process::V2
+        | Process::V3
+        | Process::V4
+        | Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V10
+        | Process::V11
+        | Process::V12 => true,
+        Process::V13 | Process::V14 | Process::V15 => false,
+    }
+}
+
 /// The white balance, then (process V15, [`deferred_tables`]) the camera profile's tables (hue/saturation map,
 /// baseline exposure, look table) in the order of the DNG specification (chapter 6), then `gain`, in place. The
 /// pixels carry the baseline-exposure gain already, so the map sees them without it, as it would in that order.
-/// Channels are clamped at zero only after the tables: a V1–V7 decode applied them to the unclamped colour, and at
-/// the as-shot white V15 gives what it gave.
+/// Channels are floored at zero only after the tables, and only as [`wb_floors`] says (V1 to V12), except that a render
+/// toned per ProPhoto channel ([`prophoto_floor`]) floors at ProPhoto's edge. A not-a-number sample becomes 0.
 fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) {
     let m = wb_matrix_for(info, s);
     let tables = deferred_tables(info, s);
     let floor = crate::finish::prophoto_floor(s, info);
+    let rec_floor = if wb_floors(s.process.process()) { 0.0 } else { f32::MIN };
+    // (either way a not-a-number sample becomes 0, as the floor's `max` always made it)
+    let out = |v: f32| if v.is_nan() { 0.0 } else { v.max(rec_floor) };
     let w = img.width;
     for_rows(&mut img.data, w, |_, row| {
         for p in row.iter_mut() {
@@ -111,7 +150,7 @@ fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) 
                     let q: [f32; 3] = m3(to, c.map(|v| v * gain));
                     m3(from, q.map(|v| v.max(0.0))).map(|v: f32| if v.is_finite() { v } else { 0.0 })
                 }
-                None => [(c[0] * gain).max(0.0), (c[1] * gain).max(0.0), (c[2] * gain).max(0.0)],
+                None => [out(c[0] * gain), out(c[1] * gain), out(c[2] * gain)],
             };
         }
     });
@@ -434,9 +473,19 @@ pub const DEHAZE_PATCH_MAX: usize = 64;
 pub fn dehaze_patch_radius(s: &DevelopSettings, px_per_long: f64) -> usize {
     match s.process.process() {
         Process::V1 | Process::V2 => 0,
-        Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V15 => {
-            ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX)
-        }
+        Process::V3
+        | Process::V4
+        | Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V10
+        | Process::V11
+        | Process::V12
+        | Process::V13
+        | Process::V14
+        | Process::V15 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
     }
 }
 
@@ -493,9 +542,20 @@ pub fn base_detail_radius(px_per_long: f64) -> usize {
 pub fn tone_base_detail(s: &DevelopSettings, px_per_long: f64) -> usize {
     match s.process.process() {
         Process::V1 => 0,
-        Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V15 => {
-            base_detail_radius(px_per_long)
-        }
+        Process::V2
+        | Process::V3
+        | Process::V4
+        | Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V10
+        | Process::V11
+        | Process::V12
+        | Process::V13
+        | Process::V14
+        | Process::V15 => base_detail_radius(px_per_long),
     }
 }
 
@@ -519,6 +579,38 @@ pub struct NrLum {
     pub sigma: f32,
     pub eps: f32,
     pub k: f32,
+    /// Contrast as a 0–1 weight ([`nr_contrast_weight`]): 0 smooths every change (V1–V10); above 0 changes larger
+    /// than noise are left alone ([`nr_contrast_keep`]).
+    pub contrast: f32,
+}
+
+/// Log₂-luminance change (stops) where Contrast 100 starts holding back luminance NR; fully held back at 2×. Lower
+/// Contrast scales both out (`knee / contrast`), so the step from 0 is smooth (near 0 only multi-stop changes, which NR
+/// never makes, are held). Sources: own design (soft threshold on the filter residual); behaviour follows Lightroom's
+/// slider; residual-thresholding idea from upstream #1259. Not yet fitted to Lightroom.
+pub const NR_CONTRAST_KNEE: f32 = 0.1;
+
+/// Contrast slider as a 0–1 luminance-NR weight: V11 on; 0 before (stored/imported but read by no stage) and for NaN.
+pub fn nr_contrast_weight(s: &DevelopSettings) -> f32 {
+    if s.process.process() < Process::V11 {
+        return 0.0;
+    }
+    let c = (s.detail.nr_contrast / 100.0) as f32;
+    if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Knee where `contrast` (0–1) starts holding back luminance NR ([`NR_CONTRAST_KNEE`]); 0 for none.
+pub fn nr_contrast_knee(contrast: f32) -> f32 {
+    if contrast > 0.0 && contrast.is_finite() { NR_CONTRAST_KNEE / contrast.min(1.0) } else { 0.0 }
+}
+
+/// Fraction of log-luminance change `delta` (filter result less the pixel's own, stops) luminance NR still applies
+/// for `knee` ([`nr_contrast_knee`]): all up to the knee, none past 2× knee, smooth between. Knee 0 applies all.
+pub fn nr_contrast_keep(delta: f32, knee: f32) -> f32 {
+    if knee <= 0.0 {
+        return 1.0;
+    }
+    1.0 - lcc_raster::smoothstep(knee, 2.0 * knee, delta.abs())
 }
 
 /// Colour noise reduction: chromaticity blurred by `sigma` px, mixed in by `t`.
@@ -565,13 +657,15 @@ fn nr_radius(sigma: f32) -> (f32, f32) {
 /// multiplies by `scale²`. A radius below [`NR_MIN_SIGMA`] fades instead ([`nr_radius`]): previews look like
 /// the full-size render scaled down (issue #960). At `scale` 1 these are the full-size parameters.
 pub fn nr_params(s: &DevelopSettings, scale: f32) -> (Option<NrLum>, Option<NrColor>) {
-    let lum = (s.detail.nr_luminance / 100.0) as f32;
-    let col = (s.detail.nr_color / 100.0) as f32;
+    // a slider that is not a number, or overflows, is off (hostile settings never reach the filters)
+    let unit = |v: f64| Some((v / 100.0) as f32).filter(|v| v.is_finite()).unwrap_or(0.0);
+    let lum = unit(s.detail.nr_luminance);
+    let col = unit(s.detail.nr_color);
     let scale = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 1.0 };
     let l = (lum > 0.0).then(|| nr_radius((1.0 + 2.5 * lum) * scale)).filter(|&(_, w)| w >= NR_MIN_BLEND).map(|(sigma, w)| {
         let detail = (s.detail.nr_detail / 100.0) as f32;
         let eps = ((0.002 + lum * lum * 0.25 * (1.0 - 0.7 * detail)) * scale * scale).max(1e-7);
-        NrLum { sigma, eps, k: lum.sqrt() * w }
+        NrLum { sigma, eps, k: lum.sqrt() * w, contrast: nr_contrast_weight(s) }
     });
     let smooth = 1.0 + (s.detail.nr_color_smoothness / 100.0) as f32;
     let c = (col > 0.0).then(|| nr_radius((1.5 + 6.0 * col) * scale * smooth)).filter(|&(_, w)| w >= NR_MIN_BLEND).map(|(sigma, w)| {
@@ -598,12 +692,47 @@ pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, scale: f32) {
 /// joint colour NR ([`crate::colour_noise`]); `None` measures it on `img`.
 pub fn denoise_with(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, draft: bool, colour_noise: Option<&crate::nrc_joint::JointNoise>) {
     let (lum, col) = nr_params(s, scale);
-    if col.is_some() && joint_colour_nr(s) {
+    denoise_parts(img, s, scale, lum, col, draft, colour_noise);
+}
+
+/// The colour half of [`denoise_with`] alone (a draft's first NR step, [`denoise_lum_draft`]).
+pub fn denoise_colour_only(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, colour_noise: Option<&crate::nrc_joint::JointNoise>) {
+    let (_, col) = nr_params(s, scale);
+    denoise_parts(img, s, scale, None, col, true, colour_noise);
+}
+
+/// Draft noise reduction during a slider drag (task 4.5): colour NR first, once
+/// ([`denoise_colour_only`], cached by the pipeline under `Plan::draft_col_key`), then luminance NR
+/// on top ([`denoise_lum_draft`]).
+/// Luminance NR only scales each pixel's rgb (its chromaticity stays), so the swapped order is a
+/// close stand-in, and a Luminance / Detail drag reruns only the cheap luminance part. A
+/// full-quality render never takes it (its keys are marked): previews == exports.
+///
+/// The luminance step is the full-quality luminance NR itself (at draft sizes its radius is at the
+/// smallest, so a subsampled filter saves nothing and drifts from the release look); the saving is
+/// the colour NR (the joint filter of V8 most of all) not rerunning per tick.
+pub fn denoise_lum_draft(img: &mut Rgb32f, s: &DevelopSettings, scale: f32) {
+    let (lum, _) = nr_params(s, scale);
+    if let Some(nr) = lum {
+        apply_lum(img, nr, |l| guided(l, nr.sigma, nr.eps));
+    }
+}
+
+fn denoise_parts(
+    img: &mut Rgb32f,
+    s: &DevelopSettings,
+    scale: f32,
+    lum: Option<NrLum>,
+    col: Option<NrColor>,
+    draft: bool,
+    colour_noise: Option<&crate::nrc_joint::JointNoise>,
+) {
+    if joint_colour_nr_runs(s, scale) {
         apply_nr(img, lum, None, draft);
         if let Some(p) = nrc_params(s, scale) {
             let _t = crate::profiling().then(std::time::Instant::now);
             let (detail, amount) = nrc_sliders(s);
-            crate::nrc_joint::denoise(img, &p, detail, amount, colour_noise);
+            crate::nrc_joint::denoise(img, &p, detail, amount, colour_noise, s.process.process());
             if let Some(t) = _t {
                 eprintln!("    nr colour (joint): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
             }
@@ -617,6 +746,14 @@ pub fn denoise_with(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, draft: bo
 /// keep the blurred chromaticity with its speckle median ([`SPECKLE_LO`]).
 pub fn joint_colour_nr(s: &DevelopSettings) -> bool {
     s.process.process() >= lcc_develop::Process::V8
+}
+
+/// Whether the joint colour NR does anything at `scale` output pixels per pixel of the original ([`nr_params`]): it is
+/// the process's filter ([`joint_colour_nr`]) and its blur is not faded out ([`NR_MIN_BLEND`]: the render's preview of a
+/// photo far smaller than the original changes no pixel). The one rule [`denoise_with`], the noise model
+/// ([`crate::colour_noise`]) and the window's reach ([`crate::plan`]) all ask.
+pub fn joint_colour_nr_runs(s: &DevelopSettings, scale: f32) -> bool {
+    joint_colour_nr(s) && nr_params(s, scale).1.is_some()
 }
 
 /// Color Detail and Color as fractions (0..=1) for the joint colour NR; a value that is not a
@@ -682,7 +819,7 @@ impl NrcNoise {
     #[inline]
     pub fn var(&self, i: usize, y: f32) -> f32 {
         let (a, b) = (self.alpha.get(i).copied().unwrap_or(0.0), self.beta.get(i).copied().unwrap_or(0.0));
-        (a * y.max(0.0) + b).max(1e-14)
+        (a * y.max(0.0) + b).max(crate::nrc_joint::NOISE_FLOOR as f32)
     }
 }
 
@@ -708,22 +845,8 @@ pub fn fit_nonneg_line(pts: &[(f64, f64, f64)]) -> (f64, f64) {
 
 /// Noise reduction with explicit parameters (see [`denoise`]; `draft` as there).
 pub fn apply_nr(img: &mut Rgb32f, lum: Option<NrLum>, col: Option<NrColor>, draft: bool) {
-    let w = img.width;
     if let Some(nr) = lum {
-        let _t = crate::profiling().then(std::time::Instant::now);
-        let l = img.map(log_lum);
-        let f = guided(&l, nr.sigma, nr.eps);
-        for_rows(&mut img.data, w, |y, row| {
-            for (x, p) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let d = (f.data[i] - l.data[i]) * nr.k;
-                let g = d.exp2();
-                *p = p.map(|v| v * g);
-            }
-        });
-        if let Some(t) = _t {
-            eprintln!("    nr luminance: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-        }
+        apply_lum(img, nr, |l| guided(l, nr.sigma, nr.eps));
     }
     if let Some(nr) = col {
         let _t = crate::profiling().then(std::time::Instant::now);
@@ -731,6 +854,29 @@ pub fn apply_nr(img: &mut Rgb32f, lum: Option<NrLum>, col: Option<NrColor>, draf
         colour_nr(img, nr, draft && nr.sigma >= HALF_RES_NR_SIGMA);
         if let Some(t) = _t {
             eprintln!("    nr colour: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+
+/// Luminance NR with the log-luminance filter `filter`, blended by `nr.k`.
+fn apply_lum(img: &mut Rgb32f, nr: NrLum, filter: impl FnOnce(&Plane) -> Plane) {
+    let w = img.width;
+    let knee = nr_contrast_knee(nr.contrast);
+    {
+        let _t = crate::profiling().then(std::time::Instant::now);
+        let l = img.map(log_lum);
+        let f = filter(&l);
+        for_rows(&mut img.data, w, |y, row| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let i = y * w + x;
+                let delta = f.data[i] - l.data[i];
+                let d = delta * nr.k * nr_contrast_keep(delta, knee);
+                let g = d.exp2();
+                *p = p.map(|v| v * g);
+            }
+        });
+        if let Some(t) = _t {
+            eprintln!("    nr luminance: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
         }
     }
 }
@@ -745,12 +891,7 @@ pub fn apply_nr(img: &mut Rgb32f, lum: Option<NrLum>, col: Option<NrColor>, draf
 pub const SPECKLE_LO: f32 = 0.16;
 pub const SPECKLE_HI: f32 = 0.26;
 
-/// `smooth(e0, e1, x)`: 0 below `e0`, 1 above `e1`, a smooth step between (the same easing the
-/// sharpening mask uses, [`crate::finish`]).
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// The chromaticity (rgb / Y) of every pixel.
 fn chroma_plane(img: &Rgb32f) -> Rgb32f {
@@ -1006,8 +1147,7 @@ pub fn sharpen_sigma(raw: f32) -> f32 {
 /// How much of the sharpening survives at a raw sigma: none at or below 0.3 px, all from 0.5 px
 /// (a blur that small cannot tell detail from the pixel grid, so it fades instead of aliasing).
 pub fn sharpen_fade(raw: f32) -> f32 {
-    let t = ((raw - SHARPEN_SIGMA_MIN) / (0.5 - SHARPEN_SIGMA_MIN)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    smooth(SHARPEN_SIGMA_MIN, 0.5, raw)
 }
 
 /// Texture band radius as a fraction of the long edge.
@@ -1026,15 +1166,13 @@ pub fn texture_fade(px_per_long: f64) -> f32 {
     (want / TEXTURE_SIGMA_MIN).powi(2).min(1.0)
 }
 
-pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, src_long: f64, _quality: Quality) -> PlaneSigmas {
+pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, src_long: f64, _quality: Quality, mask_cap: usize) -> PlaneSigmas {
     let ppl = px_per_long as f32;
-    // A hidden mask, or one with no components, does not change the picture. Its sliders must
-    // not pick the tone base Clarity reads (#1214).
-    let live = |m: &&lcc_develop::Mask| m.visible && !m.components.is_empty();
-    let local_any = |f: fn(&lcc_develop::LocalAdjustments) -> f64| s.masks.iter().filter(live).any(|m| f(&m.adjust) != 0.0);
-    let tone_active = s.light.highlights != 0.0
-        || s.light.shadows != 0.0
-        || s.masks.iter().filter(live).any(|m| m.adjust.highlights != 0.0 || m.adjust.shadows != 0.0);
+    // A hidden mask, one with no components, or one past the render's mask cap does not change the picture. Its
+    // sliders must not pick the tone base Clarity reads (#1214).
+    let live = || masks::kept_within(&s.masks, mask_cap);
+    let local_any = |f: fn(&lcc_develop::LocalAdjustments) -> f64| live().any(|m| f(&m.adjust) != 0.0);
+    let tone_active = s.light.highlights != 0.0 || s.light.shadows != 0.0 || live().any(|m| m.adjust.highlights != 0.0 || m.adjust.shadows != 0.0);
     // Edge-aware base at ~1.5% of the long edge (EV² epsilon: edges of > ~0.6 EV are preserved)
     // From V2 it is taken of the median at 0.15%: lines and texture finer than that are detail,
     // not tone (#632).
@@ -1051,10 +1189,10 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, src_long: f64, _quali
         || (!v4 && sharpening)
         || local_any(|a| a.texture)
         || local_any(|a| a.noise)
-        || s.masks.iter().filter(live).any(|m| m.adjust.defringe > 0.0))
+        || live().any(|m| m.adjust.defringe > 0.0))
     .then(|| (TEXTURE_SIGMA * ppl).max(TEXTURE_SIGMA_MIN));
     let dark = (s.effects.dehaze != 0.0 || local_any(|a| a.dehaze)).then(|| (0.02 * ppl).max(1.0));
-    let chroma = (local_any(|a| a.moire) || s.masks.iter().filter(live).any(|m| m.adjust.noise > 0.0)).then(|| (CHROMA_SIGMA * ppl).max(1.0));
+    let chroma = (local_any(|a| a.moire) || live().any(|m| m.adjust.noise > 0.0)).then(|| (CHROMA_SIGMA * ppl).max(1.0));
     let base_detail = if base.is_some() { tone_base_detail(s, px_per_long) } else { 0 };
     let dark_patch = if dark.is_some() { dehaze_patch_radius(s, px_per_long) } else { 0 };
     // sharpening (Amount, or a mask's Sharpness) has its own pixel-scale band, off when it would fade away
@@ -1075,8 +1213,11 @@ pub(crate) fn prepare(
     q: Quality,
     planes: &mut Planes,
     mattes: Option<&Arc<masks::Mattes>>,
+    full_size: (usize, usize),
 ) -> Prepared {
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
+    // (the cap follows the whole output frame, not this window of it: every window of an export keeps the same masks)
+    let cap = masks::max_masks(full_size.0, full_size.1);
     let PlaneSigmas {
         base: base_sigma,
         base_detail,
@@ -1086,7 +1227,7 @@ pub(crate) fn prepare(
         dark: dark_sigma,
         dark_patch,
         chroma: chroma_sigma,
-    } = plane_sigmas(s, px_per_long, frame.ow.max(frame.oh), q);
+    } = plane_sigmas(s, px_per_long, frame.ow.max(frame.oh), q, cap);
 
     let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
     let chroma_blur = chroma_sigma.map(|sg| match sch {
@@ -1134,16 +1275,18 @@ pub(crate) fn prepare(
     };
     let ev = s.light.exposure as f32;
     let key = masks::alpha_key(&s.masks, ev, img.width, img.height, mattes.map(|m| &**m));
-    let visible: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).collect();
+    let visible: Vec<_> = masks::kept_within(&s.masks, cap).collect();
     let masks = match &planes.masks {
-        // the same masks on the same image: their planes, with the adjustments as they are now
+        // the same masks on the same image: their planes (the kept ones, as `evaluate_capped` keeps them),
+        // with the adjustments as they are now
         Some(c) if c.fits(key, mattes) && c.alphas.len() == visible.len() => visible
             .iter()
             .zip(&c.alphas)
             .map(|(m, a)| masks::Evaluated { id: m.id, alpha: a.clone(), adjust: m.adjust, curve: crate::finish::local_curve_luts(&m.curve) })
             .collect(),
         _ => {
-            let e = timed("masks", || masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes.map(|m| &**m)));
+            let (e, _) =
+                timed("masks", || masks::evaluate_capped(&s.masks, frame, img.width, img.height, cap, &img, &log_l, ev, mattes.map(|m| &**m)));
             planes.masks = Some(MaskPlanes { key, mattes: mattes.cloned(), alphas: e.iter().map(|e| e.alpha.clone()).collect() });
             e
         }
@@ -1162,7 +1305,9 @@ pub(crate) fn prepare(
         mask_tone: Vec::new(),
         tone_lift: None,
         edge_pull: None,
+        recolor: Vec::new(),
         px_per_long,
+        mask_cap: cap,
     }
 }
 
@@ -1222,6 +1367,43 @@ pub fn airlight_of(mut v: Vec<f32>) -> f32 {
 mod tests {
     use super::*;
     use lcc_color::cct::xy_to_uv;
+
+    /// A window of an export keeps exactly the masks the whole export keeps: the cap follows the whole output frame,
+    /// not the (smaller) window the planes are drawn at, and the cached planes of a capped run are re-used.
+    #[test]
+    fn a_window_keeps_the_masks_its_whole_frame_keeps() {
+        use lcc_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+        let (w, h) = (24usize, 16usize);
+        let mut s = DevelopSettings::default();
+        let n = masks::max_masks(20_000, 20_000) + 4;
+        s.masks = (1..=n as u32)
+            .map(|id| Mask {
+                id,
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Radial { center: lcc_geom::Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false },
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let frame = Frame::new(w, h, &s, true);
+        let img = Arc::new(Rgb32f::filled(w, h, [0.3, 0.3, 0.3]));
+        let run = |full: (usize, usize), planes: &mut Planes| prepare(img.clone(), &s, &frame, 1.0, Quality::Full, planes, None, full).masks;
+        // this window is the whole frame: all of them fit
+        assert_eq!(run((w, h), &mut Planes::default()).len(), n);
+        // this window is a corner of an export too big for them all: the masks the export keeps
+        let mut planes = Planes::default();
+        let capped = run((20_000, 20_000), &mut planes);
+        assert_eq!(capped.len(), masks::max_masks(20_000, 20_000));
+        assert!(capped.iter().map(|e| e.id).eq(1..=capped.len() as u32), "the first ones");
+        // the second render finds those planes and uses them (no new evaluation: the very same allocations)
+        let again = run((20_000, 20_000), &mut planes);
+        assert_eq!(again.len(), capped.len());
+        assert!(again.iter().zip(&capped).all(|(a, b)| Arc::ptr_eq(&a.alpha, &b.alpha)), "the cached planes are re-used");
+    }
 
     #[test]
     fn guided_preserves_step_edges_and_flattens_texture() {
@@ -1295,10 +1477,10 @@ mod tests {
             adjust: lcc_develop::LocalAdjustments { highlights: 40.0, ..Default::default() },
             ..Default::default()
         });
-        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full).base.is_none());
+        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full, usize::MAX).base.is_none());
         s.masks[0].visible = true;
         s.masks[0].components.clear();
-        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full).base.is_none());
+        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full, usize::MAX).base.is_none());
         s.masks[0].components.push(MaskComponent {
             anchor: None,
             name: None,
@@ -1306,7 +1488,7 @@ mod tests {
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) },
         });
-        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full).base.is_some());
+        assert!(plane_sigmas(&s, 2000.0, 2000.0, Quality::Full, usize::MAX).base.is_some());
     }
 
     #[test]
@@ -1496,12 +1678,30 @@ mod nrc_tests {
         s.process = Process::V8.version();
         let mut joint = img.clone();
         let p = nrc_params(&s, 1.0).expect("Color 50 has parameters");
-        crate::nrc_joint::denoise(&mut joint, &p, (s.detail.nr_color_detail / 100.0) as f32, 0.5, None);
+        crate::nrc_joint::denoise(&mut joint, &p, (s.detail.nr_color_detail / 100.0) as f32, 0.5, None, Process::V8);
         assert!(joint.data == v8.data, "V8 is the joint method");
         // the joint method keeps each pixel's luminance
         for (a, b) in img.data.iter().zip(&v8.data) {
             assert!((luminance_2020(*a) - luminance_2020(*b)).abs() < 1e-6);
         }
+    }
+
+    /// The one rule `joint_colour_nr_runs` says is the rule the denoise itself follows: at each scale (full size down to one
+    /// where the colour NR's blur is faded out) colour NR at V8 changes the pixels exactly when the rule says it runs.
+    #[test]
+    fn the_joint_colour_nr_runs_exactly_when_the_rule_says_so() {
+        let img = noisy_halves(96, 64);
+        let mut s = DevelopSettings { process: Process::V8.version(), ..Default::default() };
+        s.detail.nr_color = 50.0;
+        let mut ran = Vec::new();
+        for scale in [1.0f32, 0.5, 0.2, 0.1, 0.02, 0.005] {
+            let mut o = img.clone();
+            denoise(&mut o, &s, scale);
+            let changed = o.data != img.data;
+            assert_eq!(changed, joint_colour_nr_runs(&s, scale), "scale {scale}");
+            ran.push(changed);
+        }
+        assert!(ran.first() == Some(&true) && ran.last() == Some(&false), "the scales span both sides of the rule: {ran:?}");
     }
 
     /// Hostile sizes, slider values and pixels: the joint colour NR returns without a panic, keeps the
@@ -1562,11 +1762,13 @@ mod nrc_tests {
         assert!((a - 3.0).abs() < 1e-9 && (b - 2.0).abs() < 1e-9);
     }
 
-    /// PROBE (ignored): float mean of a flat, noisy dark patch over three noise realisations under the
+    /// PROBE (opt-in with `<PREFIX>_PROBES=1`): float mean of a flat, noisy dark patch over three noise realisations under the
     /// joint colour NR; asserts the means stay put.
     #[test]
-    #[ignore]
     fn probe_nrc_mean_drift() {
+        if !lcc_testkit::probe("probe_nrc_mean_drift") {
+            return;
+        }
         let (w, h) = (768usize, 768usize);
         let mut worst = 0.0f64;
         for seed0 in [0x2545_f491_4f6c_dd1du64, 0x9e37_79b9_7f4a_7c15, 0x1234_5678_9abc_def1] {

@@ -1,7 +1,7 @@
 //! Organizing commands: stacks (group, ungroup, set top, expand/collapse, auto-stack by capture
 //! time) and virtual copies.
 
-use lcc_catalog::{HistoryStep, Op, PhotoId, Stack, StackId};
+use lcc_catalog::{HistoryStep, Op, PhotoId, Stack, StackId, StackTop};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -68,8 +68,8 @@ fn fix_active(s: &mut Session) {
     if let Some(a) = s.selection.active
         && !vis.contains(&a)
         && let Some(st) = s.catalog.stack_of(a)
+        && let Some(top) = vis.iter().copied().find(|p| st.photos.contains(p)).or_else(|| st.top())
     {
-        let top = vis.iter().copied().find(|p| st.photos.contains(p)).unwrap_or(st.top());
         s.selection = Selection::single(top);
     }
 }
@@ -88,8 +88,8 @@ fn copy_number(name: Option<&str>) -> u32 {
     name.and_then(|n| n.strip_prefix("Copy ")).and_then(|n| n.trim().parse().ok()).unwrap_or(0)
 }
 
-/// Resolve every requested name before creating copies, so an exhausted counter cannot leave a
-/// partially completed batch. Explicit names do not depend on the numeric sequence.
+/// Resolve every requested name before creating copies, so an exhausted counter can't leave a partly completed batch.
+/// Explicit names don't depend on the numeric sequence.
 fn virtual_copy_names(s: &Session, targets: &[PhotoId], name: Option<&str>) -> Result<Vec<Option<String>>> {
     if let Some(name) = name {
         return Ok(targets.iter().map(|id| s.catalog.photo(*id).map(|_| name.to_string())).collect());
@@ -124,17 +124,17 @@ fn virtual_copy_names(s: &Session, targets: &[PhotoId], name: Option<&str>) -> R
         .collect()
 }
 
-/// One virtual copy of `src`, named `name` or the next "Copy N" of its master, as
-/// `photo.virtualCopy` names them; the selection is left alone. For plug-ins.
+/// One virtual copy of `src`, named `name` or the next "Copy N" of its master, as `photo.virtualCopy` names them; the
+/// selection is left alone. For plug-ins.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn virtual_copy_one(s: &mut Session, src: PhotoId, name: Option<&str>) -> Result<Option<PhotoId>> {
     let Some(Some(name)) = virtual_copy_names(s, &[src], name)?.into_iter().next() else { return Ok(None) };
     virtual_copy(s, src, &name)
 }
 
-/// Create one virtual copy of `src`: a new photo sharing its file, with the same settings and
-/// metadata, added to the same albums and stacked right after it (the stack is expanded so the
-/// copy is visible). `name` is resolved by the command before any copies are created.
+/// Create one virtual copy of `src`: a new photo sharing its file, with the same settings and metadata, in the same
+/// albums and stacked right after it (the stack is expanded so the copy is visible). `name` is resolved by the command
+/// before any copies are created.
 pub(crate) fn virtual_copy(s: &mut Session, src: PhotoId, name: &str) -> Result<Option<PhotoId>> {
     let Some(orig) = s.catalog.photo(src).cloned() else { return Ok(None) };
     let master = orig.copy_of.unwrap_or(src);
@@ -189,10 +189,9 @@ fn is_virtual_copy(s: &Session) -> std::result::Result<(), String> {
     copy_and_master(s, id).map(|_| ())
 }
 
-/// Swap what the master and the virtual copy `copy` hold as their own: the develop settings,
-/// History, Before state, metadata, rating, flag and colour label. The master keeps its place
-/// (file, sidecar, stack, albums, versions) and the other copies stay its copies; the photo that
-/// was the original now carries the copy's edit and the copy carries the original's.
+/// Swap what the master and the virtual copy `copy` hold as their own: develop settings, History, Before state,
+/// metadata, rating, flag and colour label. The master keeps its place (file, sidecar, stack, albums, versions) and the
+/// other copies stay its copies; the former original now carries the copy's edit and the copy the original's.
 fn set_copy_as_original(s: &mut Session, copy: PhotoId) -> Result<PhotoId> {
     let master = copy_and_master(s, copy).map_err(|e| bad("photo.setCopyAsOriginal", e))?;
     let (Some(m), Some(c)) = (s.catalog.photo(master).cloned(), s.catalog.photo(copy).cloned()) else {
@@ -230,32 +229,35 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"master": master.0}))
             }
         ),
-        cmd!(
-            "photo.virtualCopy",
-            "Create Virtual Copy",
-            ["Photo"],
-            Some("Cmd+'"),
-            "{ids?, name?} → {ids: [new photo ids]}: a new catalog entry sharing the original file, with independent settings; stacked with its original and named `name` or \"Copy N\"",
-            has_selection,
-            |s, p| {
-                let targets = s.targets(p)?;
-                let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string);
-                let names = virtual_copy_names(s, &targets, name.as_deref())?;
-                let mut made = Vec::new();
-                for (t, name) in targets.into_iter().zip(names) {
-                    if let Some(name) = name
-                        && let Some(id) = virtual_copy(s, t, &name)?
-                    {
-                        made.push(id);
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.virtualCopy",
+                "Create Virtual Copy",
+                ["Photo"],
+                Some("Cmd+'"),
+                "{ids?, name?} → {ids: [new photo ids]}: a new catalog entry sharing the original file, with independent settings; stacked with its original and named `name` or \"Copy N\"",
+                has_selection,
+                |s, p| {
+                    let targets = s.targets(p)?;
+                    let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).map(str::to_string);
+                    let names = virtual_copy_names(s, &targets, name.as_deref())?;
+                    let mut made = Vec::new();
+                    for (t, name) in targets.into_iter().zip(names) {
+                        if let Some(name) = name
+                            && let Some(id) = virtual_copy(s, t, &name)?
+                        {
+                            made.push(id);
+                        }
                     }
+                    s.merge_undo(made.len(), "Create Virtual Copy");
+                    if let Some(last) = made.last() {
+                        s.selection = Selection { ids: made.clone(), active: Some(*last) };
+                    }
+                    Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
                 }
-                s.merge_undo(made.len(), "Create Virtual Copy");
-                if let Some(last) = made.last() {
-                    s.selection = Selection { ids: made.clone(), active: Some(*last) };
-                }
-                Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
-            }
-        ),
+            )
+        },
         cmd!(
             "stack.group",
             "Group into Stack",
@@ -282,42 +284,68 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"stack": st.0, "count": st.1}))
             }
         ),
-        cmd!("stack.ungroup", "Ungroup Stack", ["Photo", "Stack"], Some("Cmd+Shift+G"), "{ids?}", in_stack, |s, p| {
-            let ops = s.catalog.ungroup_ops(&s.targets(p)?);
-            Ok(json!({"ungrouped": commit_ops(s, "Ungroup Stack", ops)?}))
-        }),
-        cmd!("stack.remove", "Remove from Stack", ["Photo", "Stack"], None, "{ids?}", in_stack, |s, p| {
-            let ops = s.catalog.remove_from_stacks_ops(&s.targets(p)?);
-            Ok(json!({"changed": commit_ops(s, "Remove from Stack", ops)?}))
-        }),
-        cmd!("stack.setTop", "Set as Top of Stack", ["Photo", "Stack"], Some("Shift+S"), "{id?} (default: the active photo)", in_stack, |s, p| {
-            let id = s.photo_or_active(p, "stack.setTop")?;
-            let op = s.catalog.set_top_ops(id);
-            Ok(json!({"changed": commit_ops(s, "Set Top of Stack", op.into_iter().collect())?}))
-        }),
-        cmd!("stack.moveUp", "Move Up in Stack", ["Photo", "Stack"], None, "{id?}: one place towards the top", in_stack, |s, p| {
-            let id = s.photo_or_active(p, "stack.moveUp")?;
-            let op = s.catalog.move_in_stack_ops(id, -1);
-            Ok(json!({"changed": commit_ops(s, "Move in Stack", op.into_iter().collect())?}))
-        }),
-        cmd!("stack.moveDown", "Move Down in Stack", ["Photo", "Stack"], None, "{id?}: one place away from the top", in_stack, |s, p| {
-            let id = s.photo_or_active(p, "stack.moveDown")?;
-            let op = s.catalog.move_in_stack_ops(id, 1);
-            Ok(json!({"changed": commit_ops(s, "Move in Stack", op.into_iter().collect())?}))
-        }),
-        cmd!(
-            "stack.split",
-            "Split Stack",
-            ["Photo", "Stack"],
-            None,
-            "{id?}: this photo and the ones after it become their own stack",
-            in_stack,
-            |s, p| {
-                let id = s.photo_or_active(p, "stack.split")?;
-                let op = s.catalog.split_stack_ops(id).ok_or_else(|| bad("stack.split", "pick a photo below the top of a stack"))?;
-                Ok(json!({"changed": commit_ops(s, "Split Stack", vec![op])?}))
-            }
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("stack.ungroup", "Ungroup Stack", ["Photo", "Stack"], Some("Cmd+Shift+G"), "{ids?}", in_stack, |s, p| {
+                let ops = s.catalog.ungroup_ops(&s.targets(p)?);
+                Ok(json!({"ungrouped": commit_ops(s, "Ungroup Stack", ops)?}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("stack.remove", "Remove from Stack", ["Photo", "Stack"], None, "{ids?}", in_stack, |s, p| {
+                let ops = s.catalog.remove_from_stacks_ops(&s.targets(p)?);
+                Ok(json!({"changed": commit_ops(s, "Remove from Stack", ops)?}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "stack.setTop",
+                "Set as Top of Stack",
+                ["Photo", "Stack"],
+                Some("Shift+S"),
+                "{id?} (default: the active photo)",
+                in_stack,
+                |s, p| {
+                    let id = s.photo_or_active(p, "stack.setTop")?;
+                    let op = s.catalog.set_top_ops(id);
+                    Ok(json!({"changed": commit_ops(s, "Set Top of Stack", op.into_iter().collect())?}))
+                }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("stack.moveUp", "Move Up in Stack", ["Photo", "Stack"], None, "{id?}: one place towards the top", in_stack, |s, p| {
+                let id = s.photo_or_active(p, "stack.moveUp")?;
+                let op = s.catalog.move_in_stack_ops(id, -1);
+                Ok(json!({"changed": commit_ops(s, "Move in Stack", op.into_iter().collect())?}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("stack.moveDown", "Move Down in Stack", ["Photo", "Stack"], None, "{id?}: one place away from the top", in_stack, |s, p| {
+                let id = s.photo_or_active(p, "stack.moveDown")?;
+                let op = s.catalog.move_in_stack_ops(id, 1);
+                Ok(json!({"changed": commit_ops(s, "Move in Stack", op.into_iter().collect())?}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "stack.split",
+                "Split Stack",
+                ["Photo", "Stack"],
+                None,
+                "{id?}: this photo and the ones after it become their own stack",
+                in_stack,
+                |s, p| {
+                    let id = s.photo_or_active(p, "stack.split")?;
+                    let op = s.catalog.split_stack_ops(id).ok_or_else(|| bad("stack.split", "pick a photo below the top of a stack"))?;
+                    Ok(json!({"changed": commit_ops(s, "Split Stack", vec![op])?}))
+                }
+            )
+        },
         // `ids` names the stacks' photos without selecting them (a click on a stack badge)
         CommandSpec {
             explicit_targets: true,
@@ -352,13 +380,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto-Stack by Capture Time",
             [],
             None,
-            "{gap?: seconds between consecutive captures (default 60), ids? (default: the selection if several photos, else the current view), preview?: bool} → {stacks, photos}",
+            "{gap?: seconds between consecutive captures (default 60), top?: \"first\" (the first photo in time, default), \"raw\" or \"jpeg\" (a raw file, or a JPEG or other non-raw image, goes on top of each stack; a stack without one keeps the first photo), ids? (default: the selection if several photos, else the current view), preview?: bool} → {stacks, photos}",
             always,
             |s, p| {
                 let gap = f64_or(p, "gap", 60.0).max(0.0);
                 let explicit = p.get("ids").is_some();
                 let pool = if explicit || s.selection.ids.len() > 1 { s.targets(p)? } else { s.visible_cloned() };
-                let groups = s.catalog.auto_stack_groups(&pool, gap);
+                let top = match str_param(p, "top") {
+                    None => StackTop::First,
+                    Some("first") => StackTop::First,
+                    Some("raw") => StackTop::Raw,
+                    Some("jpeg") => StackTop::Jpeg,
+                    Some(other) => return Err(bad("stack.auto", format!("top: unknown choice {other:?}"))),
+                };
+                let mut groups = s.catalog.auto_stack_groups(&pool, gap);
+                s.catalog.auto_stack_tops(&mut groups, top);
                 let photos: usize = groups.iter().map(Vec::len).sum();
                 if bool_or(p, "preview", false) {
                     return Ok(json!({"stacks": groups.len(), "photos": photos}));

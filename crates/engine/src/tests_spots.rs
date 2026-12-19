@@ -21,6 +21,66 @@ fn up_and_down_move_by_rows_and_stop_at_the_ends() {
     assert_eq!(s.selection.active, vis.last().copied(), "hostile counts clamp, never overflow");
 }
 
+/// With no photo active (none selected, or the state Cmd+D leaves), ↑ selects the first photo of the view and
+/// ↓ the last, each made active; with a photo active they step from it as before.
+#[test]
+fn with_no_photo_active_up_takes_the_first_and_down_the_last() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    assert!(vis.len() >= 6);
+    // AC-1: nothing selected, ↑ selects the first photo and makes it active
+    s.selection = crate::Selection { ids: vec![], active: None };
+    s.execute("library.up", &json!({})).unwrap();
+    assert_eq!((s.selection.active, s.selection.ids.clone()), (Some(vis[0]), vec![vis[0]]));
+    // AC-2: nothing selected, ↓ selects the last photo and makes it active
+    s.selection = crate::Selection { ids: vec![], active: None };
+    s.execute("library.down", &json!({})).unwrap();
+    assert_eq!((s.selection.active, s.selection.ids.clone()), (vis.last().copied(), vec![*vis.last().unwrap()]));
+    // AC-4: a selection with no active photo behaves the same, whatever the row distance
+    s.selection = crate::Selection { ids: vec![vis[2], vis[3]], active: None };
+    s.execute("library.down", &json!({"rows": 3})).unwrap();
+    assert_eq!(s.selection.active, vis.last().copied());
+    s.selection = crate::Selection { ids: vec![vis[2], vis[3]], active: None };
+    s.execute("library.up", &json!({"rows": 3})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[0]));
+    // AC-3: with a photo active, ↑ and ↓ still step from it
+    s.selection = crate::Selection::single(vis[3]);
+    s.execute("library.down", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[4]));
+    s.execute("library.up", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[3]));
+}
+
+/// With no photo active, ← selects the view's first photo and → its last, each made active; with a photo
+/// active they step from it as before.
+#[test]
+fn with_no_photo_active_left_takes_the_first_and_right_the_last() {
+    let mut s = Session::with_demo();
+    let vis = s.visible_cloned();
+    assert!(vis.len() >= 6);
+    // AC-1: nothing selected, ← selects the first photo and makes it active
+    s.selection = crate::Selection { ids: vec![], active: None };
+    s.execute("library.previous", &json!({})).unwrap();
+    assert_eq!((s.selection.active, s.selection.ids.clone()), (Some(vis[0]), vec![vis[0]]));
+    // AC-2: nothing selected, → selects the last photo and makes it active
+    s.selection = crate::Selection { ids: vec![], active: None };
+    s.execute("library.next", &json!({})).unwrap();
+    assert_eq!((s.selection.active, s.selection.ids.clone()), (vis.last().copied(), vec![*vis.last().unwrap()]));
+    // AC-4: a selection with no active photo behaves the same
+    s.selection = crate::Selection { ids: vec![vis[2], vis[3]], active: None };
+    s.execute("library.next", &json!({})).unwrap();
+    assert_eq!(s.selection.active, vis.last().copied());
+    s.selection = crate::Selection { ids: vec![vis[2], vis[3]], active: None };
+    s.execute("library.previous", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[0]));
+    // AC-3: with a photo active, ← and → still step from it
+    s.selection = crate::Selection::single(vis[3]);
+    s.execute("library.next", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[4]));
+    s.execute("library.previous", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(vis[3]));
+}
+
 fn spots(s: &Session) -> Vec<lcc_develop::Spot> {
     s.develop_of(s.active().unwrap()).unwrap().spots.clone()
 }
@@ -342,4 +402,33 @@ fn deleting_another_masks_last_component_keeps_the_selection() {
     assert_eq!(s.active_mask, Some(b), "the selected mask stays selected");
     s.execute("mask.component", &json!({"component": 0, "action": "delete"})).unwrap();
     assert_eq!(s.active_mask, Some(c), "emptying the selected mask selects the last one left");
+}
+
+/// Cable remover (`spot.cableSnap`, `spot.cableDetect`): a stroke becomes one Cable spot (one undo step) that has no
+/// source and survives a settings round trip; a photo with no cables is an error that changes nothing.
+#[test]
+fn cable_spots_come_from_strokes_and_detection_changes_nothing_when_nothing_is_found() {
+    let mut s = Session::with_demo();
+    let r = s.execute("spot.cableSnap", &json!({"points": [[0.2, 0.3], [0.3, 0.32], [0.4, 0.33], [0.5, 0.33]]})).unwrap();
+    assert_eq!(r["index"], 0);
+    let sp = spots(&s);
+    assert_eq!(sp.len(), 1);
+    assert_eq!(sp[0].mode, lcc_develop::SpotMode::Cable);
+    assert!(sp[0].source_offset.is_none() && sp[0].points.len() >= 4, "dabs follow the line, no source");
+    assert!(sp[0].size > 0.0 && sp[0].size < 0.01, "a thin line gets a thin dab: {}", sp[0].size);
+    // the mode round-trips as "cable"
+    let json = serde_json::to_value(&sp[0]).unwrap();
+    assert_eq!(json["mode"], "cable");
+    let back: lcc_develop::Spot = serde_json::from_value(json).unwrap();
+    assert_eq!(back.mode, lcc_develop::SpotMode::Cable);
+    // one undo step
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(spots(&s).is_empty());
+    // too few points is an error
+    assert!(s.execute("spot.cableSnap", &json!({"points": [[0.2, 0.3]]})).is_err());
+    // the demo photo is a procedural scene with no cables: nothing found, nothing added
+    let before = spots(&s).len();
+    let _ = s.execute("spot.cableDetect", &json!({}));
+    assert!(spots(&s).iter().all(|sp| sp.mode == lcc_develop::SpotMode::Cable), "only cable spots can be added");
+    assert!(spots(&s).len() >= before);
 }

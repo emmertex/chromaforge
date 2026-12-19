@@ -55,7 +55,7 @@ fn edit_in_photocraft_writes_a_stacked_layered_psd() {
     let new = PhotoId(r["id"].as_u64().unwrap());
     assert_eq!(s.active(), Some(new));
     let st = s.catalog.stack_of(new).expect("stacked");
-    assert_eq!((st.top(), st.photos.contains(&orig)), (new, true));
+    assert_eq!((st.top(), st.photos.contains(&orig)), (Some(new), true));
     let ph = s.catalog.photo(new).unwrap();
     assert_eq!((ph.width, ph.height), (40, 24));
     assert_eq!(ph.rating, 4, "metadata carried over through the PSD's XMP");
@@ -114,6 +114,109 @@ fn editor_presets_save_reload_and_delete() {
     std::fs::write(dir.join("settings/editors.json"), b"{broken").unwrap();
     let mut broken = session(&dir);
     assert!(broken.execute("editIn.presets", &json!({})).is_err(), "a damaged file is reported");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Open Source File hands the photo's own file over (a raw included) and makes nothing; a
+/// record whose file is not a photo is refused, as for Open Original. A preset's menu style and
+/// its items are saved and read back, and an agent can't set the items' arguments.
+#[test]
+fn open_source_file_and_preset_menu_styles() {
+    let dir = temp_dir("source");
+    let mut s = session(&dir);
+    let recorder = std::sync::Arc::new(crate::desktop::Recorder::default());
+    s.desktop = recorder.clone();
+    let raw = dir.join("DSC_0001.NEF");
+    std::fs::write(&raw, b"not really a raw: only handed over").unwrap();
+    let id = s.catalog.alloc_photo_id();
+    let record = lcc_catalog::Photo::new(
+        id,
+        lcc_catalog::Source::File { path: raw.to_string_lossy().into_owned() },
+        "DSC_0001.NEF",
+        "NEF",
+        60,
+        40,
+        "2026-01-01T10:00:00",
+    );
+    s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(record) }).unwrap();
+    s.selection = crate::Selection::single(id);
+    assert!(s.execute("photo.editIn", &json!({"mode": "original"})).is_err(), "a raw is not a file an editor edits in place");
+    let n = s.catalog.photos().count();
+    let r = s.execute("photo.editIn", &json!({"mode": "sourceFile", "launch": true})).unwrap();
+    assert_eq!((r["path"].as_str(), r["id"].as_u64(), r["mode"].as_str()), (Some(raw.to_string_lossy().as_ref()), Some(id.0), Some("sourceFile")));
+    assert_eq!(s.catalog.photos().count(), n, "nothing is made");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()).unwrap_or_default()).collect::<Vec<_>>(),
+        vec!["DSC_0001.NEF".to_string()],
+        "nothing is made"
+    );
+    let evil = dir.join("payload.exe");
+    std::fs::write(&evil, b"MZ").unwrap();
+    let bad = s.catalog.alloc_photo_id();
+    let record = lcc_catalog::Photo::new(
+        bad,
+        lcc_catalog::Source::File { path: evil.to_string_lossy().into_owned() },
+        "payload.exe",
+        "EXE",
+        60,
+        40,
+        "2026-01-01T10:00:00",
+    );
+    s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(record) }).unwrap();
+    let e = s.execute("photo.editIn", &json!({"id": bad.0, "mode": "sourceFile"})).unwrap_err().to_string();
+    assert!(e.contains("file types the app reads"), "{e}");
+    assert!(s.execute("photo.editIn", &json!({"mode": "sourceFile", "app": "/bin/sh"})).is_ok(), "the command line may name the program");
+
+    // menu styles and their items
+    let a = s
+        .execute(
+            "editIn.savePreset",
+            &json!({"name": "PureRAW", "app": "/opt/pureraw", "args": ["-quiet"], "mode": "sourceFile", "menu": "actions", "actions": [
+                {"label": "Process with the Latest Settings", "args": ["--last"]},
+                {"label": "Process Immediately"},
+                {"label": "Preview and Process", "args": ["--preview", "{file}"]}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(a["menu"], "actions");
+    assert_eq!(a["actions"].as_array().map(Vec::len), Some(3));
+    s.execute("editIn.savePreset", &json!({"name": "PhotoLab", "app": "/opt/photolab", "mode": "sourceFile", "menu": "single"})).unwrap();
+    for bad in [
+        json!({"name": "x", "menu": "everything"}),
+        json!({"name": "x", "menu": "actions", "actions": [{"label": ""}]}),
+        json!({"name": "x", "menu": "actions", "actions": vec![json!({"label": "ok"}); 9]}),
+    ] {
+        assert!(s.execute("editIn.savePreset", &bad).is_err(), "{bad}");
+    }
+    let mut again = session(&dir);
+    let l = again.execute("editIn.presets", &json!({})).unwrap();
+    let user = l["user"].as_array().unwrap();
+    assert_eq!(user.len(), 2);
+    assert_eq!(user[0]["actions"][2]["args"], json!(["--preview", "{file}"]));
+    s.execute("photo.editIn", &json!({"id": id.0, "preset": "PureRAW", "mode": "sourceFile", "launch": true})).unwrap();
+    assert!(
+        matches!(recorder.requests().as_slice(), [_, crate::desktop::Request::Launch(line)] if line.contains(&"-quiet".to_string()) && line.contains(&raw.to_string_lossy().to_string())),
+        "{:?}",
+        recorder.requests()
+    );
+    // a preset that names no program can have its file settings saved by an agent, but not what
+    // its items start
+    s.execute("editIn.savePreset", &json!({"name": "Plain", "menu": "actions", "actions": [{"label": "Run"}]})).unwrap();
+    assert!(
+        crate::cmd::edit_in::refuse_program_choice(
+            &mut s,
+            "editIn.savePreset",
+            &json!({"name": "Plain", "bitDepth": 8, "actions": [{"label": "Run"}]})
+        )
+        .is_ok()
+    );
+    let e = crate::cmd::edit_in::refuse_program_choice(
+        &mut again,
+        "editIn.savePreset",
+        &json!({"name": "PureRAW", "actions": [{"label": "Process with the Latest Settings", "args": ["--else"]}]}),
+    )
+    .unwrap_err();
+    assert!(e.contains("preset"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -318,5 +421,180 @@ fn an_action_step_that_chooses_a_program_stops_the_action() {
     let r = s.execute("photo.editIn", &json!({"mode": "copy", "app": "/opt/ed", "args": ["-n"], "launch": true})).unwrap();
     let calls = desktop.requests();
     assert!(matches!(calls.as_slice(), [crate::desktop::Request::Launch(line)] if line.first().is_some_and(|a| a == "/opt/ed")), "{calls:?} {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Edit In copy (TIFF and PNG) carries the photo's metadata under export's own policy: the rights and capture
+/// details, and the position only while the photo is not inside a private saved place (FX-241; Edit In has its own
+/// options, not the export dialog's, so nothing else checks it against the policy).
+#[test]
+fn edit_in_copies_follow_the_export_metadata_policy() {
+    let dir = temp_dir("metadata-policy");
+    let src = dir.join("lake.png");
+    write_png(&src, 5, 24, 16);
+    let mut s = session(&dir);
+    let id = import(&mut s, &src);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.copyright = "EditCopyright".into();
+    meta.creator = "EditCreator".into();
+    meta.title = "EditTitle".into();
+    meta.gps = Some((48.8566, 2.3522));
+    meta.city = "EditCity".into();
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    for private in [false, true] {
+        if private {
+            s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        }
+        for format in ["tiff", "png"] {
+            let r = s
+                .execute("photo.editIn", &json!({"id": id.0, "preset": "External Editor", "format": format, "colorSpace": "srgb", "bitDepth": 8}))
+                .unwrap();
+            let path = r["path"].as_str().unwrap().to_string();
+            let back = lcc_meta::extract(&std::fs::read(&path).unwrap());
+            let at = format!("{format}, private place {private}: {path}");
+            assert_eq!((back.copyright.as_deref(), back.artist.as_deref()), (Some("EditCopyright"), Some("EditCreator")), "{at}");
+            assert_eq!(back.title.as_deref(), Some("EditTitle"), "{at}");
+            assert_eq!((back.gps.is_some(), back.city.is_some()), (!private, !private), "{at}: the position and place of a private place stay home");
+        }
+    }
+}
+
+/// The copy formats beyond TIFF/PSD: a PNG copy embeds the linked XMP, a 32-bit float TIFF holds
+/// linear samples with Rec. 2020 accepted, an OpenEXR copy carries its link in a sidecar, and a
+/// DNG copy keeps the raw data (a rendered photo has none and is told so).
+#[test]
+fn edit_in_copy_formats_png_float_tiff_exr_and_dng() {
+    let dir = temp_dir("formats");
+    let src = dir.join("lake.png");
+    write_png(&src, 5, 24, 16);
+    let mut s = session(&dir);
+    let orig = import(&mut s, &src);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+
+    // PNG, 8-bit sRGB, linked XMP embedded
+    let r =
+        s.execute("photo.editIn", &json!({"id": orig.0, "preset": "External Editor", "format": "png", "colorSpace": "srgb", "bitDepth": 8})).unwrap();
+    let path = r["path"].as_str().unwrap().to_string();
+    assert!(path.ends_with("lake-Edit.png"), "{r}");
+    let d = lcc_codecs::decode(&std::fs::read(&path).unwrap(), Default::default()).unwrap();
+    assert_eq!((d.width, d.height), (24, 16), "{path}");
+    assert!(d.xmp.is_some_and(|x| x.contains("DerivedFrom")), "the linked XMP is embedded");
+
+    // 32-bit float TIFF in Rec. 2020: linear samples, profile embedded
+    let r = s
+        .execute("photo.editIn", &json!({"id": orig.0, "preset": "External Editor", "format": "tiff", "colorSpace": "rec2020", "bitDepth": 32}))
+        .unwrap();
+    let path = r["path"].as_str().unwrap().to_string();
+    assert!(path.ends_with("lake-Edit.tif"), "{r}");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut dec = tiff::decoder::Decoder::new(std::io::Cursor::new(&bytes)).unwrap().with_limits(tiff::decoder::Limits::unlimited());
+    assert!(matches!(dec.colortype().unwrap(), tiff::ColorType::RGB(32)), "{path}");
+    assert!(matches!(dec.read_image().unwrap(), tiff::decoder::DecodingResult::F32(_)), "{path}");
+    assert!(dec.get_tag_u8_vec(tiff::tags::Tag::Unknown(34675)).is_ok(), "the colour profile is embedded");
+
+    // OpenEXR (16-bit half): scene-linear Rec. 2020, the link in a sidecar
+    let r = s.execute("photo.editIn", &json!({"id": orig.0, "preset": "External Editor", "format": "exr", "bitDepth": 16})).unwrap();
+    let path = r["path"].as_str().unwrap().to_string();
+    assert!(path.ends_with("lake-Edit.exr"), "{r}");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], &[0x76, 0x2f, 0x31, 0x01], "an OpenEXR file");
+    let side = std::path::Path::new(&path).with_extension("xmp");
+    let side = std::fs::read_to_string(&side).unwrap_or_default();
+    assert!(side.contains("DerivedFrom"), "the link rides in a sidecar: {side}");
+
+    // a DNG copy keeps the raw data: a rendered PNG is told what to choose instead
+    let e = s.execute("photo.editIn", &json!({"id": orig.0, "preset": "External Editor", "format": "dng"})).unwrap_err().to_string();
+    assert!(e.contains("raw"), "{e}");
+
+    // and for a raw it is the raw data with the edits in its XMP
+    let raw_bytes = test_dng();
+    let raw_path = dir.join("lake.raw.dng");
+    std::fs::write(&raw_path, raw_bytes).unwrap();
+    let raw = import(&mut s, &raw_path);
+    s.selection = crate::Selection::single(raw);
+    s.execute("develop.set", &json!({"id": raw.0, "control": "light.exposure", "value": 1.0})).unwrap();
+    let r = s.execute("photo.editIn", &json!({"id": raw.0, "preset": "External Editor", "format": "dng"})).unwrap();
+    let path = r["path"].as_str().unwrap().to_string();
+    assert!(path.ends_with("lake.raw-Edit.dng"), "{r}");
+    // a raw is read with lcc-raw, not the still-image codecs
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(lcc_raw::probe(&bytes).is_some(), "the DNG copy is raw data");
+    assert!(bytes.windows(11).any(|w| w == b"lc:settings"), "the edits ride in the DNG's XMP");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tiny RGGB DNG the library imports as a raw (the DNG copy keeps its data).
+fn test_dng() -> Vec<u8> {
+    let (w, h) = (64usize, 48usize);
+    let raw = lcc_raw::RawImage {
+        format: lcc_raw::RawFormat::Dng,
+        width: w,
+        height: h,
+        cpp: 1,
+        data: lcc_raw::RawData::U16((0..w * h).map(|i| 1000 + (i % 97) as u16 * 40).collect()),
+        cfa: lcc_raw::Cfa::bayer("RGGB"),
+        bits: 14,
+        black: lcc_raw::BlackLevel::uniform(512.0),
+        white: vec![16000.0],
+        active_area: lcc_raw::Rect::new(0, 0, w, h),
+        crop: lcc_raw::Rect::new(0, 0, w, h),
+        orientation: lcc_raw::Orientation::Normal,
+        color: lcc_raw::ColorData {
+            illuminant: [21, 0],
+            color_matrix: [Some(lcc_raw::Mat3([[0.8, -0.2, -0.05], [-0.45, 1.3, 0.15], [-0.08, 0.22, 0.62]])), None],
+            as_shot_neutral: Some([0.5, 1.0, 0.7]),
+            ..Default::default()
+        },
+        wb_multipliers: None,
+        linearized: false,
+        pixel_aspect: 1.0,
+        opcodes: Default::default(),
+        metadata: Default::default(),
+        lens_metadata: Default::default(),
+    };
+    lcc_raw::write_dng(&raw, &Default::default()).unwrap()
+}
+
+/// (+XMP): an Edit a Copy file gets the photo's metadata and edits as a sidecar beside it, and
+/// Edit Original merges into the original's own sidecar. Nothing is written without the flag.
+#[test]
+fn edit_copy_and_original_take_an_xmp_sidecar_when_asked() {
+    let dir = temp_dir("xmp-sidecar");
+    let src = dir.join("lake.png");
+    write_png(&src, 7, 16, 16);
+    let mut s = session(&dir);
+    let orig = import(&mut s, &src);
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+
+    let r = s.execute("photo.editIn", &json!({"id": orig.0, "mode": "copy"})).unwrap();
+    let first = r["path"].as_str().unwrap().to_string();
+    assert!(!std::path::Path::new(&first).with_extension("xmp").exists(), "no sidecar without the flag");
+
+    let r = s.execute("photo.editIn", &json!({"id": orig.0, "mode": "copy", "xmp": true})).unwrap();
+    let second = r["path"].as_str().unwrap().to_string();
+    let side = std::fs::read_to_string(std::path::Path::new(&second).with_extension("xmp")).unwrap();
+    assert!(side.contains("xmpMM:DerivedFrom") && side.contains("lake.png"), "the copy's sidecar links to the original: {side}");
+
+    let r = s.execute("photo.editIn", &json!({"id": orig.0, "mode": "original", "xmp": true})).unwrap();
+    assert_eq!(r["path"].as_str().unwrap(), src.to_string_lossy());
+    let side = std::fs::read_to_string(dir.join("lake.xmp")).unwrap();
+    assert!(side.contains("Rating") || side.contains("rating"), "the original's sidecar carries the metadata: {side}");
+    // the sidecar names the photo it was made from, so a re-import of the file stacks it
+    // (the DerivedFrom round trip: tests_edit_roundtrip)
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The depth a format takes is checked when a preset is saved: a PSD has no float, OpenEXR has no
+/// 8-bit, TIFF takes all three.
+#[test]
+fn a_preset_depth_is_checked_against_its_format() {
+    let dir = temp_dir("depths");
+    let mut s = session(&dir);
+    assert!(s.execute("editIn.savePreset", &json!({"name": "Tiff 32", "format": "tiff", "bitDepth": 32})).is_ok());
+    assert!(s.execute("editIn.savePreset", &json!({"name": "Exr", "format": "exr", "bitDepth": 16, "colorSpace": "rec2020"})).is_ok());
+    let e = s.execute("editIn.savePreset", &json!({"name": "Psd float", "format": "psd", "bitDepth": 32})).unwrap_err().to_string();
+    assert!(e.contains("bit depth 32") && e.contains("PSD"), "{e}");
+    let e = s.execute("editIn.savePreset", &json!({"name": "Exr 8", "format": "exr", "bitDepth": 8})).unwrap_err().to_string();
+    assert!(e.contains("16, 32"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

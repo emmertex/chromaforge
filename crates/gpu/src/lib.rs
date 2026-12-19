@@ -1,25 +1,6 @@
-//! The develop pipeline on the GPU (wgpu compute, WGSL kernels).
-//!
-//! The CPU pipeline (`lcc-pipeline`) is the reference: every kernel here is a port of a CPU
-//! stage, both read the same resolved parameters ([`lcc_pipeline::Plan`],
-//! [`lcc_pipeline::finish::FinishParams`]), and the equivalence tests (`tests/`) render the
-//! same settings on both and bound the difference in 8-bit sRGB. Stages without a kernel run on the
-//! CPU inside the same render (per-stage hybrid); see `docs/gpu-pipeline.md`.
-//!
-//! Which backends wgpu may load (DX12 only on Windows; `{ENV_PREFIX}_GPU_BACKEND`, `WGPU_BACKEND`) and
-//! the crash sentinel around device creation: [`backend`] (issue #136). Device creation has a time
-//! limit (`{ENV_PREFIX}_GPU_INIT_TIMEOUT`, issue #3068, see `init.rs`).
-//!
-//! Use [`render`]: it returns `None` when the GPU is unavailable, disabled (`{ENV_PREFIX}_GPU=0`,
-//! `{ENV_PREFIX}_GPU_BACKEND=off` or [`set_enabled`]), the render does not fit the device, or the device reported an error, ran out
-//! of memory or returned an incomplete image — callers then render on the CPU. [`try_render`] is
-//! the same call reporting why *this* render fell back ([`Fallback`]); [`unavailable_reason`] and
-//! [`last_fallback`] (the latest fallback in the process) feed the status displays (`ui.inspect` →
-//! `perf.gpuReason` / `perf.gpuFallback`).
-//! The browser build has no GPU path yet (WebGPU device creation is asynchronous): everything here
-//! compiles to the CPU fallback on wasm32.
-//!
-//! Before the process ends: [`begin_shutdown`], then [`wait_idle`] (issue #620, see `exit.rs`).
+//! GPU develop pipeline (wgpu compute, WGSL kernels); CPU (`lcc-pipeline`) is the reference, with per-stage hybrid fallback.
+//! Returns `None` on unavailable/disabled/error/OOM so callers fall back to CPU; wasm32 compiles to CPU fallback.
+//! Call [`begin_shutdown`] then [`wait_idle`] before process exit (#620).
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -36,16 +17,23 @@ use lcc_raster::Rgb32f;
 pub mod ai;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
+/// BiRefNet (the Subject AI mask) on the graphics cards.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod birefnet;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod bm3d;
 #[cfg(not(target_arch = "wasm32"))]
 mod budget;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod busy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cards;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod clip;
 #[cfg(not(target_arch = "wasm32"))]
 mod ctx;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod demosaic;
 #[cfg(not(target_arch = "wasm32"))]
 mod exit;
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,6 +46,8 @@ mod helper;
 mod init;
 #[cfg(not(target_arch = "wasm32"))]
 mod instance;
+#[cfg(not(target_arch = "wasm32"))]
+mod layout;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod nn;
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,7 +73,48 @@ pub use wgpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use instance::new_instance;
 #[cfg(not(target_arch = "wasm32"))]
-pub use slot::{EventKind, GpuEvent, MAX_RECOVERIES};
+pub use slot::{EventKind, GpuEvent, MAX_RECOVERIES, STABLE_FOR};
+
+/// The AHD demosaic of a Bayer mosaic on the GPU ([`demosaic::ahd`]): `None` when there is no GPU (always in the
+/// browser), it is turned off, or the device failed; the caller demosaics on the CPU.
+pub fn demosaic_ahd(w: usize, h: usize, data: &[f32], pattern: [u8; 4]) -> Option<Rgb32f> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        demosaic::ahd(w, h, data, pattern)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (w, h, data, pattern);
+        None
+    }
+}
+
+/// Metering of the time the GPU has work ([`busy`]) held on while this lives; nothing in the browser.
+pub struct BusyHold {
+    #[cfg(not(target_arch = "wasm32"))]
+    _hold: busy::Hold,
+}
+
+/// Meter the GPU's busy time from now while the result lives (an export batch sizing its lanes, #1377).
+pub fn hold_busy_meter() -> BusyHold {
+    BusyHold {
+        #[cfg(not(target_arch = "wasm32"))]
+        _hold: busy::hold(),
+    }
+}
+
+/// Time the GPU has had work in flight while metered ([`busy::busy_time`]; compare two readings). Zero in the
+/// browser.
+pub fn busy_time() -> std::time::Duration {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        busy::busy_time()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        std::time::Duration::ZERO
+    }
+}
 
 /// Run `f` with this thread's GPU renders counted as batch work (an export's photos): they take
 /// turns at the GPU, behind the window's own renders (see `gate.rs`).
@@ -266,6 +297,104 @@ pub fn wait_batch_turn_any(src_px: usize, out_px: usize, stop: &dyn Fn() -> bool
         #[cfg(target_arch = "wasm32")]
         let gpu = false;
         if !gpu || stop() || shutting_down() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+/// The cards a batch photo may take a turn on now, in order (`true`: the second card); empty:
+/// either, whichever would finish it soonest. Asked again while the photo waits, so a second card
+/// lost meanwhile stops being waited for.
+pub type CardsNow = fn() -> &'static [bool];
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// The photo this thread renders takes its card after each plan ([`card_after_plan`]).
+    static AFTER_PLAN: std::cell::RefCell<Option<AfterPlan>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct AfterPlan {
+    cards: CardsNow,
+    /// Hold the first turn until the scope ends.
+    same_card: bool,
+    /// That turn: given back when the scope is dropped.
+    _held: Option<BatchTurn>,
+}
+
+/// Run `f`, the renders of one batch photo (inside [`as_batch`]), with each render taking its
+/// card's turn only once it is planned. The plan is the processor's part (AI mask analysis, the
+/// tone analyses): a turn taken before it holds the card idle while the processor works, and the
+/// other photos queue behind it. With `same_card` the first turn is held until `f` returns, for an
+/// export's SDR and HDR renditions, which share a card and the stages left there.
+pub fn card_after_plan<R>(cards: CardsNow, same_card: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        /// Puts the thread's earlier state back, and gives a held turn back, however `f` ends.
+        struct Restore(Option<AfterPlan>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let was = self.0.take();
+                // (the scope's turn is dropped here, after the borrow has ended)
+                let scope = AFTER_PLAN.try_with(|c| c.try_borrow_mut().ok().map(|mut c| std::mem::replace(&mut *c, was)));
+                drop(scope);
+            }
+        }
+        let scope = AfterPlan { cards, same_card, _held: None };
+        let _restore = Restore(AFTER_PLAN.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.replace(scope))));
+        f()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (cards, same_card);
+        f()
+    }
+}
+
+/// Whether the render starting on this thread takes its card after its plan.
+#[cfg(not(target_arch = "wasm32"))]
+fn takes_card_after_plan() -> bool {
+    gate::is_batch() && !gate::in_turn() && batch_cards() > 0 && AFTER_PLAN.with(|c| c.try_borrow().is_ok_and(|c| c.is_some()))
+}
+
+/// Inside [`card_after_plan`], with the render planned: wait for a card with room. The turn
+/// returned is the caller's to hold while it renders; `None` when the scope holds it (`same_card`),
+/// or there is nothing to take (no card, the app closing).
+#[cfg(not(target_arch = "wasm32"))]
+fn take_card(src_px: usize, out_px: usize) -> Option<BatchTurn> {
+    let (cards, same_card) = AFTER_PLAN.with(|c| c.try_borrow().ok().and_then(|c| c.as_ref().map(|a| (a.cards, a.same_card))))?;
+    let start = std::time::Instant::now();
+    let turn = wait_batch_turn_among(cards, src_px, out_px, &shutting_down)?;
+    if render::profiling() {
+        eprintln!("  gpu: waited {:.0} ms for a card", start.elapsed().as_secs_f64() * 1000.0);
+    }
+    if !same_card {
+        return Some(turn);
+    }
+    AFTER_PLAN.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut()
+            && let Some(a) = c.as_mut()
+        {
+            a._held = Some(turn);
+        }
+    });
+    None
+}
+
+/// [`wait_batch_turn_any`], on the cards `cards` allows.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_batch_turn_among(cards: CardsNow, src_px: usize, out_px: usize, stop: &dyn Fn() -> bool) -> Option<BatchTurn> {
+    loop {
+        let only = cards();
+        if only.is_empty() {
+            return wait_batch_turn_any(src_px, out_px, stop);
+        }
+        if let Some(t) = only.iter().find_map(|h| try_batch_turn_on(*h, src_px, out_px)) {
+            return Some(t);
+        }
+        // (no GPU at all: the render goes to the processor by itself)
+        if batch_cards() == 0 || stop() || shutting_down() {
             return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
@@ -516,6 +645,20 @@ pub fn batch_usage() -> BatchUsage {
     }
 }
 
+/// The largest buffer (bytes) a render may put on the editing card's device: its storage-binding
+/// and buffer limits, the lower one. A source bigger than this is resampled on the processor.
+/// `None` before the device exists or without one.
+pub fn max_buffer_bytes() -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        existing_device().map(|g| g.max_buffer)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
 /// The graphics card's memory (bytes) as its backend reports it (`lcc_gpumem`), else the largest
 /// buffer the device allows; `None` before the device exists or without one.
 pub fn adapter_memory() -> Option<u64> {
@@ -549,7 +692,10 @@ pub fn last_loss() -> Option<String> {
     }
 }
 
-/// Lost devices replaced so far in this session.
+/// Lost devices replaced in the current run of losses: after [`MAX_RECOVERIES`] of them, counting the failed attempts
+/// too, the GPU stays off until the app is started again. A replacement that then worked for [`STABLE_FOR`] is forgiven
+/// when the next device fails, and the count starts again there, so hiccups a day apart over a week are not a run of
+/// restarts; until that next loss this still shows the previous run's count.
 pub fn recoveries() -> u32 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -619,36 +765,101 @@ fn record_fallback(reason: String) {
     *LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
 }
 
-/// Why renders do not use the GPU, or `None` when they do (or will, once the device is created).
+/// Why nothing runs on the GPU once [`begin_shutdown`] was called: the one text of it (the render path's
+/// [`Unavailable::Closing`], every module's device and job, the media jobs of the engine say it).
+pub const CLOSING: &str = "the app is closing";
+
+/// Why GPU work is off when the GPU rendering preference (`app.gpu`) is: the one text of it
+/// ([`Unavailable::SwitchedOffByPreference`], the denoise/faces/CLIP devices, the AI jobs of the engine say it).
+pub const SWITCHED_OFF_BY_PREFERENCE: &str = "disabled by the GPU rendering preference (app.gpu)";
+
+/// Why renders do not use the GPU, by kind (what the app tells the user depends on it: a value to match on, not a text to
+/// be read back; [`Unavailable`]'s `Display` is the text of [`unavailable_reason`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    /// `{ENV_PREFIX}_GPU=0` or `{ENV_PREFIX}_GPU_BACKEND=off` ([`env_off_reason`]: the whole text).
+    SwitchedOffByEnvironment(String),
+    /// The GPU rendering preference (`app.gpu`) is off.
+    SwitchedOffByPreference,
+    /// The app is closing.
+    Closing,
+    /// A device failed and none will be made again: the processor renders until the app is started again. The driver's
+    /// reason.
+    Stopped(String),
+    /// A device failed and a replacement is on its way after a pause. The driver's reason.
+    Paused(String),
+    /// No graphics adapter at all (no driver, no Vulkan loader): every render is on the processor. The text of the
+    /// failure.
+    NoAdapter(String),
+    /// The device could not be made for another reason (a software adapter skipped, a card too limited, kernels that
+    /// did not build, a driver that did not answer). The text of the failure.
+    CouldNotStart(String),
+    /// The browser build has no GPU path.
+    NoBrowserPath,
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unavailable::SwitchedOffByEnvironment(why) | Unavailable::NoAdapter(why) | Unavailable::CouldNotStart(why) => f.write_str(why),
+            Unavailable::SwitchedOffByPreference => f.write_str(SWITCHED_OFF_BY_PREFERENCE),
+            Unavailable::Closing => f.write_str(CLOSING),
+            Unavailable::Stopped(why) => write!(f, "stopped after a GPU failure: {why}"),
+            Unavailable::Paused(why) => write!(f, "paused after a GPU failure, restarting the graphics card: {why}"),
+            Unavailable::NoBrowserPath => f.write_str("the browser build has no GPU path yet"),
+        }
+    }
+}
+
+/// A lost device: stopped for good when no replacement will be tried ([`slot::stopped_for_good`]), else paused.
+#[cfg(not(target_arch = "wasm32"))]
+fn lost_kind(reason: String, stopped_for_good: bool) -> Unavailable {
+    if stopped_for_good { Unavailable::Stopped(reason) } else { Unavailable::Paused(reason) }
+}
+
+/// What a device that could not be made at the start is, by the kind its producer gave it.
+#[cfg(not(target_arch = "wasm32"))]
+impl From<backend::CreateFailure> for Unavailable {
+    fn from(failure: backend::CreateFailure) -> Self {
+        match failure {
+            backend::CreateFailure::NoAdapter(text) => Unavailable::NoAdapter(text),
+            backend::CreateFailure::Other(text) => Unavailable::CouldNotStart(text),
+        }
+    }
+}
+
+/// Why renders do not use the GPU, as text, or `None` when they do (or will, once the device is created).
 /// E.g. "disabled by {ENV_PREFIX}_GPU=0", "software adapter (llvmpipe …) skipped", "device lost …".
-/// Never blocks.
+/// Never blocks. [`unavailable`] is the same by kind.
 pub fn unavailable_reason() -> Option<String> {
+    unavailable().map(|u| u.to_string())
+}
+
+/// Why renders do not use the GPU, by kind ([`Unavailable`]), or `None` when they do (or will, once the device is
+/// created). Never blocks.
+pub fn unavailable() -> Option<Unavailable> {
     if let Some(why) = env_off_reason() {
-        return Some(why);
+        return Some(Unavailable::SwitchedOffByEnvironment(why));
     }
     if !ENABLED.load(Ordering::Relaxed) {
-        return Some("disabled by the GPU rendering preference (app.gpu)".into());
+        return Some(Unavailable::SwitchedOffByPreference);
     }
     if shutting_down() {
-        return Some("the app is closing".into());
+        return Some(Unavailable::Closing);
     }
     if let Some(r) = broken_here() {
-        return Some(format!("stopped after a GPU failure: {r}"));
+        return Some(Unavailable::Stopped(r));
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if let Some(r) = slot::lost_reason() {
-            return Some(if slot::recoveries() >= slot::MAX_RECOVERIES {
-                format!("stopped after a GPU failure: {r}")
-            } else {
-                format!("paused after a GPU failure, restarting the graphics card: {r}")
-            });
+            return Some(lost_kind(r, slot::stopped_for_good()));
         }
-        slot::creation_error()
+        slot::creation_error().map(Unavailable::from)
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Some("the browser build has no GPU path yet".into())
+        Some(Unavailable::NoBrowserPath)
     }
 }
 
@@ -695,6 +906,9 @@ pub enum Fault {
     /// Every buffer the render asks for finds the device out of memory, on the first attempt
     /// only: the retry with the device to itself succeeds.
     OutOfMemory,
+    /// The device raises an error outside the render's error scopes while the render runs (what the uncaptured-error
+    /// handler sees on another thread): the render itself finds nothing wrong, and its picture is not to be trusted.
+    DeviceError,
 }
 
 thread_local! {
@@ -814,7 +1028,7 @@ pub(crate) fn switched_off() -> Option<String> {
     if let Some(why) = env_off_reason() {
         return Some(why);
     }
-    (!ENABLED.load(Ordering::Relaxed)).then(|| "disabled by the GPU rendering preference (app.gpu)".into())
+    (!ENABLED.load(Ordering::Relaxed)).then(|| SWITCHED_OFF_BY_PREFERENCE.into())
 }
 
 /// Why the environment switches the GPU off for the whole process (`{ENV_PREFIX}_GPU=0` or
@@ -826,7 +1040,7 @@ pub fn env_off_reason() -> Option<String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if backend::env_off() {
-        return Some(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND")));
+        return Some(backend::off_reason());
     }
     Some(format!("disabled by {}=0", lcc_brand::env_var("GPU")))
 }
@@ -863,18 +1077,41 @@ pub(crate) fn device() -> Option<Arc<ctx::Gpu>> {
 /// display server that never answers leaves the GPU unavailable instead of every render waiting
 /// forever (#3068).
 #[cfg(not(target_arch = "wasm32"))]
-fn new_device() -> Result<ctx::Gpu, String> {
-    let Some(backends) = backend::compute_backends() else { return Err(format!("disabled by {}=off", lcc_brand::env_var("GPU_BACKEND"))) };
+fn new_device() -> Result<ctx::Gpu, backend::CreateFailure> {
+    use backend::CreateFailure;
+    let backends = backend::compute_backends_or_off().map_err(CreateFailure::Other)?;
     // the window's device, when the host offered it, the editing card is the screen's and this
     // isn't a replacement after a loss (that is always one of our own)
     let window = WINDOW_DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().filter(|_| slot::lost_reason().is_none());
-    init::create(backends, move || editing_device(backends, window))
+    kind_across(backends, move || editing_device(backends, window), init::create)
+}
+
+/// Make something with `make`, through `create` (the time-limited creation of `init.rs`: `make` runs on a thread of its
+/// own and only text comes back). The kind of failure `make` gave ([`backend::CreateFailure`]) is kept beside it: a
+/// failure `make` reported keeps its kind, one `create` reports itself (a timeout, a panic) is of none.
+#[cfg(not(target_arch = "wasm32"))]
+fn kind_across<T: Send + 'static>(
+    backends: wgpu::Backends,
+    make: impl FnOnce() -> Result<T, backend::CreateFailure> + Send + 'static,
+    create: impl FnOnce(wgpu::Backends, Box<dyn FnOnce() -> Result<T, String> + Send>) -> Result<T, String>,
+) -> Result<T, backend::CreateFailure> {
+    use backend::CreateFailure;
+    let no_adapter = Arc::new(AtomicBool::new(false));
+    let seen = no_adapter.clone();
+    let made = Box::new(move || {
+        make().map_err(|e| {
+            seen.store(matches!(e, CreateFailure::NoAdapter(_)), Ordering::Relaxed);
+            e.to_string()
+        })
+    });
+    create(backends, made)
+        .map_err(|text| if no_adapter.load(Ordering::Relaxed) { CreateFailure::NoAdapter(text) } else { CreateFailure::Other(text) })
 }
 
 /// The editing card's device ([`cards::resolve_card`]): on the window's device when it is that
 /// card and suits, else one of its own on it.
 #[cfg(not(target_arch = "wasm32"))]
-fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Result<ctx::Gpu, String> {
+fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Result<ctx::Gpu, backend::CreateFailure> {
     let instance = ctx::instance(backends);
     let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     let entries = remember_adapters(&adapters);
@@ -886,10 +1123,11 @@ fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Res
             format!("The graphics card chosen for editing ({}) isn't there; {} uses the automatic choice for now.", k.name, lcc_brand::DISPLAY_NAME),
         );
     }
-    let chosen = res.index.and_then(|i| entries.get(i).zip(adapters.get(i)));
+    // `<PREFIX>_GPU_SOFTWARE` (CI): no card, so `Gpu::new` takes the software adapter
+    let chosen = res.index.filter(|_| !backend::software_forced()).and_then(|i| entries.get(i).zip(adapters.get(i)));
     *EDITING_CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = chosen.map(|(e, _)| e.key.clone());
     let on_screen = chosen.is_none_or(|(e, _)| e.drives_screen);
-    if let Some(w) = window.filter(|_| on_screen) {
+    if let Some(w) = window.filter(|_| on_screen && !backend::software_forced()) {
         if w.info.device_type == wgpu::DeviceType::Cpu {
             *WINDOW_DECLINED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(format!("software adapter ({}) skipped: the CPU pipeline is faster", w.info.name));
@@ -912,7 +1150,7 @@ fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Res
         }
     }
     match chosen {
-        Some((_, a)) => ctx::Gpu::on_adapter(a),
+        Some((_, a)) => Ok(ctx::Gpu::on_adapter(a)?),
         // (no card chosen or the screen's unknown: wgpu's high-performance pick, which says why it
         // can't render)
         None => {
@@ -1042,7 +1280,7 @@ pub(crate) fn ai_adapter(instance: &wgpu::Instance, backends: wgpu::Backends) ->
             log::info!("gpu: AI models on {}", a.get_info().name);
             Ok(a)
         }
-        None => backend::pick_adapter(instance, backends),
+        None => backend::pick_adapter(instance, backends).map_err(|e| e.to_string()),
     }
 }
 
@@ -1064,7 +1302,7 @@ pub(crate) fn ai_adapter_on(instance: &wgpu::Instance, backends: wgpu::Backends,
     }
     match primary.and_then(|i| adapters.into_iter().nth(i)) {
         Some(a) => Ok(a),
-        None => backend::pick_adapter(instance, backends),
+        None => backend::pick_adapter(instance, backends).map_err(|e| e.to_string()),
     }
 }
 
@@ -1251,6 +1489,19 @@ pub fn available() -> bool {
     }
 }
 
+/// Whether the device renders on a software adapter (only with `<PREFIX>_GPU_SOFTWARE`, CI):
+/// tests comparing it with the CPU allow wider bounds there.
+pub fn software_adapter() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        device().is_some_and(|g| g.info.device_type == wgpu::DeviceType::Cpu)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 /// The adapter's name and backend, e.g. "Apple M4 Pro (Metal)".
 pub fn adapter_name() -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1303,6 +1554,39 @@ pub fn set_pool_vram_share(share: u64) {
     ctx::POOL_VRAM_SHARE.store(share, Ordering::Relaxed);
     #[cfg(target_arch = "wasm32")]
     let _ = share;
+}
+
+/// A view's stages keep its uploaded source between renders only when the view renders at least `1/share` of the
+/// source's pixels (0, the default: whatever size it renders at). A phone's viewer renders the screen's pixels from a
+/// 2560 px preview, five times as many: the 50 MB upload its stages kept was more than everything else they held, and
+/// only a change of geometry (a crop, a zoom) samples the source again; a slider reuses what was sampled.
+pub fn set_view_source_share(share: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::VIEW_SOURCE_SHARE.store(share, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = share;
+}
+
+/// Hold the joint colour noise reduction's bands to at most `bytes` besides its output (`None`, the default: as many
+/// rows as the device's memory allows, see `render::band_budget_from`), but never narrower than one band with its halo:
+/// the cap never sends the step to the CPU. A phone's device reports about all of its RAM as its own memory, so the
+/// plan filtered a zoomed window's whole 4-5 MP at once: a dozen float values a pixel, 300 MB.
+pub fn set_nr_band_cap(bytes: Option<usize>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::NR_BAND_CAP.store(bytes.unwrap_or(0), Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = bytes;
+}
+
+/// Whether the GPU's memory is the system's RAM (a phone's): its pool then keeps at most the limit
+/// [`set_pool_limit`] sets, never a share of what the driver reports as the card's own memory
+/// ([`set_pool_vram_share`]), which on a phone is about the whole RAM. Off by default: a computer's
+/// pool, an integrated GPU's included, may hold that share.
+pub fn set_unified_memory(on: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx::UNIFIED_MEMORY.store(on, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = on;
 }
 
 /// Keep at most `bytes` of recycled buffers in the free pool from now on (trimming it now), or
@@ -1389,6 +1673,19 @@ pub fn shared_source_bytes() -> usize {
     }
 }
 
+/// Whole-frame colour noise models the GPU renders worked out so far (a diagnostic: the windows and
+/// tiles of one zoomed frame share one).
+pub fn colour_noise_models() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        render::noise_models()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Big sources uploaded to the shared copy so far (a diagnostic: one big photo is uploaded once, not once per window).
 pub fn source_uploads() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1412,6 +1709,64 @@ pub fn stage_bytes(stages: &StageCache) -> usize {
         let _ = stages;
         0
     }
+}
+
+/// Drop a view's device stages (its CPU stages stay): to keep the views within the card's share
+/// ([`stage_vram_budget`]), and after the card ran out of memory or its device was replaced
+/// ([`take_memory_pressure`]). The view renders them again when it next needs them.
+pub fn drop_stages(stages: &StageCache) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(g) = stages.peek_extension::<GpuStages>() {
+        g.clear();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = stages;
+}
+
+/// The views' device stages may hold together at most 1/n of the editing card's memory.
+const STAGE_VRAM_SHARE: u64 = 5;
+
+/// Device bytes the views' stage caches may hold together: a fifth of the editing card's memory
+/// (`None` while it is not known). Their budget used to follow the RAM budget alone (a quarter of
+/// it, 4.3 GB with 64 GB of RAM, and the open photo's views up to four times that): on a 12 GB card
+/// with the pool, the renders in flight and the window's own textures beside them, a 1:1 view of a
+/// 45 MP raw with masks took the card to 9.9 GB and renders ran out of memory (2026-11-28).
+/// On unified memory ([`set_unified_memory`]: a phone, whose "card memory" is about all of its RAM)
+/// there is no card share: `None`, and the stage caches keep to the RAM budget's share alone.
+pub fn stage_vram_budget() -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        slot::existing().and_then(|g| stage_share(g.vram, ctx::UNIFIED_MEMORY.load(Ordering::Relaxed)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// [`stage_vram_budget`] for a card of `vram` bytes, or none on `unified` memory.
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_share(vram: Option<u64>, unified: bool) -> Option<usize> {
+    ctx::own_memory(vram, unified).map(|v| usize::try_from(v / STAGE_VRAM_SHARE).unwrap_or(usize::MAX))
+}
+
+/// The editing card ran out of memory, or its device was replaced (see [`take_memory_pressure`]).
+static MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the card ran out of memory, or its device was replaced, since the last call: the views'
+/// device stages should go ([`drop_stages`]), as they hold memory the next render needs (or memory
+/// of a device no longer used).
+pub fn take_memory_pressure() -> bool {
+    MEMORY_PRESSURE.swap(false, Ordering::AcqRel)
+}
+
+/// Free what the renderer keeps between renders beyond the views' stages (the shared original, the
+/// Auto Mask strokes) and ask the views to drop theirs ([`take_memory_pressure`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn release_kept() {
+    render::release_shared_source();
+    strokes::clear();
+    MEMORY_PRESSURE.store(true, Ordering::Release);
 }
 
 /// Render `src` with `s` on the GPU, reusing the device-resident stages kept with `stages` (the
@@ -1476,6 +1831,7 @@ pub fn try_render_fitted(
 
 /// The display fit asked of a render: the size the image is drawn at, and where to put the
 /// full-size image too when the caller keeps that (left `None` when no fit was made).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct Fit<'a> {
     pub size: (usize, usize),
     pub full: Option<&'a mut Option<lcc_raster::Rgba8>>,
@@ -1556,6 +1912,16 @@ fn try_render_with(
     )
 }
 
+/// Pixels of the frame a render of `req` draws: its window's, else the whole plan's `w` × `h` (the
+/// plan's own size, lens and all, not a second sizing of it).
+#[cfg(not(target_arch = "wasm32"))]
+fn frame_px(req: &RenderRequest, w: usize, h: usize) -> usize {
+    match req.window {
+        Some(win) => win.w.saturating_mul(win.h),
+        None => w.saturating_mul(h),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_render_inner(
     src: &Arc<Rgb32f>,
@@ -1563,8 +1929,8 @@ fn try_render_inner(
     s: &DevelopSettings,
     req: &RenderRequest,
     stages: Option<&StageCache>,
-    mut fit: Option<Fit<'_>>,
-    mut texels: Option<(f32, &mut Vec<u16>)>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut fit: Option<Fit<'_>>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut texels: Option<(f32, &mut Vec<u16>)>,
     #[cfg(not(target_arch = "wasm32"))] mut display: Option<&mut Option<DisplayFrame>>,
 ) -> Result<Rendered, Fallback> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1575,15 +1941,21 @@ fn try_render_inner(
         let device_proof = req.proof.is_some_and(|p| lcc_pipeline::proof_profile(p.profile).is_some());
         // pixel-filter plug-ins run in the CPU pipeline
         // and film dust removal from a scanner's infrared pass (the step, and its views)
+        // and Glow, whose halo the CPU finish draws as a post-pass (no kernel yet)
         if !allowed()
             || gate::cpu_only()
             || !handles(req.depth, device_proof, req.overlay)
             || lcc_pipeline::plugin_filters::any_active(s)
             || lcc_pipeline::film_dust::needs_cpu(info, s, req.overlay)
+            || lcc_pipeline::glow::needs_cpu(s)
         {
             return Err(Fallback::NotTried);
         }
         let s = &*lcc_pipeline::settings_for(s, req);
+        // A batch photo that takes its card after its plan (`card_after_plan`) is planned here,
+        // then waits for a card with room, before one is chosen.
+        let planned = takes_card_after_plan().then(|| lcc_pipeline::plan(src, info, s, req));
+        let _card = planned.as_ref().and_then(|p| take_card(src.width.saturating_mul(src.height), frame_px(req, p.w, p.h)));
         // in flight until this returns; not tried once the process is ending (issue #620). Batch
         // work goes to the second card when there is one (inside a turn: the turn's card)
         let on_helper = if gate::in_turn() { gate::uses_helper() } else { batch_helper().is_some() };
@@ -1595,16 +1967,13 @@ fn try_render_inner(
         // The plan (Upright, the masks' tone ranges, red eye, the settings resolved) is the
         // CPU's work: made before the turn, so an export waiting for the GPU never holds it with
         // the processor's part of its render.
-        let plan = lcc_pipeline::plan(src, info, s, req);
+        let plan = match planned {
+            Some(p) => p,
+            None => lcc_pipeline::plan(src, info, s, req),
+        };
         // An export's turn at the GPU (see `gate.rs`): it waits while other exports use the card's
         // memory, while a view renders and while the window asked for room. Views never wait.
-        let out_px = match req.window {
-            Some(w) => w.w.saturating_mul(w.h),
-            None => {
-                let (w, h) = lcc_pipeline::output_size(src.width, src.height, s, req);
-                w.saturating_mul(h)
-            }
-        };
+        let out_px = frame_px(req, plan.w, plan.h);
         let vram = gpu.vram.unwrap_or(gpu.max_buffer);
         let enter = || gate::enter(gate::job_bytes(src.width.saturating_mul(src.height), out_px), vram, &shutting_down);
         let _turn = if on_helper { gate::on_helper(enter) } else { enter() }.ok_or(Fallback::NotTried)?;
@@ -1615,16 +1984,15 @@ fn try_render_inner(
             e.adopt_generation(gpu.generation);
         }
         let mut fault = take_fault();
+        let injected_error = fault == Some(Fault::DeviceError);
         // A simulated failure stops GPU use on this thread only (see `BROKEN_HERE`).
         let simulated = fault.is_some();
         let stop = |reason: &str| if simulated { mark_broken_here(reason) } else { mark_broken(gpu.generation, reason) };
         // Renders share the device's memory: wait for room instead of running out of it, and after
         // running out anyway (the size is an estimate) try once more with the device to this
         // render alone before the CPU takes over (upstream #1764).
-        // (each card's memory its own)
-        static BUDGET: std::sync::OnceLock<budget::Budget> = std::sync::OnceLock::new();
-        static HELPER_BUDGET: std::sync::OnceLock<budget::Budget> = std::sync::OnceLock::new();
-        let budget = if on_helper { &HELPER_BUDGET } else { &BUDGET }.get_or_init(|| budget::Budget::new(budget::initial(gpu.max_buffer)));
+        // (each card's memory its own, shared with the AI models running there)
+        let budget = budget::of(on_helper, gpu.max_buffer, gpu.vram);
         // (a window of a zoomed view works at the window's size from the one shared copy of the
         // original: counted at the whole source's size, a 1:1 view's tiles of a 45 MP raw ran one
         // at a time under the budget)
@@ -1681,6 +2049,8 @@ fn try_render_inner(
                         }
                         ctx::FailKind::OutOfMemory => {
                             gpu.trim(0);
+                            // (the views' stages and the shared original too: what the next try needs)
+                            release_kept();
                             budget.out_of_memory();
                             if !alone {
                                 fault = fault.filter(|f| *f != Fault::OutOfMemory);
@@ -1690,7 +2060,7 @@ fn try_render_inner(
                             }
                             format!("{what}: {}", f.reason)
                         }
-                        ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Busy => format!("{what}: {}", f.reason),
+                        ctx::FailKind::Limit | ctx::FailKind::Blank | ctx::FailKind::Busy | ctx::FailKind::Caller => format!("{what}: {}", f.reason),
                     };
                     log::warn!("gpu: rendering on the CPU instead: {reason}");
                     if render::profiling() {
@@ -1698,15 +2068,14 @@ fn try_render_inner(
                     }
                     reason
                 }
-                // a device error on another thread or a lost device during the render
-                (Ok(Some(_)), None) if lost().is_some() => {
-                    format!("device failure during the render: {}", unavailable_reason().unwrap_or_default())
-                }
-                (Ok(Some(r)), None) => {
-                    budget.succeeded();
-                    count_render(on_helper);
-                    return Ok(r);
-                }
+                // a render that came back with a picture: accepted unless its device failed meanwhile
+                (Ok(Some(r)), None) => match settle(device_failure_of(&gpu, injected_error), budget, need) {
+                    Ok(()) => {
+                        count_render(on_helper);
+                        return Ok(r);
+                    }
+                    Err(why) => why,
+                },
                 // every path of `render::render` that gives up records a failure first; should one
                 // not, the CPU renders it rather than nothing
                 (Ok(None), None) => "GPU render: no image came back".to_string(),
@@ -1722,6 +2091,30 @@ fn try_render_inner(
         let _ = (src, info, s, req, stages, fit, texels);
         Err(Fallback::NotTried)
     }
+}
+
+/// What this render's own device says went wrong with it that no error scope of the render saw: an error it raised
+/// outside them (on another thread) or its loss. The device's own record, not the editing slot's state
+/// ([`unavailable_reason`] describes that): a second card's error cannot discard this card's render, and this
+/// card's error is never missed because the other one is fine. `injected`: [`Fault::DeviceError`].
+#[cfg(not(target_arch = "wasm32"))]
+fn device_failure_of(gpu: &ctx::Gpu, injected: bool) -> Option<String> {
+    if injected {
+        return Some("a simulated device error".into());
+    }
+    (gpu.is_lost() || gpu.has_device_error()).then(|| gpu.device_error().unwrap_or_else(|| "the device is lost".into()))
+}
+
+/// A render came back with a picture: when its device failed meanwhile it is redone on the CPU (the reason, `Err`);
+/// otherwise it earns the budget what it held (`need`) and the turn a success for the card's measured speed.
+#[cfg(not(target_arch = "wasm32"))]
+fn settle(device_failure: Option<String>, budget: &budget::Budget, need: u64) -> Result<(), String> {
+    if let Some(why) = device_failure {
+        return Err(format!("device failure during the render: {why}"));
+    }
+    budget.succeeded(need);
+    gate::note_success();
+    Ok(())
 }
 
 /// Tests: parse and validate a WGSL module with naga, as wgpu does before it hands a shader to the driver. Needs no
@@ -1741,6 +2134,113 @@ pub(crate) fn validate_wgsl(name: &str, src: &str) -> Result<(), String> {
 mod tests {
     use lcc_pipeline::{OutputDepth, Overlay};
 
+    /// The views' device stages take a fifth of a card's own memory, and none of a phone's: its
+    /// driver reports about all of its RAM as the card's (7 GB on a 7 GB phone, 1.4 GB of stages).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_buffers_take_no_share_of_a_phones_card_memory() {
+        let gib = 1u64 << 30;
+        assert_eq!(super::stage_share(Some(10 * gib), false), Some(2 << 30), "a card with memory of its own");
+        assert_eq!(super::stage_share(Some(7 * gib), true), None, "unified memory: the RAM budget alone");
+        assert_eq!(super::stage_share(None, false), None);
+    }
+
+    /// Every kind of "unavailable" says something, and what it says is the one text the rest of the program uses for it
+    /// (the kind is a value; the words are only its `Display`): a kind that carries a reason shows that reason, the kinds
+    /// with a fixed text agree with their constant, and no two kinds read alike. The wording itself is free.
+    #[test]
+    fn each_kind_of_unavailable_is_said_once_and_distinctly() {
+        use super::Unavailable::*;
+        let why = "the-reason-given";
+        for kind in [SwitchedOffByEnvironment(why.into()), Stopped(why.into()), Paused(why.into()), NoAdapter(why.into()), CouldNotStart(why.into())]
+        {
+            assert!(kind.to_string().contains(why), "{kind:?} does not show its reason: {kind}");
+        }
+        assert_eq!(SwitchedOffByPreference.to_string(), crate::SWITCHED_OFF_BY_PREFERENCE);
+        assert_eq!(Closing.to_string(), crate::CLOSING);
+        assert!(crate::SWITCHED_OFF_BY_PREFERENCE.contains("app.gpu"), "the preference's own name tells how to switch it back on");
+        // (the kinds that are only their reason read as it, so one of them stands for the group)
+        let texts = [
+            SwitchedOffByPreference.to_string(),
+            Closing.to_string(),
+            Stopped(why.into()).to_string(),
+            Paused(why.into()).to_string(),
+            NoAdapter(why.into()).to_string(),
+            NoBrowserPath.to_string(),
+        ];
+        for (i, a) in texts.iter().enumerate() {
+            assert!(!a.is_empty(), "{i}");
+            for b in &texts[i + 1..] {
+                assert_ne!(a, b, "two kinds read the same");
+            }
+        }
+    }
+
+    /// With the backend switched off by the environment, the render path, the modules' devices and the process-wide
+    /// reason all say the one text of it ([`backend::off_reason`], [`env_off_reason`]): the process reads the switch once,
+    /// so this runs in a process of its own with the variable set (REVIEW3-20).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_backend_switched_off_reads_the_same_everywhere() {
+        let var = lcc_brand::env_var("GPU_BACKEND");
+        if crate::ctx::run_test_in_child_with_env("tests::the_backend_off_child", &[(var.as_str(), "off")]).is_none() {
+            lcc_testkit::skip!(Gpu, "no GPU device to run the child on");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "run in its own process by a_backend_switched_off_reads_the_same_everywhere"]
+    fn the_backend_off_child() {
+        use super::{Unavailable, backend, env_off_reason, new_device, unavailable};
+        let off = backend::off_reason();
+        assert!(off.contains(&lcc_brand::env_var("GPU_BACKEND")) && off.ends_with("=off"), "{off}");
+        assert_eq!(env_off_reason(), Some(off.clone()), "the process-wide reason");
+        assert_eq!(unavailable(), Some(Unavailable::SwitchedOffByEnvironment(off.clone())), "the render path's kind");
+        assert_eq!(backend::compute_backends_or_off(), Err(off.clone()), "what every module's creation says");
+        assert_eq!(new_device().err().map(|e| e.to_string()), Some(off.clone()), "the render device's creation");
+        #[cfg(feature = "denoise")]
+        assert_eq!(crate::nn::adapter(), Err(off.clone()), "denoise");
+        assert_eq!(crate::clip::adapter(), Err(off.clone()), "clip");
+        assert_eq!(crate::faces::adapter(), Err(off.clone()), "faces");
+        println!("CHILD: survived");
+    }
+
+    /// The kind comes from the producer, not from the words: a failure that is only text is "could not start" even when
+    /// it says "no GPU adapter" (the app tells the user of a missing graphics adapter only for the kind), a lost device is
+    /// stopped or paused by the slot's count, and a failure of the adapter pick is the no-adapter kind.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_kind_of_unavailable_follows_its_producer() {
+        use super::{Unavailable, backend::CreateFailure, lost_kind as lost};
+        assert_eq!(Unavailable::from(CreateFailure::NoAdapter("t".into())), Unavailable::NoAdapter("t".into()));
+        assert_eq!(Unavailable::from(CreateFailure::Other("t".into())), Unavailable::CouldNotStart("t".into()));
+        let worded = "no GPU adapter among Backends(VULKAN) (x)".to_string();
+        assert_eq!(CreateFailure::from(worded.clone()), CreateFailure::Other(worded.clone()), "text alone is of no kind");
+        assert_eq!(Unavailable::from(CreateFailure::from(worded.clone())), Unavailable::CouldNotStart(worded), "and is not a missing adapter");
+        // across the creation that hands back only text: the producer's kind survives, a creation's own failure has none
+        let across = |make: Result<u32, CreateFailure>, own: Option<&str>| {
+            super::kind_across(
+                wgpu::Backends::all(),
+                move || make,
+                |_, run| match own {
+                    Some(text) => Err(text.to_string()),
+                    None => run(),
+                },
+            )
+        };
+        assert_eq!(across(Err(CreateFailure::NoAdapter("a".into())), None), Err(CreateFailure::NoAdapter("a".into())));
+        assert_eq!(across(Err(CreateFailure::Other("b".into())), None), Err(CreateFailure::Other("b".into())));
+        assert_eq!(across(Ok(7), None), Ok(7));
+        assert_eq!(
+            across(Ok(7), Some("did not finish in 30 s")),
+            Err(CreateFailure::Other("did not finish in 30 s".into())),
+            "a timeout is of no kind"
+        );
+        assert_eq!(lost("r".into(), true), Unavailable::Stopped("r".into()));
+        assert_eq!(lost("r".into(), false), Unavailable::Paused("r".into()));
+    }
+
     /// The helper refuses what a driver would: a function defined twice (what an automatic merge of two branches
     /// touching the same kernel can leave).
     #[test]
@@ -1749,6 +2249,37 @@ mod tests {
         assert_eq!(super::validate_wgsl("ok", ok), Ok(()));
         let twice = format!("fn f() -> f32 {{ return 2.0; }}\n{ok}");
         assert!(super::validate_wgsl("twice", &twice).is_err());
+    }
+
+    /// What a render that came back with a picture earns: nothing, and the CPU redoes it, when its device failed
+    /// meanwhile; otherwise the budget grows by what the render held (a render that held less than half the budget says
+    /// nothing, see `Budget::succeeded`) and the turn counts as work done for the card's measured speed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_render_is_accepted_only_when_its_device_did_not_fail() {
+        use super::{budget::Budget, gate, settle};
+        const GIB: u64 = 1 << 30;
+        let halved = || {
+            let b = Budget::new(4 * GIB);
+            b.out_of_memory(); // 2 GiB now, ceiling 4 GiB
+            b
+        };
+        let before = gate::successes();
+        // the device failed: the render is redone, nothing is earned
+        let b = halved();
+        let limit = b.snapshot().2;
+        let why = settle(Some("Buffer is destroyed".into()), &b, limit).expect_err("a failed device's render is not accepted");
+        assert!(why.contains("device failure") && why.contains("Buffer is destroyed"), "{why}");
+        assert_eq!(b.snapshot().2, limit, "the budget did not grow");
+        assert_eq!(gate::successes(), before, "no success was counted");
+        // it succeeded and held at least half the budget: the budget grows by a sixteenth of the ceiling, once
+        assert_eq!(settle(None, &b, limit / 2), Ok(()));
+        assert_eq!(b.snapshot().2, limit + 4 * GIB / 16, "the render's real size reached the budget");
+        assert_eq!(gate::successes(), before + 1, "one success counted");
+        // ... and a render that held nothing (a `0` passed in place of its size) does not
+        let b = halved();
+        assert_eq!(settle(None, &b, 0), Ok(()));
+        assert_eq!(b.snapshot().2, 2 * GIB, "a render that held next to nothing says nothing about the budget");
     }
 
     // Given a request the kernel can't draw (16-bit or SDR float, a soft proof, Visualize HDR),

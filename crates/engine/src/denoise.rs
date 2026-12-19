@@ -35,20 +35,21 @@ use lcc_preview::Hasher128;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::files::MosaicRepair;
 use crate::media::{DenoiseSpec, MakeProduct, PairLoader};
 use crate::merge::ByteReader;
 use crate::model_download::Downloads;
 use crate::{Selection, Session};
 
-/// Extension of a product file.
 pub const EXT: &str = "lcdn";
 /// Where the products of a library are kept, inside the library's folder (safe to delete, like `thumbs/`).
 pub const DIR: &str = "denoise";
 /// What the cache may take up unless the user says otherwise (GB). A product is about as large as the raw file's
 /// decoded samples, compressed: ~100 MB for 24 megapixels.
 pub const DEFAULT_CACHE_GB: u32 = 20;
-/// Samples at or above this (white = 1) are clipped: the model leaves them as the camera recorded them.
-const CLIP: f32 = 0.99;
+/// Samples at or above this (white = 1) are clipped: the model leaves them as the camera recorded them
+/// ([`lcc_raw::SENSOR_CLIP_LEVEL`]: the level every other part of the app calls clipped).
+pub(crate) const CLIP: f32 = lcc_raw::SENSOR_CLIP_LEVEL;
 /// Most photos waiting in the queue.
 const MAX_QUEUE: usize = 5000;
 /// Most selected photos the automatic queue looks at in one pump.
@@ -58,7 +59,6 @@ const SETTINGS_TTL: Duration = Duration::from_secs(2);
 /// Stack of the threads that run the model (the runtime recurses through its graph).
 pub(crate) const STACK: usize = 16 << 20;
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the model
 
 /// Where the model runs (Settings ▸ AI Denoise ▸ Speed; `denoise.settings {runOn}`).
@@ -338,7 +338,6 @@ struct CardSide {
     gpu: OnceLock<Result<GpuSide, String>>,
     /// Tiles the card got wrong (an error, numbers that are not finite) and the CPU ran.
     fallbacks: AtomicUsize,
-    /// Photos running on it now.
     photos: AtomicUsize,
 }
 
@@ -552,11 +551,31 @@ fn make_gpu(cpu: &lcc_denoise::runtime::CpuRunner, path: &Path, tile: usize, car
     card_exists(card)?;
     let input = Arc::new(lcc_denoise::runtime::check_tile_for(cpu.manifest().domain, tile));
     let (on_card, net) = (input.clone(), cpu.net().clone());
+    let (model, manifest) = (path.to_path_buf(), cpu.manifest().clone());
     let card_work = move || -> Result<_, String> {
-        let runner = lcc_gpu::nn::runner_on(card, &net, tile)?;
+        // ONNX Runtime first, on the card AI work goes to (its WebGPU plug-in, Core ML or CUDA), when this build and
+        // computer have it; else our own wgpu kernels
+        let mut runner: Option<(Box<dyn TileRunner + Send>, String)> = None;
+        if ort_card(card) {
+            match lcc_denoise::ort::OrtRunner::load(&model, &manifest, lcc_onnxrt::Want::Gpu) {
+                Ok(r) => {
+                    let name = r.describe();
+                    runner = Some((Box::new(r), name));
+                }
+                Err(e) => log::info!("denoise: not on ONNX Runtime ({e})"),
+            }
+        }
+        let (runner, adapter) = match runner {
+            Some(r) => r,
+            None => {
+                let r = lcc_gpu::nn::runner_on(card, &net, tile)?;
+                let name = r.adapter();
+                (Box::new(r) as Box<dyn TileRunner + Send>, name)
+            }
+        };
         let got = runner.run(&on_card).map_err(|e| format!("the GPU could not run the check tile: {e}"))?;
-        let card_ms = card_tile_ms(&runner, &on_card);
-        Ok((runner, got, card_ms))
+        let card_ms = card_tile_ms(runner.as_ref(), &on_card);
+        Ok(((runner, adapter), got, card_ms))
     };
     // The CPU's answer on the cores a job at full pace may take, so an older CPU doesn't keep the card waiting for
     // minutes; its time summed over the threads stands for one tile on one thread, which is what the card is compared
@@ -572,14 +591,25 @@ fn make_gpu(cpu: &lcc_denoise::runtime::CpuRunner, path: &Path, tile: usize, car
         }
     };
     let marker = marker_of(&path.with_file_name(GPU_SETUP_MARKER), card);
-    let ((runner, got, card_ms), (want, cpu_ms)) = set_up_card(&marker, GPU_SETUP_LIMIT, card_work, on_cpu)?;
+    let (((runner, adapter), got, card_ms), (want, cpu_ms)) = set_up_card(&marker, GPU_SETUP_LIMIT, card_work, on_cpu)?;
     let want = want.map_err(|e| format!("the CPU could not check the GPU: {e}"))?;
     let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12);
     let worst = want.iter().zip(&got).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
     if got.len() != want.len() || !got.iter().all(|v| v.is_finite()) || worst > GPU_AGREE {
         return Err(format!("its answer on the check tile is not the CPU's (off by {worst:.1e} of the largest value): not used"));
     }
-    Ok(GpuSide { adapter: runner.adapter(), runner: Box::new(runner), card_ms, cpu_ms })
+    Ok(GpuSide { adapter, runner, card_ms, cpu_ms })
+}
+
+/// Whether ONNX Runtime is tried on `card`: the card AI work goes to (the second card when there is one, else the card
+/// for editing), since ONNX Runtime's WebGPU plug-in picks the high-performance adapter itself and the two sides must
+/// not share one card.
+#[cfg(feature = "denoise")]
+fn ort_card(card: lcc_gpu::nn::Card) -> bool {
+    match card {
+        lcc_gpu::nn::Card::Second => true,
+        lcc_gpu::nn::Card::Editing => lcc_gpu::nn::card_name(lcc_gpu::nn::Card::Second).is_none(),
+    }
 }
 
 /// Run `make` for each card not tried yet, all at once (each on a thread of its own: a card's set-up runs the CPU's
@@ -824,7 +854,6 @@ impl Model for Network {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the built-in denoiser on the graphics card
 
 /// The noise the check tile is made with and the built-in denoiser is told for it (variance = a · signal + b).
@@ -932,7 +961,6 @@ struct BuiltinSide {
     gpu: OnceLock<Result<BuiltinGpu, String>>,
     /// Tiles the card got wrong (an error, numbers that are not finite) and the CPU ran.
     fallbacks: AtomicUsize,
-    /// Photos running on it now.
     photos: AtomicUsize,
 }
 
@@ -982,7 +1010,6 @@ pub(crate) fn builtin_marker(onnx: &Path) -> PathBuf {
 
 #[cfg(feature = "denoise")]
 impl BuiltinCard {
-    /// The side at `i` ([`lcc_gpu::nn::CARDS`]' order).
     fn side(&self, i: usize) -> Option<&BuiltinSide> {
         self.sides.get(i)
     }
@@ -1096,7 +1123,6 @@ impl BuiltinCard {
         Some(v)
     }
 
-    /// Where the tiles run (see [`Model::device`]).
     fn device(&self, run_on: RunOn) -> Value {
         if run_on != RunOn::Cpu && self.sides.iter().any(|s| s.gpu.get().is_none()) {
             return json!({"kind": "pending"});
@@ -1116,7 +1142,6 @@ struct CardRunner {
     gpu: lcc_gpu::bm3d::BuiltinRunner,
     cpu: lcc_denoise::builtin::Builtin,
     card: Arc<BuiltinCard>,
-    /// The leased side ([`BuiltinCard::lease`]).
     side: usize,
 }
 
@@ -1230,7 +1255,6 @@ pub fn serving(dir: Option<&Path>, id: Option<&str>, run_on: RunOn) -> Result<Se
 /// A model that is loaded on first use and kept, shared by the background job and the exports.
 pub(crate) type ModelSlot = Arc<Mutex<Option<Arc<dyn Model>>>>;
 
-// ---------------------------------------------------------------------------------------------------------------------
 // settings and installed models
 
 /// `settings.json` in the models folder.
@@ -1389,7 +1413,6 @@ pub(crate) struct Active {
     pub model: ModelSlot,
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // products
 
 /// Which kind of model photo `p` takes: a raw developed from its sensor data takes a Bayer model, a finished picture
@@ -1408,11 +1431,24 @@ pub(crate) fn eligible(p: &Photo) -> bool {
     domain_of(p).is_some() && matches!(p.source, Source::File { .. }) && !p.deleted
 }
 
-/// A product's name: what it was made from and with.
-pub(crate) fn product_key(fingerprint: &str, p: &Photo) -> String {
+/// A product's name: what it was made from and with. `mosaic` is everything beyond the file that decides the mosaic the
+/// model reads (the photo's pixel-repair and outlier settings, the decoder that reads its camera, and the corrections
+/// of its camera body, which the decode applies): a product made without those is another picture, so changing one of
+/// them makes a new name, never a stale hit. The body's term moves only when that body's confirmed pixels (or the crop
+/// mode they are for) change, so a library's products are made again for the bodies whose map changed and no others.
+pub(crate) fn product_key(fingerprint: &str, p: &Photo, mosaic: &MosaicRepair) -> String {
     let mut h = Hasher128::new();
     h.str("lcdn").u64(u64::from(product::ALGORITHM)).str(fingerprint).str(&crate::media::content_key(p));
+    // (a finished picture has no mosaic: its product doesn't depend on how a raw would be repaired)
+    if domain_of(p) == Some(Domain::BayerToRgb) {
+        mosaic.hash_into(&mut h);
+    }
     h.finish().to_string()
+}
+
+/// The mosaic settings of photo `p` as its plain development reads them (`LoadOptions::for_photo`).
+pub(crate) fn mosaic_of(p: &Photo) -> MosaicRepair {
+    MosaicRepair::of(&crate::media::LoadOptions::for_photo(p), p)
 }
 
 pub(crate) fn product_path(dir: &Path, key: &str) -> PathBuf {
@@ -1460,7 +1496,6 @@ impl Drop for Slot {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // making a product
 
 /// Everything a thread needs to make one product, detached from the session.
@@ -1479,6 +1514,9 @@ pub(crate) struct JobSpec {
     pub parallel: usize,
     /// Where the model runs (the setting).
     pub run_on: RunOn,
+    /// How the photo's mosaic is repaired before the model reads it: the settings its plain development uses
+    /// ([`MosaicRepair`]).
+    pub repair: MosaicRepair,
 }
 
 /// Why a product was not made.
@@ -1532,9 +1570,34 @@ fn loaded(spec: &JobSpec) -> Result<Arc<dyn Model>, MakeError> {
     Ok(m)
 }
 
-/// The cell `[(0,0), (1,0), (0,1), (1,1)]` colours of a Bayer mosaic and so its layout.
-fn layout_of(cfa: &lcc_raw::Cfa) -> Option<Layout> {
+/// The layout of a Bayer mosaic, from the colours of its cell `[(0,0), (1,0), (0,1), (1,1)]`; `None` for any other
+/// pattern. The pattern itself must be the 2 × 2 cell: 16 of X-Trans's 36 phases have a top-left 2 × 2 that reads as a
+/// Bayer cell, and one of those packed as Bayer would hand the model a sensor it was not looking at.
+pub(crate) fn layout_of(cfa: &lcc_raw::Cfa) -> Option<Layout> {
+    if !cfa.is_bayer() {
+        return None;
+    }
     Layout::from_cell([cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)])
+}
+
+/// The mosaic the model reads: the file at `path` decoded and repaired as `repair` says (the photo's plain development
+/// does the same: `files::decode_repaired`), black-subtracted and white-normalised.
+pub(crate) fn input_mosaic(bytes: Vec<u8>, path: &str, repair: &MosaicRepair) -> Result<lcc_raw::Normalized, MakeError> {
+    if lcc_raw::probe(&bytes).is_none() {
+        return Err(MakeError::Unsupported("not a raw file".into()));
+    }
+    let (raw, _) = match crate::files::decode_repaired(&bytes, path, repair) {
+        Ok(r) => r,
+        Err(lcc_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
+        Err(e) => return Err(MakeError::Failed(e.to_string())),
+    };
+    drop(bytes);
+    if raw.cpp != 1 || raw.cfa.is_none() {
+        return Err(MakeError::Unsupported(
+            "only raw files with a colour filter array can be denoised (this one is monochrome or already demosaiced)".into(),
+        ));
+    }
+    raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))
 }
 
 /// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
@@ -1560,27 +1623,25 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
     let (mosaic, layout) = {
         let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
-        if lcc_raw::probe(&bytes).is_none() {
-            return Err(MakeError::Unsupported("not a raw file".into()));
-        }
-        let mut raw = match lcc_raw::decode(&bytes) {
-            Ok(r) => r,
-            Err(lcc_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
-            Err(e) => return Err(MakeError::Failed(e.to_string())),
-        };
-        drop(bytes);
-        // hot, dead and stuck pixels go before the denoiser sees them, as in the plain development
-        crate::files::repair_pixels(&mut raw, &crate::files::RawOptions::for_path(&spec.path, true));
-        if raw.cpp != 1 || !raw.cfa.as_ref().is_some_and(lcc_raw::Cfa::is_bayer) {
-            return Err(MakeError::Unsupported(
-                "only Bayer raw files can be denoised (this one has another sensor layout or is already demosaiced)".into(),
-            ));
-        }
-        let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
-        drop(raw);
-        let layout =
-            n.cfa.as_ref().and_then(layout_of).ok_or_else(|| MakeError::Unsupported("the colour filter layout is not a Bayer pattern".into()))?;
+        let n = input_mosaic(bytes, &spec.path, &spec.repair)?;
+        let layout = n.cfa.as_ref().and_then(layout_of);
         (n, layout)
+    };
+    if cancelled() {
+        return Err(MakeError::Cancelled);
+    }
+    // X-Trans and the other non-Bayer layouts: the model's contract is four RGGB planes, so the mosaic is interpolated
+    // and rebuilt as RGGB first. The picture keeps its size and the sites the two patterns share keep their own
+    // samples; the rest reach the model already interpolated (see docs/denoise.md). This holds the mosaic, its green
+    // plane and the RGGB copy at once, after the decode's memory has gone back.
+    let (mosaic, layout) = match layout {
+        Some(layout) => (mosaic, layout),
+        None => {
+            let _held = crate::memory::work_gate().acquire(mosaic.data.len().saturating_mul(12));
+            let rggb = lcc_raw::demosaic::remosaic_rggb(&mosaic)
+                .ok_or_else(|| MakeError::Unsupported("this sensor layout cannot be read as a Bayer mosaic, so it cannot be denoised".into()))?;
+            (rggb, Layout { dx: 0, dy: 0 })
+        }
     };
     if cancelled() {
         return Err(MakeError::Cancelled);
@@ -1642,22 +1703,32 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
 pub(crate) fn srgb_encoded(d: &lcc_codecs::Decoded) -> lcc_raster::Rgb32f {
     let m = d.space.to_space(&lcc_color::SRGB).to_f32();
     let enc = lcc_color::transfer::linear_to_srgb;
-    let mut image = d.image.clone();
-    if let Some(a) = d.alpha.as_ref().filter(|a| a.width == image.width && a.height == image.height) {
-        // white is (1, 1, 1) in every space here, so it is flattened before the conversion as after it
-        for (p, &av) in image.data.iter_mut().zip(&a.data) {
-            let av = av.clamp(0.0, 1.0);
-            *p = p.map(|c| c * av + (1.0 - av));
-        }
-    }
-    image.map(|p| {
+    // (a float file's NaN and infinity are made finite, a NaN alpha is transparent and a mismatched alpha is none, all as
+    // `to_working` reads them: one NaN pixel would otherwise reach the model's input, and its tile with it)
+    let float = d.float;
+    let clean = move |p: [f32; 3]| if float { p.map(lcc_codecs::finite_sample) } else { p };
+    let to_srgb = |p: [f32; 3]| {
         let q = [
             m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
             m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
             m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
         ];
+        // (what the matrix gives is cleaned for every source, as `to_working` cleans it, then clipped: finite samples near
+        // f32::MAX overflow in the multiply, and a profile's unclamped parametric curve can hand any source an infinity,
+        // which `clamp` would not catch when it is NaN)
+        let q = lcc_codecs::after_matrix(q);
         q.map(|v| enc(v.clamp(0.0, 1.0)))
-    })
+    };
+    match d.finite_alpha() {
+        // no alpha: the one pass makes the result, no copy of the picture is made first
+        None => d.image.map(|p| to_srgb(clean(p))),
+        Some(a) => {
+            // white is (1, 1, 1) in every space here, so it is flattened before the conversion as after it
+            let mut image = d.image.map(clean);
+            lcc_codecs::flatten_onto_white(&mut image, a);
+            image.map(to_srgb)
+        }
+    }
 }
 
 /// [`make_product`] for a finished picture: decode it whole, run the model over it, write what it gives.
@@ -1716,7 +1787,6 @@ fn make_rgb_product(spec: &JobSpec, bytes: Vec<u8>, progress: Option<&Progress>,
     Ok(true)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // the session's state
 
 /// How hard the background work may go (the app picks it from what the user is doing, like the face scan).
@@ -1764,7 +1834,6 @@ pub enum PhotoState {
     /// Its picture is made: the Amount slider works.
     Ready,
     Queued {
-        /// Photos ahead of it (0 = next).
         ahead: usize,
     },
     Running {
@@ -1824,14 +1893,13 @@ pub(crate) struct State {
     /// The index must be made again (the library, the model or the cache changed).
     dirty: bool,
     /// The catalog revision and time of the last index, to look again when photos changed.
-    reindexed: Option<(u64, web_time::Instant)>,
+    pub(crate) reindexed: Option<(u64, web_time::Instant)>,
     queue: VecDeque<PhotoId>,
     /// The photos being made, oldest first: one per graphics card that works ([`Model::lanes`]).
     running: Vec<Running>,
     failed: HashMap<PhotoId, Failure>,
     /// Counts every change of what is ready, so the interface knows to draw again.
     pub generation: u64,
-    /// Photos made since the session started.
     made: u64,
     /// AI Denoise's batch row in the activity stack, while a photo is being made or waits its
     /// turn: the photos done and failed since the queue was last idle, and the time left.
@@ -1844,7 +1912,18 @@ pub(crate) struct State {
     backlog: VecDeque<PhotoId>,
     /// How many photos the queue holds (tests make it small).
     pub(crate) queue_cap: usize,
+    /// The most changed photos the index looks at one by one ([`REINDEX_PHOTOS_MAX`]; tests make it small).
+    pub(crate) reindex_max: usize,
+    /// Photos the index has looked at, in all (tests: an edit looks at the photos it changed, not at every photo).
+    #[cfg(test)]
+    pub(crate) looked_at: usize,
 }
+
+/// The most changed photos [`Session::denoise_reindex`] looks at one by one. Each is a look at its product's file, which
+/// on an external disk or a network share is a seek or a round trip: after a change to many photos at once (a preset
+/// applied to the library, an import's follow-up) the one listing of the products folder that the whole look makes is
+/// far quicker than hundreds of thousands of such looks.
+pub(crate) const REINDEX_PHOTOS_MAX: usize = 128;
 
 impl Default for State {
     fn default() -> Self {
@@ -1868,6 +1947,9 @@ impl Default for State {
             held: HashSet::new(),
             backlog: VecDeque::new(),
             queue_cap: MAX_QUEUE,
+            reindex_max: REINDEX_PHOTOS_MAX,
+            #[cfg(test)]
+            looked_at: 0,
         }
     }
 }
@@ -2013,28 +2095,94 @@ impl Session {
     }
 
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
+        self.denoise_spec_with(p, &mosaic_of(p))
+    }
+
+    /// [`Self::denoise_spec`] for the mosaic settings `mosaic` (an export's, which may differ from the catalog's).
+    fn denoise_spec_with(&self, p: &Photo, mosaic: &MosaicRepair) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_active_for(p)?);
-        let key = product_key(&active.fingerprint, p);
-        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
+        let key = product_key(&active.fingerprint, p, mosaic);
+        Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None, damage: self.media.denoise.damage.clone() }, key))
     }
 
     /// Make the index of ready photos from the products on disk (a directory listing and a hash per photo: no file is
     /// opened). Pictures that appeared or vanished drop the decoded sources they affect. The photo being made is its
     /// job's to report (see [`Self::denoise_check_photo`]).
     pub(crate) fn denoise_reindex(&mut self) {
+        // Only the photos that changed since the last look, while the catalog still knows which: the whole look works
+        // out every photo's product name (its camera's mosaic settings included), which on a library of 386,000 photos
+        // was half a second of the interface's thread every two seconds of editing (issue #2245).
+        if !self.denoise.dirty
+            && let Some((rev, _)) = self.denoise.reindexed
+            && let Some(ids) = self.catalog.touched_since(rev).filter(|ids| ids.len() <= self.denoise.reindex_max)
+            && let Some(dir) = self.denoise_products_dir().filter(|_| self.denoise_any_active())
+        {
+            self.denoise_reindex_photos(&dir, &ids);
+            return;
+        }
+        self.denoise_reindex_all();
+    }
+
+    /// [`Self::denoise_reindex`] for photos `ids` only (at most [`REINDEX_PHOTOS_MAX`]: each is a look at its file) (the products in `dir`): what the whole look would find for them.
+    fn denoise_reindex_photos(&mut self, dir: &Path, ids: &[PhotoId]) {
+        self.denoise.reindexed = Some((self.catalog.revision, web_time::Instant::now()));
+        let damage = self.media.denoise.damage.clone();
+        let mut changed = false;
+        for &id in ids {
+            #[cfg(test)]
+            {
+                self.denoise.looked_at += 1;
+            }
+            // (a photo being made is left out, as the whole look leaves it out: its job reports its picture)
+            let running = self.denoise.running.iter().any(|r| r.photo == id);
+            let spec = self.catalog.photo(id).filter(|p| !running && eligible(p)).and_then(|p| {
+                let active = self.denoise_active_for(p)?;
+                let key = product_key(&active.fingerprint, p, &mosaic_of(p));
+                let product = product_path(dir, &key);
+                product.is_file().then(|| DenoiseSpec { product, key, make: None, damage: damage.clone() })
+            });
+            match spec {
+                Some(spec) => {
+                    if self.media.denoise.spec(id).is_none_or(|old| old.key != spec.key) {
+                        self.media.denoise.set(id, spec);
+                        self.media.forget(id);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if self.media.denoise.spec(id).is_some() {
+                        self.media.denoise.remove(id);
+                        self.media.forget(id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.denoise.generation += 1;
+        }
+    }
+
+    /// [`Self::denoise_reindex`] over every photo, from the products the folder holds.
+    fn denoise_reindex_all(&mut self) {
         self.denoise.dirty = false;
         self.denoise.reindexed = Some((self.catalog.revision, web_time::Instant::now()));
         let running: Vec<PhotoId> = self.denoise.running.iter().map(|r| r.photo).collect();
         let mut now: HashMap<PhotoId, DenoiseSpec> = HashMap::new();
+        let damage = self.media.denoise.damage.clone();
         if let Some(dir) = self.denoise_products_dir().filter(|_| self.denoise_any_active()) {
             let names: HashSet<String> =
                 products_in(&dir).into_iter().filter_map(|(p, _, _)| p.file_stem().and_then(|s| s.to_str()).map(str::to_string)).collect();
             if !names.is_empty() {
                 for p in self.catalog.photos().filter(|p| eligible(p) && !running.contains(&p.id)) {
+                    #[cfg(test)]
+                    {
+                        self.denoise.looked_at += 1;
+                    }
                     let Some(active) = self.denoise_active_for(p) else { continue };
-                    let key = product_key(&active.fingerprint, p);
+                    let key = product_key(&active.fingerprint, p, &mosaic_of(p));
                     if names.contains(&key) {
-                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
+                        now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None, damage: damage.clone() });
                     }
                 }
             }
@@ -2229,9 +2377,13 @@ impl Session {
             .collect()
     }
 
-    fn denoise_job_spec(&self, p: &Photo, parallel: usize) -> Option<JobSpec> {
+    /// The job that makes photo `p`'s product. `settings`: the develop settings an export renders with, when they are
+    /// not the catalog's (the product is then the one those settings read: the picture is made from the mosaic as
+    /// the export's plain development has it); `None`: the photo's own.
+    fn denoise_job_spec(&self, p: &Photo, parallel: usize, settings: Option<&DevelopSettings>) -> Option<JobSpec> {
         let Source::File { path } = &p.source else { return None };
-        let (spec, _) = self.denoise_spec(p)?;
+        let repair = settings.map_or_else(|| mosaic_of(p), |s| MosaicRepair::of(&crate::media::LoadOptions::of(s), p));
+        let (spec, _) = self.denoise_spec_with(p, &repair)?;
         let active = self.denoise_active_for(p)?;
         Some(JobSpec {
             path: path.clone(),
@@ -2244,6 +2396,7 @@ impl Session {
             loader: self.denoise.loader.clone(),
             parallel,
             run_on: self.denoise.settings.run_on(),
+            repair,
         })
     }
 
@@ -2254,7 +2407,7 @@ impl Session {
             if !eligible(&p) || self.media.denoise.spec(id).is_some() {
                 continue;
             }
-            let Some(spec) = self.denoise_job_spec(&p, parallel) else { continue };
+            let Some(spec) = self.denoise_job_spec(&p, parallel, None) else { continue };
             // another session or an export may have made it since it was queued
             if product::is_current(&spec.product, &spec.key) {
                 self.denoise_check_photo(id);
@@ -2397,6 +2550,42 @@ impl Session {
         self.denoise.generation += 1;
     }
 
+    /// Take in the pictures that a read found damaged (issue #1947). Each such photo stops counting as denoised (its
+    /// slider would otherwise do nothing while it says Ready), its damaged file is removed so the next request makes
+    /// it again instead of finding it "current", and the photo shows a failure that says so, with Try again. Nothing
+    /// is made again on its own: one failing disk must not queue a model run for every photo on it. Logged once a file.
+    pub(crate) fn denoise_take_damage(&mut self) {
+        let reports = self.media.denoise.damage.take();
+        if reports.is_empty() {
+            return;
+        }
+        for (path, why) in reports {
+            let ids: Vec<PhotoId> =
+                self.media.denoise.ids().into_iter().filter(|id| self.media.denoise.spec(*id).is_some_and(|s| s.product == path)).collect();
+            let Some(&first) = ids.first() else { continue };
+            let Some(key) = self.media.denoise.spec(first).map(|s| s.key.clone()) else { continue };
+            let removed = match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            let name = self.catalog.photo(first).map(|p| p.file_name.clone()).unwrap_or_default();
+            log::warn!("denoise: the cached denoised picture of {name} ({}) is damaged: {why}; removed: {removed:?}", path.display());
+            let why = match removed {
+                Ok(()) => "its saved AI Denoise picture was damaged on disk and was removed; Try again makes it again".to_string(),
+                Err(e) => {
+                    format!("its saved AI Denoise picture is damaged on disk and could not be removed ({e}); delete {} and try again", path.display())
+                }
+            };
+            for id in ids {
+                self.media.denoise.remove(id);
+                self.media.forget(id);
+                self.denoise.failed.insert(id, Failure { key: key.clone(), why: why.clone(), unsupported: false });
+            }
+            self.denoise.generation += 1;
+        }
+    }
+
     /// Delete every product of this library (they are made again when wanted).
     pub(crate) fn denoise_clear(&mut self) -> (usize, u64) {
         self.denoise_cancel(None, true);
@@ -2425,6 +2614,7 @@ impl Session {
         if self.denoise.dirty || stale {
             self.denoise_reindex();
         }
+        self.denoise_take_damage();
         self.denoise_poll();
         if !self.denoise_any_active() || self.denoise_products_dir().is_none() {
             return;
@@ -2579,7 +2769,9 @@ impl Session {
             return Err(format!("{name}: Denoise needs a catalog on disk to keep its pictures in"));
         }
         self.denoise_check_photo(id);
-        let Some(job) = self.denoise_job_spec(&p, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None)) else {
+        let Some(job) =
+            self.denoise_job_spec(&p, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None), Some(settings))
+        else {
             return Ok(None);
         };
         let label = name.clone();
@@ -2590,7 +2782,7 @@ impl Session {
             Err(MakeError::Failed(why)) => Err(format!("{label}: could not denoise: {why}")),
             Err(MakeError::Cancelled) => Err(format!("{label}: denoise was cancelled")),
         });
-        Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make) }, loader)))
+        Ok(Some((DenoiseSpec { product: job.product, key: job.key, make: Some(make), damage: self.media.denoise.damage.clone() }, loader)))
     }
 }
 
@@ -2637,7 +2829,6 @@ mod gpu_tests {
         two_cards(Err(lcc_gpu::nn::NO_SECOND_CARD.into()), editing)
     }
 
-    /// The two cards' sides, set up as given.
     fn two_cards(second: Result<GpuSide, String>, editing: Result<GpuSide, String>) -> [CardSide; 2] {
         use lcc_gpu::nn::Card;
         let side = |card, g| {
@@ -3217,5 +3408,208 @@ mod gpu_tests {
         assert_eq!(at_once, 8, "the next photo runs on the CPU, even with the card chosen");
         forget_builtin_card(&dir.join(GPU_SETUP_MARKER));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod finite_input_tests {
+    use super::*;
+
+    /// A decoded 3 x 2 float EXR whose first pixels are `samples`.
+    fn float_picture(samples: &[[f32; 3]]) -> lcc_codecs::Decoded {
+        let data: Vec<f32> = (0..3 * 2 * 3).map(|i| 0.25 + (i % 5) as f32 / 10.0).collect();
+        let exr = lcc_codecs::encode_exr(3, 2, 3, &data, &lcc_codecs::ExrOptions { half: false, primaries: lcc_color::REC2020 }).unwrap();
+        let mut d = lcc_codecs::decode(&exr, lcc_codecs::DecodeOptions::default()).unwrap();
+        assert!(d.float, "an EXR is a float source");
+        d.image.data[..samples.len()].copy_from_slice(samples);
+        d
+    }
+
+    /// The model's input is made of finite numbers whatever a float file holds: NaN and infinity samples and a NaN alpha
+    /// (a NaN alpha used to survive `clamp` and turn its pixel NaN, and one NaN pixel spoils its whole tile).
+    #[test]
+    fn a_float_pictures_nan_and_infinity_do_not_reach_the_models_input() {
+        let mut d = float_picture(&[[f32::NAN, 0.5, 0.5], [f32::INFINITY, f32::NEG_INFINITY, 0.5], [0.5, 0.5, f32::NAN]]);
+        let rgb = srgb_encoded(&d);
+        assert!(rgb.data.iter().all(|p| p.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c))), "{:?}", &rgb.data[..3]);
+        assert_eq!(rgb.data[0][0], 0.0, "NaN is black");
+        assert!(rgb.data[1][0] > 0.999, "+inf is white, clipped: {}", rgb.data[1][0]);
+        // a NaN alpha is transparent, which is white once flattened
+        d.alpha = Some(lcc_raster::Plane { width: 3, height: 2, data: vec![f32::NAN, 1.0, 0.0, f32::INFINITY, 0.5, 1.0] });
+        let rgb = srgb_encoded(&d);
+        assert!(rgb.data.iter().all(|p| p.iter().all(|c| c.is_finite())), "{:?}", &rgb.data[..3]);
+        assert!(rgb.data[0].iter().all(|c| *c > 0.999), "the NaN-alpha pixel is flattened to white: {:?}", rgb.data[0]);
+    }
+
+    const PIXELS: [[f32; 3]; 6] = [
+        [f32::INFINITY; 3],
+        [f32::NAN, 0.2, 0.2],
+        [f32::NEG_INFINITY, 0.5, 0.5],
+        [f32::MAX, -f32::MAX, f32::MAX],
+        [f32::MAX, 0.0, 0.0],
+        [0.3, 0.4, 0.5],
+    ];
+
+    /// `to_working`'s linear samples as display-encoded 8-bit sRGB, the common ground the three readers are compared on
+    /// (the working space is what the picture says it is: the matrix to sRGB is the picture's own).
+    fn working_as_srgb8(d: &lcc_codecs::Decoded) -> Vec<[u8; 3]> {
+        let m = lcc_color::REC2020.to_space(&lcc_color::SRGB).to_f32();
+        d.to_working()
+            .data
+            .iter()
+            .map(|p| {
+                let q = lcc_codecs::after_matrix([
+                    m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2],
+                    m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
+                    m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
+                ]);
+                q.map(lcc_color::transfer::encode_srgb8)
+            })
+            .collect()
+    }
+
+    /// The three readers of a float picture (the 8-bit sRGB copy, the denoise model's input, the working space) read the same
+    /// picture the same way: for +infinity, NaN, -infinity, finite samples at `f32::MAX` and a NaN alpha, in the working space
+    /// and in one with negative matrix coefficients. The 8-bit copy and the model's input go to sRGB directly (so they agree
+    /// on every sample, to the rounding of the encoding); the working space is compared on the samples that do not overflow.
+    #[test]
+    fn the_three_readers_of_a_float_picture_agree_on_non_finite_samples_and_alpha() {
+        for named in [None, Some(lcc_codecs::NamedSpace::ProPhoto), Some(lcc_codecs::NamedSpace::DisplayP3)] {
+            let mut d = float_picture(&PIXELS);
+            if let Some(n) = named {
+                d.space = lcc_codecs::SourceSpace::named(n, lcc_codecs::SpaceOrigin::Container);
+            }
+            let (bytes, model) = (d.to_srgb8(), srgb_encoded(&d));
+            for (i, (b, m)) in bytes.data.iter().zip(&model.data).enumerate() {
+                for k in 0..3 {
+                    let want = (m[k] * 255.0).round();
+                    assert!((f32::from(b[k]) - want).abs() <= 1.0, "{named:?}: pixel {i} channel {k}: 8-bit {} vs model {}", b[k], m[k]);
+                }
+                assert_eq!(b[3], 255, "no alpha: opaque");
+            }
+            if named.is_none() {
+                // (in the working space, both ways round: nothing overflows but what is infinite or huge, and that is clipped alike)
+                let working = working_as_srgb8(&d);
+                for (i, (w, b)) in working.iter().zip(&bytes.data).enumerate() {
+                    for k in 0..3 {
+                        assert!(w[k].abs_diff(b[k]) <= 1, "{named:?}: pixel {i} channel {k}: working {} vs 8-bit {}", w[k], b[k]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A picture that is not a float source is read as it is (no clean, no overflow check): the model's input agrees with the 8-bit
+    /// copy, with and without alpha and in a space that needs the matrix, and a float source with the same samples (all finite)
+    /// gives the same input.
+    #[test]
+    fn a_picture_that_is_not_float_is_read_as_it_is() {
+        let pixels = [[0.1, 0.5, 0.9], [0.0, 1.0, 0.25], [0.3, 0.3, 0.3], [0.8, 0.2, 0.6], [0.5; 3], [0.9, 0.9, 0.1]];
+        for named in [None, Some(lcc_codecs::NamedSpace::ProPhoto)] {
+            for with_alpha in [false, true] {
+                let mut d = float_picture(&pixels);
+                if let Some(n) = named {
+                    d.space = lcc_codecs::SourceSpace::named(n, lcc_codecs::SpaceOrigin::Container);
+                }
+                if with_alpha {
+                    d.alpha = Some(lcc_raster::Plane { width: 3, height: 2, data: vec![1.0, 0.5, 0.0, 0.25, 0.75, 1.0] });
+                }
+                let as_float = srgb_encoded(&d);
+                d.float = false;
+                let model = srgb_encoded(&d);
+                assert_eq!(model.data, as_float.data, "{named:?} alpha {with_alpha}: finite samples read the same either way");
+                // (the 8-bit copy keeps its alpha as a byte where the model's input flattens it onto white: compared without)
+                let bytes = d.to_srgb8();
+                for (i, (b, m)) in bytes.data.iter().zip(&model.data).enumerate().filter(|_| !with_alpha) {
+                    for k in 0..3 {
+                        assert!((f32::from(b[k]) - (m[k] * 255.0).round()).abs() <= 1.0, "{named:?} alpha {with_alpha} pixel {i} channel {k}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A NaN alpha is transparent, infinity is clipped to 0..1, and a plane of another size is no alpha, in all three: the
+    /// flattened colours agree with what flattening a grey onto white gives, and the 8-bit copy keeps the alpha as a byte (0
+    /// for NaN).
+    #[test]
+    fn the_three_readers_agree_on_alpha() {
+        let mut d = float_picture(&[[0.3; 3]; 6]);
+        d.alpha = Some(lcc_raster::Plane { width: 3, height: 2, data: vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, 1.0, 0.0] });
+        let kept = [0.0f32, 1.0, 0.0, 0.5, 1.0, 0.0];
+        let (bytes, model, working) = (d.to_srgb8(), srgb_encoded(&d), working_as_srgb8(&d));
+        let alphas: Vec<u8> = bytes.data.iter().map(|p| p[3]).collect();
+        assert_eq!(alphas, [0, 255, 0, 128, 255, 0], "NaN and -inf are 0, +inf is 1");
+        for (i, keep) in kept.into_iter().enumerate() {
+            // a grey flattened onto white (in linear light), encoded
+            let want = lcc_color::transfer::linear_to_srgb(0.3 * keep + (1.0 - keep));
+            for k in 0..3 {
+                assert!((model.data[i][k] - want).abs() < 0.01, "pixel {i}: the model's input {} vs {want}", model.data[i][k]);
+                assert!((f32::from(working[i][k]) / 255.0 - want).abs() < 0.01, "pixel {i}: working space {} vs {want}", working[i][k]);
+            }
+        }
+        // a plane of another size is no alpha at all: opaque and unflattened, in all three (the same number of samples in
+        // another shape too)
+        d.alpha = Some(lcc_raster::Plane { width: 2, height: 3, data: vec![0.0; 6] });
+        let (bytes, model, working) = (d.to_srgb8(), srgb_encoded(&d), working_as_srgb8(&d));
+        let want = lcc_color::transfer::linear_to_srgb(0.3);
+        for i in 0..6 {
+            assert_eq!(bytes.data[i][3], 255, "opaque");
+            for k in 0..3 {
+                assert!((model.data[i][k] - want).abs() < 0.01 && (f32::from(working[i][k]) / 255.0 - want).abs() < 0.01, "pixel {i}");
+                assert!((f32::from(bytes.data[i][k]) / 255.0 - want).abs() < 0.01, "pixel {i}");
+            }
+        }
+    }
+
+    /// Finite samples at plus or minus `f32::MAX` overflow in a matrix with coefficients over 1 (infinity): the 8-bit copy and
+    /// the model's input still agree and are numbers, for every sign pattern, and a pattern that overflows in the matrix alone
+    /// exists (so the test is about the overflow it names). An infinite grey in such a space is white, not the black the
+    /// infinity - infinity of an uncleaned sample would give.
+    #[test]
+    fn a_matrix_overflow_reads_alike_in_the_8_bit_copy_and_the_models_input() {
+        for named in [lcc_codecs::NamedSpace::ProPhoto, lcc_codecs::NamedSpace::DisplayP3] {
+            let space = lcc_codecs::SourceSpace::named(named, lcc_codecs::SpaceOrigin::Container);
+            let m = space.to_space(&lcc_color::SRGB).to_f32();
+            let mut overflows = false;
+            for bits in 0..8u8 {
+                let sign = |k: u8| if bits & (1 << k) == 0 { f32::MAX } else { -f32::MAX };
+                let pixel = [sign(0), sign(1), sign(2)];
+                overflows |= m.iter().any(|row| !(row[0] * pixel[0] + row[1] * pixel[1] + row[2] * pixel[2]).is_finite());
+                let mut d = float_picture(&[pixel]);
+                d.space = space.clone();
+                let (bytes, model) = (d.to_srgb8(), srgb_encoded(&d));
+                for k in 0..3 {
+                    assert!(model.data[0][k].is_finite() && (0.0..=1.0).contains(&model.data[0][k]), "{named:?} {pixel:?}: {:?}", model.data[0]);
+                    assert!(
+                        (f32::from(bytes.data[0][k]) - model.data[0][k] * 255.0).abs() <= 1.0,
+                        "{named:?} {pixel:?}: {:?} vs {:?}",
+                        bytes.data[0],
+                        model.data[0]
+                    );
+                }
+            }
+            assert!(overflows, "{named:?}: some sign pattern overflows in the matrix alone");
+            // an infinite grey is white through the matrix (cleaned to 65504 first), in the 8-bit copy and in the model's input
+            let mut d = float_picture(&[[f32::INFINITY; 3]]);
+            d.space = space;
+            assert_eq!(d.to_srgb8().data[0][..3], [255, 255, 255], "{named:?}");
+            assert!(srgb_encoded(&d).data[0].iter().all(|c| *c > 0.999), "{named:?}");
+        }
+    }
+
+    /// An overflow in the colour matrix is read as the table says: +infinity white (clipped), NaN and -infinity black. Pinned
+    /// on the model's input with a ProPhoto sample at `f32::MAX` in red only: its row of the matrix to sRGB has a coefficient over 1
+    /// (+infinity: white) and a negative one (a large negative number: 0.0), and a grey at `f32::MAX` whose terms of both signs
+    /// give infinity - infinity (NaN: 0.0).
+    #[test]
+    fn the_models_input_pins_what_a_matrix_overflow_becomes() {
+        let mut d = float_picture(&[[f32::MAX, 0.0, 0.0]]);
+        d.space = lcc_codecs::SourceSpace::named(lcc_codecs::NamedSpace::ProPhoto, lcc_codecs::SpaceOrigin::Container);
+        let m = d.space.to_space(&lcc_color::SRGB).to_f32();
+        assert!(m[0][0] > 1.0 && m[1][0] < 0.0, "the fixture overflows to +infinity in red and is a large negative number in green: {m:?}");
+        let rgb = srgb_encoded(&d);
+        assert!(rgb.data[0][0] > 0.9999, "+infinity out of the matrix is white: {}", rgb.data[0][0]);
+        assert_eq!(rgb.data[0][1], 0.0, "a large negative number is black");
     }
 }

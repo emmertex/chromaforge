@@ -155,7 +155,14 @@ impl Multipart {
 }
 
 /// Copy exactly `len` bytes from `r` (fewer or more is an error: the Content-Length is promised).
-fn copy_exact(mut r: impl Read, len: u64, w: &mut impl Write, buf: &mut [u8], mut sent: u64, progress: &mut dyn FnMut(u64)) -> Result<u64, NetError> {
+pub(crate) fn copy_exact(
+    mut r: impl Read,
+    len: u64,
+    w: &mut impl Write,
+    buf: &mut [u8],
+    mut sent: u64,
+    progress: &mut dyn FnMut(u64),
+) -> Result<u64, NetError> {
     let mut left = len;
     while left > 0 {
         let want = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());

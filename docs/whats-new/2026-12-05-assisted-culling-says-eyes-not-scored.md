@@ -1,0 +1,2 @@
+### Assisted Culling says when it could not score open eyes
+- When the face model is not downloaded, cannot be used, or fails on some photos, Assisted Culling used to give scores without the Eyes Open part and say nothing. It now ends with a message that Eyes Open was not scored and why, so a lower or flatter score is not a mystery. Auto Orient (the Photo menu) also says, per photo in its result, why a photo was not turned (already upright, not sure enough, turned by hand meanwhile, a video clip).

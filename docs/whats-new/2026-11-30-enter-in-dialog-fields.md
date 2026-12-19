@@ -1,0 +1,2 @@
+### Enter confirms more dialogs
+- In the Smart Collection dialog (its name and the rules' values), Edit Capture Time, Edit Color Label Names, Rename Photos, New Preset and its folder, and the Export settings, in the dialog and in the Export module's column (folder, subfolder, file naming; in the module, Enter starts the export), Enter in a text box now does what the dialog's main button does, when that button is on.

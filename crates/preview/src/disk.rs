@@ -1,35 +1,6 @@
-//! Rendered thumbnails on disk: `<dir>/<2 hex>/<32 hex>.lcthumb`, bounded in bytes.
-//!
-//! The cache is disposable: files are written via temp + rename (readers never see partial
-//! files) but not fsynced; unreadable files are deleted and re-rendered. When the total size
-//! exceeds the budget, the least recently used files (by modification time) are removed down to
-//! 80 % of the budget.
-//!
-//! **The cache is nobody's pictures** (issues #610, #1066). A library is often in the person's
-//! Pictures folder, which photo galleries and backups look through, so:
-//! - its files are JPEG data under a name that is no picture's ([`EXT`]). They used to be
-//!   `.jpg`, and every thumbnail (one per photo, size and state of its edits) showed up in the
-//!   system's gallery as a photo of the person's. Files from then are taken over under the new
-//!   name: one that is asked for at once, the rest when the cache is tidied
-//!   ([`DiskCache::take_over_old`], which the engine does once per folder in the background).
-//!   Nothing is rendered again for it.
-//! - reading writes nothing. A file's date was brought forward on every read, so every launch
-//!   made every thumbnail in view look new; now only one that was not used for [`STALE`] is
-//!   touched. What was read in this session is remembered in memory, and a full cache lets it
-//!   go last.
-//! - a folder that holds nothing but the cache is tagged as one ([`TAG`]): when the cache
-//!   makes it, and when it is tidied.
-//!
-//! An older build that is run again writes `.jpg` files once more; in a folder that was tidied
-//! already those are taken over one by one as they are asked for, and the rest go as the cache
-//! fills.
-//!
-//! The cache only ever lists, counts, renames or deletes files of its own name shape
-//! (`<2 hex>/<32 hex>.lcthumb`, the `.jpg` of before, and the `<32 hex>.tmp…` temp files of
-//! [`DiskCache::put`], see [`is_cache_file`]): the directory may be shared with other files
-//! (e.g. a library opened on a photo folder that already has a `thumbs/` folder), and those are
-//! never touched (issue #98). A shard directory that is a symlink or junction is not followed
-//! (issue #1504).
+//! Disk thumbnail cache: `<dir>/<2 hex>/<32 hex>.lcthumb`, bounded in bytes (pruned oldest-mtime-first to 80% budget).
+//! Temp+rename writes (no fsync); corrupt files are deleted. Uses `.lcthumb` (migrating legacy `.jpg`) and `.nomedia`/tag
+//! so OS galleries ignore it (#610, #1066). Only touches own-shape files (#98); ignores symlinked shards (#1504).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -41,22 +12,14 @@ use crate::Hash128;
 
 const QUALITY: u8 = 90;
 
-/// What a cached thumbnail's file is named after its key: not a picture's ending, so that
-/// nothing that looks for the person's photos takes the cache for them.
 pub const EXT: &str = "lcthumb";
-/// What it was named before (JPEG data then as now).
 const OLD_EXT: &str = "jpg";
-/// What a small record kept beside the thumbnails is named: not a picture but an analysis
-/// result, such as a photo's eyes ([`DiskCache::put_data`]).
 pub const DATA_EXT: &str = "lcdata";
 
-/// How long a thumbnail goes unused before a read brings its date forward (the date is what a
-/// full cache lets go by, oldest first). Reads within it write nothing.
+/// Min age before a read updates mtime (avoids write amplification on launch).
 pub const STALE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
-/// The file that says the cache has looked through its folder for thumbnails under the name
-/// of before and taken them over ([`DiskCache::take_over_old`]): written after a whole pass,
-/// whatever else the folder holds, so that it is done once.
+/// Marker file written after `take_over_old` completes a full pass.
 const TIDIED: &str = crate::legacy::TIDIED;
 
 /// Files an operating system leaves in a folder that was looked at: nobody's, and no reason
@@ -119,6 +82,7 @@ pub struct DiskCache {
     known: AtomicU64,
     /// A background count for [`Self::known_size`] is running ([`Self::claim_count`],
     /// [`crate::PreviewCache::disk_size_now_with`]).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     sizing: std::sync::atomic::AtomicBool,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
@@ -128,6 +92,9 @@ pub struct DiskCache {
     /// Pictures a full cache lets go only after everything else ([`Self::keep_last`]): the edited
     /// photos' latest previews, the only pictures of their edits (a photo as shot has its camera JPEG).
     last: Mutex<std::collections::HashSet<u128>>,
+    /// The set of [`Self::keep_last`] is being worked out (in the background, issue #979): a full
+    /// cache prunes nothing meanwhile, so the pictures to keep last are not let go before they are known.
+    last_pending: std::sync::atomic::AtomicBool,
 }
 
 impl DiskCache {
@@ -143,14 +110,40 @@ impl DiskCache {
             writes: AtomicU64::new(0),
             read: Mutex::new(Default::default()),
             last: Mutex::new(Default::default()),
+            last_pending: Default::default(),
         }
     }
 
     /// Let the pictures under `keys` go last when the cache is full (after the ones read in this
     /// session too): the edited photos' latest previews (a full cache pruned the rendered edits and
-    /// the loupe had nothing but the unedited camera JPEG). Replaces the set.
+    /// the loupe had nothing but the unedited camera JPEG). Added to the set (keys added one by one
+    /// with [`Self::keep_last_one`] meanwhile stay), and the set is known from now on
+    /// ([`Self::keep_last_pending`]).
     pub fn keep_last(&self, keys: impl IntoIterator<Item = Hash128>) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = keys.into_iter().map(|k| k.0).collect();
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).extend(keys.into_iter().map(|k| k.0));
+        self.last_pending.store(false, Ordering::Release);
+    }
+
+    /// Say that [`Self::keep_last`]'s set is being worked out: until it is given (or
+    /// [`Self::keep_last_unknown`] says it won't be), a full cache prunes nothing.
+    pub fn keep_last_pending(&self) {
+        self.last_pending.store(true, Ordering::Release);
+    }
+
+    /// The set [`Self::keep_last_pending`] waited for won't come (the work was stopped): the cache
+    /// prunes again as it fills, with the keys it has.
+    pub fn keep_last_unknown(&self) {
+        self.last_pending.store(false, Ordering::Release);
+    }
+
+    /// Whether [`Self::keep_last`]'s set is still being worked out.
+    pub fn is_keep_last_pending(&self) -> bool {
+        self.last_pending.load(Ordering::Acquire)
+    }
+
+    /// Whether `key` is among the pictures a full cache lets go last ([`Self::keep_last`]).
+    pub fn is_kept_last(&self, key: Hash128) -> bool {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).contains(&key.0)
     }
 
     /// Add one key to [`Self::keep_last`]'s set.
@@ -336,7 +329,8 @@ impl DiskCache {
         self.known.store(*used, Ordering::Relaxed);
         let over = *used > self.budget();
         drop(total);
-        if over {
+        // (not while the pictures to keep last are being worked out: the first write after prunes)
+        if over && !self.is_keep_last_pending() {
             self.prune();
         }
     }
@@ -517,11 +511,13 @@ impl DiskCache {
 
     /// Claim the one background count of the size: false while another runs. The claimant calls
     /// [`Self::size`] off the interface's thread, then [`Self::count_ended`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn claim_count(&self) -> bool {
         !self.sizing.swap(true, Ordering::AcqRel)
     }
 
     /// The background count claimed by [`Self::claim_count`] ended (or never started).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn count_ended(&self) {
         self.sizing.store(false, Ordering::Release);
     }

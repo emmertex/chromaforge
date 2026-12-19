@@ -9,7 +9,9 @@
 //!
 //! Sources: own design (reuses the export render jobs and `lcc_video_export::SequenceWriter`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
 
 use lcc_catalog::{MediaKind, PhotoId};
 use lcc_pipeline::{OutputDepth, OutputSpace};
@@ -125,7 +127,6 @@ impl Options {
         })
     }
 
-    /// Frames for `photos` photos.
     pub fn frames(&self, photos: usize) -> u64 {
         let n = photos as u64;
         n.saturating_mul(u64::from(self.hold)).saturating_add(n.saturating_sub(1).saturating_mul(u64::from(self.crossfade)))
@@ -255,6 +256,7 @@ pub fn place(img: &Rgba8, w: usize, h: usize, fill: bool) -> Rgb32f {
     })
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn blend(a: &Rgb32f, b: &Rgb32f, t: f32) -> Rgb32f {
     let mut o = a.clone();
     for (d, q) in o.data.iter_mut().zip(&b.data) {

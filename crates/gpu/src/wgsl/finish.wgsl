@@ -272,9 +272,9 @@ fn curves_in_prophoto(d: vec3<f32>, hdr: bool) -> vec3<f32> {
         let c = clamp(q, vec3<f32>(0.0), vec3<f32>(1.0));
         e0 = vec3<f32>(lin_to_srgb(c.x), lin_to_srgb(c.y), lin_to_srgb(c.z));
     }
-    // process V15's Levels, just before the curves (`FinishParams::levels_pp`)
+    // process V15's Brightness and Levels, just before the curves (`FinishParams::levels_pp`)
     if (pu(F_LEVELS_PP) != 0u) {
-        e0 = levels3(e0, hdr);
+        e0 = brightness_levels(e0, hdr);
     }
     var e = e0;
     if (pu(F_PPCURVES) != 0u) {
@@ -335,17 +335,83 @@ fn levels_stage(o: u32, off: u32, x: f32, hdr: bool) -> f32 {
     return y;
 }
 
+// `brightness::curve`: v·E / (1 + v·(E − 1)) on 0..1. Above 1 an SDR render holds 1; an HDR render (headroom `h`, the encoded
+// peak) applies the same curve rescaled onto 1..h and passes values above `h` through. Below 0 the result is 0.
+// `e` is E = e^phi from the parameter block.
+fn brightness_curve(v0: f32, e: f32, hdr: bool, h: f32) -> f32 {
+    let v = min(max(v0, 0.0), 10000.0);
+    if (v < 1.0) {
+        return v * e / (1.0 + v * (e - 1.0));
+    }
+    if (!hdr) {
+        return 1.0;
+    }
+    if (v < h) {
+        let r = h - 1.0;
+        let x = (v - 1.0) / r;
+        return 1.0 + r * (x * e / (1.0 + x * (e - 1.0)));
+    }
+    return v;
+}
 
-// `levels::LevelsK::apply`: each channel's stage, then the master's.
-fn levels3(e: vec3<f32>, hdr: bool) -> vec3<f32> {
-    let c = vec3<f32>(
-        levels_stage(F_LEVELS_R, pu(F_LEVELS_OFF_R), e.x, hdr),
-        levels_stage(F_LEVELS_G, pu(F_LEVELS_OFF_G), e.y, hdr),
-        levels_stage(F_LEVELS_B, pu(F_LEVELS_OFF_B), e.z, hdr));
+// One channel of `BrightnessK::apply`: the brightest takes `vp`, the darkest `mp`, the others sit between by hue.
+fn brightness_channel(v: f32, mx: f32, mn: f32, range: f32, vp: f32, mp: f32) -> f32 {
+    if (v >= mx) {
+        return vp;
+    }
+    if (v <= mn) {
+        return mp;
+    }
+    return mp + (v - mn) / range * (vp - mp);
+}
+
+// `BrightnessK::apply_with`: the brightest channel gets the curve, the hue is kept, the saturation is a blend of the
+// original and the per-channel one (weight `F_BRIGHTNESS_W`).
+fn brightness_core(c0: vec3<f32>, hdr: bool, h: f32) -> vec3<f32> {
+    let e = pf(F_BRIGHTNESS_E);
+    let w = pf(F_BRIGHTNESS_W);
+    let c = min(max(c0, vec3<f32>(0.0)), vec3<f32>(10000.0));
+    let mx = max(c.x, max(c.y, c.z));
+    let mn = min(c.x, min(c.y, c.z));
+    if (mx <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let vp = brightness_curve(mx, e, hdr, h);
+    let range = mx - mn;
+    if (range <= 0.0) {
+        return vec3<f32>(vp);
+    }
+    let mp = (1.0 - w) * vp * (mn / mx) + w * brightness_curve(mn, e, hdr, h);
     return vec3<f32>(
-        levels_stage(F_LEVELS_M, pu(F_LEVELS_OFF_M), c.x, hdr),
-        levels_stage(F_LEVELS_M, pu(F_LEVELS_OFF_M), c.y, hdr),
-        levels_stage(F_LEVELS_M, pu(F_LEVELS_OFF_M), c.z, hdr));
+        brightness_channel(c.x, mx, mn, range, vp, mp),
+        brightness_channel(c.y, mx, mn, range, vp, mp),
+        brightness_channel(c.z, mx, mn, range, vp, mp));
+}
+
+// `BrightnessK::apply`
+fn brightness_apply(c0: vec3<f32>, hdr: bool) -> vec3<f32> {
+    return brightness_core(c0, hdr, max(pf(F_BRIGHTNESS_H), 1.0));
+}
+
+// Brightness, then Levels (each channel's own stage first, then the master's): one call site per process
+// (`finish::finish_with`), on output values before V10 and in the wide curve space from V10.
+fn brightness_levels(e0: vec3<f32>, hdr: bool) -> vec3<f32> {
+    var e = e0;
+    if (pu(F_BRIGHTNESS) != 0u) {
+        e = brightness_apply(e, hdr);
+    }
+    // --- Levels: each channel's own stage first, then the master's (one call site, as `finish_with`)
+    if (pu(F_LEVELS) != 0u) {
+        let c = vec3<f32>(
+            levels_stage(F_LEVELS_R, pu(F_LEVELS_OFF_R), e.x, hdr),
+            levels_stage(F_LEVELS_G, pu(F_LEVELS_OFF_G), e.y, hdr),
+            levels_stage(F_LEVELS_B, pu(F_LEVELS_OFF_B), e.z, hdr));
+        e = vec3<f32>(
+            levels_stage(F_LEVELS_M, pu(F_LEVELS_OFF_M), c.x, hdr),
+            levels_stage(F_LEVELS_M, pu(F_LEVELS_OFF_M), c.y, hdr),
+            levels_stage(F_LEVELS_M, pu(F_LEVELS_OFF_M), c.z, hdr));
+    }
+    return e;
 }
 
 // The exact sRGB curve (`lcc_color::transfer`), unbounded above 1 as HDR renders encode.
@@ -404,10 +470,12 @@ fn point_apply(pw: array<f32, POINT_WORDS>, lch: vec3<f32>, strength: f32) -> ve
     let sl = pw[0];
     let sc = pw[1];
     let sh = pw[2];
-    let var_k = pw[6];
-    let wh_ = pw[7];
-    let wc_ = pw[8];
-    let wl_ = pw[9];
+    let var_h = pw[6];
+    let var_c = pw[7];
+    let var_l = pw[8];
+    let wh_ = pw[9];
+    let wc_ = pw[10];
+    let wl_ = pw[11];
     var l = lch.x;
     var c = lch.y;
     var h = lch.z;
@@ -424,10 +492,10 @@ fn point_apply(pw: array<f32, POINT_WORDS>, lch: vec3<f32>, strength: f32) -> ve
     if (w <= 0.0) {
         return lch;
     }
-    h += w * (var_k * wrap_angle(h - sh) + pw[3]);
-    c += w * var_k * (c - sc);
+    h += w * (var_h * wrap_angle(h - sh) + pw[3]);
+    c += w * var_c * (c - sc);
     c = max(c * (1.0 + w * pw[4]), 0.0);
-    l += w * (var_k * (l - sl) + pw[5]);
+    l += w * (var_l * (l - sl) + pw[5]);
     return vec3<f32>(l, c, h);
 }
 
@@ -659,15 +727,16 @@ fn color_ops(rgb0: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
         c *= max(1.0 + ds, 0.0);
         l += dl * chroma_w * sqrt(max(l, 0.05));
     }
-    // `HslK` (the HSL curves): the hue picks the place on each LUT — hue[128], sat[128], lum[128]
-    // in that order (HSL_WORDS in `lcc_pipeline::colorops`) — and the mixer's own scales apply the
+    // `HslK` (the HSL curves): the hue picks the place on each LUT — hue[HSL_N], sat[HSL_N], lum[HSL_N]
+    // in that order (HSL_WORDS in `lcc_pipeline::colorops`; `HSL_N` is its `HSL_LUT_N`, injected) — and the mixer's own scales apply the
     // deltas, fading hue and luminance towards neutrals as the mixer does
     if (pu(F_HSL) != 0u) {
-        let n = 128u;
+        let n = HSL_N;
         let x = rem_euclid(h / TAU, 1.0);
-        let f = clamp(x, 0.0, 0.999999) * f32(n - 1u);
+        // (as `HslK::at`: the last cell is held flat, `min(.., n - 2)`, not interpolated towards the pinned end)
+        let f = min(clamp(x, 0.0, 0.999999) * f32(n - 1u), f32(n - 2u));
         let i0 = u32(f);
-        let i1 = min(i0 + 1u, n - 1u);
+        let i1 = i0 + 1u;
         let t = f - f32(i0);
         let dh = mix(pf(F_HSL_LUT + i0), pf(F_HSL_LUT + i1), t);
         let ds = mix(pf(F_HSL_LUT + n + i0), pf(F_HSL_LUT + n + i1), t);
@@ -763,7 +832,7 @@ fn calibrate(c0: vec3<f32>) -> vec3<f32> {
     let st = pf(F_SHADOW_TINT);
     if (st != 0.0) {
         let y0 = lum2020(c);
-        let w = 1.0 - sstep(-5.0, -0.5, log2(max(y0, 1e-7) / 0.18));
+        let w = 1.0 - sstep(-5.0, -0.5, log2(max(y0, 1e-7) / GREY));
         c.y *= max(1.0 - SHADOW_TINT_K * st * w, 0.0);
         let y1 = max(lum2020(c), 1e-9);
         c = c * y0 / y1;
@@ -1272,10 +1341,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let k = k0 * (0.4 + 0.6 * k0);
             let t = max(1.0 - 0.95 * k * d, 0.3);
             let veil = min(air * (1.0 - t), 0.9 * max(cmin, 0.0));
-            c = max((c - veil) / t, vec3<f32>(0.0));
+            // `finish::dehaze_floor`: never below where the channel started or 0
+            c = max((c - veil) / t, min(c, vec3<f32>(0.0)));
         } else if (dz > 0.0) {
             let t = max(1.0 - 0.95 * min(dz, 1.0) * d, 0.12);
-            c = max((c - air * (1.0 - t)) / t, vec3<f32>(0.0));
+            c = max((c - air * (1.0 - t)) / t, min(c, vec3<f32>(0.0)));
         } else {
             let k = min(-dz, 1.0) * 0.7 * (0.35 + 0.65 * d);
             c = c + (air * 0.9 - c) * k;
@@ -1412,6 +1482,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = negev_keep_colour(d, tone_map(c * exp2(lift)));
     }
 
+    // --- a base curve's post-tone colour map (OkLab chroma gain and hue shift; the same as in finish.rs)
+    if (pu(F_COLOUR_MAP) != 0u) {
+        d = colour_map_apply(d);
+    }
+
     // --- primaries (the colourist wheels: lift/gamma/gain/offset, balance before the look)
     d = primaries(d);
     // --- colour
@@ -1445,6 +1520,39 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = oklab_inv(lab);
     }
 
+    // --- Recolor: each mask's main colour takes its target, keeping shading
+    // (lcc_pipeline::recolor, after the colour grading, as the CPU finish does)
+    // (no `continue` here: WARP, DX12's software adapter, ran this loop's skipped masks wrongly and
+    // threw the render off by many LSB even with no Recolor at all)
+    for (var m = 0u; m < nm; m++) {
+        let r = pu(F_MASK_OFF) + m * MASK_TERMS + MASK_RECOLOR;
+        let a = masks[m * mn + mi];
+        if (aux[r] > 0.0 && a > 0.0) {
+            let tgt = vec4<f32>(aux[r + 1u], aux[r + 2u], aux[r + 3u], aux[r]);
+            let h = vec2<f32>(aux[r + 6u], aux[r + 7u]);
+            let win = vec2<f32>(aux[r + 8u], aux[r + 9u]);
+            d = oklab_inv(recolor_one(oklab(d), tgt, aux[r + 4u], aux[r + 5u], h, win, a));
+        }
+    }
+
+    // --- process V10: the Tone Curve in its wide space, before the vignette and the gamut map (`finish::CurveSpace::apply`)
+    // (with Brightness and Levels before it, in the order the older processes run them on output values)
+    let curve_wide = pu(F_CURVE_WIDE) != 0u;
+    if (curve_wide) {
+        let q = mul3(mat_at(F_CURVE_TO_WIDE), d);
+        let pos = max(q, vec3<f32>(0.0));
+        var ce = brightness_levels(pow(pos, vec3<f32>(1.0 / CURVE_SPACE_GAMMA)), hdr);
+        if (pu(F_CURVES) != 0u) {
+            let e0 = ce;
+            ce = vec3<f32>(curve(0u, e0.x, true), curve(1u, e0.y, true), curve(2u, e0.z, true));
+            let rs = pf(F_REFINE_SAT);
+            if (rs < 1.0) {
+                ce = refine_saturation(e0, ce, rs);
+            }
+        }
+        d = mul3(mat_at(F_CURVE_FROM_WIDE), q - pos + pow(max(ce, vec3<f32>(0.0)), vec3<f32>(CURVE_SPACE_GAMMA)));
+    }
+
     // --- vignette (display linear, post-crop)
     if (pu(F_VIG) != 0u) {
         // the vignette belongs to the whole output frame, not to the window being drawn
@@ -1465,17 +1573,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t = sstep(start, start + pf(F_VIG_WIDTH), dist);
         if (t > 0.0) {
             let lum = clamp(lum2020(d), 0.0, 1.0);
-            if (amount < 0.0) {
+            let style = pu(F_VIG_STYLE);
+            if (style == 2u) {
+                // Paint: a flat overlay toward black (negative) or white (positive), as the CPU's
+                // finish.rs; in HDR it never pulls highlights down to SDR white
+                let w = abs(amount) * t;
+                if (amount < 0.0) {
+                    d = d * (1.0 - w);
+                } else if (hdr) {
+                    d = max(d, d * (1.0 - w) + vec3<f32>(w));
+                } else {
+                    d = d * (1.0 - w) + vec3<f32>(w);
+                }
+            } else if (amount < 0.0) {
                 var f = 1.0 + amount * t;
-                let style = pu(F_VIG_STYLE);
                 if (style == 1u) {
                     f += (1.0 - f) * pf(F_VIG_HL) * sstep(0.4, 1.0, lum);
                 }
-                if (style == 2u) {
-                    d = d * (1.0 - (-amount) * t) + 0.0;
-                } else {
-                    d = d * f;
-                }
+                d = d * f;
             } else if (hdr) {
                 // lighten towards SDR white; never pull HDR highlights down to it
                 d = d + max(vec3<f32>(1.0) - d, vec3<f32>(0.0)) * amount * t * 0.85;
@@ -1528,11 +1643,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         e = vec3<f32>(encode_srgb(r.x), encode_srgb(r.y), encode_srgb(r.z));
     }
-    // --- Levels: each channel's own stage first, then the master's (one call site, as `finish_with`)
-    if (pu(F_LEVELS) != 0u && pu(F_LEVELS_PP) == 0u) {
-        e = levels3(e, hdr);
+    // --- Brightness, then Levels (`finish::finish_with`): right after the encode, before the Tone Curve (process V15: both
+    // run with its Tone Curve before the output transform instead, `curves_in_prophoto`)
+    if (!curve_wide && pu(F_LEVELS_PP) == 0u) {
+        e = brightness_levels(e, hdr);
     }
-    if (pu(F_CURVES) != 0u) {
+    if (pu(F_CURVES) != 0u && !curve_wide) {
         let e0 = e;
         e = vec3<f32>(curve(0u, e.x, hdr), curve(1u, e.y, hdr), curve(2u, e.z, hdr));
         let rs = pf(F_REFINE_SAT);
@@ -1617,6 +1733,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     e = vec3<f32>(out_encode(e.x), out_encode(e.y), out_encode(e.z));
     var dither8 = 0.5;
+    // (a deep render's 8-bit companion is `DeepImage::to_rgba8` on the CPU: rounded, not dithered; the host passes DITHER
+    // as 0 for a deep render, so the kernel holds no copy of that rule)
     if (pu(F_DITHER) != 0u) {
         let ox = u32(max(floor(pf(F_VIG_VIEW)), 0.0));
         let oy = u32(max(floor(pf(F_VIG_VIEW + 1u)), 0.0));
@@ -1639,7 +1757,7 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
     var fr = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {
         let lo = pf(F_LUT_MIN + k);
-        let span = max(pf(F_LUT_MAX + k) - lo, 1e-6);
+        let span = max(pf(F_LUT_MAX + k) - lo, LUT_MIN_SPAN);
         let x = clamp((c[k] - lo) / span, 0.0, 1.0) * s;
         let i = min(u32(floor(x)), n - 2u);
         idx[k] = i;
@@ -1657,6 +1775,73 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
 
 // `finish::hue_clip` (process V5): the brightest channel limited to `peak`, the darkest kept (all three `peak` when it
 // is above too), the middle one in its place between them
+// A base curve's post-tone colour map (`lcc_pipeline::colour_map::ColourMapK::apply`; keep them in step): the tables are in `aux`
+// from `CM_OFF`: the lightness knots, the chroma knots, the gains and then the shifts (radians), chroma x lightness x hues.
+fn colour_map_apply(d: vec3<f32>) -> vec3<f32> {
+    let lab = oklab(d);
+    let c = length(lab.yz);
+    let fade = sstep(COLOUR_MAP_FADE.x, COLOUR_MAP_FADE.y, c);
+    if (!(fade > 0.0)) {
+        return d;
+    }
+    let nh = pu(F_CM_NH);
+    let nl = pu(F_CM_NL);
+    let nc = pu(F_CM_NC);
+    let off = pu(F_CM_OFF);
+    let nhf = f32(nh);
+    var u = atan2(lab.z, lab.y) / 6.28318530718 * nhf;
+    if (u < 0.0) {
+        u = u + nhf;
+    }
+    let fu = floor(u);
+    let h0 = u32(fu) % nh;
+    let fh = u - fu;
+    let h1 = (h0 + 1u) % nh;
+    var l0 = 0u;
+    var fl = 0.0;
+    if (nl >= 2u) {
+        while (l0 + 2u < nl && lab.x >= aux[off + l0 + 1u]) {
+            l0 = l0 + 1u;
+        }
+        fl = clamp((lab.x - aux[off + l0]) / (aux[off + l0 + 1u] - aux[off + l0]), 0.0, 1.0);
+    }
+    let coff = off + nl;
+    var c0 = 0u;
+    var fc = 0.0;
+    if (nc >= 2u) {
+        while (c0 + 2u < nc && c >= aux[coff + c0 + 1u]) {
+            c0 = c0 + 1u;
+        }
+        fc = clamp((c - aux[coff + c0]) / (aux[coff + c0 + 1u] - aux[coff + c0]), 0.0, 1.0);
+    }
+    let l1 = min(l0 + 1u, nl - 1u);
+    let c1 = min(c0 + 1u, nc - 1u);
+    let goff = coff + nc;
+    let soff = goff + nc * nl * nh;
+    var g = 0.0;
+    var s = 0.0;
+    for (var ci = 0u; ci < 2u; ci = ci + 1u) {
+        let cc = select(c0, c1, ci == 1u);
+        let wc = select(1.0 - fc, fc, ci == 1u);
+        for (var li = 0u; li < 2u; li = li + 1u) {
+            let ll = select(l0, l1, li == 1u);
+            let wl = select(1.0 - fl, fl, li == 1u);
+            for (var hi = 0u; hi < 2u; hi = hi + 1u) {
+                let hh = select(h0, h1, hi == 1u);
+                let wh = select(1.0 - fh, fh, hi == 1u);
+                let w = wc * wl * wh;
+                let i = (cc * nl + ll) * nh + hh;
+                g = g + w * aux[goff + i];
+                s = s + w * aux[soff + i];
+            }
+        }
+    }
+    let ge = 1.0 + (g - 1.0) * fade;
+    let sn = sin(s * fade);
+    let cs = cos(s * fade);
+    return oklab_inv(vec3<f32>(lab.x, ge * (lab.y * cs - lab.z * sn), ge * (lab.y * sn + lab.z * cs)));
+}
+
 fn hue_clip(c: vec3<f32>, peak: f32) -> vec3<f32> {
     // Rust's `f32::max` / `min` skip a NaN operand; WGSL's are undefined for it, so do it by hand
     let hi = nan_max(c.x, nan_max(c.y, c.z));
@@ -1670,11 +1855,7 @@ fn hue_clip(c: vec3<f32>, peak: f32) -> vec3<f32> {
     return vec3<f32>(lo) + (c - vec3<f32>(lo)) * ((peak - lo) / (hi - lo));
 }
 
-// NaN and infinity tests on the bits (a compiler may fold `v != v` away)
-fn is_nan(v: f32) -> bool {
-    let b = bitcast<u32>(v);
-    return (b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u;
-}
+// the infinity test on the bits (a compiler may fold `v != v` away; `is_nan`, in `common.wgsl`, is the same)
 fn is_finite(v: f32) -> bool {
     return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
 }
@@ -1685,9 +1866,7 @@ fn nan_min(a: f32, b: f32) -> f32 {
     return select(select(min(a, b), a, is_nan(b)), b, is_nan(a));
 }
 
-// `finish::HUE_FADE_FROM` and `HUE_FADE_EV` (keep in step)
-const HUE_FADE_FROM: f32 = 0.35;
-const HUE_FADE_EV: f32 = 0.5;
+// (`HUE_FADE_FROM` and `HUE_FADE_EV` are `finish`'s own numbers, written into the prelude by `constants()`)
 
 // `finish::TOP_SHOULDER`
 const TOP_SHOULDER: vec4<f32> = vec4<f32>(0.7, 1.5, 0.6, 1.0);
@@ -1708,6 +1887,16 @@ fn tone_map(c: vec3<f32>) -> vec3<f32> {
         o = tone_apply(yl);
         if (yl > 1e-9) {
             d = c * o / yl;
+        }
+        // a base curve with a channel share: the table also on each channel in linear Rec.709, blended in
+        // (`ToneMap::colour`; TO_709 and FROM_709 are `lcc_pipeline::tone::TO_709` and `FROM_709`, injected)
+        let share = pf(F_TONE_SHARE);
+        if (share > 0.0) {
+            let p709 = mul3(TO_709, c);
+            let t709 = vec3<f32>(tone_apply(max(p709.x, 0.0)), tone_apply(max(p709.y, 0.0)), tone_apply(max(p709.z, 0.0)));
+            let q = mul3(FROM_709, t709);
+            d = d + (q - d) * share;
+            o = max(lum2020(d), 0.0);
         }
         let k = chroma_scale(o);
         if (k != 1.0) {
@@ -1845,7 +2034,6 @@ fn over_range(d: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
     }
     return grey;
 }
-
 // `finish::hue_fade`
 fn hue_fade(y: f32, hi: f32, peak: f32) -> f32 {
     let over = select(0.0, log2(hi / peak), hi > peak && peak > 0.0);
@@ -1871,4 +2059,59 @@ fn keep_hue_in_gamut(r: vec3<f32>, mapped: vec3<f32>, luma: vec3<f32>, peak: f32
         kept = yy + (c - yy) * t;
     }
     return kept + (mapped - kept) * hue_fade(dot(luma, r), max(r.x, max(r.y, r.z)), peak);
+}
+
+// One pixel's Recolor (`lcc_pipeline::recolor::apply` with `apply_terms`): `lab` in OkLab;
+// `target` = (OkLab L, a, b, strength); `rl`/`rc` the area's main colour's lightness and chroma;
+// `h` its hue as (cos, sin); `win` the membership window (hue half-width, saturation floor);
+// `alpha` the mask's weight here. The recolor terms' window already folds the reference's spread.
+fn recolor_one(lab: vec3<f32>, tgt: vec4<f32>, rl: f32, rc: f32, h: vec2<f32>, win: vec2<f32>, alpha: f32) -> vec3<f32> {
+    if (tgt.w <= 0.0 || alpha <= 0.0 || !(tgt.w == tgt.w)) {
+        return lab;
+    }
+    let k0 = min(tgt.w * alpha, 1.0);
+    let c0 = length(lab.yz);
+    let hue0 = select(atan2(lab.z, lab.y), 0.0, lab.y == 0.0 && lab.z == 0.0);
+    let mh = atan2(h.y, h.x);
+    let dh = abs(wrap_angle(hue0 - mh));
+    let coloured = sstep(GREY_CHROMA.x, GREY_CHROMA.y, rc);
+    let by_hue = 1.0 - sstep(win.x, win.x * 2.0 + 0.1, dh);
+    let sat = c0 / max(lab.x, 0.05);
+    let q = sat / max(rc / max(rl, 0.05), 1e-4);
+    let by_sat = sstep(win.y * 0.6, win.y * 2.5, q) * sstep(MIN_CHROMA.x, MIN_CHROMA.y, c0);
+    let full = 1.0 + (by_hue * by_sat - 1.0) * coloured;
+    let loose = 1.0 - sstep(win.x * 2.0, win.x * 3.2 + 0.1, dh);
+    let weak = sstep(HUE_ONLY.x, HUE_ONLY.y, c0) * (1.0 - sstep(HUE_ONLY.z, HUE_ONLY.w, c0));
+    let hue_w = max(full, loose * weak * coloured);
+    let k = k0 * full;
+    let k_hue = k0 * max(hue_w - full, 0.0);
+    if (k <= 0.0 && k_hue <= 0.0) {
+        return lab;
+    }
+    let tc = length(tgt.yz);
+    let th = select(atan2(tgt.z, tgt.y), 0.0, tgt.y == 0.0 && tgt.z == 0.0);
+    let lrl = max(rl, MIN_REF_L);
+    let lt = max(tgt.x, 0.0);
+    var l1 = lt * lab.x / lrl;
+    if (lab.x > lrl) {
+        let s = min(lt / lrl, max(1.0 - lt, 0.0) / max(1.0 - lrl, 1e-3));
+        l1 = lt + (lab.x - lrl) * s;
+    }
+    // the pixel's chroma over the main chroma, softly limited above 1
+    var ratio = 0.0;
+    if (rc > 1e-6) {
+        let r0 = max(c0 / rc, 0.0);
+        let span = MAX_CHROMA_RATIO - 1.0;
+        ratio = select(r0, 1.0 + span * (1.0 - exp(-(r0 - 1.0) / span)), r0 > 1.0);
+    }
+    // a grey area: chroma from its shading, never above the target's, fading out above its own lightness
+    let grey = clamp(l1 / max(lt, 1e-6), 0.0, 1.0) * (1.0 - sstep(lt, max(lt, 0.95) + 0.05, l1));
+    let ends = sstep(DARK_FADE.x, DARK_FADE.y, l1) * (1.0 - sstep(LIGHT_FADE.x, LIGHT_FADE.y, l1));
+    let c1 = tc * (grey + (ratio - grey) * coloured) * ends;
+    let keep = coloured * sstep(GREY_CHROMA.x, GREY_CHROMA.y, c0);
+    let h1 = th + clamp(wrap_angle(hue0 - mh) * keep, -MAX_HUE_OFFSET, MAX_HUE_OFFSET);
+    let fresh = vec3<f32>(l1, c1 * cos(h1), c1 * sin(h1));
+    let turned = vec3<f32>(l1, c0 * cos(h1), c0 * sin(h1));
+    let out = lab + (fresh - lab) * k + (turned - lab) * k_hue;
+    return select(lab, out, out.x == out.x && out.y == out.y && out.z == out.z);
 }

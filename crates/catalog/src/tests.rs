@@ -49,6 +49,65 @@ mod filter_deserialize_tests {
 }
 
 #[test]
+fn memories_match_the_calendar_day_only_in_past_years() {
+    let mut c = Catalog::new();
+    let old = photo(&mut c, "old.jpg", "2021-11-30T08:00:00");
+    let newer = photo(&mut c, "newer.mov", "2025-11-30T09:00:00");
+    let this_year = photo(&mut c, "today.jpg", "2026-11-30T10:00:00");
+    let other_day = photo(&mut c, "yesterday.jpg", "2025-11-29T10:00:00");
+    let partial = photo(&mut c, "partial.jpg", "2025-11");
+    let filter = Filter { capture_month_day: Some("11-30".into()), capture_before_year: Some(2026), ..Default::default() };
+    let got = c.query(&filter, &Sort { ascending: true, ..Default::default() });
+    assert_eq!(got, vec![old, newer]);
+    assert!(!got.contains(&this_year));
+    assert!(!got.contains(&other_day));
+    assert!(!got.contains(&partial), "a month-only date is not a calendar-day match");
+}
+
+/// A day the filter cannot read, or a before-year without a day, matches no photo (it used to drop the whole day
+/// block and match every one); the days it can read still find their photos, February 29 included.
+#[test]
+fn an_unreadable_memories_day_matches_no_photo() {
+    let mut c = Catalog::new();
+    let leap = photo(&mut c, "leap.jpg", "2024-02-29T10:00:00");
+    let eve = photo(&mut c, "eve.jpg", "2026-12-31T23:59:59");
+    let day1 = photo(&mut c, "day1.jpg", "2027-01-01T00:00:00");
+    let day = |s: &str| Filter { capture_month_day: Some(s.to_string()), ..Default::default() };
+    let sort = Sort::default();
+    // readable days, at the ends of the calendar
+    assert_eq!(c.query(&day("02-29"), &sort), vec![leap]);
+    assert_eq!(c.query(&day("12-31"), &sort), vec![eve]);
+    assert_eq!(c.query(&day("01-01"), &sort), vec![day1]);
+    assert!(valid_month_day("02-29") && valid_month_day("01-01") && valid_month_day("12-31"));
+    // one past each end, impossible days, and text that is not `MM-DD`
+    for bad in
+        ["02-30", "04-31", "00-10", "13-01", "01-00", "01-32", "garbage", "02/29", "feb-29", "", "2-5", "02-9", "+2-+9", " 02-29", "02-29 ", "002-29"]
+    {
+        assert!(!valid_month_day(bad), "{bad:?} is not a day");
+        assert!(c.query(&day(bad), &sort).is_empty(), "{bad:?} matches nothing");
+        assert_eq!(c.count(&day(bad)), 0, "{bad:?} counts nothing");
+        let with_year = Filter { capture_before_year: Some(2030), ..day(bad) };
+        assert!(c.query(&with_year, &sort).is_empty(), "{bad:?} before 2030 matches nothing");
+    }
+    // a before-year says "before" only for a day; alone, or out of the years a date has, it matches nothing
+    let year = |y: i32| Filter { capture_before_year: Some(y), ..Default::default() };
+    assert!(c.query(&year(2020), &sort).is_empty());
+    assert!(c.query(&year(2030), &sort).is_empty());
+    for y in [0, -1, 10_000] {
+        assert!(c.query(&Filter { capture_before_year: Some(y), ..day("12-31") }, &sort).is_empty(), "year {y}");
+    }
+    // the year is strict: the photo's own year is not before it
+    assert_eq!(c.query(&Filter { capture_before_year: Some(2027), ..day("12-31") }, &sort), vec![eve]);
+    assert!(c.query(&Filter { capture_before_year: Some(2026), ..day("12-31") }, &sort).is_empty());
+    // a smart album carrying such a filter lists nothing as well
+    let id = c.alloc_album_id();
+    let smart = Album { smart: Some(Box::new(day("garbage"))), ..Album::new(id, "Junk day") };
+    c.apply(Op::AddAlbum { album: smart }).unwrap();
+    assert!(c.album_photos(id).is_empty());
+    assert_eq!(c.album_count(id), 0);
+}
+
+#[test]
 fn date_token_matches_time_part_case_insensitively() {
     let mut c = Catalog::new();
     let a = photo(&mut c, "a.jpg", "2026-05-01T10:00:00");
@@ -637,6 +696,20 @@ fn people_from_named_face_regions() {
     );
     assert_eq!(names(Filter { people: vec!["Sam".into()], ..rated }), names(Filter { rating: 1, ..Default::default() }), "and so is its list (#213)");
     assert_eq!(names(Filter { rating: 5, ..Default::default() }), vec![], "nobody in the filtered photos");
+
+    // each person's newest capture time, for the People view's "Most Recent" sort (#1691): a partial one counts as
+    // the start of its period, and someone with no dated photo has none
+    c.apply(Op::SetCaptured { id: a, captured: Some("2019-06-01T10:00:00".into()) }).unwrap();
+    c.apply(Op::SetCaptured { id: d, captured: Some("2023".into()) }).unwrap();
+    let latest: Vec<(String, Option<String>)> = c.people().into_iter().map(|p| (p.name, p.latest)).collect();
+    assert_eq!(
+        latest,
+        vec![
+            ("Jane Doe".to_string(), Some("2019-06-01T10:00:00".to_string())),
+            ("John Roe".to_string(), Some("2023-01-01T00:00:00".to_string())),
+            ("Sam".to_string(), None),
+        ]
+    );
 }
 
 // ---- random sort: Given a seed, the order is a stable, reproducible shuffle of the matching photos
@@ -778,6 +851,35 @@ fn a_smart_album_can_exclude_another() {
     let inside: RuleSet = serde_json::from_value(serde_json::json!({"rules": [{"field": "album", "op": "is", "value": 1}]})).unwrap();
     assert_eq!(c.photos().filter(|p| inside.matches(p, &c)).count(), 2);
     let _ = (red, rejected);
+}
+
+/// `smart_photos` lists what a smart album with the same rules lists once made (deleted photos left out, a rule that
+/// tests another smart album answered), and changes nothing.
+#[test]
+fn smart_photos_are_what_the_album_would_hold() {
+    let mut c = Catalog::new();
+    let filter = |rules: serde_json::Value| -> Filter { serde_json::from_value(serde_json::json!({"ruleSet": rules})).unwrap() };
+    let rejects = filter(serde_json::json!({"rules": [{"field": "flag", "op": "is", "value": "reject"}]}));
+    c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(rejects)), ..Album::new(AlbumId(1), "Rejects") } }).unwrap();
+    let travel = |c: &mut Catalog, name: &str, flag: Flag, deleted: bool| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, name, "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.meta.keywords = vec!["travel".into()];
+        p.flag = flag;
+        p.deleted = deleted;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let keep = travel(&mut c, "keep.jpg", Flag::Pick, false);
+    travel(&mut c, "rejected.jpg", Flag::Reject, false);
+    travel(&mut c, "deleted.jpg", Flag::None, true);
+    let rules = filter(serde_json::json!({"rules": [
+        {"field": "keywords", "op": "contains", "value": "travel"}, {"field": "album", "op": "isNot", "value": 1}]}));
+    let albums = c.albums().count();
+    assert_eq!(c.smart_photos(&rules), vec![keep]);
+    assert_eq!(c.albums().count(), albums, "no album is made");
+    c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(rules.clone())), ..Album::new(AlbumId(2), "Travel") } }).unwrap();
+    assert_eq!(c.album_photos(AlbumId(2)), c.smart_photos(&rules), "the album holds the same photos");
 }
 
 /// An album can't include itself, directly or through other smart albums: the check refuses the

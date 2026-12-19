@@ -1,39 +1,44 @@
 //! The Plug-in Manager window (File ▸ Plug-in Manager…, P4.3) and File ▸ Plug-in Extras.
 //!
-//! - The window lists what is installed on the left, plug-ins and pixel filters in sections of
-//!   their own, each with its icon ([`super::plugin_icon`]) and a mark: enabled, disabled or
-//!   didn't load. The selected one's page is on the right: a plug-in's has tabs (Settings, when it
-//!   declares any; Permissions; About; Log), a filter's shows what it is (it has no settings,
-//!   permissions or log), and a module that didn't load says why. Selecting one changes nothing,
-//!   so it is no command of its own: `plugins.page {id, tab?}` does it for agents.
-//! - Install: *Install from File…* opens the system file picker; a `.wasm` dropped on the app while
-//!   the window is open installs too ([`take_drop`]). The module is inspected first and every
-//!   permission it may ask for is listed, for information: nothing is granted at install (an
-//!   update keeps what the user allowed). One install waits at a time, and a module that is exactly
-//!   what is installed selects its entry instead of asking again.
-//! - Per plug-in: enable/disable, each requested permission with its state (allowed, denied on a
-//!   date, not asked yet, or a folder that can't be granted) and **Allow** / **Revoke**, remove,
-//!   read the log, edit its settings, run its commands (with their declarative dialogs, opening
-//!   with the values they last ran with, or as the plug-in's `prepare` step says).
-//! - A command the user starts that needs a permission they were never asked about ends with the
-//!   usual error, then a prompt names the plug-in and the permission: **Allow** grants it and runs
-//!   the command again, **Deny** remembers the answer ([`ask_ui`]).
-//! - After an export, enabled export hooks and the chosen export destination run on the written
-//!   files, on a worker with an activity row ([`after_export`], [`poll`]).
+//! - Two tabs across the top: **Installed** (below) and **Marketplace** ([`super::marketplace`], draws into this
+//!   window). Every opening starts on Installed; `plugins.manager {tab}` and `plugins.marketplace` choose the tab,
+//!   `plugins.page` shows Installed.
+//! - Left: installed plug-ins and pixel filters in own sections, each with icon ([`super::plugin_icon`]) and mark
+//!   (enabled/disabled/didn't load). Right: selected page: a plug-in has tabs (Settings if it declares any;
+//!   Permissions; About; Log), a filter shows what it is (no settings/permissions/log), a failed module says why.
+//!   Selecting changes nothing so is no command: `plugins.page {id, tab?}` does it for agents.
+//! - Install: *Install from File…* opens the file picker; a `.wasm` dropped on the app while the window is open
+//!   installs too ([`take_drop`]). The module is inspected first and every permission it may ask for is listed (info
+//!   only: nothing granted at install; an update keeps what the user allowed). One install waits at a time; a module
+//!   identical to the installed one selects its entry instead of asking again.
+//! - Per plug-in: enable/disable, each requested permission with its state (denied date, or why a folder can't be
+//!   granted) and the **Allowed** / **Forbidden** pair, remove, log, settings, commands (declarative dialogs open with
+//!   the last-run values, or as the plug-in's `prepare` step says).
+//! - A user-started command needing a never-asked permission ends with the usual error, then a prompt names plug-in
+//!   and permission: **Allow** grants and reruns the command, **Deny** remembers ([`ask_ui`]).
+//! - After an export, enabled export hooks and the chosen destination run on the written files, on a worker with an
+//!   activity row ([`after_export`], [`poll`]).
+//! - Updates: every update of an installed plug-in or filter is handled here, from its own feed (`updateUrl`: a
+//!   stamped file signed by its pinned key) when it has one, else from the marketplace index
+//!   (`lcc_engine::cmd::marketplace::update_candidates`). Opening the window checks every feed whose last check is a
+//!   day old, on a worker with an activity row; nothing checks while closed. A found update shows on the page with
+//!   its version, note, changelog and the permission groups its feed says it adds; **Update** downloads and installs
+//!   it on a worker (the marketplace's guards: signer, permissions, platform, file and version), asking first when a
+//!   feed file wants groups the feed didn't declare ([`update_ask_ui`]); **Update All** does every one. *Update
+//!   automatically* (one box per plug-in, off by default) lets the automatic pass ([`super::marketplace::poll`])
+//!   install the ones that ask for nothing new; one left for the user says why on its page.
 //!
-//! - Permissions are granted only here, by the user: the Allow buttons go through
-//!   [`lcc_engine::cmd::plugins::allow_by_user`], which no command reaches, and ignore a click in a
-//!   frame carrying the control channel's synthetic input (an agent's or a script's; it says so
-//!   instead). The install button and going back to the previous version
-//!   ([`lcc_engine::cmd::plugins::install_by_user`], [`lcc_engine::cmd::plugins::rollback_by_user`])
-//!   keep the programs granted when the code changes; clicked by an agent they act as the
-//!   `plugin.install` / `plugin.rollback` commands, which don't. A program's row shows where it is
-//!   installed.
+//! - Permissions are granted only here, by the user: Allow goes through [`lcc_engine::cmd::plugins::allow_by_user`]
+//!   (no command reaches it) and ignores a click in a frame carrying the control channel's synthetic input (agent or
+//!   script; it says so). The install button and rollback ([`lcc_engine::cmd::plugins::install_by_user`],
+//!   [`lcc_engine::cmd::plugins::rollback_by_user`]) keep programs granted when code changes; clicked by an agent they
+//!   act as the `plugin.install` / `plugin.rollback` commands, which don't. A program's row shows its install place.
 //!
-//! Every other action is an engine `plugin.*` command. State lives in a static here (no field on the
-//! app), so the shell only needs the calls in `run`, `show`, `menu_items`, `after_export` and
-//! [`take_drop`].
+//! Every other action is an engine `plugin.*` command. State lives in a static here (no app field); the shell only
+//! needs the calls in `run`, `show`, `menu_items`, `after_export` and [`take_drop`].
 
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +61,18 @@ struct Asking {
     ask: lcc_engine::cmd::plugins::PluginAsk,
     /// What it allows, as the Permissions tab words it.
     label: String,
+    /// Time on screen, or the window last regaining focus while up (egui input time): **Allow** takes a press only
+    /// from [`ALLOW_AFTER`] seconds later.
+    shown_at: f64,
+    /// Window had focus in the last frame: a change to focused counts as focus returning even if the host's
+    /// `WindowFocused` event went missing.
+    was_focused: bool,
 }
+
+/// Seconds the permission prompt is on screen, in a focused window, before **Allow** takes a press: a click already on
+/// its way as the prompt appears (pointer resting where Allow comes up) or the click that brings the window back from
+/// another app does nothing, so permission is granted only by someone who could have read the prompt.
+const ALLOW_AFTER: f64 = 0.5;
 
 /// A command's dialog, as `plugin.prepare` gave it.
 #[derive(Clone)]
@@ -107,24 +123,61 @@ impl Tab {
     }
 }
 
+/// The window's two tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Outer {
+    #[default]
+    Installed,
+    Marketplace,
+}
+
+impl Outer {
+    const ALL: [Outer; 2] = [Outer::Installed, Outer::Marketplace];
+
+    fn key(self) -> &'static str {
+        match self {
+            Outer::Installed => "installed",
+            Outer::Marketplace => "marketplace",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Outer::Installed => "Installed",
+            Outer::Marketplace => "Marketplace",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Outer> {
+        Outer::ALL.into_iter().find(|t| t.key() == s)
+    }
+}
+
 /// The selected plug-in's Settings tab, as `plugin.settings` gave it.
 #[derive(Clone)]
 struct Page {
     id: String,
     fields: Vec<Value>,
     values: Value,
-    /// The plug-in couldn't fill its own options, or saving failed.
+    /// The plug-in couldn't fill its own options, or a value it refused (shown beside the settings).
     error: Option<String>,
     /// The module and settings it was read from ([`revision`]): when either changes (an update, a
     /// value set by the plug-in), the page is read again.
     revision: Value,
-    /// The fields the user changed and hasn't saved: kept when the page is read again.
+    /// The key whose refused value `error` explains (one at a time: a later refusal replaces it).
+    refused: Option<String>,
+    /// The fields the user changed and hasn't saved yet (text being typed, a drag, a refused value): kept when the page is read again.
     edited: std::collections::BTreeSet<String>,
+    /// What the user is typing into a host or secret setting, by key: applied by its own button
+    /// (choosing a host grants it; a secret goes to the secret store), never by Save.
+    typed: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default)]
 struct State {
     open: bool,
+    /// Tab showing: Installed whenever the window opens.
+    outer: Outer,
     pending: Option<Pending>,
     /// The command whose dialog is open.
     dialog: Option<Dialog>,
@@ -137,7 +190,28 @@ struct State {
     removing: Option<Removing>,
     /// The permission prompt on screen.
     asking: Option<Asking>,
+    /// What the last action has to say, delivered once it is done ([`deliver_message`]).
     message: String,
+    /// The plug-in `message` concerns, if one.
+    message_plugin: Option<String>,
+    /// The update checks due when the window opened have been started (cleared when it closes).
+    checked_open: bool,
+    /// An update that asks for permission groups its feed didn't declare: the question on screen.
+    update_ask: Option<UpdateAsk>,
+    /// The folder picker opened for a `folder` setting, answering later: (plug-in id, key, the
+    /// random token given to the picker with the command). Only the answer carrying the token is
+    /// taken ([`choose_folder`]): a `path` from anywhere else (an agent) is refused.
+    choosing: Option<(String, String, String)>,
+}
+
+/// An update the Installed tab didn't install because its file asks for permission groups its feed
+/// didn't declare ([`update_ask_ui`]).
+#[derive(Clone)]
+struct UpdateAsk {
+    id: String,
+    name: String,
+    /// What it asks for that the installed version doesn't, as the Permissions tab words it.
+    requests: Vec<String>,
 }
 
 /// The question Remove asks before anything is deleted.
@@ -167,6 +241,10 @@ thread_local! {
 
 fn state(ctx: &egui::Context) -> State {
     let _ = ctx;
+    stored()
+}
+
+fn stored() -> State {
     #[cfg(not(test))]
     let s = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     #[cfg(test)]
@@ -176,6 +254,10 @@ fn state(ctx: &egui::Context) -> State {
 
 fn set_state(ctx: &egui::Context, s: State) {
     let _ = ctx;
+    store(s);
+}
+
+fn store(s: State) {
     #[cfg(not(test))]
     {
         *STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(s);
@@ -184,24 +266,85 @@ fn set_state(ctx: &egui::Context, s: State) {
     STATE.set(Some(s));
 }
 
+/// One of the plug-ins' windows on screen (the survey test): an install to "approve", a plug-in's own
+/// "dialog", or the "update" question over the manager.
+#[cfg(test)]
+pub(crate) fn show_for_test(ctx: &egui::Context, which: &str) {
+    let s = match which {
+        "approve" => State { pending: Some(Pending { path: "p.wasm".into(), info: json!({}) }), ..State::default() },
+        "dialog" => {
+            let d = Dialog { plugin: "p".into(), command: "c".into(), label: "C".into(), fields: Vec::new(), values: json!({}), error: None };
+            State { dialog: Some(d), ..State::default() }
+        }
+        _ => State { open: true, update_ask: Some(UpdateAsk { id: "p".into(), name: "P".into(), requests: Vec::new() }), ..State::default() },
+    };
+    set_state(ctx, s);
+}
+
+/// The Plug-in Manager or one of the plug-ins' windows is up (an install to approve, a permission
+/// to answer, a plug-in's own dialog), or a permission question is waiting to be shown: the
+/// keyboard is theirs ([`crate::keyboard::modal_open`]). The Update question counts through them:
+/// `show` draws it only while one of them is up.
+pub(crate) fn modal_open(app: &LccApp) -> bool {
+    let up = |s: &State| s.open || s.pending.is_some() || s.dialog.is_some() || s.asking.is_some();
+    #[cfg(not(test))]
+    let shown = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(up);
+    #[cfg(test)]
+    let shown = STATE.with_borrow(|s| s.as_ref().is_some_and(up));
+    shown || !app.session.plugin_asks.is_empty()
+}
+
+/// Whether the window is open on Marketplace.
+pub(crate) fn market_showing() -> bool {
+    let s = stored();
+    s.open && s.outer == Outer::Marketplace
+}
+
+/// `plugins.marketplace {open}`: opens the window on Marketplace, or closes it when it shows that tab.
+pub(crate) fn show_market(open: bool) {
+    let mut s = stored();
+    if open {
+        s.open = true;
+        s.outer = Outer::Marketplace;
+    } else if s.outer == Outer::Marketplace {
+        s.open = false;
+    }
+    store(s);
+}
+
+#[cfg(test)]
+pub(crate) fn app_context(app: &LccApp) -> egui::Context {
+    app_ctx(app)
+}
+
 fn app_ctx(app: &LccApp) -> egui::Context {
     app.tasks.repaint.clone().unwrap_or_default()
 }
 
-/// UI commands: `plugins.manager {open?}` opens / closes the window; `plugins.install {path?}`
-/// inspects a module and opens the approval dialog (without `path`, the file picker asks for
-/// one; refused while another waits, and a module that is already installed selects its entry); `plugins.runItem {plugin, command}` runs a plug-in command from the menu (asking its
-/// dialog first, if it has one); `plugins.page {id, tab?, open?}` opens the window on a plug-in's
-/// page (`tab`: settings, permissions, about or log; `open: false` closes the window if it shows
-/// that page); `plugins.showFolder` opens the plug-ins folder in the system file manager;
-/// `plugins.openLink {id, link}` opens a link of a plug-in's About ([`open_link`]).
+/// UI commands: `plugins.manager {open?, tab?}` opens/closes the window, on `tab` (installed default, or marketplace);
+/// `plugins.install {path?}` inspects a module and opens the approval dialog (no `path`: file picker; refused while
+/// another waits; an already-installed module selects its entry); `plugins.runItem {plugin, command}` runs a plug-in
+/// command from the menu (its dialog first, if any); `plugins.page {id, tab?, open?}` opens a plug-in's page (`tab`:
+/// settings, permissions, about, log; `open: false` closes the window if it shows that page); `plugins.showFolder`
+/// opens the plug-ins folder in the file manager; `plugins.openLink {id, link}` opens a link of a plug-in's About or
+/// its update's changelog ([`open_link`]).
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let ctx = app_ctx(app);
     let mut s = state(&ctx);
     let r = match id {
         "plugins.manager" => {
+            let tab = match p.get("tab").and_then(Value::as_str) {
+                Some(t) => match Outer::parse(t) {
+                    Some(t) => t,
+                    None => return Some(Err(format!("plugins.manager: no tab {t:?} (installed or marketplace)"))),
+                },
+                None => Outer::Installed,
+            };
             s.open = p.get("open").and_then(Value::as_bool).unwrap_or(!s.open);
-            Ok(json!({"open": s.open}))
+            if s.open {
+                s.outer = tab;
+            }
+            Ok(json!({"open": s.open, "tab": s.outer.key()}))
         }
         "plugins.install" => match p.get("path") {
             Some(path) => {
@@ -226,10 +369,16 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
             r
         }
         "plugins.page" => page_command(app, &mut s, p),
+        "plugins.chooseFolder" => {
+            let r = choose_folder(app, &mut s, p);
+            reread_page(app, &mut s);
+            r
+        }
         "plugins.showFolder" => show_folder(app),
         "plugins.openLink" => open_link(app, p),
         _ => return None,
     };
+    deliver_message(app, &mut s);
     set_state(&ctx, s);
     ctx.request_repaint();
     Some(r)
@@ -249,6 +398,7 @@ fn page_command(app: &mut LccApp, s: &mut State, p: &Value) -> Result<Value, Str
         None => None,
     };
     select(app, s, id, tab)?;
+    s.outer = Outer::Installed;
     Ok(json!({"open": true, "id": id, "tab": s.tab.key()}))
 }
 
@@ -267,7 +417,7 @@ fn pick_module(app: &mut LccApp, params: &Value) -> Result<Option<String>, Strin
 /// `plugins.showFolder`: the plug-ins folder in the system file manager.
 fn show_folder(app: &mut LccApp) -> Result<Value, String> {
     let list = app.session.execute("plugin.list", &json!({})).map_err(|e| e.to_string())?;
-    let dir = list["dir"].as_str().ok_or_else(|| tr("Plug-ins are kept in memory in this run: there is no folder to show").to_string())?;
+    let dir = list.field("dir").as_str().ok_or_else(|| tr("Plug-ins are kept in memory in this run: there is no folder to show").to_string())?;
     let opener = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -289,9 +439,10 @@ pub fn take_drop(app: &mut LccApp, ctx: &egui::Context, paths: &[String]) -> boo
     let path = paths.first().cloned().unwrap_or_default();
     s.message.clear();
     match begin_install(app, &mut s, &path) {
-        Ok(v) => s.message = v["message"].as_str().unwrap_or_default().to_string(),
+        Ok(v) => s.message = v.field("message").as_str().unwrap_or_default().to_string(),
         Err(e) => s.message = e,
     }
+    deliver_message(app, &mut s);
     set_state(ctx, s);
     ctx.request_repaint();
     true
@@ -311,7 +462,7 @@ fn takes_drop(s: &State, paths: &[String]) -> bool {
 /// An install waits for the user's approval: another one would replace it, so it's refused.
 fn one_install_at_a_time(s: &State) -> Result<(), String> {
     let Some(p) = &s.pending else { return Ok(()) };
-    let m = &p.info["manifest"];
+    let m = &p.info.field("manifest");
     let name = m["name"].as_str().filter(|n| !n.is_empty()).or(m["id"].as_str()).unwrap_or_default();
     Err(tr_format!("Finish or cancel installing {name} first", name = name))
 }
@@ -330,6 +481,72 @@ fn agent_click() -> String {
     tr("Only you can allow a permission: a click from an agent or a script changes nothing.").to_string()
 }
 
+/// The note for a folder, host or secret set by the control channel.
+fn agent_choice() -> String {
+    tr("Only you can choose a folder or host, or type a secret: a click from an agent or a script changes nothing.").to_string()
+}
+
+/// A token no one outside this process can guess, for a folder picker's answer ([`choose_folder`]).
+fn pick_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // each `RandomState` is seeded from the system's randomness
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
+
+/// `plugins.chooseFolder {id, key, label?, write?, path?, pick?}`: the folder the user picked for
+/// a `folder` setting. Without `path` the folder picker asks; a picker answering later runs this
+/// again with `path` and the random `pick` token it was given, and only that answer is taken. A
+/// `path` without the token (an agent, a script, a command) is refused: only the user chooses a
+/// folder, which is granted to the plug-in.
+fn choose_folder(app: &mut LccApp, s: &mut State, p: &Value) -> Result<Value, String> {
+    use crate::pick::{PickRequest, Picked};
+    let (id, k) = (p.field("id").as_str().unwrap_or(""), p.field("key").as_str().unwrap_or(""));
+    let path = match p.get("path").and_then(Value::as_str) {
+        Some(path) => {
+            let token = p.get("pick").and_then(Value::as_str);
+            match s.choosing.take() {
+                Some((i, kk, t)) if i == id && kk == k && Some(t.as_str()) == token => path.to_string(),
+                other => {
+                    s.choosing = other;
+                    return Err(agent_choice());
+                }
+            }
+        }
+        None => {
+            // a picker already up answers for the setting it was opened for
+            if app.pending_picks.iter().any(|q| q.command == "plugins.chooseFolder") {
+                return Ok(Value::Null);
+            }
+            let label = p.field("label").as_str().unwrap_or(k);
+            let title = format!("{label}: {}", folder_access(p.field("write").as_bool() == Some(true)));
+            let token = pick_token();
+            let asked = json!({"id": id, "key": k, "pick": token});
+            let picked = crate::pick::ask(app, "plugins.chooseFolder", &asked, "path", PickRequest::folder(title), |sv| {
+                sv.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
+            });
+            match picked {
+                Picked::Now(v) => match v.into_iter().next() {
+                    Some(path) => path,
+                    None => return Ok(Value::Null),
+                },
+                Picked::Later => {
+                    s.choosing = Some((id.to_string(), k.to_string(), token));
+                    return Ok(Value::Null);
+                }
+                Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+            }
+        }
+    };
+    s.choosing = None;
+    let r = lcc_engine::cmd::plugin_secrets::set_chosen_by_user(&mut app.session, &json!({"id": id, "key": k, "value": path}));
+    r.map_err(|e| e.to_string())
+}
+
 /// Inspects `path` and opens the install dialog, which lists what the plug-in may ask for:
 /// `{pending: path}`. A module that is exactly what is installed (the same version and code) opens
 /// no dialog: its page shows instead, `{installed: id, message}`.
@@ -340,8 +557,8 @@ fn begin_install(app: &mut LccApp, s: &mut State, path: &str) -> Result<Value, S
     }
     // the permissions it lists are lcc_manifest's, never only a stamped section's claim
     let info = app.session.execute("plugin.inspectFile", &json!({"path": path, "verify": true})).map_err(|e| e.to_string())?;
-    if info["installed"]["same"] == true {
-        let m = &info["manifest"];
+    if info.field("installed").field("same") == true {
+        let m = &info.field("manifest");
         let id = m["id"].as_str().unwrap_or_default();
         let name = m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id);
         let message = tr_format!("{name} {version} is already installed", name = name, version = m["version"].as_str().unwrap_or_default());
@@ -352,6 +569,7 @@ fn begin_install(app: &mut LccApp, s: &mut State, path: &str) -> Result<Value, S
             select(app, s, id, None)?;
         }
         s.message.clone_from(&message);
+        s.message_plugin = Some(id.to_string());
         return Ok(json!({"installed": id, "message": message}));
     }
     s.pending = Some(Pending { path: path.to_string(), info });
@@ -376,8 +594,8 @@ fn start_command(app: &mut LccApp, s: &mut State, plugin: &str, command: &str) -
     if let Some(m) = prepared.get("message").and_then(Value::as_str) {
         return Ok(json!({"message": m}));
     }
-    let fields = prepared["dialog"].as_array().cloned().unwrap_or_default();
-    if let (true, Some(e)) = (fields.is_empty(), prepared["error"].as_str()) {
+    let fields = prepared.field("dialog").as_array().cloned().unwrap_or_default();
+    if let (true, Some(e)) = (fields.is_empty(), prepared.field("error").as_str()) {
         // the prepare step failed and there is no dialog to show it in: nothing runs
         return Err(e.to_string());
     }
@@ -389,10 +607,10 @@ fn start_command(app: &mut LccApp, s: &mut State, plugin: &str, command: &str) -
     s.dialog = Some(Dialog {
         plugin: plugin.to_string(),
         command: command.to_string(),
-        label: decl["label"].as_str().unwrap_or(command).to_string(),
+        label: decl.field("label").as_str().unwrap_or(command).to_string(),
         fields,
         values: Value::Object(values),
-        error: prepared["error"].as_str().map(str::to_string),
+        error: prepared.field("error").as_str().map(str::to_string),
     });
     Ok(Value::Null)
 }
@@ -400,7 +618,7 @@ fn start_command(app: &mut LccApp, s: &mut State, plugin: &str, command: &str) -
 /// The selected plug-in's settings as they are (`plugin.settings`), `None` when it declares none.
 fn settings_page(app: &mut LccApp, id: &str) -> Result<Option<Page>, String> {
     let v = app.session.execute("plugin.settings", &json!({"id": id})).map_err(|e| e.to_string())?;
-    let fields = v["fields"].as_array().cloned().unwrap_or_default();
+    let fields = v.field("fields").as_array().cloned().unwrap_or_default();
     if fields.is_empty() {
         return Ok(None);
     }
@@ -410,10 +628,12 @@ fn settings_page(app: &mut LccApp, id: &str) -> Result<Option<Page>, String> {
     Ok(Some(Page {
         id: id.to_string(),
         fields,
-        values: v["values"].clone(),
-        error: v["error"].as_str().map(str::to_string),
+        values: v.field("values").clone(),
+        error: v.field("error").as_str().map(str::to_string),
         revision,
+        refused: None,
         edited: Default::default(),
+        typed: Default::default(),
     }))
 }
 
@@ -426,13 +646,13 @@ fn still_fits(was: &Value, now: &Value, value: &Value) -> bool {
 
 /// What a plug-in's settings page was read from: its module and its settings' revision.
 fn revision(e: &Entry) -> Value {
-    json!([e.info["moduleHash"], e.info["settingsRevision"]])
+    json!([e.info.field("moduleHash"), e.info.field("settingsRevision")])
 }
 
 /// Entry `e`'s Settings page: `None` for a filter, a module that didn't load and a plug-in that
 /// declares no settings. One whose settings can't be read shows them (their defaults) and why.
 fn build_page(app: &mut LccApp, e: &Entry) -> Option<Page> {
-    let declared = e.info["settings"].as_array().cloned().unwrap_or_default();
+    let declared = e.info.field("settings").as_array().cloned().unwrap_or_default();
     if e.filter || e.mark == Mark::Failed || declared.is_empty() {
         return None;
     }
@@ -445,7 +665,9 @@ fn build_page(app: &mut LccApp, e: &Entry) -> Option<Page> {
             values: Value::Object(values),
             error: Some(err),
             revision: revision(e),
+            refused: None,
             edited: Default::default(),
+            typed: Default::default(),
         })
     })
 }
@@ -454,7 +676,7 @@ fn build_page(app: &mut LccApp, e: &Entry) -> Option<Page> {
 /// (an update or reinstall, a value the plug-in set): the current fields and values, with what the
 /// user typed and hasn't saved kept in the fields that still exist.
 fn refresh_page(app: &mut LccApp, s: &mut State, e: &Entry) {
-    let declared = e.info["settings"].as_array().is_some_and(|a| !a.is_empty());
+    let declared = e.info.field("settings").as_array().is_some_and(|a| !a.is_empty());
     let stale = match &s.page {
         Some(pg) => pg.id != e.id || pg.revision != revision(e),
         None => declared && !e.filter && e.mark != Mark::Failed,
@@ -470,7 +692,10 @@ fn refresh_page(app: &mut LccApp, s: &mut State, e: &Entry) {
             let (Some(was), Some(now)) = (field(&old.fields), field(&new.fields)) else { continue };
             let value = old.values.get(&k).cloned().unwrap_or(Value::Null);
             if still_fits(&was, &now, &value) {
-                new.values[&k] = value;
+                *new.values.field_mut(&k) = value;
+                if old.refused.as_ref() == Some(&k) {
+                    (new.refused, new.error) = (old.refused.clone(), old.error.clone());
+                }
                 new.edited.insert(k);
             }
         }
@@ -525,7 +750,7 @@ fn entries(list: &Value) -> Vec<Entry> {
         Some(Entry { name, version: String::new(), filter: f["kind"] == "filter", mark: Mark::Failed, info: f.clone(), id })
     }));
     // plug-ins first; failures after the ones that loaded, each section by name
-    out.sort_by_key(|e| (e.filter, e.mark == Mark::Failed, e.name.to_lowercase()));
+    out.sort_by_cached_key(|e| (e.filter, e.mark == Mark::Failed, lcc_catalog::names::name_key(&e.name)));
     out
 }
 
@@ -643,7 +868,19 @@ pub fn export_hooks_running() -> bool {
 /// Per frame: answer the running export hooks' catalog requests, keep their activity row up to
 /// date and, when they finish, report how they went.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
-    // a plug-in's program.end hook, or a job, asks for the catalog from its own thread
+    poll_updates(app, ctx);
+    // an index update that failed or waits, said while the Marketplace tab isn't there to show it
+    if !market_showing()
+        && let Some(text) = super::marketplace::take_message()
+    {
+        app.ui.show_toast(crate::Toast::sticky(format!("plugins:{text}"), text));
+    }
+    // a plug-in's program.end hook, a job or a background hook asks for the catalog from its own
+    // thread; it wakes the window to have it answered (a background hook fires while it is idle)
+    if !lcc_engine::cmd::plugin_programs::has_waker() {
+        let ctx = ctx.clone();
+        lcc_engine::cmd::plugin_programs::set_waker(std::sync::Arc::new(move || ctx.request_repaint()));
+    }
     lcc_engine::cmd::plugin_programs::answer_requests(&mut app.session);
     if lcc_engine::cmd::plugin_programs::hooks_running() || lcc_engine::cmd::plugin_jobs::running() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -674,13 +911,22 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 /// A plug-in job ended (`plugin_jobs::take_finished`): its last reply's `message` as a toast, or
-/// its error; a cancelled job says nothing (its row was stopped on purpose).
+/// its error; a cancelled job says nothing (its row was stopped on purpose) unless it held writes.
 fn job_ended(app: &mut LccApp, ctx: &egui::Context, ended: &Value) {
+    // what became of the writes the job held (the engine words it; like the job's own message, it isn't translated)
+    let held = ended.field("held").field("note").as_str().map(str::to_string);
     if let Some(e) = ended["error"].as_str() {
         let label = ended["label"].as_str().unwrap_or("");
-        app.toast_error(ctx, format!("{} {label}: {e}", tr("Plug-in command failed:")));
-    } else if let Some(m) = ended["ok"]["message"].as_str() {
-        app.toast(ctx, m.to_string());
+        let note = held.map(|n| format!(" ({n})")).unwrap_or_default();
+        app.toast_error(ctx, format!("{} {label}: {e}{note}", tr("Plug-in command failed:")));
+    } else if ended["cancelled"] == true {
+        if let Some(n) = held {
+            app.toast(ctx, n);
+        }
+    } else if let Some(m) = ended.field("ok").field("message").as_str() {
+        app.toast(ctx, held.map_or_else(|| m.to_string(), |n| format!("{m} ({n})")));
+    } else if let Some(n) = held {
+        app.toast(ctx, n);
     }
 }
 
@@ -694,7 +940,7 @@ fn report(app: &mut LccApp, ctx: &egui::Context, results: &[Value]) {
         .collect();
     if let Some(first) = failed.first() {
         app.toast_error(ctx, format!("{} {first}", tr("Plug-in export hook failed:")));
-    } else if let Some(m) = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r["ok"]["message"].as_str()) {
+    } else if let Some(m) = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r.field("ok").field("message").as_str()) {
         app.toast(ctx, m.to_string());
     }
 }
@@ -739,12 +985,12 @@ pub fn export_destination_ui(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(tr("Then send to"));
         let r = egui::ComboBox::from_id_salt("export-plugin-destination").selected_text(text).show_ui(ui, |ui| {
-            if ui.selectable_label(current.is_none(), tr("None")).clicked() {
+            if ui.pick_label(current.is_none(), tr("None")).clicked() {
                 chosen = None;
             }
             for (plugin, d) in &offered {
                 let on = current.is_some_and(|(p, cd)| p == plugin && cd.id == d.id);
-                if ui.selectable_label(on, &d.name).clicked() && !on {
+                if ui.pick_label(on, &d.name).clicked() && !on {
                     // the values it last ran with
                     let values = lcc_engine::cmd::plugins::manager().as_ref().map(|m| m.destination_values(plugin, &d.id)).unwrap_or_default();
                     chosen = Some((plugin.clone(), d.id.clone(), Value::Object(values)));
@@ -774,7 +1020,7 @@ pub fn export_destination_ui(ui: &mut egui::Ui) {
 /// of the fields, so a big selection costs no plug-in reads). Nothing when no plug-in has fields.
 pub fn metadata_section(app: &mut LccApp, ui: &mut egui::Ui, photo: u64, photos: &[std::sync::Arc<lcc_catalog::Photo>], ids: &[u64]) {
     let Ok(v) = app.session.execute("plugin.metadataFields", &json!({"id": photo})) else { return };
-    let plugins = v["plugins"].as_array().cloned().unwrap_or_default();
+    let plugins = v.field("plugins").as_array().cloned().unwrap_or_default();
     if plugins.is_empty() {
         return;
     }
@@ -795,7 +1041,7 @@ pub fn metadata_section(app: &mut LccApp, ui: &mut egui::Ui, photo: u64, photos:
             let mixed = photos.iter().any(|q| Some(q.plugin_fields.get(&copy)) != first);
             let mut f = f.clone();
             if mixed {
-                f["value"] = Value::Null;
+                *f.field_mut("value") = Value::Null;
             }
             if let Some(new) = metadata_field_ui(ui, &plugin, photo, &f, mixed) {
                 let ids: Vec<u64> = if ids.is_empty() { vec![photo] } else { ids.to_vec() };
@@ -864,11 +1110,11 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
                     &cur
                 };
                 let r = egui::ComboBox::from_id_salt(("plugin-meta", plugin, key)).selected_text(shown).show_ui(ui, |ui| {
-                    if ui.selectable_label(cur.is_empty() && !mixed, crate::i18n::tr("None")).clicked() && (mixed || !cur.is_empty()) {
+                    if ui.pick_label(cur.is_empty() && !mixed, crate::i18n::tr("None")).clicked() && (mixed || !cur.is_empty()) {
                         out = Some(Value::Null);
                     }
                     for o in f["options"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        if ui.selectable_label(cur == o && !mixed, o).clicked() && (mixed || cur != o) {
+                        if ui.pick_label(cur == o && !mixed, o).clicked() && (mixed || cur != o) {
                             out = Some(json!(o));
                         }
                     }
@@ -908,15 +1154,33 @@ fn exec(app: &mut LccApp, id: &str, p: Value, msg: &mut String) -> Option<Value>
     }
 }
 
-/// The list's width and the height of the list and the page.
+/// List width, and min height of list and page as the window shrinks.
 const LIST_W: f32 = 250.0;
-const BODY_H: f32 = 400.0;
+const MIN_BODY_H: f32 = 200.0;
 /// The narrowest a page gets (the window's edge stops there).
 const MIN_PAGE_W: f32 = 360.0;
+/// Room under list and page for the footer (separator, formats line, folder row) until the first frame measures it
+/// ([`body_height`]).
+const FOOTER_H: f32 = 62.0;
+/// Window size on open: the wider tab's (Marketplace), tall enough for its list; minimum is the larger of the two.
+const WINDOW_SIZE: egui::Vec2 = egui::vec2(super::marketplace::WIDTH, 640.0);
+const MIN_SIZE: egui::Vec2 = egui::vec2(super::marketplace::MIN_WIDTH, 420.0);
+const _: () = assert!(LIST_W + MIN_PAGE_W <= MIN_SIZE.x && LIST_W + 560.0 <= WINDOW_SIZE.x);
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let mut s = state(ctx);
     ask_ui(app, ctx, &mut s);
+    if !s.open {
+        s.checked_open = false;
+        s.outer = Outer::Installed;
+        super::marketplace::closed();
+    } else if !s.checked_open {
+        // opening the window checks every plug-in's update feed, a day after its last check
+        s.checked_open = true;
+        if let Err(e) = start_check(app, ctx) {
+            log::info!("plug-in update check not started: {e}");
+        }
+    }
     if !s.open && s.dialog.is_none() && s.pending.is_none() {
         set_state(ctx, s);
         return;
@@ -940,80 +1204,117 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 && let Err(e) = select(app, &mut s, &first, None)
             {
                 s.message = e;
+                deliver_message(app, &mut s);
             }
         }
         let selected = entries.iter().find(|e| s.selected.as_deref() == Some(e.id.as_str()));
         if let Some(e) = selected {
             refresh_page(app, &mut s, e);
         }
-        let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), ctx);
+        let mut market = super::marketplace::begin(s.outer == Outer::Marketplace);
+        // Esc answers the Marketplace's signer question first (its Cancel); closes the window only with none up
+        let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx) || super::marketplace::esc_answers(&mut market);
         let mut closed = false;
-        egui::Window::new(tr("Plug-in Manager"))
+        let shown = egui::Window::new(tr("Plug-in Manager"))
             .id(key())
             .title_bar(false)
             .frame(crate::dialog_frame::card_frame(ctx))
             .collapsible(false)
-            .default_width(LIST_W + 560.0)
+            .resizable(true)
+            .default_size(WINDOW_SIZE)
             // nothing on a page sets the window's width: its text wraps instead
-            .min_width(LIST_W + MIN_PAGE_W)
+            .min_size(MIN_SIZE)
             .show(ctx, |ui| {
                 use crate::button::{Button, Kind};
                 if crate::dialog_frame::card_header(ui, tr("Plug-in Manager"), Some("plugin-manager:close")) {
                     closed = true;
                 }
+                if let Some(t) = outer_tabs(ui, s.outer) {
+                    actions.push(("plugins.manager", json!({"open": true, "tab": t.key()})));
+                }
+                if s.outer == Outer::Marketplace {
+                    super::marketplace::body_ui(ui, &mut market);
+                    return;
+                }
+                let updates = entries.iter().filter(|e| has_update(e)).count();
                 button_row(ui, |ui| {
-                    if Button::new("Install from File…").kind(Kind::Primary).widget("button:pluginInstallFile").show(ui).clicked() {
+                    if Button::new("Install from File…")
+                        .kind(if updates == 0 { Kind::Primary } else { Kind::Secondary })
+                        .widget("button:pluginInstallFile")
+                        .show(ui)
+                        .clicked()
+                    {
                         actions.push(("plugins.pick", Value::Null));
                     }
+                    let busy = super::marketplace::running();
+                    if updates > 0
+                        && Button::new("Update All").kind(Kind::Primary).enabled(!busy).busy(busy).widget("button:pluginUpdateAll").show(ui).clicked()
+                    {
+                        actions.push(("plugins.updateAll", Value::Null));
+                    }
                 });
+                // the index's updates are only as good as its last fetch
+                if let Some(reason) = lcc_engine::cmd::marketplace::index_notice() {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        tr_format!("Updates from the marketplace may be out of date: {reason}", reason = reason),
+                    );
+                }
                 // modules past the most the folder loads: not looked at, so they have no rows
-                if let Some(n) = list["skipped"].as_u64().filter(|n| *n > 0) {
+                if let Some(n) = list.field("skipped").as_u64().filter(|n| *n > 0) {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
                         tr_format!("{count} modules in the plug-ins folder weren't loaded: it holds more than it can load.", count = n),
                     );
                 }
                 // a failure that isn't a module (the folder couldn't be opened) has no row
-                for f in list["failed"].as_array().into_iter().flatten().filter(|f| f["id"].as_str().is_none_or(str::is_empty)) {
+                for f in list.field("failed").as_array().into_iter().flatten().filter(|f| f.field("id").as_str().is_none_or(str::is_empty)) {
                     ui.colored_label(
                         ui.visuals().error_fg_color,
                         format!("{}: {}", f["file"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or("")),
                     );
                 }
-                if !s.message.is_empty() {
-                    ui.colored_label(ui.visuals().warn_fg_color, &s.message);
-                }
                 ui.separator();
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(LIST_W, BODY_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_min_size(egui::vec2(LIST_W, BODY_H));
-                        egui::ScrollArea::vertical()
-                            .id_salt("plugin-list")
-                            .auto_shrink([false, false])
-                            .max_height(BODY_H - 28.0)
-                            .show(ui, |ui| list_ui(ui, &entries, s.selected.as_deref(), &mut actions));
-                        ui.weak(tr("Drop a .wasm file here to install it"));
+                // list and page take the window's height, down to the footer
+                let body_h = body_height(ui, "installed", FOOTER_H, MIN_BODY_H);
+                let body = ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_size(egui::vec2(LIST_W, body_h));
+                        ui.set_max_height(body_h);
+                        // the hint sits at the bottom with whatever height it wraps to; the list takes the rest. A fixed
+                        // allowance for it let a wrapped hint push the column past `body_h`, and the window grew each frame.
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            ui.weak(tr("Drop a .wasm file here to install it"));
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("plugin-list")
+                                    .auto_shrink([false, false])
+                                    .max_height(ui.available_height())
+                                    .show(ui, |ui| list_ui(ui, &entries, s.selected.as_deref(), &mut actions));
+                            });
+                        });
                     });
                     // a line as tall as the list (a separator here would take the screen's height)
-                    let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, BODY_H), egui::Sense::hover());
+                    let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, body_h), egui::Sense::hover());
                     ui.painter().vline(line.center().x, line.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
                     // the page takes the width the window has and never asks for more (a minimum
                     // width here would hold the window at its widest)
                     let w = ui.available_width();
-                    ui.allocate_ui_with_layout(egui::vec2(w, BODY_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_min_height(BODY_H);
+                    ui.allocate_ui_with_layout(egui::vec2(w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_height(body_h);
                         ui.set_max_width(w);
                         if let Some(e) = selected {
-                            egui::ScrollArea::vertical().id_salt("plugin-page").auto_shrink([false, false]).max_height(BODY_H).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("plugin-page").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
                                 page_ui(ui, e, &mut s.tab, s.page.as_mut(), &mut s.removing, &installs, &mut actions);
                             });
                         }
                     });
                 });
                 ui.separator();
+                let footer_top = ui.cursor().top();
                 ui.weak(tr("Supports {app} plug-ins and PhotoCraft pixel filters (.wasm)."));
-                if let Some(dir) = list["dir"].as_str() {
-                    // the button first, on the right: a long folder is shortened (whole on hover), never wider than the window
+                if let Some(dir) = list.field("dir").as_str() {
+                    // button first, on the right: a long folder is shortened (whole on hover), never wider than window
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if Button::new("Show Folder").small().widget("button:pluginShowFolder").show(ui).clicked() {
                             actions.push(("plugins.showFolder", Value::Null));
@@ -1024,25 +1325,50 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         });
                     });
                 }
+                let footer = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), footer_top..=ui.min_rect().bottom());
+                crate::widgets::register(ui.ctx(), "pluginsFooter", footer);
+                measure_under(ui, "installed", body.response.rect.bottom());
             });
+        // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+        if let Some(w) = &shown {
+            ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+        }
         s.open = open && !closed;
+        // the signer question over the window, and what was clicked on Marketplace
+        match super::marketplace::finish(app, ctx, market) {
+            Some(super::marketplace::Then::OpenInstalled(id)) => match select(app, &mut s, &id, None) {
+                Ok(()) => s.outer = Outer::Installed,
+                Err(e) => {
+                    // not an installed id (no plug-in log): a notice says why
+                    s.message = e;
+                    s.message_plugin = None;
+                    deliver_message(app, &mut s);
+                }
+            },
+            None => {}
+        }
     }
     approval_ui(ctx, &mut s, &installs, &mut actions);
     dialog_ui(ctx, &mut s, &mut actions);
+    update_ask_ui(ctx, &mut s, &mut actions);
     for (id, p) in actions {
         s.message.clear();
+        // what the action says goes to the log of the plug-in it names (`id`, `plugin` or `entry`)
+        s.message_plugin = ["id", "plugin", "entry"].iter().find_map(|k| p.field(k).as_str()).map(str::to_string);
         match id {
             "plugins.pick" => match one_install_at_a_time(&s).and_then(|()| pick_module(app, &json!({}))) {
                 Ok(Some(path)) => match begin_install(app, &mut s, &path) {
-                    Ok(v) => s.message = v["message"].as_str().unwrap_or_default().to_string(),
+                    Ok(v) => s.message = v.field("message").as_str().unwrap_or_default().to_string(),
                     Err(e) => s.message = e,
                 },
                 Ok(None) => {}
                 Err(e) => s.message = e,
             },
+            // click on the tab strip
+            "plugins.manager" => s.outer = p.field("tab").as_str().and_then(Outer::parse).unwrap_or_default(),
             "plugins.select" => {
                 // the entry on screen keeps its page, and the values typed in it
-                let id = p["id"].as_str().unwrap_or("");
+                let id = p.field("id").as_str().unwrap_or("");
                 if s.selected.as_deref() != Some(id)
                     && let Err(e) = select(app, &mut s, id, None)
                 {
@@ -1059,39 +1385,78 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     s.message = e;
                 }
             }
-            "plugins.revertSettings" => match settings_page(app, p["id"].as_str().unwrap_or("")) {
-                Ok(page) => s.page = page,
-                Err(e) => s.message = e,
-            },
             "plugin.setSettings" => match app.session.execute(id, &p) {
-                // filled again as the plug-in keeps them
-                Ok(_) => match settings_page(app, p["id"].as_str().unwrap_or("")) {
-                    Ok(page) => s.page = page,
-                    Err(e) => s.message = e,
-                },
+                // what was saved is no longer pending; the rest the user is still typing stays
+                Ok(_) => {
+                    if let Some(pg) = s.page.as_mut() {
+                        for k in p.field("values").as_object().into_iter().flatten().map(|(k, _)| k) {
+                            pg.edited.remove(k);
+                        }
+                    }
+                    reread_page(app, &mut s);
+                }
                 Err(e) => {
                     // the tab keeps the user's values and says why they weren't saved
                     if let Some(pg) = s.page.as_mut() {
                         pg.error = Some(e.to_string());
+                        pg.refused = p.field("values").as_object().and_then(|o| o.keys().next().cloned());
                     }
                 }
             },
             "plugins.runItem" => {
-                let (plugin, command) = (p["plugin"].as_str().unwrap_or("").to_string(), p["command"].as_str().unwrap_or("").to_string());
+                let (plugin, command) = (p.field("plugin").as_str().unwrap_or("").to_string(), p.field("command").as_str().unwrap_or("").to_string());
                 match start_command(app, &mut s, &plugin, &command) {
-                    Ok(v) if !v.is_null() => toast_result(app, ctx, &mut s, &v),
+                    Ok(v) if !v.is_null() => toast_result(app, ctx, &v),
                     Ok(_) => {}
                     Err(e) => s.message = e,
                 }
             }
             "plugins.askRemove" => {
-                s.removing = p["entry"].as_str().map(|entry| Removing { entry: entry.to_string(), keep_data: false });
+                s.removing = p.field("entry").as_str().map(|entry| Removing { entry: entry.to_string(), keep_data: false });
             }
             // only the user's own clicks allow a permission or keep programs; one in a frame the
             // control channel's input reached (an agent, a script) does what a command does
+            "plugins.chooseFolder" if app.synthetic_frame => s.message = agent_choice(),
+            "plugins.chooseFolder" => {
+                if let Err(e) = choose_folder(app, &mut s, &p) {
+                    s.message = e;
+                }
+                reread_page(app, &mut s);
+            }
+            // taking a choice back grants nothing: open to anyone
+            "plugins.clearChoice" => {
+                let p = json!({"id": p.field("id"), "key": p.field("key")});
+                if let Err(e) = lcc_engine::cmd::plugin_secrets::set_chosen_by_user(&mut app.session, &p) {
+                    s.message = e.to_string();
+                }
+                reread_page(app, &mut s);
+            }
+            "plugins.chooseHost" | "plugins.setSecret" if app.synthetic_frame => s.message = agent_choice(),
+            "plugins.chooseHost" | "plugins.setSecret" => {
+                let r = if id == "plugins.chooseHost" {
+                    lcc_engine::cmd::plugin_secrets::set_chosen_by_user(&mut app.session, &p)
+                } else {
+                    lcc_engine::cmd::plugin_secrets::set_secret_by_user(&mut app.session, &p)
+                };
+                match r {
+                    Ok(_) => {
+                        if let Some(pg) = s.page.as_mut() {
+                            pg.typed.remove(p.field("key").as_str().unwrap_or(""));
+                        }
+                        reread_page(app, &mut s);
+                    }
+                    Err(e) => s.message = e.to_string(),
+                }
+            }
             "plugins.userAllow" if app.synthetic_frame => s.message = agent_click(),
             "plugins.userAllow" => {
                 if let Err(e) = lcc_engine::cmd::plugins::allow_by_user(&mut app.session, &p) {
+                    s.message = e.to_string();
+                }
+            }
+            // a no grants nothing, so the control channel may record one too
+            "plugins.userDeny" => {
+                if let Err(e) = lcc_engine::cmd::plugins::deny_by_user(&mut app.session, &p) {
                     s.message = e.to_string();
                 }
             }
@@ -1111,36 +1476,85 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     s.message = e.to_string();
                 }
             }
+            // from the plug-in's own feed when it has one, else the marketplace's index; as the user's own
+            // install, unless the control channel clicked
+            "plugins.userUpdate" => {
+                let (id, accept) = (p.field("id").as_str().unwrap_or("").to_string(), p.field("acceptUndeclared").as_bool() == Some(true));
+                let started = match lcc_engine::cmd::marketplace::update_source_of(&id) {
+                    Some(lcc_engine::cmd::marketplace::Source::Feed) => start_update(app, ctx, id, accept, !app.synthetic_frame),
+                    Some(lcc_engine::cmd::marketplace::Source::Index) => super::marketplace::update_one(app, ctx, &id),
+                    None => Err(tr("There is no update to install for it").to_string()),
+                };
+                if let Err(e) = started {
+                    s.message = e;
+                }
+            }
+            "plugins.updateAll" => {
+                if let Err(e) = super::marketplace::update_all(app, ctx) {
+                    s.message = e;
+                }
+            }
             "plugin.run" => match run_as_user(app, &p) {
-                Ok(v) => toast_result(app, ctx, &mut s, &v),
+                Ok(v) => toast_result(app, ctx, &v),
                 Err(e) => s.message = e,
             },
             _ => {
                 exec(app, id, p, &mut s.message);
             }
         }
+        deliver_message(app, &mut s);
     }
     set_state(ctx, s);
 }
 
-/// The prompt for a permission a command the user started needs and they were never asked about
-/// ([`lcc_engine::Session::plugin_asks`]), one at a time: **Allow** grants it and runs the command
-/// again (through the same path, so it may ask for the next one), **Deny** remembers the answer.
-/// Allow ignores a click the control channel made.
+/// Prompt for a permission a user-started command needs and they were never asked about
+/// ([`lcc_engine::Session::plugin_asks`]), one at a time: **Allow** grants and reruns the command (same path, so it may
+/// ask for the next), **Deny** remembers. Allow ignores control-channel clicks and stays off for its first
+/// [`ALLOW_AFTER`] seconds on screen with the window focused (restarts on each focus return): a press then lands on a
+/// disabled button, so neither it nor its release counts (Deny is never held back: a no grants nothing).
 fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
     if s.asking.is_none() && !app.session.plugin_asks.is_empty() {
         let ask = app.session.plugin_asks.remove(0);
         let list = app.session.execute("plugin.list", &json!({})).unwrap_or(Value::Null);
-        let requested = list["plugins"].as_array().into_iter().flatten().find(|p| p["id"] == ask.plugin.as_str()).map(|p| p["requested"].clone());
+        let requested = list
+            .field("plugins")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p.field("id") == ask.plugin.as_str())
+            .map(|p| p.field("requested").clone());
         let want = serde_json::to_value(&ask.request).unwrap_or(Value::Null);
         let row = requested.as_ref().map(permission_rows).unwrap_or_default().into_iter().find(|r| {
             let r = r.request();
-            r["group"] == want["group"] && (r["value"] == want["value"] || want.get("value").is_none() && r["value"].is_null())
+            r.field("group") == want.field("group")
+                && (r.field("value") == want.field("value") || want.get("value").is_none() && r.field("value").is_null())
         });
-        let label = row.map_or_else(|| ask.request.describe(), |r| r.label(&Installs::new(), &ask.plugin));
-        s.asking = Some(Asking { ask, label });
+        let label = match row {
+            Some(r) => r.label(&Installs::new(), &ask.plugin),
+            None => request_label(&want),
+        };
+        s.asking = Some(Asking { ask, label, shown_at: ctx.input(|i| i.time), was_focused: true });
+    }
+    // in the background or just back: the half second restarts now (no frames run in the background, so the frame
+    // bringing it back counts too); the window asking too covers a missed host focus event (eframe on Android when
+    // focus precedes its window), which would leave Allow off for good
+    let (now, focused, refocused) = ctx.input(|i| {
+        let focused = i.focused || i.viewport().focused == Some(true);
+        (i.time, focused, i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
+    });
+    if let Some(a) = s.asking.as_mut() {
+        if !focused || refocused || !a.was_focused {
+            a.shown_at = now;
+        }
+        a.was_focused = focused;
     }
     let Some(asking) = s.asking.clone() else { return };
+    let waited = now - asking.shown_at;
+    let armed = focused && waited >= ALLOW_AFTER;
+    if focused && !armed {
+        // the frame that turns Allow on comes even if nothing moves (focus returning brings a frame)
+        ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((ALLOW_AFTER - waited).clamp(0.0, ALLOW_AFTER)).unwrap_or_default());
+    }
     let window_id = key().with("ask");
     let mut answer = None;
     let shown = egui::Window::new(tr("Allow Permission"))
@@ -1154,13 +1568,30 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
                 ui.label(tr_format!("{plugin} asks to: {permission}", plugin = asking.ask.plugin_name, permission = asking.label));
+                // a server certificate or SSH host key: what trusting it means
+                if asking.ask.request.group.name() == "certificate" {
+                    ui.weak(tr(
+                        "No public authority vouches for this server's certificate. Allow it only if you know the server and its fingerprint is the one the server shows.",
+                    ));
+                }
+                if asking.ask.request.group.name() == "hostKey" {
+                    ui.weak(tr(
+                        "This server's SSH host key isn't one you trusted for this plug-in, or it changed. Allow it only if you know the server and its fingerprint is the one its administrator gives you.",
+                    ));
+                }
+                // a saved upload server: the plug-in gets the user's own login there
+                if asking.ask.request.group.name() == "savedServer" {
+                    ui.weak(tr(
+                        "The plug-in logs in with the password or key you saved for this upload server, and can read, change and delete the files that account reaches (only inside the server's saved folder, when it has one).",
+                    ));
+                }
                 ui.weak(tr("Allow runs the command again. You can change this later on the plug-in's Permissions tab."));
             });
             layout.footer(ui, |ui| {
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     use crate::button::{Button, Kind};
-                    if Button::new("Allow").kind(Kind::Primary).widget("button:pluginAskAllow").show(ui).clicked() {
+                    if Button::new("Allow").kind(Kind::Primary).enabled(armed).widget("button:pluginAskAllow").show(ui).clicked() {
                         answer = Some(true);
                     }
                     if Button::new("Deny").widget("button:pluginAskDeny").show(ui).clicked() {
@@ -1170,8 +1601,12 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
+    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+    if let Some(w) = &shown {
+        ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+    }
     let mut call = serde_json::to_value(&asking.ask.request).unwrap_or(Value::Null);
-    call["id"] = json!(asking.ask.plugin);
+    *call.field_mut("id") = json!(asking.ask.plugin);
     match answer {
         None => {}
         Some(true) if app.synthetic_frame => app.toast(ctx, agent_click()),
@@ -1180,60 +1615,60 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             match lcc_engine::cmd::plugins::allow_by_user(&mut app.session, &call) {
                 // a prepare step's ask starts the command again as from its menu item
                 Ok(_) if asking.ask.prepare => {
-                    match start_command(app, s, &asking.ask.plugin, asking.ask.rerun["command"].as_str().unwrap_or_default()) {
-                        Ok(v) if !v.is_null() => toast_result(app, ctx, s, &v),
+                    match start_command(app, s, &asking.ask.plugin, asking.ask.rerun.field("command").as_str().unwrap_or_default()) {
+                        Ok(v) if !v.is_null() => toast_result(app, ctx, &v),
                         Ok(_) => {}
-                        Err(e) => app.toast(ctx, e),
+                        Err(e) => app.toast_error(ctx, e),
                     }
                 }
                 Ok(_) => match run_as_user(app, &asking.ask.rerun) {
-                    Ok(v) => toast_result(app, ctx, s, &v),
-                    Err(e) => app.toast(ctx, e),
+                    Ok(v) => toast_result(app, ctx, &v),
+                    Err(e) => app.toast_error(ctx, e),
                 },
-                Err(e) => app.toast(ctx, e.to_string()),
+                Err(e) => app.toast_error(ctx, e.to_string()),
             }
         }
         Some(false) => {
             s.asking = None;
             if let Err(e) = lcc_engine::cmd::plugins::deny_by_user(&mut app.session, &call) {
-                app.toast(ctx, e.to_string());
+                app.toast_error(ctx, e.to_string());
             }
         }
     }
 }
 
-fn toast_result(app: &mut LccApp, ctx: &egui::Context, s: &mut State, v: &Value) {
+fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
     // a job started: its row shows it, and its message comes when it ends
     if v["running"] == true && v["job"].is_u64() {
         return;
     }
-    s.message = v.get("message").and_then(Value::as_str).map_or_else(|| v.to_string(), str::to_string);
-    app.toast(ctx, s.message.clone());
+    // a toast only: the plug-in logs what it reports (`docs/plugins.md`), the app doesn't log it again
+    app.toast(ctx, v.get("message").and_then(Value::as_str).map_or_else(|| v.to_string(), str::to_string));
 }
 
 /// The install dialog: each permission the plug-in may ask for, for information; new ones marked.
 fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
     let Some(pending) = s.pending.take() else { return };
-    let m = pending.info["manifest"].clone();
-    let installed = pending.info["installed"].clone();
-    let had = if installed.is_object() { installed["granted"].clone() } else { Value::Null };
-    let id = m["id"].as_str().unwrap_or("").to_string();
+    let m = pending.info.field("manifest").clone();
+    let installed = pending.info.field("installed").clone();
+    let had = if installed.is_object() { installed.field("granted").clone() } else { Value::Null };
+    let id = m.field("id").as_str().unwrap_or("").to_string();
     // what stops the install (plugin.install refuses it too): features this version lacks, a bad version
-    let missing: Vec<String> = pending.info["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-    let version_error = pending.info["versionError"].as_str().map(str::to_string);
+    let missing: Vec<String> = pending.info.field("missing").as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    let version_error = pending.info.field("versionError").as_str().map(str::to_string);
     // a module of the other kind (plug-in or pixel filter) has its id
-    let conflict = pending.info["conflict"].as_str().map(str::to_string);
+    let conflict = pending.info.field("conflict").as_str().map(str::to_string);
     // the author signature: who signed it, and whether that's the installed version's pinned signer
-    let signature = pending.info["signature"].as_str().unwrap_or("none").to_string();
-    let signer = pending.info["signer"].as_str().unwrap_or_default().to_string();
+    let signature = pending.info.field("signature").as_str().unwrap_or("none").to_string();
+    let signer = pending.info.field("signer").as_str().unwrap_or_default().to_string();
     // what the yes is bound to: exactly the key shown, not only its fingerprint
-    let signer_key = pending.info["signerKey"].as_str().unwrap_or_default().to_string();
-    let pinned = pending.info["pinned"].clone();
-    let invalid = (signature == "invalid").then(|| pending.info["signatureError"].as_str().unwrap_or_default().to_string());
+    let signer_key = pending.info.field("signerKey").as_str().unwrap_or_default().to_string();
+    let pinned = pending.info.field("pinned").clone();
+    let invalid = (signature == "invalid").then(|| pending.info.field("signatureError").as_str().unwrap_or_default().to_string());
     let blocked = !missing.is_empty() || version_error.is_some() || conflict.is_some() || invalid.is_some();
-    let downgrade = pending.info["downgrade"].as_bool() == Some(true);
+    let downgrade = pending.info.field("downgrade").as_bool() == Some(true);
     // another signer than the pinned one, or none: installing is the user's yes to it
-    let signer_changed = pending.info["matchesPin"] == false;
+    let signer_changed = pending.info.field("matchesPin") == false;
     let mut keep = true;
     let window_id = key().with("approve");
     let shown = egui::Window::new(tr("Install Plug-in"))
@@ -1246,16 +1681,16 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
             crate::dialog_frame::card_header(ui, tr("Install Plug-in"), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
-                ui.strong(format!("{} {}", m["name"].as_str().unwrap_or(""), m["version"].as_str().unwrap_or("")));
-                ui.weak(format!("{} · {}", m["id"].as_str().unwrap_or(""), m["author"].as_str().unwrap_or("")));
-                let (new, old) = (m["version"].as_str().unwrap_or(""), installed["version"].as_str().unwrap_or(""));
+                ui.strong(format!("{} {}", m.field("name").as_str().unwrap_or(""), m.field("version").as_str().unwrap_or("")));
+                ui.weak(format!("{} · {}", m.field("id").as_str().unwrap_or(""), m.field("author").as_str().unwrap_or("")));
+                let (new, old) = (m.field("version").as_str().unwrap_or(""), installed.field("version").as_str().unwrap_or(""));
                 if downgrade {
                     ui.label(tr_format!("Version {new} is older than the installed version {installed}", new = new, installed = old));
                 } else if installed.is_object() {
                     ui.label(format!("{} {old}", tr("Updates the installed version")));
                 }
                 match signature.as_str() {
-                    "valid" if pinned["signer"].as_str() == Some(signer.as_str()) => {
+                    "valid" if pinned.field("signer").as_str() == Some(signer.as_str()) => {
                         ui.label(tr_format!("Signed by {signer}, the same author as the installed version", signer = signer));
                     }
                     "valid" => {
@@ -1268,7 +1703,7 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
                     _ => {}
                 }
                 if signer_changed && !blocked {
-                    let text = match (pinned["readable"] == false, pinned["signer"].as_str(), signature.as_str()) {
+                    let text = match (pinned.field("readable") == false, pinned.field("signer").as_str(), signature.as_str()) {
                         (true, ..) => tr("The installed version's signer can't be read. Install it only if you trust where it came from.").to_string(),
                         (false, Some(old), "valid") => tr_format!(
                             "The installed version was signed by {old}, but this file is signed by {new}. Install it only if you trust where it came from.",
@@ -1284,7 +1719,7 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
                     ui.colored_label(ui.visuals().warn_fg_color, text);
                 }
                 // fields this version doesn't know: a typo, or a field from a newer app
-                let unknown: Vec<&str> = pending.info["unknownFields"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let unknown: Vec<&str> = pending.info.field("unknownFields").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 if !unknown.is_empty() {
                     ui.label(tr_format!(
                         "Its manifest has fields this version doesn't know, which it ignores: {fields}",
@@ -1292,7 +1727,7 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
                     ));
                 }
                 // values it can't use (a link that isn't https://): left out, the install goes ahead
-                let dropped: Vec<&str> = pending.info["dropped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let dropped: Vec<&str> = pending.info.field("dropped").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 if !dropped.is_empty() {
                     ui.label(tr_format!(
                         "Its manifest has values this version can't use, which it leaves out: {values}",
@@ -1313,7 +1748,7 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
                     }
                     return;
                 }
-                let rows = permission_rows(&m["permissions"]);
+                let rows = permission_rows(m.field("permissions"));
                 if rows.is_empty() {
                     ui.label(tr("It asks for no permissions: it can only keep its own data."));
                 } else {
@@ -1341,9 +1776,9 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
                         let mut install = json!({"path": pending.path, "allowDowngrade": downgrade});
                         // the click is the user's yes to the signer the dialog named
                         if signer_changed && signature == "valid" {
-                            install["acceptSigner"] = json!(signer_key);
+                            *install.field_mut("acceptSigner") = json!(signer_key);
                         } else if signer_changed {
-                            install["acceptUnsigned"] = json!(true);
+                            *install.field_mut("acceptUnsigned") = json!(true);
                         }
                         actions.push(("plugins.userInstall", install));
                         keep = false;
@@ -1355,6 +1790,10 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
+    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+    if let Some(w) = &shown {
+        ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+    }
     if keep {
         s.pending = Some(pending);
     }
@@ -1368,12 +1807,10 @@ type Installs = std::collections::BTreeMap<(String, String), String>;
 /// the row says "checking…".
 fn program_installs(app: &LccApp, list: &Value, pending: Option<&Pending>) -> Installs {
     let mut out = Installs::new();
-    let manifests = list["plugins"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| (p["id"].clone(), p["requested"]["programs"].clone()))
-        .chain(pending.map(|p| (p.info["manifest"]["id"].clone(), p.info["manifest"]["permissions"]["programs"].clone())));
+    let manifests =
+        list["plugins"].as_array().into_iter().flatten().map(|p| (p.field("id").clone(), p.field("requested").field("programs").clone())).chain(
+            pending.map(|p| (p.info.field("manifest").field("id").clone(), p.info.field("manifest").field("permissions").field("programs").clone())),
+        );
     for (id, programs) in manifests {
         for decl in programs.as_array().into_iter().flatten() {
             let text = match lcc_engine::cmd::plugins::find_program(&app.session, decl) {
@@ -1416,17 +1853,20 @@ fn program_identity(d: &Value) -> String {
 }
 
 /// Does entry `d` name only what the granted entry `g` names (`lcc_plugins::ProgramDecl::within`):
-/// its bundle ids among `g`'s, each executable `g`'s or none?
+/// its bundle ids among `g`'s, each executable `g`'s or none, and `hooks` only where `g` has it?
 fn program_within(d: &Value, g: &Value) -> bool {
     let ids = |v: &Value| v["macBundleIds"].as_array().cloned().unwrap_or_default();
     let exe = |k: &str| d[k].is_null() || d[k] == g[k];
-    d["id"] == g["id"] && ids(d).iter().all(|b| ids(g).contains(b)) && exe("windowsExe") && exe("linuxExe")
+    let hooks = |v: &Value| v["hooks"].as_bool() == Some(true);
+    d["id"] == g["id"] && ids(d).iter().all(|b| ids(g).contains(b)) && exe("windowsExe") && exe("linuxExe") && (!hooks(d) || hooks(g))
 }
 
 /// One requested permission.
 enum Row {
     Flag(&'static str),
     Host(Value),
+    /// A host it may reach over SFTP.
+    Sftp(Value),
     Root(Value),
     /// A program it may start: `{id, name, …}`.
     Program(Value),
@@ -1434,7 +1874,8 @@ enum Row {
 
 fn permission_rows(req: &Value) -> Vec<Row> {
     let mut v = Vec::new();
-    for k in ["catalog", "metadataWrite", "libraryAdd", "pixels", "crop", "virtualCopy"] {
+    // (the order `Permissions::requests` gives them in)
+    for k in ["catalog", "metadataWrite", "libraryAdd", "libraryRemove", "libraryImport", "pixels", "crop", "virtualCopy", "secrets", "print"] {
         if req[k].as_bool() == Some(true) {
             v.push(Row::Flag(k));
         }
@@ -1442,6 +1883,7 @@ fn permission_rows(req: &Value) -> Vec<Row> {
     v.extend(req["network"].as_array().into_iter().flatten().cloned().map(Row::Host));
     v.extend(req["fs"].as_array().into_iter().flatten().cloned().map(Row::Root));
     v.extend(req["programs"].as_array().into_iter().flatten().cloned().map(Row::Program));
+    v.extend(req["sftp"].as_array().into_iter().flatten().cloned().map(Row::Sftp));
     v
 }
 
@@ -1453,18 +1895,21 @@ impl Row {
                 let id = d["id"].as_str().unwrap_or("");
                 let name = d["name"].as_str().unwrap_or(id);
                 let at = installs.get(&(plugin.to_string(), id.to_string())).cloned().unwrap_or_default();
-                match program_identity(d) {
+                let row = match program_identity(d) {
                     ident if ident.is_empty() => format!("{} {name} ({at})", tr("Start the program")),
                     ident => format!("{} {name} [{ident}] ({at})", tr("Start the program")),
+                };
+                // a standing grant: it runs with nobody there to choose it each time
+                if d["hooks"].as_bool() == Some(true) {
+                    format!("{row} {}", tr("(also during imports and background jobs, without asking)"))
+                } else {
+                    row
                 }
             }
-            Row::Flag("catalog") => tr("Read the catalog").to_string(),
-            Row::Flag("libraryAdd") => tr("Add files made from photos to the catalog").to_string(),
-            Row::Flag("pixels") => tr("Look at downsized copies of photos").to_string(),
-            Row::Flag("crop") => tr("Change the crop of photos").to_string(),
-            Row::Flag("virtualCopy") => tr("Make virtual copies of photos").to_string(),
-            Row::Flag(_) => tr("Write photo metadata").to_string(),
+            // each group's own text, as the feed and the Allow dialog name it
+            Row::Flag(k) => group_label(k),
             Row::Host(h) => format!("{} {}", tr("Connect to"), h.as_str().unwrap_or("")),
+            Row::Sftp(h) => format!("{} {}", tr("Connect over SFTP to"), h.as_str().unwrap_or("")),
             Row::Root(r) => {
                 let what = if r["write"].as_bool() == Some(true) { tr("Read and write files in") } else { tr("Read files in") };
                 format!("{what} {}", r["path"].as_str().unwrap_or(""))
@@ -1475,16 +1920,18 @@ impl Row {
         match self {
             Row::Flag(k) => g[*k].as_bool() == Some(true),
             Row::Host(h) => g["network"].as_array().is_some_and(|a| a.contains(h)),
+            Row::Sftp(h) => g["sftp"].as_array().is_some_and(|a| a.contains(h)),
             Row::Root(r) => g["fs"].as_array().is_some_and(|a| a.iter().any(|x| x["path"] == r["path"])),
             // an update that widened a granted entry is no longer allowed (and shows as new)
             Row::Program(d) => g["programs"].as_array().is_some_and(|a| a.iter().any(|x| program_within(d, x))),
         }
     }
-    /// The request it is, as `plugin.list` → `requests` and the Allow / Revoke calls name it.
+    /// The request it is, as `plugin.list` → `requests` and the Allowed / Forbidden calls name it.
     fn request(&self) -> Value {
         match self {
             Row::Flag(k) => json!({"group": k}),
             Row::Host(h) => json!({"group": "network", "value": h}),
+            Row::Sftp(h) => json!({"group": "sftp", "value": h}),
             Row::Root(r) => json!({"group": "fs", "value": r["path"]}),
             Row::Program(d) => json!({"group": "programs", "value": d["id"]}),
         }
@@ -1494,9 +1941,12 @@ impl Row {
 fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
     let Some(mut d) = s.dialog.take() else { return };
     let mut keep = true;
-    egui::Window::new(d.label.clone()).id(key().with("dialog")).title_bar(false).frame(crate::dialog_frame::card_frame(ctx)).collapsible(false).show(
-        ctx,
-        |ui| {
+    let shown = egui::Window::new(d.label.clone())
+        .id(key().with("dialog"))
+        .title_bar(false)
+        .frame(crate::dialog_frame::card_frame(ctx))
+        .collapsible(false)
+        .show(ctx, |ui| {
             // the plug-in's own header picture above the command's title
             if let Some(tex) = header_of(ctx, &d.plugin) {
                 ui.add(egui::Image::new(&tex).max_height(HEADER_HEIGHT).max_width(ui.available_width()));
@@ -1521,15 +1971,70 @@ fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str
                     keep = false;
                 }
             });
-        },
-    );
+        });
+    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+    if let Some(w) = &shown {
+        ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+    }
     if keep {
         s.dialog = Some(d);
     }
 }
 
-/// A dialog's buttons, right-aligned on one row (a bare right-to-left layout takes the window's
-/// whole height and leaves the dialog tall and mostly empty).
+/// A dialog's buttons, right-aligned on one row (a bare right-to-left layout takes the window's full height, leaving
+/// the dialog tall and empty).
+/// Height of a tab's list and page: window remainder less what is under them (footer) as `tab` measured last frame
+/// ([`measure_under`]; `fallback` before), never under `min`. Measured, content fills the window exactly, so a
+/// resizable window never grows by itself (egui keeps a window as large as its content was).
+pub(crate) fn body_height(ui: &egui::Ui, tab: &str, fallback: f32, min: f32) -> f32 {
+    let under = ui.ctx().data(|d| d.get_temp::<f32>(key().with(("under", tab)))).unwrap_or(fallback);
+    (ui.available_height() - under).max(min)
+}
+
+/// Records how much of `tab` is under its list and page (ending at `body_bottom`): call last.
+pub(crate) fn measure_under(ui: &egui::Ui, tab: &str, body_bottom: f32) {
+    let under = (ui.min_rect().bottom() - body_bottom).max(0.0);
+    ui.ctx().data_mut(|d| d.insert_temp(key().with(("under", tab)), under));
+}
+
+/// Window tabs (`pluginsTab:<tab>`): strip across the card's full width, equal shares, chosen tab raised and underlined
+/// in accent; heavier than a plug-in page's own segmented tabs so levels read apart. Returns the clicked tab.
+fn outer_tabs(ui: &mut egui::Ui, on: Outer) -> Option<Outer> {
+    const H: f32 = 34.0;
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let room = ui.available_width();
+    let (strip, _) = ui.allocate_exact_size(egui::vec2(room, H), egui::Sense::hover());
+    let painter = ui.painter_at(strip.expand2(egui::vec2(0.0, 1.0)));
+    painter.rect_filled(strip, t.radius(4.0), t.inset);
+    painter.hline(strip.x_range(), strip.bottom() - 0.5, egui::Stroke::new(1.0, t.divider));
+    let w = room / Outer::ALL.len() as f32;
+    let mut clicked = None;
+    for (i, tab) in Outer::ALL.into_iter().enumerate() {
+        let r = egui::Rect::from_min_size(egui::pos2(strip.left() + w * i as f32, strip.top()), egui::vec2(w, H));
+        let resp = ui.interact(r, key().with(("tab", tab.key())), egui::Sense::click());
+        let label = tr(tab.label());
+        crate::widgets::announce_selected(&resp, label.to_string(), tab == on);
+        crate::widgets::register(ui.ctx(), format!("pluginsTab:{}", tab.key()), r);
+        let cell = r.shrink2(egui::vec2(3.0, 3.0));
+        if tab == on {
+            painter.rect_filled(cell, t.radius(4.0), t.pressed);
+        } else if resp.hovered() {
+            painter.rect_filled(cell, t.radius(4.0), t.hover);
+        }
+        let color = if tab == on { t.text } else { t.text_dim };
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, label, t.semibold(14.0), color);
+        if tab == on {
+            let line = egui::Rect::from_min_max(egui::pos2(r.left() + 10.0, r.bottom() - 3.0), egui::pos2(r.right() - 10.0, r.bottom()));
+            painter.rect_filled(line, 1.5, t.accent);
+        }
+        if resp.clicked() && tab != on {
+            clicked = Some(tab);
+        }
+    }
+    ui.add_space(4.0);
+    clicked
+}
+
 fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), add);
 }
@@ -1539,11 +2044,11 @@ fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 /// one (an update or a rollback to a version without a picture) clears the one kept for its id.
 fn own_icons(app: &mut LccApp, ctx: &egui::Context, entries: &[Entry]) {
     for e in entries {
-        let hash = e.info["moduleHash"].as_str().unwrap_or("");
+        let hash = e.info.field("moduleHash").as_str().unwrap_or("");
         if super::plugin_icon::custom_is_current(ctx, &e.id, hash) {
             continue;
         }
-        if e.info["icon"].as_bool() != Some(true) {
+        if e.info.field("icon").as_bool() != Some(true) {
             super::plugin_icon::keep_custom(ctx, &e.id, hash, None);
             continue;
         }
@@ -1551,7 +2056,7 @@ fn own_icons(app: &mut LccApp, ctx: &egui::Context, entries: &[Entry]) {
             .session
             .execute("plugin.picture", &json!({"id": e.id, "picture": "icon"}))
             .ok()
-            .and_then(|r| r["svg"].as_str().map(str::to_string))
+            .and_then(|r| r.field("svg").as_str().map(str::to_string))
             .and_then(|svg| crate::plate::rasterise_untrusted_svg(&svg, 128, 128).ok())
             .map(|img| ctx.load_texture("plugin-own-icon", img, egui::TextureOptions::LINEAR));
         super::plugin_icon::keep_custom(ctx, &e.id, hash, tex);
@@ -1574,12 +2079,12 @@ fn header_key(id: &str, dark: bool) -> egui::Id {
 fn own_headers(app: &mut LccApp, ctx: &egui::Context, entries: &[Entry]) {
     let dark = ctx.theme() == egui::Theme::Dark;
     for e in entries.iter().filter(|e| !e.filter) {
-        let hash = e.info["moduleHash"].as_str().unwrap_or("").to_string();
+        let hash = e.info.field("moduleHash").as_str().unwrap_or("").to_string();
         let key = header_key(&e.id, dark);
         if ctx.data(|d| d.get_temp::<(String, Option<egui::TextureHandle>)>(key)).is_some_and(|(h, _)| h == hash) {
             continue;
         }
-        if e.info["header"].as_bool() != Some(true) {
+        if e.info.field("header").as_bool() != Some(true) {
             ctx.data_mut(|d| d.insert_temp::<(String, Option<egui::TextureHandle>)>(key, (hash, None)));
             continue;
         }
@@ -1588,7 +2093,7 @@ fn own_headers(app: &mut LccApp, ctx: &egui::Context, entries: &[Entry]) {
             .session
             .execute("plugin.picture", &json!({"id": e.id, "picture": "header", "theme": theme}))
             .ok()
-            .and_then(|r| r["svg"].as_str().map(str::to_string))
+            .and_then(|r| r.field("svg").as_str().map(str::to_string))
             .and_then(|svg| crate::plate::rasterise_untrusted_svg(&svg, HEADER_PIXELS.0, HEADER_PIXELS.1).ok())
             .map(|img| ctx.load_texture("plugin-own-header", img, egui::TextureOptions::LINEAR));
         ctx.data_mut(|d| d.insert_temp(key, (hash, tex)));
@@ -1701,7 +2206,7 @@ fn page_ui(
                     ui.weak(&e.version);
                 }
             });
-            match e.info["author"].as_str().filter(|a| !a.is_empty()) {
+            match e.info.field("author").as_str().filter(|a| !a.is_empty()) {
                 Some(a) => ui.weak(tr_format!("by {author} · {id}", author = a, id = e.id)),
                 None => ui.weak(&e.id),
             };
@@ -1733,7 +2238,7 @@ fn plugin_page(ui: &mut egui::Ui, e: &Entry, tab: &mut Tab, page: Option<&mut Pa
     use crate::button::Button;
     let id = &e.id;
     ui.horizontal(|ui| {
-        let mut on = e.info["enabled"].as_bool().unwrap_or(false);
+        let mut on = e.info.field("enabled").as_bool().unwrap_or(false);
         let r = ui.checkbox(&mut on, tr("Enabled"));
         crate::widgets::register(ui.ctx(), format!("pluginEnabled:{id}"), r.rect);
         if r.changed() {
@@ -1743,13 +2248,15 @@ fn plugin_page(ui: &mut egui::Ui, e: &Entry, tab: &mut Tab, page: Option<&mut Pa
             actions.push(("plugins.askRemove", json!({"entry": id})));
         }
         // the version its last update replaced
-        if let Some(v) = e.info["previousVersion"].as_str() {
+        if let Some(v) = e.info.field("previousVersion").as_str() {
             let label = tr_format!("Go Back to Version {version}", version = v);
             if Button::new(&label).widget(format!("button:pluginRollback:{id}")).show(ui).clicked() {
                 actions.push(("plugins.userRollback", json!({"id": id})));
             }
         }
     });
+    updates_ui(ui, e, actions);
+    background_ui(ui, e, actions);
     ui.add_space(6.0);
     let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| *t != Tab::Settings || page.is_some()).collect();
     if !tabs.contains(tab) {
@@ -1768,75 +2275,263 @@ fn plugin_page(ui: &mut egui::Ui, e: &Entry, tab: &mut Tab, page: Option<&mut Pa
     }
 }
 
-/// The plug-in's settings, saved together with Save (`plugin.setSettings`, checked by the host).
+/// What the plug-in runs in the background (folders it watches, timers it started from one of its
+/// commands), each with Stop (`plugin.stopBackground`): they keep running, and resume when the app
+/// starts, until stopped here or by the plug-in.
+fn background_ui(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Value)>) {
+    use crate::button::Button;
+    let items = e.info.field("background").as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.strong(tr("In the background"));
+    for (i, b) in items.iter().enumerate() {
+        let kind = b.field("kind").as_str().unwrap_or("");
+        let what = match kind {
+            "timer" => tr_format!("Runs every {seconds} s", seconds = b.field("everySeconds").as_u64().unwrap_or(0)),
+            _ if b.field("recursive").as_bool() == Some(true) => {
+                tr_format!("Watches {folder} and its subfolders", folder = b.field("path").as_str().unwrap_or(""))
+            }
+            _ => tr_format!("Watches {folder}", folder = b.field("path").as_str().unwrap_or("")),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(what);
+            ui.weak(match b.field("state").as_str() {
+                Some("active") => tr("running"),
+                Some("disabled") => tr("paused while the plug-in is off"),
+                Some("notGranted") => tr("paused: it may no longer read this folder"),
+                _ => tr("paused: this version of the plug-in doesn't handle it"),
+            });
+            if Button::new("Stop").small().widget(format!("pluginStopBackground:{}:{i}", e.id)).show(ui).clicked() {
+                actions.push(("plugin.stopBackground", json!({"id": e.id, "kind": kind, "name": b.field("id")})));
+            }
+        });
+    }
+}
+
+/// The plug-in's settings, each saved as it is changed (`plugin.setSettings` with that one key,
+/// checked by the host): a choice or box at once, text when the field loses focus, a number when its
+/// drag ends. A value the host refuses stays on the tab with the reason.
 fn settings_tab(ui: &mut egui::Ui, page: Option<&mut Page>, actions: &mut Vec<(&'static str, Value)>) {
-    use crate::button::{Button, Kind};
     let Some(pg) = page else { return };
     if let Some(e) = &pg.error {
         ui.colored_label(ui.visuals().warn_fg_color, e);
     }
     let scope = format!("settings:{}", pg.id);
     for f in &pg.fields {
-        if field_ui(ui, &scope, f, &mut pg.values)
-            && let Some(k) = f["key"].as_str()
-        {
-            pg.edited.insert(k.to_string());
+        if matches!(f["type"].as_str(), Some("folder" | "host" | "secret")) {
+            chosen_field_ui(ui, &scope, &pg.id, f, &pg.values, &mut pg.typed, actions);
+            continue;
+        }
+        let Some(k) = f["key"].as_str() else { continue };
+        let pending = pg.edited.contains(k);
+        match field_ui(ui, &scope, f, &mut pg.values) {
+            Edit::None => {}
+            Edit::Moving => {
+                pg.edited.insert(k.to_string());
+            }
+            // focus passed through a text field, or a slider was let go, with no change
+            Edit::Settled if !pending => {}
+            Edit::Done | Edit::Settled => {
+                pg.edited.insert(k.to_string());
+                let value = pg.values.get(k).cloned().unwrap_or(Value::Null);
+                actions.push(("plugin.setSettings", json!({"id": pg.id, "values": {k: value}})));
+            }
         }
     }
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if Button::new("Save").kind(Kind::Primary).widget("button:pluginSettingsSave").show(ui).clicked() {
-            // only what the user changed: a value set meanwhile by the plug-in stays
-            let changed: serde_json::Map<String, Value> =
-                pg.edited.iter().map(|k| (k.clone(), pg.values.get(k).cloned().unwrap_or(Value::Null))).collect();
-            actions.push(("plugin.setSettings", json!({"id": pg.id, "values": changed})));
-        }
-        if Button::new("Revert").widget("button:pluginSettingsRevert").show(ui).clicked() {
-            actions.push(("plugins.revertSettings", json!({"id": pg.id})));
+}
+
+/// A `folder`, `host` or `secret` setting: what is chosen (a secret: only whether one is kept)
+/// and the buttons that change it at once, not with Save. Choosing a folder or host grants it to
+/// the plug-in; only the user's own clicks do ([`agent_choice`]).
+fn chosen_field_ui(
+    ui: &mut egui::Ui,
+    scope: &str,
+    id: &str,
+    f: &Value,
+    values: &Value,
+    typed: &mut std::collections::BTreeMap<String, String>,
+    actions: &mut Vec<(&'static str, Value)>,
+) {
+    use crate::button::Button;
+    let Some(k) = f["key"].as_str() else { return };
+    let label = f["label"].as_str().unwrap_or(k);
+    let current = values.field(k).as_str().unwrap_or("").to_string();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        match f["type"].as_str() {
+            Some("folder") => {
+                if current.is_empty() {
+                    ui.weak(tr("No folder chosen"));
+                } else {
+                    ui.monospace(&current);
+                }
+                let write = f["write"].as_bool() == Some(true);
+                if Button::new("Choose…").small().widget(format!("pluginChooseFolder:{scope}:{k}")).show(ui).clicked() {
+                    actions.push(("plugins.chooseFolder", json!({"id": id, "key": k, "label": label, "write": write})));
+                }
+                // what choosing grants, where it is granted
+                ui.weak(folder_access(write));
+                if !current.is_empty() && Button::new("Clear").small().widget(format!("pluginClearChoice:{scope}:{k}")).show(ui).clicked() {
+                    actions.push(("plugins.clearChoice", json!({"id": id, "key": k})));
+                }
+            }
+            Some("host") => {
+                let t = typed.entry(k.to_string()).or_insert_with(|| current.clone());
+                let widget = format!("pluginHost:{scope}:{k}");
+                let r = crate::text_field::TextField::singleline(&widget, t).width(ui.available_width().min(200.0)).show(ui);
+                crate::access::label(&r.response, label);
+                let t = t.trim().to_string();
+                if t != current && !t.is_empty() && Button::new("Allow").small().widget(format!("pluginChooseHost:{scope}:{k}")).show(ui).clicked() {
+                    actions.push(("plugins.chooseHost", json!({"id": id, "key": k, "value": t})));
+                }
+                if !current.is_empty() && Button::new("Clear").small().widget(format!("pluginClearChoice:{scope}:{k}")).show(ui).clicked() {
+                    typed.remove(k);
+                    actions.push(("plugins.clearChoice", json!({"id": id, "key": k})));
+                }
+            }
+            _ => {
+                match f["stored"].as_bool() {
+                    Some(true) => ui.weak(tr("A secret is stored")),
+                    Some(false) => ui.weak(tr("No secret stored")),
+                    None => ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{} {}", tr("The secret store can't say:"), f["storeError"].as_str().unwrap_or("")),
+                    ),
+                };
+                // typed text stays in this field only until it is kept; it is never shown back
+                let t = typed.entry(k.to_string()).or_default();
+                let widget = format!("pluginSecret:{scope}:{k}");
+                let r = crate::text_field::TextField::singleline(&widget, t).password(true).width(ui.available_width().min(200.0)).show(ui);
+                crate::access::label(&r.response, label);
+                if !t.is_empty() && Button::new("Save").small().widget(format!("pluginSetSecret:{scope}:{k}")).show(ui).clicked() {
+                    actions.push(("plugins.setSecret", json!({"id": id, "key": k, "value": t.clone()})));
+                }
+                if f["stored"].as_bool() == Some(true)
+                    && Button::new("Remove").small().widget(format!("pluginRemoveSecret:{scope}:{k}")).show(ui).clicked()
+                {
+                    actions.push(("plugins.setSecret", json!({"id": id, "key": k, "value": ""})));
+                }
+            }
         }
     });
 }
 
+/// Reads the selected plug-in's Settings page again (a choice or a secret changed), keeping what
+/// the user typed elsewhere on it.
+fn reread_page(app: &mut LccApp, s: &mut State) {
+    let Some(old) = s.page.take() else { return };
+    match settings_page(app, &old.id) {
+        Ok(Some(mut page)) => {
+            for k in &old.edited {
+                if let (Some(v), Some(values)) = (old.values.get(k), page.values.as_object_mut()) {
+                    values.insert(k.clone(), v.clone());
+                }
+            }
+            // the reason a value was refused stays while that value is still waiting
+            if old.refused.as_ref().is_some_and(|k| old.edited.contains(k)) {
+                (page.refused, page.error) = (old.refused, old.error);
+            }
+            page.edited = old.edited;
+            page.typed = old.typed;
+            s.page = Some(page);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            s.message = e;
+            s.page = Some(old);
+        }
+    }
+}
+
 /// Each permission the plug-in asks for, with where it stands (allowed, denied on a date, not
-/// asked yet, or a folder that can't be granted and why), and **Allow** or **Revoke**.
+/// asked yet, or a folder that can't be granted and why), led by the **Allowed** / **Forbidden** pair;
+/// then the folders and hosts chosen in its settings, with **Revoke** (which clears the choice).
 fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
-    use crate::button::Button;
-    let rows = permission_rows(&e.info["requested"]);
-    if rows.is_empty() {
+    use crate::button::{Button, Kind};
+    let rows = permission_rows(e.info.field("requested"));
+    let states = e.info.field("requests").as_array().cloned().unwrap_or_default();
+    let chosen: Vec<&Value> = states.iter().filter(|r| r.get("setting").is_some()).collect();
+    let certificates: Vec<&Value> =
+        states.iter().filter(|r| matches!(r.field("group").as_str(), Some("certificate" | "hostKey" | "savedServer"))).collect();
+    if rows.is_empty() && chosen.is_empty() && certificates.is_empty() {
         ui.label(tr("It asks for no permissions: it can only keep its own data."));
         return;
     }
-    let states = e.info["requests"].as_array().cloned().unwrap_or_default();
+    let states: Vec<Value> = states.iter().filter(|r| r.get("setting").is_none()).cloned().collect();
     for (i, row) in rows.iter().enumerate() {
         let req = row.request();
-        let state =
-            states.iter().find(|r| r["group"] == req["group"] && (r["value"] == req["value"] || req["value"].is_null() && r.get("value").is_none()));
+        let state = states.iter().find(|r| {
+            r.field("group") == req.field("group")
+                && (r.field("value") == req.field("value") || req.field("value").is_null() && r.get("value").is_none())
+        });
         let state = state.cloned().unwrap_or(Value::Null);
+        let what = state.field("state").as_str().unwrap_or("never");
+        let (allowed, denied, refused) = (what == "allowed", what == "denied", what == "refused");
+        let mut call = req.clone();
+        *call.field_mut("id") = json!(e.id);
         ui.horizontal_wrapped(|ui| {
-            ui.label(row.label(installs, &e.id));
-            let what = state["state"].as_str().unwrap_or("never");
-            match what {
-                "allowed" => {
-                    ui.weak(tr("allowed"));
+            // the pair leads the row. Allowed grants (the user's own click, see `plugins.userAllow`);
+            // Forbidden records the user's no: an allowed permission is taken back first (`plugin.revoke`).
+            // The side the state is in is raised; a refused permission can't be granted, so both are off.
+            let side = |held: bool| if held { Kind::Primary } else { Kind::Secondary };
+            let (allow_text, forbid_text) = (tr("Allowed"), tr("Forbidden"));
+            let allow = Button::new(allow_text).small().kind(side(allowed)).enabled(!refused);
+            if allow.widget(format!("pluginAllow:{}:{i}", e.id)).show(ui).clicked() && !allowed {
+                actions.push(("plugins.userAllow", call.clone()));
+            }
+            let forbid = Button::new(forbid_text).small().kind(side(denied)).enabled(!refused);
+            if forbid.widget(format!("pluginRevoke:{}:{i}", e.id)).show(ui).clicked() && !denied {
+                if allowed {
+                    actions.push(("plugin.revoke", call.clone()));
                 }
+                actions.push(("plugins.userDeny", call.clone()));
+            }
+            ui.label(row.label(installs, &e.id));
+            match what {
                 "denied" => {
-                    ui.weak(tr_format!("denied on {date}", date = state["deniedOn"].as_str().unwrap_or("")));
+                    ui.weak(tr_format!("denied on {date}", date = state.field("deniedOn").as_str().unwrap_or("")));
                 }
                 "refused" => {
-                    ui.weak(format!("{} {}", tr("can't be granted:"), state["reason"].as_str().unwrap_or("")));
+                    ui.weak(format!("{} {}", tr("can't be granted:"), state.field("reason").as_str().unwrap_or("")));
                 }
-                _ => {
-                    ui.weak(tr("not asked yet"));
-                }
+                _ => {}
             }
-            let mut call = req.clone();
-            call["id"] = json!(e.id);
-            if what == "allowed" {
-                if Button::new("Revoke").small().widget(format!("pluginRevoke:{}:{i}", e.id)).show(ui).clicked() {
-                    actions.push(("plugin.revoke", call));
-                }
-            } else if what != "refused" && Button::new("Allow").small().widget(format!("pluginAllow:{}:{i}", e.id)).show(ui).clicked() {
-                actions.push(("plugins.userAllow", call));
+        });
+    }
+    for (i, r) in chosen.into_iter().enumerate() {
+        let value = r.field("value").as_str().unwrap_or("");
+        let what = match r.field("group").as_str() {
+            Some("network") => tr("Connect to"),
+            _ if r.field("write").as_bool() == Some(true) => tr("Read and write files in"),
+            _ => tr("Read files in"),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{what} {value}"));
+            if r.field("state").as_str() == Some("refused") {
+                ui.weak(format!("{} {}", tr("can't be granted:"), r.field("reason").as_str().unwrap_or("")));
+            } else {
+                ui.weak(tr("chosen in Settings"));
+            }
+            if Button::new(tr("Revoke")).small().widget(format!("pluginRevokeChosen:{}:{i}", e.id)).show(ui).clicked() {
+                actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
+            }
+        });
+    }
+    // the server certificates and SSH host keys the user trusted for it, and the saved upload
+    // servers lent to it: Revoke takes the trust back
+    for (i, r) in certificates.into_iter().enumerate() {
+        let value = r.field("value").as_str().unwrap_or("");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(match r.field("group").as_str() {
+                Some("hostKey") => host_key_label(value),
+                Some("savedServer") => saved_server_label(value),
+                _ => certificate_label(value),
+            });
+            ui.weak(tr("allowed"));
+            if Button::new(tr("Revoke")).small().widget(format!("pluginRevokeCertificate:{}:{i}", e.id)).show(ui).clicked() {
+                actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
             }
         });
     }
@@ -1886,7 +2581,7 @@ fn about_link_name(key: &str) -> &'static str {
 /// on hover); Report a Problem beside a GitHub repository; Licence as text. Only the fields the
 /// manifest has get a row, and nothing is fetched to show them.
 fn about_rows(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Value)>) {
-    let about = &e.info["about"];
+    let about = &e.info.field("about");
     let mut link = |ui: &mut egui::Ui, key: &'static str, text: &str, url: &str| {
         let r = ui.link(text).on_hover_text(url);
         crate::widgets::register(ui.ctx(), format!("link:plugin-{key}-{}", e.id), r.rect);
@@ -1923,31 +2618,404 @@ fn about_row(ui: &mut egui::Ui, name: &str, value: impl FnOnce(&mut egui::Ui)) {
 
 /// `plugins.openLink {id, link}`: opens link `link` (`homepage`, `repository`, `issues` or
 /// `changelog`) of installed plug-in or filter `id`'s About in the browser, as its page's link
-/// does. The browser service opens only `https://` links.
+/// does, or (`updateChangelog`) the changelog of the update its last check found. The browser
+/// service opens only `https://` links.
 fn open_link(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let (Some(id), Some(link)) = (p.get("id").and_then(Value::as_str), p.get("link").and_then(Value::as_str)) else {
         return Err("plugins.openLink needs `id` and `link`".into());
     };
-    if link != "issues" && !ABOUT_LINKS.contains(&link) {
-        return Err(format!("plugins.openLink: no link {link:?} (homepage, repository, issues or changelog)"));
+    if link != "issues" && link != "updateChangelog" && !ABOUT_LINKS.contains(&link) {
+        return Err(format!("plugins.openLink: no link {link:?} (homepage, repository, issues, changelog or updateChangelog)"));
     }
     let list = app.session.execute("plugin.list", &json!({})).map_err(|e| e.to_string())?;
     let entry = entries(&list).into_iter().find(|e| e.id == id && e.mark != Mark::Failed);
     let entry = entry.ok_or_else(|| format!("{id}: {}", tr("no such plug-in is installed")))?;
-    let url = entry.info["about"][link].as_str().ok_or_else(|| format!("{id}: {}", tr_format!("its manifest has no {link} link", link = link)))?;
+    let url = match link {
+        // the changelog the update found names (`plugin.list` → updates.offer)
+        "updateChangelog" => entry.info.field("updates").field("offer").field("changelog").as_str(),
+        _ => entry.info.field("about")[link].as_str(),
+    };
+    let url = url.ok_or_else(|| format!("{id}: {}", tr_format!("its manifest has no {link} link", link = link)))?;
     crate::links::open(app, url)
 }
 
-/// What the plug-in has logged.
+/// Whether the entry has an update on offer that this version can install (what **Update All** installs).
+fn has_update(e: &Entry) -> bool {
+    let offer = &e.info.field("updates")["offer"];
+    offer.is_object() && offer["supported"].as_bool() != Some(false) && offer["missing"].as_array().is_none_or(Vec::is_empty)
+}
+
+/// A plug-in's updates on its page: the *Update automatically* box (none for a pixel filter), why the last feed
+/// check failed, why an automatic update is waiting, and the update on offer ([`update_row`]): from the plug-in's
+/// own feed when it has one, else the marketplace's index.
+fn updates_ui(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Value)>) {
+    let u = &e.info.field("updates");
+    let id = &e.id;
+    if !e.filter {
+        let mut on = u["auto"].as_bool().unwrap_or(false);
+        let r = ui.checkbox(&mut on, tr("Update automatically"));
+        crate::widgets::register(ui.ctx(), format!("pluginAutoUpdate:{id}"), r.rect);
+        if r.changed() {
+            actions.push(("plugin.setAutoUpdate", json!({"id": id, "on": on})));
+        }
+    }
+    if let Some(w) = u["waiting"].as_object() {
+        let why = w.get("why").and_then(Value::as_str).unwrap_or("");
+        ui.colored_label(ui.visuals().warn_fg_color, tr_format!("Not updated automatically: {reason}", reason = why));
+    }
+    if u["available"].as_bool() != Some(true) && !u["offer"].is_object() {
+        return;
+    }
+    // from `checkedAt` and the clock, not `plugin.list`'s `checkedAgo`, which is as old as the listing
+    if let Some(at) = u["checkedAt"].as_i64() {
+        let ago = chrono::Utc::now().timestamp().saturating_sub(at);
+        super::update::last_checked_line(ui, &crate::theme::Tokens::get(ui.ctx()), ago);
+    }
+    if let Some(err) = u["error"].as_str() {
+        ui.colored_label(ui.visuals().warn_fg_color, tr_format!("Couldn't check for updates: {error}", error = err));
+    }
+    if u["offer"].is_object() {
+        update_row(ui, e, &u["offer"], actions);
+    }
+}
+
+/// The update on offer, all from its feed or the index (nothing is downloaded to show it): the version, the note as
+/// plain text, the changelog link, the permission groups its feed says it adds, and **Update**, or the host
+/// features this version lacks.
+fn update_row(ui: &mut egui::Ui, e: &Entry, offer: &Value, actions: &mut Vec<(&'static str, Value)>) {
+    use crate::button::{Button, Kind};
+    let id = &e.id;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(tr_format!("Version {version} is available", version = offer["version"].as_str().unwrap_or("")));
+            if let Some(url) = offer["changelog"].as_str()
+                && let Some(host) = lcc_engine::cmd::plugins::link_host(url)
+            {
+                ui.weak("·");
+                let r = ui.link(format!("{} ({host})", tr("Changelog"))).on_hover_text(url);
+                crate::widgets::register(ui.ctx(), format!("link:plugin-updateChangelog-{id}"), r.rect);
+                if r.clicked() {
+                    actions.push(("plugins.openLink", json!({"id": id, "link": "updateChangelog"})));
+                }
+            }
+        });
+        // plain text, cut by the host: markup and links show as the text they are
+        if let Some(notes) = offer["notes"].as_str() {
+            ui.label(notes);
+        }
+        let adds: Vec<String> = offer["adds"].as_array().into_iter().flatten().filter_map(Value::as_str).map(group_label).collect();
+        if !adds.is_empty() {
+            ui.weak(format!("{} {}", tr("Its update feed says it also asks to:"), adds.join(" · ")));
+        }
+        let missing: Vec<&str> = offer["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if offer["supported"].as_bool() == Some(false) {
+            ui.colored_label(ui.visuals().warn_fg_color, tr("It isn't available for this system."));
+        } else if missing.is_empty() {
+            if Button::new("Update").kind(Kind::Primary).widget(format!("button:pluginUpdate:{id}")).show(ui).clicked() {
+                actions.push(("plugins.userUpdate", json!({"id": id})));
+            }
+        } else {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{} {}", tr("It needs features this version of the app doesn't have:"), missing.join(", ")),
+            );
+        }
+    });
+}
+
+/// A permission group as the update row names it.
+pub(super) fn group_label(group: &str) -> String {
+    let label = match group {
+        "catalog" => tr("Read the catalog"),
+        "metadataWrite" => tr("Write photo metadata"),
+        "libraryAdd" => tr("Add files made from photos to the catalog"),
+        "pixels" => tr("Look at downsized copies of photos"),
+        "crop" => tr("Change the crop of photos"),
+        "virtualCopy" => tr("Make virtual copies of photos"),
+        "network" => tr("Connect to the network"),
+        "fs" => tr("Read or write files"),
+        "programs" => tr("Start programs"),
+        "secrets" => tr("Keep and use its own secrets (passwords, keys, tokens)"),
+        "libraryRemove" => tr("Remove photos from the catalog"),
+        "libraryImport" => tr("Import photos into the catalog"),
+        "certificate" => tr("Trust a server's certificate"),
+        "sftp" => tr("Transfer files over SFTP"),
+        "hostKey" => tr("Trust a server's SSH host key"),
+        "print" => tr("Send files to printers on your network"),
+        "savedServer" => tr("Use an upload server you saved, with its saved login"),
+        // a group this version doesn't know: its name as the feed gives it
+        _ => return group.to_string(),
+    };
+    label.to_string()
+}
+
+/// What choosing a folder in a `folder` setting grants: reading it, or with `write` writing too.
+fn folder_access(write: bool) -> &'static str {
+    if write { tr("Gives read and write access to the folder you choose") } else { tr("Gives read access to the folder you choose") }
+}
+
+/// One request an update asks for (the update row → requests: `{group, value?}`), as the
+/// Permissions tab words it.
+fn request_label(r: &Value) -> String {
+    let group = r["group"].as_str().unwrap_or("");
+    match (group, r["value"].as_str()) {
+        ("network", Some(h)) => format!("{} {h}", tr("Connect to")),
+        ("fs", Some(path)) => format!("{} {path}", tr("Read or write files in")),
+        ("programs", Some(p)) => format!("{} {p}", tr("Start the program")),
+        ("certificate", Some(v)) => certificate_label(v),
+        ("sftp", Some(h)) => format!("{} {h}", tr("Connect over SFTP to")),
+        ("hostKey", Some(v)) => host_key_label(v),
+        ("savedServer", Some(v)) => saved_server_label(v),
+        _ => group_label(group),
+    }
+}
+
+/// A server certificate the user may trust (`"<host> <fingerprint>"`), as the prompt and the
+/// Permissions tab word it.
+fn certificate_label(value: &str) -> String {
+    let (host, fingerprint) = lcc_engine::cmd::plugins::cert_value(value).unwrap_or_else(|| (value.to_string(), String::new()));
+    tr_format!("Trust the certificate of {host} (SHA-256 {fingerprint})", host = host, fingerprint = fingerprint)
+}
+
+/// An SSH host key the user may trust (`"<host>:<port> SHA256:..."`), as the prompt and the
+/// Permissions tab word it.
+fn host_key_label(value: &str) -> String {
+    let (host, fingerprint) = match lcc_engine::cmd::plugins::host_key_value(value) {
+        Some((host, 22, fp)) => (host, fp),
+        Some((host, port, fp)) => (format!("{host}:{port}"), fp),
+        None => (value.to_string(), String::new()),
+    };
+    tr_format!("Trust the SSH host key of {host} ({fingerprint})", host = host, fingerprint = fingerprint)
+}
+
+/// A saved upload server lent to a plug-in (its name), as the prompt and the Permissions tab word
+/// it.
+fn saved_server_label(name: &str) -> String {
+    tr_format!("Log in to the saved upload server {name} with its saved password or key", name = name)
+}
+
+/// The question an update asks when its file wants permission groups its feed didn't declare:
+/// what it asks for, then **Update Anyway** (downloaded and checked again, then installed; none
+/// of it is granted) or **Cancel**.
+fn update_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
+    let Some(ask) = s.update_ask.take() else { return };
+    let mut keep = true;
+    let window_id = key().with("update-ask");
+    let shown = egui::Window::new(tr("Update"))
+        .id(window_id)
+        .title_bar(false)
+        .frame(crate::dialog_frame::card_frame(ctx))
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            crate::dialog_frame::card_header(ui, &ask.name, None);
+            ui.label(tr("It asks for more than its update feed said:"));
+            for r in &ask.requests {
+                ui.label(format!("• {r}"));
+            }
+            ui.weak(tr("Nothing new is allowed: it asks when it needs one."));
+            ui.add_space(6.0);
+            button_row(ui, |ui| {
+                use crate::button::{Button, Kind};
+                if Button::new("Update Anyway").kind(Kind::Primary).widget("button:pluginUpdateAnyway").show(ui).clicked() {
+                    actions.push(("plugins.userUpdate", json!({"id": ask.id, "acceptUndeclared": true})));
+                    keep = false;
+                }
+                if Button::new("Cancel").widget("button:pluginUpdateCancel").show(ui).clicked() {
+                    keep = false;
+                }
+            });
+        });
+    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+    if let Some(w) = &shown {
+        ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+    }
+    if keep {
+        s.update_ask = Some(ask);
+    }
+}
+
+/// An update check or download running on its worker ([`start_check`], [`start_update`]).
+struct UpdateTask {
+    done: std::sync::mpsc::Receiver<UpdateDone>,
+    /// Its row in the activity stack, while it runs.
+    _guard: TaskGuard,
+}
+
+enum UpdateDone {
+    Checked(Result<Value, String>),
+    /// Plug-in `id`'s update downloaded (or why not), to install here with the user's answer.
+    Downloaded {
+        id: String,
+        accept: bool,
+        by_user: bool,
+        bytes: Result<Vec<u8>, String>,
+    },
+}
+
+#[cfg(not(test))]
+static UPDATE: Mutex<Option<UpdateTask>> = Mutex::new(None);
+
+// Under test, each test's own, as [`TASK`].
+#[cfg(test)]
+thread_local! {
+    static UPDATE: &'static Mutex<Option<UpdateTask>> = Box::leak(Box::new(Mutex::new(None)));
+}
+
+fn update_lock() -> std::sync::MutexGuard<'static, Option<UpdateTask>> {
+    #[cfg(not(test))]
+    let task = &UPDATE;
+    #[cfg(test)]
+    let task = UPDATE.with(|t| *t);
+    task.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether an update check or download is running (`ui.inspect`, tests).
+pub fn updates_running() -> bool {
+    update_lock().is_some()
+}
+
+/// Runs `work` on a worker with an activity row `label` (`cancel` as the row's), one at a time.
+fn start_update_work(
+    app: &mut LccApp,
+    ctx: &egui::Context,
+    label: &str,
+    cancel: Cancel,
+    work: impl FnOnce() -> UpdateDone + Send + 'static,
+) -> Result<(), String> {
+    let mut g = update_lock();
+    if g.is_some() {
+        return Err(tr("A plug-in update is already being checked or downloaded").to_string());
+    }
+    let (tx, done) = std::sync::mpsc::channel();
+    let repaint = ctx.clone();
+    std::thread::Builder::new()
+        .name("plugin-updates".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+            repaint.request_repaint();
+        })
+        .map_err(|e| e.to_string())?;
+    let guard = app.session.activity.start("plugins", label, cancel);
+    *g = Some(UpdateTask { done, _guard: guard });
+    Ok(())
+}
+
+/// Checks update feeds on a worker, the ones due (a day after the last check), when the window opens. Nothing
+/// to check starts nothing.
+fn start_check(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
+    // the network is known to be down: the feeds keep what they last offered, and the next opening looks again
+    if lcc_engine::cmd::marketplace::network_unreachable() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let any = lcc_engine::cmd::plugins::manager().as_ref().and_then(|m| m.update_checks(None, Some(now)).ok()).is_some_and(|c| !c.is_empty());
+    if !any {
+        return Ok(());
+    }
+    start_check_worker(app, ctx)
+}
+
+/// The check itself, on a worker under a row the user can stop.
+fn start_check_worker(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
+    // stops between feeds: the ones not fetched are due again
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    start_update_work(app, ctx, "Checking plug-ins for updates", Cancel::Flag(cancel), move || {
+        let stopped = || stop.load(Ordering::Relaxed);
+        UpdateDone::Checked(lcc_engine::cmd::plugins::check_updates_until(None, true, &stopped).map_err(|e| e.to_string()))
+    })
+}
+
+/// Downloads plug-in `id`'s update on a worker; [`poll_updates`] installs it.
+fn start_update(app: &mut LccApp, ctx: &egui::Context, id: String, accept: bool, by_user: bool) -> Result<(), String> {
+    let why = "one download; the UI thread installs it only once it is whole";
+    start_update_work(app, ctx, "Downloading a plug-in update", Cancel::Drop(why), move || {
+        let bytes = lcc_engine::cmd::plugins::download_update(&id).map_err(|e| e.to_string());
+        UpdateDone::Downloaded { id, accept, by_user, bytes }
+    })
+}
+
+/// Per frame: when an update check ends, says why it failed; when a download ends, installs it
+/// (the update row's path), or asks the user about permission groups its feed didn't declare.
+fn poll_updates(app: &mut LccApp, ctx: &egui::Context) {
+    let mut g = update_lock();
+    let Some(task) = g.as_ref() else { return };
+    let done = match task.done.try_recv() {
+        Ok(d) => d,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => UpdateDone::Checked(Err(tr("the plug-in worker stopped unexpectedly").to_string())),
+    };
+    *g = None;
+    drop(g);
+    let mut s = state(ctx);
+    match done {
+        UpdateDone::Checked(Ok(_)) => {}
+        // names no plug-in, so it is a notice (the plug-in's own log has its `update check failed` line)
+        UpdateDone::Checked(Err(e)) => s.message = e,
+        UpdateDone::Downloaded { id, bytes: Err(e), .. } => {
+            s.message = e;
+            s.message_plugin = Some(id);
+        }
+        UpdateDone::Downloaded { id, accept, by_user, bytes: Ok(bytes) } => {
+            match lcc_engine::cmd::plugins::install_update(&mut app.session, &id, &bytes, accept, by_user, false) {
+                Ok(v) if *v.field("updated") == json!(true) => {
+                    let p = &v.field("plugin");
+                    let (name, version) = (p["name"].as_str().unwrap_or(&id), p["version"].as_str().unwrap_or(""));
+                    app.toast(ctx, tr_format!("Updated {name} to version {version}", name = name, version = version));
+                }
+                Ok(v) => {
+                    let name = lcc_engine::cmd::plugins::manager()
+                        .as_ref()
+                        .and_then(|m| m.get(&id).map(|i| i.plugin.manifest().name.clone()))
+                        .unwrap_or_else(|| id.clone());
+                    let requests = v.field("requests").as_array().into_iter().flatten().map(request_label).collect();
+                    s.update_ask = Some(UpdateAsk { id, name, requests });
+                }
+                Err(e) => {
+                    s.message = e.to_string();
+                    s.message_plugin = Some(id);
+                }
+            }
+        }
+    }
+    deliver_message(app, &mut s);
+    set_state(ctx, s);
+    ctx.request_repaint();
+}
+
+/// Where what an action says goes now that the window has no header line: into the log of the plug-in it
+/// concerns (as a `host` line, so it is there to find later), or, with no plug-in to log to (a file that wouldn't
+/// install, a failed check that names none), a message that stays until it is dismissed.
+fn deliver_message(app: &mut LccApp, s: &mut State) {
+    let text = std::mem::take(&mut s.message);
+    let plugin = s.message_plugin.take();
+    if text.is_empty() {
+        return;
+    }
+    let logged = plugin.is_some_and(|id| lcc_engine::cmd::plugins::manager().as_mut().is_some_and(|m| m.note(&id, text.clone())));
+    if !logged {
+        app.ui.show_toast(crate::Toast::sticky(format!("plugins:{text}"), text));
+    }
+}
+
+/// What the plug-in has logged, and what the host noted about it. Each line starts with its source (`host:` or
+/// `plugin:`) and is tinted by it, so the prefix still tells them apart in copied text.
 fn log_tab(ui: &mut egui::Ui, id: &str) {
     let g = lcc_engine::cmd::plugins::manager();
-    let lines: Vec<String> = g.as_ref().and_then(|m| m.get(id)).map(|i| i.log.iter().cloned().collect()).unwrap_or_default();
+    // (written by the plug-in, line as shown and copied)
+    let lines: Vec<(bool, String)> =
+        g.as_ref().and_then(|m| m.get(id)).map(|i| i.log.iter().map(|l| (l.by_plugin(), l.prefixed())).collect()).unwrap_or_default();
     drop(g);
     if lines.is_empty() {
         ui.weak(tr("Nothing logged yet."));
     }
-    for l in &lines {
-        ui.monospace(l);
+    let v = ui.visuals();
+    let (host, plugin) = (v.weak_text_color(), v.text_color());
+    for (by_plugin, line) in lines {
+        let colour = if by_plugin { plugin } else { host };
+        ui.label(egui::RichText::new(line).monospace().color(colour));
     }
 }
 
@@ -1959,6 +3027,7 @@ fn filter_page(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Va
     if Button::new("Remove").widget(format!("button:pluginRemove:{}", e.id)).show(ui).clicked() {
         actions.push(("plugins.askRemove", json!({"entry": e.id})));
     }
+    updates_ui(ui, e, actions);
     ui.add_space(6.0);
     if let Some(d) = p["description"].as_str().filter(|d| !d.is_empty()) {
         ui.label(d);
@@ -1969,7 +3038,7 @@ fn filter_page(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Va
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|k| p["params"][k]["label"].as_str().unwrap_or(k).to_string())
+        .map(|k| p.field("params")[k].field("label").as_str().unwrap_or(k).to_string())
         .collect();
     let hash = p["moduleHash"].as_str().unwrap_or("");
     let stage =
@@ -2009,15 +3078,15 @@ fn failed_page(ui: &mut egui::Ui, e: &Entry, actions: &mut Vec<(&'static str, Va
     use crate::button::Button;
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.colored_label(t.caution, tr("It didn't load."));
-    ui.label(e.info["error"].as_str().unwrap_or(""));
-    let missing: Vec<&str> = e.info["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    ui.label(e.info.field("error").as_str().unwrap_or(""));
+    let missing: Vec<&str> = e.info.field("missing").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !missing.is_empty() {
         ui.label(tr("It needs features this version of the app doesn't have:"));
         for f in missing {
             ui.label(format!("• {f}"));
         }
     }
-    if let Some(file) = e.info["file"].as_str() {
+    if let Some(file) = e.info.field("file").as_str() {
         ui.weak(file);
     }
     ui.add_space(6.0);
@@ -2043,12 +3112,12 @@ fn confirm_remove(ui: &mut egui::Ui, e: &Entry, removing: &mut Option<Removing>,
         ui.horizontal(|ui| {
             if Button::new("Remove").kind(Kind::Primary).widget(format!("button:pluginRemoveConfirm:{}", e.id)).show(ui).clicked() {
                 // a module that didn't load goes by its file, so only it goes when another module has its id
-                let mut p = match (e.mark, e.info["file"].as_str()) {
+                let mut p = match (e.mark, e.info.field("file").as_str()) {
                     (Mark::Failed, Some(file)) => json!({"file": file}),
                     _ => json!({"id": e.id}),
                 };
                 if !e.filter {
-                    p["keepData"] = json!(r.keep_data);
+                    *p.field_mut("keepData") = json!(r.keep_data);
                 }
                 actions.push(("plugin.uninstall", p));
                 done = true;
@@ -2070,13 +3139,13 @@ fn contributions(p: &Value) -> Vec<String> {
     if n("commands") > 0 {
         v.push(format!("{} ({})", tr("menu commands"), n("commands")));
     }
-    if p["hooks"]["export"].as_bool() == Some(true) {
+    if p.field("hooks").field("export").as_bool() == Some(true) {
         v.push(tr("export hook").to_string());
     }
-    if p["hooks"]["metadata"].as_bool() == Some(true) {
+    if p.field("hooks").field("metadata").as_bool() == Some(true) {
         v.push(tr("metadata suggestions").to_string());
     }
-    if let Some(name) = p["publish"]["name"].as_str() {
+    if let Some(name) = p.field("publish").field("name").as_str() {
         v.push(format!("{} “{name}”", tr("publish service")));
     }
     for d in p["exportDestinations"].as_array().into_iter().flatten() {
@@ -2088,10 +3157,25 @@ fn contributions(p: &Value) -> Vec<String> {
     v
 }
 
-/// One dialog or settings field; `scope` (the plug-in and its dialog) keeps widget ids apart. True
-/// when the user changed it.
-fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> bool {
-    let Some(k) = f["key"].as_str() else { return false };
+/// What the user did to a field this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Edit {
+    /// Nothing.
+    None,
+    /// The value moved but isn't final: a text field being typed in, a slider being dragged.
+    Moving,
+    /// The value is final: a choice made, a box ticked, a text or number changed as the interaction ended.
+    Done,
+    /// The interaction ended (focus left a text field, a drag was let go) with no change in that frame:
+    /// final only if the value moved earlier.
+    Settled,
+}
+
+/// One dialog or settings field; `scope` (the plug-in and its dialog) keeps widget ids apart. Says
+/// what the user did to it, so a settings page can save when an edit is final (as the app's own
+/// Settings dialog does: text on focus loss, a slider when its drag ends).
+fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> Edit {
+    let Some(k) = f["key"].as_str() else { return Edit::None };
     let label = f["label"].as_str().unwrap_or(k);
     let v = &mut values[k];
     ui.horizontal(|ui| {
@@ -2101,29 +3185,40 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> bo
                 let (min, max) = (f["min"].as_f64().unwrap_or(0.0), f["max"].as_f64().unwrap_or(1.0));
                 let mut x = v.as_f64().unwrap_or(min);
                 let r = ui.add(egui::Slider::new(&mut x, min..=max));
+                crate::widgets::register(ui.ctx(), format!("pluginNumber:{scope}:{k}"), r.rect);
                 crate::access::label(&r, label);
                 *v = json!(x);
-                r.changed()
+                if r.changed() && !r.dragged() {
+                    Edit::Done
+                } else if r.drag_stopped() {
+                    Edit::Settled
+                } else if r.changed() {
+                    Edit::Moving
+                } else {
+                    Edit::None
+                }
             }
             Some("bool") => {
                 let mut b = v.as_bool().unwrap_or(false);
                 let r = ui.checkbox(&mut b, "");
+                crate::widgets::register(ui.ctx(), format!("pluginBool:{scope}:{k}"), r.rect);
                 crate::access::label(&r, label);
                 *v = json!(b);
-                r.changed()
+                if r.changed() { Edit::Done } else { Edit::None }
             }
             Some("choice") => {
                 let was = v.as_str().unwrap_or("").to_string();
                 let mut cur = was.clone();
                 let r = egui::ComboBox::from_id_salt(("plugin-field", scope, k)).selected_text(cur.clone()).show_ui(ui, |ui| {
                     for o in f["options"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        ui.selectable_value(&mut cur, o.to_string(), o);
+                        let item = ui.pick_value(&mut cur, o.to_string(), o);
+                        crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}:{o}"), item.rect);
                     }
                 });
                 crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}"), r.response.rect);
                 crate::access::label(&r.response, label);
                 *v = json!(cur);
-                cur != was
+                if cur != was { Edit::Done } else { Edit::None }
             }
             _ => {
                 let was = v.as_str().unwrap_or("").to_string();
@@ -2132,7 +3227,13 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> bo
                 let r = crate::text_field::TextField::singleline(&widget, &mut t).width(ui.available_width().min(240.0)).show(ui);
                 crate::access::label(&r.response, label);
                 *v = json!(t);
-                t != was
+                if r.response.lost_focus() {
+                    if t != was { Edit::Done } else { Edit::Settled }
+                } else if t != was {
+                    Edit::Moving
+                } else {
+                    Edit::None
+                }
             }
         }
     })
@@ -2142,6 +3243,261 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The update check runs under a row the user can stop (✕, Quit): the row carries the flag the
+    /// check reads between feeds (`check_updates_until`, tested in the engine), and a stopped check ends.
+    #[test]
+    fn the_update_check_runs_under_a_row_that_can_be_stopped() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        start_check_worker(&mut app, &ctx).unwrap();
+        let rows = app.session.activity.list();
+        let row = rows.iter().find(|t| t.kind == "plugins").unwrap_or_else(|| panic!("the check has a row: {rows:?}"));
+        assert!(row.cancellable, "its row has a ✕");
+        app.session.activity.cancel(row.id).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while updates_running() {
+            assert!(std::time::Instant::now() < until, "the check ended");
+            poll_updates(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.session.activity.list().iter().all(|t| t.kind != "plugins"), "the row goes with it");
+    }
+
+    /// Folder, host and secret settings draw what is chosen (a secret: only whether one is kept),
+    /// never the secret, and send nothing; odd values from the host draw without trouble.
+    #[test]
+    fn chosen_settings_draw_without_their_secret() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let fields = vec![
+            json!({"key": "archive", "label": "Archive", "type": "folder", "write": true, "value": "/photos/archive"}),
+            json!({"key": "server", "label": "Server", "type": "host", "value": "api.example.com"}),
+            json!({"key": "token", "label": "Token", "type": "secret", "stored": true}),
+            json!({"key": "key", "label": "Key", "type": "secret", "stored": null, "storeError": "locked"}),
+            json!({"key": "odd", "type": "folder", "value": 7}),
+            json!({"label": "no key", "type": "host"}),
+        ];
+        let values = json!({"archive": "/photos/archive", "server": "api.example.com", "odd": 7});
+        let mut page = Page {
+            id: "p".into(),
+            fields,
+            values,
+            error: None,
+            refused: None,
+            revision: Value::Null,
+            edited: Default::default(),
+            typed: [("token".to_string(), "typed-secret".to_string())].into_iter().collect(),
+        };
+        let mut actions = Vec::new();
+        // fonts are bound from the second frame
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| settings_tab(ui, Some(&mut page), &mut actions));
+            out.textures_delta.clear();
+        }
+        assert!(page.edited.is_empty(), "nothing pending");
+        assert!(actions.is_empty(), "nothing clicked: {actions:?}");
+        assert_eq!(page.typed.get("server").map(String::as_str), Some("api.example.com"), "a host field starts with the host chosen");
+    }
+
+    /// A frame of the Settings tab with these events; what it asked the app to do.
+    fn settings_frame(ctx: &egui::Context, page: &mut Page, events: Vec<egui::Event>) -> Vec<(&'static str, Value)> {
+        let mut actions = Vec::new();
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| settings_tab(ui, Some(&mut *page), &mut actions));
+        out.textures_delta.clear();
+        actions
+    }
+
+    fn settings_page_of(fields: Vec<Value>, values: Value) -> Page {
+        Page {
+            id: "p".into(),
+            fields,
+            values,
+            error: None,
+            refused: None,
+            revision: Value::Null,
+            edited: Default::default(),
+            typed: Default::default(),
+        }
+    }
+
+    fn widget_centre(ctx: &egui::Context, id: &str) -> egui::Pos2 {
+        let rects = crate::widgets::take_registry(ctx);
+        rects.iter().rev().find(|(w, _)| w == id).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("{id} not drawn: {rects:?}"))
+    }
+
+    fn click_at(ctx: &egui::Context, page: &mut Page, at: egui::Pos2) -> Vec<(&'static str, Value)> {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut all = settings_frame(ctx, page, vec![egui::Event::PointerMoved(at)]);
+        all.extend(settings_frame(ctx, page, vec![button(true)]));
+        all.extend(settings_frame(ctx, page, vec![button(false)]));
+        all.extend(settings_frame(ctx, page, vec![]));
+        all
+    }
+
+    /// A box ticked on the Settings tab saves that one value at once, with no button.
+    #[test]
+    fn a_ticked_box_is_saved_at_once() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut page = settings_page_of(vec![json!({"key": "on", "label": "On", "type": "bool"})], json!({"on": false}));
+        for _ in 0..2 {
+            settings_frame(&ctx, &mut page, vec![]);
+        }
+        let at = widget_centre(&ctx, "pluginBool:settings:p:on");
+        let actions = click_at(&ctx, &mut page, at);
+        assert_eq!(actions, vec![("plugin.setSettings", json!({"id": "p", "values": {"on": true}}))], "one save of the one key");
+    }
+
+    /// A choice made on the Settings tab saves that one value at once: open the list, pick an option.
+    #[test]
+    fn a_picked_choice_is_saved_at_once() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let field = json!({"key": "mode", "label": "Mode", "type": "choice", "options": ["fast", "slow"]});
+        let mut page = settings_page_of(vec![field], json!({"mode": "fast"}));
+        for _ in 0..2 {
+            settings_frame(&ctx, &mut page, vec![]);
+        }
+        let list = widget_centre(&ctx, "pluginChoice:settings:p:mode");
+        let mut actions = click_at(&ctx, &mut page, list);
+        for _ in 0..3 {
+            actions.extend(settings_frame(&ctx, &mut page, vec![]));
+        }
+        assert!(actions.is_empty(), "opening the list saves nothing: {actions:?}");
+        let option = widget_centre(&ctx, "pluginChoice:settings:p:mode:slow");
+        let actions = click_at(&ctx, &mut page, option);
+        assert_eq!(actions, vec![("plugin.setSettings", json!({"id": "p", "values": {"mode": "slow"}}))], "one save of the one key");
+    }
+
+    /// A slider saves when the drag ends, once: nothing is sent on the steps in between.
+    #[test]
+    fn a_dragged_slider_saves_once_at_the_end() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let fields = vec![json!({"key": "n", "label": "N", "type": "number", "min": 0, "max": 100})];
+        let mut page = settings_page_of(fields, json!({"n": 0}));
+        for _ in 0..2 {
+            settings_frame(&ctx, &mut page, vec![]);
+        }
+        let from = widget_centre(&ctx, "pluginNumber:settings:p:n");
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        settings_frame(&ctx, &mut page, vec![egui::Event::PointerMoved(from)]);
+        let mut during = settings_frame(&ctx, &mut page, vec![button(from, true)]);
+        for step in 1..=4 {
+            let to = from + egui::vec2(12.0 * step as f32, 0.0);
+            during.extend(settings_frame(&ctx, &mut page, vec![egui::Event::PointerMoved(to)]));
+        }
+        let end = from + egui::vec2(48.0, 0.0);
+        assert!(during.is_empty(), "nothing is saved while dragging: {during:?}");
+        assert!(page.edited.contains("n"), "the move is pending");
+        let mut after = settings_frame(&ctx, &mut page, vec![button(end, false)]);
+        after.extend(settings_frame(&ctx, &mut page, vec![]));
+        assert_eq!(after.len(), 1, "one save when the drag ends: {after:?}");
+        assert_eq!(after[0].0, "plugin.setSettings");
+        assert!(after[0].1["values"]["n"].as_f64().unwrap_or(0.0) > 0.0, "the dragged value: {after:?}");
+    }
+
+    /// Each of the plug-ins' windows keeps the keys from the photos while it is up: the manager, an
+    /// install to approve, a plug-in's own dialog, a permission question (on screen or waiting).
+    #[test]
+    fn every_plugin_window_takes_the_keyboard() {
+        let ctx = egui::Context::default();
+        let mut app = LccApp::new(lcc_engine::Session::new(), crate::Services::default());
+        set_state(&ctx, State::default());
+        assert!(!modal_open(&app), "nothing is up");
+        let dialog = Dialog { plugin: "p".into(), command: "c".into(), label: "C".into(), fields: Vec::new(), values: json!({}), error: None };
+        let ask = || lcc_engine::cmd::plugins::PluginAsk {
+            plugin: "p".into(),
+            plugin_name: "P".into(),
+            request: lcc_plugins::Request { group: lcc_plugins::Group::Catalog, value: None },
+            rerun: json!({}),
+            prepare: false,
+        };
+        for (name, s) in [
+            ("the Plug-in Manager", State { open: true, ..State::default() }),
+            ("an install to approve", State { pending: Some(Pending { path: "p.wasm".into(), info: json!({}) }), ..State::default() }),
+            ("a plug-in's own dialog", State { dialog: Some(dialog), ..State::default() }),
+            (
+                "a permission question",
+                State { asking: Some(Asking { ask: ask(), label: "Catalog".into(), shown_at: 0.0, was_focused: true }), ..State::default() },
+            ),
+        ] {
+            set_state(&ctx, s);
+            assert!(modal_open(&app), "{name} takes the keyboard");
+            set_state(&ctx, State::default());
+            assert!(!modal_open(&app), "{name}: closed, the keyboard is the window's again");
+        }
+        app.session.plugin_asks.push(ask());
+        assert!(modal_open(&app), "a permission question waiting to be shown takes the keyboard");
+    }
+
+    /// Permission prompt's half second counts only while the window has focus: the click bringing the window back from
+    /// another app (however long the prompt was up), or on a prompt that came up meanwhile, allows nothing; once it has
+    /// had focus that long, Allow takes a click.
+    #[test]
+    fn allow_waits_half_a_second_after_the_window_gets_the_focus_back() {
+        let ask = |plugin: &str| lcc_engine::cmd::plugins::PluginAsk {
+            plugin: plugin.into(),
+            plugin_name: "P".into(),
+            request: lcc_plugins::Request { group: lcc_plugins::Group::Catalog, value: None },
+            rerun: json!({}),
+            prepare: false,
+        };
+        let app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        let wait = |h: &mut crate::headless::Headless| {
+            let until = h.time() + ALLOW_AFTER + 0.05;
+            while h.time() < until {
+                h.step();
+            }
+        };
+        let asking = |h: &crate::headless::Headless| state(&h.view.ctx).asking.map(|a| a.ask.plugin);
+        let click = |h: &mut crate::headless::Headless| {
+            assert!(h.press_as_user("button:pluginAskAllow", true) && h.press_as_user("button:pluginAskAllow", false), "Allow on screen");
+            for _ in 0..3 {
+                h.step();
+            }
+        };
+        // up and ready; user goes to another app, nothing drawn while away
+        h.app.session.plugin_asks.push(ask("a"));
+        h.step();
+        wait(&mut h);
+        h.window_focused = false;
+        h.step();
+        h.time += 10.0;
+        // click just after the window is back (egui takes no press in the very frame focus returns, so a few frames
+        // later: what a click bringing the window forward meets next)
+        h.window_focused = true;
+        let back = h.time();
+        for _ in 0..3 {
+            h.step();
+        }
+        click(&mut h);
+        assert!(h.time() - back < ALLOW_AFTER, "clicked {:.3} s after the focus came back", h.time() - back);
+        assert_eq!(asking(&h).as_deref(), Some("a"), "a click just after the window is back allows nothing");
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h), None, "once it has had the focus half a second, Allow answers");
+        // prompt comes up while the window is in the background and stays a while
+        h.window_focused = false;
+        h.app.session.plugin_asks.push(ask("b"));
+        wait(&mut h);
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h).as_deref(), Some("b"), "a click while the window is in the background allows nothing");
+        h.window_focused = true;
+        for _ in 0..3 {
+            h.step();
+        }
+        click(&mut h);
+        assert_eq!(asking(&h).as_deref(), Some("b"), "nor a click just after it is back");
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h), None);
+    }
 
     /// Under test every test has a Plug-in Manager of its own: one opened on another test's thread
     /// doesn't cover this test's window.
@@ -2164,7 +3520,7 @@ mod tests {
             let session = lcc_engine::Session::new();
             let (_asks, requests) = std::sync::mpsc::channel();
             let (_ends, results) = std::sync::mpsc::channel();
-            let guard = session.activity.start("plugins", "Running plug-in export hooks", Cancel::No);
+            let guard = session.activity.start("plugins", "Running plug-in export hooks", Cancel::Drop("test"));
             *task_lock() = Some(ExportHooksTask { total: 1, progress: Arc::default(), requests, results, guard });
             let running = export_hooks_running();
             *task_lock() = None;
@@ -2187,9 +3543,9 @@ mod tests {
 
     #[test]
     fn rows_name_the_request_each_one_is() {
-        let req = json!({"catalog": true, "metadataWrite": false, "network": ["a.com", "b.com"], "fs": [{"path": "/x", "write": true}]});
+        let req = json!({"catalog": true, "metadataWrite": false, "network": ["a.com", "b.com"], "fs": [{"path": "/x", "write": true}], "sftp": ["files.org"]});
         let rows = permission_rows(&req);
-        assert_eq!(rows.len(), 4, "catalog, two hosts, one root");
+        assert_eq!(rows.len(), 5, "catalog, two hosts, one root, one SFTP host");
         let requests: Vec<Value> = rows.iter().map(Row::request).collect();
         assert_eq!(
             requests,
@@ -2197,13 +3553,45 @@ mod tests {
                 json!({"group": "catalog"}),
                 json!({"group": "network", "value": "a.com"}),
                 json!({"group": "network", "value": "b.com"}),
-                json!({"group": "fs", "value": "/x"})
+                json!({"group": "fs", "value": "/x"}),
+                json!({"group": "sftp", "value": "files.org"})
             ]
         );
+        assert!(rows[4].label(&Installs::new(), "p").ends_with("files.org"));
+        assert!(rows[4].granted(&json!({"sftp": ["files.org"]})) && !rows[4].granted(&json!({"network": ["files.org"]})));
+        let key = format!("nas.local:2222 SHA256:{}", "k".repeat(43));
+        assert!(request_label(&json!({"group": "hostKey", "value": key})).contains("nas.local:2222"));
+        assert!(request_label(&json!({"group": "savedServer", "value": "my nas"})).contains("my nas"));
         // the order plugin.list gives its requests in
         let manifest: lcc_plugins::Permissions = serde_json::from_value(req).unwrap();
         let listed: Vec<Value> = manifest.requests().iter().map(|r| serde_json::to_value(r).unwrap()).collect();
         assert_eq!(listed, requests);
+    }
+
+    /// Every permission group that is a yes/no gets a row of its own, with its own text, in the
+    /// order `plugin.list` gives the requests in.
+    #[test]
+    fn every_flag_group_has_a_row_with_its_own_label() {
+        let flags: Vec<&str> = lcc_plugins::Group::ALL
+            .into_iter()
+            .map(lcc_plugins::Group::name)
+            .filter(|g| !matches!(*g, "network" | "fs" | "programs" | "sftp" | "hostKey" | "savedServer"))
+            .collect();
+        let req = Value::Object(flags.iter().map(|g| (g.to_string(), json!(true))).collect());
+        let rows = permission_rows(&req);
+        let requests: Vec<Value> = rows.iter().map(Row::request).collect();
+        let manifest: lcc_plugins::Permissions = serde_json::from_value(req).unwrap();
+        let listed: Vec<Value> = manifest.requests().iter().map(|r| serde_json::to_value(r).unwrap()).collect();
+        assert_eq!(requests, listed, "one row per group, in order");
+        let labels: Vec<String> = rows.iter().map(|r| r.label(&Installs::new(), "p")).collect();
+        let distinct: std::collections::BTreeSet<&String> = labels.iter().collect();
+        assert_eq!(distinct.len(), labels.len(), "each its own text: {labels:?}");
+        for (g, l) in flags.iter().zip(&labels) {
+            assert_ne!(l, g, "a text, not the group's name");
+        }
+        let import = permission_rows(&json!({"libraryImport": true}));
+        assert_eq!(import.iter().map(Row::request).collect::<Vec<_>>(), vec![json!({"group": "libraryImport"})]);
+        assert_eq!(import[0].label(&Installs::new(), "p"), tr("Import photos into the catalog"));
     }
 
     #[test]
@@ -2235,5 +3623,13 @@ mod tests {
         assert!(!other_exe[0].granted(&had), "another executable: no longer allowed");
         let added_exe = rows(json!({"id": "conv", "name": "Converter", "macBundleIds": ["a.one"], "linuxExe": "conv", "windowsExe": "conv.exe"}));
         assert!(!added_exe[0].granted(&had), "an added executable: no longer allowed");
+        // `hooks` added: a standing grant the user hasn't given, spelled out on the row
+        let hooks = rows(json!({"id": "conv", "name": "Converter", "macBundleIds": ["a.one"], "linuxExe": "conv", "hooks": true}));
+        assert!(!hooks[0].granted(&had), "hooks added: no longer allowed");
+        let label = hooks[0].label(&Installs::new(), "p");
+        assert!(label.contains(tr("(also during imports and background jobs, without asking)")), "{label}");
+        let with_hooks =
+            json!({"programs": [{"id": "conv", "name": "Converter", "macBundleIds": ["a.one", "a.two"], "linuxExe": "conv", "hooks": true}]});
+        assert!(hooks[0].granted(&with_hooks) && narrowed[0].granted(&with_hooks), "within a grant that has it, or without it");
     }
 }

@@ -20,6 +20,15 @@ fn the_device_is_not_created_once_the_process_is_ending() {
     assert!(rendered.is_none());
     assert!(lcc_gpu::wait_idle(Duration::from_secs(60)), "the warm-up thread found the gate closed");
     // `ready()` is "device creation finished" (or the GPU is switched off by the environment)
-    let switched_off = lcc_gpu::unavailable_reason().is_some_and(|r| r.starts_with(&format!("disabled by {}", lcc_brand::env_var("GPU"))));
+    let switched_off = lcc_gpu::env_off_reason().is_some();
     assert!(switched_off || !lcc_gpu::ready(), "no device was created");
+    if !switched_off {
+        // and every module refuses in the one text of it, whatever it would have run
+        let closing = Err(lcc_gpu::CLOSING.to_string());
+        assert_eq!(lcc_gpu::unavailable_reason().as_deref(), Some(lcc_gpu::CLOSING), "the render path");
+        #[cfg(feature = "denoise")]
+        assert_eq!(lcc_gpu::nn::adapter(), closing, "denoise");
+        assert_eq!(lcc_gpu::clip::adapter(), closing, "clip");
+        assert_eq!(lcc_gpu::faces::adapter(), closing, "faces");
+    }
 }

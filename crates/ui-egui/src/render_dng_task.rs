@@ -1,13 +1,4 @@
-//! Photo ▸ Render to DNG in the background: the renders are set up on the UI thread
-//! ([`lcc_engine::render_dng::prepare`]), rendered and written on a worker
-//! ([`lcc_engine::render_dng::RenderDngJob::run`]) while the window keeps drawing, and the
-//! DNGs are added to the library, stacked on their originals, back on the UI thread when the
-//! worker is done ([`lcc_engine::render_dng::finish`]). Its row in the activity stack shows
-//! the count and ✕ (cancel between photos).
-//!
-//! Needs [`crate::Services::write_shared`]; without it (web, headless scripts) the engine command
-//! runs synchronously.
-
+use crate::json_ext::JsonExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -26,8 +17,6 @@ pub struct RenderDngTask {
     library_generation: u64,
 }
 
-/// Start Render to DNG for `p` on a worker → `{background: true, total}`; `None` when this app
-/// can't write from a worker (the engine command then runs as usual).
 pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     let write = app.services.write_shared.clone()?;
     if app.render_dng.is_some() {
@@ -52,7 +41,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
                 !c.load(Ordering::Relaxed)
             })
         };
-        // a panicking render reports as cancelled with nothing made instead of leaving the row up
+
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| (Vec::new(), true));
         let _ = tx.send(r);
     };
@@ -66,7 +55,6 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     Some(Ok(json!({"background": true, "total": total})))
 }
 
-/// Per frame: keep the activity row up to date; when the worker is done, add the DNGs and report.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let Some(task) = &app.render_dng else { return };
     match task.rx.try_recv() {
@@ -79,9 +67,9 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             }
             let msg = match render_dng::finish(&mut app.session, done, cancelled) {
                 Ok(r) => {
-                    let ok = r["copies"].as_array().map_or(0, Vec::len);
+                    let ok = r.field("copies").as_array().map_or(0, Vec::len);
                     let mut m = crate::i18n::tr_format!("Rendered {ok} of {total} to DNG", ok = ok, total = total);
-                    if let Some(first) = r["failed"].as_array().and_then(|f| f.first()) {
+                    if let Some(first) = r.field("failed").as_array().and_then(|f| f.first()) {
                         m += &format!(" · {}", first["error"].as_str().unwrap_or("error"));
                     }
                     if cancelled {
@@ -90,7 +78,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                     app.last_render_dng = Some(r);
                     m
                 }
-                Err(e) => e.to_string(),
+                Err(e) => return app.toast_error(ctx, e.to_string()),
             };
             app.toast(ctx, msg);
         }
@@ -100,7 +88,41 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         }
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             app.render_dng = None;
-            app.toast(ctx, crate::i18n::tr("Render to DNG stopped unexpectedly"));
+            app.toast_error(ctx, crate::i18n::tr("Render to DNG stopped unexpectedly"));
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_died_tests {
+    use super::*;
+
+    #[test]
+    fn a_render_that_fails_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<Rendered>, bool)>();
+        let original = lcc_catalog::PhotoId(1);
+        tx.send((vec![Rendered { original, result: Err("the raw could not be read".into()) }], false)).unwrap();
+        let guard = app.session.activity.start("renderDng", "Rendering to DNG", Cancel::Flag(Arc::new(AtomicBool::new(false))));
+        let library_generation = app.session.library_generation();
+        app.render_dng = Some(RenderDngTask { total: 1, done: Arc::new(AtomicUsize::new(0)), rx, guard, library_generation });
+        poll(&mut app, &ctx);
+        let toast = app.ui.toast();
+        assert!(matches!(toast.map(|t| t.kind), Some(crate::ToastKind::Error)), "a failed render is an error message: {:?}", app.ui.toasts);
+    }
+
+    #[test]
+    fn a_render_whose_worker_died_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<Rendered>, bool)>();
+        drop(tx);
+        let guard = app.session.activity.start("renderDng", "Rendering to DNG", Cancel::Flag(Arc::new(AtomicBool::new(false))));
+        let library_generation = app.session.library_generation();
+        app.render_dng = Some(RenderDngTask { total: 1, done: Arc::new(AtomicUsize::new(0)), rx, guard, library_generation });
+        poll(&mut app, &ctx);
+        assert!(app.render_dng.is_none());
+        assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
     }
 }

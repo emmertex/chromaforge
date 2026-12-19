@@ -55,16 +55,27 @@ pub(crate) fn ask_key(command: &str, account: &str) -> String {
     format!("{command}:{account}")
 }
 
+/// The reason an [`ask`] of one request can't be stopped, and needn't be waited for.
+pub(crate) const ONE_REQUEST: crate::activity::Cancel =
+    crate::activity::Cancel::Drop("one request, bounded by the connection timeouts: cut off, it reached the server or it didn't");
+
 /// Run a server call off the session thread, for a command's `background: true`: `work` runs on
 /// a worker under an activity row (`label`), and its result waits under `key` until
 /// `immich.answer {key}` takes it. One call per key at a time. The window never waits for the
 /// network: these calls block for up to the connection timeouts when a server is slow or gone.
-pub(crate) fn ask(s: &mut Session, key: String, label: &str, work: impl FnOnce(&crate::activity::TaskGuard) -> Value + Send + 'static) -> Value {
+/// `cancel` says why the row can't be stopped: [`ONE_REQUEST`] for a call of one request.
+pub(crate) fn ask(
+    s: &mut Session,
+    key: String,
+    label: &str,
+    cancel: crate::activity::Cancel,
+    work: impl FnOnce(&crate::activity::TaskGuard) -> Value + Send + 'static,
+) -> Value {
     if !s.remote.asking.insert(key.clone()) {
         return json!({"started": false, "key": key, "reason": "already running"});
     }
     s.remote.answers.remove(&key);
-    let task = s.activity.start("immich", label, crate::activity::Cancel::No);
+    let task = s.activity.start("immich", label, cancel);
     let tx = s.remote.sender();
     let k = key.clone();
     std::thread::spawn(move || {
@@ -321,7 +332,7 @@ fn auth_status(s: &mut Session, p: &Value) -> Result<Value> {
         Err(e) => failure(&e),
     };
     if bool_or(p, "background", false) {
-        return Ok(ask(s, ask_key(C, &id), "Checking Immich's locked folders", move |_| work()));
+        return Ok(ask(s, ask_key(C, &id), "Checking Immich's locked folders", ONE_REQUEST, move |_| work()));
     }
     Ok(work())
 }
@@ -356,7 +367,7 @@ fn unlock_session(s: &mut Session, p: &Value) -> Result<Value> {
         Err(e) => failure(&e),
     };
     if bool_or(p, "background", false) {
-        return Ok(ask(s, ask_key(C, &id), "Unlocking Immich's locked folders", move |_| work()));
+        return Ok(ask(s, ask_key(C, &id), "Unlocking Immich's locked folders", ONE_REQUEST, move |_| work()));
     }
     Ok(work())
 }
@@ -562,7 +573,7 @@ fn links_of(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     Ok(
-        json!({"id": id.0, "state": link::link_state(&s.catalog, id), "links": out, "linkOnly": s.catalog.photo(id).is_some_and(|p| p.preview_only.as_deref() == Some(LINK_ONLY))}),
+        json!({"id": id.0, "state": link::link_state(&s.catalog, id), "links": out, "linkOnly": s.catalog.photo(id).is_some_and(|p| remote::is_link_only(p))}),
     )
 }
 
@@ -658,6 +669,62 @@ fn safe_name(s: &str) -> String {
     if n.is_empty() { "asset".into() } else { n }
 }
 
+/// The most names tried when a downloaded file's name is taken.
+const MAX_CLASH: u32 = 10_000;
+
+/// A name for `file_name` in `dir` that nothing uses yet: not a file, not an unfinished download
+/// (`<name>.part`, which a download would resume as if it were this asset's), not one already
+/// handed out in this import (`used`). `-1`, `-2`, … go before the extension and the stem gives
+/// way for them, so a long name still gets distinct candidates. `None` after [`MAX_CLASH`] tries.
+pub(crate) fn free_name(dir: &Path, file_name: &str, used: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    let taken = |p: &Path| {
+        let mut part = p.as_os_str().to_os_string();
+        part.push(".part");
+        p.exists() || Path::new(&part).exists() || used.contains(p)
+    };
+    let first = dir.join(safe_name(file_name));
+    if !taken(&first) {
+        return Some(first);
+    }
+    let p = Path::new(file_name);
+    let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = p.extension().map(|x| format!(".{}", x.to_string_lossy())).unwrap_or_default();
+    (1..=MAX_CLASH).find_map(|n| {
+        let tail = format!("-{n}{ext}");
+        // (safe_name keeps 200 characters: the number must not be among those it cuts)
+        let keep = 200usize.saturating_sub(tail.chars().count());
+        let head: String = stem.chars().take(keep).collect();
+        let c = dir.join(safe_name(&format!("{head}{tail}")));
+        (!taken(&c)).then_some(c)
+    })
+}
+
+/// A downloaded original is what the asset says it is, or it is removed: the size Immich reports
+/// and, for an uploaded asset, its SHA-1. (An external-library asset's `checksum` is the hash of
+/// its path, not of its bytes, so only the size is checked there.) A cut or swapped file must not
+/// become the photo's original, which would make `immich.fetchOriginal` refuse for good.
+fn check_download(a: &lcc_immich::Asset, path: &Path) -> std::result::Result<(), ImmichError> {
+    let bad = |why: String| {
+        let _ = std::fs::remove_file(path);
+        Err(ImmichError::Io(format!("{}: the download does not match what Immich holds ({why}); it was removed", a.original_file_name)))
+    };
+    if let Some(want) = a.file_size() {
+        let have = std::fs::metadata(path).map_err(|e| ImmichError::Io(format!("{}: {e}", path.display())))?.len();
+        if have != want {
+            return bad(format!("{have} bytes, Immich says {want}"));
+        }
+    }
+    if a.library_id.is_none()
+        && let Some(want) = a.sha1_hex()
+    {
+        let have = lcc_hash::sha1_file(path).map_err(|e| ImmichError::Io(format!("{}: {e}", path.display())))?.to_hex();
+        if have != want {
+            return bad("the SHA-1 differs".into());
+        }
+    }
+    Ok(())
+}
+
 /// Import assets (`assets`: ids) from Immich: `copy` downloads the originals into `destination`
 /// (a dated folder inside it) and imports them; `link` catalogs a preview and downloads the
 /// original on first Develop. Assets whose checksum is already in the catalog are skipped.
@@ -741,19 +808,16 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     Ok(dest)
                 })
             } else {
-                let mut dest = dir.join(safe_name(&asset.original_file_name));
-                let mut n = 1;
-                while dest.exists() || used.contains(&dest) {
-                    let p = Path::new(&asset.original_file_name);
-                    let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-                    let ext = p.extension().map(|x| format!(".{}", x.to_string_lossy())).unwrap_or_default();
-                    dest = dir.join(safe_name(&format!("{stem}-{n}{ext}")));
-                    n += 1;
+                match free_name(&dir, &asset.original_file_name, &used) {
+                    None => Err(ImmichError::Io(format!("{}: no free file name for {}", dir.display(), asset.original_file_name))),
+                    Some(dest) => {
+                        used.insert(dest.clone());
+                        std::fs::create_dir_all(&dir)
+                            .map_err(|e| ImmichError::Io(format!("{}: {e}", dir.display())))
+                            .and_then(|_| client.download_original(&asset.id, &dest, task.cancel_flag()).map(|_| dest))
+                            .and_then(|dest| check_download(&asset, &dest).map(|_| dest))
+                    }
                 }
-                used.insert(dest.clone());
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| ImmichError::Io(format!("{}: {e}", dir.display())))
-                    .and_then(|_| client.download_original(&asset.id, &dest, task.cancel_flag()).map(|_| dest))
             };
             // a download the user stopped is not a failure to report
             if matches!(r, Err(ImmichError::Cancelled)) {
@@ -772,7 +836,7 @@ fn fetch_original(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "immich.fetchOriginal";
     let id = s.targets(p)?.first().copied().ok_or_else(|| bad(C, "no photo"))?;
     let Some(ph) = s.catalog.photo(id) else { return Err(bad(C, "no such photo")) };
-    if ph.preview_only.as_deref() != Some(LINK_ONLY) {
+    if !remote::is_link_only(ph) {
         return Ok(json!({"started": false, "reason": "the photo's original is already here"}));
     }
     let ph_name = ph.file_name.clone();
@@ -791,17 +855,35 @@ fn fetch_original(s: &mut Session, p: &Value) -> Result<Value> {
     task.set_unit(crate::activity::Unit::Bytes);
     task.detail(&ph_name);
     let tx = s.remote.sender();
+    let library = std::sync::Arc::clone(&s.library_identity);
     std::thread::spawn(move || {
         let result = client.asset(&r.remote_id).and_then(|a| {
             std::fs::create_dir_all(&dir).map_err(|e| ImmichError::Io(e.to_string()))?;
             let dest = dir.join(safe_name(&a.original_file_name));
             let mut progress = |done: u64, total: Option<u64>| task.progress(done, total.or(a.file_size()).unwrap_or(0));
-            client.download_original_with(&a.id, &dest, task.cancel_flag(), Some(&mut progress)).map(|_| dest)
+            client.download_original_with(&a.id, &dest, task.cancel_flag(), Some(&mut progress))?;
+            check_download(&a, &dest).map(|_| dest)
         });
         drop(task);
-        let _ = tx.send(Msg::Original { photo: id, account: r.account_id, result });
+        let _ = tx.send(remote::State::tag(&library, Msg::Original { photo: id, account: r.account_id, result }));
     });
     Ok(json!({"started": true}))
+}
+
+/// A job's result from another library: what it only held open is released, nothing is applied.
+fn drop_stale(s: &mut Session, m: Msg) {
+    match m {
+        Msg::Sidecars(_) => s.remote.sidecars.active = false,
+        Msg::People(d) => {
+            let key = ask_key("immich.importPeople", &d.account);
+            s.remote.asking.remove(&key);
+            s.remote.answers.insert(
+                key,
+                json!({"ok": false, "error": {"kind": "libraryChanged", "message": "another library was opened while the people were being read; nothing was imported", "retryable": true}}),
+            );
+        }
+        _ => {}
+    }
 }
 
 /// Take in what the background workers finished; start the next SHA-1 batch. Cheap: the app
@@ -810,8 +892,22 @@ pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     let now = (s.clock)();
     for m in s.remote.drain() {
         let Some(m) = super::credentials::take_in(s, m) else { continue };
+        // a job's result for the library it started in; one that returns after another library was
+        // opened is not applied (photo ids are the same small numbers in every library)
+        let m = match m {
+            Msg::InLibrary { library, msg } => {
+                if !std::sync::Arc::ptr_eq(&library, &s.library_identity) {
+                    drop_stale(s, *msg);
+                    continue;
+                }
+                *msg
+            }
+            m => m,
+        };
         match m {
             Msg::FileUnlocked(_) | Msg::SystemUnlocked(_) => {}
+            // (unwrapped above; a tag inside a tag is not sent)
+            Msg::InLibrary { .. } => {}
             Msg::Connected(r) => {
                 s.remote.connecting = false;
                 let v = match *r {
@@ -845,18 +941,25 @@ pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
                 s.remote.sha1_busy = false;
                 for (id, path, h) in done {
                     s.remote.sha1_first.remove(&id);
-                    // the photo may have moved or been relinked meanwhile
-                    let same =
-                        s.catalog.photo(id).is_some_and(|ph| matches!(&ph.source, Source::File { path: x } if *x == path) && ph.sha1.is_none());
+                    // the photo may have moved or been relinked meanwhile, or taken its SHA-1 from a read of
+                    // its file (Reload, Read Originals): the rule is the one `sha1_pending` listed it by
+                    let same = s
+                        .catalog
+                        .photo(id)
+                        .is_some_and(|ph| matches!(&ph.source, Source::File { path: x } if *x == path) && crate::cmd::convert::takes_sha1(ph));
                     match h {
-                        Some(h) if same => {
-                            if let Err(e) = s.apply_system(Op::SetSha1 { id, sha1: Some(h) }) {
-                                log::warn!("SHA-1 of photo {}: {e}", id.0);
+                        Some(h) if same => match s.apply_system(Op::SetSha1 { id, sha1: Some(h) }) {
+                            Ok(()) => {
+                                s.remote.sha1_done += 1;
+                                // now that it has a checksum: does a connected server have it?
+                                crate::cmd::convert::queue_link_check(s, &[id]);
                             }
-                            s.remote.sha1_done += 1;
-                            // now that it has a checksum: does a connected server have it?
-                            s.remote.link_queue.push(id);
-                        }
+                            Err(e) => {
+                                // (not listed again this session, as an unreadable file isn't)
+                                log::warn!("SHA-1 of photo {}: {e}", id.0);
+                                s.remote.sha1_failed.insert(id);
+                            }
+                        },
                         Some(_) => {}
                         None => {
                             s.remote.sha1_failed.insert(id);
@@ -1017,7 +1120,7 @@ fn finish_import(s: &mut Session, d: Downloaded, now: &str) {
                         service: SERVICE.into(),
                         account_id: d.account.clone(),
                         remote_id: a.id.clone(),
-                        remote_checksum: (!a.checksum.is_empty()).then(|| a.checksum.clone()),
+                        remote_checksum: lcc_immich::link::content_checksum(a),
                         remote_updated_at: a.updated_at.clone(),
                         last_synced_at: Some(now.to_string()),
                         sync_state: lcc_catalog::SyncState::Synced,
@@ -1080,7 +1183,7 @@ fn finish_import(s: &mut Session, d: Downloaded, now: &str) {
 /// so the catalog holds the photo once. → `(new id, the link-only photo that took its file)`.
 pub(crate) fn merge_into_link_only(s: &mut Session, ids: &[PhotoId]) -> Vec<(PhotoId, PhotoId)> {
     let mut by_sha1: std::collections::HashMap<String, (PhotoId, String)> = std::collections::HashMap::new();
-    for p in s.catalog.photos().filter(|p| p.preview_only.as_deref() == Some(LINK_ONLY) && !p.deleted) {
+    for p in s.catalog.photos().filter(|p| remote::is_link_only(p) && !p.deleted) {
         for r in s.catalog.remote_of(p.id).filter(|r| r.service == SERVICE) {
             if let Some(d) = r.remote_checksum.as_deref().and_then(lcc_hash::Sha1Digest::parse) {
                 by_sha1.entry(d.to_hex()).or_insert((p.id, r.account_id.clone()));
@@ -1167,7 +1270,7 @@ fn adopt_original(s: &mut Session, id: PhotoId, account: &str, path: &Path) -> R
 fn photo_folders(s: &Session, cap: usize) -> Vec<String> {
     let mut set = BTreeSet::new();
     // (link-only previews live in the app's cache, not in a library folder)
-    for p in s.catalog.photos().filter(|p| p.in_library() && p.preview_only.as_deref() != Some(LINK_ONLY)) {
+    for p in s.catalog.photos().filter(|p| p.in_library() && !remote::is_link_only(p)) {
         if let Source::File { path } = &p.source
             && let Some(parent) = Path::new(path).parent()
         {
@@ -1205,7 +1308,7 @@ fn libraries(s: &mut Session, p: &Value) -> Result<Value> {
         })
     };
     if bool_or(p, "background", false) {
-        return Ok(ask(s, ask_key(C, &id), "Reading Immich's external libraries", move |_| work()));
+        return Ok(ask(s, ask_key(C, &id), "Reading Immich's external libraries", ONE_REQUEST, move |_| work()));
     }
     Ok(work())
 }
@@ -1303,7 +1406,7 @@ fn scan_libraries(s: &mut Session, p: &Value) -> Result<Value> {
         json!({"ok": true, "scanned": ids})
     };
     if bool_or(p, "background", false) {
-        return Ok(ask(s, ask_key(C, &id), "Rescanning Immich's external libraries", move |_| work()));
+        return Ok(ask(s, ask_key(C, &id), "Rescanning Immich's external libraries", ONE_REQUEST, move |_| work()));
     }
     Ok(work())
 }

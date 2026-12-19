@@ -1,6 +1,6 @@
-//! Semantic search models in Settings ▸ AI Models (`ml.models.*`, `ml.status`, `ml.enable`).
-
 use crate::i18n::{tr, tr_format};
+use crate::json_ext::JsonExt as _;
+use crate::popup_typeahead::PopupItems;
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -17,8 +17,8 @@ fn mb(bytes: Option<u64>) -> String {
 }
 
 fn licence_line(m: &Value) -> String {
-    let spdx = m["licence"]["spdx"].as_str().unwrap_or("");
-    let summary = m["licence"]["summary"].as_str().unwrap_or("");
+    let spdx = m.field("licence").field("spdx").as_str().unwrap_or("");
+    let summary = m.field("licence").field("summary").as_str().unwrap_or("");
     match (spdx.is_empty(), summary.is_empty()) {
         (false, false) => format!("{} ({spdx}): {}", tr("Licence"), tr(summary)),
         (false, true) => format!("{}: {spdx}", tr("Licence")),
@@ -27,7 +27,6 @@ fn licence_line(m: &Value) -> String {
     }
 }
 
-/// How long a read of `ml.status`, `ml.models.list`, or `ml.models.downloads` is reused across frames.
 const REFRESH_SECS: f64 = 1.0;
 
 fn status_cache_id() -> egui::Id {
@@ -42,26 +41,36 @@ fn downloads_cache_id() -> egui::Id {
     egui::Id::new("ml-models-downloads-cache")
 }
 
+fn orientation_status_cache_id() -> egui::Id {
+    egui::Id::new("ml-orientation-status-cache")
+}
+
+/// Clears the cached `ml.orientation.status` so the next frame reads the latest state from the engine.
+pub fn invalidate_orientation_cache(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<(f64, Value)>(orientation_status_cache_id()));
+}
+
 fn invalidate_ml_caches(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.remove::<(f64, String, Value)>(status_cache_id());
         d.remove::<(f64, Value)>(list_cache_id());
         d.remove::<(f64, Vec<Value>)>(downloads_cache_id());
+        d.remove::<(f64, Value)>(orientation_status_cache_id());
     });
 }
 
-/// The engine's `ml.status`, re-read at most every [`REFRESH_SECS`] or immediately after a device/enable change.
 pub fn cached_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
     let now = ctx.input(|i| i.time);
     let dev = app.ui.settings.ml_device.clone();
-    if let Some((at, ref cached_dev, ref v)) = ctx.data(|d| d.get_temp::<(f64, String, Value)>(status_cache_id()))
-        && *cached_dev == dev
+    let backend = app.ui.settings.ml_onnx_backend.clone();
+    if let Some((at, ref cached_choice, ref v)) = ctx.data(|d| d.get_temp::<(f64, String, Value)>(status_cache_id()))
+        && *cached_choice == format!("{dev}|{backend}")
         && now - at < REFRESH_SECS
     {
         return v.clone();
     }
     let v = app.session.execute("ml.status", &json!({})).unwrap_or(Value::Null);
-    ctx.data_mut(|d| d.insert_temp(status_cache_id(), (now, dev, v.clone())));
+    ctx.data_mut(|d| d.insert_temp(status_cache_id(), (now, format!("{dev}|{backend}"), v.clone())));
     v
 }
 
@@ -86,18 +95,20 @@ fn cached_downloads(app: &mut LccApp, ctx: &egui::Context) -> Vec<Value> {
             return v;
         }
     }
-    let v =
-        app.session.execute("ml.models.downloads", &json!({})).map(|v| v["downloads"].as_array().cloned().unwrap_or_default()).unwrap_or_default();
+    let v = app
+        .session
+        .execute("ml.models.downloads", &json!({}))
+        .map(|v| v.field("downloads").as_array().cloned().unwrap_or_default())
+        .unwrap_or_default();
     ctx.data_mut(|d| d.insert_temp(downloads_cache_id(), (now, v.clone())));
     v
 }
 
-/// The AI Models dialog's Semantic search group.
 pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let list = cached_list(app, &ctx);
-    let models: Vec<Value> = list["models"].as_array().cloned().unwrap_or_default();
-    if list["dir"].is_null() || models.is_empty() {
+    let models: Vec<Value> = list.field("models").as_array().cloned().unwrap_or_default();
+    if list.field("dir").is_null() || models.is_empty() {
         return;
     }
     let status = cached_status(app, &ctx);
@@ -106,20 +117,19 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let r = ui.label(tr(
         "Searches the catalog by description (for example “moody studio portraits”) using image-text embeddings computed in the background.",
     ));
-    // `app.settings {section: "semanticSearch"}` (the indexing row's gear) brings this group into view
     register(ui.ctx(), "section:semanticSearch", r.rect);
     if app.ui.settings_section.as_deref() == Some("semanticSearch") {
         r.scroll_to_me(Some(egui::Align::TOP));
         app.ui.settings_section = None;
     }
-    let mut enabled = status["enabled"].as_bool() == Some(true);
+    let mut enabled = status.field("enabled").as_bool() == Some(true);
     if check(ui, "mlEnable", &mut enabled, "Semantic search: search photos by description") {
         let _ = app.run("ml.enable", json!({"enabled": enabled}));
         invalidate_ml_caches(&ctx);
     }
     super::settings::hint(ui, t, "Off: photos are not indexed and the AI search button is hidden.");
     ml_device_selector(app, ui, t, &status);
-    if enabled && list["selected"].is_string() {
+    if enabled && list.field("selected").is_string() {
         let progress = app.session.execute("ml.indexStatus", &json!({})).unwrap_or(Value::Null);
         let indexer = super::index_controls::Indexer {
             key: "ml",
@@ -140,6 +150,455 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         model_row(app, ui, t, m, dl);
     }
     crate::dialog_frame::group_end(ui);
+}
+
+fn cached_orientation_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
+    let now = ctx.input(|i| i.time);
+    if let Some((at, v)) = ctx.data(|d| d.get_temp::<(f64, Value)>(orientation_status_cache_id())) {
+        let fitting = !v.field("fitting").is_null();
+        let ttl = if fitting { 0.15 } else { REFRESH_SECS };
+        if now - at < ttl {
+            return v;
+        }
+    }
+    let v = app.session.execute("ml.orientation.status", &json!({})).unwrap_or(Value::Null);
+    ctx.data_mut(|d| d.insert_temp(orientation_status_cache_id(), (now, v.clone())));
+    v
+}
+pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    let ctx = ui.ctx().clone();
+    let list = cached_list(app, &ctx);
+    let models: Vec<Value> = list.field("models").as_array().cloned().unwrap_or_default();
+    if list.field("dir").is_null() || models.is_empty() {
+        return;
+    }
+    let status = cached_orientation_status(app, &ctx);
+    let classifier = status.field("classifier");
+    let available = classifier.field("available").as_bool() == Some(true);
+    let model_installed = classifier.field("modelInstalled").as_bool() == Some(true) || list.field("selected").is_string();
+    let origin = classifier.field("origin").as_str().unwrap_or("");
+    let fitting = status.get("fitting").filter(|v| v.is_object());
+    let orient_running = status.get("running").is_some_and(Value::is_object);
+    crate::dialog_frame::group_begin_help(ui, Some("Orientation classifier"), Some("autoOrient"));
+    let r = ui.label(tr(
+        "Detects sideways or upside-down photos for Photo ▸ Rotate & Flip ▸ Auto Orient (AI) using the CLIP model above. Fit it once on a library whose photos stand upright; only the fitted numbers are kept.",
+    ));
+    register(ui.ctx(), "section:autoOrient", r.rect);
+    if app.ui.settings_section.as_deref() == Some("autoOrient") {
+        r.scroll_to_me(Some(egui::Align::TOP));
+        app.ui.settings_section = None;
+    }
+    let ask_clear_id = egui::Id::new("orient-clear-confirm");
+    let mut asking_clear: bool = ui.data(|d| d.get_temp(ask_clear_id)).unwrap_or(false);
+    if let Some(fit) = fitting {
+        asking_clear = false;
+        let phase = fit.field("phase").as_str().unwrap_or("embedding");
+        let checked = fit.field("checked").as_u64().unwrap_or(0);
+        let total = fit.field("total").as_u64().unwrap_or(0);
+        let state_line = if phase == "fitting" {
+            tr("Fitting classifier…").to_string()
+        } else if total > 0 {
+            format!("{} · {}", tr("Fitting…"), tr_format!("Embedding · {done} of {total} photos", done = checked.min(total), total = total))
+        } else {
+            tr("Fitting…").to_string()
+        };
+        super::settings::row(ui, t, "Status", |ui| {
+            let r = ui.label(RichText::new(&state_line).color(t.accent));
+            register(ui.ctx(), "orient:status", r.rect);
+        });
+        let fraction = if phase == "fitting" {
+            None
+        } else if total > 0 {
+            Some((checked.min(total) as f64 / total as f64) as f32)
+        } else {
+            None
+        };
+        crate::progress::Progress::new(fraction).widget("orient:progress").show(ui);
+        crate::dialog_frame::control_row(ui, |ui| {
+            if crate::button::Button::new("Cancel").small().widget("button:orientFitCancel").show(ui).clicked()
+                && let Some(task) = app.session.activity.list().into_iter().find(|task| task.kind == "mlOrient")
+            {
+                let _ = app.run("activity.cancel", json!({"id": task.id}));
+                invalidate_orientation_cache(&ctx);
+                app.caches.ml_next_pump = 0.0;
+            }
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    } else if available {
+        let state_label = if origin == "builtIn" { tr("Built-in") } else { tr("Fitted") };
+        super::settings::row(ui, t, "Status", |ui| {
+            let r = ui.label(RichText::new(state_label).color(t.accent));
+            register(ui.ctx(), "orient:status", r.rect);
+        });
+        if let Some(report) = classifier.get("report").filter(|v| v.is_object()) {
+            let photos = report.field("photos").as_u64().unwrap_or(0);
+            let acc = report.field("photoAccuracy").as_f64().filter(|v| v.is_finite());
+            if photos > 0 {
+                let details = match acc {
+                    Some(a) => tr_format!("{n} photos · {pct}% accuracy", n = photos, pct = format!("{:.0}", a * 100.0)),
+                    None => tr_format!("{n} photos", n = photos),
+                };
+                super::settings::row(ui, t, "Details", |ui| {
+                    ui.label(RichText::new(details).color(t.text));
+                });
+            }
+        }
+        if let Some(date) = classifier.field("fittedAt").as_str().filter(|s| !s.is_empty()) {
+            super::settings::row(ui, t, "Fitted", |ui| {
+                ui.label(RichText::new(date).color(t.text_dim));
+            });
+        }
+        if let Some(path) = classifier.field("path").as_str().filter(|s| !s.is_empty()) {
+            super::settings::row(ui, t, "File", |ui| {
+                ui.add(egui::Label::new(RichText::new(path).size(11.0).color(t.text_dim)).truncate()).on_hover_text(path);
+            });
+        }
+        crate::dialog_frame::control_row(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if crate::button::Button::new("Re-fit from Open Library")
+                .small()
+                .enabled(model_installed && !orient_running)
+                .widget("button:orientFit")
+                .show(ui)
+                .clicked()
+            {
+                asking_clear = false;
+                match app.run("ml.orientation.fit", json!({"wait": false})) {
+                    Ok(_) => {
+                        invalidate_orientation_cache(&ctx);
+                        app.caches.ml_next_pump = 0.0;
+                    }
+                    Err(e) => app.toast_error(&ctx, e),
+                }
+            }
+            if origin == "fitted"
+                && crate::button::Button::new("Clear…").small().enabled(!orient_running).widget("button:orientClear").show(ui).clicked()
+            {
+                asking_clear = true;
+            }
+        });
+        if asking_clear {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr("Delete the fitted orientation classifier? Auto Orient (AI) will need a new fit before it can run."))
+                        .font(t.font(11.5))
+                        .color(t.caution),
+                )
+                .wrap(),
+            );
+            crate::dialog_frame::control_row(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if crate::button::Button::new("Clear").small().danger().widget("button:orientClearConfirm").show(ui).clicked() {
+                    match app.run("ml.orientation.clear", json!({})) {
+                        Ok(_) => invalidate_orientation_cache(&ctx),
+                        Err(e) => app.toast_error(&ctx, e),
+                    }
+                    asking_clear = false;
+                }
+                if crate::button::Button::new("Cancel").small().widget("button:orientClearCancel").show(ui).clicked() {
+                    asking_clear = false;
+                }
+            });
+        }
+    } else {
+        asking_clear = false;
+        super::settings::row(ui, t, "Status", |ui| {
+            let r = ui.label(RichText::new(tr("Not fitted")).color(t.text_dim));
+            register(ui.ctx(), "orient:status", r.rect);
+        });
+        if !model_installed {
+            super::settings::hint(
+                ui,
+                t,
+                "Download the CLIP model in Semantic search above first, then fit the orientation classifier on your open library.",
+            );
+        } else {
+            super::settings::hint(
+                ui,
+                t,
+                "Auto Orient (AI) needs an orientation classifier fitted on a library whose photos stand upright (at least 10 photos; several hundred works best).",
+            );
+        }
+        if let Some(why) = status.field("lastFit").field("error").as_str().filter(|s| !s.is_empty()) {
+            ui.add(egui::Label::new(RichText::new(why).font(t.font(11.5)).color(t.caution)).wrap());
+        }
+        crate::dialog_frame::control_row(ui, |ui| {
+            let btn = crate::button::Button::new("Fit from Open Library")
+                .small()
+                .enabled(model_installed && !orient_running)
+                .widget("button:orientFit")
+                .show(ui);
+            if btn.clicked() {
+                match app.run("ml.orientation.fit", json!({"wait": false})) {
+                    Ok(_) => {
+                        invalidate_orientation_cache(&ctx);
+                        app.caches.ml_next_pump = 0.0;
+                    }
+                    Err(e) => app.toast_error(&ctx, e),
+                }
+            }
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(ask_clear_id, asking_clear));
+    crate::dialog_frame::group_end(ui);
+}
+fn aesthetic_status_cache_id() -> egui::Id {
+    egui::Id::new("ml-aesthetic-status-cache")
+}
+
+/// Clears the cached `ml.aesthetic.status` so the next frame reads the latest state from the engine.
+pub fn invalidate_aesthetic_cache(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<(f64, Value)>(aesthetic_status_cache_id()));
+}
+
+fn cached_aesthetic_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
+    let now = ctx.input(|i| i.time);
+    if let Some((at, v)) = ctx.data(|d| d.get_temp::<(f64, Value)>(aesthetic_status_cache_id())) {
+        let ttl = if v.field("fitting") == true { 0.15 } else { REFRESH_SECS };
+        if now - at < ttl {
+            return v;
+        }
+    }
+    let v = app.session.execute("ml.aesthetic.status", &json!({})).unwrap_or(Value::Null);
+    ctx.data_mut(|d| d.insert_temp(aesthetic_status_cache_id(), (now, v.clone())));
+    v
+}
+
+/// Settings ▸ AI Models ▸ AI aesthetic score (#488): which head scores the photos, and fitting it to the user's ratings.
+pub fn aesthetic_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    let ctx = ui.ctx().clone();
+    let list = cached_list(app, &ctx);
+    let models: Vec<Value> = list.field("models").as_array().cloned().unwrap_or_default();
+    if list.field("dir").is_null() || models.is_empty() {
+        return;
+    }
+    let status = cached_aesthetic_status(app, &ctx);
+    let head = status.field("head");
+    let model_installed = status.field("modelInstalled") == true || list.field("selected").is_string();
+    let fitting = status.field("fitting") == true;
+    let fitted = head.field("origin").as_str() == Some("fitted");
+    crate::dialog_frame::group_begin_help(ui, Some("AI aesthetic score"), Some("aiAesthetic"));
+    let r = ui.label(tr(
+        "Scores every indexed photo 1–10 for how good it looks, using the CLIP model above: sort by AI Aesthetic, or filter on AI Aesthetic Score in a smart collection. Fit it to your star ratings and rejects to follow your taste; only the fitted numbers are kept.",
+    ));
+    register(ui.ctx(), "section:aiAesthetic", r.rect);
+    if app.ui.settings_section.as_deref() == Some("aiAesthetic") {
+        r.scroll_to_me(Some(egui::Align::TOP));
+        app.ui.settings_section = None;
+    }
+    if !model_installed {
+        super::settings::hint(ui, t, "Download the CLIP model in Semantic search above first; photos are then scored as they are indexed.");
+        crate::dialog_frame::group_end(ui);
+        return;
+    }
+    let state_line = if fitting {
+        tr("Fitting…")
+    } else if fitted {
+        tr("Fitted to your ratings")
+    } else {
+        tr("From captions")
+    };
+    super::settings::row(ui, t, "Status", |ui| {
+        let r = ui.label(RichText::new(state_line).color(t.accent));
+        register(ui.ctx(), "aesthetic:status", r.rect);
+    });
+    let scored = status.field("scoredPhotos").as_u64().unwrap_or(0);
+    let rated = status.field("ratedPhotos").as_u64().unwrap_or(0);
+    let need = status.field("minRatedPhotos").as_u64().unwrap_or(20);
+    super::settings::row(ui, t, "Details", |ui| {
+        ui.label(RichText::new(tr_format!("{n} photos scored", n = scored)).color(t.text));
+    });
+    if fitted
+        && let Some(report) = head.get("report").filter(|v| v.is_object())
+        && let (Some(fit_r), Some(prior_r)) = (report.field("holdoutSpearman").as_f64(), report.field("priorSpearman").as_f64())
+    {
+        let photos = report.field("photos").as_u64().unwrap_or(0) + report.field("holdoutPhotos").as_u64().unwrap_or(0);
+        let line = tr_format!(
+            "Fitted on {n} rated photos · agrees {fit} with your ratings (captions alone: {prior})",
+            n = photos,
+            fit = format!("{fit_r:.2}"),
+            prior = format!("{prior_r:.2}")
+        );
+        ui.add(egui::Label::new(RichText::new(line).font(t.font(11.5)).color(t.text_dim)).wrap());
+    }
+    if fitting {
+        crate::progress::Progress::new(None).widget("aesthetic:progress").show(ui);
+        crate::dialog_frame::control_row(ui, |ui| {
+            if crate::button::Button::new("Cancel").small().widget("button:aestheticFitCancel").show(ui).clicked()
+                && let Some(task) = app.session.activity.list().into_iter().find(|task| task.kind == "mlAesthetic")
+            {
+                let _ = app.run("activity.cancel", json!({"id": task.id}));
+                invalidate_aesthetic_cache(&ctx);
+                app.caches.ml_next_pump = 0.0;
+            }
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(150));
+    } else {
+        if rated < need {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr_format!(
+                        "Rate at least {need} photos (stars, or reject the bad ones) to fit the score to your taste; {n} rated so far.",
+                        need = need,
+                        n = rated
+                    ))
+                    .font(t.font(11.5))
+                    .color(t.text_dim),
+                )
+                .wrap(),
+            );
+        }
+        if let Some(why) = status.field("lastFit").field("error").as_str().filter(|s| !s.is_empty()) {
+            ui.add(egui::Label::new(RichText::new(why).font(t.font(11.5)).color(t.caution)).wrap());
+        }
+        crate::dialog_frame::control_row(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let label = if fitted { "Re-fit to My Ratings" } else { "Fit to My Ratings" };
+            if crate::button::Button::new(label).small().enabled(rated >= need).widget("button:aestheticFit").show(ui).clicked() {
+                match app.run("ml.aesthetic.fit", json!({"wait": false})) {
+                    Ok(_) => {
+                        invalidate_aesthetic_cache(&ctx);
+                        app.caches.ml_next_pump = 0.0;
+                    }
+                    Err(e) => app.toast_error(&ctx, e),
+                }
+            }
+            if fitted && crate::button::Button::new("Reset to Captions").small().widget("button:aestheticClear").show(ui).clicked() {
+                match app.run("ml.aesthetic.clear", json!({})) {
+                    Ok(_) => {
+                        invalidate_aesthetic_cache(&ctx);
+                        app.caches.ml_next_pump = 0.0;
+                    }
+                    Err(e) => app.toast_error(&ctx, e),
+                }
+            }
+        });
+    }
+    crate::dialog_frame::group_end(ui);
+}
+
+/// Configure an optional, separately installed ONNX Runtime library without bundling it with the app.
+pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    let mut choose_file = false;
+    let mut choose_folder = false;
+    let mut reset = false;
+    let mut probe = false;
+    let selected = app.ui.settings.onnx_runtime_library.clone();
+    super::settings::row(ui, t, tr("External ONNX Runtime library or bundle folder"), |ui| {
+        let shown = if selected.is_empty() { tr("Automatic").to_string() } else { selected.clone() };
+        ui.add(egui::Label::new(egui::RichText::new(shown).size(11.0).color(t.text_dim)).truncate());
+        let open = ui.add_enabled(app.services.pick_files.is_some(), egui::Button::new(tr("Library…")));
+        register(ui.ctx(), "button:settingsOnnxRuntime-open", open.rect);
+        if open.clicked() {
+            choose_file = true;
+        }
+        let folder = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(tr("Bundle folder…")));
+        register(ui.ctx(), "button:settingsOnnxRuntime-folder", folder.rect);
+        if folder.clicked() {
+            choose_folder = true;
+        }
+        let check = ui.button(tr("Check Runtime & NVIDIA"));
+        register(ui.ctx(), "button:settingsOnnxRuntime-check", check.rect);
+        if check.clicked() {
+            probe = true;
+        }
+        let clear = ui.add_enabled(!selected.is_empty(), egui::Button::new(tr("Reset")));
+        register(ui.ctx(), "button:settingsOnnxRuntime-reset", clear.rect);
+        if clear.clicked() {
+            reset = true;
+        }
+    });
+    super::settings::hint(
+        ui,
+        t,
+        tr(
+            "Select an ONNX Runtime library or a folder containing it and NVIDIA dependencies. Check Runtime & NVIDIA probes the runtime providers and detects NVIDIA adapters. Dependencies must be installed separately; folder search is subject to your operating system's dynamic-library rules.",
+        ),
+    );
+    let ml_status = cached_status(app, ui.ctx());
+    let nvidia_name = ml_status
+        .get("availableDevices")
+        .and_then(Value::as_array)
+        .and_then(|devices| devices.iter().find(|device| device["nvidia"].as_bool() == Some(true)))
+        .and_then(|device| device["name"].as_str())
+        .map(str::to_string);
+    let platform = if cfg!(target_os = "windows") {
+        tr("Windows")
+    } else if cfg!(target_os = "linux") {
+        tr("Linux")
+    } else {
+        tr("Other platform")
+    };
+    ui.horizontal_wrapped(|ui| {
+        let hardware = match &nvidia_name {
+            Some(name) => tr_format!("Detected NVIDIA adapter: {name} · {platform}", name = name, platform = platform),
+            None => tr_format!("No NVIDIA adapter detected · {platform}", platform = platform),
+        };
+        ui.label(egui::RichText::new(hardware).small().color(t.text_dim));
+        let cuda = ui.add_enabled(app.services.open_url.is_some(), egui::Button::new(tr("NVIDIA driver & CUDA downloads")));
+        register(ui.ctx(), "button:settingsNvidia-cuda-downloads", cuda.rect);
+        if cuda.clicked()
+            && let Err(e) = crate::links::open(app, "https://developer.nvidia.com/cuda-downloads")
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        let trt_download = ui.add_enabled(app.services.open_url.is_some(), egui::Button::new(tr("TensorRT downloads")));
+        register(ui.ctx(), "button:settingsNvidia-tensorrt-downloads", trt_download.rect);
+        if trt_download.clicked()
+            && let Err(e) = crate::links::open(app, "https://developer.nvidia.com/tensorrt/download")
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        let trt_matrix = ui.add_enabled(app.services.open_url.is_some(), egui::Button::new(tr("TensorRT compatibility matrix")));
+        register(ui.ctx(), "button:settingsNvidia-tensorrt-matrix", trt_matrix.rect);
+        if trt_matrix.clicked()
+            && let Err(e) = crate::links::open(app, "https://docs.nvidia.com/deeplearning/tensorrt/support-matrix/index.html")
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    });
+    let apply_path = |app: &mut LccApp, ui: &egui::Ui, path: String| match app.run("ml.onnxRuntime.configure", json!({"path": path})) {
+        Ok(_) => {
+            app.ui.settings.onnx_runtime_library = path.clone();
+            app.onnx_runtime_library_applied = Some(path);
+        }
+        Err(e) => app.toast_error(ui.ctx(), e),
+    };
+    if choose_file && let Some(path) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next()) {
+        apply_path(app, ui, path);
+    }
+    if choose_folder && let Some(path) = app.services.pick_folder.as_mut().and_then(|pick| pick()) {
+        apply_path(app, ui, path);
+    }
+    if reset {
+        match app.run("ml.onnxRuntime.configure", json!({"path": ""})) {
+            Ok(_) => {
+                app.ui.settings.onnx_runtime_library.clear();
+                app.onnx_runtime_library_applied = Some(String::new());
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
+    if probe {
+        match app.run("ml.onnxRuntime.configure", json!({"path": selected, "probe": true})) {
+            Ok(status) => {
+                let tensor_rt_available = status.get("tensorRtAvailable").and_then(Value::as_bool).unwrap_or(false);
+                let nvidia_gpu_detected = status.get("nvidiaGpuDetected").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(error) = status.get("probeError").and_then(Value::as_str) {
+                    app.toast_error(ui.ctx(), error);
+                } else if tensor_rt_available && nvidia_gpu_detected {
+                    app.toast(ui.ctx(), tr("TensorRT provider and NVIDIA adapter detected."));
+                } else if tensor_rt_available {
+                    app.toast(ui.ctx(), tr("TensorRT provider detected, but no NVIDIA adapter was found."));
+                } else if nvidia_gpu_detected {
+                    app.toast(ui.ctx(), tr("NVIDIA adapter detected, but this ONNX Runtime has no TensorRT provider."));
+                } else {
+                    app.toast(ui.ctx(), tr("No TensorRT provider or NVIDIA adapter was detected."));
+                }
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
 }
 
 /// The hardware device selector dropdown and active device readout for AI embeddings.
@@ -170,16 +629,16 @@ pub fn ml_device_selector(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, statu
     let mut selected = normalized_before.clone();
     super::settings::row(ui, t, crate::i18n::tr("AI embedding device"), |ui| {
         let combo = crate::widgets::combo_box("settingsMlDevice").selected_text(current).width(260.0).show_ui(ui, |ui| {
-            let r = ui.selectable_value(&mut selected, String::new(), auto.as_str());
+            let r = ui.pick_value(&mut selected, String::new(), auto.as_str());
             register(ui.ctx(), "button:settingsMlDevice-auto", r.rect);
-            let r = ui.selectable_value(&mut selected, "cpu".to_string(), cpu.as_str());
+            let r = ui.pick_value(&mut selected, "cpu".to_string(), cpu.as_str());
             register(ui.ctx(), "button:settingsMlDevice-cpu", r.rect);
             for (i, d) in gpu_cards.iter().enumerate() {
                 let id = d["id"].as_str().unwrap_or("");
                 let name = d["name"].as_str().unwrap_or(id);
                 let usable = d["usable"].as_bool().unwrap_or(true);
                 let why_not = d["whyNot"].as_str();
-                let r = ui.add_enabled_ui(usable, |ui| ui.selectable_value(&mut selected, id.to_string(), name)).inner;
+                let r = ui.add_enabled_ui(usable, |ui| ui.pick_value(&mut selected, id.to_string(), name)).inner;
                 let r = match why_not {
                     Some(why) => r.on_disabled_hover_text(why),
                     None => r,
@@ -192,6 +651,34 @@ pub fn ml_device_selector(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, statu
     if selected != normalized_before {
         app.ui.settings.ml_device = selected.clone();
         let _ = app.run("ml.status", json!({"device": selected}));
+        invalidate_ml_caches(ui.ctx());
+    }
+
+    let tensorrt_supported = cfg!(any(target_os = "windows", target_os = "linux"));
+    let selected_backend = if tensorrt_supported && app.ui.settings.ml_onnx_backend.eq_ignore_ascii_case("tensorrt") { "tensorrt" } else { "auto" };
+    let mut backend = selected_backend.to_string();
+    let auto_backend = tr("Automatic").to_string();
+    let tensorrt_backend = tr("Prefer TensorRT (NVIDIA)").to_string();
+    super::settings::row(ui, t, tr("ONNX inference engine"), |ui| {
+        let current = if backend == "tensorrt" { tensorrt_backend.as_str() } else { auto_backend.as_str() };
+        let combo = crate::widgets::combo_box("settingsMlOnnxBackend").selected_text(current).width(260.0).show_ui(ui, |ui| {
+            let r = ui.pick_value(&mut backend, "auto".to_string(), auto_backend.as_str());
+            register(ui.ctx(), "button:settingsMlOnnxBackend-auto", r.rect);
+            let r = ui.add_enabled_ui(tensorrt_supported, |ui| ui.pick_value(&mut backend, "tensorrt".to_string(), tensorrt_backend.as_str())).inner;
+            register(ui.ctx(), "button:settingsMlOnnxBackend-tensorrt", r.rect);
+        });
+        register(ui.ctx(), "combo:settingsMlOnnxBackend", combo.response.rect);
+    });
+    super::settings::hint(
+        ui,
+        t,
+        tr(
+            "TensorRT needs a compatible ONNX Runtime build and NVIDIA CUDA/TensorRT libraries; unsupported models or build failures fall back automatically.",
+        ),
+    );
+    if backend != selected_backend {
+        app.ui.settings.ml_onnx_backend = if backend == "tensorrt" { backend.clone() } else { String::new() };
+        let _ = app.run("ml.status", json!({"onnxBackend": backend}));
         invalidate_ml_caches(ui.ctx());
     }
 
@@ -239,7 +726,11 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
                 });
                 let lic = licence_line(m);
                 if !lic.is_empty() {
-                    ui.label(RichText::new(lic).font(t.font(11.5)).color(if m["licence"]["commercial"] == "yes" { t.text_dim } else { t.caution }));
+                    ui.label(RichText::new(lic).font(t.font(11.5)).color(if m.field("licence").field("commercial") == "yes" {
+                        t.text_dim
+                    } else {
+                        t.caution
+                    }));
                 }
                 match (dl_state, dl) {
                     (Some("running"), Some(d)) => {

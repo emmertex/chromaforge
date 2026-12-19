@@ -26,7 +26,22 @@ pub const ACTIVITY_KIND: &str = "update";
 /// The row's label (English; the frontend translates it).
 pub const ACTIVITY_LABEL: &str = "Downloading update";
 
-/// Settings file in the app's settings folder.
+/// The variable (after the brand's env prefix) that turns every update check and prompt off.
+pub const DISABLE_ENV: &str = "DISABLE_UPDATES";
+
+/// Whether `<PREFIX>_DISABLE_UPDATES` (or a legacy spelling) turns update checks off for this
+/// process. Distro packages (NixOS, deb/rpm, …) set it: the package manager owns the update flow,
+/// so the app's own start-up prompt and manual check would only nag. Adapted from upstream #4663.
+pub fn disabled_by_env() -> bool {
+    disabled_by_value(lcc_brand::env(DISABLE_ENV).as_deref())
+}
+
+/// [`disabled_by_env`] for a known value, without reading the environment: `1`, `on`, `true` or
+/// `yes` (case-insensitive, trimmed) turn updates off; anything else, or no variable, leaves them on.
+pub fn disabled_by_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 const SETTINGS_FILE: &str = "updates.json";
 /// Schema version of that file; a file from a newer build is left alone.
 const SETTINGS_VERSION: u32 = 1;
@@ -39,7 +54,6 @@ pub struct Prefs {
     /// Ask the release feed once when the app starts. Off until the user turns it on: a file
     /// that doesn't mention it (or no file) means off; a saved choice is kept as it is.
     pub check_at_startup: bool,
-    /// Treat prereleases (`1.2.0-rc.1`) as updates.
     pub prerelease: bool,
     /// The last version the user answered about, so a start-up check does not ask twice.
     pub seen_version: Option<SeenVersion>,
@@ -117,8 +131,10 @@ pub struct Available {
     pub size: u64,
     /// One line on what installing it will do on this machine.
     pub action: String,
-    /// The install kind.
     pub kind: Kind,
+    /// Whether installing the download starts the install (and the app relaunches), as against
+    /// opening the file's folder so the person installs it by hand.
+    pub offers_install: bool,
     /// Where it downloads from. Not shown in the status: it is long, and the dialog shows the file.
     pub url: String,
     /// The SHA-256 the feed states (shown, never trusted: the download is checked against the
@@ -127,7 +143,10 @@ pub struct Available {
 }
 
 impl Available {
-    fn of(u: &lcc_updater::Update) -> Available {
+    fn of(u: &lcc_updater::Update, copy: &lcc_updater::CopyKind) -> Available {
+        let kind = u.asset.kind;
+        // the plan only reads the file's path for a manual install's steps, which this doesn't show
+        let offers_install = lcc_updater::plan(kind, Path::new(""), &u.version.to_text(), copy).restart != lcc_updater::Restart::Manual;
         Available {
             version: u.version.to_text(),
             current: u.current.to_text(),
@@ -138,7 +157,8 @@ impl Available {
             file: u.asset.name.clone(),
             size: u.asset.size,
             action: u.action.clone(),
-            kind: Kind::of(u.asset.kind),
+            kind: Kind::of(kind),
+            offers_install,
             url: u.asset.url.clone(),
             sha256: u.sha256.clone(),
         }
@@ -235,7 +255,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The updater's state in one session.
 pub struct Updater {
     prefs: Prefs,
     /// Where `updates.json` lives (`None`: an in-memory session; the settings are not written).
@@ -246,11 +265,14 @@ pub struct Updater {
     /// Tests only: one more origin whose feed and files are trusted, plain `http` included
     /// ([`lcc_updater::Options::extra_origin`]). Only this crate's tests can set it.
     extra_origin: Option<String>,
+    /// The release list a check reads instead of fetching the feed: set only by tests
+    /// ([`Updater::use_test_feed`]), so a dialog test's check answers at once and never reaches the
+    /// network.
+    test_feed: Option<String>,
     /// The key a release's checksum list must be signed with: the brand's
     /// ([`lcc_updater::UpdateKey::pinned`]). `None`: this build checks for updates but downloads and
     /// installs none. Only tests change it (`Updater::trust_test_key`).
     key: Option<lcc_updater::UpdateKey>,
-    /// Where downloads are staged.
     stage: PathBuf,
     cache: lcc_updater::Cache,
     check: Check,
@@ -258,6 +280,9 @@ pub struct Updater {
     installed: Option<Installed>,
     /// When the last check finished (ISO 8601).
     checked_at: Option<String>,
+    /// When the last check finished, in Unix seconds ([`Updater::clock`]'s), for `lastCheckedAgo`.
+    checked_secs: Option<u64>,
+    clock: Box<dyn Fn() -> u64 + Send>,
     /// How a running check reports back.
     worker: Option<Receiver<lcc_updater::Checked>>,
     /// Why the last check or download failed, in words.
@@ -287,6 +312,7 @@ impl Updater {
             dir,
             manifest_url: None,
             extra_origin: None,
+            test_feed: None,
             key: lcc_updater::UpdateKey::pinned(),
             stage,
             cache: lcc_updater::Cache::default(),
@@ -294,11 +320,17 @@ impl Updater {
             progress: Progress::Idle,
             installed: None,
             checked_at: None,
+            checked_secs: None,
+            clock: Box::new(unix_now),
             worker: None,
             error: None,
             job: None,
             appimage: lcc_updater::runs_from_appimage(),
-            package_managed: package_managed(std::env::var_os("APPIMAGE").as_deref(), std::env::current_exe().ok().as_deref()),
+            // ($APPIMAGE only when this copy runs from it: it is inherited by what an AppImage starts)
+            package_managed: package_managed(
+                std::env::var_os("APPIMAGE").filter(|_| lcc_updater::runs_from_appimage()).as_deref(),
+                std::env::current_exe().ok().as_deref(),
+            ),
         }
     }
 
@@ -316,8 +348,6 @@ impl Updater {
     pub fn persistent(&self) -> bool {
         self.dir.is_some()
     }
-
-    // ---------- settings
 
     pub fn prefs(&self) -> &Prefs {
         &self.prefs
@@ -378,8 +408,6 @@ impl Updater {
         })
     }
 
-    // ---------- state
-
     pub fn check(&self) -> &Check {
         &self.check
     }
@@ -423,7 +451,6 @@ impl Updater {
         }
     }
 
-    /// Everything about updates a frontend shows (`update.status`).
     pub fn status(&self) -> Value {
         let mut v = json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -445,6 +472,8 @@ impl Updater {
             "checkAtStartup": self.prefs.check_at_startup,
             "prerelease": self.prefs.prerelease,
             "lastChecked": self.checked_at,
+            // seconds since the last check finished (negative when the clock went back)
+            "lastCheckedAgo": self.checked_secs.map(|then| i64::try_from((self.clock)()).unwrap_or(i64::MAX).saturating_sub(i64::try_from(then).unwrap_or(i64::MAX))),
             "seenVersion": self.prefs.seen_version.as_ref().map(|s| json!({"version": s.version, "skipped": s.skipped})),
             "repo": lcc_brand::REPOSITORY,
             "page": format!("{}/releases", lcc_brand::REPOSITORY),
@@ -478,8 +507,6 @@ impl Updater {
         v
     }
 
-    // ---------- checking
-
     /// The options a check runs with (the user's prerelease choice included, and the feed override
     /// when one is set).
     pub fn options(&self) -> lcc_updater::Options {
@@ -510,6 +537,21 @@ impl Updater {
         self.extra_origin = origin.map(|o| o.trim().to_string()).filter(|o| !o.is_empty());
     }
 
+    /// Tests only: checks read `feed` (a release list, as the feed would send it) instead of
+    /// fetching the project's feed, so they answer at once, the same way each time, with no
+    /// network. `None` goes back to the feed. Same reach as [`Updater::trust_test_key`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_test_feed(&mut self, feed: Option<String>) {
+        self.test_feed = feed;
+    }
+
+    /// Tests only: tell the updater what time it is (Unix seconds), so "last checked … ago" can be
+    /// walked forward. Same reach as [`Updater::trust_test_key`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_clock(&mut self, clock: Box<dyn Fn() -> u64 + Send>) {
+        self.clock = clock;
+    }
+
     /// Tests only: verify releases against `key` (a throwaway test key) instead of the brand's.
     /// Compiled into this crate's tests and, through the `test-support` feature, other crates'
     /// tests; no app build has it, and no command, control request or MCP tool reaches it.
@@ -532,6 +574,13 @@ impl Updater {
         self.manifest_url.as_deref()
     }
 
+    /// Whether recent requests of any feature say the internet can't be reached (the check itself
+    /// reports to the same place). The automatic check at startup is left for the user's own
+    /// then, since it would only wait.
+    pub fn network_unreachable(&self) -> bool {
+        lcc_updater::network_unreachable()
+    }
+
     /// Start a check on a worker thread. `false` when one is already running.
     pub fn start_check(&mut self) -> bool {
         if self.checking() {
@@ -549,8 +598,9 @@ impl Updater {
         self.check = Check::Running;
         self.error = None;
         let (tx, rx) = std::sync::mpsc::channel();
+        let feed = self.test_feed.clone();
         let spawned = std::thread::Builder::new().name("lc-update-check".into()).spawn(move || {
-            let checked = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lcc_updater::check(&opts, None, None))) {
+            let checked = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lcc_updater::check(&opts, feed.as_deref(), None))) {
                 Ok(Ok(Some(u))) => lcc_updater::Checked::Found(Box::new(u)),
                 Ok(Ok(None)) => lcc_updater::Checked::Current(env!("CARGO_PKG_VERSION").to_string()),
                 Ok(Err(e)) => lcc_updater::Checked::Failed(e.to_string()),
@@ -576,7 +626,7 @@ impl Updater {
     /// Run a check in this thread (a one-shot caller: the CLI, or `wait: true`).
     pub fn check_now(&mut self) {
         let opts = self.options();
-        let checked = match lcc_updater::check(&opts, None, None) {
+        let checked = match lcc_updater::check(&opts, self.test_feed.as_deref(), None) {
             Ok(Some(u)) => lcc_updater::Checked::Found(Box::new(u)),
             Ok(None) => lcc_updater::Checked::Current(env!("CARGO_PKG_VERSION").to_string()),
             Err(e) => lcc_updater::Checked::Failed(e.to_string()),
@@ -632,10 +682,13 @@ impl Updater {
 
     /// Record what a check found.
     pub fn apply(&mut self, checked: lcc_updater::Checked) {
-        self.checked_at = Some(iso_now());
-        self.cache.put(&self.options(), checked.clone());
+        let now = (self.clock)();
+        self.checked_at = Some(iso_from_unix(now));
+        self.checked_secs = Some(now);
+        let options = self.options();
+        self.cache.put(&options, checked.clone());
         self.check = match checked {
-            lcc_updater::Checked::Found(u) => Check::Found(Box::new(Available::of(&u))),
+            lcc_updater::Checked::Found(u) => Check::Found(Box::new(Available::of(&u, &options.copy))),
             lcc_updater::Checked::Current(_) => Check::Current,
             lcc_updater::Checked::Failed(why) => {
                 log::info!("updates: {why}");
@@ -652,8 +705,6 @@ impl Updater {
             self.progress = Progress::Idle;
         }
     }
-
-    // ---------- downloading
 
     /// Start fetching the offered release. `Err` says why it cannot start.
     pub fn start_download(&mut self, activity: &Activity) -> Result<(), String> {
@@ -791,8 +842,9 @@ fn stage_for(dir: Option<&Path>) -> PathBuf {
 
 /// Tidy up after an update, once per app start, on a thread of its own so the start never waits
 /// for it: log why the last AppImage swap did not happen, if it didn't, and delete the previous
-/// AppImage (`<file>.old` beside `$APPIMAGE`) or the previous files of a Windows zip copy
-/// (`<file>.update-old`) a successful one left. Nothing to do on other installs. Never fails: what
+/// AppImage (`<file>.old` beside `$APPIMAGE`), the previous macOS app (`.<name>.app.old` beside
+/// the bundle) or the previous files of a Windows zip copy (`<file>.update-old`) a successful one
+/// left. Nothing to do on other installs. Never fails: what
 /// it can't do is logged.
 pub fn clean_up_after_update() {
     let stage = stage_for(crate::config::config_dir().as_deref());
@@ -885,8 +937,11 @@ pub fn platform_supported() -> bool {
 
 /// `YYYY-MM-DDTHH:MM:SSZ` now.
 pub fn iso_now() -> String {
-    let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    iso_from_unix(secs)
+    iso_from_unix(unix_now())
+}
+
+fn unix_now() -> u64 {
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// [`iso_now`] for a Unix timestamp.
@@ -908,6 +963,7 @@ fn available_json(a: &Available, verified: bool) -> Value {
         "size": a.size,
         "action": a.action,
         "verified": verified,
+        "offersInstall": a.offers_install,
         "page": release_page(&a.tag),
         "kind": a.kind.text(),
     })

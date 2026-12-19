@@ -1,112 +1,83 @@
-//! How much memory this process may use: physical RAM held to the process's cgroup limit.
+//! Physical RAM held to the process's cgroup memory limit (v2 `memory.max`/`memory.current`,
+//! v1 `memory.limit_in_bytes`/`memory.usage_in_bytes`) across the process's cgroup and ancestors.
+//! Inactive file pages (`memory.stat`) count as reclaimable room. Returns `None` outside
+//! Linux/Android or when no limit is readable.
 //!
-//! Inside a container, a Flatpak, a systemd scope or service with `MemoryMax`, or a CI runner with
-//! a memory limit, the process may get far less than the machine has, and is killed when it goes
-//! over. On Linux, [`effective_total`] and [`available`] read `/proc/meminfo` and the memory
-//! controller of every cgroup from this process's up to the top of its mount (a limit set on an
-//! ancestor binds too): cgroup v2 `memory.max` / `memory.current`, and v1 `memory.limit_in_bytes` /
-//! `memory.usage_in_bytes` on hosts that still mount it. Usage counts the cgroup's page cache, so
-//! its inactive file pages (`memory.stat`), which the kernel reclaims before it kills anything,
-//! count as room, as `MemAvailable` counts reclaimable cache. Elsewhere they return `None`: callers
-//! keep their platform's own way of asking.
-//!
-//! Where the cgroups are comes from `/proc/self/mountinfo`: the `cgroup2` mount, and the v1
-//! `cgroup` mount whose super options list `memory` (alone or co-mounted, e.g. `cpuset,memory`).
-//! The path in `/proc/self/cgroup` is taken relative to the mount's root (a container may see only
-//! its own subtree, mounted at `/sys/fs/cgroup`). When mountinfo can't be read, the conventional
-//! layout is assumed (v2 at [`CGROUP_ROOT`], v1 at `CGROUP_ROOT/memory`); when it can be read and
-//! lists no cgroup mount, there is no cgroup file system to read and so no limit.
-//!
-//! Std only, and never panics: a missing, unreadable or malformed file means "no limit known
-//! there". The parsing takes file contents and a root directory, so it is tested on synthetic
-//! trees ([`cgroup_memory_at`]).
+//! Std-only, never panics; [`cgroup_memory_at`] is exposed for synthetic-tree testing.
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 
-/// Where the cgroup file systems are mounted conventionally (used when mountinfo can't be read).
+/// Fallback cgroup mount root when `/proc/self/mountinfo` is unreadable.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// Path components followed below a mount at most (the kernel nests far less in practice).
 const MAX_DEPTH: usize = 64;
 
-/// A limit this large is no limit: cgroup v1 reports "unlimited" as a page-rounded `i64::MAX`
-/// (9223372036854771712), and no machine has an exabyte of RAM.
+/// Cgroup v1 reports "unlimited" as page-rounded `i64::MAX`; anything >= 1 EiB is treated as unlimited.
 const UNLIMITED: u64 = 1 << 60;
 
-/// Bytes read at most from a cgroup or `/proc` file (they are a few kB; `mountinfo` on a host
-/// with tens of thousands of mounts reaches a few MB).
-const READ_CAP: u64 = 16 << 20;
+/// Max bytes read from a cgroup or `/proc` file (`mountinfo` can reach a few MB on dense hosts).
+pub const READ_CAP: u64 = 16 << 20;
 
-/// The memory controller's view of this process's cgroups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CgroupMemory {
-    /// The tightest limit (bytes) on this process's cgroup or any ancestor; `None` without one.
+    /// Tightest limit (bytes) on this cgroup or any ancestor.
     pub limit: Option<u64>,
-    /// Bytes the process can still be charged before it reaches a limit: the smallest
-    /// `limit − (usage − inactive file cache)` over the limited cgroups whose usage could be read
-    /// (saturating at 0).
+    /// Smallest `limit - (usage - inactive_file)` (bytes, saturating at 0).
     pub headroom: Option<u64>,
 }
 
-/// Memory this process may use at most (bytes): physical RAM, or its cgroup limit when that is
-/// smaller. Linux only; `None` elsewhere or when nothing can be read.
+/// Physical RAM or cgroup limit (bytes), whichever is smaller (Linux/Android only).
 pub fn effective_total() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let meminfo = read(Path::new("/proc/meminfo")).unwrap_or_default();
         smaller(meminfo_bytes(&meminfo, "MemTotal"), cgroup_limit())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
     }
 }
 
-/// Memory this process could get now (bytes): what the system has available (`MemAvailable`,
-/// free plus reclaimable cache), or the room left under its cgroup limit when that is smaller.
-/// Linux only; `None` elsewhere or when nothing can be read.
+/// Available system memory (`MemAvailable`) or cgroup headroom (bytes), whichever is smaller (Linux/Android only).
 pub fn available() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let meminfo = read(Path::new("/proc/meminfo")).unwrap_or_default();
         smaller(meminfo_bytes(&meminfo, "MemAvailable"), cgroup_memory().headroom)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
     }
 }
 
-/// This process's cgroup memory limit and headroom (Linux; nothing elsewhere).
 pub fn cgroup_memory() -> CgroupMemory {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         memory_of(own_dirs(), true)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         CgroupMemory::default()
     }
 }
 
-/// This process's cgroup memory limit alone (Linux; nothing elsewhere): [`cgroup_memory`]
-/// without reading usage, for callers that ask often (a settings page showing the budget). It
-/// reads one small file per cgroup level.
+/// Like [`cgroup_memory`] without reading usage (one file per cgroup level).
 pub fn cgroup_limit() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         memory_of(own_dirs(), false).limit
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
     }
 }
 
-/// This process's cgroup directories, resolved once: cgroup membership and mounts are set when
-/// a process starts (a container, a scope, a CI job) and don't change under it in practice.
-#[cfg(target_os = "linux")]
+/// Cached once: cgroup membership and mounts don't change under a running process.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn own_dirs() -> &'static [CgroupDir] {
     static DIRS: std::sync::OnceLock<Vec<CgroupDir>> = std::sync::OnceLock::new();
     DIRS.get_or_init(|| {
@@ -372,14 +343,33 @@ fn memory_of(dirs: &[CgroupDir], usage: bool) -> CgroupMemory {
 /// A text file, at most [`READ_CAP`] bytes of it (a cut-off last line is dropped), invalid UTF-8
 /// replaced.
 fn read(path: &Path) -> Option<String> {
+    read_capped(path, READ_CAP).map(|t| t.text)
+}
+
+/// A text file read up to a byte cap ([`read_capped`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CappedText {
+    /// The text: whole lines only when the file was cut; invalid UTF-8 replaced.
+    pub text: String,
+    /// The file is longer than the cap: the text stops at the last whole line within it.
+    pub truncated: bool,
+}
+
+/// At most `cap` bytes of the text file at `path` (a `/proc` file such as `/proc/self/mountinfo`,
+/// which reports no size): one byte more is asked for, so a file of exactly `cap` bytes is whole;
+/// a longer one is cut at the cap, its cut-off last line dropped, and says so. `None` when it
+/// can't be opened or read.
+pub fn read_capped(path: &Path, cap: u64) -> Option<CappedText> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(READ_CAP).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 == READ_CAP {
+    std::fs::File::open(path).ok()?.take(cap.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    let truncated = bytes.len() as u64 > cap;
+    if truncated {
+        bytes.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
         let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         bytes.truncate(end);
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(CappedText { text: String::from_utf8_lossy(&bytes).into_owned(), truncated })
 }
 
 #[cfg(test)]
@@ -615,6 +605,21 @@ mod tests {
         let deep = "/x".repeat(10_000);
         assert_eq!(ancestors(Path::new("/r"), &rel(&deep)).len(), MAX_DEPTH + 1);
         assert_eq!(cgroup_dirs(Path::new("/"), None, &format!("0::{deep}")).len(), MAX_DEPTH + 1);
+    }
+
+    /// The cap at, just below and just above a file's length: only a longer file is cut, at its
+    /// last whole line within the cap, and says so.
+    #[test]
+    fn read_capped_cuts_at_a_whole_line_and_says_so() {
+        let dir = Scratch::new("capped");
+        let path = dir.0.join("lines");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let len = 14u64;
+        assert_eq!(read_capped(&path, len), Some(CappedText { text: "one\ntwo\nthree\n".into(), truncated: false }));
+        assert_eq!(read_capped(&path, len + 1).map(|t| t.truncated), Some(false));
+        assert_eq!(read_capped(&path, len - 1), Some(CappedText { text: "one\ntwo\n".into(), truncated: true }));
+        assert_eq!(read_capped(&path, 2), Some(CappedText { text: String::new(), truncated: true }));
+        assert_eq!(read_capped(&dir.0.join("missing"), 10), None);
     }
 
     /// A mountinfo line for a cgroup mount: `root` shown at `point`.

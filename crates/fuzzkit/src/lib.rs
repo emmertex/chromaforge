@@ -1,18 +1,20 @@
-//! Deterministic mutation fuzzing for never-crash tests (`CLAUDE.md` → Never crash).
+//! Seeded mutation fuzzing for never-crash tests, in plain `cargo test` (no cargo-fuzz/nightly/C).
+//! Dev-dependencies only; pure computation, builds everywhere. Policy: `AGENTS.md`.
 //!
-//! No cargo-fuzz, no nightly, no C: a seeded xorshift generator mutates valid seed inputs
-//! (bit flips, byte overwrites, truncation, deletion, duplication, interesting tokens, extreme
-//! numbers, splicing) so every harness runs in an ordinary `cargo test`, reproducibly, in bounded
-//! time. A failing case prints the harness name, iteration and input on stderr; `LCC_FUZZ_ITERS`
-//! raises the iteration count for longer local runs
-//! (e.g. `LCC_FUZZ_ITERS=200000 cargo test -p lcc-geo --test robust`).
+//! Byte-level [`mutate`]/[`run`]; structural JSON [`mutate_json`]/[`run_json`].
 //!
-//! Used from dev-dependencies only. Pure computation; builds everywhere.
+//! Env: `LCC_FUZZ_ITERS` override per-harness count · `LCC_FUZZ_SECS` run to a deadline instead ·
+//! `LCC_FUZZ_RNG` vary the stream between runs · `LCC_FUZZ_CRASH_DIR` save failing inputs as
+//! `<harness>-<hash>.bin` · `LCC_FUZZ_CORPUS` extra seed files ([`corpus_seeds`]) ·
+//! `LCC_FUZZ_HANG_SECS` per-input wall clock (default 60). Failures print harness, iteration and
+//! input on stderr.
+//!
+//! Long run: `LCC_FUZZ_SECS=600 cargo test -p lcc-geo --test robust`.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-/// A small, fast, seeded PRNG (xorshift64*). Not for cryptography.
+/// Seeded xorshift64* PRNG. Not cryptographic.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 
@@ -30,7 +32,7 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Uniform-ish in `0..n` (0 when `n == 0`).
+    /// Uniform-ish `0..n`; 0 when `n == 0`.
     pub fn below(&mut self, n: usize) -> usize {
         if n == 0 { 0 } else { (self.next_u64() % n as u64) as usize }
     }
@@ -80,7 +82,7 @@ const INTERESTING: &[&[u8]] = &[
 
 const NUMBERS: &[&[u8]] = &[b"0", b"4294967295", b"18446744073709551615", b"99999999999999999999999", b"1e308", b"-0", b"-5"];
 
-/// One random mutation of `data` in place.
+/// One random mutation of `data`, in place.
 pub fn mutate_once(rng: &mut Rng, data: &mut Vec<u8>) {
     let len = data.len();
     match rng.below(10) {
@@ -153,7 +155,7 @@ pub fn mutate_once(rng: &mut Rng, data: &mut Vec<u8>) {
     }
 }
 
-/// 1..=`max` stacked mutations of a copy of `seed`.
+/// 1..=`max` stacked [`mutate_once`] mutations of a copy of `seed`.
 pub fn mutate(rng: &mut Rng, seed: &[u8], max: usize) -> Vec<u8> {
     let mut v = seed.to_vec();
     for _ in 0..1 + rng.below(max.max(1)) {
@@ -162,29 +164,125 @@ pub fn mutate(rng: &mut Rng, seed: &[u8], max: usize) -> Vec<u8> {
     v
 }
 
-/// Iterations per harness: `LCC_FUZZ_ITERS` or `default`.
+/// `LCC_FUZZ_ITERS` else `default`.
 pub fn iterations(default: usize) -> usize {
     std::env::var("LCC_FUZZ_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
-/// Runs `check` on every seed, every prefix of the shortest seed, and `iterations(default)`
-/// mutations of the seeds. A panic inside `check` fails the test; the harness name, iteration
-/// and offending input are printed on stderr first.
-pub fn run(name: &str, seeds: &[&[u8]], default: usize, mut check: impl FnMut(&[u8])) {
+/// Fixed count, or a `LCC_FUZZ_SECS` deadline.
+struct Budget {
+    count: usize,
+    deadline: Option<std::time::Instant>,
+}
+
+impl Budget {
+    fn new(default: usize) -> Budget {
+        Budget::share(default, 1)
+    }
+
+    /// `1/parts` of the `LCC_FUZZ_SECS` box, so multi-phase harnesses still end at the deadline.
+    fn share(default: usize, parts: u32) -> Budget {
+        let secs = std::env::var("LCC_FUZZ_SECS").ok().and_then(|s| s.parse::<u64>().ok()).filter(|&s| s > 0);
+        let deadline = secs.map(|s| std::time::Duration::from_secs(s) / parts.max(1)).and_then(|d| std::time::Instant::now().checked_add(d));
+        Budget { count: iterations(default), deadline }
+    }
+
+    fn more(&self, i: usize) -> bool {
+        match self.deadline {
+            Some(d) => std::time::Instant::now() < d,
+            None => i < self.count,
+        }
+    }
+}
+
+fn fnv(salt: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(salt, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Seed for harness `name`, mixed with `LCC_FUZZ_RNG`.
+fn rng_for(name: &str, salt: u64) -> Rng {
+    let extra = std::env::var("LCC_FUZZ_RNG").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    Rng::new(fnv(salt, name.as_bytes()) ^ extra.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// Up to `max_files` files under `LCC_FUZZ_CORPUS` whose extension is in `exts` (case-insensitive,
+/// `"*"` = any), smallest first, each ≤ `max_bytes`. Empty if unset/unreadable → built-in seeds.
+pub fn corpus_seeds(exts: &[&str], max_files: usize, max_bytes: u64) -> Vec<Vec<u8>> {
+    match std::env::var_os("LCC_FUZZ_CORPUS") {
+        Some(dir) => seeds_in(std::path::Path::new(&dir), exts, max_files, max_bytes),
+        None => Vec::new(),
+    }
+}
+
+fn seeds_in(dir: &std::path::Path, exts: &[&str], max_files: usize, max_bytes: u64) -> Vec<Vec<u8>> {
+    let mut found: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                if depth < 8 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            if meta.len() <= max_bytes && exts.iter().any(|w| *w == "*" || w.eq_ignore_ascii_case(&ext)) {
+                found.push((meta.len(), path));
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().take(max_files).filter_map(|(_, p)| std::fs::read(p).ok()).collect()
+}
+
+/// [`run`] over `builtin` plus [`corpus_seeds`] for `exts` (32 files × 8 MB) — the harness shape
+/// `cargo xtask fuzz` drives.
+pub fn run_target(name: &str, builtin: &[Vec<u8>], exts: &[&str], default: usize, check: impl FnMut(&[u8])) {
+    let mut all: Vec<Vec<u8>> = builtin.to_vec();
+    all.extend(corpus_seeds(exts, 32, 8 << 20));
+    let refs: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+    run(name, &refs, default, check);
+}
+
+/// Writes a failing input to `dir` as `<harness>-<hash>.bin`; returns its path.
+fn save_crash(dir: &std::path::Path, name: &str, input: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let file: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let path = dir.join(format!("{file}-{:016x}.bin", fnv(0xcbf2_9ce4_8422_2325, input)));
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&path, input)?;
+    Ok(path)
+}
+
+/// `check` over every seed, every prefix of the shortest seed, then `iterations(default)`
+/// mutations (or until `LCC_FUZZ_SECS`). A panic in `check` fails the test; harness, iteration and
+/// input go to stderr first, and to `LCC_FUZZ_CRASH_DIR` when set.
+pub fn run(name: &str, seeds: &[&[u8]], default: usize, check: impl FnMut(&[u8])) {
+    run_in(name, seeds, Budget::new(default), check);
+}
+
+fn run_in(name: &str, seeds: &[&[u8]], budget: Budget, mut check: impl FnMut(&[u8])) {
     for s in seeds {
+        let _report = Reporter { name, i: 0, input: s };
         check(s);
     }
     if let Some(short) = seeds.iter().min_by_key(|s| s.len()) {
         for n in 0..short.len().min(4096) {
-            check(short.get(..n).unwrap_or_default());
+            let input = short.get(..n).unwrap_or_default();
+            let _report = Reporter { name, i: n, input };
+            check(input);
         }
     }
     if seeds.is_empty() {
         return;
     }
-    let base = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-    let mut rng = Rng::new(base);
-    for i in 0..iterations(default) {
+    let watch = Watchdog::start(name);
+    let mut rng = rng_for(name, 0xcbf2_9ce4_8422_2325);
+    let mut i = 0usize;
+    while budget.more(i) {
+        i += 1;
         let seed = seeds.get(rng.below(seeds.len())).copied().unwrap_or_default();
         let mut input = mutate(&mut rng, seed, 6);
         if rng.chance(8) {
@@ -194,12 +292,73 @@ pub fn run(name: &str, seeds: &[&[u8]], default: usize, mut check: impl FnMut(&[
             input.truncate(at);
             input.extend_from_slice(other.get(from..).unwrap_or_default());
         }
+        watch.begin(i, &input);
         let _report = Reporter { name, i, input: &input };
         check(&input);
     }
+    watch.stop();
 }
 
-/// [`run`] for text formats: each input is converted lossily to `&str`.
+/// Per-input seconds before it counts as a hang: `LCC_FUZZ_HANG_SECS`, default 60.
+fn hang_secs() -> u64 {
+    std::env::var("LCC_FUZZ_HANG_SECS").ok().and_then(|s| s.parse().ok()).filter(|&s| s > 0).unwrap_or(60)
+}
+
+/// Input in flight and its start instant; `None` outside a mutation.
+type Current = std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, usize, Vec<u8>)>>>;
+
+/// Per-input deadline: the budget is only consulted between inputs, so a blocked `check` would
+/// stall a time-boxed run forever. A hang is reported and saved like a crash.
+struct Watchdog {
+    current: Current,
+}
+
+impl Watchdog {
+    fn start(name: &str) -> Watchdog {
+        let current: Current = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let weak = std::sync::Arc::downgrade(&current);
+        let name = name.to_string();
+        let limit = std::time::Duration::from_secs(hang_secs());
+        let spawned = std::thread::Builder::new().name("fuzz-watchdog".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                // Last strong ref gone: the run finished.
+                let Some(strong) = weak.upgrade() else { return };
+                let guard = strong.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some((since, i, input)) = guard.as_ref() else { continue };
+                if since.elapsed() >= limit {
+                    eprintln!(
+                        "fuzz harness `{name}` HANG at iteration {i}: one input ran over {}s; input ({} bytes): {:02x?}",
+                        limit.as_secs(),
+                        input.len(),
+                        input.get(..input.len().min(256)).unwrap_or_default()
+                    );
+                    if let Some(dir) = std::env::var_os("LCC_FUZZ_CRASH_DIR") {
+                        match save_crash(std::path::Path::new(&dir), &format!("{name}-hang"), input) {
+                            Ok(p) => eprintln!("hang input saved to {}", p.display()),
+                            Err(e) => eprintln!("could not save the hang input: {e}"),
+                        }
+                    }
+                    std::process::exit(102);
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("fuzz harness: no hang watchdog ({e})");
+        }
+        Watchdog { current }
+    }
+
+    fn begin(&self, i: usize, input: &[u8]) {
+        *self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((std::time::Instant::now(), i, input.to_vec()));
+    }
+
+    fn stop(&self) {
+        *self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// [`run`] for text: each input lossily decoded to `&str`.
 pub fn run_str(name: &str, seeds: &[&str], default: usize, mut check: impl FnMut(&str)) {
     let bytes: Vec<&[u8]> = seeds.iter().map(|s| s.as_bytes()).collect();
     run(name, &bytes, default, |b| check(&String::from_utf8_lossy(b)));
@@ -230,7 +389,7 @@ fn with_nth(v: &mut serde_json::Value, n: &mut usize, f: &mut dyn FnMut(&mut ser
 fn hostile_value(rng: &mut Rng, old: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     let numbers = [0.0, -1.0, -0.5, 0.5, 1e-300, 1e9, 4_294_967_296.0, 1e19, 1e300, -1e300, f64::from(u32::MAX), 255.0, 256.0, 65_536.0];
-    // mostly keep the node's type, so mutants get past deserialization into the code behind it
+    // bias to the node's own type: mutants must deserialize to reach the code behind it
     let pick = match old {
         Value::Number(_) if !rng.chance(4) => rng.below(3),
         Value::String(_) if !rng.chance(4) => 4,
@@ -252,7 +411,6 @@ fn hostile_value(rng: &mut Rng, old: &serde_json::Value) -> serde_json::Value {
         5 => Value::Null,
         6 => Value::Bool(rng.chance(2)),
         7 => match old {
-            // grow a container (bounded)
             Value::Array(a) if !a.is_empty() => {
                 let mut a = a.clone();
                 let k = rng.below(a.len());
@@ -282,8 +440,8 @@ fn hostile_value(rng: &mut Rng, old: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// 1..=`max` structural mutations of a JSON value: a random node replaced with an extreme number,
-/// a hostile string, `null`, a wrong-typed value, an emptied/grown container or a removed key.
+/// 1..=`max` structural mutations: a random node becomes an extreme number, hostile string, `null`,
+/// wrong-typed value, emptied/grown container, or a key is removed.
 pub fn mutate_json(rng: &mut Rng, seed: &serde_json::Value, max: usize) -> serde_json::Value {
     let mut v = seed.clone();
     for _ in 0..1 + rng.below(max.max(1)) {
@@ -299,15 +457,16 @@ pub fn mutate_json(rng: &mut Rng, seed: &serde_json::Value, max: usize) -> serde
     v
 }
 
-/// Runs `check` on `iterations(default)` structural JSON mutations of the seeds (see
-/// [`mutate_json`]), then on byte-level mutations of their text (see [`run`]). Seeds that aren't
-/// JSON are only byte-mutated.
+/// [`mutate_json`] over the JSON seeds (half the budget), then [`run`] byte mutations of all seeds
+/// (the rest). Non-JSON seeds get byte mutations only.
 pub fn run_json(name: &str, seeds: &[&str], default: usize, mut check: impl FnMut(&str)) {
     let values: Vec<serde_json::Value> = seeds.iter().filter_map(|s| serde_json::from_str(s).ok()).collect();
     if !values.is_empty() {
-        let base = name.bytes().fold(0x8422_2325_cbf2_9ce4u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-        let mut rng = Rng::new(base);
-        for i in 0..iterations(default) {
+        let mut rng = rng_for(name, 0x8422_2325_cbf2_9ce4);
+        let budget = Budget::share(default, 2);
+        let mut i = 0usize;
+        while budget.more(i) {
+            i += 1;
             let seed = values.get(rng.below(values.len())).cloned().unwrap_or_default();
             let v = mutate_json(&mut rng, &seed, 4);
             let text = v.to_string();
@@ -315,7 +474,8 @@ pub fn run_json(name: &str, seeds: &[&str], default: usize, mut check: impl FnMu
             check(&text);
         }
     }
-    run_str(name, seeds, default / 2, check);
+    let bytes: Vec<&[u8]> = seeds.iter().map(|s| s.as_bytes()).collect();
+    run_in(name, &bytes, Budget::share(default / 2, 2), |b| check(&String::from_utf8_lossy(b)));
 }
 
 struct Reporter<'a> {
@@ -329,6 +489,12 @@ impl Drop for Reporter<'_> {
         if std::thread::panicking() {
             let shown: String = String::from_utf8_lossy(self.input).chars().take(2000).collect();
             eprintln!("fuzz `{}` failed at iteration {} on input ({} bytes):\n{shown:?}", self.name, self.i, self.input.len());
+            if let Some(dir) = std::env::var_os("LCC_FUZZ_CRASH_DIR") {
+                match save_crash(std::path::Path::new(&dir), self.name, self.input) {
+                    Ok(path) => eprintln!("fuzz: crash input saved to {}", path.display()),
+                    Err(e) => eprintln!("fuzz: could not save the crash input under {}: {e}", std::path::Path::new(&dir).display()),
+                }
+            }
         }
     }
 }
@@ -345,5 +511,20 @@ mod tests {
         let mut n = 0;
         run("t", &[b"abc", b"{\"x\":1}"], 100, |_| n += 1);
         assert!(n >= 100);
+    }
+
+    #[test]
+    fn a_crash_input_is_saved_and_corpus_files_become_seeds() {
+        let dir = std::env::temp_dir().join(format!("lcc-fuzzkit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let saved = save_crash(&dir.join("crashes"), "raw/dng", b"boom").unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"boom");
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/x.DNG"), b"dng").unwrap();
+        std::fs::write(dir.join("a/y.jpg"), b"jpeg").unwrap();
+        let seeds = seeds_in(&dir, &["dng"], 8, 1 << 20);
+        assert_eq!(seeds, vec![b"dng".to_vec()]);
+        assert!(seeds_in(&dir, &["dng"], 8, 1).is_empty(), "files over the size cap are skipped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,6 +28,19 @@ pub fn check(app: &str) -> Result<(), String> {
     launcher(app).map(|_| ())
 }
 
+/// The program `app` names, as a plain command line the engine's launcher can start (issue
+/// #1315): PhotoCraft found where its installer put it, a named program as it is, a macOS
+/// application name kept for `open -a` (which takes the arguments with it). `None` = not a plain
+/// program for this host: the system default, the Flatpak (the host opener forwards its files) or
+/// PhotoCraft, which isn't there — [`open_with`] reports that.
+pub fn resolve(app: &str) -> Option<String> {
+    match launcher(app) {
+        Ok(Launcher::Program(p)) => Some(p.to_string_lossy().to_string()),
+        Ok(Launcher::MacApp(n)) => Some(n),
+        _ => None,
+    }
+}
+
 /// Open `path` in `app` (see [`check`]). Spawned, never waited for: the editor runs alongside.
 pub fn open_with(path: &str, app: &str) -> Result<(), String> {
     let mut c = match launcher(app)? {
@@ -77,6 +90,64 @@ pub fn open_all_with(paths: &[String], app: &str) -> Result<(), String> {
     match all_command(launcher(app)?, paths) {
         Some(mut c) => c.spawn().map(|_| ()).map_err(|e| e.to_string()),
         None => paths.iter().try_for_each(|p| open_with(p, app)),
+    }
+}
+
+/// Open every file in `paths` with one start of `app`, after `args` (a saved Edit In preset's
+/// menu item on a batch). An argument holding `{file}` takes each file's path where it stands, so
+/// then every file is a start of its own. Without arguments, as [`open_all_with`].
+pub fn open_preset(paths: &[String], app: &str, args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return match all_command(launcher(app)?, paths) {
+            Some(mut c) => c.spawn().map(|_| ()).map_err(|e| e.to_string()),
+            None => paths.iter().try_for_each(|p| open_with(p, app)),
+        };
+    }
+    for mut c in preset_commands(launcher(app)?, paths, args)? {
+        c.spawn().map(|_| ()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The starts that open all of `paths` in `launcher` with `args`: one, unless an argument holds
+/// `{file}` (then one per file, the path where it stands). The system default application takes
+/// no arguments.
+fn preset_commands(launcher: Launcher, paths: &[String], args: &[String]) -> Result<Vec<Command>, String> {
+    if launcher == Launcher::Default {
+        return Err("the system's default application can't be given arguments: name the editor's program in the preset".into());
+    }
+    if args.iter().any(|a| a.contains("{file}")) {
+        return Ok(paths
+            .iter()
+            .map(|f| {
+                let with: Vec<String> = args.iter().map(|a| a.replace("{file}", f)).collect();
+                start(&launcher, &[], &with)
+            })
+            .collect());
+    }
+    Ok(vec![start(&launcher, paths, args)])
+}
+
+/// One start of `launcher` with its arguments and then `paths` (`open` hands an application what
+/// follows `--args`, so its files go first; a Flatpak's files sit between the `@@` marks).
+fn start(launcher: &Launcher, paths: &[String], args: &[String]) -> Command {
+    match launcher {
+        Launcher::Program(p) => {
+            let mut c = Command::new(p);
+            c.args(args).args(paths);
+            c
+        }
+        Launcher::MacApp(app) => {
+            let mut c = Command::new("open");
+            c.args(["-a", app.as_str()]).args(paths).arg("--args").args(args);
+            c
+        }
+        Launcher::Flatpak => {
+            let mut c = Command::new("flatpak");
+            c.args(["run", "--file-forwarding", PHOTOCRAFT_ID, "@@"]).args(paths).arg("@@").args(args);
+            c
+        }
+        Launcher::Default => Command::new("true"),
     }
 }
 
@@ -130,8 +201,10 @@ fn find_photocraft() -> Option<Launcher> {
         let usual = [Some(PathBuf::from("/Applications/PhotoCraft.app")), home].into_iter().flatten().find(|p| p.is_dir());
         let spotlight = || {
             let query = format!("kMDItemCFBundleIdentifier == '{PHOTOCRAFT_ID}' || kMDItemFSName == 'PhotoCraft.app'");
-            let out = Command::new("mdfind").arg(query).output().ok().filter(|o| o.status.success())?;
-            mdfind_app(&String::from_utf8_lossy(&out.stdout))
+            // (Spotlight can hang while it rebuilds its index: a lookup that takes longer than a moment finds nothing)
+            let mut c = Command::new("mdfind");
+            c.arg(query);
+            mdfind_app(&stdout_within(c, std::time::Duration::from_secs(5))?)
         };
         return usual.or_else(spotlight).map(|p| Launcher::MacApp(p.to_string_lossy().to_string()));
     }
@@ -269,9 +342,201 @@ fn is_photocraft_appimage(p: &Path) -> bool {
     name.contains("photocraft") && name.ends_with(".appimage")
 }
 
+/// What `cmd` writes to stdout when it ends successfully within `limit`; `None` when it fails, can't start or runs longer
+/// (then it is stopped).
+fn stdout_within(mut cmd: Command, limit: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    // (read on a thread of its own: a child that fills the pipe would otherwise never end)
+    let reader = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        out.read_to_end(&mut s).map(|_| s)
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let bytes = reader.join().ok()?.ok()?;
+    status.success().then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The first application bundle in `mdfind` output (one path per line).
 fn mdfind_app(output: &str) -> Option<PathBuf> {
     output.lines().map(str::trim).find(|l| l.ends_with(".app")).map(PathBuf::from)
+}
+
+// --------------------------------------------------------------------------------------------- detected editors
+
+/// How an application's name says it edits photos. A hint only: the combo's Browse… picks any
+/// program, and a program the list misses still works once it is named.
+const EDITOR_WORDS: &[&str] = &[
+    "photoshop",
+    "affinity",
+    "gimp",
+    "darktable",
+    "rawtherapee",
+    "ansel",
+    "photoflare",
+    "pinta",
+    "krita",
+    "digikam",
+    "pixelmator",
+    "acorn",
+    "corel",
+    "paintshop",
+    "paint",
+    "aftershot",
+    "dxo",
+    "photolab",
+    "pureraw",
+    "capture one",
+    "captureone",
+    "lightroom",
+    "luminar",
+    "topaz",
+    "photoline",
+    "zoner",
+    "helicon",
+    "luminance",
+    "ramka",
+    "foto",
+    "image",
+    "picture",
+    "photo",
+];
+
+/// Whether an application's name (or its desktop entry's types) says it edits photos.
+fn name_says_editor(name: &str, mime_types: &str) -> bool {
+    let lower = name.to_lowercase();
+    if mime_types.split([';', ',']).any(|m| m.trim().to_lowercase().starts_with("image/")) {
+        return true;
+    }
+    EDITOR_WORDS.iter().any(|w| lower.contains(w))
+}
+
+/// The photo editors installed on this machine, for Settings ▸ External Editing's Application
+/// combo: the desktop entries that open images (Linux), the registry's App Paths entries and the
+/// usual names on the PATH (Windows), the application folders by name (macOS). Sorted by name,
+/// one entry per application, deduplicated by how the app would start.
+pub fn detect_editors() -> Vec<lcc_ui_egui::DetectedEditor> {
+    let mut out = detect_for_this_os();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.app.cmp(&b.app)));
+    out.dedup_by(|a, b| a.app == b.app);
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
+    let mut out = Vec::new();
+    for dir in ["/Applications", &format!("{}/Applications", std::env::var("HOME").unwrap_or_default())] {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Some(stem) = path.file_stem() else { continue };
+            let name = stem.to_string_lossy().to_string();
+            if path.extension().is_some_and(|x| x == "app") && name_says_editor(&name, "") {
+                out.push(lcc_ui_egui::DetectedEditor { name: name.clone(), app: name });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
+    let mut out = Vec::new();
+    for hive in [r"HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths", r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths"] {
+        for key in reg_subkeys(hive) {
+            let Some(name) = key.rsplit(['\\']).next().map(|n| n.trim_end_matches(".exe").to_string()) else { continue };
+            if !name_says_editor(&name, "") {
+                continue;
+            }
+            if let Some(path) = reg_query(&key, None) {
+                out.push(lcc_ui_egui::DetectedEditor { name, app: path });
+            }
+        }
+    }
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for name in ["gimp", "darktable", "RawTherapee", "ansel", "photoflare", "krita"] {
+        if let Some(p) = resolve_program(Path::new(name), &path_dirs) {
+            out.push(lcc_ui_egui::DetectedEditor { name: capitalize(name), app: p.to_string_lossy().to_string() });
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn detect_for_this_os() -> Vec<lcc_ui_egui::DetectedEditor> {
+    let mut out = Vec::new();
+    let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().to_string());
+    let path_dirs: Vec<PathBuf> = env("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    for dir in desktop_entry_dirs(env) {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten().take(2048) {
+            let Some((name, program, mime)) = desktop_entry_info(&e.path()) else { continue };
+            if !name_says_editor(&name, &mime) {
+                continue;
+            }
+            // a wrapper (`Exec=env VAR=1 /opt/ed/ed %F`) can't be started with the photo alone
+            let Some(app) = resolve_program(&program, &path_dirs) else { continue };
+            if seen.insert(app.to_string_lossy().to_string()) {
+                out.push(lcc_ui_egui::DetectedEditor { name, app: app.to_string_lossy().to_string() });
+            }
+        }
+    }
+    out
+}
+
+/// A desktop entry's `Name=`, the program its `Exec=` starts, and its `MimeType=` types.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn desktop_entry_info(path: &Path) -> Option<(String, PathBuf, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if !text.lines().any(|l| l.trim() == "[Desktop Entry]" || l.trim() == "[Desktop Action]") {
+        return None;
+    }
+    let field = |prefix: &str| text.lines().find_map(|l| l.strip_prefix(prefix).map(|v| v.trim().to_string()));
+    let name = field("Name=")?;
+    let exec = field("Exec=")?;
+    let mime = field("MimeType=").unwrap_or_default();
+    let program = desktop_exec(&exec)?;
+    Some((name, program, mime))
+}
+
+/// A Windows registry key's subkeys (`reg query <key>` lists them one per line).
+#[cfg(windows)]
+fn reg_subkeys(key: &str) -> Vec<String> {
+    let mut c = Command::new("reg");
+    c.args(["query", key]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Some(out) = c.output().ok().filter(|o| o.status.success()) else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| l.starts_with("HKEY_")).map(str::to_string).collect()
+}
+
+/// `Gimp` from `gimp` (the PATH fallbacks' display name).
+#[cfg(windows)]
+fn capitalize(name: &str) -> String {
+    let mut c = name.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -306,6 +571,28 @@ mod tests {
         let c = all_command(Launcher::Flatpak, &paths).unwrap();
         assert_eq!(args(&c), ["run", "--file-forwarding", PHOTOCRAFT_ID, "@@", &paths[0], &paths[1], "@@"]);
         assert!(all_command(Launcher::Default, &paths).is_none(), "the system default opens them one by one");
+    }
+
+    /// A preset's menu item: one start with the arguments and every file of a batch; an argument
+    /// holding `{file}` is a start per file.
+    #[test]
+    fn preset_items_start_the_editor_once_with_arguments() {
+        let paths = [r"D:\Pictures\a.dng".to_string(), r"D:\Pictures\b c.dng".to_string()];
+        let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let cs = preset_commands(Launcher::Program(PathBuf::from(r"C:\DxO\PureRAW.exe")), &paths, &["-last".to_string()]).unwrap();
+        assert_eq!(cs.len(), 1);
+        assert_eq!(
+            (cs[0].get_program().to_string_lossy().into_owned(), args(&cs[0])),
+            (r"C:\DxO\PureRAW.exe".to_string(), vec!["-last".to_string(), paths[0].clone(), paths[1].clone()])
+        );
+        let cs = preset_commands(Launcher::MacApp("PureRAW".into()), &paths, &["-last".to_string()]).unwrap();
+        assert_eq!(args(&cs[0]), ["-a", "PureRAW", &paths[0], &paths[1], "--args", "-last"], "the files go before `open`'s `--args`");
+        let cs = preset_commands(Launcher::Program(PathBuf::from("/opt/denoise")), &paths, &["--shot={file}".to_string()]).unwrap();
+        assert_eq!(cs.len(), 2, "an argument with a path in it: one start per file");
+        assert_eq!(args(&cs[1]), [format!("--shot={}", paths[1])]);
+        assert!(args(&cs[1]).iter().all(|a| !a.contains(paths[0].as_str())), "{:?}", args(&cs[1]));
+        let e = preset_commands(Launcher::Default, &paths, &["-x".to_string()]).unwrap_err();
+        assert!(e.contains("default application"), "{e}");
     }
 
     #[test]
@@ -412,6 +699,43 @@ mod tests {
             assert_eq!(named, Launcher::MacApp("/usr/bin/gimp".into()));
         } else {
             assert_eq!(named, Launcher::Program("/usr/bin/gimp".into()));
+        }
+    }
+
+    /// A named program resolves to what a plain command line starts (issue #1315): the program
+    /// itself, a macOS application name for `open -a`; the system default and the Flatpak are
+    /// None (the host opener starts those), and PhotoCraft resolves only when it is installed.
+    /// A lookup that hangs (Spotlight rebuilding its index hung `mdfind` for good on a CI Mac) is given up on, not waited
+    /// for; one that ends says what it wrote.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_lookup_is_given_up_on() {
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        assert_eq!(stdout_within(slow, std::time::Duration::from_millis(200)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", started.elapsed());
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo /Applications/PhotoCraft.app"]);
+        assert_eq!(stdout_within(quick, std::time::Duration::from_secs(10)).as_deref(), Some("/Applications/PhotoCraft.app\n"));
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "echo x; exit 3"]);
+        assert_eq!(stdout_within(failing, std::time::Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn resolve_names_a_startable_command() {
+        assert_eq!(resolve(""), None);
+        let gimp = resolve("/usr/bin/gimp");
+        if cfg!(target_os = "macos") {
+            assert_eq!(gimp.as_deref(), Some("/usr/bin/gimp"), "open -a takes the path");
+        } else {
+            assert_eq!(gimp.as_deref(), Some("/usr/bin/gimp"));
+        }
+        // PhotoCraft is found where its installer put it, or not at all; either way it never
+        // resolves to the bare name that a PATH-less start would need to find itself
+        if let Some(found) = resolve("photocraft") {
+            assert!(found != "photocraft", "{found}");
         }
     }
 }

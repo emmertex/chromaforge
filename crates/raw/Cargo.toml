@@ -21,6 +21,8 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 rayon = { workspace = true }
 miniz_oxide = { workspace = true }
+# f32 → f16 for half-float DNGs (`dngwrite::f32_to_f16`)
+half = { workspace = true }
 zune-jpeg = { workspace = true }
 zune-core = { workspace = true }
 jpeg-encoder = { workspace = true }
@@ -37,6 +39,8 @@ testdata = []
 [dev-dependencies]
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
+# seeded mutation fuzzing for the per-container hostile-input table (src/vendor/container_robust.rs)
+lcc-fuzzkit = { workspace = true }
 lcc-codecs = { workspace = true }
 serde_json = { workspace = true }
 proptest = { workspace = true }

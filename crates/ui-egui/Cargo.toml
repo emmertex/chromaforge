@@ -10,8 +10,11 @@ description = "Egui frontend (Lightroom-style UI); swappable — nothing below d
 workspace = true
 
 [dependencies]
+# PNG of a rendered slide (slideshow.renderSlide), on every target
+lcc-codecs = { workspace = true }
 craft-ui = { workspace = true }
 lcc-brand = { workspace = true }
+lcc-diag = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-meta = { workspace = true }
 lcc-color = { workspace = true }
@@ -23,13 +26,10 @@ lcc-raw = { workspace = true }
 lcc-geo = { workspace = true }
 web-time = { workspace = true }
 lcc-engine = { workspace = true }
-# the device-sync pill (Settings ▸ Sync, grid cells, collection rows)
-lcc-sync = { workspace = true }
 lcc-layout = { workspace = true }
 lcc-pdf = { workspace = true }
 lcc-print = { workspace = true }
 lcc-preview = { workspace = true }
-lcc-slideshow = { workspace = true }
 lcc-classic-slideshow = { workspace = true }
 # the Book module (owned, Phase 3)
 lcc-book = { workspace = true }
@@ -45,14 +45,17 @@ log = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lcc-immich = { workspace = true }
 lcc-publish = { workspace = true }
-lcc-codecs = { workspace = true }
+# the device-sync pill (Settings ▸ Sync, grid cells, collection rows)
+lcc-sync = { workspace = true }
 # identity plate graphic from an SVG (MIT/Apache-2.0, pure Rust); no text or system fonts
-resvg = { version = "0.45", default-features = false }
+resvg = { workspace = true }
 
 [dev-dependencies]
 image = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
+# the pixel-shift tests write frame headers
+lcc-tiff = { workspace = true }
 # the GPU-drawn view test makes a wgpu device
 pollster = { workspace = true }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
@@ -66,8 +69,8 @@ lcc-faces = { workspace = true }
 lcc-merge = { workspace = true }
 # the update tests offer a release the way a check would (native only, like the updater itself)
 lcc-updater = { workspace = true }
-filmcraft-h264enc = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
-filmcraft-isobmff = { git = "https://github.com/emmertex/filmcraft", rev = "3f0cb5f2a906087e5fdc1cd0bb685527da717ba4" }
+filmcraft-h264enc = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-isobmff = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
 wat = "1.228" # G19: a slow export-hook plug-in for the worker test
 # the Plug-in Manager test lists a module that didn't load
 lcc-plugins = { workspace = true }

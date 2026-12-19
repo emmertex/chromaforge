@@ -1,0 +1,2 @@
+### Colour noise reduction is measured again when the zoom size or a Source filter changes
+- With the newer colour noise reduction (process V8), the app measures how noisy the whole photo is once and reuses it for every window you pan across. It now measures again when you zoom to another size past 100 %, and when you switch on a Source plug-in filter, instead of reusing the figures from the earlier zoom size or from before the filter.

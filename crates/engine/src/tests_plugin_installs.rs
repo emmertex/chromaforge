@@ -15,7 +15,7 @@ fn filter_file(name: &str, id: &str, version: &str) -> lcc_testkit::TempFile {
     file
 }
 
-fn listed(s: &mut Session, id: &str) -> Option<Value> {
+pub(crate) fn listed(s: &mut Session, id: &str) -> Option<Value> {
     let l = s.execute("plugin.list", &json!({})).unwrap();
     l["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).cloned()
 }
@@ -109,7 +109,7 @@ fn a_plugin_and_a_filter_never_share_an_id() {
 }
 
 /// A fresh folder for one test, removed when the test ends.
-fn folder(name: &str) -> lcc_testkit::TempDir {
+pub(crate) fn folder(name: &str) -> lcc_testkit::TempDir {
     lcc_testkit::TempDir::new(&format!("lcc-engine-installs-{name}"))
 }
 
@@ -500,7 +500,7 @@ fn plugin_and_filter_about_checks_agree() {
 
 /// A plug-in whose `lcc_manifest` returns `manifest` (or traps, when `None`), stamped with `section`,
 /// written to `<name>.wasm` in a Temp folder of its own.
-fn stamped_file(name: &str, manifest: Option<&Value>, section: &Value) -> lcc_testkit::TempFile {
+pub(crate) fn stamped_file(name: &str, manifest: Option<&Value>, section: &Value) -> lcc_testkit::TempFile {
     let esc = |s: &str| s.replace('"', "\\\"");
     let (data, body) = match manifest {
         Some(m) => {
@@ -578,7 +578,7 @@ fn a_section_that_differs_from_lcc_manifest_is_refused() {
 
 /// `bytes` with an author signature section appended, signed with the key whose seed is all `seed`
 /// (as `plugin-stamp sign` writes it), and that key's fingerprint.
-fn signed(bytes: &[u8], seed: u8) -> (Vec<u8>, String) {
+pub(crate) fn signed(bytes: &[u8], seed: u8) -> (Vec<u8>, String) {
     use base64::Engine as _;
     use ed25519_dalek::Signer as _;
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
@@ -668,4 +668,178 @@ fn signed_files_are_inspected_and_another_signer_installs_on_the_users_yes() {
     s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!((&after["version"], &after["signer"]), (&json!("3.0.0"), &Value::Null), "installed unsigned, as the user said yes to");
+}
+
+/// Serves update feeds and files from a map, for the update checks and downloads.
+#[derive(Debug, Default)]
+pub(crate) struct Served(pub(crate) std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+
+impl lcc_plugins::Fetch for Served {
+    fn get(&self, url: &str, max: u64) -> Result<Vec<u8>, String> {
+        let body = self.0.lock().unwrap().get(url).cloned().ok_or_else(|| format!("{url}: HTTP 404"))?;
+        if body.len() as u64 > max { Err("too large".into()) } else { Ok(body) }
+    }
+}
+
+/// a signed, stamped plug-in with a feed is checked with no setting of its own
+/// (`check_updates`, as the Plug-in Manager's opening and the automatic pass run it) and the update
+/// found is listed in `plugin.list`; installing it asks before permission groups the feed didn't
+/// declare, then installs; `plugin.rollback` goes back. The retired commands are gone, and a pixel
+/// filter has no automatic updates.
+#[test]
+fn a_feed_update_is_checked_asked_about_and_installed() {
+    use sha2::Digest as _;
+    let _turn = turn();
+    let mut s = Session::with_demo();
+    let id = "test.installs.updates";
+    let feed_url = "https://feed.test/index.json";
+    let file = |v: &str, perms: Value| {
+        let m = json!({"id": id, "name": "Updated", "version": v, "requires": ["updates"], "updateUrl": feed_url, "permissions": perms});
+        let f = stamped_file(&format!("updates-{v}"), Some(&m), &m);
+        signed(&std::fs::read(f.path()).unwrap(), 7).0
+    };
+    let v1 = file("1.0.0", json!({"catalog": true}));
+    let v2 = file("2.0.0", json!({"catalog": true, "metadataWrite": true}));
+    let served = std::sync::Arc::new(Served::default());
+    let sha: String = sha2::Sha256::digest(&v2).iter().map(|b| format!("{b:02x}")).collect();
+    let entry = json!({"id": id, "version": "2.0.0", "url": "https://feed.test/v2.wasm", "sha256": sha, "permissions": ["catalog"],
+        "changelog": "https://feed.test/CHANGELOG.md", "notes": "Writes captions now."});
+    served.0.lock().unwrap().insert(feed_url.into(), json!({"format": 1, "updated": entry}).to_string().into_bytes());
+    served.0.lock().unwrap().insert("https://feed.test/v2.wasm".into(), v2.clone());
+    let dir = folder("updates");
+    // a manager with a folder (an update keeps the version it replaced there), put back however
+    // the test ends
+    struct Restore(Option<lcc_plugins::Manager>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            *crate::cmd::plugins::manager() = self.0.take();
+        }
+    }
+    let mut m = lcc_plugins::Manager::open(&dir.join("plugins")).unwrap();
+    m.set_fetcher(served.clone());
+    let _restore = Restore(crate::cmd::plugins::manager().replace(m));
+    let path = dir.join("v1.wasm");
+    std::fs::write(&path, &v1).unwrap();
+    s.execute("plugin.install", &json!({"path": path})).unwrap();
+
+    let updates = |s: &mut Session| listed(s, id).unwrap()["updates"].clone();
+    assert_eq!((updates(&mut s)["auto"].clone(), updates(&mut s)["available"].clone()), (json!(false), json!(true)), "{}", updates(&mut s));
+    assert!(updates(&mut s)["checkedAgo"].is_null(), "no check yet: nothing to say");
+    for gone in ["plugin.setUpdateCheck", "plugin.checkUpdates", "plugin.update", "marketplace.setAutoUpdate"] {
+        assert!(s.commands().iter().all(|c| c.id != gone), "{gone} is retired");
+        assert!(matches!(s.execute(gone, &json!({"id": id, "on": true})), Err(crate::EngineError::UnknownCommand(_))), "{gone} has no alias");
+    }
+    let check_lines = || {
+        let g = crate::cmd::plugins::manager();
+        g.as_ref().unwrap().get(id).unwrap().log.iter().filter(|l| l.text.starts_with("update check:")).count()
+    };
+    let before = check_lines();
+    // stopped (the Plug-in Manager's row cancelled) before the first feed: nothing is fetched
+    let stopped = crate::cmd::plugins::check_updates_until(Some(id), true, &|| true).unwrap();
+    assert_eq!((&stopped["stopped"], &stopped["checked"]), (&json!(true), &json!([])), "{stopped}");
+    assert_eq!(check_lines(), before, "a stopped check fetches nothing");
+    let checked = crate::cmd::plugins::check_updates(None, true).unwrap();
+    assert_eq!((&checked["checked"], &checked["stopped"]), (&json!([id]), &json!(false)), "{checked}");
+    let offer = &checked["plugins"][0]["updates"]["offer"];
+    assert_eq!((&offer["version"], &offer["notes"], &offer["adds"]), (&json!("2.0.0"), &json!("Writes captions now."), &json!([])), "{checked}");
+    assert_eq!(check_lines(), before + 1, "the check that ran logged one line");
+    assert_eq!(crate::cmd::plugins::check_updates(None, true).unwrap()["checked"], json!([]), "within the day: not again");
+    assert_eq!(check_lines(), before + 1, "the check that wasn't due logged nothing");
+    assert_eq!(updates(&mut s)["offer"]["version"], "2.0.0", "plugin.list shows the result");
+    let ago = |v: &Value| v["checkedAgo"].as_i64();
+    assert!((0..60).contains(&ago(&updates(&mut s)).unwrap()), "seconds since the check: {}", updates(&mut s));
+    assert!((0..60).contains(&ago(&checked["plugins"][0]["updates"]).unwrap()), "the command's own answer too: {checked}");
+    // a check stamped in the future (the clock moved back) reads as a negative number of seconds
+    {
+        let mut g = crate::cmd::plugins::manager();
+        let m = g.as_mut().unwrap();
+        let c = m.update_checks(Some(id), None).unwrap();
+        let feed = served.0.lock().unwrap().get(feed_url).cloned().unwrap();
+        m.record_check(&c[0], chrono::Utc::now().timestamp() + 3600, Ok(feed)).unwrap();
+    }
+    assert!(ago(&updates(&mut s)).unwrap() < -3500, "{}", updates(&mut s));
+
+    let download = || crate::cmd::plugins::download_update(id).unwrap();
+    let install = |s: &mut Session, accept: bool| crate::cmd::plugins::install_update(s, id, &download(), accept, false, false);
+    let asked = install(&mut s, false).unwrap();
+    assert_eq!((&asked["updated"], &asked["undeclared"]), (&json!(false), &json!(["metadataWrite"])), "{asked}");
+    assert_eq!(listed(&mut s, id).unwrap()["version"], "1.0.0", "nothing installed");
+    let done = install(&mut s, true).unwrap();
+    assert_eq!((&done["updated"], &done["plugin"]["version"]), (&json!(true), &json!("2.0.0")), "{done}");
+    assert_eq!(listed(&mut s, id).unwrap()["previousVersion"], "1.0.0");
+    assert!(crate::cmd::plugins::download_update(id).is_err(), "nothing more to install");
+    s.execute("plugin.rollback", &json!({"id": id})).unwrap();
+    assert_eq!(listed(&mut s, id).unwrap()["version"], "1.0.0");
+
+    // a pixel filter has no automatic updates
+    let f = filter_file("updates-filter", "test.installs.updates.filter", "1.0.0");
+    s.execute("plugin.install", &json!({"path": f.path()})).unwrap();
+    let e = s.execute("plugin.setAutoUpdate", &json!({"id": "test.installs.updates.filter", "on": true})).unwrap_err().to_string();
+    assert!(e.contains("pixel filter"), "{e}");
+    s.execute("plugin.uninstall", &json!({"id": "test.installs.updates.filter"})).unwrap();
+    s.execute("plugin.uninstall", &json!({"id": id})).unwrap();
+}
+
+/// `plugin.inspectFile` gives a file's pictures as SVG text (not the booleans `plugin.list` shows),
+/// for a plug-in and a pixel filter alike; one the host can't use is `null` and named in `dropped`.
+#[test]
+fn inspecting_a_file_gives_its_pictures_and_names_the_dropped_ones() {
+    let _turn = turn();
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4'><circle cx='2' cy='2' r='2'/></svg>";
+    let light = svg.replace("circle", "ellipse rx='2' ry='1' ");
+    let huge = format!("<svg>{}</svg>", "a".repeat(lcc_plugins::MAX_PICTURE_BYTES));
+    let pictures = json!({"icon": svg, "header": {"dark": svg, "light": light}});
+    let broken = json!({"icon": huge, "header": {"dark": svg, "light": "png bytes"}});
+    let wasm = lcc_testkit::TempFile::new("lcc-engine-installs-pictures-filter", "filter.wasm");
+    let filter = |extra: &Value| {
+        let mut m = json!({"id": "test.installs.pictures", "name": "P", "version": "1", "kind": "filter", "params": {}});
+        m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        std::fs::write(&wasm, crate::tests_plugin_filters::module(&m.to_string(), None)).unwrap();
+        Session::with_demo().execute("plugin.inspectFile", &json!({"path": wasm.path()})).unwrap()
+    };
+    let plugin = |extra: &Value| {
+        let mut m = json!({"id": "test.installs.pictures", "name": "P", "version": "1.0.0"});
+        m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let file = module_file("pictures", &m);
+        Session::with_demo().execute("plugin.inspectFile", &json!({"path": file.path()})).unwrap()
+    };
+    let plugin_info = plugin(&pictures);
+    let filter_info = filter(&pictures);
+    for info in [&plugin_info, &filter_info] {
+        assert_eq!(info["manifest"]["icon"], svg, "{info}");
+        assert_eq!(info["manifest"]["header"], json!({"dark": svg, "light": light}), "{info}");
+        assert_eq!(info["dropped"], json!([]), "{info}");
+    }
+    let (plugin_none, filter_none) = (plugin(&json!({})), filter(&json!({})));
+    for info in [&plugin_none, &filter_none] {
+        assert_eq!(info["manifest"]["icon"], Value::Null, "{info}");
+        assert_eq!(info["manifest"]["header"], Value::Null, "{info}");
+    }
+    // a single picture is the dark one; `null` is "not given"; a header of no use is named
+    let (plugin_one, filter_one) = (plugin(&json!({"header": svg, "icon": null})), filter(&json!({"header": svg, "icon": null})));
+    for info in [&plugin_one, &filter_one] {
+        assert_eq!(info["manifest"]["header"], json!({"dark": svg, "light": null}), "{info}");
+        assert_eq!(info["manifest"]["icon"], Value::Null, "{info}");
+        assert_eq!(info["dropped"], json!([]), "{info}");
+    }
+    let (plugin_null, filter_null) = (plugin(&json!({"header": null})), filter(&json!({"header": null})));
+    for info in [&plugin_null, &filter_null] {
+        assert_eq!(info["manifest"]["header"], Value::Null, "{info}");
+        assert_eq!(info["dropped"], json!([]), "{info}");
+    }
+    for header in [json!({}), json!([svg]), json!({"light": 7})] {
+        let (plugin_odd, filter_odd) = (plugin(&json!({"header": header})), filter(&json!({"header": header})));
+        for info in [&plugin_odd, &filter_odd] {
+            assert_eq!(info["manifest"]["header"], Value::Null, "{header}: {info}");
+            assert_eq!(info["dropped"].as_array().map(Vec::len), Some(1), "{header}: {info}");
+        }
+    }
+    let (plugin_bad, filter_bad) = (plugin(&broken), filter(&broken));
+    for info in [&plugin_bad, &filter_bad] {
+        assert_eq!(info["manifest"]["icon"], Value::Null, "{info}");
+        assert_eq!(info["manifest"]["header"], json!({"dark": svg, "light": null}), "{info}");
+        let why = "not an SVG document of at most 24 KiB";
+        assert_eq!(info["dropped"], json!([format!("icon: {why}"), format!("header.light: {why}")]), "{info}");
+        assert_eq!(info["unknownFields"], json!([]), "{info}");
+    }
 }

@@ -1,4 +1,3 @@
-//! Dock changes exercise the same real catalog and command handlers as the application.
 use crate::{LccApp, Services, docking::Panel, headless::Headless, state::RightPanel};
 use egui::{Event, Modifiers, PointerButton};
 use serde_json::json;
@@ -41,9 +40,7 @@ fn inactive_same_mode_commands_reveal_without_closing_or_editing() {
         assert_eq!(serde_json::to_value(h.app.session.catalog.photos().map(|photo| photo.as_ref()).collect::<Vec<_>>()).unwrap(), photos);
         h.step();
     }
-    // the presets are a panel of the Library column: their command exposes that column, and
-    // never opens a Presets dock panel
-    // they start unfolded and the command toggles them: fold first so the command shows them
+
     crate::panels::presets::set_shown(&mut h.app, false);
     h.app.run("panel.presets", json!({})).unwrap();
     let workspace = h.app.ui.docking.as_ref().unwrap();
@@ -84,10 +81,10 @@ fn crop_canvas_double_click_reveals_edit_in_actual_custom_workspace() {
 #[test]
 fn preset_hover_survives_dock_changes_without_mutating_photo() {
     let mut h = app();
-    // (preset groups start folded)
+
     let groups: Vec<String> = h.app.session.presets.iter().map(|p| format!("preset:{}", p.group)).collect();
     h.app.ui.group_open.extend(groups.into_iter().map(|g| (g, true)));
-    // they start unfolded and the command toggles them: fold first so the command shows them
+
     crate::panels::presets::set_shown(&mut h.app, false);
     h.app.run("panel.presets", json!({})).unwrap();
     dock(&mut h, json!({"operation":"float","panel":"tools","rect":[500,100,300,700]}));
@@ -119,15 +116,19 @@ fn key(h: &mut Headless, key: egui::Key) {
 #[test]
 fn content_text_edit_retains_command_keys_and_typed_text() {
     let mut h = app();
+    // Keywording (and its Add keyword box) is the Library module's panel
+    h.app.run("module.library", json!({})).unwrap();
     h.app.run("app.setShortcut", json!({"id":"panel.crop","shortcut":"K"})).unwrap();
     h.app.run("panel.keywords", json!({})).unwrap();
     h.step();
     h.step();
-    let result = h.request("ui.clickWidget", json!({"id":"field:keywordFilter"}), std::time::Duration::from_secs(20));
+    // ⌘K focuses the Add keyword box in place; the side panel isn't switched to the Keywords tab
+    assert_eq!(h.app.ui.right, RightPanel::None);
+    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:keyword"))), "⌘K focuses the Add keyword box");
+    let result = h.request("ui.clickWidget", json!({"id": "field:keyword"}), std::time::Duration::from_secs(20));
     assert_eq!(result["ok"], true, "{result}");
     key(&mut h, egui::Key::K);
     h.app.synthetic.push(Event::Text("dock search".into()));
     h.step();
-    assert_eq!(h.app.ui.right, RightPanel::Keywords);
-    assert_eq!(h.view.ctx.data(|data| data.get_temp::<String>(egui::Id::new("keyword-list-filter"))).as_deref(), Some("dock search"));
+    assert_eq!(h.view.ctx.data(|data| data.get_temp::<String>(egui::Id::new("kw-input"))).as_deref(), Some("dock search"));
 }

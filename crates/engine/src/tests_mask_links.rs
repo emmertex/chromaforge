@@ -391,3 +391,288 @@ fn the_selected_mask_follows_the_active_photo_to_its_linked_copy() {
     s.execute("library.select", &json!({"ids": [c.0]})).unwrap();
     assert_eq!(s.active_mask, None, "a photo without it: none");
 }
+
+/// Issue #1268: Copy can take some of the photo's masks (`masks`: their ids); Paste puts just
+/// those on, in the photo's order and linked to their originals. Without `masks` every mask goes,
+/// as before. A mask id the photo doesn't have, or a malformed list, is an error.
+#[test]
+fn copy_takes_a_subset_of_the_masks_and_paste_links_just_those() {
+    let (mut s, [a, b, c]) = photos::<3>();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear", "start": [0.5, 0.0], "end": [0.5, 0.5]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial", "center": [0.2, 0.2]})).unwrap();
+    let mine = masks(&s, a);
+    assert_eq!(mine.len(), 3);
+    let names: Vec<&str> = mine.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Radial Gradient", "Linear Gradient", "Radial Gradient 2"], "two radials don't share a name");
+    let (first, third) = (mine[0].id, mine[2].id);
+
+    // asked in reverse order: copied in the photo's order
+    let out = s.execute("develop.copy", &json!({"groups": ["masks"], "masks": [third, first]})).unwrap();
+    assert_eq!(out["masks"], json!([first, third]));
+    select(&mut s, &[b, c], b);
+    s.execute("develop.paste", &json!({})).unwrap();
+    for id in [b, c] {
+        let got = masks(&s, id);
+        let names: Vec<&str> = got.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Radial Gradient", "Radial Gradient 2"], "only the two picked, in order");
+    }
+    let orig = masks(&s, a);
+    assert!(orig[1].link.is_empty(), "the mask left behind isn't linked");
+    for (k, o) in [(0, &orig[0]), (1, &orig[2])] {
+        assert!(!o.link.is_empty());
+        assert!([b, c].iter().all(|id| masks(&s, *id)[k].link == o.link), "each copy joins its own original");
+    }
+
+    // no `masks`: all of them, as before
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    let out = s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    assert!(out.get("masks").is_none());
+    s.execute("library.select", &json!({"ids": [c.0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(masks(&s, c).len(), 3);
+
+    // an empty pick copies no mask
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["masks"], "masks": []})).unwrap();
+    assert_eq!(s.clipboard.as_ref().and_then(|c| c.get("masks")).and_then(|m| m.as_array()).map(Vec::len), Some(0));
+
+    // hostile: errors, and the clipboard and the remembered choice stay as they were
+    let clip = s.clipboard.clone();
+    let remembered = s.dialogs.copy.clone();
+    for bad in [
+        json!({"groups": ["masks"], "masks": [9999]}),
+        json!({"groups": ["masks"], "masks": [-1]}),
+        json!({"groups": ["masks"], "masks": ["one"]}),
+        json!({"groups": ["masks"], "masks": [u64::MAX]}),
+        json!({"groups": ["masks"], "masks": 3}),
+        json!({"groups": ["light"], "masks": [first]}),
+    ] {
+        assert!(s.execute("develop.copy", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.clipboard, clip);
+    assert_eq!(s.dialogs.copy, remembered);
+}
+
+/// Issue #1268: a placeholder name the photographer gave ("Warmth") stays; an automatic name
+/// that would repeat gets a number, and a numbered name keeps its number while the mask selects
+/// the same; masks that already share a name keep it.
+#[test]
+fn automatic_mask_names_get_a_number_only_where_they_would_repeat() {
+    let (mut s, [a]) = photos::<1>();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial", "name": "Warmth"})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let names = |s: &Session| masks(s, a).iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["Radial Gradient", "Warmth", "Radial Gradient 2"]);
+    // an edit that doesn't change what it selects keeps the number
+    let third = masks(&s, a)[2].id;
+    s.execute("mask.adjust", &json!({"id": third, "values": {"exposure": 0.5}})).unwrap();
+    assert_eq!(names(&s)[2], "Radial Gradient 2");
+    // a component of another kind: its new name, unique
+    s.execute("mask.addComponent", &json!({"id": third, "op": "add", "kind": "linear"})).unwrap();
+    assert_eq!(names(&s)[2], "Radial Gradient + Linear Gradient");
+    // masks that already shared a name (imported, or from before) keep it
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    for m in &mut d.masks {
+        m.name = "Radial Gradient".into();
+    }
+    s.set_develop(a, d, "test").unwrap();
+    let first = masks(&s, a)[0].id;
+    s.execute("mask.adjust", &json!({"id": first, "values": {"exposure": 0.2}})).unwrap();
+    assert!(names(&s).iter().all(|n| n == "Radial Gradient"), "{:?}", names(&s));
+}
+
+/// Audit ENG-1: a duplicate is a mask of its own. It shares no link with the mask it came from, so deleting or editing
+/// the copy never reaches the original's copies on the other photos.
+#[test]
+fn a_duplicate_of_a_linked_mask_is_not_linked_to_the_original() {
+    let (mut s, [a, b]) = photos::<2>();
+    let link = radial_on(&mut s, &[a, b]);
+    s.execute("mask.duplicate", &json!({})).unwrap();
+    let on_a = masks(&s, a);
+    assert_eq!(on_a.len(), 2, "the duplicate is on the photo");
+    let copy = on_a.iter().find(|m| m.name.ends_with("copy")).expect("the copy").clone();
+    assert_ne!(copy.link, link, "the copy has a link of its own, not the original's");
+    // the copy on a is deleted: the original (and its copy on b) stays
+    s.execute("mask.delete", &json!({"id": copy.id})).unwrap();
+    assert!(masks(&s, a).iter().any(|m| m.link == link), "the original is still on a");
+    assert!(masks(&s, b).iter().any(|m| m.link == link), "the original's copy on b was not deleted with the duplicate");
+}
+
+/// Audit ENG-4: a mask a photo made for itself is not a copy of another photo's mask, even with the same id and name. With
+/// Auto Sync on, editing one reaches its linked copies only, and deleting it leaves the other photo's own mask.
+#[test]
+fn a_mask_a_photo_made_for_itself_is_never_edited_or_deleted_by_another_photos_edit() {
+    let (mut s, [a, b]) = photos::<2>();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let own = masks(&s, b)[0].clone();
+    assert_eq!(masks(&s, a)[0].id, own.id, "the same id and the same name on both photos");
+    select(&mut s, &[a, b], a);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let on_a = masks(&s, a)[0].id;
+    s.execute("mask.select", &json!({"id": on_a})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.7}})).unwrap();
+    let on_b = masks(&s, b);
+    assert_eq!(on_b.iter().find(|m| m.link.is_empty()).map(|m| &m.adjust), Some(&own.adjust), "b's own mask kept its settings");
+    let link = masks(&s, a)[0].link.clone();
+    assert!(!link.is_empty());
+    assert!(on_b.iter().any(|m| m.link == link && m.adjust != own.adjust), "b has a linked copy with the edit");
+    s.execute("mask.delete", &json!({"id": on_a})).unwrap();
+    let after = masks(&s, b);
+    assert_eq!(after.len(), 1, "the linked copy went");
+    assert!(after[0].link.is_empty() && after[0].adjust == own.adjust, "b's own mask stayed as it was");
+}
+
+/// Audit ENG-6: a new mask never takes the id of a mask deleted a moment ago (a pending AI click or a copy's link may still
+/// name it); the ids of masks that are all still there stay one past the highest.
+#[test]
+fn a_new_mask_does_not_reuse_the_id_of_one_just_deleted() {
+    let (mut s, [a]) = photos::<1>();
+    for _ in 0..2 {
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    }
+    let ids: Vec<u32> = masks(&s, a).iter().map(|m| m.id).collect();
+    assert_eq!(ids, [1, 2], "one past the highest while nothing is deleted");
+    s.execute("mask.delete", &json!({"id": 2})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let ids: Vec<u32> = masks(&s, a).iter().map(|m| m.id).collect();
+    assert_eq!(ids, [1, 3], "the deleted 2 is not handed out again");
+    s.execute("mask.deleteAll", &json!({})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    assert_eq!(masks(&s, a).iter().map(|m| m.id).collect::<Vec<_>>(), [4]);
+}
+
+/// Audit ENG-8: moving a mask up or down in the list moves its linked copies on the other selected photos the same way, and
+/// leaves the other photo's own masks where they are.
+#[test]
+fn a_reorder_reaches_the_linked_copies_on_the_other_selected_photos() {
+    let (mut s, [a, b]) = photos::<2>();
+    // b has a mask of its own first
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    let own = masks(&s, b)[0].id;
+    select(&mut s, &[a, b], a);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let links = |s: &Session, id| masks(s, id).iter().filter(|m| !m.link.is_empty()).map(|m| m.link.clone()).collect::<Vec<_>>();
+    let before = links(&s, a);
+    assert_eq!(before.len(), 2);
+    assert_eq!(links(&s, b), before, "the copies are in the same order");
+    let second = masks(&s, a)[1].id;
+    s.execute("mask.move", &json!({"id": second, "to": 0})).unwrap();
+    let after = links(&s, a);
+    assert_eq!(after, [before[1].clone(), before[0].clone()], "reordered on a");
+    assert_eq!(links(&s, b), after, "the copies on b follow");
+    assert_eq!(masks(&s, b).iter().position(|m| m.id == own && m.link.is_empty()), Some(0), "b's own mask stays first");
+}
+
+/// The user's standing rule (decision #4): Paste from Previous makes the photo an exact copy of the previous frame, masks
+/// included (they replace the photo's own), whatever Copy Settings has ticked. Copy / Paste uses only the ticked groups, so
+/// the photo's own masks stay unless Masks is ticked.
+#[test]
+fn paste_from_previous_replaces_the_masks_and_copy_paste_follows_the_ticked_groups() {
+    let (mut s, [a, b, c]) = photos::<3>();
+    let line = |m: &Mask| linear(m, 0);
+    // a: a gradient; b and c: a radial of their own each
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]})).unwrap();
+    for id in [b, c] {
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    }
+    let own_c = masks(&s, c);
+    // Copy Settings ticks Light only, yet Paste from Previous takes everything: b's masks become a's
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("develop.pastePrevious", &json!({})).unwrap();
+    let on_b = masks(&s, b);
+    assert_eq!(on_b.len(), 1, "the photo's own radial is gone: the masks are the previous photo's");
+    assert_eq!(line(&on_b[0]), line(&masks(&s, a)[0]), "b has a's gradient");
+    // Copy / Paste with only Light ticked leaves c's own mask alone
+    s.execute("library.select", &json!({"ids": [c.0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(masks(&s, c), own_c, "Copy / Paste keeps to the ticked groups");
+    // with Masks ticked it brings a's masks
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [c.0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let on_c = masks(&s, c);
+    assert_eq!(on_c.len(), 1);
+    assert_eq!(line(&on_c[0]), line(&masks(&s, a)[0]), "Masks ticked: c has a's gradient");
+}
+
+/// Audit ENG-5: after an undo that removes the selected mask, the settings dialed in go to the next mask, not to a
+/// mask that is gone.
+#[test]
+fn settings_after_an_undo_of_the_selected_mask_are_the_next_masks() {
+    let (mut s, [a]) = photos::<1>();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(masks(&s, a).is_empty());
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).expect("the settings are the next mask's");
+    assert!(s.mask_next.exposure > 0.0);
+}
+
+/// Audit ENG-7: Paste ties each copy to the mask it was copied from. When the source's masks changed after Copy and a
+/// different mask there has the same id, that mask is not the original: it gets no link, the copies get their own.
+#[test]
+fn a_paste_is_not_tied_to_a_different_mask_that_has_the_copied_masks_id() {
+    let (mut s, [a, b, c]) = photos::<3>();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let copied = masks(&s, a)[0].clone();
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    // later the source's mask 1 is another mask altogether
+    let mut other = copied.clone();
+    other.name = "Something else".into();
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    d.masks = vec![other];
+    s.set_develop(a, d, "Test").unwrap();
+    s.execute("library.select", &json!({"ids": [b.0, c.0], "active": b.0})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let (on_b, on_c) = (masks(&s, b), masks(&s, c));
+    assert!(masks(&s, a)[0].link.is_empty(), "the other mask on the source was not pulled into the group");
+    assert!(!on_b[0].link.is_empty() && on_b[0].link == on_c[0].link, "the copies are linked to each other");
+}
+
+/// Audit ENG-9: a preset saved or updated from linked masks holds none of the photo's link, so applying it on a subset
+/// of the photos does not join their masks to the old group.
+#[test]
+fn a_saved_preset_carries_no_mask_link() {
+    let (mut s, [a, b]) = photos::<2>();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mut m = masks(&s, a)[0].clone();
+    m.link = "group-1".into();
+    put(&mut s, &[a, b], &m);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    let r = s.execute("preset.create", &json!({"name": "Linked", "groups": ["masks"]})).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let has_link = |s: &Session| serde_json::to_string(&s.presets.iter().find(|p| p.id == id).unwrap().settings).unwrap().contains("\"link\"");
+    assert!(!has_link(&s), "created without the link");
+    s.execute("preset.update", &json!({"id": id, "groups": ["masks"]})).unwrap();
+    assert!(!has_link(&s), "updated without the link");
+}
+
+/// Audit UI-16: a mask update that changes nothing leaves no undo step behind.
+#[test]
+fn a_mask_update_that_changes_nothing_is_no_undo_step() {
+    let (mut s, [_a]) = photos::<1>();
+    s.execute("mask.add", &json!({"kind": "linear", "start": [0.5, 0.4], "end": [0.5, 0.6]})).unwrap();
+    let shape = masks(&s, s.active().unwrap())[0].components[0].shape.clone();
+    let undo = s.undo.len();
+    s.execute("mask.update", &json!({"component": 0, "shape": shape})).unwrap();
+    assert_eq!(s.undo.len(), undo, "the same shape again changed nothing");
+    let moved = MaskShape::Linear { start: Point::new(0.5, 0.3), end: Point::new(0.5, 0.6) };
+    s.execute("mask.update", &json!({"component": 0, "shape": moved})).unwrap();
+    assert_eq!(s.undo.len(), undo + 1);
+}

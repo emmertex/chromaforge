@@ -17,11 +17,10 @@ fn corpus_root() -> PathBuf {
 
 /// Variants known not to decode yet (see the crate docs): matched against the lower-case file name.
 const KNOWN_UNSUPPORTED: &[&str] = &[
-    "cr3-",            // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
-    "-he.nef",         // Unverified Nikon HE profiles (issue #193); verified cases live in nikon_he_corpus.rs
-    "sraw",            // Canon sRAW / mRAW
-    "crw-canon-g1",    // CMYG colour filter
-    "finepix-s200exr", // SuperCCD EXR stored upright without a raw IFD: no Bayer phase matches the camera JPEG
+    "cr3-",         // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
+    "-he.nef",      // Unverified Nikon HE profiles (issue #193); verified cases live in nikon_he_corpus.rs
+    "sraw",         // Canon sRAW / mRAW
+    "crw-canon-g1", // CMYG colour filter
 ];
 
 #[test]
@@ -771,7 +770,7 @@ fn corpus_sony_lens_tables_become_opcodes() {
             .list3
             .iter()
             .filter_map(|op| match op {
-                lcc_raw::Opcode::WarpRectilinear { planes, center } => Some((planes, center)),
+                lcc_raw::Opcode::WarpRectilinear { planes, center, .. } => Some((planes, center)),
                 _ => None,
             })
             .collect();
@@ -1593,7 +1592,7 @@ fn fuji_embedded_lens_tables_follow_the_validated_models() {
         }
         for op in ops {
             match op {
-                lcc_raw::Opcode::WarpRectilinear { planes, center } => {
+                lcc_raw::Opcode::WarpRectilinear { planes, center, .. } => {
                     assert_eq!(*center, [0.5, 0.5], "{name}");
                     assert_eq!(planes.len(), 1, "{name}: lateral CA is not applied");
                     // a sane radial mapping: close to 1 at the centre, monotone, never folding
@@ -1603,7 +1602,7 @@ fn fuji_embedded_lens_tables_follow_the_validated_models() {
                     assert!((0..100).all(|i| source((i + 1) as f64 / 100.0) > source(i as f64 / 100.0)), "{name}");
                     warped += 1;
                 }
-                lcc_raw::Opcode::FixVignetteRadial { k, center } => {
+                lcc_raw::Opcode::FixVignetteRadial { k, center, .. } => {
                     assert_eq!(*center, [0.5, 0.5], "{name}");
                     let gain = 1.0 + k.iter().enumerate().map(|(i, c)| c * 1.0f64.powi(2 * i as i32 + 2)).sum::<f64>();
                     assert!((1.0..3.0).contains(&gain), "{name}: corner gain {gain}");
