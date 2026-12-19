@@ -20,12 +20,10 @@ fn dcp_files(paths: &[String]) -> (Vec<(String, Vec<u8>)>, Vec<Value>) {
         f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"))
     }
     fn read(f: &Path, out: &mut Vec<(String, Vec<u8>)>, failed: &mut Vec<Value>) {
-        match std::fs::metadata(f) {
-            Ok(m) if m.len() > lcc_raw::dcp::MAX_FILE as u64 => failed.push(json!([name(f), "file too large for a camera profile"])),
-            _ => match std::fs::read(f) {
-                Ok(b) => out.push((name(f), b)),
-                Err(e) => failed.push(json!([name(f), e.to_string()])),
-            },
+        match crate::bounded_read::read_bounded(f, lcc_raw::dcp::MAX_FILE as u64) {
+            Ok(b) => out.push((name(f), b)),
+            Err(crate::bounded_read::ReadError::TooLarge(_)) => failed.push(json!([name(f), "file too large for a camera profile"])),
+            Err(e) => failed.push(json!([name(f), e.to_string()])),
         }
     }
     let mut out = Vec::new();
@@ -37,7 +35,7 @@ fn dcp_files(paths: &[String]) -> (Vec<(String, Vec<u8>)>, Vec<Value>) {
                 read(&f, &mut out, &mut failed);
             }
         } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
-            match std::fs::read(path) {
+            match crate::bounded_read::read_bounded(path, crate::preset_import::MAX_ZIP_TOTAL as u64) {
                 Ok(b) => {
                     for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
                         if is_dcp(Path::new(&inner)) {
@@ -483,7 +481,9 @@ fn one_photo(s: &Session, p: &Value, c: &str) -> Result<(lcc_catalog::PhotoId, V
     let lcc_catalog::Source::File { path } = &ph.source else { return Err(bad(c, "a demo photo has no original file")) };
     let bytes = match &s.media.file_bytes {
         Some(read) => read(path).map_err(|e| bad(c, e))?,
-        None => std::fs::read(path).map_err(|e| bad(c, format!("{path}: {e}")))?,
+        None => {
+            crate::bounded_read::read_bounded(Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES).map_err(|e| bad(c, format!("{path}: {e}")))?
+        }
     };
     Ok((id, bytes))
 }
