@@ -517,21 +517,19 @@ fn mp4_frames_span(t: &filmcraft_isobmff::Track, table: &Table) -> Option<f64> {
     (span.is_finite() && span > 0.0).then_some(span)
 }
 
-/// A box header at `at`: (type, header length, box length); a length of 0 runs to `end`.
+/// A box header at `at`: (type, header length, box length); a length of 0 runs to `end`. The
+/// header comes from FilmCraft's parser (32/64-bit sizes, `uuid` types, a size under the header
+/// refused) rather than a copy of it.
 fn box_header(src: &FileSource, at: u64, end: u64) -> Option<([u8; 4], u64, u64)> {
-    let mut h = [0u8; 16];
-    src.read(at, h.get_mut(..8)?).ok()?;
-    let [s0, s1, s2, s3, t0, t1, t2, t3, ..] = h;
-    let kind = [t0, t1, t2, t3];
-    match u32::from_be_bytes([s0, s1, s2, s3]) {
-        0 => Some((kind, 8, end.checked_sub(at)?)),
-        1 => {
-            src.read(at.checked_add(8)?, h.get_mut(8..)?).ok()?;
-            let [_, _, _, _, _, _, _, _, l @ ..] = h;
-            Some((kind, 16, u64::from_be_bytes(l)))
-        }
-        n => Some((kind, 8, u64::from(n))),
-    }
+    let mut buf = [0u8; filmcraft_isobmff::boxes::BoxHeader::MAX_LEN];
+    let n = usize::try_from(src.len().checked_sub(at)?).ok()?.min(buf.len());
+    src.read(at, buf.get_mut(..n)?).ok()?;
+    let h = filmcraft_isobmff::boxes::BoxHeader::parse(buf.get(..n)?).ok()?;
+    let len = match h.size {
+        Some(size) => size,
+        None => end.checked_sub(at)?,
+    };
+    Some((h.kind.0, h.header_len, len))
 }
 
 /// The children of the `moov` box at `moov`: (first child, end).
@@ -1279,6 +1277,30 @@ mod tests {
         assert_eq!(t.units(1.0), 30);
         assert_eq!(t.units(f64::NAN), 0);
         assert!((t.seconds(15) - 0.5).abs() < 1e-12);
+    }
+
+    /// The box walker's headers are FilmCraft's: 32- and 64-bit sizes, a size of 0 to the end, a
+    /// `uuid` box's 16-byte type counted in the header (the local copy missed it), and a size
+    /// under the header refused.
+    #[test]
+    fn box_headers_follow_filmcraft() {
+        let path = std::env::temp_dir().join(format!("lcc-boxhdr-{}.bin", std::process::id()));
+        let header = |bytes: &[u8], end: u64| {
+            std::fs::write(&path, bytes).unwrap();
+            box_header(&FileSource::open(&path).unwrap(), 0, end)
+        };
+        assert_eq!(header(&[&24u32.to_be_bytes()[..], b"free", &[0; 16]].concat(), 24), Some((*b"free", 8, 24)));
+        assert_eq!(header(&[&1u32.to_be_bytes()[..], b"moov", &40u64.to_be_bytes()].concat(), 40), Some((*b"moov", 16, 40)));
+        // size 0: to `end`; end before the box is none
+        assert_eq!(header(&[&0u32.to_be_bytes()[..], b"mdat"].concat(), 100), Some((*b"mdat", 8, 100)));
+        assert_eq!(header(&[&0u32.to_be_bytes()[..], b"mdat"].concat(), 0), Some((*b"mdat", 8, 0)));
+        // uuid: 8 + 16 bytes of header
+        assert_eq!(header(&[&40u32.to_be_bytes()[..], b"uuid", &[7; 16]].concat(), 40), Some((*b"uuid", 24, 40)));
+        // a size smaller than the header, and a cut-off header
+        assert_eq!(header(&[&4u32.to_be_bytes()[..], b"free"].concat(), 8), None);
+        assert_eq!(header(&[0, 0, 0], 3), None);
+        assert_eq!(header(&[], 0), None);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A read failure is an I/O error whatever the container: a truncated or vanished file used to
