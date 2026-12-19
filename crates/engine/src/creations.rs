@@ -211,8 +211,7 @@ fn photo_sides(doc: &Document, dpi: f32) -> HashMap<String, usize> {
             if let CellKind::Photo(p) = &c.kind
                 && let Some(id) = &p.photo
             {
-                let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-                let side = ((c.rect.w.max(c.rect.h) * k * zoom).ceil().max(16.0) as usize).min(MAX_SIDE);
+                let side = lcc_layout::render::cell_long_side(f64::from(c.rect.w.max(c.rect.h)), p.zoom, f64::from(k)).clamp(16, MAX_SIDE);
                 let e = sizes.entry(id.clone()).or_insert(0);
                 *e = (*e).max(side);
             }
@@ -454,11 +453,9 @@ fn below_resolution(doc: &Document, dpi: f32) -> u64 {
     for c in doc.pages.iter().flat_map(|p| &p.cells) {
         if let CellKind::Photo(p) = &c.kind
             && let Some(id) = &p.photo
+            && lcc_layout::render::cell_long_side(f64::from(c.rect.w.max(c.rect.h)), p.zoom, f64::from(k)) > MAX_SIDE
         {
-            let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-            if (c.rect.w.max(c.rect.h) * k * zoom).ceil() > MAX_SIDE as f32 {
-                over.insert(id);
-            }
+            over.insert(id);
         }
     }
     over.len() as u64
@@ -1878,6 +1875,27 @@ mod tests {
         }
         doc.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
         doc
+    }
+
+    /// What a job renders each photo at is the layout's size for the cell, kept between 16 and 12,000 pixels: at, one
+    /// below and one above each edge, with a zoom and a resolution, and agreeing with the layout's own rule.
+    #[test]
+    fn a_photo_is_rendered_at_the_layouts_size_between_the_job_limits() {
+        let side = |points: f32, zoom: f32, dpi: f32| {
+            let mut doc = sided(points);
+            if let Some(p) = doc.pages[0].cells[0].as_photo_mut() {
+                p.zoom = zoom;
+            }
+            photo_sides(&doc, dpi)["1"]
+        };
+        assert_eq!([15.0, 16.0, 17.0].map(|p| side(p, 1.0, 72.0)), [16, 16, 17], "the least is 16");
+        assert_eq!([11_999.0, 12_000.0, 12_001.0].map(|p| side(p, 1.0, 72.0)), [11_999, 12_000, 12_000], "the most is 12,000");
+        assert_eq!(side(100.0, 2.0, 72.0), 200, "a zoomed photo");
+        assert_eq!(side(100.0, 1.0, 144.0), 200, "a finer resolution");
+        for (points, zoom, dpi) in [(72.0f32, 1.0f32, 300.0f32), (33.3, 1.5, 150.0), (500.0, 20.0, 72.0), (10.0, f32::NAN, 72.0)] {
+            let layout = lcc_layout::render::cell_long_side(f64::from(points), zoom, f64::from(dpi / lcc_layout::PT_PER_INCH));
+            assert_eq!(side(points, zoom, dpi), layout.clamp(16, MAX_SIDE), "{points} pt, zoom {zoom}, {dpi} dpi");
+        }
     }
 
     /// A render larger than a preview decodes its source whole, counted as that many pixels up to a cap.

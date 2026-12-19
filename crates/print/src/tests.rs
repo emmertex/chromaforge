@@ -23,6 +23,44 @@ impl PhotoSource for Gradient {
     }
 }
 
+/// A photo source that records what size each photo was asked for.
+struct Recording(std::cell::RefCell<Vec<(String, usize)>>);
+impl PhotoSource for Recording {
+    fn image(&self, photo: &str, long: usize) -> Result<Rgba8, String> {
+        self.0.borrow_mut().push((photo.to_string(), long));
+        Gradient.image(photo, long)
+    }
+}
+
+/// The PDF and the raster ask a photo source for the same size for each photo: one rule for what a cell needs, over
+/// several designs, resolutions and a zoomed photo.
+#[test]
+fn the_pdf_and_the_raster_ask_for_the_same_photo_sizes() {
+    for name in ["Single Image", "Contact Sheet", "Picture Package"] {
+        for dpi in [72.0f32, 150.0, 300.0, 600.0] {
+            let mut s = template(name);
+            s.job.dpi = dpi;
+            let photos = ids(3);
+            let doc = s.build(&photos).unwrap();
+            let pdf = Recording(Default::default());
+            to_pdf(&doc, &s, &pdf, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+            let raster = Recording(Default::default());
+            for page in &doc.pages {
+                lcc_layout::render::render_page(
+                    &doc.page,
+                    page,
+                    &raster,
+                    &ShapedText::new(),
+                    &lcc_layout::render::RenderOptions { dpi, ..Default::default() },
+                )
+                .unwrap();
+            }
+            let (a, b) = (pdf.0.into_inner(), raster.0.into_inner());
+            assert!(!a.is_empty() && a == b, "{name} at {dpi} dpi: pdf {a:?} raster {b:?}");
+        }
+    }
+}
+
 fn template(name: &str) -> PrintSettings {
     builtin_templates().into_iter().find(|(n, _)| n == name).map(|(_, s)| s).unwrap_or_default()
 }

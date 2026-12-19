@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lcc_codecs::encode::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
-use lcc_layout::render::{PhotoSource, RenderOptions, photo_placement, render_page};
+use lcc_layout::render::{PhotoSource, RenderOptions, cell_long_side, photo_placement, render_page};
 use lcc_layout::tokens::PhotoInfo;
 use lcc_layout::{CellKind, Color, Document, Shape};
 use lcc_pdf::{ColorSpace, Image, Paint, Path, Rect as PRect, Stroke as PStroke};
@@ -19,8 +19,7 @@ pub const MARK_OFFSET: f64 = 9.0;
 pub const MARK_LENGTH: f64 = 18.0;
 pub const MARK_WIDTH: f64 = 0.5;
 
-/// Longest photo side rendered for a print (pixels).
-pub const MAX_PHOTO_PX: usize = 16_384;
+pub use lcc_layout::render::MAX_PHOTO_PX;
 
 /// Extra PDF options.
 #[derive(Clone, Debug, Default)]
@@ -141,8 +140,7 @@ pub fn to_pdf(
                         out.fill(Path::rect(r), Paint::Gray(0.8));
                         continue;
                     };
-                    let zoom = if p.zoom.is_finite() { f64::from(p.zoom.clamp(1.0, 20.0)) } else { 1.0 };
-                    let long = ((r.w.max(r.h) * zoom * dpi / 72.0).ceil().max(1.0) as usize).min(MAX_PHOTO_PX);
+                    let long = cell_long_side(r.w.max(r.h), p.zoom, dpi / 72.0);
                     let mut turns = p.rotate % 4;
                     let long = if settings.job.color.bit16 { deep_long(photos, id, long, &mut deep_sizes) } else { long };
                     let key = (id.to_string(), long, turns);
@@ -358,23 +356,4 @@ impl PhotoSource for MapSource {
     fn info(&self, photo: &str) -> PhotoInfo {
         self.infos.get(photo).cloned().unwrap_or_default()
     }
-}
-
-/// The longest side (pixels) each photo of `doc` is needed at for `dpi`.
-pub fn needed_sizes(doc: &Document, dpi: f32) -> HashMap<String, usize> {
-    let mut m: HashMap<String, usize> = HashMap::new();
-    let k = if dpi.is_finite() { dpi.clamp(1.0, crate::job::MAX_DPI) / 72.0 } else { 1.0 };
-    for p in &doc.pages {
-        for c in &p.cells {
-            if let Some(ph) = c.as_photo()
-                && let Some(id) = &ph.photo
-            {
-                let zoom = if ph.zoom.is_finite() { ph.zoom.clamp(1.0, 20.0) } else { 1.0 };
-                let long = ((c.rect.w.max(c.rect.h) * zoom * k).ceil().max(1.0) as usize).min(MAX_PHOTO_PX);
-                let e = m.entry(id.clone()).or_insert(0);
-                *e = (*e).max(long);
-            }
-        }
-    }
-    m
 }

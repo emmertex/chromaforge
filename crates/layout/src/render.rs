@@ -19,6 +19,20 @@ pub const MAX_PIXELS: usize = 600_000_000;
 pub const MAX_DPI: f32 = 2_400.0;
 
 /// Supplies developed photos and their metadata.
+/// Longest side (pixels) a photo is rendered at for a page.
+pub const MAX_PHOTO_PX: usize = 16_384;
+
+/// Pixels along the long side of the picture a photo cell needs: the cell's longer side (`longer`, in points, or in
+/// pixels with `k` 1), times the cell's zoom (1 to 20; one that is not a number is 1), times `k` pixels to a unit,
+/// rounded up, at least 1 and at most [`MAX_PHOTO_PX`]. The one rule for what a page asks of a [`PhotoSource`]: the
+/// raster, the PDF and the job that renders the photos ahead (which may cut it shorter) all use it. A side or scale
+/// that is not a number asks for the least.
+pub fn cell_long_side(longer: f64, zoom: f32, k: f64) -> usize {
+    let zoom = if zoom.is_finite() { f64::from(zoom.clamp(1.0, 20.0)) } else { 1.0 };
+    // (a float to integer conversion saturates, and takes NaN to nothing)
+    ((longer * zoom * k).ceil().max(1.0) as usize).min(MAX_PHOTO_PX)
+}
+
 pub trait PhotoSource {
     /// The developed photo, oriented, in sRGB, with its long side at least `long_side` pixels when
     /// the original is that large (a smaller image is upscaled by the renderer).
@@ -225,8 +239,7 @@ fn draw_photo(img: &mut Rgba8, r: Rect, p: &PhotoCell, photos: &dyn PhotoSource,
         fill_rect(img, r.x, r.y, r.right(), r.bottom(), EMPTY_SLOT);
         return;
     };
-    let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-    let long = ((r.w.max(r.h) * zoom).ceil().max(1.0) as usize).min(16_384);
+    let long = cell_long_side(f64::from(r.w.max(r.h)), p.zoom, 1.0);
     let src = match photos.image(id, long) {
         Ok(i) if i.width > 0 && i.height > 0 && i.data.len() == i.width.saturating_mul(i.height) => i,
         Ok(_) => {
@@ -436,6 +449,34 @@ pub fn render_cells(page: &Page, cells: &[Cell], photos: &dyn PhotoSource, opt: 
 mod tests {
     use super::*;
     use crate::{Insets, Size};
+
+    /// What a cell asks of its photo: the longer side times zoom times scale, rounded up, at least 1 and at most
+    /// the cap; at, one below and one above each edge, and every number that is not one.
+    #[test]
+    fn a_cell_asks_for_its_longer_side_times_zoom_and_scale() {
+        assert_eq!(cell_long_side(72.0, 1.0, 1.0), 72);
+        assert_eq!(cell_long_side(72.0, 1.0, 300.0 / 72.0), 300);
+        assert_eq!(cell_long_side(72.000_001, 1.0, 1.0), 73, "rounded up");
+        assert_eq!(cell_long_side(71.999_999, 1.0, 1.0), 72);
+        assert_eq!(cell_long_side(10.0, 2.0, 1.0), 20);
+        // zoom is 1 to 20: 1 at and below the least, 20 at and above the most; not a number is 1
+        assert_eq!(cell_long_side(10.0, 0.5, 1.0), 10);
+        assert_eq!(cell_long_side(10.0, 1.0, 1.0), 10);
+        assert_eq!(cell_long_side(10.0, 20.0, 1.0), 200);
+        assert_eq!(cell_long_side(10.0, 20.5, 1.0), 200);
+        assert_eq!(cell_long_side(10.0, f32::INFINITY, 1.0), 10);
+        assert_eq!(cell_long_side(10.0, f32::NAN, 1.0), 10);
+        // at least 1 pixel, at most the cap
+        for bad in [0.0, -5.0, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!(cell_long_side(bad, 1.0, 1.0), 1, "{bad}");
+        }
+        assert_eq!(cell_long_side(10.0, 1.0, f64::NAN), 1);
+        assert_eq!(cell_long_side(10.0, 1.0, 0.0), 1);
+        assert_eq!(cell_long_side(MAX_PHOTO_PX as f64, 1.0, 1.0), MAX_PHOTO_PX);
+        assert_eq!(cell_long_side(MAX_PHOTO_PX as f64 - 1.0, 1.0, 1.0), MAX_PHOTO_PX - 1);
+        assert_eq!(cell_long_side(MAX_PHOTO_PX as f64 + 1.0, 1.0, 1.0), MAX_PHOTO_PX);
+        assert_eq!(cell_long_side(f64::INFINITY, 20.0, f64::MAX), MAX_PHOTO_PX);
+    }
 
     struct Solid;
     impl PhotoSource for Solid {
