@@ -185,13 +185,10 @@ fn controls_page_keys_stay_whole_inside_the_card() {
             if let Some(p) = h.app.surface.runtime.settings_mut().profiles.iter_mut().find(|p| p.name == name) {
                 p.base.insert("midi.cc.1.16".into(), lcc_surface::Binding::value("light.contrast"));
             }
-            h.app
-                .surface
-                .runtime
-                .settings_mut()
-                .midi
-                .controls
-                .insert("midi.cc.1.16".into(), lcc_surface::midi::MidiControl { mode: lcc_surface::midi::CcMode::Absolute, name: "Knob 1".into() });
+            h.app.surface.runtime.settings_mut().midi.controls.insert(
+                "midi.cc.1.16".into(),
+                lcc_surface::midi::MidiControl { mode: lcc_surface::midi::CcMode::Absolute, name: "Knob 1".into(), from: 0.0, to: 1.0 },
+            );
             h.app.surface.editor.device = "midi".into();
             h.app.surface.editor.section = "layout".into();
             h.app.surface.editor.page = Some("All pages".into());

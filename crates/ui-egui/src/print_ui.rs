@@ -2185,7 +2185,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         .cells
         .iter()
         .any(|c| matches!(&c.kind, CellKind::Text(t) if t.text.to_ascii_lowercase().contains("{seq")))
-        .then(|| job_photos(app, false).iter().enumerate().rev().map(|(i, id)| (id.0, i + 1)).collect());
+        .then(|| lcc_engine::creations::first_appearance(job_photos(app, false).iter().map(|id| id.0)));
     let infos = lcc_layout::tokens::page_infos(
         layout,
         &|id| {

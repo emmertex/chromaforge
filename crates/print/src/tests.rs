@@ -32,8 +32,83 @@ impl PhotoSource for Recording {
     }
 }
 
+/// A one-page print with one landscape cell (80 × 40 pt) holding the photo `x`, turned `rotate` quarters, Rotate to Fit
+/// as given and zoomed `zoom`.
+fn landscape_cell(rotate: u8, fit: bool, zoom: f32) -> lcc_layout::Document {
+    use lcc_layout::{Cell, CreationKind, Document, Page, PageLayout, Rect, Size};
+    let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: 100.0, h: 100.0 }));
+    let mut cell = Cell::photo(Rect::new(10.0, 30.0, 80.0, 40.0));
+    if let Some(p) = cell.as_photo_mut() {
+        p.photo = Some("x".into());
+        p.rotate = rotate;
+        p.rotate_to_fit = fit;
+        p.zoom = zoom;
+    }
+    doc.pages.push(PageLayout { cells: vec![cell], guides: Vec::new() });
+    doc
+}
+
+/// The size, in points, the picture of the first photo is placed at in the PDF's content stream (the last `cm` before
+/// the first `Do`).
+fn pdf_placed_size(doc: &lcc_layout::Document) -> (f64, f64) {
+    let out = to_pdf(doc, &PrintSettings::default(), &Gradient, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+    let pdf = lopdf::Document::load_mem(&out.files[0]).unwrap();
+    let bytes = pdf.get_page_content(*pdf.get_pages().get(&1).unwrap());
+    let ops = lopdf::content::Content::decode(&bytes).unwrap().operations;
+    let draw = ops.iter().position(|o| o.operator == "Do").unwrap();
+    let cm = ops[..draw].iter().rev().find(|o| o.operator == "cm").unwrap();
+    let num = |i: usize| f64::from(cm.operands[i].as_float().unwrap_or_else(|_| cm.operands[i].as_i64().unwrap() as f32));
+    (num(0).abs(), num(3).abs())
+}
+
+/// The size, in points, of the box the picture covers in the raster of the first page (the page is 72 ppi and white).
+fn raster_picture_size(doc: &lcc_layout::Document) -> (usize, usize) {
+    let opt = lcc_layout::render::RenderOptions { dpi: 72.0, ..Default::default() };
+    let img = lcc_layout::render::render_page(&doc.page, &doc.pages[0], &Gradient, &ShapedText::new(), &opt).unwrap().image;
+    let mut b = (usize::MAX, usize::MAX, 0, 0);
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.data[y * img.width + x] != [255, 255, 255, 255] {
+                b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+            }
+        }
+    }
+    (b.2 + 1 - b.0, b.3 + 1 - b.1)
+}
+
+/// Rotate to Fit gives the same picture in the raster and the PDF. With a quarter turn of its own a landscape picture
+/// in a landscape cell is portrait, so Rotate to Fit turns it once more and it is landscape again; judging it before
+/// its own turn (as the raster and the preview once did) left it portrait there and landscape in the PDF.
+#[test]
+fn rotate_to_fit_gives_the_raster_and_the_pdf_the_same_orientation() {
+    // (rotate, rotate_to_fit): landscape picture, landscape cell
+    for (rotate, fit, landscape) in [(0, false, true), (0, true, true), (1, false, false), (1, true, true), (3, true, true), (2, true, true)] {
+        let doc = landscape_cell(rotate, fit, 1.0);
+        let (pw, ph) = pdf_placed_size(&doc);
+        let (rw, rh) = raster_picture_size(&doc);
+        assert_eq!(pw > ph, landscape, "pdf: rotate {rotate} fit {fit}: {pw} x {ph}");
+        assert_eq!(rw > rh, landscape, "raster: rotate {rotate} fit {fit}: {rw} x {rh}");
+    }
+}
+
+/// A zoomed photo is asked for at the larger size by the PDF and by the raster alike.
+#[test]
+fn a_zoomed_photo_is_asked_for_alike_by_the_pdf_and_the_raster() {
+    for zoom in [1.0f32, 1.5, 2.0, 20.0] {
+        let doc = landscape_cell(0, false, zoom);
+        let pdf = Recording(Default::default());
+        to_pdf(&doc, &PrintSettings::default(), &pdf, &ShapedText::new(), &PdfOptions::default(), &mut |_, _| true).unwrap();
+        let raster = Recording(Default::default());
+        lcc_layout::render::render_page(&doc.page, &doc.pages[0], &raster, &ShapedText::new(), &Default::default()).unwrap();
+        let dpi = f64::from(PrintSettings::default().job.dpi);
+        let want = lcc_layout::render::cell_long_side(80.0, zoom, dpi / 72.0);
+        assert_eq!(pdf.0.into_inner(), [("x".to_string(), want)], "pdf, zoom {zoom}");
+        assert_eq!(raster.0.into_inner(), [("x".to_string(), lcc_layout::render::cell_long_side(80.0, zoom, 1.0))], "raster at 72 ppi, zoom {zoom}");
+    }
+}
+
 /// The PDF and the raster ask a photo source for the same size for each photo: one rule for what a cell needs, over
-/// several designs, resolutions and a zoomed photo.
+/// several designs and resolutions (the zoom is tested on its own).
 #[test]
 fn the_pdf_and_the_raster_ask_for_the_same_photo_sizes() {
     for name in ["Single Image", "Contact Sheet", "Picture Package"] {

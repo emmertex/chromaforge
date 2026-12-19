@@ -72,10 +72,16 @@ pub fn photo_info_at(p: &Photo, seq: usize) -> PhotoInfo {
 /// Each photo of `doc` and its number in the job (`{Seq}`): 1 for the first photo to appear, and so on; one that appears
 /// again keeps its first number.
 pub fn photo_numbers(doc: &Document) -> HashMap<&str, usize> {
+    first_appearance(doc.photos())
+}
+
+/// Each distinct item and its number (from 1) by the order it first appears in: the rule for `{Seq}`, shared by the job
+/// (over its document's photos) and the print preview (over the job's photo list), so that they number alike.
+pub fn first_appearance<K: std::hash::Hash + Eq>(items: impl IntoIterator<Item = K>) -> HashMap<K, usize> {
     let mut numbers = HashMap::new();
-    for id in doc.photos() {
+    for item in items {
         let next = numbers.len() + 1;
-        numbers.entry(id).or_insert(next);
+        numbers.entry(item).or_insert(next);
     }
     numbers
 }
@@ -1564,6 +1570,9 @@ mod tests {
         let numbers = photo_numbers(&doc);
         assert_eq!((numbers["7"], numbers["3"], numbers["9"], numbers.len()), (1, 2, 3, 3));
         assert!(photo_numbers(&square(0, 1.0)).is_empty(), "no photos, no numbers");
+        // the preview numbers the job's photo list by the same rule: a photo listed twice keeps its first number
+        let listed: HashMap<u64, usize> = first_appearance([7u64, 7, 3, 9, 3]);
+        assert_eq!((listed[&7], listed[&3], listed[&9], listed.len()), (1, 2, 3, 3));
         let info = photo_info_at(&Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.jpg", "jpg", 1, 1, "2026-10-01T00:00:00"), 5);
         assert_eq!(info.seq, 5);
     }

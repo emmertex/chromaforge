@@ -18,7 +18,6 @@ pub const MAX_PIXELS: usize = 600_000_000;
 /// Highest resolution (ppi) a page is rendered at.
 pub const MAX_DPI: f32 = 2_400.0;
 
-/// Supplies developed photos and their metadata.
 /// Longest side (pixels) a photo is rendered at for a page.
 pub const MAX_PHOTO_PX: usize = 16_384;
 
@@ -28,9 +27,18 @@ pub const MAX_PHOTO_PX: usize = 16_384;
 /// raster, the PDF and the job that renders the photos ahead (which may cut it shorter) all use it. A side or scale
 /// that is not a number asks for the least.
 pub fn cell_long_side(longer: f64, zoom: f32, k: f64) -> usize {
-    let zoom = if zoom.is_finite() { f64::from(zoom.clamp(1.0, 20.0)) } else { 1.0 };
+    let v = longer * f64::from(effective_zoom(zoom)) * k;
+    // A product within a thousandth of a pixel of a whole number is that number: the same cell at 150 ppi is 900 pixels
+    // however the scale was worked out (a 432 pt side times 150 / 72 is 900.0000000000001 in one order of the sums and
+    // 899.99997 from a scale held in single precision), and the PDF, the raster and the job must not ask for different sizes.
+    let whole = if (v - v.round()).abs() < 1e-3 { v.round() } else { v.ceil() };
     // (a float to integer conversion saturates, and takes NaN to nothing)
-    ((longer * zoom * k).ceil().max(1.0) as usize).min(MAX_PHOTO_PX)
+    (whole.max(1.0) as usize).min(MAX_PHOTO_PX)
+}
+
+/// The zoom a photo cell is drawn at: 1 to 20, and 1 for one that is not a number.
+pub fn effective_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() { zoom.clamp(1.0, 20.0) } else { 1.0 }
 }
 
 /// Whether Rotate to Fit turns a picture a further quarter: it is on, the picture is not square, and (as the cell's own
@@ -69,6 +77,7 @@ pub fn turn_uv(turns: u8, u: f32, v: f32) -> (f32, f32) {
     }
 }
 
+/// Supplies developed photos and their metadata.
 pub trait PhotoSource {
     /// The developed photo, oriented, in sRGB, with its long side at least `long_side` pixels when
     /// the original is that large (a smaller image is upscaled by the renderer).
@@ -260,8 +269,7 @@ pub fn photo_placement(cell: Rect, iw: f32, ih: f32, p: &PhotoCell) -> (f32, f32
         Fit::Fit => (cell.w / iw).min(cell.h / ih),
         Fit::Fill => (cell.w / iw).max(cell.h / ih),
     };
-    let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-    let s = base * zoom;
+    let s = base * effective_zoom(p.zoom);
     let (dw, dh) = (iw * s, ih * s);
     let pan = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
     // pan −1 shows the left/top end of an overflowing photo; letterboxed axes stay centred
@@ -553,8 +561,16 @@ mod tests {
     fn a_cell_asks_for_its_longer_side_times_zoom_and_scale() {
         assert_eq!(cell_long_side(72.0, 1.0, 1.0), 72);
         assert_eq!(cell_long_side(72.0, 1.0, 300.0 / 72.0), 300);
-        assert_eq!(cell_long_side(72.000_001, 1.0, 1.0), 73, "rounded up");
-        assert_eq!(cell_long_side(71.999_999, 1.0, 1.0), 72);
+        assert_eq!(cell_long_side(72.01, 1.0, 1.0), 73, "rounded up");
+        assert_eq!(cell_long_side(71.99, 1.0, 1.0), 72);
+        // a whole number of pixels stays that number however the scale was worked out
+        for k in [150.0 / 72.0, f64::from(150.0f32 / 72.0f32), 150.0 * (1.0 / 72.0)] {
+            assert_eq!(cell_long_side(432.0, 1.0, k), 900, "4 x 6 in at 150 ppi, scale {k}");
+            assert_eq!(cell_long_side(432.0, 1.0, k * 2.0), 1800);
+        }
+        assert_eq!(cell_long_side(900.0009, 1.0, 1.0), 900, "a thousandth of a pixel over is not another pixel");
+        assert_eq!(cell_long_side(900.002, 1.0, 1.0), 901);
+        assert_eq!(cell_long_side(899.9991, 1.0, 1.0), 900);
         assert_eq!(cell_long_side(10.0, 2.0, 1.0), 20);
         // zoom is 1 to 20: 1 at and below the least, 20 at and above the most; not a number is 1
         assert_eq!(cell_long_side(10.0, 0.5, 1.0), 10);

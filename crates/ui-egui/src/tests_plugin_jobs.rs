@@ -309,12 +309,12 @@ fn run(h: &mut Headless, command: &str, plugin: &str) -> Value {
 fn a_command_on_a_very_large_selection_says_what_was_left_out() {
     let many = lcc_engine::cmd::plugins::MAX_BATCH + 2;
 
-    let mut h = demo_with(&job_module("test.many", &[], r#"{"ok":{}}"#));
+    let (_plugin, mut h) = demo_with("test.many", &job_module("test.many", &[], r#"{"ok":{}}"#));
     select_many(&mut h, many);
     assert_eq!(run(&mut h, "plugins.runItem", "test.many")["selectionLeftOut"], 2);
     until(&mut h, "the job's note", |h| said(h, ""));
 
-    let mut h = demo_with(&command_module("test.asks", true, r#"{"ok":{"message":"Nothing to do"}}"#));
+    let (_plugin, mut h) = demo_with("test.asks", &command_module("test.asks", true, r#"{"ok":{"message":"Nothing to do"}}"#));
     select_many(&mut h, many);
     assert_eq!(run(&mut h, "plugin.prepare", "test.asks")["selectionLeftOut"], 2);
     let r = run(&mut h, "plugin.run", "test.asks");
@@ -322,7 +322,7 @@ fn a_command_on_a_very_large_selection_says_what_was_left_out() {
     assert_eq!(run(&mut h, "plugins.runItem", "test.asks")["selectionLeftOut"], 2);
     until(&mut h, "the note with the message", |h| said(h, "Nothing to do"));
 
-    let mut h = demo_with(&command_module("test.text", false, r#"{"ok":"All done"}"#));
+    let (_plugin, mut h) = demo_with("test.text", &command_module("test.text", false, r#"{"ok":"All done"}"#));
     assert_eq!(run(&mut h, "plugin.run", "test.text"), "All done", "nothing left out, nothing added");
     select_many(&mut h, many);
     let r = run(&mut h, "plugin.run", "test.text");

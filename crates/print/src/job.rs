@@ -860,6 +860,13 @@ mod tests {
         assert_eq!(off(-(PAPER_TOLERANCE - 0.01)), Some("letter"));
         assert_eq!(off(PAPER_TOLERANCE), None, "at the tolerance is not within it");
         assert_eq!(off(PAPER_TOLERANCE + 0.01), None);
+        // the same edges on the height, and with the page turned the other way up
+        let on_height = |d: f32| paper_for(Size { w: letter.w, h: letter.h + d }).map(|p| p.key);
+        let turned = |d: f32| paper_for(Size { w: letter.h + d, h: letter.w }).map(|p| p.key);
+        let turned_height = |d: f32| paper_for(Size { w: letter.h, h: letter.w + d }).map(|p| p.key);
+        for (inside, at) in [(on_height(0.49), on_height(0.5)), (turned(-0.49), turned(0.5)), (turned_height(0.49), turned_height(-0.5))] {
+            assert_eq!((inside, at), (Some("letter"), None));
+        }
         for bad in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
             assert!(paper_for(Size { w: bad, h: letter.h }).is_none(), "{bad}");
         }
