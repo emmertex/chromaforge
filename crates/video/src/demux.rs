@@ -2,7 +2,10 @@
 //! MXF. Each is reduced to a [`Clip`]: stream facts, the codec to decode with, and a sample
 //! [`Table`] in one shape, so seeking and decoding are container-independent.
 //!
-//! Matroska and TS/MXF video mapping follow `filmcraft-codecs` (MIT OR Apache-2.0).
+//! Matroska and TS/MXF video mapping follow `filmcraft-codecs` (MIT OR Apache-2.0) as of
+//! storytold/filmcraft `156086dc87282026aeec33f8a220e4629bccbe31` (the revision pinned when the
+//! mapping was added, commit `2fa7ceabd`, 2026-10-12); how much is literal was not recorded at
+//! the time, so treat it as adapted code. Credit and licence text: `NOTICE`.
 
 use std::path::Path;
 

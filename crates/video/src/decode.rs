@@ -2,6 +2,12 @@
 //!
 //! The per-codec conversions follow `filmcraft-codecs` (MIT OR Apache-2.0), which can't be used
 //! as a dependency (it pulls symphonia, MPL-2.0); here every plane access is bounds-checked.
+//! The mapping of each decoder's picture to a [`VideoFrame`] (chroma layouts, bit depths, RGB
+//! and 4:4:0 handling, mono planes) was written following `filmcraft-codecs` as of storytold/filmcraft `156086dc87282026aeec33f8a220e4629bccbe31`
+//! (the revision this crate pinned when the mapping was added, commit `2fa7ceabd`, 2026-10-12);
+//! how much of it is literal was not recorded at the time, so treat it as adapted code. The colour
+//! code points are shared with every other codec through [`colour`]. Credit and
+//! licence text: `NOTICE`.
 
 use std::sync::Arc;
 
