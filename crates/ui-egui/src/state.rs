@@ -820,7 +820,7 @@ pub struct AppSettings {
     pub ui_font_size: UiFontSize,
     /// Panel sliders on one row or two (Settings ▸ Interface).
     pub slider_layout: crate::theme::SliderLayout,
-    /// The Compact layout (Settings ▸ General ▸ Layout, `view.compactLayout`): Classic's panels
+    /// The Compact layout (Settings ▸ Interface ▸ Layout, `view.compactLayout`): Classic's panels
     /// drawn denser (one-line slider rows, short section headers, sharper corners). Off: Classic
     /// as it always was. The Modern layout overrides it.
     pub compact_layout: bool,
