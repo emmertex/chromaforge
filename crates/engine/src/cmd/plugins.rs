@@ -1,6 +1,8 @@
 //! Plug-in commands (P4.3): [`lcc_plugins::Manager`] behind engine commands (docs/plugins.md).
 //! Process-wide manager in `<PREFIX>_PLUGINS` or `<settings>/plugins`; [`SessionHost`] gates catalog access.
 
+/// The most files or selected photos one plug-in call is given (the interface says when more were left out).
+pub use lcc_plugins::MAX_BATCH;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -910,8 +912,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         with_library(&lib, |m| m.begin_command(id, command, &args, &selection, &source, &mut host).map_err(|e| plugin_err(C, e)))?
     };
     let r = match begun {
-        Begun::Message(m) => return Ok(json!({"message": m, "ran": false})),
-        Begun::Call(call) if call.is_job() => return super::plugin_jobs::run(s, *call, wait).map_err(|e| plugin_err(C, e)),
+        Begun::Message(m) => return Ok(noting_left_out(json!({"message": m, "ran": false}), ids.len())),
+        Begun::Call(call) if call.is_job() => {
+            return super::plugin_jobs::run(s, *call, wait).map(|v| noting_left_out(v, ids.len())).map_err(|e| plugin_err(C, e));
+        }
         Begun::Call(mut call) => {
             if s.plugin_ask_user {
                 call.ask_user();
@@ -937,7 +941,25 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // the command may have written the plug-in's own fields
     sync_fields(s);
-    r
+    r.map(|v| noting_left_out(v, ids.len()))
+}
+
+/// A command's reply, with `selectionLeftOut` when the selection was larger than the plug-in was given.
+fn noting_left_out(mut reply: Value, selected: usize) -> Value {
+    let left_out = selected.saturating_sub(lcc_plugins::MAX_BATCH);
+    if left_out == 0 {
+        return reply;
+    }
+    // (a plug-in may answer any JSON: what is not an object is kept beside the note, as `result`)
+    reply = match reply {
+        Value::Object(o) => Value::Object(o),
+        Value::Null => json!({}),
+        other => json!({"result": other}),
+    };
+    if let Some(o) = reply.as_object_mut() {
+        o.insert("selectionLeftOut".into(), json!(left_out));
+    }
+    reply
 }
 
 /// The `source` a command gets: the one in `p`, checked, else the Library source `s` shows.
@@ -1006,7 +1028,8 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Value> {
                     json!({"dialog": fields_with_values(&fields, &values), "error": error})
                 }
                 lcc_plugins::Prepared::Run(args) => json!({"run": args}),
-                lcc_plugins::Prepared::Message(message) => json!({"message": message}),
+                // (nothing runs: the message may rest on the part of the selection the plug-in was given)
+                lcc_plugins::Prepared::Message(message) => noting_left_out(json!({"message": message}), selection.len()),
             })
         })
     };
@@ -1063,11 +1086,17 @@ fn set_settings(s: &mut Session, p: &Value) -> Result<Value> {
     with_library(&lib, |m| m.set_settings(id, values, &mut host).map(|v| json!({"id": id, "values": v})).map_err(|e| plugin_err(C, e)))
 }
 
+/// Most photos one metadata-suggestion call is asked about.
+const MAX_SUGGEST_PHOTOS: usize = 1000;
+
 fn suggest(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.suggestMetadata";
     let ids = s.targets(p)?;
+    if ids.len() > MAX_SUGGEST_PHOTOS {
+        return Err(bad(C, format!("suggestions are made for at most {MAX_SUGGEST_PHOTOS} photos at a time ({} given): select fewer", ids.len())));
+    }
     let mut photos = Vec::new();
-    for id in ids.iter().take(1000) {
+    for id in &ids {
         let mut v = s.execute("photo.inspect", &json!({"id": id.0})).map_err(|e| bad(C, e.to_string()))?;
         if v.get("id").is_none() {
             v["id"] = json!(id.0.to_string());
@@ -1079,9 +1108,19 @@ fn suggest(s: &mut Session, p: &Value) -> Result<Value> {
     with_library(&lib, |m| Ok(Value::Array(m.suggest_metadata(&photos, &mut host))))
 }
 
+/// A plug-in call takes at most [`lcc_plugins::MAX_BATCH`] files: more are refused, never cut.
+fn check_batch(files: &[Value], cmd: &str) -> Result<()> {
+    let n = files.len();
+    if n > lcc_plugins::MAX_BATCH {
+        return Err(bad(cmd, format!("a plug-in takes at most {} files at a time ({n} given): pass them in parts", lcc_plugins::MAX_BATCH)));
+    }
+    Ok(())
+}
+
 fn post_export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.postExport";
     let files = p.get("files").and_then(Value::as_array).ok_or_else(|| bad(C, "missing `files: [{path, photo?}]`"))?;
+    check_batch(files, C)?;
     let lib = s.plugin_library.clone();
     let mut host = HookSession::plain(SessionHost(s));
     let r = with_library(&lib, |m| Ok(Value::Array(m.post_export(files, &mut host))));
@@ -1303,6 +1342,8 @@ pub struct ExportHooks {
     calls: Vec<(String, Option<String>, std::result::Result<(Value, Vec<PathBuf>), lcc_plugins::Error>)>,
     /// How long the calls wait in all for plug-ins busy with a slice of their queued work.
     wait: std::time::Duration,
+    /// Written files past [`lcc_plugins::MAX_BATCH`], which no plug-in is given: every result says how many.
+    files_left_out: usize,
 }
 
 /// The results of `files` that wrote a file: what plug-in export hooks are given.
@@ -1322,7 +1363,11 @@ pub fn export_hooks(library: &str, files: &[Value], destination: Option<&Value>)
         .map(|d| (d["plugin"].as_str().unwrap_or_default(), d["destination"].as_str().unwrap_or_default(), d.get("args").unwrap_or(&Value::Null)));
     // the destination's arguments are remembered for its dialog
     let calls = manager_for(library).as_mut().map(|m| m.export_calls(&files, dest)).unwrap_or_default();
-    (!calls.is_empty()).then_some(ExportHooks { library: library.to_string(), calls, wait: super::plugin_jobs::HOOK_WAIT })
+    let files_left_out = files.len().saturating_sub(lcc_plugins::MAX_BATCH);
+    if files_left_out > 0 && !calls.is_empty() {
+        log::warn!("plug-in export hooks: {files_left_out} of {} files are past the most one call takes and are not given to them", files.len());
+    }
+    (!calls.is_empty()).then_some(ExportHooks { library: library.to_string(), calls, wait: super::plugin_jobs::HOOK_WAIT, files_left_out })
 }
 
 impl ExportHooks {
@@ -1362,6 +1407,9 @@ impl ExportHooks {
             };
             if let Some(d) = dest {
                 v["destination"] = json!(d);
+            }
+            if self.files_left_out > 0 {
+                v["filesLeftOut"] = json!(self.files_left_out);
             }
             out.push(v);
         }
@@ -2415,6 +2463,7 @@ fn export_to(s: &mut Session, p: &Value) -> Result<Value> {
     let id = id_param(p, C)?;
     let dest = str_param(p, "destination").ok_or_else(|| bad(C, "missing `destination`"))?;
     let files = p.get("files").and_then(Value::as_array).ok_or_else(|| bad(C, "missing `files: [{path, photo?}]`"))?;
+    check_batch(files, C)?;
     let args = p.get("args").cloned().unwrap_or(Value::Null);
     let lib = s.plugin_library.clone();
     let mut host = HookSession::plain(SessionHost(s));
@@ -2438,7 +2487,10 @@ const MAX_FIELD_PHOTOS: usize = 10_000;
 /// else `id`, else the active photo.
 fn field_photos(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
     match p.get("ids").and_then(Value::as_array) {
-        Some(a) if !a.is_empty() => a.iter().take(MAX_FIELD_PHOTOS).map(|v| photo_id(v).map(|v| v.to_string()).map_err(|e| bad(cmd, e))).collect(),
+        Some(a) if a.len() > MAX_FIELD_PHOTOS => {
+            Err(bad(cmd, format!("a plug-in field takes at most {MAX_FIELD_PHOTOS} photos at a time ({} given): select fewer", a.len())))
+        }
+        Some(a) if !a.is_empty() => a.iter().map(|v| photo_id(v).map(|v| v.to_string()).map_err(|e| bad(cmd, e))).collect(),
         _ => field_photo(s, p, cmd).map(|v| vec![v]),
     }
 }
@@ -2608,7 +2660,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "plugin.log", "Plug-in Log", [], None, "{id} → [{source, text}]", always, log),
         cmd!(query "plugin.commands", "Plug-in Commands", [], None, "{} → [{plugin, pluginName, command, label, menu, dialog, prepare, quickAction, values: what the dialog opens with (the last-run values of fields that remember, else defaults)}] of enabled plug-ins", always, commands),
         cmd!(query "plugin.prepare", "Prepare Plug-in Command", [], None, "{plugin, command, ids?, source?: {kind: album|smartAlbum|folder|allPhotos|other, id?, name?, path?} (default: the Library source shown)}: asks a command with `prepare` how to run on ids / the selection (others: their dialog as declared) → {dialog: [field + value], error: why the plug-in's own options are missing | null} | {run: args} | {message}; runs nothing", always, prepare),
-        cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`", always, run),
+        cmd!(query "plugin.run", "Run Plug-in Command", [], None, "{plugin, command, args?: dialog values, ids?, source?: as plugin.prepare, wait?: a job runs to its end}: runs a plug-in menu command on ids / the selection, telling it the Library source it was started from (`source`, default: the one shown) → its result; args given are remembered for its dialog. A command with `prepare` is asked first: a message → {message, ran: false} and nothing runs; its own args are used when `args` is missing; args are checked against its dialog as prepared. A job (a command with `job`) runs on a worker with a row in the activity stack and returns at once → {job: its activity id (activity.list, activity.cancel), running: true, plugin, command}; with `wait: true` it runs here to its end → its result (a cancelled job is an error). Headless sessions answer a job's catalog reads only with `wait`. A plug-in is given at most 10,000 of the selected photos; the reply says `selectionLeftOut` for the rest", always, run),
         cmd!(query "plugin.settings", "Plug-in Settings", [], None, "{id} → {id, fields: [field + value], values: {key: value}, error: why the plug-in's own options are missing | null}; kept for the whole app, defaults for what was never set. A folder setting's value is its path, a host setting's the host (\"\": none chosen); a secret setting has no value, only stored: whether one is kept (null with storeError when the secret store can't say)", always, settings),
         cmd!(query "plugin.setSettings", "Set Plug-in Settings", [], None, "{id, values: {key: value (null: the default)}}: each value checked against its field (numbers clamped); an unknown key or a value that doesn't fit changes nothing. Folder and host settings are chosen by the user on the plug-in's Settings page (null clears one), secrets are typed there → {id, values}", always, set_settings),
         cmd!(query "plugin.suggestMetadata", "Suggest Metadata (Plug-ins)", [], None, "{ids?}: asks metadata providers about the photos → [{plugin, ok: {suggestions}} | {plugin, error}]; writes nothing", always, suggest),
@@ -2695,6 +2747,38 @@ pub(crate) mod tests {
         assert!(s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "ro", "value": true, "id": id})).is_err());
         assert!(s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "job", "value": 5, "id": id})).is_err());
         assert!(s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "job", "value": "x", "id": "bogus"})).is_err());
+
+        // past one call's most, nothing is cut without saying so
+        let batch = lcc_plugins::MAX_BATCH;
+        let files = |n: usize| vec![json!({"path": "/tmp/x.jpg"}); n];
+        let r = after_export(&mut s, &files(batch), Some(&d)).unwrap();
+        assert!(r.iter().all(|v| v.get("filesLeftOut").is_none()), "{:?}", r.first());
+        let r = after_export(&mut s, &files(batch + 1), Some(&d)).unwrap();
+        assert!(r.len() >= 2 && r.iter().all(|v| v["filesLeftOut"] == 1), "the hooks and the destination both say it");
+        // (the whole batch is checked here: the test module's memory is too small to be handed one by a command)
+        assert!(check_batch(&files(batch), "plugin.postExport").is_ok());
+        for (cmd, mut params) in [("plugin.postExport", json!({})), ("plugin.exportTo", json!({"plugin": "test.pub", "destination": "d"}))] {
+            params["files"] = json!(files(batch + 1));
+            let e = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(e.contains("at most 10000 files") && e.contains("10001 given"), "{cmd}: {e}");
+        }
+        // a field on more photos than one call takes is set on none of them
+        let ids: Vec<u64> = std::iter::once(id).chain(1..=batch as u64).collect();
+        let many = json!({"plugin": "test.pub", "field": "job", "value": "J-10", "ids": ids});
+        let e = s.execute("plugin.setField", &many).unwrap_err().to_string();
+        assert!(e.contains("at most 10000 photos") && e.contains("10001 given") && e.contains("select fewer"), "{e}");
+        assert_eq!(field(&mut s, json!(id))["value"], "J-9", "nothing written");
+        assert!(s.execute("plugin.metadataFields", &json!({"ids": ids})).is_err());
+        s.execute("plugin.setField", &json!({"plugin": "test.pub", "field": "job", "value": "J-9", "ids": [id]})).unwrap();
+        let e = s.execute("plugin.suggestMetadata", &json!({"ids": ids.get(..MAX_SUGGEST_PHOTOS + 1).unwrap()})).unwrap_err().to_string();
+        assert!(e.contains("at most 1000 photos") && e.contains("1001 given"), "{e}");
+        // a command is told how much of the selection its plug-in wasn't given
+        assert_eq!(noting_left_out(json!({"message": "m"}), batch), json!({"message": "m"}));
+        assert_eq!(noting_left_out(json!({"message": "m"}), batch + 1), json!({"message": "m", "selectionLeftOut": 1}));
+        assert_eq!(noting_left_out(json!(null), batch + 1), json!({"selectionLeftOut": 1}));
+        assert_eq!(noting_left_out(json!(null), batch), json!(null));
+        assert_eq!(noting_left_out(json!("done"), batch), json!("done"));
+        assert_eq!(noting_left_out(json!([1, 2]), batch + 1), json!({"result": [1, 2], "selectionLeftOut": 1}));
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.pub").unwrap();
     }
 

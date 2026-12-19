@@ -23,7 +23,9 @@ use crate::{Error, Result};
 
 const MAX_LOG: usize = 500;
 const MAX_PLUGINS: usize = 256;
-const MAX_BATCH: usize = 10_000;
+/// The most files, photos or selected ids one plug-in call is given. A caller with more says so (or refuses): the
+/// manager only cuts.
+pub const MAX_BATCH: usize = 10_000;
 const MAX_PREPARE_MESSAGE: usize = 4096;
 const MAX_PREVIOUS_BYTES: u64 = MAX_SETTINGS_BYTES as u64 + 64 * 1024;
 

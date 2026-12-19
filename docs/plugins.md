@@ -9,7 +9,7 @@ Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugi
 | Menu commands | `commands: [{id, label, menu?, dialog?, prepare?, job?, quickAction?}]` | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` |
 | Quick settings bar | `quickAction: true` (max 4/plug-in, `MAX_QUICK_ACTIONS`; feature `quickActions`) | Runs same `command` hook (`plugins.runItem {plugin, command}`); `view.quickSettings` lists `plugin:<id>/<command>`; dropped first if bar too narrow |
 | Settings | `settings: [{key, label, type, …, prepare?}]` (max 32; feature `settings`) | `{"hook":"settings.prepare"}` if `prepare: true`; read via `settings.get` |
-| Export hook | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; files lent read/write |
+| Export hook | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; files lent read/write; at most 10,000 (the app says how many more there were) |
 | Metadata suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |
 | Import hooks | `hooks.beforeImport: true`, `hooks.afterImport: true` | See [Import hooks](#import-hooks) |
 | Queued work | `hooks.job: true` (feature `jobSpawn`) | `{"hook":"job","label","state"}`; reply `{"continue": state}` loops; see [Queued work](#queued-work-jobspawn) |
@@ -223,7 +223,7 @@ Pure-Rust IPP/IPPS client (`print` feature + `print` permission; no web support)
 
 - **Engine:** `plugin.list`, `plugin.inspectFile {path, verify?}` (`source: "section"|"export"`), `plugin.install`, `plugin.uninstall {id|file, keepData?}`, `plugin.rollback`, `plugin.enable`, `plugin.grant`, `plugin.revoke`, `plugin.stopBackground`, `plugin.log {id}` (≤ 500 lines), `plugin.commands`, `plugin.prepare`, `plugin.run`, `plugin.settings`, `plugin.setSettings`, `plugin.suggestMetadata`, `plugin.postExport`, `plugin.publishServices`, `plugin.exportDestinations`, `plugin.exportTo`, `plugin.metadataFields`, `plugin.setField`, `plugin.setAutoUpdate {id, on}`.
 - **UI (`plugins.*`):** `manager {open?, tab?: installed|marketplace}`, `install`, `page {id, tab?: settings|permissions|about|log, open?}`, `showFolder`, `openLink`, `runItem`.
-- **Export integration:** `app.export` and `export.runPresets` run enabled export hooks + optional `pluginDestination` (worker thread with `plugins` activity row on background exports).
+- **Export integration:** `app.export` and `export.runPresets` run enabled export hooks + optional `pluginDestination` (worker thread with `plugins` activity row on background exports). A plug-in call takes at most 10,000 files or selected photos: an export of more marks each result `filesLeftOut`, `plugin.run` (and a `message` from `plugin.prepare`) replies `selectionLeftOut`, beside `result` when the plug-in's answer is no object; and `plugin.postExport`, `plugin.exportTo`, `plugin.setField` and `plugin.metadataFields` refuse a longer list (`plugin.suggestMetadata`: 1,000 photos).
 - **Storage (`Chromaforge/plugins` or `CHROMAFORGE_PLUGINS`):** `marketplace.json`, `<id>.wasm`, `plugins.json`, `data/<id>.json` (`format: 2`), `settings/<id>.json` (`format: 1`), `previous/<id>.{wasm,json}`.
 
 ## Pixel Filters (PhotoCraft ABI v1 + v1.1 proposals)

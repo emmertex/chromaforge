@@ -1983,11 +1983,15 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/plugins.rs::report::toast_error::{} {first}",
+   "key": "crates/ui-egui/src/panels/plugins.rs::report::toast_error::{text} · {o}",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/plugins.rs::report::toast::<m.to_string()>",
+   "key": "crates/ui-egui/src/panels/plugins.rs::report::toast_error::<failed>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::report::toast::<m>",
    "class": "result"
   },
   {
@@ -2012,6 +2016,10 @@
   },
   {
    "key": "crates/ui-egui/src/panels/plugins.rs::ask_ui::toast_error::<e.to_string()>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/plugins.rs::say_left_out::toast_error::<text>",
    "class": "failure"
   },
   {
