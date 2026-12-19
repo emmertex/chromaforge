@@ -202,4 +202,3 @@ fn the_loupe_is_drawn_on_every_frame_of_a_wheel_sizing() {
     assert!(sizes.windows(2).all(|w| w[0] != w[1]), "each notch changes the size: {sizes:?}");
     assert_eq!(h.app.ui.tool, "wbPicker", "still armed");
 }
-
