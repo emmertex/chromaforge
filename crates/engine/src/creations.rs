@@ -35,18 +35,20 @@ pub const MAX_PHOTOS: usize = lcc_print::job::MAX_PHOTOS;
 /// Longest side a photo is rendered at for a layout.
 const MAX_SIDE: usize = 12_000;
 
-/// `PhotoInfo` (token text) from a catalog photo.
+/// `PhotoInfo` (token text) from a catalog photo: the one place a print, a contact sheet and the print preview learn
+/// what a token says. `{Seq}` is the photo's number in the job, which only the job knows ([`photo_info_at`]).
 pub fn photo_info(p: &Photo) -> PhotoInfo {
     let m = &p.meta;
     PhotoInfo {
         // a file name is one line of caption text, whatever characters it holds (controls and the
         // Unicode line and paragraph separators)
         filename: p.file_name.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect(),
-        folder: String::new(),
-        date: p.captured.clone().unwrap_or_default(),
+        folder: crate::rename::folder_name(p),
+        // a capture time somebody stated: the file-date guess import makes is not printed as if the camera said it
+        date: p.captured_stated().unwrap_or_default().to_string(),
         title: m.title.clone(),
         caption: m.caption.clone(),
-        headline: String::new(),
+        headline: m.headline.clone(),
         creator: m.creator.clone(),
         copyright: m.copyright.clone(),
         camera: m.camera.clone(),
@@ -60,6 +62,22 @@ pub fn photo_info(p: &Photo) -> PhotoInfo {
         dimensions: Some((p.width, p.height)).filter(|(w, h)| *w > 0 && *h > 0),
         ..PhotoInfo::default()
     }
+}
+
+/// [`photo_info`] for the photo that is number `seq` (from 1) of a job.
+pub fn photo_info_at(p: &Photo, seq: usize) -> PhotoInfo {
+    PhotoInfo { seq, ..photo_info(p) }
+}
+
+/// Each photo of `doc` and its number in the job (`{Seq}`): 1 for the first photo to appear, and so on; one that appears
+/// again keeps its first number.
+pub fn photo_numbers(doc: &Document) -> HashMap<&str, usize> {
+    let mut numbers = HashMap::new();
+    for id in doc.photos() {
+        let next = numbers.len() + 1;
+        numbers.entry(id).or_insert(next);
+    }
+    numbers
 }
 
 /// Photos rendered ahead (the session isn't borrowed while pages are drawn).
@@ -711,10 +729,11 @@ fn prepare(
     let scratch = spill.map(crate::spill::Scratch::create).transpose().map_err(PrepareError::Failed)?;
     let mut jobs = Vec::with_capacity(sizes.len());
     let mut infos = HashMap::new();
+    let numbers = photo_numbers(doc);
     for (key, side) in sizes {
         let id = PhotoId(key.parse::<u64>().map_err(|_| PrepareError::Failed(format!("{key:?} is not a photo id")))?);
         let photo = s.catalog.photo(id).ok_or_else(|| PrepareError::Failed(format!("no photo {key}")))?;
-        infos.insert(key.clone(), photo_info(photo));
+        infos.insert(key.clone(), photo_info_at(photo, numbers.get(key.as_str()).copied().unwrap_or(0)));
         jobs.push((key, s.export_job(id, side, side, OutputSpace::Srgb, depth).map_err(PrepareError::Failed)?));
     }
     Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, dpi), finish: None, scratch, width, held })
@@ -1501,6 +1520,56 @@ pub fn specs() -> Vec<CommandSpec> {
 mod tests {
     use super::*;
     use crate::job_memory::{MachineMemory, MemoryLedger};
+
+    /// `{Folder}`, `{Headline}` and `{Date}` say what the catalog knows, and a capture time that is only the file-date
+    /// guess import made is not printed as a capture time.
+    #[test]
+    fn photo_info_fills_folder_headline_and_the_stated_date() {
+        let photo = |source: lcc_catalog::Source| Photo::new(PhotoId(1), source, "IMG_1.jpg", "jpg", 10, 10, "2026-10-01T00:00:00");
+        let mut p = photo(lcc_catalog::Source::File { path: "/Photos/Trip 2026/IMG_1.jpg".into() });
+        p.meta.headline = "A morning".into();
+        p.captured = Some("2024-05-01T10:00:00".into());
+        let info = photo_info(&p);
+        assert_eq!((info.folder.as_str(), info.headline.as_str(), info.date.as_str()), ("Trip 2026", "A morning", "2024-05-01T10:00:00"));
+        // the file-date guess is no capture time
+        p.captured_fallback = p.captured.clone();
+        assert_eq!(photo_info(&p).date, "");
+        // a file with no folder, and a demo photo, have no folder name
+        assert_eq!(photo_info(&photo(lcc_catalog::Source::File { path: "IMG_1.jpg".into() })).folder, "");
+        assert_eq!(photo_info(&photo(lcc_catalog::Source::Demo { scene: 0 })).folder, "");
+    }
+
+    /// What a prepared job hands the pages: each photo's info carries its number in the job, in the order of the document.
+    #[test]
+    fn a_prepared_job_numbers_its_photos_in_document_order() {
+        let mut s = Session::with_demo();
+        let (doc, _) = sheet_of(&s, 4, false);
+        let budget = JobBudget { ledger: MemoryLedger::new(), machine: MachineMemory::default(), override_bytes: Some(u64::MAX) };
+        let prepared = prepare_jobs(&mut s, &doc, 40.0, JobOutput::Pdf, &budget, "t").unwrap();
+        let numbers = photo_numbers(&doc);
+        assert_eq!(numbers.len(), 4);
+        for (id, n) in &numbers {
+            assert_eq!(prepared.infos.get(*id).map(|i| i.seq), Some(*n), "photo {id}");
+        }
+    }
+
+    /// A photo's number in the job is its first appearance in the document; one that appears again keeps it.
+    #[test]
+    fn photos_are_numbered_by_their_first_appearance() {
+        let mut doc = square(0, 1.0);
+        for id in ["7", "3", "7", "9", "3"] {
+            let mut cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(0.0, 0.0, 72.0, 72.0));
+            if let Some(p) = cell.as_photo_mut() {
+                p.photo = Some(id.into());
+            }
+            doc.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
+        }
+        let numbers = photo_numbers(&doc);
+        assert_eq!((numbers["7"], numbers["3"], numbers["9"], numbers.len()), (1, 2, 3, 3));
+        assert!(photo_numbers(&square(0, 1.0)).is_empty(), "no photos, no numbers");
+        let info = photo_info_at(&Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.jpg", "jpg", 1, 1, "2026-10-01T00:00:00"), 5);
+        assert_eq!(info.seq, 5);
+    }
 
     /// `{Shutter}` and `{Filename}` come from the catalog's own parsing: every shutter spelling the
     /// catalog reads (capital S, ′ quotes, an exact exposure time) and one-line file names.

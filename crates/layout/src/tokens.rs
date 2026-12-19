@@ -93,6 +93,16 @@ fn format_date(iso: &str, fmt: &str) -> String {
     out
 }
 
+/// `2024-05-01`, or as much of it as the date says (`2024-05`, `2024`), or nothing for no date: a missing day is not
+/// written as `2024-05-`, nor an unknown date as `--`.
+fn stated_date(iso: &str) -> String {
+    let digits = |a: usize, b: usize| iso.get(a..b).filter(|s| s.len() == b - a && s.bytes().all(|c| c.is_ascii_digit()));
+    let year = digits(0, 4);
+    let month = year.and_then(|_| digits(5, 7));
+    let day = month.and_then(|_| digits(8, 10));
+    [year, month, day].into_iter().flatten().collect::<Vec<_>>().join("-")
+}
+
 /// The value of one token (`None` = unknown token).
 fn value(token: &str, p: &PhotoInfo) -> Option<String> {
     let (name, arg) = match token.split_once(':') {
@@ -108,7 +118,7 @@ fn value(token: &str, p: &PhotoInfo) -> Option<String> {
         "folder" => p.folder.clone(),
         "date" => match arg {
             Some(f) => format_date(&p.date, f),
-            None => format_date(&p.date, "%Y-%m-%d"),
+            None => stated_date(&p.date),
         },
         "title" => p.title.clone(),
         "caption" => p.caption.clone(),
@@ -217,6 +227,7 @@ pub const TOKENS: &[&str] = &[
     "{Headline}",
     "{Filename}",
     "{Name}",
+    "{Ext}",
     "{Folder}",
     "{Date}",
     "{Exposure}",
@@ -251,6 +262,59 @@ mod tests {
         assert_eq!(format_shutter(1.0 / 3.0), "1/3 s");
         assert_eq!(format_shutter(f64::NAN), "");
         assert_eq!(expand("{seq:99999999999999999999}", &p), "000");
+    }
+
+    /// Every token a UI offers expands to something for a photo that has everything, and none is left as typed.
+    #[test]
+    fn every_offered_token_expands() {
+        let full = PhotoInfo {
+            filename: "a.NEF".into(),
+            folder: "Trip".into(),
+            date: "2024-05-01T13:45:10".into(),
+            title: "t".into(),
+            caption: "c".into(),
+            headline: "h".into(),
+            creator: "cr".into(),
+            copyright: "co".into(),
+            camera: "cam".into(),
+            lens: "lens".into(),
+            iso: Some(100),
+            shutter: Some(0.004),
+            aperture: Some(8.0),
+            focal: Some(50.0),
+            rating: Some(3),
+            keywords: vec!["k".into()],
+            dimensions: Some((3, 2)),
+            seq: 7,
+            page: 1,
+            pages: 2,
+        };
+        for token in TOKENS {
+            let said = expand(token, &full);
+            assert!(!said.is_empty() && said != *token, "{token} says {said:?}");
+        }
+        assert_eq!(expand("{Ext}", &full), "NEF");
+        assert_eq!(expand("{Folder}|{Headline}|{Seq}", &full), "Trip|h|007");
+    }
+
+    /// A date says as much as it is known: a whole date, a month, a year, or nothing (never `--` or `2024-05-`).
+    #[test]
+    fn a_date_is_written_as_far_as_it_is_known() {
+        let say = |date: &str| expand("{Date}", &PhotoInfo { date: date.into(), ..PhotoInfo::default() });
+        assert_eq!(say("2024-05-01T13:45:10"), "2024-05-01");
+        assert_eq!(say("2024-05-01"), "2024-05-01");
+        assert_eq!(say("2024-05"), "2024-05");
+        assert_eq!(say("2024"), "2024");
+        assert_eq!(say(""), "");
+        assert_eq!(say("20"), "", "a year cut short is no year");
+        assert_eq!(say("2024-0"), "2024", "nor a month");
+        assert_eq!(say("abcd-ef-gh"), "");
+        assert_eq!(expand("{Exposure} · {Date}", &PhotoInfo::default()), " · ");
+        assert_eq!(
+            expand("{date:%Y}", &PhotoInfo { date: "2024-05-01".into(), ..PhotoInfo::default() }),
+            "2024",
+            "a format the person wrote is kept"
+        );
     }
 
     fn photo(id: &str) -> crate::Cell {

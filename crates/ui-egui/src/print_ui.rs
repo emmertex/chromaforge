@@ -2174,7 +2174,24 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         let c = rect(&page.content());
         p.rect_stroke(c, 0.0, Stroke::new(1.0, guide.gamma_multiply(0.8)), StrokeKind::Inside);
     }
-    let infos = lcc_layout::tokens::page_infos(layout, &|id| info_of(app, id), app.print.page + 1, n);
+    // (a photo's number in the job is known only to the job: looked up when a text cell asks for it)
+    let numbers: Option<std::collections::HashMap<u64, usize>> = layout
+        .cells
+        .iter()
+        .any(|c| matches!(&c.kind, CellKind::Text(t) if t.text.to_ascii_lowercase().contains("{seq")))
+        .then(|| job_photos(app, false).iter().enumerate().rev().map(|(i, id)| (id.0, i + 1)).collect());
+    let infos = lcc_layout::tokens::page_infos(
+        layout,
+        &|id| {
+            let mut info = info_of(app, id);
+            if let Some(numbers) = &numbers {
+                info.seq = id.parse::<u64>().ok().and_then(|n| numbers.get(&n).copied()).unwrap_or(0);
+            }
+            info
+        },
+        app.print.page + 1,
+        n,
+    );
     let dimensions = app.print.show && app.print.dimensions;
     let units = app.print.units;
     let show_cells = app.print.show && app.print.cells;
