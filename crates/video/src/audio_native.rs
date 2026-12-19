@@ -461,10 +461,7 @@ impl Reader {
     /// Position before `t` seconds: the next block starts at (or just before) `t`.
     pub fn seek(&mut self, t: f64) {
         let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
-        // last packet starting at or before t (times are increasing; unknown ones are skipped)
-        let k = self.times.partition_point(|x| x.is_none_or(|s| s <= t));
-        let target = k.saturating_sub(1);
-        let start = target.saturating_sub(PREROLL);
+        let start = seek_start(&self.times, t);
         // the nearest known time at or before the start packet anchors the cursor
         self.next = (0..=start).rev().find(|&i| self.times.get(i).copied().flatten().is_some()).unwrap_or(0);
         self.cursor = self.times.get(self.next).copied().flatten().map_or(0, |s| self.to_samples(s));
@@ -528,6 +525,19 @@ impl Reader {
     }
 }
 
+/// The packet a seek to `t` seconds starts decoding from: [`PREROLL`] packets before the last one
+/// that may start at or before `t`.
+///
+/// `times` holds None for the audio frames of an MPEG-TS PES packet after its first (only that
+/// one carries a timestamp), so it is not monotone as a whole and cannot be bisected: a search
+/// treating None as "before t" lands past the target whenever a None follows a time beyond `t`.
+/// The scan stops at the first known time after `t`; the unknown packets before it may still
+/// start earlier than `t`, so the packet just before it is the last candidate.
+fn seek_start(times: &[Option<f64>], t: f64) -> usize {
+    let after = times.iter().position(|x| x.is_some_and(|s| s > t)).unwrap_or(times.len());
+    after.saturating_sub(1).saturating_sub(PREROLL)
+}
+
 /// An Opus decoder from an MP4 `dOps` box (pre-skip comes through the edit list).
 fn opus_from_mp4(c: &filmcraft_isobmff::OpusConfig, entry_channels: u32) -> Option<filmcraft_opus::Decoder> {
     let channels = if c.output_channels > 0 { usize::from(c.output_channels) } else { entry_channels as usize };
@@ -577,6 +587,29 @@ mod tests {
         assert!(Pcm::new(16, false, false, true, 0).is_none());
         let f = Pcm::new(32, true, false, true, 1).unwrap();
         assert_eq!(f.decode(&f32::NAN.to_le_bytes()), [vec![0.0]]);
+    }
+
+    /// MPEG-TS audio: only the first frame of each PES packet has a time, the rest are None.
+    #[test]
+    fn seeking_through_untimed_packets_lands_at_the_target() {
+        // PES packets of 4 frames each, 1 s apart: times at 0, 4, 8, ... and None between
+        let times: Vec<Option<f64>> = (0..40).map(|i| (i % 4 == 0).then_some(f64::from(i / 4))).collect();
+        // t inside the third PES (frames 8..12): the last candidate is frame 11, the one before
+        // the next stamp; a bisection counting each None as "before t" ran on towards the end
+        assert_eq!(seek_start(&times, 2.5), 11 - PREROLL);
+        // at, just below and just above a stamped packet's time
+        assert_eq!(seek_start(&times, 3.0), 15 - PREROLL);
+        assert_eq!(seek_start(&times, 2.999), 11 - PREROLL);
+        assert_eq!(seek_start(&times, 3.001), 15 - PREROLL);
+        // before the first and after the last packet
+        assert_eq!(seek_start(&times, 0.0), 3 - PREROLL);
+        assert_eq!(seek_start(&times, -1.0), 0);
+        assert_eq!(seek_start(&times, 1e9), 39 - PREROLL);
+        // all stamped (MP4, Matroska): the last packet at or before t
+        let all: Vec<Option<f64>> = (0..10).map(|i| Some(f64::from(i))).collect();
+        assert_eq!(seek_start(&all, 6.5), 6 - PREROLL);
+        assert_eq!(seek_start(&[], 1.0), 0);
+        assert_eq!(seek_start(&[None, None], 1.0), 0);
     }
 
     #[test]

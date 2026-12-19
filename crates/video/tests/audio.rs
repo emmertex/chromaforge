@@ -176,6 +176,12 @@ fn stamp(prefix: u8, v: i64) -> [u8; 5] {
 
 /// H.264 on PID 0x101 and ADTS AAC on PID 0x102, the tone starting with the first shown frame.
 fn ts_clip(path: &Path) {
+    ts_clip_with(path, 1);
+}
+
+/// [`ts_clip`] with `per_pes` ADTS frames in each audio PES packet: only the first carries its
+/// timestamp, as real muxers write them.
+fn ts_clip_with(path: &Path, per_pes: usize) {
     let mut cfg = filmcraft_h264enc::EncoderConfig::new(W, H, FPS, 1);
     cfg.format = filmcraft_h264enc::PacketFormat::AnnexB;
     cfg.keyint = 10;
@@ -201,14 +207,18 @@ fn ts_clip(path: &Path) {
         pes.extend_from_slice(&p.data);
         m.pes(0x101, &pes);
     }
-    for (k, au) in aus.iter().enumerate() {
+    for (g, group) in aus.chunks(per_pes).enumerate() {
+        let k = g * per_pes;
         let pts = base + tick + ((k as i64 * 1024 - i64::from(priming)) * 90_000) / i64::from(SR);
-        let mut frame = filmcraft_aac::AdtsHeader::write(2, 3, 2, au.len(), 0x7FF).to_vec();
-        frame.extend_from_slice(au);
-        let len = (frame.len() + 8) as u16;
+        let mut frames = Vec::new();
+        for au in group {
+            frames.extend(filmcraft_aac::AdtsHeader::write(2, 3, 2, au.len(), 0x7FF));
+            frames.extend_from_slice(au);
+        }
+        let len = (frames.len() + 8) as u16;
         let mut pes = vec![0, 0, 1, 0xC0, (len >> 8) as u8, len as u8, 0x80, 0x80, 5];
         pes.extend(stamp(2, pts));
-        pes.extend(frame);
+        pes.extend(frames);
         m.pes(0x102, &pes);
     }
     std::fs::write(path, m.out).unwrap();
@@ -284,6 +294,17 @@ fn adts_aac_in_transport_stream() {
     let p = scratch("tone.ts");
     ts_clip(&p);
     check(&p);
+}
+
+/// Several audio frames per PES packet: all but the first have no timestamp of their own, which
+/// used to send every seek far past its target.
+#[test]
+fn adts_aac_in_transport_stream_with_untimed_frames() {
+    for per_pes in [2, 4, 7] {
+        let p = scratch(&format!("tone-{per_pes}.ts"));
+        ts_clip_with(&p, per_pes);
+        check(&p);
+    }
 }
 
 #[test]
