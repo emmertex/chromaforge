@@ -1797,12 +1797,12 @@ pub(crate) fn read_lightroom(
     Ok(out)
 }
 
-/// A video the catalog lists with the format `VIDEO` and a video extension. It becomes a video record
-/// by reference, so the import never runs an image probe on it (adapted from upstream #4741).
+/// A video the catalog lists with the format `VIDEO` and a video extension
+/// ([`crate::import::VIDEO_EXTENSIONS`], the one list; a clip of another kind, say AVI, is refused by
+/// [`refuse_non_media`] before this is asked). It becomes a video record by reference, so the import never
+/// runs an image probe on it (adapted from upstream #4741).
 pub(crate) fn is_catalog_video(p: &CatalogPhoto) -> bool {
-    const EXTENSIONS: [&str; 12] = ["mp4", "mov", "m4v", "avi", "mts", "m2ts", "3gp", "mkv", "webm", "wmv", "mpg", "mpeg"];
-    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO")
-        && Path::new(&p.path).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO") && crate::import::is_video_name(&p.path)
 }
 
 /// How many of the images left out of an import (no file, folder or root record) the warnings name one by one.
@@ -7437,6 +7437,31 @@ pub(crate) mod tests {
             as_shot_white: None,
             capture_one: None,
         }
+    }
+    /// A catalog's videos follow the one list of video extensions ([`crate::import::VIDEO_EXTENSIONS`]): each of its
+    /// entries, in either letter case, is a video the catalog import keeps; formats nothing opens (AVI, WMV) and a
+    /// `.ts` (TypeScript's) are neither a video nor a file type the app reads, so the import refuses them, and a
+    /// photo the catalog does not call a VIDEO is no video whatever its extension.
+    #[test]
+    fn catalog_videos_follow_the_import_extension_list() {
+        let kept = |name: &str, format: &str| {
+            let mut p = plain_photo(1, json!({"fileFormat": format}));
+            p.path = format!("/missing/{name}");
+            let video = is_catalog_video(&p);
+            let mut data = sample();
+            data.photos = vec![p];
+            refuse_non_media(&mut data);
+            (video, data.photos.len() == 1)
+        };
+        for ext in crate::import::VIDEO_EXTENSIONS {
+            for name in [format!("clip.{ext}"), format!("CLIP.{}", ext.to_uppercase())] {
+                assert_eq!(kept(&name, "VIDEO"), (true, true), "{name}");
+            }
+        }
+        for name in ["clip.avi", "clip.wmv", "clip.ts"] {
+            assert_eq!(kept(name, "VIDEO"), (false, false), "{name}");
+        }
+        assert_eq!(kept("clip.mov", "JPEG"), (false, true), "not called a VIDEO: an image record by its format");
     }
     /// `sample()` (a virtual copy, then its master) with a Copy Name on the master, Lightroom's edit times, a photo
     /// with no develop settings (image 3), and smart collections that test both.
