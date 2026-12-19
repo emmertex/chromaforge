@@ -404,7 +404,9 @@ pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &m
     if opt.text {
         for item in items {
             let placed = layout_item(engine, &item, opt.dpi);
-            crate::text::draw(&mut img, &placed, px(item.rect.x), px(item.rect.y), item.rect.w * k, item.rect.h * k);
+            if crate::text::draw(&mut img, &placed, px(item.rect.x), px(item.rect.y), item.rect.w * k, item.rect.h * k).is_some() {
+                warnings.push(format!("some text on {} was too large to draw", r.label()));
+            }
         }
     }
     if opt.editor && book.guides.show {

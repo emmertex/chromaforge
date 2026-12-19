@@ -200,20 +200,31 @@ pub fn layout_box_kerned(engine: &mut TextEngine, text: &str, style: &TypeStyle,
         .collect()
 }
 
-/// Draw laid-out text into `img`; box top-left at `(bx, by)` px, clipped to `(bx, by, bw, bh)`.
-pub fn draw(img: &mut Rgba8, placed: &[Placed], bx: f32, by: f32, bw: f32, bh: f32) {
+/// Draw laid-out text into `img`; box top-left at `(bx, by)` px, clipped to `(bx, by, bw, bh)` (and to the image).
+/// Only the part of the ink inside the clip is rasterized, so a box far larger than the page costs no more than the
+/// page. Returns why some text was not drawn when the rasterizer refused it (the clipped ink still needs more memory
+/// than it may take), `None` when everything was drawn.
+pub fn draw(img: &mut Rgba8, placed: &[Placed], bx: f32, by: f32, bw: f32, bh: f32) -> Option<lcc_text::render::Refusal> {
+    let mut refused = None;
     for p in placed {
         let xf = Xform([1.0, 0.0, 0.0, 1.0, f64::from(bx + p.origin.0), f64::from(by + p.origin.1)]);
-        let r = lcc_text::render::rasterize(&p.layout, &xf, lcc_text::AntiAlias::Smooth);
         let (cx0, cy0, cx1, cy1) = (bx.floor() as i64, by.floor() as i64, (bx + bw).ceil() as i64, (by + bh).ceil() as i64);
+        let (x0, y0) = (cx0.max(0), cy0.max(0));
+        let (x1, y1) = (cx1.min(img.width as i64), cy1.min(img.height as i64));
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let clip = [x0, y0, x1, y1].map(|v| i32::try_from(v).unwrap_or(i32::MAX));
+        let r = lcc_text::render::rasterize_clipped(&p.layout, &xf, lcc_text::AntiAlias::Smooth, Some(clip));
+        refused = refused.or(r.refused);
         for row in 0..r.height {
             let y = i64::from(r.y0) + row as i64;
-            if y < cy0.max(0) || y >= cy1.min(img.height as i64) {
+            if y < y0 || y >= y1 {
                 continue;
             }
             for col in 0..r.width {
                 let x = i64::from(r.x0) + col as i64;
-                if x < cx0.max(0) || x >= cx1.min(img.width as i64) {
+                if x < x0 || x >= x1 {
                     continue;
                 }
                 let i = (row * r.width + col) * 4;
@@ -231,6 +242,7 @@ pub fn draw(img: &mut Rgba8, placed: &[Placed], bx: f32, by: f32, bw: f32, bh: f
             }
         }
     }
+    refused
 }
 
 /// Draw text laid out at 72 dpi onto a PDF page; box at `rect` (points), clipped.
@@ -269,6 +281,23 @@ mod tests {
         assert!(layout_box(&mut e, "x", &style, -1.0, 10.0, 72.0).is_empty());
         assert!(layout_box(&mut e, "   ", &style, 10.0, 10.0, 72.0).is_empty());
         draw(&mut img, &one, -500.0, 1e9, 10.0, 10.0);
+    }
+
+    /// A text box far larger than the page it is drawn on is drawn where it shows, at the cost of what shows: the
+    /// rasterizer is asked for the clip, not for all the ink (which it would refuse to draw at all).
+    #[test]
+    fn a_box_far_beyond_the_image_draws_its_visible_part() {
+        let mut e = TextEngine::new();
+        let style = TypeStyle { size: 500.0, color: [0, 0, 0], ..TypeStyle::default() };
+        // thirty lines of twelve capitals: about 5,000 × 18,000 pixels of ink at 72 dpi, over what is rasterized whole
+        let text = "WWWWWWWWWWWW\n".repeat(30);
+        let placed = layout_box(&mut e, &text, &style, 6000.0, 20000.0, 72.0);
+        assert_eq!(placed.len(), 1);
+        let whole = lcc_text::render::rasterize(&placed[0].layout, &Xform::IDENTITY, lcc_text::AntiAlias::Smooth);
+        assert!(whole.refused.is_some(), "the premise: all of this ink is refused");
+        let mut img = Rgba8::filled(300, 300, [255; 4]);
+        assert_eq!(draw(&mut img, &placed, 0.0, 0.0, 300.0, 300.0), None);
+        assert!(ink(&img, 0, 300) > 1000, "the visible part is drawn");
     }
 
     #[test]
