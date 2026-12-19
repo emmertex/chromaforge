@@ -729,6 +729,9 @@ pub struct Plan<'a> {
     /// The whole output frame (before any window), at which pixel-scale Source filters run
     /// ([`source_stage`]).
     pub whole_frame: geometry::Frame,
+    /// The photo's full pixel count, when the source filters that work pixel by pixel run on a reduced copy of it
+    /// ([`source_stage::MAX_NATIVE_PIXELS`]).
+    filters_reduced_from: Option<usize>,
     /// The whole output frame's size (`full_w, full_h`; a windowed render is part of it).
     pub full_size: (usize, usize),
     /// Lens Blur's distance grid, when Lens Blur is on ([`lens_blur::resolve`]).
@@ -749,6 +752,13 @@ pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
     let mut warnings = Vec::new();
     if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
         warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
+    }
+    if let Some(pixels) = plan.filters_reduced_from {
+        warnings.push(format!(
+            "Plug-in filters that work pixel by pixel ran on a copy of at most {} megapixels, then scaled back up: this photo has {} megapixels.",
+            source_stage::MAX_NATIVE_PIXELS / 1_000_000,
+            pixels.div_ceil(1_000_000)
+        ));
     }
     let cap = plan.mask_cap();
     let dropped = masks::dropped_within(&plan.settings.masks, cap);
@@ -864,6 +874,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source: plugin_filters::image_source(info),
     };
     let source_filters = Arc::new(plugin_filters::Stack::resolve(info, s, lcc_develop::FilterStage::Source));
+    let filters_reduced_from = source_filters.pixel_scale().then(|| source_stage::reduced_from(&whole_frame, info)).flatten();
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
     let eyes = redeye::resolve(src, &s.red_eye, &frame, w, h, px_per_long);
@@ -998,6 +1009,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source_filters,
         filter_frame,
         whole_frame,
+        filters_reduced_from,
         full_size: (full_w, full_h),
         lens_blur: lens_depth,
     }

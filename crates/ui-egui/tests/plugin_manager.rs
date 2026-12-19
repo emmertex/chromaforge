@@ -822,3 +822,41 @@ fn the_about_tab_shows_where_a_plugin_comes_from() {
     let _ = lcc_engine::filter_plugins::uninstall("test.mgr.aboutfilter");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_plug_in_whose_file_is_gone_has_a_row_that_can_be_removed() {
+    let _turn = turn();
+    let dir = folder("filegone");
+    let plugins = dir.join("plugins");
+    let _ = std::fs::remove_dir_all(&plugins);
+    let mut h = app();
+    let before = lcc_engine::cmd::plugins::manager().replace(lcc_plugins::Manager::open(&plugins).unwrap());
+    let id = "test.mgr.filegone";
+    let manifest = json!({"id": id, "name": "Gone", "version": "1.0.0", "permissions": {"catalog": true}});
+    exec(&mut h, "plugin.install", json!({"path": module_file(&dir, "gone", &manifest)}));
+    let catalog = lcc_plugins::Permissions { catalog: true, ..Default::default() };
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_grant_by_user(id, catalog).unwrap();
+    // the file goes while the app is closed; the next start finds the entry only
+    std::fs::remove_file(plugins.join(format!("{id}.wasm"))).unwrap();
+    *lcc_engine::cmd::plugins::manager() = Some(lcc_plugins::Manager::open(&plugins).unwrap());
+    let list = exec(&mut h, "plugin.list", json!({}));
+    let row = list["failed"].as_array().unwrap().iter().find(|f| f["id"] == id).cloned();
+    let was_listed_as_plugin = listed(&mut h, id).is_some();
+    ui_cmd(&mut h, "plugins.page", json!({"id": id}));
+    let has_remove = has_widget(&mut h, &format!("button:pluginRemoveFailed:{id}"));
+    click(&mut h, &format!("button:pluginRemoveFailed:{id}"));
+    click(&mut h, &format!("button:pluginRemoveConfirm:{id}"));
+    let after = exec(&mut h, "plugin.list", json!({}))["failed"].as_array().unwrap().iter().any(|f| f["id"] == id);
+    let entry_gone = std::fs::read_to_string(plugins.join("plugins.json")).is_ok_and(|t| !t.contains(id));
+    *lcc_engine::cmd::plugins::manager() = before;
+    let _ = std::fs::remove_dir_all(&dir);
+    let row = row.expect("the missing file is listed as failed");
+    assert_eq!(row["fileMissing"], true, "{row}");
+    assert!(row["file"].as_str().unwrap().ends_with(&format!("{id}.wasm")), "it names the file it needs: {row}");
+    assert!(row["error"].as_str().unwrap().contains("missing"), "{row}");
+    assert_eq!(row["granted"], json!(["catalog"]), "what it had been granted is reported: {row}");
+    assert!(!was_listed_as_plugin, "nothing is loaded from a missing file");
+    assert!(has_remove, "the page offers Remove");
+    assert!(!after, "Remove deletes the row");
+    assert!(entry_gone, "and its entry in plugins.json");
+}

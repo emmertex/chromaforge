@@ -40,6 +40,8 @@ pub const MIXED: &str = "< mixed >";
 pub enum Row {
     Text(&'static str, &'static str, usize),
     Info(&'static str, &'static str),
+    /// Like [`Row::Info`], left out when no selected photo has the value.
+    Recorded(&'static str, &'static str),
     Section(&'static str),
     CopyrightStatus,
     FileName,
@@ -70,7 +72,19 @@ pub fn rows(preset: &str) -> Vec<Row> {
         Info("iso", "ISO Speed Rating"),
         Info("camera", "Camera"),
         Info("lens", "Lens"),
+        Recorded("imageNumber", "Image Number"),
+        Recorded("mechanicalShutterCount", "Mechanical Shutter Count"),
         Focus,
+        Recorded("pictureControl", "Picture Control"),
+        Recorded("activeDLighting", "Active D-Lighting"),
+        Recorded("shootingMode", "Shooting Mode"),
+        Recorded("burstGroup", "Burst Group"),
+        Recorded("focusDistance", "Focus Distance"),
+        Recorded("afFineTune", "AF Fine-Tune"),
+        Recorded("rollAngle", "Roll Angle"),
+        Recorded("pitchAngle", "Pitch Angle"),
+        Recorded("timeZone", "Time Zone"),
+        Recorded("daylightSaving", "Daylight Saving"),
     ];
     let mut v = match preset {
         "exif" => {
@@ -166,6 +180,23 @@ pub fn rows(preset: &str) -> Vec<Row> {
     v
 }
 
+/// One per-frame value of a Nikon body, in the camera's own words; `key` is its row's.
+fn camera_note(n: &lcc_meta::CameraNotes, key: &str) -> Option<String> {
+    match key {
+        "pictureControl" => n.picture_control.clone(),
+        "activeDLighting" => n.active_d_lighting_text(),
+        "shootingMode" => n.shooting_mode_text(),
+        "burstGroup" => n.burst_group.map(|g| g.to_string()),
+        "focusDistance" => n.focus_distance_text(),
+        "afFineTune" => n.af_fine_tune_text(),
+        "rollAngle" => n.roll_text(),
+        "pitchAngle" => n.pitch_text(),
+        "timeZone" => n.time_zone_text(),
+        "daylightSaving" => n.daylight_saving.map(|yes| crate::i18n::tr(if yes { "Yes" } else { "No" }).to_string()),
+        _ => None,
+    }
+}
+
 pub fn value(p: &Photo, key: &str) -> String {
     let m = &p.meta;
     match key {
@@ -212,6 +243,10 @@ pub fn value(p: &Photo, key: &str) -> String {
         "iso" => m.iso.map(|i| format!("ISO {i}")).unwrap_or_default(),
         "camera" => m.camera.clone(),
         "lens" => m.lens.clone(),
+        "imageNumber" => m.image_number.map(|n| n.to_string()).unwrap_or_default(),
+        "mechanicalShutterCount" => m.mechanical_shutter_count.map(|n| n.to_string()).unwrap_or_default(),
+        "pictureControl" | "activeDLighting" | "shootingMode" | "burstGroup" | "focusDistance" | "afFineTune" | "rollAngle" | "pitchAngle"
+        | "timeZone" | "daylightSaving" => m.camera_notes.as_deref().and_then(|n| camera_note(n, key)).unwrap_or_default(),
         "format" => p.format.to_uppercase(),
         "fileSize" => human_size(p.file_size),
         "videoDuration" | "frameRate" | "codec" | "resolution" | "audio" | "trim" => video_value(p, key),
@@ -320,6 +355,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             match row {
                 Row::Text(key, label, lines) => text_field(app, ui, &photos, &ids, label, key, lines),
                 Row::Info(key, label) => info_row(ui, label, common(&photos, key).as_deref()),
+                // a value most cameras don't record: no row unless a selected photo has it
+                Row::Recorded(key, label) => {
+                    let value = common(&photos, key);
+                    if value.as_deref() != Some("") {
+                        info_row(ui, label, value.as_deref());
+                    }
+                }
                 Row::Section(title) => {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(12.5)).color(t.text));
@@ -447,7 +489,7 @@ fn small(ui: &mut egui::Ui, text: &str) {
 
 fn info_row(ui: &mut egui::Ui, label: &str, v: Option<&str>) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(110.0, 18.0), Sense::hover());
         ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, crate::i18n::tr(label), t.font(11.5), t.text_dim);
         let (text, color) = match v {
@@ -455,7 +497,11 @@ fn info_row(ui: &mut egui::Ui, label: &str, v: Option<&str>) {
             Some("") => (String::new(), t.text_dim),
             Some(v) => (v.to_string(), t.text_label),
         };
-        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate());
+        // on as many lines as it needs: a lens name with a teleconverter ends in the part that tells it apart
+        ui.vertical(|ui| {
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap());
+        });
     });
     ui.add_space(2.0);
 }
@@ -1299,6 +1345,84 @@ mod tests {
         assert!(rows("location").contains(&Row::Gps));
         assert!(rows("iptc").contains(&Row::Text("countryCode", "Country Code", 1)));
         assert!(rows("exif").contains(&Row::Info("lens", "Lens")));
+    }
+
+    /// The camera counters: a row for one is left out when no selected photo has it (an empty common value), says
+    /// mixed when they differ, and shows the recorded number when they agree.
+    #[test]
+    fn camera_counters_show_only_when_recorded() {
+        for key in ["imageNumber", "mechanicalShutterCount"] {
+            assert!(rows("exif").iter().any(|r| matches!(r, Row::Recorded(k, _) if *k == key)), "{key}");
+        }
+        let with = |id: u64, image: Option<u32>, mechanical: Option<u32>| {
+            let mut p = (*photo(id)).clone();
+            (p.meta.image_number, p.meta.mechanical_shutter_count) = (image, mechanical);
+            Arc::new(p)
+        };
+        let none = [with(1, None, None), with(2, None, None)];
+        assert_eq!(common(&none, "imageNumber").as_deref(), Some(""));
+        let some = [with(1, Some(0), Some(7)), with(2, Some(0), None)];
+        assert_eq!(common(&some, "imageNumber").as_deref(), Some("0"));
+        assert_eq!(common(&some, "mechanicalShutterCount"), None, "mixed");
+    }
+
+    /// The per-frame rows: each shows its recorded value in the camera's words, and none shows for a photo without it.
+    #[test]
+    fn nikon_frame_values_show_only_when_recorded() {
+        let keys = [
+            "pictureControl",
+            "activeDLighting",
+            "shootingMode",
+            "burstGroup",
+            "focusDistance",
+            "afFineTune",
+            "rollAngle",
+            "pitchAngle",
+            "timeZone",
+            "daylightSaving",
+        ];
+        let plain = [Arc::new((*photo(1)).clone())];
+        for key in keys {
+            assert!(rows("exif").iter().any(|r| matches!(r, Row::Recorded(k, _) if *k == key)), "{key}");
+            assert_eq!(common(&plain, key).as_deref(), Some(""), "{key}");
+        }
+        let mut p = (*photo(2)).clone();
+        p.meta.camera_notes = Some(Box::new(lcc_meta::CameraNotes {
+            picture_control: Some("STANDARD".into()),
+            active_d_lighting: Some(0),
+            shooting_mode: Some(1),
+            burst_group: Some(1234),
+            focus_distance_m: Some(2.5),
+            af_fine_tune: Some(2),
+            af_fine_tune_adjust: Some(0),
+            roll_degrees: Some(-3.5),
+            pitch_degrees: Some(12.0),
+            time_zone_minutes: Some(-300),
+            daylight_saving: Some(true),
+        }));
+        let with = [Arc::new(p)];
+        let shown: Vec<String> = keys.iter().map(|k| common(&with, k).unwrap_or_default()).collect();
+        assert_eq!(shown, ["STANDARD", "Off", "Continuous", "1234", "2.50 m", "On (2), 0", "-3.5°", "12.0°", "-05:00", "Yes"]);
+    }
+
+    /// A value too long for the panel takes more lines instead of being cut off.
+    #[test]
+    fn a_long_value_wraps_instead_of_being_cut_off() {
+        let size = |value: &str| {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            crate::theme::apply(&ctx);
+            let screen = egui::Rect::from_min_size(Default::default(), egui::vec2(280.0, 400.0));
+            let mut size = egui::Vec2::ZERO;
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| size = ui.scope(|ui| info_row(ui, "Lens", Some(value))).response.rect.size());
+            out.textures_delta.clear();
+            size
+        };
+        let short = size("50mm f/1.8");
+        let long = size("NIKKOR Z 400mm f/2.8 TC VR S Z TC-2.0x");
+        assert!(long.y > short.y + 10.0, "{long:?} against {short:?}");
+        assert!(long.x <= 280.0, "{long:?}");
     }
 
     #[test]

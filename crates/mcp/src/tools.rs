@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, BackendError};
 use crate::base64::{base64_decode, base64_encode};
 use crate::headless::{encode_image, expand_paths};
 
@@ -41,11 +41,22 @@ impl ToolResult {
         Self { is_error: true, ..Self::text(msg) }
     }
 
-    fn from(r: Result<Value, String>) -> Self {
+    fn from<E: Into<BackendError>>(r: Result<Value, E>) -> Self {
         match r {
             Ok(v) => Self::json(v),
-            Err(e) => Self::error(e),
+            Err(e) => Self::refused(e.into()),
         }
+    }
+
+    /// An error result; a typed error's kind and figures are its structured content.
+    fn refused(e: BackendError) -> Self {
+        let mut r = Self::error(e.message.clone());
+        if e.kind.is_some() {
+            let mut fields = json!({"error": e.message});
+            lcc_engine::add_error_fields(&mut fields, e.kind.as_deref(), e.data.as_ref());
+            r.structured = Some(fields);
+        }
+        r
     }
 
     pub fn to_value(&self) -> Value {
@@ -448,12 +459,12 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> Vec<V
     v
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    b.call("engine.execute", json!({"command": command, "params": params}))
+fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, BackendError> {
+    b.call_typed("engine.execute", json!({"command": command, "params": params}))
 }
 
 /// Make `args.id` (if any) the active photo.
-fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
+fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), BackendError> {
     if let Some(id) = photo_id_arg(args)? {
         exec(b, "library.select", json!({"ids": [id], "active": id}))?;
     }
@@ -715,7 +726,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     Err(e) => {
                         failed += 1;
-                        results.push(json!({"ok": false, "error": e}));
+                        let mut step = json!({"ok": false, "error": e.message});
+                        lcc_engine::add_error_fields(&mut step, e.kind.as_deref(), e.data.as_ref());
+                        results.push(step);
                         if stop {
                             break;
                         }
@@ -788,7 +801,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                 let values = args.get("values").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
                 let settings = args.get("settings").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
                 if values.is_none() && settings.is_none() {
-                    return Err("give `values` ({controlId: number}) and/or `settings` (partial develop JSON)".to_string());
+                    return Err(BackendError::from("give `values` ({controlId: number}) and/or `settings` (partial develop JSON)"));
                 }
                 if let Some(v) = values {
                     exec(b, "develop.set", json!({"values": v}))?;
