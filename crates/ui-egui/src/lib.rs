@@ -429,6 +429,8 @@ mod tests_merge_preview;
 #[cfg(test)]
 mod tests_midi;
 #[cfg(test)]
+mod tests_missing_photos;
+#[cfg(test)]
 mod tests_module_help;
 #[cfg(test)]
 mod tests_module_panels;
@@ -436,8 +438,6 @@ mod tests_module_panels;
 mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
-#[cfg(test)]
-mod tests_missing_photos;
 #[cfg(test)]
 mod tests_notes_view;
 #[cfg(test)]
