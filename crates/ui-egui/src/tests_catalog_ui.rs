@@ -406,3 +406,183 @@ fn file_splits_recent_catalogs_from_the_actions_on_the_open_catalog() {
     }
     assert_eq!(groups[0], groups[1], "the Modern and Classic layouts share one File catalog group");
 }
+
+/// A library whose restore did not finish gets its own window kind, read from the folder's journal (a fact of the folder,
+/// not something found in the error's words), and Try Again is no help for it.
+#[test]
+fn a_library_whose_restore_did_not_finish_is_a_kind_of_its_own() {
+    use crate::panels::library_problem::{LibraryProblem, ProblemKind};
+    use lcc_catalog::restore_journal::{self as rj, Direction, FORMAT, RestoreJournal, Restored};
+    let dir = lcc_testkit::TempDir::new("lc-problem-restore");
+    let here = dir.path().to_string_lossy().into_owned();
+    assert_eq!(LibraryProblem::new(here.clone(), "something else").kind(), ProblemKind::Other);
+    let mut j = RestoreJournal {
+        format: FORMAT,
+        stamp: "2026-12-15 120000".to_string(),
+        backup: "a backup".to_string(),
+        direction: Direction::Forward,
+        targets: Vec::new(),
+        restored: Some(Restored::default()),
+    };
+    rj::write(dir.path(), &j).unwrap();
+    let p = LibraryProblem::new(here.clone(), "any words at all");
+    assert_eq!(p.kind(), ProblemKind::RestoreUnfinished);
+    assert!(!ProblemKind::RestoreUnfinished.retryable());
+    assert_eq!(ProblemKind::RestoreUnfinished.id(), "restoreUnfinished");
+    // a finished one is no problem of its own
+    j.direction = Direction::Committed;
+    rj::write(dir.path(), &j).unwrap();
+    assert_eq!(LibraryProblem::new(here, "something else").kind(), ProblemKind::Other);
+}
+
+/// File ▸ Catalog ▸ Restore Catalog from Backup… on the desktop opens a window listing the library's backups, newest chosen, with
+/// the plan of restoring it; its Restore button starts the restore beside the session, and the frame's hold waits for it, opens the
+/// library again and drops what the interface held of the other one. A host with a restore of its own (the web build) has
+/// that menu item instead.
+#[test]
+fn the_restore_window_lists_the_backups_and_restores_beside_the_session() {
+    let root = temp("restore-window");
+    let mut app = app_in(&root.join("Lib"));
+    let ids = file_libraries_ids(&app);
+    assert!(ids.iter().any(|i| i == "dialog.restoreCatalog") && !ids.iter().any(|i| i == "file.restoreLibrary"), "{ids:?}");
+    let before = app.session.catalog.len();
+    // no backup yet: the window says so and offers nothing to restore
+    app.run("dialog.restoreCatalog", json!({})).unwrap();
+    let Some(CatalogDialog::RestoreCatalog(c)) = app.catalog_ui.dialog.clone() else { panic!("the restore window") };
+    assert!(c.backups.is_empty() && c.plan.is_none());
+    let made = app.run("catalog.backup", json!({})).unwrap();
+    let backup = made["backup"].as_str().unwrap().to_string();
+    // a photo more than the backup has
+    let extra = root.join("extra.png");
+    let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[40, 90, 200, 255]; 64] };
+    std::fs::write(&extra, lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap()).unwrap();
+    app.run("library.import", json!({"paths": [extra.to_string_lossy()]})).unwrap();
+    assert_eq!(app.session.catalog.len(), before + 1);
+
+    app.run("dialog.restoreCatalog", json!({})).unwrap();
+    let Some(CatalogDialog::RestoreCatalog(c)) = app.catalog_ui.dialog.clone() else { panic!("the restore window") };
+    assert_eq!((c.backups.len(), c.selected), (1, 0));
+    assert_eq!(c.backups[0]["path"].as_str(), Some(backup.as_str()));
+    let plan = c.plan.expect("the plan of the newest backup").expect("a plan, not an error");
+    assert_eq!((plan["confirm"].as_bool(), plan["relation"].as_str()), (Some(false), Some("consistent")));
+    assert_eq!(app.session.catalog.len(), before + 1, "showing the plan changes nothing");
+
+    // its Restore button
+    // while an import is running a restore waits, as a switch of catalogs does: its batches would land in the restored one
+    crate::import::start_paths(&mut app, vec![root.to_string_lossy().into_owned()]).unwrap();
+    assert!(app.import.is_some() || app.scan.is_some(), "setup: an import is running");
+    for (id, p) in [("catalog.restoreStart", json!({"backup": backup, "confirm": true})), ("catalog.restoreUndo", json!({}))] {
+        let e = app.run(id, p).unwrap_err();
+        assert!(e.contains("import"), "{id}: {e}");
+    }
+    assert!(!app.session.restore_running() && app.session.library.is_some());
+    (app.import, app.scan) = (None, None);
+
+    app.run("catalog.restoreStart", json!({"backup": backup, "keepCaches": true, "confirm": true})).unwrap();
+    assert!(app.session.restore_running() && app.session.library.is_none(), "the library is closed while the task runs");
+    // on macOS the close button leaves the app running, so during a restore it does nothing rather than quit
+    #[cfg(target_os = "macos")]
+    assert!(app.close_opens_catalogs() && !app.quit_after_restore);
+    // a quit waits for the restore rather than put up a question nobody can see
+    assert!(!crate::panels::notices::may_close(&mut app));
+    assert!(app.quit_after_restore && app.quit_prompt.is_none());
+    // nothing else opens in this session meanwhile
+    let e = app.run("app.openLibrary", json!({"path": root.join("another").to_string_lossy()})).unwrap_err();
+    assert!(e.contains("restore"), "{e}");
+    assert!(app.session.library.is_none() && !root.join("another/catalog.redb").exists());
+    let ctx = egui::Context::default();
+    let mut waited = 0;
+    while crate::restore_ui::hold(&mut app, &ctx) {
+        waited += 1;
+        assert!(waited < 6000, "the restore did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.session.restore_running() && app.session.library.is_some(), "the library is open again");
+    assert_eq!(app.session.catalog.len(), before, "the catalog is the backup's");
+    assert!(app.library_problem.is_none());
+    assert!(app.ui.toasts.iter().any(|t| t.text.contains("restored")), "{:?}", app.ui.toasts);
+    // and it is undone from Catalog Settings
+    app.run("dialog.catalogSettings", json!({})).unwrap();
+    let Some(CatalogDialog::Settings { settings }) = app.catalog_ui.dialog.clone() else { panic!("settings") };
+    assert!(settings["lastRestore"].is_string(), "{settings}");
+    app.run("catalog.restoreUndo", json!({})).unwrap();
+    assert_eq!(app.session.catalog.len(), before + 1);
+
+    // a host with a restore of its own shows that one instead
+    app.services.restore_library = Some(Box::new(|_: &mut lcc_engine::Session| Ok(json!({}))));
+    let ids = file_libraries_ids(&app);
+    assert!(ids.iter().any(|i| i == "file.restoreLibrary") && !ids.iter().any(|i| i == "dialog.restoreCatalog"), "{ids:?}");
+    app.session.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A restore that stopped half way, finished or rolled back from the problem window, opens the library again.
+#[test]
+fn the_problem_window_finishes_or_rolls_back_a_restore_that_stopped() {
+    use lcc_catalog::restore_journal::{self as rj, Direction, FORMAT, Kind, RestoreJournal, Restored, Target};
+    let root = temp("restore-problem");
+    let lib = root.join("Lib");
+    let mut s = lcc_engine::Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let photos = s.catalog.len();
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::write(lib.join("people.json"), b"1").unwrap();
+    let journal = RestoreJournal {
+        format: FORMAT,
+        stamp: "2026-12-15 120000".to_string(),
+        backup: "a backup".to_string(),
+        direction: Direction::Forward,
+        targets: vec![Target { path: "people.json".into(), kind: Kind::Replace, original: true, folder: false, bytes: 1, files: 1 }],
+        restored: Some(Restored::default()),
+    };
+    rj::write(&lib, &journal).unwrap();
+    let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), Services::default());
+    app.library_problem = Some(crate::panels::library_problem::LibraryProblem::new(lib.to_string_lossy().into_owned(), "a restore did not finish"));
+    assert!(app.library_problem.as_ref().is_some_and(|p| p.restore_unfinished));
+    crate::panels::library_problem::choose_for_test(&mut app, "rollBackRestore");
+    assert!(app.library_problem.is_none(), "{:?}", app.library_problem);
+    assert_eq!(app.session.catalog.len(), photos, "the library opened again");
+    assert!(!lcc_catalog::restore_journal::unfinished(&lib));
+    app.session.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The restore command the window runs replaces the catalog, so it wants `confirm` and the plan that was shown.
+#[test]
+fn starting_a_restore_needs_confirm_and_the_plan_that_was_shown() {
+    let root = temp("restore-confirm");
+    let lib = root.join("lib");
+    let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), Services::default());
+    app.session.open_library(&lib, false).unwrap();
+    let made = app.run("catalog.backup", json!({})).unwrap()["backup"].as_str().unwrap().to_string();
+    let e = app.run("catalog.restoreStart", json!({"backup": made})).unwrap_err();
+    assert!(e.contains("confirm"), "{e}");
+    let e = app.run("catalog.restoreStart", json!({"backup": made, "confirm": true, "expect": "0000000000000000"})).unwrap_err();
+    assert!(e.contains("not the one that was shown"), "{e}");
+    assert!(!app.session.restore_running() && app.session.library.is_some());
+
+    // a folder that looks for backups and finds none says where it looked
+    app.run("catalog.settings", json!({"backupDir": root.join("nowhere").to_string_lossy()})).unwrap();
+    app.run("dialog.restoreCatalog", json!({})).unwrap();
+    let Some(CatalogDialog::RestoreCatalog(c)) = app.catalog_ui.dialog.clone() else { panic!("the restore window") };
+    assert!(c.backups.is_empty() && c.folder.ends_with("nowhere"), "{c:?}");
+    let _ = app.session.close_library();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The problem window of a catalog that won't open offers what its folder can do: undo a restore, restore a backup.
+#[test]
+fn the_problem_window_of_a_catalog_that_will_not_open_knows_it_has_backups() {
+    let root = temp("restore-offers");
+    let lib = root.join("lib");
+    let mut session = lcc_engine::Session::new().with_fs();
+    session.open_library(&lib, false).unwrap();
+    session.execute("catalog.backup", &json!({})).unwrap();
+    session.close_library().unwrap();
+    let problem = crate::panels::library_problem::LibraryProblem::new(lib.to_string_lossy().into_owned(), "it will not open");
+    assert!(problem.has_backups && !problem.can_undo_restore && !problem.restore_unfinished, "{problem:?}");
+    let other = crate::panels::library_problem::LibraryProblem::new(root.join("none").to_string_lossy().into_owned(), "gone");
+    assert!(!other.has_backups && !other.can_undo_restore);
+    let _ = std::fs::remove_dir_all(&root);
+}
