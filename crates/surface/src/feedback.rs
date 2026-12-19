@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::midi::{CcMode, parse_id};
+use crate::midi::{CcMode, nrpn_message, parse_id};
 
 /// What a control should show.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,6 +33,10 @@ pub fn message(control: &str, mode: CcMode, show: Show) -> Option<Vec<u8>> {
         return None;
     }
     let seven = |p: f64| (if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 } * 127.0).round() as u8;
+    if let ("nrpn", Show::Position(p)) = (kind, show) {
+        return nrpn_message(ch, number?, p);
+    }
+    let number = number.and_then(|n| u8::try_from(n).ok());
     match (kind, show) {
         ("cc", Show::Position(p)) if mode == CcMode::Absolute => Some(vec![0xB0 | ch, number?, seven(p)]),
         ("cc", Show::Lit(on)) if mode == CcMode::Button => Some(vec![0xB0 | ch, number?, if on { 127 } else { 0 }]),
@@ -110,6 +114,9 @@ mod tests {
         assert_eq!(message("midi.cc.1.16", CcMode::Absolute, Show::Lit(true)), None);
         assert_eq!(message("dial", CcMode::Absolute, Show::Position(0.5)), None);
         assert_eq!(message("midi.cc.1.7", CcMode::Absolute, Show::Position(f64::NAN)), Some(vec![0xB0, 7, 0]));
+        // NRPN: pick the parameter, then the value's 14 bits
+        assert_eq!(message("midi.nrpn.1.5", CcMode::Absolute, Show::Position(0.0)), Some(vec![0xB0, 99, 0, 0xB0, 98, 5, 0xB0, 6, 0, 0xB0, 38, 0]));
+        assert_eq!(message("midi.nrpn.1.5", CcMode::Absolute, Show::Lit(true)), None);
     }
 
     #[test]

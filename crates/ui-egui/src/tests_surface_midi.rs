@@ -197,6 +197,34 @@ fn frames(h: &mut Headless, n: usize) {
 }
 
 #[test]
+fn an_nrpn_knob_sets_a_value_with_14_bits_and_gets_it_back() {
+    let mut s = settings();
+    let profile = s.profile.clone();
+    s.profiles.iter_mut().find(|p| p.name == profile).unwrap().base.insert("midi.nrpn.1.258".into(), Binding::value("light.exposure"));
+    s.midi.ports.insert("Studio Keyboard".into(), true);
+    s.midi.pickup = false;
+    let mut h = demo(s);
+    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "Studio Keyboard".into(), open: true, error: None }];
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.surface.midi.out = Some(tx);
+    open_photo(&mut h);
+    frames(&mut h, 5);
+    // the knob is sent the photo's value: Exposure 0 sits in the middle
+    let first = sent(&rx);
+    let middle = ("Studio Keyboard".to_string(), vec![0xB0, 99, 2, 0xB0, 98, 2, 0xB0, 6, 0x40, 0xB0, 38, 0]);
+    assert!(first.contains(&middle), "{first:?}");
+    // parameter 258, value 0x3000: three quarters of the range
+    for b in [[0xB0, 99, 2], [0xB0, 98, 2], [0xB0, 6, 0x60], [0xB0, 38, 0]] {
+        midi(&mut h, &b);
+    }
+    rest(&mut h);
+    let spec = lcc_surface::targets::target_spec("light.exposure").unwrap();
+    let want = spec.value_at(f64::from(0x3000) / 16383.0);
+    assert!((develop(&h).light.exposure - want).abs() < 0.02, "{} vs {want}", develop(&h).light.exposure);
+    assert_eq!(h.app.surface.midi.last.as_ref().map(|(_, c)| c.as_str()), Some("midi.nrpn.1.258"), "learn sees it as one control");
+}
+
+#[test]
 fn values_and_lights_go_back_to_the_controller() {
     let mut s = settings();
     let profile = s.profile.clone();

@@ -119,7 +119,7 @@ fn turns(app: &LccApp, control: &str) -> bool {
         return true;
     }
     match ls::midi::parse_id(control) {
-        Some(("pb", _, _)) => true,
+        Some(("pb" | "nrpn", _, _)) => true,
         Some(("cc", _, _)) => {
             let mode = app.surface.settings().midi.controls.get(control).map(|c| c.mode).or_else(|| app.surface.midi.decoder.guessed(control));
             mode != Some(ls::midi::CcMode::Button)

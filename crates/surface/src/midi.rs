@@ -12,6 +12,10 @@
 //!   by ticks), or a button (127 = down, 0 = up).
 //! - `midi.note.<channel>.<number>`: a key or button (Note On = down, Note Off or velocity 0 = up).
 //! - `midi.pb.<channel>`: pitch bend, a 14-bit fader (Mackie-style motor faders).
+//! - `midi.nrpn.<channel>.<parameter>`: an NRPN control (parameter 0–16383), a 14-bit knob or
+//!   fader: CC 99 and 98 pick the parameter, CC 6 and 38 send its value's high and low 7 bits;
+//!   CC 96 and 97 (data increment and decrement) turn it. A controller that sends only CC 6 is
+//!   read as 7 bits. While a channel has a parameter picked, CC 6, 38, 96 and 97 belong to it.
 //!
 //! The feature set (encodings, learn, guessing how a control sends) follows what MIDI2LR offers
 //! Lightroom users (<https://github.com/rsjaffe/MIDI2LR>, GPL-3.0, read as a reference for
@@ -78,15 +82,19 @@ pub fn is_midi(id: &str) -> bool {
     id.starts_with("midi.")
 }
 
-/// A MIDI control id's parts: (kind `cc` / `note` / `pb`, channel 1–16, number). `None` for an id
-/// that isn't one.
-pub fn parse_id(id: &str) -> Option<(&str, u8, Option<u8>)> {
+/// The highest NRPN parameter number (14 bits).
+pub const NRPN_MAX: u16 = 16383;
+
+/// A MIDI control id's parts: (kind `cc` / `note` / `pb` / `nrpn`, channel 1–16, number: 0–127,
+/// 0–16383 for NRPN, none for pitch bend). `None` for an id that isn't one.
+pub fn parse_id(id: &str) -> Option<(&str, u8, Option<u16>)> {
     let rest = id.strip_prefix("midi.")?;
     let mut parts = rest.split('.');
     let kind = parts.next()?;
     let channel: u8 = parts.next()?.parse().ok().filter(|c| (1..=16).contains(c))?;
     let number = match kind {
-        "cc" | "note" => Some(parts.next()?.parse::<u8>().ok().filter(|n| *n <= 127)?),
+        "cc" | "note" => Some(parts.next()?.parse::<u16>().ok().filter(|n| *n <= 127)?),
+        "nrpn" => Some(parts.next()?.parse::<u16>().ok().filter(|n| *n <= NRPN_MAX)?),
         "pb" => None,
         _ => return None,
     };
@@ -102,6 +110,7 @@ pub fn describe(id: &str) -> String {
         Some(("cc", ch, Some(n))) => format!("CC {n} · ch {ch}"),
         Some(("note", ch, Some(n))) => format!("Note {n} · ch {ch}"),
         Some(("pb", ch, _)) => format!("Pitch bend · ch {ch}"),
+        Some(("nrpn", ch, Some(n))) => format!("NRPN {n} · ch {ch}"),
         _ => id.to_string(),
     }
 }
@@ -283,11 +292,62 @@ pub fn known_port(port: &str) -> bool {
 /// How many recent values of a control are kept to guess its mode.
 const HISTORY: usize = 8;
 
+/// Picks NRPN parameters: CC 99 (high 7 bits) and CC 98 (low 7 bits).
+const NRPN_PICK_HIGH: u8 = 99;
+const NRPN_PICK_LOW: u8 = 98;
+/// An NRPN value: CC 6 (high 7 bits) and CC 38 (low 7 bits).
+const DATA_HIGH: u8 = 6;
+const DATA_LOW: u8 = 38;
+/// Data increment and decrement.
+const DATA_UP: u8 = 96;
+const DATA_DOWN: u8 = 97;
+
+/// One channel's NRPN state.
+#[derive(Clone, Copy, Debug, Default)]
+struct Nrpn {
+    high: Option<u8>,
+    low: Option<u8>,
+    /// The last value's high and low 7 bits.
+    data_high: Option<u8>,
+    data_low: u8,
+    /// The controller sends CC 38: values are 14 bits.
+    fine: bool,
+}
+
+impl Nrpn {
+    /// The parameter picked, unless it is the null parameter (127, 127) or half picked.
+    fn parameter(&self) -> Option<u16> {
+        let (h, l) = (self.high?, self.low?);
+        if (h, l) == (127, 127) { None } else { Some((u16::from(h) << 7) | u16::from(l)) }
+    }
+
+    /// Where the value stands (0…1).
+    fn position(&self) -> Option<f64> {
+        let high = self.data_high?;
+        Some(if self.fine { f64::from((u16::from(high) << 7) | u16::from(self.data_low)) / f64::from(NRPN_MAX) } else { f64::from(high) / 127.0 })
+    }
+}
+
+/// The messages that set NRPN `parameter` on channel `channel` (0-based) to `position` (0…1): pick
+/// the parameter, then its value's high and low 7 bits (four control changes, 12 bytes).
+pub fn nrpn_message(channel: u8, parameter: u16, position: f64) -> Option<Vec<u8>> {
+    if channel > 15 || parameter > NRPN_MAX {
+        return None;
+    }
+    let p = if position.is_finite() { position.clamp(0.0, 1.0) } else { 0.0 };
+    let v = (p * f64::from(NRPN_MAX)).round() as u16;
+    let seven = |n: u16| (n & 0x7F) as u8;
+    let cc = 0xB0 | channel;
+    Some(vec![cc, NRPN_PICK_HIGH, seven(parameter >> 7), cc, NRPN_PICK_LOW, seven(parameter), cc, DATA_HIGH, seven(v >> 7), cc, DATA_LOW, seven(v)])
+}
+
 /// Raw MIDI in, surface input out. Keeps what it needs between messages: the recent values of
-/// controls whose mode isn't set (to guess it), and which buttons are down.
+/// controls whose mode isn't set (to guess it), and each channel's NRPN parameter.
 #[derive(Debug, Default)]
 pub struct Decoder {
     history: BTreeMap<String, Vec<u8>>,
+    /// Channel (0–15) → its NRPN state.
+    nrpn: BTreeMap<u8, Nrpn>,
 }
 
 impl Decoder {
@@ -296,9 +356,62 @@ impl Decoder {
         self.history.get(id).and_then(|h| guess_mode(h))
     }
 
+    /// An NRPN message's input: `None` when the control change isn't NRPN (it is then an
+    /// ordinary control), `Some(None)` when it is NRPN but moves nothing yet.
+    fn nrpn(&mut self, channel: u8, cc: u8, value: u8) -> Option<Option<(String, Input)>> {
+        let picked = self.nrpn.get(&channel).and_then(Nrpn::parameter);
+        let state = match cc {
+            NRPN_PICK_HIGH | NRPN_PICK_LOW => self.nrpn.entry(channel).or_default(),
+            DATA_HIGH | DATA_LOW | DATA_UP | DATA_DOWN if picked.is_some() => self.nrpn.entry(channel).or_default(),
+            _ => return None,
+        };
+        let value = value.min(127);
+        match cc {
+            NRPN_PICK_HIGH | NRPN_PICK_LOW => {
+                if cc == NRPN_PICK_HIGH {
+                    state.high = Some(value);
+                } else {
+                    state.low = Some(value);
+                }
+                // a new parameter starts from its own value
+                if state.parameter() != picked {
+                    state.data_high = None;
+                }
+                return Some(None);
+            }
+            _ => {}
+        }
+        let Some(parameter) = picked else { return Some(None) };
+        let control = format!("midi.nrpn.{}.{parameter}", u16::from(channel) + 1);
+        let input = match cc {
+            DATA_HIGH | DATA_LOW => {
+                if cc == DATA_HIGH {
+                    state.data_high = Some(value);
+                } else {
+                    state.fine = true;
+                    state.data_low = value;
+                }
+                // the low bits before the high ones: wait for the high ones
+                let Some(position) = state.position() else { return Some(None) };
+                Input::Position { control: control.clone(), position }
+            }
+            // the data byte is how many steps (0 read as 1)
+            _ => {
+                let steps = i32::from(value.clamp(1, 63));
+                Input::Turn { control: control.clone(), ticks: if cc == DATA_UP { steps } else { -steps } }
+            }
+        };
+        Some(Some((control, input)))
+    }
+
     /// The surface input `bytes` make, if any, with the control's id.
     pub fn decode(&mut self, bytes: &[u8], settings: &MidiSettings) -> Option<(String, Input)> {
         let msg = parse(bytes)?;
+        if let Message::ControlChange { channel, cc, value } = msg
+            && let Some(nrpn) = self.nrpn(channel, cc, value)
+        {
+            return nrpn;
+        }
         let control = control_id(msg);
         let input = match msg {
             Message::Note { velocity, .. } => {
@@ -351,6 +464,58 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nrpn_knobs_send_14_bit_values() {
+        let s = MidiSettings::default();
+        let mut d = Decoder::default();
+        // pick parameter 0x0102 = 258 on channel 2, then the value 0x2000 (the middle)
+        assert_eq!(d.decode(&[0xB1, 99, 2], &s), None);
+        assert_eq!(d.decode(&[0xB1, 98, 2], &s), None);
+        let (id, input) = d.decode(&[0xB1, 6, 0x40], &s).unwrap();
+        assert_eq!(id, "midi.nrpn.2.258");
+        assert!(matches!(input, Input::Position { position, .. } if (position - 64.0 / 127.0).abs() < 1e-9), "7 bits until CC 38 is seen");
+        let (_, input) = d.decode(&[0xB1, 38, 0], &s).unwrap();
+        assert!(matches!(input, Input::Position { position, .. } if (position - 8192.0 / 16383.0).abs() < 1e-9));
+        // from now on 14 bits; the top is the top
+        d.decode(&[0xB1, 6, 0x7F], &s);
+        let (_, input) = d.decode(&[0xB1, 38, 0x7F], &s).unwrap();
+        assert!(matches!(input, Input::Position { position, .. } if position == 1.0));
+        // data increment and decrement turn it
+        assert!(matches!(d.decode(&[0xB1, 96, 0], &s), Some((_, Input::Turn { ticks: 1, .. }))));
+        assert!(matches!(d.decode(&[0xB1, 97, 3], &s), Some((_, Input::Turn { ticks: -3, .. }))));
+        // other channels keep their ordinary CC 6
+        assert_eq!(d.decode(&[0xB0, 6, 10], &s).map(|(id, _)| id), Some("midi.cc.1.6".to_string()));
+        // the null parameter lets CC 6 be a knob again
+        d.decode(&[0xB1, 99, 127], &s);
+        d.decode(&[0xB1, 98, 127], &s);
+        assert_eq!(d.decode(&[0xB1, 6, 10], &s).map(|(id, _)| id), Some("midi.cc.2.6".to_string()));
+    }
+
+    #[test]
+    fn a_new_nrpn_parameter_waits_for_its_own_value() {
+        let s = MidiSettings::default();
+        let mut d = Decoder::default();
+        for b in [[0xB0, 99, 0], [0xB0, 98, 1], [0xB0, 6, 100]] {
+            d.decode(&b, &s);
+        }
+        d.decode(&[0xB0, 98, 2], &s);
+        // CC 38 alone: no value yet for parameter 2, and CC 38 is not taken as a knob either
+        assert_eq!(d.decode(&[0xB0, 38, 5], &s), None);
+        assert_eq!(d.decode(&[0xB0, 6, 0], &s).map(|(id, _)| id), Some("midi.nrpn.1.2".to_string()));
+    }
+
+    #[test]
+    fn nrpn_ids_and_messages() {
+        assert_eq!(parse_id("midi.nrpn.16.16383"), Some(("nrpn", 16, Some(16383))));
+        assert_eq!(parse_id("midi.nrpn.1.16384"), None);
+        assert_eq!(parse_id("midi.cc.1.128"), None);
+        assert_eq!(describe("midi.nrpn.3.258"), "NRPN 258 · ch 3");
+        assert_eq!(nrpn_message(1, 258, 1.0), Some(vec![0xB1, 99, 2, 0xB1, 98, 2, 0xB1, 6, 0x7F, 0xB1, 38, 0x7F]));
+        assert_eq!(nrpn_message(0, 0, f64::NAN), Some(vec![0xB0, 99, 0, 0xB0, 98, 0, 0xB0, 6, 0, 0xB0, 38, 0]));
+        assert_eq!(nrpn_message(16, 0, 0.5), None);
+        assert_eq!(nrpn_message(0, 16384, 0.5), None);
+    }
 
     #[test]
     fn parses_what_surfaces_use() {
