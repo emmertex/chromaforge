@@ -163,6 +163,25 @@ pub fn look(t: &Tokens, kind: ToastKind, fade: f32, m: &MessageSettings) -> Look
 }
 
 impl Look {
+    /// The same message in the Compact layout: the kit's window face and corners, its list-size text. Errors keep their
+    /// red edge. Sizes stay as they were, so the stack's room for each message holds.
+    #[must_use]
+    pub fn dense(mut self, ctx: &egui::Context, fade: f32) -> Self {
+        if !crate::look::active(ctx) {
+            return self;
+        }
+        let s = crate::look::style_ctx(ctx);
+        let face = crate::look::rows::window_frame(s);
+        self.fill = face.fill.gamma_multiply(fade);
+        if self.stroke == Stroke::NONE {
+            self.stroke = Stroke::new(s.grid.line, s.window.edge.gamma_multiply(fade));
+        }
+        self.text = s.ink.gamma_multiply(fade);
+        self.radius = f32::from(s.grid.radius) * self.font / 14.0;
+        self.font = s.text.list * self.font / 14.0;
+        self
+    }
+
     pub fn size(&self, text: egui::Vec2) -> egui::Vec2 {
         egui::vec2(text.x + 2.0 * self.pad_x, (text.y + 2.0 * self.pad_y).max(self.min_height))
     }

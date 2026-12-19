@@ -79,6 +79,7 @@ impl Indexes {
                 | Op::SetExported { .. }
                 | Op::SetMergeSources { .. }
                 | Op::SetPreview { .. }
+                | Op::SetSensorNoise { .. }
                 | Op::SetCaptured { .. }
                 | Op::SetFile { .. }
                 | Op::Relink { .. }
@@ -106,6 +107,7 @@ impl Indexes {
                 | Op::SetExported { .. }
                 | Op::SetMergeSources { .. }
                 | Op::SetPreview { .. }
+                | Op::SetSensorNoise { .. }
                 | Op::SetCaptured { .. }
                 | Op::SetMeta { .. }
                 | Op::SetAnalysis { .. }

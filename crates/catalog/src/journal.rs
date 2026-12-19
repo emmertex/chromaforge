@@ -79,6 +79,9 @@
 //! | 27 | AI aesthetic score (issue #488) | `Analysis.ai_aesthetic` |
 //! | 28 | checksummed records in the v4 store: every JSON value carries a CRC32 over table, key and value, so a bit flipped on disk is caught on open and on import (issue #1903); upgrading seals the older records in the same transaction | `crate::sealed` (store layout, no new field) |
 //! | 29 | a folder made in the app is listed in Folders before a photo is in it (issue #2000) | `FolderRecord.kept` |
+//! | 30 | the colour noise reduction of process V14 filters the sensor's noise, measured once per raw file by its decode and kept with the photo and its virtual copies | `Op::SetSensorNoise`, `Photo.sensor_noise` |
+//! | 31 | what a Nikon body records in its maker note: image number, mechanical shutter count, the serial and lens name it states, and its per-frame settings and readings | `Meta.image_number`, `Meta.mechanical_shutter_count`, `Meta.maker_serial`, `Meta.maker_lens` |
+//! | 32 | a lens correction the camera applies itself (Nikon Z) starts on for photos imported with it, which the record keeps | `EmbeddedLens.on_by_default` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -114,7 +117,7 @@ pub(crate) const FORMAT: &str = "lcc-catalog";
 pub(crate) const V4_FORMAT: &str = "lcc-catalog-db";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 29;
+pub const VERSION: u32 = 32;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]

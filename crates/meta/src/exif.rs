@@ -86,11 +86,8 @@ pub fn from_tiff(tiff: &Tiff) -> Metadata {
     {
         m.lens_spec = Some([a, b, c, d]);
     }
-    // Nikon DSLRs write neither LensModel nor LensSpecification, only the same four values in their maker note
-    if m.lens_spec.is_none() {
-        m.lens_spec = nikon_lens_spec(exif, m.make.as_deref(), tiff.order);
-    }
-    m.stabilization = nikon_vibration_reduction(exif, m.make.as_deref(), tiff.order);
+    // what a Nikon body records only in its maker note
+    crate::nikon::read_maker_note(&mut m, exif, tiff.order);
     m.orientation = ifd0.and_then(|i| i.u16(t::ORIENTATION)).filter(|v| (1..=8).contains(v)).map(Orientation::from_exif);
     // a SHORT 0xFFFF is how writers store -1 (rejected), not a five-star rating (adapted from craft-libs #967)
     m.rating = ifd0.and_then(|i| i.i64(t::RATING)).map(|r| if r == 0xFFFF { -1 } else { r.clamp(-1, 5) } as i8);
@@ -259,53 +256,11 @@ fn canon_maker_note_lens(data: &[u8], tiff: &Tiff) -> Option<String> {
     text(Some(&mn.ifd), CANON_LENS_MODEL)
 }
 
-/// Nikon maker note tag `0x0084` (Lens in the ExifTool Nikon tag names): shortest and longest focal length, then the
-/// widest aperture at each, as rationals, like Exif LensSpecification. Zero for a lens that doesn't report itself.
-const NIKON_LENS: u16 = 0x0084;
-
-/// Nikon maker note tag `0x001F` (VRInfo in the ExifTool Nikon tag names): a four-digit version (`0200` on the Z 7 and
-/// Z 8), then VibrationReduction (1 on, 2 off, 0 not available), then the VR mode and type. Every Z 7 and Z 8 raw of a
-/// 331-raw sample had it; the value follows the camera's VR setting (in-body, and the lens's VR with it).
-const NIKON_VR_INFO: u16 = 0x001F;
-
-/// Whether VR was on, as a Nikon camera records it; `None` when not recorded.
-fn nikon_vibration_reduction(exif: Option<&Ifd>, make: Option<&str>, order: lcc_tiff::ByteOrder) -> Option<bool> {
-    let make = make?;
-    if !make.trim().to_ascii_uppercase().starts_with("NIKON") {
-        return None;
-    }
-    let note = exif?.bytes(t::MAKER_NOTE)?;
-    let mn = lcc_tiff::makernote::parse_makernote(note, 0, note.len() as u64, order, make)?;
-    let v = mn.ifd.bytes(NIKON_VR_INFO)?;
-    if !v.get(..4)?.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    match v.get(4)? {
-        1 => Some(true),
-        2 => Some(false),
-        _ => None,
-    }
-}
-
-/// The lens a Nikon camera records in its maker note, when it's plausible.
-fn nikon_lens_spec(exif: Option<&Ifd>, make: Option<&str>, order: lcc_tiff::ByteOrder) -> Option<[f64; 4]> {
-    let make = make?;
-    if !make.trim().to_ascii_uppercase().starts_with("NIKON") {
-        return None;
-    }
-    let note = exif?.bytes(t::MAKER_NOTE)?;
-    let mn = lcc_tiff::makernote::parse_makernote(note, 0, note.len() as u64, order, make)?;
-    let s = mn.ifd.f64s(NIKON_LENS)?;
-    let [short, long, wide, narrow] = s.as_slice() else { return None };
-    let focal = |f: f64| f.is_finite() && f > 0.0 && f < 10_000.0;
-    let aperture = |a: f64| a.is_finite() && a > 0.0 && a < 100.0;
-    (focal(*short) && focal(*long) && long >= short && aperture(*wide) && aperture(*narrow)).then_some([*short, *long, *wide, *narrow])
-}
-
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) mod tests {
     use super::*;
+    use crate::nikon::{NIKON_LENS, NIKON_VR_INFO};
     use lcc_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
 
     fn capture_time_tiff(original: Option<&str>, digitized: Option<&str>, ifd0_time: Option<&str>, xmp: Option<&str>) -> Vec<u8> {

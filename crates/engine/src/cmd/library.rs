@@ -1285,11 +1285,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let sets_semantic = p.get("semantic").is_some();
                 let sets_only = p.get("only").is_some();
-                s.filter = f;
+                let before = std::mem::replace(&mut s.filter, f);
                 if sets_semantic {
                     if let Some(q) = s.filter.semantic.clone() {
-                        if !sets_only {
-                            s.apply_semantic_filter("library.filter", Some(&q), None, None)?;
+                        if !sets_only && let Err(e) = s.apply_semantic_filter("library.filter", Some(&q), None, None) {
+                            // (a search that didn't happen is not shown as one: nothing of this call is kept)
+                            s.filter = before;
+                            return Err(e);
                         }
                     } else if !sets_only {
                         s.filter.only.clear();

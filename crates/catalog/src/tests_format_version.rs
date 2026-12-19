@@ -243,6 +243,7 @@ fn op_variants_are_versioned() {
             Op::SetSavedLocation { .. } => 6,
             Op::SetAlbumCreation { .. } => 7,
             Op::SetAsShotWb { .. } => 8,
+            Op::SetSensorNoise { .. } => 30,
             Op::SetAlbumPhotoOrder { .. } => 9,
             Op::SetVideoMeta { .. } | Op::SetVideoTrim { .. } | Op::SetVideoPoster { .. } => 10,
             Op::SetHistoryCursor { .. } => 11,
@@ -260,12 +261,12 @@ fn op_variants_are_versioned() {
         id,
         record: Box::new(crate::VignettingMapRecord { map, photo: None, added: String::new(), withdrawn: false }),
     });
-    let newest = since(&Op::SetCullReport { id: crate::PhotoId(1), report: None });
+    let newest = since(&Op::SetSensorNoise { id: crate::PhotoId(1), noise: None });
     assert!(newest <= VERSION, "an op newer than the current format version");
     // the row of the version the newest op came with names it
     let rows = documented_versions();
     let row = rows.iter().find(|(v, _)| *v == newest).map(|(_, text)| text.as_str());
-    assert!(row.is_some_and(|t| t.contains("Op::SetCullReport")), "the format table's row for v{newest} should list Op::SetCullReport");
+    assert!(row.is_some_and(|t| t.contains("Op::SetSensorNoise")), "the format table's row for v{newest} should list Op::SetSensorNoise");
 }
 
 /// The format table in `journal`'s docs lists every version from 1 to the current one, once each, and the current
@@ -578,4 +579,34 @@ fn how_a_merge_was_made_round_trips_and_older_merge_sources_load() {
     let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(loaded.photo(id).unwrap().merge_sources.as_ref().map(|s| s.registration.clone()), Some(None));
     assert_eq!(r.upgraded_from, Some(21));
+}
+
+/// Sensor noise (format 30): unset it is not written, a measurement round-trips, one that is not a number is refused,
+/// and a library from the previous format opens without one.
+#[test]
+fn sensor_noise_round_trips_and_old_libraries_load() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let mut c = base.clone();
+    assert!(!c.to_snapshot().contains("sensor_noise"), "unset, it is not written");
+    let noise = crate::SensorNoiseRecord { a: 2.1e-5, b: 3.0e-7, version: 1 };
+    let inverse = c.apply(Op::SetSensorNoise { id, noise: Some(noise) }).unwrap();
+    assert_eq!(c.photo(id).unwrap().sensor_noise, Some(noise));
+    let snap = c.to_snapshot();
+    assert!(snap.contains("sensor_noise"));
+    for bad in [f32::NAN, -1e-6, 1.5] {
+        let r = c.apply(Op::SetSensorNoise { id, noise: Some(crate::SensorNoiseRecord { a: bad, ..noise }) });
+        assert!(r.is_err(), "a = {bad} is refused");
+    }
+    assert!(c.apply(Op::SetSensorNoise { id, noise: Some(crate::SensorNoiseRecord { a: 0.0, b: 0.0, version: 1 }) }).is_err());
+    assert_eq!(c.photo(id).unwrap().sensor_noise, Some(noise), "a refused measurement changes nothing");
+    c.apply(inverse).unwrap();
+    assert_eq!(c.photo(id).unwrap().sensor_noise, None);
+
+    // a format-29 snapshot (no such field) opens and is upgraded
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(29, &base, ""));
+    let (_, loaded, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!(loaded.photo(id).unwrap().sensor_noise, None);
+    assert_eq!(r.upgraded_from, Some(29));
 }

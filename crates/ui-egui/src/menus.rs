@@ -5,9 +5,9 @@ use crate::json_ext::JsonExt as _;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::LccApp;
 use crate::pick::{PickRequest, Picked};
 use crate::state::{BeforeAfter, Dialog, RightPanel, ViewMode, Zoom};
+use crate::{CommandError, LccApp};
 
 /// (id, label, shortcut, menu path)
 pub type UiCommand = (&'static str, &'static str, Option<&'static str>, &'static str);
@@ -127,8 +127,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("compare.set", "Show in Compare", None, ""),
     ("compare.makeSelect", "Make Candidate the Select", None, "View"),
     ("view.autoAdvance", "Auto Advance", None, "Photo"),
-    // F6 (Classic's key, `shortcuts::ALIASES`); `/` is Deselect Active Photo
-    ("view.filmstrip", "Filmstrip", None, "Window>Panels"),
+    // the older id of `panel.bottom`, which holds the key (F6)
+    ("view.filmstrip", "Filmstrip", None, ""),
     ("view.leftPanel", "My Photos Panel", Some("Cmd+Shift+L"), "Window>Panels"),
     ("view.rightPanel", "Right Panel", None, "Window>Panels"),
     ("view.beforeAfter", "Compare Before and After", Some("Y"), "View>Before/After"),
@@ -141,6 +141,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.zoomToggle", "Toggle Zoom", Some("Z"), "View>Zoom"),
     // the ratio a click (and Z / Space) zooms to
     ("view.clickZoom", "Click Zoom Ratio", None, ""),
+    // the zoom control's levels as percentages or as ratios
+    ("view.zoomLabels", "Zoom Level Labels", None, ""),
     ("view.navigate", "Set Image Zoom and Pan", None, ""),
     ("view.zoomLevel", "Zoom Level", None, ""),
     ("view.zoomIn", "Zoom In", Some("Cmd+="), "View>Zoom"),
@@ -327,7 +329,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.slideshowOptions", "Slideshow Options…", None, "Window>Slideshow"),
     ("dialog.slideshowExport", "Export Slideshow…", None, "Window>Slideshow"),
     ("app.slideshowExport", "Export Slideshow", None, ""),
-    ("view.secondWindow", "Second Window", Some("Cmd+F11"), "Window"),
+    ("view.secondWindow", "Show Secondary Display", Some("Cmd+F11"), "Window"),
     ("tool.keywordPainter", "Keyword Painter", None, ""),
     ("tool.painter", "Painter", Some("Cmd+Alt+K"), "Library"),
     ("view.gridCellStyle", "Grid Cell Style", None, ""),
@@ -406,7 +408,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // a merged pixel-shift photo's other frames go to Recently Deleted (frame 01 and the merged photo stay)
     (DELETE_SOURCES_ID, DELETE_SOURCES_LABEL, None, "Photo>Photo Merge"),
     ("file.addPhotos", "Import Photos…", None, "File"),
-    // the workspace tabs (Settings ▸ Import ▸ Import as a tab; OneSlips LR-IMP-WINDOW)
+    // the workspace tabs (Settings ▸ Import ▸ Cull before import; OneSlips LR-IMP-WINDOW)
     ("view.importTab", "Browse Tab", None, "Window>Modules"),
     ("view.libraryTab", "Library Tab", None, "Window>Modules"),
     // {what?: picks|selected|all}: the Import tab's big button
@@ -470,6 +472,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("catalog.promptAtStartup", "Ask Which Catalog to Open at Launch", None, ""),
     ("dialog.catalogSettings", "Catalog Settings…", None, "Edit"),
     ("dialog.exportCatalog", "Export as Catalog…", None, "File>Catalog"),
+    // the desktop's restore from a backup of the catalog (the web build has its own: `file.restoreLibrary`)
+    ("dialog.restoreCatalog", "Restore Catalog from Backup…", None, "File>Catalog"),
+    ("catalog.restoreStart", "Restore Catalog", None, ""),
     ("dialog.importCatalog", "Import from Another Catalog…", None, "File>More Imports"),
     crate::legacy::IMPORT_LIBRARY,
     ("app.recentLibraries", "Recent Catalogs", None, ""),
@@ -539,6 +544,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("surface.uninstallPlugin", "Remove the Surface Plugin", None, ""),
     ("surface.midi", "MIDI Controllers", None, ""),
     ("surface.midiPort", "Use a MIDI Port", None, ""),
+    ("surface.midiPickup", "MIDI Faders Take Over at the Value", None, ""),
+    ("surface.midiFeedback", "Send Values Back to MIDI Controllers", None, ""),
+    ("surface.midiLayout", "Add a MIDI Controller's Built-In Layout", None, ""),
     ("surface.midiControl", "Set Up a MIDI Control", None, ""),
     ("surface.midiInput", "MIDI Controller Input", None, ""),
     // the on-screen overlay (`panels::surface_osd`): its settings, for keys and agents
@@ -849,6 +857,41 @@ fn prompt_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let value = p.get("value").and_then(Value::as_str).unwrap_or("");
     crate::panels::dialogs::prompt(app, title, hint, value, command, params, key);
     Ok(Value::Null)
+}
+
+/// `app.contactSheet`: ask for the file when none is given, then render the sheet in the background. Its own
+/// function, not an arm of [`run_ui_command`], so that a sheet too large for this computer keeps its figures.
+pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value, CommandError> {
+    let id = "app.contactSheet";
+    if app.export.is_some() {
+        return Err("an export is already running".into());
+    }
+    let mut params = p.clone();
+    if p.get("path").is_none() {
+        // whether the sheet can be made, and is wanted, before a file name is asked for
+        let asked = if p.is_null() { json!({}) } else { p.clone() };
+        lcc_engine::creations::contact_sheet_allowed(&mut app.session, &asked)?;
+        let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
+        let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
+            Picked::Now(paths) => paths,
+            Picked::Later => return Ok(Value::Null),
+            Picked::Unavailable => return Err("no save dialog on this platform; supply path".into()),
+        };
+        let Some(path) = paths.first() else { return Ok(Value::Null) };
+        *params.field_mut("path") = json!(path);
+    }
+    // The sheet is always a PDF and `export.contactSheet` refuses any other name. The save
+    // dialog's answer reaches here in `path` (pick::poll runs the command again with it),
+    // like a path a script gives, so the name is completed here whichever way it came: a
+    // dialog that returned a bare name (rfd/GTK may not add the filter's extension) gets
+    // `.pdf`, as does a script's bare name; `export.contactSheet` stays strict.
+    // A name that had to be completed was never checked by the dialog's own "replace?"
+    // question (that asked about the bare name), so it must not land on an existing file.
+    if let Some(given) = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        let path = completed_pdf_path(given, |p| std::path::Path::new(p).exists())?;
+        *params.field_mut("path") = json!(path);
+    }
+    crate::export_task::start_contact_sheet(app, &params)
 }
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
@@ -1526,10 +1569,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => Err("not available here: on the desktop the catalog is a folder; back it up with your other files".into()),
             }
         }
-        "view.filmstrip" => {
-            app.ui.filmstrip = !app.ui.filmstrip;
-            Ok(Value::Null)
-        }
+        // the older id of `panel.bottom` (same switch, same key): kept so menus, scripts and saved keys keep working
+        "view.filmstrip" => crate::module::run(app, "panel.bottom", p).unwrap_or(Ok(Value::Null)).map(|_| Value::Null),
         "view.lockZoomPosition" | "view.scrollByRow" | "view.mirrorImage" => {
             // {on?: bool} (toggles when omitted) → {on}: view-only switches (`crate::view_state`)
             let flag = match id {
@@ -1606,18 +1647,45 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "view.zoomFit" => {
-            app.ui.zoom = Zoom::Fit;
+            // the zoom control's Fit choice (and what a click on a zoomed photo goes back to)
+            app.ui.zoom = app.ui.choose_zoom_level("fit").unwrap_or(Zoom::Fit);
             Ok(Value::Null)
         }
         "view.zoom100" => {
-            app.ui.zoom = Zoom::Percent(100.0);
+            // the zoom control's 100 % button; the level its list remembers is left alone
+            app.ui.zoom = app.ui.choose_zoom_level(crate::state::HUNDRED_LEVEL).unwrap_or(Zoom::Percent(100.0));
             Ok(Value::Null)
         }
         "view.zoomToggle" => {
-            // the same ratio a click on the photo zooms to; zooming in centres on the camera's focus
-            // point when the photo has one (View ▸ Zoom to Focus Point)
-            let zoom_in = app.ui.zoom == Zoom::Fit;
-            app.ui.zoom = if zoom_in { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
+            // {space?: true}: Space rather than Z. As in Lightroom: in a grid it opens the active photo in the
+            // loupe, Z at the zoom last used and Space at the Fit/Fill choice; the next Z goes back to the
+            // grid, the next Space toggles to the percentage and stays. In the loupe it does what a click on
+            // the photo does: Fit or Fill → the control's percentage, a percentage → its Fit/Fill choice;
+            // zooming in centres on the camera's focus point when the photo has one (View ▸ Zoom to Focus Point)
+            let space = p.get("space").and_then(Value::as_bool).unwrap_or(false);
+            if app.ui.view.is_grid() {
+                if app.session.active().is_none() {
+                    return Some(Ok(Value::Null));
+                }
+                let grid = app.ui.view;
+                let opened = app.run("view.loupe", json!({}));
+                if opened.is_ok() {
+                    app.ui.grid_style = grid;
+                    app.ui.z_opened = !space;
+                    if space {
+                        app.ui.zoom = app.ui.fit_fill_target();
+                    }
+                    app.ui.zoom_anim = false;
+                }
+                return Some(opened.map(|_| Value::Null));
+            }
+            if app.ui.z_opened && !space && app.ui.view == ViewMode::Detail && app.ui.module == crate::module::ModuleId::Library {
+                loupe_to_grid(app);
+                return Some(Ok(Value::Null));
+            }
+            app.ui.z_opened = false;
+            let zoom_in = matches!(app.ui.zoom, Zoom::Fit | Zoom::Fill);
+            app.ui.zoom = app.ui.click_zoom_next();
             app.ui.zoom_anim = true;
             if zoom_in
                 && app.ui.settings.zoom_to_focus
@@ -1629,15 +1697,41 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "view.clickZoom" => {
-            // {ratio?: 1|2|3|4|8|11} → {ratio}
-            if let Some(r) = p.get("ratio").and_then(Value::as_f64) {
-                let pct = (r * 100.0).round() as u32;
-                if !crate::state::CLICK_ZOOMS.contains(&pct) {
-                    return Some(Err(format!("view.clickZoom: ratio {r} (1, 2, 3, 4, 8 or 11)")));
+            // {ratio?: 1|2|3|4|8|16, level?: a level name} → {ratio, level}: the control's percentage component,
+            // what a click on the photo zooms to (the level most recently chosen in the control)
+            let level = match (p.get("level"), p.get("ratio")) {
+                (Some(l), _) if !l.is_null() => match l.as_str() {
+                    Some(n) if !matches!(n, "fit" | "fill" | "Fit" | "Fill") && crate::state::zoom_level(n).is_some() => Some(n.to_string()),
+                    _ => return Some(Err(format!("view.clickZoom: level {l} is not a level (1:16 … 16:1)"))),
+                },
+                (_, Some(r)) if !r.is_null() => {
+                    let level = r.as_f64().and_then(|r| {
+                        crate::state::ZOOM_LEVELS.iter().find(|l| l.1 >= 100.0 && (f64::from(l.1) - r * 100.0).abs() < 0.5).map(|l| l.0.to_string())
+                    });
+                    match level {
+                        Some(l) => Some(l),
+                        None => return Some(Err(format!("view.clickZoom: ratio {r} (1, 2, 3, 4, 8 or 16)"))),
+                    }
                 }
-                app.ui.click_zoom = pct;
+                _ => None,
+            };
+            if let Some(level) = level {
+                app.ui.choose_zoom_level(&level);
             }
-            Ok(json!({"ratio": app.ui.click_zoom / 100}))
+            let pct = app.ui.click_zoom;
+            let level = crate::state::nearest_level(pct).0;
+            Ok(json!({"ratio": if pct >= 100.0 { json!((pct / 100.0).round() as u32) } else { json!(pct / 100.0) }, "level": level}))
+        }
+        "view.zoomLabels" => {
+            // {format?: "percent"|"ratio"} → {format}: how the zoom control names its levels
+            match p.get("format") {
+                None | Some(Value::Null) => {}
+                Some(v) => match v.as_str().and_then(crate::state::ZoomLabels::parse) {
+                    Some(f) => app.ui.settings.zoom_ratio_labels = f == crate::state::ZoomLabels::Ratio,
+                    None => return Some(Err(format!("view.zoomLabels: format {v} (percent or ratio)"))),
+                },
+            }
+            Ok(json!({"format": app.ui.zoom_labels().id()}))
         }
         "view.zoomIn" | "view.zoomOut" if app.ui.view.is_grid() && (id == "view.zoomOut" || app.session.active().is_some()) => {
             // as in Lightroom: in a grid Cmd+= opens the active photo in the loupe at Fit, and Cmd+- does nothing.
@@ -1656,14 +1750,21 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
         }
         "view.zoomIn" | "view.zoomOut" => {
-            // the fixed levels 1:4 … 11:1 (state::ZOOM_LEVELS); out of the first one is Fit
+            // the fixed levels 1:16 … 16:1 (state::ZOOM_LEVELS); out of the first one is Fit
             let cur = match app.ui.zoom {
                 Zoom::Percent(p) => p,
+                // zooming out of Fit or Fill stays at Fit; zooming in starts from 1:4
+                _ if id == "view.zoomOut" => crate::state::ZOOM_LEVELS[0].1,
                 _ => 25.0,
             };
-            app.ui.zoom = match crate::state::zoom_step(cur, id == "view.zoomIn") {
-                Some(p) => Zoom::Percent(p),
-                None => Zoom::Fit,
+            // the step is a choice in the zoom control: it lands on a level, which becomes the percentage
+            // choice (the control shows it, and a click then toggles to it); out of the first level is Fit
+            let level = crate::state::zoom_step(cur, id == "view.zoomIn")
+                .and_then(|p| crate::state::ZOOM_LEVELS.iter().find(|l| (l.1 - p).abs() < 0.01).map(|l| l.0));
+            // (out of the first level goes to the Fit/Fill choice, which the step leaves as it is)
+            app.ui.zoom = match level.and_then(|name| app.ui.choose_zoom_level(name)) {
+                Some(z) => z,
+                None => app.ui.fit_fill_target(),
             };
             Ok(Value::Null)
         }
@@ -1695,7 +1796,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let zoom = match p.get("zoom") {
                 Some(v) => match serde_json::from_value::<Zoom>(v.clone()) {
                     Ok(Zoom::Percent(p)) if !p.is_finite() || p <= 0.0 || p > crate::state::MAX_ZOOM => {
-                        return Some(Err("view.navigate: zoom percent must be greater than 0 and at most 1100".into()));
+                        return Some(Err("view.navigate: zoom percent must be greater than 0 and at most 1600".into()));
                     }
                     Ok(z) => z,
                     Err(e) => return Some(Err(format!("view.navigate: {e}"))),
@@ -2648,54 +2749,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.dialog = Some(Dialog::ContactSheet { options: lcc_engine::creations::ContactSheetOptions::default() });
             Ok(Value::Null)
         }
-        // File ▸ Print… / Printer…, Print ▸ Print…, ⌘P: the Print module; in it, its Print button
-        // (to the printer or file its Print Job panel names)
-        "dialog.print" => {
-            if app.ui.module != crate::module::ModuleId::Print {
-                return Some(app.run("module.print", json!({})));
-            }
-            app.run("printui.print", p.clone())
-        }
-        // Print to PDF: the Print module's layout and Print Job settings, as a PDF file
-        "app.print" => {
-            let mut params = p.clone();
-            if !params.is_object() {
-                params = json!({});
-            }
-            *params.field_mut("destination") = json!("pdf");
-            app.run("printui.print", params)
-        }
-        "app.contactSheet" => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
-            }
-            let mut params = p.clone();
-            if p.get("path").is_none() {
-                let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
-                let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
-                    Picked::Now(paths) => paths,
-                    Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable => return Some(Err("no save dialog on this platform; supply path".into())),
-                };
-                let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
-                *params.field_mut("path") = json!(path);
-            }
-            // The sheet is always a PDF and `export.contactSheet` refuses any other name. The save
-            // dialog's answer reaches this arm in `path` (pick::poll runs the command again with it),
-            // like a path a script gives, so the name is completed here whichever way it came: a
-            // dialog that returned a bare name (rfd/GTK may not add the filter's extension) gets
-            // `.pdf`, as does a script's bare name; `export.contactSheet` stays strict.
-            // A name that had to be completed was never checked by the dialog's own "replace?"
-            // question (that asked about the bare name), so it must not land on an existing file.
-            if let Some(given) = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                let path = match completed_pdf_path(given, |p| std::path::Path::new(p).exists()) {
-                    Ok(path) => path,
-                    Err(e) => return Some(Err(e)),
-                };
-                *params.field_mut("path") = json!(path);
-            }
-            crate::export_task::start_contact_sheet(app, &params)
-        }
         // File ▸ Export…, ⇧⌘E, the Export buttons: the Export dialog over whatever is on screen, so
         // exporting or cancelling leaves you where you were, with the same photos selected. The
         // module bar still opens the Export module
@@ -2758,7 +2811,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "dialog.faceModel" => {
             let path = match p.get("path").and_then(Value::as_str) {
                 Some(x) => Some(x.to_string()),
-                None => app.services.pick_model_file.as_mut().and_then(|f| f().into_iter().next()),
+                None => {
+                    let req = PickRequest::file(crate::i18n::tr("Add a Face Recognition Model"), crate::i18n::tr("Face models (ONNX)"), &["onnx"]);
+                    match crate::pick::ask(app, id, p, "path", req, |s| s.pick_model_file.as_mut().map(|f| f())) {
+                        Picked::Now(v) => v.into_iter().next(),
+                        Picked::Later => None,
+                        Picked::Unavailable => return Some(Err("no file dialog here: pass `path`".into())),
+                    }
+                }
             };
             match path {
                 Some(path) => crate::panels::faces::open_dialog(app, &path),
@@ -3071,7 +3131,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     return Some(import_into_album(app, p, r));
                 }
             }
-            // Import as a tab (the default): Import… shows the Import tab; the review stays for
+            // Cull before import on: Import… shows the Import tab; the review stays for
             // files and folders given outright
             if crate::import_tab::enabled(app) {
                 return Some(crate::import_tab::switch(app, crate::import_tab::Tab::Import));
@@ -3384,7 +3444,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     None => return Some(Err("no camera or memory card found".into())),
                 },
             };
-            // Import as a tab: the card's photos are browsed there, for culling before the import
+            // Cull before import on: the card's photos are browsed there, for culling before the import
             if crate::import_tab::enabled(app) && p.get("path").is_none() && p.get("album").is_none() {
                 let dcim = std::path::Path::new(&path).join("DCIM");
                 let at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path };
@@ -3975,10 +4035,19 @@ fn thumb_size_view(app: &LccApp) -> bool {
         || (app.ui.module == crate::module::ModuleId::Library && app.ui.view == ViewMode::Detail)
 }
 
+/// Leave the loupe for the grid it was opened from, as Lightroom does for a second Z, a double-click on the
+/// photo and a second click on Fit (`view.photoGrid` / `view.squareGrid`).
+pub(crate) fn loupe_to_grid(app: &mut LccApp) {
+    app.ui.z_opened = false;
+    let id = if grid_to_return_to(app) == ViewMode::SquareGrid { "view.squareGrid" } else { "view.photoGrid" };
+    let _ = app.run(id, json!({}));
+}
+
 /// The grid a loupe returns to: the grid shown last (View ▸ Grid, the loupe toggle), else Photo Grid.
 fn grid_to_return_to(app: &LccApp) -> ViewMode {
     if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
 }
+
 /// `tool.done` (Return) has a tool to commit: a tool panel is open (Crop, Remove, Red Eye, Masking) or Guided
 /// Upright (Transform section) is armed, no dialog. Otherwise Return is free (a loupe clip takes it:
 /// `video_ui::handle_keys`).

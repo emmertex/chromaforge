@@ -11,13 +11,10 @@
       {
         "method": "engine.execute",
         "params": {
-          "command": "app.settings"
-        }
-      },
-      {
-        "method": "ui.clickWidget",
-        "params": {
-          "id": "button:settingsTab-connections"
+          "command": "app.settings",
+          "params": {
+            "tab": "connections"
+          }
         }
       }
     ]

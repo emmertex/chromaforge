@@ -83,7 +83,9 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// per cent of gain at the edge); `FixVignetteRadial` follows the optical frame the pipeline's lens uses (a sub-pixel move of
 /// every DNG and Fujifilm vignette); a Fujifilm RAF's list applies the vignette gain before the warp; and a crop one pixel
 /// across is no crop in any reader (`lcc_raw::Rect::default_crop`). (`LOOK_VERSION` 31 covers the fitted looks.)
-pub const RENDER_CACHE_VERSION: u64 = 96;
+/// 98: a Nikon DSLR raw whose lens only the maker note names takes that lens's database profile, when its switch is
+/// on (97 is taken by the Nikon Z corrections).
+pub const RENDER_CACHE_VERSION: u64 = 98;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -251,6 +253,13 @@ pub struct LoadOptions {
     /// ([`crate::files::export_bin_factor`]); without a block that leaves enough, the whole sensor is demosaiced and
     /// kept whole. Off: the preview levels' binning (a block that leaves 90 % of `max_edge`) and a box fit to it.
     pub keep_binned: bool,
+    /// Measure a raw's sensor noise on its mosaic while it is decoded ([`lcc_pipeline::sensor_noise`]), for the colour
+    /// noise reduction of process V14 on, which filters that noise. Off for an edit on V13 or earlier, which never pays
+    /// for it; a source decoded without it does not serve an edit that wants it.
+    pub sensor_noise: bool,
+    /// The sensor noise the catalog holds for the file (`Photo::sensor_noise`, of this build's measurement), as the bits
+    /// of `a` and `b`: taken instead of measuring again. Not a setting: [`DecodedSource::serves`] ignores it.
+    pub known_noise: Option<[u32; 2]>,
 }
 
 impl Default for LoadOptions {
@@ -275,6 +284,8 @@ impl LoadOptions {
             decoders: crate::raw_decoder::key(),
             path: None,
             keep_binned: false,
+            sensor_noise: s.process.process() >= lcc_develop::Process::V14,
+            known_noise: None,
         }
     }
 
@@ -292,6 +303,11 @@ impl LoadOptions {
         if !o.camera_look && !crate::camera_profiles::photo_profile(p).is_some_and(|d| d.has_look()) {
             o.camera_look = true;
         }
+        // the catalog's measurement of the file, when it is this build's
+        o.known_noise = p
+            .sensor_noise
+            .filter(|n| n.version == lcc_pipeline::sensor_noise::MEASUREMENT_VERSION && n.is_valid())
+            .map(|n| [n.a.to_bits(), n.b.to_bits()]);
         o
     }
 
@@ -440,7 +456,9 @@ impl DecodedSource {
                 && (self.options.highlight == options.highlight || !info.is_some_and(|i| i.raw))
                 && (self.options.decoders == options.decoders || !info.is_some_and(|i| i.raw))
                 // (an export's binned source is not the size a view's level is)
-                && (self.options.keep_binned == options.keep_binned || !info.is_some_and(|i| i.raw)))
+                && (self.options.keep_binned == options.keep_binned || !info.is_some_and(|i| i.raw))
+                // (a decode that measured the sensor noise serves one that does not want it, not the other way round)
+                && (self.options.sensor_noise || !options.sensor_noise || !info.is_some_and(|i| i.raw)))
     }
 
     /// The picture to develop for a Denoise `amount` (0 to 1, see [`DevelopSettings::denoise_amount`]): the plain one,
@@ -2540,6 +2558,14 @@ pub(crate) fn photo_corrections(p: &Photo) -> u64 {
     if p.develops_raw() { corrections_term(&p.meta.camera_serial, &p.file_name) } else { 0 }
 }
 
+/// `k`'s key with `term` in it when it is not 0.
+fn with_term(mut k: Hasher128, term: u64) -> Hash128 {
+    if term != 0 {
+        k.u64(term);
+    }
+    k.finish()
+}
+
 /// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
 /// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and (a render from a denoised picture) its
 /// `salt`.
@@ -2646,10 +2672,15 @@ fn embedded_thumb_key(k: Hash128) -> Hash128 {
 
 /// What identifies a photo's pixels for caching: its content hash, else its source.
 pub fn content_key(p: &Photo) -> String {
-    match (&p.content_hash, &p.source) {
-        (Some(h), _) => h.clone(),
+    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size)
+}
+
+/// [`content_key`] from the parts of a photo that make it (a restore reads only these from the catalog it checks caches against).
+pub fn content_key_of(content_hash: Option<&str>, source: &Source, file_size: u64) -> String {
+    match (content_hash, source) {
+        (Some(h), _) => h.to_string(),
         (None, Source::Demo { scene }) => format!("demo:{scene}"),
-        (None, Source::File { path }) => format!("file:{path}:{}", p.file_size),
+        (None, Source::File { path }) => format!("file:{path}:{file_size}"),
     }
 }
 
@@ -2853,7 +2884,11 @@ impl crate::Session {
             0
         };
         // (and a Content-Aware spot when its network is switched, arrives or goes)
-        let salt = self.media.denoise_salt(id, &settings) ^ models ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots);
+        // (and a linear DNG whose render an update of the app changed)
+        let salt = self.media.denoise_salt(id, &settings)
+            ^ models
+            ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots)
+            ^ crate::linear_dng::cache_term(&p);
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -2965,15 +3000,15 @@ impl crate::Session {
 
     /// Cache key of a variant thumbnail ([`Self::variant_job`]).
     pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize) -> Hash128 {
-        Hasher128::new()
-            .str(&pixels_key(p))
+        let mut k = Hasher128::new();
+        k.str(&pixels_key(p))
             .str("variant")
             .u64(settings.hash64())
             .u64(edge as u64)
             .u64(RENDER_CACHE_VERSION)
             .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p))
-            .finish()
+            .u64(sensor_key(p));
+        with_term(k, crate::linear_dng::cache_term(p))
     }
 
     /// A thumbnail of `id` rendered with `settings` instead of its own (profile and preset
@@ -3104,15 +3139,15 @@ impl crate::Session {
 
     /// Size-independent cache key of a photo's view render (loupe) for its current settings.
     fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
-        Hasher128::new()
-            .str(&pixels_key(p))
+        let mut k = Hasher128::new();
+        k.str(&pixels_key(p))
             .str("view")
             .u64(if apply_crop { p.develop.hash64() } else { without_crop(&p.develop).hash64() })
             .u64(apply_crop as u64)
             .u64(RENDER_CACHE_VERSION)
             .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p))
-            .finish()
+            .u64(sensor_key(p));
+        with_term(k, crate::linear_dng::cache_term(p))
     }
 
     /// Key of the photo's 1:1 preview (Build 1:1 Previews): kept apart from the standard view
@@ -3443,7 +3478,8 @@ impl crate::Session {
         {
             if let Some(info) = &src.info {
                 self.learn_as_shot_wb(r.photo, info);
-                self.learn_file_lens(r.photo, info);
+                self.learn_file_lens(r.photo, info, src.from_proxy);
+                self.learn_sensor_noise(r.photo, info);
             }
             if !src.from_proxy {
                 self.learn_upright_size(r.photo, src.image.width, src.image.height);
@@ -3479,6 +3515,27 @@ impl crate::Session {
     /// reference) until its file is next decoded (issue #730). Bookkeeping, not an undo step; the look does not
     /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
     /// says and what a smart preview renders with. Only for raws edited in Kelvin.
+    /// Record the sensor noise a decode of `id`'s file measured ([`SourceInfo::sensor_noise`]) with the photo and every
+    /// virtual copy of it (they share the file), so the file is measured once: later decodes take it from the catalog
+    /// ([`LoadOptions::known_noise`]). Bookkeeping, not an undo step; nothing is written when the catalog already holds
+    /// this build's measurement.
+    fn learn_sensor_noise(&mut self, id: PhotoId, info: &SourceInfo) {
+        let Some(n) = info.sensor_noise.as_deref() else { return };
+        let Some(p) = self.catalog.photo(id) else { return };
+        let record = lcc_catalog::SensorNoiseRecord { a: n.a, b: n.b, version: lcc_pipeline::sensor_noise::MEASUREMENT_VERSION };
+        if !record.is_valid() || p.sensor_noise == Some(record) {
+            return;
+        }
+        let root = p.copy_of.unwrap_or(p.id);
+        let ids: Vec<PhotoId> =
+            self.catalog.photos().filter(|q| (q.id == root || q.copy_of == Some(root)) && q.sensor_noise != Some(record)).map(|q| q.id).collect();
+        for photo in ids {
+            if let Err(e) = self.apply_system(Op::SetSensorNoise { id: photo, noise: Some(record) }) {
+                log::warn!("photo {}: sensor noise not recorded: {e}", photo.0);
+            }
+        }
+    }
+
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(p) = self.catalog.photo(id) else { return };
         if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
@@ -3526,11 +3583,21 @@ impl crate::Session {
     /// Record the file's own lens correction a decode of photo `id` read (`info`) when the catalog holds another: a raw
     /// imported before its camera's in-file correction was read renders with the decode's lens, while the Optics panel
     /// and the crop read the catalog's copy and said there was no profile until Reload. Bookkeeping, not an undo step.
-    /// A decode without a file correction (none, or a database profile matched by name) changes nothing, and a lens the
-    /// user picked keeps the copy their pick resolved to ([`crate::lens_profiles::resolve_picked`]).
-    fn learn_file_lens(&mut self, id: PhotoId, info: &SourceInfo) {
-        let Some(lens) = info.lens.filter(|_| info.lens_from_file) else { return };
+    /// A decode without a file correction (none, or a database profile matched by name) changes nothing, except for a
+    /// catalog import's unread original, whose stand-in the decode of the raw itself (not of a smart preview) replaces
+    /// ([`crate::cmd::convert::stand_in_was_wrong`]). A lens the user picked keeps the copy their pick resolved to
+    /// ([`crate::lens_profiles::resolve_picked`]).
+    fn learn_file_lens(&mut self, id: PhotoId, info: &SourceInfo, from_proxy: bool) {
         let Some(p) = self.catalog.photo(id) else { return };
+        if info.raw && !from_proxy && crate::cmd::convert::stand_in_was_wrong(p, info.lens.as_ref(), info.lens_from_file) {
+            let ops = crate::cmd::convert::drop_stand_in_ops(id, p, info.lens);
+            if let Err(e) = self.apply_system(Op::Batch { ops }) {
+                log::warn!("photo {}: lens correction not recorded: {e}", id.0);
+            }
+            return;
+        }
+        let Some(mut lens) = info.lens.filter(|_| info.lens_from_file) else { return };
+        lens = crate::cmd::convert::with_record_default(lens, p);
         if p.embedded_lens.as_deref() == Some(&lens) || p.develop.optics.lens.is_some() {
             return;
         }
@@ -3721,7 +3788,8 @@ impl crate::Session {
         let image = r.image.clone();
         if let Some(info) = &r.info {
             self.learn_as_shot_wb(id, info);
-            self.learn_file_lens(id, info);
+            self.learn_file_lens(id, info, r.from_proxy);
+            self.learn_sensor_noise(id, info);
         }
         self.media.insert_source(id, level, r);
         Ok(image)
@@ -3745,7 +3813,8 @@ impl crate::Session {
                     let image = r.image.clone();
                     if let Some(info) = &r.info {
                         self.learn_as_shot_wb(id, info);
-                        self.learn_file_lens(id, info);
+                        self.learn_file_lens(id, info, r.from_proxy);
+                        self.learn_sensor_noise(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
@@ -4241,6 +4310,41 @@ mod thumbnail_hash_tests {
         assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
         let s = decode(false);
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().embedded_lens, None, "a database profile is not the file's own");
+        // a camera's own correction learnt from a decode takes the record's default: off for a photo catalogued without
+        // it, on for a catalog import's unread original; neither changes its switch or edited state
+        let own = lcc_develop::EmbeddedLens { on_by_default: true, ..corr(0.2) };
+        for pending in [false, true] {
+            let mut s = session();
+            let mut p = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+            p.id = PhotoId(2);
+            p.embedded_lens = pending.then(|| Box::new(crate::files::unread_camera_lens()));
+            Arc::make_mut(&mut p.develop).optics.lens_profile = pending;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            s.media.file_loader = Some(Arc::new(move |_, _, _| {
+                Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, lens: Some(own), lens_from_file: true, ..SourceInfo::default() }))
+            }));
+            let r = s.render_job(PhotoId(2), 64, 64, false, true).unwrap().run();
+            s.accept(&r);
+            let p = s.catalog.photo(PhotoId(2)).unwrap();
+            assert_eq!(p.develop.optics.lens_profile, pending, "pending = {pending}");
+            assert_eq!(p.embedded_lens.as_deref().map(|l| (l.on_by_default, l.vignette.is_some())), Some((pending, true)));
+        }
+        // an unread original opened before it is read: a decode of the raw with no correction of its own takes the
+        // stand-in's switch back; anything that is not the raw says nothing
+        for raw in [true, false] {
+            let mut s = session();
+            let mut p = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+            p.id = PhotoId(2);
+            p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+            Arc::make_mut(&mut p.develop).optics.lens_profile = true;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            s.media.file_loader = Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(8, 8), SourceInfo { raw, ..SourceInfo::default() }))));
+            let r = s.render_job(PhotoId(2), 64, 64, false, true).unwrap().run();
+            s.accept(&r);
+            let p = s.catalog.photo(PhotoId(2)).unwrap();
+            assert_eq!((p.develop.optics.lens_profile, p.embedded_lens.is_some()), (!raw, !raw), "raw = {raw}");
+            assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
+        }
     }
 
     /// The photo's Camera colour option is part of the decode: a source decoded with another option is decoded again

@@ -574,6 +574,13 @@ impl Updater {
         self.manifest_url.as_deref()
     }
 
+    /// Whether recent requests of any feature say the internet can't be reached (the check itself
+    /// reports to the same place). The automatic check at startup is left for the user's own
+    /// then, since it would only wait.
+    pub fn network_unreachable(&self) -> bool {
+        lcc_updater::network_unreachable()
+    }
+
     /// Start a check on a worker thread. `false` when one is already running.
     pub fn start_check(&mut self) -> bool {
         if self.checking() {
