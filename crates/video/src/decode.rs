@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
+use filmcraft_color::{ColorInfo, Primaries, Range, Transfer};
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 
 use crate::VideoError;
@@ -150,11 +150,13 @@ impl Decoder {
                 dec.decode_pts(data, pts).map_err(|e| decode_error("AV1", e))?.into_iter().map(av1_pic).collect()
             }
             Decoder::ProRes => {
-                vec![Pic { field: None, pts, frame: prores_frame(filmcraft_prores::decode_frame(data).map_err(|e| decode_error("ProRes", e))?) }]
+                let f = filmcraft_prores::decode_frame(data).map_err(|e| decode_error("ProRes", e))?;
+                vec![Pic { field: prores_field(f.interlace), pts, frame: prores_frame(f) }]
             }
             Decoder::Apv => vec![Pic { field: None, pts, frame: apv_frame(filmcraft_apv::decode_frame(data).map_err(|e| decode_error("APV", e))?) }],
             Decoder::Dnx => {
-                vec![Pic { field: None, pts, frame: dnx_frame(filmcraft_dnx::decode_frame(data).map_err(|e| decode_error("DNxHD", e))?) }]
+                let f = filmcraft_dnx::decode_frame(data).map_err(|e| decode_error("DNxHD", e))?;
+                vec![Pic { field: dnx_field(f.interlace), pts, frame: dnx_frame(f) }]
             }
             Decoder::Mpeg2(d) => d.decode(data, pts).map_err(|e| decode_error("MPEG-2", e))?.into_iter().map(mpeg2_pic).collect(),
         };
@@ -255,24 +257,28 @@ fn hevc_pic(p: filmcraft_hevc::Picture) -> Pic {
     Pic { field: None, pts: p.pts, frame: frame(p.width, p.height, data, color) }
 }
 
+/// VP9 `color_space` (§7.2.2: 1 BT.601, 2 BT.709, 3 SMPTE-170, 4 SMPTE-240, 5 BT.2020, 7 sRGB) as
+/// H.273 code points; VP9 carries no transfer, and primaries only for BT.2020, so the rest stay
+/// unspecified (the container's colour description overrides them).
+fn vp9_codes(color_space: u8, full_range: bool) -> Codes {
+    let (primaries, matrix) = match color_space {
+        1 | 3 => (2, 6),
+        2 | 4 => (2, 1),
+        5 => (9, 9),
+        _ => (2, 2),
+    };
+    Codes { primaries, transfer: 2, matrix, full_range: full_range.then_some(true) }
+}
+
+fn vp9_color(width: u32, height: u32, color_space: u8, full_range: bool) -> ColorInfo {
+    colour::resolve(width, height, Some(vp9_codes(color_space, full_range)), None)
+}
+
 fn vp9_pic(p: filmcraft_vp9::Picture) -> Option<Pic> {
     use filmcraft_vp9::Plane;
     let (w, h) = (p.width as usize, p.height as usize);
     let (cw, ch) = (p.chroma_width as usize, p.chroma_height as usize);
-    // color_space (VP9 §7.2.2): 1 BT.601, 2 BT.709, 3 SMPTE-170, 4 SMPTE-240, 5 BT.2020, 7 sRGB
-    let mut color = ColorInfo { matrix: filmcraft_frame::default_matrix(p.width, p.height), ..ColorInfo::REC709 };
-    match p.color.color_space {
-        1 | 3 => color.matrix = Matrix::Bt601,
-        2 | 4 => color.matrix = Matrix::Bt709,
-        5 => {
-            color.matrix = Matrix::Bt2020Ncl;
-            color.primaries = Primaries::Bt2020;
-        }
-        _ => {}
-    }
-    if p.color.full_range {
-        color.range = Range::Full;
-    }
+    let color = vp9_color(p.width, p.height, p.color.color_space, p.color.full_range);
     if p.color.color_space == 7 {
         // RGB (profiles 1 / 3, 4:4:4): the planes carry G, B, R
         let shift = p.bit_depth.saturating_sub(8);
@@ -329,23 +335,14 @@ fn vp9_pic(p: filmcraft_vp9::Picture) -> Option<Pic> {
     Some(Pic { field: None, pts: p.pts, frame: frame(p.width, p.height, data, color) })
 }
 
+/// The colour of an AV1 picture: its in-stream H.273 code points through the shared table.
+fn av1_color(width: u32, height: u32, primaries: u8, transfer: u8, matrix: u8, full_range: bool) -> ColorInfo {
+    coded_colour(width, height, vui(primaries, transfer, matrix, full_range))
+}
+
 fn av1_pic(p: filmcraft_av1::Picture) -> Pic {
     let (w, h) = (p.width as usize, p.height as usize);
-    let mut color = ColorInfo::REC709;
-    color.matrix = Matrix::from_code(p.matrix_coefficients).unwrap_or_else(|| filmcraft_frame::default_matrix(p.width, p.height));
-    if let Some(t) = Transfer::from_code(p.transfer_characteristics) {
-        color.transfer = t;
-    }
-    color.primaries = match p.color_primaries {
-        9 => Primaries::Bt2020,
-        12 => Primaries::P3D65,
-        5 => Primaries::Bt601_625,
-        6 => Primaries::Bt601_525,
-        _ => Primaries::Bt709,
-    };
-    if p.full_range {
-        color.range = Range::Full;
-    }
+    let color = av1_color(p.width, p.height, p.color_primaries, p.transfer_characteristics, p.matrix_coefficients, p.full_range);
     let (sx, sy) = (usize::from(p.subsampling_x.min(1)), usize::from(p.subsampling_y.min(1)));
     let chroma = match (sx, sy) {
         (1, 1) => Chroma::C420,
@@ -367,18 +364,38 @@ fn av1_pic(p: filmcraft_av1::Picture) -> Pic {
     Pic { field: None, pts: p.pts, frame: frame(p.width, p.height, data, color) }
 }
 
+/// Field order of a ProRes frame: its fields come out woven, the first coded one on even
+/// (top) or odd (bottom) lines.
+fn prores_field(i: filmcraft_prores::Interlace) -> Option<bool> {
+    match i {
+        filmcraft_prores::Interlace::Progressive => None,
+        filmcraft_prores::Interlace::TopFieldFirst => Some(true),
+        filmcraft_prores::Interlace::BottomFieldFirst => Some(false),
+    }
+}
+
+/// Field order of a DNxHD / DNxHR frame (fields are always woven, top first).
+fn dnx_field(i: filmcraft_dnx::Interlace) -> Option<bool> {
+    match i {
+        filmcraft_dnx::Interlace::Progressive => None,
+        filmcraft_dnx::Interlace::TopFieldFirst => Some(true),
+    }
+}
+
 fn prores_frame(f: filmcraft_prores::Frame) -> VideoFrame {
     let chroma = match f.chroma {
         filmcraft_prores::ChromaFormat::Yuv422 => Chroma::C422,
         filmcraft_prores::ChromaFormat::Yuv444 => Chroma::C444,
     };
-    let mut color = ColorInfo::REC709;
-    if let Some(m) = Matrix::from_code(f.color.matrix) {
-        color.matrix = m;
-    }
-    if let Some(t) = Transfer::from_code(f.color.transfer) {
-        color.transfer = t;
-    }
+    // 0 is "unspecified" in ProRes (H.273 uses 2): both keep the size-based default
+    let code = |c: u8| if c == 0 { 2 } else { c };
+    let codes = Codes {
+        primaries: code(f.color.primaries).into(),
+        transfer: code(f.color.transfer).into(),
+        matrix: code(f.color.matrix).into(),
+        full_range: None,
+    };
+    let color = coded_colour(f.width, f.height, codes);
     let data = PixelData::Yuv16 { planes: [Arc::new(f.y), Arc::new(f.cb), Arc::new(f.cr)], chroma, bits: u32::from(f.bit_depth), alpha: None };
     frame(f.width, f.height, data, color)
 }
@@ -414,8 +431,7 @@ fn dnx_frame(f: filmcraft_dnx::Frame) -> VideoFrame {
     };
     let mut color = ColorInfo::REC709;
     if matches!(f.color_volume, filmcraft_dnx::ColorVolume::Bt2020Ncl | filmcraft_dnx::ColorVolume::Bt2020Cl) {
-        color.matrix = Matrix::Bt2020Ncl;
-        color.primaries = Primaries::Bt2020;
+        colour::apply(&mut color, Codes { primaries: 9, transfer: 2, matrix: 9, full_range: None });
     }
     let bits = u32::from(f.bit_depth).clamp(8, 16);
     let (mut y, mut cb, mut cr) = (f.y, f.cb, f.cr);
@@ -463,38 +479,54 @@ fn mpeg2_pic(p: filmcraft_mpeg2v::Picture) -> Pic {
     Pic { field, pts: p.pts, frame: frame(p.width, p.height, data, color) }
 }
 
-/// Linear (bob) deinterlace of a woven 8-bit frame in place: the first field's rows are kept,
-/// the other field's rows are rebuilt from the rows above and below. Each plane is treated alike
-/// (4:2:0 interlaced chroma alternates fields row by row too). Other pixel formats are left as is.
+/// Linear (bob) deinterlace of a woven 8- or 16-bit frame in place: the first field's rows are
+/// kept, the other field's rows are rebuilt from the rows above and below. Each plane is treated
+/// alike (4:2:0 interlaced chroma alternates fields row by row too). Other pixel formats and
+/// planes shorter than the frame says are left as is.
 pub fn deinterlace(f: &mut VideoFrame, top_first: bool) {
     let (w, h) = (f.width as usize, f.height as usize);
-    let PixelData::Yuv8 { planes, chroma, .. } = &mut f.data else { return };
-    let (cw, ch) = match chroma {
-        Chroma::C420 => (w.div_ceil(2), h.div_ceil(2)),
-        Chroma::C422 => (w.div_ceil(2), h),
-        _ => (w, h),
+    let dims = |chroma: &Chroma, k: usize| match (k, chroma) {
+        (0, _) | (_, Chroma::C444) => (w, h),
+        (_, Chroma::C420) => (w.div_ceil(2), h.div_ceil(2)),
+        (_, Chroma::C422) => (w.div_ceil(2), h),
     };
-    for (k, plane) in planes.iter_mut().enumerate() {
-        let (pw, ph) = if k == 0 { (w, h) } else { (cw, ch) };
-        if pw == 0 || ph < 2 || plane.len() < pw.saturating_mul(ph) {
-            continue;
-        }
-        let p = Arc::make_mut(plane);
-        let skip = usize::from(top_first);
-        for y in (skip..ph).step_by(2) {
-            let above = y.checked_sub(1);
-            let below = (y + 1 < ph).then_some(y + 1);
-            let (a, b) = match (above, below) {
-                (Some(a), Some(b)) => (a, b),
-                (Some(a), None) => (a, a),
-                (None, Some(b)) => (b, b),
-                (None, None) => continue,
-            };
-            for x in 0..pw {
-                let (Some(&va), Some(&vb)) = (p.get(a * pw + x), p.get(b * pw + x)) else { continue };
-                if let Some(o) = p.get_mut(y * pw + x) {
-                    *o = (u16::from(va) + u16::from(vb)).div_ceil(2) as u8;
+    match &mut f.data {
+        PixelData::Yuv8 { planes, chroma, .. } => {
+            for (k, plane) in planes.iter_mut().enumerate() {
+                let (pw, ph) = dims(chroma, k);
+                if pw != 0 && ph >= 2 && plane.len() >= pw.saturating_mul(ph) {
+                    bob(Arc::make_mut(plane).as_mut_slice(), pw, ph, top_first, |a, b| (u16::from(a) + u16::from(b)).div_ceil(2) as u8);
                 }
+            }
+        }
+        PixelData::Yuv16 { planes, chroma, .. } => {
+            for (k, plane) in planes.iter_mut().enumerate() {
+                let (pw, ph) = dims(chroma, k);
+                if pw != 0 && ph >= 2 && plane.len() >= pw.saturating_mul(ph) {
+                    bob(Arc::make_mut(plane).as_mut_slice(), pw, ph, top_first, |a, b| (u32::from(a) + u32::from(b)).div_ceil(2) as u16);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rebuild the rows of the field that is not kept from their neighbours (`p` is `pw × ph`).
+fn bob<T: Copy>(p: &mut [T], pw: usize, ph: usize, top_first: bool, avg: impl Fn(T, T) -> T) {
+    let skip = usize::from(top_first);
+    for y in (skip..ph).step_by(2) {
+        let above = y.checked_sub(1);
+        let below = (y + 1 < ph).then_some(y + 1);
+        let (a, b) = match (above, below) {
+            (Some(a), Some(b)) => (a, b),
+            (Some(a), None) => (a, a),
+            (None, Some(b)) => (b, b),
+            (None, None) => continue,
+        };
+        for x in 0..pw {
+            let (Some(&va), Some(&vb)) = (p.get(a * pw + x), p.get(b * pw + x)) else { continue };
+            if let Some(o) = p.get_mut(y * pw + x) {
+                *o = avg(va, vb);
             }
         }
     }
@@ -529,7 +561,89 @@ pub fn complete(f: &VideoFrame) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use filmcraft_color::Matrix;
+
     use super::*;
+
+    /// One H.273 table serves every codec: AV1 signalling primaries 7 (SMPTE 170M) or 11 (DCI-P3)
+    /// is no longer decoded as Rec.709 while H.264 / HEVC / APV get another answer.
+    #[test]
+    fn av1_reads_the_shared_h273_table() {
+        let primaries = |code: u8| av1_color(1920, 1080, code, 1, 1, false).primaries;
+        assert_eq!(primaries(1), Primaries::Bt709);
+        assert_eq!(primaries(5), Primaries::Bt601_625);
+        assert_eq!(primaries(6), Primaries::Bt601_525);
+        assert_eq!(primaries(7), Primaries::Bt601_525);
+        assert_eq!(primaries(9), Primaries::Bt2020);
+        assert_eq!(primaries(11), Primaries::P3D65);
+        assert_eq!(primaries(12), Primaries::P3D65);
+        // unspecified (2) and reserved codes keep Rec.709
+        assert_eq!((primaries(2), primaries(200)), (Primaries::Bt709, Primaries::Bt709));
+        // and the AV1 path equals what the same code points give an H.264 / HEVC / APV stream
+        for code in 0..=255u8 {
+            assert_eq!(primaries(code), coded_colour(1920, 1080, vui(code, 1, 1, false)).primaries, "code {code}");
+        }
+        // matrix: the size default when unspecified, as for the other codecs; range from the flag
+        let c = av1_color(640, 480, 1, 1, 2, true);
+        assert_eq!((c.matrix, c.range), (Matrix::Bt601, Range::Full));
+        assert_eq!(av1_color(1920, 1080, 1, 1, 2, false).matrix, Matrix::Bt709);
+    }
+
+    /// ProRes and DNxHD fields come out woven; their header's field order now reaches the
+    /// deinterlacer, which used to see `None` and leave the combing in 10-bit frames.
+    #[test]
+    fn prores_and_dnx_report_their_field_order() {
+        use filmcraft_prores::Interlace as P;
+        assert_eq!(prores_field(P::Progressive), None);
+        assert_eq!(prores_field(P::TopFieldFirst), Some(true));
+        assert_eq!(prores_field(P::BottomFieldFirst), Some(false));
+        assert_eq!(dnx_field(filmcraft_dnx::Interlace::Progressive), None);
+        assert_eq!(dnx_field(filmcraft_dnx::Interlace::TopFieldFirst), Some(true));
+    }
+
+    #[test]
+    fn deinterlace_handles_16_bit_422_and_leaves_short_planes() {
+        // 2x4 luma woven from fields 400 (top) and 900 (bottom); 4:2:2 chroma 1x4
+        let y = vec![400u16, 400, 900, 900, 400, 400, 900, 900];
+        let c = vec![512u16, 100, 512, 100];
+        let data = PixelData::Yuv16 { planes: [Arc::new(y), Arc::new(c.clone()), Arc::new(c)], chroma: Chroma::C422, bits: 10, alpha: None };
+        let mut f = frame(2, 4, data.clone(), ColorInfo::REC709);
+        deinterlace(&mut f, true);
+        let PixelData::Yuv16 { planes, .. } = &f.data else { panic!("format") };
+        assert_eq!(*planes[0], vec![400u16; 8]);
+        assert_eq!(*planes[1], vec![512u16; 4]);
+        let mut f = frame(2, 4, data, ColorInfo::REC709);
+        deinterlace(&mut f, false);
+        let PixelData::Yuv16 { planes, .. } = &f.data else { panic!("format") };
+        assert_eq!(*planes[0], vec![900u16; 8]);
+        assert_eq!(*planes[1], vec![100u16; 4]);
+        // a short plane is skipped, the others are still processed
+        let data = PixelData::Yuv16 {
+            planes: [Arc::new(vec![1u16; 3]), Arc::new(vec![5u16, 9, 5, 9]), Arc::new(vec![5u16, 9, 5, 9])],
+            chroma: Chroma::C422,
+            bits: 10,
+            alpha: None,
+        };
+        let mut f = frame(2, 4, data, ColorInfo::REC709);
+        deinterlace(&mut f, true);
+        let PixelData::Yuv16 { planes, .. } = &f.data else { panic!("format") };
+        assert_eq!(*planes[0], vec![1u16; 3]);
+        assert_eq!(*planes[1], vec![5u16; 4]);
+    }
+
+    /// VP9 has no transfer or primaries (BT.2020 aside); its `color_space` keeps its old meaning.
+    #[test]
+    fn vp9_color_space_through_the_shared_table() {
+        let c = vp9_color(1920, 1080, 5, false);
+        assert_eq!((c.matrix, c.primaries, c.range, c.transfer), (Matrix::Bt2020Ncl, Primaries::Bt2020, Range::Limited, Transfer::Bt709));
+        assert_eq!(vp9_color(1920, 1080, 1, false).matrix, Matrix::Bt601);
+        assert_eq!(vp9_color(1920, 1080, 3, false).matrix, Matrix::Bt601);
+        assert_eq!(vp9_color(640, 480, 2, true).matrix, Matrix::Bt709);
+        assert_eq!(vp9_color(640, 480, 2, true).range, Range::Full);
+        // unknown colour space: the size default
+        assert_eq!(vp9_color(640, 480, 0, false).matrix, Matrix::Bt601);
+        assert_eq!(vp9_color(1920, 1080, 0, false).matrix, Matrix::Bt709);
+    }
 
     #[test]
     fn deinterlace_rebuilds_the_second_field() {
