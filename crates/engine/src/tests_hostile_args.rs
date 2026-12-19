@@ -132,3 +132,22 @@ fn mask_adjust_with_a_malformed_id_is_refused_and_sets_nothing() {
         assert!(!s.mask_next_set && s.mask_next.exposure == 0.0, "{id}: the next mask's settings changed");
     }
 }
+
+/// A luminance or depth range made or updated with numbers outside 0..1 keeps its ends and feathers
+/// inside the range: the render and the handles never see 5 or -3.
+#[test]
+fn range_masks_keep_their_ends_and_feathers_inside_zero_to_one() {
+    use lcc_develop::MaskShape;
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "luminanceRange", "lo": 5.0, "hi": -3.0, "loFeather": 9.0, "hiFeather": -1.0})).unwrap();
+    let shape = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().masks[0].components[0].shape.clone();
+    let MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } = shape(&s) else { panic!("luminance range") };
+    assert!((0.0..=1.0).contains(&lo) && (0.0..=1.0).contains(&hi), "{lo} {hi}");
+    assert!((0.0..=1.0).contains(&lo_feather) && (0.0..=1.0).contains(&hi_feather));
+    let wild = MaskShape::LuminanceRange { lo: -2.0, hi: 9.0, lo_feather: 7.0, hi_feather: -4.0 };
+    s.execute("mask.update", &json!({"shape": wild})).unwrap();
+    let MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } = shape(&s) else { panic!("luminance range") };
+    for v in [lo, hi, lo_feather, hi_feather] {
+        assert!((0.0..=1.0).contains(&v), "{v}");
+    }
+}

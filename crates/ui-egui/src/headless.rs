@@ -761,6 +761,56 @@ mod tests {
         );
     }
 
+    /// Ticking AI Denoise on a finished picture with no model for it is refused with a message in the status line at
+    /// the top; it stays about five seconds (more clicks keep it steady) and then goes, nothing is added to the panel.
+    #[test]
+    fn a_refused_ai_denoise_message_stays_in_the_status_bar_for_five_seconds() {
+        use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+        let mut h = demo([1400.0, 1600.0]);
+        let t = Duration::from_secs(10);
+        let next = h.app.session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0);
+        let id = PhotoId(next + 1);
+        let mut p =
+            Photo::new(id, Source::File { path: "/denoise-msg/IMG_0001.jpg".into() }, "IMG_0001.jpg", "JPEG", 6000, 4000, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Image;
+        h.app.session.commit("setup", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        h.request("ui.set", json!({"view": "detail"}), t);
+        h.app.ui.open_sections = vec!["detail".to_string()];
+        h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
+        h.settle(SETTLE);
+        h.step();
+        h.step();
+        const MSG: &str = "AI Denoise needs a model for finished pictures";
+        // (the status line paints the refusal; the panel's own hint says the same in other words and stays)
+        let shown = |h: &Headless| h.view.painted_text().iter().any(|s| s.contains("`denoise.toggle`"));
+        let before = h.view.painted_text().join("\n").matches(MSG).count();
+        let r = h.request("ui.clickWidget", json!({"id": "denoise:enabled"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        assert!(shown(&h), "the refusal is painted: {:?}", h.view.painted_text());
+        // the panel itself gains nothing: the message is painted once
+        assert_eq!(h.view.painted_text().join("\n").matches(MSG).count(), before + 1);
+        assert!(!h.app.session.develop_of(id).is_some_and(|d| d.enhance.denoise_enabled()), "the box stays unticked");
+        // still there four seconds later
+        h.time += 4.0;
+        h.step();
+        h.step();
+        assert!(shown(&h), "still painted after 4 s");
+        // another click (as the owner did, again and again) restarts the time: four seconds on it is still there
+        h.request("ui.clickWidget", json!({"id": "denoise:enabled"}), t);
+        h.step();
+        h.time += 4.0;
+        h.step();
+        h.step();
+        assert!(shown(&h), "a new identical message restarts its time");
+        // with no more clicks it goes
+        h.time += 3.0;
+        h.step();
+        h.step();
+        assert!(!shown(&h), "gone after 7 s: {:?}", h.view.painted_text());
+    }
+
     /// Install from file… with a model the engine rejects says why in the AI Denoise section (#1381), instead of
     /// leaving the button looking dead.
     #[test]
