@@ -342,13 +342,19 @@ pub enum Process {
     /// measured on each render's own pixels, where fine colour texture (foliage) counted as noise and was smoothed
     /// away, most of all in small exports. The speck brake leaves alone colour differences far beyond any noise.
     V14,
+    /// Geometry resamples with a clamped Catmull-Rom filter instead of a bilinear one: the single resample of the crop, the
+    /// straightening, the lens and perspective warps and the colour-fringe correction (and the pure sub-pixel shift of a
+    /// crop). The bilinear one kept about 80 % of the fine detail of the same picture left where it was; this keeps about
+    /// 92 %, and its result stays inside the range of the four pixels nearest to the sample, so a hard edge gets no halo.
+    /// Masks keep the bilinear sample. See `lcc_pipeline::geometry::WarpFilter`.
+    V15,
     /// A raw's camera-profile tables (a calibration's or `.dcp`'s hue/saturation map and look table, a DNG's own)
     /// apply after the white balance, at the chosen white, in the order of the DNG specification (chapter 6): white
     /// balance, matrix, hue/saturation map, exposure, look table. Before V16 they were applied while decoding, at the
     /// as-shot white, and a white-balance change re-balanced colours the tables had already moved, so a grey picked
     /// neutral stayed tinted (up to 12 b* on a Canon EOS R6 calibration from 5500 K to 3200 K).
     ///
-    /// V16 is V14 plus the Lightroom Classic render stack below; where a step of it replaces one of V10 to V14
+    /// V16 is V15 plus the Lightroom Classic render stack below; where a step of it replaces one of V10 to V14
     /// (the Tone Curve: V10's gamma 1.8 ProPhoto curve becomes the stack's sRGB-encoded ProPhoto curve), V16 takes the
     /// stack's. V11 to V14 stay on.
     ///
@@ -386,6 +392,7 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
         | Process::V12
         | Process::V13
         | Process::V14
+        | Process::V15
         | Process::V16 => 1.0 - (1.0 - a).powi(3),
     }
 }
@@ -407,9 +414,9 @@ impl Process {
         Process::V12,
         Process::V13,
         Process::V14,
-        Process::V16,
+        Process::V15,
     ];
-    pub const LATEST: Process = Process::V16;
+    pub const LATEST: Process = Process::V15;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -427,6 +434,7 @@ impl Process {
             Process::V12 => ProcessVersion(12),
             Process::V13 => ProcessVersion(13),
             Process::V14 => ProcessVersion(14),
+            Process::V15 => ProcessVersion(15),
             Process::V16 => ProcessVersion(16),
         }
     }
@@ -1907,6 +1915,11 @@ pub struct EmbeddedLens {
     /// A DNG 1.6 `WarpRectilinear2` chain (up to [`WARP_STAGES`] stages, in `OpcodeList3` order; each stage warps
     /// the result of the one before it). When any is set, `warp` is `None`: the chain holds every warp opcode.
     pub stages: [Option<EmbeddedWarpStage>; WARP_STAGES],
+    /// This photo's record starts with "Enable Profile Corrections" on: set by import for a correction the camera
+    /// applies itself (Nikon Z). A record keeps what it had when its lens data is replaced, so a photo already in a
+    /// library never changes its default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_by_default: bool,
 }
 
 /// Most warp stages an [`EmbeddedLens`] chain keeps.

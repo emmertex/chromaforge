@@ -1747,6 +1747,18 @@ fn run_quality_scan_finishes_in_the_cli_process() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A typed error's kind and figures are on the step's line; any other error is its message alone.
+#[test]
+fn run_reports_a_typed_errors_kind_and_figures() {
+    let (ok, lines, _) = run_cli(&["--keep-going", "test.typedError", "kind=resourceLimit", "test.typedError", "kind=x"], None);
+    assert!(!ok);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["errorKind"], "resourceLimit", "{lines:?}");
+    assert_eq!(lines[0]["errorData"]["needed"], 3000, "{lines:?}");
+    assert_eq!(lines[0]["error"], "too large for this computer", "{lines:?}");
+    assert!(lines[1].get("errorKind").is_none() && lines[1].get("errorData").is_none(), "{lines:?}");
+}
+
 /// A render whose input the import refuses says why (a missing file, a broken raw), not only that it is
 /// "not a readable photo": a public Panasonic sample once failed that way with nothing to go on.
 #[test]

@@ -1929,6 +1929,7 @@ fn embedded_lens_perspective_edges_match() {
         }),
         vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
+        on_by_default: false,
     };
     let info = SourceInfo { lens: Some(lens), ..raw };
     let mut s = DevelopSettings::default();
@@ -3423,6 +3424,7 @@ fn vignetting_calibration_matches() {
         warp: Some(EmbeddedWarp { planes: [[1.0, -0.03, 0.01, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
         vignette: Some(EmbeddedVignette { k: [0.5, -0.1, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
+        on_by_default: false,
     };
     let lensed = SourceInfo { lens: Some(lens), ..info.clone() };
     s.optics.lens_profile = true;
@@ -3805,4 +3807,199 @@ fn the_gpu_ahd_passes_on_the_noise_the_cpu_ahd_does() {
             assert!((g - c).abs() < 0.03, "{mix}: correlations {gc:?} {gl:?} on the GPU, {cc:?} {cl:?} on the CPU");
         }
     }
+}
+
+// ---- the resample's filter (process V15's clamped Catmull-Rom, `geom.wgsl` `sample_kind`) ------------------------
+
+/// The embedded lens of the warp cases: a distortion that differs a little between the colour planes (lateral colour
+/// fringes), a centre off the middle.
+fn fringed_lens() -> lcc_develop::EmbeddedLens {
+    use lcc_develop::{EmbeddedLens, EmbeddedWarp};
+    EmbeddedLens {
+        warp: Some(EmbeddedWarp {
+            planes: [[1.0, -0.03, 0.01, 0.0, 0.001, -0.002], [1.0, -0.028, 0.01, 0.0, 0.001, -0.002], [1.0, -0.026, 0.01, 0.0, 0.001, -0.002]],
+            center: Point::new(0.52, 0.48),
+            radius: 0.6,
+        }),
+        vignette: None,
+        ..Default::default()
+    }
+}
+
+/// Every warp the resample serves, on both filters: the lens with separate red and blue positions and manual fringes,
+/// perspective, a rotation, a straightening on a crop of fractional pixels, the manual distortion, and a turned frame. The
+/// GPU render equals the CPU's within the suite's bounds (mean 0.5, max 3 levels) under processes V14 (bilinear, as
+/// before) and V15 (clamped Catmull-Rom).
+#[test]
+fn the_resample_matches_the_cpu_under_both_filters() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 900, 600);
+    let with_lens = SourceInfo { lens: Some(fringed_lens()), raw: true, ..Default::default() };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    type Edit = Box<dyn Fn(&mut DevelopSettings)>;
+    let cases: Vec<(&str, Edit, &SourceInfo)> = vec![
+        (
+            "lens with fringes",
+            Box::new(|s| {
+                s.optics.lens_profile = true;
+                s.optics.ca_red = 30.0;
+                s.optics.ca_blue = -20.0
+            }),
+            &with_lens,
+        ),
+        (
+            "lens turned",
+            Box::new(|s| {
+                s.optics.lens_profile = true;
+                s.orientation = Orientation::Rotate270;
+            }),
+            &with_lens,
+        ),
+        (
+            "perspective",
+            Box::new(|s| {
+                s.geometry.vertical = 25.0;
+                s.geometry.horizontal = -12.0
+            }),
+            &plain,
+        ),
+        ("rotation", Box::new(|s| s.crop.geometry.angle = 3.0), &plain),
+        (
+            "straighten on a fractional crop",
+            Box::new(|s| {
+                s.crop.geometry.angle = -1.1;
+                s.crop.geometry.rect = Rect { x0: 0.0613, y0: 0.0721, x1: 0.9317, y1: 0.9042 }
+            }),
+            &plain,
+        ),
+        ("manual distortion", Box::new(|s| s.optics.distortion = 35.0), &plain),
+        ("shift by a fraction of a pixel", Box::new(|s| s.crop.geometry.rect = Rect { x0: 0.00371, y0: 0.0052, x1: 1.0, y1: 1.0 }), &plain),
+    ];
+    for process in [Process::V14, Process::V15] {
+        for (name, edit, info) in &cases {
+            let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+            edit(&mut s);
+            check(&format!("{name} ({process:?})"), &src, info, &s, &RenderRequest::fit(700, 700));
+        }
+    }
+}
+
+/// V15 on the GPU gives a hard step no halo: the render of a checkerboard through a rotation and a lens never leaves the
+/// range of the unwarped render (a plain Catmull-Rom overshoots by about 9 % of the step), and V14 does not either.
+#[test]
+fn the_gpu_clamped_catmull_rom_gives_a_hard_step_no_halo() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(600, 400, |x, y| {
+        let v = if (x / 9 + y / 9) % 2 == 0 { 0.03 } else { 0.9 };
+        [v, v, v]
+    }));
+    // (equal planes: a grey stays grey, so the range of the channels is the range of the picture; the colour fringes of the
+    // other lens move red and blue apart, and the gamut clip then takes a fringe past the grey's range)
+    let mut lens = fringed_lens();
+    if let Some(w) = lens.warp.as_mut() {
+        w.planes = [w.planes[1]; 3];
+    }
+    let info = SourceInfo { lens: Some(lens), raw: true, ..Default::default() };
+    // (what the warp brings in from outside the photo is blank canvas, not a sample: the 24 px along the edges, where it
+    // shows at the corners, are left out)
+    let range = |img: &Rgba8| {
+        let (w, h) = (img.width, img.height);
+        img.data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (24..w - 24).contains(&(i % w)) && (24..h - 24).contains(&(i / w)))
+            .flat_map(|(_, p)| p[..3].iter().copied())
+            .fold((255u8, 0u8), |(lo, hi), v| (lo.min(v), hi.max(v)))
+    };
+    let level = |p: Process, edit: &dyn Fn(&mut DevelopSettings)| {
+        let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+        // (the sharpening of the finish overshoots at an edge by design, and a warp brings in blank canvas at the corners: only
+        // the resample is under test, on a crop well inside the photo)
+        s.detail.sharpen_amount = 0.0;
+        s.crop.geometry.rect = Rect { x0: 0.15, y0: 0.2, x1: 0.85, y1: 0.8 };
+        edit(&mut s);
+        range(&lcc_gpu::render(&src, &info, &s, &RenderRequest::fit(600, 400), None).expect("gpu render").image)
+    };
+    let (lo, hi) = level(Process::V15, &|_| {});
+    assert!(hi > lo + 100, "the checkerboard has contrast: {lo}..{hi}");
+    for process in [Process::V14, Process::V15] {
+        for (name, edit) in [
+            ("rotation", Box::new(|s: &mut DevelopSettings| s.crop.geometry.angle = 1.9) as Box<dyn Fn(&mut DevelopSettings)>),
+            ("lens", Box::new(|s: &mut DevelopSettings| s.optics.lens_profile = true)),
+        ] {
+            let (l, h) = level(process, &*edit);
+            assert!(l >= lo.saturating_sub(1) && h <= hi.saturating_add(1), "{process:?} {name}: {l}..{h} leaves the unwarped {lo}..{hi}");
+        }
+    }
+}
+
+/// A 24 MP render through a lens warp with separate colour positions: the GPU equals the CPU within the bounds under both
+/// filters, and the time of each (the GPU's best of 5, the CPU's one render) is reported (`--nocapture`).
+#[test]
+fn a_big_warp_matches_the_cpu_under_both_filters_and_reports_its_time() {
+    let _lock = BIG_SOURCE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    if lcc_gpu::software_adapter() {
+        lcc_testkit::skip!(Gpu, "a 24 MP source on the device needs a hardware adapter");
+        return;
+    }
+    let (w, h) = (6000usize, 4000usize);
+    let src = scene(2, w, h);
+    let info = SourceInfo { lens: Some(fringed_lens()), raw: true, ..Default::default() };
+    let req = RenderRequest::fit(w, h);
+    for process in [Process::V14, Process::V15] {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        s.optics.lens_profile = true;
+        let _ = lcc_gpu::render(&src, &info, &s, &req, None);
+        let mut best = f64::MAX;
+        let mut out = None;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let r = lcc_gpu::render(&src, &info, &s, &req, None).expect("gpu render");
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            out = Some(r.image);
+        }
+        let gpu_img = out.expect("rendered");
+        let t = std::time::Instant::now();
+        let cpu = render(&src, &info, &s, &req);
+        let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        let (mean, max, over) = diff(&cpu.image, &gpu_img);
+        eprintln!(
+            "WARP 24 MP {process:?}: GPU best of 5 {best:.1} ms, CPU {cpu_ms:.0} ms; CPU vs GPU mean {mean:.4} max {max} >1: {:.4}%",
+            over * 100.0
+        );
+        assert!(mean < mean_lsb() && max <= max_lsb(), "{process:?}: mean {mean:.4} LSB, max {max} LSB");
+    }
+}
+
+/// The kernels differ: the device renders a rotation under V15 with other pixels than under V14, and with the same ones
+/// where the mapping lands on whole pixels.
+#[test]
+fn the_device_has_both_filters() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 900, 600);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let render_with = |p: Process, edit: &dyn Fn(&mut DevelopSettings), size: (usize, usize)| {
+        let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+        edit(&mut s);
+        lcc_gpu::render(&src, &info, &s, &RenderRequest::fit(size.0, size.1), None).expect("gpu render").image
+    };
+    let rotated = |s: &mut DevelopSettings| s.crop.geometry.angle = 2.0;
+    assert_ne!(
+        render_with(Process::V14, &rotated, (900, 600)).data,
+        render_with(Process::V15, &rotated, (900, 600)).data,
+        "a rotation reads between pixels"
+    );
+    let whole = |s: &mut DevelopSettings| s.crop.geometry.rect = Rect { x0: 0.1, y0: 0.25, x1: 0.7, y1: 0.75 };
+    // (the device computes the positions in f32: a position a hair off a pixel centre may round a level the other way)
+    let (mean, max, _) = diff(&render_with(Process::V14, &whole, (540, 300)), &render_with(Process::V15, &whole, (540, 300)));
+    assert!(max <= 1 && mean < 0.01, "a crop on whole pixels reads pixel centres: mean {mean}, max {max}");
 }

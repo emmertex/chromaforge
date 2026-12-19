@@ -180,9 +180,11 @@ pub(crate) fn contexts() -> Vec<Context> {
     let mut blur = DevelopSettings::default();
     blur.lens_blur.enabled = true;
     blur.lens_blur.amount = 100.0;
-    // and with the focus picked on the photo (its Area then matters, and the Focal Distance no longer does)
+    // and with the focus picked on the photo (its Area then matters, and the Focal Distance no longer does): at the middle,
+    // where this scene's depth changes, so that the Area, the median of the depths under it, has something to choose between
+    // (at (0.3, 0.3) it hardly mattered, and a resample that moved a few pixels decided whether it did)
     let mut picked = blur.clone();
-    picked.lens_blur.focus = Some(lcc_geom::Point::new(0.3, 0.3));
+    picked.lens_blur.focus = Some(lcc_geom::Point::new(0.5, 0.5));
     vec![
         context("defaults", DevelopSettings::default()),
         context("armed, with wheels", armed(true)),

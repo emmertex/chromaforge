@@ -15,8 +15,8 @@ use std::sync::Arc;
 use lcc_geom::Rect;
 use serde::{Deserialize, Serialize};
 
-/// Largest prototype cache read from disk (damaged or hostile files are ignored).
-const MAX_BYTES: u64 = 32 << 20;
+use crate::bounded_read::ReadError;
+
 /// Most person prototypes retained in one file.
 const MAX_PEOPLE: usize = 50_000;
 /// Most confirmed face samples recorded per person prototype.
@@ -98,6 +98,10 @@ pub(crate) struct Prototypes {
     /// Monotonically incremented whenever prototypes change, so suggestion caches invalidate at once.
     pub revision: u64,
     people: HashMap<String, PersonPrototype>,
+    /// Why the file at `path` wasn't read; while set it is never written over or removed by a save.
+    blocked: Option<String>,
+    /// Largest file read or written; `None` for this computer's figure ([`crate::memory::own_file_limit`]).
+    limit: Option<u64>,
 }
 
 impl Prototypes {
@@ -201,6 +205,7 @@ impl Prototypes {
         self.dim = dim;
         self.path = path;
         self.people.clear();
+        self.blocked = None;
         self.revision = self.revision.wrapping_add(1);
         if let Some(p) = self.path.clone() {
             self.load(&p);
@@ -211,8 +216,20 @@ impl Prototypes {
         if self.dim == 0 || self.tag.is_empty() {
             return;
         }
-        let Ok(bytes) = crate::bounded_read::read_bounded(path, MAX_BYTES) else { return };
-        let Ok(file) = serde_json::from_slice::<StoredFile>(&bytes) else { return };
+        let limit = self.limit();
+        let bytes = match crate::bounded_read::read_bounded(path, limit) {
+            Ok(bytes) => bytes,
+            Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(ReadError::Io(e)) => return self.block(path, &format!("couldn't be read: {e}")),
+            Err(ReadError::NotAFile) => return self.block(path, "is not a file"),
+            Err(ReadError::TooLarge(len)) => {
+                return self.block(path, &format!("is {} MB, more than the {} MB this computer reads", len >> 20, limit >> 20));
+            }
+        };
+        let file = match serde_json::from_slice::<StoredFile>(&bytes) {
+            Ok(file) => file,
+            Err(e) => return self.block(path, &format!("is damaged: {e}")),
+        };
         if file.version != VERSION || file.tag != self.tag || file.dim != self.dim {
             return;
         }
@@ -256,8 +273,42 @@ impl Prototypes {
         }
     }
 
+    /// Why the trained faces on disk weren't read, if they weren't.
+    pub fn problem(&self) -> Option<&str> {
+        self.blocked.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_saves_for_test(&mut self, why: &str) {
+        self.blocked = Some(why.to_string());
+    }
+
+    fn limit(&self) -> u64 {
+        self.limit.unwrap_or_else(crate::memory::own_file_limit)
+    }
+
+    fn block(&mut self, path: &Path, why: &str) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let message = format!(
+            "the trained faces in {name} weren't loaded: the file {why}. It is left as it is; move it out of the library folder to start again"
+        );
+        log::warn!("{message}");
+        self.blocked = Some(message);
+    }
+
+    /// Forget all trained prototypes and remove their file, including one that couldn't be read: what the user asked
+    /// for when clearing everything.
+    pub fn discard(&mut self) -> std::io::Result<()> {
+        self.blocked = None;
+        self.clear();
+        self.save()
+    }
+
     /// Atomically write the prototypes for the active model to disk (or remove the file when empty).
     pub fn save(&self) -> std::io::Result<()> {
+        if let Some(why) = &self.blocked {
+            return Err(std::io::Error::other(why.clone()));
+        }
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
@@ -284,6 +335,14 @@ impl Prototypes {
         people.sort_by_cached_key(|a| lcc_catalog::names::name_key(&a.name));
         let file = StoredFile { version: VERSION, tag: self.tag.clone(), dim: self.dim, people };
         let bytes = serde_json::to_vec(&file).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let limit = self.limit();
+        if bytes.len() as u64 > limit {
+            return Err(std::io::Error::other(format!(
+                "the trained faces would take {} MB, more than the {} MB this computer can read back, so the file is left as it was; train fewer faces per person",
+                (bytes.len() as u64 >> 20) + 1,
+                limit >> 20
+            )));
+        }
         lcc_catalog::safe_file::write_atomic_nosync(path, &bytes)
     }
 
@@ -379,5 +438,72 @@ mod tests {
         assert!(loaded.get("alicia").is_none() && loaded.get("bob").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn trained(dir: &Path, limit: u64) -> Prototypes {
+        let mut p = Prototypes { limit: Some(limit), ..Prototypes::default() };
+        p.reset("m@1", 2, Some(dir.join("face-prototypes-m.json")));
+        p
+    }
+
+    fn person(name: &str) -> PersonPrototype {
+        PersonPrototype {
+            name: name.to_string(),
+            centroid: vec![1.0f32, 0.0].into(),
+            faces: 1,
+            selected: 1,
+            samples: vec![sample(1, 0)],
+            excluded: Vec::new(),
+            trained_at: "2026-01-01".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_neither_written_nor_written_over() {
+        let dir = lcc_testkit::TempDir::new("proto-limit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("face-prototypes-m.json");
+        let mut p = trained(&dir, 1 << 20);
+        p.set(person("Ann"));
+        p.save().unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+
+        // at the limit it saves and loads; one byte under, neither
+        let at = bytes.len() as u64;
+        let exact = trained(&dir, at);
+        assert_eq!((exact.len(), exact.problem()), (1, None));
+        exact.save().unwrap();
+        let mut under = trained(&dir, at - 1);
+        assert_eq!(under.len(), 0);
+        assert!(under.problem().unwrap().contains("left as it is"), "{:?}", under.problem());
+        under.set(person("Bo"));
+        assert!(under.save().is_err());
+        under.remove("Bo");
+        assert!(under.save().is_err(), "an empty set must not remove a file that wasn't read");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        // a save that would pass the limit is refused and the old file stays
+        let mut grown = trained(&dir, at);
+        grown.set(person("Bo"));
+        assert!(grown.save().unwrap_err().to_string().contains("read back"));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+        // clearing everything removes even a file that couldn't be read
+        under.discard().unwrap();
+        assert!(!file.exists());
+        assert_eq!(under.problem(), None);
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept() {
+        let dir = lcc_testkit::TempDir::new("proto-damaged");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("face-prototypes-m.json");
+        std::fs::write(&file, b"{not json").unwrap();
+        let mut p = trained(&dir, 1 << 20);
+        assert!(p.problem().unwrap().contains("damaged"));
+        p.set(person("Ann"));
+        assert!(p.save().is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{not json");
     }
 }

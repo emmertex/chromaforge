@@ -68,18 +68,21 @@ use lcc_raw::{
 /// lens corrections for an area that is not a multiple of the block, `FixVignetteRadial`'s frame, a Fujifilm RAF's list
 /// order), the DNG tone and colour fits read those pictures, and [`lens_geometry`] refuses a `WarpRectilinear` with
 /// tangential terms, which changes which files get a fitted look at all.
-/// 32: process V16's fit. It is the fit of 31 plus what the render stack changed, which processes V1 to V14 do not take
+/// 32: the in-file distortion correction of ten more Nikon Z bodies is read, so their fits' sensor proxies follow it.
+pub const LOOK_VERSION: u32 = 32;
+///
+/// 33: process V16's fit. It is the fit of 32 plus what the render stack changed, which processes V1 to V15 do not take
 /// ([`FitGen`]): smoothed tone curves keep the fitted level through the midtones and the shadows (`with_smooth_tone`,
 /// `hold_level`), fitted tone curves are no steeper than a log-log slope of 4 between knots (`limit_elasticity`), and a
 /// Sony "12-bit uncompressed" ARW takes the 14-bit scale from its word layout, not its brightest sample.
 ///
-/// A photo on V1 to V14 keeps the fit of 31 ([`LOOK_VERSION_V14`]), so a saved edit never changes.
-pub const LOOK_VERSION: u32 = 32;
+/// A photo on V1 to V15 keeps the fit of 32 ([`LOOK_VERSION_V14`]), so a saved edit never changes.
+pub const LOOK_VERSION: u32 = 33;
 
-/// The fit of [`LOOK_VERSION`] 31, the last one processes V1 to V14 have.
-pub const LOOK_VERSION_V14: u32 = 31;
+/// The fit of [`LOOK_VERSION`] 32, the last one processes V1 to V15 have.
+pub const LOOK_VERSION_V14: u32 = 32;
 
-/// Which camera-look fit a decode makes: the one of its photo's process. Processes V1 to V14 keep the fit of
+/// Which camera-look fit a decode makes: the one of its photo's process. Processes V1 to V15 keep the fit of
 /// [`LOOK_VERSION_V14`] (the tone curve smoothed by its slope alone, no bound on its steepness), so an edit saved under
 /// them looks as it did; V16 takes the later fit changes (32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4810,7 +4813,7 @@ mod tests {
         let new = with_smooth_tone(fitted.clone());
         let d = |l: &CameraLook| (l.tone.apply(0.18) / fitted.tone.apply(0.18)).ln();
         assert!(d(&old) < -0.02 && d(&new).abs() < 0.01, "V8 {:+.4}, V16 {:+.4} in log at grey", d(&old), d(&new));
-        // V1 to V14 keep the camera look staging has (LOOK 31); the newer fit is V16's
+        // V1 to V14 keep the camera look staging has (LOOK 32); the newer fit is V16's
         assert_eq!(
             (FitGen::of_process(8), FitGen::of_process(14), FitGen::of_process(16), FitGen::of_process(1)),
             (FitGen::V14, FitGen::V14, FitGen::Current, FitGen::V14)
