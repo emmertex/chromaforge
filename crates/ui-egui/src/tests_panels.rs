@@ -3753,6 +3753,79 @@ fn dragging_two_side_columns_as_wide_as_they_go_ends_symmetric() {
     }
 }
 
+/// Drag horizontally from `x` by `dx` with Shift held.
+fn shift_drag(h: &mut Headless, x: f32, dx: f32) {
+    let to = (x + dx).clamp(1.0, 1399.0);
+    let r = h.request("ui.drag", json!({"x": x, "y": 500.0, "toX": to, "toY": 500.0, "steps": 12, "shift": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+}
+
+/// Holding Shift while dragging either inner edge gives both columns one width that follows the pointer, so the photo area
+/// stays centred; without Shift only the dragged column moves, and the pair stays as it was left.
+#[test]
+fn shift_dragging_a_side_edge_sets_both_columns_to_one_width() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        let mut h = both_columns([1400.0, 700.0], module, 260.0, 340.0);
+        let r = widget(&h, right);
+        shift_drag(&mut h, r.left() + 1.0, -40.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        let what = format!("{module}: {l:?} {r:?}");
+        assert!((l.width() - r.width()).abs() <= 1.0, "one width: {what}");
+        assert!((r.width() - 380.0).abs() <= 3.0, "it follows the pointer: {what}");
+        assert!(
+            ((l.left() - 0.0) - (1400.0 - r.right())).abs() <= 1.0 && ((r.left() - l.right()) - (1400.0 - 2.0 * r.width())).abs() <= 1.0,
+            "centred: {what}"
+        );
+        assert_eq!(h.app.ui.left_width, h.app.ui.right_width, "{module}: saved as one width");
+        // the left edge works the same way
+        shift_drag(&mut h, l.right() - 1.0, -60.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!((l.width() - r.width()).abs() <= 1.0 && (l.width() - 320.0).abs() <= 3.0, "{module}, from the left: {l:?} {r:?}");
+        // without Shift only the dragged column moves
+        let before = h.app.ui.left_width;
+        let r = widget(&h, right);
+        drag(&mut h, r.left() + 1.0, -30.0);
+        assert_eq!(h.app.ui.left_width, before, "{module}: the other column stayed");
+        assert!((h.app.ui.right_width - (before + 30.0)).abs() <= 3.0, "{module}: {}", h.app.ui.right_width);
+    }
+}
+
+/// A Shift-drag as wide as it goes stops at the limit both columns share (the room the photo area needs), and the photo
+/// area is then equally far from each edge.
+#[test]
+fn shift_dragging_stops_both_columns_at_the_shared_maximum() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        let mut h = both_columns([900.0, 700.0], module, 290.0, 210.0);
+        let r = widget(&h, right);
+        shift_drag(&mut h, r.left() + 1.0, -400.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        let max = shared_max(900.0);
+        assert!((l.width() - max).abs() <= 1.0 && (r.width() - max).abs() <= 1.0, "{module}: both at {max}: {l:?} {r:?}");
+        assert!((r.left() - l.right() - MIN_PHOTO_WIDTH).abs() <= 1.0, "{module}: the photo area keeps its minimum: {l:?} {r:?}");
+        // and as narrow as they go
+        shift_drag(&mut h, r.left() + 1.0, 600.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!((l.width() - LEFT_WIDTH.min).abs() <= 1.0 && (r.width() - RIGHT_WIDTH.min).abs() <= 1.0, "{module}: {l:?} {r:?}");
+    }
+}
+
+/// Shift mirrors the width only while it is held: a drag after it leaves the other column where the Shift-drag put it, and
+/// a column that isn't shown is left alone.
+#[test]
+fn the_mirrored_width_is_stored_only_while_shift_is_held_and_both_columns_are_shown() {
+    let mut ui = crate::UiState::default();
+    let drag = |width, shift, both| crate::panels::SideDrag { width, shift, both };
+    ui.set_side_width(true, drag(300.0, true, true));
+    assert_eq!((ui.left_width, ui.right_width), (300.0, 300.0));
+    ui.set_side_width(false, drag(340.0, false, true));
+    assert_eq!((ui.left_width, ui.right_width), (300.0, 340.0), "Shift released: the other keeps its last width");
+    ui.set_side_width(true, drag(260.0, true, false));
+    assert_eq!((ui.left_width, ui.right_width), (260.0, 340.0), "no other column shown: nothing to mirror to");
+    ui.set_side_width(false, drag(1.0e6, true, true));
+    assert_eq!((ui.left_width, ui.right_width), (RIGHT_WIDTH.max, RIGHT_WIDTH.max), "within the limits");
+}
+
 /// With one column shown it still takes everything but the photo area's minimum; two columns in a window too narrow for both
 /// minimums keep both at the minimum.
 #[test]

@@ -60,7 +60,7 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
                 crate::panels::left::classic::show(app, ui, crate::module::MAP_LEFT, None);
             });
         });
-        if let Some(d) = crate::panels::side_handle(ui, left, true, "map:left", crate::state::LEFT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "map:left", crate::state::LEFT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(true, d);
         }
     }
@@ -69,7 +69,7 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     super::side::bar(app, ui, bar);
     if has_right {
         super::side::panel(app, ui, side);
-        if let Some(d) = crate::panels::side_handle(ui, side, false, "map:side", crate::state::RIGHT_WIDTH, side_max) {
+        if let Some(d) = crate::panels::side_handle(ui, side, false, "map:side", crate::state::RIGHT_WIDTH, side_max, pair.is_some()) {
             app.ui.set_side_width(false, d);
         }
     }

@@ -3905,9 +3905,17 @@ impl UiState {
         FILM_HEIGHT.clamp(self.film_height)
     }
 
-    /// Store a drag of the left or right side column's edge: the column takes the width.
+    /// Store a drag of the left or right side column's edge: the column takes the width, and so does the other one
+    /// while Shift is held and it is shown too. Releasing Shift leaves both at the last width they reached.
     pub fn set_side_width(&mut self, left: bool, drag: crate::panels::SideDrag) {
-        if left { self.left_width = drag.width } else { self.right_width = drag.width }
+        if drag.shift && drag.both {
+            self.left_width = LEFT_WIDTH.clamp(drag.width);
+            self.right_width = RIGHT_WIDTH.clamp(drag.width);
+        } else if left {
+            self.left_width = drag.width;
+        } else {
+            self.right_width = drag.width;
+        }
     }
 
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
