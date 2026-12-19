@@ -111,6 +111,27 @@ pub fn h264_annexb_sps(sample: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((nal.to_vec(), w, h))
 }
 
+/// Why an `hvcC` stream can't be decoded (4:2:2 / 4:4:4, over 12-bit, range extensions), from
+/// its first SPS: the decoder rejects those at the first frame, so the probe says so up front.
+pub fn hevc_hvcc_unsupported(hvcc: &filmcraft_isobmff::HevcConfig) -> Option<VideoError> {
+    let nal = hvcc.arrays.iter().find(|a| a.nal_type == 33).and_then(|a| a.nalus.first())?;
+    hevc_sps_unsupported(nal)
+}
+
+/// Why an HEVC stream with this SPS NAL unit (2 header bytes included) can't be decoded.
+pub fn hevc_sps_unsupported(nal: &[u8]) -> Option<VideoError> {
+    let sps = filmcraft_hevc::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(nal.get(2..)?)).ok()?;
+    match sps.check_supported() {
+        Err(filmcraft_hevc::Error::Unsupported(w)) => Some(VideoError::Unsupported(format!("HEVC: {w}"))),
+        _ => None,
+    }
+}
+
+/// The first SPS NAL unit of an HEVC Annex B access unit.
+pub fn hevc_annexb_sps(sample: &[u8]) -> Option<Vec<u8>> {
+    filmcraft_bitstream::annexb_nals(sample).into_iter().find(|n| n.first().is_some_and(|h| (h >> 1) & 0x3f == 33)).map(<[u8]>::to_vec)
+}
+
 impl Decoder {
     pub fn new(codec: &Codec) -> Result<Self, VideoError> {
         Ok(match codec {
@@ -559,6 +580,81 @@ pub fn complete(f: &VideoFrame) -> bool {
     }
 }
 
+/// A 64x64 HEVC SPS NAL unit (type 33) with the given chroma format and bit depths.
+#[cfg(test)]
+pub(crate) fn test_hevc_sps(chroma_format_idc: u32, bit_depth: u32, range_extension: bool) -> Vec<u8> {
+    struct Bits(Vec<bool>);
+    impl Bits {
+        fn put(&mut self, v: u64, n: u32) {
+            (0..n).rev().for_each(|i| self.0.push(v >> i & 1 == 1));
+        }
+        fn ue(&mut self, v: u32) {
+            let x = u64::from(v) + 1;
+            let n = 63 - x.leading_zeros();
+            self.put(0, n);
+            self.put(x, n + 1);
+        }
+    }
+    let mut b = Bits(Vec::new());
+    b.put(0, 4); // vps id
+    b.put(0, 3); // max_sub_layers_minus1
+    b.put(1, 1); // temporal id nesting
+    b.put(0, 2); // profile space
+    b.put(0, 1); // tier
+    b.put(if chroma_format_idc == 1 && bit_depth == 8 { 1 } else { 4 }, 5); // profile idc
+    b.put(0, 32); // compatibility flags
+    b.put(0b1001, 4); // progressive, interlaced, non-packed, frame-only
+    b.put(0, 43);
+    b.put(0, 1);
+    b.put(93, 8); // level idc
+    b.ue(0); // sps id
+    b.ue(chroma_format_idc);
+    if chroma_format_idc == 3 {
+        b.put(0, 1);
+    }
+    b.ue(64);
+    b.ue(64);
+    b.put(0, 1); // conformance window
+    b.ue(bit_depth - 8);
+    b.ue(bit_depth - 8);
+    b.ue(4); // log2_max_poc_lsb_minus4
+    b.put(1, 1); // sub-layer ordering info for every layer
+    b.ue(0);
+    b.ue(0);
+    b.ue(0);
+    b.ue(0); // min CB 8
+    b.ue(1); // CTB 16
+    b.ue(0); // min TB 4
+    b.ue(2); // max TB 16
+    b.ue(0);
+    b.ue(0);
+    b.put(0, 4); // scaling list, AMP, SAO, PCM
+    b.ue(0); // short-term ref pic sets
+    b.put(0, 4); // long-term refs, temporal MVP, strong intra smoothing, VUI
+    b.put(u64::from(range_extension), 1); // sps_extension_present
+    if range_extension {
+        b.put(0x80, 8);
+        b.put(1, 9); // one range extension tool on
+    }
+    b.put(1, 1); // rbsp stop bit
+    while !b.0.len().is_multiple_of(8) {
+        b.0.push(false);
+    }
+    let rbsp: Vec<u8> = b.0.chunks(8).map(|c| c.iter().fold(0u8, |a, &x| a << 1 | u8::from(x))).collect();
+    // emulation prevention
+    let mut nal = vec![0x42, 0x01];
+    let mut zeros = 0;
+    for &x in &rbsp {
+        if zeros >= 2 && x <= 3 {
+            nal.push(3);
+            zeros = 0;
+        }
+        nal.push(x);
+        zeros = if x == 0 { zeros + 1 } else { 0 };
+    }
+    nal
+}
+
 #[cfg(test)]
 mod tests {
     use filmcraft_color::Matrix;
@@ -629,6 +725,34 @@ mod tests {
         let PixelData::Yuv16 { planes, .. } = &f.data else { panic!("format") };
         assert_eq!(*planes[0], vec![1u16; 3]);
         assert_eq!(*planes[1], vec![5u16; 4]);
+    }
+
+    /// 4:2:2, 4:4:4, 12+ bit and range-extension HEVC is refused up front (the decoder rejects it at
+    /// the first frame), as H.264 already was; plain 8- and 10-bit 4:2:0 is fine.
+    #[test]
+    fn hevc_the_decoder_cannot_do_is_reported_at_probe_time() {
+        assert!(filmcraft_hevc::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(&test_hevc_sps(1, 8, false)[2..])).is_ok());
+        assert!(hevc_sps_unsupported(&test_hevc_sps(1, 8, false)).is_none());
+        assert!(hevc_sps_unsupported(&test_hevc_sps(1, 10, false)).is_none());
+        assert!(hevc_sps_unsupported(&test_hevc_sps(1, 12, false)).is_none());
+        for (chroma, depth, ext) in [(2, 10, false), (3, 8, false), (1, 14, false), (1, 8, true)] {
+            let why = hevc_sps_unsupported(&test_hevc_sps(chroma, depth, ext));
+            assert!(matches!(why, Some(VideoError::Unsupported(ref w)) if w.starts_with("HEVC: ")), "{chroma} {depth} {ext}: {why:?}");
+        }
+        // through an hvcC record, and the Annex B finder
+        let record = |sps: Vec<u8>| filmcraft_isobmff::HevcConfig {
+            arrays: vec![filmcraft_isobmff::HevcNalArray { completeness: true, nal_type: 33, nalus: vec![sps] }],
+            ..Default::default()
+        };
+        assert!(hevc_hvcc_unsupported(&record(test_hevc_sps(2, 10, false))).is_some());
+        assert!(hevc_hvcc_unsupported(&record(test_hevc_sps(1, 10, false))).is_none());
+        // no SPS, a truncated or garbage one: no verdict (the decoder reports it if it matters)
+        assert!(hevc_hvcc_unsupported(&filmcraft_isobmff::HevcConfig::default()).is_none());
+        assert!(hevc_sps_unsupported(&[0x42, 0x01, 0xFF]).is_none());
+        assert!(hevc_sps_unsupported(&[]).is_none());
+        let mut annexb = vec![0, 0, 0, 1, 0x40, 0x01, 0xAA, 0, 0, 1];
+        annexb.extend(test_hevc_sps(2, 10, false));
+        assert!(hevc_annexb_sps(&annexb).is_some_and(|n| hevc_sps_unsupported(&n).is_some()));
     }
 
     /// VP9 has no transfer or primaries (BT.2020 aside); its `color_space` keeps its old meaning.

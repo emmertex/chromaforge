@@ -370,7 +370,13 @@ fn mp4_codec(c: &CodecConfig, fourcc: [u8; 4]) -> (String, Result<Codec, String>
             };
             ("h264".into(), r)
         }
-        CodecConfig::Hevc(c) => ("hevc".into(), Ok(Codec::Hevc { hvcc: Some(c.to_bytes()) })),
+        CodecConfig::Hevc(c) => {
+            let r = match decode::hevc_hvcc_unsupported(c) {
+                Some(VideoError::Unsupported(w)) => Err(w),
+                _ => Ok(Codec::Hevc { hvcc: Some(c.to_bytes()) }),
+            };
+            ("hevc".into(), r)
+        }
         CodecConfig::Av1(c) => ("av1".into(), Ok(Codec::Av1 { obus: c.config_obus.clone() })),
         CodecConfig::Vp9(_) => ("vp9".into(), Ok(Codec::Vp9)),
         CodecConfig::ProRes { .. } => ("prores".into(), Ok(Codec::ProRes)),
@@ -617,7 +623,13 @@ fn mkv_codec(c: &filmcraft_matroska::Codec, private: &[u8]) -> (String, Result<C
             };
             ("h264".into(), r)
         }
-        M::Hevc { hvcc } => ("hevc".into(), Ok(Codec::Hevc { hvcc: Some(hvcc.clone()) })),
+        M::Hevc { hvcc } => {
+            let r = match filmcraft_isobmff::HevcConfig::parse(hvcc).ok().as_ref().and_then(decode::hevc_hvcc_unsupported) {
+                Some(VideoError::Unsupported(w)) => Err(w),
+                _ => Ok(Codec::Hevc { hvcc: Some(hvcc.clone()) }),
+            };
+            ("hevc".into(), r)
+        }
         M::Vp9 { .. } => ("vp9".into(), Ok(Codec::Vp9)),
         M::Av1 { av1c } => {
             let obus = filmcraft_isobmff::Av1Config::parse(av1c).map(|c| c.config_obus).unwrap_or_default();
@@ -816,6 +828,11 @@ fn open_ts(src: FileSource) -> Result<Clip, VideoError> {
         T::Hevc => {
             name = "hevc".into();
             clip_codec = Ok(Codec::Hevc { hvcc: None });
+            if let Some(VideoError::Unsupported(why)) =
+                first.as_deref().and_then(decode::hevc_annexb_sps).and_then(|n| decode::hevc_sps_unsupported(&n))
+            {
+                clip_codec = Err(why);
+            }
         }
         ref other => {
             name = other.name().to_lowercase();
@@ -1126,6 +1143,37 @@ mod tests {
         assert_eq!(t.units(1.0), 30);
         assert_eq!(t.units(f64::NAN), 0);
         assert!((t.seconds(15) - 0.5).abs() < 1e-12);
+    }
+
+    /// An MP4 whose video track is HEVC with the given SPS, one dummy sample.
+    fn hevc_mp4(name: &str, sps: Vec<u8>) -> std::path::PathBuf {
+        use filmcraft_isobmff::{Brand, HevcConfig, HevcNalArray, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+        let cfg =
+            HevcConfig { length_size: 4, arrays: vec![HevcNalArray { completeness: true, nal_type: 33, nalus: vec![sps] }], ..Default::default() };
+        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
+        let t = mux.add_track(TrackConfig::new(SampleEntry::hevc(cfg, 64, 64), 30)).unwrap();
+        mux.write_sample(t, WriteSample { data: &[0, 0, 0, 2, 0x26, 0x01], duration: 1, composition_offset: 0, is_sync: true }).unwrap();
+        let path = std::env::temp_dir().join(format!("lcc-hevc-{name}-{}.mp4", std::process::id()));
+        std::fs::write(&path, mux.finish().unwrap().into_inner()).unwrap();
+        path
+    }
+
+    /// `decodable` is "FrameReader can decode this clip", for HEVC as it already was for H.264: the
+    /// 10-bit 4:2:2 HEVC of Canon / Sony / Nikon bodies is reported at import, not at the first frame.
+    #[test]
+    fn hevc_422_is_not_decodable_and_420_is() {
+        let ok = hevc_mp4("420", crate::decode::test_hevc_sps(1, 10, false));
+        let clip = open(&ok).unwrap();
+        assert_eq!(clip.info.codec, "hevc");
+        assert!(clip.info.decodable && clip.codec.is_some() && clip.unsupported.is_none());
+        let no = hevc_mp4("422", crate::decode::test_hevc_sps(2, 10, false));
+        let clip = open(&no).unwrap();
+        assert_eq!(clip.info.codec, "hevc");
+        assert!(!clip.info.decodable && clip.codec.is_none());
+        assert!(clip.unsupported.as_deref().is_some_and(|w| w.contains("chroma_format_idc 2")), "{:?}", clip.unsupported);
+        assert!(matches!(crate::native::Reader::open(&no), Err(VideoError::Unsupported(_))));
+        let _ = std::fs::remove_file(ok);
+        let _ = std::fs::remove_file(no);
     }
 
     #[test]
