@@ -69,7 +69,6 @@ use lcc_raw::{
 /// order), the DNG tone and colour fits read those pictures, and [`lens_geometry`] refuses a `WarpRectilinear` with
 /// tangential terms, which changes which files get a fitted look at all.
 /// 32: the in-file distortion correction of ten more Nikon Z bodies is read, so their fits' sensor proxies follow it.
-pub const LOOK_VERSION: u32 = 32;
 ///
 /// 33: process V16's fit. It is the fit of 32 plus what the render stack changed, which processes V1 to V15 do not take
 /// ([`FitGen`]): smoothed tone curves keep the fitted level through the midtones and the shadows (`with_smooth_tone`,
