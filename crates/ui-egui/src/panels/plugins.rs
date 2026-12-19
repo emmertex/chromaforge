@@ -1801,6 +1801,18 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
             });
             layout.footer(ui, |ui| {
                 ui.separator();
+                if crate::look::dense(ui).is_some() {
+                    let label = if downgrade { "Install Older Version" } else { "Install" };
+                    match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginInstallCancel", true), (label, "button:pluginInstall", !blocked)]) {
+                        Some(0) => keep = false,
+                        Some(_) => {
+                            actions.push(("plugins.userInstall", json!({"path": pending.path, "allowDowngrade": downgrade})));
+                            keep = false;
+                        }
+                        None => {}
+                    }
+                    return;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     use crate::button::{Button, Kind};
                     let label = if signer_changed {
@@ -1995,20 +2007,39 @@ fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str
                 ui.colored_label(ui.visuals().warn_fg_color, e);
             }
             let scope = format!("{}:{}", d.plugin, d.command);
-            for f in &d.fields {
-                field_ui(ui, &scope, f, &mut d.values);
+            if crate::look::dense(ui).is_some() {
+                crate::dialog_frame::form(ui, 140.0, |ui| {
+                    for f in &d.fields {
+                        field_ui(ui, &scope, f, &mut d.values);
+                    }
+                });
+            } else {
+                for f in &d.fields {
+                    field_ui(ui, &scope, f, &mut d.values);
+                }
             }
             ui.add_space(6.0);
-            button_row(ui, |ui| {
-                use crate::button::{Button, Kind};
-                if Button::new("Run").kind(Kind::Primary).widget("button:pluginRun").show(ui).clicked() {
-                    actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
-                    keep = false;
+            if crate::look::dense(ui).is_some() {
+                match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginRunCancel", true), ("Run", "button:pluginRun", true)]) {
+                    Some(0) => keep = false,
+                    Some(_) => {
+                        actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
+                        keep = false;
+                    }
+                    None => {}
                 }
-                if Button::new("Cancel").widget("button:pluginRunCancel").show(ui).clicked() {
-                    keep = false;
-                }
-            });
+            } else {
+                button_row(ui, |ui| {
+                    use crate::button::{Button, Kind};
+                    if Button::new("Run").kind(Kind::Primary).widget("button:pluginRun").show(ui).clicked() {
+                        actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
+                        keep = false;
+                    }
+                    if Button::new("Cancel").widget("button:pluginRunCancel").show(ui).clicked() {
+                        keep = false;
+                    }
+                });
+            }
         });
     // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
     if let Some(w) = &shown {
@@ -3216,66 +3247,73 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> Ed
     let Some(k) = f["key"].as_str() else { return Edit::None };
     let label = f["label"].as_str().unwrap_or(k);
     let v = &mut values[k];
-    ui.horizontal(|ui| {
-        ui.label(label);
-        match f["type"].as_str() {
-            Some("number") => {
-                let (min, max) = (f["min"].as_f64().unwrap_or(0.0), f["max"].as_f64().unwrap_or(1.0));
-                let mut x = v.as_f64().unwrap_or(min);
-                let r = ui.add(egui::Slider::new(&mut x, min..=max));
-                crate::widgets::register(ui.ctx(), format!("pluginNumber:{scope}:{k}"), r.rect);
-                crate::access::label(&r, label);
-                *v = json!(x);
-                if r.changed() && !r.dragged() {
-                    Edit::Done
-                } else if r.drag_stopped() {
-                    Edit::Settled
-                } else if r.changed() {
-                    Edit::Moving
-                } else {
-                    Edit::None
-                }
-            }
-            Some("bool") => {
-                let mut b = v.as_bool().unwrap_or(false);
-                let r = ui.checkbox(&mut b, "");
-                crate::widgets::register(ui.ctx(), format!("pluginBool:{scope}:{k}"), r.rect);
-                crate::access::label(&r, label);
-                *v = json!(b);
-                if r.changed() { Edit::Done } else { Edit::None }
-            }
-            Some("choice") => {
-                let was = v.as_str().unwrap_or("").to_string();
-                let mut cur = was.clone();
-                let r = egui::ComboBox::from_id_salt(("plugin-field", scope, k)).selected_text(cur.clone()).show_ui(ui, |ui| {
-                    for o in f["options"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        let item = ui.pick_value(&mut cur, o.to_string(), o);
-                        crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}:{o}"), item.rect);
-                    }
-                });
-                crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}"), r.response.rect);
-                crate::access::label(&r.response, label);
-                *v = json!(cur);
-                if cur != was { Edit::Done } else { Edit::None }
-            }
-            _ => {
-                let was = v.as_str().unwrap_or("").to_string();
-                let mut t = was.clone();
-                let widget = format!("pluginText:{scope}:{k}");
-                let r = crate::text_field::TextField::singleline(&widget, &mut t).width(ui.available_width().min(240.0)).show(ui);
-                crate::access::label(&r.response, label);
-                *v = json!(t);
-                if r.response.lost_focus() {
-                    if t != was { Edit::Done } else { Edit::Settled }
-                } else if t != was {
-                    Edit::Moving
-                } else {
-                    Edit::None
-                }
+    // (the new look in a form: the name right-aligned in the label column, the control beside it)
+    let formed = crate::look::dense(ui).is_some() && crate::dialog_frame::in_form(ui);
+    let mut row = |ui: &mut egui::Ui| match f["type"].as_str() {
+        Some("number") => {
+            let (min, max) = (f["min"].as_f64().unwrap_or(0.0), f["max"].as_f64().unwrap_or(1.0));
+            let mut x = v.as_f64().unwrap_or(min);
+            let r = ui.add(egui::Slider::new(&mut x, min..=max));
+            crate::widgets::register(ui.ctx(), format!("pluginNumber:{scope}:{k}"), r.rect);
+            crate::access::label(&r, label);
+            *v = json!(x);
+            if r.changed() && !r.dragged() {
+                Edit::Done
+            } else if r.drag_stopped() {
+                Edit::Settled
+            } else if r.changed() {
+                Edit::Moving
+            } else {
+                Edit::None
             }
         }
-    })
-    .inner
+        Some("bool") => {
+            let mut b = v.as_bool().unwrap_or(false);
+            let r = ui.checkbox(&mut b, "");
+            crate::widgets::register(ui.ctx(), format!("pluginBool:{scope}:{k}"), r.rect);
+            crate::access::label(&r, label);
+            *v = json!(b);
+            if r.changed() { Edit::Done } else { Edit::None }
+        }
+        Some("choice") => {
+            let was = v.as_str().unwrap_or("").to_string();
+            let mut cur = was.clone();
+            let r = egui::ComboBox::from_id_salt(("plugin-field", scope, k)).selected_text(cur.clone()).show_ui(ui, |ui| {
+                for o in f["options"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    let item = ui.pick_value(&mut cur, o.to_string(), o);
+                    crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}:{o}"), item.rect);
+                }
+            });
+            crate::widgets::register(ui.ctx(), format!("pluginChoice:{scope}:{k}"), r.response.rect);
+            crate::access::label(&r.response, label);
+            *v = json!(cur);
+            if cur != was { Edit::Done } else { Edit::None }
+        }
+        _ => {
+            let was = v.as_str().unwrap_or("").to_string();
+            let mut t = was.clone();
+            let widget = format!("pluginText:{scope}:{k}");
+            let r = crate::text_field::TextField::singleline(&widget, &mut t).width(ui.available_width().min(240.0)).show(ui);
+            crate::access::label(&r.response, label);
+            *v = json!(t);
+            if r.response.lost_focus() {
+                if t != was { Edit::Done } else { Edit::Settled }
+            } else if t != was {
+                Edit::Moving
+            } else {
+                Edit::None
+            }
+        }
+    };
+    if formed {
+        crate::dialog_frame::form_row(ui, label, row)
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            row(ui)
+        })
+        .inner
+    }
 }
 
 #[cfg(test)]

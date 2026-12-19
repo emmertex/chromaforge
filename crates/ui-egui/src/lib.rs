@@ -454,6 +454,8 @@ mod tests_mouse_nav;
 #[cfg(test)]
 mod tests_notes_view;
 #[cfg(test)]
+mod tests_nui_dialogs;
+#[cfg(test)]
 mod tests_offline;
 #[cfg(test)]
 mod tests_onboarding;

@@ -816,6 +816,16 @@ fn result_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, r: &Value) {
             ui.label(RichText::new(crate::i18n::tr("The server uses a certificate no authority vouches for (common for home servers). Trust it only if this SHA-256 fingerprint matches your server's certificate:")).size(11.5).color(t.text_label));
             let f = ui.label(RichText::new(fp).monospace().size(11.0).color(t.text));
             register(ui.ctx(), "label:immichFingerprint", f.rect);
+            if crate::look::dense(ui).is_some() {
+                match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:immichTrustCancel", true), ("Trust This Certificate", "button:immichTrust", true)]) {
+                    Some(0) => app.immich.result = None,
+                    Some(_) => {
+                        app.immich.pinned = Some(fp.to_string());
+                        start_test(app, false);
+                    }
+                    None => {}
+                }
+            } else {
             ui.horizontal(|ui| {
                 if text_button(ui, "immichTrust", crate::i18n::tr("Trust This Certificate"), false).clicked() {
                     app.immich.pinned = Some(fp.to_string());
@@ -825,6 +835,7 @@ fn result_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, r: &Value) {
                     app.immich.result = None;
                 }
             });
+            }
         });
     } else if e["retryable"] == true && text_button(ui, "immichRetry", crate::i18n::tr("Retry"), false).clicked() {
         start_test(app, false);
@@ -1204,6 +1215,13 @@ fn locked_unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, 
         let fr = field.show(ui);
         submit |= fr.ending == Some(crate::text_field::Ending::Return);
         close |= fr.ending == Some(crate::text_field::Ending::Escape);
+        if crate::look::dense(ui).is_some() {
+            match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:immichUnlockCancel", true), ("Unlock", "button:immichUnlockGo", true)]) {
+                Some(0) => close = true,
+                Some(_) => go = true,
+                None => {}
+            }
+        } else {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             go = crate::button::Button::new("Unlock")
@@ -1215,6 +1233,7 @@ fn locked_unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, 
                 close = true;
             }
         });
+        }
         if let Some(e) = &app.immich.unlock_error {
             let l = ui.label(RichText::new(e).size(11.5).color(t.caution));
             register(ui.ctx(), format!("label:immichUnlockError-{i}"), l.rect);

@@ -2419,20 +2419,36 @@ crate::i18n::tr(
 /// which, the three lines each of Info 1 and Info 2 shows, which of them shows briefly when the
 /// photo changes, and whether the loupe shows its loading and rendering message
 /// (`view.viewOptions`). Changes apply as they are made.
-pub(super) fn view_options(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    use crate::state::{InfoOverlay as I, LoupeInfo, LoupeInfoField as F};
-    heading(ui, t, crate::i18n::tr("Loupe View"));
-    let mut show = app.ui.info_overlay != I::Off;
-    if check(ui, "viewOptions.showInfo", &mut show, "Show Info Overlay") {
-        app.ui.info_overlay = if show { I::Basic } else { I::Off };
+/// A View Options group's name: the card of the dialog's form in the new look, else the settings heading.
+fn view_heading(ui: &mut egui::Ui, t: &Tokens, text: &str) {
+    if crate::look::dense(ui).is_some() && crate::dialog_frame::in_form(ui) {
+        crate::dialog_frame::group_begin(ui, Some(text));
+    } else {
+        heading(ui, t, text);
     }
-    ui.add_enabled_ui(show, |ui| {
-        ui.horizontal(|ui| {
-            choices(ui, "viewOptionsInfo", &[(I::Basic, "Info 1"), (I::Exposure, "Info 2")], &mut app.ui.info_overlay);
+}
+
+pub(super) fn view_options(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, column: Option<u8>) {
+    use crate::state::{InfoOverlay as I, LoupeInfo, LoupeInfoField as F};
+    // (in two columns: the loupe's switch and the general ones on the left, the two Info lists on the right)
+    let want = |c: u8| column.is_none_or(|x| x == c);
+    if want(0) {
+        view_heading(ui, t, crate::i18n::tr("Loupe View"));
+        let mut show = app.ui.info_overlay != I::Off;
+        if check(ui, "viewOptions.showInfo", &mut show, "Show Info Overlay") {
+            app.ui.info_overlay = if show { I::Basic } else { I::Off };
+        }
+        ui.add_enabled_ui(show, |ui| {
+            ui.horizontal(|ui| {
+                choices(ui, "viewOptionsInfo", &[(I::Basic, "Info 1"), (I::Exposure, "Info 2")], &mut app.ui.info_overlay);
+            });
         });
-    });
+    }
     for (n, title, defaults) in [(1, "Loupe Info 1", LoupeInfo::INFO1), (2, "Loupe Info 2", LoupeInfo::INFO2)] {
-        heading(ui, t, crate::i18n::tr(title));
+        if !want(1) {
+            continue;
+        }
+        view_heading(ui, t, crate::i18n::tr(title));
         let lines = if n == 1 { &mut app.ui.settings.loupe_info.info1 } else { &mut app.ui.settings.loupe_info.info2 };
         for (i, line) in lines.iter_mut().enumerate() {
             let id = format!("viewOptionsInfo{n}Line{}", i + 1);
@@ -2460,8 +2476,11 @@ pub(super) fn view_options(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             app.ui.settings.loupe_info.briefly = if briefly { info } else { I::Off };
         }
     }
-    heading(ui, t, crate::i18n::tr("General"));
-    check(ui, "viewOptions.loupeMessages", &mut app.ui.settings.loupe_messages, "Show message when loading or rendering photos");
+    if want(0) {
+        view_heading(ui, t, crate::i18n::tr("General"));
+        check(ui, "viewOptions.loupeMessages", &mut app.ui.settings.loupe_messages, "Show message when loading or rendering photos");
+    }
+    crate::dialog_frame::group_end(ui);
 }
 
 /// Appearance Mode (`button:settingsAppearance-{0,1,2}`: Auto, Dark, Light) above the light and
