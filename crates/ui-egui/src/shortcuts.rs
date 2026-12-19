@@ -303,7 +303,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("Cmd+Ctrl+F", "view.enterFullScreen", "{}"),
     ("Shift+E", "file.export", "{}"),
     ("Cmd+E", "app.exportPrevious", "{}"),
-    ("Space", "view.zoomToggle", "{}"),
+    ("Space", "view.zoomToggle", "{\"space\":true}"),
     // Lightroom Classic: F7 toggles the left library panel (F6, the filmstrip, is `panel.bottom`'s own key).
     // Keep existing primary shortcuts and honour custom keymap assignments.
     ("F7", "view.leftPanel", "{}"),
@@ -798,7 +798,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             }
             cull(app, id, params, advance);
         } else if let Err(e) = app.run(id, params)
-            && matches!(id, "app.export" | "app.exportPrevious")
+            && (matches!(id, "app.export" | "app.exportPrevious") || crate::menubar::is_print_job(id))
         {
             // an export that can't start (e.g. no folder) says why instead of doing nothing
             app.toast_error(ctx, e);
@@ -1053,7 +1053,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             }
             // an export that can't start (e.g. no folder) says why instead of doing nothing
             if let Err(e) = app.run(&f, json!({}))
-                && matches!(f.as_str(), "app.export" | "app.exportPrevious")
+                && (matches!(f.as_str(), "app.export" | "app.exportPrevious") || crate::menubar::is_print_job(&f))
             {
                 app.toast_error(ctx, e);
             }

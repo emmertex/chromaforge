@@ -335,7 +335,9 @@ fn this_device(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     super::settings::heading_help(ui, t, "This Device", "sync");
     let mut rename = false;
     super::settings::row(ui, t, "Name", |ui| {
-        let r = crate::text_field::TextField::singleline("field:syncDeviceName", &mut app.peer_sync.name).width(240.0).show(ui);
+        let r = crate::text_field::TextField::singleline("field:syncDeviceName", &mut app.peer_sync.name)
+            .width(super::settings::combo_w(ui, 240.0))
+            .show(ui);
         rename = r.committed();
     });
     super::settings::hint(ui, t, "Other devices see this name. Every device needs its own.");

@@ -514,14 +514,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let limits = crate::state::LEFT_WIDTH;
     let (sources_r, rest) = if wide {
         let mut rest = area;
-        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, crate::state::RIGHT_WIDTH.min);
+        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, Some(area.width()));
         (Some((r, max)), rest)
     } else {
         (None, area)
     };
     let (middle, settings_r) = if wide {
         let mut middle = rest;
-        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, 0.0);
+        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, Some(area.width()));
         (middle, Some((r, max)))
     } else {
         (rest, None)
@@ -538,7 +538,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if let Some((r, _)) = settings_r {
         ui.painter().rect_filled(r, 0.0, t.chrome);
         ui.painter().vline(r.left(), r.y_range(), Stroke::new(1.0, t.divider));
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-settings").max_rect(r.shrink2(vec2(10.0, 0.0))));
+        let inset = if crate::look::dense(ui).is_some() { 0.0 } else { 10.0 };
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-settings").max_rect(r.shrink2(vec2(inset, 0.0))));
+        child.set_clip_rect(r.intersect(ui.clip_rect()));
         child.set_clip_rect(r.intersect(ui.clip_rect()));
         let mut lap = crate::now_ms();
         settings(app, &mut child);
@@ -546,18 +548,36 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // the handles after the contents, so a row reaching a column's edge doesn't take the drag
     if let Some((r, max)) = sources_r
-        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max)
+        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max, true)
     {
         app.ui.import_sources_width = d.width;
+        if d.shift {
+            app.ui.import_settings_width = d.width;
+        }
     }
     if let Some((r, max)) = settings_r
-        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max)
+        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max, true)
     {
         app.ui.import_settings_width = d.width;
+        if d.shift {
+            app.ui.import_sources_width = d.width;
+        }
     }
     // Library's toolbar under the browsed photos (View ▸ Show Toolbar): view modes, sort, flags,
     // rating, colour labels and thumbnail size, for culling the card in place
     let mut middle = middle;
+    // the new look's import bar sits under the photos (counts, check all, what to take, the Import key)
+    let moved = pane == Pane::Photos
+        && app.session.source == LibrarySource::Folder
+        && crate::look::dense(ui).is_some_and(|s| middle.height() > s.grid.footer_h + 2.0 * BAR_H);
+    if moved && let Some(s) = crate::look::dense(ui) {
+        let r = Rect::from_min_max(pos2(middle.left(), middle.bottom() - s.grid.footer_h), middle.max);
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-bottom-bar").max_rect(r));
+        child.set_clip_rect(r.intersect(ui.clip_rect()));
+        register(ui.ctx(), "importBottomBar", r);
+        bar_dense(app, &mut child, s);
+        middle.max.y = r.top();
+    }
     if app.ui.toolbar
         && app.ui.screen_mode != crate::module::ScreenMode::FullScreenHidePanels
         && pane == Pane::Photos
@@ -578,7 +598,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-bar").max_rect(bar_r));
         let mut lap = crate::now_ms();
-        bar(app, &mut child, wide, &mut pane);
+        bar(app, &mut child, wide, &mut pane, moved);
         app.lap(&mut lap, "import.bar");
     }
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("import-tab-body", pane as u8)).max_rect(body));
@@ -590,7 +610,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         }
         Pane::Settings => {
             child.painter().rect_filled(body, 0.0, t.chrome);
-            let mut inner = child.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(12.0, 0.0))));
+            let inset = if crate::look::dense(&child).is_some() { 0.0 } else { 12.0 };
+            let mut inner = child.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(inset, 0.0))));
             settings(app, &mut inner);
         }
         Pane::Photos if app.session.source == LibrarySource::Folder => {
@@ -616,14 +637,51 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui) {
 
 fn heading(ui: &mut egui::Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the group's name in bold, title case, on the kit's name column (inside the group's tray)
+        let g = &s.grid;
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.list_row), Sense::hover());
+        let d = crate::look::Draw::of(ui);
+        let room = Rect::from_min_max(pos2(r.left() + g.margin + g.tick + g.step, r.top()), pos2(r.right() - g.margin, r.bottom()));
+        d.text(room, egui::Align::Min, r.center().y, crate::look::parts::Text { strong: true, ..d.body() }, crate::i18n::tr(text));
+        return;
+    }
     ui.add_space(10.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     ui.painter().text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr(text).to_uppercase(), t.semibold(11.0), t.text_dim);
 }
 
+/// A group of the sources: its heading and rows. In the new look each group is a sunken tray of its own.
+fn group(ui: &mut egui::Ui, text: &str, rows: impl FnOnce(&mut egui::Ui)) {
+    if crate::look::dense(ui).is_some() {
+        crate::look::rows::card(ui, None, |ui| {
+            heading(ui, text);
+            rows(ui);
+        });
+        let step = crate::look::style_of(ui).grid.step;
+        ui.add_space(step);
+    } else {
+        heading(ui, text);
+        rows(ui);
+    }
+}
+
 /// A row of the sources: a label that browses `path` when clicked.
-fn source_row(app: &mut LccApp, ui: &mut egui::Ui, wid: &str, label: &str, path: &str, on: bool) {
+fn source_row(app: &mut LccApp, ui: &mut egui::Ui, wid: &str, label: &str, path: &str, on: bool, icon: crate::icons::Icon) {
     let t = Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the kit's row: icon and name on its columns, the name cut with an ellipsis (the path on hover)
+        let h = if crate::dialog_frame::finger_sized(ui) { 40.0 } else { s.grid.list_row };
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+        register(ui.ctx(), format!("button:{wid}"), r);
+        let row = crate::look::Row { icon: Some(icon), name: label, ..Default::default() };
+        crate::look::Draw::new(ui.painter(), s).row(r, &row, crate::look::parts::state_of(&resp, crate::look::Is { selected: on, enabled: true }));
+        let resp = resp.on_hover_text(path);
+        if resp.clicked() {
+            browse(app, ui.ctx(), path);
+        }
+        return;
+    }
     let h = if crate::dialog_frame::finger_sized(ui) { 40.0 } else { 26.0 };
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     register(ui.ctx(), format!("button:{wid}"), r);
@@ -696,75 +754,123 @@ pub(crate) fn list_drives(_: &str) -> Vec<(String, String)> {
 }
 
 fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
+    use crate::icons::Icon;
     let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing.y = 0.0;
-    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    let dense = crate::look::dense(ui);
+    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), dense.map_or(46.0, |s| s.grid.header_h)), Sense::hover());
     register(ui.ctx(), "label:importFrom", hr);
-    ui.painter().text(pos2(hr.left() + 14.0, hr.center().y - 7.0), Align2::LEFT_CENTER, crate::i18n::tr("Import from"), t.semibold(14.0), t.text);
-    ui.painter().text(
-        pos2(hr.left() + 14.0, hr.center().y + 10.0),
-        Align2::LEFT_CENTER,
-        crate::i18n::tr("A card, a drive or a folder"),
-        t.font(11.0),
-        t.text_dim,
-    );
+    if let Some(s) = dense {
+        // the kit's bar: the title at the left, the hint in the second ink at the right (cut when the column is narrow)
+        let g = &s.grid;
+        let d = crate::look::Draw::of(ui);
+        d.block(hr.with_max_y(hr.top() + g.seam), s.seam);
+        d.face(hr.with_min_y(hr.top() + g.seam), egui::CornerRadius::ZERO, &s.header.normal);
+        let y = hr.top() + g.seam + (g.header_h - g.seam) / 2.0;
+        let title = crate::i18n::tr("Import from");
+        let title_w = d.p.layout_no_wrap(title.to_owned(), egui::FontId::proportional(s.text.title), s.ink).size().x;
+        let room = Rect::from_min_max(pos2(hr.left() + g.margin, hr.top()), pos2(hr.right() - g.margin, hr.bottom()));
+        d.text(room, egui::Align::Min, y, crate::look::parts::Text { size: s.text.title, strong: false, color: s.ink }, title);
+        let hint = Rect::from_min_max(pos2(hr.left() + g.margin + title_w + g.pad, hr.top()), pos2(hr.right() - g.margin, hr.bottom()));
+        if hint.width() > 40.0 {
+            d.text(hint, egui::Align::Max, y, d.dim(), crate::i18n::tr("A card, a drive or a folder"));
+        }
+    } else {
+        ui.painter().text(pos2(hr.left() + 14.0, hr.center().y - 7.0), Align2::LEFT_CENTER, crate::i18n::tr("Import from"), t.semibold(14.0), t.text);
+        ui.painter().text(
+            pos2(hr.left() + 14.0, hr.center().y + 10.0),
+            Align2::LEFT_CENTER,
+            crate::i18n::tr("A card, a drive or a folder"),
+            t.font(11.0),
+            t.text_dim,
+        );
+    }
     let current = app.session.browse.clone().filter(|_| app.session.source == LibrarySource::Folder).map(|b| b.path);
-    egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(ui, |ui| {
+    // the file picker stays at the foot of the column in the new look
+    let foot_h = dense.map_or(0.0, |s| s.grid.footer_h);
+    let full = ui.available_rect_before_wrap();
+    let body = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - foot_h));
+    let mut scroll = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+    scroll.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(&mut scroll, |ui| {
+        if dense.is_some() {
+            ui.add_space(crate::look::style_of(ui).grid.step);
+        }
         let cards = crate::import_screen::devices(ui.ctx());
         if !cards.is_empty() {
-            heading(ui, "Cards and Cameras");
-            for (i, (name, path)) in cards.iter().enumerate() {
-                // a card opens at its DCIM folder
-                let dcim = std::path::Path::new(path).join("DCIM");
-                let open_at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path.clone() };
-                let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, &open_at));
-                source_row(app, ui, &format!("importCard-{i}"), name, &open_at, on);
-            }
-        }
-        // This PC: every drive, each a folder tree to open down to the folder to import from
-        heading(ui, "This PC");
-        let drives = crate::panels::left::fs_cached(ui, "import-drives", "", 5.0, list_drives).unwrap_or_default();
-        if drives.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                ui.label(egui::RichText::new(crate::i18n::tr("Looking for drives…")).color(t.text_dim));
+            group(ui, "Cards and Cameras", |ui| {
+                for (i, (name, path)) in cards.iter().enumerate() {
+                    // a card opens at its DCIM folder
+                    let dcim = std::path::Path::new(path).join("DCIM");
+                    let open_at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path.clone() };
+                    let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, &open_at));
+                    source_row(app, ui, &format!("importCard-{i}"), name, &open_at, on, Icon::Card);
+                }
             });
         }
-        for (label, path) in &drives {
-            // each drive its own tree (`place` = the drive): a card lies inside the disk it is mounted on too,
-            // and its two rows must not share an arrow (issue #1234)
-            crate::panels::left::folder_tree(app, ui, &format!("drives:{path}"), label, path, 0.0, current.as_deref(), true, false);
-        }
-        heading(ui, "Folders");
-        crate::panels::left::local_body(app, ui);
+        // This PC: every drive, each a folder tree to open down to the folder to import from
+        group(ui, "This PC", |ui| {
+            let drives = crate::panels::left::fs_cached(ui, "import-drives", "", 5.0, list_drives).unwrap_or_default();
+            if drives.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    ui.label(egui::RichText::new(crate::i18n::tr("Looking for drives…")).color(t.text_dim));
+                });
+            }
+            for (label, path) in &drives {
+                // each drive its own tree (`place` = the drive): a card lies inside the disk it is mounted on too,
+                // and its two rows must not share an arrow (issue #1234)
+                crate::panels::left::folder_tree(app, ui, &format!("drives:{path}"), label, path, 0.0, current.as_deref(), true, false);
+            }
+        });
+        group(ui, "Folders", |ui| crate::panels::left::local_body(app, ui));
         // the folders browsed lately, newest first
         let mut recent: Vec<(String, String)> = app.session.catalog.browsed_folders().iter().map(|(f, at)| (at.clone(), f.clone())).collect();
         recent.sort_by(|a, b| b.cmp(a));
         let recent: Vec<String> = recent.into_iter().map(|(_, f)| f).filter(|f| std::path::Path::new(f).is_dir()).take(6).collect();
         if !recent.is_empty() {
-            heading(ui, "Recent");
-            for (i, f) in recent.iter().enumerate() {
-                let name = std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
-                let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, f));
-                source_row(app, ui, &format!("importRecent-{i}"), &name, f, on);
-            }
+            group(ui, "Recent", |ui| {
+                for (i, f) in recent.iter().enumerate() {
+                    let name = std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
+                    let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, f));
+                    source_row(app, ui, &format!("importRecent-{i}"), &name, f, on, Icon::Folder);
+                }
+            });
         }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
-                && let Err(e) = app.run("file.addPhotos", json!({}))
-            {
-                app.toast_error(ui.ctx(), e);
-            }
-        });
-        ui.add_space(16.0);
+        if dense.is_none() {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
+                    && let Err(e) = app.run("file.addPhotos", json!({}))
+                {
+                    app.toast_error(ui.ctx(), e);
+                }
+            });
+            ui.add_space(16.0);
+        }
     });
+    if let Some(s) = dense {
+        let g = &s.grid;
+        let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - foot_h), full.max);
+        crate::look::Draw::of(ui).bar(bar);
+        let key = Rect::from_min_size(
+            pos2(bar.left() + g.margin - g.step, bar.top() + g.line + (bar.height() - g.line - g.footer_key) / 2.0),
+            vec2(bar.width() - 2.0 * (g.margin - g.step), g.footer_key),
+        );
+        register(ui.ctx(), "button:importFiles", key);
+        if crate::look::parts::key(ui, key, "import-files", crate::look::Mark::Text(crate::i18n::tr("Import Individual Files…")), crate::look::PLAIN)
+            .clicked()
+            && let Err(e) = app.run("file.addPhotos", json!({}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
 }
 
 /// The bar over the photos: where they come from, what the big button takes and the button. On a
 /// narrow window, Sources and Settings toggles too.
-fn bar(app: &mut LccApp, ui: &mut egui::Ui, wide: bool, pane: &mut Pane) {
+fn bar(app: &mut LccApp, ui: &mut egui::Ui, wide: bool, pane: &mut Pane, moved: bool) {
     let t = Tokens::get(ui.ctx());
     let r = ui.max_rect();
     ui.painter().rect_filled(r, 0.0, t.chrome);
@@ -806,8 +912,13 @@ fn bar(app: &mut LccApp, ui: &mut egui::Ui, wide: bool, pane: &mut Pane) {
     } else {
         crate::i18n::tr_format!("Import {n} into {library}", n = n, library = library_name(app))
     };
-    let layout = bar_layout(&row, &import_label, name.as_deref(), folder.as_deref(), wide);
-    let mut room = layout.room;
+    let mut layout = bar_layout(&row, &import_label, name.as_deref(), folder.as_deref(), wide);
+    if moved {
+        // (the bottom bar has them)
+        layout.take = false;
+        layout.show = false;
+    }
+    let mut room = layout.room.max(40.0);
     // the folders above it as a breadcrumb (OneSlips LR-IMP-WINDOW 6e4fa44d0): each opens, those that don't fit
     // go under "…", whose menu lists them. It yields to the controls: the parents go first, then the folder's name
     // is cut, then (under `label_min`) the whole label is left out
@@ -847,7 +958,9 @@ fn bar(app: &mut LccApp, ui: &mut egui::Ui, wide: bool, pane: &mut Pane) {
                 Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
-        if crate::button::Button::new(&import_label).primary().enabled(n > 0).widget("importGo").show(ui).on_hover_text(&import_tip).clicked() {
+        if !moved
+            && crate::button::Button::new(&import_label).primary().enabled(n > 0).widget("importGo").show(ui).on_hover_text(&import_tip).clicked()
+        {
             match app.run("import.start", json!({})) {
                 Ok(v) => {
                     let n = v.field("importing").as_u64().unwrap_or(0);
@@ -1101,6 +1214,10 @@ fn choose_source(app: &mut LccApp, ui: &mut egui::Ui) {
 /// The settings on the right: the import preset, what to take, the import review's options (how,
 /// apply, with the preset stack), the previews to build, and the big button again at the bottom.
 fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
+    if crate::look::dense(ui).is_some() {
+        settings_dense(app, ui);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     // (one ordered stack: a single preset from older settings goes first, the import preset's name stays)
     app.ui.settings.import_tab.opts.fold_preset();
@@ -1145,6 +1262,242 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
         }
         app.ui.settings.import_tab = s;
     }
+}
+
+/// The settings in the new look: cards under one title, one label column (`panels::lib_form`), every field on the
+/// same line. The same rows, ids and defaults as the classic column.
+fn settings_dense(app: &mut LccApp, ui: &mut egui::Ui) {
+    use crate::dialog_frame::{form_row, help};
+    use crate::panels::lib_form::card;
+    app.ui.settings.import_tab.opts.fold_preset();
+    let mut s = app.ui.settings.import_tab.clone();
+    let Some(style) = crate::look::dense(ui) else { return };
+    let was = crate::dialog_frame::set_lib_form(ui.ctx(), true);
+    egui::ScrollArea::vertical().id_salt("import-tab-settings-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        let g = style.grid;
+        let (head, _) = ui.allocate_exact_size(vec2(ui.max_rect().width(), g.header_h), Sense::hover());
+        let d = crate::look::Draw::of(ui);
+        let title = crate::look::parts::Text { size: style.text.title, strong: false, color: style.ink };
+        d.text(head.shrink2(vec2(g.margin, 0.0)), egui::Align::Min, head.center().y, title, crate::i18n::tr("Import Settings"));
+        card(ui, Some("Import Preset"), |ui| {
+            preset_dense(app, ui, &mut s);
+            // Take lives in the bar under the photos; here only while that bar has no room for it
+            let in_bar: bool = ui.data(|d| d.get_temp(egui::Id::new("import-bar-take-shown"))).unwrap_or(false);
+            if !in_bar {
+                form_row(ui, "Take", |ui| {
+                    let chosen = match s.take() {
+                        Take::Picks => 0,
+                        Take::Selected => 1,
+                        Take::All => 2,
+                    };
+                    if let Some(i) = crate::import_screen::segs(ui, "importTakeSettings", &["Picks", "Selected", "All"], Some(chosen)) {
+                        s.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("picks").to_string();
+                    }
+                });
+            }
+        });
+        card(ui, Some("How"), |ui| crate::import_screen::how_rows(app, ui, &mut s.opts, true));
+        card(ui, Some("Apply"), |ui| crate::import_screen::apply_card_rows(app, ui, &mut s.opts, true));
+        card(ui, Some("After the Import"), |ui| {
+            let opts = [("none", "None"), ("standard", "Standard"), ("full", "1:1")];
+            let chosen = opts.iter().position(|(k, _)| *k == s.previews);
+            let labels: Vec<&str> = opts.iter().map(|(_, l)| *l).collect();
+            if let Some(i) = crate::import_screen::segs_rows(ui, "Previews", "importPreviews", "importPreviewsMore", &labels, chosen)
+                && let Some((k, _)) = opts.get(i)
+            {
+                s.previews = (*k).to_string();
+            }
+            help(ui, "Built in the background once the photos are in, from the one on screen outward.");
+        });
+        ui.add_space(16.0);
+    });
+    crate::dialog_frame::set_lib_form(ui.ctx(), was);
+    if s != app.ui.settings.import_tab {
+        if s.opts != app.ui.settings.import_tab.opts {
+            s.preset_name.clear();
+        }
+        app.ui.settings.import_tab = s;
+    }
+}
+
+/// The import preset's rows in the new look: choose one, or keep the settings as one.
+fn preset_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
+    use crate::dialog_frame::form_row;
+    let names: Vec<String> = app.session.import_presets.iter().map(|p| p.name.clone()).collect();
+    let mut chosen: Option<String> = None;
+    form_row(ui, "Preset", |ui| {
+        let shown = if s.preset_name.is_empty() { crate::i18n::tr("None").to_string() } else { s.preset_name.clone() };
+        crate::import_screen::menu_button(ui, "importPreset", &shown, |ui| {
+            for (i, n) in names.iter().enumerate() {
+                let r = ui.selectable_label(*n == s.preset_name, n);
+                register(ui.ctx(), format!("button:importPreset-{i}"), r.rect);
+                if r.clicked() {
+                    chosen = Some(n.clone());
+                }
+            }
+        });
+    });
+    let name_id = egui::Id::new("import-tab-preset-name");
+    let mut name: String = ui.data(|d| d.get_temp(name_id)).unwrap_or_default();
+    let mut save = false;
+    form_row(ui, "Save as", |ui| {
+        let rect = ui.max_rect();
+        let w = crate::look::style_of(ui).grid.number_w * 1.5;
+        let (clicked, field) = crate::import_screen::key_at_end(ui, rect, "importPresetSave", "Save", w, !name.trim().is_empty());
+        save = clicked;
+        // (a narrow field keeps its whole hint by saying less)
+        let d = crate::look::Draw::of(ui);
+        let hint = if d.wide(crate::i18n::tr("Preset name")) + 2.0 * crate::look::style_of(ui).grid.pad <= field.width() {
+            crate::i18n::tr("Preset name")
+        } else {
+            crate::i18n::tr("Name")
+        };
+        let tf = crate::text_field::TextField::singleline("field:importPresetName", &mut name).hint(hint);
+        crate::panels::lib_form::text_in(ui, field, tf, "field:importPresetName", 1);
+    });
+    if save && !name.trim().is_empty() {
+        app.ui.settings.import_tab = s.clone();
+        match save_preset(app, name.trim()) {
+            Ok(_) => {
+                s.preset_name = name.trim().to_string();
+                name.clear();
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(name_id, name));
+    if let Some(n) = chosen
+        && let Some(p) = app.session.import_presets.iter().find(|p| p.name == n)
+    {
+        let take = s.take.clone();
+        *s = ImportSettings::from_preset(&p.name, &p.settings);
+        s.take = take;
+    }
+}
+
+/// The import bar under the photos in the new look: All / New, Check All, how many are selected, Include
+/// subfolders, what to take and the Import key. What does not fit goes, the Import key last.
+fn bar_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style) {
+    use crate::look::{Draw, Is, PLAIN, parts};
+    let g = s.grid;
+    let r = ui.max_rect();
+    Draw::of(ui).bar(r);
+    let (picks, selected, all) = counts(app);
+    let take = app.ui.settings.import_tab.take();
+    let n = match take {
+        Take::Picks => picks,
+        Take::Selected => selected,
+        Take::All => all,
+    };
+    let key_h = g.footer_key;
+    let top = (r.center().y - key_h / 2.0).round();
+    let each = 2.0 * g.number_w;
+    let cell = |x: f32, w: f32| Rect::from_min_size(pos2(x, top), vec2(w, key_h));
+    // the Import key at the right end
+    let verb = if app.ui.settings.import_tab.opts.copy && app.ui.settings.import_tab.opts.move_files { "Move" } else { "Import" };
+    let label = crate::i18n::tr_format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }, verb = crate::i18n::tr(verb), n = n);
+    let go = cell(r.right() - g.margin - 4.0 * g.number_w, 4.0 * g.number_w);
+    let limit = go.left() - g.gutter;
+    let resp = parts::go(ui, go, "importGo", &label, Is::when(n > 0));
+    register(ui.ctx(), "button:importGo", go);
+    register(ui.ctx(), "importGo", go);
+    if resp.on_hover_text(crate::i18n::tr_format!("Import {n} into {library}", n = n, library = library_name(app))).clicked() && n > 0 {
+        match app.run("import.start", json!({})) {
+            Ok(v) => {
+                let n = v.get("importing").and_then(|n| n.as_u64()).unwrap_or(0);
+                app.toast(ui.ctx(), crate::i18n::tr_format!("Importing {n} photos…", n = n));
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
+    let mut x = r.left() + g.margin;
+    // All / New
+    if let Some(b) = app.session.browse.clone() {
+        let w = 2.0 * (each + g.gutter);
+        if x + w <= limit {
+            let new = crate::i18n::tr_format!("New {n}", n = all);
+            // the total is what the grid lists with Show All on; it is kept for the turns Show Not Imported is on
+            let total_id = egui::Id::new(("import-bar-total", b.path.as_str(), b.subfolders));
+            if !b.not_imported {
+                let listed = app.session.visible_cloned().len();
+                ui.data_mut(|d| d.insert_temp(total_id, listed));
+            }
+            let total: Option<usize> = ui.data(|d| d.get_temp(total_id));
+            let every = match total {
+                Some(n) => crate::i18n::tr_format!("All {n}", n = n),
+                None => crate::i18n::tr("All").to_string(),
+            };
+            let chosen = if b.not_imported { 1 } else { 0 };
+            if let Some(i) = crate::import_screen::segs_in(ui, cell(x, w), "browseShow", &[&every, &new], Some(chosen))
+                && (i == 1) != b.not_imported
+            {
+                let show = if i == 0 { "all" } else { "notImported" };
+                if let Err(e) = app.run("library.browse", json!({"path": b.path, "subfolders": b.subfolders, "show": show})) {
+                    app.toast_error(ui.ctx(), e);
+                }
+            }
+            x += w + g.gutter;
+        }
+    }
+    // Check All
+    if x + each <= limit {
+        let k = cell(x, each);
+        let resp = parts::key(ui, k, "importCheckAll", crate::look::Mark::Text(crate::i18n::tr("Check All")), PLAIN);
+        register(ui.ctx(), "button:importCheckAll", k);
+        if resp.clicked()
+            && let Err(e) = app.run("library.selectAll", json!({}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        x += each + g.step;
+    }
+    let d = Draw::of(ui);
+    let word = |x: f32, text: &str, dim: bool| {
+        let t = if dim { d.dim() } else { d.body() };
+        d.text(Rect::from_min_max(pos2(x, top), pos2(limit, top + key_h)), egui::Align::Min, r.center().y, t, text).rect.right()
+    };
+    let counted = crate::i18n::tr_format!("{n} of {all} selected", n = selected, all = all);
+    let measure = |text: &str| ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(g_text(s)), s.ink).size().x;
+    if x + measure(&counted) <= limit {
+        x = word(x, &counted, true) + g.gutter;
+    }
+    // Include subfolders
+    if let Some(b) = app.session.browse.clone() {
+        let text = crate::i18n::tr("Include subfolders");
+        if x + measure(text) + g.tick + g.step <= limit {
+            let mut sub = b.subfolders;
+            let resp = parts::tick(ui, x, r.center().y, "importBarSubfolders", text, false, &mut sub, PLAIN);
+            register(ui.ctx(), "check:importBarSubfolders", resp.rect);
+            if resp.clicked()
+                && let Err(e) = app.run("library.browse", json!({"path": b.path, "subfolders": sub}))
+            {
+                app.toast_error(ui.ctx(), e);
+            }
+            x = resp.rect.right() + g.gutter;
+        }
+    }
+    // Take: what the Import key takes
+    let take_w = 3.0 * each;
+    let take_name = crate::i18n::tr("Take");
+    let take_fits = x + measure(take_name) + g.step + take_w <= limit;
+    ui.data_mut(|d| d.insert_temp(egui::Id::new("import-bar-take-shown"), take_fits));
+    if take_fits {
+        x = word(x, take_name, false) + g.step;
+        let chosen = match take {
+            Take::Picks => 0,
+            Take::Selected => 1,
+            Take::All => 2,
+        };
+        if let Some(i) = crate::import_screen::segs_in(ui, cell(x, take_w), "importTake", &["Picks", "Selected", "All"], Some(chosen)) {
+            app.ui.settings.import_tab.take = ["picks", "selected", "all"].get(i).copied().unwrap_or("picks").to_string();
+        }
+    }
+}
+
+/// The size of the body text in the new look.
+fn g_text(s: &crate::look::Style) -> f32 {
+    s.text.body
 }
 
 /// The import preset: choose one, or keep the settings as one.

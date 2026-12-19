@@ -340,6 +340,57 @@ fn import_tab_copy_to_choose_fills_the_tabs_destination() {
     assert_eq!(h.app.ui.settings.import_tab.preset_name, "", "a changed destination is no longer the preset");
 }
 
+/// A folder holding one photo, for an import to show its options.
+fn photo_folder(name: &str) -> (lcc_testkit::TempDir, String) {
+    let (dir, path) = temp(name);
+    let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+    let img = lcc_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 40, 255]);
+    std::fs::write(dir.join("p0.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    (dir, path)
+}
+
+/// Switch to the Compact layout, which draws the new look.
+fn compact(h: &mut Headless) {
+    run(h, "view.compactLayout", json!({"on": true}));
+    assert!(crate::look::active(&h.view.ctx), "the new look is on");
+}
+
+#[test]
+fn import_tab_into_choose_in_the_new_look_fills_the_tabs_destination() {
+    let (dir, path) = photo_folder("lc-choose-dense-tab");
+    let (mut h, asked) = app();
+    compact(&mut h);
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    h.app.ui.settings.import_as_tab = true;
+    run(&mut h, "library.browse", json!({"path": path}));
+    run(&mut h, "library.selectAll", json!({}));
+    h.app.ui.settings.import_tab.opts.copy = true;
+    h.settle(SETTLE);
+    click(&mut h, "button:importDest");
+    answer(&mut h, &asked, PickKind::Folder, &["/copies"]);
+    assert_eq!(h.app.ui.settings.import_tab.opts.destination, "/copies", "the Import tab's Into, not a review's");
+    drop(dir);
+}
+
+/// The review in Compact keeps the plain Into row (only the Import tab draws the new look's form).
+#[test]
+fn import_review_into_choose_in_compact_fills_the_reviews_destination() {
+    let (dir, path) = photo_folder("lc-choose-dense-review");
+    let (mut h, asked) = app();
+    compact(&mut h);
+    run(&mut h, "dialog.import", json!({"path": path}));
+    h.step_until(SETTLE, |h| matches!(&h.app.ui.dialog, Some(Dialog::Import { opts }) if !opts.candidates.is_empty()));
+    let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog else { panic!("the import review opens") };
+    opts.copy = true;
+    h.settle(SETTLE);
+    click(&mut h, "button:importDest");
+    answer(&mut h, &asked, PickKind::Folder, &["/copies"]);
+    let Some(Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("the review stays open") };
+    assert_eq!(opts.destination, "/copies");
+    assert_eq!(h.app.ui.settings.import_tab.opts.destination, "", "the Import tab's settings stay as they were");
+    drop(dir);
+}
+
 #[test]
 fn import_tab_browse_folder_browses_the_chosen_folder() {
     let (dir, path) = temp("lc-choose-browse");
@@ -555,6 +606,24 @@ fn presets_import_folder_imports_the_chosen_folder() {
     h.app.session.execute("preset.delete", &json!({"id": id})).unwrap();
     let before = h.app.session.presets.len();
     crate::panels::presets_manager::choose_preset_folder(&mut h.app, &h.view.ctx);
+    answer(&mut h, &asked, PickKind::Folder, &[&path]);
+    assert!(h.app.session.presets.len() > before, "file.importPresets imported the folder: {:?}", h.app.ui.take_toast().map(|t| t.text));
+    drop(dir);
+}
+
+#[test]
+fn profile_manager_import_folder_in_the_new_look_imports_the_chosen_folder() {
+    let (dir, path) = temp("lc-choose-dense-profiles");
+    let (mut h, asked) = app();
+    // a user preset, exported for Lightroom into the folder, then deleted: the import brings it back
+    let id = h.app.session.execute("preset.create", &json!({"name": "Mine"})).unwrap()["id"].clone();
+    crate::panels::presets_manager::choose_xmp_folder(&mut h.app, &h.view.ctx);
+    answer(&mut h, &asked, PickKind::Folder, &[&path]);
+    h.app.session.execute("preset.delete", &json!({"id": id})).unwrap();
+    let before = h.app.session.presets.len();
+    compact(&mut h);
+    run(&mut h, "dialog.profileManager", json!({}));
+    click(&mut h, "button:profileManagerImportFolder");
     answer(&mut h, &asked, PickKind::Folder, &[&path]);
     assert!(h.app.session.presets.len() > before, "file.importPresets imported the folder: {:?}", h.app.ui.take_toast().map(|t| t.text));
     drop(dir);

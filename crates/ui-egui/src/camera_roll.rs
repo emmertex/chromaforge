@@ -176,6 +176,14 @@ pub fn prompt(app: &mut LccApp, ctx: &egui::Context) {
                 .wrap(),
             );
             ui.label(RichText::new(crate::i18n::tr("You can add it later from Settings ▸ Folders.")).color(t.text_dim));
+            if crate::look::dense(ui).is_some() {
+                // the new look: keys of one size at the right, Add the blue one
+                match crate::dialog_look::foot_keys(ui, &[("Not Now", "button:cameraRollNotNow", true), ("Add Camera Roll", "button:cameraRollAdd", true)]) {
+                    Some(0) => choice = Some(false),
+                    Some(_) => choice = Some(true),
+                    None => {}
+                }
+            } else {
             ui.horizontal(|ui| {
                 for (id, label, add) in [("cameraRollAdd", "Add Camera Roll", true), ("cameraRollNotNow", "Not Now", false)] {
                     let r = ui.add(egui::Button::new(crate::i18n::tr(label)).min_size(vec2(0.0, 26.0)));
@@ -185,6 +193,7 @@ pub fn prompt(app: &mut LccApp, ctx: &egui::Context) {
                     }
                 }
             });
+            }
         });
 
     if let Some(w) = &shown {

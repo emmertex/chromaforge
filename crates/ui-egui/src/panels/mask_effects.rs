@@ -137,6 +137,21 @@ fn mask_id(mask: &Mask) -> Option<u32> {
 }
 
 pub fn effect_row(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, enabled: bool) {
+    if let Some(lay) = super::look_rows::Lay::of(ui) {
+        // the new look: the name in the label column, the drop-down over the track
+        let line = lay.line(ui);
+        lay.label(ui, line, crate::i18n::tr("Effect"));
+        let current = fx::matching_effect(&app.session, &mask.adjust);
+        let label = current.as_deref().map(display_name).unwrap_or_else(|| crate::i18n::tr("Custom").to_string());
+        let rect = lay.track(line);
+        crate::widgets::register(ui.ctx(), "dropdown:maskEffect", rect);
+        let r = crate::look::parts::dropdown(ui, rect, "maskEffect", &label, crate::look::PLAIN);
+        if r.clicked() {
+            ui.data_mut(|d| d.insert_temp(state_id(), MenuState::default()));
+        }
+        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| menu(app, ui, mask, current.as_deref()));
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(ui, |ui| {
         ui.horizontal(|ui| {

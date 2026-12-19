@@ -237,11 +237,13 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"format": format.id()}))
         }
         "view.zoomLevel" => {
-            const LEVELS: &str = "fit, fill, 1:4, 1:3, 1:2, 1:1, 2:1, 3:1, 4:1, 8:1 or 11:1";
+            const LEVELS: &str = "fit, fill, 1:16, 1:8, 1:4, 1:3, 1:2, 2:3, 1:1, 2:1, 3:1, 4:1, 8:1 or 16:1";
             let Some(level) = p.get("level").and_then(Value::as_str) else {
                 return Some(Err(format!("view.zoomLevel: level is required ({LEVELS})")));
             };
-            let Some(z) = crate::state::zoom_level(level) else {
+            // chosen as in the zoom control: Fit / Fill set its Fit/Fill choice, a level its percentage
+            // choice (what a click on the photo then zooms to), 1:1 its 100 % button
+            let Some(z) = app.ui.choose_zoom_level(level) else {
                 return Some(Err(format!("view.zoomLevel: unknown level `{level}` ({LEVELS})")));
             };
             app.ui.zoom = z;
