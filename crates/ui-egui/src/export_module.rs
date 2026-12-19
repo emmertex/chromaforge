@@ -146,7 +146,7 @@ impl Module for ExportModule {
                     limit_kb: &mut form.limit_kb,
                     dir: &mut form.dir,
                 };
-                crate::panels::dialogs::export_settings(app, ui, f, true, false);
+                crate::panels::dialogs::export_settings(app, ui, f, true, crate::panels::export_metadata::Place::Module);
             });
         });
 

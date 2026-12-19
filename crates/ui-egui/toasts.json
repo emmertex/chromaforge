@@ -1396,6 +1396,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/export_metadata.rs::apply::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/faces.rs::take_step::toast::Face recognition is on",
    "class": "result"
   },

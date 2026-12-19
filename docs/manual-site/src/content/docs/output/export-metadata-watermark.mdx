@@ -11,7 +11,37 @@ import { Aside } from '@astrojs/starlight/components';
 
 ## Metadata
 - The capture time is written only when the photo states one: a photo with no date of its own, which the library dates by its file at import, is exported without a capture time.
-- **All**, **No camera**, **Copyright**, **Copyright & Contact**, **None**.
+- **All**, **No camera**, **Copyright**, **Copyright & Contact**, **None**, **Custom…**.
+- **Custom…** opens a window to tick which metadata goes with the file, for example only the copyright and the GPS position. It starts from the current custom selection, else from the last one confirmed with OK, else from what the current choice writes. Under **Custom** the switches **Remove location info** and **Remove person info** are hidden: untick the groups instead. The groups:
+  - **Copyright**: the notice, the copyright status, the usage terms and the copyright info URL.
+  - **Creator name**, and **Contact details & job title** (address, city, region, postal code, country, phone, email, website).
+  - **GPS position**: latitude and longitude only. The library keeps no altitude, direction or time of a position, so none is written.
+  - **Place names**: sublocation, city, state, country and country code.
+  - **Title & caption**: title, headline, caption, caption writer, alt text and extended description. **Categories & subject codes**: category, supplemental categories and subject codes.
+  - **Keywords** and **Person keywords** (keywords marked as a person). Keywords can contain place names: untick **Keywords** too if no place should go with the file.
+  - **Capture date & time**, **Camera & lens** (make and model of both), **Exposure settings** (exposure time, f-number, ISO and focal length).
+  - **Rating** (in a DNG also the color label and the pick flag), **Software name** (the app's name as Software, CreatorTool and XMP toolkit).
+  - **Develop settings** (DNG only): the edits, so the DNG opens edited in other apps. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.
+- Every custom selection keeps the technical data a file needs: the color profile, size and resolution, HDR gain map data and the structure of the format. A DNG of the raw data always names the camera model (`UniqueCameraModel`), as the DNG specification requires, and keeps its orientation; untick **Camera & lens** to leave out its make and model. A DNG of the rendered photo has the edits baked in and carries no develop settings.
+- Limits per format under **Custom**: AVIF holds only what EXIF holds (of the copyright the notice, of title & caption the caption), so contact details, place names, categories, keywords, person keywords and the rating are not written. OpenEXR holds as its own header attributes the owner, the caption, the capture date, the GPS position, the exposure time, f-number and ISO, and the software name, and nothing else. The owner is the copyright notice, or the creator name when **Copyright** isn't ticked or the photo has no notice. When a ticked group can't be written, the finished export says so.
+- **Original** can't use **Custom**: the file is copied unchanged, with all its metadata. **Custom…** is greyed out for it, and a stored custom choice with **Original** is refused before anything is written. Choose another format to export your selection.
+- Photos in a private location never carry their GPS position or place names, whatever is ticked.
+- Commands and presets (`app.export`, `chromaforge-cli render --opt`): `metadata` `custom` with `metadataFields`, a list of keys (on the command line, quoted as in the examples below). The keys: `copyright`, `creator`, `creatorContact`, `gps`, `placeNames`, `titleCaption`, `categories`, `keywords`, `personKeywords`, `captureTime`, `camera`, `exposure`, `rating`, `software`, `developSettings`. An empty list writes no metadata; the technical data named above stays. A key this version doesn't know (from a newer version, or misspelt) is kept in the preset, not exported, and named in the export's warnings.
+
+  In a POSIX shell, and in PowerShell 7.3 or later:
+
+  ```sh
+  chromaforge-cli render in.dng -o out.jpg --opt metadata=custom --opt 'metadataFields=["copyright","gps"]'
+  ```
+
+  Windows PowerShell 5.1 drops the inner quotes unless each has a backslash before it:
+
+  ```powershell
+  chromaforge-cli render in.dng -o out.jpg --opt metadata=custom --opt 'metadataFields=[\"copyright\",\"gps\"]'
+  ```
+
+  The Command Prompt (cmd) needs double quotes around it too: `"metadataFields=[\"copyright\",\"gps\"]"`.
+
 - What each format holds of it: TIFF, PNG, PSD, WebP and JPEG XL everything (EXIF and XMP); JPEG everything up to 64 KB of EXIF and 64 KB of XMP, which is only reached by a very long caption, keyword list or alt text; AVIF the EXIF part only; OpenEXR the copyright, caption, capture date, GPS position and exposure as its own header attributes. When a file is written without something the choice includes, the finished export says what ([Formats](../export-formats/)). A JPEG whose metadata is too long is still written: the largest text fields (the caption, say, with its size) are left out until the rest fits, and the export names each one. Shorten the text, or export as TIFF, PNG, WebP or JPEG XL to keep it.
 - Keywords marked not to be included on export (Keyword List ▸ Edit Keyword) are left out of every file an export writes, an Original's sidecar and a DNG included, and of a web gallery's pages.
 - **Original** and **DNG**: the choice applies to the XMP the export writes (an Original's `.xmp` sidecar, the DNG's embedded XMP). The edits go with it under every choice; under **Copyright** only the copyright fields go, under **None** nothing else. An Original's own file is copied as it is, with whatever metadata it already holds.

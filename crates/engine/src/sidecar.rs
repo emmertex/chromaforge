@@ -1414,6 +1414,9 @@ fn packet(
     analysis: bool,
 ) -> String {
     use crate::export::MetadataPolicy;
+    if let Some(o) = export.filter(|o| o.metadata == MetadataPolicy::Custom) {
+        return custom_packet(p, cat, o);
+    }
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`); an export
     // writes the keywords its options let out
@@ -1481,27 +1484,7 @@ fn packet(
         };
         meta.software = software;
     }
-    // the pixel-filter stack goes in its own namespace, not in `lc:settings`
-    let filters: Vec<lcc_meta::XmpPluginFilter> = p.develop.plugin_filters.iter().map(crate::cmd::plugin_filters::to_xmp).collect();
-    // (a lens picked from the lens database goes with the settings as `optics.lens`, issue #307)
-    // (`None`: the settings can't be written as JSON, so the packet carries no `lc:settings` rather than an empty one)
-    let settings = if filters.is_empty() {
-        settings_json(&*p.develop)
-    } else {
-        let mut d = (*p.develop).clone();
-        d.plugin_filters.clear();
-        settings_json(&d)
-    };
-    // portable: the flat-field map goes with the settings (another catalog reads it back); settings without one are
-    // written exactly as before
-    let settings = match (settings, p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id))) {
-        (Some(settings), Some(r)) => {
-            let mut v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
-            lcc_develop::embed_portable(&mut v, |_| Some(r.map.clone()));
-            Some(serde_json::to_string(&v).unwrap_or(settings))
-        }
-        (settings, _) => settings,
-    };
+    let (settings, filters) = develop_parts(p, cat);
     let flag = match p.flag {
         Flag::None => "none",
         Flag::Pick => "pick",
@@ -1550,6 +1533,66 @@ fn packet(
     match export {
         None => with_regions(x, p),
         Some(_) => x,
+    }
+}
+
+/// The develop settings of a packet (`lc:settings`, `None` when they can't be written as JSON) and its pixel-filter
+/// stack.
+fn develop_parts(p: &Photo, cat: &lcc_catalog::Catalog) -> (Option<String>, Vec<lcc_meta::XmpPluginFilter>) {
+    // the pixel-filter stack goes in its own namespace, not in `lc:settings`
+    let filters: Vec<lcc_meta::XmpPluginFilter> = p.develop.plugin_filters.iter().map(crate::cmd::plugin_filters::to_xmp).collect();
+    // (a lens picked from the lens database goes with the settings as `optics.lens`, issue #307)
+    // (`None`: the settings can't be written as JSON, so the packet carries no `lc:settings` rather than an empty one)
+    let settings = if filters.is_empty() {
+        settings_json(&*p.develop)
+    } else {
+        let mut d = (*p.develop).clone();
+        d.plugin_filters.clear();
+        settings_json(&d)
+    };
+    // portable: the flat-field map goes with the settings (another catalog reads it back); settings without one are
+    // written exactly as before
+    let settings = match (settings, p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id))) {
+        (Some(settings), Some(r)) => {
+            let mut v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
+            lcc_develop::embed_portable(&mut v, |_| Some(r.map.clone()));
+            Some(serde_json::to_string(&v).unwrap_or(settings))
+        }
+        (settings, _) => settings,
+    };
+    (settings, filters)
+}
+
+/// The packet of a DNG export under a custom metadata selection (an Original refuses one): the ticked groups of
+/// [`crate::export::custom_metadata`], with the rating group the colour label and pick flag, with the place names the
+/// library's location, the develop settings only when ticked; the app's name only with the software group, and no
+/// packet at all (empty) when nothing is left.
+fn custom_packet(p: &Photo, cat: &lcc_catalog::Catalog, o: &crate::export::ExportOptions) -> String {
+    use crate::export::MetadataGroup as G;
+    let has = |g: G| o.metadata_fields.has(g);
+    let mut meta = crate::export::custom_metadata(p, cat, o);
+    if has(G::Rating) {
+        meta.label = p.label.map(|l| cat.label_name(l));
+    }
+    let (settings, filters) = if has(G::DevelopSettings) { develop_parts(p, cat) } else { (None, Vec::new()) };
+    let flag = match p.flag {
+        Flag::None => "none",
+        Flag::Pick => "pick",
+        Flag::Reject => "reject",
+    };
+    let mut lc: Vec<(&str, &str)> = settings.as_deref().map(|j| ("settings", j)).into_iter().collect();
+    if has(G::Rating) {
+        lc.push(("flag", flag));
+    }
+    if has(G::PlaceNames) && !crate::export::removes_location(p, cat, o) && !p.meta.location.trim().is_empty() {
+        lc.push(("location", p.meta.location.as_str()));
+    }
+    if meta == lcc_meta::Metadata::default() && lc.is_empty() && filters.is_empty() {
+        return String::new();
+    }
+    match has(G::Software) {
+        true => lcc_meta::write_xmp_filters(&meta, &lc, &[], &[], &filters),
+        false => lcc_meta::write_xmp_anonymous(&meta, &lc, &filters),
     }
 }
 
