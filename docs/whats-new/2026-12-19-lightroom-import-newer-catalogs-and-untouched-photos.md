@@ -1,0 +1,2 @@
+### Lightroom import no longer warns about Classic 15 and 16 catalogs or photos Lightroom never edited
+- A catalog saved by Lightroom Classic 15 or 16 imports without the "hasn't been checked against" warning, and the warning for a catalog from another version names the catalog's own version number. A photo Lightroom never touched (imported, never edited) no longer adds to the "last edit time is missing" warning, and it comes in with no edit date, so the camera's default profile still applies to a raw.
