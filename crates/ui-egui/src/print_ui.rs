@@ -1238,11 +1238,8 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     let guard = app.session.original_guard();
 
     let color = lcc_print::color::ColorJob::load(&settings.job.color).map_err(|e| e.to_string())?;
-    let mut prepared = match root.filter(|_| spill) {
-        Some(root) => lcc_engine::creations::prepare_jobs_on_disk(&mut app.session, &doc, dpi, output, &budget, "print", &root),
-        None => lcc_engine::creations::prepare_jobs_depth(&mut app.session, &doc, dpi, depth, output, &budget, "print"),
-    }
-    .map_err(refused)?;
+    let mut prepared =
+        lcc_engine::creations::prepare_jobs_spilling(&mut app.session, &doc, dpi, depth, output, &budget, "print", spill).map_err(refused)?;
     let finish = lcc_engine::creations::PrintFinish { sharpening: settings.job.sharpening, media: settings.job.media, color: color.clone() };
     prepared.set_finish(finish);
     let pages = doc.pages.len();
@@ -1259,12 +1256,8 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
         let say = |note: lcc_engine::pressure_watch::Note| handle.detail(note.text());
         let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
         let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
-        let src = match lcc_engine::creations::run_jobs_watched(prepared, &|_| !stopped(), &watch) {
-            Ok(src) => {
-                // (the renders are done: a note left from the last look at memory is stale)
-                say(lcc_engine::pressure_watch::Note::Clear);
-                src
-            }
+        let src = match lcc_engine::creations::run_jobs_on_row(prepared, &watch) {
+            Ok(src) => src,
             // stopped for memory with nothing written: a result like any other, not an error
             Err(lcc_engine::creations::RenderStop::Pressure(refusal)) => return Ok(json!({"stopped": "pressure", "held": refusal.needed})),
             Err(e) => return Err(e.to_string()),

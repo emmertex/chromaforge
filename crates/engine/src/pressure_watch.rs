@@ -158,6 +158,11 @@ impl Watch<'static> {
 }
 
 impl<'a> Watch<'a> {
+    /// Say that memory is no longer a worry: the note left on the row by the last look at memory is stale.
+    pub fn clear(&self) {
+        (self.note)(Note::Clear);
+    }
+
     /// For a job on a worker with a row: it pauses for critical memory, says so through `note`, and `cancelled`
     /// ends the pause.
     pub fn with_row(note: &'a (dyn Fn(Note) + Sync), cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
