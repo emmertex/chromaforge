@@ -97,7 +97,7 @@ pub fn send_to_printer(
         return send_to_system_printer(uri, doc, settings, photos, text, opt, None, progress);
     }
     ipp::IppUri::parse(uri)?;
-    let copies = settings.job.copies.clamp(1, 999);
+    let copies = settings.job.copies.clamp(1, crate::job::MAX_COPIES);
     let mut warnings = Vec::new();
     let formats = match ipp::printer_info(uri) {
         Ok(info) => Some(info),
@@ -166,7 +166,7 @@ pub fn send_to_system_printer(
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Sent> {
     doc.validate()?;
-    let copies = settings.job.copies.clamp(1, 999);
+    let copies = settings.job.copies.clamp(1, crate::job::MAX_COPIES);
     let pages = doc.pages.len();
     let mm = 25.4 / PT_PER_INCH;
     let job = lcc_winspool::Job {
@@ -245,7 +245,7 @@ pub fn submit_document(uri: &str, ticket: &ipp::JobTicket<'_>, document: &[u8], 
             ticket.driver.clone()
         }
     };
-    let t = ipp::JobTicket { driver: &driver, copies: ticket.copies.clamp(1, 999), ..*ticket };
+    let t = ipp::JobTicket { driver: &driver, copies: ticket.copies.clamp(1, crate::job::MAX_COPIES), ..*ticket };
     let job = ipp::print_job_pinned(uri, &t, document, pins)?;
     Ok(Submitted { job, warnings })
 }

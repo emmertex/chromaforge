@@ -1877,6 +1877,13 @@ mod tests {
         doc
     }
 
+    /// Every route to a printer is held to the same number of copies: the print crate's (which is the spooler's) and the
+    /// plug-in host's own (a plug-in crate cannot see the print crate).
+    #[test]
+    fn every_route_to_a_printer_has_the_same_copies_limit() {
+        assert_eq!(u64::from(lcc_print::job::MAX_COPIES), lcc_plugins::print::MAX_COPIES);
+    }
+
     /// What a job renders each photo at is the layout's size for the cell, kept between 16 and 12,000 pixels: at, one
     /// below and one above each edge, with a zoom and a resolution, and agreeing with the layout's own rule.
     #[test]

@@ -49,6 +49,20 @@ pub const PAPERS: &[Paper] = &[
     Paper { key: "business-card", label: "名刺 (55 × 91 mm)", size: mm(55.0, 91.0) },
 ];
 
+/// Most copies of each page one job asks for: what the spooler takes, and so what every route to a printer is held to.
+pub const MAX_COPIES: u32 = lcc_winspool::MAX_COPIES;
+
+/// How near, in points, each side of a page must be to a paper's to be that paper.
+pub const PAPER_TOLERANCE: f32 = 0.5;
+
+/// The paper a page of `size` is, either way up: the first of [`PAPERS`] whose sides are within [`PAPER_TOLERANCE`]
+/// points of the page's. The one answer to "which paper is this" for the info line, the Page Setup list and the paper
+/// shown to the person. A size that is not a number is no paper.
+pub fn paper_for(size: Size) -> Option<&'static Paper> {
+    let near = |a: f32, b: f32| (a - b).abs() < PAPER_TOLERANCE;
+    PAPERS.iter().find(|p| (near(p.size.w, size.w) && near(p.size.h, size.h)) || (near(p.size.w, size.h) && near(p.size.h, size.w)))
+}
+
 /// Names a paper also answers to (the Japanese sizes by their customary names).
 const PAPER_ALIASES: &[(&str, &str)] = &[
     ("l判", "l"),
@@ -401,8 +415,8 @@ impl PrintSettings {
         if !(j.dpi.is_finite() && (MIN_DPI..=MAX_DPI).contains(&j.dpi)) {
             return Err(PrintError::Invalid("print resolution must be 36–1200 ppi".into()));
         }
-        if !(1..=999).contains(&j.copies) {
-            return Err(PrintError::Invalid("copies must be 1–999".into()));
+        if !(1..=MAX_COPIES).contains(&j.copies) {
+            return Err(PrintError::Invalid(format!("copies must be 1–{MAX_COPIES}")));
         }
         let c = &j.color;
         if !(c.brightness.is_finite() && c.contrast.is_finite() && (-100.0..=100.0).contains(&c.brightness) && (-100.0..=100.0).contains(&c.contrast))
@@ -461,11 +475,7 @@ impl PrintSettings {
     /// The one-line summary used by Page Info.
     pub fn info_line(&self) -> String {
         let s = self.page.size;
-        let paper = PAPERS
-            .iter()
-            .find(|p| (p.size.w - s.w.min(s.h)).abs() < 0.5 && (p.size.h - s.w.max(s.h)).abs() < 0.5)
-            .map(|p| p.label.to_string())
-            .unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
+        let paper = paper_for(s).map(|p| p.label.to_string()).unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
         format!("{} · {} · {} ppi{}", paper, self.layout.label(), self.job.dpi.round(), if self.job.draft { " · draft" } else { "" })
     }
 
@@ -825,6 +835,36 @@ fn package_cells(inches: &[(f32, f32)]) -> Vec<Size> {
 
 #[cfg(test)]
 mod tests {
+    /// Which paper a page is: each paper is itself either way up and none is another; a side within the tolerance
+    /// still is, one at it or past it is not; a size that is no number is no paper.
+    #[test]
+    fn a_page_is_the_paper_whose_sides_it_matches_either_way_up() {
+        use super::{PAPER_TOLERANCE, PAPERS, paper_for};
+        use lcc_layout::Size;
+        for p in PAPERS {
+            for (w, h) in [(p.size.w, p.size.h), (p.size.h, p.size.w)] {
+                assert_eq!(paper_for(Size { w, h }).map(|q| q.key), Some(p.key), "{} {w}x{h}", p.key);
+            }
+        }
+        for (i, a) in PAPERS.iter().enumerate() {
+            for b in &PAPERS[i + 1..] {
+                let apart = |x: f32, y: f32| (x - y).abs() >= PAPER_TOLERANCE;
+                let same = !(apart(a.size.w, b.size.w) || apart(a.size.h, b.size.h)) || !(apart(a.size.w, b.size.h) || apart(a.size.h, b.size.w));
+                assert!(!same, "{} and {} are one paper", a.key, b.key);
+            }
+        }
+        let letter = PAPERS[0].size;
+        assert_eq!(PAPERS[0].key, "letter");
+        let off = |d: f32| paper_for(Size { w: letter.w + d, h: letter.h }).map(|p| p.key);
+        assert_eq!(off(PAPER_TOLERANCE - 0.01), Some("letter"), "just inside");
+        assert_eq!(off(-(PAPER_TOLERANCE - 0.01)), Some("letter"));
+        assert_eq!(off(PAPER_TOLERANCE), None, "at the tolerance is not within it");
+        assert_eq!(off(PAPER_TOLERANCE + 0.01), None);
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            assert!(paper_for(Size { w: bad, h: letter.h }).is_none(), "{bad}");
+        }
+    }
+
     use super::*;
 
     fn ids(n: usize) -> Vec<String> {

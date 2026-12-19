@@ -2098,9 +2098,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let s = app.print.settings.page.size;
     let landscape = s.w > s.h;
-    let cur = PAPERS
-        .iter()
-        .find(|p| (p.size.w - s.w.min(s.h)).abs() < 0.5 && (p.size.h - s.w.max(s.h)).abs() < 0.5)
+    let cur = lcc_print::job::paper_for(s)
         .map(|p| crate::i18n::tr(p.label).to_string())
         .unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
     child.label(crate::i18n::tr("Page Setup:"));
@@ -2310,9 +2308,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
 }
 
 fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
-    let near = |a: f32, b: f32| (a - b).abs() < 0.6;
-    if let Some(p) = PAPERS.iter().find(|p| (near(p.size.w, size.w) && near(p.size.h, size.h)) || (near(p.size.w, size.h) && near(p.size.h, size.w)))
-    {
+    if let Some(p) = lcc_print::job::paper_for(size) {
         return crate::i18n::tr(p.label).to_string();
     }
     let per = unit.per_inch() as f32 / 72.0;

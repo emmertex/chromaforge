@@ -917,7 +917,7 @@ pub fn print_job_pinned(uri: &str, t: &JobTicket<'_>, document: &[u8], pins: &[S
         .with(V_MIME, "document-format", vec![Value::Text(format.into())]);
     let mut job = driver.job_attributes();
     if copies > 1 {
-        job.insert(0, Attribute { tag: V_INTEGER, name: "copies".into(), values: vec![Value::Int(copies.min(999) as i32)] });
+        job.insert(0, Attribute { tag: V_INTEGER, name: "copies".into(), values: vec![Value::Int(copies.min(crate::job::MAX_COPIES) as i32)] });
     }
     if !job.is_empty() {
         msg.groups.push(Group { tag: TAG_JOB, attrs: job });
