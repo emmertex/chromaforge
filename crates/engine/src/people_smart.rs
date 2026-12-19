@@ -53,7 +53,7 @@ impl Session {
         let Some(lib) = self.library.as_mut() else { return };
         match lib.read_file(crate::people_store::FILE) {
             Ok(None) => {}
-            Ok(Some(bytes)) => match PeopleStore::from_bytes(&bytes) {
+            Ok(Some(bytes)) => match PeopleStore::from_bytes(&bytes, crate::memory::own_file_limit()) {
                 Ok(s) => self.people.store = s,
                 Err(e) => {
                     log::error!("{e}");
@@ -63,6 +63,7 @@ impl Session {
             },
             Err(e) => {
                 log::error!("{}: {e}", crate::people_store::FILE);
+                self.people.messages.push(format!("it couldn't be read ({e})."));
                 self.people.blocked = true;
             }
         }
@@ -77,10 +78,22 @@ impl Session {
     pub fn with_people<T>(&mut self, f: impl FnOnce(&mut PeopleStore) -> T) -> Result<T, String> {
         self.people_load();
         if self.people.blocked {
-            return Err(format!("{} couldn't be read, so it isn't overwritten; move it aside to start a new one", crate::people_store::FILE));
+            let why = self.people.messages.last().map(String::as_str).unwrap_or("it couldn't be read");
+            return Err(format!("{} isn't overwritten: {why} Move it aside to start a new one", crate::people_store::FILE));
         }
         let out = f(&mut self.people.store);
         let bytes = self.people.store.to_bytes();
+        // (nothing is written that couldn't be read back; the change is dropped and the file read again)
+        let limit = crate::memory::own_file_limit();
+        if bytes.len() as u64 > limit {
+            self.people.loaded_for = None;
+            return Err(format!(
+                "{} would take {} MB, more than the {} MB this computer can read back, so it was left as it was; forget people you no longer need",
+                crate::people_store::FILE,
+                (bytes.len() as u64 >> 20) + 1,
+                limit >> 20
+            ));
+        }
         if let Some(lib) = self.library.as_mut() {
             lib.write_file(crate::people_store::FILE, &bytes).map_err(|e| format!("couldn't save {}: {e}", crate::people_store::FILE))?;
         }

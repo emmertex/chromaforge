@@ -116,6 +116,12 @@ pub(crate) fn tool_only(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 const SYNC_BAR_H: f32 = 44.0;
+const SYNC_SWITCH_PASS: &str = "rightPanelAutoSyncSwitchPass";
+
+/// True when the Develop panel's own Auto Sync switch was drawn in this pass, so the bottom bar can leave its copy out.
+pub(crate) fn sync_switch_on_screen(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(egui::Id::new(SYNC_SWITCH_PASS))) == Some(ctx.cumulative_pass_nr())
+}
 
 fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     if let Some(s) = crate::look::dense(ui) {
@@ -135,6 +141,8 @@ fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         ui.spacing_mut().item_spacing.x = gap;
         let (sr, resp) = ui.allocate_exact_size(vec2(switch_w, 16.0), Sense::click());
         register(ui.ctx(), "button:autoSyncSwitch", sr);
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(SYNC_SWITCH_PASS), pass));
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, auto, crate::i18n::tr("Auto Sync")));
         let p = ui.painter();
         p.rect_filled(sr, 8.0, if auto { t.accent } else { t.divider });

@@ -13,7 +13,6 @@ use crate::{Result, Session};
 const FORMAT: &str = "collection-definition";
 /// Limits (hostile files stay bounded).
 const MAX_DEPTH: usize = 16;
-const MAX_FILE: u64 = 64 << 20;
 const MAX_ALBUMS: usize = 10_000;
 const MAX_PHOTOS: usize = 1_000_000;
 
@@ -39,6 +38,9 @@ struct Def {
     photos: Vec<PhotoRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     children: Vec<Def>,
+    /// The set holds collections deeper than a definition goes; they are not in it.
+    #[serde(skip)]
+    cut: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -57,6 +59,8 @@ fn def_of(s: &Session, id: AlbumId, depth: usize) -> Option<Def> {
         if depth < MAX_DEPTH {
             let kids: Vec<AlbumId> = s.catalog.albums().filter(|c| c.parent == Some(id)).map(|c| c.id).collect();
             d.children = kids.into_iter().filter_map(|k| def_of(s, k, depth + 1)).collect();
+        } else {
+            d.cut = s.catalog.albums().any(|c| c.parent == Some(id));
         }
     } else if let Some(rules) = &a.smart {
         d.kind = "smart".into();
@@ -80,18 +84,52 @@ fn def_of(s: &Session, id: AlbumId, depth: usize) -> Option<Def> {
     Some(d)
 }
 
+/// Why importing `d` would leave something of it out, if it would.
+fn left_out(d: &Def, albums: &mut usize, max_albums: usize, max_photos: usize) -> Option<String> {
+    *albums = albums.saturating_add(1);
+    if *albums > max_albums {
+        return Some(format!("it holds more than {max_albums} collections, the most one definition can bring back"));
+    }
+    if d.cut {
+        return Some(format!("“{}” has collections nested more than {MAX_DEPTH} sets deep, which a definition can't hold", d.name));
+    }
+    if d.photos.len() > max_photos {
+        return Some(format!("“{}” holds {} photos, and a definition can bring back at most {max_photos} per collection", d.name, d.photos.len()));
+    }
+    d.children.iter().find_map(|c| left_out(c, albums, max_albums, max_photos))
+}
+
+/// The definition file's text, refused when the import would not take all of it back: `limit` is the largest file read
+/// ([`crate::memory::own_file_limit`]).
+fn definition_text(file: &File, limit: u64) -> std::result::Result<String, String> {
+    let mut albums = 0;
+    if let Some(why) = file.collections.iter().find_map(|d| left_out(d, &mut albums, MAX_ALBUMS, MAX_PHOTOS)) {
+        return Err(format!("not exported: {why}; export smaller collections"));
+    }
+    let text = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
+    if text.len() as u64 > limit {
+        return Err(format!(
+            "not exported: the definition would be {} MB, more than the {} MB that can be imported here; export smaller collections",
+            (text.len() as u64 >> 20) + 1,
+            limit >> 20
+        ));
+    }
+    Ok(text)
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "album.exportDefinition";
     let id = p.get("id").and_then(Value::as_u64).map(AlbumId).ok_or_else(|| bad(c, "missing id"))?;
     let d = def_of(s, id, 0).ok_or_else(|| bad(c, format!("no collection {}", id.0)))?;
     let file = File { format: FORMAT.into(), version: 1, collections: vec![d] };
-    let text = serde_json::to_string_pretty(&file).map_err(|e| bad(c, e.to_string()))?;
+    let text = definition_text(&file, crate::memory::own_file_limit()).map_err(|e| bad(c, e))?;
     match str_param(p, "path").filter(|x| !x.is_empty()) {
         Some(path) => {
             std::fs::write(path, &text).map_err(|e| bad(c, format!("{path}: {e}")))?;
             Ok(json!({"path": path}))
         }
-        None => Ok(serde_json::from_str(&text).unwrap_or(Value::Null)),
+        // (through the text, so numbers read as they do in the file)
+        None => serde_json::from_str(&text).map_err(|e| bad(c, e.to_string())),
     }
 }
 
@@ -165,8 +203,9 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let text = match (str_param(p, "path").filter(|x| !x.is_empty()), p.get("definition")) {
         (Some(path), _) => {
             let len = std::fs::metadata(path).map_err(|e| bad(c, format!("{path}: {e}")))?.len();
-            if len > MAX_FILE {
-                return Err(bad(c, format!("{path} is larger than 64 MB: not a collection definition")));
+            let limit = crate::memory::own_file_limit();
+            if len > limit {
+                return Err(bad(c, format!("{path} is {} MB, more than the {} MB this computer can import", len >> 20, limit >> 20)));
             }
             std::fs::read_to_string(path).map_err(|e| bad(c, format!("{path}: {e}")))?
         }
@@ -221,4 +260,66 @@ pub fn specs() -> Vec<CommandSpec> {
             import
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sixteen sets inside one another export whole; one more is refused instead of being left out.
+    #[test]
+    fn sets_nested_past_what_a_definition_holds_are_refused() {
+        let mut s = Session::new();
+        let mut parent: Option<AlbumId> = None;
+        let mut top = 0;
+        for depth in 0..=MAX_DEPTH {
+            let id = s.catalog.alloc_album_id();
+            let album = Album { parent, folder: true, ..Album::new(id, format!("set {depth}")) };
+            s.commit("Add", Op::AddAlbum { album }).unwrap();
+            if depth == 0 {
+                top = id.0;
+            }
+            parent = Some(id);
+        }
+        assert!(export(&mut s, &json!({"id": top})).is_ok());
+        let id = s.catalog.alloc_album_id();
+        s.commit("Add", Op::AddAlbum { album: Album { parent, folder: true, ..Album::new(id, "one too deep") } }).unwrap();
+        let err = export(&mut s, &json!({"id": top})).unwrap_err().to_string();
+        assert!(err.contains("nested more than 16"), "{err}");
+    }
+
+    fn of(name: &str, photos: usize, children: Vec<Def>) -> Def {
+        let photos = vec![PhotoRef { file_name: "a.jpg".into(), ..Default::default() }; photos];
+        Def { name: name.into(), kind: "collection".into(), photos, children, ..Default::default() }
+    }
+
+    fn out(d: &Def, max_albums: usize, max_photos: usize) -> Option<String> {
+        left_out(d, &mut 0, max_albums, max_photos)
+    }
+
+    #[test]
+    fn what_an_import_would_leave_out_is_found_at_its_limits() {
+        let one = of("Picks", 3, Vec::new());
+        assert_eq!(out(&one, 1, 3), None);
+        assert!(out(&one, 1, 2).unwrap().contains("“Picks” holds 3 photos"));
+        assert!(out(&one, 0, 3).is_some());
+
+        // the set and both children count; a child over the photo limit is found
+        let set = of("Set", 0, vec![of("A", 1, Vec::new()), of("B", 2, Vec::new())]);
+        assert_eq!(out(&set, 3, 2), None);
+        assert!(out(&set, 2, 2).unwrap().contains("more than 2 collections"));
+        assert!(out(&set, 3, 1).unwrap().contains("“B”"));
+
+        // a set cut off at the depth a definition holds is found however deep it sits
+        let deep = of("Top", 0, vec![Def { cut: true, ..of("Deep", 0, Vec::new()) }]);
+        assert!(out(&deep, 10, 10).unwrap().contains("“Deep” has collections nested"));
+    }
+
+    #[test]
+    fn a_definition_larger_than_can_be_imported_is_not_written() {
+        let file = File { format: FORMAT.into(), version: 1, collections: vec![of("Picks", 5, Vec::new())] };
+        let len = definition_text(&file, u64::MAX).unwrap().len() as u64;
+        assert!(definition_text(&file, len).is_ok());
+        assert!(definition_text(&file, len - 1).unwrap_err().contains("not exported"));
+    }
 }

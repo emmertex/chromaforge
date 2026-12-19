@@ -59,6 +59,13 @@ pub(super) fn show(app: &mut LccApp, ui: &mut Ui, id: PhotoId) {
                 Row::Info(key, label) => {
                     read(ui, label, common(&photos, key).as_deref(), None);
                 }
+                // a value most cameras don't record: no row unless a selected photo has it
+                Row::Recorded(key, label) => {
+                    let value = common(&photos, key);
+                    if value.as_deref() != Some("") {
+                        read(ui, label, value.as_deref(), None);
+                    }
+                }
                 Row::Section(title) => {
                     form::row(ui, "", g.control_h, |ui, rect| {
                         let d = Draw::of(ui);
