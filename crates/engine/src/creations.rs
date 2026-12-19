@@ -213,6 +213,11 @@ pub enum JobOutput {
     Paged { dpi: f32, bleed: bool },
     /// Every page bitmap held at once before the first is written (`print.render` to pictures).
     Raster { bleed: bool },
+    /// A book export, which knows its own page pipeline: one page at a time takes `working` bytes (the page, the
+    /// photo layer drawn into it, the encoder's input and output, from the book's page size and quality), and each
+    /// page leaves `kept_per_page` bytes held until the end (a PDF keeps every encoded page, twice over while it is
+    /// put together; JPEG pages are written as they are made and keep none).
+    Book { working: u64, kept_per_page: u64 },
 }
 
 /// The bytes a job over `doc` holds at its peak: each distinct photo's render at its largest possible size (the
@@ -235,8 +240,11 @@ pub fn render_need(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutp
 
 /// What `output` holds of `doc`'s pages ([`render_need`]).
 fn page_need(doc: &Document, dpi: f32, output: JobOutput) -> u64 {
+    if let JobOutput::Book { working, kept_per_page } = output {
+        return working.saturating_add((doc.pages.len() as u64).saturating_mul(kept_per_page));
+    }
     let (bleed, page_dpi) = match output {
-        JobOutput::Pdf => (false, dpi),
+        JobOutput::Pdf | JobOutput::Book { .. } => (false, dpi),
         JobOutput::Paged { dpi, bleed } => (bleed, dpi),
         JobOutput::Raster { bleed } => (bleed, dpi),
     };
@@ -247,7 +255,7 @@ fn page_need(doc: &Document, dpi: f32, output: JobOutput) -> u64 {
     let pages = doc.pages.len() as u64;
     let encoded = pages.saturating_mul(page / 2);
     match output {
-        JobOutput::Pdf => encoded,
+        JobOutput::Pdf | JobOutput::Book { .. } => encoded,
         JobOutput::Paged { .. } => page.saturating_mul(4).saturating_add(encoded),
         JobOutput::Raster { .. } => pages.saturating_mul(page).saturating_mul(4),
     }
@@ -1850,6 +1858,10 @@ mod tests {
         }
         assert_eq!(render_need(&turning, 100.0, OutputDepth::U16, JobOutput::Pdf), 3 * 220_000 + 15_000 + flight16, "both ways up");
         assert_eq!(need(OutputDepth::U8, JobOutput::Raster { bleed: false }), 3 * 40_000 + 3 * 40_000 + flight8, "every page bitmap");
+        // a book export states its own pipeline: its working set once, what each page leaves held for each page
+        let book = JobOutput::Book { working: 1_000_000, kept_per_page: 7_000 };
+        assert_eq!(need(OutputDepth::U8, book), 3 * 40_000 + 1_000_000 + 3 * 7_000 + flight8);
+        assert_eq!(need(OutputDepth::U8, JobOutput::Book { working: 5, kept_per_page: u64::MAX }), u64::MAX, "saturates");
         assert_eq!(render_transient(&square(0, 1.0), 100.0, OutputDepth::U8), 0, "no photo, no render");
         let huge = render_need(&doc, f32::MAX, OutputDepth::U16, JobOutput::Raster { bleed: true });
         assert!(huge > 1 << 40, "saturates, no overflow: {huge}");

@@ -531,8 +531,8 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
     #[cfg(not(target_arch = "wasm32"))]
     let (layout, output, dpi, budget) = {
         let layout = lcc_book::layoutdoc::to_layout(&book);
-        // (both kinds draw every page as a picture, a PDF with its bleed)
-        let output = JobOutput::Paged { dpi: book.settings.resolution as f32, bleed: kind == lcc_book::BookKind::Pdf };
+        // (a page that cannot be drawn is refused before any photo is looked at)
+        let output = export_output(&book, kind).map_err(CommandError::from)?;
         let budget = JobBudget::here(app.session.job_memory_override, None);
         let dpi = book.settings.resolution as f32;
         lcc_engine::creations::precheck_job(&layout, dpi, lcc_pipeline::OutputDepth::U8, output, &budget).map_err(refused)?;
@@ -630,6 +630,32 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         }
         Ok(json!({"started": true, "pages": total, "taskId": task_id, "warnings": warnings}))
     }
+}
+
+/// Upper bound of the bytes a page's JPEG takes for each pixel at `quality` (4:4:4, photographic content): a bound
+/// chosen to be safe, not a measurement (the figures are in `book_export_output_counts_the_page_pipeline`).
+#[cfg(not(target_arch = "wasm32"))]
+fn encoded_bytes_per_pixel(quality: u8) -> u64 {
+    match quality {
+        0..=80 => 1,
+        81..=92 => 2,
+        _ => 3,
+    }
+}
+
+/// What a book export holds, for the memory check: one page at a time takes
+/// [`lcc_book::render::EXPORT_BYTES_PER_PIXEL`] bytes a pixel plus the page's encoded JPEG, and a PDF keeps every
+/// encoded page (twice over while the file is put together). Refuses a page the renderer would refuse, before any
+/// photo is prepared.
+#[cfg(not(target_arch = "wasm32"))]
+fn export_output(book: &Book, kind: lcc_book::BookKind) -> Result<JobOutput, String> {
+    let pdf = kind == lcc_book::BookKind::Pdf;
+    // (a PDF's pages carry the bleed)
+    let (w, h) = lcc_book::render::export_dims(book, pdf).map_err(|e| e.to_string())?;
+    let pixels = (w as u64).saturating_mul(h as u64);
+    let encoded = pixels.saturating_mul(encoded_bytes_per_pixel(book.settings.jpeg_quality));
+    let working = pixels.saturating_mul(lcc_book::render::EXPORT_BYTES_PER_PIXEL as u64).saturating_add(encoded);
+    Ok(JobOutput::Book { working, kept_per_page: if pdf { encoded.saturating_mul(2) } else { 0 } })
 }
 
 /// Why a book export stopped, and what it had already written (a JPEG run writes each page as it is made).
@@ -2480,6 +2506,41 @@ mod tests {
         let files = export_with(&book, lcc_book::BookKind::Jpeg, &folder, &guard, &lcc_engine::export::write_file, &drawn, &|_| true).unwrap();
         assert_eq!(files.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn book_export_output_counts_the_page_pipeline() {
+        let mut book = three_pages("Trip");
+        book.settings.resolution = 300;
+        book.settings.bleed = 9.0;
+        let held = |kind, book: &Book| match export_output(book, kind).unwrap() {
+            JobOutput::Book { working, kept_per_page } => (working, kept_per_page),
+            other => panic!("{other:?}"),
+        };
+        // the page the export draws: a PDF's with its bleed, a JPEG's trim only
+        let (pw, ph) = lcc_book::render::export_dims(&book, true).unwrap();
+        let (jw, jh) = lcc_book::render::export_dims(&book, false).unwrap();
+        assert!(pw > jw && ph > jh);
+        let (pdf_working, pdf_kept) = held(lcc_book::BookKind::Pdf, &book);
+        let (jpg_working, jpg_kept) = held(lcc_book::BookKind::Jpeg, &book);
+        let per_px = lcc_book::render::EXPORT_BYTES_PER_PIXEL as u64;
+        // at least the page pipeline, and no less than the old half a byte a pixel of encoded page + one bitmap
+        assert!(pdf_working >= (pw * ph) as u64 * per_px && jpg_working >= (jw * jh) as u64 * per_px);
+        assert!(pdf_working > (pw * ph) as u64 * 4 + (pw * ph) as u64 / 2);
+        // a PDF keeps every encoded page; JPEG pages are written as they come
+        assert!(pdf_kept > 0 && jpg_kept == 0);
+        // a higher quality encodes bigger pages
+        let mut fine = book.clone();
+        fine.settings.jpeg_quality = 100;
+        assert!(held(lcc_book::BookKind::Pdf, &fine).1 > pdf_kept);
+        // the quality steps are pinned at their edges: 80/81 and 92/93
+        assert_eq!([80, 81, 92, 93].map(encoded_bytes_per_pixel), [1, 2, 2, 3]);
+        // a page the renderer would refuse is refused here, with no photo looked at
+        let mut huge = book.clone();
+        huge.settings.resolution = 1200;
+        huge.settings.size = lcc_book::BookSize::Custom { w: 100.0, h: 100.0 };
+        assert!(export_output(&huge, lcc_book::BookKind::Pdf).is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
