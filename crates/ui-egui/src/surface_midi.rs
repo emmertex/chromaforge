@@ -156,7 +156,8 @@ pub fn wanted_feedback(app: &LccApp) -> Vec<(String, Vec<u8>)> {
             let show = match &binding {
                 ls::Binding::Value { target } => {
                     let spec = ls::targets::target_spec(target)?;
-                    ls::feedback::Show::Position(spec.position(crate::surface::value(app, target)?))
+                    let place = spec.position(crate::surface::value(app, target)?);
+                    ls::feedback::Show::Position(s.midi.controls.get(id).map_or(place, |c| c.to_control(place)))
                 }
                 other => ls::feedback::Show::Lit(crate::surface::binding_state(app, other)?),
             };
@@ -234,7 +235,12 @@ pub fn remember(app: &mut LccApp, control: &str) {
         return;
     }
     let mode = app.surface.midi.decoder.guessed(control).unwrap_or_default();
-    app.surface.runtime.settings_mut().midi.controls.insert(control.to_string(), ls::midi::MidiControl { mode, name: String::new() });
+    app.surface
+        .runtime
+        .settings_mut()
+        .midi
+        .controls
+        .insert(control.to_string(), ls::midi::MidiControl { mode, name: String::new(), ..Default::default() });
     app.surface.changed();
 }
 
@@ -311,13 +317,13 @@ pub fn feedback_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(state(app))
 }
 
-/// `surface.midiControl {control, mode?, name?, forget?}`: how a MIDI control sends, its name, or
+/// `surface.midiControl {control, mode?, name?, from?, to?, forget?}`: how a MIDI control sends, its name, or
 /// forget it.
 pub fn control_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let control = p.get("control").and_then(Value::as_str).ok_or("surface.midiControl: give `control`")?;
     if ls::midi::parse_id(control).is_none() {
         return Err(format!(
-            "surface.midiControl: `{}` is not a MIDI control (midi.cc.<channel>.<number>, midi.note.…, midi.pb.<channel>)",
+            "surface.midiControl: `{}` is not a MIDI control (midi.cc.<channel>.<number>, midi.note.…, midi.pb.<channel>, midi.nrpn.<channel>.<parameter>)",
             ls::protocol::clean(control)
         ));
     }
@@ -336,6 +342,21 @@ pub fn control_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         if let Some(n) = p.get("name").and_then(Value::as_str) {
             c.name = n.trim().chars().take(40).collect();
         }
+        let share = |key: &str| -> Result<Option<f64>, String> {
+            match p.get(key) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .map(Some)
+                    .ok_or_else(|| format!("surface.midiControl: `{key}` is a share of the value's range, 0 to 1")),
+            }
+        };
+        let (from, to) = (share("from")?.unwrap_or(c.from), share("to")?.unwrap_or(c.to));
+        if (to - from).abs() < ls::midi::MIN_SPAN {
+            return Err("surface.midiControl: `from` and `to` must be at least 0.01 apart".into());
+        }
+        (c.from, c.to) = (from, to);
     }
     app.surface.changed();
     Ok(state(app))

@@ -43,7 +43,7 @@ fn squash(s: &str) -> String {
 }
 
 fn control(mode: CcMode, name: String) -> MidiControl {
-    MidiControl { mode, name }
+    MidiControl { mode, name, ..Default::default() }
 }
 
 fn reset(target: &str) -> Binding {
@@ -438,7 +438,7 @@ mod tests {
         let name = s.profile.clone();
         let p = s.profiles.iter_mut().find(|p| p.name == name).unwrap();
         p.base.insert("midi.cc.11.1".into(), Binding::value("effects.clarity"));
-        s.midi.controls.insert("midi.cc.11.2".into(), MidiControl { mode: CcMode::TwosComplement, name: "Mine".into() });
+        s.midi.controls.insert("midi.cc.11.2".into(), MidiControl { mode: CcMode::TwosComplement, name: "Mine".into(), ..Default::default() });
         let layout = x_touch_mini();
         let added = apply(&mut s, &layout);
         assert_eq!(added, layout.bindings.len() - 1);

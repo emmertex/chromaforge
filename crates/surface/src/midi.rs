@@ -203,7 +203,7 @@ pub fn guess_mode(values: &[u8]) -> Option<CcMode> {
 }
 
 /// One MIDI control's own settings.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MidiControl {
     /// How a control change sends (ignored for notes and pitch bend).
@@ -211,6 +211,60 @@ pub struct MidiControl {
     /// The name the user gave it (`Knob 1`); empty: its MIDI name.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// Where in the value's range (0…1) the control's bottom puts the value (a fader or knob with
+    /// ends, pitch bend, NRPN). With `to`, a fader covers part of the range, for finer steps; `from`
+    /// above `to` turns it round.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub from: f64,
+    /// Where the control's top puts the value.
+    #[serde(skip_serializing_if = "is_one")]
+    pub to: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
+}
+
+impl Default for MidiControl {
+    fn default() -> Self {
+        MidiControl { mode: CcMode::default(), name: String::new(), from: 0.0, to: 1.0 }
+    }
+}
+
+/// The least part of the range a control may cover (1 %).
+pub const MIN_SPAN: f64 = 0.01;
+
+impl MidiControl {
+    /// The range it covers, made safe (finite, within 0…1, at least [`MIN_SPAN`] wide; the whole
+    /// range otherwise).
+    pub fn range(&self) -> (f64, f64) {
+        let ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        if ok(self.from) && ok(self.to) && (self.to - self.from).abs() >= MIN_SPAN { (self.from, self.to) } else { (0.0, 1.0) }
+    }
+
+    /// Where in the value's range the control at `position` (0…1) puts it.
+    pub fn to_value(&self, position: f64) -> f64 {
+        let (from, to) = self.range();
+        let p = if position.is_finite() { position.clamp(0.0, 1.0) } else { 0.0 };
+        from + p * (to - from)
+    }
+
+    /// Where the control stands for a value at `place` (0…1) in its range: the near end when the
+    /// value is outside the part it covers.
+    pub fn to_control(&self, place: f64) -> f64 {
+        let (from, to) = self.range();
+        let p = if place.is_finite() { (place - from) / (to - from) } else { 0.0 };
+        p.clamp(0.0, 1.0)
+    }
+
+    /// The part of the range the control reaches: `place` held to it.
+    pub fn reach(&self, place: f64) -> f64 {
+        self.to_value(self.to_control(place))
+    }
 }
 
 /// MIDI controllers in `control-surfaces.json` (`midi`).
@@ -265,6 +319,7 @@ impl MidiSettings {
         }
         for c in self.controls.values_mut() {
             c.name = c.name.chars().take(40).collect();
+            (c.from, c.to) = c.range();
         }
         self.ports.retain(|name, _| !name.trim().is_empty() && name.chars().count() <= 200);
         while self.ports.len() > MAX_PORTS {
@@ -457,6 +512,11 @@ impl Decoder {
                 }
             }
         };
+        // a control covering part of the value's range
+        let input = match (input, settings.controls.get(&control)) {
+            (Input::Position { control: c, position }, Some(own)) => Input::Position { control: c, position: own.to_value(position) },
+            (input, _) => input,
+        };
         Some((control, input))
     }
 }
@@ -464,6 +524,36 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_can_cover_part_of_the_range_or_turn_round() {
+        let mut s = MidiSettings::default();
+        s.controls.insert("midi.cc.1.7".into(), MidiControl { from: 0.25, to: 0.75, ..Default::default() });
+        s.controls.insert("midi.pb.1".into(), MidiControl { from: 1.0, to: 0.0, ..Default::default() });
+        let mut d = Decoder::default();
+        let at = |d: &mut Decoder, b: &[u8]| match d.decode(b, &s) {
+            Some((_, Input::Position { position, .. })) => position,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(at(&mut d, &[0xB0, 7, 0]), 0.25);
+        assert_eq!(at(&mut d, &[0xB0, 7, 127]), 0.75);
+        assert_eq!(at(&mut d, &[0xE0, 0x7F, 0x7F]), 0.0, "turned round: the top is the bottom");
+        let c = &s.controls["midi.cc.1.7"];
+        assert_eq!(c.to_control(0.5), 0.5);
+        assert_eq!(c.to_control(0.9), 1.0, "past the part it covers: the near end");
+        assert_eq!(c.reach(0.1), 0.25);
+        // unsafe ranges are the whole range
+        for (from, to) in [(0.5, 0.5), (f64::NAN, 1.0), (-1.0, 0.5), (0.2, 7.0)] {
+            assert_eq!(MidiControl { from, to, ..Default::default() }.range(), (0.0, 1.0), "{from} {to}");
+        }
+        let mut s = MidiSettings::default();
+        s.controls.insert("midi.cc.1.1".into(), MidiControl { from: f64::INFINITY, to: 0.3, ..Default::default() });
+        s.sanitize();
+        assert_eq!((s.controls["midi.cc.1.1"].from, s.controls["midi.cc.1.1"].to), (0.0, 1.0));
+        // the whole range isn't written to the file
+        let json = serde_json::to_string(&MidiControl::default()).unwrap();
+        assert!(!json.contains("from") && !json.contains("\"to\""), "{json}");
+    }
 
     #[test]
     fn nrpn_knobs_send_14_bit_values() {
@@ -572,10 +662,10 @@ mod tests {
         // a fader on pitch bend: its position
         assert_eq!(d.decode(&[0xE0, 0x7F, 0x7F], &s).map(|x| x.1), Some(Input::Position { control: "midi.pb.1".into(), position: 1.0 }));
         // a CC with its mode set
-        s.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: String::new() });
+        s.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: String::new(), ..Default::default() });
         assert_eq!(d.decode(&[0xB0, 16, 66], &s).map(|x| x.1), Some(Input::Turn { control: "midi.cc.1.16".into(), ticks: -2 }));
         assert_eq!(d.decode(&[0xB0, 16, 0], &s), None, "no movement");
-        s.controls.insert("midi.cc.1.20".into(), MidiControl { mode: CcMode::Button, name: String::new() });
+        s.controls.insert("midi.cc.1.20".into(), MidiControl { mode: CcMode::Button, name: String::new(), ..Default::default() });
         assert!(matches!(d.decode(&[0xB0, 20, 127], &s), Some((_, Input::Press { .. }))));
         assert!(matches!(d.decode(&[0xB0, 20, 0], &s), Some((_, Input::Release { .. }))));
         // a CC with no mode set: guessed from what it sends
@@ -616,7 +706,7 @@ mod tests {
     fn sanitize_drops_junk() {
         let mut s = MidiSettings::default();
         s.controls.insert("midi.cc.99.1".into(), MidiControl::default());
-        s.controls.insert("midi.cc.1.1".into(), MidiControl { mode: CcMode::Offset, name: "x".repeat(100) });
+        s.controls.insert("midi.cc.1.1".into(), MidiControl { mode: CcMode::Offset, name: "x".repeat(100), ..Default::default() });
         s.ports.insert(" ".into(), true);
         s.sanitize();
         assert_eq!(s.controls.len(), 1);
