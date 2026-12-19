@@ -136,11 +136,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/cull_scan.rs::show_message_toast::Toast::new::<text>",
+   "key": "crates/ui-egui/src/cull_scan.rs::similar_summary::toast::{n} similar photo{} · View ▸ Clear Filters to see all",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/cull_scan.rs::similar_summary::toast::{n} similar photo{} · View ▸ Clear Filters to see all",
+   "key": "crates/ui-egui/src/cull_scan.rs::show_message_toast::Toast::new::<text>",
    "class": "result"
   },
   {
@@ -1388,6 +1388,10 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/faces.rs::pump::toast_error::<why.to_string()>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/faces.rs::pump::toast::<scan_summary(maintenance)>",
    "class": "result"
   },
@@ -1925,6 +1929,10 @@
   {
    "key": "crates/ui-egui/src/panels/person.rs::run_prototype_training::toast::Trained prototypes from {faces} confirmed faces across {people} people.",
    "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/person.rs::run_prototype_training::toast_error::<why.to_string()>",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/person.rs::run_prototype_training::toast::Training prototypes ({photos} photos to embed)…",
