@@ -1162,10 +1162,8 @@ fn load_bytes_now(
         let fit_kept_tone = || {
             let (own, copy) = (own_beside?, fit_copy.as_mut()?);
             let t = web_time::Instant::now();
-            let tone = crate::camera_preview::with_fit_gen(crate::camera_preview::FitGen::of_process(options.process), || {
-                let mut trace = crate::camera_preview::StartTrace::default();
-                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace)
-            });
+            let mut trace = crate::camera_preview::StartTrace::default();
+            let tone = crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace);
             if lcc_pipeline::profiling() {
                 eprintln!("[profile] kept photo tone fitted beside the development in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
             }
