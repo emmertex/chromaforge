@@ -844,8 +844,8 @@ fn a_spot_in_the_ring_an_effect_reads_is_held_whole_by_the_window() {
 }
 
 // Given the same spot at the Tone Equalizer's ring, the window shows the whole render's pixels at its edge (the
-// equalizer's guided filter alone differs from the whole render by up to 3 levels there, a mean of 0.013: the spot adds
-// nothing to it)
+// equalizer's guided filter alone differs from the whole render by up to 3 levels there (4 from process V15, whose sharper
+// resample moves a few of the filter's input pixels by a level), a mean of 0.014: the spot adds nothing to it)
 #[test]
 fn a_spot_in_the_tone_equalizer_s_ring_leaves_the_window_as_close_to_the_whole_render() {
     let win = PixelWindow { x: 400, y: 200, w: 300, h: 240 };
@@ -853,7 +853,7 @@ fn a_spot_in_the_tone_equalizer_s_ring_leaves_the_window_as_close_to_the_whole_r
     for (i, v) in [(1, 2.0), (2, -2.0), (3, 2.0), (4, -2.0), (5, 2.0)] {
         controls::set(&mut tone, &format!("toneEq.ev{i}"), v);
     }
-    check_whole("spot in the tone equalizer's ring", &with_spot_left_of(tone, win, 20.0), win, 3, 0.05);
+    check_whole("spot in the tone equalizer's ring", &with_spot_left_of(tone, win, 20.0), win, 4, 0.05);
 }
 
 // ---- The whole frame's colour noise model is the frame's -----------------------------------------

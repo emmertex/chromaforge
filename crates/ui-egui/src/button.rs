@@ -331,6 +331,38 @@ impl<'a> Button<'a> {
         } else {
             State::Idle
         };
+        // the new look: a key, the default one blue
+        if t.dense
+            && !self.busy
+            && matches!(self.kind, Kind::Primary | Kind::Secondary)
+            && let Some(s) = crate::look::dense(ui)
+        {
+            let d = crate::look::Draw::new(ui.painter(), s);
+            let kit = if !enabled {
+                crate::look::State::Disabled
+            } else if resp.is_pointer_button_down_on() {
+                crate::look::State::Pressed
+            } else if resp.has_focus() {
+                crate::look::State::Focused
+            } else if resp.hovered() {
+                crate::look::State::Hover
+            } else {
+                crate::look::State::Normal
+            };
+            let text = self.text.filter(|s| !s.is_empty()).map(|s| crate::i18n::tr(s).to_string());
+            let mark = match (self.icon, text.as_deref()) {
+                (Some(icon), Some(text)) => crate::look::Mark::Both(icon, text),
+                (Some(icon), None) => crate::look::Mark::Icon(icon, ""),
+                (None, text) => crate::look::Mark::Text(text.unwrap_or("")),
+            };
+            let faces = if matches!(self.kind, Kind::Primary) { &s.go } else { &s.key };
+            d.key_in(faces, [rect, rect], d.round(), mark, kit, false);
+            return match self.tooltip.or(if self.text.is_none() { self.name } else { None }) {
+                Some(tip) if resp.enabled() => resp.on_hover_text(crate::i18n::tr(tip)),
+                Some(tip) => resp.on_disabled_hover_text(crate::i18n::tr(tip)),
+                None => resp,
+            };
+        }
         let lk = look(&t, self.kind, state);
 
         let p = &ui.painter_at(rect.expand(5.0));

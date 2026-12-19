@@ -160,8 +160,7 @@ fn quick_module(id: &str) -> Vec<u8> {
 
 #[test]
 fn a_plugin_adds_a_button_that_runs_its_command() {
-    lcc_engine::cmd::plugins::use_in_memory_manager();
-    lcc_engine::cmd::plugins::manager().as_mut().unwrap().install_bytes(&quick_module("test.quickbar"), None, false).unwrap();
+    let _plugin = crate::tests_plugin_guard::Installed::new("test.quickbar", &quick_module("test.quickbar"));
     let mut h = demo();
     let entries = quick(&mut h)["entries"].clone();
     let entry = entries.as_array().unwrap().iter().find(|e| e["id"] == "plugin:test.quickbar/go").cloned().expect("listed");

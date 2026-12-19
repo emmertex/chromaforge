@@ -109,7 +109,7 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
 fn backup(s: &mut Session, p: &Value) -> Result<Value> {
     let root = str_param(p, "dir").map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from);
     let out = s.backup_catalog(root.as_deref())?;
-    Ok(json!({"backup": out.display().to_string()}))
+    Ok(json!({"backup": out.display().to_string(), "cachesLeftOut": caches_left_out(&out)}))
 }
 
 /// The library folder a restore command is about: `library` if given, else the open library's.
@@ -192,6 +192,7 @@ fn preview_json(s: &Session, dir: &Path, pre: &lcc_catalog::restore::Preview) ->
         "ignored": pre.ignored,
         "notes": pre.notes.iter().cloned().chain(unlocked_note(s, dir)).collect::<Vec<_>>(),
         "undoable": pre.undoable,
+        "cachesNotRestored": pre.caches_not_restored,
         "estimate": "what the library's caches become is known once the library is closed: the ones tied to a photo id are cut down to what the backup's catalog backs (or set aside whole when the backup is another library's)",
     })
 }
@@ -270,6 +271,8 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
         "photosToSearchAgain": done.rescan_photos,
         "setAside": format!("before-restore {}", done.stamp),
         "cachesSetAside": done.caches_set_aside,
+        "cachesNotRestored": done.caches_not_restored,
+        "notes": done.notes,
         "undoable": done.undoable,
         "undo": done.undoable.then_some("catalog.restoreUndo"),
     }))
@@ -330,9 +333,21 @@ fn restore_undo(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(outcome_json(&done))
 }
 
+/// What the backup in `folder` says it left out of the caches; `None` when it holds them all.
+pub fn caches_left_out(folder: &Path) -> Option<lcc_catalog::manifest::CachesLeftOut> {
+    match lcc_catalog::manifest::read(folder) {
+        Ok(manifest) => manifest.and_then(|m| m.caches_left_out),
+        Err(why) => {
+            log::warn!("catalog: can't read back what {} holds: {why}", folder.display());
+            None
+        }
+    }
+}
+
 fn backup_if_due(s: &mut Session, _: &Value) -> Result<Value> {
     let out = s.backup_catalog_if_due()?;
-    Ok(json!({"backup": out.map(|o| o.display().to_string())}))
+    let left = out.as_deref().and_then(caches_left_out);
+    Ok(json!({"backup": out.map(|o| o.display().to_string()), "cachesLeftOut": left}))
 }
 
 fn check(s: &mut Session, _: &Value) -> Result<Value> {
@@ -440,7 +455,7 @@ pub fn specs() -> Vec<CommandSpec> {
             on_disk,
             settings
         ),
-        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup}", on_disk, backup),
+        cmd!(query "catalog.backup", "Back Up Catalog", ["File", "Catalog"], None, "{dir?}: checkpoint, copy the catalog into <dir or backup folder>/<time>/, test the copy; old backups pruned → {backup, cachesLeftOut: null | {noRoom, failed}} (the caches a backup takes when it can: a full drive or an unreadable file leaves them out rather than failing it)", on_disk, backup),
         cmd!(query "catalog.backups", "Backups of this Catalog", [], None, "{library?}: the backups a restore may take, newest first → {library, backups: [{path, name, kind: backup|beforeUpgrade, created, reason, catalogFormat, seq, nextPhoto, bytes, verified: has a manifest (checksummed), problem}]}", always, backups),
         cmd!(
             query "catalog.restore",

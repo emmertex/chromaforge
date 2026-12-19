@@ -1701,6 +1701,8 @@ mod imp {
         people_updated: usize,
         prototypes: Vec<Value>,
         scan: Option<Value>,
+        /// Why the training wasn't written to disk, when it wasn't.
+        not_saved: Option<String>,
     }
 
     /// Train prototypes from the confirmed faces in `targets`: the chosen faces become the ones recognition
@@ -1848,8 +1850,9 @@ mod imp {
             }));
             s.faces.prototypes.set(proto);
         }
-        if let Err(e) = s.faces.prototypes.save() {
-            log::warn!("could not save face prototypes: {e}");
+        let not_saved = s.faces.prototypes.save().err().map(|e| e.to_string());
+        if let Some(why) = &not_saved {
+            log::warn!("could not save face prototypes: {why}");
         }
         // Invalidate the suggestion cache immediately so the updated prototypes govern all recognition passes.
         s.faces.suggestions.complete = false;
@@ -1860,7 +1863,7 @@ mod imp {
         } else {
             None
         };
-        Ok(PrototypeSummary { trained_faces, selected_faces, missing_embeddings, excluded_faces, people_updated, prototypes: list, scan })
+        Ok(PrototypeSummary { trained_faces, selected_faces, missing_embeddings, excluded_faces, people_updated, prototypes: list, scan, not_saved })
     }
 
     /// `faces.trainPrototypes`: train or rebuild identity prototypes from confirmed (named) faces — either
@@ -1912,6 +1915,10 @@ mod imp {
             }
         }
         let summary = apply_prototype_training(s, &targets, replace, merge, recognize_after)?;
+        // (training that would be gone at the next launch is not reported as done)
+        if let Some(why) = summary.not_saved {
+            return Err(bad(C, why));
+        }
         let mut out = json!({
             "model": s.faces.index.tag,
             "scope": scope,
@@ -1961,6 +1968,7 @@ mod imp {
             .collect();
         Ok(json!({
             "model": s.faces.prototypes.tag,
+            "problem": s.faces.prototypes.problem(),
             "totalPeople": s.faces.prototypes.len(),
             "totalFaces": s.faces.prototypes.total_faces(),
             "prototypes": list,
@@ -1974,7 +1982,13 @@ mod imp {
         let _ = current_manifest(s, C, false);
         let people = people_filter_param(p, C)?;
         // nothing trained: no file to rewrite and no suggestion cache to refresh
-        if s.faces.prototypes.is_empty() {
+        // (clearing everyone also removes a file that couldn't be read)
+        if let Some(why) = s.faces.prototypes.problem()
+            && people.is_some()
+        {
+            return Err(bad(C, why.to_string()));
+        }
+        if s.faces.prototypes.is_empty() && s.faces.prototypes.problem().is_none() {
             return Ok(json!({"clearedPeople": 0, "remainingPeople": 0}));
         }
         let cleared = if let Some(keys) = people {
@@ -1987,12 +2001,12 @@ mod imp {
             count
         } else {
             let count = s.faces.prototypes.len();
-            s.faces.prototypes.clear();
+            if let Err(e) = s.faces.prototypes.discard() {
+                return Err(bad(C, format!("the trained faces' file couldn't be removed: {e}")));
+            }
             count
         };
-        if let Err(e) = s.faces.prototypes.save() {
-            log::warn!("could not save cleared face prototypes: {e}");
-        }
+        s.faces.prototypes.save().map_err(|e| bad(C, format!("the cleared faces couldn't be saved: {e}")))?;
         s.faces.suggestions.complete = false;
         s.faces.suggestions.indexed = usize::MAX;
         Ok(json!({"clearedPeople": cleared, "remainingPeople": s.faces.prototypes.len()}))
@@ -2272,12 +2286,18 @@ mod imp {
             let cancelled = run.cancelled || run.task.is_cancelled();
             let state = if cancelled { "cancelled" } else { "complete" };
             let mut status = run.status(state);
-            if !cancelled
-                && let Some(plan) = &run.prototype_plan
-                && let Ok(summary) = apply_prototype_training(s, &plan.faces, plan.replace, plan.merge, plan.recognize_after)
-            {
-                status.trained_faces = Some(summary.trained_faces);
-                status.people_updated = Some(summary.people_updated);
+            if !cancelled && let Some(plan) = &run.prototype_plan {
+                // (training that failed, or would be gone at the next launch, is not reported as done)
+                match apply_prototype_training(s, &plan.faces, plan.replace, plan.merge, plan.recognize_after) {
+                    Ok(summary) => match summary.not_saved {
+                        Some(why) => status.problem = Some(why),
+                        None => {
+                            status.trained_faces = Some(summary.trained_faces);
+                            status.people_updated = Some(summary.people_updated);
+                        }
+                    },
+                    Err(e) => status.problem = Some(e.to_string()),
+                }
             }
             s.faces.last_maintenance = Some(status);
         }
@@ -2641,7 +2661,9 @@ mod imp {
         let _ = current_manifest(s, cmd, true);
         s.faces.epoch = s.faces.epoch.wrapping_add(1);
         s.faces.index.clear();
-        s.faces.prototypes.clear();
+        if let Err(e) = s.faces.prototypes.discard() {
+            log::warn!("could not remove the trained faces' file: {e}");
+        }
         s.faces.scanned.clear();
         s.faces.scan_failed.clear();
         s.skip_record().clear(crate::skip_record::Work::Faces);

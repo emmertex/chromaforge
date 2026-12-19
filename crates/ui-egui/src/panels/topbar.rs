@@ -45,9 +45,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         (true, true) => 16,
         (false, _) => 10,
     };
+    let dense = crate::look::dense(ui);
+    let left = if let Some(s) = dense { if app.integrated_titlebar { left } else { s.grid.margin as i8 } } else { left };
     egui::Panel::top("top_bar")
-        .exact_size(t.top_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left, right: 12, top: 0, bottom: 0 }))
+        .exact_size(if dense.is_some() { crate::look::film::MENU_BAR } else { t.top_bar_h })
+        .frame(egui::Frame::NONE.fill(dense.map_or(t.chrome, |s| s.panel)).inner_margin(egui::Margin { left, right: 12, top: 0, bottom: 0 }))
         .show(ui, |ui| {
             let full = ui.max_rect();
             let bar = Rect::from_min_max(pos2(full.left() - left as f32, full.top()), pos2(full.right() + 12.0, full.bottom()));
@@ -61,7 +63,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 }
             }
             let search_left = cx - sw / 2.0;
-            let sr = Rect::from_center_size(pos2(cx, full.center().y), vec2(sw, 28.0));
+            let (sw, sh) = match dense {
+                Some(s) => (sw.min(s.grid.control_w), s.grid.control_h),
+                None => (sw, 28.0),
+            };
+            let sr = Rect::from_center_size(pos2(cx, full.center().y), vec2(sw, sh));
             if app.integrated_titlebar {
                 window_handle(app, ui, bar, sr);
             }
@@ -87,24 +93,53 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 ui.memory_mut(|m| m.request_focus(id));
             }
             let focused = ui.memory(|m| m.has_focus(id));
-            ui.painter().rect(
-                sr,
-                4.0,
-                if focused { t.canvas } else { t.field },
-                Stroke::new(1.0, if focused { t.accent } else { t.field_border }),
-                StrokeKind::Inside,
-            );
-            let ai_r = Rect::from_min_size(pos2(sr.right() - 32.0, sr.center().y - 10.0), vec2(26.0, 20.0));
-            let text_sr = Rect::from_min_max(sr.min + vec2(10.0, 4.0), pos2(ai_r.left() - 4.0, sr.max.y - 4.0));
+            let ai_r = if let Some(s) = dense {
+                // the new look: the field is sunken, the AI key and the filter key stand beside it
+                let painter = ui.painter().clone();
+                let d = crate::look::Draw::new(&painter, s);
+                d.face(sr, d.round(), s.field.at(if focused { crate::look::State::Focused } else { crate::look::State::Normal }));
+                d.icon(pos2(sr.left() + s.grid.pad + s.grid.tick / 2.0, sr.center().y), s.grid.tick, Icon::Search, s.icon);
+                let w = 2.0 * s.grid.control_h - s.grid.pad;
+                Rect::from_min_size(pos2(sr.right() + s.grid.step, sr.center().y - s.grid.control_h / 2.0), vec2(w, s.grid.control_h))
+            } else {
+                ui.painter().rect(
+                    sr,
+                    4.0,
+                    if focused { t.canvas } else { t.field },
+                    Stroke::new(1.0, if focused { t.accent } else { t.field_border }),
+                    StrokeKind::Inside,
+                );
+                Rect::from_min_size(pos2(sr.right() - 32.0, sr.center().y - 10.0), vec2(26.0, 20.0))
+            };
+            let text_sr = match dense {
+                Some(s) => Rect::from_min_max(
+                    pos2(sr.left() + 1.5 * s.grid.pad + s.grid.tick, sr.top() + 1.0),
+                    pos2(sr.right() - s.grid.pad, sr.bottom() - 1.0),
+                ),
+                None => Rect::from_min_max(sr.min + vec2(10.0, 4.0), pos2(ai_r.left() - 4.0, sr.max.y - 4.0)),
+            };
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_sr).layout(egui::Layout::left_to_right(egui::Align::Center)));
             let empty = app.ui.search.is_empty();
             let placeholder = if app.ui.semantic_search { crate::i18n::tr("Describe photos…") } else { crate::i18n::tr("Search Photos") };
-            if empty && !focused {
+            if empty && !focused && dense.is_none() {
                 let g = child.painter().layout_no_wrap(placeholder.into(), t.font(13.5), t.text_dim);
                 let w = g.size().x + 24.0;
                 let x0 = (sr.center().x - w / 2.0).max(text_sr.left());
                 paint(child.painter(), Rect::from_min_size(pos2(x0, sr.center().y - 8.0), vec2(16.0, 16.0)), Icon::Search, t.text_dim);
                 child.painter().galley(pos2(x0 + 24.0, sr.center().y - g.size().y / 2.0), g, t.text_dim);
+            }
+            if let Some(s) = dense
+                && empty
+                && !focused
+            {
+                let painter = ui.painter().clone();
+                crate::look::Draw::new(&painter, s).text(
+                    text_sr,
+                    egui::Align::Min,
+                    sr.center().y,
+                    crate::look::Draw::new(&painter, s).dim(),
+                    placeholder,
+                );
             }
             let field = crate::text_field::TextField::singleline("field:search", &mut app.ui.search)
                 .label(placeholder)
@@ -144,30 +179,36 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     )
                 });
                 register(ui.ctx(), "search:ai", ai_r);
-                ui.painter().rect_filled(
-                    ai_r,
-                    3.0,
-                    if app.ui.semantic_search {
-                        t.accent
-                    } else if ai_resp.hovered() {
-                        t.hover
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    },
-                );
-                ui.painter().text(
-                    ai_r.center(),
-                    Align2::CENTER_CENTER,
-                    crate::i18n::tr("AI"),
-                    t.semibold(10.5),
-                    if app.ui.semantic_search {
-                        t.canvas
-                    } else if ai_resp.hovered() {
-                        t.text
-                    } else {
-                        t.text_dim
-                    },
-                );
+                if let Some(s) = dense {
+                    let painter = ui.painter().clone();
+                    let state = crate::look::parts::state_of(&ai_resp, crate::look::Is { selected: app.ui.semantic_search, enabled: true });
+                    crate::look::Draw::new(&painter, s).key(ai_r, crate::look::Mark::Text(crate::i18n::tr("AI")), state);
+                } else {
+                    ui.painter().rect_filled(
+                        ai_r,
+                        3.0,
+                        if app.ui.semantic_search {
+                            t.accent
+                        } else if ai_resp.hovered() {
+                            t.hover
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        },
+                    );
+                    ui.painter().text(
+                        ai_r.center(),
+                        Align2::CENTER_CENTER,
+                        crate::i18n::tr("AI"),
+                        t.semibold(10.5),
+                        if app.ui.semantic_search {
+                            t.canvas
+                        } else if ai_resp.hovered() {
+                            t.text
+                        } else {
+                            t.text_dim
+                        },
+                    );
+                }
                 if ai_resp.clicked() {
                     app.ui.semantic_search = !app.ui.semantic_search;
                     let q = app.ui.search.clone();
@@ -191,23 +232,35 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     }
                 }
             }
-            let fr = Rect::from_center_size(pos2(sr.right() + 22.0, sr.center().y), vec2(28.0, 28.0));
+            let fr = match dense {
+                Some(s) => {
+                    let after = if semantic_on { ai_r.right() } else { sr.right() };
+                    Rect::from_min_size(pos2(after + s.grid.step, sr.center().y - s.grid.control_h / 2.0), vec2(s.grid.control_h, s.grid.control_h))
+                }
+                None => Rect::from_center_size(pos2(sr.right() + 22.0, sr.center().y), vec2(28.0, 28.0)),
+            };
             let fresp = ui.interact(fr, egui::Id::new("filter-btn"), Sense::click());
             crate::widgets::announce(&fresp, crate::i18n::tr("Filters"));
             register(ui.ctx(), "icon:filter", fr);
             let filtering = app.session.filter != Default::default() || app.ui.filter_bar_shown();
-            paint(
-                ui.painter(),
-                fr.shrink(6.0),
-                Icon::Filter,
-                if filtering {
-                    t.accent
-                } else if fresp.hovered() {
-                    t.text
-                } else {
-                    t.icon
-                },
-            );
+            if let Some(s) = dense {
+                let painter = ui.painter().clone();
+                let state = crate::look::parts::state_of(&fresp, crate::look::Is { selected: filtering, enabled: true });
+                crate::look::Draw::new(&painter, s).key(fr, crate::look::Mark::Icon(Icon::Filter, "Filters"), state);
+            } else {
+                paint(
+                    ui.painter(),
+                    fr.shrink(6.0),
+                    Icon::Filter,
+                    if filtering {
+                        t.accent
+                    } else if fresp.hovered() {
+                        t.text
+                    } else {
+                        t.icon
+                    },
+                );
+            }
             let active = lcc_engine::filter_chips(&app.session.filter, &app.session.catalog).len();
             if active > 0 {
                 let c = fr.right_top() + vec2(-3.0, 8.0);
@@ -222,16 +275,19 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             if fresp.clicked() {
                 let _ = app.run("view.filterBar", json!({}));
             }
-            let mut x = full.right() - 18.0;
-            let r = Rect::from_center_size(pos2(x, full.center().y), vec2(30.0, 30.0));
+            let ch = dense.map_or(30.0, |s| s.grid.control_h);
+            let step = dense.map_or(8.0, |s| s.grid.step);
+            let mut x = full.right() - if dense.is_some() { ch / 2.0 } else { 18.0 };
+            let (module_x, right_x) = if dense.is_some() { (x, x - ch - step) } else { (x, x - 38.0) };
+            let r = Rect::from_center_size(pos2(module_x, full.center().y), vec2(30.0, 30.0));
             let mut top = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
             if icon_button(&mut top, "moduleBar", Icon::SidebarTop, vec2(30.0, 30.0), app.ui.module_bar, true, crate::i18n::tr("Show/hide top panel"))
                 .clicked()
             {
                 let _ = app.run("panel.top", json!({}));
             }
-            x -= 38.0;
-            let r = Rect::from_center_size(pos2(x, full.center().y), vec2(30.0, 30.0));
+            x = if dense.is_some() { right_x - ch / 2.0 - dense.map_or(0.0, |s| s.grid.gutter) } else { x - 38.0 };
+            let r = Rect::from_center_size(pos2(right_x, full.center().y), vec2(30.0, 30.0));
             let mut right = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
             let develop = app.ui.module == crate::module::ModuleId::Develop;
             let closed = develop && app.ui.right == crate::state::RightPanel::None;
@@ -241,7 +297,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             {
                 let _ = app.run(if closed { "panel.edit" } else { "panel.collapseRight" }, json!({}));
             }
-            x -= 42.0;
+            x -= if dense.is_some() { 0.0 } else { 42.0 };
             let unsaved = app.session.unsaved().map(|(n, e)| {
                 crate::i18n::tr_format!(
                     "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.",
@@ -263,13 +319,25 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 Some(sc) => format!("{} ({})", crate::i18n::tr("Import…"), crate::menubar::shortcut_text(sc, mac)),
                 None => crate::i18n::tr("Import…").to_string(),
             };
+            let group = Rect::from_min_size(pos2(x - 5.0 * ch, full.center().y - ch / 2.0), vec2(5.0 * ch, ch));
+            let joints = dense.map(|s| crate::look::Draw::new(ui.painter(), s).joined(group, &[5])).unwrap_or_default();
             for (id, icon, tip, cmd) in [
                 ("cloud", Icon::Cloud, cloud_tip, ""),
                 ("help", Icon::Help, "Keyboard shortcuts", "app.shortcuts"),
                 ("share", Icon::Share, "Export", "file.export"),
                 ("import", Icon::Plus, import_tip.as_str(), "dialog.import"),
             ] {
-                let r = Rect::from_center_size(pos2(x, full.center().y), vec2(28.0, 28.0));
+                let joint = dense.and_then(|_| {
+                    joints
+                        .get(match id {
+                            "import" => 1,
+                            "share" => 2,
+                            "help" => 3,
+                            _ => 4,
+                        })
+                        .copied()
+                });
+                let r = joint.map_or_else(|| Rect::from_center_size(pos2(x, full.center().y), vec2(28.0, 28.0)), |j| j.content);
                 let resp = ui.interact(r, egui::Id::new(("top", id)), Sense::click()).on_hover_text(crate::i18n::tr(tip));
                 crate::widgets::announce(&resp, crate::i18n::tr(tip));
                 register(ui.ctx(), format!("icon:{id}"), r);
@@ -281,8 +349,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 } else {
                     t.icon
                 };
-                paint(ui.painter(), r.shrink(5.0), icon, colour);
-                if warn {
+                if let (Some(s), Some(j)) = (dense, joint) {
+                    let painter = ui.painter().clone();
+                    let state = crate::look::parts::state_of(&resp, crate::look::Is { selected: false, enabled: true });
+                    crate::look::Draw::new(&painter, s).joint(&j, crate::look::Mark::Icon(if warn { Icon::Warning } else { icon }, tip), state);
+                } else {
+                    paint(ui.painter(), r.shrink(5.0), icon, colour);
+                }
+                if warn && dense.is_none() {
                     let c = r.right_top() + vec2(-5.0, 6.0);
                     ui.painter().circle_filled(c, 6.0, t.reject);
                     ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
@@ -315,12 +389,19 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 x -= 40.0;
             }
             let (icon, mode) = appearance_icon(app.ui.settings.appearance_mode);
-            let r = Rect::from_center_size(pos2(x, full.center().y), vec2(28.0, 28.0));
+            let joint = dense.and_then(|_| joints.first().copied());
+            let r = joint.map_or_else(|| Rect::from_center_size(pos2(x, full.center().y), vec2(28.0, 28.0)), |j| j.content);
             let tip = format!("{}: {}", crate::i18n::tr("Appearance Mode"), crate::i18n::tr(mode));
             let resp = ui.interact(r, egui::Id::new(("top", "appearance")), Sense::click()).on_hover_text(tip.clone());
             crate::widgets::announce(&resp, tip.clone());
             register(ui.ctx(), "icon:appearance", r);
-            paint(ui.painter(), r.shrink(5.0), icon, if resp.hovered() { t.text } else { t.icon });
+            if let (Some(s), Some(j)) = (dense, joint) {
+                let painter = ui.painter().clone();
+                let state = crate::look::parts::state_of(&resp, crate::look::Is { selected: false, enabled: true });
+                crate::look::Draw::new(&painter, s).joint(&j, crate::look::Mark::Icon(icon, "Appearance"), state);
+            } else {
+                paint(ui.painter(), r.shrink(5.0), icon, if resp.hovered() { t.text } else { t.icon });
+            }
             if resp.clicked() {
                 let _ = app.run("view.appearance", json!({}));
             }

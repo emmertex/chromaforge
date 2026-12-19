@@ -1421,8 +1421,13 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp) {
     let n = job_size(app).map(|s| s.0).unwrap_or(0);
     let photos = job_count(app, false);
     egui::Panel::bottom("print_toolbar")
-        .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }))
+        .exact_size(crate::look::dense(ui).map_or(t.bottom_bar_h, |s| s.grid.footer_h))
+        .frame(egui::Frame::NONE.fill(crate::look::dense(ui).map_or(t.chrome, |s| s.panel)).inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 0,
+            bottom: 0,
+        }))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let ctx = ui.ctx().clone();
@@ -1470,25 +1475,25 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     ui.allocate_rect(area, Sense::hover());
     register(&ctx, "view:module:print", area);
     let p = ui.painter().clone();
-    // the left column leaves the right one its minimum
-    let right_min = if crate::module::edge_visible(app, Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
+    // both columns, when both are shown, have one maximum width
+    let pair = (crate::module::edge_visible(app, Edge::Left) && crate::module::edge_visible(app, Edge::Right)).then(|| area.width());
     if crate::module::edge_visible(app, Edge::Left) {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, right_min);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         p.rect_filled(left, 0.0, t.chrome);
         p.line_segment([left.right_top(), left.right_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink(10.0)));
         template_browser(&mut child, app);
-        if let Some(d) = crate::panels::side_handle(ui, left, true, "print:left", crate::state::LEFT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "print:left", crate::state::LEFT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(true, d);
         }
     }
     if crate::module::edge_visible(app, Edge::Right) {
-        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair);
         p.rect_filled(right, 0.0, t.chrome);
         p.line_segment([right.left_top(), right.left_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink(10.0)));
         settings_panels(&mut child, app);
-        if let Some(d) = crate::panels::side_handle(ui, right, false, "print:right", crate::state::RIGHT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, right, false, "print:right", crate::state::RIGHT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(false, d);
         }
     }
@@ -1497,6 +1502,9 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
 }
 
 fn heading(ui: &mut egui::Ui, title: &str) {
+    if crate::dialog_look::section_head(ui, title) {
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     ui.add_space(6.0);
     ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(13.0)).color(t.text));

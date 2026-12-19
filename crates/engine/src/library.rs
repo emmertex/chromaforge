@@ -2150,7 +2150,7 @@ impl Session {
         }
         let reason = task.status().reason;
         let event = self.backup.take().map(crate::backup_task::BackupTask::end)?;
-        if reason == lcc_catalog::manifest::Reason::Exit && matches!(event, crate::backup_task::BackupEvent::Done(_)) {
+        if reason == lcc_catalog::manifest::Reason::Exit && matches!(event, crate::backup_task::BackupEvent::Done(..)) {
             let settings = self.catalog_settings();
             // (the backup is made whatever becomes of the optimise: a failure is logged, as at the exit hook)
             if let Err(e) = self.with_catalog_journal(|j, c| j.optimize_after_backup(c, &settings)) {
@@ -2191,6 +2191,12 @@ impl Session {
             log::warn!("backup: the face scan's record could not be saved first: {e}");
         }
         crate::focus_scan::save_record(self);
+        // the face embeddings and the search index are held in memory between saves (a failed save leaves the file as
+        // it was, so the copy is behind, never wrong)
+        if let Err(e) = self.faces.index.save() {
+            log::warn!("backup: the face embeddings could not be saved first: {e}");
+        }
+        self.ml.save_store_now();
         Ok(())
     }
 }

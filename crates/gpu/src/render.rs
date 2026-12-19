@@ -642,13 +642,29 @@ pub(crate) fn orient_map(o: Orientation, w: usize, h: usize) -> [i32; 6] {
     t
 }
 
+/// The word `geom.wgsl`'s `sample_kind` takes for a frame's filter: 0 bilinear, 1 clamped Catmull-Rom.
+fn filter_kind(filter: lcc_pipeline::geometry::WarpFilter) -> u32 {
+    match filter {
+        lcc_pipeline::geometry::WarpFilter::Bilinear => 0,
+        lcc_pipeline::geometry::WarpFilter::CatmullRomClamped => 1,
+    }
+}
+
 fn affine_bits(a: &lcc_geom::Affine) -> [u32; 6] {
     a.0.map(|v| (v as f32).to_bits())
 }
 
 /// The `sample_warp` kernel's parameters: the block of [`crate::layout::WARP`], filled by field name, so the kernel's
 /// offsets (`WP_*`, injected from the same table) and this writer cannot drift apart.
-fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usize, usize), o2t: &lcc_geom::Affine, sx: f64, sy: f64) -> Vec<u32> {
+fn warp_params(
+    wp: &lcc_pipeline::optics::Warp,
+    base: (usize, usize),
+    out: (usize, usize),
+    o2t: &lcc_geom::Affine,
+    sx: f64,
+    sy: f64,
+    filter: lcc_pipeline::geometry::WarpFilter,
+) -> Vec<u32> {
     let f = |v: f64| (v as f32).to_bits();
     let mut b = crate::layout::WARP.writer();
     b.put("BASE_W", &[base.0 as u32]).put("BASE_H", &[base.1 as u32]).put("W", &[out.0 as u32]).put("H", &[out.1 as u32]);
@@ -673,6 +689,7 @@ fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usiz
     let amount = wp.field_amount();
     b.put("FIELD", &[(amount != 0.0) as u32]).put("FIELD_AMOUNT", &[amount.to_bits()]);
     b.put("FIELD_NODES", &[lcc_pipeline::vignetting_calibration::FIELD_NODES as u32]);
+    b.put("KIND", &[filter_kind(filter)]);
     b.finish()
 }
 
@@ -774,6 +791,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         let out = cx.gpu.buffer(w * h * 3);
         let mut p = vec![bw as u32, bh as u32, w as u32, h as u32];
         p.extend(affine_bits(xf));
+        p.push(filter_kind(fr.filter));
         cx.run("sample_affine", &p, &[Some(&base), Some(&out), None, None], groups2(w, h, [16, 16]));
         Arc::new(out)
     };
@@ -784,7 +802,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         (SampleMode::Warp(o2t), None) => affine(&(lcc_geom::Affine::scale(sp.sx, sp.sy) * *o2t)),
         (SampleMode::Warp(o2t), Some(wp)) => {
             let out = cx.gpu.buffer(w * h * 3);
-            let p = warp_params(wp, (bw, bh), (w, h), o2t, sp.sx, sp.sy);
+            let p = warp_params(wp, (bw, bh), (w, h), o2t, sp.sx, sp.sy, fr.filter);
             // f32 rounding can cross a source edge. Keep the reference f64
             // framing decision in a bit mask; color sampling stays on the GPU.
             let coverage = cx.gpu.upload(wp.coverage(o2t, w, h).words());
@@ -2848,6 +2866,7 @@ mod tests {
 
     use super::*;
     use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+    use lcc_pipeline::geometry::WarpFilter;
 
     /// `warp_params` fills the block of `layout::WARP` completely (the writer holds every field set once and the right
     /// length: a debug assertion in these tests), with a plain warp and with every optional part present, and each value
@@ -2857,9 +2876,9 @@ mod tests {
         use lcc_pipeline::optics::Warp;
         let o2t = lcc_geom::Affine::IDENTITY;
         let plain = Warp::identity(400.0, 300.0);
-        assert_eq!(warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0).len(), crate::layout::WARP.words());
+        assert_eq!(warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0, WarpFilter::Bilinear).len(), crate::layout::WARP.words());
         let busy = Warp { k1: 0.1, vig_stops: 1.0, ca: [0.001, 0.0, -0.001], lens_dist: 1.0, lens_vig: 1.0, ..Warp::identity(400.0, 300.0) };
-        let p = warp_params(&busy, (400, 300), (200, 150), &o2t, 2.0, 2.0);
+        let p = warp_params(&busy, (400, 300), (200, 150), &o2t, 2.0, 2.0, WarpFilter::CatmullRomClamped);
         assert_eq!(p.len(), crate::layout::WARP.words());
         let at = |name: &str, k: usize| crate::layout::WARP.span(name).and_then(|(i, _)| p.get(i + k)).copied();
         assert_eq!(at("BASE_W", 0), Some(400));
@@ -2869,6 +2888,13 @@ mod tests {
         assert_eq!(at("VIG_STOPS", 0), Some(1.0f32.to_bits()));
         assert_eq!(at("SX", 0), Some(2.0f32.to_bits()));
         assert_eq!(at("FIELD_NODES", 0), Some(lcc_pipeline::vignetting_calibration::FIELD_NODES as u32));
+        assert_eq!(at("KIND", 0), Some(1), "the busy warp is a V15 one");
+        assert_eq!(
+            crate::layout::WARP
+                .span("KIND")
+                .and_then(|(i, _)| warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0, WarpFilter::Bilinear).get(i).copied()),
+            Some(0)
+        );
     }
 
     /// A cap narrows the colour NR's bands, never below one band with its halo, never above the plan.

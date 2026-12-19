@@ -133,6 +133,16 @@ pub struct LibraryFile {
     pub backups_only: bool,
     /// The user's switch that turns the entry off ([`BackupOptions`]); `None` is always on.
     pub switch: Option<Switch>,
+    /// A file the app adds to at its end while it runs: a copy takes what was there when it was opened, so that what is
+    /// added meanwhile does not fail the copy (the readers drop a half-written last record).
+    pub appended: bool,
+    /// `Some(extension)` for a folder of finished files each named from what it was made from, never from a photo id:
+    /// a copy takes only the files with that extension (not one still being written), and a restore adds those the
+    /// library lacks instead of replacing the folder.
+    pub content_named: Option<&'static str>,
+    /// A cache the app makes again from the photos, at a cost of hours: a backup takes it when it can, and neither a
+    /// backup nor a restore fails over it (it is left out, and said to be).
+    pub remade: bool,
 }
 
 /// What a user may switch off in a backup.
@@ -164,11 +174,24 @@ impl BackupOptions {
 }
 
 const fn kept(name: &'static str, class: Class, folder: bool) -> LibraryFile {
-    LibraryFile { name, class, fate: Fate::Kept, folder, mark: None, stamp: false, tree: false, backups_only: false, switch: None }
+    LibraryFile {
+        name,
+        class,
+        fate: Fate::Kept,
+        folder,
+        mark: None,
+        stamp: false,
+        tree: false,
+        backups_only: false,
+        switch: None,
+        appended: false,
+        content_named: None,
+        remade: false,
+    }
 }
 
 const fn left(name: &'static str, class: Class, folder: bool, why: &'static str) -> LibraryFile {
-    LibraryFile { name, class, fate: Fate::NotKept(why), folder, mark: None, stamp: false, tree: false, backups_only: false, switch: None }
+    LibraryFile { fate: Fate::NotKept(why), ..kept(name, class, folder) }
 }
 
 impl LibraryFile {
@@ -193,6 +216,31 @@ impl LibraryFile {
     const fn switched_by(self, switch: Switch) -> LibraryFile {
         LibraryFile { switch: Some(switch), ..self }
     }
+
+    const fn appended_to(self) -> LibraryFile {
+        LibraryFile { appended: true, ..self }
+    }
+
+    const fn made_again(self) -> LibraryFile {
+        LibraryFile { remade: true, ..self }
+    }
+
+    /// A folder of content-named files ([`LibraryFile::content_named`]), taken whole.
+    const fn content_named_by(self, extension: &'static str) -> LibraryFile {
+        LibraryFile { tree: true, content_named: Some(extension), ..self }
+    }
+}
+
+/// The extension of the files of the content-named folder `name` ([`LibraryFile::content_named`]).
+pub fn content_named_extension(name: &str) -> Option<&'static str> {
+    LIBRARY_FILES.iter().find(|f| name_matches(f.name, name)).and_then(|f| f.content_named)
+}
+
+/// The table's entry for `name`, an entry of a library's folder.
+// (the web build copies no library's folder)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn entry_for(name: &str) -> Option<&'static LibraryFile> {
+    LIBRARY_FILES.iter().find(|f| name_matches(f.name, name))
 }
 
 /// Everything the app writes into a library's folder beside the entry file and the settings, in the order a copy takes
@@ -228,14 +276,21 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     // the scanned sets: which photos the focus scan and the face scan have been through, 8 bytes a photo. Reading a large
     // library takes hours to days (about 48 to 89 hours of faces at 680,000 photos), and a restored catalog is paired with
     // its own set, so every copy keeps them. They are appended to in place by a scan, so a copy is made only after the
-    // engine has saved what a scan holds (`Session::quiesce_for_backup`); the embeddings they point to are larger and are
-    // not kept yet
-    kept("focus-scanned.bin", Class::Paired, false).stamped(),
-    kept(FACE_SCANNED, Class::Paired, false).stamped(),
+    // engine has saved what a scan holds (`Session::quiesce_for_backup`)
+    kept("focus-scanned.bin", Class::Paired, false).stamped().appended_to(),
+    kept(FACE_SCANNED, Class::Paired, false).stamped().appended_to(),
     // the generative fills: the patches (`<photo id>/<generation>-<n>.lcpatch`, `edge/` inside) and the record of each
     // generation, which can be results the user paid for; large, so the user may switch them off, and the copy kept
     // before an upgrade (which the upgrade does not touch them in) leaves them out
     kept(GENFILL_DIR, Class::UserMade, true).whole().in_backups_only().switched_by(Switch::Genfill),
+    // what takes hours of a processor or graphics card to make again: the face embeddings and the search index (one file
+    // per model, tied to photo ids, so a restore merges them), the denoised pictures and the Subject model's selections.
+    // Only a backup takes them; thumbnails, smart previews and spot fills are left out (made again as they are wanted)
+    kept(FACE_EMBEDDINGS, Class::Paired, false).in_backups_only().made_again().appended_to(),
+    // (stamped: indexing changes nothing in the catalog, so without it a library that was only indexed looks unchanged)
+    kept(ML_EMBEDDINGS, Class::Paired, false).in_backups_only().made_again().stamped(),
+    kept("denoise", Class::Bulky, true).in_backups_only().made_again().content_named_by("lcdn"),
+    kept("subject-masks", Class::Bulky, true).in_backups_only().made_again().content_named_by("lcsm"),
     // left out on purpose
     left(
         "view.json",
@@ -255,13 +310,9 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
         false,
         "which photos the background jobs found nothing to do for; they are tried again if it is lost",
     ),
-    left(FACE_EMBEDDINGS, Class::Paired, false, "a cache: face embeddings per model; rebuilt by the face scan"),
-    left(ML_EMBEDDINGS, Class::Paired, false, "a cache: the search index's embeddings per model; rebuilt by indexing"),
     left("thumbs", Class::Bulky, true, "a cache: thumbnails"),
     left("Smart Previews", Class::Bulky, true, "a cache: smart previews, built again from the originals"),
     left("fills", Class::Bulky, true, "a cache: spot-removal fills, computed again"),
-    left("denoise", Class::Bulky, true, "a cache: denoised products, safe to delete, made again"),
-    left("subject-masks", Class::Bulky, true, "a cache: the Subject model's selections, found again"),
     left("Originals", Class::Foreign, true, "the photo files the library copied in: the photos themselves, backed up as files, not with the catalog"),
     left("Synced", Class::Foreign, true, "copies of photos synced from other devices, which still have them"),
     left("Immich", Class::Foreign, true, "files downloaded from the Immich server, which still has them"),
@@ -506,17 +557,23 @@ mod tests {
         let marked: Vec<_> = marked_files().collect();
         assert_eq!(marked, [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]);
         assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
-        assert_eq!(stamped_files().collect::<Vec<_>>(), ["focus-scanned.bin", "face-scanned.bin"]);
+        assert_eq!(stamped_files().collect::<Vec<_>>(), ["focus-scanned.bin", "face-scanned.bin", "ml-embeddings-*.bin"]);
         assert_eq!(
             not_kept().count(),
-            30,
-            "the 27 names left out before the generative fills, less them and the scanned sets, plus `backup.json` and the four of a restore"
+            26,
+            "the 27 names left out before the generative fills, less them, the scanned sets, the embeddings, the denoised pictures and \
+             the selections, plus `backup.json` and the four of a restore"
         );
         let backup: Vec<_> = backup_files(&BackupOptions::default()).map(|f| f.name).collect();
-        assert!(backup.ends_with(&["face-scanned.bin", "genfill"]), "a backup also takes the fills: {backup:?}");
+        assert!(
+            backup.ends_with(&["face-scanned.bin", "genfill", "face-embeddings-*.bin", "ml-embeddings-*.bin", "denoise", "subject-masks"]),
+            "a backup also takes the fills and what is slow to make again: {backup:?}"
+        );
         assert!(!files_to_keep().contains(&"genfill"), "the copy before an upgrade does not");
         let off: Vec<_> = backup_files(&BackupOptions { genfill: false }).map(|f| f.name).collect();
-        assert_eq!(off, files_to_keep(), "switched off, a backup takes what every copy takes");
+        let mut expected = files_to_keep();
+        expected.extend(["face-embeddings-*.bin", "ml-embeddings-*.bin", "denoise", "subject-masks"]);
+        assert_eq!(off, expected, "the switch is for the fills alone");
     }
 
     /// The class says what a name is, and so mostly what a copy does with it.
@@ -525,6 +582,8 @@ mod tests {
         for f in LIBRARY_FILES {
             match f.class {
                 Class::Catalog | Class::UserMade => assert_eq!(f.fate, Fate::Kept, "{} is the user's own and must be kept", f.name),
+                // large and made again on demand: left out, but for the content-named folders a backup alone takes
+                Class::Bulky if f.content_named.is_some() => assert!(f.backups_only && f.tree, "{}", f.name),
                 Class::Bulky
                 | Class::Foreign
                 | Class::Transient
@@ -572,7 +631,7 @@ mod tests {
         for kept in ["people.json", "concepts.json", "publish.json", "Profiles"] {
             assert_eq!(library_entry(kept), LibraryEntry::Kept, "{kept}");
         }
-        for left_out in ["view.json", "thumbs", "face-embeddings-clip.bin", "ml-embeddings-a.bin", "catalog.lock", "catalog.redb.rewrite"] {
+        for left_out in ["view.json", "thumbs", "Smart Previews", "fills", "catalog.lock", "catalog.redb.rewrite"] {
             assert!(matches!(library_entry(left_out), LibraryEntry::NotKept(_)), "{left_out}");
         }
         for unknown in ["mystery.json", "profiles", "People.json", "people.json.bak", "", "face-embeddings.bin"] {

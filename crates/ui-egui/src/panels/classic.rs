@@ -118,7 +118,9 @@ pub fn header(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId])
 /// their own), so the disclosure triangle does not land on them.
 pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId], key: &str, right_inset: f32) -> (Rect, bool) {
     let t = Tokens::get(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click_and_drag());
+    let dense = crate::look::dense(ui);
+    let height = dense.map_or(28.0, |s| s.grid.header_h);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
     register(ui.ctx(), format!("classicPanel:{}", p.key()), r);
     if resp.clicked() {
         let open = is_open_with_key(app, key);
@@ -128,6 +130,15 @@ pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[Pan
     let open = is_open_with_key(app, key);
     let name = crate::i18n::tr(title(p));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, name));
+    if dense.is_some() {
+        // the new look's one header: the seam, a raised bar, the chevron at the left, the title; what a
+        // panel keeps at the right (its keys) is drawn by the panel over the bar
+        let state = crate::look::parts::state_of(&resp, crate::look::PLAIN);
+        let placed = crate::look::Draw::of(ui).header(r, name, open, state);
+        let resp = if placed.elided { resp.on_hover_text(name) } else { resp };
+        side_menu(app, &resp, side);
+        return (r, open);
+    }
     let painter = ui.painter();
     painter.line_segment([pos2(r.left(), r.top()), pos2(r.right(), r.top())], Stroke::new(1.0, t.divider));
     let col = if resp.hovered() { t.text } else { t.text_dim };
@@ -137,6 +148,26 @@ pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[Pan
     painter.text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, name, t.semibold(12.5), t.text);
     side_menu(app, &resp, side);
     (r, open)
+}
+
+/// Where a panel's keys at the end of its header go, and how big each is. In the new look: the kit's
+/// keys (`control_h` square) from the right margin, centred under the header's seam, with a step between
+/// them; `right` is the visible edge. Classic keeps the `classic` rectangle and its own key sizes (`None`).
+pub fn key_area(ui: &egui::Ui, header: Rect, right: f32, keys: usize, classic: Rect) -> (Rect, Option<f32>) {
+    let Some(s) = crate::look::dense(ui) else { return (classic, None) };
+    let g = &s.grid;
+    let w = keys as f32 * g.control_h + keys.saturating_sub(1) as f32 * g.step;
+    let y = header.top() + g.seam + (g.header_h - g.seam - g.control_h) / 2.0;
+    (Rect::from_min_size(pos2(right.min(header.right()) - g.margin - w, y), vec2(w, g.control_h)), Some(g.control_h))
+}
+
+/// The layout a panel's keys are added in (right to left; the new look spaces them by a step).
+pub fn key_layout(ui: &mut egui::Ui, area: Rect) -> egui::Ui {
+    let mut keys = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    if let Some(s) = crate::look::dense(ui) {
+        keys.spacing_mut().item_spacing.x = s.grid.step;
+    }
+    keys
 }
 
 /// Where each header of a side was drawn last frame (for dropping a dragged header).
@@ -254,13 +285,12 @@ pub fn triangle(p: &egui::Painter, c: egui::Pos2, open: bool, col: Color32) {
 }
 
 /// Library's right column: the Classic panels stacked, each under its header.
-pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
+pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider));
-    let reserve = if app.ui.left_panel { crate::state::LEFT_WIDTH.min } else { 0.0 };
     let width = app.ui.right_width;
     let declared = crate::module::get(app.ui.module).right_panels();
-    let drag = super::side_column(ui, false, "right_panel", frame, width, crate::state::RIGHT_WIDTH, reserve, |ui| {
+    let drag = super::side_column(ui, false, "right_panel", frame, width, crate::state::RIGHT_WIDTH, pair, |ui| {
         // Library: Sync Metadata / Sync Settings under the panels, as Lightroom Classic has them
         let full = ui.available_rect_before_wrap();
         let bar = egui::Rect::from_min_max(pos2(full.left(), full.bottom() - 44.0), full.max);

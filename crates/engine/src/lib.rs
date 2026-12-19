@@ -205,6 +205,8 @@ pub mod xmp_look;
 
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use cmd::catalog::caches_left_out as catalog_backup_left_out;
 pub use cmd::plugin_filters::ROLL_KEY;
 pub use cmd::{CommandInfo, CommandSpec, canonical_id, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind, add_error_fields};
@@ -3544,6 +3546,8 @@ mod tests_people_masks;
 mod tests_people_scope;
 #[cfg(test)]
 mod tests_persist;
+#[cfg(test)]
+mod tests_pixel_shift_repair;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_plugin_background;

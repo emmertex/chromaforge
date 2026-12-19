@@ -13,6 +13,16 @@ use lcc_raster::resample::{Filter, fit};
 
 use crate::media::{DenoiseSpec, FileLoader, FileProbe, LoadOptions, PairLoader, PreviewLoader, ProbeInfo, ReducedLoader};
 
+fn serial_of(s: &Option<String>) -> String {
+    s.as_deref().map(str::trim).unwrap_or_default().chars().take(lcc_meta::MAX_SERIAL).collect()
+}
+
+/// Set when the lens is named by the maker note alone ([`lcc_catalog::Meta::profile_lens`]).
+fn maker_lens_of(m: &lcc_meta::Metadata) -> Option<lcc_catalog::MakerLens> {
+    let name = m.maker_note_lens.clone().filter(|_| m.lens_model.is_none())?;
+    Some(lcc_catalog::MakerLens { name, profile_name: m.lens_spec.and_then(lcc_meta::lens_spec_name).unwrap_or_default() })
+}
+
 fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     // the camera's own wording: `1/250`, `1/3`, `0.4`, `0.3571`, `1.3″` (issue #1619: rounding `1/0.4` to `1/2`
     // both showed and exported the wrong time); the exact time is kept beside it for export (upstream #1692)
@@ -24,15 +34,17 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         camera: lcc_catalog::camera_label(&camera_make, &camera_model),
         camera_make,
         camera_model,
-        camera_serial: m.serial_number.as_deref().map(str::trim).unwrap_or_default().chars().take(64).collect(),
+        camera_serial: serial_of(&m.serial_number),
+        maker_serial: serial_of(&m.maker_note_serial),
         lens_make: m.lens_make.clone().unwrap_or_default(),
         // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
-        lens: m.lens_model.clone().or_else(|| m.lens_spec.and_then(lcc_meta::lens_spec_name)).unwrap_or_default(),
+        lens: m.lens_name().unwrap_or_default(),
+        maker_lens: maker_lens_of(m),
         focal_mm: m.focal_length.map(|f| f as f32),
         aperture: m.f_number.map(|f| f as f32),
         shutter,
         exposure_time,
-        iso: m.iso,
+        iso: m.iso.or(m.maker_note_iso),
         flash: m.flash.as_ref().map(|f| f.fired),
         exposure_bias: m.exposure_bias.map(|v| v as f32).filter(|v| v.is_finite()),
         lens_range: m.lens_spec.map(|s| (s[0] as f32, s[1] as f32)).filter(|(a, b)| a.is_finite() && b.is_finite() && *a > 0.0 && *b >= *a),
@@ -63,6 +75,9 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         regions: m.regions.clone(),
         focus: m.focus.clone(),
         source_colour: None,
+        image_number: m.image_number,
+        mechanical_shutter_count: m.mechanical_shutter_count,
+        camera_notes: m.camera_notes.clone(),
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
@@ -326,9 +341,10 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         crate::camera_profiles::apply_dcp(&mut raw.color, &raw.metadata);
         m.fill_missing(&raw.metadata);
         if meta.lens.is_empty()
-            && let Some(lens) = m.lens_model.clone().or_else(|| m.lens_spec.and_then(lcc_meta::lens_spec_name))
+            && let Some(lens) = m.lens_name()
         {
             meta.lens = lens;
+            meta.maker_lens = maker_lens_of(&m);
         }
         // (the depth the header probe just read; the raw format is a colour filter array, whatever its container)
         meta.source_colour = Some(lcc_meta::SourceColour {
@@ -715,11 +731,15 @@ pub struct RawOptions {
     /// Where the file's stored frame sits on the camera's sensor ([`window_place`]; Nikon's crop modes): the body's map
     /// is only used and added to for the same place. `None`: read it from the file.
     pub place: Option<crate::sensor_maps::Place>,
+    /// Correct the clear defects this one photo shows, as well as the body's known ones. Off for the frames of a Pixel Shift
+    /// series ([`repair_for_series`]): a photosite that one frame shows as an outlier may be light that fell on it in that
+    /// frame only, and the series decides across its frames which photosites are defective.
+    pub statistical: bool,
 }
 
 impl Default for RawOptions {
     fn default() -> Self {
-        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None }
+        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None, statistical: true }
     }
 }
 
@@ -862,6 +882,75 @@ pub(crate) fn repair_for_merge(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: 
     repair_decoded(raw, bytes, &opts, repair.outliers);
 }
 
+/// [`repair_for_merge`] for a frame of a Pixel Shift series: the body's confirmed pixels (its map, `pixel_fix`) and
+/// nothing a single frame decides. The frames of one series show one scene through a sensor that moves by whole
+/// photosites, so a speck that falls on one photosite in one frame looks exactly like a hot photosite there, and
+/// replacing it (the statistical pixel repair, the outlier pass) punches a hole into the merged speck. The series decides
+/// instead ([`series_defects`]): a photosite that is an outlier in most of its frames is defective, and only those are
+/// replaced ([`lcc_raw::RawImage::replace_photosites`]).
+pub(crate) fn repair_for_series(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: &str, repair: &MosaicRepair) {
+    let opts = RawOptions { learn: false, statistical: false, ..RawOptions::for_path(path, repair.pixel_fix) };
+    repair_decoded(raw, bytes, &opts, false);
+}
+
+/// The share of a series' frames a photosite must be an outlier in to count as defective: three quarters (12 of 16).
+/// Measured on four real 16-shot Z 8 series: the photosites that are an outlier in exactly n frames are tens of thousands
+/// for n = 1 and fall steadily (56 000, 22 000, 8 500, 4 100, 1 800, 900, 400, 230, 94, 35, 22 for n = 1 to 11 in the
+/// series with the most) to nothing: in the other three no photosite is an outlier in more than 7 frames. What stands
+/// out of that tail is the photosites that are hot in (nearly) every frame: 5 at 12 or more frames with the body's map
+/// applied first, 15 without it, 9 of them in all 16. 12 of 16 cuts where the tail ends.
+const SERIES_DEFECT_SHARE: (usize, usize) = (3, 4);
+
+/// How many of `frames` frames a photosite must be an outlier in to be defective ([`SERIES_DEFECT_SHARE`]); at least 2.
+pub(crate) fn series_defect_quorum(frames: usize) -> usize {
+    (frames * SERIES_DEFECT_SHARE.0).div_ceil(SERIES_DEFECT_SHARE.1).max(2)
+}
+
+/// The defective photosites of a series, found across its frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeriesDefects {
+    /// The stored frame's size the sites are in.
+    pub size: [usize; 2],
+    /// `(x, y)`, sorted.
+    pub sites: Vec<(usize, usize)>,
+    /// How many frames were looked at, and how many photosites were an outlier in at least one of them (for the profile).
+    pub frames: usize,
+    pub candidates: usize,
+    /// How many photosites were an outlier in exactly `n` frames, `n` = index (index 0 unused): where the quorum cuts, for the profile.
+    pub by_count: Vec<usize>,
+}
+
+/// Tally the outlier photosites each frame shows (`per_frame`, `(size, sites)` of every frame looked at) and keep those
+/// that at least [`series_defect_quorum`] frames show, in frames of the same size. Pure counting: nothing is read here.
+pub(crate) fn series_defects(per_frame: &[([usize; 2], Vec<(usize, usize)>)]) -> SeriesDefects {
+    // (the size most frames have, the first frame's on a tie: a frame of another size cannot be compared place by place)
+    let mut sizes: Vec<([usize; 2], usize)> = Vec::new();
+    for (s, _) in per_frame {
+        match sizes.iter_mut().find(|(t, _)| t == s) {
+            Some((_, n)) => *n += 1,
+            None => sizes.push((*s, 1)),
+        }
+    }
+    let Some(&(size, _)) = sizes.iter().rev().max_by_key(|(_, n)| *n) else { return SeriesDefects::default() };
+    let same: Vec<&Vec<(usize, usize)>> = per_frame.iter().filter(|(s, _)| *s == size).map(|(_, sites)| sites).collect();
+    let mut seen: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for sites in &same {
+        for &p in sites.iter() {
+            *seen.entry(p).or_default() += 1;
+        }
+    }
+    let need = series_defect_quorum(same.len());
+    let mut sites: Vec<(usize, usize)> = seen.iter().filter(|&(_, &n)| n >= need).map(|(&p, _)| p).collect();
+    sites.sort_unstable();
+    let mut by_count = vec![0usize; same.len() + 1];
+    for &n in seen.values() {
+        if let Some(slot) = by_count.get_mut(n) {
+            *slot += 1;
+        }
+    }
+    SeriesDefects { size, sites, frames: same.len(), candidates: seen.len(), by_count }
+}
+
 /// What a photo tells the maps: a fingerprint of its samples and capture facts, and those facts.
 pub fn shot_of(raw: &lcc_raw::RawImage) -> crate::sensor_maps::Shot {
     let m = &raw.metadata;
@@ -907,7 +996,8 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
     }
     let t0 = web_time::Instant::now();
     let found = detect(raw, &Thresholds::LEARN);
-    let strict = refine(raw, &found, &Thresholds::CORRECT);
+    // (the clear ones this photo shows, unless the caller leaves that to a comparison of frames)
+    let strict = if opts.statistical { refine(raw, &found, &Thresholds::CORRECT) } else { Vec::new() };
     let mut fixes: Vec<Fix> = strict.iter().map(Fix::from).collect();
     let mut from_map = 0;
     let mut grow_truncated = false;
@@ -2174,6 +2264,37 @@ pub(crate) mod tests {
             lcc_meta::Metadata { lens_model: Some("NIKKOR Z 24-70mm f/4 S".into()), lens_spec: Some([24.0, 70.0, 4.0, 4.0]), ..Default::default() };
         assert_eq!(super::meta_of(&named).0.lens, "NIKKOR Z 24-70mm f/4 S");
         assert_eq!(super::meta_of(&lcc_meta::Metadata::default()).0.lens, "");
+    }
+
+    /// What a Nikon maker note states is shown where Exif says nothing, without changing what camera bodies (the Exif
+    /// serial) or lens profiles (the Exif name, else the range) go by.
+    #[test]
+    fn maker_note_values_show_without_changing_bodies_or_profiles() {
+        let m = lcc_meta::Metadata {
+            lens_spec: Some([70.0, 300.0, 4.5, 6.3]),
+            maker_note_lens: Some("AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR".into()),
+            maker_note_serial: Some(" 2000123 ".into()),
+            maker_note_iso: Some(50),
+            image_number: Some(4321),
+            mechanical_shutter_count: Some(1234),
+            camera_notes: Some(Box::new(lcc_meta::CameraNotes { active_d_lighting: Some(3), roll_degrees: Some(-1.5), ..Default::default() })),
+            ..Default::default()
+        };
+        let meta = super::meta_of(&m).0;
+        assert_eq!(meta.camera_notes, m.camera_notes);
+        // the catalog keeps them, and a record without them reads back with none
+        let json = serde_json::to_string(&meta).unwrap();
+        assert_eq!(serde_json::from_str::<lcc_catalog::Meta>(&json).unwrap().camera_notes, m.camera_notes);
+        assert!(!serde_json::to_string(&super::meta_of(&lcc_meta::Metadata::default()).0).unwrap().contains("camera_notes"));
+        assert_eq!((meta.lens.as_str(), meta.serial(), meta.iso), ("AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR", "2000123", Some(50)));
+        assert_eq!((meta.image_number, meta.mechanical_shutter_count), (Some(4321), Some(1234)));
+        assert_eq!((meta.camera_serial.as_str(), meta.profile_lens()), ("", "70.0-300.0 mm f/4.5-6.3"));
+        assert_eq!(crate::sensor_maps::body_key(Some(&meta.camera_serial), Some("_BL1234.NEF")).as_deref(), Some("file:BL"));
+        // Exif wins where it speaks
+        let exif = lcc_meta::Metadata { serial_number: Some("77".into()), lens_model: Some("From Exif".into()), iso: Some(200), ..m };
+        let meta = super::meta_of(&exif).0;
+        assert_eq!((meta.lens.as_str(), meta.serial(), meta.iso, meta.profile_lens()), ("From Exif", "77", Some(200), "From Exif"));
+        assert_eq!(meta.maker_lens, None);
     }
 
     #[test]
@@ -3906,6 +4027,34 @@ pub(crate) mod tests {
     /// Issue #10: a raw variant we can't decode imports as "preview only" with the decoder's
     /// reason, is rendered as the rendered JPEG it is (not as raw), says so to agents, survives a
     /// library reopen, and Reload / Relink clear it once the file decodes (undoably).
+    /// An import notes where each photo's lens record came from, so the Optics panel knows without guessing.
+    #[test]
+    fn import_records_whether_the_lens_correction_is_the_files_own() {
+        for from_file in [true, false] {
+            let dir = std::env::temp_dir().join(format!("lcc-lens-source-{from_file}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.NEF"), b"raw").unwrap();
+            let mut s = crate::Session::new().with_fs();
+            s.media.file_probe = Some(std::sync::Arc::new(move |_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    width: 20,
+                    height: 10,
+                    content_hash: Some("h".into()),
+                    embedded_lens: Some(lcc_develop::EmbeddedLens { warp: Some(Default::default()), ..Default::default() }),
+                    lens_from_file: from_file,
+                    ..Default::default()
+                })
+            }));
+            s.execute("library.import", &serde_json::json!({"paths": [dir.join("a.NEF").to_string_lossy()]})).unwrap();
+            let id = s.catalog.photos().next().unwrap().id;
+            assert_eq!(s.lens_from_file.get(&id), Some(&from_file));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
         use serde_json::json;

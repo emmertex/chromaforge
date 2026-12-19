@@ -20,6 +20,8 @@ const THIN_GAP: f32 = 2.0;
 const MARGIN: i8 = 8;
 const CROSS: f32 = 16.0;
 const INDENT: f32 = 12.0;
+/// The list's width in the new look.
+const DENSE_WIDTH: f32 = 350.0;
 
 pub fn eta_text(ms: u64) -> String {
     let secs = ms / 1000;
@@ -228,6 +230,39 @@ fn icons_width(task: &TaskInfo, cross: bool) -> f32 {
     n as f32 * (CROSS + 6.0)
 }
 
+impl Picked {
+    /// What `other` asked for, added to this.
+    fn merge(&mut self, other: Picked) {
+        self.stop_all |= other.stop_all;
+        self.cancel = self.cancel.or(other.cancel);
+        self.stop = self.stop.take().or(other.stop);
+        self.fold = self.fold.or(other.fold);
+        self.control = self.control.take().or(other.control);
+    }
+}
+
+/// The new look's head of the list: "Activity" and, when something can be stopped, the Stop All key. `true` when pressed.
+fn head(ui: &mut egui::Ui, stoppable: bool) -> bool {
+    let s = crate::look::style_of(ui);
+    let g = &s.grid;
+    let mut pressed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = g.step;
+        let key_w = crate::look::Draw::of(ui).key_w(tr("Stop all")).max(2.0 * g.number_w).ceil();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.footer_key), Sense::hover());
+        let d = crate::look::Draw::of(ui);
+        let name = d.strong();
+        d.text(rect.with_max_x(rect.right() - key_w - g.step), Align::Min, rect.center().y, name, tr("Activity"));
+        if stoppable {
+            let key = Rect::from_min_size(pos2(rect.right() - key_w, rect.top()), vec2(key_w, g.footer_key));
+            let r = crate::look::parts::key(ui, key, "activity-stop-all", crate::look::Mark::Text(tr("Stop all")), crate::look::PLAIN);
+            register(ui.ctx(), "activity:stopAll", key);
+            pressed = r.clicked();
+        }
+    });
+    pressed
+}
+
 fn apply(app: &mut LccApp, picked: Picked) {
     if picked.stop_all {
         stop_all(app);
@@ -252,7 +287,11 @@ fn apply(app: &mut LccApp, picked: Picked) {
 
 fn rows(ui: &mut egui::Ui, t: &Tokens, tasks: &[(&TaskInfo, u8, usize)], open: &std::collections::HashSet<u64>, max_height: f32) -> Picked {
     let mut picked = Picked::default();
-    let inner = WIDTH - 2.0 * (f32::from(MARGIN) + 1.0);
+    // the new look: the list is as wide as its picture, inside a window frame of one gutter
+    let inner = match crate::look::dense(ui) {
+        Some(s) => DENSE_WIDTH - 2.0 * (s.grid.gutter + s.grid.line),
+        None => WIDTH - 2.0 * (f32::from(MARGIN) + 1.0),
+    };
     ui.set_width(inner);
     ui.spacing_mut().item_spacing.y = 3.0;
     egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
@@ -307,13 +346,22 @@ fn list(app: &mut LccApp, ctx: &egui::Context, tasks: &[(&TaskInfo, u8, usize)],
     let max_height = (ctx.content_rect().bottom() - origin.y - 60.0).max(80.0);
     let open = app.activity_open.clone();
     let mut picked = Picked::default();
-    let frame =
-        egui::Frame::NONE.fill(t.chrome).stroke(Stroke::new(1.0, t.field_border)).corner_radius(t.radius(6.0)).inner_margin(Margin::same(MARGIN));
+    // Compact's sharper corners, as its other cards (Classic's otherwise)
+    let frame = if crate::look::active(ctx) {
+        let s = crate::look::style_ctx(ctx);
+        crate::look::rows::window_frame(s).inner_margin(Margin::same(s.grid.gutter as i8))
+    } else {
+        egui::Frame::NONE.fill(t.chrome).stroke(Stroke::new(1.0, t.field_border)).corner_radius(t.radius(6.0)).inner_margin(Margin::same(MARGIN))
+    };
     let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(origin).show(ctx, |ui| {
         ui.set_max_height((ctx.content_rect().bottom() - origin.y - 16.0).max(80.0));
         frame.show(ui, |ui| {
-            picked = rows(ui, &t, tasks, &open, max_height);
-            if any_stoppable(tasks) && stop_all_link(ui, &t) {
+            let dense = crate::look::dense(ui).is_some();
+            if dense && head(ui, any_stoppable(tasks)) {
+                picked.stop_all = true;
+            }
+            picked.merge(rows(ui, &t, tasks, &open, max_height));
+            if !dense && any_stoppable(tasks) && stop_all_link(ui, &t) {
                 picked.stop_all = true;
             }
         });
@@ -531,13 +579,22 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32, kids: usize, 
         ui.set_width(width);
         ui.horizontal(|ui| {
             let cross = stoppable && task.stop_warning.is_none();
-            let label_w = width - icons_width(task, cross);
-            ui.allocate_ui_with_layout(vec2(label_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+            let dense = crate::look::dense(ui);
+            // the new look: a Cancel key in place of the cross
+            let key_w = dense.map_or(0.0, |s| crate::look::Draw::of(ui).key_w(tr("Cancel")).max(2.0 * s.grid.number_w).ceil());
+            let label_w = if cross && dense.is_some() { width - icons_width(task, false) - key_w - 8.0 } else { width - icons_width(task, cross) };
+            let head_h = dense.map_or(18.0, |s| s.grid.footer_key);
+            ui.allocate_ui_with_layout(vec2(label_w, head_h), Layout::left_to_right(Align::Center), |ui| {
                 ui.set_width(label_w);
-                ui.add(egui::Label::new(RichText::new(label_text(task)).font(t.font(12.5)).color(t.text)).truncate());
+                let size = dense.map_or(12.5, |s| s.text.list);
+                ui.add(egui::Label::new(RichText::new(label_text(task)).font(t.font(size)).color(t.text)).truncate());
             });
             control = control_icons(ui, t, task);
-            if cross {
+            if cross && dense.is_some() {
+                let resp =
+                    crate::button::Button::new("Cancel").widget(format!("activity:cancel:{}", task.id)).min_width(key_w).min_height(head_h).show(ui);
+                clicked = resp.clicked();
+            } else if cross {
                 let (rect, resp) = ui.allocate_exact_size(vec2(CROSS, CROSS), Sense::click());
                 crate::widgets::announce(&resp, crate::i18n::tr("Cancel"));
                 paint(ui.painter(), rect.shrink(2.0), Icon::Close, if resp.hovered() { t.text } else { t.icon });
@@ -548,7 +605,8 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32, kids: usize, 
         bar(ui, task, width);
         let line = detail_line(task);
         if !line.is_empty() {
-            let r = ui.add(egui::Label::new(RichText::new(line).font(t.font(11.0)).color(t.text_dim)).truncate());
+            let size = crate::look::dense(ui).map_or(11.0, |s| s.text.body);
+            let r = ui.add(egui::Label::new(RichText::new(line).font(t.font(size)).color(t.text_dim)).truncate());
             if let Some(why) = task.first_failure.as_deref().filter(|_| task.failed > 0) {
                 r.on_hover_text(why);
             }
@@ -572,6 +630,12 @@ fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32, kids: usize, 
 
 pub(crate) fn bar(ui: &mut egui::Ui, task: &TaskInfo, width: f32) -> egui::Response {
     let fraction = (task.total > 0).then(|| (task.done as f64 / task.total as f64) as f32);
+    if let (Some(share), Some(s)) = (fraction, crate::look::dense(ui)) {
+        let (rect, response) = ui.allocate_exact_size(vec2(width, s.grid.control_h / 2.0), Sense::hover());
+        crate::look::Draw::of(ui).progress(rect, share);
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, &label_text(task));
+        return response;
+    }
     let response = crate::progress::Progress::new(fraction).width(width).dimmed(task.cancelling).show(ui);
     crate::widgets::screen_reader_name(ui.ctx(), response.id, &label_text(task));
     response

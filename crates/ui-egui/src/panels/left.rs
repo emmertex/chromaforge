@@ -69,7 +69,43 @@ pub(crate) fn indent_step(ctx: &egui::Context) -> f32 {
 
 /// How far right a row at `indent` (in [`INDENT_STEP`]s) is drawn this frame.
 fn indent_x(ctx: &egui::Context, indent: f32) -> f32 {
-    indent / INDENT_STEP * indent_step(ctx)
+    indent / INDENT_STEP * indent_step(ctx) * dense_scale(ctx)
+}
+
+/// How much of Classic's indent a level takes in the new look: its one gutter (12) instead of 16.
+pub(crate) fn dense_scale(ctx: &egui::Context) -> f32 {
+    if crate::look::active(ctx) { crate::look::style_ctx(ctx).grid.gutter / INDENT_STEP } else { 1.0 }
+}
+
+/// The sizes a sidebar row is drawn with: Classic's, or the new look's (the kit's 20 px row, 10.5 text,
+/// the chevron, icon, name and count on the kit's columns).
+#[derive(Clone, Copy)]
+struct RowLook {
+    height: f32,
+    /// From the row's left edge (before the indent) to its name.
+    name_x: f32,
+    /// From the row's right edge to the end of its count.
+    end_x: f32,
+    name_font: f32,
+    count_font: f32,
+    dense: Option<&'static crate::look::Style>,
+}
+
+fn row_look(ui: &egui::Ui) -> RowLook {
+    match crate::look::dense(ui) {
+        Some(s) => {
+            let g = &s.grid;
+            RowLook {
+                height: g.list_row,
+                name_x: g.margin + g.tick + g.step + g.tick + g.step + 2.0 * g.line,
+                end_x: g.margin,
+                name_font: s.text.body,
+                count_font: s.text.body,
+                dense: Some(s),
+            }
+        }
+        None => RowLook { height: ROW_HEIGHT, name_x: 42.0, end_x: 18.0, name_font: 13.5, count_font: 12.5, dense: None },
+    }
 }
 
 /// [`indent_x`] for a row being laid out, which also notes how deep the tree goes, for next
@@ -141,8 +177,9 @@ fn row_sensed(
     let one_line = lcc_catalog::keywords::one_line(label);
     let label: &str = &one_line;
     let t = Tokens::get(ui.ctx());
+    let look = row_look(ui);
     let indent = drawn_indent(ui, indent);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), sense);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), look.height), sense);
     if scroll_asked(ui, id) {
         ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
     }
@@ -158,6 +195,9 @@ fn row_sensed(
     // the panel's edge, not at the end of the (wider) content
     let visible_right: f32 = ui.data(|d| d.get_temp(egui::Id::new("left-visible-right"))).unwrap_or(f32::MAX);
     let edge = r.right().min(visible_right);
+    if let Some(s) = look.dense {
+        return dense_row(app, ui, s, &look, resp, r, edge, id, icon, label, count, selected, indent, mark);
+    }
     let inner = Rect::from_min_max(r.min + vec2(8.0, 0.0), pos2((r.right() - 8.0).min(edge - 8.0).max(r.left() + 8.0), r.bottom()));
     if selected {
         ui.painter().rect_filled(inner, 4.0, t.canvas);
@@ -192,7 +232,7 @@ fn row_sensed(
     let label_rect = ui.painter().text(pos2(label_left, r.center().y), Align2::LEFT_CENTER, &shown, font.clone(), color);
     register(ui.ctx(), format!("label:{id}"), label_rect);
     let resp = if shown != label { resp.on_hover_text(label) } else { resp };
-    note_width(ui, row_need(indent, full_w, mark_w, count_galley.as_ref().map(|g| g.size().x)));
+    note_width(ui, row_need(&look, indent, full_w, mark_w, count_galley.as_ref().map(|g| g.size().x)));
     if let Some(galley) = count_galley {
         let rect = Rect::from_min_size(pos2(edge - 18.0 - galley.size().x, r.center().y - galley.size().y / 2.0), galley.size());
         register(ui.ctx(), format!("count:{id}"), rect);
@@ -201,13 +241,102 @@ fn row_sensed(
     resp
 }
 
+/// [`row_sensed`] in the new look: the kit's row (20 px, no rounded bar, 10.5 text). The chevron column
+/// is kept free on every row, so names of all rows start in one column; what is selected, hovered or
+/// pressed takes the kit's row greys; a count stands at the right margin; a long name is cut with an
+/// ellipsis (the full name on hover) and never runs under the count or the label dot.
+#[allow(clippy::too_many_arguments)]
+fn dense_row(
+    app: &LccApp,
+    ui: &mut egui::Ui,
+    s: &'static crate::look::Style,
+    look: &RowLook,
+    resp: egui::Response,
+    r: Rect,
+    edge: f32,
+    id: &str,
+    icon: Icon,
+    label: &str,
+    count: Option<usize>,
+    selected: bool,
+    indent: f32,
+    mark: Option<egui::Color32>,
+) -> egui::Response {
+    use crate::look::Draw;
+    let g = &s.grid;
+    let d = Draw::of(ui);
+    let [hover, pressed, chosen] = s.row;
+    let bar =
+        Rect::from_min_max(pos2(r.left() + g.step + g.line, r.top()), pos2((edge - g.step - g.line).max(r.left() + g.step + g.line), r.bottom()));
+    let fill = if selected {
+        chosen
+    } else if resp.is_pointer_button_down_on() {
+        pressed
+    } else if resp.hovered() {
+        hover
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    if fill != egui::Color32::TRANSPARENT {
+        d.block(bar, fill);
+    }
+    if selected {
+        register(ui.ctx(), format!("highlight:{id}"), bar);
+    }
+    let y = r.center().y;
+    // a By Date row has no icon: its name takes the icon's place
+    let iconless = id.starts_with("date:");
+    let icon_w = g.tick + g.step + 2.0 * g.line;
+    let name_x = if iconless { look.name_x - icon_w } else { look.name_x };
+    if !iconless {
+        let icon_x = r.left() + look.name_x + indent - icon_w;
+        d.icon(pos2(icon_x + g.tick / 2.0, y), g.tick, icon, if selected { s.ink } else { s.icon });
+    }
+    let ink = s.ink;
+    // a count of nothing is there, but fainter: the rows that hold photos stand out
+    let count_ink = |n: usize| {
+        if n == 0 {
+            s.ink_off
+        } else if selected {
+            s.ink
+        } else {
+            s.ink_dim
+        }
+    };
+    let count_text = count.filter(|_| app.ui.show_counts).map(|n| (n, n.to_string()));
+    let count_w =
+        count_text.as_ref().map_or(0.0, |(_, t)| ui.painter().layout_no_wrap(t.clone(), egui::FontId::proportional(look.count_font), ink).size().x);
+    let right = edge - look.end_x;
+    if let Some((n, text)) = &count_text {
+        let room = Rect::from_min_max(pos2(right - count_w - 2.0, r.top()), pos2(right, r.bottom()));
+        let placed = d.text(room, egui::Align::Max, y, crate::look::parts::Text { color: count_ink(*n), ..d.body() }, text);
+        register(ui.ctx(), format!("count:{id}"), placed.rect);
+    }
+    // a label's dot sits just before the count
+    let mut name_right = right - if count_w > 0.0 { count_w + g.pad } else { 0.0 };
+    if let Some(c) = mark {
+        let dot = Rect::from_center_size(pos2(name_right - 3.0, y), vec2(6.0, 6.0));
+        ui.painter().circle_filled(dot.center(), 3.0, c);
+        register(ui.ctx(), format!("labelMark:{id}"), dot);
+        name_right -= 6.0 + g.pad;
+    }
+    let name_left = r.left() + name_x + indent;
+    let room = Rect::from_min_max(pos2(name_left, r.top()), pos2(name_right.max(name_left), r.bottom()));
+    let placed = d.text(room, egui::Align::Min, y, crate::look::parts::Text { color: ink, ..d.body() }, label);
+    register(ui.ctx(), format!("label:{id}"), placed.rect);
+    let full_w = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(look.name_font), ink).size().x;
+    note_width(ui, row_need(look, indent, full_w, if mark.is_some() { g.pad + 6.0 } else { 0.0 }, count_text.as_ref().map(|_| count_w)));
+    if placed.elided { resp.on_hover_text(label) } else { resp }
+}
+
 /// Whether the row `id` about to be drawn is out of sight: then it only takes its room, is listed
 /// for the control channel and asks for its width (so the content does not widen and narrow as
 /// rows scroll by), and the caller skips it. A library can have thousands of keywords or folders,
 /// and drawing them all every frame slows the whole app down (issue #1011). A row the sidebar is
 /// asked to scroll to is drawn. `label`, `count` and `mark` as for [`row_sensed`].
 fn out_of_sight(app: &LccApp, ui: &mut egui::Ui, id: &str, label: &str, count: Option<usize>, indent: f32, mark: bool) -> bool {
-    let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_HEIGHT));
+    let look = row_look(ui);
+    let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), look.height));
     if ui.is_rect_visible(r) || scroll_asked(ui, id) {
         return false;
     }
@@ -216,9 +345,11 @@ fn out_of_sight(app: &LccApp, ui: &mut egui::Ui, id: &str, label: &str, count: O
     let indent = drawn_indent(ui, indent);
     let t = Tokens::get(ui.ctx());
     let painter = ui.painter();
-    let name_w = painter.layout_no_wrap(label.to_string(), t.font(13.5), t.text_label).size().x;
-    let count_w = count.filter(|_| app.ui.show_counts).map(|n| painter.layout_no_wrap(n.to_string(), t.font(12.5), t.text_dim).size().x);
-    note_width(ui, row_need(indent, name_w, if mark { MARK_W } else { 0.0 }, count_w));
+    let name_w = painter.layout_no_wrap(label.to_string(), egui::FontId::proportional(look.name_font), t.text_label).size().x;
+    let count_w = count
+        .filter(|_| app.ui.show_counts)
+        .map(|n| painter.layout_no_wrap(n.to_string(), egui::FontId::proportional(look.count_font), t.text_dim).size().x);
+    note_width(ui, row_need(&look, indent, name_w, if mark { MARK_W } else { 0.0 }, count_w));
     true
 }
 
@@ -230,8 +361,8 @@ fn scroll_asked(ui: &egui::Ui, id: &str) -> bool {
 /// How wide a row needs to be, from its indent, name, colour dot and count widths. It asks for
 /// room for its name up to a share of a panel, so one very long name does not make everything
 /// scroll: depth does that.
-fn row_need(indent: f32, name_w: f32, mark_w: f32, count_w: Option<f32>) -> f32 {
-    42.0 + indent + name_w.min(MAX_NAME_NEED) + 18.0 + mark_w + count_w.map_or(0.0, |w| w + 16.0)
+fn row_need(look: &RowLook, indent: f32, name_w: f32, mark_w: f32, count_w: Option<f32>) -> f32 {
+    look.name_x + indent + name_w.min(MAX_NAME_NEED) + look.end_x + mark_w + count_w.map_or(0.0, |w| w + 16.0)
 }
 
 /// The disclosure chevron at the left of a tree row (`indent` is the row's): right-pointing
@@ -239,6 +370,17 @@ fn row_need(indent: f32, name_w: f32, mark_w: f32, count_w: Option<f32>) -> f32 
 /// its response: the caller flips the open state on `clicked()`.
 fn disclosure_chevron(ui: &mut egui::Ui, row: &egui::Response, indent: f32, open: bool, id: egui::Id, widget: String) -> egui::Response {
     let t = Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the kit's chevron column: at the margin, one gutter further in for each level
+        let g = &s.grid;
+        let c = pos2(row.rect.left() + g.margin + g.tick / 2.0 + indent_x(ui.ctx(), indent), row.rect.center().y);
+        let hit = Rect::from_center_size(c, vec2(g.list_row, row.rect.height()));
+        let tr = ui.interact(hit, id, Sense::click());
+        register(ui.ctx(), widget, hit);
+        let col = if tr.hovered() || row.hovered() { s.ink } else { s.icon };
+        crate::look::Draw::of(ui).icon(c, g.tick, if open { Icon::ChevronDown } else { Icon::ChevronRight }, col);
+        return tr;
+    }
     let c = pos2(row.rect.left() + 10.0 + indent_x(ui.ctx(), indent), row.rect.center().y);
     let tri = Rect::from_center_size(c, vec2(16.0, 16.0));
     let tr = ui.interact(tri, id, Sense::click());
@@ -437,12 +579,13 @@ fn pinned_header(app: &mut LccApp, ui: &mut egui::Ui, placed: &[PlacedSection], 
 /// `sidebarEmpty:<id>`), so the section stays where it is instead of disappearing.
 fn empty_hint(ui: &mut egui::Ui, section: SidebarSection) {
     let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+    let look = row_look(ui);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), look.height), Sense::hover());
     register(ui.ctx(), format!("sidebarEmpty:{}", section.id()), r);
     let text = crate::i18n::tr(section.empty_hint());
-    let galley = ui.painter().layout_no_wrap(text.to_string(), t.font(12.5), t.text_dim);
-    note_width(ui, 42.0 + galley.size().x + 18.0);
-    ui.painter().galley(pos2(r.left() + 42.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(look.count_font), t.text_dim);
+    note_width(ui, look.name_x + galley.size().x + look.end_x);
+    ui.painter().galley(pos2(r.left() + look.name_x, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
 }
 
 /// Where a section was laid out this frame (screen y): from its header's top to the end of its rows.
@@ -1306,7 +1449,9 @@ pub(crate) fn folder_tree(
     // a poll's "N new" (issue #123), as on the Folders rows
     let badged = lcc_engine::folder_watch::new_in(&app.session, path).map(|k| format!("{name} · {k} {}", crate::i18n::tr("new")));
     let shown = badged.as_deref().unwrap_or(name);
-    let resp = row(app, ui, &format!("local:{path}"), Icon::Folder, shown, None, sel, indent).on_hover_text(path);
+    // a disk in the Import tab is a drive, not a folder
+    let icon = if place == "drives" && indent == 0.0 { Icon::Drive } else { Icon::Folder };
+    let resp = row(app, ui, &format!("local:{path}"), icon, shown, None, sel, indent).on_hover_text(path);
     let tr = tree_toggle(app, ui, &resp, indent, &key, open_id, &mut open, format!("folderToggle:{path}"));
     if !tr.clicked()
         && resp.clicked()
@@ -1992,6 +2137,9 @@ fn is_within(app: &LccApp, id: lcc_catalog::AlbumId, ancestor: lcc_catalog::Albu
 fn sidebar_section_header(app: &mut LccApp, ui: &mut egui::Ui, id: &str, title: &str) -> (Rect, bool) {
     let t = Tokens::get(ui.ctx());
     let title = crate::i18n::tr(title);
+    if let Some(s) = crate::look::dense(ui) {
+        return dense_group_header(app, ui, s, id, title);
+    }
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     register(ui.ctx(), format!("sidebarSection:{id}"), r);
     let section = crate::sidebar::SidebarSection::from_id(id);
@@ -2011,6 +2159,34 @@ fn sidebar_section_header(app: &mut LccApp, ui: &mut egui::Ui, id: &str, title: 
         vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)]
     };
     ui.painter().add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
+    (r, open)
+}
+
+/// A group's name inside a panel (By Date) in the new look: the fold chevron at the margin as every row has it, then
+/// the group name in bold; a click folds it.
+fn dense_group_header(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style, id: &str, title: &str) -> (Rect, bool) {
+    use crate::look::Draw;
+    let g = &s.grid;
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), g.list_row + g.step), Sense::click());
+    register(ui.ctx(), format!("sidebarSection:{id}"), r);
+    if resp.clicked()
+        && let Some(section) = crate::sidebar::SidebarSection::from_id(id)
+    {
+        app.ui.sidebar.toggle_collapsed(section);
+    }
+    let open = !app.ui.sidebar_section_collapsed(id);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
+    let edge = r.right().min(visible_right(ui));
+    let d = Draw::of(ui);
+    let y = r.center().y + g.step / 2.0;
+    d.icon(
+        pos2(r.left() + g.margin + g.tick / 2.0, y),
+        g.tick,
+        if open { Icon::ChevronDown } else { Icon::ChevronRight },
+        if resp.hovered() { s.ink } else { s.icon },
+    );
+    let room = Rect::from_min_max(pos2(r.left() + g.margin + g.tick + g.step, r.top()), pos2(edge - g.margin, r.bottom()));
+    d.text(room, egui::Align::Min, y, crate::look::parts::Text { strong: true, ..d.body() }, title);
     (r, open)
 }
 
