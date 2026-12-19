@@ -1308,7 +1308,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_row::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_menu::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1382,6 +1382,14 @@
   {
    "key": "crates/ui-egui/src/panels/edit.rs::reload_preview_only::toast::This raw variant still can't be decoded",
    "class": "refusal"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit_look.rs::treatment_row::toast::Auto settings applied",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/edit_look.rs::wb_row::toast_error::<e>",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/empty_library.rs::show::toast_error::<e>",

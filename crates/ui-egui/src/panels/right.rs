@@ -48,7 +48,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let full = ui.available_rect_before_wrap();
         app.right_panel_rect = Some(full);
         let tools = classic_tools::develop_tools(app);
-        let footer = (app.ui.right == RightPanel::Edit || tools).then(|| Rect::from_min_max(pos2(full.left(), full.bottom() - SYNC_BAR_H), full.max));
+        let bar_h = crate::look::dense(ui).map_or(SYNC_BAR_H, |s| s.grid.footer_h);
+        let footer = (app.ui.right == RightPanel::Edit || tools).then(|| Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), full.max));
         let mut body = footer.map_or(full, |f| Rect::from_min_max(full.min, pos2(full.right(), f.top())));
         if app.ui.right == RightPanel::Edit || tools {
             let pinned = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
@@ -123,6 +124,10 @@ pub(crate) fn sync_switch_on_screen(ctx: &egui::Context) -> bool {
 }
 
 fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+    if let Some(s) = crate::look::dense(ui) {
+        look_sync_bar(app, ui, r, s);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
     ui.painter().hline(r.x_range(), r.top() + 0.5, egui::Stroke::new(1.0, t.divider));
@@ -168,6 +173,49 @@ fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     });
 }
 
+/// The new look's bar: the Auto Sync switch at the margin, then the two keys share the rest of the bar from
+/// the switch to the right margin (Previous / Sync... / Auto Sync, and Reset), each as tall as `footer_key`.
+fn look_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, s: &'static crate::look::Style) {
+    use crate::look::{Is, Mark, parts};
+    let g = &s.grid;
+    crate::look::Draw::of(ui).bar(r);
+    let auto = app.session.auto_sync;
+    let several = app.session.selection.ids.len() > 1;
+    let key_y = r.top() + (r.height() - g.footer_key) / 2.0;
+    let sw = Rect::from_min_size(pos2(r.left() + g.margin, r.top() + (r.height() - g.switch_h) / 2.0), vec2(g.switch_w, g.switch_h));
+    register(ui.ctx(), "button:autoSyncSwitch", sw);
+    let mut lit = auto;
+    let tip = crate::i18n::tr(if auto { "Auto Sync is on: edits apply to every selected photo" } else { "Turn on Auto Sync" });
+    let resp = parts::switch(ui, sw, "autoSyncSwitch", crate::i18n::tr("Auto Sync"), &mut lit, Is { selected: auto, enabled: ui.is_enabled() })
+        .on_hover_text(tip);
+    if resp.clicked() {
+        let _ = app.run("develop.autoSync", json!({"on": !auto}));
+    }
+    let from = sw.right() + g.gutter;
+    let w = ((r.right() - g.margin - from - g.step) / 2.0).max(1.0);
+    let (id, label) = match (auto, several) {
+        (true, _) => ("syncBar", "Auto Sync"),
+        (false, true) => ("syncBar", "Sync…"),
+        (false, false) => ("previousBar", "Previous"),
+    };
+    let left = Rect::from_min_size(pos2(from, key_y), vec2(w, g.footer_key));
+    register(ui.ctx(), format!("button:{id}"), left);
+    if parts::key(ui, left, id, Mark::Text(crate::i18n::tr(label)), Is { selected: auto, enabled: ui.is_enabled() }).clicked() {
+        let _ = match (auto, several) {
+            (true, _) => app.run("develop.autoSync", json!({"on": false})),
+            (false, true) => app.run("dialog.syncSettings", json!({})),
+            (false, false) => app.run("develop.pastePrevious", json!({})),
+        };
+    }
+    let reset = Rect::from_min_size(pos2(left.right() + g.step, key_y), vec2(w, g.footer_key));
+    register(ui.ctx(), "button:reset", reset);
+    let tip = super::edit::reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
+    if parts::key(ui, reset, "reset", Mark::Text(crate::i18n::tr("Reset")), crate::look::PLAIN).on_hover_text(tip).clicked() {
+        let _ = app.run("develop.reset", json!({}));
+    }
+}
+
+/// The Classic Metadata panel (Library's right column).
 pub fn metadata_panel(app: &mut LccApp, ui: &mut egui::Ui) {
     match app.session.active() {
         Some(id) if crate::look::dense(ui).is_some() => super::metadata::show_dense(app, ui, id),

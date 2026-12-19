@@ -150,3 +150,10 @@ colour must differ.
 - **Import tab**: the settings column on the same form (Transfer, Into, folders, rename template, Apply cards), and the bottom bar with Show, Take and Import. Narrow columns read whole: Transfer and Previews take two rows, the Into path keeps its drive and its end.
 - Classic and Modern draw as before.
 
+## Develop panels (package nui-develop)
+
+- **Top of the right column**: the histogram in a dark well with its reading row (Original Photo, the mode drop-down, the shot info), the joined tool strip (Edit, the tools, Reset), the Tools row (tool profile drop-down and its settings key), Auto / B&W / HDR as keys, and the white balance row.
+- **Sections**: each group of sliders is a card with its name in the label column (Tone, Presence, Sharpening, Noise Reduction, Lens Corrections, Effects, Calibration and the rest); Primaries, HSL and the Tone Curve use card tabs and a footer row; Retouch, Lens Corrections, Transform, Point Color and Color Grading take the same cards.
+- **Crop tool**: its own panel with Aspect, the rotate and flip keys, Angle, Straighten, Auto and Constrain to Image.
+- Classic and Modern draw as before; the tool profiles, Contrast Mode, Lens Blur, Glow and Vignette style keep their places.
+
