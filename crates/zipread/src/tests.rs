@@ -44,7 +44,7 @@ fn a_zip_from_another_writer_is_read() {
     let z: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
     assert_eq!(extract_slice(&z, "readme.txt", 1 << 20).unwrap(), b"hello");
     assert_eq!(extract_slice(&z, "model.onnx", 1 << 20).unwrap(), b"abcdefgh".repeat(40));
-    assert_eq!(stored_slice(&z, "readme.txt", 1 << 20).unwrap(), b"hello");
+    assert_eq!(stored_slice(&z, "pkg/readme.txt").unwrap(), b"hello");
     // and the standard check value of the checksum both ends rely on
     assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
 }
@@ -103,7 +103,7 @@ fn damaged_and_hostile_archives_are_errors_not_panics() {
     // cut at every length
     for n in 0..z.len() {
         assert!(try_extract(&z[..n]).is_err(), "cut at {n}");
-        let _ = stored_slice(&z[..n], "model.onnx", 1 << 20);
+        let _ = stored_slice(&z[..n], "m/model.onnx");
     }
     // one byte changed anywhere, by values that set and clear every bit (flags and the 0xff.. sentinels among them):
     // an error, or (when it falls in an unused field) the right file, never a panic or another file
@@ -292,19 +292,19 @@ fn a_deflate_bomb_is_stopped_at_its_claimed_size() {
 #[test]
 fn a_stored_file_is_borrowed_and_checked_and_a_deflated_one_is_refused() {
     let z = zip(&[("a.tflite", b"hello", false), ("dir/b.bin", b"world!", false), ("c.txt", b"zzzz", true)]);
-    assert_eq!(stored_slice(&z, "a.tflite", 100).unwrap(), b"hello");
-    assert_eq!(stored_slice(&z, "b.bin", 100).unwrap(), b"world!");
-    assert!(matches!(stored_slice(&z, "missing", 100), Err(ZipError::Missing(_))));
-    assert!(format_err(stored_slice(&z, "c.txt", 100)).contains("compressed"));
-    assert!(format_err(stored_slice(&z, "b.bin", 5)).contains("larger than allowed"));
+    assert_eq!(stored_slice(&z, "a.tflite").unwrap(), b"hello");
+    assert_eq!(stored_slice(&z, "dir/b.bin").unwrap(), b"world!");
+    assert!(matches!(stored_slice(&z, "b.bin"), Err(ZipError::Missing(_))), "the path is the name");
+    assert!(matches!(stored_slice(&z, "missing"), Err(ZipError::Missing(_))));
+    assert!(format_err(stored_slice(&z, "c.txt")).contains("compressed"));
     // the slice points into the archive (no copy)
-    let s = stored_slice(&z, "a.tflite", 100).unwrap();
+    let s = stored_slice(&z, "a.tflite").unwrap();
     let at = s.as_ptr() as usize - z.as_ptr() as usize;
     assert_eq!(&z[at..at + 5], b"hello");
     // a flipped byte of the data is caught by the checksum
     let mut bad = z.clone();
     bad[at] ^= 1;
-    assert!(format_err(stored_slice(&bad, "a.tflite", 100)).contains("damaged"));
+    assert!(format_err(stored_slice(&bad, "a.tflite")).contains("damaged"));
 }
 
 #[test]
@@ -328,4 +328,43 @@ fn the_end_record_and_the_directory_can_be_read_in_parts() {
     assert!(parse_directory(&[], 0).unwrap().is_empty());
     assert_eq!(tail_len(10), 10);
     assert_eq!(tail_len(1 << 30), EOCD_SEARCH);
+}
+
+/// A name is matched byte for byte or inside folders, as the caller says; two matches are an error either way, and an
+/// empty name is no file.
+#[test]
+fn a_name_is_matched_exactly_or_inside_folders_as_asked() {
+    let z = zip(&[("ProfileInfo.json", b"root", false), ("sub/ProfileInfo.json", b"nested", false), ("only/inside.txt", b"in", false)]);
+    // exactly: the root file, though a nested one of the same name exists
+    assert_eq!(extract_slice_with(&z, "ProfileInfo.json", 100, Matching::Exact).unwrap(), b"root");
+    assert_eq!(extract_slice_with(&z, "sub/ProfileInfo.json", 100, Matching::Exact).unwrap(), b"nested");
+    assert!(matches!(extract_slice_with(&z, "inside.txt", 100, Matching::Exact), Err(ZipError::Missing(_))));
+    assert!(matches!(extract_slice_with(&z, "", 100, Matching::Exact), Err(ZipError::Missing(_))));
+    // inside folders: the same name is two files, and is refused
+    assert!(format_err(extract_slice_with(&z, "ProfileInfo.json", 100, Matching::InFolders)).contains("more than one"));
+    assert_eq!(extract_slice_with(&z, "inside.txt", 100, Matching::InFolders).unwrap(), b"in");
+}
+
+/// What the caller's writer refuses is the writer's fault, not the archive's: a full disk is not "could not be read".
+#[test]
+fn a_writer_that_refuses_the_bytes_is_a_write_error() {
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("no space left"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let z = zip(&[("a", b"hello", false), ("b", b"hello hello hello", true)]);
+    let mut f = Cursor::new(&z);
+    let dir = read_directory(&mut f, MAX_DIRECTORY).unwrap();
+    for name in ["a", "b"] {
+        let e = extract_to(&mut f, &dir, dir.find(name).unwrap(), 100, &mut Full).unwrap_err();
+        assert!(matches!(&e, ZipError::Write(w) if w.contains("no space left")), "{e:?}");
+        assert!(e.to_string().contains("could not be written") && !e.to_string().contains("read"), "{e}");
+        assert_eq!(e.why(), "no space left");
+    }
+    assert_eq!(ZipError::Missing("x".into()).why(), "x");
 }

@@ -96,6 +96,9 @@ pub(crate) fn list_top_level_capped(folder: &str, max_entries: usize) -> std::re
                 .then(|| (e.path().to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
         })
         .collect();
+    if listing.unreadable > 0 {
+        log::warn!("watched folder {folder}: {} entries could not be read", listing.unreadable);
+    }
     Ok((files, listing.truncated))
 }
 

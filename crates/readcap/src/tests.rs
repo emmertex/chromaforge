@@ -187,3 +187,23 @@ fn open_plain_reports_in_the_callers_words() {
     w.write_all(&[1u8; 50]).unwrap();
     assert!(matches!(read(&f, 50), Err(ReadError::TooLarge(51))));
 }
+
+/// The cap policy against a reader that lies about its length: reporting nothing, or less than it holds, does not get past
+/// the cap, and a length over the cap is refused without a read.
+#[test]
+fn the_cap_holds_against_a_reader_that_lies_about_its_length() {
+    let data = [9u8; 100];
+    let read_all = |out: &mut Vec<u8>, limit: u64| read_to_end_at_most(&mut &data[..], out, limit);
+    assert_eq!(read_opened(100, 100, read_all).unwrap().len(), 100);
+    assert_eq!(read_opened(0, 100, read_all).unwrap().len(), 100, "a file that reports no length, at the cap");
+    assert!(matches!(read_opened(0, 99, read_all), Err(ReadError::TooLarge(100))), "reports none, holds more than the cap");
+    assert!(matches!(read_opened(50, 99, read_all), Err(ReadError::TooLarge(100))), "reports less than it holds");
+    assert!(matches!(read_opened(101, 100, |_, _| Err(io::Error::other("must not be read"))), Err(ReadError::TooLarge(101))));
+    assert!(read_opened(0, 0, |_: &mut Vec<u8>, _| Ok(0)).unwrap().is_empty());
+    // what the reader fails with is the caller's error, and a computer that cannot reserve what the file reports is told
+    assert!(matches!(read_opened(0, 100, |_, _| Err(io::Error::other("disk gone"))), Err(ReadError::Io(_))));
+    match read_opened(u64::MAX / 2, u64::MAX, |_, _| Ok(0)) {
+        Err(ReadError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+        other => panic!("{other:?}"),
+    }
+}

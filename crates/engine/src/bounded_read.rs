@@ -29,19 +29,9 @@ pub(crate) fn read_bounded_as(path: &Path, max: u64, kind: ByteKind) -> Result<V
     on(kind.side());
     // the open (a plain file, a link followed, the same file once open) is `lcc_readcap`'s; the read is counted here
     let (file, len) = lcc_readcap::open_read(path, lcc_readcap::Follow::Links)?;
-    if len > max {
-        return Err(ReadError::TooLarge(len));
-    }
+    // the cap policy is `lcc_readcap`'s; the read is counted here (in steps, straight into the buffer)
     let mut file = counting_as(kind, file);
-    let mut out = Vec::new();
-    // (the counting reader hides the file's own size hint from `read_to_end`: reserve it here, best effort)
-    let hint = usize::try_from(len.min(max.saturating_add(1))).unwrap_or(0);
-    let _ = out.try_reserve_exact(hint);
-    file.read_to_end_at_most(&mut out, max.saturating_add(1)).map_err(ReadError::Io)?;
-    if out.len() as u64 > max {
-        return Err(ReadError::TooLarge(out.len() as u64));
-    }
-    Ok(out)
+    lcc_readcap::read_opened(len, max, |out, limit| file.read_to_end_at_most(out, limit))
 }
 
 /// Most bytes one `read` of a [`CountingReader`] asks for, so a slow card can't sit inside one

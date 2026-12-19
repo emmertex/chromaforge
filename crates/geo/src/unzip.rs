@@ -11,7 +11,7 @@ pub fn extract(zip: &[u8], name: &str, max: u64) -> Result<Vec<u8>, GeoError> {
     use lcc_zipread::ZipError;
     lcc_zipread::extract_slice(zip, name, max).map_err(|e| match e {
         ZipError::Missing(_) => GeoError::Invalid(format!("{name} is not in the archive")),
-        ZipError::Format(why) | ZipError::Io(why) => GeoError::Invalid(format!("not a readable ZIP archive ({why})")),
+        e => GeoError::Invalid(format!("not a readable ZIP archive ({})", e.why())),
     })
 }
 

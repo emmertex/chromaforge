@@ -72,10 +72,7 @@ pub(crate) fn read_zip_spending(bytes: &[u8], max_entry: usize, max_total: usize
         let result = lcc_zipread::extract_to(&mut f, &dir, entry, limit as u64, &mut content);
         // what a bad entry unpacked before it failed was still unpacked: charge it
         *total = total.saturating_add(content.len());
-        result.map_err(|e| match e {
-            lcc_zipread::ZipError::Format(why) | lcc_zipread::ZipError::Io(why) => format!("{name}: {why}"),
-            lcc_zipread::ZipError::Missing(_) => format!("{name}: not in the archive"),
-        })?;
+        result.map_err(|e| format!("{name}: {}", e.why()))?;
         out.push((name, content));
     }
     Ok(out)

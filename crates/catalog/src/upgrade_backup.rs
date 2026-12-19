@@ -670,6 +670,9 @@ fn remove_partials(root: &Path) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+    if listing.unreadable > 0 {
+        log::warn!("backups: {} entries of {} could not be read for unfinished copies", listing.unreadable, root.display());
+    }
     if listing.truncated {
         log::warn!("backups: {} holds more than {MAX_SCAN} entries; only the first {MAX_SCAN} were looked at for unfinished copies", root.display());
     }

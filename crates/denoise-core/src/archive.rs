@@ -8,8 +8,8 @@ use std::path::Path;
 pub use lcc_zipread::ZipError as ArchiveError;
 
 /// Take the file called `name` out of the archive at `archive` and write it to `dest` (through a temporary file next
-/// to it, [`crate::staging`]; `dest` is untouched when this fails); `max_bytes` bounds its stored and its extracted
-/// size. Returns the number of bytes written.
+/// to it, [`crate::staging`]; `dest` is untouched when this fails); `max_bytes` bounds its extracted size. Returns the
+/// number of bytes written.
 pub fn extract(archive: &Path, name: &str, dest: &Path, max_bytes: u64) -> Result<u64, ArchiveError> {
     let mut f = std::io::BufReader::new(std::fs::File::open(archive)?);
     let dir = lcc_zipread::read_directory(&mut f, lcc_zipread::MAX_DIRECTORY)?;

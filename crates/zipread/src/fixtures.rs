@@ -63,25 +63,28 @@ pub fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
 /// Where the central directory and the end record of a zip from [`zip`] start.
 pub fn places(zip: &[u8]) -> (usize, usize) {
     let eocd = zip.len().saturating_sub(super::EOCD_SIZE);
-    let dir = zip.get(eocd + 16..eocd + 20).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, |b| u32::from_le_bytes(b) as usize);
+    let dir = zip
+        .get(eocd.saturating_add(16)..eocd.saturating_add(20))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, |b| u32::from_le_bytes(b) as usize);
     (dir, eocd)
 }
 
 /// Write `v` at `at` in `zip` (little endian); a place past the end is left alone.
 pub fn set16(zip: &mut [u8], at: usize, v: u16) {
-    if let Some(s) = zip.get_mut(at..at + 2) {
+    if let Some(s) = zip.get_mut(at..at.saturating_add(2)) {
         s.copy_from_slice(&v.to_le_bytes());
     }
 }
 
 /// [`set16`] for 32 bits.
 pub fn set32(zip: &mut [u8], at: usize, v: u32) {
-    if let Some(s) = zip.get_mut(at..at + 4) {
+    if let Some(s) = zip.get_mut(at..at.saturating_add(4)) {
         s.copy_from_slice(&v.to_le_bytes());
     }
 }
 
 /// The first four bytes at `at`, as a number.
 pub fn get32(zip: &[u8], at: usize) -> u32 {
-    zip.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, u32::from_le_bytes)
+    zip.get(at..at.saturating_add(4)).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, u32::from_le_bytes)
 }

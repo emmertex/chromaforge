@@ -8,9 +8,10 @@ pub fn read_member(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
     if archive.len() > MAX_ARCHIVE {
         return Err("the file is too large to be a Logi profile".into());
     }
-    lcc_zipread::extract_slice(archive, name, MAX_MEMBER as u64).map_err(|e| match e {
+    // (the layout of a profile archive is fixed: the member is the path, not a file of that name somewhere inside)
+    lcc_zipread::extract_slice_with(archive, name, MAX_MEMBER as u64, lcc_zipread::Matching::Exact).map_err(|e| match e {
         lcc_zipread::ZipError::Missing(_) => format!("{name} is not in the file"),
-        lcc_zipread::ZipError::Format(why) | lcc_zipread::ZipError::Io(why) => format!("{name}: {why}"),
+        e => format!("{name}: {}", e.why()),
     })
 }
 

@@ -384,10 +384,13 @@ fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) {
 /// `--memory` session, which leaves the disk as it found it).
 fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: bool) -> Option<String> {
     let m = marker?;
-    let reason = lcc_readcap::read_text(m, 64 << 10, lcc_readcap::Follow::Links).ok()?;
+    let reason = lcc_readcap::read_text(m, 64 << 10, lcc_readcap::Follow::Links);
+    // (removed whether or not it could be read: a marker that is too large or not text would otherwise stay, and fail
+    // the same way at every start)
     if !in_memory {
         let _ = std::fs::remove_file(m);
     }
+    let reason = reason.ok()?;
     Some(format!(
         "{} stopped last time after the graphics driver reset the GPU ({}) while photos rendered on it, so GPU rendering \
          is now off and photos render on the CPU. To try the GPU again, turn on Settings ▸ Performance ▸ Use the GPU for rendering; \

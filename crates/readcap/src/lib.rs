@@ -6,7 +6,9 @@
 //! here instead:
 //!
 //! - the name must be a **plain file** (not a folder, FIFO, device or socket) when looked at, and the file opened must
-//!   still be that same file (a swap between the look and the open is caught, on Unix by device and inode);
+//!   still be a plain file (and, where a link is refused, the very file that was looked at: a swap between the look and
+//!   the open is caught, on Unix by device and inode). A name swapped for a FIFO in that instant can still block the
+//!   open: the window is the one between two calls, not a path left open;
 //! - a **link** is followed only where the caller says so ([`Follow::Links`]: a photo a user keeps behind a link) and is
 //!   refused where it must not be ([`Follow::Never`]: the app's own files, where a link is planted);
 //! - at most `max + 1` bytes are ever read, so a file that grew past the check is refused too, and nothing larger than
@@ -96,10 +98,14 @@ fn open_inner(path: &Path, opts: &OpenOptions, follow: Follow) -> Result<File, F
     }
     let f = opts.open(path)?;
     let after = f.metadata()?;
+    // The same file as was looked at is checked where a link is refused (the app's own files, where a planted link or a
+    // swap is the attack). Where a link is followed (a person's photos, on any volume) the opened file need only be a
+    // plain file: some network and FUSE mounts report one file's inode differently by name and by handle, and such a
+    // read must not fail for it.
     #[cfg(unix)]
     let same = {
         use std::os::unix::fs::MetadataExt;
-        after.dev() == before.dev() && after.ino() == before.ino()
+        after.file_type().is_file() && (follow == Follow::Links || (after.dev() == before.dev() && after.ino() == before.ino()))
     };
     #[cfg(not(unix))]
     let same = after.file_type().is_file();
@@ -150,13 +156,25 @@ pub fn read_to_end_at_most(r: &mut impl Read, out: &mut Vec<u8>, limit: u64) -> 
 /// length) is refused after `max + 1` bytes.
 pub fn read_with(path: &Path, max: u64, follow: Follow) -> Result<Vec<u8>, ReadError> {
     let (mut file, len) = open_read(path, follow)?;
+    read_opened(len, max, |out, limit| read_to_end_at_most(&mut file, out, limit))
+}
+
+/// The cap policy of every read of an open file, for a caller that reads it its own way (the engine counts the bytes it
+/// reads for its I/O jobs): `len` is the length the file reports, `read(out, limit)` appends at most `limit` bytes of it
+/// to `out`. A length over `max` is refused unread; the memory for what it reports is reserved up front, and a computer
+/// that cannot spare it is an error, not an abort; at most `max + 1` bytes are asked for, so a file that grew, or that
+/// reports no length, is refused after `max + 1` bytes.
+pub fn read_opened(len: u64, max: u64, read: impl FnOnce(&mut Vec<u8>, u64) -> io::Result<usize>) -> Result<Vec<u8>, ReadError> {
     if len > max {
         return Err(ReadError::TooLarge(len));
     }
     let mut out = Vec::new();
-    // (what the file reports, as a hint only: reserved best effort, so a lie about the length costs nothing)
-    let _ = out.try_reserve_exact(usize::try_from(len.min(max.saturating_add(1))).unwrap_or(0));
-    read_to_end_at_most(&mut file, &mut out, max.saturating_add(1))?;
+    // (what the file reports is a hint: a lie about it only costs the reserve, which is bounded by the cap)
+    let hint = usize::try_from(len.min(max.saturating_add(1))).unwrap_or(0);
+    if out.try_reserve_exact(hint).is_err() {
+        return Err(ReadError::Io(io::Error::new(io::ErrorKind::OutOfMemory, "not enough memory to read the file")));
+    }
+    read(&mut out, max.saturating_add(1))?;
     if out.len() as u64 > max {
         return Err(ReadError::TooLarge(out.len() as u64));
     }
@@ -183,6 +201,7 @@ pub fn read_text(path: &Path, max: u64, follow: Follow) -> Result<String, ReadEr
 pub fn read_prefix(path: &Path, max: u64, follow: Follow) -> Result<Vec<u8>, ReadError> {
     let (mut file, len) = open_read(path, follow)?;
     let mut out = Vec::new();
+    // (best effort, and what it reserves is at most the cap: a failed reserve only means `read_to_end` grows the buffer)
     let _ = out.try_reserve_exact(usize::try_from(len.min(max)).unwrap_or(0));
     read_to_end_at_most(&mut file, &mut out, max)?;
     Ok(out)

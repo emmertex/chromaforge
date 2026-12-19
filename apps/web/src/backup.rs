@@ -15,7 +15,8 @@
 //! and only then does a small pointer file ([`ACTIVE_LIBRARY`]) switch to the restored library.
 //! The library that was there before stays in storage.
 //!
-//! No zip64: a backup holds at most [`MAX_BYTES`] and 65 535 entries.
+//! No zip64: a backup holds at most [`MAX_BYTES`] and 65 534 entries (an entry count of 65 535 is zip64's marker, and the
+//! reader refuses it), and its directory at most [`MAX_DIRECTORY`] bytes, which a restore reads.
 
 /// Storage key of the file naming the library folder in use (absent: `library`).
 pub const ACTIVE_LIBRARY: &str = "active-library";
@@ -25,6 +26,13 @@ pub const DEFAULT_LIBRARY_DIR: &str = "library";
 
 /// Largest backup (offsets are 32-bit without zip64).
 pub const MAX_BYTES: u64 = 0xFFFF_FFFF - (64 << 20);
+
+/// Most entries one backup lists: 65 535 is the count zip64 uses to say "see the other record", which the reader refuses.
+pub const MAX_ENTRIES: usize = 0xFFFE;
+
+/// Largest central directory a backup has, and a restore reads (64 MiB: the most the writer's entries come to, with names
+/// of some hundred bytes, and still a read a browser tab can hold).
+pub const MAX_DIRECTORY: u64 = 64 << 20;
 
 const LOCAL_SIG: u32 = 0x0403_4b50;
 const CENTRAL_SIG: u32 = 0x0201_4b50;
@@ -109,7 +117,7 @@ impl ZipWriter {
     pub fn entry(&mut self, name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
         let size = u32::try_from(data.len()).map_err(|_| format!("{name}: larger than 4 GB"))?;
         let name_len = u16::try_from(name.len()).map_err(|_| format!("{name}: name too long"))?;
-        if self.entries.len() >= usize::from(u16::MAX) {
+        if self.entries.len() >= MAX_ENTRIES {
             return Err("too many files for one backup".into());
         }
         let header_len = 30 + u64::from(name_len);
@@ -160,6 +168,10 @@ impl ZipWriter {
             cd.extend_from_slice(e.name.as_bytes());
         }
         let cd_offset = u32::try_from(self.offset).map_err(|_| "backup too large".to_string())?;
+        // (a restore reads the directory whole: a backup it would refuse is refused here, while the person can still act)
+        if cd.len() as u64 > MAX_DIRECTORY {
+            return Err("too many files for one backup".into());
+        }
         let cd_size = u32::try_from(cd.len()).map_err(|_| "backup too large".to_string())?;
         let n = self.entries.len() as u16;
         let mut out = cd;
@@ -193,10 +205,10 @@ pub fn tail_len(file_len: u64) -> u64 {
 }
 
 /// The end record from the last [`tail_len`] bytes of a zip: how many files it lists and where its directory is. The
-/// directory is read as far as [`lcc_zipread::MAX_DIRECTORY`] and must lie inside a file of `file_len` bytes.
+/// directory is at most [`MAX_DIRECTORY`] and must lie inside a file of `file_len` bytes.
 pub fn find_central(tail: &[u8], file_len: u64) -> Result<lcc_zipread::End, String> {
     let end = lcc_zipread::find_end(tail).map_err(|e| e.to_string())?;
-    end.check_fits(file_len, lcc_zipread::MAX_DIRECTORY).map_err(|e| e.to_string())?;
+    end.check_fits(file_len, MAX_DIRECTORY).map_err(|e| e.to_string())?;
     Ok(end)
 }
 
@@ -292,6 +304,40 @@ mod tests {
         let e = &entries[2];
         assert!(verify(e, &[0, 1, 2, 3, 254]).is_err());
         assert!(find_central(b"not a zip at all, just some text", 33).is_err());
+    }
+
+    /// The writer's limits are the reader's: a backup of as many files as the writer takes, whose directory is far past
+    /// the 1 MiB a native reader reads, is read back whole; one file more is refused when it is added.
+    #[test]
+    fn the_largest_backup_the_writer_makes_is_one_the_restore_reads() {
+        let mut w = ZipWriter::default();
+        let mut zip = Vec::new();
+        for i in 0..MAX_ENTRIES {
+            let name = format!("originals/{i:064}/IMG {i}.jpg");
+            zip.extend(w.entry(&name, b"").unwrap());
+        }
+        assert!(w.entry("one more", b"").unwrap_err().contains("too many files"));
+        zip.extend(w.finish().unwrap());
+        let tail = &zip[zip.len() - tail_len(zip.len() as u64) as usize..];
+        let end = find_central(tail, zip.len() as u64).unwrap();
+        assert_eq!(end.entries, MAX_ENTRIES);
+        assert!(end.dir_size > 1 << 20, "the directory is past what a native reader reads: {}", end.dir_size);
+        let (off, size) = (end.dir_offset as usize, end.dir_size as usize);
+        let entries = parse_central(&zip[off..off + size], end.entries).unwrap();
+        assert_eq!(entries.len(), MAX_ENTRIES);
+        assert_eq!(entries[MAX_ENTRIES - 1].name, format!("originals/{:064}/IMG {}.jpg", MAX_ENTRIES - 1, MAX_ENTRIES - 1));
+        // and a directory over the restore's cap is not written
+        let mut w = ZipWriter::default();
+        let long = "x".repeat(60_000);
+        let mut refused = None;
+        for i in 0..2000 {
+            if let Err(e) = w.entry(&format!("{long}{i}"), b"") {
+                refused = Some(e);
+                break;
+            }
+        }
+        assert!(refused.is_none(), "the entries are accepted one by one");
+        assert!(w.finish().unwrap_err().contains("too many files"), "a directory the restore would refuse is refused when it is written");
     }
 
     #[test]

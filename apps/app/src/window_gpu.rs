@@ -117,7 +117,7 @@ impl Files {
         self.dir.as_ref().map(|d| d.join("window-renderer-2"))
     }
     fn read(p: Option<PathBuf>) -> Option<WindowRenderer> {
-        std::fs::read_to_string(p?).ok().as_deref().and_then(WindowRenderer::parse)
+        lcc_readcap::read_text(&p?, MARKER_MAX, lcc_readcap::Follow::Links).ok().as_deref().and_then(WindowRenderer::parse)
     }
     fn write(p: Option<PathBuf>, r: WindowRenderer) {
         let Some(p) = p else { return };
@@ -149,7 +149,9 @@ impl Files {
         }
         // through the locked handle (on Windows a lock refuses reads through any other); capped:
         // a renderer name is a few bytes and the file may hold anything
-        let bytes = lcc_readcap::read_prefix_from(&mut f, MARKER_MAX).unwrap_or_default();
+        let mut bytes = Vec::new();
+        // (what was read before an error is kept, as it always was)
+        let _ = lcc_readcap::read_to_end_at_most(&mut f, &mut bytes, MARKER_MAX);
         if !bytes.is_empty() {
             Self::clear(&f, Some(m));
         }

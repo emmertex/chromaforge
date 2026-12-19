@@ -1,16 +1,18 @@
 //! The one reader of zip archives: its directory, and a stored or deflated file out of it, bounded by what the caller
-//! allows. Every place the app takes a file out of a zip (a model, a preset pack, a place-name download, a control
-//! surface profile, a face model bundle, a browser backup) goes through here, so they are all as strict as the
-//! strictest one was.
+//! allows. The places the app takes a file out of a zip (a model, a preset pack, a place-name download, a control
+//! surface profile, a face model bundle) go through here, and a browser backup's directory is parsed here, so they are
+//! all as strict as the strictest of the readers this replaced was.
 //!
-//! What is refused, with an error that says what is wrong (never a panic, and never an allocation or a read larger than
-//! the caller's limit):
-//! - a file that does not end with a well-formed end record: the record is the last thing in the file, its comment
-//!   included, so a signature inside a comment is not a record;
+//! What is refused, with an error that says what is wrong (never a panic; the unpacked output of a file is held to the
+//! caller's limit, and what is reserved before the archive's own words are checked is a few 64 KiB buffers):
+//! - a file that does not end with a well-formed end record: the record must be the last thing in the file, its comment
+//!   included, so bytes after it that its comment length does not account for are refused, and a signature in the
+//!   middle of a comment is not a record;
 //! - an archive in several parts, a zip64 archive or file, an encrypted file;
 //! - a directory larger than the limit, not where it says, or not as long as its count says (a count below the real one
 //!   would hide the entries after it);
-//! - two files of the name asked for (which one is meant would depend on their order);
+//! - two files of the name asked for (which one is meant would depend on their order) when a file is looked up by name;
+//!   a caller that lists every entry sees them all;
 //! - a local header that is not where the directory says, or that disagrees with it about the method;
 //! - a file whose data runs past the end of the archive, whose unpacked size differs from the directory's, or whose
 //!   CRC-32 does;
@@ -18,6 +20,18 @@
 //!
 //! The bytes of the archive are read through [`Read`] and [`Seek`], so a file on disk is never read whole; an archive
 //! in memory is a [`std::io::Cursor`] (the `*_slice` functions do that).
+//!
+//! # What of the format is read, and what is not
+//! Read (in [`End`] and [`Entry`]): the end record's disk numbers, entry counts, directory size and offset and its
+//! comment length (to find it); each central record's flags, method, CRC-32, both sizes, name, disk and local header
+//! offset; each local header's signature, method and name and extra lengths.
+//! Not read, and why: version made by and needed, times and dates, internal and external attributes (a symlink entry is
+//! returned as the bytes of its target path, as any entry is: nothing here creates files, so a caller that does must
+//! choose its own paths), and the comments (nothing depends on them); the extra fields (the zip64 and Unicode-path
+//! extras are not parsed: zip64 is refused by its marker values, and a name that is not UTF-8 is decoded lossily, which
+//! can make it match nothing); the local header's flags, CRC, sizes and name (the central record is the authority: a
+//! file written with a data descriptor, flag bit 3, has its sizes and CRC in the central record, which is where they are
+//! read from); the data descriptor itself.
 //!
 //! Own design from the PKWARE APPNOTE; the bounded, checked reading follows the archive readers this replaces.
 #![forbid(unsafe_code)]
@@ -46,8 +60,10 @@ const LOCAL_SIZE: u64 = 30;
 /// Why a zip could not be read.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum ZipError {
-    /// The archive (or the file the caller writes to) could not be read or written.
+    /// The archive could not be read.
     Io(String),
+    /// The caller's writer refused the unpacked bytes (a full disk).
+    Write(String),
     /// Not a usable zip, or a file in it that is not usable; the text says why, for the person.
     Format(String),
     /// The archive has no file of the name asked for.
@@ -58,8 +74,19 @@ impl std::fmt::Display for ZipError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ZipError::Io(e) => write!(f, "the archive could not be read: {e}"),
+            ZipError::Write(e) => write!(f, "the file could not be written: {e}"),
             ZipError::Format(e) => write!(f, "not a usable archive: {e}"),
             ZipError::Missing(n) => write!(f, "the archive has no file called `{n}`"),
+        }
+    }
+}
+
+impl ZipError {
+    /// What is wrong, without the fixed lead of [`Display`](std::fmt::Display): for a caller that words its own error
+    /// (`Missing` gives the name asked for).
+    pub fn why(&self) -> &str {
+        match self {
+            ZipError::Io(e) | ZipError::Write(e) | ZipError::Format(e) | ZipError::Missing(e) => e,
         }
     }
 }
@@ -164,10 +191,10 @@ impl End {
 /// Where a file's data starts, from the first 30 bytes of its local header (`head`, read at `local_header`): the header
 /// must be one (its signature), and the name and extra field it states are skipped.
 pub fn data_start(local_header: u64, head: &[u8]) -> Result<u64, ZipError> {
-    if head.len() < LOCAL_SIZE as usize || u32_at(head, 0) != Some(SIG_LOCAL) {
+    let (Some(SIG_LOCAL), Some(name_len), Some(extra_len)) = (u32_at(head, 0), u16_at(head, 26), u16_at(head, 28)) else {
         return format("the file's header is not where it says");
-    }
-    let skip = u64::from(u16_at(head, 26).unwrap_or(0)) + u64::from(u16_at(head, 28).unwrap_or(0));
+    };
+    let skip = u64::from(name_len) + u64::from(extra_len);
     Ok(local_header.saturating_add(LOCAL_SIZE).saturating_add(skip))
 }
 
@@ -231,12 +258,14 @@ pub fn read_directory(f: &mut (impl Read + Seek), max_directory: u64) -> Result<
     let len = f.seek(SeekFrom::End(0))?;
     let tail_len = tail_len(len);
     f.seek(SeekFrom::Start(len - tail_len))?;
-    let mut tail = vec![0u8; usize::try_from(tail_len).unwrap_or(0)];
+    let Ok(tail_size) = usize::try_from(tail_len) else { return format("the end of the archive is out of reach") };
+    let mut tail = vec![0u8; tail_size];
     f.read_exact(&mut tail)?;
     let end = find_end(&tail)?;
     end.check_fits(len, max_directory)?;
     f.seek(SeekFrom::Start(end.dir_offset))?;
-    let mut dir = vec![0u8; usize::try_from(end.dir_size).unwrap_or(0)];
+    let Ok(dir_size) = usize::try_from(end.dir_size) else { return format("the list of files is too large to read here") };
+    let mut dir = vec![0u8; dir_size];
     f.read_exact(&mut dir)?;
     Ok(Directory { entries: parse_directory(&dir, end.entries)?, archive_len: len })
 }
@@ -247,13 +276,31 @@ fn is_entry(entry: &str, name: &str) -> bool {
     !name.is_empty() && (entry == name || entry.strip_suffix(name).is_some_and(|dir| dir.ends_with('/')))
 }
 
+/// How a name asked for is matched against the paths in an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Matching {
+    /// The path is the name, byte for byte (an archive whose layout is fixed: a profile's `ProfileInfo.json`).
+    Exact,
+    /// The path is the name, or the name inside folders (`x/name`, not `xname`): an archive a person packed.
+    InFolders,
+}
+
 impl Directory {
-    /// The file called `name` (exactly, or as the last part of a longer path: `folder/name`). Two files that both match
-    /// are an error: which one is meant would depend on their order.
+    /// The file called `name`, matched as [`Matching::InFolders`]. See [`Self::find_with`].
     pub fn find(&self, name: &str) -> Result<&Entry, ZipError> {
+        self.find_with(name, Matching::InFolders)
+    }
+
+    /// The file called `name`. Two files that both match are an error: which one is meant would depend on their order.
+    /// An empty name is no file.
+    pub fn find_with(&self, name: &str, matching: Matching) -> Result<&Entry, ZipError> {
         let mut found: Option<&Entry> = None;
         for e in &self.entries {
-            if is_entry(&e.name, name) {
+            let hit = match matching {
+                Matching::Exact => !name.is_empty() && e.name == name,
+                Matching::InFolders => is_entry(&e.name, name),
+            };
+            if hit {
                 if found.is_some() {
                     return format(&format!("the archive lists more than one file called `{name}`"));
                 }
@@ -279,7 +326,7 @@ impl<W: Write> Sink<'_, W> {
             return format("the file in the archive is longer than the list of files says");
         }
         self.crc.update(bytes);
-        self.out.write_all(bytes)?;
+        self.out.write_all(bytes).map_err(|e| ZipError::Write(e.to_string()))?;
         Ok(())
     }
 }
@@ -378,8 +425,9 @@ fn locate(f: &mut (impl Read + Seek), dir: &Directory, e: &Entry, max_bytes: u64
 }
 
 /// Unpack `e` from the archive `f` into `out`, checking it against the directory (see the module's list); `max_bytes`
-/// bounds its stored and its unpacked size. Returns the bytes written. `out` is not rolled back when this fails: it has
-/// what was unpacked before the fault (a caller that must not keep it writes through a temporary file).
+/// bounds its unpacked size. Returns the bytes written (`e.size`). `out` is not rolled back when this fails: it has what
+/// was unpacked before the fault, which is not verified (a caller that must not keep it writes through a temporary file,
+/// and one that charges for it counts what `out` holds).
 pub fn extract_to(f: &mut (impl Read + Seek), dir: &Directory, e: &Entry, max_bytes: u64, out: &mut impl Write) -> Result<u64, ZipError> {
     locate(f, dir, e, max_bytes)?;
     copy_entry(f, e, out)?;
@@ -389,26 +437,31 @@ pub fn extract_to(f: &mut (impl Read + Seek), dir: &Directory, e: &Entry, max_by
 /// The file called `name` out of the archive `bytes`, at most `max_bytes` of it: found as [`Directory::find`] finds it,
 /// checked, and unpacked into memory.
 pub fn extract_slice(bytes: &[u8], name: &str, max_bytes: u64) -> Result<Vec<u8>, ZipError> {
+    extract_slice_with(bytes, name, max_bytes, Matching::InFolders)
+}
+
+/// [`extract_slice`] with the name matched as `matching` says.
+pub fn extract_slice_with(bytes: &[u8], name: &str, max_bytes: u64, matching: Matching) -> Result<Vec<u8>, ZipError> {
     let mut f = Cursor::new(bytes);
     let dir = read_directory(&mut f, MAX_DIRECTORY)?;
-    let e = dir.find(name)?;
+    let e = dir.find_with(name, matching)?;
     // (the vector is not reserved up front: the size is the archive's word until the bytes arrive)
     let mut out = Vec::new();
     extract_to(&mut f, &dir, e, max_bytes, &mut out)?;
     Ok(out)
 }
 
-/// The *stored* (uncompressed) file called `name` in the archive `bytes`, borrowed from it, checked as [`extract_to`]
-/// checks (its CRC-32 included). A deflated file is an error: nothing here unpacks it, and a copy would be wasted on the
-/// caller that asked for a slice.
-pub fn stored_slice<'a>(bytes: &'a [u8], name: &str, max_bytes: u64) -> Result<&'a [u8], ZipError> {
+/// The *stored* (uncompressed) file whose path in the archive `bytes` is exactly `name` ([`Matching::Exact`]), borrowed
+/// from it, checked as [`extract_to`] checks (its CRC-32 included). A deflated file is an error: nothing here unpacks it,
+/// and a copy would be wasted on the caller that asked for a slice. Nothing is allocated, so there is no size limit.
+pub fn stored_slice<'a>(bytes: &'a [u8], name: &str) -> Result<&'a [u8], ZipError> {
     let mut f = Cursor::new(bytes);
     let dir = read_directory(&mut f, MAX_DIRECTORY)?;
-    let e = dir.find(name)?;
+    let e = dir.find_with(name, Matching::Exact)?;
     if e.method != 0 {
         return format(&format!("`{name}` is compressed, and is wanted as it is stored"));
     }
-    let at = usize::try_from(locate(&mut f, &dir, e, max_bytes)?).map_err(|_| ZipError::Format("the file's data is out of reach".into()))?;
+    let at = usize::try_from(locate(&mut f, &dir, e, u64::MAX)?).map_err(|_| ZipError::Format("the file's data is out of reach".into()))?;
     let len = usize::try_from(e.compressed).map_err(|_| ZipError::Format("the file's data is out of reach".into()))?;
     let Some(data) = bytes.get(at..at.saturating_add(len)) else { return format("the file's data runs past the end of the archive") };
     if e.compressed != e.size {

@@ -502,6 +502,9 @@ fn list_capped(root: &Path, cap: usize) -> Option<Vec<PathBuf>> {
     if listing.truncated {
         log::warn!("backups: {} holds more than {cap} entries; only the first {cap} were looked at", root.display());
     }
+    if listing.unreadable > 0 {
+        log::warn!("backups: {} entries of {} could not be read", listing.unreadable, root.display());
+    }
     Some(listing.entries.iter().map(std::fs::DirEntry::path).collect())
 }
 

@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 use lcc_ui_egui::surface_plugin::{PluginInstaller, PluginStatus};
 
+/// The largest of the plugin's small text files read (its package description and its connection settings).
+const MAX_SMALL_FILE: u64 = 64 << 10;
+
 /// The installer for this platform, if it has one.
 pub fn installer() -> Option<Arc<dyn PluginInstaller>> {
     if cfg!(windows) { Some(Arc::new(Logi)) } else { None }
@@ -100,7 +103,7 @@ impl PluginInstaller for Logi {
     fn status(&self) -> PluginStatus {
         let installed = service_dir()
             .map(|d| d.join("Plugins").join(lcc_brand::DISPLAY_NAME).join("metadata").join("LoupedeckPackage.yaml"))
-            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|p| lcc_readcap::read_text(&p, MAX_SMALL_FILE, lcc_readcap::Follow::Links).ok())
             .map(|t| yaml_version(&t).unwrap_or_else(|| "?".into()));
         let pkg = package();
         PluginStatus {
@@ -122,10 +125,7 @@ impl PluginInstaller for Logi {
     fn plugin_token(&self) -> Option<String> {
         let path = data_dir()?.join("token.txt");
         // a token is 64 hex digits; anything big isn't one
-        if std::fs::metadata(&path).ok()?.len() > 1024 {
-            return None;
-        }
-        std::fs::read_to_string(path).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+        lcc_readcap::read_text(&path, 1024, lcc_readcap::Follow::Links).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
     }
 
     fn provision(&self, token: Option<&str>, port: u16) -> Result<(), String> {
@@ -136,7 +136,7 @@ impl PluginInstaller for Logi {
             std::fs::write(&path, t).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         let config = dir.join("config.json");
-        let current = std::fs::read_to_string(&config).ok().and_then(|t| config_port(&t));
+        let current = lcc_readcap::read_text(&config, MAX_SMALL_FILE, lcc_readcap::Follow::Links).ok().and_then(|t| config_port(&t));
         if current != Some(port) {
             std::fs::write(&config, format!("{{\"port\": {port}}}\n")).map_err(|e| format!("{}: {e}", config.display()))?;
         }
