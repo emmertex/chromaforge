@@ -344,7 +344,7 @@ impl Reader {
                 let st = file.streams.get(stream).ok_or_else(|| unsupported("no audio stream"))?;
                 let (dec, name) = match st.codec {
                     T::AacAdts => {
-                        let first = file.read_unit(&clip.src, stream, 0).map_err(|e| VideoError::Invalid(e.to_string()))?;
+                        let first = file.read_unit(&clip.src, stream, 0).map_err(demux::ts_error)?;
                         let h = filmcraft_aac::AdtsHeader::parse(&first).map_err(|e| VideoError::Invalid(format!("ADTS: {e}")))?;
                         let dec = filmcraft_aac::Decoder::from_adts(&h).map_err(|e| VideoError::Unsupported(format!("AAC: {e}")))?;
                         (Dec::Aac { dec: Box::new(dec), adts: true }, "aac")
@@ -352,7 +352,7 @@ impl Reader {
                     T::Eac3 => (Dec::Ac3(Box::default()), "eac3"),
                     T::MpegAudio => (Dec::Mp3(Box::new(Mp3::new())), "mp3"),
                     T::LpcmBluray => {
-                        let first = file.read_unit(&clip.src, stream, 0).map_err(|e| VideoError::Invalid(e.to_string()))?;
+                        let first = file.read_unit(&clip.src, stream, 0).map_err(demux::ts_error)?;
                         let (p, rate) = bluray_lpcm(&first).ok_or_else(|| unsupported("Blu-ray LPCM format"))?;
                         lpcm_rate = rate;
                         (Dec::Pcm(p), "pcm")
@@ -460,12 +460,12 @@ impl Reader {
         let invalid = |e: String| VideoError::Invalid(e);
         match (&self.track, &self.clip.container) {
             (Track::Mp4 { track }, Container::Mp4 { file, .. }) => file.read_sample(&self.clip.src, *track, i).map_err(demux::demux_error),
-            (Track::Mkv { track }, Container::Mkv { file, .. }) => file.read_sample(&self.clip.src, *track, i).map_err(|e| invalid(e.to_string())),
-            (Track::Ts { stream }, Container::Ts { file, .. }) => file.read_unit(&self.clip.src, *stream, i).map_err(|e| invalid(e.to_string())),
+            (Track::Mkv { track }, Container::Mkv { file, .. }) => file.read_sample(&self.clip.src, *track, i).map_err(demux::mkv_error),
+            (Track::Ts { stream }, Container::Ts { file, .. }) => file.read_unit(&self.clip.src, *stream, i).map_err(demux::ts_error),
             (Track::Mxf { track, first, frames }, Container::Mxf { file, .. }) => {
                 let at = (i as u64).saturating_mul(MXF_BLOCK);
                 let n = frames.saturating_sub(at).min(MXF_BLOCK) as usize;
-                let planar = file.read_pcm(&self.clip.src, *track, first.saturating_add(at), n).map_err(|e| invalid(e.to_string()))?;
+                let planar = file.read_pcm(&self.clip.src, *track, first.saturating_add(at), n).map_err(demux::mxf_error)?;
                 let mut bytes = Vec::with_capacity(n * planar.len() * 4);
                 for k in 0..n {
                     for c in &planar {

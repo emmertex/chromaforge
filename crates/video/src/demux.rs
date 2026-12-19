@@ -120,12 +120,16 @@ impl Clip {
         let invalid = |e: String| VideoError::Invalid(e);
         match &self.container {
             Container::Mp4 { file, track } => file.read_sample(&self.src, *track, i).map_err(demux_error),
-            Container::Mkv { file, track } => file.read_sample(&self.src, *track, i).map_err(|e| invalid(e.to_string())),
+            Container::Mkv { file, track } => file.read_sample(&self.src, *track, i).map_err(mkv_error),
             Container::Ts { file, stream, units } => {
                 let r = units.get(i).ok_or_else(|| invalid("sample index".into()))?.clone();
                 let mut out = Vec::new();
                 for u in r {
-                    out.extend_from_slice(&file.read_unit(&self.src, *stream, u).map_err(|e| invalid(e.to_string()))?);
+                    let unit = file.read_unit(&self.src, *stream, u).map_err(ts_error)?;
+                    if out.len().saturating_add(unit.len()) > MAX_SAMPLE_BYTES {
+                        return Err(invalid(format!("MPEG-TS sample larger than {} MB", MAX_SAMPLE_BYTES >> 20)));
+                    }
+                    out.extend_from_slice(&unit);
                 }
                 Ok(out)
             }
@@ -133,15 +137,42 @@ impl Clip {
                 let r = units.get(i).ok_or_else(|| invalid("sample index".into()))?;
                 data.get(r.clone()).map(<[u8]>::to_vec).ok_or_else(|| invalid("access unit out of range".into()))
             }
-            Container::Mxf { file, track } => file.read_sample(&self.src, *track, i).map_err(|e| invalid(e.to_string())),
+            Container::Mxf { file, track } => file.read_sample(&self.src, *track, i).map_err(mxf_error),
         }
     }
 }
 
+/// A demuxer's read error as ours: an I/O failure stays [`VideoError::Io`] (a truncated or vanished
+/// file, an offline drive, a copy in progress: the caller may retry or say the file is unreadable),
+/// whatever the container; the rest is a malformed file. Every container goes through one of
+/// these four, so the same fault gives the same variant for MP4, Matroska, TS and MXF.
 pub fn demux_error(e: filmcraft_isobmff::Error) -> VideoError {
     match e {
         filmcraft_isobmff::Error::Io(e) => VideoError::Io(e.to_string()),
         e => VideoError::Invalid(e.to_string()),
+    }
+}
+
+pub fn mkv_error(e: filmcraft_matroska::Error) -> VideoError {
+    match e {
+        filmcraft_matroska::Error::Io(e) => VideoError::Io(e.to_string()),
+        e => VideoError::Invalid(format!("Matroska: {e}")),
+    }
+}
+
+pub fn ts_error(e: filmcraft_mpegts::Error) -> VideoError {
+    match e {
+        filmcraft_mpegts::Error::Io(e) => VideoError::Io(e.to_string()),
+        filmcraft_mpegts::Error::NotMpeg => VideoError::Invalid("not an MPEG stream".into()),
+        e => VideoError::Invalid(format!("MPEG-TS: {e}")),
+    }
+}
+
+pub fn mxf_error(e: filmcraft_mxf::Error) -> VideoError {
+    match e {
+        filmcraft_mxf::Error::Io(e) => VideoError::Io(e.to_string()),
+        filmcraft_mxf::Error::Unsupported(s) => VideoError::Unsupported(format!("MXF: {s}")),
+        e => VideoError::Invalid(format!("MXF: {e}")),
     }
 }
 
@@ -728,7 +759,7 @@ fn mkv_date(ns: i64) -> Option<String> {
 
 fn open_mkv(src: FileSource) -> Result<Clip, VideoError> {
     use filmcraft_matroska::TrackKind;
-    let file = filmcraft_matroska::open(&src).map_err(|e| VideoError::Invalid(format!("Matroska: {e}")))?;
+    let file = filmcraft_matroska::open(&src).map_err(mkv_error)?;
     let track = file
         .tracks
         .iter()
@@ -798,12 +829,32 @@ fn mpeg_table(keys: &[i64], key: Vec<bool>, fps: (u32, u32)) -> Table {
     Table::new(pts, key, (u64::from(fps.1), u64::from(fps.0)), |i| shown.get(i).copied().unwrap_or(false))
 }
 
+/// Most access units merged into one sample (a PAFF field pair is 2; the later pictures of one
+/// PES packet a handful), so a stream whose PES packets carry no timestamps cannot collapse into
+/// one sample the size of the stream.
+const MAX_SAMPLE_UNITS: usize = 64;
+/// Most bytes one TS sample may take (the demuxer caps a single unit at 128 MiB; a group of them
+/// is read into one allocation).
+const MAX_SAMPLE_BYTES: usize = 256 << 20;
+
+/// Group consecutive access units into samples: with `merge` (H.264 / HEVC), a unit without a
+/// timestamp joins the previous one, up to [`MAX_SAMPLE_UNITS`] units; otherwise (MPEG video) each
+/// unit is a sample. `has_pts[i]` says whether unit `i` has its own timestamp; the ranges cover
+/// `0..has_pts.len()` in order.
+fn group_units(has_pts: &[bool], merge: bool) -> Vec<std::ops::Range<usize>> {
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, &stamped) in has_pts.iter().enumerate() {
+        match groups.last_mut() {
+            Some(last) if merge && !stamped && last.len() < MAX_SAMPLE_UNITS => last.end = i + 1,
+            _ => groups.push(i..i + 1),
+        }
+    }
+    groups
+}
+
 fn open_ts(src: FileSource) -> Result<Clip, VideoError> {
     use filmcraft_mpegts::{Codec as T, Kind};
-    let file = filmcraft_mpegts::open(&src).map_err(|e| match e {
-        filmcraft_mpegts::Error::NotMpeg => VideoError::Invalid("not an MPEG stream".into()),
-        other => VideoError::Invalid(format!("MPEG-TS: {other}")),
-    })?;
+    let file = filmcraft_mpegts::open(&src).map_err(ts_error)?;
     let has_audio = file.streams.iter().any(|s| s.kind() == Kind::Audio && !s.units.is_empty());
     let stream = file
         .find(Kind::Video, |c| matches!(c, T::Mpeg1Video | T::Mpeg2Video | T::H264 | T::Hevc))
@@ -817,21 +868,10 @@ fn open_ts(src: FileSource) -> Result<Clip, VideoError> {
     // later pictures of one PES arrive as PTS-less follow-up units; group each with its
     // predecessor to get one sample per frame with the muxed timestamps.
     let nal = matches!(st.codec, T::H264 | T::Hevc);
-    let groups: Vec<std::ops::Range<usize>> = {
-        let mut g: Vec<Vec<usize>> = Vec::new();
-        for (i, u) in sel.iter().enumerate() {
-            let k = first_key.unwrap_or(0) + i;
-            if nal
-                && u.pts.is_none()
-                && let Some(last) = g.last_mut().filter(|last| last.last() == Some(&(k - 1)))
-            {
-                last.push(k);
-            } else {
-                g.push(vec![k]);
-            }
-        }
-        g.into_iter().map(|v| v.first().copied().unwrap_or(0)..v.last().copied().unwrap_or(0) + 1).collect()
-    };
+    let first_unit = first_key.unwrap_or(0);
+    let has_pts: Vec<bool> = sel.iter().map(|u| u.pts.is_some()).collect();
+    let groups: Vec<std::ops::Range<usize>> =
+        group_units(&has_pts, nal).into_iter().map(|g| first_unit.saturating_add(g.start)..first_unit.saturating_add(g.end)).collect();
     let heads: Vec<&filmcraft_mpegts::Unit> = groups.iter().filter_map(|g| st.units.get(g.start)).collect();
     // display keys: PTS when every sample has one, else (MPEG video) GOP start + temporal reference
     let keys: Vec<i64> = if heads.iter().all(|u| u.pts.is_some()) {
@@ -996,10 +1036,7 @@ fn size_from_first_picture(clip: &mut Clip) {
 
 fn open_mxf(src: FileSource) -> Result<Clip, VideoError> {
     use filmcraft_mxf::{Codec as X, TrackKind};
-    let file = filmcraft_mxf::open(&src).map_err(|e| match e {
-        filmcraft_mxf::Error::Unsupported(s) => VideoError::Unsupported(format!("MXF: {s}")),
-        other => VideoError::Invalid(format!("MXF: {other}")),
-    })?;
+    let file = filmcraft_mxf::open(&src).map_err(mxf_error)?;
     let track = file.track_of_kind(TrackKind::Picture).ok_or_else(|| VideoError::Invalid("MXF: no picture track".into()))?;
     let t = file.tracks.get(track).ok_or_else(|| VideoError::Invalid("MXF: no picture track".into()))?;
     let has_audio = file.tracks.iter().any(|t| t.kind == TrackKind::Sound && !t.chunks.is_empty());
@@ -1242,6 +1279,48 @@ mod tests {
         assert_eq!(t.units(1.0), 30);
         assert_eq!(t.units(f64::NAN), 0);
         assert!((t.seconds(15) - 0.5).abs() < 1e-12);
+    }
+
+    /// A read failure is an I/O error whatever the container: a truncated or vanished file used to
+    /// be a "malformed video" for Matroska, TS and MXF while MP4 said Io (and consumers branch on it).
+    #[test]
+    fn io_errors_keep_their_variant_in_every_container() {
+        let io = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(matches!(demux_error(filmcraft_isobmff::Error::Io(io())), VideoError::Io(_)));
+        assert!(matches!(mkv_error(filmcraft_matroska::Error::Io(io())), VideoError::Io(_)));
+        assert!(matches!(ts_error(filmcraft_mpegts::Error::Io(io())), VideoError::Io(_)));
+        assert!(matches!(mxf_error(filmcraft_mxf::Error::Io(io())), VideoError::Io(_)));
+        // everything else is a malformed (or, for MXF, unsupported) file
+        assert!(matches!(mkv_error(filmcraft_matroska::Error::Invalid("x".into())), VideoError::Invalid(_)));
+        assert!(matches!(ts_error(filmcraft_mpegts::Error::NotMpeg), VideoError::Invalid(_)));
+        assert!(matches!(ts_error(filmcraft_mpegts::Error::Invalid("x".into())), VideoError::Invalid(_)));
+        assert!(matches!(mxf_error(filmcraft_mxf::Error::Invalid("x".into())), VideoError::Invalid(_)));
+        assert!(matches!(mxf_error(filmcraft_mxf::Error::Unsupported("x".into())), VideoError::Unsupported(_)));
+    }
+
+    /// Access units without a timestamp join their predecessor, but a stream of them cannot become
+    /// one sample the size of the stream.
+    #[test]
+    fn untimed_access_units_group_up_to_a_bound() {
+        // PAFF field pairs and a picture with a trailing untimed one
+        assert_eq!(group_units(&[true, false, true, true, false], true), [0..2, 2..3, 3..5]);
+        // MPEG video: one unit per sample
+        assert_eq!(group_units(&[true, false, false], false), [0..1, 1..2, 2..3]);
+        assert!(group_units(&[], true).is_empty());
+        // a stamped first unit and MAX-1 untimed ones are exactly one sample; one more starts a new one
+        let mut units = vec![true];
+        units.extend(std::iter::repeat_n(false, MAX_SAMPLE_UNITS - 1));
+        assert_eq!(group_units(&units, true).len(), 1);
+        assert_eq!(group_units(&units, true).first().map(|r| r.len()), Some(MAX_SAMPLE_UNITS));
+        units.push(false);
+        assert_eq!(group_units(&units, true), [0..MAX_SAMPLE_UNITS, MAX_SAMPLE_UNITS..MAX_SAMPLE_UNITS + 1]);
+        // a stream with no timestamps at all: bounded samples that tile it
+        let none = vec![false; 10_000];
+        let g = group_units(&none, true);
+        assert!(g.iter().all(|r| !r.is_empty() && r.len() <= MAX_SAMPLE_UNITS));
+        assert_eq!(g.first().map(|r| r.start), Some(0));
+        assert!(g.windows(2).all(|w| w[0].end == w[1].start));
+        assert_eq!(g.last().map(|r| r.end), Some(10_000));
     }
 
     /// An MP4 whose video track is HEVC with the given SPS, one dummy sample.
