@@ -7736,6 +7736,8 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                         }
                     }
                 }
+                // the original is missing: a badge saying so, and where the photo was last seen
+                crate::auto_locate::badge(app, ui, *id, picture);
                 if resp.clicked() {
                     let m = ui.input(|i| i.modifiers);
                     let compare = app.ui.view == crate::state::ViewMode::Compare;
@@ -7783,8 +7785,6 @@ pub(crate) fn film_spoken(file_name: &str, failed: bool) -> String {
         (_, false) => file_name.to_string(),
         (true, true) => crate::i18n::tr("This photo can't be opened").to_string(),
         (false, true) => format!("{file_name}, {}", crate::i18n::tr("This photo can't be opened")),
-                // the original is missing: a badge saying so, and where the photo was last seen
-                crate::auto_locate::badge(app, ui, *id, picture);
     }
 }
 
