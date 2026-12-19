@@ -131,11 +131,11 @@ fn edge_cell_read(i: u32, wo: u32, eo: u32, so: u32, pw: u32, ph: u32, shift: f3
         let lo = aux[so + i];
         let hi0 = aux[so + n + i];
         let gap = pf(F_EDGE_STEP_GAP);
-        let mix = smoothstep(gap - 0.5, gap + 0.5, hi0 - lo);
+        let mix = sstep(gap - 0.5, gap + 0.5, hi0 - lo);
         if (mix > 0.0) {
             let hi = hi0 + shift;
             let rest = max(all - held, 0.0);
-            let own_side = own + (hi - own) * smoothstep(hi - pf(F_EDGE_STEP_RAMP), hi - pf(F_EDGE_STEP_TOP), own);
+            let own_side = own + (hi - own) * sstep(hi - pf(F_EDGE_STEP_RAMP), hi - pf(F_EDGE_STEP_TOP), own);
             let u = vec2<f32>((s_h + rest * own_side) / all, (e_h + rest * aux[eo + i]) / all);
             if (u.x == u.x && u.y == u.y && abs(u.x) < 1e30 && abs(u.y) < 1e30) {
                 r += (u - r) * mix;
@@ -1966,7 +1966,7 @@ fn tone_keeping_hue(p: vec3<f32>) -> vec3<f32> {
 }
 
 // `finish::NEAR_WHITE` (largest pull; brightest channel over which it comes in, times the peak; luminance share)
-const NEAR_WHITE_A: f32 = 0.035;
+const NEAR_WHITE_A: f32 = 3.5e-2;
 const NEAR_WHITE_K: vec2<f32> = vec2<f32>(0.8, 1.0);
 const NEAR_WHITE_Y: vec2<f32> = vec2<f32>(0.28, 0.4);
 // `finish::NEAR_WHITE_MAGENTA` (blue over green in stops: from none to all of the pull spared)
@@ -2006,7 +2006,7 @@ fn top_shoulder(d: vec3<f32>, c: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
 }
 
 // `finish::TOP_SHOULDER_HOLD`
-const TOP_SHOULDER_HOLD: vec3<f32> = vec3<f32>(0.12, 0.9, 1.8);
+const TOP_SHOULDER_HOLD: vec3<f32> = vec3<f32>(0.12, 0.9, 0.9 * 2.0);
 
 // `finish::hold_lightness`
 fn hold_lightness(before: vec3<f32>, after: vec3<f32>, scene_top: f32) -> vec3<f32> {

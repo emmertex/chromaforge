@@ -4,6 +4,10 @@
 //! keep the exact pixels they had when the hashes were recorded (on main at Clyde's V8, before process V15 was
 //! stacked on it). A newer process may change anything; an older one never changes a saved photo's look.
 //!
+//! Nine procedural V8 hashes (the edit, 16-bit and HDR renders of three scenes; V1 to V7 and the plain renders are as
+//! recorded) were re-recorded when CF staging was merged: V8's dithered output flips a few pixels' rounding on the
+//! joint colour NR changes that came with staging (FIXREV-D50 / D52 / D55 in `nrc_joint`).
+//!
 //! The hashes are per platform (`tests/data/process-golden/<os>-<arch>.json`: the maths libraries round the last
 //! bit differently), so a platform without a file skips. The corpus part runs when the corpus is there
 //! (`<PREFIX>_CORPUS`, default `corpus/` at the workspace root); the scenes always run where there are hashes.

@@ -4810,9 +4810,9 @@ mod tests {
         let new = with_smooth_tone(fitted.clone());
         let d = |l: &CameraLook| (l.tone.apply(0.18) / fitted.tone.apply(0.18)).ln();
         assert!(d(&old) < -0.02 && d(&new).abs() < 0.01, "V8 {:+.4}, V15 {:+.4} in log at grey", d(&old), d(&new));
-        // main's released V9 keeps main's camera look (LOOK 22) as V1-V8 do; the newer fit is V15's
+        // V1 to V14 keep the camera look staging has (LOOK 31); the newer fit is V15's
         assert_eq!(
-            (FitGen::of_process(8), FitGen::of_process(9), FitGen::of_process(10), FitGen::of_process(1)),
+            (FitGen::of_process(8), FitGen::of_process(14), FitGen::of_process(15), FitGen::of_process(1)),
             (FitGen::V14, FitGen::V14, FitGen::Current, FitGen::V14)
         );
         assert_eq!((FitGen::V14.look_version(), FitGen::Current.look_version()), (LOOK_VERSION_V14, LOOK_VERSION));

@@ -1640,7 +1640,10 @@ fn load_bytes_now(
         // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lcc_pipeline::local::legacy_white`).
-        let has_model = scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || raw.format == lcc_raw::RawFormat::Dng || dcp);
+        // (a DNG's fitted tone leaves its colour model alone; a linear DNG's camera profile replaces it)
+        let own_model = raw.format == lcc_raw::RawFormat::Dng
+            && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
+        let has_model = scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || own_model || dcp);
         // Process V15: the tables wait for the white balance (DNG spec ch. 6 order), which the pipeline applies after
         // re-balancing to the chosen white; only with the camera's own model (the white balance re-develops through
         // it) and no fitted look's hue/saturation step after them
@@ -1742,9 +1745,6 @@ fn load_bytes_now(
         // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lcc_pipeline::local::legacy_white`).
-        // (a DNG's fitted tone leaves its colour model alone; a linear DNG's camera profile replaces it)
-        let own_model = raw.format == lcc_raw::RawFormat::Dng
-            && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
         // (one whose preview gave it its tone is on its own matrices already)
         let colorimetric = colorimetric || (linear_profiled && !own_model);
         let camera_color = has_model.then(|| {

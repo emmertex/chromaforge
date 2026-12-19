@@ -1595,7 +1595,7 @@ fn gpu_matches_cpu_at_process_v9() {
 /// bit for bit.
 fn nearly(case: &str, a: &Option<lcc_pipeline::DeepImage>, b: &Option<lcc_pipeline::DeepImage>) -> bool {
     use lcc_pipeline::DeepSamples::F32;
-    matches!(case, "masks (recolor)" | "masks (local color mixer)")
+    matches!(case, "masks (recolor)" | "masks (local color mixer)" | "masks (local color mixer, V8)")
         && matches!((a, b), (Some(a), Some(b))
             if matches!((&a.samples, &b.samples), (F32(a), F32(b))
                 if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-5)))
@@ -2979,9 +2979,11 @@ fn a_document_over_the_mask_cap_renders_alike_on_both() {
     };
     let cap = lcc_pipeline::masks::max_masks(20_000, 20_000);
     assert_eq!(cap, 16, "the floor: the test's 20 masks are over it");
-    let doc = |n: u32| DevelopSettings { masks: (1..=n).map(mask).collect(), ..Default::default() };
+    // (process V14: the cap's bite is measured on V14's plain tone; V15's shoulder takes most of +0.4 EV in this scene's highlights)
+    let doc = |n: u32| DevelopSettings { masks: (1..=n).map(mask).collect(), process: lcc_develop::Process::V14.version(), ..Default::default() };
     let req = RenderRequest { window: Some(PixelWindow { x: 9_968, y: 9_976, w: 64, h: 48 }), ..RenderRequest::fit(20_000, 20_000) };
     check("20 masks over the cap", &src, &info, &doc(20), &req);
+    check("20 masks over the cap, V15", &src, &info, &DevelopSettings { process: lcc_develop::Process::V15.version(), ..doc(20) }, &req);
     // the cap bites: the 16 kept masks alone make the same picture, and fewer would not
     let on_gpu = |s: &DevelopSettings| lcc_gpu::render(&src, &info, s, &req, None).expect("gpu render").image;
     let (over, kept, fewer) = (on_gpu(&doc(20)), on_gpu(&doc(16)), on_gpu(&doc(12)));
