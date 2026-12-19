@@ -258,10 +258,23 @@ fn loupe_has_it_at_once(h: &mut Headless, id: u64) -> bool {
 /// (1-4 s of the machine a photo on the user's set-up), forward after the build and back.
 #[test]
 fn on_a_profiled_monitor_the_loupe_renders_nothing_it_already_has() {
+    loupe_renders_nothing_it_has(true);
+}
+
+/// The same without a monitor profile: after the build, forward, and back over photos seen, the loupe
+/// asks for no render, however slow a raw decode is and whatever the neighbours' thumbnails are doing
+/// (CULL-PREVIEW: with every ordinary worker decoding a neighbour's thumbnail, the loupe's own job
+/// waited for a worker for seconds although its picture was cached).
+#[test]
+fn without_a_monitor_profile_the_loupe_renders_nothing_it_already_has() {
+    loupe_renders_nothing_it_has(false);
+}
+
+fn loupe_renders_nothing_it_has(monitor_profile: bool) {
     let delay = Arc::new(AtomicU64::new(0));
     // (raws bigger than the loupe draws them: a built preview serves it only when it is as big)
     let mut h = browsed_of(6, delay.clone(), Profile::BodyDefault, (1800, 1200));
-    let profile_dir = use_monitor_profile(&mut h);
+    let profile_dir = monitor_profile.then(|| use_monitor_profile(&mut h));
     visit(&mut h, 1);
     let r = h.app.session.execute("library.buildPreviews", &json!({"size": "standard", "ids": [2, 3, 4, 5, 6], "wait": true}));
     assert!(r.is_ok(), "{r:?}");
@@ -269,12 +282,44 @@ fn on_a_profiled_monitor_the_loupe_renders_nothing_it_already_has() {
     for id in [2, 3, 4, 5, 6, 5, 4, 3, 2, 1] {
         assert!(
             loupe_has_it_at_once(&mut h, id),
-            "photo {id}: the loupe's picture at once, nothing rendered: {:?}, waiting for {:?}, {} running",
+            "photo {id}: the loupe's picture at once, nothing rendered: {:?}, waiting for {:?}, {} running, {} queued",
             h.app.loupe_shown,
             h.app.renderer.pending_slots(),
-            h.app.renderer.in_flight()
+            h.app.renderer.in_flight(),
+            h.app.renderer.queued()
         );
     }
     delay.store(0, Ordering::Relaxed);
-    let _ = std::fs::remove_dir_all(profile_dir);
+    if let Some(dir) = profile_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// MEASURE (not a check): time from stepping to a photo until the loupe's own picture is on screen with
+/// nothing rendered for it, over a pass forward after the build and back (6 raws of 1800 x 1200, a raw
+/// decode taking [`SLOW_MS`]; 8 s counts as "never").
+/// `cargo test -p lcc-ui-egui --lib measure_loupe_steps -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement: prints timings"]
+fn measure_loupe_steps() {
+    let delay = Arc::new(AtomicU64::new(0));
+    let mut h = browsed_of(6, delay.clone(), Profile::BodyDefault, (1800, 1200));
+    visit(&mut h, 1);
+    let r = h.app.session.execute("library.buildPreviews", &json!({"size": "standard", "ids": [2, 3, 4, 5, 6], "wait": true}));
+    assert!(r.is_ok(), "{r:?}");
+    delay.store(SLOW_MS, Ordering::Relaxed);
+    let mut line = Vec::new();
+    for id in [2, 3, 4, 5, 6, 5, 4, 3, 2, 1] {
+        exec(&mut h, "library.select", json!({"ids": [id]}));
+        let t0 = Instant::now();
+        let got = frames(
+            &mut h,
+            Duration::from_secs(8),
+            |_| {},
+            |h| !h.app.renderer.is_pending(Slot::Main) && h.app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == PhotoId(id)),
+        );
+        line.push(format!("{id}: {}", if got { format!("{:.0} ms", t0.elapsed().as_secs_f64() * 1000.0) } else { "8000+ ms".into() }));
+    }
+    delay.store(0, Ordering::Relaxed);
+    eprintln!("MEASURE loupe steps (photo: time to its own picture): {}", line.join(", "));
 }

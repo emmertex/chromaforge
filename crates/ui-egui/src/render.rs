@@ -1448,6 +1448,9 @@ impl Renderer {
             return;
         }
         let key = job.key;
+        // the loupe's picture is cached (a built preview, the render of an earlier visit): reading it is
+        // quick, and it does not wait behind raw decodes that hold every ordinary worker for seconds
+        let cached = slot == Slot::Main && job.cached_view_ready();
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         let display = self.display.clone();
         let headroom = self.hdr_headroom;
@@ -1469,6 +1472,8 @@ impl Renderer {
         });
         if overtakes {
             self.pool.submit_overtaking(slot, key, priority, run);
+        } else if cached {
+            self.pool.submit_cheap(slot, key, priority, run);
         } else {
             self.pool.submit(slot, key, priority, run);
         }

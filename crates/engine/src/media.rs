@@ -1554,18 +1554,24 @@ const VIEW_REUSE_SLACK: f64 = 0.01;
 /// (within [`VIEW_REUSE_SLACK`]): as it is, or shrunk.
 pub fn fit_cached(img: &Rgba8, max_w: usize, max_h: usize) -> Option<Rgba8> {
     let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+    if !cached_fits(w, h, max_w, max_h) {
         return None;
     }
     let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
-    if !s.is_finite() || s > 1.0 + VIEW_REUSE_SLACK {
-        return None;
-    }
     let (nw, nh) = (((w as f64 * s).round() as usize).clamp(1, w), ((h as f64 * s).round() as usize).clamp(1, h));
     if nw == w && nh == h {
         return Some(img.clone());
     }
     Some(fit_for_display(img, nw, nh))
+}
+
+/// Whether a cached picture of `w × h` is big enough for `max_w × max_h` ([`fit_cached`]).
+fn cached_fits(w: usize, h: usize, max_w: usize, max_h: usize) -> bool {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+        return false;
+    }
+    let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    s.is_finite() && s <= 1.0 + VIEW_REUSE_SLACK
 }
 
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
@@ -1637,13 +1643,7 @@ impl RenderJob {
     /// as in OneSlips' `cached_view_with_histogram`).
     fn cached_view_parts(&self) -> Option<(Rgba8, Arc<Rgba8>)> {
         let (cache, key) = self.view_cache.as_ref()?;
-        if self.request.quality != Quality::Full
-            || self.request.depth != lcc_pipeline::OutputDepth::U8
-            || self.request.window.is_some()
-            || self.request.alpha
-            || self.hdr_texels.is_some()
-            || self.settings.hdr.enabled
-        {
+        if !self.cached_view_allowed() {
             return None;
         }
         let img = cache.get_at(self.cache_generation, *key)?;
@@ -1651,8 +1651,37 @@ impl RenderJob {
         // the drawn size ([`Self::display_fit`]): a cached view as big as the drawn size serves it (a
         // 2048 px built preview for a ~1 300 px canvas), as in OneSlips (PERF-PREVIEW-REUSE). Measured
         // against the asked-for size instead, no built preview ever served the loupe at rest.
-        let (w, h) = self.display_fit.unwrap_or((self.request.max_w, self.request.max_h));
+        let (w, h) = self.cached_view_size();
         Some((fit_cached(&img, w, h)?, img))
+    }
+
+    /// What a cached view of this job's photo must serve: the drawn size, else the asked-for one.
+    fn cached_view_size(&self) -> (usize, usize) {
+        self.display_fit.unwrap_or((self.request.max_w, self.request.max_h))
+    }
+
+    /// Whether this job is one a cached view render can be (full quality, 8-bit, whole frame, SDR).
+    fn cached_view_allowed(&self) -> bool {
+        self.request.quality == Quality::Full
+            && self.request.depth == lcc_pipeline::OutputDepth::U8
+            && self.request.window.is_none()
+            && !self.request.alpha
+            && self.hdr_texels.is_none()
+            && !self.settings.hdr.enabled
+    }
+
+    /// Whether [`Self::cached_view`] will find its picture without a render, and quickly: the kept
+    /// view is in memory or its file on the disk cache is big enough (only its header is read).
+    /// The frontend runs such a job on a worker of the fast lane, so it never waits behind raw
+    /// decodes that hold every other worker for seconds.
+    pub fn cached_view_ready(&self) -> bool {
+        let Some((cache, key)) = self.view_cache.as_ref() else { return false };
+        if !self.cached_view_allowed() || cache.generation() != self.cache_generation {
+            return false;
+        }
+        let dims = cache.get_in_memory(*key).map(|i| (i.width, i.height)).or_else(|| cache.disk()?.dims(*key));
+        let (w, h) = self.cached_view_size();
+        dims.is_some_and(|(iw, ih)| cached_fits(iw, ih, w, h))
     }
 
     /// See [`Self::drawn_view_cache`].
@@ -4868,6 +4897,28 @@ mod tests {
         let (a, b) = (first.rendered.unwrap(), shown.rendered.unwrap());
         assert_eq!((a.image.width, a.image.height), (b.image.width, b.image.height));
         assert_eq!(b.histogram.total, a.histogram.total, "the histogram is the whole picture's, as the render's");
+    }
+
+    // Given a photo whose view render is kept, when the loupe asks for it again, then the job says
+    // its picture is ready (so the frontend runs it on the fast lane), and not for a size the kept
+    // render is too small for, a draft, or a photo with nothing kept.
+    #[test]
+    fn a_loupe_job_with_its_picture_kept_says_it_is_ready() {
+        let _keys = crate::sensor_maps::keep_generation();
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let job = s.loupe_job(id, 1024, 1024, true).unwrap();
+        assert!(!job.cached_view_ready(), "nothing kept yet");
+        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let _ = job.run();
+        let t0 = std::time::Instant::now();
+        while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s.loupe_job(id, 1024, 1024, true).unwrap().cached_view_ready(), "the kept render is ready");
+        assert!(s.loupe_job(id, 512, 512, true).unwrap().cached_view_ready(), "also for a smaller size");
+        assert!(!s.loupe_job(id, 512, 512, true).unwrap().draft().cached_view_ready(), "a draft renders");
+        assert!(!s.loupe_job(id, 8192, 8192, true).unwrap().cached_view_ready(), "a size the kept render is too small for renders");
     }
 
     // Given a photo whose view render of these settings is kept (a built preview, an earlier
