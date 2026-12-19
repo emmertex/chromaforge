@@ -2683,6 +2683,10 @@
   {
    "key": "crates/ui-egui/src/web_module.rs::start::toast_error::<e>#2",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/film.rs::one::toast_error::<e>",
+   "class": "failure"
   }
  ]
 }

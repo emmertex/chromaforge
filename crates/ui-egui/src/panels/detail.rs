@@ -7508,7 +7508,7 @@ pub(crate) fn film_rescroll(old_off: f32, old_w: f32, new_w: f32, at: Option<usi
 /// The filmstrip's top edge: dragged up or down, it resizes the strip (and its thumbnails) within
 /// [`crate::state::FILM_HEIGHT`]; a double click puts it back. The height is kept with the UI
 /// settings (widget `filmstrip:resize`; `film:` ids are the photos).
-fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+pub(crate) fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) -> egui::Response {
     let edge = Rect::from_min_size(r.min - vec2(0.0, 2.0), vec2(r.width(), 7.0));
     let resp = ui.interact(edge, egui::Id::new("filmstrip-resize"), Sense::click_and_drag());
     // a screen reader names the edge after what it resizes
@@ -7528,6 +7528,7 @@ fn film_resize(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     if resp.double_clicked() {
         app.ui.film_height = crate::state::FILM_HEIGHT.default;
     }
+    resp
 }
 
 fn film_label(name: &str) -> String {
@@ -7539,6 +7540,10 @@ pub(crate) fn filmstrip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
 }
 
 fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+    // the new look draws its own strip (`panels/film.rs`)
+    if crate::look::dense(ui).is_some() && !super::film::old_strip() {
+        return super::film::strip(app, ui, r);
+    }
     let t = Tokens::get(ui.ctx());
     // Settings ▸ Interface ▸ Filmstrip Background (`view.filmstripBackground`)
     let strip_bg = crate::theme::filmstrip_shade(ui.ctx()).color(t.canvas);

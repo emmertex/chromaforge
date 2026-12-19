@@ -299,6 +299,8 @@ mod tests_esc_in_fields;
 #[cfg(test)]
 mod tests_export_preview;
 #[cfg(test)]
+mod tests_film_strip;
+#[cfg(test)]
 mod tests_filmstrip;
 #[cfg(test)]
 mod tests_filmstrip_resize;
