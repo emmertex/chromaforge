@@ -348,7 +348,7 @@ fn importing_keywords_refuses_what_it_cant_read() {
 }
 
 /// A path that names a FIFO or a folder is refused, not waited on or read: a FIFO with no writer would block an open for
-/// good, and a file past the cap is refused by its length, a link to a list is followed (a user keeps files behind links).
+/// good; a link to a list is followed (a user keeps files behind links).
 #[test]
 fn importing_keywords_reads_only_a_plain_file() {
     let dir = temp_dir("import-keywords-plain");
@@ -364,7 +364,8 @@ fn importing_keywords_reads_only_a_plain_file() {
         }
         std::fs::write(dir.join("real.txt"), "Travel\n").unwrap();
         std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link.txt")).unwrap();
-        s.execute("keyword.import", &json!({"path": dir.join("link.txt").to_string_lossy()})).unwrap();
+        let r = s.execute("keyword.import", &json!({"path": dir.join("link.txt").to_string_lossy()})).unwrap();
+        assert!(r.to_string().contains("Travel") || r["added"].as_u64().unwrap_or(0) >= 1, "the list behind the link was read: {r}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

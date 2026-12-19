@@ -31,6 +31,16 @@ pub(crate) mod tests {
         assert!(read_member(&z, "missing").unwrap_err().contains("not in the file"));
     }
 
+    /// A profile archive's member is found by its exact path: a file of that name inside a folder is not it, and does
+    /// not make the root one ambiguous.
+    #[test]
+    fn a_member_is_found_by_its_exact_path() {
+        let z = make_zip(&[("ProfileInfo.json", b"root", false), ("sub/ProfileInfo.json", b"nested", false), ("only/inside.txt", b"in", false)]);
+        assert_eq!(read_member(&z, "ProfileInfo.json").unwrap(), b"root");
+        assert_eq!(read_member(&z, "sub/ProfileInfo.json").unwrap(), b"nested");
+        assert!(read_member(&z, "inside.txt").unwrap_err().contains("not in the file"));
+    }
+
     #[test]
     fn junk_and_truncation_are_errors_not_panics() {
         let z = make_zip(&[("ProfileInfo.json", b"{}", true)]);

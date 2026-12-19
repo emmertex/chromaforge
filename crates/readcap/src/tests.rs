@@ -182,7 +182,8 @@ fn open_plain_reports_in_the_callers_words() {
     assert!(e.to_string().contains("is refused"), "{e}");
     let e = open_plain(&d.0.join("missing"), &opts, Follow::Links, refused, swapped).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::NotFound);
-    // a growing file is still refused past the cap: the cap is on the bytes read, not on the length reported
+    // a file that has grown past the cap by the time it is read is refused by the length it now reports (what a file
+    // that grows while it is read, or reports none, does is `read_opened`'s test below)
     let mut w = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
     w.write_all(&[1u8; 50]).unwrap();
     assert!(matches!(read(&f, 50), Err(ReadError::TooLarge(51))));
@@ -206,4 +207,19 @@ fn the_cap_holds_against_a_reader_that_lies_about_its_length() {
         Err(ReadError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
         other => panic!("{other:?}"),
     }
+}
+
+/// The file opened must be the file looked at where a link is refused, and only a plain file where one is followed: a
+/// name swapped for another file between the look and the open is caught for the app's own files.
+#[cfg(unix)]
+#[test]
+fn a_swap_between_the_look_and_the_open_is_caught_where_links_are_refused() {
+    let d = Dir::new("swap");
+    let (a, b) = (d.file("a", b"1"), d.file("b", b"2"));
+    let (ma, mb) = (std::fs::metadata(&a).unwrap(), std::fs::metadata(&b).unwrap());
+    assert!(still_the_file(&ma, &ma, Follow::Never), "the same file");
+    assert!(!still_the_file(&ma, &mb, Follow::Never), "another file under the name");
+    assert!(still_the_file(&ma, &mb, Follow::Links), "a followed link need only be a plain file (mounts differ in inodes)");
+    let folder = std::fs::metadata(&d.0).unwrap();
+    assert!(!still_the_file(&ma, &folder, Follow::Links) && !still_the_file(&ma, &folder, Follow::Never), "never a folder");
 }

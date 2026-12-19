@@ -368,3 +368,42 @@ fn a_writer_that_refuses_the_bytes_is_a_write_error() {
     }
     assert_eq!(ZipError::Missing("x".into()).why(), "x");
 }
+
+/// A record inside the comment that claims a comment of its own longer than what is left cannot stand in for the real
+/// one (it would shadow the real record, and accept a truncated archive): only a record whose comment ends the file is.
+#[test]
+fn a_record_in_the_comment_that_claims_more_comment_than_there_is_is_not_the_end_record() {
+    let (z, _, eocd) = one();
+    let mut fake = Vec::new();
+    fake.extend_from_slice(&SIG_EOCD.to_le_bytes());
+    fake.extend_from_slice(&[0; 16]);
+    fake.extend_from_slice(&0xffffu16.to_le_bytes());
+    let mut c = z.clone();
+    set16(&mut c, eocd + 20, fake.len() as u16);
+    c.extend_from_slice(&fake);
+    assert_eq!(try_extract(&c).unwrap().len(), 600, "the real record is read, not the one that overruns the file");
+    // and the same with a comment length one past what is there
+    let mut fake1 = fake.clone();
+    let n = fake1.len();
+    fake1[n - 2..].copy_from_slice(&1u16.to_le_bytes());
+    let mut c = z.clone();
+    set16(&mut c, eocd + 20, fake1.len() as u16);
+    c.extend_from_slice(&fake1);
+    assert_eq!(try_extract(&c).unwrap().len(), 600);
+}
+
+/// The last record's name, extra field or comment must end inside the directory: a record that runs past its end means the
+/// directory is not as long as its count says, and is refused.
+#[test]
+fn a_last_record_that_runs_past_the_end_of_the_directory_is_refused() {
+    let (z, cd, _) = one();
+    for (what, at) in [("extra field", cd + 30), ("comment", cd + 32)] {
+        let mut c = z.clone();
+        set16(&mut c, at, 10);
+        assert!(format_err(try_extract(&c)).contains("count"), "{what}");
+    }
+    // the name running past it is a name cut short
+    let mut c = z.clone();
+    set16(&mut c, cd + 28, 200);
+    assert!(try_extract(&c).is_err());
+}

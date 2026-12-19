@@ -102,17 +102,25 @@ fn open_inner(path: &Path, opts: &OpenOptions, follow: Follow) -> Result<File, F
     // swap is the attack). Where a link is followed (a person's photos, on any volume) the opened file need only be a
     // plain file: some network and FUSE mounts report one file's inode differently by name and by handle, and such a
     // read must not fail for it.
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        after.file_type().is_file() && (follow == Follow::Links || (after.dev() == before.dev() && after.ino() == before.ino()))
-    };
-    #[cfg(not(unix))]
-    let same = after.file_type().is_file();
-    if !same {
+    if !still_the_file(&before, &after, follow) {
         return Err(Failure::Swapped);
     }
     Ok(f)
+}
+
+/// Whether the file opened (`after`) is the file looked at (`before`): a plain file in any case, and where a link is
+/// refused the very same one (Unix: same device and inode; elsewhere a plain file is all that can be asked).
+fn still_the_file(before: &std::fs::Metadata, after: &std::fs::Metadata, follow: Follow) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        after.file_type().is_file() && (follow == Follow::Links || (after.dev() == before.dev() && after.ino() == before.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (before, follow);
+        after.file_type().is_file()
+    }
 }
 
 /// The one "open a plain file": the name must be a plain file when looked at (a link counts as the file it names only
