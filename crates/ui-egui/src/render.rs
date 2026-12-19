@@ -2871,7 +2871,7 @@ mod thumbnail_tests {
         ask(&mut app);
         let (slot, job) = take_job(&work);
         let mut failed = job.run();
-        failed.rendered = Err("E:\gone\a.CR3: The system cannot find the path specified. (os error 3)".into());
+        failed.rendered = Err(r"E:\gone\a.CR3: The system cannot find the path specified. (os error 3)".into());
         finish(&mut app, &work, &ctx, slot, failed);
         assert!(app.renderer.failure(Slot::Main).is_some(), "the failure is kept");
         for rev in 1..=5 {
