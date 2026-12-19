@@ -1938,6 +1938,40 @@ impl MergeSources {
     pub fn other_photos(&self) -> Vec<PhotoId> {
         self.frames.iter().filter(|f| f.index != self.reference).filter_map(|f| f.photo).collect()
     }
+}
+
+#[cfg(test)]
+mod merged_colour_tests {
+    use super::*;
+
+    fn raw(format: &str, camera: &str) -> Photo {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.raw", format, 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        p.meta.camera = camera.into();
+        p
+    }
+
+    /// A pixel-shift merge (a DNG that remembers its frames) starts its colour as the NEFX of its series does; every other
+    /// DNG, and every NEF, is as it was.
+    #[test]
+    fn a_pixel_shift_merge_starts_its_colour_like_the_cameras_nef_and_other_dngs_do_not() {
+        // a body no camera table names: its NEF edits white balance relative to as shot, which is what a merge has
+        // to follow (a body with measured or tabled matrices edits in Kelvin, and so would its merge)
+        let camera = "NIKON CORPORATION NIKON Z 0";
+        let nef = raw("NEF", camera);
+        let mut merged = raw("DNG", camera);
+        merged.merge_sources = Some(Box::new(MergeSources { engine: 1, shot_count: 16, reference: 1, scale: 2, frames: vec![], registration: None }));
+        let dng = raw("DNG", camera);
+        assert!(nef.fitted_look() && nef.relative_wb(), "the camera's NEF");
+        assert!(!dng.fitted_look() && !dng.relative_wb(), "a DNG of any other origin");
+        assert_eq!((merged.fitted_look(), merged.relative_wb()), (nef.fitted_look(), nef.relative_wb()));
+        assert_eq!(merged.relative_wb_key().1, nef.relative_wb_key().1);
+        assert_ne!(dng.relative_wb_key().1, nef.relative_wb_key().1);
+        assert_eq!(merged.camera_defaults().wb, nef.camera_defaults().wb);
+        // the format the library shows and the lens correction it starts with are the DNG's own
+        assert_eq!(merged.format, "DNG");
+        assert_eq!(dng.colour_format(), "DNG");
+    }
 
     /// A camera calibrated lens by lens edits white balance in Kelvin on the photos of those lenses, as the decoder
     /// decides it (it resolves the calibration with the photo's lens): the catalog's header answer must agree, or Auto
@@ -1974,40 +2008,6 @@ impl MergeSources {
         lcc_raw::dcp::install_calibrated(others());
         assert_eq!(answers, (false, true, true), "Kelvin only where the calibration serves");
         assert_eq!(fitted, (false, true, true));
-    }
-}
-
-#[cfg(test)]
-mod merged_colour_tests {
-    use super::*;
-
-    fn raw(format: &str, camera: &str) -> Photo {
-        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.raw", format, 10, 10, "2026-10-01T00:00:00");
-        p.kind = MediaKind::Raw;
-        p.meta.camera = camera.into();
-        p
-    }
-
-    /// A pixel-shift merge (a DNG that remembers its frames) starts its colour as the NEFX of its series does; every other
-    /// DNG, and every NEF, is as it was.
-    #[test]
-    fn a_pixel_shift_merge_starts_its_colour_like_the_cameras_nef_and_other_dngs_do_not() {
-        // a body no camera table names: its NEF edits white balance relative to as shot, which is what a merge has
-        // to follow (a body with measured or tabled matrices edits in Kelvin, and so would its merge)
-        let camera = "NIKON CORPORATION NIKON Z 0";
-        let nef = raw("NEF", camera);
-        let mut merged = raw("DNG", camera);
-        merged.merge_sources = Some(Box::new(MergeSources { engine: 1, shot_count: 16, reference: 1, scale: 2, frames: vec![], registration: None }));
-        let dng = raw("DNG", camera);
-        assert!(nef.fitted_look() && nef.relative_wb(), "the camera's NEF");
-        assert!(!dng.fitted_look() && !dng.relative_wb(), "a DNG of any other origin");
-        assert_eq!((merged.fitted_look(), merged.relative_wb()), (nef.fitted_look(), nef.relative_wb()));
-        assert_eq!(merged.relative_wb_key().1, nef.relative_wb_key().1);
-        assert_ne!(dng.relative_wb_key().1, nef.relative_wb_key().1);
-        assert_eq!(merged.camera_defaults().wb, nef.camera_defaults().wb);
-        // the format the library shows and the lens correction it starts with are the DNG's own
-        assert_eq!(merged.format, "DNG");
-        assert_eq!(dng.colour_format(), "DNG");
     }
 }
 
