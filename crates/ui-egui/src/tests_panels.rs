@@ -99,13 +99,18 @@ fn side_panels_resize_by_their_inner_edge_and_remember_it() {
     // the left sidebar's right edge: 70 pt wider
     drag(&mut h, left.right() - 2.0, 70.0);
     assert!((h.app.ui.left_width - (LEFT_WIDTH.default + 70.0)).abs() <= 2.0, "{}", h.app.ui.left_width);
-    // kept across panel switches and view changes
+    // kept across panel switches and view changes: each module shows the widths it was left with (the views here
+    // switch between Library and Develop)
     let (lw, rw) = (h.app.ui.left_width, h.app.ui.right_width);
+    let mut shown = std::collections::BTreeMap::from([(h.app.ui.module, (lw, rw))]);
     for set in [json!({"right": "info"}), json!({"view": "photoGrid"}), json!({"right": "masking", "view": "detail"})] {
         h.request("ui.set", set, T);
         h.step();
-        assert_eq!((widget(&h, "panel:left_panel").width(), widget(&h, "panel:right_panel").width()), (lw, rw));
+        let now = (widget(&h, "panel:left_panel").width(), widget(&h, "panel:right_panel").width());
+        let kept = *shown.entry(h.app.ui.module).or_insert(now);
+        assert_eq!(now, kept, "{:?}", h.app.ui.module);
     }
+    assert_eq!(shown[&h.app.ui.module], (lw, rw), "back in the module that was dragged");
     // and across a save/load of the UI state (ui.json)
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     let back = serde_json::from_str::<crate::UiState>(&saved).unwrap().sanitized();
@@ -2496,8 +2501,8 @@ fn date_and_keyword_rows_show_their_photos_from_any_source() {
     assert_eq!(rows(&h), years, "closed again");
 }
 
-/// Library's Navigator panel: its 1:1 preset opens the loupe at 1:1, a click on its picture pans
-/// there, Fit goes back; folding it hides the picture.
+/// Library's Navigator panel: its 1:1 button opens the loupe at 1:1, a click on its picture pans
+/// there, the Fit choice goes back; folding it hides the picture.
 #[test]
 fn navigator_panel_presets_and_click_to_pan() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
@@ -2516,7 +2521,7 @@ fn navigator_panel_presets_and_click_to_pan() {
     h.step();
     let (u, v) = h.app.ui.pan;
     assert!((u - 0.5).abs() < 0.05 && (v - 0.5).abs() < 0.05, "a click in the middle centres the loupe: {u},{v}");
-    let r = h.request("ui.clickWidget", json!({"id": "navigator:fit"}), T);
+    let r = h.request("ui.clickWidget", json!({"id": "navigator:fitFill"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert_eq!(h.app.ui.zoom, crate::state::Zoom::Fit);
@@ -3665,6 +3670,179 @@ fn two_side_columns_in_a_narrow_window_leave_the_photo_area_its_minimum() {
         let (l, r) = (widget(&h, left), widget(&h, right));
         assert!(r.left() - l.right() >= MIN_PHOTO_WIDTH - 1.0, "{module}: the photo area is {} wide ({l:?} {r:?})", r.left() - l.right());
         assert!(l.width() >= LEFT_WIDTH.min - 0.5 && r.width() >= RIGHT_WIDTH.min - 0.5, "{module}: {l:?} {r:?}");
+    }
+}
+
+/// The modules with two side columns, each with the ids of its left and right column.
+const TWO_COLUMN_MODULES: [(&str, &str, &str); 5] = [
+    ("library", "panel:left_panel", "panel:right_panel"),
+    ("develop", "panel:left_panel", "panel:right_panel"),
+    ("book", "panel:book:left", "panel:book:right"),
+    ("print", "panel:print:left", "panel:print:right"),
+    ("slideshow", "panel:slideshow-left", "panel:slideshow-right"),
+];
+
+/// A window with `module` showing both side columns at the saved widths.
+fn both_columns(size: [f32; 2], module: &str, left: f32, right: f32) -> Headless {
+    let mut h = demo(size, json!({"view": "detail", "right": "edit", "leftPanel": true}));
+    let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+    assert_eq!(r["ok"], true, "{module}: {r}");
+    // (a module keeps its own edges: show both)
+    h.request("ui.set", json!({"leftPanel": true, "leftWidth": left, "rightWidth": right}), T);
+    h.settle(SETTLE);
+    h
+}
+
+/// The one maximum both columns have in a window `w` wide.
+fn shared_max(w: f32) -> f32 {
+    ((w - MIN_PHOTO_WIDTH) / 2.0).clamp(LEFT_WIDTH.min, LEFT_WIDTH.max)
+}
+
+/// Two columns saved wider than the room are both shown at the one maximum, in every module and whichever column the module
+/// lays out first (the first used to take everything but the other's minimum: 340 and 200 at 900 wide).
+#[test]
+fn two_side_columns_saved_too_wide_end_at_the_same_width() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        for w in [900.0, 1000.0, 1400.0] {
+            let h = both_columns([w, 700.0], module, 520.0, 520.0);
+            let (l, r) = (widget(&h, left), widget(&h, right));
+            let max = shared_max(w);
+            let what = format!("{module} at {w}: {l:?} {r:?}");
+            assert!((l.width() - max).abs() <= 1.0 && (r.width() - max).abs() <= 1.0, "both are {max} wide: {what}");
+            assert!((r.left() - l.right() - (w - 2.0 * max)).abs() <= 1.0, "the photo area is what is left: {what}");
+        }
+    }
+}
+
+/// A column saved narrower than the maximum keeps its width, and the other doesn't take its room.
+#[test]
+fn a_narrow_side_column_keeps_its_width_and_the_other_does_not_take_the_room() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        for (saved_left, saved_right) in [(250.0, 520.0), (520.0, 250.0)] {
+            let h = both_columns([900.0, 700.0], module, saved_left, saved_right);
+            let (l, r) = (widget(&h, left), widget(&h, right));
+            let (want_l, want_r) = (saved_left.min(270.0), saved_right.min(270.0));
+            let what = format!("{module}, saved {saved_left} and {saved_right}: {l:?} {r:?}");
+            assert!((l.width() - want_l).abs() <= 1.0 && (r.width() - want_r).abs() <= 1.0, "{want_l} and {want_r}: {what}");
+        }
+    }
+}
+
+/// Dragging an inner edge wider stops at the maximum, and dragging both as wide as they go leaves two columns of one width
+/// with the photo area equally far from each edge. The squeeze changes no saved width: widening the window brings the
+/// saved widths back.
+#[test]
+fn dragging_two_side_columns_as_wide_as_they_go_ends_symmetric() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        let mut h = both_columns([900.0, 700.0], module, 290.0, 290.0);
+        let max = shared_max(900.0);
+        let r = widget(&h, right);
+        drag(&mut h, r.left() + 1.0, -400.0);
+        assert!((h.app.ui.right_width - max).abs() <= 1.0, "{module}: the drag stored {} past the maximum {max}", h.app.ui.right_width);
+        let l = widget(&h, left);
+        drag(&mut h, l.right() - 1.0, 400.0);
+        assert!((h.app.ui.left_width - max).abs() <= 1.0, "{module}: the drag stored {} past the maximum {max}", h.app.ui.left_width);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!((l.width() - r.width()).abs() <= 1.0 && (r.left() - l.right() - MIN_PHOTO_WIDTH).abs() <= 1.0, "{module}: {l:?} {r:?}");
+        // saved wider (a drag in a roomy window), shown squeezed, back when the window widens
+        h.request("ui.set", json!({"leftWidth": 480.0, "rightWidth": 520.0}), T);
+        h.settle(SETTLE);
+        assert!((widget(&h, left).width() - max).abs() <= 1.0, "{module}: squeezed");
+        h.request("ui.resize", json!({"width": 1400, "height": 700}), T);
+        h.settle(SETTLE);
+        assert_eq!((h.app.ui.left_width, h.app.ui.right_width), (480.0, 520.0), "{module}: the squeeze saved nothing");
+        assert!(
+            (widget(&h, left).width() - 480.0).abs() <= 1.0 && (widget(&h, right).width() - 520.0).abs() <= 1.0,
+            "{module}: back at the saved widths"
+        );
+    }
+}
+
+/// Drag horizontally from `x` by `dx` with Shift held.
+fn shift_drag(h: &mut Headless, x: f32, dx: f32) {
+    let to = (x + dx).clamp(1.0, 1399.0);
+    let r = h.request("ui.drag", json!({"x": x, "y": 500.0, "toX": to, "toY": 500.0, "steps": 12, "shift": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+}
+
+/// Holding Shift while dragging either inner edge gives both columns one width that follows the pointer, so the photo area
+/// stays centred; without Shift only the dragged column moves, and the pair stays as it was left.
+#[test]
+fn shift_dragging_a_side_edge_sets_both_columns_to_one_width() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        let mut h = both_columns([1400.0, 700.0], module, 260.0, 340.0);
+        let r = widget(&h, right);
+        shift_drag(&mut h, r.left() + 1.0, -40.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        let what = format!("{module}: {l:?} {r:?}");
+        assert!((l.width() - r.width()).abs() <= 1.0, "one width: {what}");
+        assert!((r.width() - 380.0).abs() <= 3.0, "it follows the pointer: {what}");
+        assert!(
+            ((l.left() - 0.0) - (1400.0 - r.right())).abs() <= 1.0 && ((r.left() - l.right()) - (1400.0 - 2.0 * r.width())).abs() <= 1.0,
+            "centred: {what}"
+        );
+        assert_eq!(h.app.ui.left_width, h.app.ui.right_width, "{module}: saved as one width");
+        // the left edge works the same way
+        shift_drag(&mut h, l.right() - 1.0, -60.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!((l.width() - r.width()).abs() <= 1.0 && (l.width() - 320.0).abs() <= 3.0, "{module}, from the left: {l:?} {r:?}");
+        // without Shift only the dragged column moves
+        let before = h.app.ui.left_width;
+        let r = widget(&h, right);
+        drag(&mut h, r.left() + 1.0, -30.0);
+        assert_eq!(h.app.ui.left_width, before, "{module}: the other column stayed");
+        assert!((h.app.ui.right_width - (before + 30.0)).abs() <= 3.0, "{module}: {}", h.app.ui.right_width);
+    }
+}
+
+/// A Shift-drag as wide as it goes stops at the limit both columns share (the room the photo area needs), and the photo
+/// area is then equally far from each edge.
+#[test]
+fn shift_dragging_stops_both_columns_at_the_shared_maximum() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        let mut h = both_columns([900.0, 700.0], module, 290.0, 210.0);
+        let r = widget(&h, right);
+        shift_drag(&mut h, r.left() + 1.0, -400.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        let max = shared_max(900.0);
+        assert!((l.width() - max).abs() <= 1.0 && (r.width() - max).abs() <= 1.0, "{module}: both at {max}: {l:?} {r:?}");
+        assert!((r.left() - l.right() - MIN_PHOTO_WIDTH).abs() <= 1.0, "{module}: the photo area keeps its minimum: {l:?} {r:?}");
+        // and as narrow as they go
+        shift_drag(&mut h, r.left() + 1.0, 600.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!((l.width() - LEFT_WIDTH.min).abs() <= 1.0 && (r.width() - RIGHT_WIDTH.min).abs() <= 1.0, "{module}: {l:?} {r:?}");
+    }
+}
+
+/// Shift mirrors the width only while it is held: a drag after it leaves the other column where the Shift-drag put it, and
+/// a column that isn't shown is left alone.
+#[test]
+fn the_mirrored_width_is_stored_only_while_shift_is_held_and_both_columns_are_shown() {
+    let mut ui = crate::UiState::default();
+    let drag = |width, shift, both| crate::panels::SideDrag { width, shift, both };
+    ui.set_side_width(true, drag(300.0, true, true));
+    assert_eq!((ui.left_width, ui.right_width), (300.0, 300.0));
+    ui.set_side_width(false, drag(340.0, false, true));
+    assert_eq!((ui.left_width, ui.right_width), (300.0, 340.0), "Shift released: the other keeps its last width");
+    ui.set_side_width(true, drag(260.0, true, false));
+    assert_eq!((ui.left_width, ui.right_width), (260.0, 340.0), "no other column shown: nothing to mirror to");
+    ui.set_side_width(false, drag(1.0e6, true, true));
+    assert_eq!((ui.left_width, ui.right_width), (RIGHT_WIDTH.max, RIGHT_WIDTH.max), "within the limits");
+}
+
+/// With one column shown it still takes everything but the photo area's minimum; two columns in a window too narrow for both
+/// minimums keep both at the minimum.
+#[test]
+fn a_lone_side_column_takes_all_the_room_and_a_tiny_window_keeps_both_minimums() {
+    let mut h = both_columns([700.0, 700.0], "develop", 520.0, 520.0);
+    h.request("ui.set", json!({"leftPanel": false}), T);
+    h.settle(SETTLE);
+    assert!((widget(&h, "panel:right_panel").width() - (700.0 - MIN_PHOTO_WIDTH)).abs() <= 1.0, "alone: {:?}", widget(&h, "panel:right_panel"));
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        let h = both_columns([700.0, 700.0], module, 520.0, 520.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!((l.width() - LEFT_WIDTH.min).abs() <= 1.0 && (r.width() - RIGHT_WIDTH.min).abs() <= 1.0, "{module}: {l:?} {r:?}");
     }
 }
 

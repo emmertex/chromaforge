@@ -44,6 +44,11 @@ fn zoom_shortcuts_zoom_the_photo_and_leave_the_interface_scale_alone() {
     key(&mut h, "-");
     assert_eq!(h.app.ui.zoom, Zoom::Percent(25.0), "{:?}", h.app.ui.zoom);
     assert_eq!(h.view.ctx.zoom_factor(), scale, "Cmd+- scaled the interface");
+    // below 1:4 the list goes on to 1:8 and 1:16, as Lightroom's does; out of the last one is Fit
+    for level in [12.5, 6.25] {
+        key(&mut h, "-");
+        assert_eq!(h.app.ui.zoom, Zoom::Percent(level), "{:?}", h.app.ui.zoom);
+    }
     key(&mut h, "-");
     assert_eq!(h.app.ui.zoom, Zoom::Fit, "{:?}", h.app.ui.zoom);
     assert_eq!(h.view.ctx.zoom_factor(), scale, "Cmd+- scaled the interface");

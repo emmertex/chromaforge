@@ -131,6 +131,12 @@ fn into_new_library(app: &mut LccApp, path: &str, req: &Request) -> Result<Value
         return Err(format!("file.importLightroom: {}: the location must be a full folder path", location.display()));
     }
     let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), Some(&location)));
+    // the new catalog's question about running tasks comes first, and the import follows it once they have stopped
+    if let Some(asking) =
+        crate::panels::settings::ask_before_switch(app, "file.importLightroom", params(path, true, &name, &location.to_string_lossy()))
+    {
+        return Ok(asking);
+    }
     let library = app.run("app.newLibrary", json!({"path": location.to_string_lossy(), "name": name}))?;
     let mut started = app.run("library.importLightroom", json!({"path": path}))?;
     if let Some(o) = started.as_object_mut() {
