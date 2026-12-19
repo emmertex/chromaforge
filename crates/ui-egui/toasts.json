@@ -38,6 +38,14 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/auto_locate.rs::run::toast::Found the file for this photo",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/auto_locate.rs::run::toast::This photo's file isn't near the rest of the library. Try Locate Missing File…",
+   "class": "guidance"
+  },
+  {
    "key": "crates/ui-egui/src/backup_ui.rs::ended::toast::{} {}",
    "class": "result"
   },
