@@ -594,6 +594,14 @@ fn strengths(id: &str) -> (&'static str, &'static str) {
 fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
     let (good, weak) = strengths(p["id"].as_str().unwrap_or_default());
     let row = |ui: &mut egui::Ui, label: &str, text: String| {
+        if crate::look::active(ui.ctx()) {
+            // the new look: the fact as a label and its text, in the two columns of the card
+            let name = crate::i18n::tr(label).trim_end_matches(':').to_string();
+            crate::dialog_frame::form_row(ui, &name, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).font(t.font(crate::look::style_of(ui).text.body)).color(t.text_label)).wrap());
+            });
+            return;
+        }
         crate::dialog_frame::in_control_column(ui, |ui| {
             ui.set_max_width(ui.available_width().min(680.0));
             let mut job = egui::text::LayoutJob::default();
@@ -638,108 +646,114 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
 }
 
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    super::settings::heading_help(ui, t, "Generative Fill", "genfill");
-    super::settings::hint(
-        ui,
-        t,
-        crate::i18n::tr(
-            "Generative Fill uses image services you pay for yourself. Create an API key in your account with the service and paste it here. Keys stay on this computer, in the app's settings folder: never in the catalog, XMP sidecars, exports or logs.",
-        ),
-    );
-    super::settings::hint(
-        ui,
-        t,
-        crate::i18n::tr(
-            "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.",
-        ),
-    );
-    for p in providers(app) {
-        let id = p.field("id").as_str().unwrap_or_default().to_string();
-        let name = p.field("name").as_str().unwrap_or_default().to_string();
-        super::settings::heading(ui, t, &name);
-        provider_card(ui, t, &p);
-        if p.field("local") == true {
-            // this computer: no key or consent, only its model
-            super::settings::hint(
-                ui,
-                t,
-                crate::i18n::tr(
-                    "Generate on this computer with FLUX.2 klein: nothing is sent anywhere and nothing is paid for. Download the model (about 6.7 GB) in Settings ▸ AI Models.",
-                ),
-            );
-            crate::dialog_frame::control_row(ui, |ui| {
-                let installed = p.field("installed") == true;
-                let mut enabled = p.field("consented") == true;
-                if ui.add_enabled(installed && p.field("supported") == true, egui::Checkbox::new(&mut enabled, crate::i18n::tr("Enable"))).changed() {
-                    app.ui.genfill.providers = None;
-                    if let Err(e) = app.run("genfill.consent", json!({"provider":"local","accept":enabled})) {
-                        app.ui.status = e;
-                    } else if enabled {
-                        app.ui.genfill_provider = "local".into();
-                    }
-                }
-                ui.label(RichText::new(crate::i18n::tr(if installed { "Installed" } else { "Not installed" })).color(t.text_label));
-                if text_button(ui, "genfillLocalModels", crate::i18n::tr("Open AI Models"), false).clicked() {
-                    let _ = app.run("app.settings", json!({"tab": "ai"}));
-                }
-            });
-            continue;
-        }
-        let status = match p.field("keySource").as_str() {
-            Some("settings") => crate::i18n::tr_format!("Key saved (ends in {})", p.field("keyHint").as_str().unwrap_or_default()),
-            Some("env") => crate::i18n::tr_format!("Key from the environment variable {}", p.field("keyEnv").as_str().unwrap_or_default()),
-            _ => crate::i18n::tr("No key").to_string(),
-        };
-        crate::dialog_frame::form_row(ui, "API key", |ui| {
-            ui.label(RichText::new(status).color(t.text_label));
-        });
+    let list = providers(app);
+    let mut cards = super::settings_cards::Cards::begin(ui);
+    cards.card_help(ui, "Generative Fill", "genfill", |ui| {
+        super::settings::hint(
+            ui,
+            t,
+            crate::i18n::tr(
+                "Generative Fill uses image services you pay for yourself. Create an API key in your account with the service and paste it here. Keys stay on this computer, in the app's settings folder: never in the catalog, XMP sidecars, exports or logs.",
+            ),
+        );
+        super::settings::hint(
+            ui,
+            t,
+            crate::i18n::tr(
+                "Recommended for removing distractions from client photos: OpenAI (it does not train on what you send) or Stability AI with training switched off in your account. For realistic textures: FLUX Fill, but its terms allow training on uploads.",
+            ),
+        );
+    });
+    for p in list {
+        cards.card(ui, "", |ui| provider_section(app, ui, t, &p));
+    }
+    cards.end(ui);
+}
+
+/// One service: its facts, its key and its consent.
+fn provider_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
+    let id = p.field("id").as_str().unwrap_or_default().to_string();
+    let name = p.field("name").as_str().unwrap_or_default().to_string();
+    super::settings::heading(ui, t, &name);
+    provider_card(ui, t, p);
+    if p.field("local") == true {
+        // this computer: no key or consent, only its model
+        super::settings::hint(
+            ui,
+            t,
+            crate::i18n::tr(
+                "Generate on this computer with FLUX.2 klein: nothing is sent anywhere and nothing is paid for. Download the model (about 6.7 GB) in Settings ▸ AI Models.",
+            ),
+        );
         crate::dialog_frame::control_row(ui, |ui| {
-            let text = app.ui.genfill.key_input.entry(id.clone()).or_default();
-            let r = crate::text_field::TextField::singleline(&format!("genfillKey-{id}"), text)
-                .hint(crate::i18n::tr("Paste your API key"))
-                .label(crate::i18n::tr_format!("{name} API key", name = name))
-                .password(true)
-                .width(240.0)
-                .show(ui);
-            let save = text_button(ui, &format!("genfillSaveKey-{id}"), crate::i18n::tr("Save Key"), false).clicked()
-                || r.ending == Some(crate::text_field::Ending::Return);
-            if save {
-                let key = app.ui.genfill.key_input.get(&id).cloned().unwrap_or_default();
+            let installed = p.field("installed") == true;
+            let mut enabled = p.field("consented") == true;
+            if ui.add_enabled(installed && p.field("supported") == true, egui::Checkbox::new(&mut enabled, crate::i18n::tr("Enable"))).changed() {
                 app.ui.genfill.providers = None;
-                if !key.trim().is_empty() {
-                    match app.run("genfill.setKey", json!({"provider": id, "key": key})) {
-                        Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("API key saved")),
-                        Err(e) => app.toast_error(ui.ctx(), e),
-                    }
+                if let Err(e) = app.run("genfill.consent", json!({"provider":"local","accept":enabled})) {
+                    app.ui.status = e;
+                } else if enabled {
+                    app.ui.genfill_provider = "local".into();
+                }
+            }
+            ui.label(RichText::new(crate::i18n::tr(if installed { "Installed" } else { "Not installed" })).color(t.text_label));
+            if text_button(ui, "genfillLocalModels", crate::i18n::tr("Open AI Models"), false).clicked() {
+                let _ = app.run("app.settings", json!({"tab": "ai"}));
+            }
+        });
+        return;
+    }
+    let status = match p.field("keySource").as_str() {
+        Some("settings") => crate::i18n::tr_format!("Key saved (ends in {})", p.field("keyHint").as_str().unwrap_or_default()),
+        Some("env") => crate::i18n::tr_format!("Key from the environment variable {}", p.field("keyEnv").as_str().unwrap_or_default()),
+        _ => crate::i18n::tr("No key").to_string(),
+    };
+    crate::dialog_frame::form_row(ui, "API key", |ui| {
+        ui.label(RichText::new(status).color(t.text_label));
+    });
+    crate::dialog_frame::control_row(ui, |ui| {
+        let text = app.ui.genfill.key_input.entry(id.clone()).or_default();
+        let r = crate::text_field::TextField::singleline(&format!("genfillKey-{id}"), text)
+            .hint(crate::i18n::tr("Paste your API key"))
+            .label(crate::i18n::tr_format!("{name} API key", name = name))
+            .password(true)
+            .width(super::settings::combo_w(ui, 240.0))
+            .show(ui);
+        let save = text_button(ui, &format!("genfillSaveKey-{id}"), crate::i18n::tr("Save Key"), false).clicked()
+            || r.ending == Some(crate::text_field::Ending::Return);
+        if save {
+            let key = app.ui.genfill.key_input.get(&id).cloned().unwrap_or_default();
+            app.ui.genfill.providers = None;
+            if !key.trim().is_empty() {
+                match app.run("genfill.setKey", json!({"provider": id, "key": key})) {
+                    Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("API key saved")),
+                    Err(e) => app.toast_error(ui.ctx(), e),
                 }
                 app.ui.genfill.key_input.remove(&id);
             }
-            if p.field("keySource") == "settings"
-                && text_button(ui, &format!("genfillForgetKey-{id}"), crate::i18n::tr("Remove Key"), false).clicked()
-            {
-                let _ = app.run("genfill.setKey", json!({"provider": id, "key": null}));
-                app.ui.genfill.providers = None;
-            }
-        });
-        crate::dialog_frame::control_row(ui, |ui| {
-            let r = ui.link(crate::i18n::tr("Get an API key"));
-            register(ui.ctx(), format!("link:genfillKeyUrl-{id}"), r.rect);
-            if r.clicked() {
-                let _ = crate::links::open(app, p.field("keyUrl").as_str().unwrap_or_default());
-            }
-            let r = ui.link(crate::i18n::tr("Data policy"));
-            if r.clicked() {
-                let _ = crate::links::open(app, p.field("policy").field("url").as_str().unwrap_or_default());
-            }
-            if p.field("consented") == true && text_button(ui, &format!("genfillWithdraw-{id}"), crate::i18n::tr("Withdraw Consent"), false).clicked()
-            {
-                let _ = app.run("genfill.consent", json!({"provider": id, "accept": false}));
-                app.ui.genfill.providers = None;
-            }
-        });
-        if p.field("policy").field("trainsByDefault") == true {
-            super::settings::hint(ui, t, p.field("policy").field("summary").as_str().unwrap_or_default());
         }
+        if p.field("keySource") == "settings" && text_button(ui, &format!("genfillForgetKey-{id}"), crate::i18n::tr("Remove Key"), false).clicked() {
+            let _ = app.run("genfill.setKey", json!({"provider": id, "key": null}));
+            app.ui.genfill.providers = None;
+        }
+    });
+    crate::dialog_frame::control_row(ui, |ui| {
+        let r = ui.link(crate::i18n::tr("Get an API key"));
+        register(ui.ctx(), format!("link:genfillKeyUrl-{id}"), r.rect);
+        if r.clicked() {
+            let _ = crate::links::open(app, p.field("keyUrl").as_str().unwrap_or_default());
+        }
+        let r = ui.link(crate::i18n::tr("Data policy"));
+        if r.clicked() {
+            let _ = crate::links::open(app, p.field("policy").field("url").as_str().unwrap_or_default());
+        }
+        if p.field("consented") == true && text_button(ui, &format!("genfillWithdraw-{id}"), crate::i18n::tr("Withdraw Consent"), false).clicked() {
+            let _ = app.run("genfill.consent", json!({"provider": id, "accept": false}));
+            app.ui.genfill.providers = None;
+        }
+    });
+    if p.field("policy").field("trainsByDefault") == true {
+        super::settings::hint(ui, t, p.field("policy").field("summary").as_str().unwrap_or_default());
     }
 }
 
