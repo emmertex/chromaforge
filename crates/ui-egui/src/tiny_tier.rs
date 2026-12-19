@@ -113,11 +113,7 @@ fn shrink(img: &lcc_raster::Rgba8) -> Option<lcc_raster::Rgba8> {
         return None;
     }
     let long = w.max(h);
-    let (tw, th) = if long <= TINY_EDGE {
-        (w, h)
-    } else {
-        ((w * TINY_EDGE / long).max(1), (h * TINY_EDGE / long).max(1))
-    };
+    let (tw, th) = if long <= TINY_EDGE { (w, h) } else { ((w * TINY_EDGE / long).max(1), (h * TINY_EDGE / long).max(1)) };
     let mut data = Vec::with_capacity(tw * th);
     for ty in 0..th {
         let (y0, y1) = (ty * h / th, ((ty + 1) * h / th).max(ty * h / th + 1).min(h));

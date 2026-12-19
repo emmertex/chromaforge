@@ -8,7 +8,6 @@
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-pub mod tiny_tier;
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
@@ -34,6 +33,7 @@ mod json_ext;
 pub(crate) mod overlay_rule;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restore_ui;
+pub mod tiny_tier;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {

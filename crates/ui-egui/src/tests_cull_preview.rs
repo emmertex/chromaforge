@@ -70,7 +70,11 @@ fn jump_to_end(h: &mut Headless, id: PhotoId) -> (usize, usize, bool) {
             return (s.seen, s.empty_now, h.app.renderer.thumb(id).is_some());
         }
     }
-    panic!("photo {id:?} never drawn: scrolled to {:?}, cells {:?}", h.app.grid_scroll, h.app.widgets.iter().filter(|(w, _)| w.starts_with("thumb:")).count());
+    panic!(
+        "photo {id:?} never drawn: scrolled to {:?}, cells {:?}",
+        h.app.grid_scroll,
+        h.app.widgets.iter().filter(|(w, _)| w.starts_with("thumb:")).count()
+    );
 }
 
 fn back_to_top(h: &mut Headless) {
