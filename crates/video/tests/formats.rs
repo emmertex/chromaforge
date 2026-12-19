@@ -11,6 +11,9 @@ use std::path::Path;
 use filmcraft_isobmff::{Brand, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::{FrameReader, VideoError, poster, probe};
 
+mod common;
+use common::clean;
+
 const FRAMES: usize = 12;
 const W: u32 = 64;
 const H: u32 = 48;
@@ -251,15 +254,16 @@ fn check(name: &str, path: &Path, codec: &str) {
 }
 
 fn no_panic(path: &Path) {
-    let _ = probe(path);
-    if let Ok(mut r) = FrameReader::open(path) {
-        let _ = r.frame_at(0.0, Some(16));
-        let _ = r.frame_at(0.3, None);
-        let _ = r.frame_at(0.1, None);
+    clean("probe", probe(path));
+    if let Some(mut r) = clean("open", FrameReader::open(path)) {
+        clean("frame 0", r.frame_at(0.0, Some(16)));
+        clean("frame 0.3", r.frame_at(0.3, None));
+        clean("frame 0.1", r.frame_at(0.1, None));
     }
 }
 
-/// Truncations and random byte corruption of a clip never panic.
+/// Truncations and structured corruption of a clip never panic (a panicking decoder, caught as
+/// `Internal`, fails too).
 fn fuzz(name: &str, good: &[u8]) {
     let p = scratch(&format!("fuzz-{name}"));
     let mut cuts: Vec<usize> = (0..good.len()).step_by((good.len() / 60).max(1)).collect();
@@ -268,22 +272,7 @@ fn fuzz(name: &str, good: &[u8]) {
         std::fs::write(&p, &good[..n.min(good.len())]).expect("write");
         no_panic(&p);
     }
-    let mut s = 0x2545_f491_4f6c_dd1du64;
-    let mut rnd = || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        s
-    };
-    for _ in 0..150 {
-        let mut b = good.to_vec();
-        for _ in 0..1 + rnd() % 8 {
-            let i = (rnd() as usize) % b.len();
-            b[i] = rnd() as u8;
-        }
-        std::fs::write(&p, &b).expect("write");
-        no_panic(&p);
-    }
+    common::fuzz_clip(&format!("formats-{name}"), good, 150, no_panic);
 }
 
 #[test]

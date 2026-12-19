@@ -226,3 +226,27 @@ fn fit(w: u32, h: u32, max_side: Option<u32>) -> (u32, u32) {
         _ => (w.max(1), h.max(1)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `guarded` is the basis of the crate's "never panic" claim: a panic inside a FilmCraft call
+    /// is an `Internal` error naming the call and the panic, whatever the payload type.
+    #[test]
+    fn a_panicking_call_becomes_an_internal_error() {
+        let r: Result<u8, VideoError> = guarded("decode", || panic!("plane index 7 out of range"));
+        assert!(matches!(&r, Err(VideoError::Internal(m)) if m == "decode: plane index 7 out of range"), "{r:?}");
+        // a formatted panic carries a String payload, not a &str
+        let n = 9;
+        let r: Result<u8, VideoError> = guarded("audio", || panic!("bad block {n}"));
+        assert!(matches!(&r, Err(VideoError::Internal(m)) if m == "audio: bad block 9"), "{r:?}");
+        // a payload of neither type still gives an error, without a message
+        let r: Result<u8, VideoError> = guarded("demux", || std::panic::panic_any(7u32));
+        assert!(matches!(&r, Err(VideoError::Internal(m)) if m == "demux: "), "{r:?}");
+        // results pass through untouched
+        assert_eq!(guarded("x", || Ok(5u8)).ok(), Some(5));
+        let r: Result<u8, VideoError> = guarded("x", || Err(VideoError::Decode("bad".into())));
+        assert!(matches!(r, Err(VideoError::Decode(m)) if m == "bad"));
+    }
+}

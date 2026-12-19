@@ -51,4 +51,5 @@ filmcraft-h264enc = { git = "https://github.com/emmertex/filmcraft", rev = "4b82
 
 [dev-dependencies]
 lcc-testkit = { workspace = true }
+lcc-fuzzkit = { workspace = true }
 image = { workspace = true }

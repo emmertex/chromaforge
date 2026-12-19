@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::{AudioReader, VideoError, resample};
 
+mod common;
+use common::clean;
+
 const W: u32 = 64;
 const H: u32 = 48;
 const FPS: u32 = 25;
@@ -387,26 +390,23 @@ fn clips_without_audio_are_unsupported() {
     assert!(AudioReader::open(&scratch("missing.mp4")).is_err());
 }
 
+/// Every call returns a value or a clean error; a decoder that panicked (caught as `Internal`)
+/// fails.
 fn no_panic(p: &Path) {
-    if let Ok(mut r) = AudioReader::open(p) {
-        let _ = r.read_range(0.0, Some(0.3));
-        let _ = r.read_range(1.5, None);
+    if let Some(mut r) = clean("open", AudioReader::open(p)) {
+        clean("range", r.read_range(0.0, Some(0.3)));
+        clean("tail", r.read_range(1.5, None));
         for b in r.samples_from(0.9).take(8) {
-            let _ = b;
+            if clean("block", b).is_none() {
+                break;
+            }
         }
     }
 }
 
-/// Truncations and random corruption of each container never panic.
+/// Truncations and structured corruption of each container never panic.
 #[test]
 fn damaged_clips_never_panic() {
-    let mut s = 0x2545_f491_4f6c_dd1du64;
-    let mut rnd = move || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        s
-    };
     for (name, make) in [("f.mp4", mp4_clip as fn(&Path)), ("f.mkv", mkv_clip), ("f.ts", ts_clip)] {
         let p = scratch(&format!("good-{name}"));
         make(&p);
@@ -416,15 +416,7 @@ fn damaged_clips_never_panic() {
             std::fs::write(&q, &good[..n]).unwrap();
             no_panic(&q);
         }
-        for _ in 0..40 {
-            let mut b = good.clone();
-            for _ in 0..1 + rnd() % 16 {
-                let i = (rnd() as usize) % b.len();
-                b[i] = rnd() as u8;
-            }
-            std::fs::write(&q, &b).unwrap();
-            no_panic(&q);
-        }
+        common::fuzz_clip(&format!("audio-{name}"), &good, 60, no_panic);
     }
 }
 

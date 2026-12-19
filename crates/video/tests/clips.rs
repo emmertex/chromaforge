@@ -9,6 +9,9 @@ use filmcraft_h264enc::{ColorConfig, Encoder, EncoderConfig, PacketFormat, RateC
 use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::{FrameReader, VideoError, poster, probe};
 
+mod common;
+use common::clean;
+
 struct Clip {
     w: u32,
     h: u32,
@@ -279,13 +282,23 @@ fn seeking_returns_the_frame_at_the_time() {
     }
 }
 
+/// Every call returns a value or a clean error; a decoder that panicked (caught as `Internal`)
+/// fails.
 fn no_panic(path: &Path) {
-    let _ = probe(path);
-    if let Ok(mut r) = FrameReader::open(path) {
-        let _ = r.frame_at(0.0, Some(32));
-        let _ = r.frame_at(0.5, None);
+    clean("probe", probe(path));
+    if let Some(mut r) = clean("open", FrameReader::open(path)) {
+        clean("frame 0", r.frame_at(0.0, Some(32)));
+        clean("frame 0.5", r.frame_at(0.5, None));
     }
-    let _ = poster(path, Some(0.2), 16);
+    clean("poster", poster(path, Some(0.2), 16));
+}
+
+/// The never-crash tests fail on a caught decoder panic (`Internal`), not only on a real one.
+#[test]
+fn a_caught_decoder_panic_fails_the_never_crash_tests() {
+    assert!(std::panic::catch_unwind(|| clean("x", Err::<(), _>(VideoError::Internal("boom".into())))).is_err());
+    assert!(clean("x", Err::<(), _>(VideoError::Decode("bad".into()))).is_none());
+    assert_eq!(clean("x", Ok::<_, VideoError>(3)), Some(3));
 }
 
 #[test]
@@ -293,33 +306,19 @@ fn truncated_and_garbage_files_never_panic() {
     let good =
         write_clip(&Clip { keyint: 5, ..Clip::new(64, 48, 10) }, |k| (vec![40 + k as u8 * 10; 64 * 48], vec![128; 64 * 12], vec![100; 64 * 12]));
     let p = scratch("fuzz.mp4");
-    // truncations
+    // truncations across the whole file (the fuzz harness below covers the head)
     let mut cuts: Vec<usize> = (0..good.len()).step_by(97).collect();
     cuts.extend([0, 1, 7, 8, 16, good.len() - 1]);
     for n in cuts {
         std::fs::write(&p, &good[..n]).expect("write");
         no_panic(&p);
     }
-    // byte corruption (deterministic xorshift)
-    let mut s = 0x9e37_79b9_7f4a_7c15u64;
-    let mut rnd = || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        s
-    };
-    for _ in 0..200 {
-        let mut b = good.clone();
-        for _ in 0..1 + rnd() % 8 {
-            let i = (rnd() as usize) % b.len();
-            b[i] = rnd() as u8;
-        }
-        std::fs::write(&p, &b).expect("write");
-        no_panic(&p);
-    }
+    // structured mutation (sizes, counts and magic values included), with a hang watchdog
+    common::fuzz_clip("clips.mp4", &good, 200, no_panic);
     // pure garbage and empty files
+    let mut rng = lcc_fuzzkit::Rng::new(0x9e37_79b9);
     for len in [0usize, 4, 64, 4096] {
-        let b: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+        let b: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
         std::fs::write(&p, &b).expect("write");
         assert!(probe(&p).is_err());
         no_panic(&p);

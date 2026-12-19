@@ -11,6 +11,9 @@ use std::path::Path;
 use filmcraft_isobmff::{AvcConfig, Brand, CodecConfig, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::AudioReader;
 
+mod common;
+use common::clean;
+
 const W: u32 = 64;
 const H: u32 = 48;
 const FPS: u32 = 25;
@@ -256,8 +259,14 @@ fn damaged_pcm_clips_never_panic() {
     mp4_clip(&p, S24BE, Brand::Mov, Some(b"in24"));
     let m = scratch("damaged-src.mxf");
     mxf_clip(&m);
-    for src in [p, m] {
+    for (name, src) in [("pcm.mov", p), ("pcm.mxf", m)] {
         let bytes = std::fs::read(&src).unwrap();
+        let check = |d: &Path| {
+            if let Some(mut r) = clean("open", AudioReader::open(d)) {
+                clean("range", r.read_range(0.0, None));
+                clean("range", r.read_range(1.0, Some(1.5)));
+            }
+        };
         for cut in [bytes.len() / 3, bytes.len() / 2, bytes.len() - 7] {
             let d = scratch("damaged.bin");
             let mut b = bytes[..cut].to_vec();
@@ -265,10 +274,8 @@ fn damaged_pcm_clips_never_panic() {
                 b[i] ^= 0x5A;
             }
             std::fs::write(&d, &b).unwrap();
-            if let Ok(mut r) = AudioReader::open(&d) {
-                let _ = r.read_range(0.0, None);
-                let _ = r.read_range(1.0, Some(1.5));
-            }
+            check(&d);
         }
+        common::fuzz_clip(&format!("audio-pcm-{name}"), &bytes, 60, check);
     }
 }
