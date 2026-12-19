@@ -161,3 +161,52 @@ fn undated_clips_take_the_movie_header_or_the_file_date() {
     assert_eq!(s.catalog.photo(id).unwrap().captured.as_deref(), Some(lcc_catalog::dates::local(mtime as i64).unwrap().as_str()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trimmed_clip_without_a_chosen_poster_shows_a_frame_inside_the_trim() {
+    // dark first half, bright second half: the untrimmed default poster (10 %, 0.1 s) is dark; with
+    // the trim starting at 0.6 s the default poster is pulled into the trim, and the grid thumbnail
+    // must show that bright frame, the same time `video.get` reports
+    let dir = temp_dir("trimposter");
+    let clip = dir.join("ramp.mp4");
+    write_clip(&clip, 64, 48, 30, |k| if k < 15 { 60 } else { 200 }, &[]);
+    let mut s = Session::new().with_fs();
+    let id = import_one(&mut s, &clip);
+    let thumb = |s: &mut Session| {
+        let job = s.thumb_job(id, 256).unwrap();
+        let key = job.cache.clone().unwrap().1;
+        let r = job.run();
+        s.accept(&r);
+        (key, mean(&r.rendered.unwrap().image))
+    };
+    let (k0, dark) = thumb(&mut s);
+    s.commit("Trim", Op::SetVideoTrim { id, trim_in: 0.6, trim_out: None }).unwrap();
+    let (k1, bright) = thumb(&mut s);
+    assert_ne!(k0, k1, "a trim that moves the default poster is new pixels");
+    assert!(bright > dark + 20.0, "{dark} → {bright}");
+    let v = s.catalog.photo(id).unwrap().video.clone().unwrap();
+    assert_eq!(v.poster_time, None);
+    assert!(lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time) >= 0.6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catalog_poster_fraction_is_the_decoders() {
+    // the catalog (L3) cannot depend on the decoder crate, so it keeps its own copy of the constant
+    assert_eq!(lcc_catalog::DEFAULT_POSTER_FRACTION, lcc_video::DEFAULT_POSTER_FRACTION);
+    for d in [0.0, 1.0, 37.5] {
+        let m = lcc_catalog::VideoMeta {
+            duration: d,
+            fps_num: 30,
+            fps_den: 1,
+            width: 8,
+            height: 6,
+            codec: "h264".into(),
+            has_audio: false,
+            trim_in: 0.0,
+            trim_out: None,
+            poster_time: None,
+        };
+        assert_eq!(m.default_poster_time(), lcc_video::default_poster_time(d));
+    }
+}

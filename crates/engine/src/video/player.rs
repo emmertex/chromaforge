@@ -8,12 +8,10 @@ use super::VideoMeta;
 /// Cap per-step frame delta to prevent overflow on hostile input.
 pub const MAX_STEP: i64 = 1_000_000;
 
-/// `(in, out)` with `0 <= in < out <= duration`.
+/// `(in, out)` with `0 <= in <= out <= duration`: the play range ([`lcc_video::trim_bounds`], the one
+/// definition the grid thumbnail's poster shares).
 pub fn bounds(m: &VideoMeta) -> (f64, f64) {
-    let d = if m.duration.is_finite() { m.duration.max(0.0) } else { 0.0 };
-    let out = m.trim_out.filter(|t| t.is_finite()).unwrap_or(d).clamp(0.0, d);
-    let tin = if m.trim_in.is_finite() { m.trim_in.clamp(0.0, out) } else { 0.0 };
-    (tin, out)
+    lcc_video::trim_bounds(m.duration, m.trim_in, m.trim_out)
 }
 
 pub fn fps(m: &VideoMeta) -> f64 {

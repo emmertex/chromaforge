@@ -44,10 +44,10 @@ fn ctx(s: &mut Session, c: &str) -> Result<Ctx> {
     Ok(Ctx { id, meta, bounds, fps, now })
 }
 
-/// The default poster time: 10 % into the clip, inside the trim.
+/// The poster time in effect: the chosen one, else the default, inside the trim
+/// ([`lcc_video::poster_time`], shared with the grid thumbnail).
 fn poster_of(m: &VideoMeta) -> f64 {
-    let (tin, out) = player::bounds(m);
-    m.poster_time.filter(|t| t.is_finite()).unwrap_or(m.duration * 0.1).clamp(tin, out)
+    lcc_video::poster_time(m.duration, m.trim_in, m.trim_out, m.poster_time)
 }
 
 fn state(s: &mut Session, x: &Ctx) -> Value {
