@@ -1212,6 +1212,7 @@ pub(crate) fn embedded_lens() -> lcc_develop::EmbeddedLens {
         }),
         vignette: Some(lcc_develop::EmbeddedVignette { k: [0.3, 0.1, 0.0, 0.0, 0.0], center: lcc_geom::Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
+        on_by_default: false,
     }
 }
 

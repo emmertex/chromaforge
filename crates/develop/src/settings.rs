@@ -1872,6 +1872,11 @@ pub struct EmbeddedLens {
     /// A DNG 1.6 `WarpRectilinear2` chain (up to [`WARP_STAGES`] stages, in `OpcodeList3` order; each stage warps
     /// the result of the one before it). When any is set, `warp` is `None`: the chain holds every warp opcode.
     pub stages: [Option<EmbeddedWarpStage>; WARP_STAGES],
+    /// This photo's record starts with "Enable Profile Corrections" on: set by import for a correction the camera
+    /// applies itself (Nikon Z). A record keeps what it had when its lens data is replaced, so a photo already in a
+    /// library never changes its default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_by_default: bool,
 }
 
 /// Most warp stages an [`EmbeddedLens`] chain keeps.

@@ -11,6 +11,8 @@
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup_ui;
 pub mod book;
 pub mod brush_live;
 pub mod button;
@@ -28,6 +30,8 @@ mod command_error;
 pub mod comments_ui;
 mod json_ext;
 pub(crate) mod overlay_rule;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_ui;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {
@@ -195,6 +199,8 @@ mod tests_background_clicks;
 mod tests_background_prep;
 #[cfg(test)]
 mod tests_backgrounds;
+#[cfg(test)]
+mod tests_backup_ui;
 #[cfg(test)]
 mod tests_bar_buttons;
 #[cfg(test)]
@@ -1040,13 +1046,21 @@ pub enum QuitPrompt {
     Tasks(String),
     /// A library backup is due (Library Settings ▸ Back up library): Back Up and Quit, or Skip This Time.
     Backup(String),
+    /// The backup the quit prompt started could not be made (the text says why): Try Again, Quit Anyway, or Cancel.
+    BackupFailed(String),
+    /// The backup was made without some of its caches (the text says which): Quit Anyway, or Cancel.
+    BackupIncomplete(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::Backup(text) => text,
+            QuitPrompt::Unsaved(text)
+            | QuitPrompt::Tasks(text)
+            | QuitPrompt::Backup(text)
+            | QuitPrompt::BackupFailed(text)
+            | QuitPrompt::BackupIncomplete(text) => text,
         }
     }
 }
@@ -1120,6 +1134,11 @@ pub struct LccApp {
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
+    /// What to do when the backup being built ends ([`backup_ui`]); `None` when none runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub backup_after: Option<backup_ui::After>,
+    /// A quit was asked for while a restore ran: it goes ahead when the restore has ended.
+    pub quit_after_restore: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     midi_rx: Option<Receiver<lcc_engine::midi::Action>>,
     /// Re-reads the MIDI map file (`midi.reload`); the host app provides it with the MIDI input.
@@ -1165,6 +1184,9 @@ pub struct LccApp {
     pub copied: Option<String>,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
+    /// The command a large job's question, or a refusal's offer to use the disk, is about: run again with the answer.
+    /// Not in the dialog, which is copied every frame and this may name very many photos.
+    pub(crate) pending_job: Option<(String, Value)>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1464,7 +1486,16 @@ impl LccApp {
     /// cancelled close would also stand in the way of a logoff or shutdown.
     #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
-        if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
+        // a restore is moving the catalog's files: the window stays with its card, and only Quit is taken as a quit
+        if self.session.restore_running() {
+            return true;
+        }
+        if self.quit_confirmed
+            || self.quit_prompt.is_some()
+            || self.quit_drain.is_some()
+            || self.session.backup_running()
+            || self.session.library.is_none()
+        {
             return false;
         }
         // (with the list already up, ⌘W leaves it there; over any other window it's the close it always was)
@@ -1598,6 +1629,9 @@ impl LccApp {
             system_quit_owed: false,
             app_closing: false,
             exit_backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            backup_after: None,
+            quit_after_restore: false,
             control_rx: None,
             midi_rx: None,
             midi_reload: None,
@@ -1619,6 +1653,7 @@ impl LccApp {
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            pending_job: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -1815,7 +1850,47 @@ impl LccApp {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_typed(id, params).map_err(|e| e.message)
+        // (kept only where a yes would run the command again)
+        let again = (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone());
+        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+    }
+
+    /// Names the photos in `params`, so that an answer is about the photos asked about, not whatever is selected
+    /// when the person gives it.
+    fn pin_photos(&mut self, id: &str, params: &mut Value) {
+        if params.get("ids").is_none() && params.get("document").is_none() {
+            let ids: Vec<u64> = print_ui::job_photos(self, id == "printui.printOne").iter().map(|p| p.0).collect();
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.insert("ids".into(), serde_json::json!(ids));
+            *params = Value::Object(object);
+        }
+    }
+
+    /// What a person is shown for a typed error that needs more than a line: a large job asks, and one too large
+    /// for this computer opens a dialog with its figures (and the disk, where that would do), so no menu, key or
+    /// button drops it. Every other error is its message.
+    fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
+        if e.kind == ErrorKind::NeedsConfirmation
+            && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
+            && let Some(mut params) = again.clone()
+        {
+            self.pin_photos(id, &mut params);
+            self.pending_job = Some((id.to_string(), params));
+            self.ui.dialog = Some(state::Dialog::PrintReview { review });
+            return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+        }
+        if e.kind == ErrorKind::ResourceLimit
+            && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value::<lcc_engine::refusal::Refusal>(d).ok())
+        {
+            // kept only where the refusal offers another way to run it
+            self.pending_job = again.filter(|_| refusal.disk_offer().is_some()).map(|mut params| {
+                self.pin_photos(id, &mut params);
+                (id.to_string(), params)
+            });
+            self.ui.dialog = Some(state::Dialog::JobRefusal { refusal });
+            return Ok(serde_json::json!({"asked": true, "dialog": "jobRefusal"}));
+        }
+        Err(e.message)
     }
 
     /// Run `f`, in which the app moves the view by itself (an import showing what it brought in, the Import tab
@@ -1857,6 +1932,23 @@ impl LccApp {
         }
         if video_ui::blocked(self, id) {
             return Err(CommandError::from(i18n::tr(video_ui::NOT_FOR_VIDEO).to_string()));
+        }
+        // the commands that render many photos at once have their own functions, which keep a refusal's figures
+        let job = match id {
+            "app.contactSheet" => Some(menus::contact_sheet_command(self, &params)),
+            "book.export" => Some(book::export_command(self, id, &params)),
+            "slideshow.export" | "slideshow.exportJpeg" | "slideshow.exportPdf" | "slideshow.exportVideo" => {
+                slideshow_ui::job_command(self, id, &params)
+            }
+            "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
+            _ => print_ui::job_command(self, id, &params),
+        };
+        if let Some(r) = job {
+            if r.is_ok() {
+                docking::reveal_command(self, id)?;
+            }
+            return r;
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if r.is_ok() {
@@ -1940,6 +2032,14 @@ impl LccApp {
                     .and_then(|photo| self.session.develop_of(photo))
                     .map(|d| d.crop.aspect.map_or(serde_json::json!("free"), |(w, h)| serde_json::json!([w as f64 / 100.0, h as f64 / 100.0])))
             };
+        }
+        // the paper area a print is asked about is the person's: kept with their settings
+        if let Ok(v) = &r
+            && id == "app.printConfirmArea"
+            && params.get("m2").is_some()
+        {
+            let mm2 = (v.get("m2").and_then(Value::as_f64).unwrap_or(0.0) * 1e6).round() as u64;
+            self.ui.settings.print_confirm_area_mm2 = if params.get("m2").is_some_and(Value::is_null) { 0 } else { mm2 };
         }
         if r.is_ok() && id == "library.toggleFilters" {
             // the search field shows the active text or semantic filter: empty while the filters are off, back with them
@@ -2040,6 +2140,15 @@ impl LccApp {
                 // Menu clicks can arrive before the next frame updates last_time.
                 let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
                 self.ui.show_toast(Toast::new(ToastKind::Message, message, now));
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(v) = &r
+                    && id == "catalog.backup"
+                {
+                    let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default() {
+                        self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
+                    }
+                }
             }
         }
         match &r {
@@ -2677,6 +2786,13 @@ impl LccApp {
         self.control_rx = Some(rx);
     }
 
+    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup or restore
+    /// holds the rest of the frame, or a script watching its card would wait until it had ended.
+    fn screenshots(&mut self, ctx: &egui::Context) {
+        self.collect_screenshots(ctx);
+        self.issue_screenshots(ctx);
+    }
+
     /// Advance pending screenshots: wait (≥ 3 frames, ≥ 120 ms) until no renders are in flight
     /// (or a timeout), then capture — via the host's compositor, or headlessly
     /// ([`Self::headless_screenshot`]) when asked or when the compositor delivers nothing.
@@ -2978,6 +3094,19 @@ impl LccApp {
         if !self.synthetic.is_empty() {
             ctx.request_repaint();
         }
+        // a backup being built is of the library as it was: what would change it waits for as long as it takes (input and
+        // the control channel, above, go on: the card's Cancel is one of them)
+        #[cfg(not(target_arch = "wasm32"))]
+        if backup_ui::hold(self, ctx) {
+            self.screenshots(ctx);
+            return;
+        }
+        // a restore being made: the session holds no library until it ends, and what the frame would do waits
+        #[cfg(not(target_arch = "wasm32"))]
+        if restore_ui::hold(self, ctx) {
+            self.screenshots(ctx);
+            return;
+        }
         self.renderer.poll(ctx, &mut self.session);
         self.lap(&mut lap, "logic.renders");
         merge::poll(self, ctx);
@@ -3176,8 +3305,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.masks");
         enhance_pump::pump(self, ctx);
         self.lap(&mut lap, "logic.enhance");
-        self.collect_screenshots(ctx);
-        self.issue_screenshots(ctx);
+        self.screenshots(ctx);
         edit_in::show(self, ctx);
         video_ui::sync_focus(self, ctx);
         self.lap(&mut lap, "logic.editIn");
@@ -3369,6 +3497,10 @@ impl LccApp {
             self.session.segmenter.dir = if sam3.is_empty() { lcc_engine::config::default_sam3_dir() } else { Some(std::path::PathBuf::from(&sam3)) };
         }
         self.sam3_applied = Some(sam3);
+        // (0, or a stored figure out of range, is the usual area)
+        self.session.print_confirm_area_mm2 = Some(self.ui.settings.print_confirm_area_mm2)
+            .filter(|mm2| (10_000..=1_000_000_000).contains(mm2))
+            .unwrap_or(lcc_print::review::CONFIRM_AREA_MM2);
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {
@@ -3825,12 +3957,19 @@ impl LccApp {
         self.hover_preview = None;
         // …and the histogram sets this while the pointer rests on a clipping indicator
         self.clipping_preview = false;
-        self.ai_mask_detail(&ctx);
+        // (a backup being built is of the library as it was: what commits a finished job's result waits for it, as the
+        // polls in `logic` do behind `backup_ui::hold`)
+        let held = self.session.backup_running();
+        if !held {
+            self.ai_mask_detail(&ctx);
+        }
         // (lapped like the panels: a slow frame's log names what cost it)
         let mut lap = now_ms();
         self.background_prep(&ctx);
         self.lap(&mut lap, "prep.tick");
-        crate::panels::genfill::frame(self, &ctx);
+        if !held {
+            crate::panels::genfill::frame(self, &ctx);
+        }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
             // full-screen preview: the photo alone on black (the running tasks still say so,
@@ -3910,16 +4049,23 @@ impl LccApp {
         panels::plugins::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         camera_roll::prompt(self, &ctx);
-        export_task::poll(self, &ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        panels::plugins::poll(self, &ctx);
+        let held = self.session.backup_running();
+        if !held {
+            export_task::poll(self, &ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            panels::plugins::poll(self, &ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         panels::marketplace::poll(self, &ctx);
-        render_dng_task::poll(self, &ctx);
-        dng_update_task::poll(self, &ctx);
+        if !held {
+            render_dng_task::poll(self, &ctx);
+            dng_update_task::poll(self, &ctx);
+        }
         machine_test::poll(self, &ctx);
         panels::activity::show(self, &ctx);
-        export_task::poll_photos(self, &ctx);
+        if !held {
+            export_task::poll_photos(self, &ctx);
+        }
         pick::poll(self, &ctx);
         help_link::poll(self, &ctx);
         camera_roll::poll(self, &ctx);

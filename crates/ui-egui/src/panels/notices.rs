@@ -96,6 +96,16 @@ pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) 
 /// everything in memory. Tasks that lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop))
 /// are not asked about; the log names any still running as the window closes.
 pub fn may_close(app: &mut LccApp) -> bool {
+    // a restore moves the catalog's files: the app quits when it has ended, and its card says so
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.session.restore_running() {
+        app.quit_after_restore = true;
+        return false;
+    }
+    // the backup of this quit is being built: its card answers it
+    if app.session.backup_running() {
+        return false;
+    }
     if app.quit_confirmed {
         return closing(app);
     }
@@ -114,8 +124,7 @@ pub fn may_close(app: &mut LccApp) -> bool {
     // nothing changed since the last backup, nothing to ask
     #[cfg(not(target_arch = "wasm32"))]
     if app.exit_backup.is_none() && app.session.catalog_backup_wanted() {
-        app.quit_prompt =
-            Some(QuitPrompt::Backup(crate::i18n::tr("A backup of the catalog is due. Back it up now, before {app} quits?").to_string()));
+        app.quit_prompt = Some(QuitPrompt::Backup(backup_question()));
         return false;
     }
     if app.session.unsaved().is_none() {
@@ -253,11 +262,20 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
         return SystemQuit::Terminate;
     }
     // no question left and no wait: the user cancelled
-    if app.quit_prompt.is_none() && app.quit_drain.is_none() {
+    if app.quit_prompt.is_none() && app.quit_drain.is_none() && !app.quit_after_restore && !app.session.backup_running() {
         app.system_quit_owed = false;
         return SystemQuit::Cancel;
     }
     SystemQuit::Wait
+}
+
+/// The user called the quit off: a later quit is a new one. It doesn't log its tasks outlasting this one's wait, plug-in
+/// background work restarts, and the backup is asked about again if one is due (an answer given to this quit, such as
+/// Skip This Time or a backup already made, doesn't stand for the next).
+fn quit_called_off(app: &mut LccApp) {
+    app.quit_wait_timed_out = None;
+    app.exit_backup = None;
+    app.session.activity.quit_called_off();
 }
 
 /// The window closes now: the log names the tasks still running, which end with the process (once, and
@@ -284,11 +302,32 @@ pub(crate) fn still_running(activity: &lcc_engine::activity::Activity, when: &st
     activity.list().iter().map(|t| format!("quit: {} was still running {when}", t.label)).collect()
 }
 
-enum Choice {
+pub(crate) enum Choice {
     Retry,
     QuitAnyway,
     Cancel,
     Ok,
+}
+
+/// What the quit prompt asks when a backup is due.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn backup_question() -> String {
+    crate::i18n::tr("A backup of the catalog is due. Back it up now, before {app} quits?").to_string()
+}
+
+/// A modal card: `text`, then `hint` when given, then the buttons (a spinner in their place when `busy`); which button was
+/// clicked.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn card(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    text: &str,
+    hint: Option<&str>,
+    buttons: &[(&str, &str, Choice)],
+    busy: bool,
+) -> Option<usize> {
+    window(ctx, id, title, text, hint, buttons, busy)
 }
 
 /// Where the backup schedule is set, as the menu bar shows it ("Disable backups in Edit ▸ Catalog Settings…"),
@@ -412,6 +451,16 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
+    // a backup being built: its card, with the bytes so far and a way to stop it, and nothing of the quit flow behind it
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::backup_ui::show(app, ctx) {
+        return;
+    }
+    // a restore being made: the same card, with the bytes so far and a way to stop it until the first file moves
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::restore_ui::show(app, ctx) {
+        return;
+    }
     if let Some(drain) = app.quit_drain.clone() {
         drain_step(app, ctx, &drain);
         return;
@@ -436,6 +485,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             return;
         };
         app.quit_prompt = None;
+        if matches!(choice, Choice::Cancel | Choice::Ok) {
+            quit_called_off(app);
+        }
         if matches!(choice, Choice::QuitAnyway) {
             // plug-ins learn it is a quit, not the user's ✕, and get their window to wind down
             app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
@@ -465,18 +517,68 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         };
         app.quit_prompt = None;
         match choice {
-            Choice::Retry => app.exit_backup = Some(true),
+            // built beside the app, here, with its card: the app quits when it is made (`backup_ui`)
+            Choice::Retry => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    crate::backup_ui::start(app, ctx, crate::backup_ui::After::Quit);
+                    return;
+                }
+            }
             Choice::QuitAnyway => app.exit_backup = Some(false),
             Choice::Cancel | Choice::Ok => {
                 // this quit is over: a later one doesn't log its tasks outlasting this one's wait; plug-in background
                 // work restarts
-                app.quit_wait_timed_out = None;
-                app.session.activity.quit_called_off();
+                quit_called_off(app);
                 return;
             }
         }
         if may_close(app) {
             app.ui.quit = true;
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(QuitPrompt::BackupIncomplete(text)) = app.quit_prompt.clone() {
+        let buttons = [("quitBackupAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
+        let Some((_, _, choice)) = plain_window(ctx, "quit-backup-incomplete", "Backup", &text, None, &buttons).and_then(|i| buttons.get(i)) else {
+            return;
+        };
+        app.quit_prompt = None;
+        match choice {
+            Choice::QuitAnyway => {
+                if may_close(app) {
+                    app.ui.quit = true;
+                }
+            }
+            Choice::Retry | Choice::Cancel | Choice::Ok => quit_called_off(app),
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(QuitPrompt::BackupFailed(text)) = app.quit_prompt.clone() {
+        let buttons = [
+            ("quitBackupAgain", "Try Again", Choice::Retry),
+            ("quitBackupAnyway", "Quit Anyway", Choice::QuitAnyway),
+            ("quitCancel", "Cancel", Choice::Cancel),
+        ];
+        let Some((_, _, choice)) = plain_window(ctx, "quit-backup-failed", "The backup failed", &text, None, &buttons).and_then(|i| buttons.get(i))
+        else {
+            return;
+        };
+        app.quit_prompt = None;
+        match choice {
+            Choice::Retry => crate::backup_ui::start(app, ctx, crate::backup_ui::After::Quit),
+            Choice::QuitAnyway => {
+                // (asked about, and answered: no second backup in the exit hook)
+                app.exit_backup = Some(false);
+                if may_close(app) {
+                    app.ui.quit = true;
+                }
+            }
+            Choice::Cancel | Choice::Ok => {
+                quit_called_off(app);
+            }
         }
         return;
     }
@@ -505,8 +607,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
             Choice::Cancel | Choice::Ok => {
                 app.quit_prompt = None;
-                app.quit_wait_timed_out = None;
-                app.session.activity.quit_called_off();
+                quit_called_off(app);
             }
         }
         return;

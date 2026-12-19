@@ -1583,6 +1583,8 @@ fn main() -> std::process::ExitCode {
     if let Some(cli_args) = cli_args(argv0.as_deref(), args) {
         return lcc_cli::main_with(cli_args);
     }
+    // (so that a pressure level is already known when a job first asks)
+    lcc_sysmem::watch_pressure();
     let code = match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // what returning the error from `main` printed
@@ -1927,6 +1929,12 @@ fn run() -> eframe::Result {
                     let activity = app.session.activity.clone();
                     app.session.lens_db.fetch_on_first_run(&activity);
                 }
+                // scratch files of a print that was cut off by closing the app (they are rendered photos)
+                if let Some(root) = lcc_engine::spill::default_root()
+                    && let Err(e) = std::thread::Builder::new().name("scratch-sweep".into()).spawn(move || lcc_engine::spill::sweep(&root))
+                {
+                    log::warn!("could not clear old scratch files: {e}");
+                }
                 // the window and the app are up: a zip update that put this version here worked
                 lcc_engine::update::confirm_update();
                 app.hdr_display_sdr = !display.is_hdr();
@@ -2000,9 +2008,9 @@ fn run() -> eframe::Result {
                     app.ui.settings.gpu = false;
                     app.notices.push(notice);
                 }
-                let (midi_actions, midi_reload, midi_problem, midi_raw, midi_ports) = midi::start(cc.egui_ctx.clone());
+                let (midi_actions, midi_reload, midi_problem, midi_raw, midi_ports, midi_out) = midi::start(cc.egui_ctx.clone());
                 app.notices.extend(midi_problem);
-                app = app.with_midi(midi_actions, midi_reload).with_midi_surface(midi_raw, midi_ports);
+                app = app.with_midi(midi_actions, midi_reload).with_midi_surface(midi_raw, midi_ports, midi_out);
                 // requests from --control and from the control-surface listener
                 let (control_tx, control_rx) = std::sync::mpsc::channel();
                 let mut control_started = false;

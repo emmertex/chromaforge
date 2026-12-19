@@ -114,6 +114,13 @@ pub struct LibraryProblem {
     /// The library remembered by the settings was not there at launch (an unmounted drive, say): Try Again
     /// opens it only once a library is found there again, and never creates an empty one.
     pub never_create: bool,
+    /// A restore of the library at `path` did not finish (read from its journal, by [`LibraryProblem::new`]: a typed fact, not
+    /// something found in the error's words).
+    pub restore_unfinished: bool,
+    /// The catalog at `path` has a restore that can be undone, and backups that can be restored: offered for one that
+    /// will not open.
+    pub can_undo_restore: bool,
+    pub has_backups: bool,
 }
 
 /// Why a library didn't open, from its error: each gets its own words and actions. Only a catalog
@@ -135,6 +142,8 @@ pub enum ProblemKind {
     Missing,
     /// Not allowed to read or write it.
     Permission,
+    /// A restore of it was begun and did not finish: its files are part the backup's and part its own.
+    RestoreUnfinished,
     Other,
 }
 
@@ -171,6 +180,7 @@ impl ProblemKind {
             ProblemKind::Foreign => "foreign",
             ProblemKind::Missing => "missing",
             ProblemKind::Permission => "permission",
+            ProblemKind::RestoreUnfinished => "restoreUnfinished",
             ProblemKind::Other => "other",
         }
     }
@@ -184,6 +194,7 @@ impl ProblemKind {
             ProblemKind::Foreign => "This catalog belongs to another app",
             ProblemKind::Missing => "Your catalog can't be found",
             ProblemKind::Permission => "Your catalog can't be accessed",
+            ProblemKind::RestoreUnfinished => "Your catalog's restore did not finish",
             ProblemKind::NoLocation | ProblemKind::Other => "Your catalog couldn't be opened",
         }
     }
@@ -201,6 +212,9 @@ impl ProblemKind {
             }
             ProblemKind::Missing => "If it is on a drive that isn't connected, connect it and try again. Otherwise open or create another catalog.",
             ProblemKind::Permission => "{app} isn't allowed to read or write its folder. Check the folder's permissions, then try again.",
+            ProblemKind::RestoreUnfinished => {
+                "A restore of this catalog was begun and did not finish, so its files are part the backup's and part the original's. Nothing was deleted: what the restore replaced is in the catalog's `before-restore` folder. Finish the restore to carry it on to the end, or roll it back to put the catalog back as it was."
+            }
             ProblemKind::NoLocation | ProblemKind::Other => {
                 "Your photos and edits in it are untouched. You can try again (e.g. after closing another program that has it open or reconnecting its drive), open a different catalog or create a new one, or continue without a catalog, though then nothing you do is saved."
             }
@@ -209,17 +223,35 @@ impl ProblemKind {
 
     /// Try Again can help.
     pub fn retryable(self) -> bool {
-        !matches!(self, ProblemKind::Foreign | ProblemKind::Newer | ProblemKind::NoLocation)
+        !matches!(self, ProblemKind::Foreign | ProblemKind::Newer | ProblemKind::NoLocation | ProblemKind::RestoreUnfinished)
     }
 }
 
 impl LibraryProblem {
     /// The window for a library at `path` that failed to open with `error`.
     pub fn new(path: impl Into<String>, error: impl Into<String>) -> LibraryProblem {
-        LibraryProblem { path: path.into(), error: error.into(), can_retry: true, ..Default::default() }
+        let mut problem = LibraryProblem { error: error.into(), can_retry: true, ..Default::default() };
+        problem.set_path(path.into());
+        problem
+    }
+
+    /// The folder the problem is about, with what its records say can be done for it.
+    pub(crate) fn set_path(&mut self, path: String) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = Path::new(&path);
+            let there = !path.is_empty() && dir.is_dir();
+            self.restore_unfinished = there && lcc_catalog::restore_journal::unfinished(dir);
+            self.can_undo_restore = there && lcc_catalog::restore_apply::latest_restore(dir).is_ok_and(|s| s.is_some());
+            self.has_backups = there && lcc_catalog::library::list_backups(dir).iter().any(|b| b.problem.is_none());
+        }
+        self.path = path;
     }
 
     pub fn kind(&self) -> ProblemKind {
+        if self.restore_unfinished {
+            return ProblemKind::RestoreUnfinished;
+        }
         ProblemKind::of(&self.path, &self.error)
     }
 
@@ -595,6 +627,12 @@ enum Choice {
     Keep,
     /// The problem window: the New Library dialog.
     NewCatalog,
+    /// A restore that stopped: carry it on to the end.
+    FinishRestore,
+    /// A restore that stopped: put the catalog back as it was before it.
+    RollBackRestore,
+    UndoRestore,
+    RestoreBackup,
 }
 
 /// Whether dropped photos wait for a library ([`hold_dropped`]): none is open and the window
@@ -664,7 +702,7 @@ fn open(app: &mut LccApp, path: Option<String>, demo: bool) {
                     }
                 }
                 if let Some(path) = path {
-                    p.path = path;
+                    p.set_path(path);
                 }
                 p.error = e;
                 p.dismissed = false;
@@ -1165,6 +1203,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if problem.dismissed {
         return;
     }
+    // (the restore window it opened, and the restore itself, go first; this comes back if the catalog still isn't open)
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.session.restore_running() || matches!(app.catalog_ui.dialog, Some(crate::catalog_ui::CatalogDialog::RestoreCatalog(_))) {
+        return;
+    }
     if let Some(chooser) = &problem.chooser {
         // a dialog it opened (New Library's name) goes first; the list comes back after it
         if app.ui.dialog.is_none() {
@@ -1233,6 +1276,18 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    if problem.restore_unfinished {
+                        button(ui, "libraryFinishRestore", "Finish the Restore", true, Kind::Primary, Choice::FinishRestore);
+                        button(ui, "libraryRollBackRestore", "Roll Back", true, Kind::Secondary, Choice::RollBackRestore);
+                    } else if app.session.library.is_none() {
+                        // a catalog that won't open: what a restore did to it can be undone, and a backup can be put back
+                        if problem.can_undo_restore {
+                            button(ui, "libraryUndoRestore", "Undo Last Restore", true, Kind::Secondary, Choice::UndoRestore);
+                        }
+                        if problem.has_backups {
+                            button(ui, "libraryRestoreBackup", "Restore Catalog from Backup…", true, Kind::Secondary, Choice::RestoreBackup);
+                        }
+                    }
                     button(ui, "libraryRetry", "Try Again", problem.can_retry && kind.retryable(), Kind::Primary, Choice::Retry);
                     button(ui, "libraryQuit", "Quit", true, Kind::Ghost, Choice::Quit);
                 });
@@ -1296,7 +1351,42 @@ fn act(app: &mut LccApp, choice: Choice) {
             new_catalog_dialog(app);
         }
         Choice::Keep => app.library_problem = None,
+        Choice::UndoRestore => match app.run("catalog.restoreUndo", json!({"library": problem.path})) {
+            Ok(_) => open(app, Some(problem.path), false),
+            Err(e) => {
+                if let Some(p) = app.library_problem.as_mut() {
+                    p.error = e;
+                }
+            }
+        },
+        Choice::RestoreBackup => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Err(e) = crate::restore_ui::open_dialog(app, Some(problem.path))
+                && let Some(p) = app.library_problem.as_mut()
+            {
+                p.error = e;
+            }
+        }
+        Choice::FinishRestore | Choice::RollBackRestore => {
+            let finish = choice == Choice::FinishRestore;
+            let dir = std::path::PathBuf::from(&problem.path);
+            #[cfg(not(target_arch = "wasm32"))]
+            let done = if finish { lcc_engine::restore_session::finish_restore(&dir) } else { lcc_engine::restore_session::roll_back_restore(&dir) };
+            #[cfg(target_arch = "wasm32")]
+            let done: Result<(), lcc_engine::EngineError> = Err(lcc_engine::EngineError::Other("not available here".into()));
+            match done {
+                // the library is whole again: open it as any other (a failure to open says why in this window)
+                Ok(_) => open(app, Some(problem.path), false),
+                Err(e) => {
+                    if let Some(p) = app.library_problem.as_mut() {
+                        p.error = e.to_string();
+                    }
+                }
+            }
+        }
         Choice::Temporary => {
+            #[cfg(not(target_arch = "wasm32"))]
+            app.session.abandon_stopped_restore();
             if let Some(p) = app.library_problem.as_mut() {
                 p.dismissed = true;
             }
@@ -1306,6 +1396,17 @@ fn act(app: &mut LccApp, choice: Choice) {
         }
         Choice::Quit => app.ui.quit = true,
     }
+}
+
+/// A button of the problem window, pressed by a test.
+#[cfg(test)]
+pub(crate) fn choose_for_test(app: &mut LccApp, which: &str) {
+    let choice = match which {
+        "finishRestore" => Choice::FinishRestore,
+        "rollBackRestore" => Choice::RollBackRestore,
+        other => panic!("no such choice {other}"),
+    };
+    act(app, choice);
 }
 
 /// New Library… from the problem window: the New Library dialog, under the Pictures folder by default.

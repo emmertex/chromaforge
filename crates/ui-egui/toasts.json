@@ -18,6 +18,10 @@
    "class": "result"
   },
   {
+   "key": "apps/app/src/native_menu.rs::update::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "apps/web/src/web.rs::import_dropped::toast::Close the open dialog, then drop the files again",
    "class": "guidance"
   },
@@ -31,6 +35,30 @@
   },
   {
    "key": "apps/web/src/web.rs::logic::Toast::new::<text>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/backup_ui.rs::ended::toast::{} {}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/backup_ui.rs::ended::toast_error::<message.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/backup_ui.rs::ended::toast::Backup stopped",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/backup_ui.rs::failed::toast_error::<why>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/book.rs::toolbar::toast::·",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/book.rs::toolbar::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1128,6 +1156,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Reset",
    "class": "result"
   },
@@ -1148,11 +1180,11 @@
    "class": "progress"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
    "class": "failure"
   },
   {
@@ -1164,7 +1196,7 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
    "class": "failure"
   },
   {
@@ -2379,6 +2411,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/pick.rs::poll::toast::·",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/pick.rs::poll::toast_error::<e>",
    "class": "failure"
   },
@@ -2416,6 +2452,10 @@
   },
   {
    "key": "crates/ui-egui/src/print_ui.rs::run_inner::toast_error::<e.to_string()>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/print_ui.rs::start::toast_error::<msg>",
    "class": "failure"
   },
   {
@@ -2472,6 +2512,22 @@
   },
   {
    "key": "crates/ui-egui/src/render_dng_task.rs::poll::toast_error::Render to DNG stopped unexpectedly",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/restore_ui.rs::ended::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/restore_ui.rs::ended::toast_error::Some caches were not restored from the backup.",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/restore_ui.rs::ended::toast::Restore stopped",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/restore_ui.rs::ended::toast_error::<why>",
    "class": "failure"
   },
   {
