@@ -309,24 +309,32 @@ fn run(h: &mut Headless, command: &str, plugin: &str) -> Value {
 fn a_command_on_a_very_large_selection_says_what_was_left_out() {
     let many = lcc_engine::cmd::plugins::MAX_BATCH + 2;
 
-    let (_plugin, mut h) = demo_with("test.many", &job_module("test.many", &[], r#"{"ok":{}}"#));
-    select_many(&mut h, many);
-    assert_eq!(run(&mut h, "plugins.runItem", "test.many")["selectionLeftOut"], 2);
-    until(&mut h, "the job's note", |h| said(h, ""));
+    // (each part has its own plug-in, and the plug-in guard of the one before must be gone when the next is made: a guard
+    // held to the end of the test, shadowed or not, waits for itself)
+    {
+        let (_plugin, mut h) = demo_with("test.many", &job_module("test.many", &[], r#"{"ok":{}}"#));
+        select_many(&mut h, many);
+        assert_eq!(run(&mut h, "plugins.runItem", "test.many")["selectionLeftOut"], 2);
+        until(&mut h, "the job's note", |h| said(h, ""));
+    }
 
-    let (_plugin, mut h) = demo_with("test.asks", &command_module("test.asks", true, r#"{"ok":{"message":"Nothing to do"}}"#));
-    select_many(&mut h, many);
-    assert_eq!(run(&mut h, "plugin.prepare", "test.asks")["selectionLeftOut"], 2);
-    let r = run(&mut h, "plugin.run", "test.asks");
-    assert!(r["ran"] == false && r["selectionLeftOut"] == 2, "{r}");
-    assert_eq!(run(&mut h, "plugins.runItem", "test.asks")["selectionLeftOut"], 2);
-    until(&mut h, "the note with the message", |h| said(h, "Nothing to do"));
+    {
+        let (_plugin, mut h) = demo_with("test.asks", &command_module("test.asks", true, r#"{"ok":{"message":"Nothing to do"}}"#));
+        select_many(&mut h, many);
+        assert_eq!(run(&mut h, "plugin.prepare", "test.asks")["selectionLeftOut"], 2);
+        let r = run(&mut h, "plugin.run", "test.asks");
+        assert!(r["ran"] == false && r["selectionLeftOut"] == 2, "{r}");
+        assert_eq!(run(&mut h, "plugins.runItem", "test.asks")["selectionLeftOut"], 2);
+        until(&mut h, "the note with the message", |h| said(h, "Nothing to do"));
+    }
 
-    let (_plugin, mut h) = demo_with("test.text", &command_module("test.text", false, r#"{"ok":"All done"}"#));
-    assert_eq!(run(&mut h, "plugin.run", "test.text"), "All done", "nothing left out, nothing added");
-    select_many(&mut h, many);
-    let r = run(&mut h, "plugin.run", "test.text");
-    assert!(r["result"] == "All done" && r["selectionLeftOut"] == 2, "{r}");
-    run(&mut h, "plugins.runItem", "test.text");
-    until(&mut h, "the note with the answer", |h| said(h, "All done"));
+    {
+        let (_plugin, mut h) = demo_with("test.text", &command_module("test.text", false, r#"{"ok":"All done"}"#));
+        assert_eq!(run(&mut h, "plugin.run", "test.text"), "All done", "nothing left out, nothing added");
+        select_many(&mut h, many);
+        let r = run(&mut h, "plugin.run", "test.text");
+        assert!(r["result"] == "All done" && r["selectionLeftOut"] == 2, "{r}");
+        run(&mut h, "plugins.runItem", "test.text");
+        until(&mut h, "the note with the answer", |h| said(h, "All done"));
+    }
 }
