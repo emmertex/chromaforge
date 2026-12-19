@@ -109,6 +109,16 @@ fn edit(process: Process) -> DevelopSettings {
     s
 }
 
+/// [`edit`], `turned`: straightened and with a lens correction, so the geometry resamples the picture.
+fn warped_edit(process: Process, turned: bool) -> DevelopSettings {
+    let mut s = edit(process);
+    if turned {
+        s.crop.geometry.angle = 1.7;
+        s.optics.distortion = 20.0;
+    }
+    s
+}
+
 fn decode(bytes: &[u8], edge: usize, process: Process) -> (Rgb32f, SourceInfo) {
     load_bytes_with(bytes, edge, LoadOptions::of(&edit(process))).unwrap()
 }
@@ -153,7 +163,7 @@ fn a_v16_decode_measures_a_merges_noise_at_every_size_and_without_its_lens_corre
 }
 
 /// Focus stacks, merges of rendered photos and other programs' linear DNGs keep the noise measured on the render, and so
-/// does every merge under V14 and before.
+/// does every merge under V15 and before.
 #[test]
 fn sources_of_unknown_making_and_older_processes_measure_nothing() {
     use lcc_merge::DngSamples::{Half, U16};
@@ -174,44 +184,59 @@ fn sources_of_unknown_making_and_older_processes_measure_nothing() {
         ("a merge of rendered photos", rendered),
     ] {
         assert!(noise_of(&bytes, 2000).is_none(), "{what}");
-        // and V16 renders it as V14 does
-        let (a, ia) = decode(&bytes, 400, Process::V14);
+        // and V16 renders it as V15 does
+        let (a, ia) = decode(&bytes, 400, Process::V15);
         let (b, ib) = decode(&bytes, 400, Process::V16);
         let req = RenderRequest::fit(400, 400);
-        let (x, y) = (lcc_pipeline::render(&a, &ia, &edit(Process::V14), &req), lcc_pipeline::render(&b, &ib, &edit(Process::V16), &req));
-        assert!(x.image.data == y.image.data, "{what}: V16 differs from V14");
+        for turned in [false, true] {
+            let (x, y) = (
+                lcc_pipeline::render(&a, &ia, &warped_edit(Process::V15, turned), &req),
+                lcc_pipeline::render(&b, &ib, &warped_edit(Process::V16, turned), &req),
+            );
+            assert!(x.image.data == y.image.data, "{what}, turned {turned}: V16 differs from V15");
+        }
     }
     for bytes in [pixel_shift(&[]), photo_merge(Half, &[], Orientation::Normal, Some(MergeResult::Hdr))] {
-        for p in [Process::V8, Process::V13, Process::V14] {
+        for p in [Process::V8, Process::V13, Process::V14, Process::V15] {
             let (_, info) = decode(&bytes, 400, p);
             assert!(info.linear_noise.is_none() && info.sensor_noise.is_none(), "{p:?}");
         }
     }
 }
 
-/// A source decoded for V16 renders a V14 edit exactly as V14's own decode does, and V16 renders it differently; one decoded
-/// for V14 does not serve a V16 edit of a merge (it lacks the noise). A mosaic raw's does: V16 reads the same noise there.
+/// V16 is V15 and the noise of merges: a source decoded for V16 renders a V15 edit exactly as V15's own decode does, and V16
+/// renders it differently; one decoded for V15 does not serve a V16 edit of a merge (it lacks the noise). A mosaic raw's does:
+/// V16 reads the same noise there and gives V15's picture, also where the lens correction and the straightening resample it.
 #[test]
-fn a_v14_decode_of_a_merge_is_not_reused_for_v16() {
+fn a_v15_decode_of_a_merge_is_not_reused_for_v16() {
     let source = |bytes: &[u8], p: Process| {
         let (img, info) = decode(bytes, 400, p);
         DecodedSource { options: LoadOptions::of(&edit(p)), ..DecodedSource::new(Arc::new(img), Some(info)) }
     };
-    let (v14, v16) = (LoadOptions::of(&edit(Process::V14)), LoadOptions::of(&edit(Process::V16)));
+    let (v15, v16) = (LoadOptions::of(&edit(Process::V15)), LoadOptions::of(&edit(Process::V16)));
     let req = RenderRequest::fit(400, 400);
-    let render = |d: &DecodedSource, p: Process| lcc_pipeline::render(&d.image, d.info.as_ref().unwrap(), &edit(p), &req).image.data;
+    let turn = |d: &DecodedSource, p: Process, turned: bool| {
+        lcc_pipeline::render(&d.image, d.info.as_ref().unwrap(), &warped_edit(p, turned), &req).image.data
+    };
+    let render = |d: &DecodedSource, p: Process| turn(d, p, false);
     for merge in [pixel_shift(&[]), photo_merge(lcc_merge::DngSamples::Half, &[], Orientation::Normal, None)] {
-        let (old, new) = (source(&merge, Process::V14), source(&merge, Process::V16));
-        assert!(old.serves(&v14) && !old.serves(&v16), "a V14 decode has no noise for V16");
-        assert!(new.serves(&v14) && new.serves(&v16));
-        assert!(render(&old, Process::V14) == render(&new, Process::V14), "V14 renders the same from either decode");
-        assert!(render(&new, Process::V16) != render(&new, Process::V14), "V16 uses the merge's noise");
+        let (old, new) = (source(&merge, Process::V15), source(&merge, Process::V16));
+        assert!(old.serves(&v15) && !old.serves(&v16), "a V15 decode has no noise for V16");
+        assert!(new.serves(&v15) && new.serves(&v16));
+        assert!(render(&old, Process::V15) == render(&new, Process::V15), "V15 renders the same from either decode");
+        for turned in [false, true] {
+            assert!(turn(&new, Process::V16, turned) != turn(&new, Process::V15, turned), "V16 uses the merge's noise");
+        }
     }
     let mosaic = crate::tests_sensor_noise::noisy_dng(640, 480, 5);
-    let (old, new) = (source(&mosaic, Process::V14), source(&mosaic, Process::V16));
-    assert!(old.serves(&v16) && new.serves(&v14), "a mosaic raw is not decoded again");
+    let (old, new) = (source(&mosaic, Process::V15), source(&mosaic, Process::V16));
+    assert!(old.serves(&v16) && new.serves(&v15), "a mosaic raw is not decoded again");
     assert!(new.info.as_ref().unwrap().linear_noise.is_none());
-    assert!(render(&old, Process::V14) == render(&new, Process::V16), "a mosaic raw looks the same on V14 and V16");
+    for turned in [false, true] {
+        assert!(turn(&old, Process::V15, turned) == turn(&new, Process::V16, turned), "a mosaic raw looks the same on V15 and V16, turned {turned}");
+    }
+    // (the turned edit does go through the resample that V15 changed)
+    assert!(turn(&new, Process::V16, true) != turn(&new, Process::V14, true), "V16 has V15's resample");
 }
 
 /// Viewing a merge on V16 writes nothing to the catalog: no measurement on the photo, its copy or the log.
@@ -256,8 +281,8 @@ fn a_smart_preview_carries_a_merges_noise() {
     assert_eq!(back.and_then(|i| i.linear_noise).unwrap().steps.last(), Some(&fit));
     let (_, _, back) = crate::smart::decode_fit(&bytes, Some(img.width / 4)).unwrap();
     assert!(back.is_none_or(|i| i.linear_noise.is_none()), "a picture decoded smaller keeps none");
-    // V14's proxies have no trace of it
-    let (img, info) = decode(&pixel_shift(&[]), 600, Process::V14);
+    // V15's proxies have no trace of it
+    let (img, info) = decode(&pixel_shift(&[]), 600, Process::V15);
     let old = crate::smart::encode(&img, Some(&info)).unwrap();
     assert!(!old.windows(12).any(|w| w == b"linear_noise"));
     assert!(bytes.windows(12).any(|w| w == b"linear_noise"));

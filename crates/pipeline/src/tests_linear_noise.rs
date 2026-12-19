@@ -344,7 +344,7 @@ fn a_dark_noisy_picture_stored_from_zero_is_measured() {
 }
 
 /// The render reads a merge's noise from V16 on, carried to its own size and under its white balance, and has another key
-/// for it; up to V14 a source that has it renders exactly as one without, so a decode made for V16 serves any edit.
+/// for it; up to V15 a source that has it renders exactly as one without, so a decode made for V16 serves any edit.
 #[test]
 fn only_v16_reads_a_merges_noise() {
     use crate::sensor_noise::LinearSourceNoise;
@@ -381,6 +381,19 @@ fn only_v16_reads_a_merges_noise() {
                 let got = crate::colour_noise(&img, &info, &plan).unwrap();
                 assert_eq!((got.model.alpha, got.model.beta, got.ymax), (want.model.alpha, want.model.beta, want.ymax), "{w} × {h}");
             }
+            // straightened: through process V15's resample, which leaves more of the noise than a bilinear sample
+            let mut turned = s.clone();
+            turned.crop.geometry.angle = 1.3;
+            let plan = crate::plan(&img, &info, &turned, &req);
+            let steps = plan.whole_frame.noise_steps(img.width, img.height, plan.full_size.0, plan.full_size.1);
+            assert!(steps.contains(&Resample::CatmullRom), "{steps:?}");
+            let got = crate::colour_noise(&img, &info, &plan).unwrap().model;
+            let level = |last: Resample| {
+                let steps: Vec<Resample> = steps.iter().map(|s| if *s == Resample::CatmullRom { last } else { *s }).collect();
+                source.joint_noise(&steps, crate::local::wb_matrix_for(&info, &turned)).unwrap().model
+            };
+            assert_eq!((got.alpha, got.beta), (level(Resample::CatmullRom).alpha, level(Resample::CatmullRom).beta));
+            assert!(got.alpha[0] > 1.1 * level(Resample::Bilinear).alpha[0]);
         }
     }
 }

@@ -21,6 +21,12 @@ pub(super) fn row(app: &mut LccApp, ui: &mut egui::Ui) {
     let entries: Vec<PanelId> =
         crate::panels::strip::strip_panels(app).into_iter().filter(|p| *p != PanelId::Edit && (dense || *p != PanelId::Reset)).collect();
     let develop = app.session.active().and_then(|id| app.session.develop_of(id));
+    // the new look: one joined strip across the panel, Reset in its last cell
+    if let Some(style) = crate::look::dense(ui) {
+        let tools: Vec<PanelId> = entries.iter().copied().filter(|p| *p != PanelId::Reset).collect();
+        dense_row(app, ui, style, has_photo, &tools, develop.as_deref());
+        return;
+    }
     let width = ui.available_width();
     let count = entries.len() + 1;
     let (row_h, button_w, gap) = if dense {
@@ -141,6 +147,119 @@ fn move_entry(app: &mut LccApp, shown: &[PanelId], from: usize, to: usize) {
     let _ = app.run("panel.order", json!({"order": full}));
 }
 
+/// The joined tool strip of the new look: Edit, the tools in the user's order, then Reset, in cells that
+/// share the panel's width from margin to margin, with the room of one pad under it.
+fn dense_row(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    s: &'static crate::look::Style,
+    has_photo: bool,
+    tools: &[PanelId],
+    develop: Option<&lcc_develop::DevelopSettings>,
+) {
+    use crate::look::{Draw, Is, Mark, parts::state_of};
+    let g = &s.grid;
+    let width = ui.available_width();
+    let (row, _) = ui.allocate_exact_size(vec2(width, g.form_row + g.pad), egui::Sense::hover());
+    let strip = egui::Rect::from_min_size(row.min + vec2(g.margin, 0.0), vec2((width - 2.0 * g.margin).max(1.0), g.form_row));
+    let d = Draw::of(ui);
+    let count = tools.len() + 2;
+    let joints = d.joined(strip, &[count]);
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let mut cells: Vec<(String, Icon, bool, bool, String, String, Option<RightPanel>)> = Vec::new();
+    // Edit: the Develop panels, with no tool's drawer over them
+    let sc = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "panel.edit");
+    cells.push((
+        "toolsEdit".into(),
+        Icon::Sliders,
+        app.ui.right == RightPanel::Edit,
+        has_photo,
+        crate::i18n::tr("Edit").to_string(),
+        crate::widgets::command_tooltip(ui, "Edit", sc),
+        None,
+    ));
+    for p in tools {
+        if *p == PanelId::Profiles {
+            let sc = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "panel.profiles");
+            cells.push((
+                "profileBrowser".into(),
+                Icon::ProfileGrid,
+                app.ui.right == RightPanel::Profiles,
+                has_photo,
+                crate::i18n::tr("Browse Profiles").to_string(),
+                crate::widgets::command_tooltip(ui, "Browse Profiles", sc),
+                None,
+            ));
+            continue;
+        }
+        let Some((id, icon, panel, tip, needs_photo)) = crate::panels::strip::entry(*p) else { continue };
+        let video = crate::video_ui::blocked(app, &format!("panel.{id}"));
+        let sc = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &format!("panel.{id}"));
+        let tip = if video { crate::i18n::tr(crate::video_ui::NOT_FOR_VIDEO).to_string() } else { crate::widgets::command_tooltip(ui, tip, sc) };
+        cells.push((
+            id.to_string(),
+            icon,
+            app.ui.right == panel,
+            (has_photo || !needs_photo) && !video,
+            crate::i18n::tr(entry_name(*p)).to_string(),
+            tip,
+            Some(panel),
+        ));
+    }
+    cells.push((
+        "toolsReset".into(),
+        Icon::Reset,
+        false,
+        has_photo,
+        crate::i18n::tr("Reset").to_string(),
+        super::super::edit::reset_tip(&app.ui.settings.keymap, mac),
+        None,
+    ));
+    let last = cells.len().saturating_sub(1);
+    let mut action: Option<String> = None;
+    // the chosen cell is drawn last: it lies in front of its neighbours
+    let order =
+        (0..cells.len()).filter(|i| !cells.get(*i).is_some_and(|c| c.2)).chain((0..cells.len()).filter(|i| cells.get(*i).is_some_and(|c| c.2)));
+    for i in order.collect::<Vec<_>>() {
+        let (Some(j), Some((id, icon, on, enabled, name, tip, panel))) = (joints.get(i), cells.get(i)) else { continue };
+        let resp = ui.interact(j.content, ui.id().with(("tool-strip", id)), if *enabled { egui::Sense::click() } else { egui::Sense::hover() });
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, *enabled, *on, name.as_str()));
+        crate::widgets::register(ui.ctx(), format!("icon:{id}"), j.content);
+        d.joint(j, Mark::Icon(*icon, name.as_str()), state_of(&resp, Is { selected: *on, enabled: *enabled }));
+        if let Some(panel) = panel
+            && develop.is_some_and(|dv| applied(dv, *panel))
+        {
+            // the tool has been applied to this photo: a dot under its icon
+            ui.painter().circle_filled(egui::pos2(j.content.center().x, j.content.bottom() - 3.0), 1.5, Tokens::get(ui.ctx()).pick);
+        }
+        let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip.as_str()) };
+        if resp.clicked() {
+            action = Some(match (i, panel) {
+                (0, _) => {
+                    if *on {
+                        String::new()
+                    } else {
+                        "panel.edit".into()
+                    }
+                }
+                (n, _) if n == last => "develop.reset".into(),
+                // the tool in use: its drawer closes, back to the panels
+                (_, _) => {
+                    let cmd = if id == "profileBrowser" { "profiles" } else { id.as_str() };
+                    if *on { "panel.edit".into() } else { format!("panel.{cmd}") }
+                }
+            });
+        }
+        if panel.is_some() {
+            crate::panels::classic::side_menu(app, &resp, crate::panels::strip::strip_declared(ModuleId::Develop));
+        }
+    }
+    if let Some(cmd) = action.filter(|c| !c.is_empty()) {
+        let _ = app.run(&cmd, json!({}));
+    }
+}
+
+/// Whether a tool has left something on the photo's settings.
 fn applied(d: &lcc_develop::DevelopSettings, tool: RightPanel) -> bool {
     match tool {
         RightPanel::Crop => d.crop != lcc_develop::Crop::default(),

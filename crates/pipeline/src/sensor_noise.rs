@@ -96,6 +96,10 @@ pub enum Resample {
     /// A bilinear sample at a phase that varies over the picture (a rotation, a scale that is not 1, a lens warp): the
     /// phase spread evenly over the pixel.
     Bilinear,
+    /// [`Resample::Shift`] with a Catmull-Rom sample (process V15's geometry resample, `WarpFilter::CatmullRomClamped`).
+    ShiftCatmullRom { x: f32, y: f32 },
+    /// [`Resample::Bilinear`] with a Catmull-Rom sample.
+    CatmullRom,
     /// The picture turned or flipped as the orientation says (a lag moves with the pixels; nothing is filtered).
     Orient(lcc_geom::Orientation),
 }
@@ -317,6 +321,21 @@ impl AxisKernel {
         AxisKernel::phases(&[t])
     }
 
+    /// A Catmull-Rom sample at a phase spread evenly over the pixel (four taps, [`lcc_raster::sample::catmull_rom_taps`]):
+    /// the noise of process V15's geometry resample. Its clamp to the two nearest pixels is not linear and is left out: on
+    /// noise it is almost never what decides (white noise through the clamped sampler keeps 0.809 of its amplitude,
+    /// through the linear one 0.813, lag-1 correlations 0.143 and 0.141).
+    fn catmull_rom() -> AxisKernel {
+        const PHASES: usize = 16;
+        AxisKernel::phases_of(&(0..PHASES).map(|p| (p as f64 + 0.5) / PHASES as f64).collect::<Vec<_>>(), catmull_rom_weights)
+    }
+
+    /// A Catmull-Rom sample at the fractional offset `t` everywhere ([`AxisKernel::shift`]'s rule for `t`).
+    fn shift_catmull_rom(t: f32) -> AxisKernel {
+        let t = if t.is_finite() { f64::from(t).rem_euclid(1.0) } else { 0.0 };
+        AxisKernel::phases_of(&[t], catmull_rom_weights)
+    }
+
     /// Bilinear samples at the phases `ts`, each a share of the outputs.
     fn phases(ts: &[f64]) -> AxisKernel {
         AxisKernel::phases_of(ts, |t| vec![1.0 - t, t])
@@ -343,6 +362,11 @@ impl AxisKernel {
         }
         AxisKernel(k)
     }
+}
+
+/// The four Catmull-Rom weights at phase `t`, as `f64`.
+fn catmull_rom_weights(t: f64) -> Vec<f64> {
+    lcc_raster::sample::catmull_rom_taps(t as f32).iter().map(|&w| f64::from(w)).collect()
 }
 
 /// Side of the flat synthetic mosaic a demosaic's response to noise is measured on.
@@ -539,6 +563,8 @@ fn carried(transfer: Transfer, (a, b): (f64, f64), multipliers: [f32; 3], matrix
             Resample::Resize { from, to, filter } => (AxisKernel::resize(from.0, to.0, filter)?, AxisKernel::resize(from.1, to.1, filter)?),
             Resample::Shift { x, y } => (AxisKernel::shift(x), AxisKernel::shift(y)),
             Resample::Bilinear => (AxisKernel::bilinear(), AxisKernel::bilinear()),
+            Resample::ShiftCatmullRom { x, y } => (AxisKernel::shift_catmull_rom(x), AxisKernel::shift_catmull_rom(y)),
+            Resample::CatmullRom => (AxisKernel::catmull_rom(), AxisKernel::catmull_rom()),
             Resample::Orient(o) => {
                 shot = shot.oriented(o);
                 read = read.oriented(o);

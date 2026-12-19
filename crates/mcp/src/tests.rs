@@ -910,3 +910,39 @@ fn every_enum_in_the_helper_tools_is_a_list_of_strings() {
     }
     assert!(bad.is_empty(), "non-string enums: {bad:?}");
 }
+
+/// A typed error keeps its kind and figures through the headless backend and into the tool result; every other
+/// error is the message alone.
+#[test]
+fn a_typed_error_reaches_the_tool_result() {
+    let step = |kind: &str| json!({"command": "test.typedError", "params": {"kind": kind}});
+    let mut h = Headless::demo();
+    let e = h.call_typed("engine.execute", step("resourceLimit")).unwrap_err();
+    assert_eq!(e.kind.as_deref(), Some("resourceLimit"));
+    assert_eq!(e.data.as_ref().unwrap()["advice"][0]["kind"], "fewerPhotos");
+    assert_eq!(h.call("engine.execute", step("resourceLimit")), Err("too large for this computer".to_string()));
+    // as the app's control server: a menu click's reply has no kind
+    assert_eq!(h.call_typed("ui.menu.invoke", step("resourceLimit")).unwrap_err().kind, None);
+
+    let r = call_tool(&mut h, "command_run", &json!({"id": "test.typedError", "params": {"kind": "needsConfirmation"}}));
+    assert!(r.is_error, "{r:?}");
+    let fields = r.structured.clone().unwrap();
+    assert_eq!(fields["errorKind"], "needsConfirmation");
+    assert_eq!(fields["errorData"]["paperAreaMm2"], 7_484_400);
+    assert_eq!(fields["error"], "confirm this print");
+    assert_eq!(r.to_value()["structuredContent"], fields);
+    let r = call_tool(&mut h, "run_command", &json!({"command": "test.typedError", "params": {"kind": "modelMissing"}}));
+    assert_eq!(r.structured.unwrap()["errorData"], json!({"model": "sam3"}));
+
+    let plain = call_tool(&mut h, "command_run", &json!({"id": "test.typedError", "params": {"kind": "x"}}));
+    assert!(plain.is_error && plain.structured.is_none(), "{plain:?}");
+
+    let steps = json!({"stop_on_error": false, "steps": [
+        {"id": "test.typedError", "params": {"kind": "cancelled"}},
+        {"id": "test.typedError", "params": {"kind": "x"}},
+    ]});
+    let r = call_tool(&mut h, "command_batch", &steps).structured.unwrap();
+    assert_eq!(r["results"][0]["errorKind"], "cancelled");
+    assert!(r["results"][0].get("errorData").is_none(), "{r}");
+    assert!(r["results"][1].get("errorKind").is_none(), "{r}");
+}

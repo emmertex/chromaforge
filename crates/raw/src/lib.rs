@@ -93,6 +93,7 @@ pub use preview::{
 };
 pub use semantic::{SemanticMask, semantic_masks};
 pub use sensor_window::{SensorWindow, WindowRead, read_sensor_window, sensor_window};
+pub use vendor::corrects_in_camera as nikon_corrects_lens;
 
 /// The sensor's clip level on normalised samples (black subtracted, white = 1): a sample at or above it counts as
 /// clipped. The one number the preview's look fit (`sensor_clip`), the loupe and export's binned development, the

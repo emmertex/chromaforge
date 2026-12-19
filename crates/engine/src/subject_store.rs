@@ -29,7 +29,7 @@ pub const DIR: &str = "subject-masks";
 /// The model the selections are of: a file of another model is never read.
 const MODEL: &str = "birefnet-lite";
 /// The file name's extension (and, with `.part` after it, a file being written).
-const EXT: &str = "lcsm";
+pub(crate) const EXT: &str = "lcsm";
 /// The cap of a library with few photos.
 pub const BASE_BYTES: u64 = 512 << 20;
 /// What one photo's selection takes (60 Canon R5 C photos measured 2.7–3.4 MB each, 3.1 MB median).

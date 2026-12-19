@@ -771,6 +771,14 @@ fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 c.on_hover_text(tr("Settings → External Editing → Edit In turns the question back on"));
             }
             ui.add_space(6.0);
+            if crate::look::dense(ui).is_some() {
+                match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:editInCancel", true), ("Edit", "button:editInGo", true)]) {
+                    Some(0) => cancel = true,
+                    Some(_) => go = true,
+                    None => {}
+                }
+                return;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 use crate::button::{Button, Kind};
                 go = Button::new("Edit").kind(Kind::Primary).widget("button:editInGo").show(ui).clicked();
