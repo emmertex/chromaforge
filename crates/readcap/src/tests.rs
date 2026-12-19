@@ -34,6 +34,36 @@ fn kind(r: Result<Vec<u8>, ReadError>) -> &'static str {
     }
 }
 
+/// A folder listing stops at the cap and says so: exactly the cap is the whole folder, one more is not, and nothing past
+/// the cap is looked at.
+#[test]
+fn a_listing_is_capped_and_says_when_it_stopped() {
+    let d = Dir::new("list");
+    for i in 0..5 {
+        d.file(&format!("f{i}"), b"x");
+    }
+    let names = |l: &Listing| {
+        let mut n: Vec<String> = l.entries.iter().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        n.sort();
+        n
+    };
+    let all = list_dir_capped(&d.0, 5).unwrap();
+    assert_eq!((all.entries.len(), all.truncated, all.unreadable), (5, false, 0), "exactly the cap is the whole folder");
+    assert_eq!(names(&all), ["f0", "f1", "f2", "f3", "f4"]);
+    let some = list_dir_capped(&d.0, 4).unwrap();
+    assert_eq!((some.entries.len(), some.truncated), (4, true), "one past the cap");
+    let roomy = list_dir_capped(&d.0, 6).unwrap();
+    assert_eq!((roomy.entries.len(), roomy.truncated), (5, false));
+    let none = list_dir_capped(&d.0, 0).unwrap();
+    assert_eq!((none.entries.len(), none.truncated), (0, true), "a cap of nothing looks at nothing and says the folder has entries");
+    let empty = Dir::new("list-empty");
+    let l = list_dir_capped(&empty.0, 0).unwrap();
+    assert_eq!((l.entries.len(), l.truncated), (0, false), "an empty folder is not truncated at any cap");
+    // a missing folder and a file are the folder's own errors
+    assert_eq!(list_dir_capped(&d.0.join("missing"), 5).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(list_dir_capped(&d.file("plain", b"x"), 5).is_err());
+}
+
 /// The cap is inclusive: a file of `max` bytes is read, one of `max + 1` is not, and an empty file is a file.
 #[test]
 fn the_cap_is_inclusive() {

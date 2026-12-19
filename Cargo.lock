@@ -4768,6 +4768,7 @@ dependencies = [
  "lcc-pdf",
  "lcc-pipeline",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-video",
  "lcc-video-export",
  "lewton",

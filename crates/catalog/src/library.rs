@@ -498,12 +498,11 @@ const MAX_BACKUP_SCAN: usize = 100_000;
 /// The paths in `root`, at most `cap` of them; a folder with more says so in the log (the rest are not looked at, so
 /// the newest backup or the oldest to prune may be among them). `None` if the folder can't be listed.
 fn list_capped(root: &Path, cap: usize) -> Option<Vec<PathBuf>> {
-    let mut entries = std::fs::read_dir(root).ok()?.filter_map(|e| e.ok().map(|e| e.path()));
-    let listed: Vec<PathBuf> = entries.by_ref().take(cap).collect();
-    if entries.next().is_some() {
+    let listing = lcc_readcap::list_dir_capped(root, cap).ok()?;
+    if listing.truncated {
         log::warn!("backups: {} holds more than {cap} entries; only the first {cap} were looked at", root.display());
     }
-    Some(listed)
+    Some(listing.entries.iter().map(std::fs::DirEntry::path).collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

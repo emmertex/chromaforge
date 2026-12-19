@@ -195,5 +195,33 @@ pub fn read_prefix_from(mut r: impl Read, max: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// A folder's entries, at most as many as the caller allows.
+#[derive(Debug)]
+pub struct Listing {
+    /// The entries that were read, in the order the file system gave them.
+    pub entries: Vec<std::fs::DirEntry>,
+    /// Entries that could not be read (they count toward the cap).
+    pub unreadable: usize,
+    /// The folder holds more than the cap: the rest were not looked at, so what is wanted (the newest backup, a file that
+    /// has just arrived) may be among them. A caller says so rather than present the listing as the folder.
+    pub truncated: bool,
+}
+
+/// The entries of the folder `dir`, at most `cap` of them (one that cannot be read counts as one): a folder of millions of
+/// entries cannot grow the listing, or the time spent on it, without bound. Not recursive; a link is an entry like any
+/// other (the caller looks at what it needs of it). The error is the folder's own (it is missing, or cannot be read).
+pub fn list_dir_capped(dir: &Path, cap: usize) -> io::Result<Listing> {
+    let mut read = std::fs::read_dir(dir)?;
+    let mut listing = Listing { entries: Vec::new(), unreadable: 0, truncated: false };
+    for entry in read.by_ref().take(cap) {
+        match entry {
+            Ok(e) => listing.entries.push(e),
+            Err(_) => listing.unreadable += 1,
+        }
+    }
+    listing.truncated = read.next().is_some();
+    Ok(listing)
+}
+
 #[cfg(test)]
 mod tests;

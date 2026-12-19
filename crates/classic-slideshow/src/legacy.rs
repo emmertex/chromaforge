@@ -651,27 +651,18 @@ pub fn read_template_folder_noted(dir: &Path, photo_file: &dyn Fn(u64) -> Option
 
 fn read_folder(dir: &Path, max_scan: usize, max_files: usize, photo_file: &dyn Fn(u64) -> Option<String>) -> FolderRead {
     let mut r = FolderRead::default();
-    let mut entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
+    let listing = match lcc_readcap::list_dir_capped(dir, max_scan) {
+        Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return r,
         Err(e) => {
             r.list_error = Some(e.to_string());
             return r;
         }
     };
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
-    for entry in entries.by_ref().take(max_scan) {
-        match entry {
-            Ok(e) => {
-                let p = e.path();
-                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
-                    files.push(p);
-                }
-            }
-            Err(_) => r.unreadable_entries += 1,
-        }
-    }
-    r.scan_truncated = entries.next().is_some();
+    let files_of: Vec<std::path::PathBuf> = listing.entries.iter().map(std::fs::DirEntry::path).collect();
+    let mut files: Vec<std::path::PathBuf> = files_of.into_iter().filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json"))).collect();
+    r.unreadable_entries += listing.unreadable;
+    r.scan_truncated = listing.truncated;
     let key = |p: &std::path::PathBuf| (p.file_name().map(|n| n.to_string_lossy().to_lowercase()), p.clone());
     files.sort_by_key(key);
     if files.len() > max_files {
