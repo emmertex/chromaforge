@@ -83,8 +83,9 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// per cent of gain at the edge); `FixVignetteRadial` follows the optical frame the pipeline's lens uses (a sub-pixel move of
 /// every DNG and Fujifilm vignette); a Fujifilm RAF's list applies the vignette gain before the warp; and a crop one pixel
 /// across is no crop in any reader (`lcc_raw::Rect::default_crop`). (`LOOK_VERSION` 31 covers the fitted looks.)
-/// 97: the in-file distortion correction of ten more Nikon Z bodies is read (`LOOK_VERSION` 32 for their looks).
-pub const RENDER_CACHE_VERSION: u64 = 97;
+/// 98: a Nikon DSLR raw whose lens only the maker note names takes that lens's database profile, when its switch is
+/// on (97 is taken by the Nikon Z corrections).
+pub const RENDER_CACHE_VERSION: u64 = 98;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
