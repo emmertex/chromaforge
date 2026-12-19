@@ -11,6 +11,7 @@ pub mod icons;
 pub mod layout;
 pub mod loupedeck;
 pub mod midi;
+pub mod midi_layouts;
 pub mod motion;
 pub mod pickup;
 pub mod profile;

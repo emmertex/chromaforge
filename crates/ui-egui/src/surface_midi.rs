@@ -86,6 +86,7 @@ fn wanted(app: &LccApp) -> BTreeSet<String> {
 
 /// Every frame: tell the port thread which ports to hold, and feed what they sent to the engine.
 pub fn tick(app: &mut LccApp) {
+    add_layouts(app);
     let want = wanted(app);
     app.surface.midi.ports.set_wanted(want);
     let mut got = Vec::new();
@@ -101,6 +102,43 @@ pub fn tick(app: &mut LccApp) {
         feed(app, &port, &bytes);
     }
     send_feedback(app);
+}
+
+/// A controller we know shows up for the first time: its built-in layout goes into the profile
+/// (its controls named, and bound where nothing is bound yet), and a message says so.
+fn add_layouts(app: &mut LccApp) {
+    let s = app.surface.settings();
+    if !s.enabled || !s.midi.enabled {
+        return;
+    }
+    let new: Vec<ls::midi_layouts::MidiLayout> = app
+        .surface
+        .midi
+        .ports
+        .found()
+        .iter()
+        .filter(|p| s.midi.wants_port(&p.name))
+        .filter_map(|p| ls::midi_layouts::for_port(&p.name))
+        .filter(|l| !s.midi.layouts.contains(l.id))
+        .collect();
+    for layout in new {
+        ls::midi_layouts::apply(app.surface.runtime.settings_mut(), &layout);
+        app.surface.changed();
+        app.surface.info = Some(crate::i18n::tr_format!("{name} is set up: its knobs, fader and buttons are ready to use.", name = layout.name));
+    }
+}
+
+/// `surface.midiLayout {layout}`: add a built-in layout again (its controls' names, and bindings
+/// for controls with nothing bound). `layout`: its id or name.
+pub fn layout_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let want = p.get("layout").and_then(Value::as_str).ok_or("surface.midiLayout: give `layout` (behringer.xTouchMini)")?;
+    let layout = ls::midi_layouts::layouts()
+        .into_iter()
+        .find(|l| l.id == want || l.name.eq_ignore_ascii_case(want))
+        .ok_or_else(|| format!("surface.midiLayout: no built-in layout `{}`", ls::protocol::clean(want)))?;
+    let added = ls::midi_layouts::apply(app.surface.runtime.settings_mut(), &layout);
+    app.surface.changed();
+    Ok(json!({"layout": layout.id, "added": added}))
 }
 
 /// What every MIDI control should show now: (control, message). The controls are those Settings
@@ -235,6 +273,7 @@ pub fn state(app: &LccApp) -> Value {
         "feedback": s.feedback,
         "ports": ports,
         "controls": s.controls,
+        "layouts": ls::midi_layouts::layouts().iter().map(|l| json!({"id": l.id, "name": l.name, "added": s.layouts.contains(l.id)})).collect::<Vec<_>>(),
         "last": app.surface.midi.last.as_ref().map(|(port, control)| json!({"port": port, "control": control})),
     })
 }

@@ -207,16 +207,16 @@ fn values_and_lights_go_back_to_the_controller() {
     p.base.insert("midi.note.1.10".into(), Binding::command("develop.autoSync"));
     s.midi.controls.insert("midi.cc.1.7".into(), MidiControl { mode: CcMode::Absolute, name: String::new() });
     s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: String::new() });
-    s.midi.ports.insert("X-TOUCH MINI".into(), true);
+    s.midi.ports.insert("Studio Keyboard".into(), true);
     s.midi.pickup = false;
     let mut h = demo(s);
-    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "X-TOUCH MINI".into(), open: true, error: None }];
+    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "Studio Keyboard".into(), open: true, error: None }];
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.surface.midi.out = Some(tx);
     open_photo(&mut h);
     frames(&mut h, 5);
     let first = sent(&rx);
-    let port = |b: &[u8]| ("X-TOUCH MINI".to_string(), b.to_vec());
+    let port = |b: &[u8]| ("Studio Keyboard".to_string(), b.to_vec());
     // the fader and the knob with ends go to the middle (0 sits there), the Auto Sync light is off;
     // the endless knob gets nothing (built-in layouts drive rings)
     assert!(first.contains(&port(&[0xE0, 0, 64])), "{first:?}");
@@ -254,21 +254,64 @@ fn values_and_lights_go_back_to_the_controller() {
 }
 
 #[test]
+fn an_x_touch_mini_works_as_soon_as_it_is_plugged_in() {
+    let mut s = settings();
+    let profile = s.profile.clone();
+    // a binding the user made before plugging it in stays
+    s.profiles.iter_mut().find(|p| p.name == profile).unwrap().base.insert("midi.cc.11.2".into(), Binding::value("effects.clarity"));
+    let mut h = demo(s);
+    open_photo(&mut h);
+    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "X-TOUCH MINI".into(), open: false, error: None }];
+    frames(&mut h, 3);
+    assert!(h.app.surface.midi.ports.wanted.read().unwrap().contains("X-TOUCH MINI"), "a controller we know is used without asking");
+    assert!(h.app.surface.settings().midi.layouts.contains("behringer.xTouchMini"));
+    let p = h.app.surface.settings().active_profile().unwrap().clone();
+    assert_eq!(p.base.get("midi.cc.11.1"), Some(&Binding::value("light.exposure")));
+    assert_eq!(p.base.get("midi.cc.11.2"), Some(&Binding::value("effects.clarity")), "the user's binding stays");
+    assert_eq!(h.app.surface.settings().midi.name_of("midi.cc.11.9"), "Fader A");
+    // knob 1 (absolute, at the middle where Exposure 0 sits) turns Exposure up
+    for v in [64u8, 80, 100] {
+        midi(&mut h, &[0xBA, 1, v]);
+        h.step();
+    }
+    rest(&mut h);
+    assert!(develop(&h).light.exposure > 1.0, "{}", develop(&h).light.exposure);
+    // its push puts it back
+    midi(&mut h, &[0x9A, 0, 127]);
+    midi(&mut h, &[0x8A, 0, 0]);
+    h.settle(T);
+    assert_eq!(develop(&h).light.exposure, 0.0);
+    // the top row's second button goes to the next photo
+    let before = h.app.session.active();
+    midi(&mut h, &[0x9A, 9, 127]);
+    midi(&mut h, &[0x8A, 9, 0]);
+    h.settle(T);
+    assert_ne!(h.app.session.active(), before);
+    // added once; the command adds it again without touching what is bound
+    let r = h.request("engine.execute", json!({"command": "surface.midiLayout", "params": {"layout": "Behringer X-Touch Mini"}}), T);
+    assert_eq!(r["result"]["added"], 0, "{r}");
+    let r = h.request("engine.execute", json!({"command": "surface.midiLayout", "params": {"layout": "nothing"}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    let state = h.request("engine.execute", json!({"command": "surface.midi"}), T);
+    assert_eq!(state["result"]["layouts"][0]["added"], true, "{state}");
+}
+
+#[test]
 fn settings_lists_the_ports_and_learns_a_knob_with_how_it_sends() {
     let mut h = demo(settings());
     open_photo(&mut h);
     // the port thread found a controller
-    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "X-TOUCH MINI".into(), open: false, error: None }];
+    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "Studio Keyboard".into(), open: false, error: None }];
     assert_eq!(h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "controls"}}), T)["ok"], true);
     h.settle(T);
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:surfaceDevice-midi"}), T)["ok"], true);
     h.settle(T);
-    assert!(h.painted_text().iter().any(|t| t == "X-TOUCH MINI"), "the port is listed");
+    assert!(h.painted_text().iter().any(|t| t == "Studio Keyboard"), "the port is listed");
     assert!(h.app.surface.midi.ports.wanted.read().unwrap().is_empty(), "an unknown port stays with other programs until ticked");
     assert_eq!(h.request("ui.clickWidget", json!({"id": "check:surface.midiPort-0"}), T)["ok"], true);
     h.settle(T);
-    assert_eq!(h.app.surface.settings().midi.ports.get("X-TOUCH MINI"), Some(&true));
-    assert!(h.app.surface.midi.ports.wanted.read().unwrap().contains("X-TOUCH MINI"), "the port thread is asked to open it");
+    assert_eq!(h.app.surface.settings().midi.ports.get("Studio Keyboard"), Some(&true));
+    assert!(h.app.surface.midi.ports.wanted.read().unwrap().contains("Studio Keyboard"), "the port thread is asked to open it");
     // touch an endless knob (two's complement): it is selected, remembered with its mode, and the photo stays
     let before = develop(&h);
     assert!(h.app.surface.runtime.learning(), "Touch to find listens while the page is open");

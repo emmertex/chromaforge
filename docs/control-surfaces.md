@@ -1,6 +1,6 @@
 # Control surfaces
 
-> **Last updated:** 2026-12-17 (MIDI controllers, `surface.midi*`, pickup, feedback, v4 Masks page merge) · **Target:** Lightroom Classic 15.5 / Lightroom 9.6
+> **Last updated:** 2026-12-17 (MIDI controllers, `surface.midi*`, pickup, feedback, built-in layouts, v4 Masks page merge) · **Target:** Lightroom Classic 15.5 / Lightroom 9.6
 
 Hardware controller engine (MX Creative Console Keypad+Dialpad, Loupedeck+, MIDI controllers; Tangent planned). Clean-room port of TactileBridge (MIT; Portions © RAD Films - Roman Alurkoff). Chromaforge owns layouts, dial feel/acceleration, context switching, single-step undo per turn, and OSD; device plugins forward ticks/presses and render pushed icons/values.
 
@@ -80,9 +80,10 @@ Loopback JSON-lines on port `7981` (also served on `--control PORT`). Pairing: `
 Windows/macOS (`midir`; Linux requires ALSA). Code: `lcc_surface::midi`, `crates/ui-egui/src/surface_midi.rs`, `apps/app/src/midi.rs` (rescan 1 s). Shares port handling with `midi.toml` (`midi.toml` bindings take priority and are suppressed from surface).
 - **Control IDs** (ch 1–16): `midi.cc.<ch>.<num>`, `midi.note.<ch>.<num>` (Note On press, Note Off/vel 0 release), `midi.pb.<ch>` (14-bit pitch bend). Notes page with keys; CC/PB with dials.
 - **CC modes**: `absolute` (0–127 position → `Input::Position` → `Effect::Set`), `signMagnitude` (1–63 CW, 65–127 CCW), `twosComplement` (1–63 CW, 127=-1), `offset` (64=0), `button` (>0 down, 0 up). Unlisted CCs auto-guess mode from recent values; *Touch to find* learns & saves mode.
+- **Built-in layouts** (`lcc_surface::midi_layouts`): a controller we know is used as soon as it is plugged in, and the first time it shows up its layout goes into the active profile (controls named, how each sends, starting bindings where nothing is bound; the user's own bindings stay). `midi.layouts` records the layouts added; **Add its layout again** or `surface.midiLayout {layout}` adds missing ones back. **Behringer X-Touch Mini** (Standard mode, channel 11): layer A knobs CC 1–8 Exposure to Tint, pushes reset, buttons for culling, undo, ratings, copy/paste, Auto Sync, fader Exposure; layer B knobs CC 11–18 Texture to Sharpening Masking, buttons for tools and panels, fader Saturation. Pickup and feedback apply. MC mode waits for a check on a device.
 - **Feedback** (`midi.feedback`, on by default; `lcc_surface::feedback`): the app sends values back so the controller shows the photo: a fader or knob with ends gets its place (control change 0–127, pitch bend 14 bits: motor faders move there), a note or button control gets its light (127 on, 0 off) when its binding has an on state. Endless knobs get nothing (built-in layouts drive their rings). Only changes go out, at most 25 a second; a control moved in the last 300 ms gets nothing. Goes to the port the control last sent from (else every port in use). `surface.midiFeedback {on}`.
 - **Pickup** (`midi.pickup`, on by default; `lcc_surface::pickup`): a fader takes over a value once it comes within 3 % of its range of it or moves past it in one step; until then the readout shows a white mark where the fader is. Off: the value jumps to the fader. `surface.midiPickup {on}`.
-- **Commands**: `surface.midi`, `surface.midiPort {port, use}`, `surface.midiControl {control, mode?, name?, forget?}`, `surface.midiInput {port?, bytes: [status, d1, d2]}`. Caps: 512 controls, 64 ports.
+- **Commands**: `surface.midi`, `surface.midiPort {port, use}`, `surface.midiLayout {layout}`, `surface.midiControl {control, mode?, name?, forget?}`, `surface.midiInput {port?, bytes: [status, d1, d2]}`. Caps: 512 controls, 64 ports.
 
 ## TactileBridge migration & mapping (`lcc_surface::tactilebridge`)
 
