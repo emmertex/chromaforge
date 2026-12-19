@@ -154,6 +154,10 @@ const HDR_WINDOWS_BYTES: usize = 256 << 20;
 /// nothing but unreadable files cannot grow the map forever; once full, it is cleared and the
 /// next visit of a cell retries (and re-records) its file once.
 const THUMB_FAILURES_MAX: usize = 16_384;
+
+/// What a thumbnail's stand-in render answers when no cached, earlier, embedded or draft picture exists
+/// (`lcc_engine::media`, `QuickJob::run`).
+pub(crate) const NO_QUICK_PREVIEW: &str = "no quick preview";
 /// Zoomed panes that can show at once (Before / After, the two Compare panes).
 const HDR_ZOOMED_PANES: u64 = 2;
 /// The kept windows may take no more than this share of the GPU's memory (1 / n): the rest is
@@ -557,6 +561,9 @@ pub struct Renderer {
     /// re-logged at every cell it appears in. A changed file (or edit) renders under another job
     /// key, which this never held, and so is tried again.
     thumb_failures: HashMap<(PhotoId, bool), (u64, String)>,
+    /// Thumbnails (photo, job key) whose stand-in found nothing cheap to show ([`NO_QUICK_PREVIEW`]): that is no failed
+    /// thumbnail, the real render is asked for instead, never a black cell with a "!".
+    quick_unavailable: std::collections::HashSet<(PhotoId, u64)>,
     /// Photos whose grid cell showed a failure or the photo's kept thumbnail while their original
     /// was known to be missing ([`Self::note_missing_original`]): the cell asks again once the
     /// original is back.
@@ -770,6 +777,7 @@ impl Renderer {
             quick_tried: HashMap::new(),
             failed: HashMap::new(),
             thumb_failures: HashMap::new(),
+            quick_unavailable: std::collections::HashSet::new(),
             missing_originals: std::collections::HashSet::new(),
             found_back: HashMap::new(),
             arrived_seen: HashMap::new(),
@@ -1669,6 +1677,7 @@ impl Renderer {
         self.quick_tried.clear();
         self.failed.clear();
         self.thumb_failures.clear();
+        self.quick_unavailable.clear();
         self.missing_originals.clear();
         self.found_back.clear();
         self.prefetched.clear();
@@ -1866,6 +1875,26 @@ impl Renderer {
     /// The job key of `slot`'s last failed render.
     pub fn failed_key(&self, slot: Slot) -> Option<u64> {
         self.failed.get(&slot).map(|f| f.0)
+    }
+
+    /// The stand-in of photo `id`'s thumbnail (job key `key`) had nothing cheap to show: its cell asks for the real
+    /// render at once (`grid::request_thumb`) and shows no failure meanwhile.
+    pub(crate) fn note_quick_unavailable(&mut self, id: PhotoId, key: u64) {
+        if self.quick_unavailable.len() >= THUMB_FAILURES_MAX {
+            self.quick_unavailable.clear();
+        }
+        self.quick_unavailable.insert((id, key));
+        self.thumb_inputs.remove(&id);
+    }
+
+    /// How many grid thumbnail renders are waiting or running.
+    pub fn pending_thumbs(&self) -> usize {
+        self.pending.keys().filter(|s| matches!(s, Slot::Thumb(_) | Slot::ThumbQuick(_))).count()
+    }
+
+    /// Whether the stand-in of photo `id`'s thumbnail under job key `key` came back empty ([`Self::note_quick_unavailable`]).
+    pub fn quick_unavailable(&self, id: PhotoId, key: u64) -> bool {
+        self.quick_unavailable.contains(&(id, key))
     }
 
     /// Test seam: a failure left by an earlier request of `slot` for `photo` (a key no later job has).
@@ -2208,6 +2237,14 @@ impl Renderer {
                     x
                 }
                 Err(e) => {
+                    // a stand-in with nothing cheap to show is not a failed thumbnail: the real render is asked for next
+                    if let Slot::ThumbQuick(id) = slot
+                        && e == NO_QUICK_PREVIEW
+                    {
+                        self.note_quick_unavailable(id, r.key);
+                        changed = true;
+                        continue;
+                    }
                     if !matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
                         let message = render_failure_message(slot, r.photo, source.as_ref(), &e);
                         #[cfg(test)]
@@ -2585,7 +2622,14 @@ impl Renderer {
     pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>, max: usize) {
         self.thumb_inputs.retain(|id, _| keep.contains(id));
         let dropped = self.pool.reprioritize(|s, p| match s {
-            Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep.contains(id) && (p <= 11 || p == crate::panels::grid::STAND_IN_ON_SCREEN) => None,
+            // (the thumbnails a bulk edit asked for, off screen, stay: that is the point of asking for them)
+            Slot::Thumb(id) | Slot::ThumbQuick(id)
+                if !keep.contains(id)
+                    && p != crate::panels::grid::SYNC_THUMB_PRIORITY
+                    && (p <= 11 || p == crate::panels::grid::STAND_IN_ON_SCREEN) =>
+            {
+                None
+            }
             _ => Some(p),
         });
         for s in dropped {
@@ -2596,7 +2640,7 @@ impl Renderer {
         let requests = &mut self.requests;
         let pending = &mut self.pending;
         self.queue.retain(|q| match q.slot {
-            Slot::Thumb(id) if !keep.contains(&id) && q.priority <= 10 => {
+            Slot::Thumb(id) if !keep.contains(&id) && q.priority <= 10 && q.priority != crate::panels::grid::SYNC_THUMB_PRIORITY => {
                 pending.remove(&q.slot);
                 requests.remove(&q.slot);
                 false
@@ -4218,17 +4262,11 @@ mod thumbnail_tests {
         r.request_quick(Slot::ThumbQuick(id), job(), 5);
         r.pool.run_inline(1);
         r.poll(&ctx, &mut s);
-        assert_eq!(r.thumb_failure(id), Some("no quick preview"));
-
-        // the eviction dropped `quick_tried` with the cell: still not decoded again
-        r.quick_tried.clear();
-        r.request_quick(Slot::ThumbQuick(id), job(), 5);
-        assert_eq!(r.pool.queued(), 0, "the failed stand-in is not requested again");
+        // nothing cheap to show is no failed thumbnail (the cell asks for the real render, and shows no "!" meanwhile)
+        assert_eq!(r.thumb_failure(id), None, "an empty stand-in is not a failure");
+        assert!(r.quick_unavailable(id, 42), "the cell is told to ask for the real render");
+        assert!(!r.quick_unavailable(id, 43), "another look or size is tried afresh");
         assert!(!r.is_pending(Slot::ThumbQuick(id)));
-        assert_eq!(r.thumb_failure(id), Some("no quick preview"));
-        // another key (a new look or size) is on its way, so the cell is loading again
-        r.pending.insert(Slot::ThumbQuick(id), (43, 6));
-        assert_eq!(r.thumb_failure(id), None);
     }
 
     /// A missing photo's cell asks for its thumbnail again once the original is back (a drive mounted while the
