@@ -146,6 +146,30 @@ pub fn find_end(tail: &[u8]) -> Result<End, ZipError> {
     Ok(End { entries: usize::from(entries), dir_offset: u64::from(offset), dir_size: u64::from(size) })
 }
 
+impl End {
+    /// Whether the directory is where it says in an archive of `archive_len` bytes and no larger than `max_directory`.
+    pub fn check_fits(&self, archive_len: u64, max_directory: u64) -> Result<(), ZipError> {
+        if self.dir_size > max_directory {
+            let limit = if max_directory % (1 << 20) == 0 { format!("{} MiB", max_directory >> 20) } else { format!("{} KiB", max_directory >> 10) };
+            return format(&format!("the list of files is larger than the {limit} that is read"));
+        }
+        if self.dir_offset.saturating_add(self.dir_size) > archive_len {
+            return format("the list of files is not where it says");
+        }
+        Ok(())
+    }
+}
+
+/// Where a file's data starts, from the first 30 bytes of its local header (`head`, read at `local_header`): the header
+/// must be one (its signature), and the name and extra field it states are skipped.
+pub fn data_start(local_header: u64, head: &[u8]) -> Result<u64, ZipError> {
+    if head.len() < LOCAL_SIZE as usize || u32_at(head, 0) != Some(SIG_LOCAL) {
+        return format("the file's header is not where it says");
+    }
+    let skip = u64::from(u16_at(head, 26).unwrap_or(0)) + u64::from(u16_at(head, 28).unwrap_or(0));
+    Ok(local_header.saturating_add(LOCAL_SIZE).saturating_add(skip))
+}
+
 /// The `entries` records of a central directory, `dir` being all of it. Every record must be whole, and together they
 /// must be as long as the directory: a count below the real one would hide the entries after it.
 pub fn parse_directory(dir: &[u8], entries: usize) -> Result<Vec<Entry>, ZipError> {
@@ -209,13 +233,7 @@ pub fn read_directory(f: &mut (impl Read + Seek), max_directory: u64) -> Result<
     let mut tail = vec![0u8; usize::try_from(tail_len).unwrap_or(0)];
     f.read_exact(&mut tail)?;
     let end = find_end(&tail)?;
-    if end.dir_size > max_directory {
-        let limit = if max_directory % (1 << 20) == 0 { format!("{} MiB", max_directory >> 20) } else { format!("{} KiB", max_directory >> 10) };
-        return format(&format!("the list of files is larger than the {limit} that is read"));
-    }
-    if end.dir_offset.saturating_add(end.dir_size) > len {
-        return format("the list of files is not where it says");
-    }
+    end.check_fits(len, max_directory)?;
     f.seek(SeekFrom::Start(end.dir_offset))?;
     let mut dir = vec![0u8; usize::try_from(end.dir_size).unwrap_or(0)];
     f.read_exact(&mut dir)?;
@@ -346,15 +364,11 @@ fn locate(f: &mut (impl Read + Seek), dir: &Directory, e: &Entry, max_bytes: u64
     f.seek(SeekFrom::Start(e.local_header))?;
     let mut head = [0u8; LOCAL_SIZE as usize];
     f.read_exact(&mut head)?;
-    if u32_at(&head, 0) != Some(SIG_LOCAL) {
-        return format("the file's header is not where it says");
-    }
+    let data = data_start(e.local_header, &head)?;
     if u16_at(&head, 8) != Some(e.method) {
         return format("the file's header does not agree with the list of files");
     }
-    let skip = u64::from(u16_at(&head, 26).unwrap_or(0)) + u64::from(u16_at(&head, 28).unwrap_or(0));
     // the claimed length is compared with the real file before anything is read or reserved for it
-    let data = e.local_header + LOCAL_SIZE + skip;
     if data.checked_add(e.compressed).is_none_or(|end| end > dir.archive_len) {
         return format("the file's data runs past the end of the archive");
     }

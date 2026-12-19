@@ -187,50 +187,23 @@ pub struct ZipEntry {
     pub method: u16,
 }
 
-fn rd16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
-}
-fn rd32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
 /// How many bytes from the end of a zip to read to find its end record.
 pub fn tail_len(file_len: u64) -> u64 {
-    file_len.min(22 + 65_535)
+    lcc_zipread::tail_len(file_len)
 }
 
-/// The central directory's (offset, size) from the last [`tail_len`] bytes of a zip.
-pub fn find_central(tail: &[u8]) -> Result<(u64, u64), String> {
-    let at = (0..tail.len().saturating_sub(21)).rev().find(|&i| rd32(tail, i) == Some(END_SIG)).ok_or("not a zip file (no end record)")?;
-    let size = rd32(tail, at + 12).ok_or("truncated zip")?;
-    let offset = rd32(tail, at + 16).ok_or("truncated zip")?;
-    if size == u32::MAX || offset == u32::MAX {
-        return Err("zip64 backups are not supported".into());
-    }
-    Ok((u64::from(offset), u64::from(size)))
+/// The end record from the last [`tail_len`] bytes of a zip: how many files it lists and where its directory is. The
+/// directory is read as far as [`lcc_zipread::MAX_DIRECTORY`] and must lie inside a file of `file_len` bytes.
+pub fn find_central(tail: &[u8], file_len: u64) -> Result<lcc_zipread::End, String> {
+    let end = lcc_zipread::find_end(tail).map_err(|e| e.to_string())?;
+    end.check_fits(file_len, lcc_zipread::MAX_DIRECTORY).map_err(|e| e.to_string())?;
+    Ok(end)
 }
 
-/// Parse a central directory.
-pub fn parse_central(cd: &[u8]) -> Result<Vec<ZipEntry>, String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 46 <= cd.len() {
-        if rd32(cd, i) != Some(CENTRAL_SIG) {
-            return Err("damaged zip directory".into());
-        }
-        let bad = || "damaged zip directory".to_string();
-        let method = rd16(cd, i + 10).ok_or_else(bad)?;
-        let crc = rd32(cd, i + 16).ok_or_else(bad)?;
-        let size = rd32(cd, i + 24).ok_or_else(bad)?;
-        let n = usize::from(rd16(cd, i + 28).ok_or_else(bad)?);
-        let extra = usize::from(rd16(cd, i + 30).ok_or_else(bad)?);
-        let comment = usize::from(rd16(cd, i + 32).ok_or_else(bad)?);
-        let header = rd32(cd, i + 42).ok_or_else(bad)?;
-        let name = cd.get(i + 46..i + 46 + n).ok_or_else(bad)?;
-        out.push(ZipEntry { name: String::from_utf8_lossy(name).into_owned(), crc, size: u64::from(size), header: u64::from(header), method });
-        i += 46 + n + extra + comment;
-    }
-    Ok(out)
+/// Parse a central directory of `entries` files.
+pub fn parse_central(cd: &[u8], entries: usize) -> Result<Vec<ZipEntry>, String> {
+    let listed = lcc_zipread::parse_directory(cd, entries).map_err(|e| e.to_string())?;
+    Ok(listed.into_iter().map(|e| ZipEntry { name: e.name, crc: e.crc, size: e.size, header: e.local_header, method: e.method }).collect())
 }
 
 /// What a restore writes, each storage key once, checked against the whole directory before any
@@ -254,12 +227,7 @@ pub fn restore_plan<'a>(entries: &'a [ZipEntry], dir: &str, file_len: u64) -> Re
 
 /// Offset of an entry's data from its local header's first 30 bytes.
 pub fn data_offset(entry: &ZipEntry, local: &[u8]) -> Result<u64, String> {
-    if rd32(local, 0) != Some(LOCAL_SIG) {
-        return Err(format!("{}: damaged entry", entry.name));
-    }
-    let n = rd16(local, 26).ok_or("truncated entry")?;
-    let extra = rd16(local, 28).ok_or("truncated entry")?;
-    Ok(entry.header + 30 + u64::from(n) + u64::from(extra))
+    lcc_zipread::data_start(entry.header, local).map_err(|e| format!("{}: {e}", entry.name))
 }
 
 /// Check an entry's bytes.
@@ -309,8 +277,9 @@ mod tests {
             [("README.txt", README.as_bytes()), ("library/catalog.log", b"{\"seq\":1}\n"), ("originals/abc123/IMG 1.jpg", &[0, 1, 2, 3, 255])];
         let zip = build(&files);
         let tail = &zip[zip.len() - tail_len(zip.len() as u64) as usize..];
-        let (off, size) = find_central(tail).unwrap();
-        let entries = parse_central(&zip[off as usize..(off + size) as usize]).unwrap();
+        let end = find_central(tail, zip.len() as u64).unwrap();
+        let (off, size) = (end.dir_offset as usize, end.dir_size as usize);
+        let entries = parse_central(&zip[off..off + size], end.entries).unwrap();
         assert_eq!(entries.len(), 3);
         for (e, (name, data)) in entries.iter().zip(files) {
             assert_eq!(e.name, name);
@@ -322,7 +291,7 @@ mod tests {
         // damage is caught
         let e = &entries[2];
         assert!(verify(e, &[0, 1, 2, 3, 254]).is_err());
-        assert!(find_central(b"not a zip at all, just some text").is_err());
+        assert!(find_central(b"not a zip at all, just some text", 33).is_err());
     }
 
     #[test]
@@ -337,8 +306,9 @@ mod tests {
         // the entry's own bytes pass; other bytes under the same name (valid zip CRC) don't
         let zip = build(&[(name.as_str(), blue)]);
         let tail = &zip[zip.len() - tail_len(zip.len() as u64) as usize..];
-        let (off, size) = find_central(tail).unwrap();
-        let entries = parse_central(&zip[off as usize..(off + size) as usize]).unwrap();
+        let end = find_central(tail, zip.len() as u64).unwrap();
+        let (off, size) = (end.dir_offset as usize, end.dir_size as usize);
+        let entries = parse_central(&zip[off..off + size], end.entries).unwrap();
         let entry = &entries[0];
         verify(entry, blue).unwrap();
         let err = verify_original(entry, key_hash, blue).unwrap_err();
