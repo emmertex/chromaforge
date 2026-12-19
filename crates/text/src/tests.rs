@@ -180,6 +180,51 @@ fn clipped_raster_equals_the_same_window_of_the_full_raster() {
 }
 
 #[test]
+fn run_and_paragraph_lookups_pin_both_sides_of_each_start() {
+    use crate::layout::{index_at, trailing_blank_start};
+    let starts = [0, 3, 3, 7];
+    // at the start, one below, one above; equal starts (a zero-length run) resolve to the last of them
+    let at = |off| index_at(&starts, off);
+    assert_eq!([at(0), at(2), at(3), at(4), at(6), at(7), at(1000)], [0, 0, 2, 2, 2, 3, 3]);
+    assert_eq!(index_at(&[2, 5], 1), 0, "before the first start is the first");
+    assert_eq!(index_at(&[], 5), 0);
+    let ones = |v: &[u8]| trailing_blank_start(v.iter().map(|&b| b == 1));
+    assert_eq!([ones(&[]), ones(&[0]), ones(&[1]), ones(&[0, 1, 1]), ones(&[1, 0, 1]), ones(&[1, 1, 1]), ones(&[1, 1, 0])], [0, 1, 0, 1, 2, 0, 3]);
+}
+
+/// Thousands of runs over many paragraphs (a saved book can have that many manual kerns): the layout
+/// is the same as with one run, so the per-paragraph window onto the runs loses none.
+#[test]
+fn many_runs_across_many_paragraphs_lay_out_like_one_run() {
+    let mut e = TextEngine::new();
+    let text = "Hn\n".repeat(150);
+    let base = CharStyle { size_pt: 20.0, ..Default::default() };
+    let one = e.layout(&styled(&text, base.clone()), 72.0);
+    let runs: Vec<(usize, CharStyle)> = text
+        .chars()
+        .enumerate()
+        .map(|(i, _)| {
+            (
+                1,
+                CharStyle {
+                    color: Color { r: (i % 2) as f32, ..base.color },
+                    caps: if i % 7 == 0 { Caps::SmallCaps } else { Caps::Normal },
+                    ..base.clone()
+                },
+            )
+        })
+        .collect();
+    let many = e.layout(&runs_of(&text, &runs), 72.0);
+    assert_eq!(many.styles.len(), text.len());
+    assert_eq!(many.lines.len(), one.lines.len());
+    assert_eq!(many.glyphs.len(), one.glyphs.len());
+    // small caps change glyph widths only for the lower-case letters; the first letter of each paragraph stays put
+    for (a, b) in many.glyphs.iter().zip(&one.glyphs).step_by(2) {
+        assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3, "{a:?} vs {b:?}");
+    }
+}
+
+#[test]
 fn bundled_fonts_cover_latin() {
     let mut e = TextEngine::new();
     let fams = e.fonts.families();
