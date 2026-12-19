@@ -141,6 +141,7 @@ pub mod reload;
 pub mod render;
 pub mod render_dng_task;
 pub mod run_presets_ui;
+pub mod second_swap;
 pub mod settings_screen;
 mod settings_search;
 mod sharp_hold;
@@ -530,6 +531,8 @@ mod tests_rules_editor;
 mod tests_sam_setup;
 #[cfg(test)]
 mod tests_scroll;
+#[cfg(test)]
+mod tests_second_swap;
 #[cfg(test)]
 mod tests_settings_back;
 #[cfg(test)]
@@ -1436,6 +1439,10 @@ pub struct LccApp {
     pub panel_widths: panel_widths::PanelWidths,
     /// The Secondary Display's window between frames.
     pub(crate) second_host: panels::second::Host,
+    /// What the two displays showed at the last frame's start, to settle a Grid on both (`second_swap`).
+    displays_seen: Option<second_swap::Seen>,
+    /// `second_swap::reconcile` is running: the commands it runs don't settle a Grid of their own.
+    swapping: bool,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// The GPU device is to be made in the background once the window has drawn
@@ -1805,6 +1812,8 @@ impl LccApp {
             catalog_windows: Default::default(),
             panel_widths: Default::default(),
             second_host: Default::default(),
+            displays_seen: None,
+            swapping: false,
             gpu_applied: None,
             gpu_warm_up_pending: false,
             gpu_cards_applied: None,
@@ -1966,6 +1975,14 @@ impl LccApp {
     /// [`LccApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        let before = second_swap::Seen::of(self);
+        let result = self.run_typed_inner(id, params);
+        // Grid is in one place: a command that put it on both displays hands it to whoever asked
+        second_swap::reconcile(self, before);
+        result
+    }
+
+    fn run_typed_inner(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         let id = &*lcc_engine::canonical_id(id);
         self.note_ran(id);
         if matches!(id, "faces.splitUnknown" | "faces.maintain" | "faces.rejectSuggestions" | "faces.undoSuggestionDecision") {
@@ -3010,6 +3027,12 @@ impl LccApp {
 
     /// Per-frame logic before layout (control channel, renders, shortcuts, drops).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // a view the last frame's interface set directly (not by a command) may have put Grid on both displays
+        // (and settings written before Grid lived in one place can hold it on both: the main window keeps it)
+        self.swapping = false; // a panic caught inside a swap must not leave it off for good
+        let before = self.displays_seen.unwrap_or_else(|| second_swap::Seen::of(self).both_in_grid());
+        second_swap::reconcile(self, before);
+        self.displays_seen = Some(second_swap::Seen::of(self));
         // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_logic` in the in-flight file)
         let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_logic", lcc_diag::Class::Top, &[]);
         self.logic_frame(ctx);

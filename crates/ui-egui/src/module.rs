@@ -1012,7 +1012,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         return Ok(edges_json(app));
     }
     if let Some(mode) = id.strip_prefix("second.").and_then(SecondMode::parse) {
-        return second(app, mode);
+        return second(app, mode, bool_param(p, "toggle").unwrap_or(true));
     }
     match id {
         "view.activityList" => {
@@ -1256,7 +1256,17 @@ fn set_screen_mode(app: &mut LccApp, mode: ScreenMode) -> Value {
     json!({"screenMode": mode})
 }
 
-fn second(app: &mut LccApp, mode: SecondMode) -> Result<Value, String> {
+/// The Secondary Display's modes a second request for closes it, as Lightroom Classic's menu items do.
+const fn toggles(mode: SecondMode) -> bool {
+    matches!(mode, SecondMode::Grid | SecondMode::Loupe | SecondMode::Compare | SecondMode::Survey)
+}
+
+/// Show the Secondary Display in `mode`. With `toggle`, asking for the mode it already shows closes it.
+fn second(app: &mut LccApp, mode: SecondMode, toggle: bool) -> Result<Value, String> {
+    if toggle && toggles(mode) && app.ui.second_window && app.ui.second_mode == mode {
+        app.ui.second_window = false;
+        return Ok(json!({"mode": mode, "open": false}));
+    }
     app.ui.second_mode = mode;
     app.ui.second_window = true;
     if mode == SecondMode::Locked {
