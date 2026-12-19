@@ -7,6 +7,47 @@ use lcc_layout::{PT_PER_INCH, PT_PER_MM, Size};
 
 pub const BOOK_VERSION: u32 = 1;
 
+// The limits a saved book must keep (checked by `Book::validate`, clamped to by `layoutdoc`
+// and the ops); one definition each, so a copy cannot drift.
+/// A custom page side, inches.
+pub const CUSTOM_SIDE_IN: (f32, f32) = (2.0, 40.0);
+/// JPEG quality of exported pages.
+pub const JPEG_QUALITY: (u8, u8) = (1, 100);
+/// PPI of photos and JPEG pages.
+pub const RESOLUTION_PPI: (u32, u32) = (72, 600);
+/// Bleed around every page, points.
+pub const BLEED_PT: (f32, f32) = (0.0, 36.0);
+/// A cell rectangle's coordinates (normalized trim units; cells may reach into the bleed).
+pub const RECT_RANGE: (f32, f32) = (-0.5, 1.5);
+/// Padding and text offsets, points (offsets may be negative for photo captions).
+pub const OFFSET_MAX_PT: f32 = 720.0;
+/// Photo zoom.
+pub const ZOOM_RANGE: (f32, f32) = (1.0, 10.0);
+/// Photo pan, per axis (−1…1).
+pub const PAN_MAX: f32 = 1.0;
+/// Type size, points.
+pub const FONT_SIZE_PT: (f32, f32) = (1.0, 500.0);
+/// Manual kern amount, 1/1000 em.
+pub const KERN_RANGE: (f32, f32) = (-1000.0, 1000.0);
+/// Longest photo id or font family name, bytes.
+pub const MAX_ID_LEN: usize = 256;
+/// Longest photo caption, bytes.
+pub const MAX_CAPTION_BYTES: usize = 4096;
+/// Longest cell or page text, bytes.
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Most favourite templates and most saved text presets.
+pub const MAX_LIST: usize = 1000;
+
+/// A photo zoom inside [`ZOOM_RANGE`]; a non-finite one is no magnification.
+pub fn clamp_zoom(z: f32) -> f32 {
+    if z.is_finite() { z.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1) } else { ZOOM_RANGE.0 }
+}
+
+/// A photo pan inside ±[`PAN_MAX`] per axis; a non-finite axis is centred.
+pub fn clamp_pan(p: [f32; 2]) -> [f32; 2] {
+    p.map(|v| if v.is_finite() { v.clamp(-PAN_MAX, PAN_MAX) } else { 0.0 })
+}
+
 /// Export format (print-service ordering is out of scope).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +73,7 @@ pub enum BookSize {
     Letter,
     /// 210 × 297 mm.
     A4,
-    /// Any size, in inches (2–40 per side).
+    /// Any size, in inches ([`CUSTOM_SIDE_IN`] per side).
     Custom { w: f32, h: f32 },
 }
 
@@ -82,9 +123,12 @@ impl BookSize {
 
     fn validate(self) -> Result<()> {
         if let BookSize::Custom { w, h } = self
-            && !(w.is_finite() && h.is_finite() && (2.0..=40.0).contains(&w) && (2.0..=40.0).contains(&h))
+            && !(w.is_finite()
+                && h.is_finite()
+                && (CUSTOM_SIDE_IN.0..=CUSTOM_SIDE_IN.1).contains(&w)
+                && (CUSTOM_SIDE_IN.0..=CUSTOM_SIDE_IN.1).contains(&h))
         {
-            return Err(BookError::Invalid("a custom size must be 2–40 inches per side".into()));
+            return Err(BookError::Invalid(format!("a custom size must be {}–{} inches per side", CUSTOM_SIDE_IN.0, CUSTOM_SIDE_IN.1)));
         }
         Ok(())
     }
@@ -163,7 +207,14 @@ impl NRect {
         lcc_layout::Rect::new(self.x * size.w, self.y * size.h, self.w * size.w, self.h * size.h)
     }
     fn is_valid(&self) -> bool {
-        [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite() && (-0.5..=1.5).contains(v)) && self.w > 0.0 && self.h > 0.0
+        [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite() && (RECT_RANGE.0..=RECT_RANGE.1).contains(v)) && self.w > 0.0 && self.h > 0.0
+    }
+    /// The same rectangle forced into the valid range (a non-finite value is 0; a degenerate
+    /// width or height becomes a hairline), for rectangles read from a foreign document.
+    pub fn clamped(self) -> NRect {
+        let c = |v: f32| if v.is_finite() { v.clamp(RECT_RANGE.0, RECT_RANGE.1) } else { 0.0 };
+        let size = |v: f32| if v.is_finite() { v.clamp(1e-4, RECT_RANGE.1) } else { 1e-4 };
+        NRect { x: c(self.x), y: c(self.y), w: size(self.w), h: size(self.h) }
     }
 }
 
@@ -186,7 +237,7 @@ impl Padding {
         lcc_layout::Insets { top: self.top, right: self.right, bottom: self.bottom, left: self.left }
     }
     fn is_valid(&self) -> bool {
-        [self.top, self.right, self.bottom, self.left].iter().all(|v| v.is_finite() && (0.0..=720.0).contains(v))
+        [self.top, self.right, self.bottom, self.left].iter().all(|v| v.is_finite() && (0.0..=OFFSET_MAX_PT).contains(v))
     }
 }
 
@@ -321,8 +372,8 @@ impl TypeStyle {
 
     /// Set the kern at char `at` (0 removes).
     pub fn set_kern(&mut self, at: u32, amount: f32) -> Result<()> {
-        if !(amount.is_finite() && (-1000.0..=1000.0).contains(&amount)) {
-            return Err(BookError::Invalid("kerning out of range (−1000 … 1000)".into()));
+        if !(amount.is_finite() && (KERN_RANGE.0..=KERN_RANGE.1).contains(&amount)) {
+            return Err(BookError::Invalid(format!("kerning out of range ({} … {})", KERN_RANGE.0, KERN_RANGE.1)));
         }
         self.kerns.retain(|k| k.at != at);
         if amount != 0.0 {
@@ -335,10 +386,41 @@ impl TypeStyle {
         Ok(())
     }
 
+    /// Keep the manual kerns on the characters they were set on after the text changed from
+    /// `old` to `new`: the text before the first difference and after the last one keeps its
+    /// pairs (the later ones shifted by the length change); pairs inside the changed span are
+    /// dropped, as the characters they belonged to are gone. [`TypeStyle::kerns`] index
+    /// characters, so a text edit that does not go through here leaves them on the wrong letters.
+    pub fn remap_kerns(&mut self, old: &str, new: &str) {
+        if self.kerns.is_empty() || old == new {
+            return;
+        }
+        let (o, n): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+        let prefix = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+        let room = o.len().min(n.len()).saturating_sub(prefix);
+        let suffix = o.iter().rev().zip(n.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+        let tail_from = o.len().saturating_sub(suffix);
+        self.kerns = self
+            .kerns
+            .iter()
+            .filter_map(|k| {
+                let at = usize::try_from(k.at).ok().filter(|at| *at < o.len())?;
+                let moved = if at < prefix {
+                    at
+                } else if at >= tail_from {
+                    (at - tail_from) + n.len().saturating_sub(suffix)
+                } else {
+                    return None;
+                };
+                Some(KernPair { at: u32::try_from(moved).ok()?, amount: k.amount })
+            })
+            .collect();
+    }
+
     pub fn validate(&self) -> Result<()> {
         let fin = |v: f32| v.is_finite();
         let ok = fin(self.size)
-            && (1.0..=500.0).contains(&self.size)
+            && (FONT_SIZE_PT.0..=FONT_SIZE_PT.1).contains(&self.size)
             && fin(self.opacity)
             && (0.0..=1.0).contains(&self.opacity)
             && fin(self.tracking)
@@ -349,9 +431,9 @@ impl TypeStyle {
             && (1..=6).contains(&self.columns)
             && fin(self.gutter)
             && (0.0..=200.0).contains(&self.gutter)
-            && self.font.len() <= 256
+            && self.font.len() <= MAX_ID_LEN
             && self.kerns.len() <= MAX_KERN_PAIRS
-            && self.kerns.iter().all(|k| fin(k.amount) && (-1000.0..=1000.0).contains(&k.amount));
+            && self.kerns.iter().all(|k| fin(k.amount) && (KERN_RANGE.0..=KERN_RANGE.1).contains(&k.amount));
         if ok { Ok(()) } else { Err(BookError::Invalid("type style out of range".into())) }
     }
 }
@@ -484,22 +566,22 @@ impl BookCell {
         }
         match &self.content {
             CellContent::Photo { zoom, pan, text, photo, .. } => {
-                if !(zoom.is_finite() && (1.0..=10.0).contains(zoom) && pan.iter().all(|v| v.is_finite() && v.abs() <= 1.0)) {
+                if !(zoom.is_finite() && (ZOOM_RANGE.0..=ZOOM_RANGE.1).contains(zoom) && pan.iter().all(|v| v.is_finite() && v.abs() <= PAN_MAX)) {
                     return Err(BookError::Invalid(format!("cell {i}: zoom or pan out of range")));
                 }
-                if photo.as_ref().is_some_and(|p| p.len() > 256) {
+                if photo.as_ref().is_some_and(|p| p.len() > MAX_ID_LEN) {
                     return Err(BookError::Invalid(format!("cell {i}: photo id too long")));
                 }
                 if let Some(t) = text {
                     t.style.validate()?;
-                    if !(t.offset.is_finite() && t.offset.abs() <= 720.0) || t.text.len() > 4096 {
+                    if !(t.offset.is_finite() && t.offset.abs() <= OFFSET_MAX_PT) || t.text.len() > MAX_CAPTION_BYTES {
                         return Err(BookError::Invalid(format!("cell {i}: photo text out of range")));
                     }
                 }
             }
             CellContent::Text { text, style } => {
                 style.validate()?;
-                if text.len() > 64 * 1024 {
+                if text.len() > MAX_TEXT_BYTES {
                     return Err(BookError::Invalid(format!("cell {i}: text too long")));
                 }
             }
@@ -568,7 +650,7 @@ impl Default for Background {
 impl Background {
     fn validate(&self) -> Result<()> {
         let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
-        if unit(self.photo_opacity) && unit(self.graphic_opacity) && self.photo.as_ref().is_none_or(|p| p.len() <= 256) {
+        if unit(self.photo_opacity) && unit(self.graphic_opacity) && self.photo.as_ref().is_none_or(|p| p.len() <= MAX_ID_LEN) {
             Ok(())
         } else {
             Err(BookError::Invalid("background opacity out of range".into()))
@@ -667,7 +749,7 @@ impl BookPage {
         }
         if let Some(t) = &self.text {
             t.style.validate()?;
-            if !(t.offset.is_finite() && (0.0..=720.0).contains(&t.offset)) || t.text.len() > 64 * 1024 {
+            if !(t.offset.is_finite() && (0.0..=OFFSET_MAX_PT).contains(&t.offset)) || t.text.len() > MAX_TEXT_BYTES {
                 return Err(BookError::Invalid("page text out of range".into()));
             }
         }
@@ -817,10 +899,17 @@ impl Book {
         }
         self.settings.size.validate()?;
         let s = &self.settings;
-        if !((1..=100).contains(&s.jpeg_quality) && (72..=600).contains(&s.resolution) && s.bleed.is_finite() && (0.0..=36.0).contains(&s.bleed)) {
-            return Err(BookError::Invalid("JPEG quality 1–100, resolution 72–600 ppi and bleed 0–36 pt".into()));
+        if !((JPEG_QUALITY.0..=JPEG_QUALITY.1).contains(&s.jpeg_quality)
+            && (RESOLUTION_PPI.0..=RESOLUTION_PPI.1).contains(&s.resolution)
+            && s.bleed.is_finite()
+            && (BLEED_PT.0..=BLEED_PT.1).contains(&s.bleed))
+        {
+            return Err(BookError::Invalid(format!(
+                "JPEG quality {}–{}, resolution {}–{} ppi and bleed {}–{} pt",
+                JPEG_QUALITY.0, JPEG_QUALITY.1, RESOLUTION_PPI.0, RESOLUTION_PPI.1, BLEED_PT.0, BLEED_PT.1
+            )));
         }
-        if s.paper.len() > 1024 || self.name.len() > 1024 || s.color_profile.len() > 256 {
+        if s.paper.len() > 1024 || self.name.len() > 1024 || s.color_profile.len() > MAX_ID_LEN {
             return Err(BookError::Invalid("name, paper or profile too long".into()));
         }
         if self.pages.len() > MAX_PAGES {
@@ -831,10 +920,10 @@ impl Book {
         self.pages.iter().try_for_each(BookPage::validate)?;
         self.background.validate()?;
         self.numbers.style.validate()?;
-        if !(self.numbers.offset.is_finite() && (0.0..=720.0).contains(&self.numbers.offset)) {
+        if !(self.numbers.offset.is_finite() && (0.0..=OFFSET_MAX_PT).contains(&self.numbers.offset)) {
             return Err(BookError::Invalid("page number offset out of range".into()));
         }
-        if self.favorites.len() > 1000 || self.text_presets.len() > 1000 {
+        if self.favorites.len() > MAX_LIST || self.text_presets.len() > MAX_LIST {
             return Err(BookError::Invalid("too many favourites or presets".into()));
         }
         self.text_presets.iter().try_for_each(|p| p.style.validate())
@@ -855,3 +944,235 @@ impl Book {
 /// Points per inch/mm (re-exported for UI unit fields).
 pub const PT_IN: f32 = PT_PER_INCH;
 pub const PT_MM: f32 = PT_PER_MM;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid(f: impl FnOnce(&mut Book)) -> bool {
+        let mut b = Book::default();
+        f(&mut b);
+        b.validate().is_ok()
+    }
+
+    /// `set` builds a book with the value; the inner pair is accepted, the outer pair is not.
+    /// Pins which side of each bound is inside (`..=`): the bound itself is valid.
+    fn pin(what: &str, set: impl Fn(&mut Book, f32), below: f32, lo: f32, hi: f32, above: f32) {
+        assert!(valid(|b| set(b, lo)), "{what}: the lower bound {lo} must be valid");
+        assert!(valid(|b| set(b, hi)), "{what}: the upper bound {hi} must be valid");
+        assert!(!valid(|b| set(b, below)), "{what}: {below} (below the range) must be refused");
+        assert!(!valid(|b| set(b, above)), "{what}: {above} (above the range) must be refused");
+        assert!(!valid(|b| set(b, f32::NAN)), "{what}: NaN must be refused");
+        assert!(!valid(|b| set(b, f32::INFINITY)), "{what}: infinity must be refused");
+    }
+
+    /// [`pin`] for a count or length; `below` is `None` where zero is valid.
+    fn pin_int(what: &str, set: impl Fn(&mut Book, usize), below: Option<usize>, lo: usize, hi: usize, above: usize) {
+        assert!(valid(|b| set(b, lo)) && valid(|b| set(b, hi)), "{what}: the bounds {lo} and {hi} must be valid");
+        assert!(!valid(|b| set(b, above)), "{what}: {above} must be refused");
+        if let Some(below) = below {
+            assert!(!valid(|b| set(b, below)), "{what}: {below} must be refused");
+        }
+    }
+
+    fn text_style(b: &mut Book) -> &mut TypeStyle {
+        &mut b.numbers.style
+    }
+
+    #[test]
+    fn export_settings_limits_are_pinned_at_their_edges() {
+        pin("custom width", |b, v| b.settings.size = BookSize::Custom { w: v, h: 5.0 }, 1.99, 2.0, 40.0, 40.01);
+        pin("custom height", |b, v| b.settings.size = BookSize::Custom { w: 5.0, h: v }, 1.99, 2.0, 40.0, 40.01);
+        pin("bleed", |b, v| b.settings.bleed = v, -0.01, 0.0, 36.0, 36.01);
+        pin_int("jpeg quality", |b, v| b.settings.jpeg_quality = v as u8, Some(0), 1, 100, 101);
+        pin_int("resolution", |b, v| b.settings.resolution = v as u32, Some(71), 72, 600, 601);
+        pin_int("name length", |b, v| b.name = "n".repeat(v), None, 0, 1024, 1025);
+        pin_int("paper length", |b, v| b.settings.paper = "p".repeat(v), None, 0, 1024, 1025);
+        pin_int("profile length", |b, v| b.settings.color_profile = "c".repeat(v), None, 0, MAX_ID_LEN, MAX_ID_LEN + 1);
+        pin_int("page count", |b, v| b.pages = vec![BookPage::default(); v], None, 0, MAX_PAGES, MAX_PAGES + 1);
+        pin_int("favourites", |b, v| b.favorites = vec!["t".into(); v], None, 0, MAX_LIST, MAX_LIST + 1);
+        pin_int(
+            "text presets",
+            |b, v| b.text_presets = vec![TextPreset { name: "p".into(), style: TypeStyle::default() }; v],
+            None,
+            0,
+            MAX_LIST,
+            MAX_LIST + 1,
+        );
+    }
+
+    #[test]
+    fn foreign_zoom_and_pan_clamp_into_the_valid_range() {
+        assert_eq!((clamp_zoom(f32::NAN), clamp_zoom(0.0), clamp_zoom(99.0), clamp_zoom(2.5)), (1.0, 1.0, 10.0, 2.5));
+        assert_eq!(clamp_zoom(f32::INFINITY), 1.0);
+        assert_eq!(clamp_pan([f32::NAN, 5.0]), [0.0, 1.0]);
+        assert_eq!(clamp_pan([-5.0, f32::NEG_INFINITY]), [-1.0, 0.0]);
+        for r in [NRect::new(f32::NAN, 9.0, 0.0, -3.0), NRect::new(-9.0, f32::INFINITY, 99.0, f32::NAN), NRect::default()] {
+            assert!(r.clamped().is_valid(), "{r:?} -> {:?}", r.clamped());
+        }
+        assert_eq!(NRect::new(0.1, 0.2, 0.3, 0.4).clamped(), NRect::new(0.1, 0.2, 0.3, 0.4));
+    }
+
+    fn set_zoom(b: &mut Book, v: f32) {
+        if let CellContent::Photo { zoom, .. } = &mut b.front.cells[0].content {
+            *zoom = v;
+        }
+    }
+
+    #[test]
+    fn cell_limits_are_pinned_at_their_edges() {
+        let rect = |b: &mut Book, f: &dyn Fn(&mut NRect)| f(&mut b.front.cells[0].rect);
+        pin("rect x", |b, v| rect(b, &|r| r.x = v), -0.51, -0.5, 1.5, 1.51);
+        pin("rect y", |b, v| rect(b, &|r| r.y = v), -0.51, -0.5, 1.5, 1.51);
+        pin("rect w", |b, v| rect(b, &|r| r.w = v), 0.0, 0.0001, 1.5, 1.51);
+        pin("rect h", |b, v| rect(b, &|r| r.h = v), -0.1, 0.0001, 1.5, 1.51);
+        // a zero or negative extent is no cell
+        assert!(!valid(|b| b.front.cells[0].rect.w = 0.0) && !valid(|b| b.front.cells[0].rect.h = -1.0));
+        pin("padding top", |b, v| b.front.cells[0].padding.top = v, -0.01, 0.0, OFFSET_MAX_PT, 720.01);
+        pin("padding left", |b, v| b.front.cells[0].padding.left = v, -0.01, 0.0, OFFSET_MAX_PT, 720.01);
+        pin("zoom", set_zoom, 0.99, 1.0, 10.0, 10.01);
+        for axis in 0..2 {
+            let set = |b: &mut Book, v: f32| {
+                if let CellContent::Photo { pan, .. } = &mut b.front.cells[0].content {
+                    pan[axis] = v;
+                }
+            };
+            pin("pan", set, -1.01, -1.0, 1.0, 1.01);
+        }
+        pin_int(
+            "photo id length",
+            |b, v| {
+                if let CellContent::Photo { photo, .. } = &mut b.front.cells[0].content {
+                    *photo = Some("1".repeat(v));
+                }
+            },
+            None,
+            0,
+            MAX_ID_LEN,
+            MAX_ID_LEN + 1,
+        );
+        let caption = |b: &mut Book, f: &dyn Fn(&mut PhotoText)| {
+            if let CellContent::Photo { text, .. } = &mut b.front.cells[0].content {
+                f(text.get_or_insert_with(PhotoText::default));
+            }
+        };
+        pin_int("caption bytes", |b, v| caption(b, &|t| t.text = "c".repeat(v)), None, 0, MAX_CAPTION_BYTES, MAX_CAPTION_BYTES + 1);
+        pin("caption offset", |b, v| caption(b, &|t| t.offset = v), -720.01, -720.0, 720.0, 720.01);
+        pin_int(
+            "cell text bytes",
+            |b, v| {
+                if let CellContent::Text { text, .. } = &mut b.front.cells[1].content {
+                    *text = "t".repeat(v);
+                }
+            },
+            None,
+            0,
+            MAX_TEXT_BYTES,
+            MAX_TEXT_BYTES + 1,
+        );
+        pin_int(
+            "page text bytes",
+            |b, v| b.front.text = Some(PageText { text: "t".repeat(v), ..PageText::default() }),
+            None,
+            0,
+            MAX_TEXT_BYTES,
+            MAX_TEXT_BYTES + 1,
+        );
+        pin("page text offset", |b, v| b.front.text = Some(PageText { offset: v, ..PageText::default() }), -0.01, 0.0, 720.0, 720.01);
+        pin("page number offset", |b, v| b.numbers.offset = v, -0.01, 0.0, 720.0, 720.01);
+        pin_int("cells on a page", |b, v| b.front.cells = vec![BookCell::photo(NRect::FULL); v], None, 0, MAX_CELLS, MAX_CELLS + 1);
+    }
+
+    #[test]
+    fn type_style_limits_are_pinned_at_their_edges() {
+        pin("size", |b, v| text_style(b).size = v, 0.99, 1.0, 500.0, 500.01);
+        pin("opacity", |b, v| text_style(b).opacity = v, -0.01, 0.0, 1.0, 1.01);
+        pin("tracking", |b, v| text_style(b).tracking = v, -500.01, -500.0, 2000.0, 2000.01);
+        pin("baseline", |b, v| text_style(b).baseline = v, -500.01, -500.0, 500.0, 500.01);
+        pin("leading", |b, v| text_style(b).leading = Some(v), 0.49, 0.5, 1000.0, 1000.01);
+        assert!(valid(|b| text_style(b).leading = None));
+        pin("gutter", |b, v| text_style(b).gutter = v, -0.01, 0.0, 200.0, 200.01);
+        pin_int("columns", |b, v| text_style(b).columns = v as u8, Some(0), 1, 6, 7);
+        pin_int("font length", |b, v| text_style(b).font = "f".repeat(v), None, 0, MAX_ID_LEN, MAX_ID_LEN + 1);
+        pin("kern amount", |b, v| text_style(b).kerns = vec![KernPair { at: 0, amount: v }], -1000.01, -1000.0, 1000.0, 1000.01);
+        pin_int(
+            "kern pairs",
+            |b, v| text_style(b).kerns = (0..v as u32).map(|at| KernPair { at, amount: 1.0 }).collect(),
+            None,
+            0,
+            MAX_KERN_PAIRS,
+            MAX_KERN_PAIRS + 1,
+        );
+        // set_kern holds the same two limits, one at a time
+        let mut s = TypeStyle::default();
+        assert!(s.set_kern(0, 1000.0).is_ok() && s.set_kern(1, -1000.0).is_ok());
+        assert!(s.set_kern(2, 1000.01).is_err() && s.set_kern(2, f32::NAN).is_err());
+        let mut full = TypeStyle { kerns: (0..MAX_KERN_PAIRS as u32).map(|at| KernPair { at, amount: 1.0 }).collect(), ..TypeStyle::default() };
+        assert!(full.set_kern(MAX_KERN_PAIRS as u32, 5.0).is_err(), "one more pair than the cap");
+        assert!(full.set_kern(0, 5.0).is_ok(), "changing an existing pair at the cap is fine");
+        assert!(full.set_kern(1, 0.0).is_ok() && full.kerns.len() == MAX_KERN_PAIRS - 1, "zero removes");
+    }
+
+    #[test]
+    fn background_limits_are_pinned_at_their_edges() {
+        pin("photo opacity", |b, v| b.background.photo_opacity = v, -0.01, 0.0, 1.0, 1.01);
+        pin("graphic opacity", |b, v| b.background.graphic_opacity = v, -0.01, 0.0, 1.0, 1.01);
+        pin("page photo opacity", |b, v| b.front.background = Some(Background { photo_opacity: v, ..Background::default() }), -0.01, 0.0, 1.0, 1.01);
+        pin_int("background photo id", |b, v| b.background.photo = Some("1".repeat(v)), None, 0, MAX_ID_LEN, MAX_ID_LEN + 1);
+    }
+
+    #[test]
+    fn a_newer_book_is_refused_and_unknown_keys_of_this_version_are_dropped() {
+        let mut b = Book::default();
+        for v in [0, BOOK_VERSION] {
+            b.version = v;
+            assert!(b.validate().is_ok(), "version {v} is readable");
+        }
+        b.version = BOOK_VERSION + 1;
+        let e = b.validate().unwrap_err().to_string();
+        assert!(e.contains("newer than this build reads"), "{e}");
+        // the same check through the JSON door
+        let text = serde_json::to_string(&b).unwrap();
+        assert!(Book::from_json(&text).is_err());
+        // a key this build does not know is dropped (and is gone after the next save)
+        let ok = Book::from_json(r#"{"version": 1, "futureThing": {"a": 1}, "settings": {"paperr": "x"}}"#).unwrap();
+        assert!(!ok.to_json().unwrap().contains("futureThing"));
+        assert_eq!(ok.settings.paper, "");
+        // not JSON, not an object, not a book
+        for bad in ["", "null", "5", "{", r#"{"pages": 5}"#, r#"{"settings": {"resolution": -1}}"#] {
+            assert!(Book::from_json(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(Book::from_json("{}").unwrap(), Book::default());
+    }
+
+    #[test]
+    fn kerns_follow_their_characters_through_an_edit() {
+        let kerned = |at: &[u32]| TypeStyle { kerns: at.iter().map(|&at| KernPair { at, amount: -5.0 }).collect(), ..TypeStyle::default() };
+        let at = |s: &TypeStyle| s.kerns.iter().map(|k| k.at).collect::<Vec<_>>();
+        let cases: [(&str, &str, &[u32], &[u32]); 12] = [
+            ("Hello", "Hello", &[1, 3], &[1, 3]),                    // unchanged
+            ("Hello", "Hello!", &[0, 4], &[0, 4]),                   // appended: nothing moves
+            ("Hello", "Oh Hello", &[0, 4], &[3, 7]),                 // prepended: all shift
+            ("Hello World", "Hello, World", &[4, 6, 8], &[4, 7, 9]), // inserted in the middle
+            ("Hello, World", "Hello World", &[4, 7, 9], &[4, 6, 8]), // deleted from the middle
+            ("Hello", "Hexlo", &[0, 1, 2, 3], &[0, 1, 3]),           // one letter replaced: its kern goes
+            ("Hello", "Bye", &[0, 1, 4], &[]),                       // rewritten: all go
+            ("Hello", "", &[0, 4], &[]),                             // emptied
+            ("", "Hello", &[0], &[]),                                // typed into an empty text
+            ("aaa", "aaaa", &[0, 1, 2], &[0, 1, 2]),                 // an ambiguous repeat reads as an append
+            ("Aé😀B", "Aé😀xB", &[0, 1, 2, 3], &[0, 1, 2, 4]),       // indices count characters, not bytes
+            ("Aé😀B", "AB", &[0, 1, 2, 3], &[0, 1]),                 // multi-byte characters deleted
+        ];
+        for (old, new, kerns, want) in cases {
+            let mut s = kerned(kerns);
+            s.remap_kerns(old, new);
+            assert_eq!(at(&s), want, "{old:?} -> {new:?}");
+            assert!(s.kerns.iter().all(|k| k.amount == -5.0), "amounts are kept");
+            assert!(s.validate().is_ok());
+        }
+        // a style with no kerns is untouched, whatever the text does
+        let mut plain = TypeStyle::default();
+        plain.remap_kerns("a", "b");
+        assert_eq!(plain, TypeStyle::default());
+    }
+}
