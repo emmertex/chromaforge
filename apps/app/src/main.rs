@@ -225,6 +225,7 @@ impl eframe::App for App {
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
         // and with the catalog (every quit comes here: menu, system, closed window)
         lcc_ui_egui::window_config::flush(&mut self.0);
+        lcc_ui_egui::panel_widths::flush(&mut self.0);
         if let Err(e) = self.1.save(&self.0) {
             log::error!("{e}");
         }

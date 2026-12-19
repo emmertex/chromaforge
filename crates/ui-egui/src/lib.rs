@@ -122,6 +122,7 @@ mod notes_view;
 pub mod notifications;
 pub mod onboarding;
 pub mod overlay;
+pub mod panel_widths;
 pub mod panels;
 pub mod pick;
 pub mod plate;
@@ -457,6 +458,8 @@ mod tests_overlay_on;
 mod tests_panel_keys;
 #[cfg(test)]
 mod tests_panel_restore;
+#[cfg(test)]
+mod tests_panel_widths;
 #[cfg(test)]
 mod tests_panels;
 #[cfg(test)]
@@ -1429,6 +1432,8 @@ pub struct LccApp {
     preview_window: Option<bool>,
     /// The open catalog's window records, saved with it and applied when it opens.
     pub catalog_windows: window_config::CatalogWindows,
+    /// The open catalog's side column widths, per module, saved with it ([`panel_widths`]).
+    pub panel_widths: panel_widths::PanelWidths,
     /// The Secondary Display's window between frames.
     pub(crate) second_host: panels::second::Host,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
@@ -1798,6 +1803,7 @@ impl LccApp {
             window_is_fullscreen: false,
             preview_window: None,
             catalog_windows: Default::default(),
+            panel_widths: Default::default(),
             second_host: Default::default(),
             gpu_applied: None,
             gpu_warm_up_pending: false,
@@ -3021,6 +3027,7 @@ impl LccApp {
         // painting on the loupe (OneSlips, NOTES-1028 note 29): a brush stroke in progress and a moment after it
         let now = ctx.input(|i| i.time);
         window_config::tick(self, ctx, now);
+        panel_widths::tick(self, ctx, now);
         let painting = matches!(self.gesture, Some(panels::detail::Gesture::Brush { .. }));
         if painting {
             self.paint_hold_until = now + panels::detail::PAINT_HOLD_SECS;

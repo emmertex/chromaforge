@@ -2610,6 +2610,7 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
     // window layout goes with the catalog being left (the next one's is applied once open)
     crate::window_config::flush(app);
+    crate::panel_widths::flush(app);
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;

@@ -99,13 +99,18 @@ fn side_panels_resize_by_their_inner_edge_and_remember_it() {
     // the left sidebar's right edge: 70 pt wider
     drag(&mut h, left.right() - 2.0, 70.0);
     assert!((h.app.ui.left_width - (LEFT_WIDTH.default + 70.0)).abs() <= 2.0, "{}", h.app.ui.left_width);
-    // kept across panel switches and view changes
+    // kept across panel switches and view changes: each module shows the widths it was left with (the views here
+    // switch between Library and Develop)
     let (lw, rw) = (h.app.ui.left_width, h.app.ui.right_width);
+    let mut shown = std::collections::BTreeMap::from([(h.app.ui.module, (lw, rw))]);
     for set in [json!({"right": "info"}), json!({"view": "photoGrid"}), json!({"right": "masking", "view": "detail"})] {
         h.request("ui.set", set, T);
         h.step();
-        assert_eq!((widget(&h, "panel:left_panel").width(), widget(&h, "panel:right_panel").width()), (lw, rw));
+        let now = (widget(&h, "panel:left_panel").width(), widget(&h, "panel:right_panel").width());
+        let kept = *shown.entry(h.app.ui.module).or_insert(now);
+        assert_eq!(now, kept, "{:?}", h.app.ui.module);
     }
+    assert_eq!(shown[&h.app.ui.module], (lw, rw), "back in the module that was dragged");
     // and across a save/load of the UI state (ui.json)
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     let back = serde_json::from_str::<crate::UiState>(&saved).unwrap().sanitized();

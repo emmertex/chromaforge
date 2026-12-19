@@ -548,12 +548,12 @@ pub fn flush(app: &mut LccApp) {
 
 /// The open catalog's folder, when it is one on disk (the web build opens none).
 #[cfg(not(target_arch = "wasm32"))]
-fn catalog_dir(app: &LccApp) -> Option<PathBuf> {
+pub(crate) fn catalog_dir(app: &LccApp) -> Option<PathBuf> {
     app.session.catalog_dir().map(std::path::Path::to_path_buf)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn catalog_dir(_: &LccApp) -> Option<PathBuf> {
+pub(crate) fn catalog_dir(_: &LccApp) -> Option<PathBuf> {
     None
 }
 
