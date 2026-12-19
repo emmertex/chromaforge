@@ -237,7 +237,7 @@ fn cropped_ignores_an_uncropped_edit() {
 
 #[test]
 fn plugin_fields_edit_every_selected_photo() {
-    lcc_engine::cmd::plugins::use_in_memory_manager();
+    let _plugin = crate::tests_plugin_guard::Installed::claim("test.uifields");
     let manifest = r#"{"id":"test.uifields","name":"Jobs","version":"1.0.0","metadataFields":[{"key":"job","label":"Job","type":"text"}]}"#;
     let reply = r#"{"ok":{}}"#;
     let esc = |s: &str| s.replace('"', "\\\"");
@@ -278,6 +278,5 @@ fn plugin_fields_edit_every_selected_photo() {
     h.request("ui.text", json!({"text": "C"}), T);
     h.request("ui.key", json!({"key": "enter"}), T);
     assert_eq!((job(&h, ids[0]), job(&h, ids[1])), (Some(json!("C")), Some(json!("C"))));
-    exec(&mut h, "plugin.uninstall", json!({"id": "test.uifields"}));
     let _ = std::fs::remove_dir_all(&dir);
 }

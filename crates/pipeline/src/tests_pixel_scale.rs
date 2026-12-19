@@ -305,3 +305,20 @@ fn pixel_scale_preview_from_a_reduced_decode_matches_the_export() {
     );
     assert!(err < base + 0.5, "preview differs from the downsampled export by {err} (resampling alone: {base})");
 }
+
+/// Past [`crate::source_stage::MAX_NATIVE_PIXELS`] a pixel-scale stack runs reduced, and the render says so.
+#[test]
+fn a_photo_too_large_for_its_pixel_scale_filters_is_said() {
+    let max = crate::source_stage::MAX_NATIVE_PIXELS as f64;
+    let src = source(0.3);
+    // the catalog's full size stands for a larger photo than the decode in hand (192 × 128)
+    let long = (max * 1.5).sqrt();
+    let warned = |native_long: f64, s: &DevelopSettings| {
+        let info = SourceInfo { native_long: Some(native_long as usize), ..info() };
+        let plan = crate::plan(&src, &info, s, &RenderRequest::fit(192, 128));
+        crate::plan_warnings(&plan).iter().any(|w| w.contains("Plug-in filters") && w.contains("megapixels"))
+    };
+    assert!(!warned(long - 100.0, &settings()), "just within");
+    assert!(warned(long + 100.0, &settings()), "just past");
+    assert!(!warned(long * 2.0, &DevelopSettings::default()), "no filter, nothing to say");
+}

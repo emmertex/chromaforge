@@ -129,7 +129,7 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     super::settings::hint(ui, t, "Off: photos are not indexed and the AI search button is hidden.");
     ml_device_selector(app, ui, t, &status);
-    if enabled && list.field("selected").is_string() {
+    if enabled && list.field("selectedEmbedder").is_string() {
         let progress = app.session.execute("ml.indexStatus", &json!({})).unwrap_or(Value::Null);
         let indexer = super::index_controls::Indexer {
             key: "ml",
@@ -175,7 +175,7 @@ pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let status = cached_orientation_status(app, &ctx);
     let classifier = status.field("classifier");
     let available = classifier.field("available").as_bool() == Some(true);
-    let model_installed = classifier.field("modelInstalled").as_bool() == Some(true) || list.field("selected").is_string();
+    let model_installed = classifier.field("modelInstalled").as_bool() == Some(true) || list.field("selectedEmbedder").is_string();
     let origin = classifier.field("origin").as_str().unwrap_or("");
     let fitting = status.get("fitting").filter(|v| v.is_object());
     let orient_running = status.get("running").is_some_and(Value::is_object);
@@ -374,7 +374,7 @@ pub fn aesthetic_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let status = cached_aesthetic_status(app, &ctx);
     let head = status.field("head");
-    let model_installed = status.field("modelInstalled") == true || list.field("selected").is_string();
+    let model_installed = status.field("modelInstalled") == true || list.field("selectedEmbedder").is_string();
     let fitting = status.field("fitting") == true;
     let fitted = head.field("origin").as_str() == Some("fitted");
     crate::dialog_frame::group_begin_help(ui, Some("AI aesthetic score"), Some("aiAesthetic"));
