@@ -3,6 +3,7 @@
 //! render at every size; and what holds no noise (empty canvas, clipped areas) must not pull the level down.
 
 use crate::sensor_noise::{LinearNoise, LinearSamples, Resample, Structure};
+use crate::tests_sensor_noise::{block_chroma, chroma_band, colour_nr, leaves, measured, smooth};
 use lcc_color::luminance_2020;
 use lcc_raster::Rgb32f;
 use lcc_raster::resample::{Filter, resize};
@@ -394,6 +395,84 @@ fn only_v16_reads_a_merges_noise() {
             };
             assert_eq!((got.alpha, got.beta), (level(Resample::CatmullRom).alpha, level(Resample::CatmullRom).beta));
             assert!(got.alpha[0] > 1.1 * level(Resample::Bilinear).alpha[0]);
+        }
+    }
+}
+
+/// `cam` developed at `scale`: the colour model, then the resize; with the steps a model is carried through.
+fn developed(cam: &Rgb32f, scale: f32) -> (Rgb32f, Vec<Resample>) {
+    let img = cam.map(|p| {
+        let q: [f32; 3] = std::array::from_fn(|c| p[c] * MULTIPLIERS[c]);
+        std::array::from_fn(|i| MATRIX[i][0] * q[0] + MATRIX[i][1] * q[1] + MATRIX[i][2] * q[2])
+    });
+    let from = (img.width, img.height);
+    let to = ((from.0 as f32 * scale).round() as usize, (from.1 as f32 * scale).round() as usize);
+    if to == from {
+        return (img, vec![]);
+    }
+    (resize(&img, to.0, to.1, Filter::Lanczos3), vec![Resample::Resize { from, to, filter: Filter::Lanczos3 }])
+}
+
+/// A low-ISO merge of foliage keeps its fine colour at every render size: the level is measured on the textured merge
+/// itself, and with it the colour NR leaves at least 90 % of the chroma between 0.8 and 3 px (of the render) that the
+/// noiseless merge has, and the colour of 16-px blocks within 1 %. (The model measured on the render, which merges had
+/// up to process V15, is printed for comparison.)
+#[test]
+fn a_low_iso_merge_of_foliage_keeps_its_fine_colour_at_every_size() {
+    let scene = leaves(1024, 768, 0x2545_f491_4f6c_dd1d).map(|p| std::array::from_fn(|c| p[c] / MULTIPLIERS[c]));
+    for structure in STRUCTURES {
+        let merge = made(structure, &scene, LEVELS[0], 7);
+        let noise = measure(&merge, structure).unwrap();
+        let clean = made(structure, &scene, (0.0, 0.0), 1);
+        for scale in [1.0f32, 0.5, 0.25, 0.125] {
+            let (clean, _) = developed(&clean, scale);
+            let (noisy, steps) = developed(&merge, scale);
+            let model = noise.joint_noise(1, MULTIPLIERS, MATRIX, &steps).unwrap();
+            let (carried, on_the_render) = (colour_nr(&noisy, scale, Some(&model)), colour_nr(&noisy, scale, None));
+            let kept = |img: &Rgb32f| chroma_band(img, 0.8, 3.0) / chroma_band(&clean, 0.8, 3.0);
+            let block = (16.0 * scale).round().max(4.0) as usize;
+            let colour = |img: &Rgb32f| block_chroma(img, block) / block_chroma(&clean, block) - 1.0;
+            eprintln!(
+                "{structure:?} at {scale}: fine colour kept {:.1} % (model measured on the render: {:.1} %), block colour {:+.2} % ({:+.2} %)",
+                100.0 * kept(&carried),
+                100.0 * kept(&on_the_render),
+                100.0 * colour(&carried),
+                100.0 * colour(&on_the_render)
+            );
+            assert!(kept(&carried) >= 0.9, "{structure:?} at {scale}: only {} of the fine colour is kept", kept(&carried));
+            assert!(colour(&carried).abs() < 0.01, "{structure:?} at {scale}: the block colour moves by {}", colour(&carried));
+        }
+    }
+}
+
+/// A high-ISO merge loses its chroma noise about as it did with the model measured on the render, on a smooth scene where
+/// that measurement has nothing to mistake for noise.
+#[test]
+fn a_high_iso_merge_is_cleaned_as_before() {
+    let scene = smooth(1024, 768, 0.1).map(|p| std::array::from_fn(|c| p[c] / MULTIPLIERS[c]));
+    for structure in STRUCTURES {
+        for (name, level) in [("high ISO", LEVELS[1]), ("very high ISO", LEVELS[2])] {
+            let merge = made(structure, &scene, level, 5);
+            let noise = measure(&merge, structure).unwrap();
+            let clean = made(structure, &scene, (0.0, 0.0), 1);
+            for scale in [1.0f32, 0.5, 0.25] {
+                let (clean, _) = developed(&clean, scale);
+                let (noisy, steps) = developed(&merge, scale);
+                let model = noise.joint_noise(1, MULTIPLIERS, MATRIX, &steps).unwrap();
+                let left = |img: &Rgb32f| {
+                    let (v, _) = measured(img, &clean, (8, 8, clean.width - 8, clean.height - 8));
+                    (v[1] + v[2]).sqrt()
+                };
+                let (before, carried, on_the_render) =
+                    (left(&noisy), left(&colour_nr(&noisy, scale, Some(&model))), left(&colour_nr(&noisy, scale, None)));
+                eprintln!(
+                    "{structure:?}, {name} at {scale}: chroma noise removed {:.0} % (model measured on the render: {:.0} %)",
+                    100.0 * (1.0 - carried / before),
+                    100.0 * (1.0 - on_the_render / before)
+                );
+                assert!(carried <= 0.6 * before, "{structure:?}, {name} at {scale}: {carried} left of {before}");
+                assert!(carried <= 1.4 * on_the_render, "{structure:?}, {name} at {scale}: {carried} left, {on_the_render} before");
+            }
         }
     }
 }
