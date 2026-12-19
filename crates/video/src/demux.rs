@@ -1405,6 +1405,17 @@ mod tests {
         let _ = std::fs::remove_file(no);
     }
 
+    /// Sample entries that carry MPEG-1/2 video (the table is hand-typed: pin it at both ends).
+    #[test]
+    fn mpeg2_fourccs() {
+        for f in [b"mp2v", b"mpg2", b"m2v1", b"mpg1", b"m1v ", b"m1v1", b"mx3n", b"mx5p", b"xdhd", b"xdh2", b"xdv1", b"xd5c", b"hdv1", b"hdv3"] {
+            assert!(is_mpeg2_fourcc(f), "{}", String::from_utf8_lossy(f));
+        }
+        for f in [b"avc1", b"hvc1", b"hev1", b"ap4h", b"apch", b"av01", b"vp09", b"mp4v", b"xdcd", b"hdw1", b"    "] {
+            assert!(!is_mpeg2_fourcc(f), "{}", String::from_utf8_lossy(f));
+        }
+    }
+
     #[test]
     fn a_zero_time_base_is_refused() {
         assert_eq!(file_time_base(1, 30).unwrap_or_default(), (1, 30));

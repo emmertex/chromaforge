@@ -302,6 +302,14 @@ fn vp9_color(width: u32, height: u32, color_space: u8, full_range: bool) -> Colo
     colour::resolve(width, height, Some(vp9_codes(color_space, full_range)), None)
 }
 
+/// Sample `i` of a VP9 plane, 0 past its end (the crate's own `Plane::get` indexes unchecked).
+fn vp9_sample(plane: &filmcraft_vp9::Plane, i: usize) -> u16 {
+    match plane {
+        filmcraft_vp9::Plane::U8(v) => v.get(i).copied().map_or(0, u16::from),
+        filmcraft_vp9::Plane::U16(v) => v.get(i).copied().unwrap_or(0),
+    }
+}
+
 fn vp9_pic(p: filmcraft_vp9::Picture) -> Option<Pic> {
     use filmcraft_vp9::Plane;
     let (w, h) = (p.width as usize, p.height as usize);
@@ -316,7 +324,7 @@ fn vp9_pic(p: filmcraft_vp9::Picture) -> Option<Pic> {
                 let i = y.saturating_mul(p.y_stride).saturating_add(x);
                 let j = y.saturating_mul(p.uv_stride).saturating_add(x);
                 let s = |v: u16| (v >> shift).min(255) as u8;
-                rgba.extend_from_slice(&[s(p.v.get(j)), s(p.y.get(i)), s(p.u.get(j)), 255]);
+                rgba.extend_from_slice(&[s(vp9_sample(&p.v, j)), s(vp9_sample(&p.y, i)), s(vp9_sample(&p.u, j)), 255]);
             }
         }
         let mut f = VideoFrame::rgba8(p.width, p.height, rgba);
@@ -762,6 +770,203 @@ mod tests {
         assert!(tight(&plane, 4, 0, 3).is_empty());
         assert!(tight(&plane, usize::MAX, 4, 3).len() <= 4);
         assert!(tight(&plane, 4, usize::MAX, usize::MAX).len() <= plane.len());
+    }
+
+    /// A mid-grey frame in every codec's native layout converts to the same linear grey: the Y'CbCr
+    /// (or RGB) planes of each format-conversion branch land where the plane sizes, bit depths and
+    /// chroma layouts say, whatever the codec.
+    fn assert_grey(name: &str, f: &VideoFrame, want: f32) {
+        assert!(complete(f), "{name}: planes complete");
+        let img = colour::to_rgb(f, 1);
+        assert_eq!((img.width, img.height), (f.width as usize, f.height as usize), "{name}");
+        for p in &img.data {
+            for c in p {
+                assert!((c - want).abs() < 0.01, "{name}: {p:?}, want {want}");
+            }
+        }
+    }
+
+    /// Linear value of a video-range grey given as an 8-bit luma code (the reader linearises
+    /// BT.709 video with the sRGB curve, as an sRGB display shows it: see clips.rs's flat colours).
+    fn video_grey(y8: f32) -> f32 {
+        srgb_to_linear((y8 - 16.0) / 219.0)
+    }
+
+    fn srgb_to_linear(v: f32) -> f32 {
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+
+    #[test]
+    fn av1_layouts_and_bit_depths_convert() {
+        let pic = |w: usize, h: usize, bits: u8, (sx, sy): (u8, u8), mono: bool| {
+            let (cw, ch) = ((w + usize::from(sx)) >> sx, (h + usize::from(sy)) >> sy);
+            let (y, mid) = (126u16 << (bits - 8), 128u16 << (bits - 8));
+            filmcraft_av1::Picture {
+                width: w as u32,
+                height: h as u32,
+                bit_depth: bits,
+                subsampling_x: sx,
+                subsampling_y: sy,
+                mono_chrome: mono,
+                planes: [vec![y; w * h], if mono { vec![] } else { vec![mid; cw * ch] }, if mono { vec![] } else { vec![mid; cw * ch] }],
+                color_primaries: 1,
+                transfer_characteristics: 1,
+                matrix_coefficients: 1,
+                full_range: false,
+                pts: 0,
+                draft: false,
+            }
+        };
+        let want = video_grey(126.0);
+        for (name, p, chroma, wide) in [
+            ("8-bit 4:2:0", pic(6, 4, 8, (1, 1), false), Chroma::C420, false),
+            ("8-bit 4:2:2", pic(6, 4, 8, (1, 0), false), Chroma::C422, false),
+            ("10-bit 4:4:4", pic(6, 4, 10, (0, 0), false), Chroma::C444, true),
+            ("12-bit 4:2:0 odd size", pic(5, 3, 12, (1, 1), false), Chroma::C420, true),
+            ("8-bit mono", pic(6, 4, 8, (1, 1), true), Chroma::C420, false),
+            ("10-bit mono", pic(6, 4, 10, (1, 1), true), Chroma::C420, true),
+        ] {
+            let out = av1_pic(p);
+            match (&out.frame.data, wide) {
+                (PixelData::Yuv8 { chroma: c, .. }, false) | (PixelData::Yuv16 { chroma: c, .. }, true) => assert_eq!(*c, chroma, "{name}"),
+                _ => panic!("{name}: wrong sample width"),
+            }
+            assert_eq!(out.field, None);
+            assert_grey(name, &out.frame, want);
+        }
+    }
+
+    #[test]
+    fn vp9_layouts_rgb_and_mixed_planes_convert() {
+        use filmcraft_vp9::Plane;
+        let pic = |w: usize, h: usize, (sx, sy): (bool, bool), color_space: u8, wide: bool, y: u16, c: u16| {
+            let (cw, ch) = (if sx { w.div_ceil(2) } else { w }, if sy { h.div_ceil(2) } else { h });
+            let plane = |n: usize, v: u16| if wide { Plane::U16(vec![v << 2; n]) } else { Plane::U8(vec![v as u8; n]) };
+            filmcraft_vp9::Picture {
+                width: w as u32,
+                height: h as u32,
+                chroma_width: cw as u32,
+                chroma_height: ch as u32,
+                bit_depth: if wide { 10 } else { 8 },
+                subsampling_x: sx,
+                subsampling_y: sy,
+                y: plane(w * h, y),
+                u: plane(cw * ch, c),
+                v: plane(cw * ch, c),
+                y_stride: w,
+                uv_stride: cw,
+                pts: 0,
+                key: true,
+                intra_only: false,
+                color: filmcraft_vp9::ColorInfo { color_space, full_range: false },
+                render_width: w as u32,
+                render_height: h as u32,
+                draft: false,
+            }
+        };
+        let want = video_grey(126.0);
+        for (name, p, chroma) in [
+            ("8-bit 4:2:0", pic(6, 4, (true, true), 2, false, 126, 128), Chroma::C420),
+            ("10-bit 4:2:2", pic(6, 4, (true, false), 2, true, 126, 128), Chroma::C422),
+            ("8-bit 4:4:4", pic(6, 4, (false, false), 2, false, 126, 128), Chroma::C444),
+            // 4:4:0 has no format of its own: its chroma rows are repeated up to 4:4:4
+            ("8-bit 4:4:0", pic(6, 4, (false, true), 2, false, 126, 128), Chroma::C444),
+            ("8-bit 4:4:0 odd height", pic(6, 5, (false, true), 2, false, 126, 128), Chroma::C444),
+        ] {
+            let out = vp9_pic(p).unwrap_or_else(|| panic!("{name}: no picture"));
+            let (PixelData::Yuv8 { chroma: c, .. } | PixelData::Yuv16 { chroma: c, .. }) = &out.frame.data else { panic!("{name}: format") };
+            assert_eq!(*c, chroma, "{name}");
+            assert_grey(name, &out.frame, want);
+        }
+        // sRGB (profiles 1 / 3): the planes are G, B, R; mid-grey 128 of 255 through the sRGB curve
+        let rgb = vp9_pic(pic(6, 4, (false, false), 7, false, 128, 128)).expect("rgb picture");
+        assert!(matches!(rgb.frame.data, PixelData::Rgba8 { .. }));
+        let srgb_grey = srgb_to_linear(128.0 / 255.0);
+        assert_grey("rgb", &rgb.frame, srgb_grey);
+        // 10-bit RGB is reduced to 8 bits
+        let rgb10 = vp9_pic(pic(6, 4, (false, false), 7, true, 128, 128)).expect("rgb picture");
+        assert_grey("rgb 10-bit", &rgb10.frame, srgb_grey);
+        // planes of different sample widths are no picture
+        let mut mixed = pic(6, 4, (true, true), 2, false, 126, 128);
+        mixed.u = Plane::U16(vec![0; 6]);
+        assert!(vp9_pic(mixed).is_none());
+        // a plane shorter than the picture says is still converted without indexing past it
+        let mut short = pic(6, 4, (false, false), 7, false, 128, 128);
+        short.y = Plane::U8(vec![1; 3]);
+        assert!(vp9_pic(short).is_some());
+    }
+
+    #[test]
+    fn hevc_8_and_10_bit_convert() {
+        use filmcraft_hevc::Plane;
+        for (name, wide) in [("8-bit", false), ("10-bit", true)] {
+            let plane = |n: usize, v: u16| if wide { Plane::U16(vec![v << 2; n]) } else { Plane::U8(vec![v as u8; n]) };
+            let p = filmcraft_hevc::Picture {
+                width: 6,
+                height: 4,
+                chroma_width: 3,
+                chroma_height: 2,
+                bit_depth: if wide { 10 } else { 8 },
+                y: plane(24, 126),
+                u: plane(6, 128),
+                v: plane(6, 128),
+                y_stride: 6,
+                uv_stride: 3,
+                pts: 7,
+                poc: 0,
+                key: true,
+                color: filmcraft_hevc::ColorInfo { full_range: false, primaries: 1, transfer: 1, matrix: 1 },
+                sar: (0, 0),
+                draft: false,
+            };
+            let out = hevc_pic(p);
+            assert_eq!((out.pts, out.field), (7, None));
+            assert_eq!(matches!(out.frame.data, PixelData::Yuv16 { bits: 10, .. }), wide, "{name}");
+            assert_grey(name, &out.frame, video_grey(126.0));
+        }
+    }
+
+    #[test]
+    fn apv_dnx_and_prores_layouts_convert() {
+        let want = video_grey(126.0);
+        // APV: 4:2:2 at 10 bits, 4:4:4 at 12, monochrome (no chroma planes: neutral ones are made)
+        for (name, chroma, bits) in [
+            ("apv 4:2:2 10-bit", filmcraft_apv::ChromaFormat::Yuv422, 10u8),
+            ("apv 4:4:4 12-bit", filmcraft_apv::ChromaFormat::Yuv444, 12),
+            ("apv mono 10-bit", filmcraft_apv::ChromaFormat::Monochrome, 10),
+        ] {
+            let mut f = filmcraft_apv::Frame::new(6, 4, chroma, bits, false);
+            f.y.fill(126 << (bits - 8));
+            let mono = chroma == filmcraft_apv::ChromaFormat::Monochrome;
+            if mono {
+                f.cb.clear();
+                f.cr.clear();
+            }
+            assert_grey(name, &apv_frame(f), want);
+        }
+        // DNxHD / DNxHR: 4:2:0 8-bit, 4:4:4 10-bit, and RGB (planes G, B, R in video range)
+        for (name, chroma, bits, rgb) in [
+            ("dnx 4:2:0 8-bit", filmcraft_dnx::ChromaFormat::Yuv420, 8u8, false),
+            ("dnx 4:4:4 10-bit", filmcraft_dnx::ChromaFormat::Yuv444, 10, false),
+            ("dnx rgb 8-bit", filmcraft_dnx::ChromaFormat::Yuv444, 8, true),
+            ("dnx rgb 12-bit", filmcraft_dnx::ChromaFormat::Yuv444, 12, true),
+        ] {
+            let mut f = filmcraft_dnx::Frame::new(6, 4, chroma, bits, false);
+            f.rgb = rgb;
+            let level = 126u16 << (bits - 8);
+            f.y.fill(level);
+            if rgb {
+                f.cb.fill(level);
+                f.cr.fill(level);
+            }
+            assert_grey(name, &dnx_frame(f), want);
+        }
+        // ProRes 4:4:4 and 4:2:2 at 10 bits
+        for (name, chroma) in [("prores 4:4:4", filmcraft_prores::ChromaFormat::Yuv444), ("prores 4:2:2", filmcraft_prores::ChromaFormat::Yuv422)] {
+            let mut f = filmcraft_prores::Frame::new(6, 4, chroma, 10, false);
+            f.y.fill(126 << 2);
+            assert_grey(name, &prores_frame(f), want);
+        }
     }
 
     /// ProRes and DNxHD fields come out woven; their header's field order now reaches the
