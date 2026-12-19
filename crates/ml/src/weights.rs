@@ -137,8 +137,8 @@ pub struct SafetensorsFile {
 impl SafetensorsFile {
     /// Open a `.safetensors` file and validate its header and all declared tensor spans against the file size.
     pub fn open(path: &Path) -> Result<Self, WeightsError> {
-        let mut file = File::open(path).map_err(|e| WeightsError::Io(e.to_string()))?;
-        let file_len = file.metadata().map_err(|e| WeightsError::Io(e.to_string()))?.len();
+        // (a FIFO or a device named for the weights is not opened)
+        let (mut file, file_len) = lcc_readcap::open_read(path, lcc_readcap::Follow::Links).map_err(|e| WeightsError::Io(e.to_string()))?;
         if file_len < 8 {
             return Err(WeightsError::InvalidHeaderLength(file_len));
         }

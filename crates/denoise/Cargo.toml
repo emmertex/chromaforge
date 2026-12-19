@@ -18,6 +18,7 @@ realesrgan-model = ["lcc-denoise-core/realesrgan-model"]
 
 [dependencies]
 lcc-brand = { workspace = true }
+lcc-readcap = { workspace = true }
 lcc-denoise-core = { workspace = true }
 # ONNX Runtime when the build has it (feature `lcc-onnxrt/ort`, desktop); otherwise every load says why not
 lcc-onnxrt = { workspace = true }

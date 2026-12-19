@@ -4634,6 +4634,7 @@ dependencies = [
  "lcc-preview",
  "lcc-quitrequest",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-surface",
  "lcc-sysmem",
  "lcc-testkit",
@@ -4733,6 +4734,7 @@ dependencies = [
  "lcc-geom",
  "lcc-meta",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-sysmem",
  "lcc-testkit",
  "log",
@@ -4766,6 +4768,7 @@ dependencies = [
  "lcc-pdf",
  "lcc-pipeline",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-video",
  "lcc-video-export",
  "lewton",
@@ -4915,6 +4918,7 @@ dependencies = [
  "lcc-denoise-core",
  "lcc-onnxrt",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-testkit",
  "miniz_oxide 0.8.9",
  "proptest",
@@ -4935,6 +4939,9 @@ dependencies = [
  "half",
  "lcc-brand",
  "lcc-raster",
+ "lcc-readcap",
+ "lcc-testkit",
+ "lcc-zipread",
  "miniz_oxide 0.8.9",
  "proptest",
  "rayon",
@@ -4963,6 +4970,7 @@ name = "lcc-diag"
 version = "26.50.2"
 dependencies = [
  "lcc-brand",
+ "lcc-readcap",
  "lcc-testkit",
  "serde",
  "serde_json",
@@ -5036,6 +5044,7 @@ dependencies = [
  "lcc-publish",
  "lcc-raster",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-segment",
  "lcc-sync",
@@ -5049,6 +5058,7 @@ dependencies = [
  "lcc-video-export",
  "lcc-watch",
  "lcc-webgallery",
+ "lcc-zipread",
  "libc",
  "log",
  "miniz_oxide 0.8.9",
@@ -5077,6 +5087,7 @@ version = "26.50.2"
 dependencies = [
  "lcc-brand",
  "lcc-onnxrt",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "matrixmultiply",
@@ -5112,6 +5123,8 @@ dependencies = [
 name = "lcc-filters"
 version = "26.50.2"
 dependencies = [
+ "lcc-readcap",
+ "lcc-testkit",
  "rayon",
  "serde",
  "serde_json",
@@ -5146,6 +5159,7 @@ dependencies = [
  "lcc-net",
  "lcc-onnxrt",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "miniz_oxide 0.8.9",
@@ -5165,6 +5179,9 @@ dependencies = [
  "lcc-fuzzkit",
  "lcc-meta",
  "lcc-net",
+ "lcc-readcap",
+ "lcc-testkit",
+ "lcc-zipread",
  "log",
  "serde",
  "serde_json",
@@ -5268,6 +5285,7 @@ version = "26.50.2"
 dependencies = [
  "candle-core",
  "lcc-onnxrt",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "png 0.18.1",
@@ -5292,6 +5310,8 @@ version = "26.50.2"
 dependencies = [
  "lcc-develop",
  "lcc-geom",
+ "lcc-readcap",
+ "lcc-testkit",
  "quick-xml",
 ]
 
@@ -5364,6 +5384,7 @@ dependencies = [
  "candle-core",
  "lcc-brand",
  "lcc-onnxrt",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "serde",
@@ -5399,6 +5420,7 @@ version = "26.50.2"
 dependencies = [
  "half",
  "lcc-brand",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "ort",
@@ -5443,6 +5465,7 @@ dependencies = [
  "hkdf 0.12.4",
  "lcc-brand",
  "lcc-fuzzkit",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "nix",
@@ -5487,6 +5510,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "lcc-fuzzkit",
  "lcc-net",
+ "lcc-readcap",
  "lcc-sysmem",
  "lcc-testkit",
  "log",
@@ -5616,6 +5640,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lcc-readcap"
+version = "26.50.2"
+
+[[package]]
 name = "lcc-scenes"
 version = "26.50.2"
 dependencies = [
@@ -5651,7 +5679,7 @@ name = "lcc-surface"
 version = "26.50.2"
 dependencies = [
  "lcc-develop",
- "miniz_oxide 0.8.9",
+ "lcc-zipread",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5709,6 +5737,7 @@ dependencies = [
  "lcc-brand",
  "lcc-faces",
  "lcc-testkit",
+ "lcc-zipread",
  "log",
  "rayon",
  "thiserror 2.0.21",
@@ -5868,6 +5897,7 @@ dependencies = [
  "lcc-preview",
  "lcc-raster",
  "lcc-ui-egui",
+ "lcc-zipread",
  "log",
  "serde",
  "serde_json",
@@ -5908,6 +5938,14 @@ version = "26.50.2"
 dependencies = [
  "lcc-testkit",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lcc-zipread"
+version = "26.50.2"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
