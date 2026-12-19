@@ -217,28 +217,19 @@ fn composite(dst: &mut Rgba8, src: &Rgba8, opacity: f32) {
     }
 }
 
-/// Fills the pixels between the rounded edges (as `lcc_layout::render` rounds its rectangles, so a
-/// graphic or guide here sits on the same pixels as one drawn by Print), blended at `a`.
+/// `a` (0–1) as an alpha byte; NaN is 0 (nothing drawn).
+fn alpha(a: f32) -> u8 {
+    if a.is_finite() { (a.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 }
+}
+
+/// Fills the pixels between the rounded edges with `c` at `a`: the layout renderer's own fill, so a graphic or guide
+/// here sits on the same pixels as one drawn by Print and blends the same way.
 fn fill(img: &mut Rgba8, x0: f32, y0: f32, x1: f32, y1: f32, c: [u8; 3], a: f32) {
-    let cl = |v: f32, max: usize| if v.is_finite() { v.round().clamp(0.0, max as f32) as usize } else { 0 };
-    let (x0, x1, y0, y1) = (cl(x0, img.width), cl(x1, img.width), cl(y0, img.height), cl(y1, img.height));
-    let a = a.clamp(0.0, 1.0);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            if let Some(d) = img.data.get_mut(y * img.width + x) {
-                for k in 0..3 {
-                    d[k] = (f32::from(c[k]) * a + f32::from(d[k]) * (1.0 - a)).round() as u8;
-                }
-            }
-        }
-    }
+    lcc_layout::render::fill_rect(img, x0, y0, x1, y1, [c[0], c[1], c[2], alpha(a)]);
 }
 
 fn outline(img: &mut Rgba8, r: Rect, t: f32, c: [u8; 3], a: f32) {
-    fill(img, r.x, r.y, r.right(), r.y + t, c, a);
-    fill(img, r.x, r.bottom() - t, r.right(), r.bottom(), c, a);
-    fill(img, r.x, r.y, r.x + t, r.bottom(), c, a);
-    fill(img, r.right() - t, r.y, r.right(), r.bottom(), c, a);
+    lcc_layout::render::stroke_rect(img, r, t, [c[0], c[1], c[2], alpha(a)]);
 }
 
 /// Graphic shapes as fill rectangles, in trim points.

@@ -38,7 +38,7 @@ pub struct PdfOptions {
 }
 
 /// Called before each page (0-based) with the page count; return `false` to cancel.
-pub type Progress<'a> = &'a mut dyn FnMut(usize, usize) -> bool;
+pub use lcc_layout::render::Progress;
 
 /// A finished output and anything that went wrong on the way (missing photos are drawn as grey
 /// slots and reported here).

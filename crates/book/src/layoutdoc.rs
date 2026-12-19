@@ -22,7 +22,7 @@
 
 use serde_json::{Value, json};
 
-use lcc_layout::{Align, Cell, CellKind, CreationKind, Document, Fit, GraphicCell, Page, PageLayout, PhotoCell, Rect, Shape, TextCell, TextStyle};
+use lcc_layout::{Cell, CellKind, CreationKind, Document, Fit, GraphicCell, Page, PageLayout, PhotoCell, Rect, Shape, TextCell, TextStyle};
 
 use crate::{
     BLEED_PT, Book, BookCell, BookError, BookPage, BookSize, CellContent, CoverType, HAlign, NRect, Padding, PageRef, TypeStyle, clamp_pan,
@@ -37,34 +37,20 @@ fn layout_style(s: &TypeStyle) -> TextStyle {
         family: (!s.font.is_empty()).then(|| s.font.clone()),
         size: s.size,
         color: [s.color[0], s.color[1], s.color[2], (s.opacity.clamp(0.0, 1.0) * 255.0).round() as u8],
-        align: match s.align {
-            HAlign::Left | HAlign::Justify => Align::Left,
-            HAlign::Center => Align::Center,
-            HAlign::Right => Align::Right,
-        },
+        align: s.align.to_layout(),
         bold: s.style.bold(),
         italic: s.style.italic(),
     }
 }
 
 fn book_style(s: &TextStyle) -> TypeStyle {
-    let style = match (s.bold, s.italic) {
-        (true, true) => crate::FontStyle::BoldItalic,
-        (true, false) => crate::FontStyle::Bold,
-        (false, true) => crate::FontStyle::Italic,
-        (false, false) => crate::FontStyle::Regular,
-    };
     TypeStyle {
         font: s.family.clone().unwrap_or_default(),
-        style,
+        style: crate::FontStyle::from_flags(s.bold, s.italic),
         size: if s.size.is_finite() { s.size.clamp(crate::FONT_SIZE_PT.0, crate::FONT_SIZE_PT.1) } else { 11.0 },
         opacity: f32::from(s.color[3]) / 255.0,
         color: [s.color[0], s.color[1], s.color[2]],
-        align: match s.align {
-            Align::Left => HAlign::Left,
-            Align::Center => HAlign::Center,
-            Align::Right => HAlign::Right,
-        },
+        align: HAlign::from_layout(s.align),
         ..TypeStyle::default()
     }
 }

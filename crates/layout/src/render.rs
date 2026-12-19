@@ -367,8 +367,8 @@ fn sample(src: &Rgba8, u: f32, v: f32) -> Color {
     })
 }
 
-/// Straight-alpha "over" of `c` onto pixel (x, y).
-fn blend(img: &mut Rgba8, x: usize, y: usize, c: Color) {
+/// Straight-alpha "over" of `c` onto pixel (x, y) (an `x` or `y` outside the image draws nothing).
+pub fn blend(img: &mut Rgba8, x: usize, y: usize, c: Color) {
     if x >= img.width {
         return;
     }
@@ -393,7 +393,9 @@ fn blend(img: &mut Rgba8, x: usize, y: usize, c: Color) {
     d[3] = out_a.min(255) as u8;
 }
 
-fn fill_rect(img: &mut Rgba8, x0: f32, y0: f32, x1: f32, y1: f32, c: Color) {
+/// Fills the pixels between the rounded edges of `(x0, y0)`–`(x1, y1)` with `c`, blended over what is there; the edges
+/// are clamped to the image, a NaN or infinite one counts as 0, an inverted rectangle is empty.
+pub fn fill_rect(img: &mut Rgba8, x0: f32, y0: f32, x1: f32, y1: f32, c: Color) {
     let cl = |v: f32, max: usize| if v.is_finite() { v.round().clamp(0.0, max as f32) as usize } else { 0 };
     let (x0, x1) = (cl(x0, img.width), cl(x1, img.width));
     let (y0, y1) = (cl(y0, img.height), cl(y1, img.height));
@@ -404,8 +406,8 @@ fn fill_rect(img: &mut Rgba8, x0: f32, y0: f32, x1: f32, y1: f32, c: Color) {
     }
 }
 
-/// An outline `width` pixels wide, inside `r`.
-fn stroke_rect(img: &mut Rgba8, r: Rect, width: f32, c: Color) {
+/// An outline `width` pixels wide, inside `r` (at most half of its smaller side); the sides do not overlap at the corners.
+pub fn stroke_rect(img: &mut Rgba8, r: Rect, width: f32, c: Color) {
     let wd = width.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
     fill_rect(img, r.x, r.y, r.right(), r.y + wd, c);
     fill_rect(img, r.x, r.bottom() - wd, r.right(), r.bottom(), c);
@@ -413,7 +415,8 @@ fn stroke_rect(img: &mut Rgba8, r: Rect, width: f32, c: Color) {
     fill_rect(img, r.right() - wd, r.y + wd, r.right(), r.bottom() - wd, c);
 }
 
-fn blit(dst: &mut Rgba8, src: &Rgba8, ox: isize, oy: isize) {
+/// Blends `src` onto `dst` with its top-left at `(ox, oy)`, what lies outside `dst` cut off.
+pub fn blit(dst: &mut Rgba8, src: &Rgba8, ox: isize, oy: isize) {
     for y in 0..src.height {
         let dy = oy + y as isize;
         if dy < 0 || dy >= dst.height as isize {
@@ -430,6 +433,10 @@ fn blit(dst: &mut Rgba8, src: &Rgba8, ox: isize, oy: isize) {
         }
     }
 }
+
+/// Called before each page of an output with (done, total); `false` cancels. The one callback type of every page-by-page
+/// output (print PDF and JPEG, book PDF and JPEG).
+pub type Progress<'a> = &'a mut dyn FnMut(usize, usize) -> bool;
 
 /// Renders every page of a document.
 pub fn render_document(doc: &crate::Document, photos: &dyn PhotoSource, text: &dyn TextRenderer, opt: &RenderOptions) -> Result<Vec<Rendered>> {

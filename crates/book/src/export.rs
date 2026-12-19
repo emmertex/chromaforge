@@ -13,7 +13,7 @@ use crate::render::{Options, export_dims, layout_item, render_page, text_items};
 use crate::{Book, BookError, PageRef, Result, Sharpening};
 
 /// Called before each page with (done, total); `false` cancels.
-pub type Progress<'a> = &'a mut dyn FnMut(usize, usize) -> bool;
+pub use lcc_layout::render::Progress;
 
 /// Radius (pixels) of the unsharp mask's box blur at `ppi`: 1 at 72, 2 at 360, 3 at 600 and over.
 /// Rounded from `ppi / 240`, so the physical radius grows with the resolution.

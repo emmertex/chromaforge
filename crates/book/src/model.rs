@@ -259,6 +259,15 @@ impl FontStyle {
     pub fn italic(self) -> bool {
         matches!(self, FontStyle::Italic | FontStyle::BoldItalic)
     }
+    /// The style that is bold and/or italic as given (the inverse of [`FontStyle::bold`] and [`FontStyle::italic`]).
+    pub fn from_flags(bold: bool, italic: bool) -> FontStyle {
+        match (bold, italic) {
+            (true, true) => FontStyle::BoldItalic,
+            (true, false) => FontStyle::Bold,
+            (false, true) => FontStyle::Italic,
+            (false, false) => FontStyle::Regular,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             FontStyle::Regular => "Regular",
@@ -277,6 +286,25 @@ pub enum HAlign {
     Center,
     Right,
     Justify,
+}
+
+impl HAlign {
+    /// The layout document's alignment: it has no justified text, which is set flush left there.
+    pub fn to_layout(self) -> lcc_layout::Align {
+        match self {
+            HAlign::Left | HAlign::Justify => lcc_layout::Align::Left,
+            HAlign::Center => lcc_layout::Align::Center,
+            HAlign::Right => lcc_layout::Align::Right,
+        }
+    }
+    /// The alignment of a layout document's text.
+    pub fn from_layout(a: lcc_layout::Align) -> HAlign {
+        match a {
+            lcc_layout::Align::Left => HAlign::Left,
+            lcc_layout::Align::Center => HAlign::Center,
+            lcc_layout::Align::Right => HAlign::Right,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -948,6 +976,19 @@ pub const PT_MM: f32 = PT_PER_MM;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one mapping between the book's font styles and alignments and the layout document's.
+    #[test]
+    fn font_style_and_alignment_map_to_the_layout_both_ways() {
+        for s in FontStyle::ALL {
+            assert_eq!(FontStyle::from_flags(s.bold(), s.italic()), s);
+        }
+        for a in [lcc_layout::Align::Left, lcc_layout::Align::Center, lcc_layout::Align::Right] {
+            assert_eq!(HAlign::to_layout(HAlign::from_layout(a)), a);
+        }
+        // justified text has no layout equivalent: it is set flush left
+        assert_eq!(HAlign::Justify.to_layout(), lcc_layout::Align::Left);
+    }
 
     fn valid(f: impl FnOnce(&mut Book)) -> bool {
         let mut b = Book::default();
