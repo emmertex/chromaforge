@@ -143,7 +143,7 @@ fn one_click_zooms_the_import_loupe_and_back() {
     assert!(matches!(h.app.ui.zoom, Zoom::Fit));
     let img = widget(&h, "canvas:image").unwrap();
     click_at(&mut h, img.min + egui::vec2(img.width() * 0.25, img.height() * 0.75));
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(h.app.ui.click_zoom as f32), "one click zooms in");
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(h.app.ui.click_zoom), "one click zooms in");
     let (u, v) = h.app.ui.pan;
     assert!((u - 0.25).abs() < 0.05 && (v - 0.75).abs() < 0.05, "at the point clicked: {:?}", h.app.ui.pan);
     assert_eq!(h.app.session.develop_of(h.app.session.active().unwrap()).map(|d| d.masks.len()), Some(0), "and makes no mask");

@@ -284,3 +284,29 @@ fn compact_rows_stay_in_the_value_column_whatever_is_open() {
         assert!(caption.height() <= name.height() + 0.5, "Upright {caption:?} vs a slider name {name:?}");
     }
 }
+
+/// Issue #2367: the footer's Auto Sync switch steps aside only where the Develop panel's own switch is on screen.
+#[test]
+fn footer_auto_sync_hides_only_beside_the_develop_panels_own_switch() {
+    let mut h = develop();
+    run(&mut h, "view.compactLayout", json!({"on": true}));
+    run(&mut h, "module.develop", json!({}));
+    run(&mut h, "panel.right", json!({"show": true}));
+    redraw(&mut h);
+    assert!(rect(&h, "button:autoSyncSwitch").is_some(), "the panel's switch is on screen");
+    assert!(rect(&h, "toggle:autoSync").is_none(), "Develop with the panel open: only the panel's switch");
+
+    run(&mut h, "panel.right", json!({"show": false}));
+    redraw(&mut h);
+    assert!(rect(&h, "button:autoSyncSwitch").is_none(), "the panel is folded away");
+    let footer = rect(&h, "toggle:autoSync").expect("Develop with the panel closed: the footer's switch is back");
+    let before = h.app.session.auto_sync;
+    let r = h.request("ui.clickWidget", json!({"id": "toggle:autoSync"}), T);
+    assert_eq!(r["ok"], true, "{r} {footer:?}");
+    redraw(&mut h);
+    assert_eq!(h.app.session.auto_sync, !before, "clicking the footer's switch turns Auto Sync over");
+
+    run(&mut h, "module.library", json!({}));
+    redraw(&mut h);
+    assert!(rect(&h, "toggle:autoSync").is_some(), "Library shows the footer's switch");
+}

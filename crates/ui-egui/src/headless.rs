@@ -6865,7 +6865,7 @@ mod tests {
         let t = Duration::from_secs(10);
         h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.click_zoom, 100, "1:1 by default");
+        assert_eq!(h.app.ui.click_zoom, 100.0, "1:1 by default");
         let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 3}}), t);
         assert_eq!(r["result"]["ratio"], 3, "{r}");
         let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 5}}), t);

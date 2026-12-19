@@ -17,7 +17,21 @@ const DISTORTION_INFO: u16 = 0x0005;
 const CENTRE_OFFSET: u16 = 0x0008;
 /// Bodies whose files were checked against the camera's JPEG (docs/nikon-lens-corrections.md). Matching tags on
 /// another body do not establish its pixel pitch or image area; add a body only after checking its files.
-const VALIDATED: &[&str] = &["NIKON Z 6_2", "NIKON Z 8", "NIKON Z f"];
+const VALIDATED: &[&str] = &[
+    "NIKON Z 30",
+    "NIKON Z 5",
+    "NIKON Z 50",
+    "NIKON Z 6",
+    "NIKON Z 6_2",
+    "NIKON Z 7",
+    "NIKON Z 7_2",
+    "NIKON Z 8",
+    "NIKON Z 9",
+    "NIKON Z f",
+    "NIKON Z fc",
+    "NIKON Z6_3",
+    "NIKON ZR",
+];
 /// The normalisation radius every checked file stores: the FX half-diagonal in millimetres.
 const FX_HALF_DIAGONAL_MM: f64 = 21.6;
 const SAMPLES: usize = 256;
@@ -72,19 +86,25 @@ fn centre_offset(b: &[u8], order: ByteOrder) -> Option<(f64, f64)> {
     Some((rational(b, 4, order)?, rational(b, 12, order)?))
 }
 
+/// Whether `model` (the Exif model) is a body whose in-file correction is read: one the camera applies to its own
+/// JPEGs, known from the body alone, before the file is.
+pub fn corrects_in_camera(model: &str) -> bool {
+    VALIDATED.contains(&model.trim())
+}
+
 /// The correction of a `model` NEF whose raw IFD is `raw`, for the image area `crop` inside `active` (both in
 /// sensor pixels), as an `OpcodeList3` warp in active-area coordinates. `None` for unvalidated bodies, other
 /// image areas, missing or implausible data, and maps that fold.
 pub(super) fn distortion(model: &str, raw: &Ifd, active: Rect, crop: Rect) -> Option<Opcode> {
-    if !VALIDATED.contains(&model.trim()) {
+    if !corrects_in_camera(model) {
         return None;
     }
     let crop = crop.clipped(active.width, active.height);
     if active.width < 2 || active.height < 2 || crop.width < 2 || crop.height < 2 {
         return None;
     }
-    // the stored radius is the FX half-diagonal: only the full 3:2 image area (not a DX or other crop of the
-    // sensor) is normalised by it
+    // the coefficients are over the half-diagonal of the image area as stored (FX and DX bodies alike; the stored
+    // 21.6 mm radius only identifies the layout). A 3:2 area filling the active area: a 1:1 or 16:9 crop is refused
     if (crop.width as f64 / crop.height as f64 - 1.5).abs() > 0.005 || (crop.width as f64) < active.width as f64 * 0.95 {
         return None;
     }
@@ -228,11 +248,13 @@ pub(in crate::vendor) mod tests {
     fn refuses_unvalidated_bodies_and_unknown_layouts() {
         let good = distortion_block(3, 21.6, 4, WIDE.0, WIDE.1);
         assert!(warp("NIKON Z 6_2", &raw_with(&[(DISTORTION_INFO, good.clone())])).is_some());
-        assert!(warp("NIKON Z f", &raw_with(&[(DISTORTION_INFO, good.clone())])).is_some());
-        assert!(warp("NIKON Z 8", &raw_with(&[(DISTORTION_INFO, good.clone())])).is_some());
+        // every checked body, spelled as its files spell it
+        for model in ["Z 30", "Z 5", "Z 50", "Z 6", "Z 7", "Z 7_2", "Z 8", "Z 9", "Z f", "Z fc", "Z6_3", "ZR"] {
+            assert!(warp(&format!("NIKON {model}"), &raw_with(&[(DISTORTION_INFO, good.clone())])).is_some(), "{model}");
+        }
         // "On (Optional)" corrects as "On (Required)" does
         assert!(warp("NIKON Z 6_2", &raw_with(&[(DISTORTION_INFO, distortion_block(1, 21.6, 4, WIDE.0, WIDE.1))])).is_some());
-        for model in ["", "NIKON Z 6", "NIKON Z 6_3", "NIKON Z 9", "NIKON D850", "NIKON Z 6_2 x"] {
+        for model in ["", "NIKON Z 6_3", "NIKON Z50_2", "NIKON Z5_2", "NIKON D850", "NIKON Z 6_2 x"] {
             assert!(warp(model, &raw_with(&[(DISTORTION_INFO, good.clone())])).is_none(), "{model}");
         }
         // correction off, a DX radius, another term count, a wild coefficient or zoom, no NEFInfo at all
@@ -311,6 +333,9 @@ pub(in crate::vendor) mod tests {
         assert!(distortion("NIKON Z 6_2", &raw, AREA, Rect::new(1016, 676, 4032, 2688)).is_none(), "DX");
         assert!(distortion("NIKON Z 6_2", &raw, AREA, Rect::new(1016, 8, 4024, 4024)).is_none());
         assert!(distortion("NIKON Z 6_2", &raw, AREA, Rect::new(0, 0, 1, 1)).is_none());
+        // the area fills at least 95 % of the active width: 5761 columns of 6064 do, 5760 do not
+        assert!(distortion("NIKON Z 6_2", &raw, AREA, Rect::new(0, 0, 5761, 3841)).is_some());
+        assert!(distortion("NIKON Z 6_2", &raw, AREA, Rect::new(0, 0, 5760, 3840)).is_none());
         // a sensor-shift offset beyond 5 % of the frame is not trusted
         let far = raw_with(&[(DISTORTION_INFO, distortion_block(3, 21.6, 4, WIDE.0, WIDE.1)), (CENTRE_OFFSET, offset_block(900.0, 0.0))]);
         assert!(warp("NIKON Z 6_2", &far).is_none());
