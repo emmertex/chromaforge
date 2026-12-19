@@ -248,12 +248,10 @@ impl ModelManifest {
     /// Read `<dir>/manifest.json` without hashing the model files yet.
     pub fn read_dir(dir: &Path) -> Result<Self, VerifyError> {
         let manifest_path = dir.join(MANIFEST_FILE);
-        let file =
-            std::fs::File::open(&manifest_path).map_err(|e| VerifyError::Io { path: manifest_path.display().to_string(), message: e.to_string() })?;
-        let mut bytes = Vec::new();
-        file.take((MAX_MANIFEST_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| VerifyError::Io { path: manifest_path.display().to_string(), message: e.to_string() })?;
+        let bytes = lcc_readcap::read(&manifest_path, MAX_MANIFEST_BYTES as u64).map_err(|e| match e {
+            lcc_readcap::ReadError::TooLarge(n) => VerifyError::Manifest(ManifestError::TooLarge(usize::try_from(n).unwrap_or(usize::MAX))),
+            e => VerifyError::Io { path: manifest_path.display().to_string(), message: e.to_string() },
+        })?;
         Ok(Self::parse(&bytes)?)
     }
 

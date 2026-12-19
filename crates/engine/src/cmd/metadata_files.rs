@@ -564,7 +564,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // one import adds at most MAX_PRESETS in all (each preset is indexed and named), and says so
         if !gathered.read(&f, &bytes, &mut failed) {
-            failed.push(json!([f, "not a metadata preset"]));
+            failed.push(json!([f, crate::preset_import::zip_problem(&f, &bytes).unwrap_or_else(|| "not a metadata preset".into())]));
         }
     }
     let (found, left_out) = gathered.finish();

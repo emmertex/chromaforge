@@ -36,13 +36,21 @@ fn dcp_files(paths: &[String]) -> (Vec<(String, Vec<u8>)>, Vec<Value>) {
             }
         } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
             match crate::bounded_read::read_bounded(path, crate::preset_import::MAX_ZIP_TOTAL as u64) {
-                Ok(b) => {
-                    for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
-                        if is_dcp(Path::new(&inner)) {
-                            out.push((name(Path::new(&inner)), data));
+                Ok(b) => match crate::preset_import::read_zip(&b) {
+                    Ok(entries) => {
+                        let before = out.len();
+                        for (inner, data) in entries {
+                            if is_dcp(Path::new(&inner)) {
+                                out.push((name(Path::new(&inner)), data));
+                            }
+                        }
+                        if out.len() == before {
+                            failed.push(json!([name(path), "no camera profile (.dcp) in the zip"]));
                         }
                     }
-                }
+                    // (a damaged or over-limit zip says why, as a file that could not be read does)
+                    Err(why) => failed.push(json!([name(path), why])),
+                },
                 Err(e) => failed.push(json!([name(path), e.to_string()])),
             }
         } else {
@@ -121,15 +129,27 @@ pub(crate) struct Installed {
     pub restart: bool,
 }
 
+/// Most entries of a profile folder that are looked at (the `.dcp` files among them are then limited as each caller does).
+const MAX_FOLDER_ENTRIES: usize = 100_000;
+
+/// The paths in folder `dir`, at most [`MAX_FOLDER_ENTRIES`] of them (`None`: it can't be listed).
+fn capped_entries(dir: &Path) -> Option<Vec<PathBuf>> {
+    let listing = lcc_readcap::list_dir_capped(dir, MAX_FOLDER_ENTRIES).ok()?;
+    if listing.truncated {
+        log::warn!("camera profiles: {} holds more than {MAX_FOLDER_ENTRIES} entries; the rest are not looked at", dir.display());
+    }
+    Some(listing.entries.iter().map(std::fs::DirEntry::path).collect())
+}
+
 /// Most `.dcp` files of a library compared with by [`install_in`].
 const MAX_LIBRARY: usize = 10_000;
 
 /// The profiles in library folder `library`: `(id, bytes, UniqueCameraModel, ProfileName)` (a file
 /// that doesn't read is left out).
 fn library_files(library: &Path) -> Vec<(String, Vec<u8>, String, String)> {
-    let Ok(entries) = std::fs::read_dir(library) else { return Vec::new() };
+    let Some(entries) = capped_entries(library) else { return Vec::new() };
     let mut files: Vec<PathBuf> =
-        entries.flatten().map(|e| e.path()).filter(|f| f.is_file() && f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"))).collect();
+        entries.into_iter().filter(|f| f.is_file() && f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"))).collect();
     files.sort();
     files
         .into_iter()
@@ -266,9 +286,8 @@ const MAX_OLDER: usize = 2_000;
 
 /// The `.dcp` files in `dir` (top level, sorted; none when it is missing).
 fn dcp_files_in(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<PathBuf> =
-        entries.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"))).collect();
+    let Some(entries) = capped_entries(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = entries.into_iter().filter(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"))).collect();
     files.sort();
     files.truncate(MAX_OLDER);
     files
@@ -416,13 +435,13 @@ pub(crate) fn import_older(s: &mut Session, store: &Path, camera: Option<(&Path,
 /// The library, each entry with whether it is the active profile for its model.
 fn list(_s: &mut Session, _p: &Value) -> Result<Value> {
     let active: Vec<(PathBuf, lcc_raw::dcp::Dcp)> = cp::active_dcps();
-    let same = |a: &Path, b: &Path| std::fs::read(a).ok().zip(std::fs::read(b).ok()).is_some_and(|(x, y)| x == y);
+    let read = |p: &Path| crate::bounded_read::read_bounded(p, lcc_raw::dcp::MAX_FILE as u64).ok();
+    let same = |a: &Path, b: &Path| read(a).zip(read(b)).is_some_and(|(x, y)| x == y);
     let mut out = Vec::new();
     if let Some(lib) = cp::dcp_library_dir()
-        && let Ok(entries) = std::fs::read_dir(&lib)
+        && let Some(entries) = capped_entries(&lib)
     {
-        let mut files: Vec<PathBuf> =
-            entries.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"))).collect();
+        let mut files: Vec<PathBuf> = entries.into_iter().filter(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"))).collect();
         files.sort();
         for f in files {
             match cp::load_dcp(&f) {
@@ -576,4 +595,29 @@ pub fn specs() -> Vec<CommandSpec> {
             export_lut
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_zip_of_camera_profiles_that_cannot_be_read_or_holds_none_is_a_failed_row() {
+        let dir = lcc_testkit::TempDir::new("lc-dcp-zips");
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p.to_string_lossy().to_string()
+        };
+        let damaged = write("damaged.zip", b"PK\x03\x04 not a zip");
+        let empty = write("empty.zip", &lcc_zipread::fixtures::zip(&[("readme.txt", b"hi", false)]));
+        let good = write("good.zip", &lcc_zipread::fixtures::zip(&[("sub/a.dcp", b"bytes", false)]));
+        let (out, failed) = dcp_files(&[damaged, empty, good]);
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a.dcp"]);
+        let rows: Vec<(String, String)> = failed.iter().map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_str().unwrap().to_string())).collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].0, "damaged.zip");
+        assert!(!rows[0].1.is_empty() && !rows[0].1.contains("no camera profile"), "{rows:?}");
+        assert_eq!(rows[1], ("empty.zip".to_string(), "no camera profile (.dcp) in the zip".to_string()));
+    }
 }

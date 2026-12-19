@@ -32,6 +32,16 @@ pub const MAX_ZIP_ENTRY: usize = 256 << 20;
 /// The most a whole preset zip may hold unpacked.
 pub const MAX_ZIP_TOTAL: usize = 1 << 30;
 
+/// Why the file `file` (`bytes`) can't be read as a zip, when it is named like one and is damaged or over a limit; `None`
+/// for a file that is not named `.zip` and for a zip that reads. For an importer whose parser answers "not mine" for an
+/// archive it could not open, so a damaged zip is not reported as the wrong kind of file.
+pub(crate) fn zip_problem(file: &str, bytes: &[u8]) -> Option<String> {
+    if !file.to_ascii_lowercase().ends_with(".zip") {
+        return None;
+    }
+    read_zip(bytes).err()
+}
+
 /// The files of a zip archive: (path inside the archive, bytes). Stored and deflated entries;
 /// directories, macOS resource forks and hidden files are skipped. An entry that unpacks past
 /// [`MAX_ZIP_ENTRY`], or an archive past [`MAX_ZIP_TOTAL`], is an error (a zip bomb would make
@@ -961,5 +971,22 @@ text]], z = ZSTR "loc" }"#,
         let d = s.develop_of(id).unwrap();
         assert_eq!((d.light.exposure, d.light.contrast), (0.35, -20.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_zip_that_cannot_be_read_says_why_and_other_files_say_nothing() {
+        let good = lcc_zipread::fixtures::zip(&[("a.txt", b"hello", false)]);
+        assert_eq!(zip_problem("p.zip", &good), None, "a zip that reads");
+        assert_eq!(zip_problem("p.ZIP", &good), None, "any case");
+        let bad = b"PK\x03\x04 this is not a zip".to_vec();
+        assert!(zip_problem("p.zip", &bad).is_some_and(|why| !why.is_empty()), "a damaged zip");
+        assert!(zip_problem("p.ZIP", &bad).is_some(), "any case");
+        assert_eq!(zip_problem("p.xmp", &bad), None, "not named like a zip");
+        assert_eq!(zip_problem("zip", &bad), None, "a name that merely ends in the letters");
     }
 }

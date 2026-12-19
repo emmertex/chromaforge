@@ -15,6 +15,8 @@ static REGISTRY: OnceLock<Registry> = OnceLock::new();
 
 /// Most filter modules loaded from the folder.
 const MAX_FILTERS: usize = 1000;
+/// Most entries of the folder that are looked at (the `.wasm` files among them are then limited to [`MAX_FILTERS`]).
+const MAX_FOLDER_ENTRIES: usize = 100_000;
 
 /// Filter modules in the folder that didn't load because an earlier one (by file name) has their
 /// id: file → (id, why).
@@ -68,13 +70,25 @@ pub fn registry() -> &'static Registry {
 /// Installs every filter module in `dir` (others are the general manager's business); of two with
 /// one id, the first by file name.
 pub(crate) fn load_dir(r: &Registry, dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(listing) = lcc_readcap::list_dir_capped(dir, MAX_FOLDER_ENTRIES) else { return };
+    if listing.truncated {
+        log::warn!("filter plug-ins: {} holds more than {MAX_FOLDER_ENTRIES} entries; the rest are not looked at", dir.display());
+    }
     let mut files: Vec<PathBuf> =
-        rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
+        listing.entries.iter().map(std::fs::DirEntry::path).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
     files.sort();
-    files.truncate(MAX_FILTERS);
+    if files.len() > MAX_FILTERS {
+        log::warn!("filter plug-ins: {} holds {} modules; only the first {MAX_FILTERS} by file name are loaded", dir.display(), files.len());
+        files.truncate(MAX_FILTERS);
+    }
     for f in files {
-        let Ok(bytes) = read_limited(&f) else { continue };
+        let bytes = match read_limited(&f) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("filter plug-in {}: {e}", f.display());
+                continue;
+            }
+        };
         if !lcc_filters::is_filter_module(&bytes) {
             continue;
         }
@@ -115,15 +129,10 @@ pub(crate) fn settle_shared_ids(m: &mut lcc_plugins::Manager, r: &Registry) {
     }
 }
 
-fn read_limited(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let max = Limits::default().max_module_bytes as u64;
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::other("not a file"));
-    }
-    let mut b = Vec::new();
-    std::fs::File::open(path)?.take(max + 1).read_to_end(&mut b)?;
-    Ok(b)
+/// A module file's bytes: a plain file no larger than the limit a module may have (a FIFO or a device named `.wasm` is
+/// not opened, and one past the limit is refused, not cut).
+fn read_limited(path: &Path) -> Result<Vec<u8>, lcc_readcap::ReadError> {
+    lcc_readcap::read(path, Limits::default().max_module_bytes as u64)
 }
 
 /// Resolves stack entries to the installed filters.
@@ -166,6 +175,17 @@ pub fn filter_file_cached(path: &Path) -> FilterFile {
             Ok(_) => FilterFile::Loads,
             Err(e) => FilterFile::Refused(e.to_string()),
         },
+        // a module past the limit is a filter the loader refuses, and a plug-in (the other kind that shares the folder)
+        // is not: the first bytes past the limit say which, as they did when the read was cut there
+        Err(lcc_readcap::ReadError::TooLarge(_)) => {
+            let max = Limits::default().max_module_bytes as u64;
+            match lcc_readcap::read_prefix(path, max.saturating_add(1), lcc_readcap::Follow::Links) {
+                Ok(head) if lcc_filters::is_filter_module(&head) => {
+                    FilterFile::Refused(format!("the module is larger than the {max} bytes a filter may be"))
+                }
+                _ => FilterFile::No,
+            }
+        }
         _ => FilterFile::No,
     };
     if seen.len() >= 1000 {
@@ -370,10 +390,8 @@ fn remembered_all() -> std::sync::MutexGuard<'static, Option<serde_json::Map<Str
     let mut g = REMEMBERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if g.is_none() {
         // (a missing, oversized or unreadable file remembers nothing)
-        let read = remembered_path()
-            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_REMEMBERED_BYTES))
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let read =
+            remembered_path().and_then(|p| lcc_readcap::read(&p, MAX_REMEMBERED_BYTES).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         *g = Some(match read {
             Some(Value::Object(m)) => m,
             _ => serde_json::Map::new(),
@@ -434,5 +452,40 @@ pub fn remember(plugin: &str, keys: &[String], values: &serde_json::Map<String, 
             let _ = std::fs::remove_file(&part);
             log::warn!("remembering filter settings in {}: {e}", path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_fifo_named_wasm_is_not_opened_when_the_folder_loads_or_the_module_is_read() {
+        let dir = lcc_testkit::TempDir::new("lc-filterplugins-fifo");
+        let fifo = dir.join("pipe.wasm");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let (d, f) = (dir.to_path_buf(), fifo.clone());
+        let (read, loaded) = lcc_testkit::within(10, move || {
+            let r = Registry::new(Limits::default());
+            load_dir(&r, &d);
+            (read_limited(&f).is_err(), r.list().len())
+        })
+        .expect("a FIFO must not be opened");
+        assert!(read);
+        assert_eq!(loaded, 0);
+    }
+
+    #[test]
+    fn a_module_file_is_read_to_the_limit_and_refused_past_it() {
+        let dir = lcc_testkit::TempDir::new("lc-filterplugins-size");
+        let file = dir.join("m.wasm");
+        let max = Limits::default().max_module_bytes;
+        std::fs::write(&file, vec![0u8; max]).unwrap();
+        assert_eq!(read_limited(&file).unwrap().len(), max, "at the limit");
+        std::fs::write(&file, vec![0u8; max + 1]).unwrap();
+        assert!(matches!(read_limited(&file), Err(lcc_readcap::ReadError::TooLarge(_))), "one over");
     }
 }

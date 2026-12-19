@@ -1008,7 +1008,7 @@ fn import_with(s: &mut Session, p: &Value, limits: crate::walk::Limits) -> Resul
         match parse_bytes(&f, &bytes) {
             Some(Ok(parsed)) => gather(&mut found, parsed, &f, &mut failed),
             Some(Err(e)) => failed.push(json!([f, e])),
-            None => failed.push(json!([f, "not an export preset"])),
+            None => failed.push(json!([f, crate::preset_import::zip_problem(&f, &bytes).unwrap_or_else(|| "not an export preset".into())])),
         }
     }
     let imported = add_found(s, found, dry)?;

@@ -639,13 +639,6 @@ pub fn open_or_create(path: &Path, opts: &OpenOptions) -> io::Result<File> {
     }
 }
 
-pub fn read_no_follow(path: &Path) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    open_existing(path, OpenOptions::new().read(true))?.read_to_end(&mut b)?;
-    Ok(b)
-}
-
 pub fn read_no_follow_max(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     lcc_readcap::read_no_follow(path, max).map_err(|e| match e {
         lcc_readcap::ReadError::Io(e) => e,
@@ -1148,13 +1141,15 @@ mod tests {
     fn opening_in_place_takes_regular_files_only() {
         let d = temp("in-place");
         let f = d.join("catalog.log");
-        assert_eq!(read_no_follow(&f).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(read_no_follow_max(&f, 1 << 20).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(open_existing(&f, OpenOptions::new().append(true)).unwrap_err().kind(), io::ErrorKind::NotFound);
         open_or_create(&f, OpenOptions::new().append(true)).unwrap().write_all(b"a").unwrap();
         open_or_create(&f, OpenOptions::new().append(true)).unwrap().write_all(b"b").unwrap();
-        assert_eq!(read_no_follow(&f).unwrap(), b"ab");
+        assert_eq!(read_no_follow_max(&f, 1 << 20).unwrap(), b"ab");
         fs::create_dir(d.join("sub")).unwrap();
-        for r in [read_no_follow(&d.join("sub")).map(|_| ()), open_or_create(&d.join("sub"), OpenOptions::new().append(true)).map(|_| ())] {
+        for r in
+            [read_no_follow_max(&d.join("sub"), 1 << 20).map(|_| ()), open_or_create(&d.join("sub"), OpenOptions::new().append(true)).map(|_| ())]
+        {
             assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
         let _ = fs::remove_dir_all(&d);

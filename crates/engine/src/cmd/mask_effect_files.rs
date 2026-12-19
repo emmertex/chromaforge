@@ -450,14 +450,25 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
     Ok((rows, div_rows))
 }
 
+/// Most entries of one folder, and most files in all, an effect import looks at.
+const MAX_FOLDER_ENTRIES: usize = 100_000;
+const MAX_EFFECT_FILES: usize = 100_000;
+
 /// The files under `paths` an effect import reads (folders walked, at most 8 levels), each with
 /// the group its folder gives and whether it was named (not found in a folder).
 fn effect_files(paths: &[String]) -> Vec<(String, Option<String>, bool)> {
     fn walk(dir: &std::path::Path, base: &std::path::Path, depth: usize, out: &mut Vec<(String, Option<String>, bool)>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        let Ok(listing) = lcc_readcap::list_dir_capped(dir, MAX_FOLDER_ENTRIES) else { return };
+        if listing.truncated {
+            log::warn!("local adjustment presets: {} holds more than {MAX_FOLDER_ENTRIES} entries; the rest are not looked at", dir.display());
+        }
+        let mut entries: Vec<_> = listing.entries.iter().map(std::fs::DirEntry::path).collect();
         entries.sort();
         for p in entries {
+            if out.len() >= MAX_EFFECT_FILES {
+                log::warn!("local adjustment presets: more than {MAX_EFFECT_FILES} files under the folders named; the rest are not looked at");
+                return;
+            }
             if p.is_dir() {
                 if depth < 8 {
                     walk(&p, base, depth + 1, out);
@@ -504,8 +515,13 @@ pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
     for (f, dir_group, named) in effect_files(&paths) {
         match read_capped(&f) {
             Ok(bytes) => {
-                if !found_in(&f, &bytes, dir_group, &mut found, &mut failed) && named {
-                    failed.push((f, "not a local adjustment preset".into()));
+                if !found_in(&f, &bytes, dir_group, &mut found, &mut failed) {
+                    // (a damaged zip says why, named or found in a folder: it is no more "not a preset" than it is nothing)
+                    match crate::preset_import::zip_problem(&f, &bytes) {
+                        Some(why) => failed.push((f, why)),
+                        None if named => failed.push((f, "not a local adjustment preset".into())),
+                        None => {}
+                    }
                 }
             }
             Err(e) => failed.push((f, e)),

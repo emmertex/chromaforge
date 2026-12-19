@@ -223,3 +223,13 @@ fn a_swap_between_the_look_and_the_open_is_caught_where_links_are_refused() {
     let folder = std::fs::metadata(&d.0).unwrap();
     assert!(!still_the_file(&ma, &folder, Follow::Links) && !still_the_file(&ma, &folder, Follow::Never), "never a folder");
 }
+
+#[test]
+fn a_read_error_becomes_an_io_error_that_keeps_the_os_error_and_names_the_other_two() {
+    let os = io::Error::from(ReadError::Io(io::Error::from(io::ErrorKind::NotFound)));
+    assert_eq!(os.kind(), io::ErrorKind::NotFound, "the OS error passes through unchanged");
+    let not_a_file = io::Error::from(ReadError::NotAFile);
+    assert_eq!((not_a_file.kind(), not_a_file.to_string().as_str()), (io::ErrorKind::InvalidInput, "not a regular file"));
+    let large = io::Error::from(ReadError::TooLarge(7));
+    assert_eq!((large.kind(), large.to_string().as_str()), (io::ErrorKind::InvalidInput, "7 bytes is too large"));
+}

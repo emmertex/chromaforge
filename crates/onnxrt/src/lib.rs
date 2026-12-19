@@ -439,17 +439,16 @@ impl Session {
 
 /// Read a model file, refusing one that is empty or larger than [`MAX_MODEL_BYTES`].
 fn read_model(path: &Path) -> Result<Vec<u8>, Error> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| Error::Load(format!("{}: {e}", path.display())))?;
-    let len = file.metadata().map_err(|e| Error::Load(e.to_string()))?.len();
-    if len == 0 || len > MAX_MODEL_BYTES {
-        return Err(Error::Load(format!("the model file is empty or larger than {} MiB", MAX_MODEL_BYTES / (1024 * 1024))));
+    let too_big = || Error::Load(format!("the model file is empty or larger than {} MiB", MAX_MODEL_BYTES / (1024 * 1024)));
+    // (a FIFO or a device is not opened, and a file that grew past the cap is refused, not cut)
+    let bytes = lcc_readcap::read(path, MAX_MODEL_BYTES).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => too_big(),
+        lcc_readcap::ReadError::Io(e) => Error::Load(format!("{}: {e}", path.display())),
+        lcc_readcap::ReadError::NotAFile => Error::Load(format!("{}: not a regular file", path.display())),
+    })?;
+    if bytes.is_empty() {
+        return Err(too_big());
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(usize::try_from(len).map_err(|_| Error::Load("the model file is too large".into()))?)
-        .map_err(|_| Error::Load("not enough memory to read the model".into()))?;
-    file.take(MAX_MODEL_BYTES).read_to_end(&mut bytes).map_err(|e| Error::Load(e.to_string()))?;
     Ok(bytes)
 }
 
@@ -493,10 +492,8 @@ const MAX_PE_BYTES: u64 = 256 * 1024 * 1024;
 /// The file version (`major.minor.build.revision`) in a Windows DLL's `VS_VERSION_INFO` resource, read as plain bytes
 /// (the library is not loaded); `None` when the file has none or can't be read.
 pub fn pe_file_version(path: &Path) -> Option<[u16; 4]> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PE_BYTES).read_to_end(&mut bytes).ok()?;
+    // (a DLL past the cap is cut there, as it was; a FIFO or a device is not opened)
+    let bytes = lcc_readcap::read_prefix(path, MAX_PE_BYTES, lcc_readcap::Follow::Links).ok()?;
     file_version_in(&bytes)
 }
 

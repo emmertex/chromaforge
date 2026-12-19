@@ -69,12 +69,7 @@ const MAX_FILE: u64 = 64 << 20;
 impl Kept {
     pub fn load(dir: &Path) -> Kept {
         let p = path(dir);
-        let entries = std::fs::metadata(&p)
-            .ok()
-            .filter(|m| m.len() <= MAX_FILE)
-            .and_then(|_| std::fs::read(&p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let entries = lcc_readcap::read(&p, MAX_FILE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Kept { entries, dirty: false, disk: None }
     }
 
@@ -250,4 +245,21 @@ pub(crate) fn evict(s: &mut Session) -> usize {
     }
     s.device_sync.lib = Some(lib);
     gone
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_fifo_for_the_kept_list_is_not_opened_and_is_an_empty_list() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-kept-fifo");
+        std::fs::create_dir_all(dir.join("sync")).unwrap();
+        if !lcc_testkit::make_fifo(&path(&dir)) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert!(lcc_testkit::within(10, move || Kept::load(&d).entries.is_empty()).expect("a FIFO must not be opened"));
+    }
 }

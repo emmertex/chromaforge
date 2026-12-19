@@ -43,6 +43,9 @@ type Plan = Net;
 /// Most faces [`Embedder::embed_batch`] sends to a GPU in one go.
 pub const BATCH: usize = 16;
 
+/// Largest recognition model file read.
+const MAX_MODEL_BYTES: u64 = 512 * 1024 * 1024;
+
 /// A loaded recognition model.
 #[derive(Clone)]
 pub struct Embedder {
@@ -74,17 +77,14 @@ impl Embedder {
         let (w, h) = (manifest.input.width as usize, manifest.input.height as usize);
         let started = Instant::now();
         crate::manifest::validate(manifest).map_err(|e| RuntimeError::Load(e.to_string()))?;
-        let mut file = std::fs::File::open(path).map_err(|e| RuntimeError::Load(e.to_string()))?;
-        let length = file.metadata().map_err(|e| RuntimeError::Load(e.to_string()))?.len();
-        if length == 0 || length > 512 * 1024 * 1024 {
+        // (a FIFO or a device is not opened, a file that grew past the cap is refused, and what is reserved is what it holds)
+        let bytes = lcc_readcap::read(path, MAX_MODEL_BYTES).map_err(|e| match e {
+            lcc_readcap::ReadError::TooLarge(_) => RuntimeError::Load("the model file is empty or exceeds 512 MiB".into()),
+            e => RuntimeError::Load(e.to_string()),
+        })?;
+        if bytes.is_empty() {
             return Err(RuntimeError::Load("the model file is empty or exceeds 512 MiB".into()));
         }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(usize::try_from(length).map_err(|_| RuntimeError::Load("model size overflow".into()))?)
-            .map_err(|_| RuntimeError::Load("not enough memory for the model".into()))?;
-        use std::io::Read;
-        (&mut file).take(512 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| RuntimeError::Load(e.to_string()))?;
         let graph = graph::load(&bytes).map_err(|e| RuntimeError::Load(e.to_string()))?;
         let input = graph.inputs.first().ok_or_else(|| RuntimeError::Load("no input".into()))?;
         let want = [1, 3, h, w];
@@ -571,5 +571,18 @@ mod tests {
             assert_eq!(thread.join().unwrap().unwrap(), want);
         }
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn a_fifo_or_a_folder_is_no_model_and_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-faces-runtime-fifo");
+        let fifo = dir.join("model.onnx");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let got = lcc_testkit::within(10, move || Embedder::load(&fifo, &manifest(16)).map(|_| ())).expect("a FIFO must not be opened");
+        assert!(got.is_err());
+        assert!(Embedder::load(&dir, &manifest(16)).is_err(), "a folder");
     }
 }

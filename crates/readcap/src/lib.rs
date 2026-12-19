@@ -46,6 +46,18 @@ impl std::fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
+/// The error as an `io::Error` for a caller whose own error type is that (a refused name or a file past the cap has no OS
+/// error of its own: its kind is `InvalidInput`, and its message says which).
+impl From<ReadError> for io::Error {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Io(e) => e,
+            ReadError::NotAFile => io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+            ReadError::TooLarge(n) => io::Error::new(io::ErrorKind::InvalidInput, format!("{n} bytes is too large")),
+        }
+    }
+}
+
 impl From<io::Error> for ReadError {
     fn from(e: io::Error) -> Self {
         ReadError::Io(e)

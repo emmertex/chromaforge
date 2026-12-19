@@ -268,9 +268,9 @@ impl LensSettings {
 /// The settings file's object (empty when missing, oversized or not a JSON object).
 fn read_settings(settings_dir: Option<&Path>) -> serde_json::Map<String, Value> {
     let Some(s) = settings_dir else { return Default::default() };
-    std::fs::read_to_string(s.join(SETTINGS_FILE))
+    // (read to a size, never whole: a FIFO or a device named for the file is not opened)
+    lcc_readcap::read_text(&s.join(SETTINGS_FILE), (64 << 10) - 1, lcc_readcap::Follow::Links)
         .ok()
-        .filter(|t| t.len() < 64 << 10)
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| match v {
             Value::Object(m) => Some(m),
@@ -297,10 +297,10 @@ fn save(settings_dir: Option<&Path>, dir: Option<&Path>) -> Result<(), String> {
 
 /// Newest modification time (Unix seconds) of the database's XML files.
 fn newest(dir: &Path) -> Option<u64> {
-    std::fs::read_dir(dir)
+    lcc_readcap::list_dir_capped(dir, 10_000)
         .ok()?
-        .flatten()
-        .take(10_000)
+        .entries
+        .into_iter()
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")))
         .filter_map(|e| e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()))
         .max()
@@ -581,5 +581,32 @@ pub(crate) mod tests {
         assert_eq!(date(1_760_140_800), "2025-10-11");
         assert_eq!(date(951_782_400), "2000-02-29");
         assert_eq!(date(u64::MAX), "292277026596-12-04");
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn the_lens_settings_file_is_read_under_64_kib_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-lensdl-settings");
+        let file = dir.join(SETTINGS_FILE);
+        let object = |len: usize| {
+            let mut text = String::from("{\"dir\":\"/x\"}");
+            text.push_str(&" ".repeat(len - text.len()));
+            text
+        };
+        for (len, kept) in [((64 << 10) - 2, true), ((64 << 10) - 1, true), (64 << 10, false)] {
+            std::fs::write(&file, object(len)).unwrap();
+            assert_eq!(!read_settings(Some(&dir)).is_empty(), kept, "{len} bytes");
+        }
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert!(lcc_testkit::within(10, move || read_settings(Some(&d)).is_empty()).expect("a FIFO must not be opened"));
     }
 }

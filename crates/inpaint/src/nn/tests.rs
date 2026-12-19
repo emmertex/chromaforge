@@ -182,3 +182,28 @@ fn hostile_model_files_are_errors() {
         }
     }
 }
+
+#[test]
+fn a_fifo_or_a_folder_is_no_model_and_is_not_opened() {
+    let dir = lcc_testkit::TempDir::new("lc-inpaint-nn-fifo");
+    let fifo = dir.join("model.onnx");
+    if !lcc_testkit::make_fifo(&fifo) {
+        lcc_testkit::skip!(System, "mkfifo is not available");
+        return;
+    }
+    let got = lcc_testkit::within(10, move || Model::load(&fifo).map(|_| ())).expect("a FIFO must not be opened");
+    assert!(got.is_err());
+    assert!(Model::load(&dir).is_err(), "a folder");
+}
+
+#[test]
+fn a_model_file_past_the_size_a_model_may_have_is_refused_without_being_read_whole() {
+    let dir = lcc_testkit::TempDir::new("lc-inpaint-nn-size");
+    let file = dir.join("model.onnx");
+    // (a sparse file: it reports a length past the limit without holding the bytes)
+    let f = std::fs::File::create(&file).unwrap();
+    f.set_len(proto::MAX_BYTES as u64 + 1).unwrap();
+    drop(f);
+    let err = Model::load(&file).map(|_| ()).unwrap_err();
+    assert!(err.to_string().contains("too large") || err.to_string().contains("cannot read"), "{err}");
+}

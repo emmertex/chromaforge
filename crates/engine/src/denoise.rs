@@ -1320,11 +1320,10 @@ impl Settings {
     }
 }
 
+/// A plain file's bytes, `None` for one that is missing, larger than `max`, or not a file (a FIFO named for a model's
+/// manifest is not opened). A link is followed: a models folder may sit behind one.
 pub(crate) fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut buf = Vec::new();
-    std::fs::File::open(path).ok()?.take(max as u64 + 1).read_to_end(&mut buf).ok()?;
-    (buf.len() <= max).then_some(buf)
+    lcc_readcap::read(path, max as u64).ok()
 }
 
 pub(crate) fn read_settings(dir: &Path) -> Settings {
@@ -1365,12 +1364,18 @@ impl Installed {
     }
 }
 
+/// Most entries of the models folder that are looked at.
+const MAX_MODEL_FOLDERS: usize = 4096;
+
 /// The models in the folder. A folder that is not a valid model (wrong name, no model file, a manifest that does not
 /// validate or does not match its folder) is ignored, never trusted.
 pub(crate) fn installed_models(dir: &Path) -> Vec<Installed> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Ok(listing) = lcc_readcap::list_dir_capped(dir, MAX_MODEL_FOLDERS) else { return Vec::new() };
+    if listing.truncated {
+        log::warn!("denoise: the models folder {} holds more than {MAX_MODEL_FOLDERS} entries; the rest are not looked at", dir.display());
+    }
     let mut out = Vec::new();
-    for e in entries.flatten() {
+    for e in listing.entries {
         let p = e.path();
         let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
         let onnx = p.join("model.onnx");
@@ -1455,11 +1460,19 @@ pub(crate) fn product_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.{EXT}"))
 }
 
+/// Most entries of the cache folder that are looked at (the cache is kept to a size, so it holds far fewer).
+const MAX_CACHE_ENTRIES: usize = 1_000_000;
+
 /// The `.lcdn` files in `dir`: path, size, last change.
 fn products_in(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    entries
-        .flatten()
+    let Ok(listing) = lcc_readcap::list_dir_capped(dir, MAX_CACHE_ENTRIES) else { return Vec::new() };
+    if listing.truncated {
+        // (the cache is evicted by size from what is listed: the products past the limit are neither counted nor evicted)
+        log::warn!("denoise: the cache folder {} holds more than {MAX_CACHE_ENTRIES} entries; the rest are not counted", dir.display());
+    }
+    listing
+        .entries
+        .into_iter()
         .filter(|e| e.path().extension().is_some_and(|x| x == EXT))
         .filter_map(|e| {
             let m = e.metadata().ok()?;
@@ -3611,5 +3624,41 @@ mod finite_input_tests {
         let rgb = srgb_encoded(&d);
         assert!(rgb.data[0][0] > 0.9999, "+infinity out of the matrix is white: {}", rgb.data[0][0]);
         assert_eq!(rgb.data[0][1], 0.0, "a large negative number is black");
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_denoise_settings_or_manifest_file_is_read_to_its_cap_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-denoise-cap");
+        let file = dir.join("f.json");
+        std::fs::write(&file, [b' '; 10]).unwrap();
+        assert_eq!(read_capped(&file, 10).map(|b| b.len()), Some(10), "at the cap");
+        assert_eq!(read_capped(&file, 11).map(|b| b.len()), Some(10), "below it");
+        assert!(read_capped(&file, 9).is_none(), "one over it");
+        assert!(read_capped(&dir.join("nothing"), 9).is_none());
+        let fifo = dir.join("pipe.json");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        assert!(lcc_testkit::within(10, move || read_capped(&fifo, 100)).expect("a FIFO must not be opened").is_none());
+    }
+
+    #[test]
+    fn a_model_folder_whose_manifest_is_a_fifo_is_left_out_without_waiting() {
+        let dir = lcc_testkit::TempDir::new("lc-denoise-fifo-model");
+        let model = dir.join("abc");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.onnx"), b"x").unwrap();
+        if !lcc_testkit::make_fifo(&model.join("denoise-model.json")) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert!(lcc_testkit::within(10, move || installed_models(&d).is_empty()).expect("a FIFO must not be opened"));
     }
 }

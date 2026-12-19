@@ -882,12 +882,18 @@ fn photo_fingerprint(photo: &Photo) -> u64 {
     fingerprint(&crate::media::content_key(photo))
 }
 
+/// Most entries of the models folder that are looked at.
+const MAX_MODEL_FOLDERS: usize = 4096;
+
 fn installed_manifests(models_dir: &Path) -> Vec<ModelManifest> {
-    let Ok(rd) = std::fs::read_dir(models_dir) else {
+    let Ok(listing) = lcc_readcap::list_dir_capped(models_dir, MAX_MODEL_FOLDERS) else {
         return Vec::new();
     };
+    if listing.truncated {
+        log::warn!("ml: the models folder {} holds more than {MAX_MODEL_FOLDERS} entries; the rest are not looked at", models_dir.display());
+    }
     let mut out = Vec::new();
-    for entry in rd.flatten() {
+    for entry in listing.entries {
         let path = entry.path();
         if !path.is_dir() {
             continue;

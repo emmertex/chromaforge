@@ -1761,7 +1761,7 @@ fn write_sidecar_unless_changed(path: &Path, data: &[u8], seen: Option<SidecarSt
 /// is not, and a failed write leaves no partial `.bak-*` behind.
 fn backup(path: &Path, stamp: &str) -> std::io::Result<PathBuf> {
     // never a link's target: a sidecar linked to a private file would be copied next to the photo (issue #2122)
-    let bytes = lcc_catalog::safe_file::read_no_follow(path)?;
+    let bytes = lcc_catalog::safe_file::read_no_follow_max(path, SIDECAR_READ_MAX)?;
     let stamp: String = stamp.chars().filter(char::is_ascii_alphanumeric).collect();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut names = (0..1000).map(|k| path.with_file_name(if k == 0 { format!("{name}.bak-{stamp}") } else { format!("{name}.bak-{stamp}-{k}") }));
