@@ -326,3 +326,60 @@ fn new_photo_merges_say_what_they_are() {
     marked(&stack, "lcmg:Result=\"focusStack\" lcmg:Sources=\"bayer\"");
     assert_eq!(linear_source(&stack), None);
 }
+
+/// A merge's samples are the sensor's, before any white balance: what makes one noise level for all three colours right
+/// (`Structure::DemosaicedWarped`). The same photos under daylight's and tungsten's white balance give the same samples and
+/// the same level; only the white balance the file states differs.
+#[test]
+fn a_merge_holds_the_sensors_samples_whatever_the_white_balance() {
+    use crate::merge::{MergeJob, MergeKind};
+    let dir = crate::tests_xmp::temp_dir("linear-noise-white-balance");
+    let merged = |name: &str, neutral: [f64; 3]| {
+        let paths: Vec<String> = [0.35f32, 1.0]
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let mut raw = lcc_raw::decode(&crate::tests_sensor_noise::noisy_dng(640, 480, 41 + i as u64)).unwrap();
+                if let lcc_raw::RawData::U16(d) = &mut raw.data {
+                    d.iter_mut().for_each(|v| *v = (256.0 + (f32::from(*v) - 256.0) * k) as u16);
+                }
+                raw.color.as_shot_neutral = Some(neutral);
+                raw.metadata.exposure_time = Some(f64::from(*k) / 100.0);
+                (raw.metadata.f_number, raw.metadata.iso) = (Some(8.0), Some(100));
+                let p = dir.join(format!("{name} {i}.dng"));
+                std::fs::write(&p, lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { exif: true, ..Default::default() }).unwrap()).unwrap();
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+        let job = MergeJob {
+            kind: MergeKind::Hdr { hdr: lcc_merge::HdrOptions { align: false, ..Default::default() } },
+            finish: Default::default(),
+            sources: paths.iter().enumerate().map(|(i, p)| (PhotoId(i as u64 + 1), p.clone())).collect(),
+            pixel_shift: None,
+            preview: None,
+            work_scale: None,
+            album: None,
+            read: Arc::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())),
+            frames: None,
+            repair: Default::default(),
+        };
+        job.run(&|_, _| true).unwrap().dng
+    };
+    let (daylight, tungsten) = (merged("daylight", [0.5, 1.0, 0.7]), merged("tungsten", [0.97, 1.0, 0.35]));
+    let (a, b) = (lcc_raw::decode(&daylight).unwrap(), lcc_raw::decode(&tungsten).unwrap());
+    let neutral = |raw: &lcc_raw::RawImage| raw.color.as_shot_neutral.unwrap().map(|v| (v * 100.0).round());
+    assert_eq!((neutral(&a), neutral(&b)), ([50.0, 100.0, 70.0], [97.0, 100.0, 35.0]), "each file states its own white balance");
+    assert!(a.data == b.data, "the samples don't depend on it");
+    // (`noisy_dng` divides its sites of red, green and blue by 1, 1.8 and 1.3)
+    let view = a.linear_view().unwrap();
+    let mean = |c: usize| (0..view.height).flat_map(|y| (0..view.width).map(move |x| (x, y))).map(|(x, y)| f64::from(view.at(x, y)[c])).sum::<f64>();
+    let (red, blue) = (mean(0) / mean(1), mean(2) / mean(1));
+    assert!((red / 1.8 - 1.0).abs() < 0.02 && (blue / (1.8 / 1.3) - 1.0).abs() < 0.02, "the mosaic's own ratios: {red} {blue}");
+    // the level is the sensor's under both (the structure's response depends a little on the multipliers)
+    let (day, tung) = (noise_of(&daylight, 2000).unwrap().noise, noise_of(&tungsten, 2000).unwrap().noise);
+    for n in [day, tung] {
+        assert!(n.a[0] == n.a[1] && n.a[1] == n.a[2]);
+    }
+    let r = tung.a[1] / day.a[1];
+    assert!((0.9..1.1).contains(&r), "{r} times daylight's level");
+}

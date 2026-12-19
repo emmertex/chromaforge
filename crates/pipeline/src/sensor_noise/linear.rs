@@ -11,8 +11,10 @@
 //! A pixel-shift merge's samples are measurements of their own in each colour, so each colour has its own line. In a
 //! demosaiced merge the fine noise of red and blue is mostly that of the green samples around them: fitted against red's own
 //! signal it bends wherever a scene's colour changes with its brightness (a night scene under a red lamp read 14 times the
-//! noise in its dark tones and a quarter of it in its bright ones). A sensor has one noise level for all its photosites, so
-//! there the level is green's, the colour half of them measure, for all three.
+//! noise in its dark tones and a quarter of it in its bright ones). A merge holds the sensor's samples
+//! before any white balance, and a sensor has nearly one noise level for all its photosites (in raws of one camera, at the same
+//! signal, blue within about a tenth of green and red 5 to 20 % above it, under daylight's and tungsten's white balance alike),
+//! so there the level is green's, the colour half of them measure, for all three.
 //!
 //! The operator's samples are two pixels apart ([`SPACING`]). Next neighbours would read mostly the finest noise, which is
 //! what a warp takes away, and how much depends on where between the pixels each sample landed: they read 1.4 times the
