@@ -201,7 +201,7 @@ fn a_bulk_edit_asks_for_every_selected_photos_thumbnail_once_the_edits_settle() 
 #[test]
 fn synced_thumbnails_come_after_the_cells_on_screen_and_before_other_background_work() {
     use crate::panels::grid::{BACKGROUND_THUMB_PRIORITY, SYNC_THUMB_PRIORITY};
-    assert!(10 > SYNC_THUMB_PRIORITY && SYNC_THUMB_PRIORITY > 5 && 5 > BACKGROUND_THUMB_PRIORITY);
+    const { assert!(10 > SYNC_THUMB_PRIORITY && SYNC_THUMB_PRIORITY > 5 && 5 > BACKGROUND_THUMB_PRIORITY) };
 }
 
 /// A thumbnail whose stand-in found nothing to show is no failed thumbnail: no "!" in its cell, and its real render is
