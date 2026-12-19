@@ -1103,7 +1103,7 @@ mod imp {
     /// (nothing from XMP, nothing drawn or named, no earlier detection) and has not been searched yet.
     fn needs_search(s: &Session, photo: &Photo) -> bool {
         photo.in_library()
-            && !photo.meta.regions.iter().any(|r| matches!(r.kind, RegionKind::Face | RegionKind::IgnoredFace))
+            && !lcc_meta::has_face_region(&photo.meta.regions)
             && !s.faces.scanned.contains(photo.id.0)
             && !s.faces.scan_failed.contains(&photo.id.0)
     }

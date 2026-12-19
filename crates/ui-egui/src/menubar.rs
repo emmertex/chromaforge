@@ -188,6 +188,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "catalog.backup",
             "file.backupLibrary",
             "file.restoreLibrary",
+            "dialog.restoreCatalog",
             "---",
             "catalog.checkIntegrity",
             "library.compact",
@@ -344,6 +345,7 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         // (the web build's download) shows that one instead
         "catalog.backup" => app.services.backup_library.is_none(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
+        "dialog.restoreCatalog" => app.services.restore_library.is_none(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
         "photo.delete" => !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)

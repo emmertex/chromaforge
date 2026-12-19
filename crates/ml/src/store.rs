@@ -171,6 +171,11 @@ impl Store {
         self.dirty
     }
 
+    /// The photo ids the store holds records for, in ascending order.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.records.keys().copied()
+    }
+
     /// Whether `photo_id` has a cached embedding matching `fingerprint`.
     pub fn has(&self, photo_id: u64, fingerprint: u64) -> bool {
         self.records.get(&photo_id).is_some_and(|r| r.fingerprint == fingerprint)

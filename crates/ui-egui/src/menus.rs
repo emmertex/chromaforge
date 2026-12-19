@@ -470,6 +470,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("catalog.promptAtStartup", "Ask Which Catalog to Open at Launch", None, ""),
     ("dialog.catalogSettings", "Catalog Settings…", None, "Edit"),
     ("dialog.exportCatalog", "Export as Catalog…", None, "File>Catalog"),
+    // the desktop's restore from a backup of the catalog (the web build has its own: `file.restoreLibrary`)
+    ("dialog.restoreCatalog", "Restore Catalog from Backup…", None, "File>Catalog"),
+    ("catalog.restoreStart", "Restore Catalog", None, ""),
     ("dialog.importCatalog", "Import from Another Catalog…", None, "File>More Imports"),
     crate::legacy::IMPORT_LIBRARY,
     ("app.recentLibraries", "Recent Catalogs", None, ""),

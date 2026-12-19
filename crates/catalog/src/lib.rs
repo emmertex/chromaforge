@@ -32,6 +32,16 @@ pub use log_writer::{LogWriteFault, LogWriteHold, fail_log_writes_under, hold_lo
 pub mod manifest;
 pub mod model;
 pub mod names;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_apply;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_caches;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_journal;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_lineage;
 // Migration progress is reported from the native migration paths (library.rs, upgrade_backup.rs,
 // db.rs); on wasm32 nothing starts a migration, so its internals are unreached.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -99,6 +109,10 @@ pub enum CatalogError {
     /// Written by another app; nothing read or modified.
     #[error("this catalog was made by another app ({0}); it can't be opened here. It was left unchanged.")]
     Foreign(String),
+    /// A restore of the library was begun and did not finish (or its record can't be read): the folder is half restored and
+    /// is not opened until the restore is finished or rolled back ([`restore_apply::pending_restore`]).
+    #[error("{0}")]
+    RestorePending(String),
 }
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
@@ -2256,6 +2270,15 @@ mod tests_quality;
 mod tests_random_worlds;
 #[cfg(test)]
 mod tests_repair;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_journal;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_lineage;
 #[cfg(test)]
 mod tests_robust;
 #[cfg(test)]

@@ -59,6 +59,7 @@ pub fn needs_migration(dir: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn migrate_library(dir: &Path) -> Result<bool> {
     let _lock = LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+    lcc_catalog::restore_apply::guard(dir)?;
     Ok(lcc_catalog::library::migrate(dir)?)
 }
 
@@ -130,7 +131,12 @@ pub fn load_catalog(dir: &Path) -> Result<LoadedCatalog> {
 /// the lock is [`EngineError::LibraryInUse`].
 fn lock_library(dir: &Path) -> Result<LibraryLock> {
     std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("can't create the library folder {}: {e}", dir.display())))?;
-    LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))
+    let lock = LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+    // (after the lock, so that no other program finishes or starts a restore between the look and the open; the lock is
+    // let go with the error: a restore's own finish and roll back take theirs themselves)
+    #[cfg(not(target_arch = "wasm32"))]
+    lcc_catalog::restore_apply::guard(dir)?;
+    Ok(lock)
 }
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
@@ -154,8 +160,27 @@ pub fn resolve_dir(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// A restore of the library in `dir` did not finish (or left a record that can't be read): its files are part one catalog's and
+/// part another's, and nothing opens, reads or merges it until the restore is finished or rolled back. Never on the web.
+pub fn restore_unfinished(dir: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        lcc_catalog::restore_journal::unfinished(dir)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// Whether `dir` already holds a library (its catalog files).
 pub fn is_library(dir: &Path) -> bool {
+    // (a folder a restore left half done holds neither file for a moment, and is still the library: the open says why it won't)
+    #[cfg(not(target_arch = "wasm32"))]
+    if lcc_catalog::restore_journal::exists(dir) {
+        return true;
+    }
     dir.join(lcc_catalog::journal::SNAPSHOT).is_file() || dir.join(lcc_catalog::journal::LOG).is_file()
 }
 
@@ -573,7 +598,7 @@ fn poll_compaction(lib: &mut Library) {
 /// How long the frame loop waits before retrying a failed append (commands retry at once).
 const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -581,7 +606,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// This program, for the lock owner note (the app's display name, or the executable's name).
-fn program_name() -> String {
+pub(crate) fn program_name() -> String {
     let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()));
     program_name_of(exe.as_deref(), marked_cli())
 }
@@ -731,6 +756,13 @@ impl OpenStages {
     }
 }
 
+/// A revision range of its own for each catalog the session holds: caches keyed on the revision must not take one library
+/// for the one before it.
+pub(crate) fn next_load_revision() -> u64 {
+    static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32
+}
+
 impl Session {
     /// A library was opened: it is a new identity for the jobs that remember which library they
     /// started in, and what the previous library's Immich downloads were doing is forgotten (their
@@ -800,6 +832,9 @@ impl Session {
         // staged for the open ([`Session::stage_catalog`]); any other must be free
         let current = self.library.as_ref().is_some_and(|l| l.on_disk && same_dir(&l.dir, &dir))
             || self.staged_catalog.as_ref().is_some_and(|s| same_dir(&s.dir, &dir));
+        // (and the library closed for a restore: the restore holds its lock, which a second take would find taken)
+        #[cfg(not(target_arch = "wasm32"))]
+        let current = current || self.restoring.as_deref().is_some_and(|r| same_dir(r, &dir));
         if !current && is_library(&dir) {
             drop(LibraryLock::acquire(&dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?);
         }
@@ -853,7 +888,7 @@ impl Session {
         self.loaded_report()
     }
 
-    fn loaded_report(&self) -> Result<&LoadReport> {
+    pub(crate) fn loaded_report(&self) -> Result<&LoadReport> {
         match &self.library {
             Some(lib) => Ok(&lib.report),
             None => Err(EngineError::Other("library closed while opening".into())),
@@ -868,13 +903,18 @@ impl Session {
 
     /// Open `stores`; the new library takes `lock` once nothing can fail any more. `loaded`: its
     /// catalog, already read ([`load_catalog`]).
-    fn open_stores(
+    pub(crate) fn open_stores(
         &mut self,
         stores: LibraryStores,
         seed_demo: bool,
         lock: &mut Option<LibraryLock>,
         loaded: Option<(Journal, lcc_catalog::Catalog, LoadReport)>,
     ) -> Result<()> {
+        // (a restore under way has the library's files: nothing else opens in this session until it has ended)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.restore.is_some() {
+            return Err(EngineError::Other("the catalog is being restored; another can be opened when it has finished".into()));
+        }
         // the old library's queued sidecar writes are made against its catalog; one still stuck (a share that stopped
         // answering) keeps this library open, with its retries, rather than lose or misplace its result. First, before
         // anything of the session changes.
@@ -912,8 +952,7 @@ impl Session {
         // keyword tree, the grid's list…) are keyed on the revision, so give each library loaded
         // in this process its own range: otherwise an empty library opened after one that was
         // never edited this session would look unchanged and show the old library's numbers.
-        static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
+        catalog.revision = next_load_revision();
         // (a sidecar waiting for a retry is a photo of the old library)
         self.unsaved_sidecars.clear();
         self.catalog = catalog;
@@ -1245,6 +1284,12 @@ impl Session {
         stages.mark("unfinished import");
         self.renew_library_identity();
         stages.report();
+        // a library is open: whatever the session was closed for is over
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.restoring = None;
+            self.restore_left_closed = false;
+        }
         Ok(())
     }
 
@@ -1590,6 +1635,13 @@ impl Session {
         result
     }
 
+    /// Where the open library's sequence of changes stands, those still queued for the log included (`None`: no library).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn live_seq(&self) -> Option<u64> {
+        let lib = self.library.as_ref()?;
+        Some(lib.journal.seq().saturating_add(lib.journal.lost()).saturating_add(self.pending_log.len() as u64))
+    }
+
     /// Wait until every change handed to the catalog log is durable (natively the log is written
     /// by a thread of its own). An error: a write failed and the changes it lost are saved by
     /// the next save (a snapshot). A no-op without a library.
@@ -1617,7 +1669,19 @@ impl Session {
     /// protected after this, so call it only when the process is about to end. A no-op without a
     /// library or a lock.
     pub fn release_library_lock(&mut self) {
-        drop(self.library.as_mut().and_then(|l| l.lock.take()));
+        drop(self.take_library_lock());
+    }
+
+    /// The open library's folder is on a file system that could not lock it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn library_lock_unsupported(&self) -> bool {
+        self.library.as_ref().and_then(|l| l.lock.as_ref()).is_some_and(|l| !l.held())
+    }
+
+    /// The open library's lock, taken out of it (`None` without a library or a lock): a restore holds it while the library
+    /// is closed, and the library is opened again with it ([`Session::close_for_restore`]).
+    pub(crate) fn take_library_lock(&mut self) -> Option<LibraryLock> {
+        self.library.as_mut().and_then(|l| l.lock.take())
     }
 
     fn view_json(&self) -> Vec<u8> {

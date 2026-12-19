@@ -128,7 +128,8 @@ pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf> {
 
 /// True if `dir` holds a v3 JSON catalog needing migration to v4 (reads only snapshot header).
 pub fn needs_migration(dir: &Path) -> bool {
-    if dir.join(DB_FILE).exists() {
+    // (a half restored folder with no store and a log would be migrated as a v3 library: the restore's own end decides)
+    if dir.join(DB_FILE).exists() || crate::restore_journal::unfinished(dir) {
         return false;
     }
     let snap = snapshot_head(dir, 64);
@@ -159,6 +160,7 @@ fn snapshot_head(dir: &Path, n: usize) -> Option<Vec<u8>> {
 
 /// Migrate v3 -> v4 if needed; returns `Ok(true)` if migrated.
 pub fn migrate(dir: &Path) -> Result<bool> {
+    crate::restore_apply::guard(dir)?;
     if !needs_migration(dir) {
         return Ok(false);
     }
@@ -169,6 +171,7 @@ pub fn migrate(dir: &Path) -> Result<bool> {
 
 /// Upgrade v4 store to current `VERSION` with pre-upgrade backup; caller must hold `crate::lock`.
 pub fn prepare_upgrade(dir: &Path) -> Result<bool> {
+    crate::restore_apply::guard(dir)?;
     prepare_upgrade_inner(dir).map_err(|e| with_backup_hint(dir, e))
 }
 
@@ -286,6 +289,7 @@ fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
 
 pub fn open(path: &Path) -> Result<(Journal, Catalog, LoadReport)> {
     let dir = resolve(path)?;
+    crate::restore_apply::guard(&dir)?;
     Journal::open(Box::new(FsStore::open(&dir).map_err(ioe)?))
 }
 
@@ -300,7 +304,7 @@ fn write_entry_if_missing(dir: &Path) {
 }
 
 /// Stub `catalog.snap` in v4 folders to make pre-v4 builds refuse the directory.
-const STUB: &str = "{\"format\":\"lcc-catalog-db\",\"version\":4,\"store\":\"catalog.redb\"}\n";
+pub(crate) const STUB: &str = "{\"format\":\"lcc-catalog-db\",\"version\":4,\"store\":\"catalog.redb\"}\n";
 
 impl Journal {
     /// Open or create v4 store in `dir` (migrating v3 if needed); attaches backup hint to `Corrupt` errors.
@@ -400,6 +404,77 @@ fn latest_backup_scanning(dir: &Path, scan_cap: usize) -> Option<PathBuf> {
         // scheduled backup, so months later the hint names last night's backup, not the copy from the upgrade
         // (issue #1588, entry 5)
         .max_by_key(|p| backup_time(p))
+}
+
+/// What kind of copy a backup folder is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupKind {
+    /// Made by a backup: `<stamp>`.
+    Scheduled,
+    /// Kept before the catalog was upgraded: `before-v<N> <stamp>`.
+    BeforeUpgrade,
+}
+
+/// One backup of a library, as the restore's chooser lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackupInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: BackupKind,
+    /// Seconds since the epoch: when the manifest says it was made, else the time its name states (`None` when neither).
+    pub created: Option<i64>,
+    /// Why it was made, from its manifest.
+    pub reason: Option<crate::manifest::Reason>,
+    /// The catalog format it holds, and where the catalog stood: from its manifest.
+    pub catalog_format: Option<u32>,
+    pub seq: Option<u64>,
+    pub next_photo: Option<u64>,
+    /// The bytes of what it holds, from its manifest (`None` for a backup made before manifests).
+    pub bytes: Option<u64>,
+    /// It has a manifest: what it holds is checksummed. Without one it is restored as it is, nothing verified.
+    pub has_manifest: bool,
+    /// Why a restore from it is not possible as it is (its manifest can't be read, or is a newer format's).
+    pub problem: Option<String>,
+}
+
+/// The backups of the library in `dir` that a restore may take, newest first: the scheduled and manual backups of its backup
+/// folder and the copies kept before an upgrade (in the default backup folder). Nothing is read but each folder's manifest.
+pub fn list_backups(dir: &Path) -> Vec<BackupInfo> {
+    let settings = CatalogSettings::load(dir);
+    let root = settings.backup_root(dir);
+    let id = settings.library_id.as_deref().filter(|id| !id.is_empty());
+    let own_root = root == dir.join(BACKUPS_DIR);
+    let Some(listed) = list_capped(&root, MAX_BACKUP_SCAN) else { return Vec::new() };
+    let mut found: Vec<BackupInfo> = Vec::new();
+    for path in listed {
+        let kind = match backup_folder(&path, id, own_root) {
+            Some(BackupFolder::Scheduled) => BackupKind::Scheduled,
+            Some(BackupFolder::BeforeUpgrade) if own_root => BackupKind::BeforeUpgrade,
+            _ => continue,
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+        let (manifest, problem) = match crate::manifest::read_typed(&path) {
+            Ok(m) => (m, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let from_name =
+            backup_time(&path).and_then(|(t, _)| chrono::NaiveDateTime::parse_from_str(&t, "%Y-%m-%d %H%M%S").ok()).map(|t| t.and_utc().timestamp());
+        found.push(BackupInfo {
+            path,
+            name,
+            kind,
+            created: manifest.as_ref().map(|m| m.created).or(from_name),
+            reason: manifest.as_ref().map(|m| m.reason),
+            catalog_format: manifest.as_ref().map(|m| m.catalog_format),
+            seq: manifest.as_ref().and_then(|m| m.seq),
+            next_photo: manifest.as_ref().and_then(|m| m.next_photo),
+            bytes: manifest.as_ref().map(|m| m.files.iter().fold(0u64, |a, f| a.saturating_add(f.bytes))),
+            has_manifest: manifest.is_some(),
+            problem,
+        });
+    }
+    found.sort_by_key(|b| std::cmp::Reverse(backup_time(&b.path)));
+    found
 }
 
 /// The time a backup folder's name states, with its `-N` suffix, for ordering (`None` sorts first).
@@ -542,6 +617,12 @@ fn read_settings<T: serde::de::DeserializeOwned>(file: &Path) -> std::result::Re
 }
 
 /// Loads a settings file, moving it aside when it doesn't parse ([`set_aside`]).
+/// The library settings in `dir`: `None` when there is none, an error with the reason when the file is there and can't be
+/// used (the settings are never repaired or set aside by this read).
+pub(crate) fn settings_in(dir: &Path) -> std::result::Result<Option<CatalogSettings>, String> {
+    read_settings::<CatalogSettings>(&dir.join(SETTINGS_FILE)).map_err(|(_, why)| why)
+}
+
 fn load_settings<T: serde::de::DeserializeOwned>(file: &Path) -> (Option<T>, Option<SettingsProblem>) {
     match read_settings(file) {
         Ok(v) => (v, None),

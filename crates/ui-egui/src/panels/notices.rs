@@ -96,6 +96,12 @@ pub fn gpu_notice(reason: Option<&lcc_engine::gpu::Unavailable>, enabled: bool) 
 /// everything in memory. Tasks that lose nothing when cut off ([`Cancel::Drop`](lcc_engine::activity::Cancel::Drop))
 /// are not asked about; the log names any still running as the window closes.
 pub fn may_close(app: &mut LccApp) -> bool {
+    // a restore moves the catalog's files: the app quits when it has ended, and its card says so
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.session.restore_running() {
+        app.quit_after_restore = true;
+        return false;
+    }
     // the backup of this quit is being built: its card answers it
     if app.session.backup_running() {
         return false;
@@ -256,7 +262,7 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
         return SystemQuit::Terminate;
     }
     // no question left and no wait: the user cancelled
-    if app.quit_prompt.is_none() && app.quit_drain.is_none() && !app.session.backup_running() {
+    if app.quit_prompt.is_none() && app.quit_drain.is_none() && !app.quit_after_restore && !app.session.backup_running() {
         app.system_quit_owed = false;
         return SystemQuit::Cancel;
     }
@@ -448,6 +454,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     // a backup being built: its card, with the bytes so far and a way to stop it, and nothing of the quit flow behind it
     #[cfg(not(target_arch = "wasm32"))]
     if crate::backup_ui::show(app, ctx) {
+        return;
+    }
+    // a restore being made: the same card, with the bytes so far and a way to stop it until the first file moves
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::restore_ui::show(app, ctx) {
         return;
     }
     if let Some(drain) = app.quit_drain.clone() {

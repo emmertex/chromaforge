@@ -2503,6 +2503,18 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/restore_ui.rs::ended::toast::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/restore_ui.rs::ended::toast::Restore stopped",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/restore_ui.rs::ended::toast_error::<why>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/shortcuts.rs::handle::toast_error::<e>",
    "class": "failure"
   },

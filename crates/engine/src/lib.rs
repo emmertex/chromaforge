@@ -159,6 +159,12 @@ pub mod refusal;
 pub mod remote;
 pub mod rename;
 pub mod render_dng;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_caches;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_session;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_task;
 pub mod run_presets;
 pub mod scene_disk;
 pub mod sched;
@@ -598,6 +604,19 @@ pub struct Session {
     /// See [`Session::hold_backup_start`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) backup_start_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The folder of the library this session closed for a restore ([`Session::close_for_restore`]) and has not reopened: the
+    /// session holds no library, its stores forgot what they held, and no command but the restore's own runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restoring: Option<std::path::PathBuf>,
+    /// The library of [`Session::restoring`] was left closed: nothing is restoring it any more.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore_left_closed: bool,
+    /// The restore under way is of a library that was not open: one that does not happen leaves it closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore_of_closed: bool,
+    /// A restore being made on a thread of its own ([`Session::start_restore`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore: Option<restore_task::RestoreTask>,
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
@@ -1103,6 +1122,14 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             backup_start_held: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            restoring: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            restore_left_closed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            restore_of_closed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            restore: None,
+            #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             colour_scan: Default::default(),
@@ -1274,10 +1301,23 @@ impl Session {
         "sync.take",
     ];
 
-    /// The web build builds no backup beside the session.
+    /// The web build builds no backup beside the session and restores through its host.
     #[cfg(target_arch = "wasm32")]
     pub fn backup_running(&self) -> bool {
         false
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn restore_running(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn closed_for_restore(&self, id: &str) -> EngineError {
+        EngineError::Other(if self.restore_stopped().is_some() {
+            format!("the library is closed: its restore did not leave it open. Open it again before `{id}` can run")
+        } else {
+            format!("the library is being restored; `{id}` can run when it is open again")
+        })
     }
 
     /// Run a command by id. THE entry point for every frontend.
@@ -1295,6 +1335,16 @@ impl Session {
             && !matches!(id, "catalog.info" | "activity.cancel")
         {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
+        }
+        // the library is closed for a restore, which is the only thing that runs until it is open again
+        #[cfg(not(target_arch = "wasm32"))]
+        // (a library a restore left closed can still be asked what backups it has)
+        if self.restoring.is_some()
+            && !id.starts_with("catalog.restore")
+            && id != "activity.cancel"
+            && !(id == "catalog.backups" && self.restore_stopped().is_some())
+        {
+            return Err(self.closed_for_restore(id));
         }
         // a command that validates the photos a call names isn't held back by the selection
         cmd::video_gate_call(self, id, params).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
@@ -1317,6 +1367,10 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         if self.backup.is_some() {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.restoring.is_some() && !id.starts_with("catalog.restore") {
+            return Err(self.closed_for_restore(id));
         }
         self.run_command(id, None, f)
     }
@@ -3533,6 +3587,18 @@ mod tests_remove_sel;
 mod tests_render_lens;
 #[cfg(test)]
 mod tests_repair_defaults;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_caches;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_commands;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_open;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_session;
 #[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]

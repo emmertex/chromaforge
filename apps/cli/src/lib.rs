@@ -40,6 +40,7 @@ mod catalog_migrate;
 mod compare;
 mod cull;
 mod quality_scan;
+mod restore_cmd;
 mod run_action;
 mod sync_folder;
 mod vignetting_calibration;
@@ -216,6 +217,16 @@ USAGE:
       catalog, re-evaluate thresholds (--reevaluate), stack bursts (--stack-only / --stack-bursts),
       override badges (--set-badge select|reject|clear|auto), inspect (--report), or batch-apply Pick
       Flags, Star Ratings, Color Labels, and collections (--apply-only).
+  {cli} restore [--library DIR] [--list] [--backup PATH] [--caches auto|setAside|keep] [--confirm] [--expect DIGEST]
+  {cli} restore --undo [--library DIR] [--stamp S]
+  {cli} restore --finish|--rollback --library DIR [--no-open]
+      Put a library back as one of its backups holds it. Without --confirm it only shows the plan (every path and what is done
+      to it, how the library and the backup are related, a digest of the plan) and changes nothing; with --confirm (and --expect
+      DIGEST, to be sure it is the plan that was shown) it restores: what the library has is set aside under before-restore
+      <time>/ (nothing is deleted), the backup's files go in, and the caches tied to photo ids are cut down to what the backup's
+      catalog backs (--caches setAside sets them aside whole). --list shows the backups; --backup defaults to the newest.
+      --undo undoes the newest restore, if the library has not changed since. A restore that stopped (the library will not
+      open: it holds a restore.journal) is carried on with --finish or put back with --rollback.
   {cli} quality-scan [OPTIONS] [FOLDER]
       Score the library's photos for technical quality (sharpness, noise, exposure, JPEG
       artifacts), store each score on the photo, map it to star ratings and Pick / Reject flags.
@@ -392,6 +403,7 @@ fn run_with(args_os: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
         Some("bench-cull") => bench_cull::run(args.get(1..).unwrap_or_default()),
         Some("bench-tiers") => bench_tiers::run(args.get(1..).unwrap_or_default()),
         Some("cull") => cull::to_run_args(args.get(1..).unwrap_or_default()).and_then(|a| run(&a)),
+        Some("restore") => restore_cmd::run(args.get(1..).unwrap_or_default()),
         Some("quality-scan") => quality_scan::to_run_args(args.get(1..).unwrap_or_default()).and_then(|a| run(&a)),
         Some("commands") => commands(args.get(1..).unwrap_or_default()),
         Some("merge") => merge(args.get(1..).unwrap_or_default()),

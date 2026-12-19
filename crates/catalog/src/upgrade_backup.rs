@@ -319,7 +319,7 @@ pub(crate) fn files_in_tree(root: &Path, cap: usize) -> io::Result<Vec<(String, 
 
 /// Each folder in `name` (`Interop` in `Interop/lightroom-index.json`) is a real folder of `dir`: not missing, not a
 /// file, not a link. A name with no folder in it passes.
-fn inside_real_folders(dir: &Path, name: &str) -> bool {
+pub(crate) fn inside_real_folders(dir: &Path, name: &str) -> bool {
     let mut path = dir.to_path_buf();
     let mut parts = name.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -369,11 +369,26 @@ impl Read for Source<'_> {
 /// copy-and-verify of the backups and of an exported catalog's originals. `progress` is `(total, running total)` over
 /// all the files of one backup (it is what the migration progress reports); `None` reports nothing.
 pub(crate) fn copy_verified(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
+    copy_verified_as(src, dst, progress, ctl, true)
+}
+
+/// [`copy_verified`] that follows no link: `src` must be a regular file itself. A restore's staging copy reads a backup, which
+/// is not trusted to hold none.
+pub(crate) fn copy_verified_no_follow(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl) -> io::Result<()> {
+    copy_verified_as(src, dst, progress, ctl, false)
+}
+
+fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, ctl: &CopyControl, follow: bool) -> io::Result<()> {
     let counted = progress.is_some();
     let report = counted && crate::progress::active();
     let mut own = 0u64;
     let (total, written) = progress.unwrap_or((0, &mut own));
-    let mut input = File::open(src)?;
+    let mut input = if follow {
+        File::open(src)?
+    } else {
+        crate::safe_file::open_regular(src, std::fs::OpenOptions::new().read(true))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not there", src.display())))?
+    };
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
     let mut buf = vec![0u8; CHUNK];
     loop {

@@ -54,6 +54,9 @@ pub enum Class {
     BackupRoot,
     /// Something the app set aside because it was damaged, for a person to look at.
     Evidence,
+    /// What a restore replaced, or what a rolled-back restore had put in place: kept so a restore can be undone, and not part
+    /// of a copy of the library.
+    SetAside,
     /// Written by the app, and nobody has decided what a copy does with it.
     Undecided,
     /// A key, a token or a credential: never copied.
@@ -73,6 +76,7 @@ impl Class {
             Class::SessionState => "sessionState",
             Class::BackupRoot => "backupRoot",
             Class::Evidence => "evidence",
+            Class::SetAside => "setAside",
             Class::Undecided => "undecided",
             Class::Secret => "secret",
         }
@@ -90,6 +94,7 @@ impl Class {
             Class::SessionState => "where you left off",
             Class::BackupRoot => "backups",
             Class::Evidence => "set aside for you to look at",
+            Class::SetAside => "set aside by a restore",
             Class::Undecided => "not decided",
             Class::Secret => "a secret",
         }
@@ -284,6 +289,17 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     left("*.migrating", Class::Transient, false, "a store being migrated, renamed into place when whole"),
     left("*.partial", Class::Transient, false, "a backup or copy being made, renamed into place when whole"),
     left("*.corrupt-*", Class::Evidence, false, "a damaged settings file the app set aside, kept for the user to look at"),
+    // a restore (`crate::restore`): its record while files are moving, its files from the backup waiting to go in (the folder
+    // being filled is `*.partial`, above), and the two folders it leaves behind
+    left(
+        "restore.journal",
+        Class::Transient,
+        false,
+        "the record of a restore that is under way: made before the first file moves, retired when it ends",
+    ),
+    left(".restore-*.staged", Class::Transient, true, "a restore's files from the backup, waiting to be moved in"),
+    left("before-restore *", Class::SetAside, true, "what a restore replaced, kept so that it can be undone; a copy of the library does not hold it"),
+    left("restore-abandoned-*", Class::SetAside, true, "what a rolled-back restore had put in place, kept for you to look at"),
 ];
 
 /// What the app keeps in its own settings folder (`lcc_engine::config::config_dir()`), one per user and beside every
@@ -337,7 +353,7 @@ pub fn library_entry(name: &str) -> LibraryEntry {
 }
 
 /// `name` is the library's entry file: any name with a catalog extension.
-fn is_entry_file(name: &str) -> bool {
+pub(crate) fn is_entry_file(name: &str) -> bool {
     std::path::Path::new(name).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)))
 }
 
@@ -491,7 +507,11 @@ mod tests {
         assert_eq!(marked, [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]);
         assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
         assert_eq!(stamped_files().collect::<Vec<_>>(), ["focus-scanned.bin", "face-scanned.bin"]);
-        assert_eq!(not_kept().count(), 26, "the 27 names left out before the generative fills, less them and the scanned sets, plus `backup.json`");
+        assert_eq!(
+            not_kept().count(),
+            30,
+            "the 27 names left out before the generative fills, less them and the scanned sets, plus `backup.json` and the four of a restore"
+        );
         let backup: Vec<_> = backup_files(&BackupOptions::default()).map(|f| f.name).collect();
         assert!(backup.ends_with(&["face-scanned.bin", "genfill"]), "a backup also takes the fills: {backup:?}");
         assert!(!files_to_keep().contains(&"genfill"), "the copy before an upgrade does not");
@@ -505,7 +525,14 @@ mod tests {
         for f in LIBRARY_FILES {
             match f.class {
                 Class::Catalog | Class::UserMade => assert_eq!(f.fate, Fate::Kept, "{} is the user's own and must be kept", f.name),
-                Class::Bulky | Class::Foreign | Class::Transient | Class::SessionState | Class::BackupRoot | Class::Undecided | Class::Secret => {
+                Class::Bulky
+                | Class::Foreign
+                | Class::Transient
+                | Class::SessionState
+                | Class::BackupRoot
+                | Class::Undecided
+                | Class::Secret
+                | Class::SetAside => {
                     assert!(matches!(f.fate, Fate::NotKept(_)), "{} is left out by its class", f.name)
                 }
                 // decided entry by entry: the folder stamps are kept, the caches are not yet

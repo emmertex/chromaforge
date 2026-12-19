@@ -30,6 +30,8 @@ mod command_error;
 pub mod comments_ui;
 mod json_ext;
 pub(crate) mod overlay_rule;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_ui;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {
@@ -1129,6 +1131,8 @@ pub struct LccApp {
     /// What to do when the backup being built ends ([`backup_ui`]); `None` when none runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub backup_after: Option<backup_ui::After>,
+    /// A quit was asked for while a restore ran: it goes ahead when the restore has ended.
+    pub quit_after_restore: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     midi_rx: Option<Receiver<lcc_engine::midi::Action>>,
     /// Re-reads the MIDI map file (`midi.reload`); the host app provides it with the MIDI input.
@@ -1476,6 +1480,10 @@ impl LccApp {
     /// cancelled close would also stand in the way of a logoff or shutdown.
     #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
+        // a restore is moving the catalog's files: the window stays with its card, and only Quit is taken as a quit
+        if self.session.restore_running() {
+            return true;
+        }
         if self.quit_confirmed
             || self.quit_prompt.is_some()
             || self.quit_drain.is_some()
@@ -1617,6 +1625,7 @@ impl LccApp {
             exit_backup: None,
             #[cfg(not(target_arch = "wasm32"))]
             backup_after: None,
+            quit_after_restore: false,
             control_rx: None,
             midi_rx: None,
             midi_reload: None,
@@ -2762,8 +2771,8 @@ impl LccApp {
         self.control_rx = Some(rx);
     }
 
-    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup holds the
-    /// rest of the frame, or a script watching its card would wait until it had ended.
+    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup or restore
+    /// holds the rest of the frame, or a script watching its card would wait until it had ended.
     fn screenshots(&mut self, ctx: &egui::Context) {
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
@@ -3074,6 +3083,12 @@ impl LccApp {
         // the control channel, above, go on: the card's Cancel is one of them)
         #[cfg(not(target_arch = "wasm32"))]
         if backup_ui::hold(self, ctx) {
+            self.screenshots(ctx);
+            return;
+        }
+        // a restore being made: the session holds no library until it ends, and what the frame would do waits
+        #[cfg(not(target_arch = "wasm32"))]
+        if restore_ui::hold(self, ctx) {
             self.screenshots(ctx);
             return;
         }
