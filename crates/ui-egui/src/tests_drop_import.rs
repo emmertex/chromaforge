@@ -169,7 +169,13 @@ fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
 
 fn candidates(h: &Headless) -> Vec<String> {
     match &h.app.ui.dialog {
-        Some(Dialog::Import { opts }) => opts.candidates.iter().map(|c| c.path.rsplit('/').next().unwrap_or("").to_string()).collect(),
+        // Path::file_name reads both separators: a Windows scan hands out "\" paths, where rsplit('/')
+        // would keep the whole path.
+        Some(Dialog::Import { opts }) => opts
+            .candidates
+            .iter()
+            .map(|c| std::path::Path::new(&c.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+            .collect(),
         _ => Vec::new(),
     }
 }

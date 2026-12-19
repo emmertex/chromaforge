@@ -677,7 +677,9 @@ mod tests {
         if std::env::var_os("BK_UPDATE_DOCS").is_some() {
             std::fs::write(&path, &page).unwrap();
         }
-        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        // A Windows checkout can hold the page with CRLF line endings; the page is generated with LF (as
+        // the em-dash test in lcc-ui-egui already reads source files with).
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
         assert!(on_disk == page, "docs/backup-contents.md is out of date: run `BK_UPDATE_DOCS=1 cargo test -p lcc-catalog the_contents_page`");
     }
 
