@@ -485,7 +485,8 @@ pub fn dehaze_patch_radius(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V12
         | Process::V13
         | Process::V14
-        | Process::V15 | Process::V16 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
+        | Process::V15
+        | Process::V16 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
     }
 }
 
@@ -555,7 +556,8 @@ pub fn tone_base_detail(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V12
         | Process::V13
         | Process::V14
-        | Process::V15 | Process::V16 => base_detail_radius(px_per_long),
+        | Process::V15
+        | Process::V16 => base_detail_radius(px_per_long),
     }
 }
 
