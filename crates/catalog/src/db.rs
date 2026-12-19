@@ -39,6 +39,18 @@ use crate::settings_ref::{self, Resolver};
 use crate::{Album, AlbumId, Catalog, CatalogError, ColorLabel, Photo, PhotoId, Result, Stack, StackId};
 
 pub use crate::library_files::DB_FILE;
+
+/// Where a store stands: see [`CatalogDb::standing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// The `seq` of the last op the store holds.
+    pub seq: u64,
+    pub generation: u64,
+    /// The catalog format the store holds.
+    pub version: u32,
+    /// The `next_photo` of the head record, if the store has one: the log can be ahead of it.
+    pub head_next_photo: Option<u64>,
+}
 pub(crate) const FORMAT: &str = crate::journal::V4_FORMAT;
 /// The largest store that "is this really another app's, or damaged?" copies to check (see `CatalogDb::damage_behind`):
 /// a bigger one is refused with what it says about itself, so a failed open never fills the temporary folder.
@@ -1100,6 +1112,39 @@ impl CatalogDb {
     /// The `seq` of the last op the store holds.
     pub fn seq(&self) -> Result<u64> {
         guarded("check format", || self.check_format()).map(|(seq, ..)| seq)
+    }
+
+    /// Where the store stands, read as [`CatalogDb::seq`] reads it, without writing: its `seq`, generation and format,
+    /// and the `next_photo` of its head record, which can lag the log (a lower bound of the id counter).
+    pub fn standing(&self) -> Result<Standing> {
+        let read = match redb::ReadOnlyDatabase::open(&self.path) {
+            Ok(db) => db.begin_read().map_err(dberr).and_then(|r| Self::standing_of(&r)),
+            Err(_) => open_database_unwritten(&self.path).and_then(|db| db.begin_read().map_err(dberr)).and_then(|r| Self::standing_of(&r)),
+        };
+        match read {
+            Err(said @ (CatalogError::Foreign(_) | CatalogError::Newer(_))) => {
+                Err(damage_behind(&self.path, said, &std::env::temp_dir(), DAMAGE_CHECK_MAX_BYTES))
+            }
+            other => other,
+        }
+    }
+
+    fn standing_of(r: &redb::ReadTransaction) -> Result<Standing> {
+        let (seq, generation, version) = Self::format_of(r)?;
+        let t = r.open_table(META).map_err(dberr)?;
+        let head_next_photo = match t.get("head").map_err(dberr)? {
+            Some(h) => {
+                #[derive(serde::Deserialize)]
+                struct Next {
+                    next_photo: u64,
+                }
+                let strict = version >= sealed::SEALED_SINCE;
+                let json = sealed::open_at::<&str>(T_META, &"head", h.value(), strict).map_err(|b| corrupt(format!("head: {b}")))?;
+                Some(serde_json::from_slice::<Next>(json).map_err(|e| corrupt(format!("head: {e}")))?.next_photo)
+            }
+            None => None,
+        };
+        Ok(Standing { seq, generation, version, head_next_photo })
     }
 
     /// The catalog format the store says it holds, as of the last open or load: below

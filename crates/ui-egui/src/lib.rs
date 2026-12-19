@@ -11,6 +11,8 @@
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup_ui;
 pub mod book;
 pub mod brush_live;
 pub mod button;
@@ -195,6 +197,8 @@ mod tests_background_clicks;
 mod tests_background_prep;
 #[cfg(test)]
 mod tests_backgrounds;
+#[cfg(test)]
+mod tests_backup_ui;
 #[cfg(test)]
 mod tests_bar_buttons;
 #[cfg(test)]
@@ -1040,13 +1044,15 @@ pub enum QuitPrompt {
     Tasks(String),
     /// A library backup is due (Library Settings ▸ Back up library): Back Up and Quit, or Skip This Time.
     Backup(String),
+    /// The backup the quit prompt started could not be made (the text says why): Try Again, Quit Anyway, or Cancel.
+    BackupFailed(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::Backup(text) => text,
+            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::Backup(text) | QuitPrompt::BackupFailed(text) => text,
         }
     }
 }
@@ -1120,6 +1126,9 @@ pub struct LccApp {
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
+    /// What to do when the backup being built ends ([`backup_ui`]); `None` when none runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub backup_after: Option<backup_ui::After>,
     control_rx: Option<Receiver<ControlRequest>>,
     midi_rx: Option<Receiver<lcc_engine::midi::Action>>,
     /// Re-reads the MIDI map file (`midi.reload`); the host app provides it with the MIDI input.
@@ -1467,7 +1476,12 @@ impl LccApp {
     /// cancelled close would also stand in the way of a logoff or shutdown.
     #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
-        if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
+        if self.quit_confirmed
+            || self.quit_prompt.is_some()
+            || self.quit_drain.is_some()
+            || self.session.backup_running()
+            || self.session.library.is_none()
+        {
             return false;
         }
         // (with the list already up, ⌘W leaves it there; over any other window it's the close it always was)
@@ -1601,6 +1615,8 @@ impl LccApp {
             system_quit_owed: false,
             app_closing: false,
             exit_backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            backup_after: None,
             control_rx: None,
             midi_rx: None,
             midi_reload: None,
@@ -2746,6 +2762,13 @@ impl LccApp {
         self.control_rx = Some(rx);
     }
 
+    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup holds the
+    /// rest of the frame, or a script watching its card would wait until it had ended.
+    fn screenshots(&mut self, ctx: &egui::Context) {
+        self.collect_screenshots(ctx);
+        self.issue_screenshots(ctx);
+    }
+
     /// Advance pending screenshots: wait (≥ 3 frames, ≥ 120 ms) until no renders are in flight
     /// (or a timeout), then capture — via the host's compositor, or headlessly
     /// ([`Self::headless_screenshot`]) when asked or when the compositor delivers nothing.
@@ -3047,6 +3070,13 @@ impl LccApp {
         if !self.synthetic.is_empty() {
             ctx.request_repaint();
         }
+        // a backup being built is of the library as it was: what would change it waits for as long as it takes (input and
+        // the control channel, above, go on: the card's Cancel is one of them)
+        #[cfg(not(target_arch = "wasm32"))]
+        if backup_ui::hold(self, ctx) {
+            self.screenshots(ctx);
+            return;
+        }
         self.renderer.poll(ctx, &mut self.session);
         self.lap(&mut lap, "logic.renders");
         merge::poll(self, ctx);
@@ -3245,8 +3275,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.masks");
         enhance_pump::pump(self, ctx);
         self.lap(&mut lap, "logic.enhance");
-        self.collect_screenshots(ctx);
-        self.issue_screenshots(ctx);
+        self.screenshots(ctx);
         edit_in::show(self, ctx);
         video_ui::sync_focus(self, ctx);
         self.lap(&mut lap, "logic.editIn");
@@ -3898,12 +3927,19 @@ impl LccApp {
         self.hover_preview = None;
         // …and the histogram sets this while the pointer rests on a clipping indicator
         self.clipping_preview = false;
-        self.ai_mask_detail(&ctx);
+        // (a backup being built is of the library as it was: what commits a finished job's result waits for it, as the
+        // polls in `logic` do behind `backup_ui::hold`)
+        let held = self.session.backup_running();
+        if !held {
+            self.ai_mask_detail(&ctx);
+        }
         // (lapped like the panels: a slow frame's log names what cost it)
         let mut lap = now_ms();
         self.background_prep(&ctx);
         self.lap(&mut lap, "prep.tick");
-        crate::panels::genfill::frame(self, &ctx);
+        if !held {
+            crate::panels::genfill::frame(self, &ctx);
+        }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
             // full-screen preview: the photo alone on black (the running tasks still say so,
@@ -3983,16 +4019,23 @@ impl LccApp {
         panels::plugins::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         camera_roll::prompt(self, &ctx);
-        export_task::poll(self, &ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        panels::plugins::poll(self, &ctx);
+        let held = self.session.backup_running();
+        if !held {
+            export_task::poll(self, &ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            panels::plugins::poll(self, &ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         panels::marketplace::poll(self, &ctx);
-        render_dng_task::poll(self, &ctx);
-        dng_update_task::poll(self, &ctx);
+        if !held {
+            render_dng_task::poll(self, &ctx);
+            dng_update_task::poll(self, &ctx);
+        }
         machine_test::poll(self, &ctx);
         panels::activity::show(self, &ctx);
-        export_task::poll_photos(self, &ctx);
+        if !held {
+            export_task::poll_photos(self, &ctx);
+        }
         pick::poll(self, &ctx);
         help_link::poll(self, &ctx);
         camera_roll::poll(self, &ctx);

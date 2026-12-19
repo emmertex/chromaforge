@@ -175,7 +175,7 @@ fn copy_durable(src: &Path, dir: &Path, name: &str, exact: bool) -> std::io::Res
     let tmp = dir.join(format!(".{}-{}.partial", std::process::id(), STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let _ = std::fs::remove_file(&tmp);
     let copied = (|| {
-        crate::upgrade_backup::copy_verified(src, &tmp, None)?;
+        crate::upgrade_backup::copy_verified(src, &tmp, None, &crate::upgrade_backup::CopyControl::NONE)?;
         // (a name another file took meanwhile is tried again: the next free one)
         for _ in 0..16 {
             let dest = if exact {

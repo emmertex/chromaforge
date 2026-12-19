@@ -123,14 +123,14 @@ fn the_names_the_engine_declares_for_a_library_folder_are_classified() {
         "face-prototypes-model.json",
         lcc_catalog::library_files::LIGHTROOM_INDEX,
         crate::genfill::DIR,
+        crate::focus_scan::RECORD_FILE,
+        lcc_catalog::library_files::FACE_SCANNED,
     ] {
         assert_eq!(library_entry(kept), LibraryEntry::Kept, "{kept}");
     }
     let left_out = [
         crate::finishing::FILE,
         crate::skip_record::FILE_NAME,
-        crate::focus_scan::RECORD_FILE,
-        "face-scanned.bin",
         "face-embeddings-model.bin",
         "ml-embeddings-model.bin",
         crate::subject_store::DIR,

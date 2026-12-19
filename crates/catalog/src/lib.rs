@@ -19,6 +19,8 @@ pub mod legacy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod library;
 pub mod library_files;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lineage;
 pub mod local;
 pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +28,8 @@ mod log_writer;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use log_writer::{LogWriteFault, LogWriteHold, fail_log_writes_under, hold_log_writes_under};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod manifest;
 pub mod model;
 pub mod names;
 // Migration progress is reported from the native migration paths (library.rs, upgrade_backup.rs,
@@ -554,6 +558,11 @@ impl Catalog {
     }
 
     // ---- ids
+
+    /// The id the next photo gets: every photo id given out so far is below it.
+    pub fn next_photo_id(&self) -> u64 {
+        self.next_photo
+    }
 
     pub fn alloc_photo_id(&mut self) -> PhotoId {
         let id = PhotoId(self.next_photo.max(1));
@@ -2234,6 +2243,9 @@ mod tests_local;
 mod tests_lock;
 #[cfg(test)]
 mod tests_log_thread;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_manifest;
 #[cfg(test)]
 mod tests_non_finite;
 #[cfg(test)]

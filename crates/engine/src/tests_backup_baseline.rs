@@ -10,7 +10,8 @@
 //! 2. `NOT_POPULATED`: the caches nothing in a test can fill, each with the reason, so a gap in coverage is a line in the
 //!    source and in the skip log, not a silent absence.
 //! 3. what a backup holds: today, the catalog and the kept names and none of the caches (they are all left out by
-//!    the table).
+//!    the table). The two scanned sets, which a backup took none of until BK-2.2, are kept now:
+//!    `tests_backup_quiesce` is their test.
 //!
 //! It is a baseline, not a statement of what should be: when a cache starts being backed up, its line changes here, and
 //! that change is the point of the commit that makes it. Every name the table leaves out (`not_kept`) must be in exactly one of the
@@ -26,12 +27,10 @@ use crate::tests_face_recognize::{region, set_regions, two_photos};
 use crate::tests_library_state_files::{names, used_library};
 
 /// Caches this test leaves in the library folder. A name, a folder, or a glob (`*` stands for the model id).
-const POPULATED: [&str; 6] =
-    ["ml-embeddings-*.bin", "face-embeddings-*.bin", "face-scanned.bin", "background-skipped.json", "Smart Previews", "thumbs"];
+const POPULATED: [&str; 5] = ["ml-embeddings-*.bin", "face-embeddings-*.bin", "background-skipped.json", "Smart Previews", "thumbs"];
 
 /// Caches nothing in a test fills, and why.
-const NOT_POPULATED: [(&str, &str); 7] = [
-    ("focus-scanned.bin", "the scan reads the focus point from Sony and Canon raw files; the test library holds PNGs"),
+const NOT_POPULATED: [(&str, &str); 6] = [
     ("denoise", "a denoise product needs a downloaded model"),
     ("subject-masks", "a Subject mask needs the downloaded BiRefNet model"),
     (
@@ -44,7 +43,8 @@ const NOT_POPULATED: [(&str, &str); 7] = [
 ];
 
 /// Names the table leaves out that are not caches or are filled by what `used_library` already does.
-const NOT_CACHES: [&str; 14] = [
+const NOT_CACHES: [&str; 15] = [
+    "backup.json",
     "view.json",
     "import-finishing.json",
     "Originals",
@@ -144,8 +144,13 @@ fn a_backup_of_a_library_with_caches_holds_none_of_them_today() {
     for pattern in POPULATED {
         assert!(hits(pattern, &held).is_empty(), "{pattern} is in the backup: {held:?}");
     }
+    // (the backup makes two files of its own: the manifest, which lives in the backup, and the lineage, which it mints in
+    // the library when it has none and copies)
+    let in_lib_now = names(&lib);
     for name in &held {
-        assert!(in_lib.contains(name), "{name} is in the backup but not in the library: {in_lib:?}");
+        assert!(name == "backup.json" || in_lib_now.contains(name), "{name} is in the backup but not in the library: {in_lib_now:?}");
     }
+    assert!(held.iter().any(|n| n == "backup.json") && held.iter().any(|n| n == "lineage.json"), "{held:?}");
+    assert!(!in_lib_now.iter().any(|n| n == "backup.json"), "the manifest is not written into the library");
     s.close_library().unwrap();
 }

@@ -23,6 +23,8 @@ pub mod app_store;
 pub mod apple_photos;
 pub mod availability;
 mod background_merge;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup_task;
 pub mod base64;
 pub mod base_curves;
 pub(crate) mod bg_refresh;
@@ -589,6 +591,13 @@ pub struct Session {
     /// Showing files in the file manager and starting other programs ([`desktop`]); headless
     /// harnesses swap in a [`desktop::Recorder`] so tests never open desktop windows.
     pub desktop: std::sync::Arc<dyn desktop::Desktop>,
+    /// A backup of the open library being built on a thread of its own ([`Session::start_backup`]): while it is there
+    /// the library holds still.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) backup: Option<backup_task::BackupTask>,
+    /// See [`Session::hold_backup_start`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) backup_start_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
@@ -1090,6 +1099,10 @@ impl Session {
             updater: Default::default(),
             desktop: desktop::default_desktop(),
             #[cfg(not(target_arch = "wasm32"))]
+            backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            backup_start_held: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             colour_scan: Default::default(),
@@ -1244,6 +1257,29 @@ impl Session {
         s
     }
 
+    /// Commands that are not journaled but write the library's files or its catalog all the same (a scan's record, a job's
+    /// results, another device's changes): a backup in the making holds them too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const WRITES_BESIDE_THE_JOURNAL: &'static [&'static str] = &[
+        "denoise.pump",
+        "enhance.pump",
+        "faces.pump",
+        "focus.pump",
+        "folder.metadataPump",
+        "immich.setSync",
+        "immich.sync",
+        "remote.pump",
+        "sync.answer",
+        "sync.now",
+        "sync.take",
+    ];
+
+    /// The web build builds no backup beside the session.
+    #[cfg(target_arch = "wasm32")]
+    pub fn backup_running(&self) -> bool {
+        false
+    }
+
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let id = &*cmd::canonical_id(id);
@@ -1252,6 +1288,14 @@ impl Session {
             return Err(refusal::test_error(params));
         }
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        // a backup being built is of the library as it was when it started: nothing that changes it runs meanwhile
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.backup.is_some()
+            && (spec.journal || id.starts_with("catalog.") || Self::WRITES_BESIDE_THE_JOURNAL.contains(&id))
+            && !matches!(id, "catalog.info" | "activity.cancel")
+        {
+            return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
+        }
         // a command that validates the photos a call names isn't held back by the selection
         cmd::video_gate_call(self, id, params).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
         if !(spec.explicit_targets && cmd::names_photos(params)) {
@@ -1270,6 +1314,10 @@ impl Session {
     /// panic guard, auto versions, XMP sidecar auto-write and the durable save (a failed save is
     /// `NotSaved`). Not journaled. The app's import task commits its batches this way.
     pub fn execute_fn(&mut self, id: &str, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.backup.is_some() {
+            return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
+        }
         self.run_command(id, None, f)
     }
 
@@ -3245,6 +3293,10 @@ mod tests_autosync_wb;
 mod tests_background_merge;
 #[cfg(test)]
 mod tests_backup_baseline;
+#[cfg(test)]
+mod tests_backup_quiesce;
+#[cfg(test)]
+mod tests_backup_task;
 #[cfg(test)]
 mod tests_brightness;
 #[cfg(test)]

@@ -1285,6 +1285,12 @@ impl Session {
     }
 
     fn persist_inner(&mut self) -> Result<()> {
+        // (a backup is copying the catalog's files: what changes meanwhile stays queued and is written when it has ended,
+        // whatever made the change; closing the library stops the backup first, then writes)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.backup.is_some() {
+            return Ok(());
+        }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             let mut appended = lib.journal.append(&self.pending_log);
@@ -1508,6 +1514,9 @@ impl Session {
         if self.library.is_none() {
             return Ok(());
         }
+        // a backup in the making is of this library: it is stopped (a closing library is not held still for it)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.abort_backup();
         let _ = self.end_interaction();
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
         self.flush_sidecar_writes();
@@ -1965,6 +1974,7 @@ impl Session {
         let settings = self.catalog_settings();
         let dir = self.catalog_dir().map(Path::to_path_buf).unwrap_or_default();
         let root = root.map(Path::to_path_buf).unwrap_or_else(|| settings.backup_root(&dir));
+        self.quiesce_for_backup()?;
         self.with_catalog_journal(|j, c| j.backup(c, &root, settings.keep_backups))
     }
 
@@ -2001,7 +2011,123 @@ impl Session {
             return Ok(None);
         }
         let _ = self.end_interaction();
+        self.quiesce_for_backup()?;
         self.with_catalog_journal(|j, c| j.backup_if_due(c))
+    }
+
+    /// Start a backup of the open library (into `root`, default the catalog settings' backup folder) on a thread of its own,
+    /// with a row in the activity stack that shows the bytes and stops it. It returns at once; the app calls
+    /// [`Session::poll_backup`] every frame and the backup is over when that says so. Until then the library holds still
+    /// ([`Session::backup_running`]): a command that changes it is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_backup(&mut self, root: Option<&Path>, reason: lcc_catalog::manifest::Reason) -> Result<()> {
+        if self.backup.is_some() {
+            return Err(EngineError::Other("a backup of the catalog is already being made".into()));
+        }
+        let settings = self.catalog_settings();
+        let dir = self.catalog_dir().map(Path::to_path_buf).unwrap_or_default();
+        let root = root.map(Path::to_path_buf).unwrap_or_else(|| settings.backup_root(&dir));
+        self.quiesce_for_backup()?;
+        // (the backup made when the app quits is preceded by the integrity test, as `catalog.backupIfDue` is)
+        if reason == lcc_catalog::manifest::Reason::Exit {
+            self.with_catalog_journal(|j, c| j.test_records_before_backup(c, &settings))?;
+        }
+        let keep = settings.keep_backups;
+        let job = self.with_catalog_journal(|j, c| j.backup_prepare(c, &root, keep, reason))?;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = self.activity.start("backup", "Backing up the catalog", crate::activity::Cancel::Flag(cancel.clone()));
+        match crate::backup_task::BackupTask::start(job, reason, guard, cancel, std::sync::Arc::clone(&self.backup_start_held)) {
+            Ok(task) => {
+                self.backup = Some(task);
+                Ok(())
+            }
+            Err(why) => Err(EngineError::Other(why)),
+        }
+    }
+
+    /// For tests: while held, the thread of a backup started from now on waits before it begins, so that the test can act
+    /// (cancel, read the status) with the backup certain to be running. Release it, or cancel, and the thread goes on.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hold_backup_start(&self, held: bool) {
+        self.backup_start_held.store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A backup is being built: the library holds still.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn backup_running(&self) -> bool {
+        self.backup.is_some()
+    }
+
+    /// How far the running backup is, if one is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn backup_status(&self) -> Option<crate::backup_task::BackupStatus> {
+        self.backup.as_ref().map(crate::backup_task::BackupTask::status)
+    }
+
+    /// Stop the running backup: nothing is published and nothing is left hidden. It ends within a chunk; the app sees it
+    /// in [`Session::poll_backup`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cancel_backup(&self) {
+        if let Some(task) = &self.backup {
+            task.cancel();
+        }
+    }
+
+    /// Once a frame while a backup runs: keeps its row in the activity stack up to date and, when the thread is done,
+    /// ends the task (a built backup is finished: older ones pruned, the library told when it was made) and says how it
+    /// ended. `None` while it runs and when none does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_backup(&mut self) -> Option<crate::backup_task::BackupEvent> {
+        let task = self.backup.as_ref()?;
+        task.report();
+        if !task.finished() {
+            return None;
+        }
+        let reason = task.status().reason;
+        let event = self.backup.take().map(crate::backup_task::BackupTask::end)?;
+        if reason == lcc_catalog::manifest::Reason::Exit && matches!(event, crate::backup_task::BackupEvent::Done(_)) {
+            let settings = self.catalog_settings();
+            // (the backup is made whatever becomes of the optimise: a failure is logged, as at the exit hook)
+            if let Err(e) = self.with_catalog_journal(|j, c| j.optimize_after_backup(c, &settings)) {
+                log::warn!("catalog: the backup was made, but the catalog could not be optimised: {e}");
+            }
+        }
+        Some(event)
+    }
+
+    /// Stop a running backup and wait for its thread (the library is closing or being replaced).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn abort_backup(&mut self) {
+        if let Some(task) = self.backup.take() {
+            task.cancel();
+            // (dropping it joins the thread, which stops within a chunk, and removes its hidden folder)
+            drop(task);
+        }
+    }
+
+    /// What a copy of the library takes from the engine's stores is on disk, and stays as it is while the copy is read back.
+    ///
+    /// A copy is checked by reading each file back against the source: a file that changes between the two fails the
+    /// check and the whole backup is discarded. The stores that write their own files are therefore settled first:
+    /// - a `presets.json` save on its way finishes (an error if it is still running after the wait: a copy would be of a
+    ///   file being replaced);
+    /// - the face scan's and the focus scan's records of the photos they have been through are appended to in place, from
+    ///   what the scan holds in memory; they are written now, so the copy holds every photo the catalog's results are for.
+    ///
+    /// The copy runs on this thread and so does everything that writes these files, so nothing writes them while it runs.
+    pub(crate) fn quiesce_for_backup(&mut self) -> Result<()> {
+        if !self.flush_presets() {
+            return Err(EngineError::Other(
+                "the presets are still being saved; the backup would copy a file that is being replaced. Try again in a moment".into(),
+            ));
+        }
+        if let Err(e) = self.faces.scanned.save() {
+            // (the ids stay pending: the copy then holds the record as it was last saved, which is behind, never ahead)
+            log::warn!("backup: the face scan's record could not be saved first: {e}");
+        }
+        crate::focus_scan::save_record(self);
+        Ok(())
     }
 }
 

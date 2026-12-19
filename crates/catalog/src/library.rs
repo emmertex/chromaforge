@@ -25,7 +25,9 @@ use crate::store::FsStore;
 use crate::{Catalog, CatalogError, Journal, LoadReport, Result, Store};
 
 pub use crate::library_files::{BACKUPS_DIR, Class, LIBRARY_FILES, LibraryEntry, SETTINGS_FILE, library_entry};
-use crate::library_files::{files_to_keep, marked_files, name_matches};
+use crate::library_files::{files_to_keep, marked_files, name_matches, stamped_files};
+use crate::manifest::{Point, Reason};
+use crate::upgrade_backup::CopyControl;
 /// What a pre-upgrade copy's folder name starts with (`before-v<N> <stamp>`): the one spelling naming, pruning and the
 /// restore hint go by (issue #1588, entry 5).
 pub const BEFORE_UPGRADE_PREFIX: &str = "before-v";
@@ -179,8 +181,13 @@ fn with_backup_hint(dir: &Path, e: CatalogError) -> CatalogError {
 }
 
 /// Keep the library as it is before its catalog is upgraded from format `stored` (the one copy of the file list).
-fn keep_before_upgrade(dir: &Path, stored: u32) -> Result<PathBuf> {
-    crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &names_to_keep(dir).map_err(ioe)?)
+fn keep_before_upgrade(dir: &Path, stored: u32, point: Point) -> Result<PathBuf> {
+    // (a lineage is minted in the folder if it has none, so that a later rollback is not "unproven": the upgrade open
+    // writes the folder anyway; one that can't be written is no reason to stop the upgrade)
+    if let Err(why) = crate::lineage::ensure(dir, point.next_photo.unwrap_or(0)) {
+        log::warn!("upgrade: no lineage for {}: {why}", dir.display());
+    }
+    crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &names_to_keep(dir).map_err(ioe)?, point)
 }
 
 /// What a backup of the library in `dir` takes with the user's `options`: the names ([`names_to_keep`] and the entries
@@ -264,8 +271,13 @@ fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
     }
     let _running = crate::progress::Running::start(MigrationKind::FormatBump, dir.display().to_string());
     // Close db before copying so on-disk file is quiescent.
+    // (the head record's counter can lag the log: a lower bound, never over)
+    let point = db.standing().map_or_else(
+        |_| Point::default(),
+        |s| Point { seq: Some(s.seq), generation: Some(s.generation), next_photo: s.head_next_photo, next_photo_exact: false },
+    );
     drop(db);
-    keep_before_upgrade(dir, stored)?;
+    keep_before_upgrade(dir, stored, point)?;
     db = CatalogDb::open(&db_path)?;
     crate::progress::phase(MigrationPhase::Finishing, 0, 0);
     mark_upgraded(&mut db, &db_path, stored)?;
@@ -347,7 +359,14 @@ impl Journal {
         if stored < crate::journal::VERSION {
             crate::journal::refuse_newer_records(log.as_deref().unwrap_or_default())?;
             // Backup before bumping version; keep loaded `db` so checkpoint retains its baseline.
-            let kept = keep_before_upgrade(dir, stored)?;
+            let point = Point {
+                seq: Some(seq),
+                generation: db.standing().ok().map(|s| s.generation),
+                next_photo: Some(catalog.next_photo_id()),
+                // (the log, copied with the store and not yet replayed here, may hold photos past this)
+                next_photo_exact: log.as_ref().is_none_or(Vec::is_empty),
+            };
+            let kept = keep_before_upgrade(dir, stored, point)?;
             report.upgrade_backup = Some(kept);
             mark_upgraded(&mut db, &db_path, stored)?;
             report.upgraded_from.get_or_insert(stored);
@@ -591,7 +610,8 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
     // copy first: the v3 files, checked, before anything of the library is written
     // (the same list as every copy: this library has no `catalog.redb` yet, and a copy skips a name the library lacks)
     let v3_files = names_to_keep(dir).map_err(ioe)?;
-    let backup = crate::upgrade_backup::keep_copy(dir, from, VERSION, &v3_files)?;
+    // (a v3 library is not parsed before its copy: the id counter is not known, and the copy says so)
+    let backup = crate::upgrade_backup::keep_copy(dir, from, VERSION, &v3_files, Point::default())?;
     crate::progress::phase(MigrationPhase::Reading, 0, 0);
     let (mut j, catalog, rep) = Journal::open_json(store, false)?;
     crate::progress::phase(MigrationPhase::Encoding, 0, catalog.len() as u64);
@@ -820,6 +840,21 @@ impl Fnv {
     }
 }
 
+/// Mix the size and modification time of the file at `path` into `h` (nothing when there is none, so a library without
+/// the file is marked as it was; a link, a FIFO or a device counts as a fixed `!`, as in [`mix_file`]).
+fn mix_stamp(h: &mut Fnv, path: &Path) {
+    let file = match crate::safe_file::open_regular(path, std::fs::OpenOptions::new().read(true)) {
+        Ok(Some(f)) => f,
+        Ok(None) => return,
+        Err(_) => return h.write(b"!"),
+    };
+    let Ok(meta) = file.metadata() else { return h.write(b"!") };
+    h.write(&meta.len().to_le_bytes());
+    let since = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    h.write(&since.as_secs().to_le_bytes());
+    h.write(&since.subsec_nanos().to_le_bytes());
+}
+
 /// Mix the file at `path` into `h`: its bytes, or (a file past `max`, or one that can't be read) its size; `absent`
 /// when there is none. The file is opened as the store opens it, never through a link, a FIFO or a device (which would
 /// block the quit that asks for the mark): what is there but is not a regular file counts as a fixed `!`.
@@ -887,6 +922,12 @@ impl Journal {
         self.snapshot(catalog)?;
         let db = self.db.as_mut().ok_or_else(no_db)?;
         let store_ok = db.check_integrity()?;
+        self.check_records(catalog, store_ok)
+    }
+
+    /// The part of [`Journal::check_integrity`] after the store's own check of its pages: counts and references.
+    fn check_records(&mut self, catalog: &Catalog, store_ok: bool) -> Result<IntegrityReport> {
+        let db = self.db.as_mut().ok_or_else(no_db)?;
         let stored_photos = db.photo_count()?;
         let dangling_refs = catalog
             .albums()
@@ -921,89 +962,277 @@ impl Journal {
         for (name, absent) in marked_files() {
             mix_file(&mut h, &dir.join(name), MAX_MARKED_FILE, absent);
         }
+        for name in stamped_files() {
+            mix_stamp(&mut h, &dir.join(name));
+        }
         Ok(format!("{}:{:016x}", self.seq(), h.0))
     }
 
-    /// Backup catalog to `root/<stamp>[-N]/`, verify integrity, and prune to `keep` (0 = keep all).
+    /// Backup catalog to `root/<stamp>[-N]/`, verify integrity, and prune to `keep` (0 = keep all). A backup the user
+    /// asked for ([`Reason::Manual`]); the schedule's is [`Journal::backup_if_due`].
     pub fn backup(&mut self, catalog: &Catalog, root: &Path, keep: usize) -> Result<PathBuf> {
+        self.backup_as(catalog, root, keep, Reason::Manual)
+    }
+
+    fn backup_as(&mut self, catalog: &Catalog, root: &Path, keep: usize, reason: Reason) -> Result<PathBuf> {
+        let job = self.backup_prepare(catalog, root, keep, reason)?;
+        match job.run(&CopyControl::NONE) {
+            Ok(()) => {}
+            Err(BackupStop::Failed(e)) => return Err(e),
+            // (nothing cancels a copy that has no flag to set)
+            Err(BackupStop::Cancelled) => return Err(CatalogError::Io("the backup was cancelled".into())),
+        }
+        self.backup_finish(&job)
+    }
+
+    /// The first third of a backup, on the thread that owns the journal: the catalog is checkpointed, the library's id and
+    /// lineage are settled, the files a backup takes are listed and the hidden folder it is built in is made. What
+    /// remains, [`BackupJob::run`], reads and writes only files, so it can run on a thread of its own while the caller
+    /// keeps the library still (the engine's backup task does); [`Journal::backup_finish`] is the last third.
+    ///
+    /// The library must not change from here until the copy has been read back: a file that changes meanwhile fails the
+    /// read-back and the whole backup is discarded.
+    pub fn backup_prepare(&mut self, catalog: &Catalog, root: &Path, keep: usize, reason: Reason) -> Result<BackupJob> {
         self.snapshot(catalog)?;
         let dir = self.db_dir()?;
         let mark = self.backup_mark().ok();
         let id = ensure_library_id(&dir)?;
+        // which library this is, and the id counter at this backup (best effort: a backup without a lineage is still a
+        // backup, a restore then calls it unproven)
+        let lineage = match crate::lineage::ensure(&dir, catalog.next_photo_id()) {
+            Ok(l) => Some(l),
+            Err(why) => {
+                log::warn!("backup: no lineage for {}: {why}", dir.display());
+                None
+            }
+        };
+        let standing = self.db.as_ref().and_then(|d| d.standing().ok());
+        let point = Point {
+            seq: standing.map(|s| s.seq),
+            generation: standing.map(|s| s.generation),
+            next_photo: Some(catalog.next_photo_id()),
+            next_photo_exact: true,
+        };
+        let catalog_format = standing.map_or(VERSION, |s| s.version);
         std::fs::create_dir_all(root).map_err(ioe)?;
         remove_stale_partials(root, &id);
         let (staging, dest) = new_backup_folder(root, &stamp(now_secs()), &id)?;
         // (everything of the library: its catalog, settings, entry file and what the app keeps beside them, so a
         // restore brings back the presets, people and profiles too)
         let options = CatalogSettings::load(&dir).backup_options();
-        let (names, trees) = backup_names(&dir, &options).map_err(ioe)?;
-        let files = crate::upgrade_backup::with_entry_and_settings(&dir, &names);
-        // each file synced and read back, and the folder synced: older backups are pruned, and the
-        // restore hint names this one, only once it is on disk whole. It is built under a hidden `.partial` name that
-        // no backup listing takes for a backup, and takes its own only by the rename at the end: a crash or power
-        // loss part-way leaves nothing that looks like the newest backup. A backup that fails is removed.
-        let made =
-            crate::upgrade_backup::copy_synced_trees(&dir, &staging, &files, &trees).map_err(|e| CatalogError::Io(e.to_string())).and_then(|()| {
-                #[cfg(test)]
-                after_copy(&staging);
-                let mut copy = CatalogDb::open(&staging.join(DB_FILE))?;
-                if !copy.check_integrity()? {
-                    return Err(CatalogError::Corrupt(format!("the backup in {} failed its integrity test", dest.display())));
-                }
-                drop(copy);
-                #[cfg(test)]
-                before_publish(&staging);
-                std::fs::rename(&staging, &dest).map_err(ioe)
-            });
-        if let Err(e) = made {
-            if let Err(rm) = std::fs::remove_dir_all(&staging) {
-                log::warn!("catalog: can't remove the failed backup {}: {rm}", staging.display());
+        let (names, trees) = match backup_names(&dir, &options) {
+            Ok(listed) => listed,
+            Err(e) => {
+                let _ = std::fs::remove_dir(&staging);
+                return Err(ioe(e));
             }
-            return Err(e);
-        }
+        };
+        let files = crate::upgrade_backup::with_entry_and_settings(&dir, &names);
+        Ok(BackupJob {
+            own_root: root == dir.join(BACKUPS_DIR),
+            dir,
+            root: root.to_path_buf(),
+            staging,
+            dest,
+            files,
+            trees,
+            reason,
+            id,
+            lineage,
+            point,
+            catalog_format,
+            mark,
+            keep,
+        })
+    }
+
+    /// The last third of a backup, after [`BackupJob::run`] published it: older backups are pruned once the new one's
+    /// name is durable, and the settings say when it was made. Returns the backup's folder.
+    pub fn backup_finish(&mut self, job: &BackupJob) -> Result<PathBuf> {
+        job.finish()
+    }
+}
+
+impl BackupJob {
+    /// What [`Journal::backup_finish`] does; it needs no journal, so a task that has let go of it can do it.
+    pub fn finish(&self) -> Result<PathBuf> {
+        let job = self;
         // The new backup is whole; the older ones go only once its name is durable (a power cut before that could
         // otherwise leave neither). A folder that can't be flushed keeps them until the next backup. Pruning does not
         // wait for the settings below: a settings file that can't be saved must not make every attempt add a copy that
         // is never pruned.
-        match crate::safe_file::try_sync_dir(root) {
-            Ok(()) if keep > 0 => prune_backups(root, keep, &id, root == dir.join(BACKUPS_DIR)),
+        match crate::safe_file::try_sync_dir(&job.root) {
+            Ok(()) if job.keep > 0 => prune_backups(&job.root, job.keep, &job.id, job.own_root),
             Ok(()) => {}
-            Err(e) => log::warn!("catalog: the backup folder {} couldn't be flushed ({e}); older backups are kept for now", root.display()),
+            Err(e) => log::warn!("catalog: the backup folder {} couldn't be flushed ({e}); older backups are kept for now", job.root.display()),
         }
-        let mut settings = CatalogSettings::load(&dir);
+        let mut settings = CatalogSettings::load(&job.dir);
         settings.last_backup = Some(now_secs());
-        settings.backup_mark = mark;
-        settings.save(&dir).map_err(|e| {
+        settings.backup_mark = job.mark.clone();
+        settings.save(&job.dir).map_err(|e| {
             CatalogError::Io(format!(
                 "the backup was made, in {}, but the settings that say when it was made could not be saved, so the next one is due again: {e}",
-                dest.display()
+                job.dest.display()
             ))
         })?;
-        Ok(dest)
+        Ok(job.dest.clone())
     }
+}
 
+impl Journal {
     pub fn backup_if_due(&mut self, catalog: &Catalog) -> Result<Option<PathBuf>> {
         let dir = self.db_dir()?;
         let s = CatalogSettings::load(&dir);
         if !s.backup_wanted(now_secs(), self.backup_mark().ok().as_deref()) {
             return Ok(None);
         }
-        if s.test_integrity {
-            let r = self.check_integrity(catalog)?;
-            if !r.ok() {
-                return Err(CatalogError::Corrupt(format!("integrity test failed before the backup: {r:?}")));
-            }
-        }
-        let out = self.backup(catalog, &s.backup_root(&dir), s.keep_backups)?;
-        // (not over records the load could not read: the optimise would delete them, and the backup
-        // is made; the user was told when the library opened)
-        let unreadable = self.db.as_ref().map_or(0, CatalogDb::unreadable);
-        if s.optimize && unreadable > 0 {
-            log::warn!("catalog: optimise after the backup left out: {unreadable} records in the store could not be read");
-        } else if s.optimize {
-            self.optimize(catalog)?;
-        }
+        self.test_before_backup(catalog, &s)?;
+        let out = self.backup_as(catalog, &s.backup_root(&dir), s.keep_backups, Reason::Exit)?;
+        self.optimize_after_backup(catalog, &s)?;
         Ok(Some(out))
+    }
+
+    /// What comes before the backup made when the app quits, however it is made: the integrity test, when the catalog's
+    /// settings ask for it. A catalog that fails it is not backed up, so the earlier backups are not pruned for it.
+    pub fn test_before_backup(&mut self, catalog: &Catalog, s: &CatalogSettings) -> Result<()> {
+        if !s.test_integrity {
+            return Ok(());
+        }
+        let r = self.check_integrity(catalog)?;
+        Self::refuse_failed(r)
+    }
+
+    /// [`Journal::test_before_backup`] for a backup built beside the app: the counts and references here, on the caller's
+    /// thread, where they are quick; the store's pages are checked on the copy by the backup's job, which is not.
+    pub fn test_records_before_backup(&mut self, catalog: &Catalog, s: &CatalogSettings) -> Result<()> {
+        if !s.test_integrity {
+            return Ok(());
+        }
+        self.snapshot(catalog)?;
+        let r = self.check_records(catalog, true)?;
+        Self::refuse_failed(r)
+    }
+
+    fn refuse_failed(r: IntegrityReport) -> Result<()> {
+        if !r.ok() {
+            return Err(CatalogError::Corrupt(format!(
+                "integrity test failed before the backup, so none was made and the earlier backups are kept: {r:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// What comes after that backup: the optimise, when the settings ask for it. Not over records the load could not read:
+    /// the optimise would delete them (the user was told when the library opened).
+    pub fn optimize_after_backup(&mut self, catalog: &Catalog, s: &CatalogSettings) -> Result<()> {
+        if !s.optimize {
+            return Ok(());
+        }
+        let unreadable = self.db.as_ref().map_or(0, CatalogDb::unreadable);
+        if unreadable > 0 {
+            log::warn!("catalog: optimise after the backup left out: {unreadable} records in the store could not be read");
+            return Ok(());
+        }
+        self.optimize(catalog)?;
+        Ok(())
+    }
+}
+
+/// Why [`BackupJob::run`] stopped without publishing a backup.
+#[derive(Debug)]
+pub enum BackupStop {
+    /// The flag of the [`CopyControl`] was set: nothing was published and the hidden folder is gone.
+    Cancelled,
+    Failed(CatalogError),
+}
+
+/// A backup that is prepared ([`Journal::backup_prepare`]) and waits to be built. It holds only paths and names, so it
+/// can be built on any thread.
+#[derive(Debug)]
+pub struct BackupJob {
+    dir: PathBuf,
+    root: PathBuf,
+    own_root: bool,
+    staging: PathBuf,
+    dest: PathBuf,
+    files: Vec<String>,
+    trees: Vec<String>,
+    reason: Reason,
+    id: String,
+    lineage: Option<crate::lineage::Lineage>,
+    point: Point,
+    catalog_format: u32,
+    mark: Option<String>,
+    keep: usize,
+}
+
+impl BackupJob {
+    /// Remove the hidden folder of a backup that will not be run (the thread for it could not be started).
+    pub fn discard(&self) {
+        match std::fs::remove_dir_all(&self.staging) {
+            Ok(()) => {}
+            // (a backup that ran removes its own folder when it fails)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("catalog: can't remove the unused backup folder {}: {e}", self.staging.display()),
+        }
+    }
+
+    /// The folder the backup is built in and, once it is whole, takes its name from.
+    pub fn staging(&self) -> &Path {
+        &self.staging
+    }
+
+    /// The folder the backup will be (and, after [`BackupJob::run`], is).
+    pub fn dest(&self) -> &Path {
+        &self.dest
+    }
+
+    /// Build the backup: each file copied, synced and read back, the copy tested for integrity, `backup.json` written
+    /// last, and the hidden folder renamed to its name. It is built under a hidden `.partial` name that no backup listing
+    /// takes for a backup, and takes its own only by the rename at the end: a crash, a power loss or a cancel part-way
+    /// leaves nothing that looks like the newest backup. A backup that fails or is cancelled is removed.
+    pub fn run(&self, ctl: &CopyControl) -> std::result::Result<(), BackupStop> {
+        let made = crate::upgrade_backup::copy_synced_trees(&self.dir, &self.staging, &self.files, &self.trees, ctl)
+            .map_err(|e| {
+                if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(CatalogError::Io(e.to_string())) }
+            })
+            .and_then(|()| {
+                #[cfg(test)]
+                after_copy(&self.staging);
+                let mut copy = CatalogDb::open(&self.staging.join(DB_FILE)).map_err(BackupStop::Failed)?;
+                if !copy.check_integrity().map_err(BackupStop::Failed)? {
+                    return Err(BackupStop::Failed(CatalogError::Corrupt(format!(
+                        "the backup in {} failed its integrity test",
+                        self.dest.display()
+                    ))));
+                }
+                drop(copy);
+                // the manifest goes in last, after the integrity test (which opens the copy writable and may rewrite
+                // it): what it checksums is what the folder holds when it is published
+                let manifest = crate::manifest::Manifest::of_copy(
+                    &self.staging,
+                    self.reason,
+                    Some(self.id.clone()),
+                    self.catalog_format,
+                    self.point,
+                    self.lineage.clone(),
+                    ctl,
+                )
+                .map_err(|e| if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(ioe(e)) })?;
+                crate::manifest::write(&self.staging, &manifest).map_err(|e| BackupStop::Failed(ioe(e)))?;
+                #[cfg(test)]
+                before_publish(&self.staging);
+                if ctl.cancelled() {
+                    return Err(BackupStop::Cancelled);
+                }
+                std::fs::rename(&self.staging, &self.dest).map_err(|e| BackupStop::Failed(ioe(e)))
+            });
+        if made.is_err()
+            && let Err(rm) = std::fs::remove_dir_all(&self.staging)
+        {
+            log::warn!("catalog: can't remove the failed backup {}: {rm}", self.staging.display());
+        }
+        made
     }
 }
 
@@ -1190,7 +1419,7 @@ mod tests {
 
     #[test]
     fn the_marked_files_are_among_the_files_kept() {
-        for (f, _) in marked_files() {
+        for f in marked_files().map(|(f, _)| f).chain(stamped_files()) {
             assert!(state_files().any(|k| k == f), "{f} marks a change but is not kept");
         }
     }
@@ -1393,7 +1622,7 @@ mod tests {
     fn a_backup_holds_only_what_is_kept() {
         let (_s, dir, mut j, c) = library("k3-backup-only-kept");
         write_state_files(&dir);
-        for left_out in ["view.json", "face-scanned.bin", "background-skipped.json", "import-finishing.json", "mystery.json"] {
+        for left_out in ["view.json", "background-skipped.json", "import-finishing.json", "mystery.json"] {
             std::fs::write(dir.join(left_out), b"x").unwrap();
         }
         std::fs::create_dir_all(dir.join("thumbs")).unwrap();
@@ -1403,6 +1632,10 @@ mod tests {
         let held: Vec<String> = std::fs::read_dir(&made).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(held.len() > state_files().count(), "{held:?}");
         for name in &held {
+            // (`backup.json` is the backup's own: it says what the copy holds, and is not a file of the library)
+            if name == crate::manifest::MANIFEST_FILE {
+                continue;
+            }
             match library_entry(name) {
                 LibraryEntry::Kept => {}
                 // a folder the copy takes one file of (`Interop/`): what it holds is named, and kept, one by one
@@ -1417,6 +1650,23 @@ mod tests {
                 LibraryEntry::Unknown => panic!("{name} is unclassified"),
             }
         }
+    }
+
+    /// A cancel that arrives after the copy is checked and its manifest written, before the rename, still stops the backup:
+    /// the flag is read once more last.
+    #[test]
+    fn a_cancel_that_comes_just_before_the_rename_stops_the_backup() {
+        let (_s, dir, mut j, c) = library("bk23-late");
+        let root = dir.join(BACKUPS_DIR);
+        let job = j.backup_prepare(&c, &root, 0, Reason::Manual).unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(move |_| flag.store(true, std::sync::atomic::Ordering::Relaxed))));
+        let r = job.run(&CopyControl { cancel: Some(&cancel), progress: None });
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = None);
+        assert!(matches!(r, Err(BackupStop::Cancelled)), "{r:?}");
+        assert!(!job.dest().exists() && !job.staging().exists());
+        assert_eq!(latest_backup(&dir), None);
     }
 
     /// The v3 migration's own copy goes through the same list as the pre-upgrade copy of a v4 store.
