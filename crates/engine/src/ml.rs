@@ -647,7 +647,7 @@ impl State {
 
 /// Memory the loaded search index may take: half of what this computer has (`None` when that isn't known), the same
 /// share a Lightroom import allows itself.
-fn index_memory_limit() -> Option<u64> {
+pub(crate) fn index_memory_limit() -> Option<u64> {
     crate::memory::total_ram().map(|bytes| bytes as u64 / 2)
 }
 
