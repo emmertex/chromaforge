@@ -415,8 +415,9 @@ impl Process {
         Process::V13,
         Process::V14,
         Process::V15,
+        Process::V16,
     ];
-    pub const LATEST: Process = Process::V15;
+    pub const LATEST: Process = Process::V16;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
