@@ -24,11 +24,28 @@ pub struct PickRequest {
     pub more_filters: Vec<(String, &'static [&'static str])>,
 
     pub file_name: Option<String>,
+
+    /// The folder the chooser opens in, where the host knows it; `None`: the system's choice.
+    pub start_in: Option<StartIn>,
+}
+
+/// A folder the host finds for a chooser to open in (the UI can't know it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartIn {
+    /// The system's colour-profile folder (ColorSync on macOS).
+    DisplayProfiles,
 }
 
 impl PickRequest {
     pub fn files(title: Option<String>, filter: impl Into<String>, extensions: &'static [&'static str]) -> Self {
-        PickRequest { kind: PickKind::Files, title, filter: Some((filter.into(), extensions)), file_name: None, more_filters: Vec::new() }
+        PickRequest {
+            kind: PickKind::Files,
+            title,
+            filter: Some((filter.into(), extensions)),
+            file_name: None,
+            more_filters: Vec::new(),
+            start_in: None,
+        }
     }
 
     pub fn file(title: impl Into<String>, filter: impl Into<String>, extensions: &'static [&'static str]) -> Self {
@@ -38,15 +55,21 @@ impl PickRequest {
             filter: Some((filter.into(), extensions)),
             file_name: None,
             more_filters: Vec::new(),
+            start_in: None,
         }
     }
 
     pub fn folder(title: impl Into<String>) -> Self {
-        PickRequest { kind: PickKind::Folder, title: Some(title.into()), filter: None, file_name: None, more_filters: Vec::new() }
+        PickRequest { kind: PickKind::Folder, title: Some(title.into()), filter: None, file_name: None, more_filters: Vec::new(), start_in: None }
     }
 
     pub fn with_filter(mut self, filter: impl Into<String>, extensions: &'static [&'static str]) -> Self {
         self.more_filters.push((filter.into(), extensions));
+        self
+    }
+
+    pub fn starting_in(mut self, start_in: StartIn) -> Self {
+        self.start_in = Some(start_in);
         self
     }
 
@@ -61,6 +84,7 @@ impl PickRequest {
             filter: Some((filter.into(), extensions)),
             file_name: Some(file_name.into()),
             more_filters: Vec::new(),
+            start_in: None,
         }
     }
 }
@@ -74,13 +98,27 @@ pub type PickResult = Result<Vec<String>, String>;
 
 pub type Picker = Box<dyn FnMut(PickRequest) -> Result<Receiver<PickResult>, String>>;
 
+/// Runs `command` with the chooser's answer in `params`, in place of the plain run (whose failure
+/// is a toast): for a button that reports or follows up on what the command did.
+pub type Answer = fn(&mut LccApp, &egui::Context, &str, Value);
+
 pub struct Pending {
     pub command: String,
     params: Value,
     key: &'static str,
     kind: PickKind,
 
+    answer: Option<Answer>,
+
     rx: Result<Receiver<PickResult>, String>,
+}
+
+impl Pending {
+    /// The command's params, before the answer goes in (tests).
+    #[cfg(test)]
+    pub fn params(&self) -> &Value {
+        &self.params
+    }
 }
 
 pub enum Picked {
@@ -99,13 +137,16 @@ pub fn ask(
     request: PickRequest,
     now: impl FnOnce(&mut Services) -> Option<Vec<String>>,
 ) -> Picked {
+    // this command's chooser is still open: its answer comes back as this command. (Another
+    // command's open chooser doesn't stop this one: `Later` would tell an agent's call that a
+    // chooser opened for it when none did.)
     if app.pending_picks.iter().any(|p| p.command == command) {
         return Picked::Later;
     }
     if let Some(start) = app.services.picker.as_mut() {
         let kind = request.kind;
         let rx = start(request);
-        app.pending_picks.push(Pending { command: command.to_string(), params: params.clone(), key, kind, rx });
+        app.pending_picks.push(Pending { command: command.to_string(), params: params.clone(), key, kind, answer: None, rx });
 
         return Picked::Later;
     }
@@ -113,6 +154,51 @@ pub fn ask(
         Some(paths) => Picked::Now(paths),
         None => Picked::Unavailable,
     }
+}
+
+/// A Choose… button's chooser. It runs off the UI thread where the host has a `picker`, and its
+/// answer runs `command` (with the path(s) as `key`) at the start of a later frame, through
+/// `answer` when given. Never inside the frame that drew the button: on macOS a modal panel opened
+/// there let a drop on the window re-enter the window's event handler, which ended the app. With no
+/// `picker` (the web build, tests), `now` asks in place, and its answer still waits for the next
+/// frame. While any chooser is open, a button asks nothing more.
+#[allow(clippy::too_many_arguments)]
+pub fn choose(
+    app: &mut LccApp,
+    ctx: &egui::Context,
+    command: &str,
+    params: &Value,
+    key: &'static str,
+    request: PickRequest,
+    now: impl FnOnce(&mut Services) -> Option<Vec<String>>,
+    answer: Option<Answer>,
+) {
+    // one chooser at a time: a second button's would stack on the first
+    if any_open(app) {
+        return;
+    }
+    let kind = request.kind;
+    let rx = match app.services.picker.as_mut() {
+        Some(start) => start(request),
+        None => {
+            let Some(paths) = now(&mut app.services).filter(|p| !p.is_empty()) else { return };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(Ok(paths));
+            ctx.request_repaint();
+            Ok(rx)
+        }
+    };
+    app.pending_picks.push(Pending { command: command.to_string(), params: params.clone(), key, kind, answer, rx });
+}
+
+/// A folder chooser's `now` for [`choose`]: the host's synchronous folder dialog.
+pub fn folder_now(s: &mut Services) -> Option<Vec<String>> {
+    s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])
+}
+
+/// Whether a chooser is open: a drag or drop on the window behind it is ignored.
+pub fn any_open(app: &LccApp) -> bool {
+    !app.pending_picks.is_empty()
 }
 
 pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) -> Value {
@@ -169,16 +255,19 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     app.pending_picks = waiting;
     for (p, paths) in answered {
         let params = with_answer(&p.params, p.key, p.kind, &paths);
-        match app.run(&p.command, params) {
-            // a book export starts after its save window, so the button that asked never sees what it warns of
-            Ok(v) if p.command == "book.export" => {
-                let warnings: Vec<&str> = v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-                if !warnings.is_empty() {
-                    app.toast(ctx, crate::export_task::warnings_note(&warnings).trim_start_matches(" · ").to_string());
+        match p.answer {
+            Some(answer) => answer(app, ctx, &p.command, params),
+            None => match app.run(&p.command, params) {
+                // a book export starts after its save window, so the button that asked never sees what it warns of
+                Ok(v) if p.command == "book.export" => {
+                    let warnings: Vec<&str> = v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+                    if !warnings.is_empty() {
+                        app.toast(ctx, crate::export_task::warnings_note(&warnings).trim_start_matches(" · ").to_string());
+                    }
                 }
-            }
-            Ok(_) => {}
-            Err(e) => app.toast_error(ctx, e),
+                Ok(_) => {}
+                Err(e) => app.toast_error(ctx, e),
+            },
         }
     }
 }

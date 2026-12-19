@@ -655,12 +655,7 @@ fn loupedeck_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32
             }
         }
         if app.services.pick_surface_file.is_some() && button(ui, "surfaceImportLoupedeckFile", "Import a Loupedeck profile…") {
-            let files = app.services.pick_surface_file.as_mut().map(|f| f()).unwrap_or_default();
-            for f in files {
-                let r = app_run_import(app, &f);
-                report(app, r);
-                app.surface.editor.device = "loupedeck-plus".into();
-            }
+            choose_surface_file(app, ui.ctx(), true);
         }
     });
     if let Some(m) = app.surface.editor.message.clone() {
@@ -1929,21 +1924,10 @@ fn profiles(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             report(app, r);
         }
         if app.services.pick_surface_file.is_some() && button(ui, "surfaceImport", "Import…") {
-            let files = app.services.pick_surface_file.as_mut().map(|f| f()).unwrap_or_default();
-            for f in files {
-                let r = app_run_import(app, &f);
-                report(app, r);
-            }
+            choose_surface_file(app, ui.ctx(), false);
         }
         if app.services.save_surface_file.is_some() && button(ui, "surfaceExport", "Export…") {
-            let name = format!("{}.lcsurface", app.surface.settings().profile);
-            if let Some(path) = app.services.save_surface_file.as_mut().and_then(|f| f(&name)) {
-                let r = app.run("surface.export", json!({"path": path}));
-                app.surface.editor.message = Some(match r {
-                    Ok(_) => crate::i18n::tr_format!("Saved {path}", path = path),
-                    Err(e) => e,
-                });
-            }
+            choose_export_file(app, ui.ctx());
         }
     });
     hint(
@@ -1971,6 +1955,30 @@ fn profiles(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     }
+}
+
+/// Import…'s chooser: the setup file comes back as `surface.import`, reported in the editor (and, for
+/// a Loupedeck profile, the editor shows the Loupedeck).
+pub(crate) fn choose_surface_file(app: &mut LccApp, ctx: &egui::Context, loupedeck: bool) {
+    let answer: crate::pick::Answer = if loupedeck {
+        |app, _, id, p| {
+            let r = app.run(id, p);
+            report(app, r);
+            app.surface.editor.device = "loupedeck-plus".into();
+        }
+    } else {
+        |app, _, id, p| {
+            let r = app.run(id, p);
+            report(app, r);
+        }
+    };
+    let req = crate::pick::PickRequest::file(
+        crate::i18n::tr("Import Control Surface Setup"),
+        crate::i18n::tr("Control surface setups"),
+        &["json", "lp5", "lcsurface"],
+    );
+    let now = |s: &mut crate::Services| s.pick_surface_file.as_mut().map(|f| f());
+    crate::pick::choose(app, ctx, "surface.import", &json!({}), "path", req, now, Some(answer));
 }
 
 fn app_run_import(app: &mut LccApp, path: &str) -> Result<Value, String> {
@@ -2109,4 +2117,25 @@ fn timing_and_readout(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             rt.look.foreground = s.look.foreground;
         }
     }
+}
+
+/// Export…: the file comes back as `surface.export`; the editor says where it was saved.
+pub(crate) fn choose_export_file(app: &mut LccApp, ctx: &egui::Context) {
+    let name = format!("{}.lcsurface", app.surface.settings().profile);
+    let req = crate::pick::PickRequest::save(
+        crate::i18n::tr("Export Control Surface Layout"),
+        crate::i18n::tr("{app} surface layout"),
+        &["lcsurface"],
+        name.clone(),
+    );
+    let answer: crate::pick::Answer = |app, _, id, p| {
+        let path = p.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        let r = app.run(id, p);
+        app.surface.editor.message = Some(match r {
+            Ok(_) => crate::i18n::tr_format!("Saved {path}", path = path),
+            Err(e) => e,
+        });
+    };
+    let now = move |s: &mut crate::Services| s.save_surface_file.as_mut().map(|f| f(&name).into_iter().collect());
+    crate::pick::choose(app, ctx, "surface.export", &json!({}), "path", req, now, Some(answer));
 }
