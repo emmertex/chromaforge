@@ -204,8 +204,10 @@ impl Reader {
             decode::deinterlace(&mut f, top_first);
         }
         let mut image = colour::to_rgb(&f, n);
-        if par.0 != par.1 {
-            let (tw, th) = fit(dw, dh, max_side);
+        // the box decimation is whole-number and never goes below `max_side`; scale the rest of the
+        // way (and apply the pixel aspect) to the size the caller asked for
+        let (tw, th) = fit(dw, dh, max_side);
+        if (image.width, image.height) != (tw as usize, th as usize) {
             image = lcc_raster::resample::resize(&image, tw as usize, th as usize, lcc_raster::resample::Filter::Bilinear);
         }
         let time = self.clip.table.seconds(p.pts.saturating_sub(self.origin()));

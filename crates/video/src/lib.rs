@@ -236,8 +236,10 @@ impl FrameReader {
         })
     }
 
-    /// The frame displayed at `t` seconds (clamped to the clip), decimated so its longer side is
-    /// at most `max_side` when given.
+    /// The frame displayed at `t` seconds (clamped to the clip), scaled so its longer side is
+    /// exactly `max_side` when that is smaller than the clip's display size (the size is kept
+    /// otherwise; a frame is never scaled up). Box-decimated by a whole factor on the way, so a
+    /// small `max_side` costs less than a large one.
     pub fn frame_at(&mut self, t: f64, max_side: Option<u32>) -> Result<Frame, VideoError> {
         #[cfg(not(target_arch = "wasm32"))]
         {

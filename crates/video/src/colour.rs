@@ -58,11 +58,14 @@ pub fn is_hdr(c: &ColorInfo) -> bool {
     matches!(c.transfer, Transfer::Pq | Transfer::Hlg)
 }
 
-/// Decimation factor so the longer side is at most `max_side` (1 = full size).
+/// Largest whole-number decimation factor that keeps the longer side at least `max_side` (1 =
+/// full size). The decimated frame is then at or above `max_side` and is scaled down to it
+/// exactly by the caller ([`crate::native`]); the other way round (rounding the factor up) left
+/// the frame anywhere from `max_side / 2` to `max_side`, which every caller then had to upscale.
 pub fn decimation(width: u32, height: u32, max_side: Option<u32>) -> usize {
     let long = width.max(height).max(1);
     match max_side {
-        Some(m) if m > 0 && long > m => long.div_ceil(m) as usize,
+        Some(m) if m > 0 && long > m => (long / m).max(1) as usize,
         _ => 1,
     }
 }
@@ -126,6 +129,32 @@ mod tests {
         // unspecified (2) and out-of-range codes keep the earlier value
         let junk = Codes { primaries: 2, transfer: 999, matrix: 65535, full_range: None };
         assert_eq!(resolve(1920, 1080, Some(vui), Some(junk)).transfer, Transfer::Hlg);
+    }
+
+    /// The factor never takes the frame below `max_side`: 2560 px at `max_side` 1920 used to be
+    /// decimated by 2 to 1280.
+    #[test]
+    fn decimation_keeps_the_frame_at_or_above_max_side() {
+        assert_eq!(decimation(2560, 1440, Some(1920)), 1);
+        assert_eq!(decimation(3840, 2160, Some(1920)), 2);
+        // at, just below and just above a multiple: 3840 / 1280 = 3 exactly
+        assert_eq!(decimation(3840, 2160, Some(1280)), 3);
+        assert_eq!(decimation(3840, 2160, Some(1281)), 2);
+        assert_eq!(decimation(3840, 2160, Some(1279)), 3);
+        // the longer side decides, not the width
+        assert_eq!(decimation(1080, 1920, Some(960)), 2);
+        // at or under max_side, no limit, a zero limit, an empty frame: full size
+        assert_eq!(decimation(1920, 1080, Some(1920)), 1);
+        assert_eq!(decimation(1920, 1080, Some(1921)), 1);
+        assert_eq!(decimation(1920, 1080, None), 1);
+        assert_eq!(decimation(1920, 1080, Some(0)), 1);
+        assert_eq!(decimation(0, 0, Some(64)), 1);
+        for long in [1u32, 17, 1920, 4096, 8192, u32::MAX] {
+            for m in [1u32, 7, 64, 1920, u32::MAX] {
+                let n = decimation(long, 1, Some(m)) as u64;
+                assert!(n >= 1 && (u64::from(long) / n >= u64::from(m).min(u64::from(long))), "{long} {m} {n}");
+            }
+        }
     }
 
     #[test]

@@ -162,6 +162,35 @@ fn gradient_is_monotonic_and_scaled_decode_bounds_the_side() {
     assert!(p.image.width <= 32);
 }
 
+/// `max_side` is where the frame ends up, not just an upper bound: 256 px at 192 used to come back
+/// at 128 (decimated by 2, then upscaled by every caller that wanted 192).
+#[test]
+fn scaled_decode_lands_on_max_side() {
+    let clip = Clip::new(256, 128, 2);
+    let path = save("sides.mp4", &write_clip(&clip, |_| flat(&clip, 120, 128, 128)));
+    let mut rd = FrameReader::open(&path).expect("open");
+    let size = |rd: &mut FrameReader, m: Option<u32>| {
+        let f = rd.frame_at(0.0, m).expect("frame");
+        (f.image.width, f.image.height)
+    };
+    // at, just below and just above whole decimation factors (256 / 64 = 4, 256 / 100 = 2.56)
+    assert_eq!(size(&mut rd, Some(64)), (64, 32));
+    assert_eq!(size(&mut rd, Some(100)), (100, 50));
+    assert_eq!(size(&mut rd, Some(192)), (192, 96));
+    assert_eq!(size(&mut rd, Some(255)), (255, 128));
+    // at or above the clip's size, or unlimited: untouched, never scaled up
+    assert_eq!(size(&mut rd, Some(256)), (256, 128));
+    assert_eq!(size(&mut rd, Some(4096)), (256, 128));
+    assert_eq!(size(&mut rd, None), (256, 128));
+    // the content survives the scaling: a flat frame stays flat
+    let f = rd.frame_at(0.0, Some(192)).expect("frame");
+    let m = mean(&f.image);
+    let full = mean(&rd.frame_at(0.0, None).expect("frame").image);
+    for c in 0..3 {
+        assert!((m[c] - full[c]).abs() < 0.01, "channel {c}");
+    }
+}
+
 /// Each frame k has luma 30 + 6k: the decoded mean identifies which frame came back.
 fn which(img: &lcc_raster::Rgb32f) -> usize {
     let g = mean(img)[1];
