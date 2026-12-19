@@ -64,12 +64,7 @@ pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
         "luminanceRange" => {
             // (their order is left as given: a drag may carry one handle past the other)
             let (lo, hi) = (unit(f64_or(p, "lo", 0.6)), unit(f64_or(p, "hi", 1.0)));
-            MaskShape::LuminanceRange {
-                lo,
-                hi,
-                lo_feather: unit(f64_or(p, "loFeather", 0.1)),
-                hi_feather: unit(f64_or(p, "hiFeather", 0.1)),
-            }
+            MaskShape::LuminanceRange { lo, hi, lo_feather: unit(f64_or(p, "loFeather", 0.1)), hi_feather: unit(f64_or(p, "hiFeather", 0.1)) }
         }
         "depthRange" => {
             let lo = f64_or(p, "lo", 0.0).clamp(0.0, 1.0);
