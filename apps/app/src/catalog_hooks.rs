@@ -5,7 +5,12 @@ use lcc_engine::Session;
 /// The library's backup schedule (Library Settings): checked on exit, like Lightroom.
 pub fn backup_if_due(session: &mut Session) {
     match session.backup_catalog_if_due() {
-        Ok(Some(dir)) => log::info!("catalog backed up to {}", dir.display()),
+        Ok(Some(dir)) => {
+            log::info!("catalog backed up to {}", dir.display());
+            if let Some(left) = lcc_engine::catalog_backup_left_out(&dir) {
+                log::warn!("the backup lacks some caches: {left:?}");
+            }
+        }
         Ok(None) => {}
         Err(e) => log::error!("catalog backup failed: {e}"),
     }

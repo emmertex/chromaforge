@@ -54,6 +54,7 @@ fn series(tag: &str) -> (lcc_testkit::TempDir, Headless, Vec<PhotoId>) {
 }
 
 fn series_of(tag: &str, shots: u8) -> (lcc_testkit::TempDir, Headless, Vec<PhotoId>) {
+    lcc_engine::sched::dont_wait_for_other_screens();
     let dir = lcc_testkit::TempDir::new(&format!("lc-pixelshift-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

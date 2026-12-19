@@ -2672,10 +2672,15 @@ fn embedded_thumb_key(k: Hash128) -> Hash128 {
 
 /// What identifies a photo's pixels for caching: its content hash, else its source.
 pub fn content_key(p: &Photo) -> String {
-    match (&p.content_hash, &p.source) {
-        (Some(h), _) => h.clone(),
+    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size)
+}
+
+/// [`content_key`] from the parts of a photo that make it (a restore reads only these from the catalog it checks caches against).
+pub fn content_key_of(content_hash: Option<&str>, source: &Source, file_size: u64) -> String {
+    match (content_hash, source) {
+        (Some(h), _) => h.to_string(),
         (None, Source::Demo { scene }) => format!("demo:{scene}"),
-        (None, Source::File { path }) => format!("file:{path}:{}", p.file_size),
+        (None, Source::File { path }) => format!("file:{path}:{file_size}"),
     }
 }
 
@@ -3473,7 +3478,7 @@ impl crate::Session {
         {
             if let Some(info) = &src.info {
                 self.learn_as_shot_wb(r.photo, info);
-                self.learn_file_lens(r.photo, info);
+                self.learn_file_lens(r.photo, info, src.from_proxy);
                 self.learn_sensor_noise(r.photo, info);
             }
             if !src.from_proxy {
@@ -3578,11 +3583,21 @@ impl crate::Session {
     /// Record the file's own lens correction a decode of photo `id` read (`info`) when the catalog holds another: a raw
     /// imported before its camera's in-file correction was read renders with the decode's lens, while the Optics panel
     /// and the crop read the catalog's copy and said there was no profile until Reload. Bookkeeping, not an undo step.
-    /// A decode without a file correction (none, or a database profile matched by name) changes nothing, and a lens the
-    /// user picked keeps the copy their pick resolved to ([`crate::lens_profiles::resolve_picked`]).
-    fn learn_file_lens(&mut self, id: PhotoId, info: &SourceInfo) {
-        let Some(lens) = info.lens.filter(|_| info.lens_from_file) else { return };
+    /// A decode without a file correction (none, or a database profile matched by name) changes nothing, except for a
+    /// catalog import's unread original, whose stand-in the decode of the raw itself (not of a smart preview) replaces
+    /// ([`crate::cmd::convert::stand_in_was_wrong`]). A lens the user picked keeps the copy their pick resolved to
+    /// ([`crate::lens_profiles::resolve_picked`]).
+    fn learn_file_lens(&mut self, id: PhotoId, info: &SourceInfo, from_proxy: bool) {
         let Some(p) = self.catalog.photo(id) else { return };
+        if info.raw && !from_proxy && crate::cmd::convert::stand_in_was_wrong(p, info.lens.as_ref(), info.lens_from_file) {
+            let ops = crate::cmd::convert::drop_stand_in_ops(id, p, info.lens);
+            if let Err(e) = self.apply_system(Op::Batch { ops }) {
+                log::warn!("photo {}: lens correction not recorded: {e}", id.0);
+            }
+            return;
+        }
+        let Some(mut lens) = info.lens.filter(|_| info.lens_from_file) else { return };
+        lens = crate::cmd::convert::with_record_default(lens, p);
         if p.embedded_lens.as_deref() == Some(&lens) || p.develop.optics.lens.is_some() {
             return;
         }
@@ -3773,7 +3788,7 @@ impl crate::Session {
         let image = r.image.clone();
         if let Some(info) = &r.info {
             self.learn_as_shot_wb(id, info);
-            self.learn_file_lens(id, info);
+            self.learn_file_lens(id, info, r.from_proxy);
             self.learn_sensor_noise(id, info);
         }
         self.media.insert_source(id, level, r);
@@ -3798,7 +3813,7 @@ impl crate::Session {
                     let image = r.image.clone();
                     if let Some(info) = &r.info {
                         self.learn_as_shot_wb(id, info);
-                        self.learn_file_lens(id, info);
+                        self.learn_file_lens(id, info, r.from_proxy);
                         self.learn_sensor_noise(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
@@ -4295,6 +4310,41 @@ mod thumbnail_hash_tests {
         assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
         let s = decode(false);
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().embedded_lens, None, "a database profile is not the file's own");
+        // a camera's own correction learnt from a decode takes the record's default: off for a photo catalogued without
+        // it, on for a catalog import's unread original; neither changes its switch or edited state
+        let own = lcc_develop::EmbeddedLens { on_by_default: true, ..corr(0.2) };
+        for pending in [false, true] {
+            let mut s = session();
+            let mut p = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+            p.id = PhotoId(2);
+            p.embedded_lens = pending.then(|| Box::new(crate::files::unread_camera_lens()));
+            Arc::make_mut(&mut p.develop).optics.lens_profile = pending;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            s.media.file_loader = Some(Arc::new(move |_, _, _| {
+                Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, lens: Some(own), lens_from_file: true, ..SourceInfo::default() }))
+            }));
+            let r = s.render_job(PhotoId(2), 64, 64, false, true).unwrap().run();
+            s.accept(&r);
+            let p = s.catalog.photo(PhotoId(2)).unwrap();
+            assert_eq!(p.develop.optics.lens_profile, pending, "pending = {pending}");
+            assert_eq!(p.embedded_lens.as_deref().map(|l| (l.on_by_default, l.vignette.is_some())), Some((pending, true)));
+        }
+        // an unread original opened before it is read: a decode of the raw with no correction of its own takes the
+        // stand-in's switch back; anything that is not the raw says nothing
+        for raw in [true, false] {
+            let mut s = session();
+            let mut p = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+            p.id = PhotoId(2);
+            p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+            Arc::make_mut(&mut p.develop).optics.lens_profile = true;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            s.media.file_loader = Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(8, 8), SourceInfo { raw, ..SourceInfo::default() }))));
+            let r = s.render_job(PhotoId(2), 64, 64, false, true).unwrap().run();
+            s.accept(&r);
+            let p = s.catalog.photo(PhotoId(2)).unwrap();
+            assert_eq!((p.develop.optics.lens_profile, p.embedded_lens.is_some()), (!raw, !raw), "raw = {raw}");
+            assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
+        }
     }
 
     /// The photo's Camera colour option is part of the decode: a source decoded with another option is decoded again

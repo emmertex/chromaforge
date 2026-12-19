@@ -11,6 +11,7 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `catalog.redb` | the catalog | **yes** |  |
 | `catalog.log` | the catalog | **yes** |  |
 | `catalog.snap` | the catalog | **yes** |  |
+| `lineage.json` | the catalog | **yes** |  |
 | `prefs.json` | your own work | **yes** |  |
 | `presets.json` | your own work | **yes** |  |
 | `folder-stamps.json` | tied to the catalog | **yes** |  |
@@ -20,19 +21,19 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `Profiles/` | your own work | **yes** |  |
 | `face-prototypes-*.json` | your own work | **yes** |  |
 | `Interop/lightroom-index.json` | your own work | **yes** |  |
+| `focus-scanned.bin` | tied to the catalog | **yes** |  |
+| `face-scanned.bin` | tied to the catalog | **yes** |  |
 | `genfill/` | your own work | a backup only (the whole folder; you can switch it off) | the copy kept before an upgrade leaves it out |
+| `face-embeddings-*.bin` | tied to the catalog | a backup only | the copy kept before an upgrade leaves it out |
+| `ml-embeddings-*.bin` | tied to the catalog | a backup only | the copy kept before an upgrade leaves it out |
+| `denoise/` | large, built again on demand | a backup only (the whole folder) | the copy kept before an upgrade leaves it out |
+| `subject-masks/` | large, built again on demand | a backup only (the whole folder) | the copy kept before an upgrade leaves it out |
 | `view.json` | where you left off | no | where the user left off (source, sort, selection), not something set up; rewritten at every close |
 | `import-finishing.json` | where you left off | no | the plan of an import not yet finished, bound to this moment's photo ids; removed when it is done |
 | `background-skipped.json` | tied to the catalog | no | which photos the background jobs found nothing to do for; they are tried again if it is lost |
-| `focus-scanned.bin` | tied to the catalog | no | a cache: photos whose focus point was looked for; rebuilt by the focus scan |
-| `face-scanned.bin` | tied to the catalog | no | a cache: photos the face scan has seen; rebuilt by the face scan |
-| `face-embeddings-*.bin` | tied to the catalog | no | a cache: face embeddings per model; rebuilt by the face scan |
-| `ml-embeddings-*.bin` | tied to the catalog | no | a cache: the search index's embeddings per model; rebuilt by indexing |
 | `thumbs/` | large, built again on demand | no | a cache: thumbnails |
 | `Smart Previews/` | large, built again on demand | no | a cache: smart previews, built again from the originals |
 | `fills/` | large, built again on demand | no | a cache: spot-removal fills, computed again |
-| `denoise/` | large, built again on demand | no | a cache: denoised products, safe to delete, made again |
-| `subject-masks/` | large, built again on demand | no | a cache: the Subject model's selections, found again |
 | `Originals/` | photos and other programs' files | no | the photo files the library copied in: the photos themselves, backed up as files, not with the catalog |
 | `Synced/` | photos and other programs' files | no | copies of photos synced from other devices, which still have them |
 | `Immich/` | photos and other programs' files | no | files downloaded from the Immich server, which still has them |
@@ -40,6 +41,7 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `backups/` | backups | no | the backups themselves |
 | `Interop/` | photos and other programs' files | no | archives of imports from other programs, a copy of what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept |
 | `sync/` | not decided | no | device-sync state (the replica of the library); whether a backup keeps it is not decided |
+| `backup.json` | a working file | no | what a backup holds, checksummed (`crate::manifest`): it is made with a backup and lives in its folder |
 | `catalog.lock` | a working file | no | the lock that keeps a second program out of the open library |
 | `catalog.lock.owner` | a working file | no | a note of who holds the lock |
 | `*.tmp` | a working file | no | a file being written, renamed into place when whole |
@@ -48,6 +50,10 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `*.migrating` | a working file | no | a store being migrated, renamed into place when whole |
 | `*.partial` | a working file | no | a backup or copy being made, renamed into place when whole |
 | `*.corrupt-*` | set aside for you to look at | no | a damaged settings file the app set aside, kept for the user to look at |
+| `restore.journal` | a working file | no | the record of a restore that is under way: made before the first file moves, retired when it ends |
+| `.restore-*.staged/` | a working file | no | a restore's files from the backup, waiting to be moved in |
+| `before-restore */` | set aside by a restore | no | what a restore replaced, kept so that it can be undone; a copy of the library does not hold it |
+| `restore-abandoned-*/` | set aside by a restore | no | what a rolled-back restore had put in place, kept for you to look at |
 
 ## In the app's settings folder
 

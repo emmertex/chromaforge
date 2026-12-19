@@ -1,4 +1,10 @@
 use crate::json_ext::JsonExt as _;
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_engine::creations::JobOutput;
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_engine::job_memory::JobBudget;
+
+use crate::CommandError;
 use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -288,7 +294,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
             Ok(json!({"page": page_json(st.current), "cell": st.cell}))
         }
-        "book.export" => export(app, id, p),
         "book.undo" | "book.redo" => {
             let (from, to) = if id == "book.undo" { (&mut st.undo, &mut st.redo) } else { (&mut st.redo, &mut st.undo) };
             let b = from.pop().ok_or(if id == "book.undo" { "nothing to undo in the book" } else { "nothing to redo in the book" })?;
@@ -504,7 +509,8 @@ pub fn photo_info(app: &LccApp, id: &str) -> lcc_layout::tokens::PhotoInfo {
     id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
 }
 
-fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+/// `book.export`. Not through [`run`], so that a book too large for this computer keeps its figures.
+pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     if with_status(|s| s.running) {
         return Err("a book export is already running".into());
     }
@@ -516,8 +522,21 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let kind = match p.get("kind").and_then(Value::as_str) {
         Some(k) if k.eq_ignore_ascii_case("jpeg") || k.eq_ignore_ascii_case("jpg") => lcc_book::BookKind::Jpeg,
         Some(k) if k.eq_ignore_ascii_case("pdf") => lcc_book::BookKind::Pdf,
-        Some(k) => return Err(format!("unknown kind: {k} (pdf|jpeg)")),
+        Some(k) => return Err(format!("unknown kind: {k} (pdf|jpeg)").into()),
         None => book.settings.kind,
+    };
+    let refused =
+        |e: lcc_engine::creations::PrepareError| CommandError::from(e.into_engine("this book", "lower the book's resolution, or export fewer pages"));
+    // whether this computer can hold it, before a file name is asked for
+    #[cfg(not(target_arch = "wasm32"))]
+    let (layout, output, dpi, budget) = {
+        let layout = lcc_book::layoutdoc::to_layout(&book);
+        // (both kinds draw every page as a picture, a PDF with its bleed)
+        let output = JobOutput::Paged { dpi: book.settings.resolution as f32, bleed: kind == lcc_book::BookKind::Pdf };
+        let budget = JobBudget::here(app.session.job_memory_override, None);
+        let dpi = book.settings.resolution as f32;
+        lcc_engine::creations::precheck_job(&layout, dpi, lcc_pipeline::OutputDepth::U8, output, &budget).map_err(refused)?;
+        (layout, output, dpi, budget)
     };
     let path = match p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         Some(s) => s.to_string(),
@@ -541,8 +560,11 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let layout = lcc_book::layoutdoc::to_layout(&book);
-        let (jobs, infos) = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, book.settings.resolution as f32)?;
+        let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export").map_err(refused)?;
+        let warnings: Vec<String> = prepared.warning().map(str::to_string).into_iter().collect();
+        for warning in &warnings {
+            log::warn!("book export: {warning}");
+        }
         let total = book.all_pages().len();
         let guard = app.session.original_guard();
         let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
@@ -554,7 +576,16 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         let work = move || -> Result<Vec<String>, String> {
             #[cfg(test)]
             drop(test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            let src = lcc_engine::creations::run_jobs(jobs, infos)?;
+            // memory running short: the row says so; critical memory pauses it, unless a caller waits for the result
+            let say = |note: lcc_engine::pressure_watch::Note| row.detail(note.text());
+            let stopped = || row.is_cancelled();
+            let mut watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
+            if wait {
+                watch.policy = lcc_engine::pressure_watch::PressurePolicy::here_sync();
+            }
+            let src = lcc_engine::creations::run_jobs_watched(prepared, &|_| !stopped(), &watch).map_err(|e| e.to_string())?;
+            // (the renders are done: a note left from the last look at memory is stale)
+            say(lcc_engine::pressure_watch::Note::Clear);
             let mut engine = lcc_text::TextEngine::with_system_fonts();
             let mut progress = |done: usize, total: usize| {
                 with_status(|s| {
@@ -580,13 +611,13 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         });
         if let Err(e) = spawned {
             with_status(|s| s.running = false);
-            return Err(format!("can't start the book export: {e}"));
+            return Err(format!("can't start the book export: {e}").into());
         }
         if wait {
             let r = rx.recv().unwrap_or_else(|_| Err("the book export stopped unexpectedly".into()));
-            return r.map(|files| json!({"files": files, "taskId": task_id}));
+            return r.map(|files| json!({"files": files, "taskId": task_id, "warnings": warnings})).map_err(CommandError::from);
         }
-        Ok(json!({"started": true, "pages": total, "taskId": task_id}))
+        Ok(json!({"started": true, "pages": total, "taskId": task_id, "warnings": warnings}))
     }
 }
 
@@ -1043,7 +1074,16 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
                 let resp = ui.button(crate::i18n::tr(label));
                 register(ui.ctx(), "book:export", resp.rect);
                 if resp.clicked() {
-                    op(app, ui.ctx(), "book.export", json!({}));
+                    // (through the app, which shows a job too large for this computer in a dialog)
+                    match app.run("book.export", json!({})) {
+                        Ok(v) => {
+                            let warnings: Vec<&str> = v.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                            if !warnings.is_empty() {
+                                app.toast(ui.ctx(), crate::export_task::warnings_note(&warnings).trim_start_matches(" · ").to_string());
+                            }
+                        }
+                        Err(e) => app.toast_error(ui.ctx(), e),
+                    }
                 }
                 let status = with_status(|s| s.clone());
                 if status.running {
@@ -1119,19 +1159,19 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
         area.max.y = film.top();
         filmstrip(ui, app, film);
     }
-    // the right column leaves the left one its minimum
-    let left_min = if crate::module::edge_visible(app, Edge::Left) { crate::state::LEFT_WIDTH.min } else { 0.0 };
+    // both columns, when both are shown, have one maximum width
+    let pair = (crate::module::edge_visible(app, Edge::Left) && crate::module::edge_visible(app, Edge::Right)).then(|| area.width());
     if crate::module::edge_visible(app, Edge::Right) {
-        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min);
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair);
         ui.scope_builder(UiBuilder::new().max_rect(right), |ui| right_panels(ui, app, right));
-        if let Some(d) = crate::panels::side_handle(ui, right, false, "book:right", crate::state::RIGHT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, right, false, "book:right", crate::state::RIGHT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(false, d);
         }
     }
     if crate::module::edge_visible(app, Edge::Left) {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, 0.0);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| left_panels(ui, app, left));
-        if let Some(d) = crate::panels::side_handle(ui, left, true, "book:left", crate::state::LEFT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "book:left", crate::state::LEFT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(true, d);
         }
     }
@@ -1966,6 +2006,42 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-"));
         let r = run(&mut h, "book.export", json!({"path": dir.join("pages").to_string_lossy(), "kind": "jpeg", "wait": true}));
         assert!(r["files"].as_array().unwrap().len() >= 3, "{r}");
+
+        // too large for this computer: a script gets the figures, the button and the menu a dialog, and nothing starts
+        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+        let over = dir.join("over.pdf");
+        let e = h.app.run_typed("book.export", json!({"path": over.to_string_lossy()})).unwrap_err();
+        assert_eq!(e.kind, lcc_engine::ErrorKind::ResourceLimit, "{e}");
+        assert_eq!(h.app.ui.dialog, None, "a script opens nothing");
+        let asked = h.app.run("book.export", json!({"path": over.to_string_lossy()})).unwrap();
+        assert_eq!(asked, json!({"asked": true, "dialog": "jobRefusal"}));
+        h.app.ui.dialog = None;
+        assert!(!over.exists() && !with_status(|s| s.running));
+        // with no path, too: refused before a file name is asked for
+        let names = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, answer) = (names.clone(), dir.join("picked.pdf").to_string_lossy().into_owned());
+        h.app.services.picker = Some(Box::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+            Ok(rx)
+        }));
+        assert_eq!(h.app.run("book.export", json!({})).unwrap()["dialog"], "jobRefusal");
+        assert_eq!(names.load(std::sync::atomic::Ordering::SeqCst), 0);
+        h.app.ui.dialog = None;
+        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": null})).unwrap();
+        // the warning of an export started from the save window is said
+        let largest = h.app.ui.book.book.clone();
+        run(&mut h, "book.select", json!({"page": 1, "cell": 0}));
+        run(&mut h, "book.cell", json!({"zoom": 10}));
+        run(&mut h, "book.settings", json!({"resolution": 600}));
+        assert_eq!(h.app.run("book.export", json!({})).unwrap()["waiting"], "dialog");
+        h.step();
+        let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+        assert!(shown.contains("below the resolution"), "{shown:?}");
+        assert!(h.step_until(Duration::from_secs(120), |_| !with_status(|s| s.running)));
+        h.app.ui.book.book = largest;
+        h.app.services.picker = None;
 
         {
             let _gate = test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner);

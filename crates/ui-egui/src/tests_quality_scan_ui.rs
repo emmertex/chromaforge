@@ -19,6 +19,7 @@ fn drawn(h: &Headless, id: &str) -> bool {
 }
 
 fn filter_bar() -> Headless {
+    lcc_engine::sched::dont_wait_for_other_screens();
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     // wide enough for the floor's slider and its clear button to sit left of the right column at its default width
     let mut h = Headless::new(app, [1800.0, 1000.0], 1.0);

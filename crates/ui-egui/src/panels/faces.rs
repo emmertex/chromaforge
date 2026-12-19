@@ -919,7 +919,15 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
                 crate::i18n::tr_format!("Trained prototypes from {faces} confirmed faces across {people} people.", faces = trained, people = people),
             );
         }
-    } else if maintenance.field("state").as_str() == Some("complete") {
+    }
+    // training that wasn't done or saved is said once, in the engine's words
+    if let Some(why) = maintenance.field("problem").as_str() {
+        let task_id = maintenance.field("taskId").as_u64();
+        if task_id != app.caches.faces_maintenance_notified {
+            app.caches.faces_maintenance_notified = task_id;
+            app.toast_error(ctx, why.to_string());
+        }
+    } else if maintenance.field("state").as_str() == Some("complete") && maintenance.field("trainedFaces").as_u64().is_none() {
         // a scan's summary, once (issue #2030): how many photos were scanned and how many were left out
         let task_id = maintenance.field("taskId").as_u64();
         if task_id.is_some() && task_id != app.caches.faces_maintenance_notified {

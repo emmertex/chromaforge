@@ -169,6 +169,22 @@ impl Default for FocusScan {
 
 /// Follow the session's library: another one (or none) drops a running job (its results belong to the old library and
 /// are read again there next time) and loads that library's record.
+/// Write what the focus scan has recorded since the last save (a copy of the library takes the file as it is on disk).
+pub(crate) fn save_record(s: &mut Session) {
+    if let Err(e) = s.focus_scan.record.save() {
+        log::warn!("could not save the list of photos read for focus points: {e}");
+    }
+}
+
+/// The focus scan's record holding `ids`, as a scan that has read them would, not yet saved.
+#[cfg(test)]
+pub(crate) fn record_for_test(s: &mut Session, ids: &[u64]) {
+    follow_library(s);
+    for id in ids {
+        s.focus_scan.record.insert(*id);
+    }
+}
+
 fn follow_library(s: &mut Session) {
     if s.focus_scan.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &s.library_identity)) {
         return;

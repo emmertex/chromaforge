@@ -431,27 +431,90 @@ fn legacy_shutter_texts(t: f64) -> [Option<String>; 2] {
     [Some(first), Some(tenth)]
 }
 
+/// `lens` as `ph`'s record takes it: only an import starts a photo with a camera's own correction on
+/// ([`lcc_develop::EmbeddedLens::on_by_default`]); a record keeps the default it had.
+pub(crate) fn with_record_default(mut lens: lcc_develop::EmbeddedLens, ph: &lcc_catalog::Photo) -> lcc_develop::EmbeddedLens {
+    lens.on_by_default = ph.embedded_lens.as_deref().is_some_and(|had| had.on_by_default);
+    lens
+}
+
 /// Ops that give a photo the lens data its file carries now (`info`, a fresh probe), or none when
 /// it already has them. A catalog from before the lens data was read at import has none, so such a
 /// photo's correction stayed off. When the photo gains lens data that import would have turned on
 /// ([`lcc_catalog::Photo::lens_correction_built_in`]) and its develop settings are still what
 /// import gave it, the correction is turned on as import would; an edited photo keeps its settings.
+/// A camera's own correction is not turned on here: a photo already in the library keeps its setting.
 pub(crate) fn lens_ops(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
-    if info.embedded_lens == ph.embedded_lens.as_deref().copied() {
+    if ph.embedded_lens.as_deref() == Some(&crate::files::unread_camera_lens()) {
+        // the file can't say yet (still not decodable): the stand-in import gave the photo stays
+        if info.embedded_lens.is_none() && info.preview_only.is_some() {
+            return Vec::new();
+        }
+        if stand_in_was_wrong(ph, info.embedded_lens.as_ref(), info.lens_from_file) {
+            return drop_stand_in_ops(id, ph, info.embedded_lens);
+        }
+    }
+    let lens = match info.embedded_lens {
+        Some(l) => Some(with_record_default(l, ph)),
+        // a picked lens the database lacks gives none: the photo's default is not lost with it
+        None if ph.develop.optics.lens.is_some() && ph.embedded_lens.as_deref().is_some_and(|l| l.on_by_default) => {
+            Some(crate::files::unread_camera_lens())
+        }
+        None => None,
+    };
+    if lens == ph.embedded_lens.as_deref().copied() {
         return Vec::new();
     }
-    let mut ops = vec![Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) }];
+    let mut ops = vec![Op::SetEmbeddedLens { id, lens: lens.map(Box::new) }];
+    // the photo gains lens data that import would have turned on, and is still as imported
     // (a photo with a default-preset look keeps it: that look is its import state)
     if ph.embedded_lens.is_none()
         && info.embedded_lens.is_some()
+        && lcc_catalog::lens_built_in_format(&ph.format)
         && ph.import_look.is_none()
         && !ph.is_edited()
         && !ph.develop.optics.lens_profile
-        && lcc_catalog::lens_built_in_format(&ph.format)
     {
         let mut d = (*ph.develop).clone();
         d.optics.lens_profile = true;
         ops.push(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Lens Corrections".into(), edited: ph.edited.clone() });
+    }
+    ops
+}
+
+/// Whether `ph` holds a stand-in record ([`crate::files::unread_camera_lens`]) that its file, now read (`lens`,
+/// `from_file`), does not bear out: no correction of the camera's own that starts on (switched off in camera, a lens
+/// without it, a cropped image area). A lens the user picked says nothing about the file.
+pub(crate) fn stand_in_was_wrong(ph: &lcc_catalog::Photo, lens: Option<&lcc_develop::EmbeddedLens>, from_file: bool) -> bool {
+    ph.embedded_lens.as_deref() == Some(&crate::files::unread_camera_lens())
+        && ph.develop.optics.lens.is_none()
+        && !(from_file && lens.is_some_and(|l| l.on_by_default))
+}
+
+/// Ops that replace such a stand-in with what the file says (`lens`, not on by default) and take back the switch it
+/// turned on, in the current settings, History, snapshots and the Before view alike. (Import gives no stand-in to a
+/// photo whose switch is on for another reason, Lightroom's setting or a default preset.)
+pub(crate) fn drop_stand_in_ops(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Photo, lens: Option<lcc_develop::EmbeddedLens>) -> Vec<Op> {
+    let off = |settings: &std::sync::Arc<lcc_develop::DevelopSettings>| {
+        let mut d = (**settings).clone();
+        d.optics.lens_profile = false;
+        std::sync::Arc::new(d)
+    };
+    let lens = lens.map(|l| Box::new(lcc_develop::EmbeddedLens { on_by_default: false, ..l }));
+    let mut ops = vec![Op::SetEmbeddedLens { id, lens }];
+    if ph.develop.optics.lens_profile {
+        ops.push(Op::SetDevelop { id, settings: off(&ph.develop), label: "Lens Corrections".into(), edited: ph.edited.clone() });
+    }
+    if ph.history.iter().any(|h| h.settings.optics.lens_profile) {
+        let history = ph.history.iter().map(|h| lcc_catalog::HistoryStep { settings: off(&h.settings), ..h.clone() }).collect();
+        ops.push(Op::SetHistory { id, history });
+    }
+    if ph.versions.iter().any(|v| v.settings.optics.lens_profile) {
+        let versions = ph.versions.iter().map(|v| lcc_catalog::Version { settings: off(&v.settings), ..v.clone() }).collect();
+        ops.push(Op::SetVersions { id, versions });
+    }
+    if let Some(before) = ph.before.as_ref().filter(|b| b.optics.lens_profile) {
+        ops.push(Op::SetBefore { id, before: Some(off(before)) });
     }
     ops
 }
@@ -931,8 +994,135 @@ mod tests {
             warp: Some(lcc_develop::EmbeddedWarp { planes: [[1.0, -0.1, 0.03, 0.0, 0.0, 0.0]; 3], ..Default::default() }),
             vignette: None,
             stages: Default::default(),
+            on_by_default: false,
         }
     }
+    /// A Nikon Z's correction is turned on by import alone: a photo already in the library keeps its setting and its
+    /// default through Reload, edited or not, while a catalog import's stand-in passes its default on to the file's data.
+    #[test]
+    fn reload_never_turns_on_a_cameras_own_correction_and_keeps_the_records_default() {
+        let nef =
+            || lcc_catalog::Photo::new(lcc_catalog::PhotoId(1), Source::File { path: "/x.nef".into() }, "x.nef", "NEF", 8, 6, "2026-10-06T00:00:00");
+        let own = lcc_develop::EmbeddedLens { on_by_default: true, ..lens() };
+        let info = crate::media::ProbeInfo { embedded_lens: Some(own), ..Default::default() };
+        let apply = |ph: lcc_catalog::Photo, info: &crate::media::ProbeInfo| {
+            let ops = lens_ops(ph.id, &ph, info);
+            let mut c = lcc_catalog::Catalog::default();
+            c.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+            for op in ops {
+                c.apply(op).unwrap();
+            }
+            let after = (**c.photo(lcc_catalog::PhotoId(1)).unwrap()).clone();
+            assert!(lens_ops(after.id, &after, info).is_empty(), "nothing more to do the second time");
+            after
+        };
+        let old = apply(nef(), &info);
+        assert!(!old.develop.optics.lens_profile && !old.is_edited());
+        assert!(old.embedded_lens.as_deref().is_some_and(|l| !l.on_by_default && l.warp.is_some()));
+        // imported before its file was read, whatever its edits: the default stays on, and the switch as it is
+        for on in [true, false] {
+            let mut pending = nef();
+            pending.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+            let d = std::sync::Arc::make_mut(&mut pending.develop);
+            (d.optics.lens_profile, d.light.exposure) = (on, 0.7);
+            let own = crate::media::ProbeInfo {
+                embedded_lens: Some(lcc_develop::EmbeddedLens { on_by_default: true, ..lens() }),
+                lens_from_file: true,
+                ..Default::default()
+            };
+            let after = apply(pending.clone(), &own);
+            assert_eq!(after.develop.optics.lens_profile, on);
+            assert!(after.embedded_lens.as_deref().is_some_and(|l| l.on_by_default && l.warp.is_some()));
+            // a file that still can't be decoded leaves the stand-in
+            let unreadable = crate::media::ProbeInfo { preview_only: Some("not decodable yet".into()), ..Default::default() };
+            assert!(lens_ops(pending.id, &pending, &unreadable).is_empty());
+        }
+        // a format's own correction still turns on for an untouched record, but not over a default-preset look
+        let plain = crate::media::ProbeInfo { embedded_lens: Some(lens()), ..Default::default() };
+        let mut looked = old_rw2();
+        looked.import_look = Some(looked.develop.clone());
+        assert!(!apply(looked, &plain).develop.optics.lens_profile);
+        assert!(apply(old_rw2(), &plain).develop.optics.lens_profile);
+    }
+
+    /// A catalog import's stand-in: box on everywhere, as import leaves it before the file is read.
+    fn stand_in() -> lcc_catalog::Photo {
+        let mut p = lcc_catalog::Photo::new(
+            lcc_catalog::PhotoId(1),
+            Source::File { path: "/x.nef".into() },
+            "x.nef",
+            "NEF",
+            6048,
+            4032,
+            "2026-10-06T00:00:00",
+        );
+        p.kind = lcc_catalog::MediaKind::Raw;
+        p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+        p.develop = std::sync::Arc::new(p.camera_defaults());
+        assert!(p.develop.optics.lens_profile);
+        p.history = vec![lcc_catalog::HistoryStep { label: "Exposure".into(), settings: p.develop.clone(), batch: None }];
+        p.versions = vec![lcc_catalog::Version { name: "v".into(), created: "2026-10-06T00:00:00".into(), settings: p.develop.clone(), auto: false }];
+        p.before = Some(p.develop.clone());
+        p
+    }
+
+    fn after_read(ph: lcc_catalog::Photo, info: &crate::media::ProbeInfo) -> lcc_catalog::Photo {
+        let ops = lens_ops(ph.id, &ph, info);
+        let mut c = lcc_catalog::Catalog::new();
+        c.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+        for op in ops {
+            c.apply(op).unwrap();
+        }
+        (**c.photo(lcc_catalog::PhotoId(1)).unwrap()).clone()
+    }
+
+    /// The box in the current settings, History, Versions and the Before view.
+    fn boxes(p: &lcc_catalog::Photo) -> [bool; 4] {
+        [
+            p.develop.optics.lens_profile,
+            p.history[0].settings.optics.lens_profile,
+            p.versions[0].settings.optics.lens_profile,
+            p.before.as_ref().unwrap().optics.lens_profile,
+        ]
+    }
+
+    /// Once the file is read, a stand-in stays on only for a camera's own correction that starts on. Anything else (no
+    /// lens data, a lens database match, a cropped image area) takes the switch back everywhere it put it.
+    #[test]
+    fn a_stand_in_the_file_does_not_bear_out_is_taken_back() {
+        let info = |embedded_lens, lens_from_file| crate::media::ProbeInfo { embedded_lens, lens_from_file, ..Default::default() };
+        for (what, read) in
+            [("no correction", info(None, false)), ("database match", info(Some(lens()), false)), ("cropped area", info(Some(lens()), true))]
+        {
+            let after = after_read(stand_in(), &read);
+            assert_eq!(boxes(&after), [false; 4], "{what}");
+            assert_eq!(after.embedded_lens.as_deref().map(|l| l.on_by_default), read.embedded_lens.map(|_| false), "{what}");
+            assert!(!after.is_edited(), "{what}");
+            assert!(lens_ops(after.id, &after, &read).is_empty(), "{what}: nothing more to do");
+        }
+        // a lens the user picked says nothing about the file: the stand-in's default and switch stay
+        let mut picked = stand_in();
+        std::sync::Arc::make_mut(&mut picked.develop).optics.lens = Some(Default::default());
+        for read in [info(None, false), info(Some(lens()), false)] {
+            let after = after_read(picked.clone(), &read);
+            assert_eq!(boxes(&after), [true; 4]);
+            assert!(after.embedded_lens.as_deref().is_some_and(|l| l.on_by_default), "a missing pick doesn't lose the default");
+        }
+    }
+
+    /// A read camera correction keeps its default while a picked lens the database lacks takes the record's place.
+    #[test]
+    fn a_missing_picked_lens_keeps_the_photos_default() {
+        let mut p = stand_in();
+        p.embedded_lens = Some(Box::new(lcc_develop::EmbeddedLens { on_by_default: true, ..lens() }));
+        std::sync::Arc::make_mut(&mut p.develop).optics.lens = Some(Default::default());
+        let gone = after_read(p.clone(), &crate::media::ProbeInfo::default());
+        assert_eq!(gone.embedded_lens.as_deref(), Some(&crate::files::unread_camera_lens()));
+        // without a pick, a file with no correction drops the record
+        std::sync::Arc::make_mut(&mut p.develop).optics.lens = None;
+        assert_eq!(after_read(p, &crate::media::ProbeInfo::default()).embedded_lens, None);
+    }
+
     fn old_rw2() -> lcc_catalog::Photo {
         // as an older build catalogued it: no lens data, correction off
         lcc_catalog::Photo::new(lcc_catalog::PhotoId(1), Source::File { path: "/x.rw2".into() }, "x.rw2", "RW2", 4592, 3448, "2026-10-06T00:00:00")
