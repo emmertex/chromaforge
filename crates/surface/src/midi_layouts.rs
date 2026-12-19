@@ -21,7 +21,7 @@ pub struct MidiLayout {
     pub id: &'static str,
     /// The name people know it by.
     pub name: &'static str,
-    /// Words that, all found in a port name (case ignored), mean this controller.
+    /// Words that, all found in a port name (case, spaces and dashes ignored), mean this controller.
     pub port_words: &'static [&'static str],
     /// Control id → how it sends and its name.
     pub controls: Vec<(String, MidiControl)>,
@@ -32,9 +32,14 @@ pub struct MidiLayout {
 impl MidiLayout {
     /// Whether port `name` is this controller's.
     pub fn matches(&self, name: &str) -> bool {
-        let name = name.to_lowercase();
-        self.port_words.iter().all(|w| name.contains(&w.to_lowercase()))
+        let name = squash(name);
+        !name.is_empty() && self.port_words.iter().all(|w| name.contains(&squash(w)))
     }
+}
+
+/// `s` in lower case with only its letters and digits ("MIDI Mix", "MIDImix" and "midi-mix" agree).
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 fn control(mode: CcMode, name: String) -> MidiControl {
@@ -43,6 +48,23 @@ fn control(mode: CcMode, name: String) -> MidiControl {
 
 fn reset(target: &str) -> Binding {
     Binding::command_with("develop.resetControl", json!({ "control": target }))
+}
+
+fn flag(f: &str) -> Binding {
+    Binding::command_with("photo.flag", json!({ "flag": f }))
+}
+
+fn rate(n: u8) -> Binding {
+    Binding::command_with("photo.rate", json!({ "rating": n }))
+}
+
+/// The Basic panel's values, left to right as photographers put them on eight faders.
+const BASIC: [&str; 8] =
+    ["light.exposure", "light.contrast", "light.highlights", "light.shadows", "light.whites", "light.blacks", "wb.temp", "wb.tint"];
+
+/// Five ratings, then pick, reject and unflag: eight buttons for culling.
+fn culling() -> [Binding; 8] {
+    [rate(1), rate(2), rate(3), rate(4), rate(5), flag("pick"), flag("reject"), flag("none")]
 }
 
 /// Behringer X-Touch Mini in its Standard mode (as it ships), from Behringer's X-Touch Mini Quick
@@ -57,7 +79,7 @@ fn x_touch_mini() -> MidiLayout {
     let mut controls = Vec::new();
     let mut bindings = Vec::new();
     // knob values: layer A the Basic panel (as the community's favourite kit), layer B presence and detail
-    let a = ["light.exposure", "light.contrast", "light.highlights", "light.shadows", "light.whites", "light.blacks", "wb.temp", "wb.tint"];
+    let a = BASIC;
     let b = [
         "effects.texture",
         "effects.clarity",
@@ -78,8 +100,6 @@ fn x_touch_mini() -> MidiLayout {
         }
     }
     // buttons: layer A culling and history, layer B tools and views
-    let flag = |f: &str| Binding::command_with("photo.flag", json!({ "flag": f }));
-    let rate = |n: u8| Binding::command_with("photo.rate", json!({ "rating": n }));
     let buttons_a: Vec<Option<Binding>> = vec![
         Some(Binding::command("library.previous")),
         Some(Binding::command("library.next")),
@@ -131,9 +151,139 @@ fn x_touch_mini() -> MidiLayout {
     MidiLayout { id: "behringer.xTouchMini", name: "Behringer X-Touch Mini", port_words: &["x-touch", "mini"], controls, bindings }
 }
 
+/// Korg nanoKONTROL2 in its CC mode (hold SET MARKER and CYCLE while plugging it in), from the
+/// CC numbers it sends as it ships, channel 1: faders CC 0–7, knobs CC 16–23, S buttons CC 32–39,
+/// M CC 48–55, R CC 64–71; transport Play 41, Stop 42, Rewind 43, Fast forward 44, Record 45,
+/// Cycle 46, Track ◂ 58, Track ▸ 59, Marker Set 60, Marker ◂ 61, Marker ▸ 62. Everything is
+/// absolute; the buttons send 127 on press and 0 on release. Their lights follow the app only in
+/// the device's External LED mode (Korg's KONTROL Editor, LED Mode).
+fn nano_kontrol2() -> MidiLayout {
+    let cc = |n: u8| format!("midi.cc.1.{n}");
+    let mut controls = Vec::new();
+    let mut bindings = Vec::new();
+    let knobs = [
+        "effects.texture",
+        "effects.clarity",
+        "effects.dehaze",
+        "color.vibrance",
+        "color.saturation",
+        "detail.sharpenAmount",
+        "detail.nrLuminance",
+        "vignette.amount",
+    ];
+    for (i, ((fader, knob), cull)) in (0u8..).zip(BASIC.into_iter().zip(knobs).zip(culling())) {
+        let k = i + 1;
+        controls.push((cc(i), control(CcMode::Absolute, format!("Fader {k}"))));
+        controls.push((cc(16 + i), control(CcMode::Absolute, format!("Knob {k}"))));
+        controls.push((cc(32 + i), control(CcMode::Button, format!("S {k}"))));
+        controls.push((cc(48 + i), control(CcMode::Button, format!("M {k}"))));
+        controls.push((cc(64 + i), control(CcMode::Button, format!("R {k}"))));
+        bindings.push((cc(i), Binding::value(fader)));
+        bindings.push((cc(16 + i), Binding::value(knob)));
+        // S resets the strip's fader, M its knob, R culls
+        bindings.push((cc(32 + i), reset(fader)));
+        bindings.push((cc(48 + i), reset(knob)));
+        bindings.push((cc(64 + i), cull));
+    }
+    let transport = [
+        (58, "Track left", Binding::command("library.previous")),
+        (59, "Track right", Binding::command("library.next")),
+        (46, "Cycle", Binding::command("develop.autoSync")),
+        (60, "Marker set", Binding::command("develop.copy")),
+        (61, "Marker left", Binding::command("develop.paste")),
+        (62, "Marker right", Binding::command("develop.pastePrevious")),
+        (43, "Rewind", Binding::command("edit.undo")),
+        (44, "Fast forward", Binding::command("edit.redo")),
+        (42, "Stop", Binding::command("view.clipping")),
+        (41, "Play", Binding::command("view.beforeAfter")),
+        (45, "Record", Binding::command("view.maskOverlay")),
+    ];
+    for (n, name, b) in transport {
+        controls.push((cc(n), control(CcMode::Button, name.into())));
+        bindings.push((cc(n), b));
+    }
+    MidiLayout { id: "korg.nanoKontrol2", name: "Korg nanoKONTROL2", port_words: &["nanokontrol2"], controls, bindings }
+}
+
+/// Akai MIDImix as it ships, channel 1. Strips 1–8 each have three knobs and a fader:
+/// knobs CC 16–18 / fader 19, 20–22 / 23, 24–26 / 27, 28–30 / 31, 46–48 / 49, 50–52 / 53,
+/// 54–56 / 57, 58–60 / 61; master fader CC 62. Mute buttons notes 1, 4, … 22; the same with Solo
+/// held notes 2, 5, … 23; Rec Arm notes 3, 6, … 24; Bank Left 25, Bank Right 26, Solo 27. Knobs
+/// and faders are absolute. A button's light comes on with its note at velocity 127 and goes off
+/// at 0.
+fn midimix() -> MidiLayout {
+    let cc = |n: u8| format!("midi.cc.1.{n}");
+    let note = |n: u8| format!("midi.note.1.{n}");
+    let mut controls = Vec::new();
+    let mut bindings = Vec::new();
+    // top row presence and effects, middle row detail, bottom row the rest of vignette and colour noise
+    let top = [
+        "effects.texture",
+        "effects.clarity",
+        "effects.dehaze",
+        "color.vibrance",
+        "color.saturation",
+        "vignette.amount",
+        "grain.amount",
+        "grain.size",
+    ];
+    let middle = [
+        "detail.sharpenAmount",
+        "detail.sharpenRadius",
+        "detail.sharpenDetail",
+        "detail.sharpenMasking",
+        "detail.nrLuminance",
+        "detail.nrDetail",
+        "detail.nrContrast",
+        "detail.nrColor",
+    ];
+    let bottom = [
+        Some("vignette.midpoint"),
+        Some("vignette.roundness"),
+        Some("vignette.feather"),
+        Some("vignette.highlights"),
+        Some("detail.nrColorDetail"),
+        Some("detail.nrColorSmoothness"),
+        None,
+        None,
+    ];
+    let firsts: [u8; 8] = [16, 20, 24, 28, 46, 50, 54, 58];
+    let knobs = top.into_iter().zip(middle).zip(bottom);
+    let strips = (0u8..).zip(firsts).zip(knobs).zip(BASIC).zip(culling());
+    for ((((i, first), ((t, m), b)), fader), cull) in strips {
+        let k = i + 1;
+        for (r, (row, target)) in (0u8..).zip([("top", Some(t)), ("middle", Some(m)), ("bottom", b)]) {
+            controls.push((cc(first + r), control(CcMode::Absolute, format!("Knob {k} {row}"))));
+            if let Some(t) = target {
+                bindings.push((cc(first + r), Binding::value(t)));
+            }
+        }
+        controls.push((cc(first + 3), control(CcMode::Absolute, format!("Fader {k}"))));
+        bindings.push((cc(first + 3), Binding::value(fader)));
+        let mute = 1 + 3 * i;
+        controls.push((note(mute), control(CcMode::Absolute, format!("Mute {k}"))));
+        controls.push((note(mute + 1), control(CcMode::Absolute, format!("Mute {k} with Solo"))));
+        controls.push((note(mute + 2), control(CcMode::Absolute, format!("Rec Arm {k}"))));
+        // Mute resets the strip's fader, Rec Arm culls
+        bindings.push((note(mute), reset(fader)));
+        bindings.push((note(mute + 2), cull));
+    }
+    controls.push((cc(62), control(CcMode::Absolute, "Master fader".into())));
+    bindings.push((cc(62), Binding::value("light.exposure")));
+    for (n, name, b) in [
+        (25, "Bank Left", Binding::command("library.previous")),
+        (26, "Bank Right", Binding::command("library.next")),
+        (27, "Solo", Binding::command("view.beforeAfter")),
+    ] {
+        controls.push((note(n), control(CcMode::Absolute, name.into())));
+        bindings.push((note(n), b));
+    }
+    MidiLayout { id: "akai.midimix", name: "Akai MIDImix", port_words: &["midimix"], controls, bindings }
+}
+
 /// Every built-in layout.
 pub fn layouts() -> Vec<MidiLayout> {
-    vec![x_touch_mini()]
+    vec![x_touch_mini(), nano_kontrol2(), midimix()]
 }
 
 /// The layout of the controller on port `name`, if we know it.
@@ -178,9 +328,81 @@ mod tests {
         for name in ["X-TOUCH MINI", "X-TOUCH MINI 0", "MIDIIN2 (X-TOUCH MINI)", "x-touch mini"] {
             assert_eq!(for_port(name).map(|l| l.id), Some("behringer.xTouchMini"), "{name}");
         }
-        for name in ["X-TOUCH", "X-Touch Extender", "nanoKONTROL2", ""] {
+        for name in ["X-TOUCH", "X-Touch Extender", "nanoKONTROL", "nanoKEY2", ""] {
             assert!(for_port(name).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn the_nanokontrol2_and_midimix_are_known_by_their_port_names() {
+        for name in ["nanoKONTROL2", "nanoKONTROL2 SLIDER/KNOB", "nanoKONTROL2 1 SLIDER/KNOB", "NANOKONTROL2"] {
+            assert_eq!(for_port(name).map(|l| l.id), Some("korg.nanoKontrol2"), "{name}");
+        }
+        for name in ["MIDI Mix", "MIDImix", "Akai MIDImix 0", "MIDIIN2 (MIDI Mix)"] {
+            assert_eq!(for_port(name).map(|l| l.id), Some("akai.midimix"), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_layout_binds_only_what_it_names_and_values_the_surface_knows() {
+        let all = layouts();
+        let ids: std::collections::BTreeSet<&str> = all.iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), all.len(), "ids are unique");
+        for l in &all {
+            assert!(by_id(l.id).is_some());
+            let names: std::collections::BTreeSet<&str> = l.controls.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(names.len(), l.controls.len(), "{}: each control once", l.id);
+            let bound: std::collections::BTreeSet<&str> = l.bindings.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(bound.len(), l.bindings.len(), "{}: each control bound once", l.id);
+            for (id, b) in &l.bindings {
+                assert!(names.contains(id.as_str()), "{}: {id} is bound but not named", l.id);
+                if let Binding::Value { target } = b {
+                    assert!(crate::targets::target_spec(target).is_some(), "{}: {target}", l.id);
+                }
+            }
+            for (id, c) in &l.controls {
+                assert!(crate::midi::parse_id(id).is_some(), "{id}");
+                assert!(!c.name.is_empty() && c.name.chars().count() <= 40, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_nanokontrol2_layout_follows_its_cc_map() {
+        let l = nano_kontrol2();
+        // 8 × (fader, knob, S, M, R) + 11 transport buttons
+        assert_eq!(l.controls.len(), 51);
+        let get = |id: &str| l.bindings.iter().find(|(i, _)| i == id).map(|(_, b)| b.clone());
+        assert_eq!(get("midi.cc.1.0"), Some(Binding::value("light.exposure")));
+        assert_eq!(get("midi.cc.1.7"), Some(Binding::value("wb.tint")));
+        assert_eq!(get("midi.cc.1.16"), Some(Binding::value("effects.texture")));
+        assert_eq!(get("midi.cc.1.32"), Some(reset("light.exposure")), "S resets its fader");
+        assert_eq!(get("midi.cc.1.48"), Some(reset("effects.texture")), "M resets its knob");
+        assert_eq!(get("midi.cc.1.64"), Some(rate(1)));
+        assert_eq!(get("midi.cc.1.59"), Some(Binding::command("library.next")));
+        let mode = |id: &str| l.controls.iter().find(|(i, _)| i == id).map(|(_, c)| c.mode);
+        assert_eq!(mode("midi.cc.1.0"), Some(CcMode::Absolute));
+        assert_eq!(mode("midi.cc.1.32"), Some(CcMode::Button), "buttons press on 127 and release on 0, and can be lit");
+        assert_eq!(mode("midi.cc.1.41"), Some(CcMode::Button));
+    }
+
+    #[test]
+    fn the_midimix_layout_follows_akais_map() {
+        let l = midimix();
+        // 8 × (3 knobs, fader, Mute, Mute with Solo, Rec Arm) + master + Bank Left, Bank Right, Solo
+        assert_eq!(l.controls.len(), 60);
+        let get = |id: &str| l.bindings.iter().find(|(i, _)| i == id).map(|(_, b)| b.clone());
+        assert_eq!(get("midi.cc.1.19"), Some(Binding::value("light.exposure")), "strip 1 fader");
+        assert_eq!(get("midi.cc.1.49"), Some(Binding::value("light.whites")), "strip 5 fader");
+        assert_eq!(get("midi.cc.1.61"), Some(Binding::value("wb.tint")), "strip 8 fader");
+        assert_eq!(get("midi.cc.1.46"), Some(Binding::value("color.saturation")), "strip 5 top knob");
+        assert_eq!(get("midi.cc.1.17"), Some(Binding::value("detail.sharpenAmount")), "strip 1 middle knob");
+        assert_eq!(get("midi.cc.1.62"), Some(Binding::value("light.exposure")), "master");
+        assert_eq!(get("midi.note.1.1"), Some(reset("light.exposure")), "Mute resets its fader");
+        assert_eq!(get("midi.note.1.24"), Some(flag("none")), "strip 8 Rec Arm");
+        assert_eq!(get("midi.note.1.26"), Some(Binding::command("library.next")));
+        assert!(get("midi.note.1.2").is_none(), "Mute with Solo is left free");
+        assert!(l.controls.iter().all(|(_, c)| c.mode == CcMode::Absolute));
     }
 
     #[test]
