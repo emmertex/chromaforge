@@ -238,7 +238,8 @@ fn container_par(clip: &Clip, coded: (u32, u32)) -> Option<(u32, u32)> {
 }
 
 /// The bitstream's sample aspect ratio (H.264 / HEVC VUI, MPEG-2 sequence header) and whether the
-/// sequence is interlaced (MPEG-2, H.264).
+/// sequence is interlaced (MPEG-2, H.264, ProRes, DNxHD). Interlaced HEVC (field-coded, SEI
+/// `pic_struct`) is not told apart: the HEVC decoder hands out the fields as separate pictures.
 fn bitstream_par(clip: &Clip) -> (Option<(u32, u32)>, bool) {
     let first = || clip.table.order.first().and_then(|&i| clip.read(i).ok()).or_else(|| clip.read(0).ok());
     let vui_sar = |sar: (u16, u16)| reduce_par(sar.0.into(), sar.1.into());
@@ -280,6 +281,11 @@ fn bitstream_par(clip: &Clip) -> (Option<(u32, u32)>, bool) {
                 None => (None, false),
             }
         }
+        // intra codecs: the scan type is in every frame header
+        Some(Codec::ProRes) => {
+            (None, first().and_then(|s| filmcraft_prores::probe(&s).ok()).is_some_and(|h| h.interlace != filmcraft_prores::Interlace::Progressive))
+        }
+        Some(Codec::Dnx) => (None, first().and_then(|s| filmcraft_dnx::probe(&s).ok()).is_some_and(|h| h.interlaced)),
         _ => (None, false),
     }
 }

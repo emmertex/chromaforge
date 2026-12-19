@@ -299,6 +299,38 @@ fn dnxhr_in_mov() {
     check("dnx.mov", &save("dnx.mov", &b), "dnxhd");
 }
 
+/// Interlaced ProRes and DNxHD are reported as interlaced (their scan type is in the frame
+/// header), so the reader deinterlaces them; progressive ones are not. The headers are patched:
+/// a probe reads only the header, so the picture data need not be field-coded.
+#[test]
+fn interlaced_intra_frames_are_reported_as_interlaced() {
+    let mut prores = prores_frames();
+    let progressive = mp4_intra(SampleEntry::prores(FourCc(*b"apch"), W as u16, H as u16), &prores);
+    assert!(!probe(&save("pr-prog.mov", &progressive)).expect("probe").interlaced);
+    // frame size (4), `icpf` (4), header size (2), version (2), encoder id (4), width, height (4):
+    // the next byte holds the chroma format (2 bits), 2 reserved and the interlace mode (2 bits)
+    for f in &mut prores {
+        assert_eq!(&f[4..8], b"icpf");
+        f[20] = (f[20] & !0x0C) | (1 << 2);
+    }
+    let top = mp4_intra(SampleEntry::prores(FourCc(*b"apch"), W as u16, H as u16), &prores);
+    assert!(probe(&save("pr-top.mov", &top)).expect("probe").interlaced);
+    for f in &mut prores {
+        f[20] = (f[20] & !0x0C) | (2 << 2);
+    }
+    let bottom = mp4_intra(SampleEntry::prores(FourCc(*b"apch"), W as u16, H as u16), &prores);
+    assert!(probe(&save("pr-bottom.mov", &bottom)).expect("probe").interlaced);
+
+    let mut dnx = dnx_frames();
+    let progressive = mp4_intra(SampleEntry::dnx(FourCc(*b"AVdh"), W as u16, H as u16), &dnx);
+    assert!(!probe(&save("dnx-prog.mov", &progressive)).expect("probe").interlaced);
+    for f in &mut dnx {
+        f[0x22] |= 4;
+    }
+    let interlaced = mp4_intra(SampleEntry::dnx(FourCc(*b"AVdh"), W as u16, H as u16), &dnx);
+    assert!(probe(&save("dnx-int.mov", &interlaced)).expect("probe").interlaced);
+}
+
 #[test]
 fn apv_in_mp4() {
     let b = mp4_intra(SampleEntry::apv(Default::default(), W as u16, H as u16), &apv_frames());

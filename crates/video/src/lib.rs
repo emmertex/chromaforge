@@ -13,8 +13,9 @@
 //! one sample table and each codec one decoder (`demux`, `decode`), so seeking is shared. Y'CbCr
 //! is converted honouring the stream's colour description (the container first, then the
 //! bitstream, then size-based defaults); HLG and PQ are tone-mapped to SDR (BT.2390 EETF) and
-//! wide-gamut primaries are converted to Rec.709 for v1. Interlaced MPEG-2 and H.264 (PAFF /
-//! MBAFF) are decoded woven and deinterlaced.
+//! wide-gamut primaries are converted to Rec.709 for v1. Interlaced MPEG-2, H.264 (PAFF / MBAFF),
+//! ProRes and DNxHD are decoded woven and deinterlaced; HEVC field coding is not (its fields
+//! come out as separate pictures).
 //!
 //! Never-crash: every input-derived number is checked, and every call into FilmCraft runs under
 //! `catch_unwind`, so a malformed file is a [`VideoError`], never a panic.
@@ -108,8 +109,8 @@ pub struct VideoInfo {
     /// (H.264 / HEVC VUI, MPEG-2 sequence header).
     pub par_num: u32,
     pub par_den: u32,
-    /// Interlaced MPEG-2 or H.264 sequence: frames are deinterlaced (linear, first field kept) instead of
-    /// showing woven combing.
+    /// Interlaced MPEG-2, H.264, ProRes or DNxHD sequence: frames are deinterlaced (linear, the
+    /// first field kept; for H.264 always the top field) instead of showing woven combing.
     pub interlaced: bool,
 }
 
