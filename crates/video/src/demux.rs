@@ -553,12 +553,23 @@ fn edit_shown(t: &filmcraft_isobmff::Track, movie_timescale: u32) -> Vec<bool> {
     let all = vec![true; t.samples.len()];
     let mut edits = t.edits.iter().filter(|e| e.media_time >= 0);
     let (Some(edit), None) = (edits.next(), edits.next()) else { return all };
-    let end = (movie_timescale > 0 && edit.segment_duration > 0)
-        .then(|| i128::from(edit.segment_duration) * i128::from(t.timescale) / i128::from(movie_timescale))
-        .and_then(|d| i64::try_from(i128::from(edit.media_time).saturating_add(d)).ok());
+    let end = edit_end(edit.media_time, edit.segment_duration, t.timescale, movie_timescale);
     let shown: Vec<bool> =
         t.samples.iter().map(|s| s.pts.saturating_add(i64::from(s.duration)) > edit.media_time && end.is_none_or(|e| s.pts < e)).collect();
     if shown.iter().any(|&v| v) { shown } else { all }
+}
+
+/// Where an edit ends on the media's time axis: its start plus its length, which the file gives in the movie
+/// timescale (1000 by default) and so rounded to it, converted to the media timescale and rounded to the
+/// nearest tick: truncating it hid the last frame of a 24 fps clip written with a 1000 Hz movie timescale
+/// (5 frames = 208 ms = 4.992 ticks, not 4), as of every length that is no whole number of milliseconds.
+fn edit_end(media_time: i64, segment_duration: u64, media_timescale: u32, movie_timescale: u32) -> Option<i64> {
+    if movie_timescale == 0 || segment_duration == 0 {
+        return None;
+    }
+    let movie = i128::from(movie_timescale);
+    let ticks = (i128::from(segment_duration) * i128::from(media_timescale) * 2 + movie) / (2 * movie);
+    i64::try_from(i128::from(media_time).saturating_add(ticks)).ok()
 }
 
 /// Seconds from the first shown frame to the end of the last shown one (the later of their
@@ -1153,6 +1164,23 @@ fn open_mxf(src: FileSource) -> Result<Clip, VideoError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_edit_ends_on_the_nearest_media_tick() {
+        use super::*;
+        // 5 frames at 24 ticks/s are 208.33 ms, written as 208 in a 1000 Hz movie timescale: the end is
+        // still 5 ticks after the edit's start (4.992 rounds up), so the fifth frame is shown
+        assert_eq!(edit_end(1, 208, 24, 1000), Some(6));
+        // 25 frames: 1041.67 ms written as 1042 (rounded up) or 1041 (down) both end 25 ticks on
+        assert_eq!((edit_end(1, 1041, 24, 1000), edit_end(1, 1042, 24, 1000)), (Some(26), Some(26)));
+        // exact lengths and a fine media timescale are unchanged
+        assert_eq!(edit_end(0, 2500, 24, 1000), Some(60));
+        assert_eq!(edit_end(3000, 1000, 30_000, 1000), Some(33_000));
+        // no length (or no movie timescale) is no end: every sample from the start is shown
+        assert_eq!((edit_end(0, 0, 24, 1000), edit_end(0, 5, 24, 0)), (None, None));
+        // hostile numbers saturate instead of overflowing
+        assert_eq!(edit_end(i64::MAX, u64::MAX, u32::MAX, 1), None);
+    }
+
     #[test]
     fn pixel_aspect_and_display_size() {
         use super::*;
