@@ -205,6 +205,19 @@ impl Dec {
         }
     }
 
+    /// How to reorder the decoded channels into WAV / SMPTE order (L R C LFE Ls Rs; 7.1 is
+    /// L R C LFE Lb Rb Ls Rs), the order the consumers (playback downmix, export) assume:
+    /// `out[k] = decoded[order[k]]`. None when the decoder already delivers it
+    /// (AC-3, stereo, mono) or the stream's own layout is unknown (AAC with a program config
+    /// element, Opus mapping families other than 0 and 1, PCM and MP3 as stored).
+    fn wav_order(&self) -> Option<&'static [usize]> {
+        match self {
+            Dec::Aac { dec, .. } => aac_wav_order(dec.config().channel_config),
+            Dec::Opus(d) => opus_wav_order(d.head().mapping_family, d.channels()),
+            Dec::Ac3(_) | Dec::Pcm(_) | Dec::Mp3(_) => None,
+        }
+    }
+
     /// Samples per channel one packet may decode to.
     fn max_samples(&self) -> usize {
         if matches!(self, Dec::Pcm(_)) { MAX_PCM_FRAMES } else { MAX_PACKET_SAMPLES }
@@ -225,6 +238,8 @@ pub struct Reader {
     cursor: i64,
     /// Samples before this one are dropped (the target of the last seek).
     from: i64,
+    /// `out[k] = decoded[wav[k]]`: the decoder's channel order to WAV order (see [`Dec::wav_order`]).
+    wav: Option<&'static [usize]>,
 }
 
 fn unsupported(why: impl Into<String>) -> VideoError {
@@ -379,8 +394,17 @@ impl Reader {
             }
             Container::Es { .. } => return Err(unsupported("audio in this container is not decoded")),
         };
-        let mut r =
-            Reader { clip, track, dec, info: AudioInfo { codec: codec.into(), sample_rate: 0, channels: 0 }, times, next: 0, cursor: 0, from: 0 };
+        let mut r = Reader {
+            clip,
+            track,
+            dec,
+            info: AudioInfo { codec: codec.into(), sample_rate: 0, channels: 0 },
+            times,
+            next: 0,
+            cursor: 0,
+            from: 0,
+            wav: None,
+        };
         r.probe_format(rate, channels)?;
         r.seek(0.0);
         Ok(r)
@@ -424,6 +448,7 @@ impl Reader {
         }
         self.info.sample_rate = rate;
         self.info.channels = channels;
+        self.wav = self.dec.wav_order().filter(|p| p.len() == channels);
         Ok(())
     }
 
@@ -515,13 +540,56 @@ impl Reader {
             for k in skip..n {
                 for c in 0..ch {
                     // a packet with fewer channels than the stream (AC-3 mode change): silence
-                    samples.push(planar.get(c).and_then(|p| p.get(k)).copied().unwrap_or(0.0));
+                    let src = self.wav.and_then(|w| w.get(c)).copied().unwrap_or(c);
+                    samples.push(planar.get(src).and_then(|p| p.get(k)).copied().unwrap_or(0.0));
                 }
             }
             let first = start.saturating_add(skip as i64);
             self.from = self.cursor;
             return Ok(Some(AudioBlock { time: first as f64 / f64::from(self.info.sample_rate), samples }));
         }
+    }
+}
+
+/// AAC delivers channels in MPEG element order (ISO/IEC 14496-3 Table 1.19: the front centre
+/// first, then front L R, side, back, LFE last); `channelConfiguration` -> permutation to WAV order.
+fn aac_wav_order(channel_config: u8) -> Option<&'static [usize]> {
+    match channel_config {
+        // C L R
+        3 => Some(&[1, 2, 0]),
+        // C L R Cs
+        4 => Some(&[1, 2, 0, 3]),
+        // C L R Ls Rs
+        5 => Some(&[1, 2, 0, 3, 4]),
+        // C L R Ls Rs LFE
+        6 => Some(&[1, 2, 0, 5, 3, 4]),
+        // C L R Ls Rs Lb Rb LFE (7 is 7.1 with side pairs, 12 with back pairs: same positions)
+        7 | 12 => Some(&[1, 2, 0, 7, 5, 6, 3, 4]),
+        // C L R Ls Rs Cb LFE
+        11 => Some(&[1, 2, 0, 6, 5, 3, 4]),
+        _ => None,
+    }
+}
+
+/// Opus mapping family 1 delivers channels in Vorbis order (RFC 7845 §5.1.1.2); mono, stereo and
+/// the unspecified family 255 are left as they come.
+fn opus_wav_order(mapping_family: u8, channels: usize) -> Option<&'static [usize]> {
+    if mapping_family != 1 {
+        return None;
+    }
+    match channels {
+        // L C R
+        3 => Some(&[0, 2, 1]),
+        // L C R Ls Rs
+        5 => Some(&[0, 2, 1, 3, 4]),
+        // L C R Ls Rs LFE
+        6 => Some(&[0, 2, 1, 5, 3, 4]),
+        // L C R Ls Rs Cb LFE
+        7 => Some(&[0, 2, 1, 6, 5, 3, 4]),
+        // L C R Ls Rs Lb Rb LFE
+        8 => Some(&[0, 2, 1, 7, 5, 6, 3, 4]),
+        // 1, 2 and 4 (L R Ls Rs) are the same in both orders
+        _ => None,
     }
 }
 
@@ -587,6 +655,51 @@ mod tests {
         assert!(Pcm::new(16, false, false, true, 0).is_none());
         let f = Pcm::new(32, true, false, true, 1).unwrap();
         assert_eq!(f.decode(&f32::NAN.to_le_bytes()), [vec![0.0]]);
+    }
+
+    /// Every layout the decoders deliver comes out as L R C LFE (Lb Rb) Ls Rs: place each codec's
+    /// channels by role and compare with the WAV order.
+    #[test]
+    fn channels_are_reordered_to_wav_order() {
+        let apply = |roles: &[&'static str], order: Option<&'static [usize]>| -> Vec<&'static str> {
+            match order {
+                Some(o) => o.iter().map(|&i| roles[i]).collect(),
+                None => roles.to_vec(),
+            }
+        };
+        // AAC element order -> WAV
+        assert_eq!(apply(&["C", "L", "R"], aac_wav_order(3)), ["L", "R", "C"]);
+        assert_eq!(apply(&["C", "L", "R", "Cb"], aac_wav_order(4)), ["L", "R", "C", "Cb"]);
+        assert_eq!(apply(&["C", "L", "R", "Ls", "Rs"], aac_wav_order(5)), ["L", "R", "C", "Ls", "Rs"]);
+        assert_eq!(apply(&["C", "L", "R", "Ls", "Rs", "LFE"], aac_wav_order(6)), ["L", "R", "C", "LFE", "Ls", "Rs"]);
+        assert_eq!(apply(&["C", "L", "R", "Ls", "Rs", "Lb", "Rb", "LFE"], aac_wav_order(7)), ["L", "R", "C", "LFE", "Lb", "Rb", "Ls", "Rs"]);
+        assert_eq!(aac_wav_order(12), aac_wav_order(7));
+        assert_eq!(apply(&["C", "L", "R", "Ls", "Rs", "Cb", "LFE"], aac_wav_order(11)), ["L", "R", "C", "LFE", "Cb", "Ls", "Rs"]);
+        // mono, stereo and a program-config layout: as decoded
+        assert_eq!((aac_wav_order(0), aac_wav_order(1), aac_wav_order(2)), (None, None, None));
+        // Opus family 1 (Vorbis order) -> WAV
+        assert_eq!(apply(&["L", "C", "R"], opus_wav_order(1, 3)), ["L", "R", "C"]);
+        assert_eq!(apply(&["L", "R", "Ls", "Rs"], opus_wav_order(1, 4)), ["L", "R", "Ls", "Rs"]);
+        assert_eq!(apply(&["L", "C", "R", "Ls", "Rs", "LFE"], opus_wav_order(1, 6)), ["L", "R", "C", "LFE", "Ls", "Rs"]);
+        assert_eq!(apply(&["L", "C", "R", "Ls", "Rs", "Cb", "LFE"], opus_wav_order(1, 7)), ["L", "R", "C", "LFE", "Cb", "Ls", "Rs"]);
+        assert_eq!(apply(&["L", "C", "R", "Ls", "Rs", "Lb", "Rb", "LFE"], opus_wav_order(1, 8)), ["L", "R", "C", "LFE", "Lb", "Rb", "Ls", "Rs"]);
+        assert_eq!(opus_wav_order(0, 2), None);
+        assert_eq!(opus_wav_order(255, 6), None);
+        // every table is a permutation of its channel count
+        for cfg in 3..=12u8 {
+            if let Some(o) = aac_wav_order(cfg) {
+                let mut sorted = o.to_vec();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (0..o.len()).collect::<Vec<_>>(), "aac {cfg}");
+            }
+        }
+        for n in 1..=8usize {
+            if let Some(o) = opus_wav_order(1, n) {
+                let mut sorted = o.to_vec();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (0..n).collect::<Vec<_>>(), "opus {n}");
+            }
+        }
     }
 
     /// MPEG-TS audio: only the first frame of each PES packet has a time, the rest are None.

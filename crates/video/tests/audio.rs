@@ -296,6 +296,57 @@ fn adts_aac_in_transport_stream() {
     check(&p);
 }
 
+/// A 5.1 AAC clip with a different tone in each channel, coded in AAC element order
+/// (C L R Ls Rs LFE): the reader must hand them out in WAV order (L R C LFE Ls Rs).
+#[test]
+fn surround_aac_comes_out_in_wav_order() {
+    // tone frequency per AAC channel: C, L, R, Ls, Rs, LFE
+    let hz = [300.0f32, 600.0, 900.0, 1200.0, 1500.0, 80.0];
+    let mut enc = filmcraft_aac::Encoder::new(filmcraft_aac::EncoderConfig::cbr(SR, 6, 384_000)).unwrap();
+    let n = SR as usize;
+    let chans: Vec<Vec<f32>> = hz.iter().map(|&f| (0..n).map(|k| (k as f32 / SR as f32 * f * TAU).sin() * 0.4).collect()).collect();
+    let mut aus = Vec::new();
+    for start in (0..n).step_by(1024) {
+        let end = (start + 1024).min(n);
+        let block: Vec<&[f32]> = chans.iter().map(|c| &c[start..end]).collect();
+        aus.extend(enc.encode(&block));
+    }
+    aus.extend(enc.flush());
+    let (ps, avcc) = video();
+    let p = scratch("surround.mp4");
+    let mut mux = Mp4Writer::new(BufWriter::new(std::fs::File::create(&p).unwrap()), WriterOptions::new(Brand::Mp4)).unwrap();
+    let mut vt = TrackConfig::new(SampleEntry::avc(AvcConfig::parse(&avcc).unwrap(), W as u16, H as u16), FPS);
+    if ps.iter().any(|q| q.pts != q.dts) {
+        vt.media_start = Some(1);
+    }
+    let vt = mux.add_track(vt).unwrap();
+    let mut at = TrackConfig::new(SampleEntry::aac(enc.audio_specific_config(), 6, SR), SR);
+    at.media_start = Some(i64::from(enc.priming_samples()));
+    let at = mux.add_track(at).unwrap();
+    for q in &ps {
+        mux.write_sample(vt, WriteSample { data: &q.data, duration: 1, composition_offset: (q.pts - q.dts) as i32, is_sync: q.keyframe }).unwrap();
+    }
+    for au in &aus {
+        mux.write_sample(at, WriteSample { data: au, duration: 1024, composition_offset: 0, is_sync: true }).unwrap();
+    }
+    mux.finish().unwrap();
+
+    let mut r = AudioReader::open(&p).unwrap();
+    assert_eq!(r.info().channels, 6);
+    let pcm = r.read_range(0.2, Some(0.7)).unwrap();
+    // zero crossings per channel over the 0.5 s window: 2 per cycle
+    let freq = |c: usize| {
+        let ch: Vec<f32> = pcm.iter().skip(c).step_by(6).copied().collect();
+        ch.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count() as f32 / 2.0 / 0.5
+    };
+    // WAV order: L R C LFE Ls Rs
+    let want = [600.0, 900.0, 300.0, 80.0, 1200.0, 1500.0];
+    for (c, &w) in want.iter().enumerate() {
+        let got = freq(c);
+        assert!((got - w).abs() < w * 0.06 + 6.0, "output channel {c}: {got} Hz, want {w}");
+    }
+}
+
 /// Several audio frames per PES packet: all but the first have no timestamp of their own, which
 /// used to send every seek far past its target.
 #[test]

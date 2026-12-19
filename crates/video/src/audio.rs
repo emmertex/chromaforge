@@ -25,11 +25,14 @@ pub const MAX_RANGE_SECONDS: f64 = 3600.0;
 /// The decoded audio track's format.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioInfo {
-    /// `aac`, `opus`, `ac3`, `eac3`.
+    /// `aac`, `opus`, `ac3`, `eac3`, `mp3`, `pcm`.
     pub codec: String,
     /// Source rate in Hz (48 000 for Opus).
     pub sample_rate: u32,
-    /// Interleaved channels per frame, in the decoder's order (WAV order for AC-3).
+    /// Interleaved channels per frame. AAC (with a standard channel configuration), Opus
+    /// (mapping family 1) and AC-3 / E-AC-3 come out in WAV / SMPTE order (L R C LFE Ls Rs; 7.1
+    /// L R C LFE Lb Rb Ls Rs), whatever order the codec codes them in; PCM and MP3 come as stored,
+    /// and so does an AAC stream with a program config element or an unspecified Opus mapping.
     pub channels: usize,
 }
 
