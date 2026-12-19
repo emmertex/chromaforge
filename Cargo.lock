@@ -5823,6 +5823,7 @@ dependencies = [
  "filmcraft-time",
  "filmcraft-vp9",
  "image",
+ "lcc-fuzzkit",
  "lcc-raster",
  "lcc-testkit",
  "puremp3",
