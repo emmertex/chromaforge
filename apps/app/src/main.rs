@@ -894,6 +894,11 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                         if let Some(n) = &req.file_name {
                             d = d.set_file_name(n);
                         }
+                        if let Some(dir) = req.start_in.and_then(|s| match s {
+                            lcc_ui_egui::pick::StartIn::DisplayProfiles => display_profile_dir(),
+                        }) {
+                            d = d.set_directory(dir);
+                        }
                         let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
                         match req.kind {
                             PickKind::Files => d.pick_files().unwrap_or_default().into_iter().map(s).collect(),

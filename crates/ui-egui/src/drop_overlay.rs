@@ -91,7 +91,8 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
 
 pub fn show(app: &LccApp, ctx: &Context) {
     let count = ctx.input(|i| i.raw.hovered_files.len());
-    if count == 0 {
+    // a file dialog is open: the window behind it takes no drop, so it doesn't offer one
+    if count == 0 || crate::pick::any_open(app) {
         return;
     }
     let known: Vec<String> = ctx.input(|i| {

@@ -598,7 +598,7 @@ enum IntoPart {
 
 /// Into, in the new look's form: where the copies go, Choose… and Library at the right end. A long path keeps its drive
 /// and its end; the whole path is the hover text.
-fn into_dense(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, part: IntoPart) {
+fn into_dense(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, part: IntoPart, tab: bool) {
     use crate::look::{PLAIN, parts};
     let mut rect = ui.max_rect();
     let w = crate::look::style_of(ui).grid.number_w * 2.0;
@@ -606,8 +606,8 @@ fn into_dense(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, part: I
         if app.services.pick_folder.is_some() {
             let (clicked, rest) = key_at_end(ui, rect, "importDest", "Choose…", w, true);
             rect = rest;
-            if clicked && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f()) {
-                d.destination = f;
+            if clicked {
+                crate::import::choose_destination(app, ui.ctx(), tab);
             }
         }
         if !d.destination.is_empty() {
@@ -725,12 +725,12 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
             f.cols.control_w - keys < 8.0 * f.s.grid.number_w
         };
         if split {
-            form_row(ui, "Into", |ui| into_dense(app, ui, d, IntoPart::Path));
-            form_row(ui, "", |ui| into_dense(app, ui, d, IntoPart::Keys));
+            form_row(ui, "Into", |ui| into_dense(app, ui, d, IntoPart::Path, tab));
+            form_row(ui, "", |ui| into_dense(app, ui, d, IntoPart::Keys, tab));
         } else {
             form_row(ui, "Into", |ui| {
                 if crate::dialog_frame::lib_form(ui) {
-                    into_dense(app, ui, d, IntoPart::Whole);
+                    into_dense(app, ui, d, IntoPart::Whole, tab);
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -739,9 +739,8 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
                     ui.label(egui::RichText::new(shown).color(t.text_label));
                     if app.services.pick_folder.is_some()
                         && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
-                        && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
                     {
-                        d.destination = f;
+                        crate::import::choose_destination(app, ui.ctx(), tab);
                     }
                     if !d.destination.is_empty() && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Library"), false).clicked() {
                         d.destination.clear();

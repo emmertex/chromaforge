@@ -524,10 +524,8 @@ fn welcome_ui(
         crate::text_field::TextField::singleline("field:welcomeParent", parent).width(280.0).show(ui);
         let r = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(crate::i18n::tr("Choose…")));
         crate::widgets::register(ui.ctx(), "button:welcomeParent", r.rect);
-        if r.clicked()
-            && let Some(d) = app.services.pick_folder.as_mut().and_then(|f| f())
-        {
-            *parent = d;
+        if r.clicked() {
+            choose_location(app, ui.ctx());
         }
     });
     let r = ui.checkbox(demo, crate::i18n::tr("Add sample photos to try things out"));
@@ -606,12 +604,17 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, label: &str, value: &mut Stri
         crate::widgets::register(ui.ctx(), widget, r.rect);
         let r = ui.button(crate::i18n::tr("Choose…"));
         crate::widgets::register(ui.ctx(), button, r.rect);
-        if r.clicked()
-            && let Some(d) = app.services.pick_folder.as_mut().and_then(|f| f())
-        {
-            *value = d;
+        if r.clicked() {
+            choose_location(app, ui.ctx());
         }
     });
+}
+
+/// A catalog dialog's Choose…: the folder comes back as `catalog.chooseLocation`, which fills the
+/// dialog's folder once the chooser closes (the dialog is drawn from a copy: nothing in this frame).
+fn choose_location(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Folder…"));
+    crate::pick::choose(app, ctx, "catalog.chooseLocation", &json!({}), "path", req, crate::pick::folder_now, None);
 }
 
 pub(crate) fn buttons(ui: &mut egui::Ui, ok: &str, widget: &str, close: &mut bool) -> bool {
