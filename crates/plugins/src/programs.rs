@@ -193,6 +193,8 @@ pub enum EndStatus {
     Failed,
     /// The app is quitting (Quit Anyway) and stopped waiting; the program keeps running.
     Quit,
+    /// Another catalog is being opened (Switch Anyway) and the app stopped waiting; the program keeps running.
+    Switch,
 }
 
 impl EndStatus {
@@ -202,6 +204,7 @@ impl EndStatus {
             EndStatus::Cancelled => "cancelled",
             EndStatus::Failed => "failed",
             EndStatus::Quit => "quit",
+            EndStatus::Switch => "switch",
         }
     }
 }

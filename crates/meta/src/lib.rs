@@ -105,6 +105,13 @@ pub enum RegionKind {
     Other(String),
 }
 
+/// Whether any of `regions` is a face the app has searched and found: a [`RegionKind::Face`] or a [`RegionKind::IgnoredFace`] (a
+/// pet, a focus point, a bar code and the rest are not). The one test of "this photo's face search has a result", for the scan that
+/// skips such a photo and for a restore that decides which scanned marks the catalog it brings back still backs.
+pub fn has_face_region(regions: &[Region]) -> bool {
+    regions.iter().any(|r| matches!(r.kind, RegionKind::Face | RegionKind::IgnoredFace))
+}
+
 /// The creator's contact details (IPTC Core `Iptc4xmpCore:CreatorContactInfo`) and job title
 /// (`photoshop:AuthorsPosition`). Empty strings are "not set".
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

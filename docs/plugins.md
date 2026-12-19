@@ -9,7 +9,7 @@ Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugi
 | Menu commands | `commands: [{id, label, menu?, dialog?, prepare?, job?, quickAction?}]` | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` |
 | Quick settings bar | `quickAction: true` (max 4/plug-in, `MAX_QUICK_ACTIONS`; feature `quickActions`) | Runs same `command` hook (`plugins.runItem {plugin, command}`); `view.quickSettings` lists `plugin:<id>/<command>`; dropped first if bar too narrow |
 | Settings | `settings: [{key, label, type, …, prepare?}]` (max 32; feature `settings`) | `{"hook":"settings.prepare"}` if `prepare: true`; read via `settings.get` |
-| Export hook | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; files lent read/write |
+| Export hook | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; files lent read/write; at most 10,000 (the app says how many more there were) |
 | Metadata suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |
 | Import hooks | `hooks.beforeImport: true`, `hooks.afterImport: true` | See [Import hooks](#import-hooks) |
 | Queued work | `hooks.job: true` (feature `jobSpawn`) | `{"hook":"job","label","state"}`; reply `{"continue": state}` loops; see [Queued work](#queued-work-jobspawn) |
@@ -90,7 +90,7 @@ Nothing is granted at install. First call needing an ungranted permission:
 - **`program.start {program, args?, files?, bundleId?}`** → `{run, tmpDir}`:
   - `files` (`{name: text}`, ≤ 64 plain names, ≤ 8 MiB total), `args` (≤ 256 strings × 4 KiB; `{tmpDir}` substituted). Sets `TMPDIR` (+ `TEMP`/`TMP` off macOS); macOS launches via `open -n -W -a` (300 ms immediate-exit check). Max 1 concurrent run per program per plug-in. Allowed only from user commands (unless `hooks: true`).
   - Activity row (`pluginProgram`, detail *"Stop Waiting…"* confirmation; `activity.cancel` sets `status: "cancelled"`, program keeps running).
-  - **`program.end` hook:** `{"hook":"program.end","run","program","status":"exited|cancelled|quit|failed","code":int|null,"tmpDir"}`. Worker thread; catalog calls relayed to UI thread (fail headless or if library closed). `tmpDir` lent read-only during hook, deleted after exit/hook (orphans > 24 h cleaned on next launch if lock file absent).
+  - **`program.end` hook:** `{"hook":"program.end","run","program","status":"exited|cancelled|quit|switch|failed","code":int|null,"tmpDir"}`. Worker thread; catalog calls relayed to UI thread (fail headless or if library closed). `tmpDir` lent read-only during hook, deleted after exit/hook (orphans > 24 h cleaned on next launch if lock file absent).
 - **`program.run {program, args?, files?, bundleId?}`** (`programRun`) → `{code, tmpDir}`:
   - Synchronous wait; `tmpDir` lent read-only until call returns (use `fs.copy` inside call), then deleted. No `program.end` or separate activity row.
   - Allowed from commands (any granted program) or hooks/jobs (`hooks: true` only). In jobs, wait excluded from wall-clock budget and cancellable; elsewhere bounded by call budget (timeout leaves program running + locked until exit).
@@ -106,7 +106,8 @@ Quit prompt names each plug-in and its work (job, queued work, background hook, 
 - **Window** (`PLUGIN_QUIT_WINDOW`, 2 s, < the app's 5 s task wait): job/queued item replying in time (no `continue`/error) commits held writes as one undo step before the library closes; `program.end` hook's catalog requests made in time are answered.
 - **After the window** the app stops waiting: held writes of jobs/queued items dropped (also if the reply comes later); `program.end`/background hook catalog requests refused (`"shutting down"`; one sent as the window ends may be answered); `program.end` hook still waiting for its plug-in never runs; app exits mid-call. Never ends a program a plug-in started.
 - **Log:** each outcome (replied/stopped in window, didn't reply, left program running, queued items dropped) goes to the plug-in's log and the app log (`plug-in <id>: quit: …`, `logs/` in the settings folder; the plug-in's log dies with the app).
-- **Plug-in side:** check `job.cancelled`/`job.stopReason` between steps; on `"shutdown"` stop at once, reply with what is safe to keep, start no host calls. Background hook: return when a host call fails `"shutting down"`. `program.end` with `quit`: read only finished output. Keep must-not-lose data in the namespace between calls (saved after each `continue`), not in a long final call.
+- **Catalog switch** (*Switch Anyway* when another catalog opens, New/Rename Catalog included): the same, with `job.stopReason` → `"switch"`, host calls failing `"switching catalogs"`, `program.end` `status: "switch"`, log lines `switch: …`. No background hook starts while the switch is under way; the switch waits for the same window, and if work hasn't stopped by the app's 5 s the catalog stays open.
+- **Plug-in side:** check `job.cancelled`/`job.stopReason` between steps; on `"shutdown"` or `"switch"` stop at once, reply with what is safe to keep, start no host calls. Background hook: return when a host call fails `"shutting down"` or `"switching catalogs"`. `program.end` with `quit` or `switch`: read only finished output. Keep must-not-lose data in the namespace between calls (saved after each `continue`), not in a long final call.
 
 ## Adding Files to Library (`libraryAdd`)
 
@@ -118,7 +119,7 @@ Quit prompt names each plug-in and its work (job, queued work, background hook, 
 ## Jobs (`jobs`) & Queued Work (`jobSpawn`)
 
 - **Command jobs (`"job": true`, requires `jobs`):** Runs on worker with `pluginJob` activity row; `plugin.run` returns `{job, running: true, plugin, command}` immediately (use `wait: true` for headless CLI/MCP).
-  - Host calls (job-only): `job.progress {done, total, unit?: "count"|"bytes"|"percent"}`, `job.detail {text}` (≤ 200 chars), `job.itemDone`, `job.itemFailed {why}`, `job.cancelled` → bool, `job.stopReason` → `"user"|"shutdown"|null`.
+  - Host calls (job-only): `job.progress {done, total, unit?: "count"|"bytes"|"percent"}`, `job.detail {text}` (≤ 200 chars), `job.itemDone`, `job.itemFailed {why}`, `job.cancelled` → bool, `job.stopReason` → `"user"|"shutdown"|"switch"|null`.
   - **Slices:** Return `{"continue": state}` (`job::continue_with(state)`) to respawn fresh instance with fresh budget + `"state": state` (≤ 16 MiB message; namespace saved between slices).
   - **Held writes:** `metadata.setStandard` and `library.add` (`{held: true}`) buffer up to 10,000 items / 8 MiB params; committed atomically as 1 undo step on clean finish (skipping photos modified concurrently; returning `held: {applied, skipped, failed, note}` or `held: {discarded, note}`). `library.remove`, `library.import`, `develop.setCrop`, `photo.virtualCopy`, `program.start` are disallowed in jobs.
   - While command job runs, other calls to same plug-in fail as busy.
@@ -223,7 +224,7 @@ Pure-Rust IPP/IPPS client (`print` feature + `print` permission; no web support)
 
 - **Engine:** `plugin.list`, `plugin.inspectFile {path, verify?}` (`source: "section"|"export"`), `plugin.install`, `plugin.uninstall {id|file, keepData?}`, `plugin.rollback`, `plugin.enable`, `plugin.grant`, `plugin.revoke`, `plugin.stopBackground`, `plugin.log {id}` (≤ 500 lines), `plugin.commands`, `plugin.prepare`, `plugin.run`, `plugin.settings`, `plugin.setSettings`, `plugin.suggestMetadata`, `plugin.postExport`, `plugin.publishServices`, `plugin.exportDestinations`, `plugin.exportTo`, `plugin.metadataFields`, `plugin.setField`, `plugin.setAutoUpdate {id, on}`.
 - **UI (`plugins.*`):** `manager {open?, tab?: installed|marketplace}`, `install`, `page {id, tab?: settings|permissions|about|log, open?}`, `showFolder`, `openLink`, `runItem`.
-- **Export integration:** `app.export` and `export.runPresets` run enabled export hooks + optional `pluginDestination` (worker thread with `plugins` activity row on background exports).
+- **Export integration:** `app.export` and `export.runPresets` run enabled export hooks + optional `pluginDestination` (worker thread with `plugins` activity row on background exports). A plug-in call takes at most 10,000 files or selected photos: an export of more marks each result `filesLeftOut`, `plugin.run` (and a `message` from `plugin.prepare`) replies `selectionLeftOut`, beside `result` when the plug-in's answer is no object; and `plugin.postExport`, `plugin.exportTo`, `plugin.setField` and `plugin.metadataFields` refuse a longer list (`plugin.suggestMetadata`: 1,000 photos).
 - **Storage (`Chromaforge/plugins` or `CHROMAFORGE_PLUGINS`):** `marketplace.json`, `<id>.wasm`, `plugins.json`, `data/<id>.json` (`format: 2`), `settings/<id>.json` (`format: 1`), `previous/<id>.{wasm,json}`.
 
 ## Pixel Filters (PhotoCraft ABI v1 + v1.1 proposals)

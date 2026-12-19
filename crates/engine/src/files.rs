@@ -131,7 +131,35 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
     if lens.warp.is_none() && lens.vignette.is_none() && !lens.has_stages() {
         return None;
     }
-    Some(lcc_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))
+    let mut lens = lcc_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch);
+    // Nikon's in-file correction is one the camera applies to its own JPEGs, as Lightroom does whatever its switch says
+    lens.on_by_default = matches!(raw.format, lcc_raw::RawFormat::Nef);
+    Some(lens)
+}
+
+/// Whether the camera corrects this photo's lens itself (a raw of a checked Nikon Z body): it starts with that
+/// correction, and Adobe's "profile corrections off" does not apply to it.
+pub(crate) fn camera_corrects_lens(extension: &str, model: &str) -> bool {
+    (extension.eq_ignore_ascii_case("nef") || extension.eq_ignore_ascii_case("nefx")) && lcc_raw::nikon_corrects_lens(model)
+}
+
+/// [`camera_corrects_lens`] of a catalogued photo. A catalog import's unread original has no camera model yet: its
+/// record's default says it.
+pub(crate) fn photo_corrects_lens(p: &lcc_catalog::Photo) -> bool {
+    p.embedded_lens.as_deref().is_some_and(|l| l.on_by_default) || camera_corrects_lens(p.extension(), &p.meta.camera_model)
+}
+
+/// The lens record of such a photo before its file has been read (offline, read later, or a raw that can't be decoded
+/// yet): no geometry, on by default. The read replaces it, keeping the default.
+pub(crate) fn unread_camera_lens() -> lcc_develop::EmbeddedLens {
+    lcc_develop::EmbeddedLens { on_by_default: true, ..Default::default() }
+}
+
+/// A camera's correction does not start on for a frame that may not be its whole image area: never checked against
+/// the camera's JPEG there. `active` is the full image's active area.
+fn off_for_a_smaller_area(mut lens: lcc_develop::EmbeddedLens, bytes: &[u8], active: [usize; 2]) -> lcc_develop::EmbeddedLens {
+    lens.on_by_default &= !lcc_raw::read_sensor_window(bytes, active).may_be_a_smaller_area();
+    lens
 }
 
 /// Probe a video clip on disk (native): the content hash and SHA-1 of the whole file, streamed in
@@ -315,7 +343,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         let resolved = crate::lens_profiles::resolve_raw(&raw, window, || m.clone(), None);
         let lens_from_file = matches!(resolved, Some((_, crate::lens_profiles::Applied::Embedded)));
         return Ok(ProbeInfo {
-            embedded_lens: resolved.map(|(l, _)| l),
+            embedded_lens: resolved.map(|(l, _)| off_for_a_smaller_area(l, bytes, [raw.active_area.width, raw.active_area.height])),
             lens_from_file,
             width: w,
             height: h,
@@ -687,11 +715,15 @@ pub struct RawOptions {
     /// Where the file's stored frame sits on the camera's sensor ([`window_place`]; Nikon's crop modes): the body's map
     /// is only used and added to for the same place. `None`: read it from the file.
     pub place: Option<crate::sensor_maps::Place>,
+    /// Correct the clear defects this one photo shows, as well as the body's known ones. Off for the frames of a Pixel Shift
+    /// series ([`repair_for_series`]): a photosite that one frame shows as an outlier may be light that fell on it in that
+    /// frame only, and the series decides across its frames which photosites are defective.
+    pub statistical: bool,
 }
 
 impl Default for RawOptions {
     fn default() -> Self {
-        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None }
+        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None, statistical: true }
     }
 }
 
@@ -834,6 +866,75 @@ pub(crate) fn repair_for_merge(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: 
     repair_decoded(raw, bytes, &opts, repair.outliers);
 }
 
+/// [`repair_for_merge`] for a frame of a Pixel Shift series: the body's confirmed pixels (its map, `pixel_fix`) and
+/// nothing a single frame decides. The frames of one series show one scene through a sensor that moves by whole
+/// photosites, so a speck that falls on one photosite in one frame looks exactly like a hot photosite there, and
+/// replacing it (the statistical pixel repair, the outlier pass) punches a hole into the merged speck. The series decides
+/// instead ([`series_defects`]): a photosite that is an outlier in most of its frames is defective, and only those are
+/// replaced ([`lcc_raw::RawImage::replace_photosites`]).
+pub(crate) fn repair_for_series(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: &str, repair: &MosaicRepair) {
+    let opts = RawOptions { learn: false, statistical: false, ..RawOptions::for_path(path, repair.pixel_fix) };
+    repair_decoded(raw, bytes, &opts, false);
+}
+
+/// The share of a series' frames a photosite must be an outlier in to count as defective: three quarters (12 of 16).
+/// Measured on four real 16-shot Z 8 series: the photosites that are an outlier in exactly n frames are tens of thousands
+/// for n = 1 and fall steadily (56 000, 22 000, 8 500, 4 100, 1 800, 900, 400, 230, 94, 35, 22 for n = 1 to 11 in the
+/// series with the most) to nothing: in the other three no photosite is an outlier in more than 7 frames. What stands
+/// out of that tail is the photosites that are hot in (nearly) every frame: 5 at 12 or more frames with the body's map
+/// applied first, 15 without it, 9 of them in all 16. 12 of 16 cuts where the tail ends.
+const SERIES_DEFECT_SHARE: (usize, usize) = (3, 4);
+
+/// How many of `frames` frames a photosite must be an outlier in to be defective ([`SERIES_DEFECT_SHARE`]); at least 2.
+pub(crate) fn series_defect_quorum(frames: usize) -> usize {
+    (frames * SERIES_DEFECT_SHARE.0).div_ceil(SERIES_DEFECT_SHARE.1).max(2)
+}
+
+/// The defective photosites of a series, found across its frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeriesDefects {
+    /// The stored frame's size the sites are in.
+    pub size: [usize; 2],
+    /// `(x, y)`, sorted.
+    pub sites: Vec<(usize, usize)>,
+    /// How many frames were looked at, and how many photosites were an outlier in at least one of them (for the profile).
+    pub frames: usize,
+    pub candidates: usize,
+    /// How many photosites were an outlier in exactly `n` frames, `n` = index (index 0 unused): where the quorum cuts, for the profile.
+    pub by_count: Vec<usize>,
+}
+
+/// Tally the outlier photosites each frame shows (`per_frame`, `(size, sites)` of every frame looked at) and keep those
+/// that at least [`series_defect_quorum`] frames show, in frames of the same size. Pure counting: nothing is read here.
+pub(crate) fn series_defects(per_frame: &[([usize; 2], Vec<(usize, usize)>)]) -> SeriesDefects {
+    // (the size most frames have, the first frame's on a tie: a frame of another size cannot be compared place by place)
+    let mut sizes: Vec<([usize; 2], usize)> = Vec::new();
+    for (s, _) in per_frame {
+        match sizes.iter_mut().find(|(t, _)| t == s) {
+            Some((_, n)) => *n += 1,
+            None => sizes.push((*s, 1)),
+        }
+    }
+    let Some(&(size, _)) = sizes.iter().rev().max_by_key(|(_, n)| *n) else { return SeriesDefects::default() };
+    let same: Vec<&Vec<(usize, usize)>> = per_frame.iter().filter(|(s, _)| *s == size).map(|(_, sites)| sites).collect();
+    let mut seen: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for sites in &same {
+        for &p in sites.iter() {
+            *seen.entry(p).or_default() += 1;
+        }
+    }
+    let need = series_defect_quorum(same.len());
+    let mut sites: Vec<(usize, usize)> = seen.iter().filter(|&(_, &n)| n >= need).map(|(&p, _)| p).collect();
+    sites.sort_unstable();
+    let mut by_count = vec![0usize; same.len() + 1];
+    for &n in seen.values() {
+        if let Some(slot) = by_count.get_mut(n) {
+            *slot += 1;
+        }
+    }
+    SeriesDefects { size, sites, frames: same.len(), candidates: seen.len(), by_count }
+}
+
 /// What a photo tells the maps: a fingerprint of its samples and capture facts, and those facts.
 pub fn shot_of(raw: &lcc_raw::RawImage) -> crate::sensor_maps::Shot {
     let m = &raw.metadata;
@@ -879,7 +980,8 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
     }
     let t0 = web_time::Instant::now();
     let found = detect(raw, &Thresholds::LEARN);
-    let strict = refine(raw, &found, &Thresholds::CORRECT);
+    // (the clear ones this photo shows, unless the caller leaves that to a comparison of frames)
+    let strict = if opts.statistical { refine(raw, &found, &Thresholds::CORRECT) } else { Vec::new() };
     let mut fixes: Vec<Fix> = strict.iter().map(Fix::from).collect();
     let mut from_map = 0;
     let mut grow_truncated = false;
@@ -1034,7 +1136,13 @@ fn load_bytes_now(
         };
         let full_window = if used_reduced { full_active.and_then(|a| lcc_raw::sensor_window(&bytes, a)) } else { window };
         let (lens, lens_from_file) = match crate::lens_profiles::resolve_raw(&info, window, || lcc_meta::extract(&bytes), None) {
-            Some((l, applied)) => (Some(l), applied == crate::lens_profiles::Applied::Embedded),
+            Some((l, applied)) => (
+                Some(match full_active {
+                    Some(active) => off_for_a_smaller_area(l, &bytes, active),
+                    None => l,
+                }),
+                applied == crate::lens_profiles::Applied::Embedded,
+            ),
             None => (None, false),
         };
         // (the camera look still pairs the sensor with the camera JPEG through the warp the camera applied to it)
@@ -2857,6 +2965,163 @@ pub(crate) mod tests {
             }
         }
         Some((best.1, best.0))
+    }
+
+    /// A smaller image area than the sensor (DX on a full-frame body) was never checked against the camera's JPEG: its
+    /// correction is read, but does not start on.
+    #[test]
+    fn a_cropped_image_area_does_not_start_on() {
+        let mut raw = lcc_raw::probe_info(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        raw.opcodes.list3 =
+            vec![lcc_raw::Opcode::WarpRectilinear { planes: vec![[1.0, -0.05, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
+        raw.format = lcc_raw::RawFormat::Nef;
+        let window = |origin: [usize; 2], size: [usize; 2]| lcc_raw::SensorWindow { sensor: [8288, 5520], origin, size };
+        for (stated, on) in [(None, true), (Some(window([0, 0], [8288, 5520])), true), (Some(window([1440, 960], [5408, 3600])), false)] {
+            let (lens, _) = crate::lens_profiles::resolve_raw(&raw, stated, Default::default, None).unwrap();
+            assert_eq!(lens.on_by_default, on, "{stated:?}");
+        }
+    }
+
+    /// A small Z 8 NEF with in-file distortion data and a stated sensor window (`CropHiSpeed`: sensor, size, origin).
+    fn z_nef(window: [u16; 6]) -> Vec<u8> {
+        use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+        let rational = |v: f64| {
+            let mut b = ((v * f64::from(1 << 20)).round() as i32).to_le_bytes().to_vec();
+            b.extend_from_slice(&(1i32 << 20).to_le_bytes());
+            b
+        };
+        // DistortionInfo: version, mode 3 (on), radius 21.6 mm, 4 terms, three coefficients, no zoom
+        let mut d = vec![0u8; 84];
+        d[..6].copy_from_slice(b"0100\x03\x01");
+        d[8..16].copy_from_slice(&[0x9a, 0x59, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00]);
+        d[16..20].copy_from_slice(&4u32.to_le_bytes());
+        for (at, k) in [(20, 0.02), (28, 0.01), (36, -0.1)] {
+            d[at..at + 8].copy_from_slice(&rational(k));
+        }
+        for at in [44, 52, 64] {
+            d[at..at + 8].copy_from_slice(&rational(0.0));
+        }
+        let mut info = IfdBuilder::new();
+        info.set(0x0005, Value::Undefined(d));
+        let mut nef_info = b"Nikon\0\x01\x03\0\0".to_vec();
+        nef_info.extend(TiffWriter::new(ByteOrder::Little, false).write(&[info]).unwrap());
+        let mut raw = IfdBuilder::new();
+        raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+        raw.set(t::IMAGE_WIDTH, Value::Long(vec![6]));
+        raw.set(t::IMAGE_LENGTH, Value::Long(vec![4]));
+        raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+        raw.set(t::COMPRESSION, Value::Short(vec![t::compression::NONE]));
+        raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![2, 1, 1, 0]));
+        raw.set(0xc7d5, Value::Undefined(nef_info));
+        raw.set_image(ImageData::Strips { rows_per_strip: 4, strips: vec![vec![0u8; 6 * 4 * 2]] });
+        let mut note = IfdBuilder::new();
+        note.set(0x001b, Value::Short([3].into_iter().chain(window).collect()));
+        let mut maker_note = b"Nikon\0\x02\x10\0\0".to_vec();
+        maker_note.extend(TiffWriter::new(ByteOrder::Big, false).write(&[note]).unwrap());
+        let mut exif = IfdBuilder::new();
+        exif.set(t::MAKER_NOTE, Value::Undefined(maker_note));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
+        ifd0.set(t::MODEL, Value::Ascii("NIKON Z 8".into()));
+        ifd0.set_child(t::EXIF_IFD, exif);
+        ifd0.add_sub_ifd(raw);
+        TiffWriter::new(ByteOrder::Big, false).write(&[ifd0]).unwrap()
+    }
+
+    /// A probe of the file itself: a checked body's correction starts on for its normal image area, and not where the
+    /// file states a smaller one, also when the stated window can't be matched to the stored frame.
+    #[test]
+    fn a_probed_nef_starts_on_only_for_the_whole_image_area() {
+        for (window, on) in [([6, 4, 6, 4, 0, 0], true), ([100, 80, 6, 4, 36, 0], false), ([100, 80, 8, 4, 36, 0], false)] {
+            let info = super::probe_bytes("a.NEF", &z_nef(window)).unwrap();
+            assert!(info.lens_from_file && info.preview_only.is_none(), "{window:?}: {info:?}");
+            assert_eq!(info.embedded_lens.map(|l| (l.on_by_default, l.warp.is_some())), Some((on, true)), "{window:?}");
+        }
+    }
+
+    /// A checked body's raw that can't be decoded yet imports with the camera's correction on, as its read will confirm.
+    #[test]
+    fn an_undecodable_raw_of_a_checked_body_starts_with_the_correction_on() {
+        // `by`: something else switches the box on itself, so it is not the camera's to take back: no stand-in
+        for (model, preview_only, by, on, stand_in) in [
+            ("NIKON Z 9", true, "", true, true),
+            ("NIKON Z 9", false, "", false, false),
+            ("NIKON D850", true, "", false, false),
+            ("NIKON Z 9", true, "preset", true, false),
+            ("NIKON Z 9", true, "sidecar", true, false),
+        ] {
+            let dir = std::env::temp_dir().join(format!("lcc-pending-lens-{preview_only}-{on}-{by}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.NEF"), b"raw").unwrap();
+            if by == "sidecar" {
+                let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:HasSettings="True" crs:LensProfileEnable="1"/></rdf:RDF></x:xmpmeta>"#;
+                std::fs::write(dir.join("a.xmp"), xmp).unwrap();
+            }
+            let mut s = crate::Session::new().with_fs();
+            if by == "preset" {
+                s.presets.push(lcc_develop::Preset {
+                    id: "user.lens".into(),
+                    name: "lens".into(),
+                    group: "User".into(),
+                    settings: serde_json::json!({"optics": {"lens_profile": true}}),
+                    favorite: false,
+                    builtin: false,
+                });
+                // (a raw shown from its embedded picture gets the default for rendered files)
+                s.import_defaults.other_preset = Some("user.lens".into());
+            }
+            s.media.file_probe = Some(std::sync::Arc::new(move |_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    width: 20,
+                    height: 10,
+                    content_hash: Some("h".into()),
+                    preview_only: preview_only.then(|| "not decodable yet".to_string()),
+                    meta: lcc_catalog::Meta { camera_model: model.into(), ..Default::default() },
+                    ..Default::default()
+                })
+            }));
+            s.execute("library.import", &serde_json::json!({"paths": [dir.join("a.NEF").to_string_lossy()]})).unwrap();
+            let p = s.catalog.photos().next().unwrap();
+            assert_eq!(p.develop.optics.lens_profile, on, "{model}, preview only = {preview_only}, {by}");
+            assert_eq!(p.embedded_lens.is_some(), stand_in, "{model}, {by}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_camera_corrects_its_own_lens_only_in_its_raw_from_a_checked_body() {
+        for (extension, model, own) in [
+            ("NEF", "NIKON Z 9", true),
+            ("nef", "NIKON Z 9 ", true),
+            ("NEFX", "NIKON Z f", true),
+            ("JPG", "NIKON Z 9", false),
+            ("", "NIKON Z 9", false),
+            ("NEF", "NIKON D850", false),
+            ("NEF", "", false),
+        ] {
+            assert_eq!(camera_corrects_lens(extension, model), own, "{extension} {model:?}");
+        }
+    }
+
+    /// Only Nikon's own in-file correction is marked as one the camera applies itself.
+    #[test]
+    fn a_nef_correction_starts_on_and_a_dngs_is_not_marked() {
+        let mut raw = lcc_raw::probe_info(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        raw.opcodes.list3 =
+            vec![lcc_raw::Opcode::WarpRectilinear { planes: vec![[1.0, -0.05, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
+        for (format, orientation, marked) in [
+            (lcc_raw::RawFormat::Nef, lcc_geom::Orientation::Normal, true),
+            (lcc_raw::RawFormat::Nef, lcc_geom::Orientation::Rotate90, true),
+            (lcc_raw::RawFormat::Dng, lcc_geom::Orientation::Normal, false),
+        ] {
+            (raw.format, raw.orientation) = (format, orientation);
+            assert_eq!(embedded_lens(&raw).unwrap().on_by_default, marked, "{format:?} {orientation:?}");
+        }
     }
 
     #[test]

@@ -11,16 +11,47 @@ use crate::state::{AppSettings, LaunchLibrary};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatalogDialog {
-    Welcome { parent: String, name: String, demo: bool, updates: bool, foreign: Vec<String> },
-    NewCatalog { parent: String, name: String },
-    Settings { settings: Value },
-    ExportCatalog { parent: String, name: String, scope: String, originals: bool, previews: bool },
+    Welcome {
+        parent: String,
+        name: String,
+        demo: bool,
+        updates: bool,
+        foreign: Vec<String>,
+    },
+    NewCatalog {
+        parent: String,
+        name: String,
+    },
+    Settings {
+        settings: Value,
+    },
+    ExportCatalog {
+        parent: String,
+        name: String,
+        scope: String,
+        originals: bool,
+        previews: bool,
+    },
 
-    ImportCatalog { path: String, plan: Result<Value, String>, rule: String },
+    ImportCatalog {
+        path: String,
+        plan: Result<Value, String>,
+        rule: String,
+    },
 
-    XmpConflict { command: String, ids: Vec<u64>, affected: usize },
+    XmpConflict {
+        command: String,
+        ids: Vec<u64>,
+        affected: usize,
+    },
 
-    Refine { picks: usize, unflagged: usize },
+    Refine {
+        picks: usize,
+        unflagged: usize,
+    },
+
+    #[cfg(not(target_arch = "wasm32"))]
+    RestoreCatalog(crate::restore_ui::Chosen),
 }
 
 #[derive(Default)]
@@ -167,10 +198,19 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
             Ok(json!({"promptAtStartup": on, "atLaunch": app.ui.settings.at_launch}))
         }
         "dialog.catalogSettings" => {
-            let settings = app.session.execute("catalog.info", &json!({})).map(|v| v.field("settings").clone()).unwrap_or_default();
+            let mut settings = app.session.execute("catalog.info", &json!({})).map(|v| v.field("settings").clone()).unwrap_or_default();
+            // a restore that can be undone (read from the folder once, here: not every frame)
+            *settings.field_mut("lastRestore") =
+                app.session.catalog_dir().and_then(|d| lcc_catalog::restore_apply::latest_restore(d).ok().flatten()).map_or(Value::Null, Value::from);
             app.catalog_ui.dialog = Some(CatalogDialog::Settings { settings });
             Ok(Value::Null)
         }
+        "dialog.restoreCatalog" => crate::restore_ui::open_dialog(app, None),
+        "catalog.restore" | "catalog.restoreUndo" | "catalog.restoreFinish" | "catalog.restoreRollback" => {
+            crate::restore_ui::run_replacing(app, id, p)
+        }
+        // the window's Restore button: closes the window and starts the restore beside the session
+        "catalog.restoreStart" => crate::restore_ui::start(app, p),
         "dialog.exportCatalog" => {
             let scope = if app.session.selection.ids.len() > 1 { "selected" } else { "all" };
             let parent = app.session.catalog_dir().and_then(Path::parent).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
@@ -254,12 +294,18 @@ fn new_catalog(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 }
 
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
-    let busy = crate::lightroom_import::is_running(app);
+    let busy = crate::lightroom_import::is_running(app) || app.session.restore_running();
     Some(match id {
         "catalog.new" | "catalog.open" | "catalog.chooser" | "catalog.openRecent" | "catalog.welcome" => !busy,
         "dialog.importCatalog" | crate::legacy::IMPORT_LIBRARY_ID => !busy && app.services.pick_folder.is_some(),
         "dialog.catalogSettings" => app.session.catalog_dir().is_some(),
         "dialog.exportCatalog" => !app.session.catalog.is_empty(),
+        "dialog.restoreCatalog" => {
+            !busy
+                && !app.session.backup_running()
+                && crate::panels::settings::can_switch_library(app).is_ok()
+                && app.session.library.as_ref().is_some_and(|l| l.on_disk)
+        }
         _ => return None,
     })
 }
@@ -300,6 +346,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         CatalogDialog::XmpConflict { command, .. } if command == "photo.readMetadataFromFile" => "Read Metadata from File",
         CatalogDialog::XmpConflict { .. } => "Save Metadata to File",
         CatalogDialog::Refine { .. } => "Refine Photos",
+        CatalogDialog::RestoreCatalog(_) => "Restore Catalog from Backup",
     };
     let mut close = false;
     let mut action: Option<(String, Value)> = None;
@@ -372,6 +419,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         }
                     }
                 }
+                CatalogDialog::RestoreCatalog(chosen) => crate::restore_ui::body(app, ui, &t, chosen, &mut close, &mut action),
                 CatalogDialog::Refine { picks, unflagged } => {
                     ui.label(crate::i18n::tr("Refine Photos unflags the picked photos in view and rejects the unflagged ones. Rejected photos stay as they are."));
                     ui.label(egui::RichText::new(crate::i18n::tr_format!("Picks to unflag: {n}", n = picks)).strong());
@@ -405,7 +453,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         app.catalog_ui.dialog = Some(dlg);
     }
 
-    if !welcoming && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // a question in front (tasks still running) takes the keys: the window stays behind it until it's answered
+    if !welcoming && app.quit_prompt.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
     if close {
@@ -415,7 +464,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         let prev = app.catalog_ui.dialog.take();
         let r = app.run(&cmd, params);
 
+        // tasks are running: the window stays behind the question, so Cancel leaves it as it was (Switch Anyway closes it)
+        let asking = r.as_ref().is_ok_and(|v| v.get("asking").and_then(Value::as_bool) == Some(true));
         let keep = r.is_err()
+            || asking
             || (welcoming && cmd == "catalog.open" && picking_catalog(app) && app.session.library.is_none())
             || matches!(cmd.as_str(), "catalog.backup" | "catalog.checkIntegrity" | "catalog.optimize");
         if keep && app.catalog_ui.dialog.is_none() {
@@ -525,10 +577,15 @@ fn welcome_ui(
 }
 
 fn done_message(cmd: &str, v: &Value) -> Option<String> {
+    // tasks are running: the question about them is up, and nothing is done yet
+    if v.get("asking").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     Some(match cmd {
         "catalog.export" => format!("{}: {}", crate::i18n::tr("Photos exported as a catalog"), v["photos"]),
         "catalog.import" if v["imported"] == true => crate::i18n::tr("Imported from the other catalog").to_string(),
         "catalog.import" => crate::i18n::tr("Nothing to import").to_string(),
+        "catalog.restoreUndo" => crate::i18n::tr("The restore was undone").to_string(),
 
         _ => return None,
     })
@@ -557,7 +614,7 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, label: &str, value: &mut Stri
     });
 }
 
-fn buttons(ui: &mut egui::Ui, ok: &str, widget: &str, close: &mut bool) -> bool {
+pub(crate) fn buttons(ui: &mut egui::Ui, ok: &str, widget: &str, close: &mut bool) -> bool {
     let mut clicked = false;
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -654,7 +711,11 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
         ui.label(egui::RichText::new(format!("{} {}", crate::i18n::tr("Last backup:"), when)).weak());
     }
     ui.horizontal(|ui| {
-        for (cmd, label) in [("catalog.backup", "Back Up Now"), ("catalog.checkIntegrity", "Test Integrity"), ("catalog.optimize", "Optimise")] {
+        let restore = (!s["lastRestore"].is_null()).then_some(("catalog.restoreUndo", "Undo Last Restore"));
+        for (cmd, label) in [("catalog.backup", "Back Up Now"), ("catalog.checkIntegrity", "Test Integrity"), ("catalog.optimize", "Optimise")]
+            .into_iter()
+            .chain(restore)
+        {
             let r = ui.button(crate::i18n::tr(label));
             crate::widgets::register(ui.ctx(), format!("button:{cmd}"), r.rect);
             if r.clicked() {
