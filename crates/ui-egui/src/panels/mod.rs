@@ -27,6 +27,7 @@ pub mod filterbar;
 pub mod folders;
 pub mod genfill;
 pub mod grid;
+pub mod grid_look;
 pub mod histogram;
 pub mod index_controls;
 pub mod keymap;
