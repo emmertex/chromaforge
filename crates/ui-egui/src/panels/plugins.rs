@@ -363,7 +363,10 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
                 return Some(Err("plugins.runItem needs `plugin` and `command`".into()));
             };
             let r = start_command(app, &mut s, plugin, command);
-            if let Some(m) = r.as_ref().ok().and_then(|v| v.get("message")).and_then(Value::as_str) {
+            if let Ok(v) = &r
+                && !say_left_out(app, &ctx, v)
+                && let Some(m) = v.get("message").and_then(Value::as_str)
+            {
                 app.toast(&ctx, m.to_string());
             }
             r
@@ -591,8 +594,8 @@ fn start_command(app: &mut LccApp, s: &mut State, plugin: &str, command: &str) -
     let prepared = app.session.execute("plugin.prepare", &json!({"plugin": plugin, "command": command}));
     app.session.plugin_ask_user = false;
     let prepared = prepared.map_err(|e| e.to_string())?;
-    if let Some(m) = prepared.get("message").and_then(Value::as_str) {
-        return Ok(json!({"message": m}));
+    if prepared.get("message").and_then(Value::as_str).is_some() {
+        return Ok(prepared);
     }
     let fields = prepared.field("dialog").as_array().cloned().unwrap_or_default();
     if let (true, Some(e)) = (fields.is_empty(), prepared.field("error").as_str()) {
@@ -938,10 +941,23 @@ fn report(app: &mut LccApp, ctx: &egui::Context, results: &[Value]) {
         .iter()
         .filter_map(|r| r.get("error").map(|e| format!("{}: {}", r["plugin"].as_str().unwrap_or(""), e.as_str().unwrap_or(""))))
         .collect();
-    if let Some(first) = failed.first() {
-        app.toast_error(ctx, format!("{} {first}", tr("Plug-in export hook failed:")));
-    } else if let Some(m) = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r.field("ok").field("message").as_str()) {
-        app.toast(ctx, m.to_string());
+    let left_out = results.iter().find_map(|r| r.get("filesLeftOut").and_then(Value::as_u64)).map(|left| {
+        tr_format!(
+            "Plug-ins were given only the first {given} exported files; {left} were not.",
+            given = lcc_engine::cmd::plugins::MAX_BATCH,
+            left = left
+        )
+    });
+    let failed = failed.first().map(|first| format!("{} {first}", tr("Plug-in export hook failed:")));
+    // else what the destination has to say (where the upload went, say)
+    let message = results.iter().filter(|r| r.get("destination").is_some()).find_map(|r| r.field("ok").field("message").as_str());
+    let outcome = failed.clone().or_else(|| message.map(str::to_string));
+    if let Some(text) = left_out {
+        app.toast_error(ctx, outcome.map_or_else(|| text.clone(), |o| format!("{text} · {o}")));
+    } else if let Some(failed) = failed {
+        app.toast_error(ctx, failed);
+    } else if let Some(m) = outcome {
+        app.toast(ctx, m);
     }
 }
 
@@ -1637,7 +1653,29 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
     }
 }
 
+/// Say that a command's plug-in wasn't given the whole selection, with the command's own message; `false` when it
+/// was (nothing said). For a job too: said when it starts.
+fn say_left_out(app: &mut LccApp, ctx: &egui::Context, v: &Value) -> bool {
+    let Some(left) = v.get("selectionLeftOut").and_then(Value::as_u64) else { return false };
+    let mut text = tr_format!(
+        "The plug-in was given only the first {given} selected photos; {left} were not.",
+        given = lcc_engine::cmd::plugins::MAX_BATCH,
+        left = left
+    );
+    // the command's message, or what it answered when that was no object
+    let own = v.get("message").and_then(Value::as_str).map(str::to_string);
+    let own = own.or_else(|| v.get("result").map(|r| r.as_str().map_or_else(|| r.to_string(), str::to_string)));
+    if let Some(own) = own {
+        text = format!("{text} · {own}");
+    }
+    app.toast_error(ctx, text);
+    true
+}
+
 fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
+    if say_left_out(app, ctx, v) {
+        return;
+    }
     // a job started: its row shows it, and its message comes when it ends
     if v["running"] == true && v["job"].is_u64() {
         return;
@@ -3281,6 +3319,29 @@ fn field_ui(ui: &mut egui::Ui, scope: &str, f: &Value, values: &mut Value) -> Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plug-in that wasn't given everything is said, after an export and after a command, with whatever else
+    /// there was to say.
+    #[test]
+    fn what_a_plug_in_was_not_given_is_said() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let toast = |app: &mut LccApp| app.ui.take_toast().map(|t| t.text).unwrap_or_default();
+        report(&mut app, &ctx, &[json!({"plugin": "a", "ok": {}, "filesLeftOut": 3})]);
+        assert_eq!(toast(&mut app), "Plug-ins were given only the first 10000 exported files; 3 were not.");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "error": "no", "filesLeftOut": 3})]);
+        let t = toast(&mut app);
+        assert!(t.contains("3 were not") && t.ends_with("a: no"), "{t}");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "destination": "d", "ok": {"message": "Sent"}, "filesLeftOut": 3})]);
+        let t = toast(&mut app);
+        assert!(t.contains("3 were not") && t.ends_with("· Sent"), "{t}");
+        report(&mut app, &ctx, &[json!({"plugin": "a", "ok": {}})]);
+        assert_eq!(toast(&mut app), "");
+        toast_result(&mut app, &ctx, &json!({"message": "Done", "selectionLeftOut": 2}));
+        assert_eq!(toast(&mut app), "The plug-in was given only the first 10000 selected photos; 2 were not. · Done");
+        toast_result(&mut app, &ctx, &json!({"running": true, "job": 1, "selectionLeftOut": 2}));
+        assert!(toast(&mut app).contains("2 were not"), "a job says it when it starts");
+    }
 
     /// The update check runs under a row the user can stop (✕, Quit): the row carries the flag the
     /// check reads between feeds (`check_updates_until`, tested in the engine), and a stopped check ends.

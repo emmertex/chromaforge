@@ -1,4 +1,3 @@
-use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
@@ -19,10 +18,6 @@ fn visible(ctx: &egui::Context) -> Option<Rect> {
 fn custom_level(ctx: &egui::Context) -> &'static str {
     let i = ctx.data(|d| d.get_temp::<usize>(egui::Id::new("navigator-custom"))).unwrap_or(5);
     ZOOM_LEVELS.get(i).map(|l| l.0).unwrap_or("3:1")
-}
-
-pub(crate) fn level_label(name: &str) -> String {
-    ZOOM_LEVELS.iter().find(|l| l.0 == name).map_or_else(|| name.to_string(), |l| format!("{:.0}%", l.1))
 }
 
 fn current(zoom: Zoom) -> Option<&'static str> {
@@ -51,60 +46,6 @@ fn triangle(p: &egui::Painter, c: egui::Pos2, open: bool, col: Color32) {
         vec![c + vec2(-2.0, -3.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 3.5)]
     };
     p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
-}
-
-/// Classic's header: a triangle and the title, and the four zoom presets as text at the right.
-fn classic_zoom_keys(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, hr: Rect, open: bool, custom: &'static str, cur: Option<&'static str>) {
-    triangle(ui.painter(), pos2(hr.left() + 22.0, hr.center().y), open, t.text_dim);
-    ui.painter().text(pos2(hr.left() + 30.0, hr.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Navigator"), t.semibold(12.0), t.text);
-    let mut x = hr.right() - 10.0;
-    let custom_label = level_label(custom);
-    for (key, label) in [("custom", custom_label.as_str()), ("1:1", "100%"), ("fill", "Fill"), ("fit", "Fit")] {
-        let level = if key == "custom" { custom } else { key };
-        let text = crate::i18n::tr(label).to_string();
-        let galley = ui.painter().layout_no_wrap(text.clone(), t.font(11.0), t.text);
-        let arrow = if key == "custom" { 12.0 } else { 0.0 };
-        let bw = galley.size().x + 8.0 + arrow;
-        let r = Rect::from_min_max(pos2(x - bw, hr.top() + 3.0), pos2(x, hr.bottom() - 3.0));
-        x -= bw + 4.0;
-        register(ui.ctx(), format!("navigator:{key}"), r);
-        let (label_r, arrow_r) = if key == "custom" { (r.with_max_x(r.right() - arrow), Some(r.with_min_x(r.right() - arrow))) } else { (r, None) };
-        let resp = ui.interact(label_r, egui::Id::new(("navigator-preset", key)), Sense::click());
-        let on = cur == Some(level);
-        crate::access::choice(&resp, label, on);
-        let arrow_resp = arrow_r.map(|ar| {
-            register(ui.ctx(), "navigator:customMenu", ar);
-            let r = ui.interact(ar, egui::Id::new("navigator-custom-menu"), Sense::click());
-            crate::access::button(&r, crate::i18n::tr("Click Zoom Ratio"));
-            r
-        });
-        let hovered = resp.hovered() || arrow_resp.as_ref().is_some_and(egui::Response::hovered);
-        let col = if on || hovered { t.text } else { t.text_dim };
-        ui.painter().text(pos2(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, text, t.font(11.0), col);
-        if on {
-            ui.painter().line_segment([pos2(r.left() + 3.0, r.bottom()), pos2(r.right() - 3.0, r.bottom())], Stroke::new(1.0, t.text));
-        }
-        if let Some(ar) = &arrow_resp {
-            triangle(ui.painter(), pos2(r.right() - 6.0, r.center().y), true, col);
-            egui::Popup::menu(ar).show(|ui| {
-                for (i, (name, _)) in ZOOM_LEVELS.iter().enumerate() {
-                    if ui.pick_label(*name == custom, level_label(name)).clicked() {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("navigator-custom"), i));
-                        if app.ui.view != ViewMode::Detail {
-                            let _ = app.run("view.loupe", json!({}));
-                        }
-                        let _ = app.run("view.zoomLevel", json!({"level": name}));
-                    }
-                }
-            });
-        }
-        if resp.clicked() {
-            if app.ui.view != ViewMode::Detail {
-                let _ = app.run("view.loupe", json!({}));
-            }
-            let _ = app.run("view.zoomLevel", json!({"level": level}));
-        }
-    }
 }
 
 /// The new look's header: the kit's bar with the chevron and the title at the left, and Fit | Fill | 1:1 | the
@@ -202,7 +143,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if let Some(s) = dense {
         zoom_keys(app, ui, s, hr, title_resp.hovered(), open, custom, cur);
     } else {
-        classic_zoom_keys(app, ui, &t, hr, open, custom, cur);
+        triangle(ui.painter(), pos2(hr.left() + 22.0, hr.center().y), open, t.text_dim);
+        ui.painter().text(pos2(hr.left() + 30.0, hr.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Navigator"), t.semibold(12.0), t.text);
+        // the zoom control sits at the header's right, after the title
+        let size = 11.0;
+        let cw = super::zoom_control::width(app, ui, size);
+        let area = Rect::from_min_max(pos2((hr.right() - 10.0 - cw).max(title.right()), hr.top() + 3.0), pos2(hr.right() - 10.0, hr.bottom() - 3.0));
+        super::zoom_control::show(app, ui, "navigator", area, size);
     }
     if !open {
         return;

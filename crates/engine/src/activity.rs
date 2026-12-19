@@ -28,10 +28,11 @@
 //! carries [`Controls`] ([`TaskGuard::set_controls`]): the commands that pause and resume it and the Settings page with
 //! its options. Frontends show a pause (or resume) button and a gear on its row; `activity.pause` runs the same commands.
 //!
-//! **Why it was stopped**: a stop carries a [`StopReason`] (✕ and `activity.cancel` are [`StopReason::User`], Quit
-//! Anyway [`StopReason::Shutdown`]), so a plug-in can tell a quit from the user. A task that winds down under a
-//! plug-in's code ([`TaskGuard::wind_down`]) gets [`PLUGIN_QUIT_WINDOW`] after a shutdown; past it,
-//! [`Activity::abandon_lapsed`] gives up on it and Quit Anyway stops waiting for it.
+//! **Why it was stopped**: a stop carries a [`StopReason`] (✕ and `activity.cancel` are [`StopReason::User`], Switch
+//! Anyway (opening another catalog) [`StopReason::Switch`], Quit Anyway [`StopReason::Shutdown`]), so a plug-in can
+//! tell a quit or a catalog switch from the user. A task that winds down under a plug-in's code
+//! ([`TaskGuard::wind_down`]) gets [`PLUGIN_QUIT_WINDOW`] after a shutdown or a switch; past it,
+//! [`Activity::abandon_lapsed`] gives up on it and the wait stops waiting for it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -61,8 +62,9 @@ struct Inner {
     finished: Mutex<VecDeque<BatchSummary>>,
     /// [`Activity::set_plugin_window`] in ms; 0 is [`PLUGIN_QUIT_WINDOW`].
     plugin_window_ms: AtomicU64,
-    /// Quit Anyway asked tasks to stop ([`Activity::cancel_all_for`] with [`StopReason::Shutdown`]).
-    shutting_down: AtomicBool,
+    /// Quit Anyway or Switch Anyway asked tasks to stop ([`Activity::cancel_all_for`] with [`StopReason::Shutdown`] or
+    /// [`StopReason::Switch`]): the strongest reason's number, 0 while neither did.
+    winding_down: AtomicU8,
 }
 
 /// Why a task was asked to stop.
@@ -70,16 +72,35 @@ struct Inner {
 pub enum StopReason {
     /// The user or an agent: the row's ✕, `activity.cancel`, the job's own Cancel.
     User,
+    /// Another catalog is being opened (Switch Anyway): the task's catalog is about to close.
+    Switch,
     /// The app is quitting (Quit Anyway).
     Shutdown,
 }
 
 impl StopReason {
+    /// Ordered: a stronger reason outranks one asked before it.
     fn to_u8(self) -> u8 {
         match self {
             StopReason::User => 1,
-            StopReason::Shutdown => 2,
+            StopReason::Switch => 2,
+            StopReason::Shutdown => 3,
         }
+    }
+
+    fn from_u8(n: u8) -> Option<StopReason> {
+        match n {
+            1 => Some(StopReason::User),
+            2 => Some(StopReason::Switch),
+            3 => Some(StopReason::Shutdown),
+            _ => None,
+        }
+    }
+
+    /// The app asked, not the user: the task is told why, it may be stopped even where the user can't
+    /// ([`TaskGuard::stop_only_for_quit`]), and a plug-in's code gets [`PLUGIN_QUIT_WINDOW`] to wind down.
+    pub fn by_app(self) -> bool {
+        self != StopReason::User
     }
 }
 
@@ -299,12 +320,12 @@ struct Entry {
     reason: AtomicU8,
     /// User may stop it (✕, `activity.cancel`); off, only a shutdown does ([`TaskGuard::stop_only_for_quit`]).
     user_stops: AtomicBool,
-    /// When it was told the app is shutting down.
+    /// When it was told the app is shutting down or switching catalogs.
     shutdown_at: Mutex<Option<web_time::Instant>>,
     /// [`TaskGuard::wind_down`] was called: the task gets the plug-in window after a shutdown.
     winds_down: AtomicBool,
     /// What to do if the window lapses ([`TaskGuard::wind_down`]); taken once.
-    on_lapse: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_lapse: Mutex<Option<Box<dyn FnOnce(StopReason) + Send>>>,
     /// [`RUNNING`], [`FINISHING`] or [`ABANDONED`].
     end: AtomicU8,
 }
@@ -343,14 +364,14 @@ impl Entry {
         self.cancellable.store(yes, Ordering::Relaxed);
     }
 
-    /// Set the cancel flag if the task can be cancelled now (see [`Entry::gate`]). A shutdown outranks a user's stop
-    /// asked before it: the task is told the app is quitting.
+    /// Set the cancel flag if the task can be cancelled now (see [`Entry::gate`]). A shutdown or a switch outranks a
+    /// user's stop asked before it: the task is told the app is quitting, or its catalog closing.
     fn try_cancel(&self, why: StopReason) -> bool {
         let _gate = lock(&self.gate);
         match &self.cancel {
-            Some(flag) if self.is_cancellable() && (why == StopReason::Shutdown || self.user_stops.load(Ordering::Relaxed)) => {
+            Some(flag) if self.is_cancellable() && (why.by_app() || self.user_stops.load(Ordering::Relaxed)) => {
                 self.reason.fetch_max(why.to_u8(), Ordering::Relaxed);
-                if why == StopReason::Shutdown {
+                if why.by_app() {
                     lock(&self.shutdown_at).get_or_insert_with(web_time::Instant::now);
                 }
                 // Release: whoever sees the flag (Acquire, in `stop_reason`) sees the reason too
@@ -365,8 +386,8 @@ impl Entry {
     fn stop_reason(&self) -> Option<StopReason> {
         // the flag first: once it reads true, the reason set before it in `try_cancel` is visible
         let cancelled = self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
-        match self.reason.load(Ordering::Relaxed) {
-            2 => Some(StopReason::Shutdown),
+        match StopReason::from_u8(self.reason.load(Ordering::Relaxed)) {
+            Some(why) if why.by_app() => Some(why),
             _ if cancelled => Some(StopReason::User),
             _ => None,
         }
@@ -620,10 +641,11 @@ impl Activity {
         self.cancel_all_for(StopReason::User)
     }
 
-    /// [`Self::cancel_all`], saying why: Quit Anyway's is [`StopReason::Shutdown`].
+    /// [`Self::cancel_all`], saying why: Quit Anyway's is [`StopReason::Shutdown`], Switch Anyway's
+    /// [`StopReason::Switch`].
     pub fn cancel_all_for(&self, why: StopReason) -> usize {
-        if why == StopReason::Shutdown {
-            self.inner.shutting_down.store(true, Ordering::Release);
+        if why.by_app() {
+            self.inner.winding_down.fetch_max(why.to_u8(), Ordering::AcqRel);
         }
         let tasks = lock(&self.inner.tasks);
         tasks.iter().filter(|e| e.try_cancel(why)).count()
@@ -631,13 +653,27 @@ impl Activity {
 
     /// Quit Anyway asked tasks to stop: work that would start now (a plug-in background hook) doesn't.
     pub fn shutting_down(&self) -> bool {
-        self.inner.shutting_down.load(Ordering::Acquire)
+        self.winding_down() == Some(StopReason::Shutdown)
+    }
+
+    /// Quit Anyway or Switch Anyway asked tasks to stop, and which (the quit when both did): work that would start
+    /// now for the catalog open (a plug-in background hook) doesn't.
+    pub fn winding_down(&self) -> Option<StopReason> {
+        StopReason::from_u8(self.inner.winding_down.load(Ordering::Acquire))
     }
 
     /// Quit called off after Quit Anyway (Cancel at a later question): work may start again; already-stopped tasks
-    /// stay stopped.
+    /// stay stopped. A switch under way stays (it ends with [`Self::switch_over`]).
     pub fn quit_called_off(&self) {
-        self.inner.shutting_down.store(false, Ordering::Release);
+        let shutdown = StopReason::Shutdown.to_u8();
+        let _ = self.inner.winding_down.compare_exchange(shutdown, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// The catalog switch Switch Anyway began is over, made or not (its wait ended): work may start again, for the
+    /// catalog open now; already-stopped tasks stay stopped. A quit asked meanwhile still stands.
+    pub fn switch_over(&self) {
+        let switch = StopReason::Switch.to_u8();
+        let _ = self.inner.winding_down.compare_exchange(switch, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// How long a task that winds down ([`TaskGuard::wind_down`]) gets after a shutdown: [`PLUGIN_QUIT_WINDOW`], or
@@ -655,7 +691,7 @@ impl Activity {
         self.inner.plugin_window_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// Gives up on each task told of the shutdown whose window ([`TaskGuard::wind_down`]) has lapsed while it still
+    /// Gives up on each task told of the shutdown (or switch) whose window ([`TaskGuard::wind_down`]) has lapsed while it still
     /// runs: it is abandoned (its own lapse action runs here, outside the registry's lock), and Quit Anyway stops
     /// waiting for it. The tasks given up on now.
     pub fn abandon_lapsed(&self) -> Vec<TaskInfo> {
@@ -674,7 +710,7 @@ impl Activity {
             .map(|e| {
                 let act = lock(&e.on_lapse).take();
                 if let Some(act) = act {
-                    act();
+                    act(e.stop_reason().unwrap_or(StopReason::Shutdown));
                 }
                 e.info()
             })
@@ -687,7 +723,7 @@ impl Activity {
     }
 
     /// Tasks that were asked to stop and still hold their row (not those given up on, [`Self::abandon_lapsed`]): what
-    /// Quit Anyway waits for.
+    /// Quit Anyway (and Switch Anyway) waits for.
     pub fn stopping(&self) -> Vec<TaskInfo> {
         lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && e.is_cancelled() && !e.is_abandoned()).map(|e| e.info()).collect()
     }
@@ -703,7 +739,7 @@ impl Activity {
         lock(&self.inner.tasks).iter().filter(|e| e.must_finish_now()).map(|e| e.info()).collect()
     }
 
-    /// What Quit Anyway waits for, up to [`QUIT_DRAIN`]: the tasks asked to stop that still hold their row
+    /// What Quit Anyway (and Switch Anyway) waits for, up to [`QUIT_DRAIN`]: the tasks asked to stop that still hold their row
     /// ([`Self::stopping`]), and those that must finish ([`Self::running_must_finish`]); never one given up on
     /// ([`Self::abandon_lapsed`]).
     pub fn quit_waits_for(&self) -> Vec<TaskInfo> {
@@ -716,7 +752,7 @@ impl Activity {
 }
 
 /// How long Quit Anyway waits for the tasks it asked to stop and those that must finish, before the process ends
-/// anyway.
+/// anyway; and Switch Anyway, before it gives up and leaves the catalog open.
 pub const QUIT_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a plug-in gets to wind down once quitting tells it to: shorter than [`QUIT_DRAIN`], so a plug-in that
@@ -769,8 +805,8 @@ impl TaskGuard {
         self.entry.set_cancellable(yes);
     }
 
-    /// From now on only a shutdown stops the task: row loses its ✕, `activity.cancel` refuses it, Quit Anyway still
-    /// tells it the app is quitting (a plug-in background hook once its call runs: uninterruptible, but its host calls
+    /// From now on only a shutdown (or a catalog switch) stops the task: row loses its ✕, `activity.cancel` refuses it,
+    /// Quit Anyway and Switch Anyway still tell it the app is quitting or switching (a plug-in background hook once its call runs: uninterruptible, but its host calls
     /// fail from then on). A stop asked before still holds; read the flag after.
     pub fn stop_only_for_quit(&self) {
         let _gate = lock(&self.entry.gate);
@@ -796,8 +832,9 @@ impl TaskGuard {
     }
 
     /// The task runs a plug-in's code, which gets [`Activity::plugin_window`] to wind down after a shutdown. Past it,
-    /// [`Activity::abandon_lapsed`] gives up on the task and runs `on_lapse` (to say so in the plug-in's log).
-    pub fn wind_down(&self, on_lapse: impl FnOnce() + Send + 'static) {
+    /// [`Activity::abandon_lapsed`] gives up on the task and runs `on_lapse` with the reason it was stopped for (to say
+    /// so in the plug-in's log).
+    pub fn wind_down(&self, on_lapse: impl FnOnce(StopReason) + Send + 'static) {
         *lock(&self.entry.on_lapse) = Some(Box::new(on_lapse));
         self.entry.winds_down.store(true, Ordering::Relaxed);
     }
@@ -1274,6 +1311,45 @@ mod tests {
         assert_eq!(own.handle().stop_reason(), Some(StopReason::User));
     }
 
+    /// Switch Anyway is told apart from the user's stop and from a quit: it reaches a task only a quit could stop
+    /// before, a quit asked after it outranks it, and once the switch is over work may start again (a quit still
+    /// stands). A task that winds down gets its window after a switch too, and its lapse hears it was a switch.
+    #[test]
+    fn a_switch_is_told_apart_from_the_user_and_a_quit_outranks_it() {
+        let a = Activity::default();
+        let (crossed, plain, hook) = (a.start("x", "X", Cancel::Yes), a.start("y", "Y", Cancel::Yes), a.start("z", "Z", Cancel::Yes));
+        hook.stop_only_for_quit();
+        a.cancel(crossed.id()).unwrap();
+        assert_eq!(a.winding_down(), None, "the user's stop holds nothing back");
+        assert_eq!(a.cancel_all_for(StopReason::Switch), 3, "every task, the one only the app may stop too");
+        assert_eq!(plain.stop_reason(), Some(StopReason::Switch));
+        assert_eq!(hook.stop_reason(), Some(StopReason::Switch), "a switch reaches what the user can't stop");
+        assert_eq!(crossed.stop_reason(), Some(StopReason::Switch), "a switch after the user's stop tells the task its catalog is closing");
+        assert_eq!(a.winding_down(), Some(StopReason::Switch));
+        assert!(!a.shutting_down(), "a switch is not a quit");
+        a.switch_over();
+        assert_eq!(a.winding_down(), None, "the switch is over: work may start again");
+        assert!(plain.is_cancelled(), "a stopped task stays stopped");
+        // a quit during a switch outranks it, and the end of the switch leaves the quit standing
+        let later = a.start("w", "W", Cancel::Yes);
+        a.cancel_all_for(StopReason::Switch);
+        a.cancel_all_for(StopReason::Shutdown);
+        assert_eq!(later.stop_reason(), Some(StopReason::Shutdown));
+        a.switch_over();
+        assert!(a.shutting_down(), "the quit still stands");
+        // the plug-in window starts at a switch, and the lapse is told why
+        let b = Activity::default();
+        b.set_plugin_window(std::time::Duration::from_millis(50));
+        let heard = Arc::new(Mutex::new(None));
+        let g = b.start("pluginJob", "J", Cancel::Yes);
+        let h = heard.clone();
+        g.wind_down(move |why| *lock(&h) = Some(why));
+        b.cancel_all_for(StopReason::Switch);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(b.abandon_lapsed().len(), 1, "given up on after its window");
+        assert_eq!(*lock(&heard), Some(StopReason::Switch));
+    }
+
     #[test]
     fn a_task_that_winds_down_is_given_up_on_only_after_a_quit_and_its_window() {
         let a = Activity::default();
@@ -1283,7 +1359,7 @@ mod tests {
         let winds = |label: &str| {
             let g = a.start("pluginJob", label, Cancel::Yes);
             let n = lapsed.clone();
-            g.wind_down(move || {
+            g.wind_down(move |_| {
                 n.fetch_add(1, Ordering::Relaxed);
             });
             g

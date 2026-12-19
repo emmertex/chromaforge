@@ -1301,3 +1301,39 @@ fn the_how_and_apply_cards_draw_for_copy_and_move_in_compact() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The Import tab's columns end at the one maximum width when both are saved wider (a window 1000 wide: 320 each).
+#[test]
+fn the_import_columns_have_one_maximum_width() {
+    for (sources, settings) in [(520.0, 520.0), (520.0, 250.0)] {
+        let mut h = app([1000.0, 800.0], "classic");
+        h.settle(SETTLE);
+        exec(&mut h, "dialog.import", json!({}));
+        h.app.ui.import_sources_width = sources;
+        h.app.ui.import_settings_width = settings;
+        h.settle(SETTLE);
+        let (l, r) =
+            (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+        let (want_l, want_r) = (f32::min(sources, 320.0), f32::min(settings, 320.0));
+        assert!((l.width() - want_l).abs() <= 1.0 && (r.width() - want_r).abs() <= 1.0, "{want_l} and {want_r}: {l:?} {r:?}");
+    }
+}
+
+/// Holding Shift while dragging either Import column's inner edge gives both the width.
+#[test]
+fn shift_dragging_an_import_column_sets_both_columns_to_one_width() {
+    let mut h = app([1400.0, 800.0], "classic");
+    h.settle(SETTLE);
+    exec(&mut h, "dialog.import", json!({}));
+    h.app.ui.import_sources_width = 260.0;
+    h.app.ui.import_settings_width = 340.0;
+    h.settle(SETTLE);
+    let r = widget_rect(&h, "panel:importSettings").expect("the settings");
+    let x = r.left() + 1.0;
+    let ok = h.request("ui.drag", json!({"x": x, "y": 400.0, "toX": x - 40.0, "toY": 400.0, "steps": 12, "shift": true}), SETTLE);
+    assert_eq!(ok["ok"], true, "{ok}");
+    h.step();
+    let (l, r) = (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+    assert!((l.width() - r.width()).abs() <= 1.0 && (r.width() - 380.0).abs() <= 3.0, "{l:?} {r:?}");
+    assert_eq!(h.app.ui.import_sources_width, h.app.ui.import_settings_width);
+}

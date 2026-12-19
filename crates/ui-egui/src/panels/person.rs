@@ -272,6 +272,9 @@ pub(crate) fn run_prototype_training(app: &mut LccApp, ctx: &egui::Context, para
                         people = people
                     ),
                 );
+            } else if let Some(why) = r.field("problem").as_str() {
+                app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                app.toast_error(ctx, why.to_string());
             } else if r.field("state").as_str() == Some("scanning") {
                 let total = r.field("total").as_u64().unwrap_or(0);
                 app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));

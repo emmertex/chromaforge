@@ -31,6 +31,11 @@ pub trait PhotoSource {
     fn image16(&self, _photo: &str) -> Option<Rgb16> {
         None
     }
+    /// Why the whole output must stop: the source lost something it was given (a scratch file), so a slot left
+    /// grey with a warning would be wrong. Outputs ask after each page and write nothing once it is set.
+    fn failure(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A 16-bit RGB image (interleaved, row-major, same colour encoding as [`PhotoSource::image`]).
