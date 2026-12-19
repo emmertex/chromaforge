@@ -305,19 +305,17 @@ fn run(h: &mut Headless, command: &str, plugin: &str) -> Value {
 
 /// A command on more photos than a plug-in is given says how many were left out: a job, a message from the prepare
 /// step (nothing runs, and the message may rest on part of the selection), and an answer that is no object.
+/// Each part has its own scope: a second `Installed` made while the first lives waits for it forever.
 #[test]
 fn a_command_on_a_very_large_selection_says_what_was_left_out() {
     let many = lcc_engine::cmd::plugins::MAX_BATCH + 2;
 
-    // (each part has its own plug-in, and the plug-in guard of the one before must be gone when the next is made: a guard
-    // held to the end of the test, shadowed or not, waits for itself)
     {
         let (_plugin, mut h) = demo_with("test.many", &job_module("test.many", &[], r#"{"ok":{}}"#));
         select_many(&mut h, many);
         assert_eq!(run(&mut h, "plugins.runItem", "test.many")["selectionLeftOut"], 2);
         until(&mut h, "the job's note", |h| said(h, ""));
     }
-
     {
         let (_plugin, mut h) = demo_with("test.asks", &command_module("test.asks", true, r#"{"ok":{"message":"Nothing to do"}}"#));
         select_many(&mut h, many);
@@ -327,7 +325,6 @@ fn a_command_on_a_very_large_selection_says_what_was_left_out() {
         assert_eq!(run(&mut h, "plugins.runItem", "test.asks")["selectionLeftOut"], 2);
         until(&mut h, "the note with the message", |h| said(h, "Nothing to do"));
     }
-
     {
         let (_plugin, mut h) = demo_with("test.text", &command_module("test.text", false, r#"{"ok":"All done"}"#));
         assert_eq!(run(&mut h, "plugin.run", "test.text"), "All done", "nothing left out, nothing added");

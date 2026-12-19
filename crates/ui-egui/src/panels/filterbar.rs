@@ -12,6 +12,13 @@ use crate::widgets::register;
 pub const HEIGHT: f32 = 40.0;
 const WIDE: f32 = 1300.0;
 
+/// The kit's drop-down widths in the filter bar: Camera, Lens, Keyword and Faces; Raw and Edited.
+const FIELD_W: f32 = 130.0;
+const FIELD_WIDE: f32 = 156.0;
+/// The kit's Save, Clear and Presets keys.
+const KEY_W: f32 = 156.0;
+
+/// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
 
 fn filter(app: &mut LccApp, patch: Value) {
@@ -20,11 +27,31 @@ fn filter(app: &mut LccApp, patch: Value) {
 
 fn caption(ui: &mut egui::Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        ui.label(egui::RichText::new(crate::i18n::tr(text)).font(egui::FontId::proportional(s.text.body)).color(s.ink));
+        return;
+    }
     ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.font(12.0)).color(t.text_dim));
 }
 
-fn toggle(ui: &mut egui::Ui, id: &str, on: bool, tip: &str, draw: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
+/// A square toggle with an icon or a colour swatch.
+fn toggle(
+    ui: &mut egui::Ui,
+    id: &str,
+    on: bool,
+    tip: &str,
+    mark: crate::look::Mark<'_>,
+    draw: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
     let t = Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // a key of the kit: lit while the filter is on
+        let (r, _) = ui.allocate_exact_size(vec2(s.grid.control_h, s.grid.control_h), Sense::hover());
+        register(ui.ctx(), format!("filter:{id}"), r);
+        let resp = crate::look::parts::key(ui, r, ("filter-toggle", id), mark, if on { crate::look::CHOSEN } else { crate::look::PLAIN });
+        crate::widgets::announce_selected(&resp, crate::i18n::tr(tip), on);
+        return resp.on_hover_text(crate::i18n::tr(tip));
+    }
     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     crate::widgets::announce_selected(&resp, crate::i18n::tr(tip), on);
     register(ui.ctx(), format!("filter:{id}"), r);
@@ -51,14 +78,22 @@ fn toggle(ui: &mut egui::Ui, id: &str, on: bool, tip: &str, draw: impl FnOnce(&e
 
 fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: bool, items: impl FnOnce(&mut LccApp) -> Vec<(String, Value, bool)>) {
     let t = Tokens::get(ui.ctx());
-    let r = crate::widgets::dropdown(
-        ui,
-        &format!("filter-{id}"),
-        if active && matches!(id, "camera" | "lens" | "keyword") { current } else { crate::i18n::tr(current) },
-        t.font(12.5),
-        if active { t.text } else { t.text_label },
-    );
-    if active {
+    let shown = if active && matches!(id, "camera" | "lens" | "keyword") { current } else { crate::i18n::tr(current) };
+    let look = crate::look::dense(ui);
+    let r = if let Some(s) = look {
+        // a drop-down of the kit; one that is at work shows the solid grey of a selection
+        let w = match id {
+            "ratingOp" => s.grid.control_h + s.grid.gutter,
+            "kind" | "edited" => FIELD_WIDE,
+            _ => FIELD_W,
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(w, s.grid.control_h), Sense::hover());
+        register(ui.ctx(), format!("dropdown:filter-{id}"), rect);
+        crate::look::parts::dropdown(ui, rect, ("filter-dropdown", id), shown, if active { crate::look::CHOSEN } else { crate::look::PLAIN })
+    } else {
+        crate::widgets::dropdown(ui, &format!("filter-{id}"), shown, t.font(12.5), if active { t.text } else { t.text_label })
+    };
+    if active && look.is_none() {
         ui.painter().rect_stroke(r.rect.expand(2.0), 4.0, Stroke::new(1.0, t.accent.gamma_multiply(0.7)), StrokeKind::Outside);
     }
     let mut chosen = None;
@@ -189,29 +224,55 @@ fn count(ui: &mut egui::Ui, id: &str, n: usize) {
     let t = Tokens::get(ui.ctx());
     let r = ui.add(egui::Label::new(egui::RichText::new(super::grid::group_digits(n)).font(t.font(10.5)).color(t.text_dim)).selectable(false));
     register(ui.ctx(), id, r.rect);
-    ui.add_space(4.0);
+    ui.add_space(if crate::look::active(ui.ctx()) { 8.0 } else { 4.0 });
 }
 
 pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     let ui = &mut *outer;
     let t = Tokens::get(ui.ctx());
     let two_rows = ui.available_width() < WIDE;
-    let rows_height = if two_rows { 2.0 * HEIGHT - 8.0 } else { HEIGHT };
+    let look = if app.compact() { Some(crate::look::style_of(ui)) } else { None };
+    // the kit: 7 above the first row and under the last, a row every control height and 5
+    let (pad_y, pitch) = look.map_or((4.0, HEIGHT - 8.0), |s| (7.0, s.grid.control_h + 5.0));
+    let rows_height = match look {
+        Some(s) => 2.0 * pad_y + s.grid.control_h + if two_rows { pitch } else { 0.0 },
+        None if two_rows => 2.0 * HEIGHT - 8.0,
+        None => HEIGHT,
+    };
+    // the Metadata columns (issue #218) go under the rows
     let extra = if app.ui.filter_columns.is_empty() { 0.0 } else { COLUMNS_HEIGHT };
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows_height + extra), Sense::hover());
-    let columns_area = (extra > 0.0).then(|| Rect::from_min_max(bar.min + vec2(16.0, rows_height), bar.max - vec2(16.0, 8.0)));
-    ui.painter().rect_filled(bar, 0.0, t.chrome);
+    let side = look.map_or(16.0, |s| s.grid.margin);
+    let columns_area = (extra > 0.0).then(|| Rect::from_min_max(bar.min + vec2(side, rows_height), bar.max - vec2(side, 8.0)));
+    ui.painter().rect_filled(bar, 0.0, look.map_or(t.chrome, |s| s.panel));
     ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, t.divider));
     register(ui.ctx(), "filterbar", bar);
     let f = app.session.filter.clone();
+    let row_h = look.map_or(HEIGHT - 8.0, |s| s.grid.control_h);
+    let row_rect = |i: f32| Rect::from_min_size(bar.min + vec2(side, pad_y + i * pitch), vec2(bar.width() - 2.0 * side, row_h));
     let row = |ui: &mut egui::Ui, i: f32| {
-        let r = Rect::from_min_size(bar.min + vec2(16.0, 4.0 + i * (HEIGHT - 8.0)), vec2(bar.width() - 32.0, HEIGHT - 8.0));
-        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(row_rect(i)).layout(egui::Layout::left_to_right(egui::Align::Center)));
         c.spacing_mut().item_spacing.x = 4.0;
         c
     };
+    // the kit keeps Raw / Edited and Save / Clear / Presets at the right edge of their rows: a group
+    // of `n` fixed widths whose right end is the row's
+    let group = |ui: &mut egui::Ui, i: f32, widths: &[f32]| {
+        let r = row_rect(i);
+        let w: f32 = widths.iter().sum::<f32>() + 4.0 * widths.len().saturating_sub(1) as f32;
+        let mut c = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_max(egui::pos2(r.right() - w, r.top()), r.max))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        c.spacing_mut().item_spacing.x = 4.0;
+        c
+    };
+    let gap = look.map_or(14.0, |s| s.grid.gutter);
     let mut row1 = row(ui, 0.0);
     let mut row2 = row(ui, 1.0);
+    let mut right1 = group(ui, 0.0, &[FIELD_WIDE, FIELD_WIDE]);
+    let mut right2 = group(ui, if two_rows { 1.0 } else { 0.0 }, &[KEY_W, KEY_W, KEY_W]);
     let ui = &mut row1;
 
     let tally = tally(app, ui.ctx());
@@ -227,11 +288,40 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             .map(|(l, k, op)| (l.to_string(), json!({"ratingOp": k}), f.rating_op == op))
             .collect()
     });
-    if let Some(r) = crate::rating::Rating::new("filter", f.rating).automation_ids("filter:star").show(ui) {
-        let others: Vec<&lcc_catalog::FacetPick> = f.facets.iter().filter(|p| p.field != "rating").collect();
+    let others: Vec<&lcc_catalog::FacetPick> = f.facets.iter().filter(|p| p.field != "rating").collect();
+    if let Some(s) = look {
+        // the kit: five stars in a sunken field; a click on the star the rating is on clears it
+        let sw = crate::look::Draw::of(ui).stars_w();
+        let (field, _) = ui.allocate_exact_size(vec2(sw, s.grid.control_h), Sense::hover());
+        let g = &s.grid;
+        let mut hover = 0usize;
+        let mut clicked = None;
+        for i in 0..5u8 {
+            let cx = field.left() + g.pad + g.icon / 2.0 + f32::from(i) * (g.icon + g.step);
+            let hit = Rect::from_center_size(egui::pos2(cx, field.center().y), vec2(g.icon + g.step, field.height()));
+            let resp = ui.interact(hit, ui.id().with(("filter-star", i)), Sense::click());
+            register(ui.ctx(), format!("filter:star{}", i + 1), hit);
+            crate::widgets::announce_selected(&resp, format!("{} â˜…", i + 1), i < f.rating);
+            if resp.hovered() {
+                hover = usize::from(i) + 1;
+            }
+            if resp.clicked() {
+                clicked = Some(crate::rating::clicked_rating(f.rating, i + 1));
+            }
+        }
+        crate::look::Draw::of(ui).stars(
+            field,
+            usize::from(f.rating),
+            hover,
+            if hover > 0 { crate::look::State::Hover } else { crate::look::State::Normal },
+        );
+        if let Some(r) = clicked {
+            filter(app, json!({"rating": r, "facets": others}));
+        }
+    } else if let Some(r) = crate::rating::Rating::new("filter", f.rating).automation_ids("filter:star").show(ui) {
         filter(app, json!({"rating": r, "facets": others}));
     }
-    ui.add_space(14.0);
+    ui.add_space(gap);
 
     caption(ui, "Flag");
     let lit = f.flags_shown().unwrap_or_default();
@@ -247,7 +337,9 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             _ => Color32::TRANSPARENT,
         };
         let icon = if on && flag == Flag::Pick { Icon::FlagPickFilled } else { icon };
-        let resp = toggle(ui, id, on, tip, |p, r, c| paint(p, r, icon, if color == Color32::TRANSPARENT { c } else { color }));
+        let resp = toggle(ui, id, on, tip, crate::look::Mark::Icon(icon, tip), |p, r, c| {
+            paint(p, r, icon, if color == Color32::TRANSPARENT { c } else { color })
+        });
         count(ui, &format!("filter:count:{id}"), tally.flag(flag));
         if resp.clicked() {
             let args = if ui.input(|i| i.modifiers.command) {
@@ -260,7 +352,7 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             let _ = app.run("library.facetPick", args);
         }
     }
-    ui.add_space(14.0);
+    ui.add_space(gap);
 
     caption(ui, "Label");
     let chosen: Vec<ColorLabel> = f.labels_shown().unwrap_or_default();
@@ -268,7 +360,7 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         let on = chosen.contains(&l);
         let name = format!("{l:?}").to_lowercase();
         let tip = crate::i18n::tr_format!("{} label (click more labels to show any of them)", crate::i18n::color_label(&app.session.catalog, l));
-        let resp = toggle(ui, &format!("label-{name}"), on, &tip, |p, r, _| {
+        let resp = toggle(ui, &format!("label-{name}"), on, &tip, crate::look::Mark::Chip(label_color(l), &tip), |p, r, _| {
             p.circle_filled(r.center(), 5.5, label_color(l));
         });
         count(ui, &format!("filter:count:{name}"), tally.label(l));
@@ -285,14 +377,21 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         }
     }
     let none_on = f.labels_none;
-    let resp = toggle(ui, "label-none", none_on, "Photos without a colour label", |p, r, c| {
-        p.circle_stroke(r.center(), 5.5, Stroke::new(1.5, c));
-    });
+    let resp = toggle(
+        ui,
+        "label-none",
+        none_on,
+        "Photos without a colour label",
+        crate::look::Mark::Chip(t.text_dim, "Photos without a colour label"),
+        |p, r, c| {
+            p.circle_stroke(r.center(), 5.5, Stroke::new(1.5, c));
+        },
+    );
     count(ui, "filter:count:labelnone", tally.unlabeled);
     if resp.clicked() {
         filter(app, json!({"labelsNone": !none_on}));
     }
-    ui.add_space(14.0);
+    ui.add_space(gap);
 
     const TYPES: [(&str, &str); 7] = [
         ("Photos", "image"),
@@ -310,7 +409,8 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         [one] => crate::i18n::tr(one).to_string(),
         [first, rest @ ..] => format!("{} +{}", crate::i18n::tr(first), rest.len()),
     };
-    picker(app, ui, "kind", &kind_label, !types.is_empty(), |_| {
+    let kui: &mut egui::Ui = if look.is_some() { &mut right1 } else { &mut *ui };
+    picker(app, kui, "kind", &kind_label, !types.is_empty(), |_| {
         std::iter::once(("All types".to_string(), json!({"facetPick": {"field": "kind", "mode": "replace", "values": []}}), types.is_empty()))
             .chain(TYPES.iter().map(|(l, k)| {
                 (l.to_string(), json!({"facetPick": {"field": "kind", "mode": "toggle", "values": [k]}}), types.iter().any(|t| t == k))
@@ -322,7 +422,8 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         Some(true) => "Edited",
         Some(false) => "Unedited",
     };
-    picker(app, ui, "edited", edited_label, f.edited.is_some(), |_| {
+    let kui: &mut egui::Ui = if look.is_some() { &mut right1 } else { &mut *ui };
+    picker(app, kui, "edited", edited_label, f.edited.is_some(), |_| {
         [("Edited or not", Value::Null, None), ("Edited", json!(true), Some(true)), ("Unedited", json!(false), Some(false))]
             .into_iter()
             .map(|(l, v, e)| (l.to_string(), json!({"edited": v}), f.edited == e))
@@ -498,32 +599,70 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     picker(app, ui, "faces", &shown_faces, f.faces.is_some(), move |_| face_items);
 
     let on = !app.ui.filter_columns.is_empty();
-    let resp = toggle(ui, "columns", on, "Metadata columns: click a value to narrow the view", |p, r, c| {
-        let w = r.width() / 3.0;
-        for i in 0..3 {
-            let col = Rect::from_min_size(r.min + vec2(i as f32 * w + 1.0, 1.0), vec2(w - 2.0, r.height() - 2.0));
-            p.rect_stroke(col, 1.0, Stroke::new(1.2, c), StrokeKind::Inside);
-        }
-    });
+    let resp = toggle(
+        ui,
+        "columns",
+        on,
+        "Metadata columns: click a value to narrow the view",
+        crate::look::Mark::Icon(Icon::Columns, "Metadata columns: click a value to narrow the view"),
+        |p, r, c| {
+            let w = r.width() / 3.0;
+            for i in 0..3 {
+                let col = Rect::from_min_size(r.min + vec2(i as f32 * w + 1.0, 1.0), vec2(w - 2.0, r.height() - 2.0));
+                p.rect_stroke(col, 1.0, Stroke::new(1.2, c), StrokeKind::Inside);
+            }
+        },
+    );
     register(ui.ctx(), "button:filterColumns", resp.rect);
     if resp.clicked() {
         let _ = app.run("view.filterColumns", json!({"show": !on}));
     }
 
-    ui.add_space(14.0);
+    // save / clear
     let filtering = app.session.filter != Default::default();
-    let save = ui.add_enabled(filtering, egui::Button::new(egui::RichText::new(crate::i18n::tr("Save as Smart Collection…")).font(t.font(12.5))));
-    register(ui.ctx(), "button:filterSave", save.rect);
-    if save.clicked() {
-        let _ = app.run("dialog.newSmartAlbum", json!({}));
+    if look.is_some() {
+        let ui: &mut egui::Ui = &mut right2;
+        let key = |ui: &mut egui::Ui, id: &str, label: &str, on: bool| {
+            let (r, _) = ui.allocate_exact_size(vec2(KEY_W, row_h), Sense::hover());
+            register(ui.ctx(), format!("button:{id}"), r);
+            // the same face as the drop-downs beside it, so the row reads as one set of fields
+            let is = crate::look::Is::when(on);
+            let resp = ui.interact(r, ui.id().with(("filter-key", id)), crate::look::parts::sense(is));
+            let state = crate::look::parts::state_of(&resp, is);
+            let d = crate::look::Draw::of(ui);
+            d.face(r, d.round(), &d.s.field.at(state).clone());
+            let t = crate::look::parts::Text { color: d.ink(state), ..d.body() };
+            d.text(r.shrink2(vec2(d.s.grid.pad, 0.0)), egui::Align::Center, r.center().y, t, crate::i18n::tr(label));
+            resp
+        };
+        if key(ui, "filterSave", "Save as Smart Collection…", filtering).clicked() {
+            let _ = app.run("dialog.newSmartAlbum", json!({}));
+        }
+        if key(ui, "filterClear", "Clear", filtering).clicked() {
+            app.ui.search.clear();
+            let _ = app.run("library.clearFilter", json!({}));
+        }
+    } else {
+        ui.add_space(14.0);
+        let save = ui.add_enabled(filtering, egui::Button::new(egui::RichText::new(crate::i18n::tr("Save as Smart Collection…")).font(t.font(12.5))));
+        register(ui.ctx(), "button:filterSave", save.rect);
+        if save.clicked() {
+            let _ = app.run("dialog.newSmartAlbum", json!({}));
+        }
+        let clear = ui.add_enabled(filtering, egui::Button::new(egui::RichText::new(crate::i18n::tr("Clear")).font(t.font(12.5))));
+        register(ui.ctx(), "button:filterClear", clear.rect);
+        if clear.clicked() {
+            app.ui.search.clear();
+            let _ = app.run("library.clearFilter", json!({}));
+        }
     }
-    let clear = ui.add_enabled(filtering, egui::Button::new(egui::RichText::new(crate::i18n::tr("Clear")).font(t.font(12.5))));
-    register(ui.ctx(), "button:filterClear", clear.rect);
-    if clear.clicked() {
-        app.ui.search.clear();
-        let _ = app.run("library.clearFilter", json!({}));
-    }
-    let presets = crate::widgets::dropdown(ui, "filterPresets", crate::i18n::tr("Presets"), t.font(12.5), t.text);
+    // filter presets: apply one, save the current filter, delete
+    let presets = if let Some(s) = look {
+        let (r, _) = right2.allocate_exact_size(vec2(KEY_W, s.grid.control_h), Sense::hover());
+        crate::look::parts::dropdown(&right2, r, "filter-presets", crate::i18n::tr("Presets"), crate::look::PLAIN)
+    } else {
+        crate::widgets::dropdown(ui, "filterPresets", crate::i18n::tr("Presets"), t.font(12.5), t.text)
+    };
     register(ui.ctx(), "button:filterPresets", presets.rect);
     egui::Popup::menu(&presets).show(|ui| {
         let names: Vec<String> = app.session.filter_presets.iter().map(|f| f.name.clone()).collect();

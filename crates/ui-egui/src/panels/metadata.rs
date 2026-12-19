@@ -24,6 +24,16 @@ pub fn preset_ids() -> Vec<&'static str> {
     PRESETS.iter().map(|(k, _)| *k).collect()
 }
 
+/// The panel in the new look (Library's right column); see `metadata_dense.rs`.
+#[path = "metadata_dense.rs"]
+mod dense;
+
+/// The Metadata panel of Library's right column in the new look.
+pub(crate) fn show_dense(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    dense::show(app, ui, id);
+}
+
+/// What `<mixed>` reads as.
 pub const MIXED: &str = "< mixed >";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,52 +408,8 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(crate::i18n::tr("Preset")).size(11.5).color(t.text_dim));
-        let names: Vec<String> = app.session.metadata_presets.iter().map(|m| m.name.clone()).collect();
         let r = egui::ComboBox::from_id_salt("metadata-preset").selected_text(crate::i18n::tr("Apply…")).show_ui(ui, |ui| {
-            for n in &names {
-                if ui.button(n).clicked()
-                    && let Err(e) = app.run("metadata.applyPreset", json!({"name": n, "ids": ids}))
-                {
-                    app.toast_error(ui.ctx(), e);
-                }
-            }
-            if !names.is_empty() {
-                ui.separator();
-            }
-            if ui.button(crate::i18n::tr("Save Current Settings as New Preset…")).clicked() {
-                app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
-                    title: "New Metadata Preset".into(),
-                    hint: "Preset name".into(),
-                    value: String::new(),
-                    command: "metadata.savePreset".into(),
-                    params: json!({"only": ["title", "headline", "caption", "descriptionWriter", "category", "supplementalCategories", "subjectCode", "copyright", "copyrightStatus", "usageTerms", "copyrightUrl", "creator", "creatorJobTitle", "creatorAddress", "creatorCity", "creatorState", "creatorPostalCode", "creatorCountry", "creatorPhone", "creatorEmail", "creatorWebsite", "location", "city", "state", "country", "countryCode", "keywords"]}),
-                    key: "name".into(),
-                });
-            }
-            for n in &names {
-                if ui.button(format!("{} “{n}”…", crate::i18n::tr("Rename"))).clicked() {
-                    app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
-                        title: "Rename Metadata Preset".into(),
-                        hint: "Preset name".into(),
-                        value: n.clone(),
-                        command: "metadata.renamePreset".into(),
-                        params: json!({"name": n}),
-                        key: "newName".into(),
-                    });
-                }
-            }
-            for n in &names {
-                if ui.button(format!("{} “{n}”", crate::i18n::tr("Delete"))).clicked() {
-                    let _ = app.run("metadata.deletePreset", json!({"name": n}));
-                }
-            }
-            ui.separator();
-            if ui.button(crate::i18n::tr("Import Presets…")).clicked() {
-                let _ = app.run("file.importPresets", json!({}));
-            }
-            if !names.is_empty() && ui.button(crate::i18n::tr("Export Metadata Presets…")).clicked() {
-                let _ = app.run("file.exportMetadataPresets", json!({}));
-            }
+            preset_menu(app, ui, ids);
         });
         register(ui.ctx(), "metadata:preset", r.response.rect);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -463,6 +429,57 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
             }
         });
     });
+}
+
+/// The metadata preset drop-down's list: apply, save as new, rename, delete, import, export.
+fn preset_menu(app: &mut LccApp, ui: &mut egui::Ui, ids: &[u64]) {
+    let names: Vec<String> = app.session.metadata_presets.iter().map(|m| m.name.clone()).collect();
+    for n in &names {
+        if ui.button(n).clicked()
+            && let Err(e) = app.run("metadata.applyPreset", json!({"name": n, "ids": ids}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+    if !names.is_empty() {
+        ui.separator();
+    }
+    if ui.button(crate::i18n::tr("Save Current Settings as New Preset…")).clicked() {
+        app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
+            title: "New Metadata Preset".into(),
+            hint: "Preset name".into(),
+            value: String::new(),
+            command: "metadata.savePreset".into(),
+            params: json!({"only": ["title", "headline", "caption", "descriptionWriter", "category", "supplementalCategories", "subjectCode", "copyright", "copyrightStatus", "usageTerms", "copyrightUrl", "creator", "creatorJobTitle", "creatorAddress", "creatorCity", "creatorState", "creatorPostalCode", "creatorCountry", "creatorPhone", "creatorEmail", "creatorWebsite", "location", "city", "state", "country", "countryCode", "keywords"]}),
+            key: "name".into(),
+        });
+    }
+    for n in &names {
+        if ui.button(format!("{} “{n}”…", crate::i18n::tr("Rename"))).clicked() {
+            app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
+                title: "Rename Metadata Preset".into(),
+                hint: "Preset name".into(),
+                value: n.clone(),
+                command: "metadata.renamePreset".into(),
+                params: json!({"name": n}),
+                key: "newName".into(),
+            });
+        }
+    }
+    for n in &names {
+        if ui.button(format!("{} “{n}”", crate::i18n::tr("Delete"))).clicked() {
+            let _ = app.run("metadata.deletePreset", json!({"name": n}));
+        }
+    }
+    ui.separator();
+    // Lightroom Classic metadata presets, XMP metadata templates, .lcmeta (and anything else
+    // Import Profiles & Presets… takes)
+    if ui.button(crate::i18n::tr("Import Presets…")).clicked() {
+        let _ = app.run("file.importPresets", json!({}));
+    }
+    if !names.is_empty() && ui.button(crate::i18n::tr("Export Metadata Presets…")).clicked() {
+        let _ = app.run("file.exportMetadataPresets", json!({}));
+    }
 }
 
 fn small(ui: &mut egui::Ui, text: &str) {

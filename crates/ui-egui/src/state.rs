@@ -646,6 +646,9 @@ pub struct AppSettings {
     /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
     /// never throws away a dialog's choices).
     pub close_dialogs_outside: bool,
+    /// macOS: ⌘W and the window's close button quit the app, as the close button does elsewhere (off: they open
+    /// Open Catalog over the current catalog and leave the app running).
+    pub close_window_quits: bool,
     /// Settings ▸ Connections ▸ External Control: other programs on this machine may control the app through the
     /// control port (a token in the settings folder lets them find and use it). Off by default; `--control` and
     /// `<PREFIX>_CONTROL_PORT` take precedence ([`crate::control_channel`]).
@@ -993,6 +996,7 @@ impl Default for AppSettings {
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,
+            close_window_quits: false,
             external_control: false,
             external_control_port: crate::control_channel::DEFAULT_PORT,
             import_dropped_directly: false,
@@ -2265,6 +2269,10 @@ pub struct UiState {
     /// (its Choose… button, or Settings ▸ Folders): the column takes it on its next frame.
     #[serde(skip)]
     pub export_module_folder: Option<String>,
+    /// A watermark graphic chosen for the Export module's settings column (its Graphic Choose…,
+    /// answered off the UI thread): the column takes it on its next frame.
+    #[serde(skip)]
+    pub export_module_watermark: Option<String>,
     /// Culling: after a rating, flag or colour-label key, move to the next photo.
     pub auto_advance: bool,
     /// Caps Lock is on, as last seen from a letter key: it turns Auto Advance on while it lasts
@@ -3594,6 +3602,7 @@ impl Default for UiState {
             local_roots: Vec::new(),
             local_browse_root: None,
             export_module_folder: None,
+            export_module_watermark: None,
             compare: None,
             reference: None,
             toasts: Vec::new(),

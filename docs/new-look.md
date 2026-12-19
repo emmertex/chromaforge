@@ -143,3 +143,30 @@ colour must differ.
 - **Presets** and **Versions**: preset groups as trays; the version rows carry a small picture, the name and the time; Named and Auto as card tabs.
 - **Publish services** and **Import sources** take the same rows. Classic draws as before.
 
+## Library right panel and Import settings (package nui-libright)
+
+- **Library right column**: Quick Develop, Keywording, Keyword List and Metadata as cards on the kit's form: a label column, 22 px rows, joined keys for the stepping buttons, tabs over the keyword chips, the keyword set drop-down and the sync bar at the foot.
+- **Metadata**: its own dense form (`panels/metadata_dense.rs`), with the preset drop-down and Copy / Paste.
+- **Import tab**: the settings column on the same form (Transfer, Into, folders, rename template, Apply cards), and the bottom bar with Show, Take and Import. Narrow columns read whole: Transfer and Previews take two rows, the Into path keeps its drive and its end.
+- Classic and Modern draw as before.
+
+## Develop panels (package nui-develop)
+
+- **Top of the right column**: the histogram in a dark well with its reading row (Original Photo, the mode drop-down, the shot info), the joined tool strip (Edit, the tools, Reset), the Tools row (tool profile drop-down and its settings key), Auto / B&W / HDR as keys, and the white balance row.
+- **Sections**: each group of sliders is a card with its name in the label column (Tone, Presence, Sharpening, Noise Reduction, Lens Corrections, Effects, Calibration and the rest); Primaries, HSL and the Tone Curve use card tabs and a footer row; Retouch, Lens Corrections, Transform, Point Color and Color Grading take the same cards.
+- **Crop tool**: its own panel with Aspect, the rotate and flip keys, Angle, Straighten, Auto and Constrain to Image.
+- Classic and Modern draw as before; the tool profiles, Contrast Mode, Lens Blur, Glow and Vignette style keep their places.
+
+## Masks and Remove (package nui-masks)
+
+- **Masks panel**: Create New Mask as a grid of keys in a card, the Masks list with pictures, eye, add and delete keys and sub-masks, the Add / Subtract / Intersect / Invert row, Refine Edges and Feather, the overlay card and the Effect and Amount rows.
+- **Local adjustment sliders** sit in cards under section bars; Curve, Color Mixer and Point Color are section bars of their own.
+- **Brush, Remove and Red Eye**: the brush settings, the selected spot, the Special card (Cables, Dust) and the Generative Fill keys use the same card rows.
+- Classic and Modern draw as before; the detached mask list, Path and Lasso masks and the other mask tools keep their places.
+
+## Filter bar, People cards and photo menu (package nui-followup)
+
+- **Filter bar**: kit keys and drop-downs in aligned rows, five stars in a sunken field, Raw/Edited and Save/Clear/Presets at the right, including the no-label key and the type picker.
+- **People and person pages**: face cards use the grey of a grid cell, the count badge and the name under the face, and a white border on the open person.
+- **Photo menu**: the right-click menu lists the shortcut of each command in a column of its own.
+- Classic and Modern draw as before.

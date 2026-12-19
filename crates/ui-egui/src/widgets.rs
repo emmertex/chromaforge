@@ -343,6 +343,20 @@ fn text_scale(font: &egui::FontId) -> f32 {
     if font.size.is_finite() && font.size > 0.0 { (font.size / LABEL_FONT).max(1.0) } else { 1.0 }
 }
 
+fn label_width_key() -> egui::Id {
+    egui::Id::new("look-slider-label-width")
+}
+
+/// Sets the width of the sliders' name column in the new look until [`end_label_width`].
+pub(crate) fn begin_label_width(ctx: &egui::Context, width: f32) {
+    ctx.data_mut(|d| d.insert_temp(label_width_key(), width));
+}
+
+/// Puts the sliders' name column back to the panel's own width.
+pub(crate) fn end_label_width(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<f32>(label_width_key()));
+}
+
 pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_override: Option<&str>) -> SliderOut {
     slider_laid_out(ui, spec, value, enabled, label_override, None)
 }
@@ -1089,7 +1103,11 @@ impl SliderGeometry {
     /// ([`crate::look::Style::cols`]); the track takes what the label and the number leave.
     fn kit(ui: &Ui, row: Rect) -> Self {
         let s = crate::look::style_of(ui);
-        let cols = s.cols(row.width());
+        // a card narrower than the panel (the mask brush's two halves) keeps shorter names in a narrower column
+        let cols = match ui.ctx().data(|d| d.get_temp::<f32>(label_width_key())) {
+            Some(label_w) => s.cols_with(row.width(), label_w),
+            None => s.cols(row.width()),
+        };
         let g = crate::look::Draw::of(ui).slider_geometry(&cols, row);
         let label = Rect::from_min_size(pos2(row.left() + cols.margin, row.top()), vec2(cols.label_w, row.height()));
         let track = Rect::from_min_max(pos2(g.track.left(), row.top()), pos2(g.track.right(), row.bottom()));
@@ -1268,7 +1286,14 @@ pub const PAD_L: f32 = 12.0;
 pub const PAD_R: f32 = 12.0;
 
 pub fn row_margin(ui: &Ui, classic: egui::Margin, top: i8, bottom: i8) -> egui::Margin {
-    if crate::theme::compact(ui.ctx()) { egui::Margin { left: PAD_L as i8, right: PAD_R as i8, top, bottom } } else { classic }
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: the grid's margin on both sides
+        egui::Margin { left: s.grid.margin as i8, right: s.grid.margin as i8, top, bottom }
+    } else if crate::theme::compact(ui.ctx()) {
+        egui::Margin { left: PAD_L as i8, right: PAD_R as i8, top, bottom }
+    } else {
+        classic
+    }
 }
 
 pub fn row_caption(ui: &mut Ui, id: &str, text: &str) -> Response {
@@ -1320,7 +1345,20 @@ fn dense_section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled:
     if let Some(b) = badge {
         let tw = ui.painter().layout_no_wrap(title.to_string(), t.font(s.text.title), t.text).size().x;
         let x = r.left() + s.grid.margin + s.grid.tick + s.grid.pad + tw + 7.0;
-        section_badge(ui, id, pos2(x, r.center().y), b, &t);
+        // the kit's quiet badge (as a file type's), readable on the bar
+        let d = crate::look::Draw::of(ui);
+        let text = crate::i18n::tr(b);
+        let _ = id;
+        if ui.visuals().dark_mode {
+            d.badge(x - 4.0 + d.badge_w(text), r.center().y, text);
+        } else {
+            // on the light bar the dark plate takes white text, so it reads in Silver and Paper
+            let g = &s.grid;
+            let w = d.badge_w(text);
+            let plate = Rect::from_min_size(pos2(x - 4.0, r.center().y - g.badge_h / 2.0), vec2(w, g.badge_h));
+            ui.painter().rect_filled(plate, 2.0, Color32::from_gray(0x4a));
+            ui.painter().text(plate.center(), Align2::CENTER_CENTER, text, egui::FontId::proportional(s.text.body), Color32::WHITE);
+        }
     }
     let mut toggled = None;
     if let Some(on) = enabled

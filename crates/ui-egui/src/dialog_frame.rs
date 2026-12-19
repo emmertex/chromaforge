@@ -204,7 +204,26 @@ pub fn plain_label_width(label_w: f32, room: f32) -> f32 {
     label_w.min(third).max(90.0)
 }
 
+/// Rows, help text and checkboxes drawn from now on follow the new look's form (`panels::lib_form`: its
+/// label column and 22 pt rows; the Import tab's settings in the Compact layout); returns the previous setting.
+pub fn set_lib_form(ctx: &egui::Context, on: bool) -> bool {
+    let key = Id::new("dialog-form-lib");
+    let was = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    ctx.data_mut(|d| d.insert_temp(key, on));
+    was
+}
+
+/// Rows drawn here follow the new look's form ([`set_lib_form`]).
+pub fn lib_form(ui: &Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(Id::new("dialog-form-lib"))).unwrap_or(false) && crate::look::dense(ui).is_some()
+}
+
+/// One form row: `label` right-aligned in the label column, then the control(s) `add` draws.
 pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if lib_form(ui) {
+        let h = crate::look::style_of(ui).grid.control_h;
+        return crate::panels::lib_form::row(ui, label, h, |ui, _| add(ui));
+    }
     let w = label_width(ui);
     let t = Tokens::get(ui.ctx());
     if plain(ui) {
@@ -280,6 +299,15 @@ pub fn in_control_column<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 pub fn help(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
+    if lib_form(ui) {
+        let d = crate::look::Draw::of(ui);
+        let dim = d.dim();
+        let text = RichText::new(crate::i18n::tr(text)).size(dim.size).color(dim.color);
+        crate::panels::lib_form::flow(ui, "", |ui| {
+            ui.add(egui::Label::new(text).wrap());
+        });
+        return;
+    }
     let text = RichText::new(crate::i18n::tr(text)).size(11.0).color(t.text_dim);
     let max = if plain(ui) { HELP_MAX_W } else { f32::INFINITY };
     in_control_column(ui, |ui| {
@@ -328,6 +356,12 @@ pub fn form_check(ui: &mut Ui, id: &str, value: &mut bool, label: &str) -> bool 
 
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
     let text = text.into();
+    if lib_form(ui) {
+        let h = crate::look::style_of(ui).grid.control_h;
+        let _ = h;
+        // a name too long for the column wraps under itself
+        return crate::panels::lib_form::flow(ui, "", |ui| dense_check(ui, value, text.text()));
+    }
     in_control_column(ui, |ui| if crate::look::active(ui.ctx()) { dense_check(ui, value, text.text()) } else { ui.checkbox(value, text) })
 }
 
