@@ -8,6 +8,7 @@ use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
 use crate::LccApp;
+use crate::look;
 use crate::module::PanelId;
 use crate::theme::Tokens;
 use crate::widgets::register;
@@ -293,7 +294,8 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
     let drag = super::side_column(ui, false, "right_panel", frame, width, crate::state::RIGHT_WIDTH, pair, |ui| {
         // Library: Sync Metadata / Sync Settings under the panels, as Lightroom Classic has them
         let full = ui.available_rect_before_wrap();
-        let bar = egui::Rect::from_min_max(pos2(full.left(), full.bottom() - 44.0), full.max);
+        let bar_h = look::dense(ui).map_or(44.0, |s| s.grid.footer_h);
+        let bar = egui::Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), full.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| library_sync_bar(app, ui, bar));
         let mut rest = egui::Rect::from_min_max(full.min, pos2(full.right(), bar.top()));
         // the histogram pinned above the scrolling panels, as in Develop's Edit panel (folded or
@@ -310,6 +312,23 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
             egui::ScrollArea::vertical().id_salt("classic-right-scroll").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for p in ordered(app, declared) {
+                    if look::dense(ui).is_some() {
+                        let (r, open) = right_header(app, ui, p, declared);
+                        if p == PanelId::KeywordList {
+                            super::keyword_list::header_drop(app, ui, r);
+                            super::keyword_list::header_keys(app, ui, r);
+                        }
+                        if open {
+                            // the new look: sunken cards on the form's columns, no margin of its own
+                            let g = look::style_of(ui).grid;
+                            ui.add_space(g.pad - g.step);
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                body(app, ui, p);
+                            });
+                        }
+                        continue;
+                    }
                     let (r, open) = header(app, ui, p, declared);
                     if p == PanelId::KeywordList {
                         super::keyword_list::header_drop(app, ui, r);
@@ -324,6 +343,10 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
                         });
                     }
                 }
+                if look::dense(ui).is_some() {
+                    // room under the last row, clear of the foot
+                    ui.add_space(look::style_of(ui).grid.footer_h);
+                }
                 crate::widgets::follow_focus(ui);
             });
         });
@@ -336,6 +359,9 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
 /// Library's Sync Metadata and Sync Settings buttons, for the active photo and the rest of the
 /// selection (disabled with one photo selected).
 fn library_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+    if let Some(s) = look::dense(ui) {
+        return dense_sync_bar(app, ui, s, r);
+    }
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
     ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, t.divider));
@@ -358,6 +384,51 @@ fn library_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             }
         });
     });
+}
+
+/// The new look's foot of the column: a raised bar with two keys as wide as the column allows.
+fn dense_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, s: &'static look::Style, r: Rect) {
+    let g = s.grid;
+    let d = look::Draw::of(ui);
+    d.bar(r);
+    let several = app.session.active().is_some() && app.session.selection.ids.len() > 1;
+    let w = crate::widgets::shared_width(r.width() - 2.0 * g.margin, 2, g.step);
+    let y = r.top() + (r.height() - g.footer_key) / 2.0;
+    for (i, (id, name)) in [("syncMetadata", "Sync Metadata"), ("syncSettings", "Sync Settings")].into_iter().enumerate() {
+        let key = Rect::from_min_size(pos2(r.left() + g.margin + (w + g.step) * i as f32, y), vec2(w, g.footer_key));
+        let label = crate::i18n::tr(name);
+        let resp = look::parts::key(ui, key, ("library-sync", id), look::Mark::Text(label), look::Is::when(several));
+        register(ui.ctx(), format!("button:{id}"), key);
+        if resp.clicked() {
+            if i == 0 {
+                if let Err(e) = app.run("photo.syncMetadata", json!({})) {
+                    app.toast_error(ui.ctx(), e);
+                }
+            } else {
+                let _ = app.run("dialog.syncSettings", json!({}));
+            }
+        }
+    }
+}
+
+/// A section's bar of the right column in the new look: the same folding, dragging and menu as the classic
+/// header (`classicPanel:<key>`), drawn with the look's bar.
+fn right_header(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId]) -> (Rect, bool) {
+    let key = state_key(p);
+    let r = super::lib_form::header_rect(ui);
+    let resp = ui.interact(r, ui.id().with(("right-header", p.key())), Sense::click_and_drag());
+    register(ui.ctx(), format!("classicPanel:{}", p.key()), r);
+    if resp.clicked() {
+        let open = is_open_with_key(app, &key);
+        set_open_with_key(app, p, &key, !open);
+    }
+    drag_to_reorder(app, ui, p, side, r, &resp);
+    let open = is_open_with_key(app, &key);
+    let name = crate::i18n::tr(title(p));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, name));
+    look::Draw::of(ui).header(r, name, open, look::parts::state_of(&resp, look::PLAIN));
+    side_menu(app, &resp, side);
+    (r, open)
 }
 
 /// A right-column panel's contents.

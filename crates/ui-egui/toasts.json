@@ -450,6 +450,30 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/import_tab.rs::preset_dense::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast::Importing {n} photos…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/import_tab.rs::bar_dense::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/import_tab.rs::preset_row::toast_error::<e>",
    "class": "failure"
   },
@@ -931,7 +955,19 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast::Settings pasted",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/classic.rs::library_sync_bar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/classic.rs::dense_sync_bar::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1404,6 +1440,10 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/film.rs::one::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/folders.rs::subfolder_photos_item::toast_error::<e>",
    "class": "failure"
   },
@@ -1823,7 +1863,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/metadata.rs::toolbar::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/metadata.rs::preset_menu::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1836,6 +1876,18 @@
   },
   {
    "key": "crates/ui-egui/src/panels/metadata.rs::gps::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata_dense.rs::gps::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata_dense.rs::gps::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/metadata_dense.rs::gps::toast_error::<e>#3",
    "class": "failure"
   },
   {
@@ -2051,6 +2103,10 @@
    "class": "sticky"
   },
   {
+   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast::Hidden: Manage Presets… shows it again",
+   "class": "guidance"
+  },
+  {
    "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast::<applied_message(&pname, &out)>",
    "class": "result",
    "note": "preset.apply: adds skipped AI masks, which the pill does not carry"
@@ -2058,10 +2114,6 @@
   {
    "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast_error::<e>",
    "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast::Hidden: Manage Presets… shows it again",
-   "class": "guidance"
   },
   {
    "key": "crates/ui-egui/src/panels/presets.rs::show_group::toast::Hidden: Manage Presets… shows it again#2",
@@ -2177,6 +2229,14 @@
   },
   {
    "key": "crates/ui-egui/src/panels/quick_develop.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::show_dense::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::dense_steps::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2715,18 +2775,6 @@
   {
    "key": "crates/ui-egui/src/web_module.rs::start::toast_error::<e>#2",
    "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/film.rs::one::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast::Settings pasted",
-   "class": "result"
   }
  ]
 }
