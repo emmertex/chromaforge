@@ -164,3 +164,9 @@ colour must differ.
 - **Brush, Remove and Red Eye**: the brush settings, the selected spot, the Special card (Cables, Dust) and the Generative Fill keys use the same card rows.
 - Classic and Modern draw as before; the detached mask list, Path and Lasso masks and the other mask tools keep their places.
 
+## Filter bar, People cards and photo menu (package nui-followup)
+
+- **Filter bar**: kit keys and drop-downs in aligned rows, five stars in a sunken field, Raw/Edited and Save/Clear/Presets at the right, including the no-label key and the type picker.
+- **People and person pages**: face cards use the grey of a grid cell, the count badge and the name under the face, and a white border on the open person.
+- **Photo menu**: the right-click menu lists the shortcut of each command in a column of its own.
+- Classic and Modern draw as before.
