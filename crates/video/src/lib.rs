@@ -35,7 +35,7 @@ use std::path::Path;
 
 use lcc_raster::Rgb32f;
 
-pub use audio::{AudioBlock, AudioInfo, AudioReader, MAX_CHANNELS, MAX_RANGE_SECONDS, resample};
+pub use audio::{AudioBlock, AudioInfo, AudioReader, MAX_CHANNELS, MAX_RANGE_SECONDS, StreamResampler, resample};
 
 mod audio;
 #[cfg(not(target_arch = "wasm32"))]

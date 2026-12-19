@@ -2,6 +2,7 @@
 //! in [`VideoState::backend`]; without one, commands fail with [`UNAVAILABLE`].
 
 pub mod adapter;
+mod audio_feed;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
 pub mod playback;
