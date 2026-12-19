@@ -457,14 +457,7 @@ pub fn resolve_at(choice: &str, make: Option<&str>, model: &str, lens: Option<&s
 }
 
 /// [`resolve_at`] for a file whose colour tags are known ([`resolve_file`]'s `own_matrix`).
-pub fn resolve_file_at(
-    choice: &str,
-    make: Option<&str>,
-    model: &str,
-    lens: Option<&str>,
-    own_matrix: bool,
-    process: u32,
-) -> Option<Arc<Dcp>> {
+pub fn resolve_file_at(choice: &str, make: Option<&str>, model: &str, lens: Option<&str>, own_matrix: bool, process: u32) -> Option<Arc<Dcp>> {
     let picked = resolve_file(choice, make, model, lens, own_matrix)?;
     let Some(cal) = calibrated_for_lens(make, model, lens).filter(|c| !c.gated.is_empty()) else { return Some(picked) };
     let Some(id) = cal.looks.iter().find(|(_, d)| Arc::ptr_eq(d, &picked)).map(|(i, _)| i.clone()) else { return Some(picked) };
@@ -894,7 +887,15 @@ mod tests {
         assert_eq!(first_colour_source([ColourSource::CameraJpegFit, ColourSource::Calibration]), Some(ColourSource::Calibration));
         assert_eq!(first_colour_source([ColourSource::Calibration, ColourSource::OwnDcp]), Some(ColourSource::OwnDcp));
         assert_eq!(first_colour_source([ColourSource::Database, ColourSource::CameraJpegFit]), Some(ColourSource::CameraJpegFit));
-        let cal = |own_matrix_only| Calibrated { make: "X".into(), names: vec![], lens: None, looks: vec![], gated: vec![], default: None, own_matrix_only };
+        let cal = |own_matrix_only| Calibrated {
+            make: "X".into(),
+            names: vec![],
+            lens: None,
+            looks: vec![],
+            gated: vec![],
+            default: None,
+            own_matrix_only,
+        };
         assert!(calibration_serves(&cal(false), false) && calibration_serves(&cal(false), true));
         assert!(!calibration_serves(&cal(true), false) && calibration_serves(&cal(true), true));
     }

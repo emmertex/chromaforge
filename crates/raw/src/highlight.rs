@@ -503,12 +503,7 @@ fn sources(img: &Rgb32f, prep: &Prepared) -> (Level<3>, Vec<bool>) {
 /// ones (`margin`, by half-resolution cell) are left out, like the colour sources: they were demosaiced partly from
 /// clipped samples, and lens fringes along clipped content would pass for its colour. `colour` gives a rim pixel's
 /// colour (its weight stays its own): see [`reconstruct_how_rim`].
-fn rim(
-    img: &Rgb32f,
-    prep: &Prepared,
-    margin: &(dyn Fn(usize, usize) -> bool + Sync),
-    colour: Option<RimColour<'_>>,
-) -> Level<4> {
+fn rim(img: &Rgb32f, prep: &Prepared, margin: &(dyn Fn(usize, usize) -> bool + Sync), colour: Option<RimColour<'_>>) -> Level<4> {
     let (wb, clip) = (prep.wb, prep.clip);
     let (w, h) = (img.width, img.height);
     let (cw, ch) = (w.div_ceil(4), h.div_ceil(4));

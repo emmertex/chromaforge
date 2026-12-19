@@ -43,9 +43,9 @@ Row-by-row feature breadth tracker ([`target-app-parity.md`](target-app-parity.m
 | Lightroom Classic extras | 107 | 21 | 0 | 0 | — | 37/40 (93%) |
 | BEYOND. Beyond the reference app | 10 | 2 | 0 | 0 | — | — |
 | IMM. Immich integration | 11 | 0 | 0 | 0 | — | 7/7 (100%) |
-| **Total** | 542 | 91 | 8 | 24 | 195/203 (96%) | 175/192 (91%) |
+| **Total** | 543 | 91 | 8 | 24 | 195/203 (96%) | 175/192 (91%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **91.7%** of 641 in-scope rows — P0 98.0% of 203 · P1 95.6% of 192 · P2 83.8% of 241.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **91.7%** of 642 in-scope rows — P0 98.0% of 203 · P1 95.6% of 192 · P2 83.9% of 242.
 <!-- /parity:summary -->
 
 ## Top gaps & shortcut notes

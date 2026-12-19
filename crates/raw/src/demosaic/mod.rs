@@ -210,7 +210,9 @@ fn dispatch(m: &Mosaic, method: Method, opts: Options) -> Rgb32f {
         return match method {
             Method::Bilinear => bilinear::bilinear(m),
             Method::Ppg => xtrans::directional(m),
-            Method::Ahd | Method::AhdBlend | Method::Detail | Method::Rcd => xtrans_ri::demosaic(m, opts.balance).unwrap_or_else(|| xtrans::directional(m)),
+            Method::Ahd | Method::AhdBlend | Method::Detail | Method::Rcd => {
+                xtrans_ri::demosaic(m, opts.balance).unwrap_or_else(|| xtrans::directional(m))
+            }
         };
     }
     if m.w < 4 || m.h < 4 {

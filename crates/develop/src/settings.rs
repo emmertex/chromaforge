@@ -377,9 +377,16 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
     let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     match process {
         Process::V1 | Process::V2 | Process::V3 | Process::V4 | Process::V5 => a,
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 | Process::V15 => {
-            1.0 - (1.0 - a).powi(3)
-        }
+        Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V10
+        | Process::V11
+        | Process::V12
+        | Process::V13
+        | Process::V14
+        | Process::V15 => 1.0 - (1.0 - a).powi(3),
     }
 }
 

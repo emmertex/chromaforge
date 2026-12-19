@@ -683,7 +683,14 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
             deltae::summary(&errors(&model, &l.look, &l.lut, set, &ps)),
         );
         let (b, a) = if before.is_empty() { plain } else { (deltae::summary(&before), deltae::summary(&after)) };
-        let evidence = LookEvidence { name: l.name.clone(), photos: count_photos(&trained), held_out: count_photos(&held), before: b, after: a, since_process: None };
+        let evidence = LookEvidence {
+            name: l.name.clone(),
+            photos: count_photos(&trained),
+            held_out: count_photos(&held),
+            before: b,
+            after: a,
+            since_process: None,
+        };
         rows.push((evidence, plain, !held.is_empty()));
     }
     let gated = rows.iter().filter(|r| r.2).count();

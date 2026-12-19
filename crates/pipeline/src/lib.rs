@@ -31,9 +31,9 @@ pub mod lut;
 pub mod mask_space;
 pub mod mask_tone;
 pub mod masks;
+pub mod meter;
 pub mod mixer_measured;
 pub mod negev_lift;
-pub mod meter;
 pub mod nrc_joint;
 #[cfg(test)]
 mod nrc_joint_reference;
@@ -54,8 +54,8 @@ pub mod source_stage;
 pub mod split_v9;
 pub mod spots;
 pub mod tone;
-pub mod tone_lift;
 pub mod tone_eq;
+pub mod tone_lift;
 pub mod transform;
 pub mod upright;
 pub mod vignetting_calibration;
@@ -1997,6 +1997,7 @@ mod tests_pixel_scale;
 mod tests_plugin_filters;
 #[cfg(test)]
 mod tests_profile_tables;
+#[cfg(test)]
 mod tests_recolor_render;
 #[cfg(test)]
 mod tests_retouch;
