@@ -29,7 +29,13 @@ pub(crate) fn search_folders(app: &mut LccApp, id: PhotoId) -> Vec<String> {
     let view = app.session.visible_cloned();
     let at = view.iter().position(|v| *v == id);
     let around: Vec<PhotoId> = match at {
-        Some(i) => view.get(i.saturating_sub(NEIGHBOURS)..(i + NEIGHBOURS + 1).min(view.len())).unwrap_or_default().iter().copied().filter(|v| *v != id).collect(),
+        Some(i) => view
+            .get(i.saturating_sub(NEIGHBOURS)..(i + NEIGHBOURS + 1).min(view.len()))
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|v| *v != id)
+            .collect(),
         None => view.iter().copied().take(200).collect(),
     };
     let mut homes: HashMap<String, usize> = HashMap::new();
