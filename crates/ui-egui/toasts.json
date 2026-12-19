@@ -2711,6 +2711,14 @@
   {
    "key": "crates/ui-egui/src/panels/film.rs::one::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast::Settings pasted",
+   "class": "result"
   }
  ]
 }

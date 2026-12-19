@@ -1230,6 +1230,11 @@ impl AppSettings {
     }
 }
 
+/// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1, 16:1 — the levels of [`ZOOM_LEVELS`] at or
+/// above 100 %. The Classic bottom bar's zoom control shows the same levels; this list is what the Compact
+/// layout's bottom bar offers.
+pub const CLICK_ZOOMS: [u32; 6] = [100, 200, 300, 400, 800, 1600];
+
 /// The deepest zoom (percent): 16:1.
 pub const MAX_ZOOM: f32 = 1600.0;
 
