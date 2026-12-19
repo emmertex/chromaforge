@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::export::{ExportOptions, ExportPreset, MetadataFields, MetadataGroup, MetadataPolicy as M, export_photo};
 use crate::tests_export_metadata_baseline::{
-    Fixture, G, GROUPS, Kind, LAT, LON, NEVER, assemble, count, fields, fixture, group_fields, kinds, options, preset_groups, show,
+    COPYRIGHT, CREATOR, Fixture, G, GROUPS, Kind, LAT, LON, NEVER, assemble, be32, count, exr_header, fields, fixture, group_fields, kinds, options,
+    preset_groups, show,
 };
 
 fn key(g: G) -> &'static str {
@@ -407,5 +408,189 @@ fn the_dialogs_groups_of_a_choice_and_of_a_format_follow_the_field_lists() {
             };
             assert_eq!(to_group(g).held_by(format), want, "{g:?} in {k:?}");
         }
+    }
+}
+
+/// Every part of an HDR file but its Exif and XMP, in file order: the encoded image data, the gain map image with its
+/// parameters, the colour records, the structure. Only what says where a part sits is taken out, as it moves with the
+/// metadata's length: a JPEG's MPF size of the first image and offset of the second, an AVIF's item offsets (`iloc`,
+/// used to find each item instead).
+fn all_but_metadata(b: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    if b.starts_with(&[0xff, 0xd8]) {
+        let end = b.windows(5).position(|w| w == [0xff, 0xd9, 0xff, 0xd8, 0xff]).map_or(b.len(), |p| p + 2);
+        let mut i = 2;
+        while b[i + 1] != 0xda {
+            let n = 2 + usize::from(u16::from_be_bytes([b[i + 2], b[i + 3]]));
+            let mut seg = b[i..i + n].to_vec();
+            if seg[4..].starts_with(b"MPF\0") {
+                // the two 16-byte image entries end the segment: attributes, size, offset, dependents
+                seg[n - 28..n - 24].fill(0);
+                seg[n - 8..n - 4].fill(0);
+            }
+            if b[i + 1] != 0xe1 {
+                out.push((format!("segment {:02x}", b[i + 1]), seg));
+            }
+            i += n;
+        }
+        out.push(("image data".into(), b[i..end].to_vec()));
+        out.push(("gain map image".into(), b[end..].to_vec()));
+    } else if b.starts_with(b"\x89PNG") {
+        let mut i = 8;
+        while i + 12 <= b.len() {
+            let n = 12 + be32(&b[i..]);
+            let ty = String::from_utf8_lossy(&b[i + 4..i + 8]).to_string();
+            if ty != "eXIf" && !(ty == "iTXt" && b[i + 8..].starts_with(b"XML:com.adobe.xmp")) {
+                out.push((ty, b[i..i + n].to_vec()));
+            }
+            i += n;
+        }
+    } else {
+        // ISOBMFF (AVIF) and the JPEG XL container
+        let boxes = |b: &[u8], at: usize| {
+            let (mut v, mut i) = (Vec::new(), 0);
+            while i + 8 <= b.len() {
+                let n = if be32(&b[i..]) == 0 { b.len() - i } else { be32(&b[i..]) };
+                assert!(n >= 8 && i + n <= b.len(), "a box of {n} bytes at {}", at + i);
+                v.push((String::from_utf8_lossy(&b[i + 4..i + 8]).to_string(), at + i, n));
+                i += n;
+            }
+            v
+        };
+        for (ty, at, n) in boxes(b, 0) {
+            match ty.as_str() {
+                "Exif" | "xml " | "mdat" => {}
+                "meta" => {
+                    let inner = boxes(&b[at + 12..at + n], at + 12);
+                    let find = |t: &str| inner.iter().find(|x| x.0 == t).map(|x| &b[x.1 + 8..x.1 + x.2]);
+                    let iinf = find("iinf").unwrap();
+                    let kinds: Vec<(usize, String)> = boxes(&iinf[if iinf[0] == 0 { 6 } else { 8 }..], 0)
+                        .iter()
+                        .map(|x| &iinf[if iinf[0] == 0 { 6 } else { 8 }..][x.1 + 8..x.1 + x.2])
+                        .map(|d| (usize::from(u16::from_be_bytes([d[4], d[5]])), String::from_utf8_lossy(&d[8..12]).to_string()))
+                        .collect();
+                    for (id, data) in item_data(b, find("iloc").unwrap(), find("idat").unwrap_or_default()) {
+                        let kind = &kinds.iter().find(|k| k.0 == id).unwrap().1;
+                        if kind != "Exif" {
+                            out.push((format!("item {id} {kind}"), data));
+                        }
+                    }
+                    out.extend(inner.iter().filter(|x| x.0 != "iloc").map(|x| (x.0.clone(), b[x.1..x.1 + x.2].to_vec())));
+                }
+                _ => out.push((ty, b[at..at + n].to_vec())),
+            }
+        }
+    }
+    out
+}
+
+/// The bytes of every item an AVIF's `iloc` box lists (ISO/IEC 14496-12, versions 0 to 2), from the file or `idat`.
+fn item_data(file: &[u8], iloc: &[u8], idat: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let version = iloc[0];
+    let mut at = 4;
+    let mut take = |n: usize| {
+        at += n;
+        iloc[at - n..at].iter().fold(0usize, |v, &x| (v << 8) | usize::from(x))
+    };
+    let sizes = take(2);
+    let [offset_size, length_size, base_size, index_size] = [12, 8, 4, 0].map(|s| (sizes >> s) & 15);
+    let count = take(if version < 2 { 2 } else { 4 });
+    (0..count)
+        .map(|_| {
+            let id = take(if version < 2 { 2 } else { 4 });
+            let method = if version > 0 { take(2) & 15 } else { 0 };
+            take(2);
+            let base = take(base_size);
+            let mut data = Vec::new();
+            for _ in 0..take(2) {
+                if version > 0 {
+                    take(index_size);
+                }
+                let (offset, length) = (base + take(offset_size), take(length_size));
+                data.extend(&if method == 1 { idat } else { file }[offset..offset + length]);
+            }
+            (id, data)
+        })
+        .collect()
+}
+
+/// A custom selection leaves the picture of every HDR file as it is under "All": the encoded image data, the gain map
+/// image and its parameters and the colour signalling are the same bytes; only the Exif and XMP differ, and with their
+/// length the places of the parts after them. Gain map JPEG, AVIF and JPEG XL; PQ PNG, AVIF and JPEG XL; HLG AVIF.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn the_picture_of_every_hdr_file_is_the_same_as_under_all() {
+    use crate::export::{ExportFormat as F, HdrCurve, HdrMode, Resize};
+    use lcc_codecs::gainmap;
+    // the demo library's sunset: a sun far above SDR white
+    let mut s = crate::Session::with_demo();
+    let id = s.catalog.photos().find(|p| p.meta.title == "Golden horizon").map(|p| p.id).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "copyright": COPYRIGHT, "creator": CREATOR, "gps": [LAT, LON]})).unwrap();
+    let variants = [
+        ("gain map JPEG", F::Jpeg, HdrMode::SingleLayer, HdrCurve::Pq),
+        ("gain map AVIF", F::Avif, HdrMode::GainMap, HdrCurve::Pq),
+        ("gain map JPEG XL", F::Jxl, HdrMode::GainMap, HdrCurve::Pq),
+        ("PQ PNG", F::Png, HdrMode::SingleLayer, HdrCurve::Pq),
+        ("PQ AVIF", F::Avif, HdrMode::SingleLayer, HdrCurve::Pq),
+        ("HLG AVIF", F::Avif, HdrMode::SingleLayer, HdrCurve::Hlg),
+        ("PQ JPEG XL", F::Jxl, HdrMode::SingleLayer, HdrCurve::Pq),
+    ];
+    let mut wrong = Vec::new();
+    for (name, format, hdr_mode, hdr_transfer) in variants {
+        let all =
+            ExportOptions { format, hdr: true, hdr_mode, hdr_transfer, resize: Some(Resize::long_edge(320)), metadata: M::All, ..Default::default() };
+        let chosen = ExportOptions { metadata: M::Custom, metadata_fields: selection(&[G::Copyright, G::Gps]), ..all.clone() };
+        let (a, c) = (export_photo(&mut s, id, &all, 1).unwrap().bytes, export_photo(&mut s, id, &chosen, 1).unwrap().bytes);
+        assert!(all.hdr_output() && fields(&c).len() < fields(&a).len(), "{name}: an HDR file with less metadata");
+        let (pa, pc) = (all_but_metadata(&a), all_but_metadata(&c));
+        let names = |p: &[(String, Vec<u8>)]| p.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&pa), names(&pc), "{name}: the parts of the file");
+        wrong.extend(pa.iter().zip(&pc).filter(|(x, y)| x != y).map(|(x, _)| format!("{name}: {}", x.0)));
+        // the app's own readers see the same gain map: its samples and its parameters
+        let map = |b: &[u8]| match format {
+            _ if !name.starts_with("gain map") => None,
+            F::Jpeg => gainmap::read_jpeg(b).map(|g| (g.gain.data, format!("{:?}", g.meta))),
+            F::Avif => gainmap::read_avif(b).map(|g| (g.gain.data, format!("{:?}", g.meta))),
+            _ => gainmap::read_jxl(b).map(|g| (g.gain.data, format!("{:?}", g.meta))),
+        };
+        let (ma, mc) = (map(&a), map(&c));
+        assert_eq!(
+            ma.as_ref().is_some_and(|m| m.0.iter().min() < m.0.iter().max()),
+            name.starts_with("gain map"),
+            "{name}: a map with a picture in it"
+        );
+        if ma != mc {
+            wrong.push(format!("{name}: the gain map read back"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} parts differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What the manual says of the two formats with limits. OpenEXR's `owner` is the copyright notice, or the creator name
+/// when Copyright isn't ticked or the photo has no notice; a creator that finds it taken is said. AVIF holds of
+/// Copyright the notice and of Title & caption the caption, and the warning names the rest.
+#[test]
+fn what_openexr_and_avif_hold_of_a_selection() {
+    let mut f = fixture("custom-limits");
+    let owner = |f: &mut Fixture, id, groups: &[G]| {
+        let e = export_photo(&mut f.s, id, &custom(Kind::Exr, groups), 1).unwrap();
+        (exr_header(&e.bytes).owner.map(|t| String::from_utf8(t.bytes().to_vec()).unwrap()), e.warnings.iter().any(|w| w.contains("creator")))
+    };
+    let (rich, other) = (f.rich, f.no_gps);
+    assert_eq!(owner(&mut f, rich, &[G::Copyright]), (Some(COPYRIGHT.into()), false));
+    assert_eq!(owner(&mut f, rich, &[G::Creator]), (Some(CREATOR.into()), false));
+    assert_eq!(owner(&mut f, rich, &[G::Copyright, G::Creator]), (Some(COPYRIGHT.into()), true));
+    f.s.execute("photo.setMeta", &json!({"ids": [other.0], "copyright": ""})).unwrap();
+    assert_eq!(owner(&mut f, other, &[G::Copyright, G::Creator]), (Some(CREATOR.into()), false));
+    assert_eq!(owner(&mut f, other, &[G::Copyright]), (None, false));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let e = export(&mut f, Kind::Avif, &custom(Kind::Avif, &[G::Copyright, G::TitleCaption])).unwrap();
+        let m = lcc_meta::extract(&e.bytes);
+        assert_eq!((m.copyright.as_deref(), m.caption.as_deref()), (Some(COPYRIGHT), Some("Früh am Morgen")));
+        assert_eq!((m.usage_terms, m.copyright_url, m.title, m.headline), (None, None, None, None));
+        assert!(e.warnings.iter().any(|w| w.contains("AVIF") && w.contains("title")), "{:?}", e.warnings);
     }
 }

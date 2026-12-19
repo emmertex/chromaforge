@@ -283,7 +283,7 @@ pub(crate) struct Block {
     pub(crate) bytes: Vec<u8>,
 }
 
-fn be32(b: &[u8]) -> usize {
+pub(crate) fn be32(b: &[u8]) -> usize {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
 }
 
@@ -560,7 +560,7 @@ pub(crate) fn fields(bytes: &[u8]) -> BTreeSet<String> {
 }
 
 /// The layer attributes of an exported OpenEXR, read by the `exr` crate.
-fn exr_header(bytes: &[u8]) -> exr::meta::header::LayerAttributes {
+pub(crate) fn exr_header(bytes: &[u8]) -> exr::meta::header::LayerAttributes {
     use exr::prelude::*;
     let image = read().no_deep_data().largest_resolution_level().all_channels().first_valid_layer().all_attributes();
     image.from_buffered(std::io::Cursor::new(bytes)).expect("a readable EXR").layer_data.attributes
