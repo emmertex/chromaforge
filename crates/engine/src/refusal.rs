@@ -39,6 +39,11 @@ pub enum Advice {
         scratch_bytes: u64,
         free_bytes: u64,
     },
+    /// The disk was asked for and would do, with this much free (the scratch files and the spare).
+    FreeDiskSpace {
+        needed_bytes: u64,
+        free_bytes: u64,
+    },
     RaiseOverride,
     /// The caches are set to keep so much that little is left for a job.
     SmallerCache,
@@ -57,6 +62,16 @@ pub struct Refusal {
     /// `None`: nothing in particular holds it.
     pub holder: Option<Holder>,
     pub advice: Vec<Advice>,
+}
+
+impl Refusal {
+    /// The scratch space the job needs, where the refusal offers to keep its renders on disk instead.
+    pub fn disk_offer(&self) -> Option<u64> {
+        self.advice.iter().find_map(|a| match a {
+            Advice::UseDisk { scratch_bytes, .. } => Some(*scratch_bytes),
+            _ => None,
+        })
+    }
 }
 
 /// A command that only fails, with the kind asked for, so each frontend's tests can follow a typed error from the
@@ -88,6 +103,7 @@ pub fn test_error(params: &serde_json::Value) -> crate::EngineError {
                 sheets: 120,
                 paper_area_mm2: 7_484_400,
                 whole_library: false,
+                reduced: 0,
                 triggers: vec![lcc_print::review::Trigger::Sheets, lcc_print::review::Trigger::Photos],
             },
             msg: msg("confirm this print"),
@@ -130,7 +146,7 @@ mod tests {
         assert_eq!(
             e.wire_data().unwrap(),
             json!({"destination": "printer", "photos": 120, "pages": 120, "sheets": 120, "paperAreaMm2": 7_484_400,
-                "wholeLibrary": false, "triggers": ["sheets", "photos"]})
+                "wholeLibrary": false, "reduced": 0, "triggers": ["sheets", "photos"]})
         );
         assert_eq!(crate::diag_outcome(&e), lcc_diag::Outcome::Cancelled);
         assert_eq!(crate::diag_outcome(&refused("resourceLimit")), lcc_diag::Outcome::Failed);

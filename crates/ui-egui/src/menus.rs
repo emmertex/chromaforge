@@ -863,6 +863,9 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
     }
     let mut params = p.clone();
     if p.get("path").is_none() {
+        // whether the sheet can be made, and is wanted, before a file name is asked for
+        let asked = if p.is_null() { json!({}) } else { p.clone() };
+        lcc_engine::creations::contact_sheet_allowed(&mut app.session, &asked)?;
         let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
         let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
             Picked::Now(paths) => paths,
@@ -2680,23 +2683,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "dialog.contactSheet" => {
             app.ui.dialog = Some(Dialog::ContactSheet { options: lcc_engine::creations::ContactSheetOptions::default() });
             Ok(Value::Null)
-        }
-        // File ▸ Print… / Printer…, Print ▸ Print…, ⌘P: the Print module; in it, its Print button
-        // (to the printer or file its Print Job panel names)
-        "dialog.print" => {
-            if app.ui.module != crate::module::ModuleId::Print {
-                return Some(app.run("module.print", json!({})));
-            }
-            app.run("printui.print", p.clone())
-        }
-        // Print to PDF: the Print module's layout and Print Job settings, as a PDF file
-        "app.print" => {
-            let mut params = p.clone();
-            if !params.is_object() {
-                params = json!({});
-            }
-            *params.field_mut("destination") = json!("pdf");
-            app.run("printui.print", params)
         }
         // File ▸ Export…, ⇧⌘E, the Export buttons: the Export dialog over whatever is on screen, so
         // exporting or cancelling leaves you where you were, with the same photos selected. The

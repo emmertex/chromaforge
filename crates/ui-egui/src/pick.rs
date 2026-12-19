@@ -170,6 +170,13 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     for (p, paths) in answered {
         let params = with_answer(&p.params, p.key, p.kind, &paths);
         match app.run(&p.command, params) {
+            // a book export starts after its save window, so the button that asked never sees what it warns of
+            Ok(v) if p.command == "book.export" => {
+                let warnings: Vec<&str> = v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+                if !warnings.is_empty() {
+                    app.toast(ctx, crate::export_task::warnings_note(&warnings).trim_start_matches(" · ").to_string());
+                }
+            }
             Ok(_) => {}
             Err(e) => app.toast_error(ctx, e),
         }

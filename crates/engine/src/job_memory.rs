@@ -225,17 +225,23 @@ impl MemoryLedger {
         override_bytes: Option<u64>,
     ) -> Result<Claim, Refusal> {
         let mut state = self.lock();
-        let claimed = state.claims.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(c.bytes));
-        let grant = grant(class, machine, claimed, override_bytes);
-        if need > grant.bytes {
-            let refusal = refusal(class, need, grant, claimed, machine);
-            state.last_refusal = Some(refusal.clone());
-            return Err(refusal);
-        }
+        let grant = admit(&mut state, class, need, machine, override_bytes)?;
         state.next = state.next.wrapping_add(1);
         let id = state.next;
         state.claims.push((id, ClaimRow { class, bytes: need, owner }));
         Ok(Claim { ledger: self.clone(), id, grant: grant.bytes })
+    }
+
+    /// Whether a claim of `need` would be granted now, reserving nothing: to refuse a job before asking anything
+    /// about it.
+    pub fn precheck(&self, class: JobClass, need: u64, machine: &MachineMemory, override_bytes: Option<u64>) -> Result<(), Refusal> {
+        admit(&mut self.lock(), class, need, machine, override_bytes).map(|_| ())
+    }
+
+    /// [`Self::precheck`] as a yes or no that leaves no refusal behind: for weighing another way to run a job.
+    pub fn fits(&self, class: JobClass, need: u64, machine: &MachineMemory, override_bytes: Option<u64>) -> bool {
+        let claimed = self.lock().claims.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(c.bytes));
+        need <= grant(class, machine, claimed, override_bytes).bytes
     }
 
     pub fn claims(&self) -> Vec<ClaimRow> {
@@ -245,6 +251,18 @@ impl MemoryLedger {
     pub fn last_refusal(&self) -> Option<Refusal> {
         self.lock().last_refusal.clone()
     }
+}
+
+/// The grant for a job needing `need` beside the claims held, or the refusal (which is kept for the report).
+fn admit(state: &mut State, class: JobClass, need: u64, machine: &MachineMemory, override_bytes: Option<u64>) -> Result<Grant, Refusal> {
+    let claimed = state.claims.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(c.bytes));
+    let grant = grant(class, machine, claimed, override_bytes);
+    if need > grant.bytes {
+        let refusal = refusal(class, need, grant, claimed, machine);
+        state.last_refusal = Some(refusal.clone());
+        return Err(refusal);
+    }
+    Ok(grant)
 }
 
 fn refusal(class: JobClass, need: u64, grant: Grant, claimed: u64, machine: &MachineMemory) -> Refusal {

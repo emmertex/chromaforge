@@ -38,6 +38,14 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/book.rs::toolbar::toast::·",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/book.rs::toolbar::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/book.rs::op::toast_error::<e>",
    "class": "failure"
   },
@@ -1170,6 +1178,10 @@
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
    "class": "failure"
+  },
+  {
+    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
+    "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::<text>#2",
@@ -2373,6 +2385,10 @@
   {
    "key": "crates/ui-egui/src/pick.rs::failed::toast_error::{} {error}\\n{}",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/pick.rs::poll::toast::·",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/pick.rs::poll::toast_error::<e>",

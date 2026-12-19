@@ -97,6 +97,7 @@ All tools include title + all 4 MCP hints. `export`, `render_photo`, `screenshot
 ```
 
 - Typed errors (`cancelled`, `modelMissing`, `resourceLimit`, `needsConfirmation`; `docs/control-protocol.md` → Error replies) also set `structuredContent: {error, errorKind, errorData?}`; `command_batch` step results and `chromaforge-cli run` output lines carry `errorKind`/`errorData` beside `error`. Other errors are the message alone.
+- A large print, `print.render` or contact sheet returns `needsConfirmation`: call it again with `confirmReview` set to the returned `errorData`. A `resourceLimit` whose `advice` holds `useDisk` can be run again with `spill: true`.
 - Command errors → `isError: true` (incl. `--library` write errors: `"saved in memory but not written to disk: <reason>; the app will retry"`). JSON-RPC errors: `-32700` parse, `-32600` invalid request, `-32601` method not found, `-32602` invalid params, `-32002` resource not found.
 
 ## CLI one-shots & subcommands
@@ -128,7 +129,7 @@ chromaforge-cli calibrate --max 300 ~/Pictures/2026
 
 | Variable | Effect |
 |---|---|
-| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit`, `folder.move`, `app.jobMemoryOverride`, `clipboard`, `import` `move`, export `addToPhotos` |
+| `CHROMAFORGE_MCP_SAFE=1` | Refuses `export.addToPhotos`, `ui.clipboard`, `ui.dropFiles`, `app.quit`, `folder.move`, `app.jobMemoryOverride`, `app.printConfirmArea`, `clipboard`, `import` `move`, export `addToPhotos` |
 | `CHROMAFORGE_MCP_DENY=a.b,c.*` | Refuses listed command IDs (exact / `prefix.*`) & tool names |
 | `CHROMAFORGE_MCP_ALLOW_TOOLS=x,y` | Allowlist for `tools/list` and `tools/call` |
 | `CHROMAFORGE_MCP_EXPORT_ROOT=DIR` | Forces export `path`/`dir` to resolve inside `DIR` (blocks `..`, symlinks out, `sameAsOriginal`; checked at export start) |

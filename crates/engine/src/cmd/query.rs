@@ -421,6 +421,18 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             Ok(job_memory(s))
         }),
+        cmd!(query "app.printConfirmArea", "Print Confirmation Paper Area", [], None, "{m2?: square metres of paper a printer job may use before it is asked about (0.01..1000; null = the usual 7.7)}: returns {m2}", always, |s, p| {
+            const ID: &str = "app.printConfirmArea";
+            match p.get("m2") {
+                None => {}
+                Some(Value::Null) => s.print_confirm_area_mm2 = lcc_print::review::CONFIRM_AREA_MM2,
+                Some(v) => {
+                    let m2 = v.as_f64().filter(|m| (0.01..=1000.0).contains(m)).ok_or_else(|| bad(ID, "`m2` must be a number from 0.01 to 1000, or null"))?;
+                    s.print_confirm_area_mm2 = (m2 * 1e6).round() as u64;
+                }
+            }
+            Ok(serde_json::json!({"m2": s.print_confirm_area_mm2 as f64 / 1e6}))
+        }),
         cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number (0 = automatic)}: set the memory budget shared by the caches (automatic: a quarter of the computer's memory, at most 16 GB; by hand at most three quarters of it, `maxBudget`); returns the report", always, |s, p| {
             // missing or null: the report only; anything else must be a number in range (upstream #3706)
             if let Some(v) = p.get("mb").filter(|v| !v.is_null()) {

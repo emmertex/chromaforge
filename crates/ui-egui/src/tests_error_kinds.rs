@@ -300,3 +300,403 @@ fn a_refusal_says_what_holds_the_memory_and_what_to_do() {
     let bare = lines(Basis::Override, None, &[]);
     assert!(bare.lines().count() == 1 && !bare.contains("other apps"), "{bare}");
 }
+
+/// Every way of printing is held to the memory budget (the book's export is checked with the other book tests): a script gets the figures and no dialog, a
+/// person the dialog, and nothing is written.
+#[test]
+fn every_print_entry_refuses_a_job_too_large() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-budget");
+    let path = dir.join("out.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    for command in ["printui.print", "printui.printOne", "app.print", "dialog.print"] {
+        let params = json!({"path": path, "destination": "pdf"});
+        let script = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        assert_eq!(script["errorKind"], "resourceLimit", "{command}: {script}");
+        assert_eq!(h.app.ui.dialog, None, "{command}: a script opens nothing");
+        assert_eq!(h.app.run(command, params).unwrap(), json!({"asked": true, "dialog": "jobRefusal"}), "{command}");
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::JobRefusal { .. })), "{command}");
+        h.app.ui.dialog = None;
+    }
+    assert!(!dir.join("out.pdf").exists() && !h.app.print.busy);
+}
+
+/// A selection over what one job holds is refused, not cut to the first photos.
+#[test]
+fn a_print_of_too_many_photos_is_refused_not_cut() {
+    let mut h = demo();
+    h.app.run("module.print", json!({})).unwrap();
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    let max = lcc_print::job::MAX_PHOTOS;
+    for (command, what, max) in [("printui.print", "a print", max), ("printui.saveCreation", "a saved print", 5_000)] {
+        h.app.session.selection.ids = vec![id; max + 1];
+        let e = h.app.run(command, json!({"destination": "printer", "name": "x"})).unwrap_err();
+        assert!(e.contains(&format!("{} photos are selected and {what} takes at most {max}", max + 1)), "{command}: {e}");
+    }
+}
+
+/// A print over a threshold asks before anything: before a file name, with nothing written, and the yes prints the
+/// photos that were asked about even if the selection has changed since.
+#[test]
+fn a_large_print_is_asked_about_before_a_file_name() {
+    // (a tall window: the File menu's Print must be on screen to be clicked)
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let t = std::time::Duration::from_secs(120);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-review");
+    let path = dir.join("big.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("printui.set", json!({"settings": {"destination": "pdf", "job": {"dpi": 72}}})).unwrap();
+    let ids: Vec<_> = h.app.session.catalog.photos().take(2).map(|p| p.id).collect();
+    let many: Vec<_> = std::iter::repeat_n(ids[0], 201).collect();
+    h.app.session.selection.ids = many.clone();
+    let asked_names = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (count, answer) = (asked_names.clone(), path.clone());
+    h.app.services.picker = Some(Box::new(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+        Ok(rx)
+    }));
+
+    let script = h.request("engine.execute", json!({"command": "printui.print", "params": {}}), t);
+    assert_eq!(script["errorKind"], "needsConfirmation", "{script}");
+    assert_eq!(script["errorData"]["pages"], 201, "{script}");
+    assert_eq!(h.app.ui.dialog, None, "a script opens nothing");
+
+    for command in ["dialog.print", "app.print", "printui.print"] {
+        let asked = h.app.run(command, json!({})).unwrap();
+        assert_eq!(asked, json!({"asked": true, "dialog": "printReview"}), "{command}");
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::PrintReview { .. })), "{command}");
+        h.app.ui.dialog = None;
+    }
+    assert_eq!(asked_names.load(std::sync::atomic::Ordering::SeqCst), 0, "no file name before the question");
+
+    // ⌘P and the menu bar ask too
+    h.app.native_menu = false;
+    h.step();
+    assert_eq!(h.request("ui.key", json!({"key": "p", "cmd": true}), t)["ok"], true);
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::PrintReview { .. })), "shortcut: {:?}", h.app.ui.dialog);
+    h.app.ui.dialog = None;
+    h.step();
+    for widget in ["menu:File", "menuitem:dialog.print"] {
+        let r = h.request("ui.clickWidget", json!({"id": widget}), t);
+        assert_eq!(r["ok"], true, "{widget}: {r}");
+        h.step();
+    }
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::PrintReview { .. })), "menu bar: {:?}", h.app.ui.dialog);
+
+    // the selection moves on; the yes is still about the photos asked about
+    h.app.session.selection.ids = vec![ids[1]];
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
+    assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{:?}", h.app.print.last);
+    let last = h.app.print.last.clone().unwrap();
+    assert_eq!((last["pages"].as_u64(), h.app.ui.dialog.clone()), (Some(201), None), "{last}");
+    assert!(dir.join("big.pdf").exists());
+}
+
+#[test]
+fn a_large_contact_sheet_is_asked_about_before_a_file_name() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(120);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-sheet-review");
+    let path = dir.join("sheet.pdf").to_string_lossy().into_owned();
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    h.app.session.selection.ids = vec![id; 201];
+    let answer = path.clone();
+    h.app.services.picker = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+        Ok(rx)
+    }));
+    h.app.ui.dialog =
+        Some(Dialog::ContactSheet { options: lcc_engine::creations::ContactSheetOptions { columns: 1, rows: 1, ..Default::default() } });
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+    h.step();
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::PrintReview { .. })), "{:?}", h.app.ui.dialog);
+    assert!(h.app.pending_picks.is_empty() && !dir.join("sheet.pdf").exists());
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
+    assert!(h.step_until(t, |h| h.app.export.is_none() && h.app.pending_picks.is_empty() && dir.join("sheet.pdf").exists()), "{:?}", h.app.ui.dialog);
+}
+
+#[test]
+fn the_paper_area_a_print_is_asked_about_is_kept_with_the_settings() {
+    let mut h = demo();
+    let usual = lcc_print::review::CONFIRM_AREA_MM2;
+    h.app.run("app.printConfirmArea", json!({"m2": 2.5})).unwrap();
+    assert_eq!(h.app.ui.settings.print_confirm_area_mm2, 2_500_000);
+    h.step();
+    assert_eq!(h.app.session.print_confirm_area_mm2, 2_500_000);
+    h.app.run("app.printConfirmArea", json!({"m2": null})).unwrap();
+    assert_eq!(h.app.ui.settings.print_confirm_area_mm2, 0);
+    h.step();
+    assert_eq!(h.app.session.print_confirm_area_mm2, usual);
+    // a stored figure out of range is passed over
+    h.app.ui.settings.print_confirm_area_mm2 = 1;
+    h.step();
+    assert_eq!(h.app.session.print_confirm_area_mm2, usual);
+}
+
+#[test]
+fn a_review_says_how_large_the_job_is() {
+    use lcc_print::review::{Review, Trigger};
+    let review = Review {
+        destination: lcc_print::job::Destination::Printer,
+        photos: 120,
+        pages: 60,
+        sheets: 180,
+        paper_area_mm2: 7_900_000,
+        whole_library: true,
+        reduced: 3,
+        triggers: vec![Trigger::Sheets],
+    };
+    let all = crate::panels::dialogs::print_review_lines(&review).join("\n");
+    for part in ["Photos: 120. Pages: 60.", "180 sheets", "7.9 m²", "below the resolution asked for: 3.", "everything shown"] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    let file = Review { destination: lcc_print::job::Destination::Pdf, sheets: 60, paper_area_mm2: 0, whole_library: false, reduced: 0, ..review };
+    assert_eq!(crate::panels::dialogs::print_review_lines(&file).len(), 1);
+}
+
+/// A print whose photos can't be rendered as large as the page needs says so, in the result and in the notice.
+#[test]
+fn a_print_below_its_resolution_says_so() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(120);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-small");
+    let path = dir.join("big.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    // a 40 in square page at 360 ppi asks for more than 12,000 px
+    h.app.run("printui.set", json!({"settings": {"page": {"size": {"w": 2880, "h": 2880}}, "job": {"dpi": 360}}})).unwrap();
+    h.app.run("printui.printOne", json!({"destination": "pdf", "path": path})).unwrap();
+    assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{:?}", h.app.print.last);
+    let last = h.app.print.last.clone().unwrap();
+    assert!(last["warnings"].to_string().contains("below the resolution"), "{last}");
+    let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(shown.contains("1 warning") && shown.contains("below the resolution"), "{shown}");
+}
+
+/// What can't be done is refused before anything is asked: a printer address that is none, a job the computer can't
+/// hold, a photo that isn't there; and an error after the yes is said.
+#[test]
+fn nothing_is_asked_about_a_print_that_cannot_run() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-order");
+    let path = dir.join("x.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("printui.set", json!({"settings": {"destination": "printer", "job": {"dpi": 72}}})).unwrap();
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    h.app.session.selection.ids = vec![id; 51];
+
+    // large enough to be asked about
+    let e = h.app.run_typed("printui.print", json!({"printer": "ipp://127.0.0.1:9/p"})).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NeedsConfirmation, "{e}");
+    assert_eq!(e.data.as_ref().unwrap()["sheets"], 51, "{e}");
+    let e = h.app.run_typed("printui.print", json!({"printer": "not a printer"})).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Other, "the address comes first: {e}");
+    let e = h.app.run_typed("printui.print", json!({"printer": "ipp://127.0.0.1:9/p", "ids": [id.0, u64::MAX]})).unwrap_err();
+    assert!(e.message.contains("no photo"), "{e}");
+
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    let many = vec![id.0; 201];
+    for (command, params) in [
+        ("printui.print", json!({"destination": "pdf", "path": path, "ids": many})),
+        ("export.contactSheet", json!({"path": path, "columns": 1, "rows": 1, "ids": many})),
+        ("print.render", json!({"path": path, "template": "1 Large, Letter", "ids": many})),
+    ] {
+        let e = h.app.run_typed(command, params).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ResourceLimit, "{command} is refused before it is asked about: {e}");
+    }
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": null})).unwrap();
+
+    // a yes to figures that have changed since asks again, with the new ones
+    h.app.run("printui.set", json!({"settings": {"destination": "pdf"}})).unwrap();
+    h.app.session.selection.ids = vec![id; 201];
+    assert_eq!(h.app.run("printui.print", json!({"path": path})).unwrap()["dialog"], "printReview");
+    h.app
+        .run("printui.set", json!({"settings": {"image": {"repeatOne": true}, "layout": {"singleImage": {"grid": {"rows": 2, "cols": 1}}}}}))
+        .unwrap();
+    h.app.session.selection.ids = vec![id];
+    h.app.pending_job.as_mut().unwrap().1["ids"] = json!(vec![id.0; 300]);
+    h.step();
+    for confirm in ["button", "control"] {
+        if confirm == "button" {
+            assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+            h.step();
+        } else {
+            h.app.pending_job.as_mut().unwrap().1["ids"] = json!(vec![id.0; 400]);
+            assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
+        }
+        let Some(Dialog::PrintReview { review }) = &h.app.ui.dialog else { panic!("{confirm}: {:?}", h.app.ui.dialog) };
+        assert_eq!(review.pages, if confirm == "button" { 300 } else { 400 }, "{confirm}");
+        assert!(!dir.join("x.pdf").exists(), "{confirm}");
+    }
+    h.app.ui.dialog = None;
+    h.app
+        .run("printui.set", json!({"settings": {"image": {"repeatOne": false}, "layout": {"singleImage": {"grid": {"rows": 1, "cols": 1}}}}}))
+        .unwrap();
+
+    // the yes, then something is wrong: it is said
+    h.app.session.selection.ids = vec![id; 201];
+    assert_eq!(h.app.run("printui.print", json!({"path": path})).unwrap()["dialog"], "printReview");
+    h.app.print.busy = true;
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+    h.step();
+    let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(shown.contains("already running"), "{shown:?}");
+    assert_eq!(h.app.ui.dialog, None);
+}
+
+/// A print too large for memory offers the disk: one button takes it, and the file is written with nothing left
+/// behind. Where the disk would not help, the dialog only closes.
+#[test]
+fn a_print_too_large_for_memory_offers_the_disk() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(120);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-spill");
+    let root = dir.join("scratch");
+    h.app.session.scratch_dir = Some(root.clone());
+    let path = dir.join("x.pdf").to_string_lossy().into_owned();
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("printui.set", json!({"settings": {"destination": "pdf", "job": {"dpi": 72}}})).unwrap();
+    let ids: Vec<_> = h.app.session.catalog.photos().take(24).map(|p| p.id).collect();
+    h.app.session.selection.ids = ids.clone();
+    let params = json!({"path": path});
+    let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    let e = h.app.run_typed("printui.print", params.clone()).unwrap_err();
+    let needed = e.data.as_ref().unwrap()["needed"].as_u64().unwrap();
+    // nothing fits: no offer, and Close is the only button
+    assert_eq!(h.app.run("printui.print", params.clone()).unwrap()["dialog"], "jobRefusal");
+    let Some(Dialog::JobRefusal { refusal }) = h.app.ui.dialog.clone() else { panic!("{:?}", h.app.ui.dialog) };
+    assert_eq!(refusal.disk_offer(), None);
+    assert!(h.app.pending_job.is_none());
+    h.step();
+    assert_eq!(button_text(&mut h, "button:dialogOk"), "Close");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:dialogCancel"), "nothing to cancel");
+    h.app.ui.dialog = None;
+
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": gib(needed - 1024 * 1024)})).unwrap();
+    assert_eq!(h.app.run("printui.print", params.clone()).unwrap()["dialog"], "jobRefusal");
+    let Some(Dialog::JobRefusal { refusal }) = h.app.ui.dialog.clone() else { panic!("{:?}", h.app.ui.dialog) };
+    assert!(refusal.disk_offer().is_some(), "{refusal:?}");
+    let lines = crate::panels::dialogs::job_refusal_lines(&refusal).join("\n");
+    assert!(lines.contains("use the disk instead"), "{lines}");
+    assert!(!dir.join("x.pdf").exists());
+    // the button that takes the disk says so, and the other one cancels
+    h.step();
+    assert_eq!((button_text(&mut h, "button:dialogOk"), button_text(&mut h, "button:dialogCancel")), ("Use the Disk".into(), "Cancel".into()));
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogCancel"}), t)["ok"], true);
+    h.step();
+    assert!(h.app.ui.dialog.is_none() && !h.app.print.busy && !dir.join("x.pdf").exists(), "Cancel writes nothing");
+    assert_eq!(h.app.run("printui.print", params.clone()).unwrap()["dialog"], "jobRefusal");
+    // the selection moves on; the disk is taken for the photos asked about
+    h.app.session.selection.ids = vec![ids[0]];
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+    assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{:?}", h.app.ui.dialog);
+    let last = h.app.print.last.clone().unwrap();
+    assert_eq!(last["pages"], 24, "{last}");
+    assert!(dir.join("x.pdf").exists());
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none(), "the scratch files are gone");
+    assert_eq!(h.app.ui.dialog, None);
+}
+
+/// The Print module finishes its renders for print: Print Adjustment changes the file.
+#[test]
+fn a_print_is_finished_with_the_print_adjustment() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-finish");
+    h.app.run("module.print", json!({})).unwrap();
+    let mut files = Vec::new();
+    for (name, brightness) in [("plain.pdf", 0.0), ("bright.pdf", 40.0)] {
+        let color = json!({"adjust": true, "brightness": brightness});
+        h.app.run("printui.set", json!({"settings": {"destination": "pdf", "job": {"dpi": 72, "color": color}}})).unwrap();
+        let path = dir.join(name);
+        h.app.print.last = None;
+        h.app.run("printui.print", json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{name}");
+        files.push(std::fs::read(path).unwrap());
+    }
+    assert_ne!(files[0], files[1]);
+}
+
+/// The words painted on a dialog's button.
+fn button_text(h: &mut Headless, id: &str) -> String {
+    let rect = h.app.widgets.iter().find(|(w, _)| w.as_str() == id).map(|(_, r)| *r).unwrap_or(egui::Rect::NOTHING);
+    h.view
+        .painted_shapes()
+        .iter()
+        .filter_map(|s| match s {
+            egui::epaint::Shape::Text(t) if rect.contains(t.visual_bounding_rect().center()) => Some(t.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A job needing both the disk and a yes: the refusal, then the question, then the save window, and the answers hold.
+#[test]
+fn a_large_job_keeps_the_disk_through_the_question_and_the_save_window() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(180);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-print-chain");
+    h.app.session.scratch_dir = Some(dir.join("scratch"));
+    h.app.run("module.print", json!({})).unwrap();
+    h.app.run("printui.set", json!({"settings": {"destination": "pdf", "job": {"dpi": 72}}})).unwrap();
+    let ids: Vec<_> = h.app.session.catalog.photos().take(24).map(|p| p.id).collect();
+    h.app.session.selection.ids = ids.iter().copied().cycle().take(201).collect();
+    let answer = dir.join("chain.pdf").to_string_lossy().into_owned();
+    h.app.services.picker = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+        Ok(rx)
+    }));
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+    let needed = h.app.run_typed("printui.print", json!({})).unwrap_err().data.unwrap()["needed"].as_u64().unwrap();
+    let short = (needed - 1024 * 1024) as f64 / f64::from(1 << 30);
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": short})).unwrap();
+
+    assert_eq!(h.app.run("printui.print", json!({})).unwrap()["dialog"], "jobRefusal");
+    for dialog in ["refusal", "review"] {
+        h.step();
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true, "{dialog}");
+        h.step();
+        if dialog == "refusal" {
+            assert!(matches!(h.app.ui.dialog, Some(Dialog::PrintReview { .. })), "{:?}", h.app.ui.dialog);
+        }
+    }
+    assert!(h.step_until(t, |h| !h.app.print.busy && h.app.print.last.is_some()), "{:?}", h.app.ui.dialog);
+    assert_eq!(h.app.print.last.as_ref().unwrap()["pages"], 201);
+    assert!(dir.join("chain.pdf").exists() && dir.join("scratch").exists());
+}
+
+#[test]
+fn a_refusal_says_how_much_disk_is_missing() {
+    use lcc_engine::refusal::{Advice, Basis, Refusal};
+    let refusal = Refusal {
+        needed: 2 << 30,
+        granted: 1 << 30,
+        basis: Basis::PoolShare,
+        holder: None,
+        advice: vec![Advice::FreeDiskSpace { needed_bytes: 3 << 30, free_bytes: 1 << 30 }],
+    };
+    let lines = crate::panels::dialogs::job_refusal_lines(&refusal).join("\n");
+    assert!(lines.contains("needs 3072 MB of free space, and 1024 MB is free"), "{lines}");
+    assert_eq!(refusal.disk_offer(), None, "nothing to take yet");
+}

@@ -173,6 +173,7 @@ mod source_colour;
 #[cfg(not(target_arch = "wasm32"))]
 mod source_colour_scan;
 pub mod source_report;
+pub mod spill;
 pub mod subject_store;
 pub mod sync;
 mod sync_same;
@@ -917,6 +918,10 @@ pub struct Session {
     pub trash: Option<disk_delete::TrashFn>,
     /// What `app.jobMemoryOverride` set for renders (bytes), for this session.
     pub job_memory_override: Option<u64>,
+    /// The paper a print may use before it is asked about (mm², `app.printConfirmArea`).
+    pub print_confirm_area_mm2: u64,
+    /// Where a print too large for memory keeps its renders ([`spill`]); `None` where there is no such folder.
+    pub scratch_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Session {
@@ -1221,6 +1226,8 @@ impl Session {
             presets_saver: None,
             trash: None,
             job_memory_override: None,
+            print_confirm_area_mm2: lcc_print::review::CONFIRM_AREA_MM2,
+            scratch_dir: spill::default_root(),
         }
     }
 
