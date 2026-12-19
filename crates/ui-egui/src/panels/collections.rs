@@ -39,29 +39,40 @@ pub fn footer(app: &mut LccApp, ui: &mut egui::Ui) {
 
 pub fn import_item(app: &mut LccApp, ui: &mut egui::Ui, parent: Option<u64>) {
     if app.services.pick_list_file.is_some() && ui.button(crate::i18n::tr("Import Collection Definition…")).clicked() {
-        let picked = app.services.pick_list_file.as_mut().map(|f| f()).unwrap_or_default();
-        if let Some(path) = picked.first() {
-            match app.run("album.importDefinition", json!({"path": path, "parent": parent})) {
-                Ok(r) => {
-                    let (n, m) = (r.field("photos").as_u64().unwrap_or(0), r.field("unmatched").as_u64().unwrap_or(0));
-                    app.toast(ui.ctx(), crate::i18n::tr_format!("Collection imported: {n} photos found, {m} not in this catalog", n = n, m = m));
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
-            }
-        }
+        choose_definition_to_import(app, ui.ctx(), parent);
         ui.close();
     }
 }
 
 pub fn export_item(app: &mut LccApp, ui: &mut egui::Ui, id: u64, name: &str) {
     if app.services.save_list_file.is_some() && ui.button(crate::i18n::tr("Export Collection Definition…")).clicked() {
-        let suggested = format!("{}.json", name.replace(['/', '\\', ':'], "-"));
-        let path = app.services.save_list_file.as_mut().and_then(|f| f(&suggested));
-        if let Some(path) = path
-            && let Err(e) = app.run("album.exportDefinition", json!({"id": id, "path": path}))
-        {
-            app.toast_error(ui.ctx(), e);
-        }
+        choose_definition_file(app, ui.ctx(), id, name);
         ui.close();
     }
+}
+
+/// Import Collection Definition…: the file comes back as `album.importDefinition` (into `parent`).
+pub(crate) fn choose_definition_to_import(app: &mut LccApp, ctx: &egui::Context, parent: Option<u64>) {
+    let req = crate::pick::PickRequest::file(
+        crate::i18n::tr("Import Collection Definition…"),
+        crate::i18n::tr("Collection definitions and keyword lists"),
+        &["json", "txt"],
+    );
+    let answer: crate::pick::Answer = |app, ctx, id, p| match app.run(id, p) {
+        Ok(r) => {
+            let (n, m) = (r.field("photos").as_u64().unwrap_or(0), r.field("unmatched").as_u64().unwrap_or(0));
+            app.toast(ctx, crate::i18n::tr_format!("Collection imported: {n} photos found, {m} not in this catalog", n = n, m = m));
+        }
+        Err(e) => app.toast_error(ctx, e),
+    };
+    let now = |s: &mut crate::Services| s.pick_list_file.as_mut().map(|f| f());
+    crate::pick::choose(app, ctx, "album.importDefinition", &json!({"parent": parent}), "path", req, now, Some(answer));
+}
+
+/// Export Collection Definition…: the file comes back as `album.exportDefinition` of collection `id`.
+pub(crate) fn choose_definition_file(app: &mut LccApp, ctx: &egui::Context, id: u64, name: &str) {
+    let suggested = format!("{}.json", name.replace(['/', '\\', ':'], "-"));
+    let req = crate::pick::PickRequest::save(crate::i18n::tr("Export Collection Definition…"), "json", &["json"], suggested.clone());
+    let now = move |s: &mut crate::Services| s.save_list_file.as_mut().map(|f| f(&suggested).into_iter().collect());
+    crate::pick::choose(app, ctx, "album.exportDefinition", &json!({"id": id}), "path", req, now, None);
 }

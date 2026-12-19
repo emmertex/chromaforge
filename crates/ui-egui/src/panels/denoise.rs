@@ -24,7 +24,7 @@ pub struct Ui {
     pub epoch: u64,
     dl_watch: Vec<String>,
     list: Option<(u64, f64, Value)>,
-    rejected: Option<String>,
+    pub(crate) rejected: Option<String>,
 }
 
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
@@ -297,16 +297,8 @@ pub fn other_models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         .busy(installing)
         .widget("denoise:installFile")
         .show(ui);
-    if r.clicked()
-        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f().into_iter().next())
-    {
-        match app.session.execute("denoise.models.inspect", &json!({"path": path})) {
-            Ok(info) => {
-                app.caches.denoise.rejected = None;
-                app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info, accepted: false });
-            }
-            Err(e) => app.caches.denoise.rejected = Some(plain(&e)),
-        }
+    if r.clicked() {
+        choose_model_file(app, ui.ctx());
     }
     if let Some(why) = &app.caches.denoise.rejected {
         hint(ui, t, why);
@@ -659,6 +651,23 @@ pub fn install(app: &mut LccApp, info: &Value, accepted: bool) -> Result<Value, 
     r
 }
 
+/// `dialog.denoiseModel {path}`: check a model file and open its install dialog; a file the check
+/// refuses is said under Install from file…, and is the command's error.
+pub(crate) fn open_model_file(app: &mut LccApp, path: &str) -> Result<Value, String> {
+    match app.session.execute("denoise.models.inspect", &json!({"path": path})) {
+        Ok(info) => {
+            app.caches.denoise.rejected = None;
+            app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info: info.clone(), accepted: false });
+            Ok(info)
+        }
+        Err(e) => {
+            let why = plain(&e);
+            app.caches.denoise.rejected = Some(why.clone());
+            Err(why)
+        }
+    }
+}
+
 fn plain(e: &lcc_engine::EngineError) -> String {
     match e {
         lcc_engine::EngineError::BadParams { msg, .. } => msg.clone(),
@@ -810,4 +819,12 @@ pub fn model_dialog(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, info: &Valu
         "The model is kept on this computer only. {app} never uploads or shares it."
     };
     ui.label(RichText::new(tr(closing)).font(t.font(11.5)).color(t.text_dim));
+}
+
+/// Install from file…: the model file comes back as `dialog.denoiseModel`. A file the model check
+/// refuses says why under the button (`open_model_file`), not in a toast.
+pub(crate) fn choose_model_file(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::file(tr("Install from file…"), tr("ONNX model"), &["onnx"]);
+    let answer: crate::pick::Answer = |app, _, id, p| drop(app.run(id, p));
+    crate::pick::choose(app, ctx, "dialog.denoiseModel", &json!({}), "path", req, |s| s.pick_denoise_model.as_mut().map(|f| f()), Some(answer));
 }

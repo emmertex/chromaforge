@@ -1199,9 +1199,8 @@ fn choose_source(app: &mut LccApp, ui: &mut egui::Ui) {
     child.add_space(16.0);
     if app.services.pick_folder.is_some()
         && crate::button::Button::new(crate::i18n::tr("Browse Folder…")).primary().widget("importBrowse").show(&mut child).clicked()
-        && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
     {
-        browse(app, child.ctx(), &f);
+        choose_browse_folder(app, child.ctx());
     }
     for (i, (name, path)) in crate::import_screen::devices(child.ctx()).iter().enumerate() {
         let dcim = std::path::Path::new(path).join("DCIM");
@@ -1548,4 +1547,11 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
         *s = ImportSettings::from_preset(&p.name, &p.settings);
         (s.take, s.opts.rename_start) = (take, rename_start);
     }
+}
+
+/// Browse Folder…: the folder comes back as `library.browse`, shown in the Photos pane.
+pub(crate) fn choose_browse_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Browse Folder…"));
+    let answer: crate::pick::Answer = |app, ctx, _, p| browse(app, ctx, p.get("path").and_then(Value::as_str).unwrap_or_default());
+    crate::pick::choose(app, ctx, "library.browse", &json!({}), "path", req, crate::pick::folder_now, Some(answer));
 }

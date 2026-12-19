@@ -975,15 +975,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/collections.rs::import_item::toast::Collection imported: {n} photos found, {m} not in this catalog",
+   "key": "crates/ui-egui/src/panels/collections.rs::choose_definition_to_import::toast::Collection imported: {n} photos found, {m} not in this catalog",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/collections.rs::import_item::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/collections.rs::export_item::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/collections.rs::choose_definition_to_import::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1324,10 +1320,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/edit.rs::soft_proofing::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/edit.rs::set_tat::toast::Targeted adjustment on: drag up or down on the photo · Esc to stop",
    "class": "guidance"
   },
@@ -1576,7 +1568,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::local_rows::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/left.rs::choose_local_folder::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1691,7 +1683,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast::{n} photos relinked",
+   "key": "crates/ui-egui/src/panels/left.rs::choose_new_location::toast::{n} photos relinked",
    "class": "result"
   },
   {
@@ -1719,7 +1711,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#9",
+   "key": "crates/ui-egui/src/panels/left.rs::choose_new_location::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -1959,7 +1951,7 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#6",
+   "key": "crates/ui-egui/src/panels/ml_models.rs::choose_runtime::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2350,7 +2342,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/settings.rs::import_tab::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/presets_manager.rs::choose_preset_folder::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2370,12 +2362,12 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/settings.rs::smart_previews::toast::{msg} ({failed} failed)",
+   "key": "crates/ui-egui/src/panels/settings.rs::smart_location_changed::toast::{msg} ({failed} failed)",
    "class": "result",
    "note": "a partly failed folder change says how many failed"
   },
   {
-   "key": "crates/ui-egui/src/panels/settings.rs::smart_previews::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/settings.rs::smart_location_changed::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2709,11 +2701,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#3",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#4",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::choose_templates_to_import::toast_error::<e>",
    "class": "failure"
   },
   {

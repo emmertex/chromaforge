@@ -2340,9 +2340,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             trailing_button_row(ui, |ui| {
                                 if app.services.pick_files.is_some()
                                     && crate::widgets::text_button(ui, "watermarkDialogChoose", crate::i18n::tr("Choose…"), false).clicked()
-                                    && let Some(f) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next())
                                 {
-                                    wm.image = f;
+                                    choose_watermark_image(app, ui.ctx());
                                 }
                                 confirm_field(ui, crate::text_field::TextField::singleline("field:watermarkImage", &mut wm.image).hint("logo.png").label(crate::i18n::tr("Image")).width(ui.available_width()));
                             });
@@ -4159,6 +4158,14 @@ pub(crate) fn start_export(
     app.run("app.export", p)
 }
 
+/// A watermark's Graphic Choose… (the Watermark Editor, the Export dialog and module, a publish
+/// service): the image comes back as `watermark.chooseImage` once the chooser closes.
+pub(crate) fn choose_watermark_image(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::file(crate::i18n::tr("Choose…"), crate::i18n::tr("Photos"), lcc_engine::import::EXTENSIONS);
+    let now = |s: &mut crate::Services| s.pick_files.as_mut().map(|pick| pick().into_iter().take(1).collect());
+    crate::pick::choose(app, ctx, "watermark.chooseImage", &serde_json::json!({}), "path", req, now, None);
+}
+
 /// `app.exportDialogFolder {dir?}`: put `dir` in the open Export dialog's Folder field; without
 /// `dir`, ask for one (off the UI thread where the host can) and come back with it.
 pub(crate) fn export_dialog_folder(app: &mut LccApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -5275,9 +5282,8 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                         trailing_button_row(ui, |ui| {
                             if app.services.pick_files.is_some()
                                 && crate::widgets::text_button(ui, "exportWmChoose", crate::i18n::tr("Choose…"), false).clicked()
-                                && let Some(f) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next())
                             {
-                                wm.image = f;
+                                choose_watermark_image(app, ui.ctx());
                             }
                             confirm_field(
                                 ui,

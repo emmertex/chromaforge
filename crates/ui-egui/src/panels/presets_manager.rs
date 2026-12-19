@@ -456,10 +456,8 @@ fn toolbar_files(app: &mut LccApp, ui: &mut egui::Ui, actions: &mut Vec<(&'stati
         }
         let b = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(tr("Import Folder…")));
         register(ui.ctx(), "button:presetsManagerImportFolder", b.rect);
-        if b.clicked()
-            && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
-        {
-            actions.push(("file.importPresets", json!({"paths": [dir]})));
+        if b.clicked() {
+            choose_preset_folder(app, ui.ctx());
         }
         let any_user = app.session.presets.iter().any(|p| !p.builtin);
         let b = ui.add_enabled(any_user, egui::Button::new(tr("Export User Presets…")));
@@ -469,11 +467,8 @@ fn toolbar_files(app: &mut LccApp, ui: &mut egui::Ui, actions: &mut Vec<(&'stati
         }
         let b = ui.add_enabled(any_user && app.services.pick_folder.is_some(), egui::Button::new(tr("Export for Lightroom…")));
         register(ui.ctx(), "button:presetsManagerExportXmp", b.rect);
-        if b.clicked()
-            && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
-        {
-            let ids: Vec<String> = app.session.presets.iter().filter(|p| !p.builtin).map(|p| p.id.clone()).collect();
-            actions.push(("preset.exportXmp", json!({"ids": ids, "folder": dir})));
+        if b.clicked() {
+            choose_xmp_folder(app, ui.ctx());
         }
     }
 }
@@ -733,6 +728,25 @@ fn preset_row(
     if rr.in_col(ui, Col::Delete, |ui| icon_button(ui, &format!("presetsManagerDelete:{id}"), Icon::Trash, sz, false, !builtin, tip)).clicked() {
         *confirm = Some(row_key);
     }
+}
+
+/// Export for Lightroom…: the folder comes back as `preset.exportXmp` of every user preset.
+pub(crate) fn choose_xmp_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let ids: Vec<String> = app.session.presets.iter().filter(|p| !p.builtin).map(|p| p.id.clone()).collect();
+    let req = crate::pick::PickRequest::folder(tr("Export for Lightroom…"));
+    crate::pick::choose(app, ctx, "preset.exportXmp", &json!({"ids": ids}), "folder", req, crate::pick::folder_now, None);
+}
+
+/// Import Folder…'s chooser: the folder comes back as `file.importPresets` with it as the one path.
+pub(crate) fn choose_preset_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Import Folder…"));
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let dir = p.get("path").cloned().unwrap_or_default();
+        if let Err(e) = app.run(id, serde_json::json!({"paths": [dir]})) {
+            app.toast_error(ctx, e);
+        }
+    };
+    crate::pick::choose(app, ctx, "file.importPresets", &serde_json::json!({}), "path", req, crate::pick::folder_now, Some(answer));
 }
 
 #[cfg(test)]
