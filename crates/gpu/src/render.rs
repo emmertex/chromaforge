@@ -3219,6 +3219,7 @@ mod tests {
             warp: Some(EmbeddedWarp { planes: [[1.0, -0.03, 0.01, 0.0, 0.001, -0.002]; 3], center: lcc_geom::Point::new(0.52, 0.48), radius: 0.6 }),
             vignette: None,
             stages: Default::default(),
+            on_by_default: false,
         };
         let mut s = DevelopSettings::default();
         s.optics.lens_profile = true;
