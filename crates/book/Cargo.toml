@@ -9,6 +9,7 @@ description = "Photo books (L3): book settings, page templates, auto layout, cel
 workspace = true
 
 [dependencies]
+lcc-color = { workspace = true }
 lcc-layout = { workspace = true }
 lcc-raster = { workspace = true }
 lcc-text = { workspace = true }

@@ -4675,6 +4675,7 @@ version = "26.50.2"
 dependencies = [
  "hayro",
  "lcc-codecs",
+ "lcc-color",
  "lcc-fuzzkit",
  "lcc-layout",
  "lcc-pdf",
