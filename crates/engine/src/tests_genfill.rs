@@ -511,7 +511,7 @@ fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
     // (the surroundings' colour is read in the request's own display transform, which is the render of process V14; V15's
     // tone draws the same scene light differently, for the patch and the photo around it alike)
     let id = s.active().unwrap();
-    let mut d = s.catalog.photo(id).unwrap().develop.clone();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
     d.process = lcc_develop::Process::V14.version();
     s.set_develop(id, d, "process").unwrap();
     s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
