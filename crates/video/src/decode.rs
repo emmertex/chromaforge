@@ -218,7 +218,8 @@ pub fn tight<T: Copy>(plane: &[T], stride: usize, w: usize, h: usize) -> Vec<T> 
     if stride == w && plane.len() >= w.saturating_mul(h) {
         return plane.get(..w * h).map(<[T]>::to_vec).unwrap_or_default();
     }
-    let mut out = Vec::with_capacity(w.saturating_mul(h));
+    // never reserve more than the plane could fill: a hostile size must not be an allocation
+    let mut out = Vec::with_capacity(w.saturating_mul(h).min(plane.len()));
     for y in 0..h {
         let start = y.saturating_mul(stride);
         match plane.get(start..start.saturating_add(w)) {
@@ -335,7 +336,7 @@ fn vp9_pic(p: filmcraft_vp9::Picture) -> Option<Pic> {
         if !rows_440 {
             return t;
         }
-        let mut out = Vec::with_capacity(cw.saturating_mul(h));
+        let mut out = Vec::with_capacity(cw.saturating_mul(h).min(t.len().saturating_mul(2)));
         for y in 0..h {
             let s = (y >> 1).saturating_mul(cw);
             match t.get(s..s.saturating_add(cw)) {
@@ -559,6 +560,15 @@ fn bob<T: Copy>(p: &mut [T], pw: usize, ph: usize, top_first: bool, avg: impl Fn
     }
 }
 
+/// The frame, or the error for a picture that cannot be converted: no pixels, or planes shorter
+/// than its size and chroma format say (a decoder bug or damaged stream must not index past them).
+pub fn require_complete(f: &VideoFrame) -> Result<(), VideoError> {
+    if f.width == 0 || f.height == 0 || !complete(f) {
+        return Err(VideoError::Decode("decoder returned an incomplete picture".into()));
+    }
+    Ok(())
+}
+
 /// Whether a frame's planes hold as many samples as its size and chroma format say (the
 /// converter indexes them unchecked).
 pub fn complete(f: &VideoFrame) -> bool {
@@ -691,6 +701,69 @@ mod tests {
         assert_eq!(av1_color(1920, 1080, 1, 1, 2, false).matrix, Matrix::Bt709);
     }
 
+    fn yuv8(w: u32, h: u32, chroma: Chroma, y: usize, c: usize, alpha: Option<usize>) -> VideoFrame {
+        let data = PixelData::Yuv8 {
+            planes: [Arc::new(vec![9u8; y]), Arc::new(vec![9u8; c]), Arc::new(vec![9u8; c])],
+            chroma,
+            alpha: alpha.map(|n| Arc::new(vec![255u8; n])),
+        };
+        frame(w, h, data, ColorInfo::REC709)
+    }
+
+    /// A short plane (a decoder bug, a damaged stream) is an error, at and just under the size the
+    /// frame promises, for every chroma layout, bit depth and the alpha plane.
+    #[test]
+    fn short_planes_are_incomplete_pictures() {
+        // 5x3: 4:2:0 chroma is 3x2 = 6, 4:2:2 is 3x3 = 9, 4:4:4 is 5x3 = 15; luma 15
+        for (chroma, c) in [(Chroma::C420, 6usize), (Chroma::C422, 9), (Chroma::C444, 15)] {
+            assert!(complete(&yuv8(5, 3, chroma, 15, c, None)), "{chroma:?} exact");
+            assert!(complete(&yuv8(5, 3, chroma, 16, c + 1, None)), "{chroma:?} longer is fine");
+            assert!(!complete(&yuv8(5, 3, chroma, 14, c, None)), "{chroma:?} luma one short");
+            assert!(!complete(&yuv8(5, 3, chroma, 15, c - 1, None)), "{chroma:?} chroma one short");
+            assert!(require_complete(&yuv8(5, 3, chroma, 15, c, None)).is_ok());
+            assert!(matches!(require_complete(&yuv8(5, 3, chroma, 15, c - 1, None)), Err(VideoError::Decode(m)) if m.contains("incomplete")));
+        }
+        // alpha is a full-size plane
+        assert!(complete(&yuv8(5, 3, Chroma::C420, 15, 6, Some(15))));
+        assert!(!complete(&yuv8(5, 3, Chroma::C420, 15, 6, Some(14))));
+        // 16-bit planes are held to the same sizes
+        let wide = |y: usize| {
+            let data = PixelData::Yuv16 {
+                planes: [Arc::new(vec![9u16; y]), Arc::new(vec![9u16; 6]), Arc::new(vec![9u16; 6])],
+                chroma: Chroma::C420,
+                bits: 10,
+                alpha: None,
+            };
+            frame(5, 3, data, ColorInfo::REC709)
+        };
+        assert!(complete(&wide(15)) && !complete(&wide(14)));
+        // no pixels at all
+        assert!(matches!(require_complete(&yuv8(0, 3, Chroma::C444, 0, 0, None)), Err(VideoError::Decode(_))));
+        assert!(matches!(require_complete(&yuv8(3, 0, Chroma::C444, 0, 0, None)), Err(VideoError::Decode(_))));
+        // a frame so large its sample count overflows is incomplete, not a panic
+        assert!(!complete(&yuv8(u32::MAX, u32::MAX, Chroma::C420, 15, 6, None)));
+    }
+
+    /// `tight` copies the visible rows out of strided planes and stops at a short plane.
+    #[test]
+    fn tight_copies_rows_and_survives_short_planes() {
+        let plane: Vec<u8> = (0..24).collect();
+        // exact, and stride = width: the first w*h samples
+        assert_eq!(tight(&plane, 4, 4, 3), (0..12).collect::<Vec<u8>>());
+        // a stride wider than the width drops the padding
+        assert_eq!(tight(&plane, 6, 4, 3), [0, 1, 2, 3, 6, 7, 8, 9, 12, 13, 14, 15]);
+        // the last row cut short (needs 5 + 4 = 9 of 8 samples): rows up to it only
+        assert_eq!(tight(&plane[..8], 6, 4, 2), [0, 1, 2, 3]);
+        // stride == width but too few samples: the rows that fit
+        assert_eq!(tight(&plane[..10], 4, 4, 3), [0, 1, 2, 3, 4, 5, 6, 7]);
+        // empty, zero-sized and absurd sizes
+        assert!(tight::<u8>(&[], 4, 4, 3).is_empty());
+        assert!(tight(&plane, 4, 4, 0).is_empty());
+        assert!(tight(&plane, 4, 0, 3).is_empty());
+        assert!(tight(&plane, usize::MAX, 4, 3).len() <= 4);
+        assert!(tight(&plane, 4, usize::MAX, usize::MAX).len() <= plane.len());
+    }
+
     /// ProRes and DNxHD fields come out woven; their header's field order now reaches the
     /// deinterlacer, which used to see `None` and leave the combing in 10-bit frames.
     #[test]
@@ -797,5 +870,32 @@ mod tests {
             ColorInfo::REC709,
         );
         deinterlace(&mut f, true);
+        let PixelData::Yuv8 { planes, .. } = &f.data else { panic!("format") };
+        assert_eq!((planes[0].to_vec(), planes[1].len(), planes[2].len()), (vec![1], 0, 0));
+    }
+
+    /// 4:4:4 and 4:2:2 chroma are woven row by row like luma; an odd height keeps its last row.
+    #[test]
+    fn deinterlace_other_layouts_and_odd_heights() {
+        // 1x5 luma 10/200/10/200/10 (top field = rows 0, 2, 4), 4:4:4 chroma the same
+        let col = vec![10u8, 200, 10, 200, 10];
+        let data = PixelData::Yuv8 { planes: [Arc::new(col.clone()), Arc::new(col.clone()), Arc::new(col)], chroma: Chroma::C444, alpha: None };
+        let mut f = frame(1, 5, data, ColorInfo::REC709);
+        deinterlace(&mut f, true);
+        let PixelData::Yuv8 { planes, .. } = &f.data else { panic!("format") };
+        assert!(planes.iter().all(|p| **p == vec![10u8; 5]));
+        // keeping the bottom field: row 0 has no row above and copies row 1
+        let col = vec![10u8, 200, 10, 200, 10];
+        let data = PixelData::Yuv8 { planes: [Arc::new(col), Arc::new(vec![0; 5]), Arc::new(vec![0; 5])], chroma: Chroma::C422, alpha: None };
+        let mut f = frame(1, 5, data, ColorInfo::REC709);
+        deinterlace(&mut f, false);
+        let PixelData::Yuv8 { planes, .. } = &f.data else { panic!("format") };
+        assert_eq!(*planes[0], vec![200u8; 5]);
+        // a single row cannot be rebuilt: left alone
+        let data = PixelData::Yuv8 { planes: [Arc::new(vec![7]), Arc::new(vec![7]), Arc::new(vec![7])], chroma: Chroma::C444, alpha: None };
+        let mut f = frame(1, 1, data, ColorInfo::REC709);
+        deinterlace(&mut f, true);
+        let PixelData::Yuv8 { planes, .. } = &f.data else { panic!("format") };
+        assert_eq!(*planes[0], vec![7u8]);
     }
 }

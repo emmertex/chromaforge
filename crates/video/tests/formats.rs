@@ -428,6 +428,15 @@ fn interlaced_h264_is_decoded_and_deinterlaced() {
         // the bottom field (235) is rebuilt from the top one: no combing, the frame's own level
         assert_eq!(which(&f.image), k, "frame {k}");
     }
+    // the fields are separated only when the box decimation would not blend them already: by 3
+    // (96 -> 32) the bottom field is rebuilt, by 2 (96 -> 48) the decimation averages the two fields
+    let green = |img: &lcc_raster::Rgb32f| img.data.iter().map(|p| p[1]).sum::<f32>() / img.data.len() as f32;
+    let odd = rd.frame_at(0.0, Some(32)).expect("odd decimation");
+    let even = rd.frame_at(0.0, Some(48)).expect("even decimation");
+    assert_eq!((odd.image.width, odd.image.height), (21, 32));
+    assert_eq!((even.image.width, even.image.height), (32, 48));
+    assert_eq!(which(&odd.image), 0, "no combing at an odd decimation");
+    assert!(green(&even.image) > green(&odd.image) + 0.1, "even decimation blends the fields: {} vs {}", green(&even.image), green(&odd.image));
     assert!(poster(&path, None, 32).is_ok());
     fuzz("h264-paff.ts", &b);
 }

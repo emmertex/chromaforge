@@ -183,9 +183,7 @@ impl Reader {
 
     fn finish(&self, p: Pic, max_side: Option<u32>) -> Result<Frame, VideoError> {
         let mut f = p.frame;
-        if f.width == 0 || f.height == 0 || !decode::complete(&f) {
-            return Err(VideoError::Decode("decoder returned an incomplete picture".into()));
-        }
+        decode::require_complete(&f)?;
         let info = &self.clip.info;
         let mut par = (info.par_num.max(1), info.par_den.max(1));
         let rot = info.rotation;
