@@ -250,56 +250,87 @@ fn container_par(clip: &Clip, coded: (u32, u32)) -> Option<(u32, u32)> {
     }
 }
 
-/// The bitstream's sample aspect ratio (H.264 / HEVC VUI, MPEG-2 sequence header) and whether the
-/// sequence is interlaced (MPEG-2, H.264, ProRes, DNxHD). Interlaced HEVC (field-coded, SEI
-/// `pic_struct`) is not told apart: the HEVC decoder hands out the fields as separate pictures.
-fn bitstream_par(clip: &Clip) -> (Option<(u32, u32)>, bool) {
+/// What a clip's bitstream says about itself.
+#[derive(Default)]
+struct StreamFacts {
+    /// Sample aspect ratio (H.264 / HEVC VUI, MPEG-2 sequence header).
+    par: Option<(u32, u32)>,
+    /// Interlaced sequence (MPEG-2, H.264, ProRes, DNxHD). Interlaced HEVC (field-coded, SEI
+    /// `pic_struct`) is not told apart: the HEVC decoder hands out the fields as separate pictures.
+    interlaced: bool,
+    /// The VUI's colour description (H.264, HEVC), under the container's own.
+    vui: Option<Codes>,
+}
+
+fn bitstream_facts(clip: &Clip) -> StreamFacts {
     let first = || clip.table.order.first().and_then(|&i| clip.read(i).ok()).or_else(|| clip.read(0).ok());
     let vui_sar = |sar: (u16, u16)| reduce_par(sar.0.into(), sar.1.into());
-    // (SAR, interlaced: frame_mbs_only_flag 0)
-    let h264 = |nal: &[u8]| -> (Option<(u32, u32)>, bool) {
-        let Some(sps) = nal.get(1..).and_then(|b| filmcraft_h264::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(b)).ok()) else {
-            return (None, false);
-        };
-        (sps.vui.and_then(|v| vui_sar(v.sar)), !sps.frame_mbs_only)
+    let codes = |primaries: u8, transfer: u8, matrix: u8, full_range: bool| Codes {
+        primaries: primaries.into(),
+        transfer: transfer.into(),
+        matrix: matrix.into(),
+        full_range: Some(full_range),
     };
-    let hevc = |nal: &[u8]| -> Option<(u32, u32)> {
-        let sps = filmcraft_hevc::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(nal.get(2..)?)).ok()?;
-        vui_sar(sps.vui?.sar)
+    // (SAR, interlaced: frame_mbs_only_flag 0, colour)
+    let h264 = |nal: &[u8]| -> StreamFacts {
+        let Some(sps) = nal.get(1..).and_then(|b| filmcraft_h264::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(b)).ok()) else {
+            return StreamFacts::default();
+        };
+        let vui = sps.vui.as_ref();
+        StreamFacts {
+            par: vui.and_then(|v| vui_sar(v.sar)),
+            interlaced: !sps.frame_mbs_only,
+            vui: vui.map(|v| codes(v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients, v.full_range)),
+        }
+    };
+    let hevc = |nal: &[u8]| -> StreamFacts {
+        let Some(sps) = nal.get(2..).and_then(|b| filmcraft_hevc::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(b)).ok()) else {
+            return StreamFacts::default();
+        };
+        let vui = sps.vui.as_ref();
+        StreamFacts {
+            par: vui.and_then(|v| vui_sar(v.sar)),
+            interlaced: false,
+            vui: vui.map(|v| codes(v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients, v.full_range)),
+        }
     };
     match &clip.codec {
         Some(Codec::H264 { avcc: Some(a) }) => {
-            filmcraft_isobmff::AvcConfig::parse(a).ok().and_then(|c| c.sps.first().map(|n| h264(n))).unwrap_or((None, false))
+            filmcraft_isobmff::AvcConfig::parse(a).ok().and_then(|c| c.sps.first().map(|n| h264(n))).unwrap_or_default()
         }
         Some(Codec::H264 { avcc: None }) => {
             let sample = first().unwrap_or_default();
             let nal = filmcraft_bitstream::annexb_nals(&sample).into_iter().find(|n| n.first().is_some_and(|h| h & 0x1f == 7)).map(<[u8]>::to_vec);
-            nal.map_or((None, false), |n| h264(&n))
+            nal.map_or_else(StreamFacts::default, |n| h264(&n))
         }
         Some(Codec::Hevc { hvcc: Some(c) }) => {
             let cfg = filmcraft_isobmff::HevcConfig::parse(c).ok();
             let nal = cfg.and_then(|c| c.arrays.into_iter().find(|a| a.nal_type == 33).and_then(|a| a.nalus.into_iter().next()));
-            (nal.and_then(|n| hevc(&n)), false)
+            nal.map_or_else(StreamFacts::default, |n| hevc(&n))
         }
         Some(Codec::Hevc { hvcc: None }) => {
             let sample = first().unwrap_or_default();
-            let nal =
-                filmcraft_bitstream::annexb_nals(&sample).into_iter().find(|n| n.first().is_some_and(|h| (h >> 1) & 0x3f == 33)).map(<[u8]>::to_vec);
-            (nal.and_then(|n| hevc(&n)), false)
+            let nal = decode::hevc_annexb_sps(&sample);
+            nal.map_or_else(StreamFacts::default, |n| hevc(&n))
         }
         Some(Codec::Mpeg2 { header }) => {
             let seq = filmcraft_mpeg2v::probe(header).or_else(|| first().and_then(|s| filmcraft_mpeg2v::probe(&s)));
             match seq {
-                Some(q) => (reduce_par(q.sar.0.into(), q.sar.1.into()), q.mpeg2 && !q.progressive_sequence),
-                None => (None, false),
+                Some(q) => StreamFacts { par: reduce_par(q.sar.0.into(), q.sar.1.into()), interlaced: q.mpeg2 && !q.progressive_sequence, vui: None },
+                None => StreamFacts::default(),
             }
         }
         // intra codecs: the scan type is in every frame header
-        Some(Codec::ProRes) => {
-            (None, first().and_then(|s| filmcraft_prores::probe(&s).ok()).is_some_and(|h| h.interlace != filmcraft_prores::Interlace::Progressive))
+        Some(Codec::ProRes) => StreamFacts {
+            interlaced: first()
+                .and_then(|s| filmcraft_prores::probe(&s).ok())
+                .is_some_and(|h| h.interlace != filmcraft_prores::Interlace::Progressive),
+            ..StreamFacts::default()
+        },
+        Some(Codec::Dnx) => {
+            StreamFacts { interlaced: first().and_then(|s| filmcraft_dnx::probe(&s).ok()).is_some_and(|h| h.interlaced), ..StreamFacts::default() }
         }
-        Some(Codec::Dnx) => (None, first().and_then(|s| filmcraft_dnx::probe(&s).ok()).is_some_and(|h| h.interlaced)),
-        _ => (None, false),
+        _ => StreamFacts::default(),
     }
 }
 
@@ -321,12 +352,15 @@ pub fn display_size(w: u32, h: u32, par: (u32, u32)) -> (u32, u32) {
 fn pixel_aspect(clip: &mut Clip) {
     let rot = clip.info.rotation % 2 == 1;
     let (w, h) = if rot { (clip.info.height, clip.info.width) } else { (clip.info.width, clip.info.height) };
-    let (bits, interlaced) = bitstream_par(clip);
+    let StreamFacts { par: bits, interlaced, vui } = bitstream_facts(clip);
     // container wins, then bitstream
     let par = container_par(clip, (w, h)).or(bits).unwrap_or((1, 1));
     let (dw, dh) = display_size(w, h, par);
     let i = &mut clip.info;
     (i.par_num, i.par_den, i.interlaced) = (par.0, par.1, interlaced);
+    // frames are tone-mapped from the stream's own colour too (the container's overrides it), so the
+    // flag says HDR for an HLG / PQ stream whose container has no colour box
+    i.hdr |= colour::is_hdr(&colour::resolve(w, h, vui, clip.colr));
     (i.coded_width, i.coded_height) = if rot { (h, w) } else { (w, h) };
     (i.width, i.height) = if rot { (dh, dw) } else { (dw, dh) };
 }

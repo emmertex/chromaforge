@@ -382,6 +382,21 @@ fn container_rotation_turns_size_pixels_and_pixel_aspect() {
     }
 }
 
+/// An HLG clip (colour in the stream's VUI): HLG reference white (75 % signal, Y' 16 + 0.75 * 219
+/// in limited range) is tone-mapped to a bit under SDR white, and the clip says it is HDR.
+#[test]
+fn hlg_vui_clip_is_reported_and_tone_mapped() {
+    let color = ColorConfig { primaries: 9, transfer: 18, matrix: 9, full_range: false };
+    let clip = Clip { color, ..Clip::new(64, 64, 2) };
+    let white = (16.0 + 0.75 * 219.0f32).round() as u8;
+    let path = save("hlg.mp4", &write_clip(&clip, |_| flat(&clip, white, 128, 128)));
+    let info = probe(&path).expect("probe");
+    let f = FrameReader::open(&path).expect("open").frame_at(0.0, None).expect("frame");
+    let g = mean(&f.image)[1];
+    assert!((0.70..=0.85).contains(&g), "HLG reference white decodes to {g}");
+    assert!(info.hdr, "frames are tone-mapped, so the clip is HDR");
+}
+
 /// Two sources of one pixel aspect ratio: the container's `pasp` box wins over the stream's VUI
 /// (4:3 pixels in the VUI, 16:11 in `pasp`: 16:11), and each stands alone. A container saying 1:1
 /// is "square" and lets the stream's value through: pinned as it is, not as it might be.
