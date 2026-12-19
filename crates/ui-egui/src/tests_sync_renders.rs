@@ -97,7 +97,8 @@ fn the_first_click_style_edit_reaches_the_other_photos_at_once() {
     let before = keys(&h, &ids);
     exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.5}));
     h.step();
-    let asked = ids.iter().skip(1).filter(|id| h.app.renderer.is_pending(Slot::Thumb(**id)) || h.app.renderer.is_pending(Slot::ThumbQuick(**id))).count();
+    let asked =
+        ids.iter().skip(1).filter(|id| h.app.renderer.is_pending(Slot::Thumb(**id)) || h.app.renderer.is_pending(Slot::ThumbQuick(**id))).count();
     assert!(asked > 0, "the other photos' thumbnails are asked for at once");
     h.settle(SETTLE);
     let after = keys(&h, &ids);

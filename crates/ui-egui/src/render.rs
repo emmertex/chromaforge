@@ -2624,7 +2624,9 @@ impl Renderer {
         let dropped = self.pool.reprioritize(|s, p| match s {
             // (the thumbnails a bulk edit asked for, off screen, stay: that is the point of asking for them)
             Slot::Thumb(id) | Slot::ThumbQuick(id)
-                if !keep.contains(id) && p != crate::panels::grid::SYNC_THUMB_PRIORITY && (p <= 11 || p == crate::panels::grid::STAND_IN_ON_SCREEN) =>
+                if !keep.contains(id)
+                    && p != crate::panels::grid::SYNC_THUMB_PRIORITY
+                    && (p <= 11 || p == crate::panels::grid::STAND_IN_ON_SCREEN) =>
             {
                 None
             }

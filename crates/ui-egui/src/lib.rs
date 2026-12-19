@@ -560,13 +560,13 @@ mod tests_sync_linger;
 #[cfg(test)]
 mod tests_sync_onboarding;
 #[cfg(test)]
+mod tests_sync_renders;
+#[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
 mod tests_temp_slider;
 #[cfg(test)]
 mod tests_thumb_churn;
-#[cfg(test)]
-mod tests_sync_renders;
 #[cfg(test)]
 mod tests_titlebar;
 #[cfg(test)]
