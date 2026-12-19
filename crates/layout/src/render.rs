@@ -23,7 +23,8 @@ pub const MAX_PHOTO_PX: usize = 16_384;
 
 /// Pixels along the long side of the picture a photo cell needs: the cell's longer side (`longer`, in points, or in
 /// pixels with `k` 1), times the cell's zoom (1 to 20; one that is not a number is 1), times `k` pixels to a unit,
-/// rounded up, at least 1 and at most [`MAX_PHOTO_PX`]. The one rule for what a page asks of a [`PhotoSource`]: the
+/// rounded up (a product within a thousandth of a pixel of a whole number is that number), at least 1 and at most
+/// [`MAX_PHOTO_PX`]. The one rule for what a page asks of a [`PhotoSource`]: the
 /// raster, the PDF and the job that renders the photos ahead (which may cut it shorter) all use it. A side or scale
 /// that is not a number asks for the least.
 pub fn cell_long_side(longer: f64, zoom: f32, k: f64) -> usize {

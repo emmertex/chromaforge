@@ -312,7 +312,7 @@ fn ids_text(ids: &[PhotoId]) -> Vec<String> {
 }
 
 fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
-    id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
+    crate::book::photo_info(app, id)
 }
 
 /// The page of the job the preview shows, its number and how many there are. Only the photos on that page are
@@ -2184,7 +2184,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     let numbers: Option<std::collections::HashMap<u64, usize>> = layout
         .cells
         .iter()
-        .any(|c| matches!(&c.kind, CellKind::Text(t) if t.text.to_ascii_lowercase().contains("{seq")))
+        .any(|c| matches!(&c.kind, CellKind::Text(t) if lcc_layout::tokens::uses_token(&t.text, "seq")))
         .then(|| lcc_engine::creations::first_appearance(job_photos(app, false).iter().map(|id| id.0)));
     let infos = lcc_layout::tokens::page_infos(
         layout,

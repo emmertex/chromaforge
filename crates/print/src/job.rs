@@ -688,8 +688,13 @@ impl PrintSettings {
             };
             let h = plate.size * 1.5;
             if plate.every_image {
-                for (_, r) in &photo_cells {
-                    p.cells.push(Cell::text(Rect::new(r.x, r.bottom() - h - r.h * 0.04, r.w, h), plate.text.clone(), ps.clone()));
+                // each plate is about the photo cell it sits on, as the Photo Info text is: without the source a plate's
+                // {Title}, {Seq} or {Folder} would describe the page's first photo on every cell
+                for (i, r) in &photo_cells {
+                    p.cells.push(Cell {
+                        rect: Rect::new(r.x, r.bottom() - h - r.h * 0.04, r.w, h),
+                        kind: CellKind::Text(TextCell { text: plate.text.clone(), style: ps.clone(), source: Some(*i) }),
+                    });
                 }
             } else {
                 let y = if m.top >= h { (m.top - h) / 2.0 } else { content.y };
@@ -928,6 +933,31 @@ mod tests {
         // 20 photos + 20 captions + page numbers
         assert_eq!(doc.pages[0].cells.len(), 41);
         assert_eq!(doc.pages[2].photo_cells().filter(|c| c.photo.is_some()).count(), 5);
+    }
+
+    /// An identity plate on every image is about the photo it sits on, not the page's first photo (a plate that says
+    /// `{Title}` or `{Seq}` is how a person meets those tokens).
+    #[test]
+    fn a_plate_on_every_image_is_about_its_own_photo() {
+        let (_, mut s) = builtin_templates().into_iter().find(|(n, _)| n == "4×5 Contact Sheet").unwrap();
+        s.options.photo_info = None;
+        s.options.identity_plate = Some(IdentityPlate { text: "{Title}".into(), every_image: true, ..IdentityPlate::default() });
+        let doc = s.build(&ids(6)).unwrap();
+        let page = &doc.pages[0];
+        let info_of = |id: &str| lcc_layout::tokens::PhotoInfo { title: id.to_string(), ..Default::default() };
+        let infos = lcc_layout::tokens::page_infos(page, &info_of, 1, 1);
+        let said: Vec<String> = page
+            .cells
+            .iter()
+            .filter_map(|c| match &c.kind {
+                CellKind::Text(t) if t.text == "{Title}" => Some(lcc_layout::tokens::text_of(t, &infos, 1, 1)),
+                _ => None,
+            })
+            .collect();
+        let named: Vec<&str> = said.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        assert_eq!(named, ["p0", "p1", "p2", "p3", "p4", "p5"], "each cell's plate names its own photo");
+        assert_eq!(said.len(), 20, "a plate on every cell of the sheet");
+        assert!(said[6..].iter().all(String::is_empty), "none on the slots with no photo: {said:?}");
     }
 
     #[test]
@@ -1233,6 +1263,14 @@ mod tests {
             assert!((mm(p.size.w) - w).abs() < 0.01 && (mm(p.size.h) - h).abs() < 0.01, "{name}: {:?}", p.size);
             assert!(p.label.contains(&format!("{w:.0} × {h:.0} mm")), "{name}: label {}", p.label);
         }
+    }
+
+    /// What any route asks a printer for is 1 to the one limit: at, below and above each end.
+    #[test]
+    fn copies_are_held_to_the_one_limit_wherever_they_are_sent() {
+        let held = [0, 1, 2, MAX_COPIES - 1, MAX_COPIES, MAX_COPIES + 1, u32::MAX].map(lcc_winspool::clamp_copies);
+        assert_eq!(held, [1, 1, 2, 998, 999, 999, 999]);
+        assert_eq!(MAX_COPIES, 999, "the limit the manual states");
     }
 
     /// The numeric limits of the settings: at, just below and just above each.

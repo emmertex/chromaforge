@@ -64,10 +64,51 @@ fn stem_ext(name: &str) -> (&str, &str) {
     }
 }
 
-/// `{date:%Y-%m-%d}` on an ISO date (`%Y %y %m %d %H %M %S`; missing parts are empty).
+/// The parts of an ISO date text (`2024-05-01T13:45:09`), each present only when it is written whole, in range and
+/// after the parts before it: `2024-13-45` has a year and nothing else, `20240501` has nothing. The one reading of a
+/// date's text; [`format_date`] and [`stated_date`] both use it, so they cannot disagree about what a date says.
+#[derive(Default)]
+struct DateParts<'a> {
+    year: Option<&'a str>,
+    month: Option<&'a str>,
+    day: Option<&'a str>,
+    hour: Option<&'a str>,
+    minute: Option<&'a str>,
+    second: Option<&'a str>,
+}
+
+impl<'a> DateParts<'a> {
+    fn of(iso: &'a str) -> Self {
+        // Two digits at `at`, at most `hi`, behind one of the separators `sep` (the byte at `at - 1`).
+        let part = |at: usize, sep: &[u8], hi: u32| -> Option<&'a str> {
+            let s = iso.get(at..at + 2).filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?;
+            let before = *iso.as_bytes().get(at.checked_sub(1)?)?;
+            (sep.contains(&before) && s.parse::<u32>().is_ok_and(|v| v <= hi)).then_some(s)
+        };
+        let year = iso.get(0..4).filter(|s| s.bytes().all(|c| c.is_ascii_digit()));
+        let month = year.and_then(|_| part(5, b"-", 12)).filter(|m| *m != "00");
+        let day = month.and_then(|_| part(8, b"-", 31)).filter(|d| *d != "00");
+        let hour = day.and_then(|_| part(11, b"T ", 23));
+        let minute = hour.and_then(|_| part(14, b":", 59));
+        let second = minute.and_then(|_| part(17, b":", 60));
+        Self { year, month, day, hour, minute, second }
+    }
+}
+
+/// `{date:%Y-%m-%d}` on an ISO date (`%Y %y %m %d %H %M %S`). A part the date does not state is left out together with
+/// the separators dangling beside it (`2024` under `%Y-%m-%d` is `2024`, not `2024--`), and a date that states none of
+/// what the format asks for is empty, the same as a bare `{Date}`.
 fn format_date(iso: &str, fmt: &str) -> String {
-    let digits = |a: usize, b: usize| iso.get(a..b).filter(|s| s.bytes().all(|c| c.is_ascii_digit())).unwrap_or("");
+    let d = DateParts::of(iso);
     let mut out = String::new();
+    let (mut missing, mut found) = (false, false);
+    let mut put = |out: &mut String, v: Option<&str>| match v {
+        Some(v) => {
+            out.push_str(v);
+            found = true;
+        }
+        None => missing = true,
+    };
     let mut chars = fmt.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
@@ -75,13 +116,13 @@ fn format_date(iso: &str, fmt: &str) -> String {
             continue;
         }
         match chars.next() {
-            Some('Y') => out.push_str(digits(0, 4)),
-            Some('y') => out.push_str(digits(2, 4)),
-            Some('m') => out.push_str(digits(5, 7)),
-            Some('d') => out.push_str(digits(8, 10)),
-            Some('H') => out.push_str(digits(11, 13)),
-            Some('M') => out.push_str(digits(14, 16)),
-            Some('S') => out.push_str(digits(17, 19)),
+            Some('Y') => put(&mut out, d.year),
+            Some('y') => put(&mut out, d.year.and_then(|y| y.get(2..4))),
+            Some('m') => put(&mut out, d.month),
+            Some('d') => put(&mut out, d.day),
+            Some('H') => put(&mut out, d.hour),
+            Some('M') => put(&mut out, d.minute),
+            Some('S') => put(&mut out, d.second),
             Some('%') => out.push('%'),
             Some(o) => {
                 out.push('%');
@@ -90,17 +131,20 @@ fn format_date(iso: &str, fmt: &str) -> String {
             None => out.push('%'),
         }
     }
-    out
+    if !missing {
+        return out;
+    }
+    if !found {
+        return String::new();
+    }
+    out.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '/' | '.' | ':' | ',')).to_string()
 }
 
 /// `2024-05-01`, or as much of it as the date says (`2024-05`, `2024`), or nothing for no date: a missing day is not
 /// written as `2024-05-`, nor an unknown date as `--`.
 fn stated_date(iso: &str) -> String {
-    let digits = |a: usize, b: usize| iso.get(a..b).filter(|s| s.len() == b - a && s.bytes().all(|c| c.is_ascii_digit()));
-    let year = digits(0, 4);
-    let month = year.and_then(|_| digits(5, 7));
-    let day = month.and_then(|_| digits(8, 10));
-    [year, month, day].into_iter().flatten().collect::<Vec<_>>().join("-")
+    let d = DateParts::of(iso);
+    [d.year, d.month, d.day].into_iter().flatten().collect::<Vec<_>>().join("-")
 }
 
 /// The value of one token (`None` = unknown token).
@@ -154,40 +198,64 @@ fn value(token: &str, p: &PhotoInfo) -> Option<String> {
     })
 }
 
-/// Expands every token of `template` against `p`.
-pub fn expand(template: &str, p: &PhotoInfo) -> String {
-    let mut out = String::with_capacity(template.len());
+/// One piece of a template: a character that stands for itself (`{{` and `}}` are `{` and `}`), or the text of a `{token}`.
+enum Piece<'a> {
+    Lit(char),
+    Token(&'a str),
+}
+
+/// A template's pieces, in order: the one reading of the braces, for [`expand`] and [`uses_token`].
+fn pieces(template: &str) -> impl Iterator<Item = Piece<'_>> {
     let mut rest = template;
-    while !rest.is_empty() {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
         if let Some(r) = rest.strip_prefix("{{") {
-            out.push('{');
             rest = r;
+            Some(Piece::Lit('{'))
         } else if let Some(r) = rest.strip_prefix("}}") {
-            out.push('}');
             rest = r;
+            Some(Piece::Lit('}'))
         } else if let Some(r) = rest.strip_prefix('{')
             && let Some(end) = r.find('}')
             && let Some(tok) = r.get(..end)
             && !tok.contains('{')
         {
-            match value(tok, p) {
+            rest = r.get(end + 1..).unwrap_or("");
+            Some(Piece::Token(tok))
+        } else {
+            let mut it = rest.chars();
+            let c = it.next()?;
+            rest = it.as_str();
+            Some(Piece::Lit(c))
+        }
+    })
+}
+
+/// Expands every token of `template` against `p`.
+pub fn expand(template: &str, p: &PhotoInfo) -> String {
+    let mut out = String::with_capacity(template.len());
+    for piece in pieces(template) {
+        match piece {
+            Piece::Lit(c) => out.push(c),
+            Piece::Token(tok) => match value(tok, p) {
                 Some(v) => out.push_str(&v),
                 None => {
                     out.push('{');
                     out.push_str(tok);
                     out.push('}');
                 }
-            }
-            rest = r.get(end + 1..).unwrap_or("");
-        } else {
-            let mut it = rest.chars();
-            if let Some(c) = it.next() {
-                out.push(c);
-            }
-            rest = it.as_str();
+            },
         }
     }
     out
+}
+
+/// Whether `template` has the token `name` (`seq` for `{Seq}` and `{seq:2}`; not for the literal `{{seq}}`): how a
+/// caller learns that it must supply what only it knows (the job's numbering) before it expands.
+pub fn uses_token(template: &str, name: &str) -> bool {
+    pieces(template).any(|p| matches!(p, Piece::Token(t) if t.split(':').next().is_some_and(|n| n.eq_ignore_ascii_case(name))))
 }
 
 /// What each cell of `layout` offers the text cells: a photo cell holding a photo gives that photo's info (from
@@ -208,10 +276,15 @@ pub fn page_infos(layout: &PageLayout, info_of: &dyn Fn(&str) -> PhotoInfo, page
         .collect()
 }
 
-/// What a text cell's tokens are about: the cell its `source` names when that holds a photo, else the first photo cell of
-/// the page, else nothing but the page numbers.
+/// What a text cell's tokens are about: the cell its `source` names (an empty slot, or a cell that is no photo, is about
+/// nothing but the page numbers: a caption under a blank slot of a part-filled contact sheet does not describe another
+/// photo); with no source, or one past the last cell, the first photo cell of the page; no photo at all, only the page
+/// numbers.
 pub fn text_info(t: &TextCell, infos: &[Option<PhotoInfo>], page: usize, pages: usize) -> PhotoInfo {
-    let src = t.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
+    let src = match t.source.and_then(|s| infos.get(s)) {
+        Some(named) => named.clone(),
+        None => infos.iter().flatten().next().cloned(),
+    };
     PhotoInfo { page, pages, ..src.unwrap_or_default() }
 }
 
@@ -255,7 +328,12 @@ mod tests {
     fn unknown_missing_and_literal() {
         let p = PhotoInfo::default();
         assert_eq!(expand("{Nope} {Title}{{x}} {", &p), "{Nope} {x} {");
-        assert_eq!(expand("{date:%Y-%Q}", &PhotoInfo { date: "20".into(), ..p.clone() }), "-%Q");
+        assert_eq!(expand("{date:%Y-%Q}", &PhotoInfo { date: "2024-05-01".into(), ..p.clone() }), "2024-%Q", "an unknown directive stays as written");
+        assert_eq!(
+            expand("{date:%Y-%Q}", &PhotoInfo { date: "20".into(), ..p.clone() }),
+            "",
+            "a date that says nothing the format asks for is nothing"
+        );
         assert_eq!(expand("é{Title}ü{", &p), "éü{");
         assert_eq!(format_shutter(2.0), "2 s");
         assert_eq!(format_shutter(0.4), "0.4 s");
@@ -317,6 +395,49 @@ mod tests {
         );
     }
 
+    /// `uses_token` reads the braces as `expand` does: a token with an argument counts, an escaped one or a longer name does not.
+    #[test]
+    fn a_template_says_which_tokens_it_uses() {
+        assert!(uses_token("{Seq}", "seq") && uses_token("a {SEQ:2} b", "seq") && uses_token("{Title} {seq}", "seq"));
+        assert!(!uses_token("{{seq}}", "seq"), "an escaped brace is a letter");
+        assert!(!uses_token("{seqfoo}", "seq") && !uses_token("seq", "seq") && !uses_token("{seq", "seq") && !uses_token("", "seq"));
+    }
+
+    /// The format a person writes gets the same reading of the date: what the date does not state is left out with the
+    /// separators beside it, and no date at all is nothing (the release note and the manual say so).
+    #[test]
+    fn a_written_format_leaves_out_what_the_date_does_not_say() {
+        let say = |date: &str, f: &str| expand(f, &PhotoInfo { date: date.into(), ..PhotoInfo::default() });
+        let ymd = "{date:%Y-%m-%d}";
+        assert_eq!(say("2024-05-01T13:45:10", ymd), "2024-05-01");
+        assert_eq!(say("2024-05", ymd), "2024-05");
+        assert_eq!(say("2024", ymd), "2024");
+        assert_eq!(say("", ymd), "", "no date is not `--`");
+        assert_eq!(say("", "taken {date:%Y}"), "taken ", "no date: the token is nothing, the text around it stays");
+        assert_eq!(say("2024-05", "{date:%d/%m/%Y}"), "05/2024", "a dangling separator in front goes too");
+        assert_eq!(say("2024-05-01", "{date:%Y-%m-%d %H:%M}"), "2024-05-01", "a date without a time");
+        assert_eq!(say("2024-05-01T13:45:10", "{date:%H:%M:%S}"), "13:45:10");
+        assert_eq!(say("2024-05-01T13:45:10", "{date:%y}"), "24");
+    }
+
+    /// Text that is not an ISO date says nothing it was not given: parts are read only whole, in range, behind their
+    /// separators (a compact `20240501` is not year 2024, month 50).
+    #[test]
+    fn a_date_text_is_read_only_where_it_is_well_formed() {
+        let say = |date: &str| expand("{Date}", &PhotoInfo { date: date.into(), ..PhotoInfo::default() });
+        let ymd = |date: &str| expand("{date:%Y-%m-%d}", &PhotoInfo { date: date.into(), ..PhotoInfo::default() });
+        assert_eq!(say("20240501"), "2024", "a compact date has no month");
+        assert_eq!(say("2024x05x01"), "2024", "nor a month behind another separator");
+        assert_eq!(say("2024-13-45"), "2024", "month 13 is no month");
+        assert_eq!(say("2024-00-10"), "2024");
+        assert_eq!(say("2024-05-32"), "2024-05", "day 32 is no day");
+        assert_eq!(say("2024-xx-01"), "2024", "a day behind no month is not read");
+        assert_eq!(say("2024-12-31"), "2024-12-31", "the last month and day");
+        assert_eq!(say("2024-01-01"), "2024-01-01", "the first");
+        assert_eq!(ymd("2024-05-01T25:00:00"), "2024-05-01", "hour 25 is no hour");
+        assert_eq!(ymd("20240501"), "2024");
+    }
+
     fn photo(id: &str) -> crate::Cell {
         let mut c = crate::Cell::photo(crate::Rect::new(0.0, 0.0, 10.0, 10.0));
         if let Some(p) = c.as_photo_mut() {
@@ -337,8 +458,8 @@ mod tests {
         PhotoInfo { title: format!("T{id}"), ..PhotoInfo::default() }
     }
 
-    /// A text cell is about its `source` cell when that holds a photo, else the first photo of the page, else only the
-    /// page numbers: at, past and off the cells; a source that is no photo cell or an empty slot; no photos at all.
+    /// A text cell is about its `source` cell (nothing but the page numbers when that is an empty slot or no photo
+    /// cell); with no source, or one off the cells, the first photo of the page; no photos at all, only the page numbers.
     #[test]
     fn a_text_cell_is_about_its_source_else_the_first_photo_else_the_page() {
         let empty_slot = crate::Cell::photo(crate::Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -350,8 +471,8 @@ mod tests {
         assert_eq!(said(Some(3)), "Tb p2/5", "the cell it names");
         assert_eq!(said(Some(2)), "Ta p2/5");
         assert_eq!(said(None), "Ta p2/5", "no source: the first photo");
-        assert_eq!(said(Some(0)), "Ta p2/5", "a source that is no photo cell: the first photo");
-        assert_eq!(said(Some(1)), "Ta p2/5", "an empty slot: the first photo");
+        assert_eq!(said(Some(0)), " p2/5", "a source that is no photo cell: about nothing");
+        assert_eq!(said(Some(1)), " p2/5", "an empty slot: about nothing, not another photo");
         assert_eq!(said(Some(4)), "Ta p2/5", "one past the last cell: the first photo");
         assert_eq!(said(Some(usize::MAX)), "Ta p2/5");
         let none = page_infos(&layout(vec![crate::Cell::photo(crate::Rect::new(0.0, 0.0, 1.0, 1.0))]), &info_of, 1, 1);
