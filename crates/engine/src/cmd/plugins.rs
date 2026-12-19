@@ -3622,6 +3622,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn switch_anyway_ends_a_program_wait_with_status_switch_and_leaves_the_program_running() {
+        let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let (mut s, desktop) = with_quit_program("test.progswitch", None, std::time::Duration::from_secs(60));
+        let run = s.execute("plugin.run", &json!({"plugin": "test.progswitch", "command": "go"})).unwrap();
+        let folder = PathBuf::from(run["tmpDir"].as_str().unwrap());
+        assert_eq!(s.activity.cancel_all_for(crate::activity::StopReason::Switch), 1, "Switch Anyway stops the wait");
+        eventually("the wait's row to go", || program_rows(&s).is_empty());
+        let log = log_of("test.progswitch");
+        // (the test plug-in answers `quit` and `exited` by name, any other status as "other")
+        assert!(log.iter().any(|l| l.contains("status other")), "program.end runs with neither quit nor exited: {log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("switch: program.end (switch) for Converter ended within its window")
+                    && l.contains("Converter was left running")),
+            "{log:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(folder.exists(), "the program is left running");
+        s.activity.switch_over();
+        desktop.finish_programs();
+        eventually("the folder to go once the program exits", || !folder.exists());
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.progswitch").unwrap();
+    }
+
+    #[test]
     fn a_program_end_past_its_window_is_given_up_on_and_its_catalog_requests_are_refused() {
         let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = turn();

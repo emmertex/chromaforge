@@ -44,12 +44,31 @@ fn can_replace(app: &LccApp) -> Result<(), String> {
     crate::panels::settings::can_switch_library(app)
 }
 
+/// Before replacing the catalog open now: `Some(reply)` when tasks that closing it would cut short are running, as a
+/// switch of catalogs asks (`panels::settings::ask_before_switch`); `command` runs again once they have stopped. With
+/// no catalog open (a restore offered by the window of one that won't open) there is nothing to ask about.
+fn ask_before_replacing(app: &mut LccApp, command: &str, p: &Value) -> Option<Value> {
+    app.session.library.as_ref()?;
+    let command: &'static str = match command {
+        "catalog.restore" => "catalog.restore",
+        "catalog.restoreUndo" => "catalog.restoreUndo",
+        "catalog.restoreFinish" => "catalog.restoreFinish",
+        "catalog.restoreRollback" => "catalog.restoreRollback",
+        "catalog.restoreStart" => "catalog.restoreStart",
+        _ => return None,
+    };
+    crate::panels::settings::ask_before_switch(app, command, p.clone())
+}
+
 /// The commands that replace the open library, run through the session with the interface told when they have.
 pub fn run_replacing(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     // (`catalog.restore` without `confirm` only shows the plan)
     let changes = id != "catalog.restore" || p.field("confirm").as_bool().unwrap_or(false);
     if changes {
         can_replace(app)?;
+        if let Some(asking) = ask_before_replacing(app, id, p) {
+            return Ok(asking);
+        }
     }
     let r = app.session.execute(id, p).map_err(|e| e.to_string());
     match &r {
@@ -225,6 +244,9 @@ pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         && app.session.catalog_dir().is_some_and(|open| open != std::path::Path::new(named))
     {
         return Err("another catalog is open now; the plan shown was not of this one. Open the window again".into());
+    }
+    if let Some(asking) = ask_before_replacing(app, "catalog.restoreStart", p) {
+        return Ok(asking);
     }
     let library = named.filter(|_| app.session.library.is_none());
     if let Some(expect) = p.field("expect").as_str() {

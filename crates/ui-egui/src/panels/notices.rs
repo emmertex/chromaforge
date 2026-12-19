@@ -110,7 +110,7 @@ pub fn may_close(app: &mut LccApp) -> bool {
         return closing(app);
     }
     // a second quit request while the tasks stop doesn't restart the wait
-    if app.quit_drain.is_some() {
+    if app.task_drain.is_some() {
         return false;
     }
     // before the library is touched: a Cancel here keeps working with it
@@ -221,6 +221,103 @@ pub(crate) fn tasks_question(activity: &lcc_engine::activity::Activity) -> Optio
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// Rows a catalog switch neither asks about nor waits for: the folder checks (a short poll, a watch setting up), which
+/// belong to the catalog open and start again for the next one, and the sidecar writer, whose writes closing the
+/// catalog flushes.
+fn switch_ignores(t: &lcc_engine::activity::TaskInfo) -> bool {
+    matches!(t.kind, "folderPoll" | "folderWatch" | "sidecars")
+}
+
+/// What Switch Anyway waits for: what Quit Anyway would, but the rows a switch ignores ([`switch_ignores`]).
+pub(crate) fn switch_waits_for(activity: &lcc_engine::activity::Activity) -> Vec<lcc_engine::activity::TaskInfo> {
+    activity.quit_waits_for().into_iter().filter(|t| !switch_ignores(t)).collect()
+}
+
+/// What the question before a catalog switch says about running tasks, as the quit prompt does ([`tasks_question`]):
+/// the ones the switch stops, the plug-ins it tells, and the ones it can't stop and waits for; `None` when none is
+/// running (the rows a switch ignores don't count).
+pub(crate) fn switch_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
+    let names = |tasks: &[lcc_engine::activity::TaskInfo]| tasks.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
+    let running: Vec<_> = activity.running_cancellable().into_iter().filter(|t| !switch_ignores(t)).collect();
+    let must: Vec<_> = activity.running_must_finish().into_iter().filter(|t| !switch_ignores(t)).collect();
+    let (plugins, running): (Vec<_>, Vec<_>) = running.into_iter().partition(is_plugin_work);
+    let stops = match running.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!("1 task is still running: {names}. Closing this catalog stops it.", names = names(&running))),
+        n => Some(crate::i18n::tr_format!("{n} tasks are still running: {names}. Closing this catalog stops them.", n = n, names = names(&running))),
+    };
+    let (work, queued) = plugin_work_names(&plugins);
+    let told = match work.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!(
+            "1 plug-in is still working: {names}. Closing this catalog tells it so and gives it a few seconds to finish; what it hasn't saved by then is lost.",
+            names = work.join(", ")
+        )),
+        n => Some(crate::i18n::tr_format!(
+            "{n} plug-ins are still working: {names}. Closing this catalog tells them so and gives them a few seconds to finish; what they haven't saved by then is lost.",
+            n = n,
+            names = work.join(", ")
+        )),
+    };
+    let lost = queued.then(|| crate::i18n::tr("Queued work that hasn't started yet is lost.").to_string());
+    let keeps = plugins
+        .iter()
+        .any(|t| t.kind == "pluginProgram")
+        .then(|| crate::i18n::tr("A program a plug-in opened keeps running after the catalog closes.").to_string());
+    let waits = match must.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!("1 task can't be stopped: {names}. The catalog closes once it has finished.", names = names(&must))),
+        n => Some(crate::i18n::tr_format!(
+            "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.",
+            n = n,
+            names = names(&must)
+        )),
+    };
+    // asked to stop already (by ✕, or a switch whose wait ended) and still running: the switch waits for them too
+    let stopping: Vec<_> = activity.stopping().into_iter().filter(|t| !switch_ignores(t) && !must.iter().any(|m| m.id == t.id)).collect();
+    let winding = match stopping.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!("1 task is still stopping: {names}. The catalog closes once it has stopped.", names = names(&stopping))),
+        n => Some(crate::i18n::tr_format!(
+            "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.",
+            n = n,
+            names = names(&stopping)
+        )),
+    };
+    let parts: Vec<String> = [stops, told, lost, keeps, waits, winding].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The switch Switch Anyway held runs now: the tasks have stopped (or none was running). A task that started since is
+/// asked to stop too, so nothing slips into the catalog being left. Once it is over, made or not, work may start again
+/// for the catalog open then. A failure (the catalog couldn't be opened: the one open before is reopened) is shown, in
+/// the launch list when the switch came from it.
+fn switch_now(app: &mut LccApp, ctx: &egui::Context, switch: crate::PendingSwitch) {
+    app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Switch);
+    app.switch_answered = true;
+    // a panic in the held command must not leave later switches unasked or plug-in hooks held back
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.run(switch.command, switch.params.clone())))
+        .unwrap_or_else(|_| Err("the catalog switch failed unexpectedly".into()));
+    app.switch_answered = false;
+    app.session.activity.switch_over();
+    match r {
+        // a catalog chosen in the launch list: the list's work is done
+        Ok(v) if app.library_problem.is_some() && v.get("path").is_some() && v.get("opened").and_then(serde_json::Value::as_bool) != Some(false) => {
+            crate::panels::library_problem::opened(app)
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!("switch: {} failed: {e}", switch.command);
+            if app.library_problem.is_some() && switch.command == "app.openLibrary" {
+                let path = switch.params.get("path").and_then(serde_json::Value::as_str).map(str::to_string);
+                crate::panels::library_problem::open_failed(app, path, e);
+            } else {
+                app.toast_error(ctx, e);
+            }
+        }
+    }
+}
+
 /// What the host does about the system's quit request ([`system_quit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemQuit {
@@ -239,7 +336,7 @@ pub enum SystemQuit {
 /// restart the wait: it is refused at once. A request that has to ask brings the window forward first.
 pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> SystemQuit {
     if requested && !app.system_quit_owed {
-        if app.quit_drain.is_some() {
+        if app.task_drain.is_some() {
             return SystemQuit::Cancel;
         }
         app.system_quit_owed = true;
@@ -262,7 +359,7 @@ pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> Sy
         return SystemQuit::Terminate;
     }
     // no question left and no wait: the user cancelled
-    if app.quit_prompt.is_none() && app.quit_drain.is_none() && !app.quit_after_restore && !app.session.backup_running() {
+    if app.quit_prompt.is_none() && app.task_drain.is_none() && !app.quit_after_restore && !app.session.backup_running() {
         app.system_quit_owed = false;
         return SystemQuit::Cancel;
     }
@@ -341,16 +438,32 @@ fn backup_hint() -> Option<String> {
     Some(crate::i18n::tr_format!("Disable backups in {path}", path = path.join(" ▸ ")))
 }
 
-/// One frame of the wait after Quit Anyway: the prompt stays up (it takes every click and key), swaps its buttons for
-/// a spinner once the wait is noticeable, and quits when the tasks have stopped or the app's timer ends.
-fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
+/// One frame of the wait after Quit Anyway or Switch Anyway: the prompt stays up (it takes every click and key), swaps
+/// its buttons for a spinner once the wait is noticeable, and quits (or opens the other catalog) when the tasks have
+/// stopped. When the app's timer ends first, a quit goes on anyway and a switch is given up ([`switch_given_up`]).
+fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::TaskDrain) {
+    let what = if drain.is_switch() { "switch" } else { "quit" };
     // a plug-in past its window is given up on (its log says so), and no longer waited for
     for t in app.session.activity.abandon_lapsed() {
-        log::warn!("quit: stopped waiting for {} after the plug-in's window", t.label);
+        log::warn!("{what}: stopped waiting for {} after the plug-in's window", t.label);
     }
-    let left = app.session.activity.quit_waits_for();
+    let left = if drain.is_switch() { switch_waits_for(&app.session.activity) } else { app.session.activity.quit_waits_for() };
     let elapsed = std::time::Duration::try_from_secs_f64((ctx.input(|i| i.time) - drain.started).max(0.0)).unwrap_or(std::time::Duration::ZERO);
     let timed_out = elapsed >= drain.timeout;
+    if let crate::AfterDrain::Switch(switch) = &drain.then {
+        if left.is_empty() {
+            drain.finish();
+            app.task_drain = None;
+            switch_now(app, ctx, switch.clone());
+        } else if timed_out {
+            drain.finish();
+            app.task_drain = None;
+            switch_given_up(app, &left);
+        } else {
+            drain_card(ctx, "switch-draining", "Close this catalog while tasks are running?", &left, elapsed);
+        }
+        return;
+    }
     if left.is_empty() || timed_out {
         drain.finish();
         // a task that started during the wait is asked to stop too: the app ends right after, and it would be cut off
@@ -359,7 +472,7 @@ fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
         if timed_out {
             app.quit_wait_timed_out = Some(drain.timeout);
         }
-        app.quit_drain = None;
+        app.task_drain = None;
         // the drain ends here: the unsaved-changes question still comes first, and a later quit request goes through
         // as usual (the timer never restarts the wait)
         app.quit_prompt = None;
@@ -372,13 +485,33 @@ fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
         }
         return;
     }
+    drain_card(ctx, "quit-draining", "Quit while tasks are running?", &left, elapsed);
+}
+
+/// The card while the tasks stop: it names them, and shows a spinner once the wait has lasted
+/// [`QUIT_SPINNER_AFTER`](lcc_engine::activity::QUIT_SPINNER_AFTER).
+fn drain_card(ctx: &egui::Context, id: &str, title: &str, left: &[lcc_engine::activity::TaskInfo], elapsed: std::time::Duration) {
     // frames keep coming while it waits, so the window still answers the OS
     ctx.request_repaint_after(std::time::Duration::from_millis(50));
     // the card stays up from the first frame (so the dim layer doesn't flicker); the spinner joins it once the wait is noticeable
     let busy = elapsed >= lcc_engine::activity::QUIT_SPINNER_AFTER;
     let names = left.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
     let text = crate::i18n::tr_format!("Waiting for {names} to stop…", names = names);
-    window(ctx, "quit-draining", "Quit while tasks are running?", &text, None, &[], busy);
+    window(ctx, id, title, &text, None, &[], busy);
+}
+
+/// Switch Anyway's timer ran out with `left` still running: nothing is closed. The catalog open stays open and usable,
+/// work may start again for it, the log names each task, and a notice says the catalog wasn't switched and why.
+fn switch_given_up(app: &mut LccApp, left: &[lcc_engine::activity::TaskInfo]) {
+    app.session.activity.switch_over();
+    for t in left {
+        log::warn!("switch: {} was still running when the wait ended; the catalog open stays open", t.label);
+    }
+    let names = left.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
+    app.notices.push(crate::i18n::tr_format!(
+        "Nothing was closed: {names} didn't stop in time, so this catalog stays open. Try again once it has finished.",
+        names = names
+    ));
 }
 
 /// The card's content width, and what its frame takes either side of that (`card_frame`'s side margins).
@@ -461,8 +594,40 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if crate::restore_ui::show(app, ctx) {
         return;
     }
-    if let Some(drain) = app.quit_drain.clone() {
+    if let Some(drain) = app.task_drain.clone() {
         drain_step(app, ctx, &drain);
+        return;
+    }
+    if let Some(QuitPrompt::Switch { text: asked, then }) = app.quit_prompt.clone() {
+        // as the quit prompt: about the work still running when the user answers
+        let stopping = !switch_waits_for(&app.session.activity).is_empty();
+        let question = switch_question(&app.session.activity).or_else(|| stopping.then(|| asked.clone()));
+        let label = if question.is_some() { "Switch Anyway" } else { "Continue" };
+        let text = question.unwrap_or_else(|| crate::i18n::tr("The tasks have finished. Go on now?").to_string());
+        app.quit_prompt = Some(QuitPrompt::Switch { text: text.clone(), then: then.clone() });
+        if !app.session.activity.list().is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let buttons = [("switchAnyway", label, Choice::QuitAnyway), ("switchCancel", "Cancel", Choice::Cancel)];
+        let Some((_, _, choice)) =
+            plain_window(ctx, "switch-tasks", "Close this catalog while tasks are running?", &text, None, &buttons).and_then(|i| buttons.get(i))
+        else {
+            return;
+        };
+        // Cancel: nothing was touched, the catalog, its tasks and the window stay as they were
+        app.quit_prompt = None;
+        if matches!(choice, Choice::QuitAnyway) {
+            // the catalog window that asked (a restore's, New Catalog's) has done its part, as when nothing was running
+            app.catalog_ui.dialog = None;
+            // plug-ins learn their catalog is closing, not the user's ✕, and get their window to wind down
+            app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Switch);
+            if switch_waits_for(&app.session.activity).is_empty() {
+                switch_now(app, ctx, then);
+            } else {
+                app.task_drain = Some(crate::TaskDrain::for_switch(ctx.input(|i| i.time), then));
+                ctx.request_repaint();
+            }
+        }
         return;
     }
     if let Some(QuitPrompt::Tasks(asked)) = &app.quit_prompt {
@@ -493,7 +658,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
             // the tasks get a short time to stop (or, those that can't, to finish) before the library closes under them
             if !app.session.activity.quit_waits_for().is_empty() {
-                app.quit_drain = Some(crate::QuitDrain::start(ctx.input(|i| i.time), ctx, &app.session.activity));
+                app.task_drain = Some(crate::TaskDrain::start(ctx.input(|i| i.time), ctx, &app.session.activity));
                 ctx.request_repaint();
                 return;
             }

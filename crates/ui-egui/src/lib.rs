@@ -556,6 +556,8 @@ mod tests_stand_in_crop;
 #[cfg(test)]
 mod tests_surface;
 #[cfg(test)]
+mod tests_switch_drain;
+#[cfg(test)]
 mod tests_switch_library;
 #[cfg(test)]
 mod tests_sync;
@@ -941,14 +943,18 @@ pub struct Perf {
     pub was_busy: bool,
 }
 
-/// Quit Anyway waiting for the tasks it asked to stop, and those that must finish (`panels::notices`).
+/// Quit Anyway or Switch Anyway waiting for the tasks it asked to stop, and those that must finish
+/// (`panels::notices`): one wait, one card, and what comes after it ([`AfterDrain`]).
 #[derive(Clone, Debug)]
-pub struct QuitDrain {
+pub struct TaskDrain {
     /// egui's clock (seconds) when the wait began: `Instant::now` panics in the browser.
     pub started: f64,
-    /// The app's timer: the process ends when it runs out, whatever is still running.
+    /// The app's timer: when it runs out a quit ends the process, whatever is still running, and a switch is given up
+    /// (the catalog open stays open).
     pub timeout: std::time::Duration,
-    /// Stops the watchdog when the drain ends ([`QuitDrain::finish`]), or when the last copy goes.
+    /// What happens once the tasks have stopped.
+    pub then: AfterDrain,
+    /// Stops the watchdog when the drain ends ([`TaskDrain::finish`]), or when the last copy goes.
     watch: std::sync::Arc<DrainWatch>,
 }
 
@@ -980,11 +986,32 @@ pub(crate) fn end_process() {
     std::process::exit(0);
 }
 
-impl QuitDrain {
+impl TaskDrain {
     /// The wait is over (the frame loop is ending it): the watchdog stands down now, not when the last clone of this
     /// drain is dropped, which is after the quit's saves, where the watchdog could end the process in the middle of them.
     pub fn finish(&self) {
         self.watch.finish();
+    }
+
+    /// The wait after Switch Anyway: once the tasks have stopped, `switch` runs. No watchdog: the process doesn't end
+    /// on it, and a window that draws no frames meanwhile ends the wait when it draws again.
+    pub fn for_switch(now: f64, switch: PendingSwitch) -> Self {
+        Self::for_switch_with(now, switch, lcc_engine::activity::QUIT_DRAIN)
+    }
+
+    /// [`for_switch`](Self::for_switch) with its own timer (a test's).
+    pub(crate) fn for_switch_with(now: f64, switch: PendingSwitch, timeout: std::time::Duration) -> Self {
+        Self { started: now, timeout, then: AfterDrain::Switch(switch), watch: std::sync::Arc::new(DrainWatch::default()) }
+    }
+
+    /// The wait is a catalog switch's.
+    pub fn is_switch(&self) -> bool {
+        matches!(self.then, AfterDrain::Switch(_))
+    }
+
+    /// What a request refused while the app waits is told.
+    pub fn refusal(&self) -> &'static str {
+        if self.is_switch() { "the app is switching catalogs" } else { "the app is shutting down" }
     }
 
     pub fn start(now: f64, ctx: &egui::Context, activity: &lcc_engine::activity::Activity) -> Self {
@@ -1033,8 +1060,26 @@ impl QuitDrain {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (ctx, activity, ends_process, grace);
-        Self { started: now, timeout, watch }
+        Self { started: now, timeout, then: AfterDrain::Quit, watch }
     }
+}
+
+/// What a [`TaskDrain`] leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AfterDrain {
+    /// The app ends (Quit Anyway).
+    Quit,
+    /// Another catalog opens (Switch Anyway).
+    Switch(PendingSwitch),
+}
+
+/// A command that closes the catalog open (Open Catalog, New Catalog, Rename Catalog, a Lightroom import into a new
+/// catalog), held while the user is asked about the tasks running and while they stop; it runs again, with
+/// everything already chosen in `params`, once they have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSwitch {
+    pub command: &'static str,
+    pub params: Value,
 }
 
 /// Why quitting stopped to ask first (`panels::notices`).
@@ -1048,6 +1093,8 @@ pub enum QuitPrompt {
     Backup(String),
     /// The backup the quit prompt started could not be made (the text says why): Try Again, Quit Anyway, or Cancel.
     BackupFailed(String),
+    /// Not a quit: opening another catalog (`then`) would cut short the tasks running: Switch Anyway, or Cancel.
+    Switch { text: String, then: PendingSwitch },
     /// The backup was made without some of its caches (the text says which): Quit Anyway, or Cancel.
     BackupIncomplete(String),
 }
@@ -1060,6 +1107,7 @@ impl QuitPrompt {
             | QuitPrompt::Tasks(text)
             | QuitPrompt::Backup(text)
             | QuitPrompt::BackupFailed(text)
+            | QuitPrompt::Switch { text, .. } => text,
             | QuitPrompt::BackupIncomplete(text) => text,
         }
     }
@@ -1111,12 +1159,16 @@ pub struct LccApp {
     pub headless_host: bool,
     /// Warnings to show one at a time (damaged settings files…, issue #103).
     pub notices: Vec<String>,
-    /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
+    /// Quitting (or a catalog switch) was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
-    /// Quit Anyway asked running tasks to stop and is waiting for them: input is refused until the process ends.
-    pub quit_drain: Option<QuitDrain>,
+    /// Quit Anyway (or Switch Anyway) asked running tasks to stop and is waiting for them: input is refused until the
+    /// process ends (or the switch is made or given up).
+    pub task_drain: Option<TaskDrain>,
+    /// Switch Anyway was chosen and the tasks have stopped: the held command runs now without asking again (nor its
+    /// own nested switch, a Lightroom import's New Catalog).
+    pub switch_answered: bool,
     /// The Tasks question has been answered (Quit Anyway) and the drain is over: the quit goes on to its other
     /// questions without asking about tasks again, whatever started during the wait.
     pub quit_tasks_answered: bool,
@@ -1492,7 +1544,7 @@ impl LccApp {
         }
         if self.quit_confirmed
             || self.quit_prompt.is_some()
-            || self.quit_drain.is_some()
+            || self.task_drain.is_some()
             || self.session.backup_running()
             || self.session.library.is_none()
         {
@@ -1622,7 +1674,8 @@ impl LccApp {
             notices: vec![],
             quit_prompt: None,
             quit_confirmed: false,
-            quit_drain: None,
+            task_drain: None,
+            switch_answered: false,
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
@@ -2630,8 +2683,8 @@ impl LccApp {
         use lcc_engine::midi::Action;
 
         let now = ctx.input(|i| i.time);
-        // the app is waiting for its tasks to stop before it ends: no new action starts
-        if self.quit_drain.is_some() {
+        // the app is waiting for its tasks to stop before it ends (or switches catalogs): no new action starts
+        if self.task_drain.is_some() {
             return;
         }
         if let Some(rx) = self.midi_rx.take() {
@@ -2742,10 +2795,10 @@ impl LccApp {
     fn drain_control(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.control_rx.take() else { return };
         while let Ok(req) = rx.try_recv() {
-            // the app is waiting for its tasks to stop before it ends: nothing new starts
-            if self.quit_drain.is_some() {
+            // the app is waiting for its tasks to stop before it ends (or opens another catalog): nothing new starts
+            if let Some(drain) = &self.task_drain {
                 if req.take() {
-                    let _ = req.reply.send(serde_json::json!({"ok": false, "error": "the app is shutting down"}));
+                    let _ = req.reply.send(serde_json::json!({"ok": false, "error": drain.refusal()}));
                 }
                 continue;
             }
@@ -3324,8 +3377,9 @@ impl LccApp {
     /// presets, photos and folders go to the import review (or straight in, Settings ▸ Import).
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        // the app is waiting for its tasks to stop before it ends: a drop starts nothing (an import, a review…)
-        if self.quit_drain.is_some() {
+        // the app is waiting for its tasks to stop before it ends (or switches catalogs): a drop starts nothing (an
+        // import, a review…)
+        if self.task_drain.is_some() {
             return;
         }
         let dropped: Vec<String> =

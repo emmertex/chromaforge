@@ -4,7 +4,8 @@
 //! left and a summary at the end. The row's ✕ (or `activity.cancel`) stops the job between calls:
 //! `job.cancelled` says so, every other host call fails with "cancelled", and a reply
 //! `{continue: state}` is not called again. Quit Anyway stops it the same way, as a shutdown
-//! (`job.stopReason`, "shutting down"), and gives it the plug-in window
+//! (`job.stopReason`, "shutting down"), and Switch Anyway as a catalog switch (`"switch"`, "switching catalogs");
+//! either gives it the plug-in window
 //! ([`crate::activity::PLUGIN_QUIT_WINDOW`]) to reply; past it the app stops waiting, and what the
 //! job held is dropped.
 //!
@@ -26,8 +27,9 @@
 //! on the session's thread wait at most [`SESSION_HOOK_WAIT`] in all (over one import or
 //! export), so a long slice can't hold the window: past it, the hook fails as busy.
 //!
-//! Quit Anyway stops queued work like a job: the running item gets the shutdown signal and the plug-in window (past
-//! it the app stops waiting, drops what it held); still-queued items are dropped unrun; the plug-in's log names each.
+//! Quit Anyway (and Switch Anyway) stops queued work like a job: the running item gets the shutdown (or switch) signal
+//! and the plug-in window (past it the app stops waiting, drops what it held); still-queued items are dropped unrun; the
+//! plug-in's log names each.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -183,7 +185,7 @@ pub(super) fn spawn(library: &str, activity: &Activity, host: RelayHost, req: lc
     {
         let (library, plugin, label, started, window) =
             (library.to_string(), plugin.clone(), label.clone(), started.clone(), activity.plugin_window());
-        row.guard.wind_down(move || {
+        row.guard.wind_down(move |why| {
             // a never-run item is counted when the worker drops it
             if !started.load(Ordering::Acquire) {
                 return;
@@ -194,10 +196,11 @@ pub(super) fn spawn(library: &str, activity: &Activity, host: RelayHost, req: lc
                 1 => "; the 1 item still queued is dropped".to_string(),
                 n => format!("; the {n} items still queued are dropped"),
             };
+            let (what, told) = told(why);
             quit_log(
                 &library,
                 &plugin,
-                format!("quit: queued work \"{label}\" didn't reply within {window:?} of being told the app is shutting down; the app stopped waiting for it, and its held catalog writes are dropped{rest}"),
+                format!("{what}: queued work \"{label}\" didn't reply within {window:?} of being told {told}; the app stopped waiting for it, and its held catalog writes are dropped{rest}"),
             );
         });
     }
@@ -318,17 +321,19 @@ fn run_queued(library: &str, id: &str, item: Queued) {
     // past its Quit Anyway window the app gives up on it: what it held is dropped
     let in_time = row.guard.finish_in_time();
     let ran = started.load(Ordering::Acquire);
-    let shutdown = row.guard.stop_reason() == Some(StopReason::Shutdown);
-    if shutdown && ran {
+    let by_app = row.guard.stop_reason().filter(|w| w.by_app());
+    if let Some(why) = by_app
+        && ran
+    {
         let how = match (&r, in_time) {
             (_, false) => "ended after its window; its held catalog writes are dropped",
             (Ok(_), true) => "replied within its window",
             (Err(_), true) => "stopped within its window",
         };
-        quit_log(library, id, format!("quit: queued work \"{label}\" {how}"));
-    } else if shutdown {
-        // logged before its row goes, so it lands before Quit Anyway stops waiting
-        quit_log(library, id, format!("quit: queued work \"{label}\" was dropped without running"));
+        quit_log(library, id, format!("{}: queued work \"{label}\" {how}", told(why).0));
+    } else if let Some(why) = by_app {
+        // logged before its row goes, so it lands before the wait ends
+        quit_log(library, id, format!("{}: queued work \"{label}\" was dropped without running", told(why).0));
     }
     let Holding { inner: job, held } = host;
     let settled = settle(held, r.is_ok() && in_time, &format!("{label} ({plugin_name})"), |h, l| {
@@ -432,6 +437,9 @@ impl JobReporter for Row {
     }
     fn shutting_down(&self) -> bool {
         self.guard.stop_reason() == Some(StopReason::Shutdown)
+    }
+    fn switching_catalogs(&self) -> bool {
+        self.guard.stop_reason() == Some(StopReason::Switch)
     }
 }
 
@@ -599,7 +607,15 @@ fn report(id: u64, plugin: &str, plugin_name: &str, command: &str, label: &str, 
     v
 }
 
-/// A line about quitting in plug-in `plugin`'s log (in memory) and in the app's (the desktop app keeps its own
+/// How a stop by the app is put in a plug-in's log: the line's prefix, and what the plug-in was told.
+pub(super) fn told(why: StopReason) -> (&'static str, &'static str) {
+    match why {
+        StopReason::Switch => ("switch", "its catalog is closing"),
+        StopReason::Shutdown | StopReason::User => ("quit", "the app is shutting down"),
+    }
+}
+
+/// A line about quitting (or a catalog switch) in plug-in `plugin`'s log (in memory) and in the app's (the desktop app keeps its own
 /// crates' `info` lines in its log file, which outlives the process).
 pub(super) fn quit_log(library: &str, plugin: &str, line: String) {
     log::info!("plug-in {plugin}: {line}");
@@ -673,15 +689,16 @@ pub(super) fn run(s: &mut Session, mut call: PendingCall, wait: bool) -> Result<
         return with_held(r, settled.as_ref());
     }
     let host = Holding::new(JobHost(RelayHost::new(relay_sender(), s)));
-    // Quit Anyway gives the job a short window to reply; past it the app stops waiting
+    // Quit Anyway (or Switch Anyway) gives the job a short window to reply; past it the app stops waiting
     let window = s.activity.plugin_window();
     {
         let (library, plugin, label) = (library.clone(), names.0.clone(), names.3.clone());
-        row.guard.wind_down(move || {
+        row.guard.wind_down(move |why| {
+            let (what, told) = told(why);
             quit_log(
                 &library,
                 &plugin,
-                format!("quit: job \"{label}\" didn't reply within {window:?} of being told the app is shutting down; the app stopped waiting for it, and its held catalog writes are dropped"),
+                format!("{what}: job \"{label}\" didn't reply within {window:?} of being told {told}; the app stopped waiting for it, and its held catalog writes are dropped"),
             );
         });
     }
@@ -698,14 +715,14 @@ pub(super) fn run(s: &mut Session, mut call: PendingCall, wait: bool) -> Result<
         let outcome = run_guarded(&mut call, &mut host, &row);
         // past its window after Quit Anyway the app has given up on it: what it held is dropped
         let in_time = row.guard.finish_in_time();
-        if row.guard.stop_reason() == Some(StopReason::Shutdown) {
+        if let Some(why) = row.guard.stop_reason().filter(|w| w.by_app()) {
             let label = &names.3;
             let how = match (&outcome.value, in_time) {
                 (_, false) => "ended after its window; its held catalog writes are dropped",
                 (Ok(_), true) => "replied within its window",
                 (Err(_), true) => "stopped within its window",
             };
-            quit_log(&library, &names.0, format!("quit: job \"{label}\" {how}"));
+            quit_log(&library, &names.0, format!("{}: job \"{label}\" {how}", told(why).0));
         }
         let ok = outcome.value.is_ok() && in_time;
         let Holding { inner: job, held } = host;
@@ -1388,6 +1405,39 @@ mod tests {
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.why").unwrap();
     }
 
+    /// Switch Anyway (another catalog opening) is neither the user's stop nor a quit: the job reads `"switch"`, and its
+    /// log says how it ended under a `switch:` line.
+    #[test]
+    fn a_job_tells_a_catalog_switch_from_a_quit() {
+        let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        install(&scripted_job(
+            "test.whyswitch",
+            &[],
+            0,
+            Some(r#"{"method":"job.stopReason","params":{}}"#),
+            &[
+                ("switch", r#"{"ok":{"message":"told of the switch"}}"#),
+                ("shutdown", r#"{"ok":{"message":"told of the quit"}}"#),
+                ("user", r#"{"ok":{"message":"stopped by the user"}}"#),
+                ("", r#"{"ok":{"continue":1}}"#),
+            ],
+        ));
+        let mut s = Session::with_demo();
+        let started = s.execute("plugin.run", &json!({"plugin": "test.whyswitch", "command": "go"})).unwrap();
+        assert_eq!(s.activity.cancel_all_for(StopReason::Switch), 1, "Switch Anyway asks the job to stop");
+        let ended = within("the job told of the switch", || take_finished(&mut s).into_iter().find(|v| v["job"] == started["job"]));
+        assert_eq!(ended["ok"]["message"], "told of the switch", "Switch Anyway is a switch: {ended}");
+        let g = manager();
+        let lines: Vec<String> =
+            g.as_ref().and_then(|m| m.get("test.whyswitch")).map(|p| p.log.iter().map(|l| l.text.clone()).collect()).unwrap_or_default();
+        drop(g);
+        assert!(lines.iter().any(|l| l.starts_with("switch: job") && l.contains("replied within its window")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("quit:")), "nothing about quitting: {lines:?}");
+        s.activity.switch_over();
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.whyswitch").unwrap();
+    }
+
     #[test]
     fn a_job_that_replies_within_its_window_after_quit_anyway_keeps_its_held_writes() {
         let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1624,7 +1674,7 @@ mod tests {
         queues().push(Queue { library: s.plugin_library.clone(), plugin: "test.endwait".into(), items: VecDeque::new(), current: true, slice: true });
         // the run's row, told of the quit
         let row = s.activity.start("pluginProgram", "Waiting", Cancel::Yes);
-        row.wind_down(|| {});
+        row.wind_down(|_| {});
         s.activity.cancel_all_for(StopReason::Shutdown);
         let (library, relay, task) = (s.plugin_library.clone(), RelayHost::new(relay_sender(), &s), row.handle());
         let hook = std::thread::spawn(move || {
