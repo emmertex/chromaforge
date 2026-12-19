@@ -8,6 +8,7 @@
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod tiny_tier;
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
@@ -261,6 +262,8 @@ mod tests_crop_open_picture;
 mod tests_crop_rotate;
 #[cfg(test)]
 mod tests_crop_tool;
+#[cfg(test)]
+mod tests_cull_preview;
 #[cfg(test)]
 mod tests_cull_stand_ins;
 #[cfg(test)]
