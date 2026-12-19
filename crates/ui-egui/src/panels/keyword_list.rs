@@ -16,6 +16,11 @@ use crate::widgets::register;
 const ROW_H: f32 = 24.0;
 const INDENT: f32 = 14.0;
 
+/// A row's height: the look's list row when the new look is on.
+fn row_h(ui: &egui::Ui) -> f32 {
+    crate::look::dense(ui).map_or(ROW_H, |s| s.grid.list_row)
+}
+
 /// The Keyword List section with its own collapsible section header (for embedders like `RightPanel::Keywords`).
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
@@ -90,6 +95,9 @@ fn open_category_review(app: &mut LccApp, proposed: Vec<crate::state::KeywordCat
 
 /// The Keyword List panel body without a section header (for Classic panel stack `PanelId::KeywordList`).
 pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui) {
+    if let Some(s) = crate::look::dense(ui) {
+        return show_body_dense(app, ui, s);
+    }
     let t = Tokens::get(ui.ctx());
     let fid = egui::Id::new("keyword-list-filter");
     let mut filter: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
@@ -358,6 +366,84 @@ fn word_count_groups(tree: &[KeywordNode], filter: &str) -> Vec<(usize, Vec<Row>
     groups.into_iter().enumerate().filter_map(|(i, rows)| (!rows.is_empty()).then_some((i + 1, rows))).collect()
 }
 
+/// The new look's keys at the end of the section bar `r`: + creates a keyword (inside the picked one), - deletes the
+/// picked one. Joined, as the picture draws them; the ids are the classic buttons'.
+pub(crate) fn header_keys(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+    use crate::look::{Draw, Is, Mark, parts};
+    let Some(s) = crate::look::dense(ui) else { return };
+    let g = s.grid;
+    let d = Draw::of(ui);
+    let w = g.control_h * 2.0;
+    let y = r.top() + g.seam + (g.header_h - g.seam - g.control_h) / 2.0;
+    let keys = Rect::from_min_size(pos2(r.right() - g.margin - w, y), vec2(w, g.control_h));
+    let picked = app.ui.keyword_list_selected.clone().filter(|k| in_tree(&app.caches.keyword_tree(&app.session.catalog), k));
+    let joints = d.joined(keys, &[2]);
+    let items =
+        [(Icon::Plus, "Create Keyword Tag", "keywordList:create", true), (Icon::Minus, "Delete Keyword", "keywordList:delete", picked.is_some())];
+    for ((icon, name, id, enabled), j) in items.into_iter().zip(joints.iter()) {
+        let resp =
+            ui.interact(j.content, ui.id().with(("keyword-header-key", id)), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+        register(ui.ctx(), id, j.content);
+        let name = crate::i18n::tr(name);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
+        d.joint(j, Mark::Icon(icon, name), parts::state_of(&resp, Is::when(enabled)));
+        if resp.on_hover_text(name).clicked() {
+            if id == "keywordList:create" {
+                app.ui.dialog = Some(create_dialog(app));
+            } else if let Some(k) = picked.clone() {
+                app.ui.dialog = Some(delete_dialog(app, &k));
+            }
+        }
+    }
+}
+
+/// The Keyword List in the new look: one sunken card with the filter field and the tree.
+fn show_body_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style) {
+    let g = s.grid;
+    let fid = egui::Id::new("keyword-list-filter");
+    let mut filter: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
+    let tree = app.caches.keyword_tree(&app.session.catalog);
+    let open = app.ui.keyword_list_open.clone();
+    let rows = rows(&tree, &filter, &|p| open.iter().any(|o| same(o, p)));
+    let selection = app.session.selected();
+    let ticks = app.caches.keyword_ticks(&app.session.catalog, &selection);
+    crate::panels::lib_form::card(ui, None, |ui| {
+        crate::panels::lib_form::bare(ui, g.control_h, |ui, rect| {
+            search_field(ui, s, rect, &mut filter);
+        });
+        // (the tree touches the card's sides: a row spans the column)
+        if rows.is_empty() {
+            let none = if filter.trim().is_empty() { "No keywords yet" } else { "No keywords match" };
+            crate::panels::lib_form::bare(ui, g.list_row, |ui, rect| {
+                let d = crate::look::Draw::of(ui);
+                let dim = crate::look::parts::Text { color: s.ink_dim, ..d.body() };
+                d.text(rect, egui::Align::Min, rect.center().y, dim, crate::i18n::tr(none));
+            });
+        }
+        for r in &rows {
+            if !out_of_sight(ui, r) {
+                row_dense(app, ui, s, r, &selection, &ticks, filter.trim().is_empty());
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(fid, filter));
+}
+
+/// The sunken filter field with its magnifier: the shared text field draws inside it.
+fn search_field(ui: &mut egui::Ui, s: &'static crate::look::Style, rect: Rect, filter: &mut String) {
+    let g = s.grid;
+    let d = crate::look::Draw::of(ui);
+    d.search(rect, "", "", crate::look::State::Normal);
+    let inner = Rect::from_min_max(pos2(rect.left() + 1.5 * g.pad + g.tick, rect.top()), pos2(rect.right() - g.pad - g.tick, rect.bottom()));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    crate::text_field::TextField::singleline("field:keywordFilter", filter)
+        .hint(crate::i18n::tr("Filter Keywords"))
+        .frame(false)
+        .margin(egui::Margin::ZERO)
+        .width(inner.width())
+        .show(&mut child);
+}
+
 /// After the keyword `from` became `to` (renamed, moved or merged), the list's pick and open
 /// levels follow it, and the levels containing it open so that it stays in sight.
 pub(crate) fn follow(app: &mut LccApp, from: &str, to: &str) {
@@ -468,7 +554,7 @@ pub(crate) fn categorize_review(ui: &mut egui::Ui, groups: &mut [crate::state::K
 /// readers until it scrolls into sight, and a keyword dragged from a row that scrolls away stays
 /// dragged through `dragging_keyword` (egui's own drag on the row ends).
 fn out_of_sight(ui: &mut egui::Ui, r: &Row) -> bool {
-    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_H));
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h(ui)));
     if ui.is_rect_visible(rect) {
         return false;
     }
@@ -602,6 +688,135 @@ fn row(app: &mut LccApp, ui: &mut egui::Ui, r: &Row, selection: &[PhotoId], tick
     if app.session.keyword_shortcut.iter().any(|k| same(k, &r.path)) {
         let plus = ui.painter().text(pos2(after + 5.0, cy), Align2::LEFT_CENTER, "+", font.clone(), t.accent);
         register(ui.ctx(), format!("keywordShortcut:{}", r.path), plus);
+    }
+    let resp = resp.on_hover_text(r.path.replace('|', " › "));
+    if resp.clicked() {
+        app.ui.keyword_list_selected = Some(r.path.clone());
+    }
+    if resp.double_clicked() {
+        app.ui.dialog = Some(edit_dialog(app, &r.path));
+    }
+    crate::widgets::context_menu(&resp, |ui| menu(app, ui, &r.path, selection));
+}
+
+/// One keyword's row in the new look: the look's tree row (fold, tick box, name, count), with the classic row's
+/// clicks, drag, drop, tooltips, ids and menu.
+fn row_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style, r: &Row, selection: &[PhotoId], ticks: &Ticks, can_fold: bool) {
+    use crate::look::{Draw, State};
+    let g = s.grid;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.max_rect().width(), g.list_row), Sense::click_and_drag());
+    crate::widgets::announce(&resp, r.path.clone());
+    register(ui.ctx(), format!("keywordRow:{}", r.path), rect);
+    if resp.drag_started() {
+        app.ui.dragging_keyword = Some(r.path.clone());
+    }
+    drop_target(app, ui, rect, &r.path);
+    let picked = app.ui.keyword_list_selected.as_deref().is_some_and(|k| same(k, &r.path));
+    let cy = rect.center().y;
+    let x0 = rect.left() + g.margin + r.depth as f32 * g.gutter;
+    let state = ticks.tick(&r.path);
+    let inside = ticks.inside(&r.path);
+    let mark = match state {
+        Tick::All => Some(Icon::Check),
+        Tick::Some => Some(Icon::Minus),
+        Tick::No => None,
+    };
+    let flat = lcc_catalog::keywords::one_line(&r.name).to_string();
+    let count = r.count.to_string();
+    let look_state = if picked {
+        State::Selected
+    } else if resp.hovered() || resp.dragged() {
+        State::Hover
+    } else {
+        State::Normal
+    };
+    let painter = ui.painter().clone();
+    let d = Draw::new(&painter, s);
+    d.row(
+        rect,
+        &crate::look::Row {
+            depth: r.depth.min(255) as u8,
+            fold: r.has_children.then_some(r.open),
+            tick: Some(mark),
+            name: &flat,
+            end: &count,
+            ..Default::default()
+        },
+        look_state,
+    );
+    // the fold
+    if r.has_children {
+        let tri = Rect::from_center_size(pos2(x0 + g.tick / 2.0, cy), vec2(g.list_row, g.list_row));
+        let tr = ui.interact(tri, egui::Id::new(("keyword-list-tri", r.path.to_lowercase())), Sense::click());
+        crate::widgets::announce(&tr, crate::i18n::tr(if r.open { "Collapse" } else { "Expand" }));
+        register(ui.ctx(), format!("keywordRowToggle:{}", r.path), tri);
+        if tr.clicked() && can_fold {
+            let key = r.path.to_lowercase();
+            if r.open {
+                app.ui.keyword_list_open.retain(|o| !same(o, &key));
+            } else {
+                app.ui.keyword_list_open.push(key);
+            }
+        }
+    }
+    // the tick box: does the selection have it?
+    let from = x0 + g.tick + g.step;
+    let boxr = Rect::from_min_size(pos2(from, cy - g.tick / 2.0), vec2(g.tick, g.tick));
+    let on = !selection.is_empty();
+    let sense = if on { Sense::click_and_drag() } else { Sense::hover() };
+    let tb = ui.interact(boxr.expand(3.0), egui::Id::new(("keyword-list-tick", r.path.to_lowercase())), sense);
+    crate::widgets::announce(&tb, format!("{} {}", crate::i18n::tr("Keyword"), r.path));
+    register(ui.ctx(), format!("keywordCheck:{}", r.path), boxr);
+    if state == Tick::No && !inside.is_empty() {
+        // a dot in the empty box: the selection has a keyword inside this one
+        let dot = Rect::from_center_size(boxr.center(), vec2(g.tick / 2.0, g.tick / 2.0));
+        ui.painter().circle_filled(dot.center(), g.tick / 4.0, s.ink);
+        register(ui.ctx(), format!("keywordInside:{}", r.path), dot);
+    }
+    let tb = if on {
+        let does = crate::i18n::tr(match state {
+            Tick::All => "Remove from Selected Photos",
+            _ => "Add to Selected Photos",
+        });
+        match inside_said(inside) {
+            Some(said) => tb.on_hover_text(format!("{said}\n{does}")),
+            None => tb.on_hover_text(does),
+        }
+    } else {
+        tb
+    };
+    if tb.clicked() {
+        let key = if state == Tick::All { "removeKeywords" } else { "addKeywords" };
+        let _ = app.run("photo.setMeta", json!({key: [r.path]}));
+    }
+    // the count at the right end, and on hover an arrow left of it that shows the photos
+    let count_w = d.wide(&count);
+    let count_rect = Rect::from_min_size(pos2(rect.right() - g.margin - count_w, rect.top()), vec2(count_w, rect.height()));
+    register(ui.ctx(), format!("keywordCount:{}", r.path), count_rect);
+    let arrow = Rect::from_center_size(pos2(count_rect.left() - g.pad - g.tick / 2.0, cy), vec2(g.list_row, g.list_row));
+    let ar = ui.interact(arrow, egui::Id::new(("keyword-list-show", r.path.to_lowercase())), Sense::click());
+    crate::widgets::announce(&ar, crate::i18n::tr("Show photos"));
+    register(ui.ctx(), format!("keywordShow:{}", r.path), arrow);
+    if resp.hovered() || ar.hovered() {
+        d.icon(arrow.center(), g.tick, Icon::ChevronRight, if ar.hovered() { s.ink } else { s.icon });
+    }
+    if ar.on_hover_text(crate::i18n::tr("Show Photos with Keyword")).clicked() {
+        super::left::browse_all_photos(app, true);
+        let _ = app.run("library.filter", json!({"keyword": r.path}));
+    }
+    // marks after the name: where new keywords go (a dot), and the keyword shortcut (+)
+    let name_x = x0 + 2.0 * (g.tick + g.step) + 2.0 * g.line;
+    let mut after = name_x + d.wide(&flat).min((arrow.left() - name_x).max(0.0));
+    if app.session.catalog.default_keyword_parent().as_deref().is_some_and(|k| same(k, &r.path)) {
+        let dot = Rect::from_center_size(pos2(after + g.step + 3.0, cy), vec2(6.0, 6.0));
+        ui.painter().circle_filled(dot.center(), 3.0, s.accent);
+        register(ui.ctx(), format!("keywordDefault:{}", r.path), dot);
+        after = dot.right();
+    }
+    if app.session.keyword_shortcut.iter().any(|k| same(k, &r.path)) {
+        let at = Rect::from_min_size(pos2(after + g.step, rect.top()), vec2(g.list_row, rect.height()));
+        let plus = d.text(at, egui::Align::Min, cy, crate::look::parts::Text { color: s.accent, ..d.body() }, "+");
+        register(ui.ctx(), format!("keywordShortcut:{}", r.path), plus.rect);
     }
     let resp = resp.on_hover_text(r.path.replace('|', " › "));
     if resp.clicked() {

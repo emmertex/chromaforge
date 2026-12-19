@@ -885,6 +885,9 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     cards.card(ui, "Dialogs", |ui| {
         check(ui, "settings.closeDialogsOutside", &mut app.ui.settings.close_dialogs_outside, "Close a dialog by clicking outside it");
+        // (⌘W and the close button open Open Catalog on macOS only; elsewhere closing the window already quits)
+        #[cfg(target_os = "macos")]
+        check(ui, "settings.closeWindowQuits", &mut app.ui.settings.close_window_quits, "Closing the window quits the app");
     });
     cards.end(ui);
 }

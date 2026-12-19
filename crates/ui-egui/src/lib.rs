@@ -434,6 +434,8 @@ mod tests_masking;
 #[cfg(test)]
 mod tests_masking_layout;
 #[cfg(test)]
+mod tests_masks_look;
+#[cfg(test)]
 mod tests_menu_keys;
 #[cfg(test)]
 mod tests_menu_toggles;
@@ -1565,14 +1567,16 @@ impl LccApp {
     /// window stays. Not while a quit question is up or the quit is under way, with no library open (a catalog that
     /// couldn't be opened has its own window), or when switching catalogs isn't possible now (an import running):
     /// the close then goes on as a quit. On macOS only: elsewhere the window's × is how the app is quit, and a
-    /// cancelled close would also stand in the way of a logoff or shutdown.
+    /// cancelled close would also stand in the way of a logoff or shutdown. The setting "Closing the window quits the
+    /// app" turns it off here too.
     #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
         // a restore is moving the catalog's files: the window stays with its card, and only Quit is taken as a quit
         if self.session.restore_running() {
             return true;
         }
-        if self.quit_confirmed
+        if self.ui.settings.close_window_quits
+            || self.quit_confirmed
             || self.quit_prompt.is_some()
             || self.task_drain.is_some()
             || self.session.backup_running()

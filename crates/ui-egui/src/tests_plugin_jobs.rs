@@ -309,8 +309,7 @@ fn run(h: &mut Headless, command: &str, plugin: &str) -> Value {
 fn a_command_on_a_very_large_selection_says_what_was_left_out() {
     let many = lcc_engine::cmd::plugins::MAX_BATCH + 2;
 
-    // (each part has its own plug-in, and the plug-in guard of the one before must be gone when the next is made: a guard
-    // held to the end of the test, shadowed or not, waits for itself)
+    // (each part has its own plug-in: a guard held to the end of the test, shadowed or not, makes the next `Installed` wait for it)
     {
         let (_plugin, mut h) = demo_with("test.many", &job_module("test.many", &[], r#"{"ok":{}}"#));
         select_many(&mut h, many);

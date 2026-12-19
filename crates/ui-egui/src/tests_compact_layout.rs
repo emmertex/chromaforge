@@ -279,7 +279,7 @@ fn compact_rows_stay_in_the_value_column_whatever_is_open() {
     {
         h.app.ui.open_sections = vec!["geometry".to_string()];
         redraw(&mut h);
-        let caption = rect(&h, "label:uprightMode").expect("the Upright mode name");
+        let caption = rect(&h, "label:upright").expect("the Upright caption");
         let name = h.app.widgets.iter().find(|(w, _)| w.starts_with("sliderLabel:geometry.")).map(|(_, r)| *r).expect("a transform slider's name");
         assert!(caption.height() <= name.height() + 0.5, "Upright {caption:?} vs a slider name {name:?}");
     }
