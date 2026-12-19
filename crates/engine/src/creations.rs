@@ -24,8 +24,9 @@ use serde_json::{Value, json};
 use crate::cmd::{CommandSpec, always, bad, cmd};
 use crate::export::{ExportFormat, ExportOptions, encode_image};
 use crate::job_memory::{Claim, JobBudget, JobClass};
-use crate::media::RenderJob;
-use crate::refusal::Refusal;
+use crate::media::{RenderJob, SourceLevel};
+use crate::pressure_watch::{Gate, Halt, Watch, checkpoint};
+use crate::refusal::{Advice, Refusal};
 use crate::{EngineError, Result, Session};
 use lcc_print::review::{Review, ReviewInput, SelectionBasis};
 
@@ -217,7 +218,9 @@ pub enum JobOutput {
 /// The bytes a job over `doc` holds at its peak: each distinct photo's render at its largest possible size (the
 /// longest side squared, as a render is made that size even from a smaller photo; 4 bytes a pixel, 16 for 16-bit
 /// output, which keeps a deep copy and the raw samples too, 22 where a PDF may embed a photo both ways up for Rotate
-/// to Fit), and what `output` holds of the pages. Encoded pages are an estimate: half a byte a page pixel.
+/// to Fit), and what `output` holds of the pages (encoded pages are an estimate: half a byte a page pixel), and the
+/// working memory of one render being made ([`render_transient`], which a job is claimed for more of where its grant
+/// has the room).
 pub fn render_need(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutput) -> u64 {
     let turned = || doc.pages.iter().flat_map(|p| &p.cells).any(|c| matches!(&c.kind, CellKind::Photo(p) if p.rotate_to_fit));
     let pixel = match depth {
@@ -227,7 +230,7 @@ pub fn render_need(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutp
     };
     let renders =
         photo_sides(doc, dpi).values().fold(0u64, |sum, side| sum.saturating_add((*side as u64).saturating_mul(*side as u64).saturating_mul(pixel)));
-    renders.saturating_add(page_need(doc, dpi, output))
+    renders.saturating_add(page_need(doc, dpi, output)).saturating_add(render_transient(doc, dpi, depth))
 }
 
 /// What `output` holds of `doc`'s pages ([`render_need`]).
@@ -253,20 +256,55 @@ fn page_need(doc: &Document, dpi: f32, output: JobOutput) -> u64 {
 /// What a job holds in memory, and writes to disk, when its renders go to scratch files: the few renders being
 /// made or read at once (each at its largest possible size), every photo's picture as a PDF keeps it (an estimate:
 /// a byte and a half a pixel, twice that where Rotate to Fit may embed it both ways up) and the pages as in
-/// [`render_need`]; on disk, every render. 8-bit only: a 16-bit PDF keeps its pictures' samples whole.
+/// [`render_need`], and the working memory of one render ([`render_transient`]); on disk, every render. 8-bit only: a
+/// 16-bit PDF keeps its pictures' samples whole.
 pub fn spill_need(doc: &Document, dpi: f32, output: JobOutput) -> (u64, u64) {
     let turned = doc.pages.iter().flat_map(|p| &p.cells).any(|c| matches!(&c.kind, CellKind::Photo(p) if p.rotate_to_fit));
     let areas: Vec<u64> = photo_sides(doc, dpi).values().map(|side| (*side as u64).saturating_mul(*side as u64)).collect();
     let all = areas.iter().fold(0u64, |sum, a| sum.saturating_add(*a));
     let largest = areas.iter().copied().max().unwrap_or(0);
     let pictures = all.saturating_mul(if turned { 6 } else { 3 }) / 2;
-    let memory = largest.saturating_mul(4).saturating_mul(SPILL_AT_ONCE).saturating_add(pictures).saturating_add(page_need(doc, dpi, output));
+    let memory = largest
+        .saturating_mul(4)
+        .saturating_mul(SPILL_AT_ONCE)
+        .saturating_add(pictures)
+        .saturating_add(page_need(doc, dpi, output))
+        .saturating_add(render_transient(doc, dpi, OutputDepth::U8));
     (memory, all.saturating_mul(4))
 }
 
 /// The renders a job on disk is counted as holding: the widest batch made at once on any computer (4), the one being
 /// read back and its turned copy. Not this computer's own batch, so that a job's need is the same everywhere.
 const SPILL_AT_ONCE: u64 = 6;
+
+/// Bytes a pixel that one render in flight holds besides what the job keeps of it: the pipeline's working buffers at
+/// the render's own size. Measured 2026-12-18 (lab repo `tools/x4-need`, CPU path, a demo library): jobs of 8-bit
+/// renders at 12,000 px peaked at 20 to 23 bytes a pixel for each render at once and, with four photos made one at a
+/// time, at 34 (7.4 GB against 7.2 claimed at 32); at 6,000 px 30; a 16-bit job, whose held figure already includes the
+/// render's own buffer, at 14 for one render. Rounded up.
+const RENDER_TRANSIENT_8: u64 = 36;
+const RENDER_TRANSIENT_16: u64 = 16;
+
+/// Bytes a pixel of the source that a render decodes whole (a render larger than a preview, [`SourceLevel::Preview`]):
+/// from the Nikon Z 9 raws of the same measurement (45.7 MP, 8-bit job, one render: 2.3 GB beyond the demo-photo
+/// figure, four at once at 6,000 px: 1.8 GB each), 40 to 51; rounded up.
+const SOURCE_BYTES: u64 = 56;
+
+/// The source size, in pixels, a render is counted as decoding: as many as it has itself, at most this (the catalog's
+/// own sizes aren't known where a job is first checked, nor how far a photo's own crop is cut in). So a render from a
+/// small photo is counted high, and one from a photo larger than this, or cropped tightly, short.
+const SOURCE_MAX_PIXELS: u64 = 64_000_000;
+
+/// What one render in flight holds besides what the job keeps ([`RENDER_TRANSIENT_8`]), at the largest side `doc`
+/// places at `dpi`, and the decode of the source it comes from where that is more than a preview. A job is claimed for
+/// one of these at least, and for as many more as its grant has room for, which is how many renders it makes at once.
+pub fn render_transient(doc: &Document, dpi: f32, depth: OutputDepth) -> u64 {
+    let largest = photo_sides(doc, dpi).values().copied().max().unwrap_or(0) as u64;
+    let per_pixel = if depth == OutputDepth::U16 { RENDER_TRANSIENT_16 } else { RENDER_TRANSIENT_8 };
+    let pixels = largest.saturating_mul(largest);
+    let source = if largest > SourceLevel::Preview.max_edge() as u64 { pixels.min(SOURCE_MAX_PIXELS).saturating_mul(SOURCE_BYTES) } else { 0 };
+    pixels.saturating_mul(per_pixel).saturating_add(source)
+}
 
 /// Renders made at once.
 fn render_width() -> usize {
@@ -340,7 +378,6 @@ fn precheck_print_with(
     asked: bool,
     free_space: &dyn Fn(&std::path::Path) -> Option<u64>,
 ) -> std::result::Result<bool, PrepareError> {
-    use crate::refusal::Advice;
     match precheck_job(doc, dpi, depth, output, budget) {
         Ok(()) => Ok(false),
         Err(PrepareError::Refusal(mut refusal)) => {
@@ -396,6 +433,10 @@ pub struct Prepared {
     warning: Option<String>,
     finish: Option<PrintFinish>,
     scratch: Option<crate::spill::Scratch>,
+    /// Renders made at once: as many as the claim has room for, up to this computer's own width.
+    width: usize,
+    /// What the claim holds, in bytes.
+    held: u64,
 }
 
 impl Prepared {
@@ -445,6 +486,9 @@ impl PrepareError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RenderStop {
     Cancelled,
+    /// The system ran critically short of memory and the stop is on ([`crate::pressure_watch::CRITICAL_STOPS_JOB`]):
+    /// nothing was written. The refusal says what the job held.
+    Pressure(Refusal),
     Failed(String),
 }
 
@@ -452,8 +496,30 @@ impl std::fmt::Display for RenderStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => f.write_str("cancelled before every photo was rendered"),
+            Self::Pressure(_) => f.write_str("stopped because the computer ran short of memory; nothing was written"),
             Self::Failed(why) => f.write_str(why),
         }
+    }
+}
+
+impl From<RenderStop> for PrepareError {
+    /// A stop for memory is the refusal it carries; anything else is a failure with its message.
+    fn from(stop: RenderStop) -> Self {
+        match stop {
+            RenderStop::Pressure(refusal) => Self::Refusal(refusal),
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+/// The refusal of a job stopped for memory part way, which held `held` bytes.
+fn pressure_stop(held: u64) -> Refusal {
+    Refusal {
+        needed: held,
+        granted: held,
+        basis: crate::refusal::Basis::PressureStop,
+        holder: Some(crate::refusal::Holder::Pressure),
+        advice: vec![Advice::CloseOtherApps],
     }
 }
 
@@ -572,7 +638,14 @@ fn prepare(
         Some(_) => spill_need(doc, dpi, output).0,
         None => render_need(doc, dpi, depth, output),
     };
-    let claim = budget.ledger.try_claim(JobClass::Render, need, owner, &budget.machine, budget.override_bytes).map_err(PrepareError::Refusal)?;
+    let at_once = sizes.len().min(render_width()).max(1);
+    let each = render_transient(doc, dpi, if spill.is_some() { OutputDepth::U8 } else { depth });
+    let (claim, more) = budget
+        .ledger
+        .try_claim_up_to(JobClass::Render, need, each, (at_once - 1) as u64, owner, &budget.machine, budget.override_bytes)
+        .map_err(PrepareError::Refusal)?;
+    let width = usize::try_from(more).unwrap_or(usize::MAX).saturating_add(1);
+    let held = need.saturating_add(more.saturating_mul(each));
     let scratch = spill.map(crate::spill::Scratch::create).transpose().map_err(PrepareError::Failed)?;
     let mut jobs = Vec::with_capacity(sizes.len());
     let mut infos = HashMap::new();
@@ -582,7 +655,7 @@ fn prepare(
         infos.insert(key.clone(), photo_info(photo));
         jobs.push((key, s.export_job(id, side, side, OutputSpace::Srgb, depth).map_err(PrepareError::Failed)?));
     }
-    Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, dpi), finish: None, scratch })
+    Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, dpi), finish: None, scratch, width, held })
 }
 
 /// Runs the jobs from [`prepare_jobs`].
@@ -597,9 +670,20 @@ pub fn run_jobs_until(prepared: Prepared, stopped: &(dyn Fn() -> bool + Sync)) -
 }
 
 /// [`run_jobs`] that calls `go(done)` with the photos rendered so far before each batch of
-/// renders and once at the end; a `false` stops it.
+/// renders and once at the end; a `false` stops it. It never pauses for memory ([`Watch::sync`]).
 pub fn run_jobs_counted(prepared: Prepared, go: &(dyn Fn(usize) -> bool + Sync)) -> std::result::Result<PreparedPhotos, RenderStop> {
-    let Prepared { jobs, infos, claim, warning, finish, scratch } = prepared;
+    run_jobs_watched(prepared, go, &Watch::sync())
+}
+
+/// [`run_jobs_counted`] that also looks at the system's memory pressure before each batch ([`crate::pressure_watch`]):
+/// it can pause, say so through `watch`, and stop with nothing written.
+pub fn run_jobs_watched(
+    prepared: Prepared,
+    go: &(dyn Fn(usize) -> bool + Sync),
+    watch: &Watch<'_>,
+) -> std::result::Result<PreparedPhotos, RenderStop> {
+    let Prepared { jobs, infos, claim, warning, finish, scratch, width, held } = prepared;
+    let mut gate = Gate::new(watch.policy);
     let mut disk = scratch.map(|scratch| {
         scratch.sweep_others();
         DiskPhotos { scratch, files: HashMap::new(), last: Default::default(), failed: Default::default() }
@@ -607,7 +691,7 @@ pub fn run_jobs_counted(prepared: Prepared, go: &(dyn Fn(usize) -> bool + Sync))
     let mut count = 0usize;
     let stopped = |done: usize| !go(done);
     // a few renders at once (P6.1: a contact sheet's 20 photos one by one took 8 s)
-    let width = render_width();
+    let width = width.clamp(1, render_width());
     let mut images = HashMap::new();
     let mut deep = HashMap::new();
     let mut jobs = jobs.into_iter().peekable();
@@ -617,6 +701,10 @@ pub fn run_jobs_counted(prepared: Prepared, go: &(dyn Fn(usize) -> bool + Sync))
         if stopped(count) {
             return Err(RenderStop::Cancelled);
         }
+        checkpoint(&mut gate, watch).map_err(|halt| match halt {
+            Halt::Cancelled => RenderStop::Cancelled,
+            Halt::Pressure => RenderStop::Pressure(pressure_stop(held)),
+        })?;
         let batch: Vec<(String, RenderJob)> = jobs.by_ref().take(width).collect();
         let done: Vec<(String, Done)> = if batch.len() <= 1 || cfg!(target_arch = "wasm32") {
             batch.into_iter().map(|(k, j)| (k, run(j))).collect()
@@ -667,7 +755,7 @@ pub fn render_document(
     doc.validate().map_err(|e| failed(e.to_string()))?;
     let output = JobOutput::Raster { bleed: opt.include_bleed };
     let prepared = prepare_jobs(s, doc, opt.dpi, output, budget, "page render")?;
-    let mut photos = run_jobs(prepared).map_err(|e| failed(e.to_string()))?;
+    let mut photos = run_jobs(prepared).map_err(PrepareError::from)?;
     let n = doc.pages.len();
     let text = lcc_print::text::ShapedText::new();
     let pages = doc
@@ -793,7 +881,7 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
             None => prepare_jobs(s, &doc, settings.job.dpi, JobOutput::Pdf, &budget, "page render"),
         }
         .map_err(|e| render_refused(c, e))?;
-        let photos = run_jobs(prepared).map_err(|e| bad(c, e.to_string()))?;
+        let photos = run_jobs(prepared).map_err(|e| render_refused(c, e.into()))?;
         let mut out = lcc_print::output::to_pdf(&doc, &settings, &photos, &lcc_print::text::ShapedText::new(), &Default::default(), &mut |_, _| true)
             .map_err(|e| bad(c, e.to_string()))?;
         out.warnings.extend(photos.warning().map(str::to_string));
@@ -1245,9 +1333,15 @@ impl ContactSheetWork {
     /// (photos done so far) and before each page (`done` = [`Self::len`]); a `false` stops the run
     /// with an error and no document.
     pub fn run(self, go: &(dyn Fn(usize) -> bool + Sync)) -> std::result::Result<ContactSheetPdf, String> {
+        self.run_watched(go, &Watch::sync())
+    }
+
+    /// [`Self::run`] that pauses for critical memory and says so through `watch` ([`run_jobs_watched`]).
+    pub fn run_watched(self, go: &(dyn Fn(usize) -> bool + Sync), watch: &Watch<'_>) -> std::result::Result<ContactSheetPdf, String> {
         let total = self.len();
-        let mut photos = run_jobs_counted(self.prepared, go).map_err(|e| match e {
+        let mut photos = run_jobs_watched(self.prepared, go, watch).map_err(|e| match e {
             RenderStop::Cancelled => "Contact sheet cancelled".to_string(),
+            RenderStop::Pressure(_) => "Contact sheet stopped: the computer ran short of memory, and nothing was written".to_string(),
             RenderStop::Failed(why) => why,
         })?;
         let text = lcc_print::text::ShapedText::new();
@@ -1644,29 +1738,157 @@ mod tests {
         settings.build(&ids).unwrap()
     }
 
+    /// A one-photo print whose photo is rendered `side` pixels on its long side at 72 dpi (a point is a pixel).
+    fn sided(side: f32) -> Document {
+        let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: side, h: side }));
+        let mut cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(0.0, 0.0, side, side));
+        if let Some(p) = cell.as_photo_mut() {
+            p.photo = Some("1".into());
+        }
+        doc.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
+        doc
+    }
+
+    /// A render larger than a preview decodes its source whole, counted as that many pixels up to a cap.
+    #[test]
+    fn a_render_beyond_a_preview_counts_the_decode_of_its_source() {
+        let transient = |side: f32, depth| render_transient(&sided(side), 72.0, depth);
+        let px = |side: u64| side * side;
+        // at a preview (2,560 px) and one pixel past it
+        assert_eq!(transient(2560.0, OutputDepth::U8), px(2560) * 36, "decoded at preview size: nothing more");
+        assert_eq!(transient(2561.0, OutputDepth::U8), px(2561) * (36 + 56));
+        assert_eq!(transient(2561.0, OutputDepth::U16), px(2561) * (16 + 56), "the same source either way");
+        // the cap: 8,000 px is 64 million pixels, one more is counted as 64 million
+        assert_eq!(transient(8000.0, OutputDepth::U8), px(8000) * 36 + 64_000_000 * 56);
+        assert_eq!(transient(8001.0, OutputDepth::U8), px(8001) * 36 + 64_000_000 * 56, "capped");
+        assert_eq!(transient(12000.0, OutputDepth::U8), px(12000) * 36 + 64_000_000 * 56);
+        assert_eq!(render_transient(&sided(1.0), f32::NAN, OutputDepth::U8), px(16) * 36, "a NaN resolution is the smallest render, not a panic");
+    }
+
     #[test]
     fn a_jobs_need_counts_renders_and_what_the_output_holds() {
         let doc = square(3, 1.0);
         let need = |depth, output| render_need(&doc, 100.0, depth, output);
+        // one render in flight beside them: 100 × 100 pixels at 36 bytes (16 for a 16-bit job); not one for each photo
+        let (flight8, flight16) = (10_000 * 36, 10_000 * 16);
+        assert_eq!((render_transient(&doc, 100.0, OutputDepth::U8), render_transient(&doc, 100.0, OutputDepth::U16)), (flight8, flight16));
         // three renders of 100 × 100, three pages of 10,000 pixels at half a byte encoded
-        assert_eq!(need(OutputDepth::U8, JobOutput::Pdf), 3 * 40_000 + 15_000);
-        assert_eq!(need(OutputDepth::U16, JobOutput::Pdf), 3 * 160_000 + 15_000, "16 bytes a pixel");
+        assert_eq!(need(OutputDepth::U8, JobOutput::Pdf), 3 * 40_000 + 15_000 + flight8);
+        assert_eq!(need(OutputDepth::U16, JobOutput::Pdf), 3 * 160_000 + 15_000 + flight16, "16 bytes a pixel");
         let paged = JobOutput::Paged { dpi: 100.0, bleed: false };
-        assert_eq!(need(OutputDepth::U8, paged), 3 * 40_000 + 40_000 + 15_000, "one page bitmap");
+        assert_eq!(need(OutputDepth::U8, paged), 3 * 40_000 + 40_000 + 15_000 + flight8, "one page bitmap");
         // a draft print: photos at a lower resolution, pages at the full one
         let draft = JobOutput::Paged { dpi: 200.0, bleed: false };
-        assert_eq!(need(OutputDepth::U8, draft), 3 * 40_000 + 160_000 + 60_000);
+        assert_eq!(need(OutputDepth::U8, draft), 3 * 40_000 + 160_000 + 60_000 + flight8);
         let mut turning = doc.clone();
         for c in turning.pages.iter_mut().flat_map(|p| &mut p.cells) {
             if let CellKind::Photo(p) = &mut c.kind {
                 p.rotate_to_fit = true;
             }
         }
-        assert_eq!(render_need(&turning, 100.0, OutputDepth::U16, JobOutput::Pdf), 3 * 220_000 + 15_000, "both ways up");
-        assert_eq!(need(OutputDepth::U8, JobOutput::Raster { bleed: false }), 3 * 40_000 + 3 * 40_000, "every page bitmap");
+        assert_eq!(render_need(&turning, 100.0, OutputDepth::U16, JobOutput::Pdf), 3 * 220_000 + 15_000 + flight16, "both ways up");
+        assert_eq!(need(OutputDepth::U8, JobOutput::Raster { bleed: false }), 3 * 40_000 + 3 * 40_000 + flight8, "every page bitmap");
+        assert_eq!(render_transient(&square(0, 1.0), 100.0, OutputDepth::U8), 0, "no photo, no render");
         let huge = render_need(&doc, f32::MAX, OutputDepth::U16, JobOutput::Raster { bleed: true });
         assert!(huge > 1 << 40, "saturates, no overflow: {huge}");
         assert!(render_need(&doc, f32::NAN, OutputDepth::U8, JobOutput::Pdf) < 1 << 20);
+    }
+
+    /// Renders made at once follow the room the grant has: one more for each two `render_transient` it leaves (half of
+    /// what is left is kept for another job), up to the photos there are and this computer's own width.
+    #[test]
+    fn renders_at_once_follow_the_room_the_grant_leaves() {
+        let mut s = Session::with_demo();
+        let (doc, _) = sheet_of(&s, 4, false);
+        let (dpi, output) = (40.0, JobOutput::Pdf);
+        let need = render_need(&doc, dpi, OutputDepth::U8, output);
+        let each = render_transient(&doc, dpi, OutputDepth::U8);
+        let width_with = |grant: u64, s: &mut Session| {
+            let budget = JobBudget { ledger: MemoryLedger::new(), machine: MachineMemory::default(), override_bytes: Some(grant) };
+            prepare_jobs(s, &doc, dpi, output, &budget, "t").map(|p| p.width)
+        };
+        assert!(width_with(need - 1, &mut s).is_err(), "the least it can run on");
+        let most = 4.min(render_width());
+        for extra in 0..most {
+            let extra = extra as u64;
+            assert_eq!(width_with(need + 2 * extra * each, &mut s).ok(), Some(extra as usize + 1), "room for {extra} more");
+            if extra > 0 {
+                assert_eq!(width_with(need + 2 * extra * each - 1, &mut s).ok(), Some(extra as usize), "one byte short of {extra} more");
+            }
+        }
+        assert_eq!(width_with(u64::MAX, &mut s).ok(), Some(most), "never more than the computer makes at once or the photos there are");
+    }
+
+    /// Runs a four-photo job with `reading` as the system's pressure and `policy`, recording the row's notes.
+    fn run_under(
+        reading: Option<lcc_sysmem::PressureReading>,
+        policy: crate::pressure_watch::PressurePolicy,
+        cancel_after: Option<usize>,
+    ) -> (std::result::Result<PreparedPhotos, RenderStop>, Vec<crate::pressure_watch::Note>, usize, JobBudget) {
+        use std::sync::Mutex;
+        let mut s = Session::with_demo();
+        let (doc, _) = sheet_of(&s, 4, false);
+        let budget = roomy();
+        let prepared = prepare_jobs(&mut s, &doc, 40.0, JobOutput::Pdf, &budget, "t").unwrap();
+        let notes = Mutex::new(Vec::new());
+        let slept = Mutex::new(0usize);
+        let (get, say) = (|| reading, |n| notes.lock().unwrap().push(n));
+        let cancelled = || cancel_after.is_some_and(|n| *slept.lock().unwrap() >= n);
+        let sleep = |_| *slept.lock().unwrap() += 1;
+        let watch = Watch { policy, reading: &get, note: &say, cancelled: &cancelled, sleep: &sleep };
+        let r = run_jobs_watched(prepared, &|_| true, &watch);
+        let (notes, slept) = (notes.into_inner().unwrap(), slept.into_inner().unwrap());
+        (r, notes, slept, budget)
+    }
+
+    fn critical(trust: lcc_sysmem::Trust) -> Option<lcc_sysmem::PressureReading> {
+        Some(lcc_sysmem::PressureReading { level: lcc_sysmem::Pressure::Critical, trust })
+    }
+
+    #[test]
+    fn a_job_pauses_for_critical_memory_then_goes_on_and_a_stop_writes_nothing() {
+        use crate::pressure_watch::{Note, PressurePolicy};
+        use std::time::Duration;
+        let policy = |stops_job| PressurePolicy { pause: Duration::from_millis(300), stops_job };
+        // pause 300 ms in slices of 100, then on: every photo rendered, the claim kept with the photos
+        let (r, notes, slept, budget) = run_under(critical(lcc_sysmem::Trust::Trusted), policy(false), None);
+        let photos = r.unwrap();
+        assert_eq!((photos.images.len(), slept), (4, 3), "paused once, in all");
+        assert_eq!(notes, [Note::Paused, Note::Continuing]);
+        assert_eq!(budget.ledger.claims().len(), 1, "held while the photos are");
+        drop(photos);
+        assert!(budget.ledger.claims().is_empty());
+
+        // an advisory reading only says so
+        let (r, notes, slept, _) = run_under(critical(lcc_sysmem::Trust::Advisory), policy(true), None);
+        assert_eq!((r.unwrap().images.len(), slept, notes), (4, 0, vec![Note::Low]));
+
+        // with the stop on, memory still critical when the pause is spent ends the job with what it held, and frees it
+        let (r, notes, slept, budget) = run_under(critical(lcc_sysmem::Trust::Trusted), policy(true), None);
+        let Err(RenderStop::Pressure(refusal)) = r else { panic!("{:?}", r.map(|p| p.images.len())) };
+        assert_eq!((slept, notes), (3, vec![Note::Paused]));
+        assert_eq!((refusal.basis, refusal.holder), (crate::refusal::Basis::PressureStop, Some(crate::refusal::Holder::Pressure)));
+        assert!(refusal.needed > 0 && refusal.needed == refusal.granted);
+        assert!(budget.ledger.claims().is_empty(), "nothing is held by a stopped job");
+
+        // the stop reaches a caller as the typed error, with a message that says nothing was written
+        let e = PrepareError::from(RenderStop::Pressure(refusal)).into_engine("this render", "use fewer photos");
+        let EngineError::ResourceLimit { refusal, msg } = e else { panic!("{e:?}") };
+        assert_eq!(refusal.basis, crate::refusal::Basis::PressureStop);
+        assert!(msg.contains("stopped") && msg.contains("nothing was written") && msg.contains("close other apps"), "{msg}");
+
+        // ✕ ends a pause within a slice
+        let (r, _, slept, budget) = run_under(critical(lcc_sysmem::Trust::Trusted), policy(false), Some(1));
+        assert_eq!((r.err(), slept), (Some(RenderStop::Cancelled), 1));
+        assert!(budget.ledger.claims().is_empty());
+    }
+
+    #[test]
+    fn a_synchronous_caller_never_pauses_for_memory() {
+        use crate::pressure_watch::PressurePolicy;
+        let (r, notes, slept, _) = run_under(critical(lcc_sysmem::Trust::Trusted), PressurePolicy::here_sync(), None);
+        assert_eq!((r.is_ok(), slept), (!crate::pressure_watch::CRITICAL_STOPS_JOB, 0));
+        assert!(notes.len() <= 1);
     }
 
     #[test]
@@ -2006,7 +2228,10 @@ mod tests {
         let work = prepare_contact_sheet_within(&mut s, &p, &open).unwrap();
         let need = render_need(&work.doc, work.settings.job.dpi, OutputDepth::U8, JobOutput::Pdf);
         assert!(need > 0 && work.len() == 3);
-        assert_eq!(open.ledger.claims().iter().map(|c| c.bytes).collect::<Vec<_>>(), [need]);
+        // the least it can run on, and one more render at once for as many as this computer makes (at most two more)
+        let each = render_transient(&work.doc, work.settings.job.dpi, OutputDepth::U8);
+        let claimed = open.ledger.claims().iter().map(|c| c.bytes).collect::<Vec<_>>();
+        assert!(claimed.len() == 1 && claimed[0] >= need && claimed[0] <= need + 2 * each && (claimed[0] - need).is_multiple_of(each), "{claimed:?}");
         let doc = work.run(&|_| true).unwrap();
         assert!(!doc.bytes.is_empty());
         assert_eq!(open.ledger.claims().len(), 1, "held while the bytes are");
@@ -2030,7 +2255,9 @@ mod tests {
         let first = prepare_contact_sheet_within(&mut s, &p, &small()).unwrap();
         let e = prepare_contact_sheet_within(&mut s, &p, &small()).err().unwrap();
         let EngineError::ResourceLimit { refusal, .. } = e else { panic!("{e:?}") };
-        assert_eq!(refusal.holder, Some(crate::refusal::Holder::Render { bytes: need }));
+        let held = shared.claims()[0].bytes;
+        assert!(held >= need);
+        assert_eq!(refusal.holder, Some(crate::refusal::Holder::Render { bytes: held }));
         drop(first);
         assert!(prepare_contact_sheet_within(&mut s, &p, &small()).is_ok(), "given back");
 

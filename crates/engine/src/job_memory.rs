@@ -232,6 +232,32 @@ impl MemoryLedger {
         Ok(Claim { ledger: self.clone(), id, grant: grant.bytes })
     }
 
+    /// [`Self::try_claim`] for a job that goes faster with more of `extra_each` bytes (one more render at once): `need`
+    /// is the least it can run on, and each of up to `extra_max` more is claimed too while half of what the grant
+    /// leaves beside `need` has room for it (the extras are held until the job ends, so the other half stays for a
+    /// job that starts meanwhile). Returns the claim and how many were taken. Refused only when `need` itself
+    /// doesn't fit.
+    pub fn try_claim_up_to(
+        &self,
+        class: JobClass,
+        need: u64,
+        extra_each: u64,
+        extra_max: u64,
+        owner: &'static str,
+        machine: &MachineMemory,
+        override_bytes: Option<u64>,
+    ) -> Result<(Claim, u64), Refusal> {
+        let mut state = self.lock();
+        let grant = admit(&mut state, class, need, machine, override_bytes)?;
+        let spare = grant.bytes.saturating_sub(need) / 2;
+        let taken = spare.checked_div(extra_each).map_or(extra_max, |room| extra_max.min(room));
+        let bytes = need.saturating_add(taken.saturating_mul(extra_each));
+        state.next = state.next.wrapping_add(1);
+        let id = state.next;
+        state.claims.push((id, ClaimRow { class, bytes, owner }));
+        Ok((Claim { ledger: self.clone(), id, grant: grant.bytes }, taken))
+    }
+
     /// Whether a claim of `need` would be granted now, reserving nothing: to refuse a job before asking anything
     /// about it.
     pub fn precheck(&self, class: JobClass, need: u64, machine: &MachineMemory, override_bytes: Option<u64>) -> Result<(), Refusal> {
@@ -301,6 +327,14 @@ pub fn needed_mb(bytes: u64) -> u64 {
 /// (`shrink` is the job's own way to need less). A program reads the [`Refusal`] instead.
 pub fn refusal_message(what: &str, shrink: &str, refusal: &Refusal) -> String {
     let mb = |bytes: u64| bytes >> 20;
+    if refusal.basis == Basis::PressureStop {
+        // (stopped part way: `needed` is what the job held, and nothing was written)
+        return format!(
+            "{what} was stopped because the computer ran critically short of memory (it held about {} MB); nothing was written: \
+             close other apps, or {shrink}, and run it again",
+            needed_mb(refusal.needed)
+        );
+    }
     let why = match (refusal.holder, refusal.basis) {
         (Some(Holder::Render { bytes }), _) => format!(", with other jobs holding {} MB", mb(bytes)),
         (Some(Holder::CacheBudget { bytes }), _) => format!(", with the caches set to keep {} MB", mb(bytes)),

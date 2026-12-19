@@ -217,3 +217,44 @@ fn a_need_one_byte_over_reads_as_more_than_what_is_given() {
     let text = refusal_message("this sheet", "select fewer photos", &no);
     assert!(text.contains("about 513 MB") && text.contains("give it 512 MB"), "{text}");
 }
+
+/// More renders at once are claimed only while half of what the grant leaves has room for each: at, one below and one
+/// above every step.
+#[test]
+fn a_job_takes_as_many_extra_renders_as_half_the_grants_room_has_room_for() {
+    let machine = desktop(16);
+    let (need, each, most) = (1000u64, 300u64, 3u64);
+    let ask = |grant: u64, each: u64, most: u64| {
+        let ledger = MemoryLedger::new();
+        let r = ledger.try_claim_up_to(JobClass::Render, need, each, most, "t", &machine, Some(grant));
+        // (the claim is still held while the ledger is read)
+        r.map(|(_claim, taken)| (taken, ledger.claims()[0].bytes)).map_err(|_| ())
+    };
+    // the room beside `need` for `n` extras, counting the half that is left alone
+    let room = |n: u64| need + 2 * n * each;
+    assert_eq!(ask(need - 1, each, most), Err(()), "not even the least");
+    assert_eq!(ask(need, each, most), Ok((0, need)), "the least, and no more");
+    assert_eq!(ask(room(1) - 1, each, most), Ok((0, need)), "one byte short of one more");
+    assert_eq!(ask(room(1), each, most), Ok((1, need + each)));
+    assert_eq!(ask(room(2) - 1, each, most), Ok((1, need + each)));
+    assert_eq!(ask(room(3), each, most), Ok((3, need + 3 * each)), "all it wanted");
+    assert_eq!(ask(room(3) + 1, each, most), Ok((3, need + 3 * each)), "never more than it wanted");
+    assert_eq!(ask(u64::MAX, each, most), Ok((3, need + 3 * each)));
+    assert_eq!(ask(need, each, 0), Ok((0, need)), "nothing more wanted");
+    assert_eq!(ask(u64::MAX, 0, most), Ok((3, need)), "extras that cost nothing are all taken");
+    assert_eq!(ask(u64::MAX, 1, u64::MAX), Ok(((u64::MAX - need) / 2, need + (u64::MAX - need) / 2)), "no overflow");
+}
+
+/// A job that took extra renders leaves half of what was spare to the next one.
+#[test]
+fn a_job_with_extra_renders_leaves_room_for_the_next_job() {
+    let machine = desktop(16);
+    let ledger = MemoryLedger::new();
+    let before = grant(JobClass::Render, &machine, 0, None).bytes;
+    let need = before / 10;
+    let (_first, taken) = ledger.try_claim_up_to(JobClass::Render, need, 1, u64::MAX, "first", &machine, None).unwrap();
+    assert_eq!(taken, (before - need) / 2, "it took as many as it could, which is half");
+    let second = (before - need) / 2;
+    assert!(ledger.try_claim(JobClass::Render, second, "second", &machine, None).is_ok(), "the other half is there");
+    assert!(ledger.try_claim(JobClass::Render, before, "third", &machine, None).is_err(), "and no more than that");
+}

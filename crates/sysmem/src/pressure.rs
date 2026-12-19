@@ -9,7 +9,8 @@
 //! - **Linux:** `some avg10` of the pressure-stall file, the process's own cgroup's under a memory limit.
 //! - Elsewhere: unknown.
 //!
-//! No platform's reading is trusted yet: each is [`Trust::Advisory`] until measured under load.
+//! Only one reading is trusted: the process's own cgroup v2 file under a memory limit ([`trust_of_linux_file`]). Every
+//! other reading is [`Trust::Advisory`]; each constant says what was measured.
 
 #[cfg(any(target_os = "macos", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,23 +46,54 @@ pub fn watch_pressure() {
 
 /// The system's memory pressure now; `None` where it can't be told.
 pub fn pressure() -> Option<PressureReading> {
-    level_now().map(|level| PressureReading { level, trust: Trust::Advisory })
+    level_now().map(|(level, trust)| PressureReading { level, trust })
+}
+
+/// How far the macOS dispatch source may be acted on: **not at all, by decision (2026-12-17)**. Measured on a 16 GB
+/// M4 mini (macOS 26.7.1): the events are truthful but late. With the level held at warn by `memory_pressure`, a
+/// listener was told 107 s after it began (the kernel first kills idle processes, about 100 of them) and was told it
+/// had ended 10 s after. A 4 GiB cache plus an 8 GiB render, which is what an approved print job beside full caches
+/// is, never made the system send anything. A job shorter than about two minutes is over before the event. Not
+/// measured: critical, a 128 GB Mac, the real renderer.
+pub const MACOS_TRUST: Trust = Trust::Advisory;
+
+/// How far a Linux stall file may be acted on. Only the process's own cgroup v2 file, which exists only where a
+/// memory limit applies, is trusted; the system's `/proc/pressure/memory` stays advisory (it is not measured on a
+/// desktop, where file-cache refaults of an unrelated program count as stalls, and no limit is there to protect).
+///
+/// Measured 2026-12-17 in a 2 GiB cgroup v2 container (kernel 6.12.54, no swap, a Docker Desktop VM; not a
+/// desktop; the refaults came from the host's cache, so cheap):
+/// - idle, 1 GiB then 1.5 GiB held and touched, with clean file cache filling the rest of the limit: `some avg10`
+///   0.00 throughout (a full cache does not read as pressure);
+/// - 1.5 GiB held and a 1.5 GiB file read in a loop (68 million refaults in 40 s): 3.3 after 4 s, over 10 after
+///   about 8 s, 15.3 at 20 s; with 1.9 GiB held, 21.8 at its highest; back under 10 four seconds after the release,
+///   under 5 after 15 s;
+/// - memory held until the kernel killed the process: 0.00 until the kill, the whole way. A job that only grows
+///   gets no warning from this file; the limit's own headroom is what protects it;
+/// - the same with 1 GiB of swap allowed: 27 and then 41 four to seven seconds before the kill.
+///
+/// So a warning is a real stall, never a full cache; it comes tens of seconds after a stall starts and a critical
+/// level comes only moments before a kill. Both fit what they are used for (the next claim is held back; nothing is
+/// stopped, see `CRITICAL_STOPS_JOB`).
+#[cfg(any(target_os = "linux", test))]
+pub const fn trust_of_linux_file(own_cgroup: bool) -> Trust {
+    if own_cgroup { Trust::Trusted } else { Trust::Advisory }
 }
 
 #[cfg(target_os = "macos")]
-fn level_now() -> Option<Pressure> {
-    macos::watching().then(|| macos::STORED.read(macos::now_ms(), macos::seed))
+fn level_now() -> Option<(Pressure, Trust)> {
+    macos::watching().then(|| (macos::STORED.read(macos::now_ms(), macos::seed), MACOS_TRUST))
 }
 
 #[cfg(target_os = "linux")]
-fn level_now() -> Option<Pressure> {
+fn level_now() -> Option<(Pressure, Trust)> {
     let file = crate::limits::pressure_file()?;
-    let text = crate::limits::read_capped(&file, crate::limits::READ_CAP)?;
-    parse_psi(&text.text).map(level_from_psi)
+    let text = crate::limits::read_capped(&file.path, crate::limits::READ_CAP)?;
+    parse_psi(&text.text).map(|v| (level_from_psi(v), trust_of_linux_file(file.own_cgroup)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn level_now() -> Option<Pressure> {
+fn level_now() -> Option<(Pressure, Trust)> {
     None
 }
 
@@ -74,7 +106,9 @@ pub fn parse_psi(text: &str) -> Option<f64> {
     (0.0..=100.0).contains(&value).then_some(value)
 }
 
-/// The level a stall percentage stands for. The thresholds are provisional until measured.
+/// The level a stall percentage stands for. Warn at 10 and critical at 40 stand as set before measuring: the
+/// measurements under [`trust_of_linux_file`] put sustained real stalls at 15 to 22 (warn), and 40 only just before a
+/// kill (critical). The thresholds are the same for the system's file; there they are unmeasured.
 pub fn level_from_psi(avg10: f64) -> Pressure {
     const WARN: f64 = 10.0;
     const CRITICAL: f64 = 40.0;
@@ -324,12 +358,40 @@ mod tests {
         assert_eq!(level, Pressure::Critical);
     }
 
+    #[test]
+    fn only_a_limited_cgroups_own_file_is_trusted() {
+        assert_eq!(trust_of_linux_file(true), Trust::Trusted);
+        assert_eq!(trust_of_linux_file(false), Trust::Advisory, "the system's file");
+        assert_eq!(MACOS_TRUST, Trust::Advisory, "the events come about two minutes late");
+    }
+
+    /// Lines read from the 2 GiB container on 2026-12-17 (`tools/x3-pressure` in the lab repo): a full clean cache,
+    /// the first seconds of a refault storm, a sustained one, and the last sample before the kernel killed a process
+    /// that had swap to use.
+    #[test]
+    fn the_levels_of_the_measured_stalls() {
+        let file = |avg10: &str, full: &str| {
+            format!("some avg10={avg10} avg60=0.61 avg300=0.00 total=8392\nfull avg10={full} avg60=0.61 avg300=0.00 total=8392\n")
+        };
+        for (some, full, level) in [
+            ("0.00", "0.00", Pressure::Normal),
+            ("3.27", "3.27", Pressure::Normal),
+            ("11.79", "11.79", Pressure::Warn),
+            ("21.78", "21.78", Pressure::Warn),
+            ("27.23", "27.05", Pressure::Warn),
+            ("41.46", "41.34", Pressure::Critical),
+        ] {
+            let value = parse_psi(&file(some, full)).expect("a number");
+            assert_eq!(level_from_psi(value), level, "{some}");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_mac_has_a_reading() {
         watch_pressure();
         let reading = pressure().expect("the source is created");
-        assert_eq!(reading.trust, Trust::Advisory);
+        assert_eq!(reading.trust, MACOS_TRUST);
         assert!(macos::seed().is_some(), "the system reports a level");
     }
 

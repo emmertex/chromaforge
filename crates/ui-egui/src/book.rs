@@ -576,7 +576,16 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         let work = move || -> Result<Vec<String>, String> {
             #[cfg(test)]
             drop(test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            let src = lcc_engine::creations::run_jobs(prepared).map_err(|e| e.to_string())?;
+            // memory running short: the row says so; critical memory pauses it, unless a caller waits for the result
+            let say = |note: lcc_engine::pressure_watch::Note| row.detail(note.text());
+            let stopped = || row.is_cancelled();
+            let mut watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
+            if wait {
+                watch.policy = lcc_engine::pressure_watch::PressurePolicy::here_sync();
+            }
+            let src = lcc_engine::creations::run_jobs_watched(prepared, &|_| !stopped(), &watch).map_err(|e| e.to_string())?;
+            // (the renders are done: a note left from the last look at memory is stale)
+            say(lcc_engine::pressure_watch::Note::Clear);
             let mut engine = lcc_text::TextEngine::with_system_fonts();
             let mut progress = |done: usize, total: usize| {
                 with_status(|s| {

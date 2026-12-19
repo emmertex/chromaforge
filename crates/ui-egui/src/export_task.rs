@@ -219,15 +219,26 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, Co
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c) = (progress.clone(), cancel.clone());
     let (tx, rx) = channel();
+    // (the row exists before the worker, which says on it when memory runs short and it waits)
+    let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
+    let handle = row.handle();
     let work = move || {
+        let say = |note: lcc_engine::pressure_watch::Note| handle.detail(note.text());
+        let stopped = || c.load(Ordering::Relaxed);
+        let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
         let result = prepared
-            .run(&|done| {
-                if let Ok(mut g) = p.lock() {
-                    g.0 = done;
-                }
-                !c.load(Ordering::Relaxed)
-            })
+            .run_watched(
+                &|done| {
+                    if let Ok(mut g) = p.lock() {
+                        g.0 = done;
+                    }
+                    !c.load(Ordering::Relaxed)
+                },
+                &watch,
+            )
             .and_then(|doc| {
+                // (the renders are done: a note left from the last look at memory is stale)
+                say(lcc_engine::pressure_watch::Note::Clear);
                 if c.load(Ordering::Relaxed) {
                     return Err("Contact sheet cancelled".into());
                 }
@@ -245,10 +256,14 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, Co
     std::thread::Builder::new().name("contact-sheet".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
     app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, plugin_destination: None, limit_from: None });
     Ok(json!({"background": true, "total": total}))
+}
+
+/// What the poll puts on the task's row as its detail: the photo being made, if one is named.
+fn detail_to_show(current: &str) -> Option<&str> {
+    Some(current).filter(|c| !c.is_empty())
 }
 
 pub fn apple_photos_note(outcome: &Value) -> String {
@@ -407,7 +422,10 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         Err(std::sync::mpsc::TryRecvError::Empty) => {
             let (done, current) = task.progress.lock().map(|g| g.clone()).unwrap_or_default();
             task.guard.progress(done as u64, task.total as u64);
-            task.guard.detail(&current);
+            // (a task that names no photo, a contact sheet, leaves the row's text to its worker: a memory note)
+            if let Some(text) = detail_to_show(&current) {
+                task.guard.detail(text);
+            }
 
             app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
         }
@@ -634,6 +652,15 @@ mod contact_sheet_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A contact sheet names no photo, and its row's text is the worker's memory note: the poll must not wipe it each frame.
+    #[test]
+    fn the_poll_leaves_a_rows_note_alone_when_no_photo_is_named() {
+        assert_eq!(detail_to_show(""), None);
+        assert_eq!(detail_to_show("IMG_0001.NEF"), Some("IMG_0001.NEF"));
+        // (pinned: a name of only a space is a name)
+        assert_eq!(detail_to_show(" "), Some(" "));
+    }
 
     #[test]
     fn a_size_limit_quality_is_reported_only_when_it_lowered_something() {
