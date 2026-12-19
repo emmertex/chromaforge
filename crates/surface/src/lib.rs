@@ -11,6 +11,7 @@ pub mod layout;
 pub mod loupedeck;
 pub mod midi;
 pub mod motion;
+pub mod pickup;
 pub mod profile;
 pub mod protocol;
 pub mod runtime;

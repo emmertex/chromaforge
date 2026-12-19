@@ -54,6 +54,8 @@ pub struct MidiHost {
     pub decoder: ls::midi::Decoder,
     /// The last control each port sent, for the editor (port, control id).
     pub last: Option<(String, String)>,
+    /// Which faders and knobs with ends have taken over their value ([`ls::pickup`]).
+    pub pickup: ls::pickup::Pickup,
 }
 
 /// At most this many messages are taken per frame (the rest wait for the next frame).
@@ -147,6 +149,7 @@ pub fn state(app: &LccApp) -> Value {
         .collect();
     json!({
         "enabled": s.enabled,
+        "pickup": s.pickup,
         "ports": ports,
         "controls": s.controls,
         "last": app.surface.midi.last.as_ref().map(|(port, control)| json!({"port": port, "control": control})),
@@ -162,6 +165,16 @@ pub fn port_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         return Err("surface.midiPort: too many ports remembered; forget one first".into());
     }
     s.midi.ports.insert(port.to_string(), on);
+    app.surface.changed();
+    Ok(state(app))
+}
+
+/// `surface.midiPickup {on}`: faders and knobs with ends take over a value once they reach it
+/// (on), or set it from wherever they are (off).
+pub fn pickup_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let on = p.get("on").and_then(Value::as_bool).ok_or("surface.midiPickup: give `on: true|false`")?;
+    app.surface.runtime.settings_mut().midi.pickup = on;
+    app.surface.midi.pickup.clear();
     app.surface.changed();
     Ok(state(app))
 }
