@@ -1521,6 +1521,9 @@ impl Session {
                 r.skipped = true;
             } else if !crate::library::is_library(dir) {
                 r.problems.push(format!("{} is not a catalog folder", dir.display()));
+            } else if crate::library::restore_unfinished(dir) {
+                // (a half restored library's presets are two libraries' mixed: merged once, they would stay in the store)
+                r.problems.push(format!("{} is a library whose restore did not finish, so it was not merged", dir.display()));
             } else {
                 match read_library(dir) {
                     Ok(theirs) => {

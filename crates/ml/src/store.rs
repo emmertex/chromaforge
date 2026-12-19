@@ -5,7 +5,7 @@
 //! replacing a photo's file on disk changes its `fingerprint` and re-queues that photo without touching the rest.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -24,16 +24,22 @@ pub const MAX_TAG_BYTES: usize = 256;
 /// Maximum embedding dimension accepted from disk.
 pub const MAX_EMBED_DIM: u32 = 4096;
 
-/// Maximum number of photo embeddings accepted from a single store file.
-pub const MAX_STORE_RECORDS: usize = 1_000_000;
+/// What a loaded record costs beyond its numbers: the id and fingerprint, the vector's header, its share of the tree
+/// and the allocator's rounding. An estimate on the high side.
+const RECORD_OVERHEAD: u64 = 96;
 
-/// Maximum store file size read into memory (1 GiB).
-pub const MAX_STORE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Memory one record of `dim` numbers takes once loaded.
+pub fn resident_record_bytes(dim: u32) -> u64 {
+    u64::from(dim).saturating_mul(4).saturating_add(RECORD_OVERHEAD)
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum StoreError {
-    #[error("embedding store exceeds maximum size ({0} bytes)")]
-    TooLarge(u64),
+    #[error(
+        "the search index holds {records} photos and needs about {} MB of memory, more than the {} MB this computer can give it; the index file is left as it is",
+        .needed >> 20, .limit >> 20
+    )]
+    OverMachineLimit { records: u64, needed: u64, limit: u64 },
     #[error("embedding store header is truncated or has invalid magic")]
     BadMagic,
     #[error("unsupported embedding store version {0} (expected {STORE_VERSION})")]
@@ -48,8 +54,8 @@ pub enum StoreError {
     DimMismatch { expected: u32, found: u32 },
     #[error("embedding contains non-finite values or zero norm")]
     NonFiniteEmbedding,
-    #[error("embedding store has too many records ({0} > {MAX_STORE_RECORDS})")]
-    TooManyRecords(usize),
+    #[error("cannot read the search index {path}: {message}")]
+    Read { path: String, message: String },
     #[error("cannot write embedding store {path}: {message}")]
     Io { path: String, message: String },
 }
@@ -77,6 +83,9 @@ pub struct Store {
     dim: u32,
     records: BTreeMap<u64, Record>,
     dirty: bool,
+    /// Memory the records may take, when the caller gave a figure; the same figure bounds loading and adding, so a
+    /// store never grows into a file the same computer would refuse.
+    limit: Option<u64>,
 }
 
 /// Deterministic 64-bit fingerprint of a photo's content key (`size + mtime + path/hash`).
@@ -148,7 +157,24 @@ impl Store {
         if dim == 0 || dim > MAX_EMBED_DIM {
             return Err(StoreError::InvalidDim(dim));
         }
-        Ok(Self { tag, dim, records: BTreeMap::new(), dirty: false })
+        Ok(Self { tag, dim, records: BTreeMap::new(), dirty: false, limit: None })
+    }
+
+    /// Bound the memory the records may take (`None`: no bound).
+    pub fn set_limit(&mut self, limit: Option<u64>) {
+        self.limit = limit;
+    }
+
+    /// Whether one more photo would pass the memory bound.
+    pub fn is_full(&self) -> bool {
+        self.over_limit(self.records.len() as u64 + 1).is_some()
+    }
+
+    /// The refusal for holding `records` records, if the bound doesn't allow it.
+    fn over_limit(&self, records: u64) -> Option<StoreError> {
+        let limit = self.limit?;
+        let needed = records.saturating_mul(resident_record_bytes(self.dim));
+        (needed > limit).then_some(StoreError::OverMachineLimit { records, needed, limit })
     }
 
     pub fn tag(&self) -> &str {
@@ -169,6 +195,11 @@ impl Store {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// The photo ids the store holds records for, in ascending order.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.records.keys().copied()
     }
 
     /// Whether `photo_id` has a cached embedding matching `fingerprint`.
@@ -195,8 +226,10 @@ impl Store {
         if !l2_normalize(&mut embedding) {
             return Err(StoreError::NonFiniteEmbedding);
         }
-        if !self.records.contains_key(&photo_id) && self.records.len() >= MAX_STORE_RECORDS {
-            return Err(StoreError::TooManyRecords(self.records.len() + 1));
+        if !self.records.contains_key(&photo_id)
+            && let Some(refusal) = self.over_limit(self.records.len() as u64 + 1)
+        {
+            return Err(refusal);
         }
         self.records.insert(photo_id, Record { photo_id, fingerprint, embedding });
         self.dirty = true;
@@ -255,26 +288,32 @@ impl Store {
 
     /// Serialize the store to its binary representation.
     pub fn encode(&self) -> Vec<u8> {
+        let header_bytes = 4 + 4 + 2 + self.tag.len().min(MAX_TAG_BYTES) + 4 + 4;
+        let records = (self.records.len() as u64).saturating_mul(16 + 4 * u64::from(self.dim));
+        let mut out = Vec::with_capacity(header_bytes.saturating_add(usize::try_from(records).unwrap_or(0)));
+        // (writing into a Vec can't fail)
+        let _ = self.write_to(&mut out);
+        out
+    }
+
+    /// Write the binary representation to `out`, record by record.
+    fn write_to<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
         let tag_bytes = self.tag.as_bytes();
         let tag_len = tag_bytes.len().min(MAX_TAG_BYTES);
-        let record_bytes = 16usize.saturating_add((self.dim as usize).saturating_mul(4));
-        let header_bytes = 4 + 4 + 2 + tag_len + 4 + 4;
-        let total = header_bytes.saturating_add(self.records.len().saturating_mul(record_bytes));
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(STORE_MAGIC);
-        out.extend_from_slice(&STORE_VERSION.to_le_bytes());
-        out.extend_from_slice(&(tag_len as u16).to_le_bytes());
-        out.extend_from_slice(tag_bytes.get(..tag_len).unwrap_or(&[]));
-        out.extend_from_slice(&self.dim.to_le_bytes());
-        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        out.write_all(STORE_MAGIC)?;
+        out.write_all(&STORE_VERSION.to_le_bytes())?;
+        out.write_all(&(tag_len as u16).to_le_bytes())?;
+        out.write_all(tag_bytes.get(..tag_len).unwrap_or(&[]))?;
+        out.write_all(&self.dim.to_le_bytes())?;
+        out.write_all(&u32::try_from(self.records.len()).unwrap_or(u32::MAX).to_le_bytes())?;
         for rec in self.records.values() {
-            out.extend_from_slice(&rec.photo_id.to_le_bytes());
-            out.extend_from_slice(&rec.fingerprint.to_le_bytes());
+            out.write_all(&rec.photo_id.to_le_bytes())?;
+            out.write_all(&rec.fingerprint.to_le_bytes())?;
             for &v in &rec.embedding {
-                out.extend_from_slice(&v.to_le_bytes());
+                out.write_all(&v.to_le_bytes())?;
             }
         }
-        out
+        Ok(())
     }
 
     /// Decode a binary store buffer, optionally enforcing `expected_tag` and `expected_dim`.
@@ -282,29 +321,42 @@ impl Store {
     /// A truncated trailing record (for example from an interrupted append before a power loss) is ignored cleanly so
     /// all complete records before it survive.
     pub fn decode(bytes: &[u8], expected_tag: Option<&str>, expected_dim: Option<u32>) -> Result<Self, StoreError> {
-        if bytes.len() as u64 > MAX_STORE_FILE_BYTES {
-            return Err(StoreError::TooLarge(bytes.len() as u64));
-        }
-        if bytes.get(..4) != Some(STORE_MAGIC.as_slice()) {
+        let mut input = bytes;
+        Self::read_from(&mut input, bytes.len() as u64, expected_tag, expected_dim, None)
+    }
+
+    /// Read a store of `len` bytes from `input`, one record at a time. `limit` bounds the memory the records may take:
+    /// it is checked against `len` before any record is read.
+    fn read_from<R: Read>(
+        input: &mut R,
+        len: u64,
+        expected_tag: Option<&str>,
+        expected_dim: Option<u32>,
+        limit: Option<u64>,
+    ) -> Result<Self, StoreError> {
+        let magic: [u8; 4] = read_array(input)?;
+        if &magic != STORE_MAGIC {
             return Err(StoreError::BadMagic);
         }
-        let version = read_u32_le(bytes, 4).ok_or(StoreError::BadMagic)?;
+        let version = u32::from_le_bytes(read_array(input)?);
         if version != STORE_VERSION {
             return Err(StoreError::UnsupportedVersion(version));
         }
-        let tag_len = read_u16_le(bytes, 8).ok_or(StoreError::BadMagic)? as usize;
+        let tag_len = usize::from(u16::from_le_bytes(read_array(input)?));
         if tag_len == 0 || tag_len > MAX_TAG_BYTES {
             return Err(StoreError::InvalidTag);
         }
-        let tag_end = 10usize.checked_add(tag_len).ok_or(StoreError::InvalidTag)?;
-        let tag_slice = bytes.get(10..tag_end).ok_or(StoreError::BadMagic)?;
-        let tag = std::str::from_utf8(tag_slice).map_err(|_| StoreError::InvalidTag)?.to_string();
+        let mut tag_bytes = vec![0u8; tag_len];
+        if read_full(input, &mut tag_bytes)? != tag_len {
+            return Err(StoreError::BadMagic);
+        }
+        let tag = String::from_utf8(tag_bytes).map_err(|_| StoreError::InvalidTag)?;
         if let Some(exp) = expected_tag
             && tag != exp
         {
             return Err(StoreError::TagMismatch { expected: exp.to_string(), found: tag });
         }
-        let dim = read_u32_le(bytes, tag_end).ok_or(StoreError::BadMagic)?;
+        let dim = u32::from_le_bytes(read_array(input)?);
         if dim == 0 || dim > MAX_EMBED_DIM {
             return Err(StoreError::InvalidDim(dim));
         }
@@ -313,63 +365,91 @@ impl Store {
         {
             return Err(StoreError::DimMismatch { expected: exp_dim, found: dim });
         }
-        let count_offset = tag_end.checked_add(4).ok_or(StoreError::BadMagic)?;
-        let declared_count = read_u32_le(bytes, count_offset).ok_or(StoreError::BadMagic)? as usize;
-        if declared_count > MAX_STORE_RECORDS {
-            return Err(StoreError::TooManyRecords(declared_count));
-        }
-        let mut cursor = count_offset.checked_add(4).ok_or(StoreError::BadMagic)?;
+        // (the declared record count is not trusted for anything: the records present are read)
+        let _declared = u32::from_le_bytes(read_array(input)?);
+
         let vec_bytes = (dim as usize).checked_mul(4).ok_or(StoreError::InvalidDim(dim))?;
         let record_stride = 16usize.checked_add(vec_bytes).ok_or(StoreError::InvalidDim(dim))?;
+        let header = 4 + 4 + 2 + tag_len as u64 + 4 + 4;
+        let records_on_disk = len.saturating_sub(header) / record_stride as u64;
 
         let mut store = Self::new(tag, dim)?;
-        let mut loaded = 0usize;
-        while let Some(rec_end) = cursor.checked_add(record_stride) {
-            let Some(rec_slice) = bytes.get(cursor..rec_end) else {
+        store.limit = limit;
+        if let Some(refusal) = store.over_limit(records_on_disk) {
+            return Err(refusal);
+        }
+        let mut record = vec![0u8; record_stride];
+        loop {
+            if read_full(input, &mut record)? < record_stride {
                 break;
-            };
-            if loaded >= MAX_STORE_RECORDS {
-                return Err(StoreError::TooManyRecords(loaded + 1));
             }
-            let photo_id = read_u64_le(rec_slice, 0).ok_or(StoreError::BadMagic)?;
-            let fp = read_u64_le(rec_slice, 8).ok_or(StoreError::BadMagic)?;
-            let mut emb = Vec::with_capacity(dim as usize);
-            let floats_slice = rec_slice.get(16..).unwrap_or(&[]);
-            for &chunk in floats_slice.as_chunks::<4>().0 {
+            let photo_id = read_u64_le(&record, 0).ok_or(StoreError::BadMagic)?;
+            let fp = read_u64_le(&record, 8).ok_or(StoreError::BadMagic)?;
+            // (a file that grew since its length was read is bound like any other)
+            if let Some(refusal) = store.over_limit(store.records.len() as u64 + 1) {
+                return Err(refusal);
+            }
+            let mut emb = Vec::new();
+            if emb.try_reserve_exact(dim as usize).is_err() {
+                let records = store.records.len() as u64 + 1;
+                let needed = records.saturating_mul(resident_record_bytes(dim));
+                return Err(StoreError::OverMachineLimit { records, needed, limit: limit.unwrap_or(needed) });
+            }
+            for &chunk in record.get(16..).unwrap_or(&[]).as_chunks::<4>().0 {
                 emb.push(f32::from_le_bytes(chunk));
             }
             if !l2_normalize(&mut emb) {
                 return Err(StoreError::NonFiniteEmbedding);
             }
             store.records.insert(photo_id, Record { photo_id, fingerprint: fp, embedding: emb });
-            loaded += 1;
-            cursor = rec_end;
         }
         store.dirty = false;
         Ok(store)
     }
 
-    /// Load an existing store from `path` if it matches `(expected_tag, expected_dim)`, or return a fresh empty store
-    /// when the file does not exist, belongs to an older model version, or was corrupted on disk.
-    pub fn load_or_reset(path: &Path, expected_tag: &str, expected_dim: u32) -> Self {
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.len() <= MAX_STORE_FILE_BYTES => match std::fs::read(path) {
-                Ok(bytes) => match Self::decode(&bytes, Some(expected_tag), Some(expected_dim)) {
-                    Ok(store) => return store,
-                    Err(err) => {
-                        log::warn!("resetting ML embedding store {} ({err})", path.display());
-                    }
-                },
-                Err(err) => {
-                    log::warn!("cannot read ML embedding store {}: {err}", path.display());
-                }
-            },
-            Ok(meta) => {
-                log::warn!("ignoring oversized ML embedding store {} ({} bytes)", path.display(), meta.len());
-            }
-            Err(_) => {}
+    /// The store at `path` for `(expected_tag, expected_dim)`, holding at most `limit` bytes of records.
+    ///
+    /// A file that isn't there, belongs to another model version or is damaged gives a fresh empty store. A file that
+    /// is there and can't be read, or holds more than `limit` allows, is an error: the caller must then not write over
+    /// it, because it may be whole.
+    pub fn load(path: &Path, expected_tag: &str, expected_dim: u32, limit: Option<u64>) -> Result<Self, StoreError> {
+        let fresh =
+            || Self { tag: expected_tag.to_string(), dim: expected_dim.clamp(1, MAX_EMBED_DIM), records: BTreeMap::new(), dirty: false, limit };
+        let cannot_read = |message: String| StoreError::Read { path: path.display().to_string(), message };
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(fresh()),
+            Err(e) => return Err(cannot_read(e.to_string())),
+        };
+        if !meta.is_file() {
+            return Err(cannot_read("it is not a file".to_string()));
         }
-        Self { tag: expected_tag.to_string(), dim: expected_dim.clamp(1, MAX_EMBED_DIM), records: BTreeMap::new(), dirty: false }
+        let file = std::fs::File::open(path).map_err(|e| cannot_read(e.to_string()))?;
+        match Self::read_from(&mut BufReader::new(file), meta.len(), Some(expected_tag), Some(expected_dim), limit) {
+            Ok(store) => Ok(store),
+            Err(StoreError::Read { message, .. }) => Err(cannot_read(message)),
+            Err(err @ StoreError::OverMachineLimit { .. }) => Err(err),
+            Err(err) => {
+                log::warn!("resetting ML embedding store {} ({err})", path.display());
+                Ok(fresh())
+            }
+        }
+    }
+
+    /// The store at `path` whatever model version made it, holding at most `limit` bytes of records.
+    ///
+    /// A restore reads a backup's index of any model version and compares the tag and dimension itself, so this is
+    /// that reader: the file's own tag and dimension, one record at a time. Unlike [`Store::load`] nothing is reset
+    /// to an empty store: a file that isn't there, isn't a file, can't be read or holds more than `limit` allows is
+    /// an error every time, and the caller must then not write over it, because it may be whole.
+    pub fn load_any(path: &Path, limit: Option<u64>) -> Result<Self, StoreError> {
+        let cannot_read = |message: String| StoreError::Read { path: path.display().to_string(), message };
+        let meta = std::fs::metadata(path).map_err(|e| cannot_read(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(cannot_read("it is not a store the app reads".to_string()));
+        }
+        let file = std::fs::File::open(path).map_err(|e| cannot_read(e.to_string()))?;
+        Self::read_from(&mut BufReader::new(file), meta.len(), None, None, limit)
     }
 
     /// Atomically write the store to `path` via a sibling `.tmp` file.
@@ -380,12 +460,12 @@ impl Store {
             std::fs::create_dir_all(parent).map_err(|e| StoreError::Io { path: parent.display().to_string(), message: e.to_string() })?;
         }
         let tmp_path = path.with_extension("bin.tmp");
-        let bytes = self.encode();
+        let tmp_error = |e: std::io::Error| StoreError::Io { path: tmp_path.display().to_string(), message: e.to_string() };
         {
-            let mut f =
-                std::fs::File::create(&tmp_path).map_err(|e| StoreError::Io { path: tmp_path.display().to_string(), message: e.to_string() })?;
-            f.write_all(&bytes).map_err(|e| StoreError::Io { path: tmp_path.display().to_string(), message: e.to_string() })?;
-            f.sync_all().map_err(|e| StoreError::Io { path: tmp_path.display().to_string(), message: e.to_string() })?;
+            let mut out = BufWriter::new(std::fs::File::create(&tmp_path).map_err(tmp_error)?);
+            self.write_to(&mut out).map_err(tmp_error)?;
+            let f = out.into_inner().map_err(|e| tmp_error(e.into_error()))?;
+            f.sync_all().map_err(tmp_error)?;
         }
         std::fs::rename(&tmp_path, path).map_err(|e| StoreError::Io { path: path.display().to_string(), message: e.to_string() })?;
         self.dirty = false;
@@ -393,18 +473,27 @@ impl Store {
     }
 }
 
-fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice = bytes.get(offset..offset.checked_add(2)?)?;
-    let mut b = [0u8; 2];
-    b.copy_from_slice(slice);
-    Some(u16::from_le_bytes(b))
+/// Fill `buf` from `input`, stopping early only at the end of the input. Returns how much was filled.
+fn read_full<R: Read>(input: &mut R, buf: &mut [u8]) -> Result<usize, StoreError> {
+    let mut filled = 0usize;
+    while let Some(rest) = buf.get_mut(filled..).filter(|r| !r.is_empty()) {
+        match input.read(rest) {
+            Ok(0) => break,
+            Ok(n) => filled = filled.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(StoreError::Read { path: String::new(), message: e.to_string() }),
+        }
+    }
+    Ok(filled)
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    let mut b = [0u8; 4];
-    b.copy_from_slice(slice);
-    Some(u32::from_le_bytes(b))
+/// The next `N` header bytes; a header that ends early is not a store.
+fn read_array<const N: usize, R: Read>(input: &mut R) -> Result<[u8; N], StoreError> {
+    let mut buf = [0u8; N];
+    if read_full(input, &mut buf)? != N {
+        return Err(StoreError::BadMagic);
+    }
+    Ok(buf)
 }
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
@@ -460,5 +549,83 @@ mod tests {
         let len = nan_bytes.len();
         nan_bytes[len - 4..len].copy_from_slice(&f32::NAN.to_le_bytes());
         assert_eq!(Store::decode(&nan_bytes, Some(tag), Some(3)), Err(StoreError::NonFiniteEmbedding));
+    }
+
+    /// Cut anywhere, a store is read as its whole records or refused; nothing panics.
+    #[test]
+    fn a_store_cut_at_any_byte_is_read_or_refused() {
+        let tag = "clip@1234";
+        let mut store = Store::new(tag, 3).unwrap();
+        store.insert(1, 11, vec![1.0, 0.0, 0.0]).unwrap();
+        store.insert(2, 22, vec![0.0, 1.0, 0.0]).unwrap();
+        let bytes = store.encode();
+        let stride = 16 + 3 * 4;
+        let header = bytes.len() - 2 * stride;
+        for cut in 0..=bytes.len() {
+            let read = Store::decode(&bytes[..cut], Some(tag), Some(3));
+            if cut < header {
+                assert!(read.is_err(), "cut {cut}");
+            } else {
+                assert_eq!(read.unwrap().len(), (cut - header) / stride, "cut {cut}");
+            }
+        }
+        // a declared count with nothing behind it costs nothing
+        let mut empty = bytes[..header].to_vec();
+        empty[header - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(Store::decode(&empty, Some(tag), Some(3)).unwrap().len(), 0);
+    }
+
+    fn temp_store(name: &str) -> (lcc_testkit::TempDir, std::path::PathBuf) {
+        let dir = lcc_testkit::TempDir::new(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ml-embeddings-m.bin");
+        (dir, path)
+    }
+
+    #[test]
+    fn the_memory_bound_allows_exactly_its_figure() {
+        let (_dir, path) = temp_store("ml-store-limit");
+        let tag = "clip@1234";
+        let mut store = Store::new(tag, 3).unwrap();
+        for id in 1..=3u64 {
+            store.insert(id, id, vec![1.0, 0.0, 0.0]).unwrap();
+        }
+        store.save_atomic(&path).unwrap();
+        let three = 3 * resident_record_bytes(3);
+
+        assert_eq!(Store::load(&path, tag, 3, Some(three)).unwrap().len(), 3);
+        assert_eq!(Store::load(&path, tag, 3, Some(three + 1)).unwrap().len(), 3);
+        assert_eq!(Store::load(&path, tag, 3, None).unwrap().len(), 3);
+        let refused = Store::load(&path, tag, 3, Some(three - 1));
+        assert_eq!(refused, Err(StoreError::OverMachineLimit { records: 3, needed: three, limit: three - 1 }));
+        assert!(refused.unwrap_err().to_string().contains("left as it is"));
+    }
+
+    #[test]
+    fn a_full_store_takes_no_new_photo_but_still_replaces_one() {
+        let tag = "clip@1234";
+        let mut store = Store::new(tag, 3).unwrap();
+        store.set_limit(Some(2 * resident_record_bytes(3)));
+        store.insert(1, 1, vec![1.0, 0.0, 0.0]).unwrap();
+        assert!(!store.is_full());
+        store.insert(2, 2, vec![1.0, 0.0, 0.0]).unwrap();
+        assert!(store.is_full());
+        assert!(matches!(store.insert(3, 3, vec![1.0, 0.0, 0.0]), Err(StoreError::OverMachineLimit { records: 3, .. })));
+        store.insert(2, 9, vec![0.0, 1.0, 0.0]).unwrap();
+        assert!(store.has(2, 9));
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_file_starts_empty_and_an_unreadable_one_is_an_error() {
+        let (dir, path) = temp_store("ml-store-load");
+        let tag = "clip@1234";
+        assert!(Store::load(&path, tag, 3, None).unwrap().is_empty());
+        std::fs::write(&path, b"not a store").unwrap();
+        assert!(Store::load(&path, tag, 3, None).unwrap().is_empty());
+        std::fs::write(&path, b"").unwrap();
+        assert!(Store::load(&path, tag, 3, None).unwrap().is_empty());
+        // something that is there and isn't a readable file
+        assert!(matches!(Store::load(&dir, tag, 3, None), Err(StoreError::Read { .. })));
     }
 }

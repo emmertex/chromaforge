@@ -1,0 +1,3 @@
+## Fixes
+
+- **Pixel Shift merges keep small bright specks whole:** the merge no longer replaces light that fell on a single photosite of a single frame (a glint on a leaf, a small highlight) as if it were a hot photosite, which left a ring with a hole in the middle of every such speck in the merged picture, in plain and registered merges alike. A photosite now counts as defective only when it is an outlier in at least three quarters of the series' frames (12 of 16) or is in the camera body's map, and only those are repaired. The plain merge's green samples are again those of NX Studio's merge except at those photosites; checking the frames costs a few seconds before the merge.

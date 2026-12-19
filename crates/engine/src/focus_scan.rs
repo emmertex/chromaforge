@@ -49,9 +49,9 @@ const PAUSE_POLL: Duration = Duration::from_millis(50);
 /// Results taken in per pump (the rest wait for the next frame).
 const MAX_DRAIN: usize = 5000;
 
-/// The file extensions read (Sony ARWs and JPEGs, Canon CR3s and CR2s; HEIF carries no maker note
+/// The file extensions read (Sony ARWs, Canon CR3s and CR2s, Nikon NEFs, and JPEGs; HEIF carries no maker note
 /// this decoder reads).
-const EXTENSIONS: [&str; 5] = ["arw", "jpg", "jpeg", "cr3", "cr2"];
+const EXTENSIONS: [&str; 6] = ["arw", "jpg", "jpeg", "cr3", "cr2", "nef"];
 
 /// How hard the worker may work, from what the user is doing (`focus.pump`'s `pace`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +169,22 @@ impl Default for FocusScan {
 
 /// Follow the session's library: another one (or none) drops a running job (its results belong to the old library and
 /// are read again there next time) and loads that library's record.
+/// Write what the focus scan has recorded since the last save (a copy of the library takes the file as it is on disk).
+pub(crate) fn save_record(s: &mut Session) {
+    if let Err(e) = s.focus_scan.record.save() {
+        log::warn!("could not save the list of photos read for focus points: {e}");
+    }
+}
+
+/// The focus scan's record holding `ids`, as a scan that has read them would, not yet saved.
+#[cfg(test)]
+pub(crate) fn record_for_test(s: &mut Session, ids: &[u64]) {
+    follow_library(s);
+    for id in ids {
+        s.focus_scan.record.insert(*id);
+    }
+}
+
 fn follow_library(s: &mut Session) {
     if s.focus_scan.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &s.library_identity)) {
         return;

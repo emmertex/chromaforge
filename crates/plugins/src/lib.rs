@@ -30,8 +30,8 @@ pub use context::{
     SecretRequest, SpawnRequest, Unwatched, secret_service,
 };
 pub use manager::{
-    BeforeImportAsk, Begun, Denial, Failed, Installed, LastCheck, Manager, PendingCall, Pin, Prepared, RequestState, SettingsView, SignerAnswer,
-    UpdateCheck, duplicate_error, read_module,
+    BeforeImportAsk, Begun, Denial, Failed, Installed, LastCheck, MAX_BATCH, Manager, PendingCall, Pin, Prepared, RequestState, SettingsView,
+    SignerAnswer, UpdateCheck, duplicate_error, read_module,
 };
 pub use manifest::{
     CommandDecl, DestinationDecl, Field, FieldKind, HOST_FEATURES, Header, Hooks, MAX_PICTURE_BYTES, MAX_QUICK_ACTIONS, Manifest, MetadataField,

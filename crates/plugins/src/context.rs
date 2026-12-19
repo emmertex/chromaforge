@@ -408,11 +408,22 @@ pub trait JobReporter {
     fn shutting_down(&self) -> bool {
         false
     }
+    /// The job was stopped because another catalog is being opened and its own is closing
+    /// ([`JobReporter::cancelled`] is true too).
+    fn switching_catalogs(&self) -> bool {
+        false
+    }
 }
 
 /// The error of a host call made after `job` was stopped.
 pub(crate) fn stopped(job: &dyn JobReporter) -> String {
-    if job.shutting_down() { "shutting down".into() } else { "cancelled".into() }
+    if job.shutting_down() {
+        "shutting down".into()
+    } else if job.switching_catalogs() {
+        "switching catalogs".into()
+    } else {
+        "cancelled".into()
+    }
 }
 
 /// A job nobody watches (a job run as a plain call: tests, [`crate::Manager::run_command`]): it
@@ -1286,10 +1297,11 @@ impl CallContext<'_> {
             return Ok(Value::from(job.cancelled()));
         }
         if method == "job.stopReason" {
-            return Ok(match (job.cancelled(), job.shutting_down()) {
-                (false, _) => Value::Null,
-                (true, false) => Value::from("user"),
-                (true, true) => Value::from("shutdown"),
+            return Ok(match (job.cancelled(), job.shutting_down(), job.switching_catalogs()) {
+                (false, _, _) => Value::Null,
+                (true, true, _) => Value::from("shutdown"),
+                (true, false, true) => Value::from("switch"),
+                (true, false, false) => Value::from("user"),
             });
         }
         if job.cancelled() {

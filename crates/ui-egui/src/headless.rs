@@ -332,6 +332,11 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        // tests only: LCC_TEST_DENSE=1 runs a suite in the new look (Compact), to prove behaviour does not depend on it
+        #[cfg(test)]
+        if std::env::var_os("LCC_TEST_DENSE").is_some() {
+            app.ui.settings.compact_layout = true;
+        }
         // a headless run never opens the file manager or starts other programs
         app.session.desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
         Headless {
@@ -6860,7 +6865,7 @@ mod tests {
         let t = Duration::from_secs(10);
         h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.click_zoom, 100, "1:1 by default");
+        assert_eq!(h.app.ui.click_zoom, 100.0, "1:1 by default");
         let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 3}}), t);
         assert_eq!(r["result"]["ratio"], 3, "{r}");
         let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 5}}), t);

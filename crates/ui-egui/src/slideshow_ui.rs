@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::command_error::CommandError;
 use crate::render::Slot;
 use crate::theme::Tokens;
 use crate::widgets::register;
@@ -451,10 +452,39 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(run_inner(app, id, p))
 }
 
-fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+/// What every slideshow command begins with.
+fn begin(app: &mut LccApp) {
     migrate_saved(app);
     crate::slideshow_show::migrate_legacy(app);
     tidy_folders(app);
+}
+
+/// The exports, which keep a refusal's figures (a person is shown them in a dialog: [`LccApp::run`]).
+pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    if !is_command(id) {
+        return None;
+    }
+    let r = export_job(app, id, p)?;
+    Some(r)
+}
+
+fn export_job(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    Some(match id {
+        "slideshow.exportJpeg" => export(app, p, Out::Jpeg),
+        "slideshow.exportPdf" => export(app, p, Out::Pdf),
+        "slideshow.exportVideo" => export(app, p, Out::Video),
+        "slideshow.export" => {
+            lcc_classic_slideshow::request::parse_export(p).map_err(CommandError::from).and_then(|req| crate::slideshow_show::start_export(app, &req))
+        }
+        _ => return None,
+    })
+}
+
+fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+    begin(app);
+    if let Some(r) = export_job(app, id, p) {
+        return r.map_err(|e| e.message);
+    }
     match id {
         "slideshow.get" => Ok(state_json(app)),
         "slideshow.set" => {
@@ -602,13 +632,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.ui.slides.settings.music.tracks.clear();
             Ok(state_json(app))
         }
-        "slideshow.exportJpeg" => export(app, p, Out::Jpeg),
-        "slideshow.exportPdf" => export(app, p, Out::Pdf),
-        "slideshow.exportVideo" => export(app, p, Out::Video),
-        "slideshow.export" => {
-            let req = lcc_classic_slideshow::request::parse_export(p)?;
-            crate::slideshow_show::start_export(app, &req)
-        }
         "slideshow.exportStatus" => Ok(crate::slideshow_show::export_status(app)),
         "slideshow.renderSlide" => crate::slideshow_show::render_slide(app, p),
         "slideshow.importTemplate" => crate::slideshow_show::import_template(app, p),
@@ -676,7 +699,7 @@ pub(crate) enum Out {
 /// makes. A `format` that says otherwise is refused ([`export_request`]). `size` is the long side in
 /// pixels for all three, a video's too (it was a video's height before #2065). Without `dir` or
 /// `path` a folder dialog asks.
-fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
+fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, CommandError> {
     let id = match out {
         Out::Jpeg => "slideshow.exportJpeg",
         Out::Pdf => "slideshow.exportPdf",
@@ -692,7 +715,7 @@ fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
                 None => Ok(Value::Null),
             },
             crate::pick::Picked::Later => Ok(Value::Null),
-            crate::pick::Picked::Unavailable => Err(format!("no folder dialog here: run {id} {{dir}}")),
+            crate::pick::Picked::Unavailable => Err(format!("no folder dialog here: run {id} {{dir}}").into()),
         };
     }
     let req = lcc_classic_slideshow::request::parse_export(&request)?;
@@ -1050,8 +1073,8 @@ pub(crate) fn full_screen_show(app: &mut LccApp, ctx: &egui::Context) {
 pub fn toolbar(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::bottom("slideshow-toolbar")
-        .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 4)))
+        .exact_size(crate::look::dense(ui).map_or(t.bottom_bar_h, |s| s.grid.footer_h))
+        .frame(egui::Frame::NONE.fill(crate::look::dense(ui).map_or(t.chrome, |s| s.panel)).inner_margin(egui::Margin::symmetric(10, 4)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let n = photos(app).len();
@@ -1133,11 +1156,12 @@ pub fn center(app: &mut LccApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     // (the show's keys and the full-screen show are the app's, any module: slideshow_show)
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 8));
+    // (both columns, when both are shown, have one maximum width)
+    let pair = (crate::module::edge_visible(app, crate::module::Edge::Left) && crate::module::edge_visible(app, crate::module::Edge::Right))
+        .then(|| ui.max_rect().width());
     if crate::module::edge_visible(app, crate::module::Edge::Left) {
         let width = app.ui.left_width;
-        // (leaving the right column its minimum, when there is one)
-        let reserve = if crate::module::edge_visible(app, crate::module::Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
-        let drag = crate::panels::side_column(ui, true, "slideshow-left", frame, width, crate::state::LEFT_WIDTH, reserve, |ui| {
+        let drag = crate::panels::side_column(ui, true, "slideshow-left", frame, width, crate::state::LEFT_WIDTH, pair, |ui| {
             egui::ScrollArea::vertical().id_salt("slideshow-left-scroll").show(ui, |ui| left_column(app, ui));
         });
         if let Some(d) = drag {
@@ -1146,7 +1170,7 @@ pub fn center(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     if crate::module::edge_visible(app, crate::module::Edge::Right) {
         let width = app.ui.right_width;
-        let drag = crate::panels::side_column(ui, false, "slideshow-right", frame, width, crate::state::RIGHT_WIDTH, 0.0, |ui| {
+        let drag = crate::panels::side_column(ui, false, "slideshow-right", frame, width, crate::state::RIGHT_WIDTH, pair, |ui| {
             egui::ScrollArea::vertical().id_salt("slideshow-right-scroll").show(ui, |ui| right_column(app, ui));
         });
         if let Some(d) = drag {
@@ -1239,20 +1263,10 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
     // template files: the dialogs pick the paths, the commands do the work
     ui.horizontal(|ui| {
         if app.services.pick_slideshow_templates.is_some() && ui.button(crate::i18n::tr("Import…")).clicked() {
-            let files = app.services.pick_slideshow_templates.as_mut().map(|pick| pick()).unwrap_or_default();
-            for path in files {
-                if let Err(e) = app.run("slideshow.importTemplate", json!({"path": path})) {
-                    app.toast_error(ui.ctx(), e);
-                }
-            }
+            choose_templates_to_import(app, ui.ctx());
         }
         if app.services.save_slideshow_template.is_some() && ui.button(crate::i18n::tr("Export…")).clicked() {
-            let stem = suggested_file_stem(&current).unwrap_or_else(|| "Slideshow Template".into());
-            if let Some(path) = app.services.save_slideshow_template.as_mut().and_then(|save| save(&format!("{stem}.json")))
-                && let Err(e) = app.run("slideshow.exportTemplate", json!({"name": current, "path": path}))
-            {
-                app.toast_error(ui.ctx(), e);
-            }
+            choose_template_file(app, ui.ctx(), &current);
         }
     });
     if !app.ui.slides.legacy_report.is_empty() {
@@ -1560,6 +1574,37 @@ fn suggested_file_stem(name: &str) -> Option<String> {
     let kept: String = name.trim().chars().take(64).map(|c| if c.is_alphanumeric() || " -_()".contains(c) { c } else { '_' }).collect();
     let kept = kept.trim();
     (!kept.is_empty() && !kept.chars().all(|c| c == '_')).then(|| kept.to_string())
+}
+
+/// Template Import…: the files come back as `slideshow.importTemplate`, one at a time.
+pub(crate) fn choose_templates_to_import(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::files(
+        Some(crate::i18n::tr("Import Slideshow Templates").into()),
+        crate::i18n::tr("Slideshow Templates"),
+        &["json"],
+    );
+    // several files: `slideshow.importTemplate` takes one at a time
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let paths: Vec<String> =
+            p.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        for path in paths {
+            if let Err(e) = app.run(id, json!({"path": path})) {
+                app.toast_error(ctx, e);
+            }
+        }
+    };
+    let now = |s: &mut crate::Services| s.pick_slideshow_templates.as_mut().map(|pick| pick());
+    crate::pick::choose(app, ctx, "slideshow.importTemplate", &json!({}), "paths", req, now, Some(answer));
+}
+
+/// Template Export…: the file comes back as `slideshow.exportTemplate` of template `current`.
+pub(crate) fn choose_template_file(app: &mut LccApp, ctx: &egui::Context, current: &str) {
+    let stem = suggested_file_stem(current).unwrap_or_else(|| "Slideshow Template".into());
+    let file = format!("{stem}.json");
+    let req =
+        crate::pick::PickRequest::save(crate::i18n::tr("Export Slideshow Template"), crate::i18n::tr("Slideshow Templates"), &["json"], file.clone());
+    let now = move |s: &mut crate::Services| s.save_slideshow_template.as_mut().map(|save| save(&file).into_iter().collect());
+    crate::pick::choose(app, ctx, "slideshow.exportTemplate", &json!({"name": current}), "path", req, now, None);
 }
 
 #[cfg(test)]
