@@ -32,6 +32,11 @@ fn auto_sync_label_extra(ui: &egui::Ui, t: &Tokens) -> f32 {
 const SWITCH_LABEL_PAD: f32 = 8.0;
 pub(crate) const SWITCH_RADIUS: f32 = 4.0;
 
+/// The footer's Auto Sync switch shows in Compact, except where the Develop panel's own switch is on screen.
+fn footer_switch_shown(app: &LccApp, ctx: &egui::Context) -> bool {
+    app.compact() && !app.importing() && !super::right::sync_switch_on_screen(ctx)
+}
+
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::bottom("bottom_bar")
@@ -274,14 +279,14 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
-                pos2((full.right() - if app.compact() { 540.0 } else { 360.0 }).max(full.left()), full.top()),
+                pos2((full.right() - if footer_switch_shown(app, ui.ctx()) { 540.0 } else { 360.0 }).max(full.left()), full.top()),
                 full.right_bottom(),
             ))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     child.spacing_mut().item_spacing.x = 6.0;
     let mut label_drawn = false;
-    if app.compact() && !app.importing() && full.width() >= 360.0 {
+    if footer_switch_shown(app, child.ctx()) && full.width() >= 360.0 {
         let on = app.session.auto_sync;
         label_drawn = labelled;
         if auto_sync_switch(&mut child, &t, on, labelled).clicked()
