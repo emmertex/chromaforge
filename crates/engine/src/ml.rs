@@ -1201,18 +1201,27 @@ impl Session {
             obj.insert("availableDevices".into(), Value::Array(available_devices));
             // ONNX Runtime (#491): where the AI models can run on the graphics card; never loaded by this query
             obj.insert("onnxRuntime".into(), json!(lcc_onnxrt::status()));
+            // `status()` answers with strings; the restart flag is a flag, so it is a boolean in the JSON
+            if let Some(runtime) = obj.get_mut("onnxRuntime").and_then(Value::as_object_mut) {
+                let pending = lcc_onnxrt::library_change_pending();
+                runtime.insert("restartRequired".into(), Value::Bool(pending));
+            }
         }
         Ok(base)
     }
 
     /// Configure and optionally probe an externally installed ONNX Runtime library or its containing bundle folder.
+    ///
+    /// The path is always saved, even when ONNX Runtime is already loaded in this process: a shared library cannot be
+    /// swapped once it is loaded, so the answer says the app has to be started again (`restartRequired`) instead of
+    /// refusing the choice.
     pub(crate) fn ml_onnx_runtime_configure(&mut self, p: &Value) -> crate::Result<Value> {
         let path = p
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| bad("ml.onnxRuntime.configure", "`path` must be a library file, a folder, or an empty string for automatic discovery"))?;
         let path = if path.trim().is_empty() { None } else { Some(std::path::PathBuf::from(path.trim())) };
-        lcc_onnxrt::set_library_override(path.clone()).map_err(|e| bad("ml.onnxRuntime.configure", e.to_string()))?;
+        let change = lcc_onnxrt::set_library_override(path.clone()).map_err(|e| bad("ml.onnxRuntime.configure", e.to_string()))?;
         let probe = match p.get("probe") {
             None => false,
             Some(Value::Bool(value)) => *value,
@@ -1227,6 +1236,13 @@ impl Session {
         let nvidia_gpu_detected = false;
         let tensor_rt_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::TensorRt));
         let cuda_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::Cuda));
+        // the saved path waits for the next start when the library is already loaded and the path changed
+        let restart_required = change == lcc_onnxrt::LibraryChange::AfterRestart || lcc_onnxrt::library_change_pending();
+        // `status()` answers with strings; the restart flag is a flag, so it is a boolean in the JSON
+        let mut status = json!(status);
+        if let Some(runtime) = status.as_object_mut() {
+            runtime.insert("restartRequired".into(), Value::Bool(restart_required));
+        }
         Ok(json!({
             "libraryOrFolder": path.as_ref().map(|p| p.display().to_string()),
             "runtime": status,
@@ -1235,6 +1251,9 @@ impl Session {
             "tensorRtAvailable": tensor_rt_available,
             "cudaAvailable": cuda_available,
             "checked": probe,
+            "restartRequired": restart_required,
+            // the library this process runs on, next to the saved path
+            "activeLibrary": runtime.as_ref().map(|rt| rt.library.display().to_string()),
         }))
     }
 

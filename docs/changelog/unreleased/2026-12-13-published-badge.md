@@ -1,2 +1,0 @@
-## Library
-- **Published badge opens the published copy:** a published photo now has a badge of its own in the grid (it showed the cloud of a sync link, with the tooltip "Linked to publish"). Its tooltip says where it's published ("Published to Immich: Óscar"), and a click opens the copy: the photo's page on an Immich service, the file of a Hard Drive service, or a menu when it's published in several collections. The Metadata panel has a button for each place.

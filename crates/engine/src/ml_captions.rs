@@ -250,9 +250,13 @@ impl Session {
     pub(crate) fn ml_captions_status(&mut self, _p: &Value) -> crate::Result<Value> {
         let dir = self.caption_model_dir();
         let installed = dir.as_deref().is_some_and(caption::installed);
-        let runtime = match lcc_onnxrt::runtime() {
-            Ok(_) => json!({"available": true}),
-            Err(e) => json!({"available": false, "reason": e.to_string()}),
+        // `peek`, not `runtime`: a status query must not load the library (the user may still choose another one)
+        let runtime = match lcc_onnxrt::peek() {
+            Some(Ok(_)) => json!({"available": true}),
+            Some(Err(e)) => json!({"available": false, "reason": e.to_string()}),
+            // nothing was loaded yet: this build can use ONNX Runtime, it just has not been asked to
+            None if lcc_onnxrt::compiled_in() => json!({"available": true, "reason": "ONNX Runtime is not loaded yet"}),
+            None => json!({"available": false, "reason": "ONNX Runtime is not available in this build"}),
         };
         let size: u64 = caption::download_files().iter().map(|f| f.size_bytes).sum();
         Ok(json!({
