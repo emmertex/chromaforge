@@ -32,6 +32,42 @@ pub struct VideoInfo {
 }
 
 impl VideoInfo {
+    /// A clip's facts as the engine takes them from the decoder's probe: the single rule for what the
+    /// catalog records (import) and what a first-use probe accepts ([`adapter::meta`]) -- a clip
+    /// lcc-video cannot decode, or one without a positive duration and a frame rate, is no playable
+    /// video, and neither route gives it a [`VideoMeta`].
+    ///
+    /// Every field of [`lcc_video::VideoInfo`] has a disposition here. Extracted: duration, frame rate,
+    /// display size, codec, audio. Gate: `decodable`. Read by import beside this (files.rs
+    /// `apply_video_info`), not stored in [`VideoMeta`]: `created`, `gps`. Dropped, because the catalog keeps
+    /// only what the engine's commands read and the decoder applies them itself while decoding:
+    /// `rotation`, the pixel aspect ratio and the coded size (already folded into the display size),
+    /// `hdr` (tone-mapped to SDR in the frame) and `interlaced` (deinterlaced in the frame).
+    pub fn from_probe(i: &lcc_video::VideoInfo) -> std::result::Result<VideoInfo, String> {
+        if !i.decodable {
+            return Err(format!("unsupported video: {} can't be decoded", i.codec));
+        }
+        let info = VideoInfo {
+            duration: i.duration,
+            fps_num: i.fps_num,
+            fps_den: i.fps_den,
+            width: i.width,
+            height: i.height,
+            codec: i.codec.clone(),
+            has_audio: i.has_audio,
+        };
+        info.check()?;
+        Ok(info)
+    }
+
+    /// Whether the facts describe a playable clip: a positive finite duration and a frame rate.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        if !(self.duration.is_finite() && self.duration > 0.0) || self.fps_num == 0 || self.fps_den == 0 {
+            return Err("no duration or frame rate".into());
+        }
+        Ok(())
+    }
+
     pub fn to_meta(&self) -> VideoMeta {
         VideoMeta {
             duration: self.duration,

@@ -62,6 +62,10 @@ fn video_dates_normalise_to_the_catalog_form() {
     assert_eq!(crate::files::video_date("2026-05-01T10:20:30Z").as_deref(), Some("2026-05-01T10:20:30+00:00"));
     assert_eq!(crate::files::video_date("2026-05-01T10:20:30+0200").as_deref(), Some("2026-05-01T10:20:30+02:00"));
     assert_eq!(crate::files::video_date("2026-05-01").as_deref(), Some("2026-05-01T00:00:00"));
+    // a file whose only date is a year keeps the year it is, not an invented day; a zero date is none
+    assert_eq!(crate::files::video_date("2026").as_deref(), Some("2026"));
+    assert_eq!(crate::files::video_date("1900-01-01"), None);
+    assert_eq!(crate::files::video_date("0000-00-00"), None);
     assert_eq!(crate::files::video_date("garbage"), None);
     assert_eq!(crate::files::video_date(""), None);
 }
@@ -209,4 +213,60 @@ fn catalog_poster_fraction_is_the_decoders() {
         };
         assert_eq!(m.default_poster_time(), lcc_video::default_poster_time(d));
     }
+}
+
+/// The facts `lcc_video::probe` gives for a decodable 25 fps clip of `duration` seconds.
+fn probed(duration: f64) -> lcc_video::VideoInfo {
+    lcc_video::VideoInfo {
+        duration,
+        fps_num: 25,
+        fps_den: 1,
+        width: 320,
+        height: 240,
+        codec: "h264".into(),
+        has_audio: true,
+        created: None,
+        gps: None,
+        rotation: 0,
+        hdr: false,
+        decodable: true,
+        coded_width: 320,
+        coded_height: 240,
+        par_num: 1,
+        par_den: 1,
+        interlaced: false,
+    }
+}
+
+#[test]
+fn import_and_first_use_probe_accept_the_same_clips() {
+    // import (`apply_video_info`) and the first-use probe (`VideoInfo::from_probe`) are one conversion:
+    // a clip is catalogued as a playable video exactly when the probe would accept it. Before, import
+    // catalogued an undecodable clip or one with duration 0 or no frame rate, and every trim and poster
+    // time of it was then refused as outside a zero-length clip.
+    let cases: Vec<(&str, lcc_video::VideoInfo)> = vec![
+        ("ok", probed(2.0)),
+        ("shortest", probed(f64::MIN_POSITIVE)),
+        ("zero duration", probed(0.0)),
+        ("negative duration", probed(-1.0)),
+        ("nan duration", probed(f64::NAN)),
+        ("infinite duration", probed(f64::INFINITY)),
+        ("no rate numerator", lcc_video::VideoInfo { fps_num: 0, ..probed(2.0) }),
+        ("no rate denominator", lcc_video::VideoInfo { fps_den: 0, ..probed(2.0) }),
+        ("undecodable", lcc_video::VideoInfo { decodable: false, codec: "vp8".into(), ..probed(2.0) }),
+    ];
+    for (what, v) in cases {
+        let mut info = crate::media::ProbeInfo::default();
+        crate::files::apply_video_info(&mut info, &v);
+        let accepted = crate::video::VideoInfo::from_probe(&v);
+        assert_eq!(info.video.is_some(), accepted.is_ok(), "{what}: {accepted:?}");
+        if let (Some(m), Ok(a)) = (&info.video, &accepted) {
+            assert_eq!(m, &a.to_meta(), "{what}");
+            assert!(m.validate().is_ok() && m.duration > 0.0, "{what}");
+        }
+    }
+    // a clip not catalogued as playable still imports with the container's own size and duration
+    let mut info = crate::media::ProbeInfo::default();
+    crate::files::apply_video_info(&mut info, &lcc_video::VideoInfo { decodable: false, ..probed(2.0) });
+    assert_eq!((info.width, info.height, info.duration, info.video.is_none()), (320, 240, Some(2.0), true));
 }

@@ -14,19 +14,7 @@ pub struct LccVideo {
 
 impl VideoBackend for LccVideo {
     fn probe(&self, path: &Path) -> Result<VideoInfo, String> {
-        let i = lcc_video::probe(path).map_err(|e| e.to_string())?;
-        if !i.decodable {
-            return Err(format!("unsupported video: {} can't be decoded", i.codec));
-        }
-        Ok(VideoInfo {
-            duration: i.duration,
-            fps_num: i.fps_num,
-            fps_den: i.fps_den,
-            width: i.width,
-            height: i.height,
-            codec: i.codec,
-            has_audio: i.has_audio,
-        })
+        VideoInfo::from_probe(&lcc_video::probe(path).map_err(|e| e.to_string())?)
     }
 
     fn can_play_audio(&self, path: &Path) -> bool {
