@@ -428,6 +428,8 @@ mod tests_masking;
 #[cfg(test)]
 mod tests_masking_layout;
 #[cfg(test)]
+mod tests_menu_keys;
+#[cfg(test)]
 mod tests_menu_toggles;
 #[cfg(test)]
 mod tests_menubar;
