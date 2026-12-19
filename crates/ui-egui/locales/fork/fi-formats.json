@@ -454,6 +454,7 @@
   "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}": "{n} tallennettua diaesitystä ei voitu vielä siirtää katalogiin; ne pysyvät luettelossa Diaesitys-moduulissa ja siirtoa yritetään myöhemmin uudelleen: {e}",
   "{n} selected": "Valittu: {n}",
   "{n} selected photos": "{n} valittua valokuvaa",
+  "{n} spots on this photo": "{n} täplää tässä valokuvassa",
   "{n} tasks are still running: {names}. Closing this catalog stops them.": "Tehtäviä on yhä käynnissä: {n}: {names}. Tämän katalogin sulkeminen pysäyttää ne.",
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Tehtäviä on yhä pysähtymässä: {n}: {names}. Katalogi suljetaan, kun ne ovat pysähtyneet.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tehtävää ei voi pysäyttää, ja ne voivat katketa, jos lopetat nyt: {names}.",

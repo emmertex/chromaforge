@@ -42,7 +42,10 @@ pub mod library_problem;
 pub mod manager_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod marketplace;
+
+pub mod look_rows;
 pub mod mask_effects;
+pub mod mask_look;
 pub mod mask_pickers;
 pub mod mask_recolor;
 pub mod masking;

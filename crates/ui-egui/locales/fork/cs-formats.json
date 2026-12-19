@@ -439,6 +439,7 @@
   "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}": "Uložené prezentace ({n}) se zatím nepodařilo přesunout do katalogu; zůstávají uvedeny v modulu Prezentace a později se to zkusí znovu: {e}",
   "{n} selected": "Vybráno: {n}",
   "{n} selected photos": "{n} vybraných fotografií",
+  "{n} spots on this photo": "{n} skvrn na této fotografii",
   "{n} tasks are still running: {names}. Closing this catalog stops them.": "Stále běží úlohy ({n}): {names}. Zavřením tohoto katalogu se zastaví.",
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Úlohy ({n}) se ještě zastavují: {names}. Katalog se zavře, jakmile se zastaví.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "Počet úloh, které nelze zastavit a při ukončení teď mohou být přerušeny: {n}: {names}.",

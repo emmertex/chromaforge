@@ -506,6 +506,7 @@
   "{n} selected": "არჩეულია {n}",
   "{n} selected photos": "არჩეული ფოტო: {n}",
   "{n} selected photos · {pages} pages": "მონიშნული ფოტოები: {n} · გვერდები: {pages}",
+  "{n} spots on this photo": "ამ ფოტოზე {n} ლაქა",
   "{n} stars": "{n} ვარსკვლავი",
   "{n} tasks are still running: {names}. Closing this catalog stops them.": "{n} ამოცანა ჯერ კიდევ სრულდება: {names}. ამ კატალოგის დახურვა მათ შეაჩერებს.",
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "{n} ამოცანა ჯერ კიდევ ჩერდება: {names}. კატალოგი დაიხურება, როცა ისინი შეჩერდება.",

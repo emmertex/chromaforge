@@ -431,6 +431,7 @@
   "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}": "{n} 个存储的幻灯片放映尚未能移入目录；它们仍列在“幻灯片播放”模块中，稍后会再次尝试：{e}",
   "{n} selected": "已选择 {n} 张",
   "{n} selected photos": "已选 {n} 张照片",
+  "{n} spots on this photo": "此照片上有 {n} 处",
   "{n} tasks are still running: {names}. Closing this catalog stops them.": "仍有 {n} 个任务在运行：{names}。关闭此目录将停止它们。",
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "有 {n} 个任务仍在停止：{names}。它们停止后目录才会关闭。",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "有 {n} 个任务无法停止，现在退出可能会将其中断：{names}。",

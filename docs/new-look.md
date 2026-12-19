@@ -157,3 +157,10 @@ colour must differ.
 - **Crop tool**: its own panel with Aspect, the rotate and flip keys, Angle, Straighten, Auto and Constrain to Image.
 - Classic and Modern draw as before; the tool profiles, Contrast Mode, Lens Blur, Glow and Vignette style keep their places.
 
+## Masks and Remove (package nui-masks)
+
+- **Masks panel**: Create New Mask as a grid of keys in a card, the Masks list with pictures, eye, add and delete keys and sub-masks, the Add / Subtract / Intersect / Invert row, Refine Edges and Feather, the overlay card and the Effect and Amount rows.
+- **Local adjustment sliders** sit in cards under section bars; Curve, Color Mixer and Point Color are section bars of their own.
+- **Brush, Remove and Red Eye**: the brush settings, the selected spot, the Special card (Cables, Dust) and the Generative Fill keys use the same card rows.
+- Classic and Modern draw as before; the detached mask list, Path and Lasso masks and the other mask tools keep their places.
+

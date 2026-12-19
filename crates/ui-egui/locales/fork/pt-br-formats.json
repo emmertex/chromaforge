@@ -431,6 +431,7 @@
   "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}": "{n} apresentações salvas ainda não puderam ser movidas para o catálogo; continuam listadas no módulo Apresentação de slides e a tentativa será repetida depois: {e}",
   "{n} selected": "{n} selecionadas",
   "{n} selected photos": "{n} fotos selecionadas",
+  "{n} spots on this photo": "{n} manchas nesta foto",
   "{n} tasks are still running: {names}. Closing this catalog stops them.": "{n} tarefas ainda estão em andamento: {names}. Fechar este catálogo as interrompe.",
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "{n} tarefas ainda estão sendo interrompidas: {names}. O catálogo fecha quando elas pararem.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tarefas não podem ser interrompidas e podem ficar incompletas se você sair agora: {names}.",

@@ -423,6 +423,7 @@
   "{n} saved slideshows could not be moved into the catalog yet; they stay listed in the Slideshow module and are tried again later: {e}": "{n} diaporamas enregistrés n’ont pas encore pu être transférés dans le catalogue ; ils restent listés dans le module Diaporama et une nouvelle tentative aura lieu plus tard : {e}",
   "{n} selected": "{n} sélectionnée(s)",
   "{n} selected photos": "{n} photos sélectionnées",
+  "{n} spots on this photo": "{n} taches sur cette photo",
   "{n} tasks are still running: {names}. Closing this catalog stops them.": "{n} tâches sont encore en cours : {names}. Fermer ce catalogue les arrête.",
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "{n} tâches sont encore en train de s'arrêter : {names}. Le catalogue se ferme une fois qu'elles sont arrêtées.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tâches ne peuvent pas être arrêtées et risquent d'être interrompues si vous quittez maintenant : {names}.",

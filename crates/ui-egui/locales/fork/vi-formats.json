@@ -493,6 +493,7 @@
   "{n} selected": "Đã chọn {n}",
   "{n} selected photos": "{n} ảnh đã chọn",
   "{n} selected photos · {pages} pages": "{n} ảnh đã chọn · {pages} trang",
+  "{n} spots on this photo": "{n} vết trên ảnh này",
   "{n} tasks are still running: {names}. Closing this catalog stops them.": "Còn {n} tác vụ đang chạy: {names}. Đóng catalog này sẽ dừng các tác vụ này.",
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Còn {n} tác vụ đang dừng: {names}. Catalog sẽ đóng khi các tác vụ đã dừng.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tác vụ không thể dừng và có thể bị cắt ngang nếu bạn thoát bây giờ: {names}.",
