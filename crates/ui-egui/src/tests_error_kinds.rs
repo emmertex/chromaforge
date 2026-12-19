@@ -533,7 +533,10 @@ fn nothing_is_asked_about_a_print_that_cannot_run() {
     let e = h.app.run_typed("printui.print", json!({"printer": "ipp://127.0.0.1:9/p"})).unwrap_err();
     assert_eq!(e.kind, ErrorKind::NeedsConfirmation, "{e}");
     assert_eq!(e.data.as_ref().unwrap()["sheets"], 51, "{e}");
-    let e = h.app.run_typed("printui.print", json!({"printer": "not a printer"})).unwrap_err();
+    // A name without "://" is a Windows printer name and passes the form check there; a scheme the
+    // printer does not speak fails the form check everywhere, so the address really comes first on
+    // every platform.
+    let e = h.app.run_typed("printui.print", json!({"printer": "ftp://not-a-printer"})).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Other, "the address comes first: {e}");
     let e = h.app.run_typed("printui.print", json!({"printer": "ipp://127.0.0.1:9/p", "ids": [id.0, u64::MAX]})).unwrap_err();
     assert!(e.message.contains("no photo"), "{e}");
