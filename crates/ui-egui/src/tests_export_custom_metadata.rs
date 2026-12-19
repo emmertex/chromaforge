@@ -676,6 +676,89 @@ fn the_window_fits_and_keeps_its_size() {
     }
 }
 
+/// Every widget but the custom metadata window's and the passing messages over the app, and where it is.
+fn behind_the_window(h: &Headless) -> BTreeMap<String, egui::Rect> {
+    let of_the_window = |id: &str| id.contains("exportCustom") && !id.starts_with("label:exportCustomSummary");
+    h.app
+        .widgets
+        .iter()
+        .filter(|(id, _)| !of_the_window(id) && id != "dialog:title" && !id.starts_with("osd:"))
+        .map(|(id, r)| (id.clone(), *r))
+        .collect()
+}
+
+/// The export settings behind the window stay where they are while it is open and after it closes, at every width
+/// and layout, in the Export dialog, the Export module and the Publish Service dialog. The window's narrower label
+/// column must not reach the sections below Metadata.
+#[test]
+fn the_window_moves_nothing_behind_it() {
+    let mut moved = Vec::new();
+    for (layout, size, place) in [
+        ("modern", [1400.0, 1800.0], Place::Dialog),
+        ("modern", [480.0, 1800.0], Place::Dialog),
+        ("modern", [1400.0, 1800.0], Place::Publish),
+        ("classic", [1400.0, 1800.0], Place::Dialog),
+        ("classic", [1400.0, 1800.0], Place::Module),
+        ("classic", [1400.0, 1800.0], Place::Publish),
+        ("compact", [1400.0, 1800.0], Place::Dialog),
+        ("compact", [1400.0, 1800.0], Place::Module),
+        ("compact", [1400.0, 1800.0], Place::Publish),
+    ] {
+        let at = format!("{layout} {place:?} {size:?}");
+        let e = env(&format!("still-{layout}-{place:?}-{}", size[0] as u32));
+        let mut h = app(&e, size, 1.0);
+        h.app.ui.modern.enabled = layout == "modern";
+        h.app.ui.settings.compact_layout = layout == "compact";
+        for k in ["Location", "Naming", "FileSettings", "Sizing", "Sharpening"] {
+            h.app.ui.group_open.insert(format!("export:{k}"), false);
+        }
+        for k in ["Metadata", "Watermark", "PostProcessing"] {
+            h.app.ui.group_open.insert(format!("export:{k}"), true);
+        }
+        let (command, params) = match place {
+            Place::Dialog => ("dialog.export", json!({})),
+            Place::Module => ("module.export", json!({})),
+            Place::Publish => {
+                let out = e.out.join("published");
+                h.app
+                    .run(
+                        "publish.createService",
+                        json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "metadata": "all"}}),
+                    )
+                    .unwrap();
+                ("dialog.publishService", json!({"service": "Disk"}))
+            }
+        };
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{at}: {r}");
+        h.settle(T);
+        into_view(&mut h, "button:exportMetadata-5");
+        // (the pointer rests on the button in every reading)
+        h.request("ui.hoverWidget", json!({"id": "button:exportMetadata-5"}), T);
+        h.settle(T);
+        let before = behind_the_window(&h);
+        assert!(before.contains_key("check:exportWatermark"), "{at}: the section below Metadata is drawn");
+        click(&mut h, "button:exportMetadata-5");
+        h.settle(T);
+        assert!(window_open(&h), "{at}");
+        let during = behind_the_window(&h);
+        click(&mut h, "button:exportCustomCancel");
+        h.settle(T);
+        assert!(!window_open(&h), "{at}");
+        let after = behind_the_window(&h);
+        for (when, now) in [("during", &during), ("after", &after)] {
+            for (id, was) in &before {
+                match now.get(id) {
+                    Some(r) if r == was => {}
+                    Some(r) => moved.push(format!("{at}, {when}: {id} moved by {:?}", r.min - was.min)),
+                    None => moved.push(format!("{at}, {when}: {id} is gone")),
+                }
+            }
+        }
+    }
+    assert!(moved.is_empty(), "{} moved:\n{}", moved.len(), moved.join("\n"));
+}
+
 /// Screenshots of the real UI with the synthetic photo, for the review (not a check): run with
 /// `LCC_CUSTOM_METADATA_SHOTS=<folder>`.
 #[test]

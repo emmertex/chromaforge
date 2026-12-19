@@ -602,6 +602,7 @@ pub fn group<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 pub fn form<R>(ui: &mut Ui, label_w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let outer_label_w = label_width(ui);
     set_label_width(ui, label_w);
     let active = Id::new("dialog-form-active");
     let outer = in_form(ui);
@@ -614,6 +615,10 @@ pub fn form<R>(ui: &mut Ui, label_w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
             let out = add(ui);
             group_end(ui);
             ui.ctx().data_mut(|d| d.insert_temp(active, outer));
+            // (a form drawn inside another, as a window opened from its rows: the outer form's rows keep their column)
+            if outer {
+                set_label_width(ui, outer_label_w);
+            }
             out
         })
         .inner
