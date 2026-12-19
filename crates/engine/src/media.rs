@@ -4908,7 +4908,6 @@ mod tests {
         let id = s.active().unwrap();
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         let loaded_info = info.clone();
-        let options = LoadOptions::of(&s.catalog.photo(id).unwrap().develop);
         job.source = SourceRef::File {
             path: "synthetic.arw".into(),
             max_edge: 64,
