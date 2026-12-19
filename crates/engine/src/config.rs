@@ -253,7 +253,7 @@ impl Session {
         match p.develop.optics.lens.as_ref() {
             Some(picked) if p.develops_raw() => {
                 let given = crate::lens_profiles::GivenLens::from(picked);
-                let m = crate::lens_profiles::match_lens_with(None, &p.meta.lens, lens_camera(p), Some(&given));
+                let m = crate::lens_profiles::match_lens_with(None, p.meta.profile_lens(), lens_camera(p), Some(&given));
                 let has_focal = given.focal.or(p.meta.focal_mm.map(f64::from)).is_some_and(|f| f.is_finite() && f > 0.0);
                 match m {
                     crate::lens_profiles::Match::Chosen(name) if !has_focal => Some(crate::lens_profiles::Match::NoFocal(name)),
@@ -280,12 +280,12 @@ impl Session {
                 .lens_from_file
                 .get(&p.id)
                 .copied()
-                .unwrap_or_else(|| !matches!(crate::lens_profiles::match_lens(None, &p.meta.lens, lens_camera(p)), Match::Found(_)));
+                .unwrap_or_else(|| !matches!(crate::lens_profiles::match_lens(None, p.meta.profile_lens(), lens_camera(p)), Match::Found(_)));
             if from_file {
                 return None;
             }
         }
-        let m = crate::lens_profiles::match_lens_with(None, &p.meta.lens, lens_camera(p), given);
+        let m = crate::lens_profiles::match_lens_with(None, p.meta.profile_lens(), lens_camera(p), given);
         let has_focal = given.and_then(|g| g.focal).or(p.meta.focal_mm.map(f64::from)).is_some_and(|f| f.is_finite() && f > 0.0);
         match m {
             Match::Chosen(name) if !has_focal => Some(Match::NoFocal(name)),

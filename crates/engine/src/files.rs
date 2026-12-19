@@ -13,6 +13,16 @@ use lcc_raster::resample::{Filter, fit};
 
 use crate::media::{DenoiseSpec, FileLoader, FileProbe, LoadOptions, PairLoader, PreviewLoader, ProbeInfo, ReducedLoader};
 
+fn serial_of(s: &Option<String>) -> String {
+    s.as_deref().map(str::trim).unwrap_or_default().chars().take(lcc_meta::MAX_SERIAL).collect()
+}
+
+/// Set when the lens is named by the maker note alone ([`lcc_catalog::Meta::profile_lens`]).
+fn maker_lens_of(m: &lcc_meta::Metadata) -> Option<lcc_catalog::MakerLens> {
+    let name = m.maker_note_lens.clone().filter(|_| m.lens_model.is_none())?;
+    Some(lcc_catalog::MakerLens { name, profile_name: m.lens_spec.and_then(lcc_meta::lens_spec_name).unwrap_or_default() })
+}
+
 fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     // the camera's own wording: `1/250`, `1/3`, `0.4`, `0.3571`, `1.3″` (issue #1619: rounding `1/0.4` to `1/2`
     // both showed and exported the wrong time); the exact time is kept beside it for export (upstream #1692)
@@ -24,15 +34,17 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         camera: lcc_catalog::camera_label(&camera_make, &camera_model),
         camera_make,
         camera_model,
-        camera_serial: m.serial_number.as_deref().map(str::trim).unwrap_or_default().chars().take(64).collect(),
+        camera_serial: serial_of(&m.serial_number),
+        maker_serial: serial_of(&m.maker_note_serial),
         lens_make: m.lens_make.clone().unwrap_or_default(),
         // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
-        lens: m.lens_model.clone().or_else(|| m.lens_spec.and_then(lcc_meta::lens_spec_name)).unwrap_or_default(),
+        lens: m.lens_name().unwrap_or_default(),
+        maker_lens: maker_lens_of(m),
         focal_mm: m.focal_length.map(|f| f as f32),
         aperture: m.f_number.map(|f| f as f32),
         shutter,
         exposure_time,
-        iso: m.iso,
+        iso: m.iso.or(m.maker_note_iso),
         flash: m.flash.as_ref().map(|f| f.fired),
         exposure_bias: m.exposure_bias.map(|v| v as f32).filter(|v| v.is_finite()),
         lens_range: m.lens_spec.map(|s| (s[0] as f32, s[1] as f32)).filter(|(a, b)| a.is_finite() && b.is_finite() && *a > 0.0 && *b >= *a),
@@ -63,6 +75,9 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         regions: m.regions.clone(),
         focus: m.focus.clone(),
         source_colour: None,
+        image_number: m.image_number,
+        mechanical_shutter_count: m.mechanical_shutter_count,
+        camera_notes: m.camera_notes.clone(),
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
@@ -326,9 +341,10 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         crate::camera_profiles::apply_dcp(&mut raw.color, &raw.metadata);
         m.fill_missing(&raw.metadata);
         if meta.lens.is_empty()
-            && let Some(lens) = m.lens_model.clone().or_else(|| m.lens_spec.and_then(lcc_meta::lens_spec_name))
+            && let Some(lens) = m.lens_name()
         {
             meta.lens = lens;
+            meta.maker_lens = maker_lens_of(&m);
         }
         // (the depth the header probe just read; the raw format is a colour filter array, whatever its container)
         meta.source_colour = Some(lcc_meta::SourceColour {
@@ -2248,6 +2264,37 @@ pub(crate) mod tests {
             lcc_meta::Metadata { lens_model: Some("NIKKOR Z 24-70mm f/4 S".into()), lens_spec: Some([24.0, 70.0, 4.0, 4.0]), ..Default::default() };
         assert_eq!(super::meta_of(&named).0.lens, "NIKKOR Z 24-70mm f/4 S");
         assert_eq!(super::meta_of(&lcc_meta::Metadata::default()).0.lens, "");
+    }
+
+    /// What a Nikon maker note states is shown where Exif says nothing, without changing what camera bodies (the Exif
+    /// serial) or lens profiles (the Exif name, else the range) go by.
+    #[test]
+    fn maker_note_values_show_without_changing_bodies_or_profiles() {
+        let m = lcc_meta::Metadata {
+            lens_spec: Some([70.0, 300.0, 4.5, 6.3]),
+            maker_note_lens: Some("AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR".into()),
+            maker_note_serial: Some(" 2000123 ".into()),
+            maker_note_iso: Some(50),
+            image_number: Some(4321),
+            mechanical_shutter_count: Some(1234),
+            camera_notes: Some(Box::new(lcc_meta::CameraNotes { active_d_lighting: Some(3), roll_degrees: Some(-1.5), ..Default::default() })),
+            ..Default::default()
+        };
+        let meta = super::meta_of(&m).0;
+        assert_eq!(meta.camera_notes, m.camera_notes);
+        // the catalog keeps them, and a record without them reads back with none
+        let json = serde_json::to_string(&meta).unwrap();
+        assert_eq!(serde_json::from_str::<lcc_catalog::Meta>(&json).unwrap().camera_notes, m.camera_notes);
+        assert!(!serde_json::to_string(&super::meta_of(&lcc_meta::Metadata::default()).0).unwrap().contains("camera_notes"));
+        assert_eq!((meta.lens.as_str(), meta.serial(), meta.iso), ("AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR", "2000123", Some(50)));
+        assert_eq!((meta.image_number, meta.mechanical_shutter_count), (Some(4321), Some(1234)));
+        assert_eq!((meta.camera_serial.as_str(), meta.profile_lens()), ("", "70.0-300.0 mm f/4.5-6.3"));
+        assert_eq!(crate::sensor_maps::body_key(Some(&meta.camera_serial), Some("_BL1234.NEF")).as_deref(), Some("file:BL"));
+        // Exif wins where it speaks
+        let exif = lcc_meta::Metadata { serial_number: Some("77".into()), lens_model: Some("From Exif".into()), iso: Some(200), ..m };
+        let meta = super::meta_of(&exif).0;
+        assert_eq!((meta.lens.as_str(), meta.serial(), meta.iso, meta.profile_lens()), ("From Exif", "77", Some(200), "From Exif"));
+        assert_eq!(meta.maker_lens, None);
     }
 
     #[test]

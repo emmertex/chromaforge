@@ -839,6 +839,9 @@ mod tests {
         let lens = at(&aliased).unwrap();
         assert!(lens.warp.is_some() && lens.vignette.is_some());
         assert_eq!(Some(lens), lookup(&aliased, &meta(), 6000.0, 4000.0, Orientation::Normal), "same profile as by its name");
+        // a name only the maker note gives takes no part: the alias by specification still applies
+        let by_note = lcc_meta::Metadata { maker_note_lens: Some("AF-S DX Nikkor 18-55mm f/3.5-5.6G".into()), ..nikon.clone() };
+        assert_eq!(at(&aliased), lookup(&aliased, &by_note, 6000.0, 4000.0, Orientation::Normal));
         // a lens model, when the file has one, still decides
         let named_other = lcc_meta::Metadata { lens_model: Some("70-200mm F4".into()), ..nikon.clone() };
         assert!(lookup(&aliased, &named_other, 6000.0, 4000.0, Orientation::Normal).is_none());
