@@ -525,6 +525,9 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         Some(k) => return Err(format!("unknown kind: {k} (pdf|jpeg)").into()),
         None => book.settings.kind,
     };
+    if let Some(gone) = missing_photo(&book, |id| id.parse::<u64>().is_ok_and(|n| app.session.catalog.photo(PhotoId(n)).is_some())) {
+        return Err(gone.into());
+    }
     let refused =
         |e: lcc_engine::creations::PrepareError| CommandError::from(e.into_engine("this book", "lower the book's resolution, or export fewer pages"));
     // whether this computer can hold it, before a file name is asked for
@@ -630,6 +633,31 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         }
         Ok(json!({"started": true, "pages": total, "taskId": task_id, "warnings": warnings}))
     }
+}
+
+/// The first photo `book` places that `in_library` does not know, as the refusal to give: it names the page and the
+/// cell (an export of a book is refused rather than drawn with an empty slot, as nobody reviews a file).
+fn missing_photo(book: &Book, in_library: impl Fn(&str) -> bool) -> Option<String> {
+    for r in book.all_pages() {
+        let Some(page) = book.page(r) else { continue };
+        for (i, cell) in page.cells.iter().enumerate() {
+            if let CellContent::Photo { photo: Some(id), .. } = &cell.content
+                && !in_library(id)
+            {
+                return Some(format!(
+                    "{}, cell {}: photo {id} is no longer in the library; replace or remove it, then export again",
+                    r.label(),
+                    i + 1
+                ));
+            }
+        }
+        if let Some(id) = &book.background_of(r).photo
+            && !in_library(id)
+        {
+            return Some(format!("{}: its background photo {id} is no longer in the library; replace or remove it, then export again", r.label()));
+        }
+    }
+    None
 }
 
 /// Upper bound of the bytes a page's JPEG takes for each pixel at `quality` (4:4:4, photographic content): a bound
@@ -2541,6 +2569,24 @@ mod tests {
         huge.settings.resolution = 1200;
         huge.settings.size = lcc_book::BookSize::Custom { w: 100.0, h: 100.0 };
         assert!(export_output(&huge, lcc_book::BookKind::Pdf).is_err());
+    }
+
+    #[test]
+    fn an_export_names_the_cell_that_places_a_photo_the_library_lost() {
+        let mut book = three_pages("Trip");
+        for (page, id) in book.pages.iter_mut().zip(["10", "11", "12"]) {
+            if let CellContent::Photo { photo, .. } = &mut page.cells[0].content {
+                *photo = Some(id.into());
+            }
+        }
+        assert_eq!(missing_photo(&book, |_| true), None);
+        let said = missing_photo(&book, |id| id != "11").unwrap();
+        assert!(said.contains("cell 1") && said.contains("photo 11") && said.contains("age 2"), "{said}");
+        book.background.photo = Some("77".into());
+        let said = missing_photo(&book, |id| id != "77").unwrap();
+        assert!(said.contains("background photo 77"), "{said}");
+        // the first one found is the one named
+        assert!(missing_photo(&book, |_| false).unwrap().contains("photo 10"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

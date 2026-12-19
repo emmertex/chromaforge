@@ -1300,6 +1300,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
                         components: 3,
                     }),
                     photo_profile: color.profile.clone(),
+                    page_counts: Vec::new(),
                 };
                 if dest == Destination::Printer {
                     let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "user".into());
