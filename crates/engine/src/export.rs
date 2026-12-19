@@ -3651,7 +3651,7 @@ impl PreparedExport {
                     sidecars: Vec::new(),
                     gpu_fallback: None,
                     limit_quality: None,
-                    warnings: Vec::new(),
+                    warnings: out.warnings,
                     video_file: Some(out.file),
                     copy_of: None,
                 })
