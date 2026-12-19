@@ -725,6 +725,122 @@ mod tests {
         assert_eq!(seek_start(&[None, None], 1.0), 0);
     }
 
+    fn first(p: &Pcm, bytes: &[u8]) -> Vec<f32> {
+        p.decode(bytes).into_iter().map(|c| c.first().copied().unwrap_or(f32::NAN)).collect()
+    }
+
+    /// Sample widths, signedness, byte order and the float formats, at their full-scale and zero
+    /// points (the container width holds 20-bit samples left-justified in 3 bytes).
+    #[test]
+    fn pcm_sample_formats() {
+        let new = |bits, float, be, signed| Pcm::new(bits, float, be, signed, 1).expect("layout");
+        // 8-bit: unsigned (WAVE) has its zero at 128, signed at 0
+        assert_eq!(first(&new(8, false, false, true), &[0x80]), [-1.0]);
+        assert_eq!(first(&new(8, false, false, true), &[0x7F]), [127.0 / 128.0]);
+        assert_eq!(first(&new(8, false, false, false), &[0x00]), [-1.0]);
+        // 16-bit both orders; the sign bit
+        assert_eq!(first(&new(16, false, false, true), &[0x00, 0x40]), [0.5]);
+        assert_eq!(first(&new(16, false, true, true), &[0x40, 0x00]), [0.5]);
+        assert_eq!(first(&new(16, false, true, true), &[0x80, 0x00]), [-1.0]);
+        assert_eq!(first(&new(16, false, false, true), &[0xFF, 0x7F]), [32767.0 / 32768.0]);
+        // 20 bits sit in 3 bytes, left-justified: the top of the 24-bit word is the signal
+        let p20 = new(20, false, true, true);
+        assert_eq!(p20.bytes, 3);
+        assert_eq!(first(&p20, &[0x80, 0x00, 0x00]), [-1.0]);
+        assert!((first(&p20, &[0x7F, 0xFF, 0xF0])[0] - (1.0 - 2.0f32.powi(-19))).abs() < 1e-7);
+        // 24 and 32 bits
+        assert_eq!(first(&new(24, false, false, true), &[0x00, 0x00, 0x40]), [0.5]);
+        assert_eq!(first(&new(24, false, true, true), &[0xC0, 0x00, 0x00]), [-0.5]);
+        assert_eq!(first(&new(32, false, false, true), &[0x00, 0x00, 0x00, 0x40]), [0.5]);
+        assert_eq!(first(&new(32, false, true, true), &[0x80, 0x00, 0x00, 0x00]), [-1.0]);
+        // floats: both widths and orders; out-of-range clamps, NaN and infinity are silence
+        assert_eq!(first(&new(32, true, false, true), &0.25f32.to_le_bytes()), [0.25]);
+        assert_eq!(first(&new(32, true, true, true), &(-0.5f32).to_be_bytes()), [-0.5]);
+        assert_eq!(first(&new(64, true, true, true), &(-0.5f64).to_be_bytes()), [-0.5]);
+        assert_eq!(first(&new(64, true, false, true), &0.125f64.to_le_bytes()), [0.125]);
+        assert_eq!(first(&new(32, true, false, true), &2.0f32.to_le_bytes()), [1.0]);
+        assert_eq!(first(&new(32, true, false, true), &f32::NEG_INFINITY.to_le_bytes()), [0.0]);
+        assert_eq!(first(&new(64, true, false, true), &f64::NAN.to_le_bytes()), [0.0]);
+    }
+
+    /// Width and channel limits at, below and above: 1..=8 channels, 1..=32-bit integers, 32/64-bit floats.
+    #[test]
+    fn pcm_layout_limits() {
+        for channels in [0usize, 9, 100] {
+            assert!(Pcm::new(16, false, false, true, channels).is_none(), "{channels} channels");
+        }
+        for channels in [1usize, 2, 8] {
+            assert_eq!(Pcm::new(16, false, false, true, channels).map(|p| p.channels), Some(channels));
+        }
+        assert!(Pcm::new(0, false, false, true, 2).is_none());
+        for (bits, ok) in [(1, true), (8, true), (9, true), (24, true), (25, true), (32, true), (33, false), (40, false), (64, false)] {
+            assert_eq!(Pcm::new(bits, false, false, true, 2).is_some(), ok, "{bits}-bit integer");
+        }
+        for (bits, ok) in [(16, false), (24, false), (32, true), (33, false), (64, true), (65, false)] {
+            assert_eq!(Pcm::new(bits, true, false, true, 2).is_some(), ok, "{bits}-bit float");
+        }
+        // many channels are planar in order, and a trailing partial frame is dropped
+        let p = Pcm::new(8, false, false, true, 3).expect("layout");
+        assert_eq!(p.decode(&[0, 64, 128, 0, 0, 0, 7]), [vec![0.0, 0.0], vec![0.5, 0.0], vec![-1.0, 0.0]]);
+    }
+
+    /// Blu-ray LPCM: sample rate, width and channel codes of the 4-byte header, with the padding of
+    /// odd channel counts.
+    #[test]
+    fn bluray_lpcm_formats() {
+        // (header byte 2 = channels << 4 | rate code, byte 3 = width code << 6)
+        for (b2, b3, channels, coded, rate, bytes) in [
+            (0x11u8, 0x40u8, 1usize, 2usize, 48_000u32, 2usize),
+            (0x31, 0x40, 2, 2, 48_000, 2),
+            (0x34, 0x80, 2, 2, 96_000, 3),
+            (0x35, 0xC0, 2, 2, 192_000, 3),
+            (0x91, 0x80, 6, 6, 48_000, 3),
+            (0xB1, 0x80, 8, 8, 48_000, 3),
+            (0x81, 0x40, 5, 6, 48_000, 2),
+            (0xA1, 0x40, 6, 6, 48_000, 2),
+        ] {
+            let (p, r) = bluray_lpcm(&[0, 0, b2, b3]).unwrap_or_else(|| panic!("{b2:#x} {b3:#x}"));
+            assert_eq!((p.channels, p.coded_channels, r, p.bytes, p.skip), (channels, coded, rate, bytes, 4), "{b2:#x} {b3:#x}");
+        }
+        // reserved channel codes, rate codes and width codes
+        for (b2, b3) in [(0x01u8, 0x40u8), (0xC1, 0x40), (0x32, 0x40), (0x30, 0x40), (0x36, 0x40), (0x31, 0x00)] {
+            assert!(bluray_lpcm(&[0, 0, b2, b3]).is_none(), "{b2:#x} {b3:#x}");
+        }
+    }
+
+    /// Opus from an MP4 `dOps` box: mono, stereo and a surround mapping build a decoder, a damaged
+    /// mapping does not; a silent packet decodes to one 20 ms frame per channel.
+    #[test]
+    fn opus_config_from_mp4() {
+        let cfg = |channels: u8, family: u8, mapping: Vec<u8>| filmcraft_isobmff::OpusConfig {
+            output_channels: channels,
+            pre_skip: 312,
+            input_sample_rate: 48_000,
+            output_gain: 0,
+            channel_mapping_family: family,
+            channel_mapping: mapping,
+        };
+        for (channels, ok) in [(1u8, true), (2, true)] {
+            let d = opus_from_mp4(&cfg(channels, 0, vec![]), 2);
+            assert_eq!(d.as_ref().map(|d| d.channels()), ok.then_some(usize::from(channels)));
+        }
+        // the entry's channel count stands in for a dOps that says 0
+        assert_eq!(opus_from_mp4(&cfg(0, 0, vec![]), 2).map(|d| d.channels()), Some(2));
+        // 5.1 (family 1): 4 streams, 2 coupled, mapping 0 1 4 5 2 3
+        let d = opus_from_mp4(&cfg(6, 1, vec![4, 2, 0, 1, 4, 5, 2, 3]), 6).expect("5.1 decoder");
+        assert_eq!(d.channels(), 6);
+        assert_eq!(d.head().mapping_family, 1);
+        // a family-1 box without its stream counts, or with a mapping that does not fit
+        assert!(opus_from_mp4(&cfg(6, 1, vec![]), 6).is_none());
+        assert!(opus_from_mp4(&cfg(6, 1, vec![4]), 6).is_none());
+        assert!(opus_from_mp4(&cfg(6, 1, vec![4, 2, 0, 1]), 6).is_none());
+        // a silent CELT frame (TOC 0xF8: 20 ms, then the silence flag)
+        let mut d = Dec::Opus(opus_from_mp4(&cfg(2, 0, vec![]), 2).expect("decoder"));
+        let planar = d.decode(&[0xF8, 0xFF, 0xFE]).expect("silent packet").expect("samples");
+        assert_eq!((planar.len(), planar.first().map(Vec::len)), (2, Some(960)));
+        assert!(planar.iter().flatten().all(|s| s.abs() < 1e-6));
+    }
+
     #[test]
     fn garbage_mp3_is_an_error() {
         assert!(Mp3::new().decode(&[0xFF, 0xFB, 0x94]).is_err());
