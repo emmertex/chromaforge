@@ -9,7 +9,7 @@ use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
-const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
+pub(super) const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("photoGrid", Icon::GridPhoto, ViewMode::PhotoGrid, "Photo Grid"),
     ("squareGrid", Icon::GridSquare, ViewMode::SquareGrid, "Square Grid"),
     ("detail", Icon::Single, ViewMode::Detail, "Detail"),
@@ -38,6 +38,9 @@ fn footer_switch_shown(app: &LccApp, ctx: &egui::Context) -> bool {
 }
 
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
+    if let Some(s) = crate::look::dense(ui) {
+        return super::bottombar_dense::show(app, ui, s);
+    }
     let t = Tokens::get(ui.ctx());
     egui::Panel::bottom("bottom_bar")
         .exact_size(t.bottom_bar_h)
@@ -143,11 +146,11 @@ fn centre_widths(app: &LccApp, ui: &egui::Ui) -> (f32, f32) {
 const PILL_W: f32 = 208.0;
 const LABELS_W: f32 = 6.0 + 5.0 * 12.0 + 5.0 * 3.0;
 
-fn library_grid(app: &LccApp) -> bool {
+pub(super) fn library_grid(app: &LccApp) -> bool {
     app.ui.module == crate::module::ModuleId::Library && matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid)
 }
 
-fn sort_key_label(key: lcc_catalog::SortKey) -> &'static str {
+pub(super) fn sort_key_label(key: lcc_catalog::SortKey) -> &'static str {
     use lcc_catalog::SortKey::*;
     match key {
         CaptureDate => "Capture Date",
@@ -454,7 +457,15 @@ fn thumb_slider(app: &mut LccApp, child: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
+pub(super) fn click_zoom_menu(app: &mut LccApp, ui: &mut egui::Ui) {
+    for pct in crate::state::CLICK_ZOOMS {
+        if ui.pick_label(app.ui.click_zoom_whole == pct, format!("{pct}%")).clicked() {
+            let _ = app.run("view.clickZoom", json!({"ratio": pct / 100}));
+        }
+    }
+}
+
+pub(super) fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     use lcc_catalog::GroupBy;
     use lcc_catalog::SortKey::*;
     let cur = app.session.sort;

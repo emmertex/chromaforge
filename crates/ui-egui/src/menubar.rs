@@ -1416,7 +1416,8 @@ const MENU_GAP: f32 = 2.0;
 /// knows whether its menu is open.
 fn title_button(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: egui::Color32) -> (egui::Response, std::sync::Arc<egui::Galley>) {
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
-    let size = egui::vec2(galley.size().x + 2.0 * TITLE_PAD, TITLE_H);
+    let h = crate::look::dense(ui).map_or(TITLE_H, |s| s.grid.control_h);
+    let size = egui::vec2(galley.size().x + 2.0 * TITLE_PAD, h);
     let (_, r) = ui.allocate_exact_size(size, egui::Sense::click());
     crate::widgets::announce(&r, text);
     (r, galley)
@@ -1426,6 +1427,23 @@ fn title_button(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: egui::
 /// pressed, like the titles of a native menu bar.
 fn paint_title(ui: &egui::Ui, r: &egui::Response, galley: std::sync::Arc<egui::Galley>, open: bool) {
     let t = crate::theme::Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: the title lights as a list row does
+        let [hover, pressed, _] = s.row;
+        let fill = if r.is_pointer_button_down_on() {
+            Some(pressed)
+        } else if open || r.hovered() {
+            Some(hover)
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().add(crate::look::paint::plate(ui.painter(), r.rect, egui::CornerRadius::same(s.grid.radius), fill, fill));
+        }
+        let pos = r.rect.center() - galley.size() / 2.0;
+        ui.painter().galley(pos, galley, s.ink);
+        return;
+    }
     let fill = if r.is_pointer_button_down_on() {
         Some(t.pressed)
     } else if open || r.hovered() {
@@ -1445,7 +1463,10 @@ pub fn bar_width(ui: &egui::Ui, module: crate::module::ModuleId) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
     crate::lrc_menus::titles(module)
         .iter()
-        .map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), t.font(13.0), t.text).size().x + TITLE_GAP)
+        .map(|m| {
+            let font = crate::look::dense(ui).map_or_else(|| t.font(13.0), |s| egui::FontId::proportional(s.text.list));
+            ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), font, t.text).size().x + TITLE_GAP
+        })
         .sum::<f32>()
 }
 
@@ -1456,7 +1477,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
     // Only the titles are needed to draw the closed bar; the items of every menu (a few ms to build) are made
     // when a menu is open, inside its popup.
     let names: &[&str] = crate::lrc_menus::titles(app.ui.module);
-    let font = t.font(13.0);
+    let font = crate::look::dense(ui).map_or_else(|| t.font(13.0), |s| egui::FontId::proportional(s.text.list));
     let widths: Vec<f32> =
         names.iter().map(|title| ui.painter().layout_no_wrap(crate::i18n::tr(title).to_string(), font.clone(), t.text).size().x).collect();
     let text: f32 = widths.iter().sum();
