@@ -214,3 +214,12 @@ fn a_quit_under_way_is_not_answered_again_while_the_backup_is_built() {
     let _ = h.app.session.close_library();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn what_a_backup_left_out_of_the_caches_is_said_once_for_each_cause() {
+    use lcc_catalog::manifest::CachesLeftOut;
+    let said = |no_room, failed| crate::backup_ui::left_out_messages(CachesLeftOut { no_room, failed }).len();
+    assert_eq!((said(false, 0), said(true, 0), said(false, 1), said(true, 1)), (0, 1, 1, 2));
+    // (a count is not said: one unlistable folder may be thousands of files)
+    assert_eq!(said(false, 1), said(false, 5_000));
+}

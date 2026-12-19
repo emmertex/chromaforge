@@ -49,7 +49,7 @@ fn a_backup_task_makes_the_same_backup_and_marks_the_library_as_backed_up() {
     // (a second one is refused while one runs)
     assert!(s.start_backup(Some(&root), Reason::Manual).unwrap_err().to_string().contains("already"));
     let made = match finish(&mut s) {
-        BackupEvent::Done(folder) => folder,
+        BackupEvent::Done(folder, _) => folder,
         other => panic!("{other:?}"),
     };
     assert!(!s.backup_running() && s.backup_status().is_none() && s.poll_backup().is_none());
@@ -74,7 +74,7 @@ fn while_a_backup_runs_what_changes_the_library_is_refused_and_a_query_is_not() 
     assert!(refused(&mut s, "preset.create", json!({"name": "Cool", "groups": ["light"]})).contains("backup of the catalog is being made"));
     assert!(s.execute_fn("import.batch", |_| Ok(json!(null))).unwrap_err().to_string().contains("being made"));
     assert!(s.execute("catalog.info", &json!({})).is_ok(), "reading how the library is set up is not held");
-    assert!(matches!(finish(&mut s), BackupEvent::Done(_)));
+    assert!(matches!(finish(&mut s), BackupEvent::Done(..)));
     assert!(s.execute("preset.create", &json!({"name": "Cool", "groups": ["light"]})).is_ok(), "released when it is over");
     s.close_library().unwrap();
 }
@@ -143,7 +143,7 @@ fn the_progress_a_task_reports_is_in_bytes_and_ends_at_its_total() {
         assert!(std::time::Instant::now() < until);
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
-    assert!(matches!(event, BackupEvent::Done(_)));
+    assert!(matches!(event, BackupEvent::Done(..)));
     assert!(seen.iter().any(|s| s.2 >= 48 << 20), "the folder store is in the total: {seen:?}");
     assert!(seen.iter().any(|s| s.0 == Phase::Checking), "the check pass is reported too: {seen:?}");
     assert!(seen.iter().all(|s| s.1 <= s.2 || s.2 == 0), "never past the total");
@@ -165,10 +165,10 @@ fn the_quit_backup_of_a_catalog_that_fails_its_integrity_test_is_not_made() {
     assert_eq!(std::fs::read_dir(&root).map(|r| r.count()).unwrap_or(0), 0, "nothing made: {:?}", hidden_in(&root));
     // the test is the exit backup's: with it off, or asked for by hand, the backup is made
     s.start_backup(Some(&root), Reason::Manual).unwrap();
-    assert!(matches!(finish(&mut s), BackupEvent::Done(_)));
+    assert!(matches!(finish(&mut s), BackupEvent::Done(..)));
     s.execute("catalog.settings", &json!({"testIntegrity": false})).unwrap();
     s.start_backup(Some(&root), Reason::Exit).unwrap();
-    assert!(matches!(finish(&mut s), BackupEvent::Done(_)));
+    assert!(matches!(finish(&mut s), BackupEvent::Done(..)));
     s.close_library().unwrap();
 }
 
@@ -206,7 +206,7 @@ fn changes_made_while_the_catalog_is_copied_are_written_afterwards() {
     s.persist().unwrap();
     assert_eq!(log(), before, "held");
     s.hold_backup_start(false);
-    assert!(matches!(finish(&mut s), BackupEvent::Done(_)));
+    assert!(matches!(finish(&mut s), BackupEvent::Done(..)));
     s.persist().unwrap();
     s.flush_catalog().unwrap();
     assert_ne!(log(), before, "written once it is over");

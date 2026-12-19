@@ -205,6 +205,8 @@ pub mod xmp_look;
 
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use cmd::catalog::caches_left_out as catalog_backup_left_out;
 pub use cmd::plugin_filters::ROLL_KEY;
 pub use cmd::{CommandInfo, CommandSpec, canonical_id, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind, add_error_fields};

@@ -214,6 +214,8 @@ fn work(
         Ok(applied) => {
             let done = RestoreDone {
                 caches_set_aside: plan.report().caches_set_aside,
+                caches_not_restored: plan.report().caches_not_restored,
+                notes: plan.report().notes.clone(),
                 undoable: plan.restored().seq.is_some(),
                 stamp: applied.stamp,
                 targets: applied.targets,

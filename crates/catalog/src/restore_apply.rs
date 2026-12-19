@@ -199,6 +199,13 @@ fn unclear(t: &Target, w: Where) -> String {
     )
 }
 
+/// A path the restore adds to a content-named folder. A job the app had started before the restore may write the same
+/// file (or make the folder) while it runs; what it made is one of the app's own caches, not a state nobody can account
+/// for.
+fn remade_meanwhile(t: &Target) -> bool {
+    !t.original && t.kind.installs() && crate::restore::content_named(t.path.split('/').next().unwrap_or(&t.path)).is_some()
+}
+
 fn forward_todo(t: &Target, w: Where) -> Result<Forward, String> {
     let (aside, install, done) = (
         Forward { abandon: false, aside: true, install: true },
@@ -220,6 +227,8 @@ fn forward_todo(t: &Target, w: Where) -> Result<Forward, String> {
             (true, false, true, true) | (true, false, true, false) | (false, false, true, false) => Ok(install),
             // in: the staged copy is the file in the library
             (true, true, false, true) | (false, true, false, false) => Ok(done),
+            // the app made one meanwhile: it goes out of the way, and the backup's goes in
+            (false, true, true, false) if remade_meanwhile(t) => Ok(Forward { abandon: true, aside: false, install: true }),
             _ => Err(unclear(t, w)),
         },
     }
@@ -300,6 +309,8 @@ fn backward_todo(t: &Target, w: Where) -> Result<Backward, String> {
             // went in
             (true, true, false, true) => Ok(swap),
             (false, true, false, false) => Ok(out),
+            // nothing went in, and what is there the app made: it stays
+            (false, true, true, false) if remade_meanwhile(t) => Ok(none),
             _ => Err(unclear(t, w)),
         },
     }
@@ -361,6 +372,9 @@ pub fn apply_keeping_lock(plan: &mut Plan) -> Result<Applied, RestoreError> {
         restored: Some(plan.restored),
     };
     journal.validate().map_err(|why| refused(format!("the restore can't be recorded: {why}")))?;
+    if !restore_journal::fits(&journal) {
+        return Err(refused("the restore can't be recorded: it moves too many files at once. The library was not changed."));
+    }
     let aside = journal.aside_dir(&dir);
     let begun = fs.create_dir(&aside).and_then(|()| fs.sync_dir(&dir)).and_then(|()| fs.write_journal(&dir, &journal));
     if let Err(e) = begun {
@@ -420,13 +434,19 @@ fn run_forward(dir: &Path, journal: &RestoreJournal, fs: Fs) -> Result<(), Strin
         }
     }
     ctx(fs.sync_dir(dir), || "the library's folder can't be flushed".into())?;
-    for t in journal.targets.iter().filter(|t| t.kind.installs()) {
-        if let Some(parent) = Path::new(&t.path).parent().filter(|p| !p.as_os_str().is_empty()) {
-            ctx(fs.sync_dir(&dir.join(parent)), || format!("{} can't be flushed", t.path))?;
-        }
+    // (each folder once: a restore may add many files to one)
+    let parents: std::collections::BTreeSet<&Path> = journal
+        .targets
+        .iter()
+        .filter(|t| t.kind.installs())
+        .filter_map(|t| Path::new(&t.path).parent().filter(|p| !p.as_os_str().is_empty()))
+        .collect();
+    for parent in parents {
+        ctx(fs.sync_dir(&dir.join(parent)), || format!("{} can't be flushed", parent.display()))?;
     }
     // what came in is what was staged: a rename that a power cut lost shows as a size that is not the staged one
-    for t in journal.targets.iter().filter(|t| t.kind.installs()) {
+    // (not what the app may write beside or over at any moment: it is made again if it is lost)
+    for t in journal.targets.iter().filter(|t| t.kind.installs() && !remade_meanwhile(t)) {
         let (bytes, files) = ctx(weigh(&dir.join(&t.path), t.folder), || format!("{} isn't what was staged", t.path))?;
         if (bytes, files) != (t.bytes, t.files) {
             return Err(format!("{} isn't what was staged ({bytes} bytes in {files} files, not {} in {})", t.path, t.bytes, t.files));

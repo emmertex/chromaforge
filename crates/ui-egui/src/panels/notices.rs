@@ -539,6 +539,23 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
+    if let Some(QuitPrompt::BackupIncomplete(text)) = app.quit_prompt.clone() {
+        let buttons = [("quitBackupAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
+        let Some((_, _, choice)) = plain_window(ctx, "quit-backup-incomplete", "Backup", &text, None, &buttons).and_then(|i| buttons.get(i)) else {
+            return;
+        };
+        app.quit_prompt = None;
+        match choice {
+            Choice::QuitAnyway => {
+                if may_close(app) {
+                    app.ui.quit = true;
+                }
+            }
+            Choice::Retry | Choice::Cancel | Choice::Ok => quit_called_off(app),
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(QuitPrompt::BackupFailed(text)) = app.quit_prompt.clone() {
         let buttons = [
             ("quitBackupAgain", "Try Again", Choice::Retry),

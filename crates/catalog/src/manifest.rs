@@ -84,6 +84,20 @@ pub struct Manifest {
     pub created: i64,
     pub lineage: Option<Lineage>,
     pub files: Vec<Entry>,
+    /// The caches this backup does not hold although the library had them; `None` when it holds them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caches_left_out: Option<CachesLeftOut>,
+}
+
+/// What a backup left out of the caches it takes when it can ([`crate::library_files::LibraryFile::remade`]). The
+/// catalog and the user's own files are never among them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachesLeftOut {
+    /// All of them: there was no room.
+    pub no_room: bool,
+    /// Files that could not be copied.
+    pub failed: u64,
 }
 
 impl Manifest {
@@ -111,6 +125,7 @@ impl Manifest {
             created: crate::library::now_secs(),
             lineage,
             files: entries_of(folder, ctl)?,
+            caches_left_out: None,
         })
     }
 }
