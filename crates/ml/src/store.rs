@@ -436,6 +436,22 @@ impl Store {
         }
     }
 
+    /// The store at `path` whatever model version made it, holding at most `limit` bytes of records.
+    ///
+    /// A restore reads a backup's index of any model version and compares the tag and dimension itself, so this is
+    /// that reader: the file's own tag and dimension, one record at a time. Unlike [`Store::load`] nothing is reset
+    /// to an empty store: a file that isn't there, isn't a file, can't be read or holds more than `limit` allows is
+    /// an error every time, and the caller must then not write over it, because it may be whole.
+    pub fn load_any(path: &Path, limit: Option<u64>) -> Result<Self, StoreError> {
+        let cannot_read = |message: String| StoreError::Read { path: path.display().to_string(), message };
+        let meta = std::fs::metadata(path).map_err(|e| cannot_read(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(cannot_read("it is not a store the app reads".to_string()));
+        }
+        let file = std::fs::File::open(path).map_err(|e| cannot_read(e.to_string()))?;
+        Self::read_from(&mut BufReader::new(file), meta.len(), None, None, limit)
+    }
+
     /// Atomically write the store to `path` via a sibling `.tmp` file.
     pub fn save_atomic(&mut self, path: &Path) -> Result<(), StoreError> {
         if let Some(parent) = path.parent()
