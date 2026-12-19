@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PrintError, Result};
 
-/// Most photos in one job.
-pub const MAX_PHOTOS: usize = 5_000;
+/// Most photos in one job or saved print: a ceiling on what is listed and laid out, not a guess at what is
+/// reasonable ([`crate::review`] asks about large jobs, and the memory budget refuses those the computer can't hold).
+pub const MAX_PHOTOS: usize = 100_000;
 
 /// A paper size preset.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -468,15 +469,10 @@ impl PrintSettings {
         format!("{} · {} · {} ppi{}", paper, self.layout.label(), self.job.dpi.round(), if self.job.draft { " · draft" } else { "" })
     }
 
-    /// The pages for `photos` (catalog ids as text).
-    pub fn build(&self, photos: &[String]) -> Result<Document> {
-        self.validate()?;
-        if photos.len() > MAX_PHOTOS {
-            return Err(PrintError::Invalid(format!("at most {MAX_PHOTOS} photos per print job")));
-        }
+    /// The page layouts photos are put into, in the order they are used.
+    fn templates(&self) -> Result<Vec<PageLayout>> {
         let fit = if self.image.zoom_to_fill { Fit::Fill } else { Fit::Fit };
-        let mut pages: Vec<PageLayout> = Vec::new();
-        match &self.layout {
+        Ok(match &self.layout {
             LayoutStyle::SingleImage { grid } => {
                 let mut grid = grid.clone();
                 if self.options.photo_info.is_some() {
@@ -492,35 +488,112 @@ impl PrintSettings {
                         lcc_layout::MAX_CELLS
                     )));
                 }
-                pages = fill(&[base], photos, self.image.repeat_one)?;
+                vec![base]
             }
-            LayoutStyle::PicturePackage(spec) => {
-                let package = lcc_layout::package::package_pages(&self.page, &spec.cells, spec.gap)?;
-                if photos.is_empty() {
-                    pages = package;
-                } else {
-                    for photo in photos {
-                        for p in &package {
-                            let mut p = p.clone();
-                            p.cells.iter_mut().filter_map(Cell::as_photo_mut).for_each(|c| c.photo = Some(photo.clone()));
-                            pages.push(p);
-                            if pages.len() > lcc_layout::MAX_PAGES {
-                                return Err(PrintError::Invalid("too many pages".into()));
-                            }
-                        }
-                    }
-                }
-            }
+            LayoutStyle::PicturePackage(spec) => lcc_layout::package::package_pages(&self.page, &spec.cells, spec.gap)?,
             LayoutStyle::CustomPackage { pages: custom } => {
                 if custom.is_empty() {
                     return Err(PrintError::Invalid("a custom package needs a page".into()));
                 }
-                pages = fill(custom, photos, self.image.repeat_one)?;
+                custom.clone()
             }
+        })
+    }
+
+    /// How [`Self::build`] spreads `count` photos over pages of `templates`.
+    fn paging(&self, templates: &[PageLayout], count: usize) -> Paging {
+        let slots: Vec<usize> =
+            templates.iter().map(|p| p.cells.iter().filter(|c| c.as_photo().is_some_and(|p| p.photo.is_none())).count()).collect();
+        let total: usize = slots.iter().fold(0, |sum, n| sum.saturating_add(*n));
+        let package = matches!(self.layout, LayoutStyle::PicturePackage(_));
+        if count == 0 || (!package && total == 0) {
+            Paging::Templates
+        } else if package || self.image.repeat_one {
+            Paging::PerPhoto
+        } else {
+            Paging::Filled { slots, total }
         }
-        if pages.len() > lcc_layout::MAX_PAGES {
-            return Err(PrintError::Invalid("too many pages".into()));
+    }
+
+    /// The pages [`Self::build`] makes for `count` photos, without making them; an error past the page limit.
+    pub fn page_count(&self, count: usize) -> Result<usize> {
+        self.validate()?;
+        if count > MAX_PHOTOS {
+            return Err(PrintError::Invalid(format!("at most {MAX_PHOTOS} photos per print job")));
         }
+        let templates = self.templates()?;
+        let per = templates.len();
+        let pages = match self.paging(&templates, count) {
+            Paging::Templates => per,
+            Paging::PerPhoto => count.saturating_mul(per),
+            Paging::Filled { slots, total } => {
+                // whole rounds of the templates, then as many of the next as the rest needs; a round's trailing
+                // pages without a photo are only made while photos remain
+                let (mut rounds, mut rest) = (count / total.max(1), count % total.max(1));
+                if rest == 0 {
+                    rounds = rounds.saturating_sub(1);
+                    rest = total;
+                }
+                let mut held = 0;
+                let last = slots.iter().position(|n| {
+                    held += n;
+                    held >= rest
+                });
+                rounds.saturating_mul(per).saturating_add(last.map_or(per, |i| i + 1))
+            }
+        };
+        if pages > lcc_layout::MAX_PAGES {
+            return Err(PrintError::Invalid(format!(
+                "this job would need {pages} pages and the most is {}: select fewer photos or use a layout with more photos per page",
+                lcc_layout::MAX_PAGES
+            )));
+        }
+        Ok(pages)
+    }
+
+    /// Page `page` (from 0) of what [`Self::build`] makes for `count` photos, as a document of that one page; only
+    /// the photos on it are asked for, so a preview of a large job stays cheap. `ids(range)` gives the photos at
+    /// those positions of the job. A page past the last is the last.
+    pub fn build_page(&self, count: usize, page: usize, ids: impl FnOnce(std::ops::Range<usize>) -> Vec<String>) -> Result<Document> {
+        let pages = self.page_count(count)?;
+        let page = page.min(pages.saturating_sub(1));
+        let templates = self.templates()?;
+        let per = templates.len().max(1);
+        let (range, at) = match self.paging(&templates, count) {
+            Paging::Templates => (0..0, page),
+            Paging::PerPhoto => (page / per..page / per + 1, page % per),
+            Paging::Filled { total, .. } => {
+                let start = (page / per).saturating_mul(total);
+                // one photo more than the round holds, so that its pages without a photo are made as in the whole job
+                (start..count.min(start.saturating_add(total).saturating_add(1)), page % per)
+            }
+        };
+        let mut doc = self.build(&ids(range))?;
+        let wanted = doc.pages.get(at).cloned().ok_or_else(|| PrintError::Invalid("no such page".into()))?;
+        doc.pages = vec![wanted];
+        Ok(doc)
+    }
+
+    /// The pages for `photos` (catalog ids as text).
+    pub fn build(&self, photos: &[String]) -> Result<Document> {
+        self.page_count(photos.len())?;
+        let fit = if self.image.zoom_to_fill { Fit::Fill } else { Fit::Fit };
+        let templates = self.templates()?;
+        let mut pages: Vec<PageLayout> = match &self.layout {
+            LayoutStyle::PicturePackage(_) if !photos.is_empty() => {
+                let mut pages = Vec::new();
+                for photo in photos {
+                    for p in &templates {
+                        let mut p = p.clone();
+                        p.cells.iter_mut().filter_map(Cell::as_photo_mut).for_each(|c| c.photo = Some(photo.clone()));
+                        pages.push(p);
+                    }
+                }
+                pages
+            }
+            LayoutStyle::PicturePackage(_) => templates,
+            _ => fill(&templates, photos, self.image.repeat_one)?,
+        };
         for p in &mut pages {
             for c in p.cells.iter_mut().filter_map(Cell::as_photo_mut) {
                 if !matches!(self.layout, LayoutStyle::CustomPackage { .. }) {
@@ -620,6 +693,16 @@ impl PrintSettings {
 /// repeat until all are placed; with `repeat_one`, each page holds one photo in every cell. More
 /// than [`lcc_layout::MAX_PAGES`] pages is an error: with `repeat_one` found before any page is
 /// copied, otherwise as soon as the page past the limit would be made (at most that many copies).
+/// How photos are spread over a job's pages.
+enum Paging {
+    /// No photo to place: the templates as they are.
+    Templates,
+    /// Each photo takes every template.
+    PerPhoto,
+    /// Photos fill the templates' empty cells in turn; `slots` per template, `total` per round.
+    Filled { slots: Vec<usize>, total: usize },
+}
+
 fn fill(templates: &[PageLayout], photos: &[String], repeat_one: bool) -> Result<Vec<PageLayout>> {
     let too_many = || PrintError::Invalid("too many pages".into());
     let slots: usize = templates.iter().map(|p| p.cells.iter().filter(|c| c.as_photo().is_some_and(|p| p.photo.is_none())).count()).sum();
@@ -746,6 +829,47 @@ mod tests {
 
     fn ids(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("p{i}")).collect()
+    }
+
+    /// [`PrintSettings::page_count`] and [`PrintSettings::build_page`] say what [`PrintSettings::build`] makes.
+    #[test]
+    fn page_counts_and_single_pages_match_the_whole_job() {
+        let custom = |slots: &[usize]| LayoutStyle::CustomPackage {
+            pages: slots
+                .iter()
+                .map(|n| PageLayout {
+                    cells: (0..*n).map(|i| Cell::photo(Rect::new(10.0 + i as f32 * 40.0, 10.0, 30.0, 30.0))).collect(),
+                    ..PageLayout::default()
+                })
+                .collect(),
+        };
+        let mut layouts: Vec<PrintSettings> = crate::job::builtin_templates().into_iter().map(|(_, s)| s).collect();
+        for slots in [&[2, 0][..], &[0, 3], &[1, 2, 1], &[0]] {
+            layouts.push(PrintSettings { layout: custom(slots), ..PrintSettings::default() });
+        }
+        for mut settings in layouts {
+            settings.options.page_numbers = true;
+            for repeat in [false, true] {
+                settings.image.repeat_one = repeat;
+                for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 23] {
+                    let whole = settings.build(&ids(n)).unwrap();
+                    assert_eq!(settings.page_count(n).unwrap(), whole.pages.len(), "{n} photos, repeat {repeat}: {:?}", settings.layout);
+                    for (i, page) in whole.pages.iter().enumerate() {
+                        let one = settings.build_page(n, i, |r| ids(n)[r].to_vec()).unwrap();
+                        assert_eq!(one.pages, std::slice::from_ref(page), "page {i} of {n}, repeat {repeat}: {:?}", settings.layout);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_over_the_page_limit_says_how_many_pages_and_what_to_do() {
+        let one_up = PrintSettings::default();
+        assert_eq!(one_up.page_count(lcc_layout::MAX_PAGES).unwrap(), lcc_layout::MAX_PAGES);
+        let e = one_up.page_count(lcc_layout::MAX_PAGES + 1).unwrap_err().to_string();
+        assert!(e.contains("2001 pages") && e.contains("fewer photos"), "{e}");
+        assert!(one_up.page_count(MAX_PHOTOS + 1).is_err());
     }
 
     #[test]

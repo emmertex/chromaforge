@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use lcc_engine::control_auth;
+use lcc_engine::{EngineError, control_auth};
 use serde_json::{Value, json};
 
 /// Reply payloads include base64-encoded previews and screenshots, unlike the small requests.
@@ -15,12 +15,52 @@ const MAX_REPLY: usize = 64 * 1024 * 1024;
 pub trait Backend {
     /// Call one method. `Ok` carries the `result`, `Err` the error message.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    /// [`Backend::call`], keeping a typed error's kind and figures for a reply to carry. The default has
+    /// neither: a backend that can name them overrides this and has `call` delegate to it.
+    fn call_typed(&mut self, method: &str, params: Value) -> Result<Value, BackendError> {
+        self.call(method, params).map_err(BackendError::from)
+    }
     /// True when a real UI is attached (`ui.inspect`, `ui.clickWidget`, `ui.pointer` … work).
     fn has_ui(&self) -> bool;
     /// Short human description ("headless", "remote 127.0.0.1:7980").
     fn describe(&self) -> String;
     /// Progress/cancellation for the next headless batch export. Other backends ignore it.
     fn set_progress(&mut self, _hook: Option<ProgressHook>) {}
+}
+
+/// Why a call failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackendError {
+    pub message: String,
+    /// The reply's `errorKind`, one of the engine's typed kinds ([`lcc_engine::ErrorKind::sent_name`]); `None`
+    /// for an error that is only its message.
+    pub kind: Option<String>,
+    /// The reply's `errorData`.
+    pub data: Option<Value>,
+}
+
+impl From<String> for BackendError {
+    fn from(message: String) -> Self {
+        Self { message, kind: None, data: None }
+    }
+}
+
+impl From<&str> for BackendError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<EngineError> for BackendError {
+    fn from(e: EngineError) -> Self {
+        Self { kind: e.kind().sent_name().map(str::to_string), data: e.wire_data(), message: e.to_string() }
+    }
+}
+
+impl From<BackendError> for String {
+    fn from(e: BackendError) -> Self {
+        e.message
+    }
 }
 
 /// `(completed photos, total photos, next filename)`; false stops before the next photo.
@@ -195,6 +235,10 @@ fn is_idle_close(reply: &Value) -> bool {
 
 impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_typed(method, params).map_err(String::from)
+    }
+
+    fn call_typed(&mut self, method: &str, params: Value) -> Result<Value, BackendError> {
         let id = self.next_id;
         self.next_id += 1;
         let line = json!({"id": id, "method": method, "params": params}).to_string();
@@ -210,10 +254,10 @@ impl Backend for Remote {
                 Err((e, sent)) => {
                     self.conn = None;
                     if sent {
-                        return Err(self.unknown_outcome(method, &e));
+                        return Err(self.unknown_outcome(method, &e).into());
                     }
                     if resent && e.kind() == std::io::ErrorKind::PermissionDenied {
-                        return Err(format!("{} app at {} refused the connection: {e}", lcc_brand::DISPLAY_NAME, self.addr));
+                        return Err(format!("{} app at {} refused the connection: {e}", lcc_brand::DISPLAY_NAME, self.addr).into());
                     }
                     if resent {
                         return Err(format!(
@@ -221,7 +265,8 @@ impl Backend for Remote {
                             lcc_brand::DISPLAY_NAME,
                             self.addr,
                             lcc_brand::BINARY
-                        ));
+                        )
+                        .into());
                     }
                     resent = true;
                     continue;
@@ -243,7 +288,10 @@ impl Backend for Remote {
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(v.get("result").cloned().unwrap_or(Value::Null))
         } else {
-            Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string())
+            let message = v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string();
+            let kind = v.get("errorKind").and_then(Value::as_str).map(str::to_string);
+            let data = kind.as_ref().and_then(|_| v.get("errorData").cloned());
+            Err(BackendError { message, kind, data })
         }
     }
 
@@ -409,6 +457,34 @@ mod tests {
             assert!(result.unwrap_err().contains("outcome is unknown"));
             assert!(remote.conn.is_none());
         });
+    }
+
+    /// What `call_typed` makes of one reply line.
+    fn typed_reply(reply: &str) -> BackendError {
+        let _serial = crate::serial_sockets_and_children();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let reply = reply.to_string();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream).read_line(&mut request).unwrap();
+            writeln!(writer, "{reply}").unwrap();
+        });
+        let error = Remote::lazy(&addr).with_token(None).call_typed("engine.execute", json!({})).unwrap_err();
+        worker.join().unwrap();
+        error
+    }
+
+    #[test]
+    fn a_typed_reply_keeps_its_kind_and_figures() {
+        let e = typed_reply(r#"{"id":1,"ok":false,"error":"no","errorKind":"resourceLimit","errorData":{"needed":3}}"#);
+        assert_eq!(e, BackendError { message: "no".into(), kind: Some("resourceLimit".into()), data: Some(json!({"needed": 3})) });
+        assert_eq!(typed_reply(r#"{"id":1,"ok":false,"error":"no"}"#), BackendError::from("no"));
+        // a kind that isn't a name, or figures with no kind, are not taken up
+        assert_eq!(typed_reply(r#"{"id":1,"ok":false,"error":"no","errorKind":7,"errorData":{}}"#), BackendError::from("no"));
+        assert_eq!(typed_reply(r#"{"id":1,"ok":false,"error":"no","errorData":{}}"#), BackendError::from("no"));
     }
 
     #[test]

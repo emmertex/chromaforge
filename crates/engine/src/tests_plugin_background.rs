@@ -469,6 +469,27 @@ fn a_background_hook_past_its_window_after_quit_anyway_is_given_up_on() {
     s.execute("plugin.uninstall", &json!({"id": "t.latehook"})).unwrap();
 }
 
+/// Once Switch Anyway begins closing the catalog, no background hook starts for it; once the switch is over, hooks
+/// start again.
+#[test]
+fn no_background_hook_starts_while_its_catalog_is_closing() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let mut s = Session::new();
+    reading_timer(&mut s, "t.noswitch");
+    let to = BackgroundTo::of(&s);
+    s.activity.cancel_all_for(crate::activity::StopReason::Switch);
+    assert!(to.quitting(), "the service holds back during the switch");
+    let e = to.deliver("t.noswitch", "Ticker", &Event::Timer { id: "tick".into() }).unwrap_err();
+    assert_eq!(e, crate::cmd::plugin_programs::HOOK_SWITCHING);
+    assert!(s.activity.list().iter().all(|t| t.kind != "pluginBackground"), "no row");
+    assert!(!log_of(&mut s, "t.noswitch").contains(r#""hook":"timer""#), "the hook never ran");
+    s.activity.switch_over();
+    assert!(!to.quitting(), "the switch is over");
+    s.execute("plugin.uninstall", &json!({"id": "t.noswitch"})).unwrap();
+}
+
 /// Once the app is quitting, no background hook starts: no row, and the plug-in never hears of it.
 #[test]
 fn no_background_hook_starts_once_the_app_is_quitting() {

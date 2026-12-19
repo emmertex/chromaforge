@@ -307,6 +307,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::SyncSnapshots { .. } => "Synchronize Snapshots",
         Dialog::Export { .. } => "Export",
         Dialog::ContactSheet { .. } => "Contact Sheet PDF",
+        Dialog::JobRefusal { .. } => "Not Enough Memory",
+        Dialog::PrintReview { .. } => "Confirm a Large Job",
         Dialog::Timelapse { .. } => "Timelapse Video",
         Dialog::RunPresets { .. } => "Export with Several Presets",
         Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
@@ -2154,6 +2156,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     c.on_hover_text(crate::i18n::tr("Settings → Confirm before moving photos to another folder on disk turns it back on"));
                 }
                 d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),
+                Dialog::JobRefusal { refusal } => job_refusal_body(ui, refusal),
+                Dialog::PrintReview { review } => {
+                    for line in print_review_lines(review) {
+                        ui.label(line);
+                    }
+                }
                 Dialog::LightroomCatalog { folder, catalog } => {
                     ui.label(crate::i18n::tr("This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?"));
                     crate::dialog_frame::note(ui, egui::RichText::new(catalog.as_deref().unwrap_or(folder.as_str())).color(t.text_dim));
@@ -2450,6 +2458,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ChartProfile { .. } => "Close",
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
+                    Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none() => "Close",
                     Dialog::LightroomResult { .. } => "Close",
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Leave As-Is",
@@ -2472,6 +2481,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 let add_label;
                 let ok = match &dlg {
+                    Dialog::JobRefusal { refusal } if refusal.disk_offer().is_some() => "Use the Disk",
+                    Dialog::PrintReview { .. } => {
+                        if app.pending_job.as_ref().is_some_and(|(command, _)| matches!(command.as_str(), "app.contactSheet" | "export.contactSheet" | "print.render")) {
+                            "Export"
+                        } else {
+                            "Print"
+                        }
+                    }
                     Dialog::Import { opts } => {
                         #[cfg(not(target_arch = "wasm32"))]
                         let n = if opts.immich { crate::panels::connections::selected_count(app) } else { opts.selected_paths().len() };
@@ -2717,6 +2734,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     if confirm {
         match confirm_dialog(app, &dlg) {
+            // a job that fails after the yes says why (the question itself is answered)
+            Err(e) if matches!(dlg, Dialog::PrintReview { .. } | Dialog::JobRefusal { .. }) => {
+                app.toast_error(ctx, e);
+                close = true;
+            }
             // the import review stays open on an error (e.g. an unusable folder template), and so
             // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
             // (a time that isn't a date, or a shift it refuses)
@@ -3659,6 +3681,22 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::FaceModel { path, info, accepted } => crate::panels::faces::install(app, path, info, *accepted),
         Dialog::AllMetadata { .. } | Dialog::SystemInfo { .. } | Dialog::DngValidation { .. } | Dialog::WhatsNew | Dialog::AiModels { .. } => {
             Ok(serde_json::Value::Null)
+        }
+        Dialog::JobRefusal { refusal } => {
+            let Some((command, mut params)) = app.pending_job.take().filter(|_| refusal.disk_offer().is_some()) else {
+                return Ok(serde_json::Value::Null);
+            };
+            if let Some(o) = params.as_object_mut() {
+                o.insert("spill".into(), true.into());
+            }
+            app.run(&command, params)
+        }
+        Dialog::PrintReview { review } => {
+            let Some((command, mut params)) = app.pending_job.take() else { return Ok(serde_json::Value::Null) };
+            if let Some(o) = params.as_object_mut() {
+                o.insert("confirmReview".into(), serde_json::to_value(review).map_err(|e| e.to_string())?);
+            }
+            app.run(&command, params)
         }
         Dialog::Cull {
             reject_below,
@@ -6152,10 +6190,85 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
 
 /// A dialog that only shows something: one Close, nothing to confirm or cancel. (Synchronize
 /// Folder is one when its folder turned out up to date.)
+/// The lines of the dialog that asks about a large job.
+pub(crate) fn print_review_lines(review: &lcc_print::review::Review) -> Vec<String> {
+    let mut lines = vec![crate::i18n::tr_format!("Photos: {photos}. Pages: {pages}.", photos = review.photos, pages = review.pages)];
+    if review.sheets != review.pages {
+        lines.push(crate::i18n::tr_format!("{sheets} sheets of paper, with the copies.", sheets = review.sheets));
+    }
+    if review.paper_area_mm2 > 0 {
+        let area = format!("{:.1}", review.paper_area_mm2 as f64 / 1e6);
+        lines.push(crate::i18n::tr_format!("About {area} m² of paper.", area = area));
+    }
+    if review.reduced > 0 {
+        lines.push(crate::i18n::tr_format!("Photos printing below the resolution asked for: {count}.", count = review.reduced));
+    }
+    if review.whole_library {
+        lines.push(crate::i18n::tr("This takes in everything shown, not a few chosen photos.").to_string());
+    }
+    lines
+}
+
+/// The lines of the dialog for a job too large for this computer, from the refusal's figures and reasons.
+pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<String> {
+    use lcc_engine::refusal::{Advice, Basis, Holder};
+    let mb = |bytes: u64| bytes >> 20;
+    let mut lines = vec![crate::i18n::tr_format!(
+        "This needs about {needed} MB of memory. This computer can give it {granted} MB.",
+        needed = lcc_engine::job_memory::needed_mb(refusal.needed),
+        granted = mb(refusal.granted)
+    )];
+    match (refusal.holder, refusal.basis) {
+        (Some(Holder::Render { bytes }), _) => lines.push(crate::i18n::tr_format!("Other work in progress is holding {mb} MB.", mb = mb(bytes))),
+        (Some(Holder::CacheBudget { bytes }), _) => lines.push(crate::i18n::tr_format!("The photo caches are set to keep {mb} MB.", mb = mb(bytes))),
+        (Some(Holder::Pressure), _) => lines.push(crate::i18n::tr("The system is short of memory.").to_string()),
+        (None, Basis::CgroupHeadroom) => lines.push(crate::i18n::tr("That is all the room left under this container's memory limit.").to_string()),
+        (None, Basis::FreeMemoryVeto) => lines.push(crate::i18n::tr("Little memory is free right now.").to_string()),
+        (None, _) => {}
+    }
+    if refusal.advice.contains(&Advice::FewerPhotos) {
+        lines.push(crate::i18n::tr("Select fewer photos, or make the output smaller.").to_string());
+    }
+    if refusal.advice.contains(&Advice::SmallerCache) {
+        lines.push(crate::i18n::tr("Or lower Memory for caches in Settings → Performance.").to_string());
+    }
+    if refusal.advice.contains(&Advice::CloseOtherApps) {
+        lines.push(crate::i18n::tr("Close other apps and try again.").to_string());
+    }
+    if let Some(scratch) = refusal.disk_offer() {
+        lines.push(crate::i18n::tr_format!(
+            "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.",
+            mb = lcc_engine::job_memory::needed_mb(scratch)
+        ));
+    }
+    if let Some((needed, free)) = refusal.advice.iter().find_map(|a| match a {
+        Advice::FreeDiskSpace { needed_bytes, free_bytes } => Some((*needed_bytes, *free_bytes)),
+        _ => None,
+    }) {
+        lines.push(crate::i18n::tr_format!(
+            "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.",
+            needed = lcc_engine::job_memory::needed_mb(needed),
+            free = mb(free)
+        ));
+    }
+    if refusal.advice.contains(&Advice::RaiseOverride) {
+        let var = lcc_brand::env_var(lcc_engine::job_memory::RENDER_MEMORY_ENV);
+        lines.push(crate::i18n::tr_format!("To allow more, set {var} to a number of gigabytes before starting the app.", var = var));
+    }
+    lines
+}
+
+fn job_refusal_body(ui: &mut egui::Ui, refusal: &lcc_engine::refusal::Refusal) {
+    for line in job_refusal_lines(refusal) {
+        ui.label(line);
+    }
+}
+
 fn only_shows(dlg: &Dialog) -> bool {
-    matches!(
-        dlg,
-        Dialog::About
+    matches!(dlg, Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none())
+        || matches!(
+            dlg,
+            Dialog::About
             | Dialog::Shortcuts
             | Dialog::ViewOptions
             | Dialog::Settings { .. }
@@ -6170,7 +6283,8 @@ fn only_shows(dlg: &Dialog) -> bool {
             | Dialog::ProfileManager { .. }
             // the updater has its own buttons in the body; the footer only closes
             | Dialog::Update
-    ) || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
+        )
+        || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
 }
 
 #[cfg(test)]

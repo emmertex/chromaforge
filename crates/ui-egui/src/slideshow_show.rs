@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::command_error::CommandError;
 use crate::slideshow_ui::{Playing, all_templates, free_template_name, now, photos, plate_text, state_json, stop, template_name_in_use};
 
 /// The folder template files migrated from the retired settings are put in.
@@ -183,14 +184,14 @@ fn progress_step<'a>(dies: bool, step: &'a dyn Fn(u64, u64, &str)) -> impl Fn(us
 /// error (`ExportRun::run` records it like any other) and, were it to die outside the run, the task's
 /// died step ([`crate::tasks::spawn_tracked_id`]) frees the next export: neither the busy flag nor the
 /// activity row outlives it.
-pub(crate) fn start_export(app: &mut LccApp, req: &ExportRequest) -> Result<Value, String> {
+pub(crate) fn start_export(app: &mut LccApp, req: &ExportRequest) -> Result<Value, CommandError> {
     if app.ui.slides.export_busy || app.ui.slides.export_run.as_ref().is_some_and(|r| r.running()) {
         return Err("a slideshow export is already running (activity.cancel stops it)".into());
     }
     let ids = match &req.ids {
         Some(ids) => {
             if let Some(missing) = ids.iter().find(|i| app.session.catalog.photo(**i).is_none()) {
-                return Err(format!("no photo {}", missing.0));
+                return Err(format!("no photo {}", missing.0).into());
             }
             ids.clone()
         }
@@ -200,7 +201,10 @@ pub(crate) fn start_export(app: &mut LccApp, req: &ExportRequest) -> Result<Valu
     let plate = plate_text(app);
     let default_name = app.ui.slides.open.clone().unwrap_or_else(|| "Slideshow".into());
     // (the library's originals are guarded inside prepare and run: no host has its own copy of that check)
-    let job = req.prepare(&mut app.session, &ids, &settings, &plate, &default_name)?;
+    let job = req.prepare(&mut app.session, &ids, &settings, &plate, &default_name).map_err(|e| {
+        // (a memory refusal keeps its figures, for the dialog that shows them)
+        CommandError::from(e.into_engine(lcc_classic_slideshow::export::MEMORY_WHAT, lcc_classic_slideshow::export::MEMORY_SHRINK))
+    })?;
     let frames = job.len();
     let warning = job.warning().map(str::to_string);
     // (a movie's size is rounded down to even, as the movie is made)
@@ -227,7 +231,7 @@ pub(crate) fn start_export(app: &mut LccApp, req: &ExportRequest) -> Result<Valu
             run.run(job, &progress)
         };
         drop(guard);
-        return r;
+        return r.map_err(CommandError::from);
     }
     // the run is shared by the worker and exportStatus; the row's id is set once it exists
     let run = Arc::new(ExportRun::new(0, kind, &req.dir, frames, cancel.clone()));
