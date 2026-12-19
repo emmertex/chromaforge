@@ -1416,6 +1416,18 @@ mod tests {
         }
     }
 
+    /// `VideoInfo.hdr` comes from the container's colour description: PQ (16) and HLG (18) only.
+    #[test]
+    fn container_hdr_flag_follows_the_transfer() {
+        let codes = |transfer: u16| Some(Codes { primaries: 9, transfer, matrix: 9, full_range: Some(false) });
+        assert!(hdr_of(1920, 1080, codes(16)));
+        assert!(hdr_of(1920, 1080, codes(18)));
+        for sdr in [1, 6, 13, 14, 15, 2, 0, 17] {
+            assert!(!hdr_of(1920, 1080, codes(sdr)), "transfer {sdr}");
+        }
+        assert!(!hdr_of(1920, 1080, None));
+    }
+
     #[test]
     fn a_zero_time_base_is_refused() {
         assert_eq!(file_time_base(1, 30).unwrap_or_default(), (1, 30));
