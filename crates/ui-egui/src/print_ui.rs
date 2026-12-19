@@ -7,7 +7,7 @@ use crate::CommandError;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
-use lcc_layout::tokens::{PhotoInfo, expand};
+use lcc_layout::tokens::PhotoInfo;
 use lcc_layout::{Align, CellKind, Document, Fit};
 use lcc_print::job::{PAPERS, builtin_templates};
 use lcc_print::{Destination, LayoutStyle, PrintSettings};
@@ -312,7 +312,7 @@ fn ids_text(ids: &[PhotoId]) -> Vec<String> {
 }
 
 fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
-    id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
+    crate::book::photo_info(app, id)
 }
 
 /// The page of the job the preview shows, its number and how many there are. Only the photos on that page are
@@ -2106,9 +2106,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let s = app.print.settings.page.size;
     let landscape = s.w > s.h;
-    let cur = PAPERS
-        .iter()
-        .find(|p| (p.size.w - s.w.min(s.h)).abs() < 0.5 && (p.size.h - s.w.max(s.h)).abs() < 0.5)
+    let cur = lcc_print::job::paper_for(s)
         .map(|p| crate::i18n::tr(p.label).to_string())
         .unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
     child.label(crate::i18n::tr("Page Setup:"));
@@ -2182,8 +2180,24 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         let c = rect(&page.content());
         p.rect_stroke(c, 0.0, Stroke::new(1.0, guide.gamma_multiply(0.8)), StrokeKind::Inside);
     }
-    let infos: Vec<Option<PhotoInfo>> =
-        layout.cells.iter().map(|c| c.as_photo().and_then(|ph| ph.photo.as_deref()).map(|id| info_of(app, id))).collect();
+    // (a photo's number in the job is known only to the job: looked up when a text cell asks for it)
+    let numbers: Option<std::collections::HashMap<u64, usize>> = layout
+        .cells
+        .iter()
+        .any(|c| matches!(&c.kind, CellKind::Text(t) if lcc_layout::tokens::uses_token(&t.text, "seq")))
+        .then(|| lcc_engine::creations::first_appearance(job_photos(app, false).iter().map(|id| id.0)));
+    let infos = lcc_layout::tokens::page_infos(
+        layout,
+        &|id| {
+            let mut info = info_of(app, id);
+            if let Some(numbers) = &numbers {
+                info.seq = id.parse::<u64>().ok().and_then(|n| numbers.get(&n).copied()).unwrap_or(0);
+            }
+            info
+        },
+        app.print.page + 1,
+        n,
+    );
     let dimensions = app.print.show && app.print.dimensions;
     let units = app.print.units;
     let show_cells = app.print.show && app.print.cells;
@@ -2230,9 +2244,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 }
             }
             CellKind::Text(tc) => {
-                let src = tc.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
-                let info = PhotoInfo { page: pi + 1, pages: n, ..src.unwrap_or_default() };
-                let s = expand(&tc.text, &info);
+                let s = lcc_layout::tokens::text_of(tc, &infos, pi + 1, n);
                 let c = tc.style.color;
                 let size = (tc.style.size * k).max(1.0);
                 if size < 3.0 {
@@ -2304,9 +2316,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
 }
 
 fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
-    let near = |a: f32, b: f32| (a - b).abs() < 0.6;
-    if let Some(p) = PAPERS.iter().find(|p| (near(p.size.w, size.w) && near(p.size.h, size.h)) || (near(p.size.w, size.h) && near(p.size.h, size.w)))
-    {
+    if let Some(p) = lcc_print::job::paper_for(size) {
         return crate::i18n::tr(p.label).to_string();
     }
     let per = unit.per_inch() as f32 / 72.0;
@@ -2335,10 +2345,7 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
     };
     let [tw, th] = tex.size;
     let (mut iw, mut ih) = (tw as f32, th as f32);
-    let mut turns = ph.rotate % 4;
-    if ph.rotate_to_fit && tw != th && ((tw > th) != (r.width() > r.height())) {
-        turns = (turns + 1) % 4;
-    }
+    let turns = lcc_layout::render::quarter_turns(ph, tw, th, f64::from(r.width()), f64::from(r.height()));
     if turns % 2 == 1 {
         std::mem::swap(&mut iw, &mut ih);
     }
@@ -2355,12 +2362,8 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
 
     let uv = |q: Pos2| -> Pos2 {
         let (u, v) = ((q.x - shown.left()) / shown.width(), (q.y - shown.top()) / shown.height());
-        match turns {
-            1 => pos2(v, 1.0 - u),
-            2 => pos2(1.0 - u, 1.0 - v),
-            3 => pos2(1.0 - v, u),
-            _ => pos2(u, v),
-        }
+        let (u, v) = lcc_layout::render::turn_uv(turns, u, v);
+        pos2(u, v)
     };
     let mut mesh = egui::Mesh::with_texture(tex.id());
     for q in [vis.left_top(), vis.right_top(), vis.right_bottom(), vis.left_bottom()] {
