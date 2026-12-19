@@ -141,7 +141,7 @@ fn auto_locate_says_so_when_the_file_is_nowhere_near() {
     assert!(err.contains("not found"), "{err}");
     assert_eq!(path_of(&app, c), before);
     assert_eq!(app.session.undo.len(), undo, "nothing changed");
-    assert!(app.ui.toast().is_some_and(|t| t.0.contains("Locate Missing File")), "the message is plain and names the next step");
+    assert!(app.ui.toast().is_some_and(|t| t.text.contains("Locate Missing File")), "the message is plain and names the next step");
 }
 
 /// Only a photo that comes from a file can be looked for.

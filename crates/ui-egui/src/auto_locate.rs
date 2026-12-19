@@ -29,7 +29,7 @@ pub(crate) fn search_folders(app: &mut LccApp, id: PhotoId) -> Vec<String> {
     let view = app.session.visible_cloned();
     let at = view.iter().position(|v| *v == id);
     let around: Vec<PhotoId> = match at {
-        Some(i) => view[i.saturating_sub(NEIGHBOURS)..(i + NEIGHBOURS + 1).min(view.len())].iter().copied().filter(|v| *v != id).collect(),
+        Some(i) => view.get(i.saturating_sub(NEIGHBOURS)..(i + NEIGHBOURS + 1).min(view.len())).unwrap_or_default().iter().copied().filter(|v| *v != id).collect(),
         None => view.iter().copied().take(200).collect(),
     };
     let mut homes: HashMap<String, usize> = HashMap::new();
@@ -94,7 +94,7 @@ pub(crate) fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         let answer = match result {
             Ok((Some(plan), _)) => app.run("library.findMissing", plan.to_json()).map(|v| {
                 app.toast(ctx, crate::i18n::tr("Found the file for this photo").to_string());
-                json!({"found": v["found"], "id": id.0})
+                json!({"found": v.get("found").cloned().unwrap_or(Value::Null), "id": id.0})
             }),
             Ok((None, unsure)) => {
                 app.toast(ctx, crate::i18n::tr("This photo's file isn't near the rest of the library. Try Locate Missing File…").to_string());
@@ -109,7 +109,13 @@ pub(crate) fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         };
         app.ui.last_find_missing_result = Some(answer);
     };
-    crate::tasks::spawn(app, LABEL, crate::tasks::Row::Show("findMissing", lcc_engine::activity::Cancel::Drop("searches folders; the UI thread relinks the photo")), work, done)?;
+    crate::tasks::spawn(
+        app,
+        LABEL,
+        crate::tasks::Row::Show("findMissing", lcc_engine::activity::Cancel::Drop("searches folders; the UI thread relinks the photo")),
+        work,
+        done,
+    )?;
     if wait {
         let ctx = app.tasks.repaint.clone().unwrap_or_default();
         if !crate::tasks::wait_for(app, &ctx, LABEL, timeout) {
