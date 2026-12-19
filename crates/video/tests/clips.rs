@@ -293,6 +293,34 @@ fn no_panic(path: &Path) {
     clean("poster", poster(path, Some(0.2), 16));
 }
 
+/// Offset of the first `kind` box's start in an MP4, searched at box boundaries.
+fn find_box(b: &[u8], kind: &[u8; 4]) -> usize {
+    b.windows(4).position(|w| w == kind).expect("box present") - 4
+}
+
+/// A clip whose video timescale or sample durations are zero is an error, not a made-up 30 fps
+/// (`Table` used to swap a zero time base for 1/30 s and `rate` for 30 fps).
+#[test]
+fn zero_timescale_is_an_error_not_a_made_up_rate() {
+    let clip = Clip::new(64, 48, 10);
+    let good = write_clip(&clip, |_| flat(&clip, 120, 128, 128));
+    assert!(probe(&save("ts-good.mp4", &good)).is_ok());
+    // mdhd (version 0): size, type, version+flags, creation, modification, then the timescale
+    let mdhd = find_box(&good, b"mdhd");
+    assert_eq!(&good[mdhd + 8..mdhd + 12], &[0, 0, 0, 0], "version 0 box");
+    let mut zero_scale = good.clone();
+    zero_scale[mdhd + 20..mdhd + 24].copy_from_slice(&0u32.to_be_bytes());
+    let path = save("ts-zero.mp4", &zero_scale);
+    assert!(matches!(probe(&path), Err(VideoError::Invalid(_) | VideoError::Unsupported(_))), "{:?}", probe(&path));
+    assert!(FrameReader::open(&path).is_err());
+    // a single sample has no frame step to measure: the 30 fps default is documented, and the frame still decodes
+    let one = Clip::new(64, 48, 1);
+    let path = save("ts-one.mp4", &write_clip(&one, |_| flat(&one, 120, 128, 128)));
+    let info = probe(&path).expect("probe");
+    assert_eq!((info.fps_num, info.fps_den), (30, 1));
+    assert!(FrameReader::open(&path).expect("open").frame_at(0.0, None).is_ok());
+}
+
 /// The never-crash tests fail on a caught decoder panic (`Internal`), not only on a real one.
 #[test]
 fn a_caught_decoder_panic_fails_the_never_crash_tests() {

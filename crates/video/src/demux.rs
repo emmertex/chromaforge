@@ -79,6 +79,16 @@ impl Table {
     }
 }
 
+/// A track's time base (seconds per pts unit as num/den) from the file: a zero in it is a damaged
+/// header, and an error rather than a stand-in (a clip read at a made-up 1/30 s per unit looks
+/// fine and is wrong everywhere: durations, frame rate, seek times).
+fn file_time_base(num: u64, den: u64) -> Result<(u64, u64), VideoError> {
+    if num == 0 || den == 0 {
+        return Err(VideoError::Invalid("the video track's time scale is zero".into()));
+    }
+    Ok((num, den))
+}
+
 pub enum Container {
     Mp4 {
         file: Box<filmcraft_isobmff::Mp4File>,
@@ -476,7 +486,7 @@ fn open_mp4(src: FileSource) -> Result<Clip, VideoError> {
     let pts: Vec<i64> = (0..t.samples.len()).map(|i| t.presentation_pts(i).or_else(|| t.samples.get(i).map(|s| s.pts)).unwrap_or(0)).collect();
     let key: Vec<bool> = t.samples.iter().map(|s| s.is_sync).collect();
     let shown = edit_shown(t, file.timescale);
-    let table = Table::new(pts, key, (1, u64::from(t.timescale)), |i| shown.get(i).copied().unwrap_or(true));
+    let table = Table::new(pts, key, file_time_base(1, u64::from(t.timescale))?, |i| shown.get(i).copied().unwrap_or(true));
     // the duration on the axis of the frame times (which count from the first shown frame): to the
     // end of the last shown frame, not the movie header's, which also spans a longer audio track
     // and the empty edit a late-starting video begins after
@@ -779,7 +789,7 @@ fn open_mkv(src: FileSource) -> Result<Clip, VideoError> {
     let rotation = v.and_then(|v| v.display_rotation()).unwrap_or(0);
     let (name, codec) = mkv_codec(&t.codec, &t.codec_private);
     let colr = mkv_colr(v);
-    let (n, d) = t.timebase;
+    let (n, d) = file_time_base(t.timebase.0, t.timebase.1)?;
     let pts: Vec<i64> = t.samples.iter().map(|s| s.pts).collect();
     let key: Vec<bool> = t.samples.iter().map(|s| s.keyframe).collect();
     let table = Table::new(pts, key, (n, d), |_| true);
@@ -1383,6 +1393,15 @@ mod tests {
         assert!(matches!(crate::native::Reader::open(&no), Err(VideoError::Unsupported(_))));
         let _ = std::fs::remove_file(ok);
         let _ = std::fs::remove_file(no);
+    }
+
+    #[test]
+    fn a_zero_time_base_is_refused() {
+        assert_eq!(file_time_base(1, 30).unwrap_or_default(), (1, 30));
+        assert_eq!(file_time_base(1_000_000, 1_000_000_000).unwrap_or_default(), (1_000_000, 1_000_000_000));
+        assert!(matches!(file_time_base(0, 30), Err(VideoError::Invalid(_))));
+        assert!(matches!(file_time_base(1, 0), Err(VideoError::Invalid(_))));
+        assert!(matches!(file_time_base(0, 0), Err(VideoError::Invalid(_))));
     }
 
     #[test]
