@@ -1127,6 +1127,16 @@ mod tests {
         assert_eq!(reduce_par(1, 1), None);
         assert_eq!(reduce_par(0, 3), None);
         assert_eq!(reduce_par(100, 1), None);
+        // 8:1 and 1:8 are the widest ratios kept; just past them is dropped (boundary is inclusive)
+        assert_eq!(reduce_par(8, 1), Some((8, 1)));
+        assert_eq!(reduce_par(1, 8), Some((1, 8)));
+        assert_eq!(reduce_par(9, 1), None);
+        assert_eq!(reduce_par(1, 9), None);
+        assert_eq!(reduce_par(16, 2), Some((8, 1)));
+        assert_eq!(reduce_par(17, 2), None);
+        assert_eq!(reduce_par(2, 17), None);
+        // a ratio that does not fit 32 bits is dropped, not wrapped
+        assert_eq!(reduce_par(u64::MAX, u64::MAX - 1), None);
         assert_eq!(display_size(1440, 1080, (4, 3)), (1920, 1080));
         assert_eq!(display_size(720, 480, (10, 11)), (720, 528));
         assert_eq!(display_size(1280, 1080, (3, 2)), (1920, 1080));

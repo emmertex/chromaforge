@@ -24,11 +24,13 @@ struct Clip {
     sar: (u16, u16),
     /// Frames the track's edit list cuts off the start (the clip is not re-encoded).
     skip: i64,
+    /// The sample entry's `pasp` box (hSpacing, vSpacing).
+    pasp: Option<(u32, u32)>,
 }
 
 impl Clip {
     fn new(w: u32, h: u32, frames: usize) -> Self {
-        Clip { w, h, frames, fps: (30, 1), bframes: 0, keyint: 250, color: ColorConfig::default(), sar: (1, 1), skip: 0 }
+        Clip { w, h, frames, fps: (30, 1), bframes: 0, keyint: 250, color: ColorConfig::default(), sar: (1, 1), skip: 0, pasp: None }
     }
 }
 
@@ -58,7 +60,10 @@ fn write_clip(clip: &Clip, pic: impl Fn(usize) -> (Vec<u8>, Vec<u8>, Vec<u8>)) -
     }
     packets.extend(enc.flush());
     let avcc = AvcConfig::parse(&enc.avcc()).expect("avcC");
-    let entry = SampleEntry::avc(avcc, clip.w as u16, clip.h as u16);
+    let mut entry = SampleEntry::avc(avcc, clip.w as u16, clip.h as u16);
+    if let (Some(pasp), Some(video)) = (clip.pasp, entry.video.as_mut()) {
+        video.pixel_aspect = Some(pasp);
+    }
     let mut mux = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).expect("writer");
     let shift = clip.bframes as i64 * den;
     let mut tc = TrackConfig::new(entry, clip.fps.0);
@@ -296,6 +301,107 @@ fn no_panic(path: &Path) {
 /// Offset of the first `kind` box's start in an MP4, searched at box boundaries.
 fn find_box(b: &[u8], kind: &[u8; 4]) -> usize {
     b.windows(4).position(|w| w == kind).expect("box present") - 4
+}
+
+/// `bytes` (an MP4 with one track) with its `tkhd` display matrix set to rotate by `quarter_turns`
+/// clockwise: 16.16 fixed point `[a, b, c, d]` in the matrix's first four places.
+fn rotated_by(bytes: &[u8], quarter_turns: u8) -> Vec<u8> {
+    let mut b = bytes.to_vec();
+    let tkhd = find_box(&b, b"tkhd");
+    assert_eq!(b[tkhd + 8], 0, "version 0 box");
+    // size, type, version+flags, creation, modification, track id, reserved, duration, reserved (8),
+    // layer, group, volume, reserved: the matrix follows
+    let m = tkhd + 48;
+    let one = 0x1_0000i32;
+    let abcd: [i32; 4] = match quarter_turns {
+        0 => [one, 0, 0, one],
+        1 => [0, one, -one, 0],
+        2 => [-one, 0, 0, -one],
+        _ => [0, -one, one, 0],
+    };
+    for (slot, v) in [(0, abcd[0]), (1, abcd[1]), (3, abcd[2]), (4, abcd[3])] {
+        b[m + slot * 4..m + slot * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    b
+}
+
+/// A clip with bright top and dark bottom, rotated by its container: the quarter-turn swaps the
+/// display size, the pixels turn the way the matrix says, and the pixel aspect turns with them.
+#[test]
+fn container_rotation_turns_size_pixels_and_pixel_aspect() {
+    let clip = Clip::new(64, 32, 2);
+    let (w, h) = (64usize, 32usize);
+    let top_bright = |_k: usize| {
+        let y: Vec<u8> = (0..w * h).map(|i| if i / w < h / 2 { 200 } else { 40 }).collect();
+        (y, vec![128u8; w * h / 4], vec![128u8; w * h / 4])
+    };
+    let base = write_clip(&clip, top_bright);
+    // mean green of the four quadrants of a decoded frame: (top, bottom, left, right)
+    let halves = |img: &lcc_raster::Rgb32f| {
+        let (iw, ih) = (img.width, img.height);
+        let avg = |x0: usize, x1: usize, y0: usize, y1: usize| {
+            let mut s = 0.0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    s += img.data[y * iw + x][1];
+                }
+            }
+            s / ((x1 - x0) * (y1 - y0)) as f32
+        };
+        (avg(0, iw, 0, ih / 2), avg(0, iw, ih / 2, ih), avg(0, iw / 2, 0, ih), avg(iw / 2, iw, 0, ih))
+    };
+    for turns in 0..4u8 {
+        let path = save(&format!("rot{turns}.mp4"), &rotated_by(&base, turns));
+        let info = probe(&path).expect("probe");
+        let odd = turns % 2 == 1;
+        assert_eq!(info.rotation, turns, "rotation");
+        assert_eq!((info.width, info.height), if odd { (32, 64) } else { (64, 32) }, "turns {turns}");
+        assert_eq!((info.coded_width, info.coded_height), (info.width, info.height));
+        let f = FrameReader::open(&path).expect("open").frame_at(0.0, None).expect("frame");
+        assert_eq!((f.image.width as u32, f.image.height as u32), (info.width, info.height), "turns {turns}");
+        let (top, bottom, left, right) = halves(&f.image);
+        // the bright half of the picture (the source's top) ends up where a clockwise turn puts it
+        match turns {
+            0 => assert!(top > bottom + 0.3, "{top} {bottom}"),
+            1 => assert!(right > left + 0.3, "{left} {right}"),
+            2 => assert!(bottom > top + 0.3, "{top} {bottom}"),
+            _ => assert!(left > right + 0.3, "{left} {right}"),
+        }
+    }
+    // 4:3 pixels on a quarter turn: the stretched axis turns with the picture (96x64 shown 128x64
+    // unrotated, 64x128 rotated), in the probe and in the frame
+    let anamorphic = Clip { sar: (4, 3), ..Clip::new(96, 64, 2) };
+    let wide = write_clip(&anamorphic, |_| flat(&anamorphic, 120, 128, 128));
+    for (turns, shown) in [(0u8, (128u32, 64u32)), (1, (64, 128)), (2, (128, 64)), (3, (64, 128))] {
+        let path = save(&format!("rot-sar{turns}.mp4"), &rotated_by(&wide, turns));
+        let info = probe(&path).expect("probe");
+        assert_eq!((info.width, info.height), shown, "turns {turns}");
+        assert_eq!((info.par_num, info.par_den), (4, 3));
+        let f = FrameReader::open(&path).expect("open").frame_at(0.0, None).expect("frame");
+        assert_eq!((f.image.width as u32, f.image.height as u32), shown, "turns {turns}");
+    }
+}
+
+/// Two sources of one pixel aspect ratio: the container's `pasp` box wins over the stream's VUI
+/// (4:3 pixels in the VUI, 16:11 in `pasp`: 16:11), and each stands alone. A container saying 1:1
+/// is "square" and lets the stream's value through: pinned as it is, not as it might be.
+#[test]
+fn container_pixel_aspect_beats_the_stream_vui() {
+    let par = |name: &str, sar: (u16, u16), pasp: Option<(u32, u32)>| {
+        let clip = Clip { sar, pasp, ..Clip::new(96, 64, 2) };
+        let info = probe(&save(name, &write_clip(&clip, |_| flat(&clip, 120, 128, 128)))).expect("probe");
+        (info.par_num, info.par_den, info.width, info.height)
+    };
+    assert_eq!(par("par-both.mp4", (4, 3), Some((16, 11))), (16, 11, 140, 64));
+    assert_eq!(par("par-pasp.mp4", (1, 1), Some((16, 11))), (16, 11, 140, 64));
+    assert_eq!(par("par-vui.mp4", (4, 3), None), (4, 3, 128, 64));
+    assert_eq!(par("par-none.mp4", (1, 1), None), (1, 1, 96, 64));
+    // pasp 1:1 reads as "no ratio", so the stream's still applies
+    assert_eq!(par("par-square.mp4", (4, 3), Some((1, 1))), (4, 3, 128, 64));
+    // out-of-range container ratios are ignored the same way (see reduce_par's edge test): the VUI's stays
+    assert_eq!(par("par-absurd.mp4", (4, 3), Some((9, 1))), (4, 3, 128, 64));
+    // 8:1 is the widest accepted
+    assert_eq!(par("par-edge.mp4", (1, 1), Some((8, 1))), (8, 1, 768, 64));
 }
 
 /// A clip whose video timescale or sample durations are zero is an error, not a made-up 30 fps
