@@ -456,8 +456,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn pingfang_faces_by_name() {
-        let Some(p) = mac_pingfang() else { return };
-        let Ok(bytes) = std::fs::read(p) else { return };
+        let Some(p) = mac_pingfang() else {
+            lcc_testkit::skip!(System, "PingFang is not installed");
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&p) else {
+            lcc_testkit::skip!(System, "{} is unreadable", p.display());
+            return;
+        };
         let sc = face_index_for_family(&bytes, "PingFang SC");
         let tc = face_index_for_family(&bytes, "PingFang TC");
         assert_ne!(sc, tc);
