@@ -1427,6 +1427,11 @@ pub const SCROLL_BAR_W: f32 = 7.5;
 /// A scroll bar that can be seen and grabbed: solid, [`SCROLL_BAR_W`] wide, its handle drawn in the
 /// theme's text colour (egui's default floats thin over the photos and fades out).
 pub(crate) fn visible_scroll_bar(ui: &mut egui::Ui) {
+    if crate::look::dense(ui).is_some() {
+        // the new look: every scroll bar is the filmstrip's
+        crate::look::scroll_bars(ui);
+        return;
+    }
     let s = &mut ui.style_mut().spacing.scroll;
     *s = egui::style::ScrollStyle::solid();
     s.bar_width = SCROLL_BAR_W;

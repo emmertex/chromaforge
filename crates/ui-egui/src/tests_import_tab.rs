@@ -692,7 +692,9 @@ fn the_preset_picker_is_as_wide_as_its_longest_name_within_the_screen() {
         many_presets(&mut h, 20, 3, true, long);
         open_add_preset(&mut h);
         let row = widget_rect(&h, "presetPick:import-preset:user.synthetic.0").expect("the long preset's row");
-        assert!(row.width() >= text_width(&h, long), "{layout}: row {row:?} for a {} pt name", text_width(&h, long));
+        // (the new look's body text is 10.5 pt, Classic's 12 pt measures its names)
+        let name_w = text_width(&h, long) * if layout == "compact" { 10.5 / 12.0 } else { 1.0 };
+        assert!(row.width() >= name_w, "{layout}: row {row:?} for a {name_w} pt name");
         assert!(has_widget(&mut h, "button:importPresetsManage"), "{layout}: Manage Presets… beside the list");
     }
     // a name wider than the screen: the list stops at the screen's edge
