@@ -1999,15 +1999,15 @@ impl Session {
         let mut ops = vec![self.develop_op(id, (*settings).clone(), label).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?];
         let (synced, compute) = self.auto_sync_ops(id, &requested, label, &own_auto);
         ops.extend(synced);
+        let carried = ops.len() > 1;
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         self.commit(label, op)?;
-        // AI masks Auto Sync carried over are computed on each photo from its own pixels
-        for x in compute {
-        let carried = ops.len() > 1;
-            let _ = if self.segmenter.background { self.compute_masks_later(x, false).map(|_| ()) } else { self.compute_masks(x, false).map(|_| ()) };
-        }
         if carried {
             self.synced_edits = self.synced_edits.wrapping_add(1);
+        }
+        // AI masks Auto Sync carried over are computed on each photo from its own pixels
+        for x in compute {
+            let _ = if self.segmenter.background { self.compute_masks_later(x, false).map(|_| ()) } else { self.compute_masks(x, false).map(|_| ()) };
         }
         Ok(())
     }
