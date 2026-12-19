@@ -224,6 +224,49 @@ fn many_runs_across_many_paragraphs_lay_out_like_one_run() {
     }
 }
 
+/// The same box in points keeps the same lines at every output dpi (preview, JPEG and PDF disagreed
+/// about a last line within half a pixel of the bottom when the slack was fixed in pixels).
+#[test]
+fn a_box_keeps_the_same_lines_at_every_dpi() {
+    let mut e = TextEngine::new();
+    let base = CharStyle { size_pt: 20.0, ..Default::default() };
+    let dpis = [72.0f32, 96.0, 144.0, 300.0, 600.0];
+    for vertical in [false, true] {
+        let lines_at = |e: &mut TextEngine, dpi: f32, extent_pt: f32| {
+            let k = dpi / 72.0;
+            let shape = if vertical {
+                TextShape::Box { x: -extent_pt * k, y: 0.0, width: extent_pt * k, height: 400.0 * k }
+            } else {
+                TextShape::Box { x: 0.0, y: 0.0, width: 400.0 * k, height: extent_pt * k }
+            };
+            let t = TextLayer {
+                shape,
+                orientation: if vertical { Orientation::Vertical } else { Orientation::Horizontal },
+                ..styled("One\nTwo\nThree\nFour", base.clone())
+            };
+            e.layout(&t, dpi).lines.len()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut first_full: Vec<f32> = Vec::new();
+        for &dpi in &dpis {
+            let mut first = None;
+            let mut h = 5.0f32;
+            while h < 140.0 {
+                seen.insert(lines_at(&mut e, dpi, h));
+                if first.is_none() && lines_at(&mut e, dpi, h) == 4 {
+                    first = Some(h);
+                }
+                h += 0.05;
+            }
+            first_full.push(first.expect("four lines fit a tall box"));
+        }
+        assert!(seen.len() >= 3, "the sweep crosses several line counts: {seen:?}");
+        // the height at which the fourth line first fits is the same box height in points at every dpi (to the sweep step)
+        let spread = first_full.iter().copied().fold(f32::MIN, f32::max) - first_full.iter().copied().fold(f32::MAX, f32::min);
+        assert!(spread < 0.1, "vertical={vertical}: thresholds in pt differ by dpi: {first_full:?}");
+    }
+}
+
 #[test]
 fn bundled_fonts_cover_latin() {
     let mut e = TextEngine::new();

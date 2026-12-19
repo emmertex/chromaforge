@@ -312,6 +312,10 @@ pub(crate) fn trailing_blank_start(blank: impl DoubleEndedIterator<Item = bool> 
     len - blank.rev().take_while(|&b| b).count()
 }
 
+/// How far a line's descent may reach past the box before the line is dropped, in points (scaled to
+/// pixels by the layout's `px_per_pt`), so the same box keeps the same lines at every output dpi.
+pub(crate) const OVERFLOW_SLACK_PT: f32 = 0.5;
+
 const LRM: &str = "\u{200E}";
 const RLM: &str = "\u{200F}";
 pub(crate) const FORCED_LINE_BREAK: char = '\u{3}';
@@ -574,7 +578,8 @@ impl Layouter {
                     Some(b) => b + leading + pending_space,
                 };
                 pending_space = 0.0;
-                let overflow = if vertical { baseline + descent > -box_rect.0 + 0.5 } else { baseline + descent > box_rect.1 + box_rect.3 + 0.5 };
+                let slack = OVERFLOW_SLACK_PT * k;
+                let overflow = if vertical { baseline + descent > -box_rect.0 + slack } else { baseline + descent > box_rect.1 + box_rect.3 + slack };
                 if is_box && overflow {
                     stop = true;
                     break;
