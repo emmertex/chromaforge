@@ -50,7 +50,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use lcc_engine::Session;
-use lcc_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths};
+use lcc_mcp::{Backend, BackendError, DEFAULT_ADDR, Headless, Remote, Server, expand_paths};
 use serde_json::{Value, json};
 
 /// `--help` text; `{cli}`, `{bin}`, `{app}` and `{P}` are filled by [`usage`].
@@ -856,9 +856,9 @@ fn parse_steps(tokens: &[String]) -> Result<Vec<Step>, String> {
 
 /// Run one step: control-protocol methods (`ui.*`, `engine.*`) directly, everything else as a
 /// command through `engine.execute`.
-fn run_step(b: &mut dyn Backend, s: &Step) -> Result<Value, String> {
+fn run_step(b: &mut dyn Backend, s: &Step) -> Result<Value, BackendError> {
     let direct = s.id.starts_with("ui.") || s.id.starts_with("engine.") || s.id == "app.quit";
-    if direct { b.call(&s.id, s.params.clone()) } else { b.call("engine.execute", json!({"command": s.id, "params": s.params})) }
+    if direct { b.call_typed(&s.id, s.params.clone()) } else { b.call_typed("engine.execute", json!({"command": s.id, "params": s.params})) }
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -984,7 +984,9 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(r) => json!({"command": s.id, "ok": true, "result": r, "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0}),
             Err(e) => {
                 failed += 1;
-                json!({"command": s.id, "ok": false, "error": e})
+                let mut line = json!({"command": s.id, "ok": false, "error": e.message});
+                lcc_engine::add_error_fields(&mut line, e.kind.as_deref(), e.data.as_ref());
+                line
             }
         };
         writeln!(out, "{line}").map_err(|e| e.to_string())?;

@@ -1184,6 +1184,9 @@ pub struct LccApp {
     pub copied: Option<String>,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
+    /// The command a large job's question, or a refusal's offer to use the disk, is about: run again with the answer.
+    /// Not in the dialog, which is copied every frame and this may name very many photos.
+    pub(crate) pending_job: Option<(String, Value)>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1650,6 +1653,7 @@ impl LccApp {
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            pending_job: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -1846,7 +1850,47 @@ impl LccApp {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_typed(id, params).map_err(|e| e.message)
+        // (kept only where a yes would run the command again)
+        let again = (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone());
+        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+    }
+
+    /// Names the photos in `params`, so that an answer is about the photos asked about, not whatever is selected
+    /// when the person gives it.
+    fn pin_photos(&mut self, id: &str, params: &mut Value) {
+        if params.get("ids").is_none() && params.get("document").is_none() {
+            let ids: Vec<u64> = print_ui::job_photos(self, id == "printui.printOne").iter().map(|p| p.0).collect();
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.insert("ids".into(), serde_json::json!(ids));
+            *params = Value::Object(object);
+        }
+    }
+
+    /// What a person is shown for a typed error that needs more than a line: a large job asks, and one too large
+    /// for this computer opens a dialog with its figures (and the disk, where that would do), so no menu, key or
+    /// button drops it. Every other error is its message.
+    fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
+        if e.kind == ErrorKind::NeedsConfirmation
+            && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
+            && let Some(mut params) = again.clone()
+        {
+            self.pin_photos(id, &mut params);
+            self.pending_job = Some((id.to_string(), params));
+            self.ui.dialog = Some(state::Dialog::PrintReview { review });
+            return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+        }
+        if e.kind == ErrorKind::ResourceLimit
+            && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value::<lcc_engine::refusal::Refusal>(d).ok())
+        {
+            // kept only where the refusal offers another way to run it
+            self.pending_job = again.filter(|_| refusal.disk_offer().is_some()).map(|mut params| {
+                self.pin_photos(id, &mut params);
+                (id.to_string(), params)
+            });
+            self.ui.dialog = Some(state::Dialog::JobRefusal { refusal });
+            return Ok(serde_json::json!({"asked": true, "dialog": "jobRefusal"}));
+        }
+        Err(e.message)
     }
 
     /// Run `f`, in which the app moves the view by itself (an import showing what it brought in, the Import tab
@@ -1888,6 +1932,23 @@ impl LccApp {
         }
         if video_ui::blocked(self, id) {
             return Err(CommandError::from(i18n::tr(video_ui::NOT_FOR_VIDEO).to_string()));
+        }
+        // the commands that render many photos at once have their own functions, which keep a refusal's figures
+        let job = match id {
+            "app.contactSheet" => Some(menus::contact_sheet_command(self, &params)),
+            "book.export" => Some(book::export_command(self, id, &params)),
+            "slideshow.export" | "slideshow.exportJpeg" | "slideshow.exportPdf" | "slideshow.exportVideo" => {
+                slideshow_ui::job_command(self, id, &params)
+            }
+            "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
+            _ => print_ui::job_command(self, id, &params),
+        };
+        if let Some(r) = job {
+            if r.is_ok() {
+                docking::reveal_command(self, id)?;
+            }
+            return r;
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if r.is_ok() {
@@ -1971,6 +2032,14 @@ impl LccApp {
                     .and_then(|photo| self.session.develop_of(photo))
                     .map(|d| d.crop.aspect.map_or(serde_json::json!("free"), |(w, h)| serde_json::json!([w as f64 / 100.0, h as f64 / 100.0])))
             };
+        }
+        // the paper area a print is asked about is the person's: kept with their settings
+        if let Ok(v) = &r
+            && id == "app.printConfirmArea"
+            && params.get("m2").is_some()
+        {
+            let mm2 = (v.get("m2").and_then(Value::as_f64).unwrap_or(0.0) * 1e6).round() as u64;
+            self.ui.settings.print_confirm_area_mm2 = if params.get("m2").is_some_and(Value::is_null) { 0 } else { mm2 };
         }
         if r.is_ok() && id == "library.toggleFilters" {
             // the search field shows the active text or semantic filter: empty while the filters are off, back with them
@@ -3428,6 +3497,10 @@ impl LccApp {
             self.session.segmenter.dir = if sam3.is_empty() { lcc_engine::config::default_sam3_dir() } else { Some(std::path::PathBuf::from(&sam3)) };
         }
         self.sam3_applied = Some(sam3);
+        // (0, or a stored figure out of range, is the usual area)
+        self.session.print_confirm_area_mm2 = Some(self.ui.settings.print_confirm_area_mm2)
+            .filter(|mm2| (10_000..=1_000_000_000).contains(mm2))
+            .unwrap_or(lcc_print::review::CONFIRM_AREA_MM2);
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {
