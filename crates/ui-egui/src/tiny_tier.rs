@@ -57,7 +57,7 @@ impl TinyTier {
     /// The texture of photo `id`'s tiny copy, made at once when there is a copy of the look at `tag`
     /// (a cell on screen has no thumbnail yet).
     pub fn show(&mut self, ctx: &egui::Context, id: PhotoId, tag: usize) -> Option<&Tex> {
-        if self.shown.get(&id).is_some() {
+        if self.shown.contains_key(&id) {
             if self.pics.get(&id).is_some_and(|p| p.tag == tag) {
                 return self.shown.get(&id);
             }
