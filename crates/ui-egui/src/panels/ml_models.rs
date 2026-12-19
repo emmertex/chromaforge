@@ -557,18 +557,8 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
             app.toast_error(ui.ctx(), e);
         }
     });
-    let apply_path = |app: &mut LccApp, ui: &egui::Ui, path: String| match app.run("ml.onnxRuntime.configure", json!({"path": path})) {
-        Ok(_) => {
-            app.ui.settings.onnx_runtime_library = path.clone();
-            app.onnx_runtime_library_applied = Some(path);
-        }
-        Err(e) => app.toast_error(ui.ctx(), e),
-    };
-    if choose_file && let Some(path) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next()) {
-        apply_path(app, ui, path);
-    }
-    if choose_folder && let Some(path) = app.services.pick_folder.as_mut().and_then(|pick| pick()) {
-        apply_path(app, ui, path);
+    if choose_file || choose_folder {
+        choose_runtime(app, ui.ctx(), choose_folder);
     }
     if reset {
         match app.run("ml.onnxRuntime.configure", json!({"path": ""})) {
@@ -805,4 +795,28 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
             });
         });
     });
+}
+
+/// ONNX Runtime's Choose File… / Choose Folder…: the library, or the folder holding it, comes back
+/// as `ml.onnxRuntime.configure`.
+pub(crate) fn choose_runtime(app: &mut LccApp, ctx: &egui::Context, folder: bool) {
+    // the library (a file) or the folder holding it comes back once the chooser closes
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let path = p.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        match app.run(id, p) {
+            Ok(_) => {
+                app.ui.settings.onnx_runtime_library = path.clone();
+                app.onnx_runtime_library_applied = Some(path);
+            }
+            Err(e) => app.toast_error(ctx, e),
+        }
+    };
+    if !folder {
+        let req = crate::pick::PickRequest { kind: crate::pick::PickKind::File, ..crate::pick::PickRequest::folder(tr("Choose…")) };
+        let now = |s: &mut crate::Services| s.pick_files.as_mut().map(|pick| pick().into_iter().take(1).collect());
+        crate::pick::choose(app, ctx, "ml.onnxRuntime.configure", &json!({}), "path", req, now, Some(answer));
+    } else {
+        let req = crate::pick::PickRequest::folder(tr("Choose…"));
+        crate::pick::choose(app, ctx, "ml.onnxRuntime.configure", &json!({}), "path", req, crate::pick::folder_now, Some(answer));
+    }
 }

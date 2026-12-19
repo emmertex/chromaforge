@@ -368,10 +368,8 @@ fn toolbar(app: &mut LccApp, ui: &mut egui::Ui, built: &Built, actions: &mut Vec
         }
         let b = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(tr("Import Folder…")));
         register(ui.ctx(), "button:profileManagerImportFolder", b.rect);
-        if b.clicked()
-            && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
-        {
-            actions.push(("file.importPresets", json!({"paths": [dir]})));
+        if b.clicked() {
+            super::presets_manager::choose_preset_folder(app, ui.ctx());
         }
         if built.removed > 0 {
             let b = ui.button(tr_format!("Restore Built-in Looks ({n})", n = built.removed));
