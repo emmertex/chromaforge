@@ -109,7 +109,7 @@ pub(crate) fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         };
         app.ui.last_find_missing_result = Some(answer);
     };
-    crate::tasks::spawn(app, LABEL, Some("findMissing"), work, done)?;
+    crate::tasks::spawn(app, LABEL, crate::tasks::Row::Show("findMissing", lcc_engine::activity::Cancel::Drop("searches folders; the UI thread relinks the photo")), work, done)?;
     if wait {
         let ctx = app.tasks.repaint.clone().unwrap_or_default();
         if !crate::tasks::wait_for(app, &ctx, LABEL, timeout) {
