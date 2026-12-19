@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use lcc_codecs::encode::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
 use lcc_layout::render::{PhotoSource, RenderOptions, photo_placement, render_page};
-use lcc_layout::tokens::{PhotoInfo, expand};
+use lcc_layout::tokens::PhotoInfo;
 use lcc_layout::{CellKind, Color, Document, Shape};
 use lcc_pdf::{ColorSpace, Image, Paint, Path, Rect as PRect, Stroke as PStroke};
 use lcc_raster::Rgba8;
@@ -83,27 +83,6 @@ pub fn jpeg_icc(img: &Rgba8, quality: u8, ppi: Option<u16>, icc: Option<&[u8]>) 
     .map_err(|e| PrintError::Output(e.to_string()))
 }
 
-fn page_infos(layout: &lcc_layout::PageLayout, photos: &dyn PhotoSource, page: usize, pages: usize) -> Vec<Option<PhotoInfo>> {
-    layout
-        .cells
-        .iter()
-        .map(|c| {
-            c.as_photo().and_then(|p| p.photo.as_deref()).map(|id| {
-                let mut i = photos.info(id);
-                i.page = page;
-                i.pages = pages;
-                i
-            })
-        })
-        .collect()
-}
-
-fn text_of(t: &lcc_layout::TextCell, infos: &[Option<PhotoInfo>], page: usize, pages: usize) -> String {
-    let src = t.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
-    let info = src.unwrap_or(PhotoInfo { page, pages, ..PhotoInfo::default() });
-    expand(&t.text, &info)
-}
-
 /// Stops an output whose photo source lost something ([`PhotoSource::failure`]).
 pub(crate) fn source_ok(photos: &dyn PhotoSource) -> Result<()> {
     match photos.failure() {
@@ -153,7 +132,7 @@ pub fn to_pdf(
         if page.background != lcc_layout::WHITE {
             out.fill(Path::rect(bg), paint(page.background));
         }
-        let infos = page_infos(layout, photos, pi + 1, n);
+        let infos = lcc_layout::tokens::page_infos(layout, &|id| photos.info(id), pi + 1, n);
         for (ci, cell) in layout.cells.iter().enumerate() {
             let r = prect(&cell.rect, margin, margin);
             match &cell.kind {
@@ -231,7 +210,7 @@ pub fn to_pdf(
                     }
                 }
                 CellKind::Text(t) => {
-                    let s = text_of(t, &infos, pi + 1, n);
+                    let s = lcc_layout::tokens::text_of(t, &infos, pi + 1, n);
                     if s.is_empty() || cell.rect.w <= 0.0 || cell.rect.h <= 0.0 {
                         continue;
                     }

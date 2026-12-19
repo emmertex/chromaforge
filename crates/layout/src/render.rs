@@ -10,7 +10,7 @@
 
 use lcc_raster::Rgba8;
 
-use crate::tokens::{PhotoInfo, expand};
+use crate::tokens::PhotoInfo;
 use crate::{Align, Cell, CellKind, Color, Fit, GraphicCell, LayoutError, Page, PageLayout, PhotoCell, Rect, Result, Shape, Stroke, TextStyle};
 
 /// Largest rendered page (pixels): 600 MP, a 40×50 in print at 300 dpi.
@@ -163,24 +163,14 @@ pub fn render_page(page: &Page, layout: &PageLayout, photos: &dyn PhotoSource, t
     let map = |r: &Rect| Rect::new((r.x - area.x) * k, (r.y - area.y) * k, r.w * k, r.h * k);
     let mut img = Rgba8::filled(w, h, page.background);
     let mut warnings = Vec::new();
-    let mut infos: Vec<Option<PhotoInfo>> = Vec::with_capacity(layout.cells.len());
-    for c in &layout.cells {
-        infos.push(c.as_photo().and_then(|p| p.photo.as_deref()).map(|id| {
-            let mut i = photos.info(id);
-            i.page = opt.page;
-            i.pages = opt.pages;
-            i
-        }));
-    }
+    let infos = crate::tokens::page_infos(layout, &|id| photos.info(id), opt.page, opt.pages);
     for (idx, cell) in layout.cells.iter().enumerate() {
         let r = map(&cell.rect);
         match &cell.kind {
             CellKind::Photo(p) => draw_photo(&mut img, r, p, photos, k, &mut warnings),
             CellKind::Graphic(g) => draw_graphic(&mut img, r, g, k),
             CellKind::Text(t) => {
-                let src = t.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
-                let info = src.unwrap_or_else(|| PhotoInfo { page: opt.page, pages: opt.pages, ..PhotoInfo::default() });
-                let s = expand(&t.text, &info);
+                let s = crate::tokens::text_of(t, &infos, opt.page, opt.pages);
                 let (tw, th) = (r.w.round().max(0.0) as usize, r.h.round().max(0.0) as usize);
                 if tw == 0 || th == 0 || s.is_empty() {
                     continue;

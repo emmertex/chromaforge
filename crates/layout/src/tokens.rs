@@ -13,6 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{PageLayout, TextCell};
+
 /// What tokens can say about a photo and its page.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PhotoInfo {
@@ -178,6 +180,36 @@ pub fn expand(template: &str, p: &PhotoInfo) -> String {
     out
 }
 
+/// What each cell of `layout` offers the text cells: a photo cell holding a photo gives that photo's info (from
+/// `info_of`, with the page numbers set), any other cell nothing. The one place that decides what a page's text is about:
+/// the preview, the raster and the PDF all use it.
+pub fn page_infos(layout: &PageLayout, info_of: &dyn Fn(&str) -> PhotoInfo, page: usize, pages: usize) -> Vec<Option<PhotoInfo>> {
+    layout
+        .cells
+        .iter()
+        .map(|c| {
+            c.as_photo().and_then(|p| p.photo.as_deref()).map(|id| {
+                let mut i = info_of(id);
+                i.page = page;
+                i.pages = pages;
+                i
+            })
+        })
+        .collect()
+}
+
+/// What a text cell's tokens are about: the cell its `source` names when that holds a photo, else the first photo cell of
+/// the page, else nothing but the page numbers.
+pub fn text_info(t: &TextCell, infos: &[Option<PhotoInfo>], page: usize, pages: usize) -> PhotoInfo {
+    let src = t.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
+    PhotoInfo { page, pages, ..src.unwrap_or_default() }
+}
+
+/// A text cell's text on a page: its tokens expanded ([`text_info`]).
+pub fn text_of(t: &TextCell, infos: &[Option<PhotoInfo>], page: usize, pages: usize) -> String {
+    expand(&t.text, &text_info(t, infos, page, pages))
+}
+
 /// The token names a UI offers, as `{Name}`.
 pub const TOKENS: &[&str] = &[
     "{Title}",
@@ -219,5 +251,54 @@ mod tests {
         assert_eq!(format_shutter(1.0 / 3.0), "1/3 s");
         assert_eq!(format_shutter(f64::NAN), "");
         assert_eq!(expand("{seq:99999999999999999999}", &p), "000");
+    }
+
+    fn photo(id: &str) -> crate::Cell {
+        let mut c = crate::Cell::photo(crate::Rect::new(0.0, 0.0, 10.0, 10.0));
+        if let Some(p) = c.as_photo_mut() {
+            p.photo = Some(id.to_string());
+        }
+        c
+    }
+
+    fn text(source: Option<usize>) -> TextCell {
+        TextCell { text: "{Title} p{Page}/{Pages}".into(), source, style: Default::default() }
+    }
+
+    fn layout(cells: Vec<crate::Cell>) -> PageLayout {
+        PageLayout { cells, ..PageLayout::default() }
+    }
+
+    fn info_of(id: &str) -> PhotoInfo {
+        PhotoInfo { title: format!("T{id}"), ..PhotoInfo::default() }
+    }
+
+    /// A text cell is about its `source` cell when that holds a photo, else the first photo of the page, else only the
+    /// page numbers: at, past and off the cells; a source that is no photo cell or an empty slot; no photos at all.
+    #[test]
+    fn a_text_cell_is_about_its_source_else_the_first_photo_else_the_page() {
+        let empty_slot = crate::Cell::photo(crate::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let not_a_photo = crate::Cell::text(crate::Rect::new(0.0, 0.0, 1.0, 1.0), "", Default::default());
+        let l = layout(vec![not_a_photo, empty_slot, photo("a"), photo("b")]);
+        let infos = page_infos(&l, &info_of, 2, 5);
+        assert_eq!(infos.iter().map(Option::is_some).collect::<Vec<_>>(), [false, false, true, true]);
+        let said = |source| text_of(&text(source), &infos, 2, 5);
+        assert_eq!(said(Some(3)), "Tb p2/5", "the cell it names");
+        assert_eq!(said(Some(2)), "Ta p2/5");
+        assert_eq!(said(None), "Ta p2/5", "no source: the first photo");
+        assert_eq!(said(Some(0)), "Ta p2/5", "a source that is no photo cell: the first photo");
+        assert_eq!(said(Some(1)), "Ta p2/5", "an empty slot: the first photo");
+        assert_eq!(said(Some(4)), "Ta p2/5", "one past the last cell: the first photo");
+        assert_eq!(said(Some(usize::MAX)), "Ta p2/5");
+        let none = page_infos(&layout(vec![crate::Cell::photo(crate::Rect::new(0.0, 0.0, 1.0, 1.0))]), &info_of, 1, 1);
+        assert_eq!(text_of(&text(Some(0)), &none, 3, 7), " p3/7", "no photo on the page: only the page numbers");
+        assert_eq!(text_of(&text(None), &[], 1, 1), " p1/1");
+    }
+
+    /// The page numbers a text cell shows are the ones asked for, whatever the infos were made with.
+    #[test]
+    fn the_page_numbers_of_a_text_cell_are_the_ones_asked_for() {
+        let infos = page_infos(&layout(vec![photo("a")]), &info_of, 9, 9);
+        assert_eq!(text_of(&text(None), &infos, 1, 2), "Ta p1/2");
     }
 }

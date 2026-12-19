@@ -7,7 +7,7 @@ use crate::CommandError;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
-use lcc_layout::tokens::{PhotoInfo, expand};
+use lcc_layout::tokens::PhotoInfo;
 use lcc_layout::{Align, CellKind, Document, Fit};
 use lcc_print::job::{PAPERS, builtin_templates};
 use lcc_print::{Destination, LayoutStyle, PrintSettings};
@@ -2174,8 +2174,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         let c = rect(&page.content());
         p.rect_stroke(c, 0.0, Stroke::new(1.0, guide.gamma_multiply(0.8)), StrokeKind::Inside);
     }
-    let infos: Vec<Option<PhotoInfo>> =
-        layout.cells.iter().map(|c| c.as_photo().and_then(|ph| ph.photo.as_deref()).map(|id| info_of(app, id))).collect();
+    let infos = lcc_layout::tokens::page_infos(layout, &|id| info_of(app, id), app.print.page + 1, n);
     let dimensions = app.print.show && app.print.dimensions;
     let units = app.print.units;
     let show_cells = app.print.show && app.print.cells;
@@ -2222,9 +2221,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 }
             }
             CellKind::Text(tc) => {
-                let src = tc.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
-                let info = PhotoInfo { page: pi + 1, pages: n, ..src.unwrap_or_default() };
-                let s = expand(&tc.text, &info);
+                let s = lcc_layout::tokens::text_of(tc, &infos, pi + 1, n);
                 let c = tc.style.color;
                 let size = (tc.style.size * k).max(1.0);
                 if size < 3.0 {
