@@ -262,7 +262,7 @@ const WARM_CONVERGE: f32 = 0.4;
 /// many times green's over blue, so the pixel keeps one warm hue however far blue lies below its clip. Left to the rim
 /// colour and the fade, a pale one came out with red at green (hue 100–117°, an olive band around warm highlights) and a
 /// rich one too red; Lightroom Classic shows 77–85° on R5 C frames of both bodies. With the middle channel toned in
-/// its place (the V15 tone under a profile without a curve), 1.0 gives the hue Lightroom Classic shows: within 1° on
+/// its place (the V16 tone under a profile without a curve), 1.0 gives the hue Lightroom Classic shows: within 1° on
 /// nine frames of one body, where it was chosen, and 1–3° on ten of the other (1.3 gave 6–12° too red). Only where both
 /// are clipped: phased in as green neared its clip, it set the red of the band where only red clipped from green's lead
 /// over blue, often under red's own clip, and with the engine's near-clip colour on that band's unclipped green drew a
@@ -726,7 +726,7 @@ pub fn reconstruct_how(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3
 pub type RimColour<'a> = &'a (dyn Fn([f32; 3]) -> [f32; 3] + Sync);
 
 /// [`reconstruct_how`], with each rim pixel's colour ([`Rebuild::rim_hue`]) as `rim_colour` changes it: the colour the
-/// unclipped pixels around a clipped area will have after a later per-pixel step (process V15's near-clip colour), so
+/// unclipped pixels around a clipped area will have after a later per-pixel step (process V16's near-clip colour), so
 /// the rebuilt area meets them in that colour instead of in the one they had before it.
 pub fn reconstruct_how_rim(
     img: &mut Rgb32f,
@@ -901,8 +901,8 @@ fn rebuild_clipped(img: &mut Rgb32f, prep: &Prepared, how: Rebuild, rim_colour: 
                 }
                 (l, _) => l,
             };
-            // Without reliable colour around, the guess is neutral (process V15, whose rim colour comes from `rim_colour`
-            // and the fade above), or below V15 the clipped surface's own colour just below its clip (the rim) as far as
+            // Without reliable colour around, the guess is neutral (process V16, whose rim colour comes from `rim_colour`
+            // and the fade above), or below V16 the clipped surface's own colour just below its clip (the rim) as far as
             // the pixel's own channels agree with it, else neutral. Neutral alone turned a large partly clipped blue sky
             // (green and blue clipped, red not) cyan: red is kept, so the neutral estimate can only lift green to blue's
             // level, a hue that is neither the sky's nor white (issue #1487).

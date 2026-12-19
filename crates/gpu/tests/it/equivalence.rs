@@ -139,7 +139,7 @@ fn camera_tone_and_relative_wb() {
     check("camera chroma curve edited", &src, &info, &s, &RenderRequest::fit(320, 240));
 }
 
-/// Process V15 tones a raw under a profile without a tone curve with Lightroom Classic's base curve on each linear
+/// Process V16 tones a raw under a profile without a tone curve with Lightroom Classic's base curve on each linear
 /// ProPhoto channel (`FinishParams::tone_per_channel`), the middle channel kept in its place between the other two and
 /// each channel clipped at the output: the kernel must follow it (exposure +1.5 takes bright colours past the range).
 #[test]
@@ -156,7 +156,7 @@ fn v9_lrc_base_tone_per_channel() {
     .under_default_curve();
     let info = SourceInfo { raw: true, relative_wb: true, camera_tone: Some(curve), ..Default::default() };
     let mut s = DevelopSettings::default();
-    assert_eq!(s.process.process(), Process::V15);
+    assert_eq!(s.process.process(), Process::V16);
     check("V9 base tone per channel", &src, &info, &s, &RenderRequest::fit(320, 240));
     for (ev, contrast) in [(-1.0, 0.0), (-3.0, 25.0), (1.5, -20.0)] {
         s.light.exposure = ev;
@@ -166,7 +166,7 @@ fn v9_lrc_base_tone_per_channel() {
     }
 }
 
-/// Process V15's per-channel tone pulls a colour toward its own brightest channel near white (`finish::near_white`),
+/// Process V16's per-channel tone pulls a colour toward its own brightest channel near white (`finish::near_white`),
 /// warm hues only (magenta and blue-led ones, and those with blue well over green, are gated out): a sweep of every
 /// hue at every brightness up to past white, so the pull, its start, its fade and both gates all show in the comparison.
 #[test]
@@ -724,7 +724,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.mixer.orange.hue = 30.0;
             s.mixer.green.lum = 40.0;
         }),
-        // V1–V9's band mixer (V15 measures Lightroom Classic's: the case above)
+        // V1–V9's band mixer (V16 measures Lightroom Classic's: the case above)
         ("colour mixer (V8)", |s| {
             s.process = Process::V8.version();
             s.mixer.blue.sat = -60.0;
@@ -798,14 +798,14 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.hsl_curves.lum = vec![Point::new(0.65, 0.5)];
         }),
         ("colour grading (V9 split, Blending 75 and 100)", |s| {
-            s.process = lcc_develop::Process::V15.version();
+            s.process = lcc_develop::Process::V16.version();
             s.grading.shadows = Wheel { hue: 18.0, sat: 30.0, lum: 0.0 };
             s.grading.highlights = Wheel { hue: 200.0, sat: 25.0, lum: 0.0 };
             s.grading.blending = 75.0;
             s.grading.balance = 21.0;
         }),
         ("colour grading (V9 split, Blending 100)", |s| {
-            s.process = lcc_develop::Process::V15.version();
+            s.process = lcc_develop::Process::V16.version();
             s.grading.shadows = Wheel { hue: 18.0, sat: 12.0, lum: 0.0 };
             s.grading.highlights = Wheel { hue: 42.0, sat: 9.0, lum: 0.0 };
             s.grading.blending = 100.0;
@@ -814,7 +814,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.3, 0.15), Point::new(0.6, 0.75), Point::new(1.0, 1.0)];
         }),
         ("highlights/shadows ±100 (V9 curve)", |s| {
-            s.process = lcc_develop::Process::V15.version();
+            s.process = lcc_develop::Process::V16.version();
             s.light.shadows = 100.0;
             s.light.highlights = -100.0;
         }),
@@ -1474,7 +1474,7 @@ fn rgb_contrast_mode_renders_on_the_gpu() {
         let edit = cases().into_iter().find(|(n, _)| *n == name).map(|c| c.1).unwrap();
         edit(&mut s);
         check(name, &src, &raw, &s, &req);
-        // process V15 toned per ProPhoto channel (a camera tone kept under a profile without a curve): the per-channel
+        // process V16 toned per ProPhoto channel (a camera tone kept under a profile without a curve): the per-channel
         // Contrast/Blacks runs after that tone on the GPU too
         let kept = lcc_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
             let x = 0.004 * 1.18f32.powi(i as i32);
@@ -1719,7 +1719,7 @@ fn clipped_highlights_stay_neutral_on_both() {
     }
 }
 
-/// Process V15's extra Highlights pull next to clipped areas (`lcc_pipeline::hl_edge`): the GPU reads the same plane
+/// Process V16's extra Highlights pull next to clipped areas (`lcc_pipeline::hl_edge`): the GPU reads the same plane
 /// as the CPU, on the whole frame and on a zoomed window of it, at Highlights −100 and −50.
 #[test]
 fn v9_highlights_pull_next_to_clipped_areas_matches() {
@@ -1740,7 +1740,7 @@ fn v9_highlights_pull_next_to_clipped_areas_matches() {
     let info = SourceInfo { raw: true, ..Default::default() };
     let win = lcc_pipeline::PixelWindow { x: 300, y: 80, w: 320, h: 240 };
     for hl in [-100.0, -50.0] {
-        let mut s = DevelopSettings { process: Process::V15.version(), ..DevelopSettings::default() };
+        let mut s = DevelopSettings { process: Process::V16.version(), ..DevelopSettings::default() };
         s.light.highlights = hl;
         let req = RenderRequest::fit(w, h);
         let plan = lcc_pipeline::plan(&src, &info, &s, &req);
@@ -1750,7 +1750,7 @@ fn v9_highlights_pull_next_to_clipped_areas_matches() {
     }
 }
 
-/// Process V15's Highlights pull across a soft step (`hl_edge::EdgePull::across_step`): a dark beam over a clipped sky,
+/// Process V16's Highlights pull across a soft step (`hl_edge::EdgePull::across_step`): a dark beam over a clipped sky,
 /// slanted, with a few pixels of tones between them, so the edge pixels grade their pull on both renderers.
 #[test]
 fn v9_highlights_pull_grades_across_a_soft_edge() {
@@ -1766,7 +1766,7 @@ fn v9_highlights_pull_grades_across_a_soft_edge() {
     }));
     let info = SourceInfo { raw: true, ..Default::default() };
     let win = lcc_pipeline::PixelWindow { x: 200, y: 260, w: 320, h: 160 };
-    let mut s = DevelopSettings { process: Process::V15.version(), ..DevelopSettings::default() };
+    let mut s = DevelopSettings { process: Process::V16.version(), ..DevelopSettings::default() };
     s.light.highlights = -100.0;
     let req = RenderRequest::fit(w, h);
     assert!(lcc_pipeline::plan(&src, &info, &s, &req).edge_pull.is_some(), "the pull is on");
@@ -1774,7 +1774,7 @@ fn v9_highlights_pull_grades_across_a_soft_edge() {
     check("V9 pull across a soft edge, window", &src, &info, &s, &RenderRequest { window: Some(win), ..req });
 }
 
-/// Process V15's Highlights pull inside a clipped lamp on a dim ceiling, with a glow around it: each grid cell reads
+/// Process V16's Highlights pull inside a clipped lamp on a dim ceiling, with a glow around it: each grid cell reads
 /// its own neighbourhood by tone and the reads blend bilinearly (`hl_edge::EdgePull::at`), on both renderers.
 #[test]
 fn v9_highlights_pull_reads_a_clipped_lamp_by_cell() {
@@ -1790,7 +1790,7 @@ fn v9_highlights_pull_reads_a_clipped_lamp_by_cell() {
     }));
     let info = SourceInfo { raw: true, ..Default::default() };
     let win = lcc_pipeline::PixelWindow { x: 330, y: 200, w: 280, h: 200 };
-    let mut s = DevelopSettings { process: Process::V15.version(), ..DevelopSettings::default() };
+    let mut s = DevelopSettings { process: Process::V16.version(), ..DevelopSettings::default() };
     s.light.highlights = -100.0;
     let req = RenderRequest::fit(w, h);
     assert!(lcc_pipeline::plan(&src, &info, &s, &req).edge_pull.is_some(), "the pull is on");
@@ -1798,7 +1798,7 @@ fn v9_highlights_pull_reads_a_clipped_lamp_by_cell() {
     check("V9 pull in a clipped lamp, window", &src, &info, &s, &RenderRequest { window: Some(win), ..req });
 }
 
-/// Process V15's highlight lift under a negative Exposure (`lcc_pipeline::negev_lift`): the GPU lifts the same pixels
+/// Process V16's highlight lift under a negative Exposure (`lcc_pipeline::negev_lift`): the GPU lifts the same pixels
 /// by the same table as the CPU, at −0.5, −1, −2 and −3 EV, at Highlights 0 and −50, on the whole frame, a window and
 /// under a mask's Exposure.
 #[test]
@@ -1819,7 +1819,7 @@ fn v9_negative_exposure_highlight_lift_matches() {
     let info = SourceInfo { raw: true, ..Default::default() };
     let win = lcc_pipeline::PixelWindow { x: 200, y: 60, w: 240, h: 180 };
     for (ev, hl) in [(-0.5, 0.0), (-1.0, 0.0), (-2.0, 0.0), (-3.0, 0.0), (-1.0, -50.0), (-3.0, -50.0)] {
-        let mut s = DevelopSettings { process: Process::V15.version(), ..DevelopSettings::default() };
+        let mut s = DevelopSettings { process: Process::V16.version(), ..DevelopSettings::default() };
         s.light.exposure = ev;
         s.light.highlights = hl;
         let tone = lcc_pipeline::finish::base_tone(&s, &info, 1.0);
@@ -2782,7 +2782,7 @@ fn overrange_colours_match_on_every_process() {
     }
     // a saturated ramp through the shoulder and the lightness it may not take
     let ramp = Arc::new(Rgb32f::from_fn(640, 64, |x, _| [1.0, 0.125, 0.015].map(|t| t * (0.3 + x as f32 / 640.0 * 3.0))));
-    for p in [Process::V8, Process::V15] {
+    for p in [Process::V8, Process::V16] {
         check(&format!("{p:?} saturated ramp"), &ramp, &raw, &DevelopSettings { process: p.version(), ..DevelopSettings::default() }, &req);
     }
 }
@@ -2979,11 +2979,11 @@ fn a_document_over_the_mask_cap_renders_alike_on_both() {
     };
     let cap = lcc_pipeline::masks::max_masks(20_000, 20_000);
     assert_eq!(cap, 16, "the floor: the test's 20 masks are over it");
-    // (process V14: the cap's bite is measured on V14's plain tone; V15's shoulder takes most of +0.4 EV in this scene's highlights)
+    // (process V14: the cap's bite is measured on V14's plain tone; V16's shoulder takes most of +0.4 EV in this scene's highlights)
     let doc = |n: u32| DevelopSettings { masks: (1..=n).map(mask).collect(), process: lcc_develop::Process::V14.version(), ..Default::default() };
     let req = RenderRequest { window: Some(PixelWindow { x: 9_968, y: 9_976, w: 64, h: 48 }), ..RenderRequest::fit(20_000, 20_000) };
     check("20 masks over the cap", &src, &info, &doc(20), &req);
-    check("20 masks over the cap, V15", &src, &info, &DevelopSettings { process: lcc_develop::Process::V15.version(), ..doc(20) }, &req);
+    check("20 masks over the cap, V16", &src, &info, &DevelopSettings { process: lcc_develop::Process::V16.version(), ..doc(20) }, &req);
     // the cap bites: the 16 kept masks alone make the same picture, and fewer would not
     let on_gpu = |s: &DevelopSettings| lcc_gpu::render(&src, &info, s, &req, None).expect("gpu render").image;
     let (over, kept, fewer) = (on_gpu(&doc(20)), on_gpu(&doc(16)), on_gpu(&doc(12)));
@@ -3280,7 +3280,7 @@ fn dithered_gradients_match_in_phase() {
     }
 }
 
-/// A raw source of process V15 whose camera-profile tables wait for the white balance: a hue/saturation map that
+/// A raw source of process V16 whose camera-profile tables wait for the white balance: a hue/saturation map that
 /// shifts and saturates by hue, and a value-indexed, sRGB-coded look table (the shapes real profiles use).
 fn deferred_tables_source(gain: f32) -> SourceInfo {
     use lcc_raw::profile::HsvTable;
@@ -3319,7 +3319,7 @@ fn deferred_tables_source(gain: f32) -> SourceInfo {
     SourceInfo { raw: true, as_shot_temp: temp, as_shot_tint: tint, camera_color: Some(Arc::new(cc)), ..Default::default() }
 }
 
-/// Process V15 toned per ProPhoto channel: the white-balance stage clips the scene colour at ProPhoto's edge, not
+/// Process V16 toned per ProPhoto channel: the white-balance stage clips the scene colour at ProPhoto's edge, not
 /// Rec.2020's (`local::prophoto_floor`), so a magenta light beyond ProPhoto keeps a green of exactly 0. Saturated
 /// magentas and purples with a negative Rec.2020 green, through `wb_k` and (with a profile's tables) `wb_tables_k`.
 #[test]

@@ -211,7 +211,7 @@ pub fn encode_with(img: &Rgb32f, info: Option<&SourceInfo>, headroom: f32) -> Re
 }
 
 /// [`encode_with`] for a source whose camera look is the fit of `look` ([`crate::camera_preview::FitGen::look_version`]:
-/// processes V1 to V14 keep an older fit than V15's).
+/// processes V1 to V14 keep an older fit than V16's).
 pub fn encode_for(img: &Rgb32f, info: Option<&SourceInfo>, headroom: f32, look: u32) -> Result<Vec<u8>, String> {
     encode_as_for(img, info, &SMART, headroom, look)
 }
@@ -642,7 +642,7 @@ fn header_headroom(head: &serde_json::Value) -> f32 {
 ///
 /// `look` is the fit the photo's decode makes ([`crate::camera_preview::FitGen::look_version`]), `None` when it takes
 /// no per-file look. A photo on processes V1 to V9 keeps the fit of [`crate::camera_preview::LOOK_VERSION_V14`]: its
-/// proxy is current only at exactly that fit (a V15 build's newer one would show a look the photo doesn't have).
+/// proxy is current only at exactly that fit (a V16 build's newer one would show a look the photo doesn't have).
 pub fn is_stale_for(path: &Path, look: Option<u32>, headroom: Option<f32>) -> bool {
     header_of(path).is_some_and(|h| {
         header_encode_version(&h) < ENCODE_VERSION
@@ -699,7 +699,7 @@ pub fn look_checked(dir: &Path) -> bool {
     // (a marker from before linear DNGs were checked has no third number)
     let linear = versions.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) >= crate::linear_dng::VERSION;
     // (the fourth: the fit processes V1 to V14 keep; a marker written before it was recorded checks the folder once
-    // more, for the proxies of those photos a build fitted with V15's look)
+    // more, for the proxies of those photos a build fitted with V16's look)
     let v14 = versions.next().and_then(|v| v.parse::<u32>().ok()) == Some(crate::camera_preview::LOOK_VERSION_V14);
     match (look.parse::<u64>(), enc.parse::<u64>()) {
         (Ok(look), Ok(enc)) => linear && v14 && look >= u64::from(crate::camera_preview::LOOK_VERSION) && enc >= ENCODE_VERSION,
@@ -972,7 +972,7 @@ mod tests {
     }
 
     /// A proxy records the camera-look fit it was made with: a photo on processes V1 to V9 takes exactly the fit of
-    /// LOOK 22 (one a V15 build fitted with its newer look is stale for it), a V15 photo the current fit or a newer one.
+    /// LOOK 22 (one a V16 build fitted with its newer look is stale for it), a V16 photo the current fit or a newer one.
     #[test]
     fn a_proxy_is_current_only_for_the_fit_of_its_photos_process() {
         use crate::camera_preview::{LOOK_VERSION, LOOK_VERSION_V14};

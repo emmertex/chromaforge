@@ -44,9 +44,9 @@ fn the_default_repair_is_what_a_freshly_imported_raw_gets() {
     let default = MosaicRepair::default();
     assert_eq!((default.pixel_fix, default.outliers), (from_photo.pixel_fix, from_photo.outliers), "MosaicRepair::default is the fresh photo's");
     assert_eq!(MergeJob::default_repair(), default, "a merge source nothing describes is repaired as the default says");
-    // (a plain decode keeps the camera-profile tables, the full-detail demosaic and the highlight range of V15 off: they belong to a photo's render)
+    // (a plain decode keeps the camera-profile tables, the full-detail demosaic and the highlight range of V16 off: they belong to a photo's render)
     let plain = LoadOptions { defer_tables: false, ahd_blend: false, highlight_headroom: false, ..options.clone() };
-    assert_eq!(LoadOptions::default(), plain, "LoadOptions::default is the fresh photo's options, apart from the process-V15 stages");
+    assert_eq!(LoadOptions::default(), plain, "LoadOptions::default is the fresh photo's options, apart from the process-V16 stages");
     assert_eq!((LoadOptions::default().pixel_fix, LoadOptions::default().outliers), (default.pixel_fix, default.outliers));
     // the same, from the develop defaults themselves (a raw's own: pixel repair and Hot pixel removal)
     let fresh = lcc_develop::DevelopSettings::for_raw(5200.0, 3.0);

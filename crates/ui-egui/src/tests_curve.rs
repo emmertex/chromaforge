@@ -585,14 +585,14 @@ fn a_curve_level_and_its_amount_are_inverses() {
                 for amount in [-100.0, -40.0, 0.0, 30.0, 100.0] {
                     let level = model.handle_level_at(region, amount, x);
                     let back = model.amount_at_level(region, level, x);
-                    // where V15's curve is pinned at white or black several amounts give the level: any of them will do
+                    // where V16's curve is pinned at white or black several amounts give the level: any of them will do
                     let same = (model.handle_level_at(region, back, x) - level).abs() < 2e-3;
                     assert!((back - amount).abs() <= 1.0 || same, "region {region} at {x}: {amount} → {level} → {back}");
                 }
             }
         }
         let centre = model.region_x(3);
-        // V15's Highlights reach white before +100: any amount that puts the line there is the answer
+        // V16's Highlights reach white before +100: any amount that puts the line there is the answer
         let (hi, lo) = (model.amount_at_level(3, 1.0, centre), model.amount_at_level(3, 0.0, centre));
         assert!(hi == 100.0 || (model.handle_level_at(3, hi, centre) - 1.0).abs() < 2e-3, "a level above the region's reach saturates high: {hi}");
         assert!(

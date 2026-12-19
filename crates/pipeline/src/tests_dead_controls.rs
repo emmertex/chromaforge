@@ -187,7 +187,7 @@ pub(crate) fn contexts() -> Vec<Context> {
         context("defaults", DevelopSettings::default()),
         context("armed, with wheels", armed(true)),
         context("armed, without wheels", armed(false)),
-        // (process V15 reads no Shadows split: its measured Shadows, Darks and Lights bells barely move with the splits)
+        // (process V16 reads no Shadows split: its measured Shadows, Darks and Lights bells barely move with the splits)
         context("armed, process V14", DevelopSettings { process: lcc_develop::Process::V14.version(), ..armed(true) }),
         context("black and white", black_and_white()),
         Context {

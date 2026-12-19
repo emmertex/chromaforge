@@ -72,7 +72,7 @@ pub enum Method {
     #[default]
     Ahd,
     /// [`Method::Ahd`] that blends the two candidates where their homogeneity is close, so noise alone no longer picks
-    /// one and flat noisy areas don't turn into a maze (process V15, upstream #2094).
+    /// one and flat noisy areas don't turn into a maze (process V16, upstream #2094).
     AhdBlend,
     /// Enhance ▸ Raw Details: gradient-weighted green and edge-aware residual red/blue (`detail.rs`). Slower than
     /// AHD; used for the enhanced DNG, not live previews. Non-Bayer patterns take the path AHD takes for them (the

@@ -1,7 +1,7 @@
 //! Process V9 as released (main's: V8's tone with Calibration Saturation in linear light, #1031) renders exactly as
-//! on main: the same procedural pictures as `process_v15_golden`, at process V9, against hashes recorded on
+//! on main: the same procedural pictures as `process_v16_golden`, at process V9, against hashes recorded on
 //! `origin/main` b3e884609 (18 Nov 2026, Windows x86_64). A camera tone kept under a profile without a curve is
-//! V15's mark only: under V9 it renders as the plain camera tone, as on main (which has no such mark).
+//! V16's mark only: under V9 it renders as the plain camera tone, as on main (which has no such mark).
 
 use lcc_develop::{DevelopSettings, Light, Process, ToneCurve};
 use lcc_geom::Point;

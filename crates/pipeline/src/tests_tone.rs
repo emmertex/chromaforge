@@ -205,7 +205,7 @@ fn exposure_keeps_the_highlights_the_generic_curve_recorded() {
     }
 }
 
-/// Process V15: a raw's bright colours keep their saturation near white, as Lightroom Classic's
+/// Process V16: a raw's bright colours keep their saturation near white, as Lightroom Classic's
 /// renders do. Before, the tone map on luminance pushed a bright yellow's brightest channel over
 /// white and the over-range step faded it to white. Greys, darker colours and JPEGs are unchanged.
 #[test]
@@ -217,22 +217,22 @@ fn bright_colours_keep_their_saturation_near_white() {
         [i32::from(p[0]), i32::from(p[1]), i32::from(p[2])]
     };
     let spread = |p: [i32; 3]| p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
-    // the second number is the spread of these colours with V15's base tone and no shoulder
+    // the second number is the spread of these colours with V16's base tone and no shoulder
     for (c, without) in [([1.6, 1.3, 0.2], 9), ([2.4, 0.6, 0.45], 6), ([1.6, 0.6, 1.7], 9)] {
-        let v9 = shot(Process::V15, true, c);
+        let v9 = shot(Process::V16, true, c);
         assert!(spread(v9) >= without + 5, "{c:?}: V9 {v9:?}");
         // the brightness stays: the brightest channel at or near white
         assert!(v9[0].max(v9[1]).max(v9[2]) >= 250, "{c:?}: V9 {v9:?}");
         // a JPEG keeps its own colours: not toned per channel
-        assert_eq!(shot(Process::V8, false, c), shot(Process::V15, false, c), "{c:?} as a JPEG");
+        assert_eq!(shot(Process::V8, false, c), shot(Process::V16, false, c), "{c:?} as a JPEG");
     }
     // greys stay grey
     for c in [[0.9; 3], [0.4; 3]] {
-        assert!(spread(shot(Process::V15, true, c)) <= 1, "{c:?}");
+        assert!(spread(shot(Process::V16, true, c)) <= 1, "{c:?}");
     }
 }
 
-/// Along an exposure ramp a saturated colour never renders darker as it gets brighter: where V15's curve per channel
+/// Along an exposure ramp a saturated colour never renders darker as it gets brighter: where V16's curve per channel
 /// came in, the brighter side was darker, a light rim around red and magenta highlights.
 #[test]
 fn a_saturated_ramp_never_gets_darker_as_it_gets_brighter() {
@@ -247,7 +247,7 @@ fn a_saturated_ramp_never_gets_darker_as_it_gets_brighter() {
             let c = tint.map(|t| t * x);
             let src = Rgb32f::from_fn(4, 4, |_, _| c);
             let info = SourceInfo { raw: true, ..SourceInfo::default() };
-            let p = render(&src, &info, &on(Process::V15), &RenderRequest::fit(4, 4)).image.data[5];
+            let p = render(&src, &info, &on(Process::V16), &RenderRequest::fit(4, 4)).image.data[5];
             let y = 0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2]);
             assert!(y >= last - 0.006, "{tint:?} at {x}: luminance {y} after {last}");
             last = last.max(y);

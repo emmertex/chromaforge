@@ -277,7 +277,7 @@ pub fn mixer_apply(hue: &[f32; 8], sat: &[f32; 8], lum: &[f32; 8], lch: [f32; 3]
 }
 
 /// A Color Mixer as a rendering process applies it: V1–V8's band shifts in OkLCh ([`MixerK`]),
-/// from V15 Lightroom Classic's measured response ([`crate::mixer_measured`]).
+/// from V16 Lightroom Classic's measured response ([`crate::mixer_measured`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mixer {
     Bands(MixerK),
@@ -290,7 +290,7 @@ impl Mixer {
         if m.is_neutral() {
             return None;
         }
-        if process >= lcc_develop::Process::V15 {
+        if process >= lcc_develop::Process::V16 {
             let bands = m.bands();
             let fin = |v: f64| if v.is_finite() { (v / 100.0) as f32 } else { 0.0 };
             return crate::mixer_measured::measured(&bands.map(|b| fin(b.hue)), &bands.map(|b| fin(b.sat)), &bands.map(|b| fin(b.lum)))
@@ -322,7 +322,7 @@ pub struct ColorOps {
     pub lum: [f32; 8],
     /// A V1–V8 mixer ([`MixerK`]: `hue`, `sat`, `lum`) changes something.
     pub mixer: bool,
-    /// A V15 mixer (applied first, to the linear colour).
+    /// A V16 mixer (applied first, to the linear colour).
     pub measured: Option<Arc<crate::mixer_measured::Measured>>,
     /// Point Color samples that change something (applied after the mixer).
     pub points: Vec<PointK>,
@@ -334,7 +334,7 @@ pub struct ColorOps {
     pub primaries: Option<PrimariesK>,
     /// The HSL curves ([`HslK`]), applied after the colour mixer on the same OkLCh values.
     pub hsl: Option<HslK>,
-    /// Process V15: the shadows and highlights wheels' colour as Lightroom Classic applies it
+    /// Process V16: the shadows and highlights wheels' colour as Lightroom Classic applies it
     /// ([`crate::split_v9`]); their colour terms in [`Self::grading`] are then zero. Not applied by
     /// [`Self::apply`]: the finish adds it to the final display colour, after the tone curves.
     pub split: Option<crate::split_v9::SplitK>,
@@ -356,7 +356,7 @@ impl ColorOps {
             None => (MixerK::new(&s.mixer), None),
         };
         let g = &s.grading;
-        let split = if s.process.process() >= lcc_develop::Process::V15 { crate::split_v9::SplitK::new(g) } else { None };
+        let split = if s.process.process() >= lcc_develop::Process::V16 { crate::split_v9::SplitK::new(g) } else { None };
         ColorOps {
             vibrance: (s.color.vibrance / 100.0) as f32,
             saturation: (s.color.saturation / 100.0) as f32,
@@ -684,15 +684,15 @@ pub const CALIB_HUE: f32 = 0.5;
 /// Chroma scale of a calibration primary at ±100 (`1 ± CALIB_SAT`).
 pub const CALIB_SAT: f32 = 0.6;
 
-/// Hue rotation (degrees in CIE xy around the white point) of a ProPhoto primary at ±100 (process V15).
+/// Hue rotation (degrees in CIE xy around the white point) of a ProPhoto primary at ±100 (process V16).
 pub const CALIB_XY_HUE: f64 = 30.0;
-/// Saturation ±100 (process V15) scales a ProPhoto primary's xy distance from white by `1 + a·v + b·v²`
+/// Saturation ±100 (process V16) scales a ProPhoto primary's xy distance from white by `1 + a·v + b·v²`
 /// (`v` = slider / 100), per primary (red, green, blue): fitted to Lightroom Classic's round-17 charts.
 pub const CALIB_XY_SAT: [(f64, f64); 3] = [(1.367, 0.732), (1.656, 0.959), (0.96, 0.329)];
 
 /// The calibration panel's primaries as a white-preserving 3×3 matrix on linear Rec.2020 (row-major),
 /// `None` when neutral. V1–V8: each Rec.2020 primary is rotated in OkLCh hue and scaled in chroma at
-/// constant OkLab lightness. V15 follows Lightroom Classic ([`calibration_matrix_xy`]). Both rescale the
+/// constant OkLab lightness. V16 follows Lightroom Classic ([`calibration_matrix_xy`]). Both rescale the
 /// columns so that neutral (1, 1, 1) maps to itself.
 ///
 /// V9 (`linear_sat`) keeps V1–V8's hue but Saturation instead scales the primary's distance from the grey of
@@ -705,7 +705,7 @@ pub fn calibration_matrix(c: &Calibration, process: lcc_develop::Process) -> Opt
     if prim.iter().all(|(h, s)| *h == 0.0 && *s == 0.0) {
         return None;
     }
-    if process >= lcc_develop::Process::V15 {
+    if process >= lcc_develop::Process::V16 {
         return calibration_matrix_xy(&prim);
     }
     let linear_sat = process == lcc_develop::Process::V9;
@@ -753,7 +753,7 @@ pub fn calibration_matrix(c: &Calibration, process: lcc_develop::Process) -> Opt
     Some(out.map(|row| row.map(|v| v as f32)))
 }
 
-/// Process V15 calibration, as measured on Lightroom Classic (round 17 charts): each ProPhoto primary,
+/// Process V16 calibration, as measured on Lightroom Classic (round 17 charts): each ProPhoto primary,
 /// adapted to D65, moves in CIE xy around the white point: hue turns it by up to ±[`CALIB_XY_HUE`]°,
 /// saturation scales its distance from white ([`CALIB_XY_SAT`]). The moved primaries, rescaled to keep
 /// white, replace the old ones: the matrix maps a colour's ProPhoto coordinates onto them.
@@ -856,8 +856,8 @@ mod tests {
 
     #[test]
     fn mixer_targets_its_band() {
-        // V8 greys the band out; V15, as Lightroom Classic, leaves a vivid blue a trace of colour
-        for (process, most) in [(lcc_develop::Process::V8, 0.02), (lcc_develop::Process::V15, 0.04)] {
+        // V8 greys the band out; V16, as Lightroom Classic, leaves a vivid blue a trace of colour
+        for (process, most) in [(lcc_develop::Process::V8, 0.02), (lcc_develop::Process::V16, 0.04)] {
             let mut s = DevelopSettings { process: process.version(), ..Default::default() };
             s.mixer.blue.sat = -100.0;
             let ops = ColorOps::new(&s);
@@ -892,7 +892,7 @@ mod tests {
         s
     }
 
-    /// Process V15's mixer against Lightroom Classic's own exports of our round-12 colour charts (one slider at a time,
+    /// Process V16's mixer against Lightroom Classic's own exports of our round-12 colour charts (one slider at a time,
     /// 8 Nov 2026; patches read through the files' embedded profiles): the chart's baseline colour in, and what
     /// Lightroom Classic made of it at that slider out. The measured tables
     /// ([`crate::mixer_measured`]) keep every patch close and the average hue within about 2° (8 Nov 2026: 2.3°, chroma
@@ -963,7 +963,7 @@ mod tests {
             }
             (sum, worst)
         };
-        let (v9, v9_worst) = err(lcc_develop::Process::V15);
+        let (v9, v9_worst) = err(lcc_develop::Process::V16);
         let (v8, _) = err(lcc_develop::Process::V8);
         let msg = format!("V9 mean hue {:.2}° chroma {:.3} L {:.4}, worst {v9_worst:?}; V8 mean {v8:?}", v9[0], v9[1], v9[2]);
         assert!(v9_worst[0] < 7.0 && v9_worst[1] < 0.15 && v9_worst[2] < 0.012, "{msg}");
@@ -980,9 +980,9 @@ mod tests {
         for p in [lcc_develop::Process::V8, lcc_develop::Process::V1] {
             assert_eq!(Mixer::new(&m, p), Some(Mixer::Bands(MixerK::new(&m))), "{p:?}");
         }
-        assert!(matches!(Mixer::new(&m, lcc_develop::Process::V15), Some(Mixer::Measured(_))));
-        assert_eq!(Mixer::new(&lcc_develop::Mixer::default(), lcc_develop::Process::V15), None);
-        let s = one_slider(lcc_develop::Process::V15, 2, 0, -1.0);
+        assert!(matches!(Mixer::new(&m, lcc_develop::Process::V16), Some(Mixer::Measured(_))));
+        assert_eq!(Mixer::new(&lcc_develop::Mixer::default(), lcc_develop::Process::V16), None);
+        let s = one_slider(lcc_develop::Process::V16, 2, 0, -1.0);
         let ops = ColorOps::new(&s);
         assert!(!ops.mixer && ops.measured.is_some() && !ops.is_identity());
         for g in [0.0, 0.18, 1.0] {
@@ -1418,9 +1418,9 @@ mod tests {
     #[test]
     fn v9_calibration_follows_lightroom_classic_on_our_charts() {
         let (v8, v8_worst) = r17_calibration_error(lcc_develop::Process::V8);
-        let (v9, v9_worst) = r17_calibration_error(lcc_develop::Process::V15);
+        let (v9, v9_worst) = r17_calibration_error(lcc_develop::Process::V16);
         eprintln!("round 17 calibration, mean / worst OkLab error: V8 {v8:.4} / {v8_worst:.4}, V9 {v9:.4} / {v9_worst:.4}");
-        // measured: V8 0.042 / 0.104, V15 0.020 / 0.058 (24 strongly coloured patches, every primary at ±100)
+        // measured: V8 0.042 / 0.104, V16 0.020 / 0.058 (24 strongly coloured patches, every primary at ±100)
         assert!(v9 < 0.025 && v9_worst < 0.07, "V9 {v9} / {v9_worst}");
         assert!(v9 < 0.6 * v8 && v9_worst < 0.7 * v8_worst, "V9 {v9} / {v9_worst} vs V8 {v8} / {v8_worst}");
     }
@@ -1428,12 +1428,12 @@ mod tests {
     #[test]
     fn v9_calibration_keeps_white_and_v8_keeps_its_matrix() {
         let cal = Calibration { red_hue: 60.0, green_sat: 100.0, blue_hue: -100.0, blue_sat: -100.0, ..Default::default() };
-        let m9 = calibration_matrix(&cal, lcc_develop::Process::V15).unwrap();
+        let m9 = calibration_matrix(&cal, lcc_develop::Process::V16).unwrap();
         for g in [0.01, 0.3, 4.0] {
             let o = calibrate([g; 3], Some(&m9), 0.0);
             assert!(o.iter().all(|v| (v - g).abs() < 1e-4 * g.max(1.0)), "{g} -> {o:?}");
         }
-        assert!(calibration_matrix(&Calibration::default(), lcc_develop::Process::V15).is_none());
+        assert!(calibration_matrix(&Calibration::default(), lcc_develop::Process::V16).is_none());
         // V1–V8 keep the OkLCh construction
         for p in [lcc_develop::Process::V1, lcc_develop::Process::V8] {
             assert_eq!(calibration_matrix(&cal, p), calibration_matrix(&cal, lcc_develop::Process::V7));
@@ -1442,7 +1442,7 @@ mod tests {
         // the full slider range, odd values included, stays finite
         for v in [-100.0, -99.9, 0.5, 100.0, 1e9, -1e9, f64::NAN] {
             let c = Calibration { red_hue: v, red_sat: v, green_hue: v, green_sat: v, blue_hue: v, blue_sat: v, ..Default::default() };
-            if let Some(m) = calibration_matrix(&c, lcc_develop::Process::V15) {
+            if let Some(m) = calibration_matrix(&c, lcc_develop::Process::V16) {
                 assert!(m.iter().flatten().all(|x| x.is_finite()), "{v}: {m:?}");
             }
         }
@@ -1454,8 +1454,8 @@ mod tests {
     fn primary_saturation_scales_chroma_not_hue() {
         let lch = |c: [f32; 3]| lab_to_lch(oklab_from_2020(c));
         let turn = |a: f32, b: f32| wrap(b - a).abs();
-        // V9's linear-light Saturation (#1031) and V15's Lightroom Classic model both keep the hue
-        for process in [lcc_develop::Process::V9, lcc_develop::Process::V15] {
+        // V9's linear-light Saturation (#1031) and V16's Lightroom Classic model both keep the hue
+        for process in [lcc_develop::Process::V9, lcc_develop::Process::V16] {
             for (i, px) in [[0.4f32, 0.05, 0.03], [0.05, 0.35, 0.05], [0.03, 0.05, 0.4], [0.06, 0.08, 0.4]].into_iter().enumerate() {
                 let [_, c0, h0] = lch(px);
                 let prim = if i < 2 { i } else { 2 };
@@ -1582,7 +1582,7 @@ mod tests {
         let mut s = DevelopSettings::default();
         s.grading.shadows = lcc_develop::Wheel { hue: 220.0, sat: 60.0, lum: 0.0 };
         let ops = ColorOps::new(&s);
-        // process V15's split goes on in the finish, after the curves: add it as there (no curves here)
+        // process V16's split goes on in the finish, after the curves: add it as there (no curves here)
         let apply = |c: [f32; 3]| {
             let mut lab = oklab_from_2020(ops.apply(c, 0.0, 0.0));
             if let Some(k) = &ops.split {

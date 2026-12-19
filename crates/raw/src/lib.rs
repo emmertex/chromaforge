@@ -485,7 +485,7 @@ pub fn decode(bytes: &[u8]) -> Result<RawImage> {
 }
 
 /// [`decode`] as processes V1 to V14 read a file: a Sony "12-bit uncompressed" ARW takes its black and white levels
-/// from its brightest sample (upstream #3429 reads them from the word layout, process V15), so a photo edited under
+/// from its brightest sample (upstream #3429 reads them from the word layout, process V16), so a photo edited under
 /// those processes keeps its pixels. Every other file decodes as [`decode`] does.
 pub fn decode_v8_levels(bytes: &[u8]) -> Result<RawImage> {
     match probe(bytes).ok_or(RawError::NotRaw)? {

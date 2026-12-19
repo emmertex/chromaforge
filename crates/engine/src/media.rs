@@ -84,8 +84,8 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// every DNG and Fujifilm vignette); a Fujifilm RAF's list applies the vignette gain before the warp; and a crop one pixel
 /// across is no crop in any reader (`lcc_raw::Rect::default_crop`). (`LOOK_VERSION` 31 covers the fitted looks.)
 ///
-/// 97: process V15, the Lightroom Classic render stack (`LoadOptions::process` and its decode switches are part of what a
-/// decoded raw serves; the look fit of 32 is V15's). Photos on V1 to V14 render as they did at 96.
+/// 97: process V16, the Lightroom Classic render stack (`LoadOptions::process` and its decode switches are part of what a
+/// decoded raw serves; the look fit of 32 is V16's). Photos on V1 to V14 render as they did at 96.
 pub const RENDER_CACHE_VERSION: u64 = 97;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
@@ -241,14 +241,14 @@ pub struct LoadOptions {
     /// and the clear ones this photo shows (`crate::files::repair_pixels`).
     pub pixel_fix: bool,
     /// Leave a raw's camera-profile tables (hue/saturation map, look table) out of the decoded pixels and hand them
-    /// to the pipeline, which applies them after the white balance at the chosen white (process V15,
+    /// to the pipeline, which applies them after the white balance at the chosen white (process V16,
     /// [`lcc_pipeline::CameraColor::deferred_tables_gain`]); false: applied while decoding, at the as-shot white
     /// (V1–V7).
     pub defer_tables: bool,
     /// Demosaic a raw with the AHD that blends its candidates where noise alone would pick one
-    /// ([`lcc_raw::Method::AhdBlend`], process V15); false: the outright pick of V1-V9 ([`lcc_raw::Method::Ahd`]).
+    /// ([`lcc_raw::Method::AhdBlend`], process V16); false: the outright pick of V1-V9 ([`lcc_raw::Method::Ahd`]).
     pub ahd_blend: bool,
-    /// Process V15's highlight rebuild (`crate::files::rebuild_of`): fully clipped highlights
+    /// Process V16's highlight rebuild (`crate::files::rebuild_of`): fully clipped highlights
     /// [`crate::files::HIGHLIGHT_HEADROOM`] stops above the sensor's clip, and partly clipped ones in their rim's hue
     /// ([`lcc_raw::highlight::Rebuild::rim_hue`]), as Lightroom Classic shows them when Exposure goes down.
     pub highlight_headroom: bool,
@@ -303,9 +303,9 @@ impl LoadOptions {
             camera: s.profile.camera.clone(),
             camera_look: s.keeps_camera_look(),
             pixel_fix: s.sensor.fixes_pixels(),
-            defer_tables: s.process.process() >= lcc_develop::Process::V15,
-            ahd_blend: s.process.process() >= lcc_develop::Process::V15,
-            highlight_headroom: s.process.process() >= lcc_develop::Process::V15,
+            defer_tables: s.process.process() >= lcc_develop::Process::V16,
+            ahd_blend: s.process.process() >= lcc_develop::Process::V16,
+            highlight_headroom: s.process.process() >= lcc_develop::Process::V16,
             process: s.process.process().version().0,
             highlight: lcc_raw::highlight::Mode::from_control(s.sensor.highlight_mode),
             decoders: crate::raw_decoder::key(),
@@ -3900,12 +3900,12 @@ pub type FileProbe = Arc<dyn Fn(&str) -> Result<ProbeInfo, String> + Send + Sync
 mod thumbnail_hash_tests {
     use super::*;
 
-    /// Process V15's decode rebuilds a raw's clipped highlights its own way (headroom, rim hue), older processes'
+    /// Process V16's decode rebuilds a raw's clipped highlights its own way (headroom, rim hue), older processes'
     /// don't; a decoded raw serves only the one it was made for, a decoded JPEG either.
     #[test]
     fn a_decoded_raw_serves_only_its_own_highlight_headroom() {
         use lcc_develop::Process;
-        let mut s = DevelopSettings { process: Process::V15.version(), ..DevelopSettings::default() };
+        let mut s = DevelopSettings { process: Process::V16.version(), ..DevelopSettings::default() };
         let v9 = LoadOptions::of(&s);
         s.process = Process::V7.version();
         let v7 = LoadOptions::of(&s);
@@ -3916,7 +3916,7 @@ mod thumbnail_hash_tests {
         let without = LoadOptions { highlight_headroom: false, ..v9.clone() };
         let raw =
             DecodedSource { options: without.clone(), ..DecodedSource::new(img.clone(), Some(SourceInfo { raw: true, ..SourceInfo::default() })) };
-        // V15's rebuild (headroom, rim hue) changes the pixels, so it needs its own decode
+        // V16's rebuild (headroom, rim hue) changes the pixels, so it needs its own decode
         assert!(raw.serves(&without));
         assert!(!raw.serves(&v9));
         let jpeg = DecodedSource { options: v7.clone(), ..DecodedSource::new(img, Some(SourceInfo::default())) };

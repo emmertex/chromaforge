@@ -12,13 +12,13 @@ use lcc_raster::{Plane, Rgb32f, par_join};
 use crate::geometry::Frame;
 use crate::{Prepared, Quality, SourceInfo, for_rows, masks, timed};
 
-/// White balance (relative to the source's as-shot white) and exposure, in place. Process V15: the camera profile's
+/// White balance (relative to the source's as-shot white) and exposure, in place. Process V16: the camera profile's
 /// tables between the two ([`wb_gain`]).
 pub fn scene_linear_pre(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
     wb_gain(img, info, s, 2f32.powf(s.light.exposure as f32));
 }
 
-/// White balance only (exposure is applied by the per-pixel stage, see [`crate::Prepared`]); process V15: then the
+/// White balance only (exposure is applied by the per-pixel stage, see [`crate::Prepared`]); process V16: then the
 /// camera profile's tables ([`wb_gain`]).
 pub fn white_balance(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
     wb_gain(img, info, s, 1.0);
@@ -113,11 +113,11 @@ pub fn wb_floors(p: Process) -> bool {
         | Process::V10
         | Process::V11
         | Process::V12 => true,
-        Process::V13 | Process::V14 | Process::V15 => false,
+        Process::V13 | Process::V14 | Process::V16 => false,
     }
 }
 
-/// The white balance, then (process V15, [`deferred_tables`]) the camera profile's tables (hue/saturation map,
+/// The white balance, then (process V16, [`deferred_tables`]) the camera profile's tables (hue/saturation map,
 /// baseline exposure, look table) in the order of the DNG specification (chapter 6), then `gain`, in place. The
 /// pixels carry the baseline-exposure gain already, so the map sees them without it, as it would in that order.
 /// Channels are floored at zero only after the tables, and only as [`wb_floors`] says (V1 to V12), except that a render
@@ -485,7 +485,7 @@ pub fn dehaze_patch_radius(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V12
         | Process::V13
         | Process::V14
-        | Process::V15 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
+        | Process::V16 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
     }
 }
 
@@ -555,7 +555,7 @@ pub fn tone_base_detail(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V12
         | Process::V13
         | Process::V14
-        | Process::V15 => base_detail_radius(px_per_long),
+        | Process::V16 => base_detail_radius(px_per_long),
     }
 }
 
@@ -1812,7 +1812,7 @@ mod nrc_tests {
         assert!(worst < 0.0005, "the joint colour NR moved a channel's mean by {:.3} %", 100.0 * worst);
     }
 
-    /// Toned per ProPhoto channel (V15, a raw with the base curve), a magenta beyond ProPhoto's green edge keeps a green
+    /// Toned per ProPhoto channel (V16, a raw with the base curve), a magenta beyond ProPhoto's green edge keeps a green
     /// of exactly 0 there (as Lightroom Classic renders it). A render without the per-channel tone keeps the negative
     /// channel values (process V13's rule).
     #[test]
@@ -1835,7 +1835,7 @@ mod nrc_tests {
         };
         let pp = m3(&to, one(&v9));
         assert!(pp[1].abs() < 1e-5 && (pp[0] - 0.5).abs() < 1e-4 && (pp[2] - 0.6).abs() < 1e-4, "{pp:?}");
-        // without the per-channel tone (no camera tone): V15 follows V13 and keeps the negative channel values
+        // without the per-channel tone (no camera tone): V16 follows V13 and keeps the negative channel values
         let plain = SourceInfo { raw: true, relative_wb: true, ..Default::default() };
         assert!(prophoto_floor(&plain, &s).is_none());
         let c = one(&plain);

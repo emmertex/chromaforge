@@ -111,7 +111,7 @@ fn the_existing_base_tones_are_untouched() {
     let _g = lock();
     base_curve::install_library(vec![]);
     // no curve selected: the tone table is the one of the default raw curve (V10 rolls off), exactly as before
-    // (process V15 gives a raw without a camera tone Lightroom's base tone instead; V14 is the last that rolls off)
+    // (process V16 gives a raw without a camera tone Lightroom's base tone instead; V14 is the last that rolls off)
     let s = DevelopSettings { process: lcc_develop::Process::V14.version(), ..DevelopSettings::default() };
     let t = base_tone(&s, &raw_info(), 1.0);
     let expected = ToneMap::rolloff_hdr(0.0, 0.0, 0.0, 1.0);

@@ -160,8 +160,8 @@ impl NaturalCurve {
     }
 }
 
-/// A point curve's spline: [`MonotoneCurve`] (masks' Curves, and the Tone Curve before process V15) or
-/// [`NaturalCurve`] (the Tone Curve from V15), so the curve editor draws what the render applies.
+/// A point curve's spline: [`MonotoneCurve`] (masks' Curves, and the Tone Curve before process V16) or
+/// [`NaturalCurve`] (the Tone Curve from V16), so the curve editor draws what the render applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PointSpline {
     Monotone(MonotoneCurve),

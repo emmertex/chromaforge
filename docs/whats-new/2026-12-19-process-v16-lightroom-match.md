@@ -1,5 +1,5 @@
-### Process V15: closer to Lightroom Classic
-- New photos and photos you update with Photo > Develop Settings > Update to Current Process render with process V15. Photos on an older process keep their look.
+### Process V16: closer to Lightroom Classic
+- New photos and photos you update with Photo > Develop Settings > Update to Current Process render with process V16. Photos on an older process keep their look.
 - Highlights and Shadows follow each picture's own tones, the way Lightroom Classic's sliders do. Highlights down brings back clipped skies and clouds with a smooth fade from clipped to recovered.
 - Clipped highlights keep one warm hue, and the demosaic next to clipped areas stays clean.
 - Exposure down lifts the highlights as Lightroom Classic does. Contrast, Whites, Blacks and the Tone Curve regions follow measured responses.
