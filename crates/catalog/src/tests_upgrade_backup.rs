@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::db::DB_FILE;
 use crate::journal::{LOG, SNAPSHOT, VERSION};
 use crate::tests_v4::{Scratch, older_store, photo, stored_meta};
-use crate::upgrade_backup::{FAULT, Fault, README};
+use crate::upgrade_backup::{CopyControl, FAULT, Fault, README};
 use crate::*;
 
 fn open(dir: &Path) -> Result<(Journal, Catalog, LoadReport)> {
@@ -349,7 +349,7 @@ fn a_named_tree_is_copied_whole_and_a_plain_folder_one_level() {
     std::fs::write(from.join("fills").join("7").join("a-0.lcpatch"), vec![9u8; 5000]).unwrap();
     std::fs::write(from.join("fills").join("7").join("edge").join("b-0.lcpatch"), b"edge").unwrap();
     let names = ["fills".to_string()];
-    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names).unwrap();
+    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names, &CopyControl::NONE).unwrap();
     assert_eq!(std::fs::read(to.join("fills/7/a-0.lcpatch")).unwrap(), vec![9u8; 5000]);
     assert_eq!(std::fs::read(to.join("fills/7/edge/b-0.lcpatch")).unwrap(), b"edge");
     assert_eq!(std::fs::read(to.join("fills/top.json")).unwrap(), b"top");
@@ -369,6 +369,6 @@ fn a_tree_that_is_a_link_is_not_followed() {
     std::fs::write(elsewhere.join("x"), b"not the library's").unwrap();
     std::os::unix::fs::symlink(&elsewhere, from.join("fills")).unwrap();
     let names = ["fills".to_string()];
-    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names).unwrap();
+    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names, &CopyControl::NONE).unwrap();
     assert!(!to.join("fills").exists(), "the link was not followed");
 }

@@ -11,6 +11,8 @@
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup_ui;
 pub mod book;
 pub mod brush_live;
 pub mod button;
@@ -28,6 +30,8 @@ mod command_error;
 pub mod comments_ui;
 mod json_ext;
 pub(crate) mod overlay_rule;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_ui;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {
@@ -119,6 +123,7 @@ mod notes_view;
 pub mod notifications;
 pub mod onboarding;
 pub mod overlay;
+pub mod panel_widths;
 pub mod panels;
 pub mod pick;
 pub mod plate;
@@ -137,6 +142,7 @@ pub mod reload;
 pub mod render;
 pub mod render_dng_task;
 pub mod run_presets_ui;
+pub mod second_swap;
 pub mod settings_screen;
 mod settings_search;
 mod sharp_hold;
@@ -196,6 +202,8 @@ mod tests_background_clicks;
 mod tests_background_prep;
 #[cfg(test)]
 mod tests_backgrounds;
+#[cfg(test)]
+mod tests_backup_ui;
 #[cfg(test)]
 mod tests_bar_buttons;
 #[cfg(test)]
@@ -425,6 +433,8 @@ mod tests_masking;
 #[cfg(test)]
 mod tests_masking_layout;
 #[cfg(test)]
+mod tests_menu_keys;
+#[cfg(test)]
 mod tests_menu_toggles;
 #[cfg(test)]
 mod tests_menubar;
@@ -457,6 +467,8 @@ mod tests_panel_keys;
 #[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
+mod tests_panel_widths;
+#[cfg(test)]
 mod tests_panels;
 #[cfg(test)]
 mod tests_phone_viewer_memory;
@@ -466,6 +478,8 @@ mod tests_pickers;
 mod tests_pixel_shift;
 #[cfg(test)]
 mod tests_plugin_choose;
+#[cfg(test)]
+mod tests_plugin_guard;
 #[cfg(test)]
 mod tests_plugin_jobs;
 #[cfg(test)]
@@ -525,6 +539,8 @@ mod tests_sam_setup;
 #[cfg(test)]
 mod tests_scroll;
 #[cfg(test)]
+mod tests_second_swap;
+#[cfg(test)]
 mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
@@ -554,6 +570,8 @@ mod tests_speed_edit;
 mod tests_stand_in_crop;
 #[cfg(test)]
 mod tests_surface;
+#[cfg(test)]
+mod tests_switch_drain;
 #[cfg(test)]
 mod tests_switch_library;
 #[cfg(test)]
@@ -608,6 +626,8 @@ mod tests_witchcraft;
 mod tests_wording;
 #[cfg(test)]
 mod tests_zoom;
+#[cfg(test)]
+mod tests_zoom_control;
 #[cfg(test)]
 mod tests_zoom_keys;
 
@@ -940,14 +960,18 @@ pub struct Perf {
     pub was_busy: bool,
 }
 
-/// Quit Anyway waiting for the tasks it asked to stop, and those that must finish (`panels::notices`).
+/// Quit Anyway or Switch Anyway waiting for the tasks it asked to stop, and those that must finish
+/// (`panels::notices`): one wait, one card, and what comes after it ([`AfterDrain`]).
 #[derive(Clone, Debug)]
-pub struct QuitDrain {
+pub struct TaskDrain {
     /// egui's clock (seconds) when the wait began: `Instant::now` panics in the browser.
     pub started: f64,
-    /// The app's timer: the process ends when it runs out, whatever is still running.
+    /// The app's timer: when it runs out a quit ends the process, whatever is still running, and a switch is given up
+    /// (the catalog open stays open).
     pub timeout: std::time::Duration,
-    /// Stops the watchdog when the drain ends ([`QuitDrain::finish`]), or when the last copy goes.
+    /// What happens once the tasks have stopped.
+    pub then: AfterDrain,
+    /// Stops the watchdog when the drain ends ([`TaskDrain::finish`]), or when the last copy goes.
     watch: std::sync::Arc<DrainWatch>,
 }
 
@@ -979,11 +1003,32 @@ pub(crate) fn end_process() {
     std::process::exit(0);
 }
 
-impl QuitDrain {
+impl TaskDrain {
     /// The wait is over (the frame loop is ending it): the watchdog stands down now, not when the last clone of this
     /// drain is dropped, which is after the quit's saves, where the watchdog could end the process in the middle of them.
     pub fn finish(&self) {
         self.watch.finish();
+    }
+
+    /// The wait after Switch Anyway: once the tasks have stopped, `switch` runs. No watchdog: the process doesn't end
+    /// on it, and a window that draws no frames meanwhile ends the wait when it draws again.
+    pub fn for_switch(now: f64, switch: PendingSwitch) -> Self {
+        Self::for_switch_with(now, switch, lcc_engine::activity::QUIT_DRAIN)
+    }
+
+    /// [`for_switch`](Self::for_switch) with its own timer (a test's).
+    pub(crate) fn for_switch_with(now: f64, switch: PendingSwitch, timeout: std::time::Duration) -> Self {
+        Self { started: now, timeout, then: AfterDrain::Switch(switch), watch: std::sync::Arc::new(DrainWatch::default()) }
+    }
+
+    /// The wait is a catalog switch's.
+    pub fn is_switch(&self) -> bool {
+        matches!(self.then, AfterDrain::Switch(_))
+    }
+
+    /// What a request refused while the app waits is told.
+    pub fn refusal(&self) -> &'static str {
+        if self.is_switch() { "the app is switching catalogs" } else { "the app is shutting down" }
     }
 
     pub fn start(now: f64, ctx: &egui::Context, activity: &lcc_engine::activity::Activity) -> Self {
@@ -1032,8 +1077,26 @@ impl QuitDrain {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (ctx, activity, ends_process, grace);
-        Self { started: now, timeout, watch }
+        Self { started: now, timeout, then: AfterDrain::Quit, watch }
     }
+}
+
+/// What a [`TaskDrain`] leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AfterDrain {
+    /// The app ends (Quit Anyway).
+    Quit,
+    /// Another catalog opens (Switch Anyway).
+    Switch(PendingSwitch),
+}
+
+/// A command that closes the catalog open (Open Catalog, New Catalog, Rename Catalog, a Lightroom import into a new
+/// catalog), held while the user is asked about the tasks running and while they stop; it runs again, with
+/// everything already chosen in `params`, once they have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSwitch {
+    pub command: &'static str,
+    pub params: Value,
 }
 
 /// Why quitting stopped to ask first (`panels::notices`).
@@ -1045,13 +1108,24 @@ pub enum QuitPrompt {
     Tasks(String),
     /// A library backup is due (Library Settings ▸ Back up library): Back Up and Quit, or Skip This Time.
     Backup(String),
+    /// The backup the quit prompt started could not be made (the text says why): Try Again, Quit Anyway, or Cancel.
+    BackupFailed(String),
+    /// Not a quit: opening another catalog (`then`) would cut short the tasks running: Switch Anyway, or Cancel.
+    Switch { text: String, then: PendingSwitch },
+    /// The backup was made without some of its caches (the text says which): Quit Anyway, or Cancel.
+    BackupIncomplete(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::Backup(text) => text,
+            QuitPrompt::Unsaved(text)
+            | QuitPrompt::Tasks(text)
+            | QuitPrompt::Backup(text)
+            | QuitPrompt::BackupFailed(text)
+            | QuitPrompt::Switch { text, .. } => text,
+            | QuitPrompt::BackupIncomplete(text) => text,
         }
     }
 }
@@ -1102,12 +1176,16 @@ pub struct LccApp {
     pub headless_host: bool,
     /// Warnings to show one at a time (damaged settings files…, issue #103).
     pub notices: Vec<String>,
-    /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
+    /// Quitting (or a catalog switch) was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
-    /// Quit Anyway asked running tasks to stop and is waiting for them: input is refused until the process ends.
-    pub quit_drain: Option<QuitDrain>,
+    /// Quit Anyway (or Switch Anyway) asked running tasks to stop and is waiting for them: input is refused until the
+    /// process ends (or the switch is made or given up).
+    pub task_drain: Option<TaskDrain>,
+    /// Switch Anyway was chosen and the tasks have stopped: the held command runs now without asking again (nor its
+    /// own nested switch, a Lightroom import's New Catalog).
+    pub switch_answered: bool,
     /// The Tasks question has been answered (Quit Anyway) and the drain is over: the quit goes on to its other
     /// questions without asking about tasks again, whatever started during the wait.
     pub quit_tasks_answered: bool,
@@ -1125,6 +1203,11 @@ pub struct LccApp {
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
+    /// What to do when the backup being built ends ([`backup_ui`]); `None` when none runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub backup_after: Option<backup_ui::After>,
+    /// A quit was asked for while a restore ran: it goes ahead when the restore has ended.
+    pub quit_after_restore: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     midi_rx: Option<Receiver<lcc_engine::midi::Action>>,
     /// Re-reads the MIDI map file (`midi.reload`); the host app provides it with the MIDI input.
@@ -1170,6 +1253,9 @@ pub struct LccApp {
     pub copied: Option<String>,
     /// Native file dialogs up for commands (`pick`): each command runs again when its closes.
     pub(crate) pending_picks: Vec<pick::Pending>,
+    /// The command a large job's question, or a refusal's offer to use the disk, is about: run again with the answer.
+    /// Not in the dialog, which is copied every frame and this may name very many photos.
+    pub(crate) pending_job: Option<(String, Value)>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1358,8 +1444,14 @@ pub struct LccApp {
     preview_window: Option<bool>,
     /// The open catalog's window records, saved with it and applied when it opens.
     pub catalog_windows: window_config::CatalogWindows,
+    /// The open catalog's side column widths, per module, saved with it ([`panel_widths`]).
+    pub panel_widths: panel_widths::PanelWidths,
     /// The Secondary Display's window between frames.
     pub(crate) second_host: panels::second::Host,
+    /// What the two displays showed at the last frame's start, to settle a Grid on both (`second_swap`).
+    displays_seen: Option<second_swap::Seen>,
+    /// `second_swap::reconcile` is running: the commands it runs don't settle a Grid of their own.
+    swapping: bool,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// The GPU device is to be made in the background once the window has drawn
@@ -1469,7 +1561,16 @@ impl LccApp {
     /// cancelled close would also stand in the way of a logoff or shutdown.
     #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
-        if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
+        // a restore is moving the catalog's files: the window stays with its card, and only Quit is taken as a quit
+        if self.session.restore_running() {
+            return true;
+        }
+        if self.quit_confirmed
+            || self.quit_prompt.is_some()
+            || self.task_drain.is_some()
+            || self.session.backup_running()
+            || self.session.library.is_none()
+        {
             return false;
         }
         // (with the list already up, ⌘W leaves it there; over any other window it's the close it always was)
@@ -1596,13 +1697,17 @@ impl LccApp {
             notices: vec![],
             quit_prompt: None,
             quit_confirmed: false,
-            quit_drain: None,
+            task_drain: None,
+            switch_answered: false,
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
             system_quit_owed: false,
             app_closing: false,
             exit_backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            backup_after: None,
+            quit_after_restore: false,
             control_rx: None,
             midi_rx: None,
             midi_reload: None,
@@ -1624,6 +1729,7 @@ impl LccApp {
             drop_pending: vec![],
             copied: None,
             pending_picks: vec![],
+            pending_job: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -1713,7 +1819,10 @@ impl LccApp {
             window_is_fullscreen: false,
             preview_window: None,
             catalog_windows: Default::default(),
+            panel_widths: Default::default(),
             second_host: Default::default(),
+            displays_seen: None,
+            swapping: false,
             gpu_applied: None,
             gpu_warm_up_pending: false,
             gpu_cards_applied: None,
@@ -1820,7 +1929,47 @@ impl LccApp {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_typed(id, params).map_err(|e| e.message)
+        // (kept only where a yes would run the command again)
+        let again = (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone());
+        self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+    }
+
+    /// Names the photos in `params`, so that an answer is about the photos asked about, not whatever is selected
+    /// when the person gives it.
+    fn pin_photos(&mut self, id: &str, params: &mut Value) {
+        if params.get("ids").is_none() && params.get("document").is_none() {
+            let ids: Vec<u64> = print_ui::job_photos(self, id == "printui.printOne").iter().map(|p| p.0).collect();
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.insert("ids".into(), serde_json::json!(ids));
+            *params = Value::Object(object);
+        }
+    }
+
+    /// What a person is shown for a typed error that needs more than a line: a large job asks, and one too large
+    /// for this computer opens a dialog with its figures (and the disk, where that would do), so no menu, key or
+    /// button drops it. Every other error is its message.
+    fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
+        if e.kind == ErrorKind::NeedsConfirmation
+            && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
+            && let Some(mut params) = again.clone()
+        {
+            self.pin_photos(id, &mut params);
+            self.pending_job = Some((id.to_string(), params));
+            self.ui.dialog = Some(state::Dialog::PrintReview { review });
+            return Ok(serde_json::json!({"asked": true, "dialog": "printReview"}));
+        }
+        if e.kind == ErrorKind::ResourceLimit
+            && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value::<lcc_engine::refusal::Refusal>(d).ok())
+        {
+            // kept only where the refusal offers another way to run it
+            self.pending_job = again.filter(|_| refusal.disk_offer().is_some()).map(|mut params| {
+                self.pin_photos(id, &mut params);
+                (id.to_string(), params)
+            });
+            self.ui.dialog = Some(state::Dialog::JobRefusal { refusal });
+            return Ok(serde_json::json!({"asked": true, "dialog": "jobRefusal"}));
+        }
+        Err(e.message)
     }
 
     /// Run `f`, in which the app moves the view by itself (an import showing what it brought in, the Import tab
@@ -1835,6 +1984,14 @@ impl LccApp {
     /// [`LccApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        let before = second_swap::Seen::of(self);
+        let result = self.run_typed_inner(id, params);
+        // Grid is in one place: a command that put it on both displays hands it to whoever asked
+        second_swap::reconcile(self, before);
+        result
+    }
+
+    fn run_typed_inner(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
         let id = &*lcc_engine::canonical_id(id);
         self.note_ran(id);
         if matches!(id, "faces.splitUnknown" | "faces.maintain" | "faces.rejectSuggestions" | "faces.undoSuggestionDecision") {
@@ -1862,6 +2019,23 @@ impl LccApp {
         }
         if video_ui::blocked(self, id) {
             return Err(CommandError::from(i18n::tr(video_ui::NOT_FOR_VIDEO).to_string()));
+        }
+        // the commands that render many photos at once have their own functions, which keep a refusal's figures
+        let job = match id {
+            "app.contactSheet" => Some(menus::contact_sheet_command(self, &params)),
+            "book.export" => Some(book::export_command(self, id, &params)),
+            "slideshow.export" | "slideshow.exportJpeg" | "slideshow.exportPdf" | "slideshow.exportVideo" => {
+                slideshow_ui::job_command(self, id, &params)
+            }
+            "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
+            _ => print_ui::job_command(self, id, &params),
+        };
+        if let Some(r) = job {
+            if r.is_ok() {
+                docking::reveal_command(self, id)?;
+            }
+            return r;
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if r.is_ok() {
@@ -1945,6 +2119,14 @@ impl LccApp {
                     .and_then(|photo| self.session.develop_of(photo))
                     .map(|d| d.crop.aspect.map_or(serde_json::json!("free"), |(w, h)| serde_json::json!([w as f64 / 100.0, h as f64 / 100.0])))
             };
+        }
+        // the paper area a print is asked about is the person's: kept with their settings
+        if let Ok(v) = &r
+            && id == "app.printConfirmArea"
+            && params.get("m2").is_some()
+        {
+            let mm2 = (v.get("m2").and_then(Value::as_f64).unwrap_or(0.0) * 1e6).round() as u64;
+            self.ui.settings.print_confirm_area_mm2 = if params.get("m2").is_some_and(Value::is_null) { 0 } else { mm2 };
         }
         if r.is_ok() && id == "library.toggleFilters" {
             // the search field shows the active text or semantic filter: empty while the filters are off, back with them
@@ -2045,6 +2227,15 @@ impl LccApp {
                 // Menu clicks can arrive before the next frame updates last_time.
                 let now = self.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(self.last_time);
                 self.ui.show_toast(Toast::new(ToastKind::Message, message, now));
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(v) = &r
+                    && id == "catalog.backup"
+                {
+                    let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default() {
+                        self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
+                    }
+                }
             }
         }
         match &r {
@@ -2526,8 +2717,8 @@ impl LccApp {
         use lcc_engine::midi::Action;
 
         let now = ctx.input(|i| i.time);
-        // the app is waiting for its tasks to stop before it ends: no new action starts
-        if self.quit_drain.is_some() {
+        // the app is waiting for its tasks to stop before it ends (or switches catalogs): no new action starts
+        if self.task_drain.is_some() {
             return;
         }
         if let Some(rx) = self.midi_rx.take() {
@@ -2638,10 +2829,10 @@ impl LccApp {
     fn drain_control(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.control_rx.take() else { return };
         while let Ok(req) = rx.try_recv() {
-            // the app is waiting for its tasks to stop before it ends: nothing new starts
-            if self.quit_drain.is_some() {
+            // the app is waiting for its tasks to stop before it ends (or opens another catalog): nothing new starts
+            if let Some(drain) = &self.task_drain {
                 if req.take() {
-                    let _ = req.reply.send(serde_json::json!({"ok": false, "error": "the app is shutting down"}));
+                    let _ = req.reply.send(serde_json::json!({"ok": false, "error": drain.refusal()}));
                 }
                 continue;
             }
@@ -2680,6 +2871,13 @@ impl LccApp {
             }
         }
         self.control_rx = Some(rx);
+    }
+
+    /// The screenshot requests: what the host delivered, then what is ready to be asked for. Also while a backup or restore
+    /// holds the rest of the frame, or a script watching its card would wait until it had ended.
+    fn screenshots(&mut self, ctx: &egui::Context) {
+        self.collect_screenshots(ctx);
+        self.issue_screenshots(ctx);
     }
 
     /// Advance pending screenshots: wait (≥ 3 frames, ≥ 120 ms) until no renders are in flight
@@ -2838,6 +3036,12 @@ impl LccApp {
 
     /// Per-frame logic before layout (control channel, renders, shortcuts, drops).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // a view the last frame's interface set directly (not by a command) may have put Grid on both displays
+        // (and settings written before Grid lived in one place can hold it on both: the main window keeps it)
+        self.swapping = false; // a panic caught inside a swap must not leave it off for good
+        let before = self.displays_seen.unwrap_or_else(|| second_swap::Seen::of(self).both_in_grid());
+        second_swap::reconcile(self, before);
+        self.displays_seen = Some(second_swap::Seen::of(self));
         // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_logic` in the in-flight file)
         let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_logic", lcc_diag::Class::Top, &[]);
         self.logic_frame(ctx);
@@ -2855,6 +3059,7 @@ impl LccApp {
         // painting on the loupe (OneSlips, NOTES-1028 note 29): a brush stroke in progress and a moment after it
         let now = ctx.input(|i| i.time);
         window_config::tick(self, ctx, now);
+        panel_widths::tick(self, ctx, now);
         let painting = matches!(self.gesture, Some(panels::detail::Gesture::Brush { .. }));
         if painting {
             self.paint_hold_until = now + panels::detail::PAINT_HOLD_SECS;
@@ -2982,6 +3187,19 @@ impl LccApp {
         }
         if !self.synthetic.is_empty() {
             ctx.request_repaint();
+        }
+        // a backup being built is of the library as it was: what would change it waits for as long as it takes (input and
+        // the control channel, above, go on: the card's Cancel is one of them)
+        #[cfg(not(target_arch = "wasm32"))]
+        if backup_ui::hold(self, ctx) {
+            self.screenshots(ctx);
+            return;
+        }
+        // a restore being made: the session holds no library until it ends, and what the frame would do waits
+        #[cfg(not(target_arch = "wasm32"))]
+        if restore_ui::hold(self, ctx) {
+            self.screenshots(ctx);
+            return;
         }
         self.renderer.poll(ctx, &mut self.session);
         self.lap(&mut lap, "logic.renders");
@@ -3181,8 +3399,7 @@ impl LccApp {
         self.lap(&mut lap, "logic.masks");
         enhance_pump::pump(self, ctx);
         self.lap(&mut lap, "logic.enhance");
-        self.collect_screenshots(ctx);
-        self.issue_screenshots(ctx);
+        self.screenshots(ctx);
         edit_in::show(self, ctx);
         video_ui::sync_focus(self, ctx);
         self.lap(&mut lap, "logic.editIn");
@@ -3201,8 +3418,9 @@ impl LccApp {
     /// presets, photos and folders go to the import review (or straight in, Settings ▸ Import).
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        // the app is waiting for its tasks to stop before it ends: a drop starts nothing (an import, a review…)
-        if self.quit_drain.is_some() {
+        // the app is waiting for its tasks to stop before it ends (or switches catalogs): a drop starts nothing (an
+        // import, a review…)
+        if self.task_drain.is_some() {
             return;
         }
         let dropped: Vec<String> =
@@ -3374,6 +3592,10 @@ impl LccApp {
             self.session.segmenter.dir = if sam3.is_empty() { lcc_engine::config::default_sam3_dir() } else { Some(std::path::PathBuf::from(&sam3)) };
         }
         self.sam3_applied = Some(sam3);
+        // (0, or a stored figure out of range, is the usual area)
+        self.session.print_confirm_area_mm2 = Some(self.ui.settings.print_confirm_area_mm2)
+            .filter(|mm2| (10_000..=1_000_000_000).contains(mm2))
+            .unwrap_or(lcc_print::review::CONFIRM_AREA_MM2);
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {
@@ -3830,12 +4052,19 @@ impl LccApp {
         self.hover_preview = None;
         // …and the histogram sets this while the pointer rests on a clipping indicator
         self.clipping_preview = false;
-        self.ai_mask_detail(&ctx);
+        // (a backup being built is of the library as it was: what commits a finished job's result waits for it, as the
+        // polls in `logic` do behind `backup_ui::hold`)
+        let held = self.session.backup_running();
+        if !held {
+            self.ai_mask_detail(&ctx);
+        }
         // (lapped like the panels: a slow frame's log names what cost it)
         let mut lap = now_ms();
         self.background_prep(&ctx);
         self.lap(&mut lap, "prep.tick");
-        crate::panels::genfill::frame(self, &ctx);
+        if !held {
+            crate::panels::genfill::frame(self, &ctx);
+        }
         self.place_names_outcome(&ctx);
         if self.ui.fullscreen {
             // full-screen preview: the photo alone on black (the running tasks still say so,
@@ -3915,16 +4144,23 @@ impl LccApp {
         panels::plugins::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         camera_roll::prompt(self, &ctx);
-        export_task::poll(self, &ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        panels::plugins::poll(self, &ctx);
+        let held = self.session.backup_running();
+        if !held {
+            export_task::poll(self, &ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            panels::plugins::poll(self, &ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         panels::marketplace::poll(self, &ctx);
-        render_dng_task::poll(self, &ctx);
-        dng_update_task::poll(self, &ctx);
+        if !held {
+            render_dng_task::poll(self, &ctx);
+            dng_update_task::poll(self, &ctx);
+        }
         machine_test::poll(self, &ctx);
         panels::activity::show(self, &ctx);
-        export_task::poll_photos(self, &ctx);
+        if !held {
+            export_task::poll_photos(self, &ctx);
+        }
         pick::poll(self, &ctx);
         help_link::poll(self, &ctx);
         camera_roll::poll(self, &ctx);

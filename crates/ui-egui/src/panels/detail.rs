@@ -4146,20 +4146,29 @@ pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {
 }
 
 /// The loupe's own click and drag (also Space's hand over a tool, `space_hand`): a click toggles
-/// Fit ↔ the chosen click-zoom ratio at the clicked point, a drag pans when zoomed.
+/// Fit or Fill → the zoom control's percentage at the clicked point and back to its Fit/Fill choice, a
+/// drag pans when zoomed.
 pub(crate) fn click_zoom_and_pan(app: &mut LccApp, resp: &egui::Response, img: Rect, canvas: Rect) {
     let zoomed = zoomed(img, canvas);
-    if resp.double_clicked() || (resp.clicked() && !zoomed) {
-        if let Some(q) = resp.interact_pointer_pos() {
+    // a double-click on the Library loupe's photo returns to the grid, as in Lightroom; its first click
+    // toggled the zoom, and this one toggles it back (below) before leaving, so the zoom is as it was
+    let to_grid = resp.double_clicked() && app.ui.view == crate::state::ViewMode::Detail && app.ui.module == crate::module::ModuleId::Library;
+    if resp.double_clicked() || resp.clicked() {
+        // from Fit or Fill the click zooms to the control's percentage, centred where it landed; from a
+        // percentage it goes back to the control's Fit/Fill choice
+        if matches!(app.ui.zoom, Zoom::Fit | Zoom::Fill)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
             let u = ((q.x - img.left()) / img.width()).clamp(0.0, 1.0);
             let v = ((q.y - img.top()) / img.height()).clamp(0.0, 1.0);
             app.ui.pan = (u, v);
         }
-        app.ui.zoom = if matches!(app.ui.zoom, Zoom::Fit) { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
+        app.ui.zoom = app.ui.click_zoom_next();
         app.ui.zoom_anim = true;
-    } else if resp.clicked() && zoomed {
-        app.ui.zoom = Zoom::Fit;
-        app.ui.zoom_anim = true;
+        if to_grid {
+            crate::menus::loupe_to_grid(app);
+            return;
+        }
     }
     if zoomed && resp.dragged() {
         pan_image(app, canvas, img, resp.drag_delta());

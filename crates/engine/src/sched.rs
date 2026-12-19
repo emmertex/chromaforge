@@ -16,6 +16,29 @@ use serde_json::Value;
 
 use crate::Session;
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static DEAF_TO_THE_SCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For tests whose outcome depends on background work getting done. What is on screen is one fact for the whole process,
+/// so another test with a picture on screen would pause this one's scans, for as long as such tests keep coming. After
+/// this call, sessions driven from this thread don't pause for the screen; their own batch work still holds them.
+#[cfg(any(test, feature = "test-support"))]
+pub fn dont_wait_for_other_screens() {
+    DEAF_TO_THE_SCREEN.with(|d| d.set(true));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn deaf_to_the_screen() -> bool {
+    DEAF_TO_THE_SCREEN.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn deaf_to_the_screen() -> bool {
+    false
+}
+
 /// The kinds of activity rows that are the user's own batch work (rank 2): rank 3 waits while one runs. The
 /// background scans' own rows (`mlIndex`, `faces`, `eyes`, `previews`) are not among them.
 pub const USER_BATCH_KINDS: [&str; 9] = ["export", "import", "merge", "benchmark", "lightroom", "aiMasks", "denoise", "upright", "pluginJob"];
@@ -31,7 +54,7 @@ impl Session {
         if self.preview_build.as_ref().is_some_and(|b| b.running() && !b.background && !b.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
             return Some("previews");
         }
-        if crate::prep::foreground_busy() {
+        if crate::prep::foreground_busy() && !deaf_to_the_screen() {
             return Some("screen");
         }
         None
@@ -97,5 +120,23 @@ mod tests {
             s.execute("ml.pump", &json!({"pace": "full"})).unwrap();
             assert_eq!(s.ml_pace_name(), "full", "it picks up once the export is done");
         }
+    }
+
+    #[test]
+    fn a_thread_that_asked_not_to_wait_for_the_screen_still_waits_for_its_own_batch_work() {
+        let _screen = crate::prep::TestHold::new();
+        let s = Session::new();
+        assert_eq!(s.spare_held(), Some("screen"));
+        // (on a thread of its own: the choice is the thread's, and the test threads are reused)
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let s = Session::new();
+                crate::sched::dont_wait_for_other_screens();
+                assert_eq!(s.spare_held(), None);
+                let _export = s.activity.start_batch("export", "Exporting", Cancel::Yes);
+                assert_eq!(s.spare_held(), Some("export"));
+            });
+        });
+        assert_eq!(s.spare_held(), Some("screen"), "other threads still wait");
     }
 }
