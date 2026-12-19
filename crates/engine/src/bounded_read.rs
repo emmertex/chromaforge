@@ -15,26 +15,8 @@ use crate::io_sched::job::{ByteKind, Side};
 /// Most bytes of a photo, video or other media file read into memory (upstream #3703).
 pub const MAX_MEDIA_BYTES: u64 = 8 << 30;
 
-/// Why [`read_bounded`] refused a file.
-#[derive(Debug)]
-pub enum ReadError {
-    /// The file can't be found, opened or read.
-    Io(std::io::Error),
-    /// A folder, FIFO, device or socket, not a regular file.
-    NotAFile,
-    /// Larger than the cap; the size is the length the file reports.
-    TooLarge(u64),
-}
-
-impl std::fmt::Display for ReadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReadError::Io(e) => write!(f, "{e}"),
-            ReadError::NotAFile => f.write_str("not a regular file"),
-            ReadError::TooLarge(n) => write!(f, "{n} bytes is too large"),
-        }
-    }
-}
+/// Why [`read_bounded`] refused a file (the one error of [`lcc_readcap`]).
+pub use lcc_readcap::ReadError;
 
 /// The bytes of the regular file at `path`, at most `max` of them.
 pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ReadError> {
@@ -45,17 +27,15 @@ pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ReadError> {
 /// destination is read back: [`ByteKind::ReadBack`]).
 pub(crate) fn read_bounded_as(path: &Path, max: u64, kind: ByteKind) -> Result<Vec<u8>, ReadError> {
     on(kind.side());
-    let meta = std::fs::metadata(path).map_err(ReadError::Io)?;
-    if !meta.is_file() {
-        return Err(ReadError::NotAFile);
+    // the open (a plain file, a link followed, the same file once open) is `lcc_readcap`'s; the read is counted here
+    let (file, len) = lcc_readcap::open_read(path, lcc_readcap::Follow::Links)?;
+    if len > max {
+        return Err(ReadError::TooLarge(len));
     }
-    if meta.len() > max {
-        return Err(ReadError::TooLarge(meta.len()));
-    }
-    let mut file = counting_as(kind, std::fs::File::open(path).map_err(ReadError::Io)?);
+    let mut file = counting_as(kind, file);
     let mut out = Vec::new();
     // (the counting reader hides the file's own size hint from `read_to_end`: reserve it here, best effort)
-    let hint = usize::try_from(meta.len().min(max.saturating_add(1))).unwrap_or(0);
+    let hint = usize::try_from(len.min(max.saturating_add(1))).unwrap_or(0);
     let _ = out.try_reserve_exact(hint);
     file.read_to_end_at_most(&mut out, max.saturating_add(1)).map_err(ReadError::Io)?;
     if out.len() as u64 > max {

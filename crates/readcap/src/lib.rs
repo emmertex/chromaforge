@@ -1,0 +1,199 @@
+//! Reading a whole file a user, a preset or another program named, with a size cap that holds.
+//!
+//! `metadata().len()` then `fs::read` is not a cap: a FIFO, a device or a `/proc` file reports 0 bytes, so opening a FIFO
+//! hangs the caller and reading `/dev/zero` grows until the process aborts; and a file that grows between the check and
+//! the read is read whole. Every place the app reads a file it did not write itself, or must not trust, goes through
+//! here instead:
+//!
+//! - the name must be a **plain file** (not a folder, FIFO, device or socket) when looked at, and the file opened must
+//!   still be that same file (a swap between the look and the open is caught, on Unix by device and inode);
+//! - a **link** is followed only where the caller says so ([`Follow::Links`]: a photo a user keeps behind a link) and is
+//!   refused where it must not be ([`Follow::Never`]: the app's own files, where a link is planted);
+//! - at most `max + 1` bytes are ever read, so a file that grew past the check is refused too, and nothing larger than
+//!   the file is reserved up front.
+//!
+//! Also here, for the callers that read an open handle (a locked marker file): [`read_prefix_from`] and
+//! [`read_to_end_at_most`].
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Why a file was not read.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The file can't be found, opened or read.
+    Io(io::Error),
+    /// A folder, FIFO, device or socket (or a link, where links are refused), not a plain file.
+    NotAFile,
+    /// Larger than the cap; the size is the length the file reports, or the bytes read before stopping.
+    TooLarge(u64),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Io(e) => write!(f, "{e}"),
+            ReadError::NotAFile => f.write_str("not a regular file"),
+            ReadError::TooLarge(n) => write!(f, "{n} bytes is too large"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<io::Error> for ReadError {
+    fn from(e: io::Error) -> Self {
+        ReadError::Io(e)
+    }
+}
+
+/// Whether a link is followed to the plain file it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Follow {
+    /// A link to a plain file is that file (a photo, a preset a user keeps behind a link).
+    Links,
+    /// A link is not a plain file: the app's own files are never read through one.
+    Never,
+}
+
+/// Windows: open the link itself, not what it points to.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Why [`open_inner`] did not give a file.
+enum Failure {
+    /// The look or the open failed (`NotFound` among them).
+    Io(io::Error),
+    /// The name is not a plain file.
+    NotPlain,
+    /// The name turned into something else between the look and the open.
+    Swapped,
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Failure::Io(e)
+    }
+}
+
+fn open_inner(path: &Path, opts: &OpenOptions, follow: Follow) -> Result<File, Failure> {
+    let before = match follow {
+        Follow::Never => std::fs::symlink_metadata(path)?,
+        Follow::Links => std::fs::metadata(path)?,
+    };
+    if !before.file_type().is_file() {
+        return Err(Failure::NotPlain);
+    }
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut opts = opts.clone();
+    #[cfg(windows)]
+    if follow == Follow::Never {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let f = opts.open(path)?;
+    let after = f.metadata()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        after.dev() == before.dev() && after.ino() == before.ino()
+    };
+    #[cfg(not(unix))]
+    let same = after.file_type().is_file();
+    if !same {
+        return Err(Failure::Swapped);
+    }
+    Ok(f)
+}
+
+/// The one "open a plain file": the name must be a plain file when looked at (a link counts as the file it names only
+/// with [`Follow::Links`]), and the file opened must still be the same one (Unix: same device and inode; elsewhere: a
+/// plain file still), so a swap between the look and the open is caught too. `refused` is the error for a name that is
+/// not a plain file, `swapped` the one for a name that turned into something else while it was opened; `NotFound` and
+/// the other errors of the look and the open pass through. `opts` must not create or truncate.
+pub fn open_plain(
+    path: &Path,
+    opts: &OpenOptions,
+    follow: Follow,
+    refused: fn(&Path) -> io::Error,
+    swapped: fn(&Path) -> io::Error,
+) -> io::Result<File> {
+    open_inner(path, opts, follow).map_err(|f| match f {
+        Failure::Io(e) => e,
+        Failure::NotPlain => refused(path),
+        Failure::Swapped => swapped(path),
+    })
+}
+
+/// Open `path` to read, as a plain file ([`open_plain`]), with the length it reports.
+pub fn open_read(path: &Path, follow: Follow) -> Result<(File, u64), ReadError> {
+    let file = open_inner(path, OpenOptions::new().read(true), follow).map_err(|f| match f {
+        Failure::Io(e) => ReadError::Io(e),
+        Failure::NotPlain => ReadError::NotAFile,
+        Failure::Swapped => ReadError::Io(io::Error::other("the file changed while it was being opened; try again")),
+    })?;
+    let len = file.metadata()?.len();
+    Ok((file, len))
+}
+
+/// Read `r` to its end into `out`, at most `limit` bytes; returns how many were read. (`Read::take(limit).read_to_end`,
+/// named for what it is used for.)
+pub fn read_to_end_at_most(r: &mut impl Read, out: &mut Vec<u8>, limit: u64) -> io::Result<usize> {
+    r.take(limit).read_to_end(out)
+}
+
+/// The bytes of the plain file at `path`, at most `max` of them: a link is followed or refused as `follow` says; a file
+/// that reports more than `max` is refused without being read, and one that turns out longer (it grew, or reports no
+/// length) is refused after `max + 1` bytes.
+pub fn read_with(path: &Path, max: u64, follow: Follow) -> Result<Vec<u8>, ReadError> {
+    let (mut file, len) = open_read(path, follow)?;
+    if len > max {
+        return Err(ReadError::TooLarge(len));
+    }
+    let mut out = Vec::new();
+    // (what the file reports, as a hint only: reserved best effort, so a lie about the length costs nothing)
+    let _ = out.try_reserve_exact(usize::try_from(len.min(max.saturating_add(1))).unwrap_or(0));
+    read_to_end_at_most(&mut file, &mut out, max.saturating_add(1))?;
+    if out.len() as u64 > max {
+        return Err(ReadError::TooLarge(out.len() as u64));
+    }
+    Ok(out)
+}
+
+/// [`read_with`] following links ([`Follow::Links`]).
+pub fn read(path: &Path, max: u64) -> Result<Vec<u8>, ReadError> {
+    read_with(path, max, Follow::Links)
+}
+
+/// [`read_with`] refusing a link ([`Follow::Never`]).
+pub fn read_no_follow(path: &Path, max: u64) -> Result<Vec<u8>, ReadError> {
+    read_with(path, max, Follow::Never)
+}
+
+/// [`read_with`] as text: the bytes must be UTF-8 (a file that is not is an `InvalidData` error).
+pub fn read_text(path: &Path, max: u64, follow: Follow) -> Result<String, ReadError> {
+    String::from_utf8(read_with(path, max, follow)?).map_err(|e| ReadError::Io(io::Error::new(io::ErrorKind::InvalidData, e.utf8_error())))
+}
+
+/// The first `max` bytes of the plain file at `path` (all of it when it is shorter): a file larger than `max` is not an
+/// error, it is cut. For the formats whose start says all that is wanted (a media file's Exif).
+pub fn read_prefix(path: &Path, max: u64, follow: Follow) -> Result<Vec<u8>, ReadError> {
+    let (mut file, len) = open_read(path, follow)?;
+    let mut out = Vec::new();
+    let _ = out.try_reserve_exact(usize::try_from(len.min(max)).unwrap_or(0));
+    read_to_end_at_most(&mut file, &mut out, max)?;
+    Ok(out)
+}
+
+/// The first `max` bytes of what `r` gives (an open file, a locked marker): never more, however long it goes on.
+pub fn read_prefix_from(mut r: impl Read, max: u64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    read_to_end_at_most(&mut r, &mut out, max)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;

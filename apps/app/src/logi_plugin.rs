@@ -73,11 +73,7 @@ fn yaml_version(text: &str) -> Option<String> {
 }
 
 fn package_version(path: &Path) -> Option<String> {
-    let len = std::fs::metadata(path).ok()?.len();
-    if len > lcc_surface::zip::MAX_ARCHIVE as u64 {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = lcc_readcap::read(path, lcc_surface::zip::MAX_ARCHIVE as u64).ok()?;
     let yaml = lcc_surface::zip::read_member(&bytes, "metadata/LoupedeckPackage.yaml").ok()?;
     yaml_version(&String::from_utf8_lossy(&yaml))
 }

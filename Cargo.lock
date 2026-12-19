@@ -4634,6 +4634,7 @@ dependencies = [
  "lcc-preview",
  "lcc-quitrequest",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-surface",
  "lcc-sysmem",
  "lcc-testkit",
@@ -4733,6 +4734,7 @@ dependencies = [
  "lcc-geom",
  "lcc-meta",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-sysmem",
  "lcc-testkit",
  "log",
@@ -4915,6 +4917,7 @@ dependencies = [
  "lcc-denoise-core",
  "lcc-onnxrt",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-testkit",
  "miniz_oxide 0.8.9",
  "proptest",
@@ -4964,6 +4967,7 @@ name = "lcc-diag"
 version = "26.50.2"
 dependencies = [
  "lcc-brand",
+ "lcc-readcap",
  "lcc-testkit",
  "serde",
  "serde_json",
@@ -5037,6 +5041,7 @@ dependencies = [
  "lcc-publish",
  "lcc-raster",
  "lcc-raw",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-segment",
  "lcc-sync",
@@ -5490,6 +5495,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "lcc-fuzzkit",
  "lcc-net",
+ "lcc-readcap",
  "lcc-sysmem",
  "lcc-testkit",
  "log",
@@ -5617,6 +5623,10 @@ dependencies = [
  "zune-jpeg",
  "zune-jpegxl",
 ]
+
+[[package]]
+name = "lcc-readcap"
+version = "26.50.2"
 
 [[package]]
 name = "lcc-scenes"

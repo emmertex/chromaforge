@@ -1,0 +1,159 @@
+use super::*;
+use std::io::Write;
+
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("lcc-readcap-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+    fn file(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn kind(r: Result<Vec<u8>, ReadError>) -> &'static str {
+    match r {
+        Ok(_) => "ok",
+        Err(ReadError::Io(_)) => "io",
+        Err(ReadError::NotAFile) => "not a file",
+        Err(ReadError::TooLarge(_)) => "too large",
+    }
+}
+
+/// The cap is inclusive: a file of `max` bytes is read, one of `max + 1` is not, and an empty file is a file.
+#[test]
+fn the_cap_is_inclusive() {
+    let d = Dir::new("cap");
+    let f = d.file("f", &[7u8; 100]);
+    assert_eq!(read(&f, 100).unwrap().len(), 100);
+    assert_eq!(read(&f, 101).unwrap().len(), 100);
+    assert!(matches!(read(&f, 99), Err(ReadError::TooLarge(100))));
+    assert_eq!(kind(read(&f, 0)), "too large");
+    let empty = d.file("e", b"");
+    assert!(read(&empty, 0).unwrap().is_empty());
+    assert!(read_no_follow(&empty, 0).unwrap().is_empty());
+}
+
+#[test]
+fn a_missing_file_is_an_io_error_naming_not_found_and_a_folder_is_not_a_file() {
+    let d = Dir::new("kinds");
+    match read(&d.0.join("nope"), 10) {
+        Err(ReadError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(kind(read(&d.0, 10)), "not a file");
+    assert_eq!(kind(read_no_follow(&d.0, 10)), "not a file");
+    assert!(read_prefix(&d.0, 10, Follow::Links).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_followed_only_where_the_caller_says() {
+    let d = Dir::new("links");
+    let real = d.file("real", b"abc");
+    let link = d.0.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(read(&link, 10).unwrap(), b"abc");
+    assert_eq!(kind(read_no_follow(&link, 10)), "not a file");
+    assert_eq!(read_text(&link, 10, Follow::Links).unwrap(), "abc");
+    assert!(read_text(&link, 10, Follow::Never).is_err());
+    // a link to a folder, and a dangling one
+    let to_dir = d.0.join("to-dir");
+    std::os::unix::fs::symlink(&d.0, &to_dir).unwrap();
+    assert_eq!(kind(read(&to_dir, 10)), "not a file");
+    let dangling = d.0.join("dangling");
+    std::os::unix::fs::symlink(d.0.join("gone"), &dangling).unwrap();
+    assert_eq!(kind(read(&dangling, 10)), "io");
+    assert_eq!(kind(read_no_follow(&dangling, 10)), "not a file");
+}
+
+/// A FIFO with no writer would block an open, and a device never ends: both are refused without being opened.
+#[cfg(unix)]
+#[test]
+fn a_fifo_or_a_device_is_refused_without_being_opened() {
+    let d = Dir::new("fifo");
+    let fifo = d.0.join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+    if made {
+        assert_eq!(kind(read(&fifo, 10)), "not a file");
+        assert_eq!(kind(read_no_follow(&fifo, 10)), "not a file");
+        assert!(read_prefix(&fifo, 10, Follow::Links).is_err());
+    } else {
+        eprintln!("no mkfifo: the FIFO case was not run");
+    }
+    assert_eq!(kind(read(Path::new("/dev/zero"), 10)), "not a file");
+    assert_eq!(kind(read(Path::new("/dev/null"), 10)), "not a file");
+}
+
+#[test]
+fn text_must_be_utf8_and_a_prefix_is_cut_not_refused() {
+    let d = Dir::new("text");
+    let ok = d.file("t", "héllo".as_bytes());
+    assert_eq!(read_text(&ok, 100, Follow::Links).unwrap(), "héllo");
+    let bad = d.file("b", &[0xff, 0xfe, b'a']);
+    match read_text(&bad, 100, Follow::Links) {
+        Err(ReadError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(kind(Ok(read_prefix(&bad, 2, Follow::Links).unwrap())), "ok");
+    assert_eq!(read_prefix(&bad, 2, Follow::Links).unwrap(), [0xff, 0xfe]);
+    assert_eq!(read_prefix(&bad, 3, Follow::Links).unwrap().len(), 3);
+    assert_eq!(read_prefix(&bad, 100, Follow::Links).unwrap().len(), 3);
+    assert!(read_prefix(&bad, 0, Follow::Links).unwrap().is_empty());
+}
+
+/// A handle is read no further than the cap, whatever it goes on to give.
+#[test]
+fn a_handle_is_read_no_further_than_the_cap() {
+    struct Endless;
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(b'x');
+            Ok(buf.len())
+        }
+    }
+    assert_eq!(read_prefix_from(Endless, 1000).unwrap().len(), 1000);
+    assert!(read_prefix_from(Endless, 0).unwrap().is_empty());
+    let mut v = Vec::new();
+    assert_eq!(read_to_end_at_most(&mut &b"abcdef"[..], &mut v, 4).unwrap(), 4);
+    assert_eq!(v, b"abcd");
+}
+
+/// `open_plain` hands back the caller's own errors for a name that is not a plain file, and the open's errors as they
+/// come.
+#[test]
+fn open_plain_reports_in_the_callers_words() {
+    fn refused(p: &Path) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("{} is refused", p.display()))
+    }
+    fn swapped(p: &Path) -> io::Error {
+        io::Error::other(format!("{} swapped", p.display()))
+    }
+    let d = Dir::new("plain");
+    let f = d.file("f", b"x");
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    assert!(open_plain(&f, &opts, Follow::Never, refused, swapped).is_ok());
+    let e = open_plain(&d.0, &opts, Follow::Links, refused, swapped).unwrap_err();
+    assert!(e.to_string().contains("is refused"), "{e}");
+    let e = open_plain(&d.0.join("missing"), &opts, Follow::Links, refused, swapped).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    // a growing file is still refused past the cap: the cap is on the bytes read, not on the length reported
+    let mut w = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+    w.write_all(&[1u8; 50]).unwrap();
+    assert!(matches!(read(&f, 50), Err(ReadError::TooLarge(51))));
+}

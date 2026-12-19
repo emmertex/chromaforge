@@ -30,6 +30,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("sysmem", Class::Layer(0)),
     // the one strict zip reader (directory, stored and deflated files, bounded)
     ("zipread", Class::Layer(0)),
+    // reading a file a user or a program named, up to a cap that holds (plain files only)
+    ("readcap", Class::Layer(0)),
     ("diag", Class::Layer(0)),
     ("hdrmeta", Class::Layer(0)),
     ("gpumem", Class::Layer(0)),
@@ -130,6 +132,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "tiff"],
     &["brand", "sysmem"],
     &["brand", "diag"],
+    // the recorder reads its own files up to a cap
+    &["readcap", "diag"],
     // the model downloader is a layer over the one HTTP stack
     &["brand", "net", "fetch"],
     &["brand", "onnxrt"],

@@ -16,6 +16,7 @@ craft-docpath = { workspace = true }
 lcc-filters = { workspace = true }
 lcc-brand = { workspace = true }
 lcc-zipread = { workspace = true }
+lcc-readcap = { workspace = true }
 lcc-geom = { workspace = true }
 lcc-color = { workspace = true }
 lcc-raster = { workspace = true }

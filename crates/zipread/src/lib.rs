@@ -150,7 +150,7 @@ impl End {
     /// Whether the directory is where it says in an archive of `archive_len` bytes and no larger than `max_directory`.
     pub fn check_fits(&self, archive_len: u64, max_directory: u64) -> Result<(), ZipError> {
         if self.dir_size > max_directory {
-            let limit = if max_directory % (1 << 20) == 0 { format!("{} MiB", max_directory >> 20) } else { format!("{} KiB", max_directory >> 10) };
+            let limit = if max_directory.is_multiple_of(1 << 20) { format!("{} MiB", max_directory >> 20) } else { format!("{} KiB", max_directory >> 10) };
             return format(&format!("the list of files is larger than the {limit} that is read"));
         }
         if self.dir_offset.saturating_add(self.dir_size) > archive_len {

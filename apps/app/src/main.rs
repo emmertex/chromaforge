@@ -384,7 +384,7 @@ fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) {
 /// `--memory` session, which leaves the disk as it found it).
 fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: bool) -> Option<String> {
     let m = marker?;
-    let reason = std::fs::read_to_string(m).ok()?;
+    let reason = lcc_readcap::read_text(m, 64 << 10, lcc_readcap::Follow::Links).ok()?;
     if !in_memory {
         let _ = std::fs::remove_file(m);
     }
@@ -469,10 +469,13 @@ fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
     Ok((ui, recovered))
 }
 
+/// The largest settings file read (a layout is some kilobytes; the file is not trusted).
+const MAX_PREFS_FILE: u64 = 16 * 1024 * 1024;
+
 fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> (Option<UiState>, Option<String>, bool) {
-    let bytes = match std::fs::read(path) {
+    let bytes = match lcc_readcap::read(path, MAX_PREFS_FILE) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false),
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false),
         Err(e) => {
             let msg = format!("The app settings ({}) couldn't be read: {e}. Defaults are used, and the file isn't overwritten.", path.display());
             return (None, Some(msg), true);
@@ -1162,11 +1165,12 @@ const MAX_SURFACE_FILE: u64 = 16 * 1024 * 1024;
 
 impl lcc_ui_egui::surface::SurfaceStore for SurfaceFile {
     fn load(&self) -> Result<Option<String>, String> {
-        match std::fs::metadata(&self.0) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        use lcc_readcap::{Follow, ReadError};
+        match lcc_readcap::read_text(&self.0, MAX_SURFACE_FILE, Follow::Links) {
+            Ok(text) => Ok(Some(text)),
+            Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(ReadError::TooLarge(_)) => Err(format!("{} is too large", self.0.display())),
             Err(e) => Err(format!("{}: {e}", self.0.display())),
-            Ok(m) if m.len() > MAX_SURFACE_FILE => Err(format!("{} is too large", self.0.display())),
-            Ok(_) => std::fs::read_to_string(&self.0).map(Some).map_err(|e| format!("{}: {e}", self.0.display())),
         }
     }
 
@@ -1393,7 +1397,7 @@ impl egui::DroppedFile for OpenedFile {
         &self.0
     }
     fn bytes(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.0).map_err(|e| e.to_string())
+        lcc_readcap::read(&self.0, lcc_engine::bounded_read::MAX_MEDIA_BYTES).map_err(|e| e.to_string())
     }
 }
 
