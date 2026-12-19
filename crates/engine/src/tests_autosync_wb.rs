@@ -181,7 +181,6 @@ fn a_preset_with_its_own_tint_on_a_jpeg_carries_that_tint() {
     assert!(close(wb(&s, b), (6500.0 * 7500.0 / 5500.0, 10.0)), "b: {:?}", wb(&s, b));
 }
 
-
 /// A large selection of raws from two bodies where only some photos have been decoded (their scale
 /// comes from the decoder) and the rest are known by their headers, which can say another scale
 /// (a lens-calibrated camera decodes in Kelvin; its header once said relative): a Temp typed or

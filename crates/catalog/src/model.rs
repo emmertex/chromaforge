@@ -1364,8 +1364,12 @@ impl Photo {
         // (a raw developed through a `.dcp` takes its colour from the profile instead)
         self.develops_raw()
             && relative_wb_format(self.colour_format())
-            && lcc_raw::dcp::resolve_camera_lens(&self.develop.profile.camera, &self.meta.camera, Some(self.meta.lens.as_str()).filter(|l| !l.is_empty()))
-                .is_none()
+            && lcc_raw::dcp::resolve_camera_lens(
+                &self.develop.profile.camera,
+                &self.meta.camera,
+                Some(self.meta.lens.as_str()).filter(|l| !l.is_empty()),
+            )
+            .is_none()
     }
     /// White balance relative to the camera's as-shot look, as for rendered photographs: a
     /// [`Photo::fitted_look`] raw whose camera has no colour matrices measured either

@@ -2148,7 +2148,8 @@ impl Session {
         let adims = cmd::develop::crop_dims(self, id);
         let ainfo = self.source_info(id);
         // (a raw file shown from its embedded preview reads as no raw in its facts, and is one)
-        let is_raw = |x: PhotoId, info: &lcc_pipeline::SourceInfo| info.raw || self.catalog.photo(x).is_some_and(|p| p.kind == lcc_catalog::MediaKind::Raw);
+        let is_raw =
+            |x: PhotoId, info: &lcc_pipeline::SourceInfo| info.raw || self.catalog.photo(x).is_some_and(|p| p.kind == lcc_catalog::MediaKind::Raw);
         let a_raw = is_raw(id, &ainfo);
         let mut compute = Vec::new();
         let ops = self
