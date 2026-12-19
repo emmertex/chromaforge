@@ -287,7 +287,7 @@ pub fn specs() -> Vec<CommandSpec> {
         None,
         "{path, ids?: photo ids (default: the selection in the shown order, Custom Order in an album), fps?: 1..120 (24), size?: \"WxH\" | [w, h] (1920x1080; even, 16..8192), fit?: fit|fill (fit = letterbox), hold?: frames per photo 1..1000 (1), crossfade?: extra frames blending each photo into the next 0..1000 (0), format?: h264|prores (from the extension, else h264), quality?: 1..100 (80)} → {path, frames, photos, skipped (video clips), width, height, duration, bytes}; frames = photos × hold + (photos − 1) × crossfade; each photo rendered with its own edits; no audio; written to path.partial and renamed, a cancel (activity ✕) leaves no file",
         always,
-        |s, p| crate::timelapse::run_command(s, p).map_err(|e| bad("export.timelapse", e))
+        |s, p| crate::timelapse::run_command(s, p)
     ));
     // Apple Events to Photos' import command (macOS); not in the web build. Not journaled: a
     // replay must not import again.

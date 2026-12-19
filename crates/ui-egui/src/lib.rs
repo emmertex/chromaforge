@@ -1906,6 +1906,11 @@ impl LccApp {
         let job = match id {
             "app.contactSheet" => Some(menus::contact_sheet_command(self, &params)),
             "book.export" => Some(book::export_command(self, id, &params)),
+            "slideshow.export" | "slideshow.exportJpeg" | "slideshow.exportPdf" | "slideshow.exportVideo" => {
+                slideshow_ui::job_command(self, id, &params)
+            }
+            "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
             _ => print_ui::job_command(self, id, &params),
         };
         if let Some(r) = job {

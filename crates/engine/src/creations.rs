@@ -300,10 +300,36 @@ const SOURCE_MAX_PIXELS: u64 = 64_000_000;
 /// one of these at least, and for as many more as its grant has room for, which is how many renders it makes at once.
 pub fn render_transient(doc: &Document, dpi: f32, depth: OutputDepth) -> u64 {
     let largest = photo_sides(doc, dpi).values().copied().max().unwrap_or(0) as u64;
+    render_transient_px(largest.saturating_mul(largest), largest, depth)
+}
+
+/// [`render_transient`] for one render of `pixels` pixels whose longest side is `long_side` (a render that is not
+/// square), the source's own size not known.
+pub fn render_transient_px(pixels: u64, long_side: u64, depth: OutputDepth) -> u64 {
+    render_transient_from(pixels, long_side, 0, depth)
+}
+
+/// Bytes a pixel of a source that a render up to a preview decodes: measured 2026-12-18 (lab repo `tools/x5-exporters`,
+/// the CLI on the CPU path) on 45.7 MP Nikon Z 9 raws: a render of 1,600 to 1,920 px peaked 13.7 to 16 bytes above
+/// the transient a pixel of the source (the high end with a gallery's two images a photo). Rounded up.
+const SOURCE_BYTES_SMALL: u64 = 16;
+
+/// Bytes a pixel of a source that a render beyond a preview decodes, where the source's size is known: a 4,096 px
+/// gallery image from the same raws peaked 31 bytes above the transient, a 3,840 × 2,160 filled frame 34 to 35. Rounded up with room.
+/// Where the render is as large as the source, [`SOURCE_BYTES`] covers it.
+const SOURCE_BYTES_BINNED: u64 = 40;
+
+/// [`render_transient_px`] where the largest source it comes from has `source_px` pixels (0: not known): what a
+/// movie, a slideshow or a gallery counts for its render in flight. Sources over [`SOURCE_MAX_PIXELS`] count short.
+pub fn render_transient_from(pixels: u64, long_side: u64, source_px: u64, depth: OutputDepth) -> u64 {
     let per_pixel = if depth == OutputDepth::U16 { RENDER_TRANSIENT_16 } else { RENDER_TRANSIENT_8 };
-    let pixels = largest.saturating_mul(largest);
-    let source = if largest > SourceLevel::Preview.max_edge() as u64 { pixels.min(SOURCE_MAX_PIXELS).saturating_mul(SOURCE_BYTES) } else { 0 };
-    pixels.saturating_mul(per_pixel).saturating_add(source)
+    let source = source_px.min(SOURCE_MAX_PIXELS);
+    let decoded = if long_side > SourceLevel::Preview.max_edge() as u64 {
+        pixels.min(SOURCE_MAX_PIXELS).saturating_mul(SOURCE_BYTES).max(source.saturating_mul(SOURCE_BYTES_BINNED))
+    } else {
+        source.saturating_mul(SOURCE_BYTES_SMALL)
+    };
+    pixels.saturating_mul(per_pixel).saturating_add(decoded)
 }
 
 /// Renders made at once.
@@ -480,6 +506,14 @@ impl PrepareError {
             Self::Failed(msg) => EngineError::Other(msg),
         }
     }
+
+    /// As a message for a caller that has only text: a refusal says what `what` needs and how it can need less.
+    pub fn into_message(self, what: &str, shrink: &str) -> String {
+        match self {
+            Self::Refusal(refusal) => crate::job_memory::refusal_message(what, shrink, &refusal),
+            Self::Failed(msg) => msg,
+        }
+    }
 }
 
 /// Why renders stopped before the end.
@@ -499,6 +533,34 @@ impl std::fmt::Display for RenderStop {
             Self::Pressure(_) => f.write_str("stopped because the computer ran short of memory; nothing was written"),
             Self::Failed(why) => f.write_str(why),
         }
+    }
+}
+
+impl std::fmt::Display for PrepareError {
+    /// A refusal as the figures it holds, without a job's name (a caller that names the job uses
+    /// [`PrepareError::into_message`]).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refusal(r) => write!(
+                f,
+                "the computer cannot hold this job: it needs about {} MB and can give it {} MB",
+                crate::job_memory::needed_mb(r.needed),
+                r.granted >> 20
+            ),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for PrepareError {
+    fn from(msg: String) -> Self {
+        Self::Failed(msg)
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(msg: &str) -> Self {
+        Self::Failed(msg.to_string())
     }
 }
 
@@ -2241,7 +2303,7 @@ mod tests {
         assert!(prepare_contact_sheet_within(&mut s, &p, &budget(Some(need))).is_ok(), "at the figure");
         let e = prepare_contact_sheet_within(&mut s, &p, &budget(Some(need - 1))).err().unwrap();
         let text = e.to_string();
-        assert!(text.contains("fewer photos") && text.contains("bigger grid") && text.contains("renders") && text.contains("GiB"), "{text}");
+        assert!(text.contains("fewer photos") && text.contains("bigger grid") && text.contains("MB of memory") && text.contains("GiB"), "{text}");
         let EngineError::ResourceLimit { refusal, .. } = e else { panic!("{e:?}") };
         assert_eq!((refusal.needed, refusal.granted, refusal.basis), (need, need - 1, crate::refusal::Basis::Override));
         // two sheets prepared one after the other see each other: on a machine with room for one, the second is told

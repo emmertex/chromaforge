@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::command_error::CommandError;
 use crate::render::Slot;
 use crate::theme::Tokens;
 use crate::widgets::register;
@@ -451,10 +452,39 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(run_inner(app, id, p))
 }
 
-fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+/// What every slideshow command begins with.
+fn begin(app: &mut LccApp) {
     migrate_saved(app);
     crate::slideshow_show::migrate_legacy(app);
     tidy_folders(app);
+}
+
+/// The exports, which keep a refusal's figures (a person is shown them in a dialog: [`LccApp::run`]).
+pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    if !is_command(id) {
+        return None;
+    }
+    let r = export_job(app, id, p)?;
+    Some(r)
+}
+
+fn export_job(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    Some(match id {
+        "slideshow.exportJpeg" => export(app, p, Out::Jpeg),
+        "slideshow.exportPdf" => export(app, p, Out::Pdf),
+        "slideshow.exportVideo" => export(app, p, Out::Video),
+        "slideshow.export" => {
+            lcc_classic_slideshow::request::parse_export(p).map_err(CommandError::from).and_then(|req| crate::slideshow_show::start_export(app, &req))
+        }
+        _ => return None,
+    })
+}
+
+fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+    begin(app);
+    if let Some(r) = export_job(app, id, p) {
+        return r.map_err(|e| e.message);
+    }
     match id {
         "slideshow.get" => Ok(state_json(app)),
         "slideshow.set" => {
@@ -602,13 +632,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.ui.slides.settings.music.tracks.clear();
             Ok(state_json(app))
         }
-        "slideshow.exportJpeg" => export(app, p, Out::Jpeg),
-        "slideshow.exportPdf" => export(app, p, Out::Pdf),
-        "slideshow.exportVideo" => export(app, p, Out::Video),
-        "slideshow.export" => {
-            let req = lcc_classic_slideshow::request::parse_export(p)?;
-            crate::slideshow_show::start_export(app, &req)
-        }
         "slideshow.exportStatus" => Ok(crate::slideshow_show::export_status(app)),
         "slideshow.renderSlide" => crate::slideshow_show::render_slide(app, p),
         "slideshow.importTemplate" => crate::slideshow_show::import_template(app, p),
@@ -676,7 +699,7 @@ pub(crate) enum Out {
 /// makes. A `format` that says otherwise is refused ([`export_request`]). `size` is the long side in
 /// pixels for all three, a video's too (it was a video's height before #2065). Without `dir` or
 /// `path` a folder dialog asks.
-fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
+fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, CommandError> {
     let id = match out {
         Out::Jpeg => "slideshow.exportJpeg",
         Out::Pdf => "slideshow.exportPdf",
@@ -692,7 +715,7 @@ fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
                 None => Ok(Value::Null),
             },
             crate::pick::Picked::Later => Ok(Value::Null),
-            crate::pick::Picked::Unavailable => Err(format!("no folder dialog here: run {id} {{dir}}")),
+            crate::pick::Picked::Unavailable => Err(format!("no folder dialog here: run {id} {{dir}}").into()),
         };
     }
     let req = lcc_classic_slideshow::request::parse_export(&request)?;
