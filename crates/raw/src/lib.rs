@@ -485,6 +485,16 @@ pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }
 
+/// [`decode`] as processes V1 to V14 read a file: a Sony "12-bit uncompressed" ARW takes its black and white levels
+/// from its brightest sample (upstream #3429 reads them from the word layout, process V16), so a photo edited under
+/// those processes keeps its pixels. Every other file decodes as [`decode`] does.
+pub fn decode_v8_levels(bytes: &[u8]) -> Result<RawImage> {
+    match probe(bytes).ok_or(RawError::NotRaw)? {
+        RawFormat::Arw => vendor::arw::decode_levels(bytes, Mode::Full, true),
+        _ => decode(bytes),
+    }
+}
+
 /// [`decode`] with the samples exactly as stored: a DNG (or CFA TIFF) is not given the saturation lift that [`decode`] applies
 /// ([`RawImage::lift_clipped_samples`], which raises a colour piled up below the stated white to the white). For checking
 /// what a writer stored against the samples it was given (Convert to DNG compares them): `decode` of a file written from a raw

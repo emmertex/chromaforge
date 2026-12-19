@@ -1758,3 +1758,23 @@ fn run_reports_a_typed_errors_kind_and_figures() {
     assert_eq!(lines[0]["error"], "too large for this computer", "{lines:?}");
     assert!(lines[1].get("errorKind").is_none() && lines[1].get("errorData").is_none(), "{lines:?}");
 }
+
+/// A render whose input the import refuses says why (a missing file, a broken raw), not only that it is
+/// "not a readable photo": a public Panasonic sample once failed that way with nothing to go on.
+#[test]
+fn render_of_a_refused_file_says_why() {
+    let missing = tmp("no-such-photo.rw2");
+    let _ = std::fs::remove_file(&missing);
+    let broken = tmp("broken.rw2");
+    let mut bytes = b"IIU    ".to_vec();
+    bytes.resize(4096, 0);
+    std::fs::write(&broken, bytes).unwrap();
+    let out = tmp("refused-out.jpg");
+    for input in [&missing, &broken] {
+        let o = Command::new(BIN).args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap()]).output().unwrap();
+        assert!(!o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr);
+        let last = err.lines().last().unwrap_or_default();
+        assert!(last.contains("not imported: ") && last.len() > input.to_str().unwrap().len() + 16, "{}: {err}", input.display());
+    }
+}

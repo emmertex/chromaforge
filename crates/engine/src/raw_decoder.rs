@@ -491,10 +491,26 @@ pub fn decode(bytes: &[u8]) -> lcc_raw::Result<lcc_raw::RawImage> {
 
 /// [`decode`], saying which decoder read the file.
 pub fn decode_reporting(bytes: &[u8]) -> lcc_raw::Result<(lcc_raw::RawImage, Used)> {
+    decode_reporting_with(bytes, lcc_raw::decode)
+}
+
+/// [`decode`] as a photo on process number `process` reads a file: processes V1 to V14 read a Sony "12-bit uncompressed"
+/// ARW's levels as they always did ([`lcc_raw::decode_v8_levels`]), V16 as `lcc-raw` now reads them. Another decoder's
+/// choice is the same for every process.
+pub fn decode_at(bytes: &[u8], process: u32) -> lcc_raw::Result<lcc_raw::RawImage> {
+    let read = match crate::camera_preview::FitGen::of_process(process) {
+        crate::camera_preview::FitGen::V14 => lcc_raw::decode_v8_levels,
+        crate::camera_preview::FitGen::Current => lcc_raw::decode,
+    };
+    decode_reporting_with(bytes, read).map(|(r, _)| r)
+}
+
+/// [`decode_reporting`] with `lcc` as the read by `lcc-raw` itself.
+fn decode_reporting_with(bytes: &[u8], lcc: fn(&[u8]) -> lcc_raw::Result<lcc_raw::RawImage>) -> lcc_raw::Result<(lcc_raw::RawImage, Used)> {
     let (libraw, dnglab) = (libraw(), dnglab());
     let any_choice = !choices().read().unwrap_or_else(PoisonError::into_inner).is_empty();
     if libraw.is_none() && dnglab.is_none() && !any_choice {
-        return lcc_raw::decode(bytes).map(|r| (r, Used::Lcc));
+        return lcc(bytes).map(|r| (r, Used::Lcc));
     }
     let choice = if any_choice {
         let m = lcc_meta::extract(bytes);
@@ -502,7 +518,7 @@ pub fn decode_reporting(bytes: &[u8]) -> lcc_raw::Result<(lcc_raw::RawImage, Use
     } else {
         Decoder::Auto
     };
-    decode_as(bytes, choice, libraw.as_deref(), dnglab.as_deref())
+    decode_as_with(bytes, choice, libraw.as_deref(), dnglab.as_deref(), lcc)
 }
 
 /// The file's description, as the decoder that will develop it sees it: `lcc-raw`'s header probe, and for a variant it
@@ -532,7 +548,18 @@ pub fn decode_as(
     libraw: Option<&dyn Backend>,
     dnglab: Option<&dyn Backend>,
 ) -> lcc_raw::Result<(lcc_raw::RawImage, Used)> {
-    let lcc = || lcc_raw::decode(bytes).map(|r| (r, Used::Lcc));
+    decode_as_with(bytes, choice, libraw, dnglab, lcc_raw::decode)
+}
+
+/// [`decode_as`] with `lcc_read` as the read by `lcc-raw` itself.
+fn decode_as_with(
+    bytes: &[u8],
+    choice: Decoder,
+    libraw: Option<&dyn Backend>,
+    dnglab: Option<&dyn Backend>,
+    lcc_read: fn(&[u8]) -> lcc_raw::Result<lcc_raw::RawImage>,
+) -> lcc_raw::Result<(lcc_raw::RawImage, Used)> {
+    let lcc = || lcc_read(bytes).map(|r| (r, Used::Lcc));
     let with = |b: &dyn Backend| -> Result<lcc_raw::RawImage, String> { b.decode(bytes)?.into_raw_image(bytes) };
     // the chosen decoder first, lcc-raw when it fails or is missing
     let chosen = |b: Option<&dyn Backend>, used: Used, what: &str| match b {
@@ -552,7 +579,7 @@ pub fn decode_as(
         Decoder::Lcc => lcc(),
         Decoder::Libraw => chosen(libraw, Used::Libraw, "LibRaw"),
         Decoder::Dnglab => chosen(dnglab, Used::Dnglab, "dnglab"),
-        Decoder::Auto => match lcc_raw::decode(bytes) {
+        Decoder::Auto => match lcc_read(bytes) {
             Ok(r) => Ok((r, Used::Lcc)),
             // a variant lcc-raw refuses goes to LibRaw, then dnglab; when neither reads it the refusal stands
             Err(lcc_raw::RawError::Unsupported(why)) => {

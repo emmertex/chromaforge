@@ -85,7 +85,10 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// across is no crop in any reader (`lcc_raw::Rect::default_crop`). (`LOOK_VERSION` 31 covers the fitted looks.)
 /// 98: a Nikon DSLR raw whose lens only the maker note names takes that lens's database profile, when its switch is
 /// on (97 is taken by the Nikon Z corrections).
-pub const RENDER_CACHE_VERSION: u64 = 98;
+///
+/// 99: process V16, the Lightroom Classic render stack (`LoadOptions::process` and its decode switches are part of what a
+/// decoded raw serves; the look fit of 33 is V16's). Photos on V1 to V15 render as they did at 98.
+pub const RENDER_CACHE_VERSION: u64 = 99;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -239,6 +242,21 @@ pub struct LoadOptions {
     /// Correct the raw's hot, dead and stuck pixels (`sensor.pixelFix`): the camera body's known ones
     /// and the clear ones this photo shows (`crate::files::repair_pixels`).
     pub pixel_fix: bool,
+    /// Leave a raw's camera-profile tables (hue/saturation map, look table) out of the decoded pixels and hand them
+    /// to the pipeline, which applies them after the white balance at the chosen white (process V16,
+    /// [`lcc_pipeline::CameraColor::deferred_tables_gain`]); false: applied while decoding, at the as-shot white
+    /// (V1–V7).
+    pub defer_tables: bool,
+    /// Demosaic a raw with the AHD that blends its candidates where noise alone would pick one
+    /// ([`lcc_raw::Method::AhdBlend`], process V16); false: the outright pick of V1-V9 ([`lcc_raw::Method::Ahd`]).
+    pub ahd_blend: bool,
+    /// Process V16's highlight rebuild (`crate::files::rebuild_of`): fully clipped highlights
+    /// [`crate::files::HIGHLIGHT_HEADROOM`] stops above the sensor's clip, and partly clipped ones in their rim's hue
+    /// ([`lcc_raw::highlight::Rebuild::rim_hue`]), as Lightroom Classic shows them when Exposure goes down.
+    pub highlight_headroom: bool,
+    /// The photo's process number (`DevelopSettings::process`): picks a calibrated look's entry for newer processes
+    /// when the camera's calibration has one (`lcc_raw::dcp::resolve_at`); the latest process by default.
+    pub process: u32,
     /// How the raw's clipped highlights are rebuilt (`sensor.highlightMode`).
     pub highlight: lcc_raw::highlight::Mode,
     /// Which raw decoder reads each camera ([`crate::raw_decoder::key`] when the options were made): a raw decoded
@@ -268,7 +286,14 @@ impl Default for LoadOptions {
     /// default repair: [`crate::files::MosaicRepair::default`] and [`crate::merge::MergeJob::default_repair`] are made
     /// from it, and a test pins that all three agree with the develop defaults.
     fn default() -> Self {
-        LoadOptions::fresh_raw()
+        LoadOptions {
+            // (baked in: callers that use the decoded pixels directly, such as chart profiling, merges and the colour
+            // fitter, see the camera profile's colours; photo renders decode with `for_photo`, which follows the process)
+            defer_tables: false,
+            ahd_blend: false,
+            highlight_headroom: false,
+            ..LoadOptions::fresh_raw()
+        }
     }
 }
 
@@ -280,6 +305,10 @@ impl LoadOptions {
             camera: s.profile.camera.clone(),
             camera_look: s.keeps_camera_look(),
             pixel_fix: s.sensor.fixes_pixels(),
+            defer_tables: s.process.process() >= lcc_develop::Process::V16,
+            ahd_blend: s.process.process() >= lcc_develop::Process::V16,
+            highlight_headroom: s.process.process() >= lcc_develop::Process::V16,
+            process: s.process.process().version().0,
             highlight: lcc_raw::highlight::Mode::from_control(s.sensor.highlight_mode),
             decoders: crate::raw_decoder::key(),
             path: None,
@@ -453,6 +482,10 @@ impl DecodedSource {
                 && (self.options.colour == options.colour || !info.is_some_and(|i| i.colorimetric))
                 && ((self.options.camera == options.camera && self.options.camera_look == options.camera_look) || !info.is_some_and(|i| i.raw))
                 && (self.options.pixel_fix == options.pixel_fix || !info.is_some_and(|i| i.raw))
+                && (self.options.defer_tables == options.defer_tables || !info.is_some_and(|i| i.raw))
+                && (self.options.ahd_blend == options.ahd_blend || !info.is_some_and(|i| i.raw))
+                && (crate::files::rebuild_of(&self.options) == crate::files::rebuild_of(options) || !info.is_some_and(|i| i.raw))
+                && (self.options.process == options.process || !info.is_some_and(|i| i.raw))
                 && (self.options.highlight == options.highlight || !info.is_some_and(|i| i.raw))
                 && (self.options.decoders == options.decoders || !info.is_some_and(|i| i.raw))
                 // (an export's binned source is not the size a view's level is)
@@ -3883,6 +3916,29 @@ pub type FileProbe = Arc<dyn Fn(&str) -> Result<ProbeInfo, String> + Send + Sync
 #[cfg(test)]
 mod thumbnail_hash_tests {
     use super::*;
+
+    /// Process V16's decode rebuilds a raw's clipped highlights its own way (headroom, rim hue), older processes'
+    /// don't; a decoded raw serves only the one it was made for, a decoded JPEG either.
+    #[test]
+    fn a_decoded_raw_serves_only_its_own_highlight_headroom() {
+        use lcc_develop::Process;
+        let mut s = DevelopSettings { process: Process::V16.version(), ..DevelopSettings::default() };
+        let v9 = LoadOptions::of(&s);
+        s.process = Process::V7.version();
+        let v7 = LoadOptions::of(&s);
+        assert!(v9.highlight_headroom && !v7.highlight_headroom);
+        assert!(!LoadOptions::default().highlight_headroom);
+        let img = Arc::new(Rgb32f::filled(2, 2, [0.5; 3]));
+        // the same decode but for the headroom (the process is a decode option of its own)
+        let without = LoadOptions { highlight_headroom: false, ..v9.clone() };
+        let raw =
+            DecodedSource { options: without.clone(), ..DecodedSource::new(img.clone(), Some(SourceInfo { raw: true, ..SourceInfo::default() })) };
+        // V16's rebuild (headroom, rim hue) changes the pixels, so it needs its own decode
+        assert!(raw.serves(&without));
+        assert!(!raw.serves(&v9));
+        let jpeg = DecodedSource { options: v7.clone(), ..DecodedSource::new(img, Some(SourceInfo::default())) };
+        assert!(jpeg.serves(&v7) && jpeg.serves(&v9));
+    }
 
     /// A session with one JPEG. Each call names its own file: the decode share
     /// ([`crate::decode_share`]) is process-wide and keyed by path, so tests running in parallel

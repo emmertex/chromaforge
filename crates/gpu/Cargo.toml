@@ -16,6 +16,7 @@ lcc-color = { workspace = true }
 lcc-raster = { workspace = true }
 lcc-develop = { workspace = true }
 lcc-pipeline = { workspace = true }
+lcc-raw = { workspace = true }
 
 # Native only: Metal / Vulkan / DX12 through wgpu (pure Rust; the drivers are the system's).
 # The browser build keeps the CPU pipeline (WebGPU needs async device creation: see docs/gpu-pipeline.md).

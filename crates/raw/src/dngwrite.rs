@@ -486,6 +486,7 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     }
     // SHORT or LONG only (DNG 1.7): a RATIONAL here is ignored by libtiff and stricter readers
     let white: Vec<u32> = (0..cpp).map(|s| raw.white_at(s).round().clamp(0.0, u32::MAX as f32) as u32).collect();
+    let max_white = white.iter().copied().max().unwrap_or(0);
     ifd.set(t::WHITE_LEVEL, Value::Long(white));
     let a = raw.active_area;
     ifd.set(t::ACTIVE_AREA, Value::Long(vec![a.y as u32, a.x as u32, (a.y + a.height) as u32, (a.x + a.width) as u32]));
@@ -654,8 +655,9 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
         (RawData::U16(v), _) => {
             // what Library ▸ Validate DNG Files checks the stored samples against (DNG spec: `RawImageDigest`)
             ifd.set(crate::dngdigest::RAW_IMAGE_DIGEST, Value::Byte(crate::dngdigest::raw_image_digest(&raw.data).0.to_vec()));
-            let maxv = v.iter().copied().max().unwrap_or(0);
-            let bits = (16 - maxv.leading_zeros()).max(raw.bits.min(16)).max(2) as u8;
+            // a dark frame may never reach the sensor's white level, which must still fit (upstream #3429)
+            let maxv = u32::from(v.iter().copied().max().unwrap_or(0)).max(max_white);
+            let bits = (32 - maxv.leading_zeros()).max(raw.bits).clamp(2, 16) as u8;
             ifd.set(
                 t::BITS_PER_SAMPLE,
                 // (16-bit words in both the uncompressed and the Deflate storage, the data's own depth in the lossless JPEG)
@@ -1366,6 +1368,10 @@ mod tests {
     #[test]
     fn the_stored_bit_depth_has_a_floor_of_two_and_follows_the_data() {
         let bits_of = |raw: &RawImage| {
+            // (the sensor's white level fits the stored depth too, #3429: here it is the source's own depth)
+            let mut raw = raw.clone();
+            raw.white = vec![((1u32 << raw.bits.clamp(1, 16)) - 1) as f32];
+            let raw = &raw;
             let dng =
                 write_dng(raw, &DngWriteOptions { compression: DngCompression::Lj92 { tile: 16 }, ..DngWriteOptions::default() }).expect("writes");
             let tiff = lcc_tiff::Tiff::parse(&dng).expect("parses");

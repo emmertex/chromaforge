@@ -159,3 +159,150 @@ fn a_small_draft_hdr_histogram_request_returns_one() {
     let loupe = RenderRequest { quality: crate::Quality::Draft, ..RenderRequest::fit(1600, 1600) };
     assert!(crate::hdr_histogram(&src, &raw(), &s, &loupe).is_none(), "loupe drafts keep their own histogram");
 }
+
+/// A raw with a camera tone curve (like a user's profile): a soft shoulder reaching white.
+fn camera_raw() -> SourceInfo {
+    let curve = crate::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 0.004 * 1.18f32.powi(i as i32);
+        [x, 1.0 - (-2.0 * x).exp()]
+    }));
+    SourceInfo { raw: true, camera_tone: curve, ..Default::default() }
+}
+
+fn with_process(mut s: DevelopSettings, p: lcc_develop::Process) -> DevelopSettings {
+    s.process = p.version();
+    s
+}
+
+/// (HDR-off SDR value, LrC's HDR value) of the same tone, measured on Lightroom Classic 15.5 PQ exports of four
+/// Canon R5 C raws (medians over 1.5 M pixels, 7 Nov 2026, `_scratch/lrc-calib-2/hdr1`, `fit/hdr_transfer.py`).
+const LRC_RAW_PAIRS: [(f32, f32); 6] = [(0.45, 0.459), (0.55, 0.575), (0.65, 0.771), (0.75, 1.024), (0.85, 1.603), (0.925, 2.976)];
+
+/// V16's HDR tone of a raw is LrC's: each tone's HDR value follows LrC's measured transfer from that tone's
+/// HDR-off value within 0.1 EV, and the brightest tones reach the headroom exactly (LrC clips there; V7's
+/// shoulder only creeps toward it). Fails under V7, whose HDR highlights are up to 1 EV dimmer.
+#[test]
+fn v10_hdr_tone_follows_lightroom_from_the_sdr_tone() {
+    use crate::finish::base_tone;
+    use lcc_develop::Process;
+    for info in [camera_raw(), raw()] {
+        let hdr_s = with_process(hdr_on(2.3), Process::V16);
+        let sdr_s = with_process(DevelopSettings::default(), Process::V16);
+        let peak = hdr_s.hdr.peak();
+        let (h, s) = (base_tone(&hdr_s, &info, peak), base_tone(&sdr_s, &info, 1.0));
+        for &(sv, _) in &LRC_RAW_PAIRS {
+            // the scene value whose SDR tone is `sv` (the SDR LUT is monotone)
+            let i = s.lut().iter().position(|&v| v >= sv).expect("the SDR curve reaches the value");
+            let got = h.lut()[i];
+            let m = s.lut().iter().copied().fold(0.0f32, f32::max).min(1.0);
+            let want = m * crate::tone::lrc_hdr_value(s.lut()[i] / m, peak / m);
+            assert!((got / want).log2().abs() < 0.02, "{info:?}: SDR {} -> HDR {got} (model {want})", s.lut()[i]);
+        }
+        for &(sv, lrc) in &LRC_RAW_PAIRS {
+            let model = crate::tone::lrc_hdr_value(sv, peak);
+            assert!((model / lrc).log2().abs() < 0.1, "model {model} vs LrC {lrc} at SDR {sv}");
+        }
+        let top = *h.lut().last().expect("a table");
+        assert_eq!(top, peak, "{info:?}: the brightest tones reach the headroom");
+        // the HDR curve V16 is built on (V8's) is dimmer above white: at SDR 0.85 by 0.30 stops (measured on the
+        // Canon raw, 8 Nov 2026; V7's by 0.27 there, V8's roll-off already lifts its highlights), so more than 0.2
+        let v8 = base_tone(&with_process(hdr_on(2.3), Process::V8), &info, peak);
+        let v7 = base_tone(&with_process(hdr_on(2.3), Process::V7), &info, peak);
+        let i = s.lut().iter().position(|&v| v >= 0.85).expect("the SDR curve reaches 0.85");
+        eprintln!(
+            "MEASURE {}: V9/V8 {:.3} st, V9/V7 {:.3} st",
+            info.camera_tone.is_some(),
+            (h.lut()[i] / v8.lut()[i]).log2(),
+            (h.lut()[i] / v7.lut()[i]).log2()
+        );
+        if info.raw {
+            assert!((h.lut()[i] / v8.lut()[i]).log2() > 0.2, "{info:?}: V9 {} vs V8 {}", h.lut()[i], v8.lut()[i]);
+        }
+    }
+}
+
+/// V16's HDR tone changes only the HDR render: a raw's SDR edits, and the SDR rendition of its HDR edits, tone as
+/// under V8 at these settings (no slider that V16's Lightroom Classic tone draws differently), for a raw with a
+/// camera curve of its own. A raw without a camera tone takes Lightroom Classic's base tone in both
+/// ([`crate::tone::ToneMap::lrc_default`]). Display-referred sources are left out: V16 draws their SDR tone in
+/// Lightroom Classic's display look.
+#[test]
+fn v10_keeps_sdr_renders_and_the_sdr_rendition_of_v7() {
+    use crate::finish::base_tone;
+    use lcc_develop::Process;
+    for info in [camera_raw(), raw()] {
+        for s in [DevelopSettings::default(), hdr_on(3.0)] {
+            let sdr = s.sdr_rendition().into_owned();
+            let a = base_tone(&with_process(sdr.clone(), Process::V16), &info, 1.0);
+            let b = if info.camera_tone.is_some() {
+                base_tone(&with_process(sdr, Process::V8), &info, 1.0)
+            } else {
+                // an HDR edit's SDR rendition: the tone at the headroom, rolled off into SDR white
+                let (l, r) = (&sdr.light, sdr.hdr.rolloff_peak());
+                let t = crate::tone::ToneMap::lrc_default(l.contrast, l.whites, l.blacks, r);
+                if r > 1.0 { t.sdr_rolloff(r) } else { t }
+            };
+            assert_eq!(a.lut(), b.lut(), "{info:?}");
+        }
+    }
+}
+
+/// Under V16 a raw edited with Whites −100 still reaches the headroom in HDR, as in Lightroom Classic (4.9 of a
+/// 4.9 peak on R5 C raws), and stays brighter than its SDR curve above the mid tones. Failed before the shoulder
+/// unrolled toward the SDR curve's own top: the HDR peak stopped at 1.05.
+#[test]
+fn v10_hdr_reaches_the_headroom_with_whites_lowered() {
+    use crate::finish::base_tone;
+    use lcc_develop::Process;
+    for info in [camera_raw(), raw()] {
+        for whites in [-100.0, -50.0] {
+            let mut hdr_s = with_process(hdr_on(2.3), Process::V16);
+            hdr_s.light.whites = whites;
+            let mut sdr_s = with_process(DevelopSettings::default(), Process::V16);
+            sdr_s.light.whites = whites;
+            let peak = hdr_s.hdr.peak();
+            let (h, s) = (base_tone(&hdr_s, &info, peak), base_tone(&sdr_s, &info, 1.0));
+            let top = *h.lut().last().expect("a table");
+            assert!((top / peak - 1.0).abs() < 1e-4, "{info:?} whites {whites}: HDR top {top} of {peak}");
+            assert!(h.lut().iter().zip(s.lut()).all(|(a, b)| a >= &(b * 0.999)), "{info:?}: never darker than SDR");
+        }
+    }
+}
+
+/// V16 keeps V7's HDR curve for display-referred sources (float TIFFs, JPEGs): it matched LrC within 0.2 EV on
+/// float TIFF charts, and LrC's raw tone made them 0.4-0.7 EV too bright above white. Failed when V16 gave every
+/// source the raw tone.
+#[test]
+fn v10_keeps_the_v7_hdr_tone_of_display_referred_sources() {
+    use crate::finish::base_tone;
+    use lcc_develop::Process;
+    let info = SourceInfo::default();
+    let s = hdr_on(2.3);
+    let peak = s.hdr.peak();
+    let a = base_tone(&with_process(s.clone(), Process::V16), &info, peak);
+    let b = base_tone(&with_process(s, Process::V7), &info, peak);
+    assert_eq!(a.lut(), b.lut());
+}
+
+/// The HDR value of any SDR value is finite and between the SDR value and the peak, for hostile inputs too.
+#[test]
+fn lrc_hdr_value_is_bounded_for_any_input() {
+    use crate::tone::lrc_hdr_value;
+    for s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0, 1e-9, 0.3, 0.9, 0.999_999, 1.0, 7.0] {
+        for peak in [f32::NAN, f32::INFINITY, -2.0, 0.5, 1.0, 4.92, 32.0] {
+            let v = lrc_hdr_value(s, peak);
+            let p = if peak.is_finite() { peak.max(1.0) } else { 1.0 };
+            assert!(v.is_finite() && (0.0..=p).contains(&v), "{s} {peak} -> {v}");
+            if s.is_finite() && s > 0.0 {
+                assert!(v >= s.min(p), "{s} {peak} -> {v}");
+            }
+        }
+    }
+    // monotone in the SDR value
+    let mut last = 0.0;
+    for i in 0..=1000 {
+        let v = lrc_hdr_value(i as f32 / 1000.0, 16.0);
+        assert!(v >= last, "{i}");
+        last = v;
+    }
+}

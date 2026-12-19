@@ -13,6 +13,7 @@ const MODEL: &str = "LAYERS1";
 const WITH_LOOK: &str = "dcp:layers-test-with-look";
 const PLAIN: &str = "dcp:layers-test-plain";
 const TABLE: &str = "dcp:layers-test-look-table";
+const SATMAP: &str = "dcp:layers-test-saturation-map";
 
 fn profile(name: &str, look: bool) -> lcc_raw::dcp::Dcp {
     let m = lcc_raw::Mat3([[0.7, -0.1, -0.05], [-0.5, 1.3, 0.2], [-0.1, 0.25, 0.65]]);
@@ -26,11 +27,15 @@ fn profile(name: &str, look: bool) -> lcc_raw::dcp::Dcp {
 /// The two test profiles in the decoder's list of imported ones (beside whatever other tests put there).
 fn install() -> std::sync::MutexGuard<'static, ()> {
     let lock = crate::camera_profiles::test_library_lock();
-    let mut list: Vec<(String, lcc_raw::dcp::Dcp)> =
-        lcc_raw::dcp::library().into_iter().filter(|(k, _)| k != WITH_LOOK && k != PLAIN && k != TABLE).map(|(k, d)| (k, (*d).clone())).collect();
+    let mut list: Vec<(String, lcc_raw::dcp::Dcp)> = lcc_raw::dcp::library()
+        .into_iter()
+        .filter(|(k, _)| ![WITH_LOOK, PLAIN, TABLE, SATMAP].contains(&k.as_str()))
+        .map(|(k, d)| (k, (*d).clone()))
+        .collect();
     list.push((WITH_LOOK.into(), profile("With Look", true)));
     list.push((PLAIN.into(), profile("Plain", false)));
     list.push((TABLE.into(), table_profile()));
+    list.push((SATMAP.into(), saturation_map_profile()));
     lcc_raw::dcp::install_library(list);
     lock
 }
@@ -218,13 +223,17 @@ fn a_camera_profile_without_a_tone_curve_keeps_the_photos_own_tone() {
     assert!((own.apply(0.18) - camera).abs() < 0.05, "the fit learnt the camera's curve: {} vs {camera}", own.apply(0.18));
     let default = lcc_pipeline::tone::CameraTone::default_raw().unwrap();
     assert!((own.apply(0.18) - default.apply(0.18)).abs() > 0.02, "the camera's tone is not the default one");
-    assert_eq!(camera_tone_with(&bytes, PLAIN, true), Some(own), "a matrix-only profile keeps the photo's tone");
-    assert_eq!(camera_tone_with(&bytes, TABLE, true), Some(own), "a look table is colour, not tone");
-    assert_eq!(camera_tone_with(&bytes, TABLE, false), Some(own), "under another look: the calibration and the photo's tone");
+    // (kept under a profile without a curve, the tone is marked for Lightroom's default look in process 9)
+    assert!(!own.has_default_curve(), "fitted without a profile: no Lightroom look");
+    let kept = own.under_default_curve();
+    assert_eq!(camera_tone_with(&bytes, PLAIN, true), Some(kept), "a matrix-only profile keeps the photo's tone");
+    assert_eq!(camera_tone_with(&bytes, TABLE, true), Some(kept), "a look table is colour, not tone");
+    assert_eq!(camera_tone_with(&bytes, TABLE, false), Some(kept), "under another look: the calibration and the photo's tone");
     // a profile with its own curve keeps it (As profile), and under another look its calibration only
     let curve = profile("x", true).color.profile.tone_curve.unwrap();
     let with_look = camera_tone_with(&bytes, WITH_LOOK, true).expect("the profile's own curve");
     assert_eq!(Some(with_look), crate::files::dng_tone_curve(&curve));
+    assert!(!with_look.has_default_curve(), "a profile's own curve gets no Lightroom look");
     assert_eq!(camera_tone_with(&bytes, WITH_LOOK, false), None);
     // the colour still comes from the profile
     let options = LoadOptions { camera: PLAIN.into(), ..Default::default() };
@@ -237,17 +246,22 @@ fn a_camera_profile_without_a_tone_curve_keeps_the_photos_own_tone() {
     // got before
     let options = LoadOptions { camera: PLAIN.into(), ..Default::default() };
     let (img, info) = crate::files::load_bytes_with(&bytes, 384, options).unwrap();
-    let spread = |info: &lcc_pipeline::SourceInfo| {
-        let s = lcc_develop::DevelopSettings::for_raw(info.as_shot_temp, info.as_shot_tint);
+    // (mean, standard deviation) of the render's luma at a process version
+    let luma = |info: &lcc_pipeline::SourceInfo, process: lcc_develop::Process| {
+        let mut s = lcc_develop::DevelopSettings::for_raw(info.as_shot_temp, info.as_shot_tint);
+        s.process = process.version();
         let out = lcc_pipeline::render(&img, info, &s, &lcc_pipeline::RenderRequest::fit(384, 256)).image;
         let luma: Vec<f64> = out.data.iter().map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])).collect();
         let mean = luma.iter().sum::<f64>() / luma.len() as f64;
-        (luma.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / luma.len() as f64).sqrt()
+        (mean, (luma.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / luma.len() as f64).sqrt())
     };
-    let kept = spread(&info);
-    let flat = spread(&lcc_pipeline::SourceInfo { camera_tone: None, ..info.clone() });
+    let (_, kept) = luma(&info, lcc_develop::Process::V7);
+    let (_, flat) = luma(&lcc_pipeline::SourceInfo { camera_tone: None, ..info.clone() }, lcc_develop::Process::V7);
     eprintln!("luma standard deviation under the matrix-only profile: {kept:.2} (default tone before: {flat:.2})");
     assert!(kept > flat * 1.05, "the photo's tone keeps more contrast: {kept} vs {flat}");
+    // process 9 draws the kept tone in Lightroom's default look: lighter than process 7
+    let (v7, v9) = (luma(&info, lcc_develop::Process::V7).0, luma(&info, lcc_develop::Process::V16).0);
+    assert!(v9 > v7 + 2.0, "process 9 renders the kept tone lighter: {v9} vs {v7}");
 
     // An imported photo carries its camera profile in its settings (`develop.profile.camera`, from the import's
     // camera-profile choice); its grid and loupe renders decode with the photo's own tone under a matrix-only profile.
@@ -265,9 +279,111 @@ fn a_camera_profile_without_a_tone_curve_keeps_the_photos_own_tone() {
     for (what, job) in [("grid", s.thumb_job(id, 128)), ("loupe", s.render_job(id, 400, 300, false, true))] {
         let source = job.unwrap().source.load_source().unwrap();
         let tone = source.info.as_ref().and_then(|i| i.camera_tone).or(source.camera_tone);
-        assert_eq!(tone, Some(own), "{what}");
+        assert_eq!(tone, Some(own.under_default_curve()), "{what}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A matrix profile with a hue/saturation map that leaves greys alone and saturates every colour 1.8 times.
+fn saturation_map_profile() -> lcc_raw::dcp::Dcp {
+    let mut d = profile("Saturation Map", false);
+    let mut data: Vec<f64> = Vec::new();
+    for _ in 0..6 {
+        for si in 0..3 {
+            data.extend_from_slice(&[0.0, if si == 0 { 1.0 } else { 1.8 }, 1.0]);
+        }
+    }
+    d.color.profile.hue_sat_map = [lcc_raw::profile::HsvTable::from_tags(&[6, 3, 1], &data, 0), None];
+    assert!(d.color.profile.hue_sat_map[0].is_some());
+    d
+}
+
+/// Process V16 decodes a raw without its camera profile's tables and hands them to the pipeline, which applies them
+/// after the white balance; V1–V7 photos decode as they always did (the tables at the as-shot white). At the as-shot
+/// white both render alike; away from it they differ (the V16 order).
+#[test]
+fn process_v9_hands_the_profile_tables_to_the_white_balance() {
+    use lcc_develop::{DevelopSettings, Process, WbMode, WbScale};
+    let _lock = install();
+    let bytes = dng();
+    let decode = |defer: bool| {
+        let options = LoadOptions { camera: SATMAP.into(), defer_tables: defer, ..Default::default() };
+        crate::files::load_bytes_with(&bytes, 64, options).unwrap()
+    };
+    let ((img7, info7), (img9, info9)) = (decode(false), decode(true));
+    let cc7 = info7.camera_color.clone().expect("the camera's own colour model");
+    let cc9 = info9.camera_color.clone().expect("the camera's own colour model");
+    assert_eq!(cc7.deferred_tables_gain, None, "V1-V7: the tables are in the pixels");
+    assert!(cc7.tags.profile.hue_sat_map.iter().all(Option::is_none));
+    assert!(cc9.deferred_tables_gain.is_some() && cc9.tags.profile.hue_sat_map[0].is_some(), "V9: the tables wait for the white balance");
+    assert!(img7.data != img9.data, "the V9 source leaves the tables out");
+    // the settings choose the decode
+    let mut v7 = DevelopSettings::for_raw(info7.as_shot_temp, info7.as_shot_tint);
+    v7.process = Process::V7.version();
+    let v9 = DevelopSettings { process: Process::V16.version(), ..v7.clone() };
+    assert!(!LoadOptions::of(&v7).defer_tables && LoadOptions::of(&v9).defer_tables);
+    // a decode without a photo's settings is the default settings' (the latest process): its cached source serves them
+    // (a plain decode keeps the tables in the pixels, for callers that use them without the pipeline)
+    assert!(!LoadOptions::default().defer_tables);
+    let req = lcc_pipeline::RenderRequest::fit(64, 48);
+    let max_diff = |a: &lcc_raster::Rgba8, b: &lcc_raster::Rgba8| {
+        a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..3).map(move |k| (i32::from(p[k]) - i32::from(q[k])).abs())).max().unwrap_or(0)
+    };
+    // the same V16 render from either decode (V16's own tone is not V7's: it is built on V8 and draws a profile
+    // without a tone curve in Lightroom's default look), so only where the tables are applied differs
+    let at_shot = max_diff(&lcc_pipeline::render(&img7, &info7, &v9, &req).image, &lcc_pipeline::render(&img9, &info9, &v9, &req).image);
+    assert!(at_shot <= 2, "at the as-shot white the deferred tables render as the decoded ones: {at_shot} levels apart");
+    let warmer = |s: &DevelopSettings| {
+        let mut s = s.clone();
+        (s.wb.mode, s.wb.temp, s.wb.tint, s.wb.scale) = (WbMode::Custom, (info7.as_shot_temp * 0.6).max(2000.0), info7.as_shot_tint, WbScale::Kelvin);
+        s
+    };
+    let moved =
+        max_diff(&lcc_pipeline::render(&img7, &info7, &warmer(&v9), &req).image, &lcc_pipeline::render(&img9, &info9, &warmer(&v9), &req).image);
+    assert!(moved >= 3, "away from it the tables follow the chosen white: {moved} levels apart");
+}
+
+/// Process V16 on a real calibrated raw (the public Canon EOS R6 sample, skipped without the corpus). Decoded at a size
+/// the sensor bins to exactly (684 px: nothing resamples it after the colour model), the scene-linear picture after
+/// V16's white balance is V7's decode at the as-shot white, pixel for pixel; away from it the two differ. (Where a
+/// render resamples the source before the white balance, V16 applies the tables to the resampled pixels and V7 had
+/// them in the pixels before: on this calibration's look table that moves a 1600 px preview by about 1 dE on average.)
+#[test]
+fn corpus_v9_at_the_as_shot_white_develops_a_calibrated_raw_as_v7() {
+    use lcc_develop::{DevelopSettings, Process, WbMode, WbScale};
+    let path = lcc_brand::env_os("CORPUS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .join("raw/cr3-canon-r6-craw.cr3");
+    let Ok(bytes) = std::fs::read(&path) else {
+        lcc_testkit::skip!(Corpus, "{} absent", path.display());
+        return;
+    };
+    crate::camera_profiles::install_dcps();
+    let decode = |defer: bool| crate::files::load_bytes_with(&bytes, 684, LoadOptions { defer_tables: defer, ..Default::default() }).unwrap();
+    let ((img7, info7), (img9, info9)) = (decode(false), decode(true));
+    assert_eq!(img7.width.max(img7.height), 684, "binned to the size asked for, not resampled");
+    assert!(info9.camera_color.as_ref().is_some_and(|c| c.deferred_tables_gain.is_some()), "the R6 calibration's tables wait");
+    let mut v7 = DevelopSettings::for_raw(info7.as_shot_temp, info7.as_shot_tint);
+    v7.process = Process::V7.version();
+    let v9 = DevelopSettings { process: Process::V16.version(), ..v7.clone() };
+    let developed = |img: &lcc_raster::Rgb32f, info: &lcc_pipeline::SourceInfo, s: &DevelopSettings| {
+        let mut img = img.clone();
+        lcc_pipeline::local::white_balance(&mut img, info, s);
+        img
+    };
+    let worst = |a: &lcc_raster::Rgb32f, b: &lcc_raster::Rgb32f| {
+        a.data.iter().zip(&b.data).map(|(p, q)| (0..3).map(|k| (p[k] - q[k]).abs() / p[k].abs().max(0.01)).fold(0f32, f32::max)).fold(0f32, f32::max)
+    };
+    let at_shot = worst(&developed(&img7, &info7, &v7), &developed(&img9, &info9, &v9));
+    assert!(at_shot < 1e-4, "at the as-shot white the pictures differ by {at_shot} (relative)");
+    let warm = |s: &DevelopSettings| {
+        let mut s = s.clone();
+        (s.wb.mode, s.wb.temp, s.wb.tint, s.wb.scale) = (WbMode::Custom, 3200.0, 0.0, WbScale::Kelvin);
+        s
+    };
+    let moved = worst(&developed(&img7, &info7, &warm(&v7)), &developed(&img9, &info9, &warm(&v9)));
+    assert!(moved > 0.02, "at 3200 K the tables follow the chosen white: {moved}");
 }
 
 /// A source loaded without the colour model's white scale (a smart preview) gets the scale a decode would set, from the

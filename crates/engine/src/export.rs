@@ -3019,6 +3019,8 @@ enum Work {
         size: (usize, usize),
         /// The photo's camera-profile choice (`profile.camera`): a DNG carries the colour the photo renders with.
         camera: String,
+        /// The photo's process number: V1 to V14 keep their camera-look fit and raw levels in a DNG too.
+        process: u32,
         /// The options it was prepared with, to take the privacy decisions again when a waiting export starts
         /// ([`PreparedExport::refresh_privacy`]).
         opts: Box<ExportOptions>,
@@ -3187,6 +3189,7 @@ fn prepare_as(
         let weight = held.saturating_add(if dng.is_some() { full_px.saturating_mul(6) } else { 0 });
         let work = Work::File {
             camera: p.develop.profile.camera.clone(),
+            process: p.develop.process.process().version().0,
             path: path.clone(),
             read,
             // the edits, and the metadata the export's choices let out (as a rendered file's, FX-137)
@@ -3705,6 +3708,7 @@ impl PreparedExport {
                 private_places,
                 camera,
                 refusal,
+                process,
                 ..
             } => {
                 if let Some(why) = refusal {
@@ -3786,10 +3790,10 @@ impl PreparedExport {
                 }
                 // read by the camera's chosen decoder, as every other raw read is, so the DNG holds the mosaic the photo shows (FX-194)
                 check()?;
-                let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                let mut raw = crate::files::decode_raw_at(&bytes, process).map_err(|e| format!("{label}: {e}"))?;
                 check()?;
                 // the colour the photo renders with: its chosen .dcp or calibration look, else the starting colour
-                crate::colour_export::with_photo_colour(&mut raw, &bytes, &camera);
+                crate::colour_export::with_photo_colour_at(&mut raw, &bytes, &camera, process);
                 drop(bytes);
                 check()?;
                 let compression = match dng {

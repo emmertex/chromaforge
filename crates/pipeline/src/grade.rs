@@ -11,7 +11,7 @@
 //! Sources: own design (reuses [`crate::render`]).
 
 use crate::{Quality, RenderRequest, SourceInfo};
-use lcc_develop::DevelopSettings;
+use lcc_develop::{DevelopSettings, Process};
 use lcc_raster::{Rgb32f, Rgba8};
 
 /// The widest frame a draft (playback) grade renders.
@@ -140,8 +140,15 @@ pub fn video_takes_panel(id: &str) -> bool {
 /// point colour, calibration, HDR, and the beyond-Lightroom sections (Tone Equalizer, Levels,
 /// Primaries, HSL curves, Glow, Smooth Skin, Retouch, film dust, plug-in filters, edge fill);
 /// the orientation, crop, optics and geometry are framing ([`video_framing`]), not grade.
+///
+/// Video stays at most at process V14: V16's Highlights / Shadows curve follows each picture's own histogram, which
+/// would flicker from frame to frame, and its measured Exposure response is not a linear gain.
 pub fn video_settings(s: &DevelopSettings) -> DevelopSettings {
-    video_subset(s, VideoUse::in_grade)
+    let mut out = video_subset(s, VideoUse::in_grade);
+    if out.process.process() >= Process::V16 {
+        out.process = Process::V14.version();
+    }
+    out
 }
 
 /// What a clip keeps of `s`: [`video_settings`] plus its framing ([`video_framing`]: quarter turns, crop, flips,
@@ -377,7 +384,10 @@ mod tests {
     fn graded_frame_matches_photo_pipeline() {
         let img = frame();
         let s = allowed();
-        let photo = crate::render(&img, &SourceInfo::default(), &s, &RenderRequest::fit(320, 180)).image;
+        // a photo under the process video is held to (V14)
+        let mut p = s.clone();
+        p.process = Process::V14.version();
+        let photo = crate::render(&img, &SourceInfo::default(), &p, &RenderRequest::fit(320, 180)).image;
         assert_eq!(grade_frame(&img, &s, Quality::Full), photo);
     }
 
@@ -470,9 +480,10 @@ mod tests {
         for f in VIDEO_FIELDS {
             let s = with_field(f.field);
             let (g, fr) = (GRADED.contains(&f.field), FRAMING.contains(&f.field));
-            assert_eq!(video_settings(&s) != none, g, "{}: graded", f.field);
+            // (the grade caps the process, so a default photo is compared with its own capped grade)
+            assert_eq!(video_settings(&s) != video_settings(&none), g, "{}: graded", f.field);
             assert_eq!(video_framing(&s) != none, fr, "{}: framing", f.field);
-            assert_eq!(video_develop(&s) != none, g || fr, "{}: develop", f.field);
+            assert_eq!(video_develop(&s) != video_develop(&none), g || fr, "{}: develop", f.field);
             // (and the table's own reading of it)
             assert_eq!((f.video.in_grade(), f.video.in_framing()), (g, fr), "{}: table", f.field);
         }
@@ -809,5 +820,22 @@ mod tests {
         let b = frame_video(&src, &video_framing(&s), 32, 24);
         assert_eq!(a.data, b.data, "the same correction on every frame");
         assert!(a.data.iter().all(|p| p.iter().all(|c| c.is_finite())));
+    }
+
+    /// A clip edited under V16 grades as under V14: the same frame, the same pixels.
+    #[test]
+    fn video_grades_with_v7s_tone() {
+        let img = frame();
+        let mut s = DevelopSettings::default();
+        s.light.exposure = 1.0;
+        s.light.shadows = 100.0;
+        s.light.highlights = -100.0;
+        s.light.whites = 40.0;
+        s.curve.darks = -100.0;
+        s.process = Process::V16.version();
+        let new = grade_frame(&img, &s, Quality::Draft);
+        s.process = Process::V14.version();
+        let old = grade_frame(&img, &s, Quality::Draft);
+        assert_eq!(new.data, old.data);
     }
 }

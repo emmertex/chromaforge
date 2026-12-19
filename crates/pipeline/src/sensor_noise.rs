@@ -388,6 +388,7 @@ fn method_index(method: lcc_raw::Method) -> u8 {
         lcc_raw::Method::Ahd => 2,
         lcc_raw::Method::Detail => 3,
         lcc_raw::Method::Rcd => 4,
+        lcc_raw::Method::AhdBlend => 5,
     }
 }
 

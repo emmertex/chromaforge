@@ -319,9 +319,9 @@ pub enum Process {
     /// jointly, leaving Y alone, with edge-aware weights from a denoised guide and a brake for
     /// isolated colour specks (adapted from upstream #1348).
     V8,
-    /// Calibration's primary Saturation scales a primary's distance from grey in linear light
-    /// instead of its OkLab chroma, so it no longer turns blues in hue like the Hue slider
-    /// (fork issue #1031).
+    /// Calibration's primary Saturation scales a primary's distance from the grey of its own luminance in linear light
+    /// instead of its OkLab chroma, so it no longer turns blues in hue like the Hue slider (fork issue #1031). Released
+    /// in 26.46.2.
     V9,
     /// The Tone Curve's point curves (RGB and each colour channel, with Refine Saturation) run in a fixed
     /// wide space, ProPhoto primaries encoded with gamma 1.8, before the conversion to the output space,
@@ -348,6 +348,32 @@ pub enum Process {
     /// 92 %, and its result stays inside the range of the four pixels nearest to the sample, so a hard edge gets no halo.
     /// Masks keep the bilinear sample. See `lcc_pipeline::geometry::WarpFilter`.
     V15,
+    /// A raw's camera-profile tables (a calibration's or `.dcp`'s hue/saturation map and look table, a DNG's own)
+    /// apply after the white balance, at the chosen white, in the order of the DNG specification (chapter 6): white
+    /// balance, matrix, hue/saturation map, exposure, look table. Before V16 they were applied while decoding, at the
+    /// as-shot white, and a white-balance change re-balanced colours the tables had already moved, so a grey picked
+    /// neutral stayed tinted (up to 12 b* on a Canon EOS R6 calibration from 5500 K to 3200 K).
+    ///
+    /// V16 is V15 plus the Lightroom Classic render stack below; where a step of it replaces one of V10 to V14
+    /// (the Tone Curve: V10's gamma 1.8 ProPhoto curve becomes the stack's sRGB-encoded ProPhoto curve), V16 takes the
+    /// stack's. V11 to V14 stay on.
+    ///
+    /// The global Highlights and Shadows follow Lightroom Classic's: one tone curve per picture, its shape taken from
+    /// the picture's own histogram (fitted to Lightroom Classic exports of our own procedural pictures; OneSlips).
+    /// The parametric Tone Curve's regions bend the curve as Lightroom Classic's do (measured on a grey wedge of our
+    /// own), so Darks and Lights no longer fold the curve into a flat band of mid-tones; on a display-referred
+    /// source Exposure up, Whites and Blacks follow Lightroom Classic's responses on the same wedge.
+    ///
+    /// HDR renders follow Lightroom Classic's HDR tone: above the SDR mid tones the HDR value unrolls the SDR
+    /// shoulder (`ToneMap::hdr_from_sdr`, measured on LrC 15.5 exports of our own charts and of real raws) and
+    /// clips at the headroom, instead of creeping toward it.
+    /// Bright colours take the tone curve per channel: a colour near white keeps its saturation at about its
+    /// brightness (`finish::top_shoulder`) instead of its brightest channel going over white and the colour fading
+    /// to white, as Lightroom Classic renders it (yellows and reds near white had lost two thirds of their chroma).
+    ///
+    /// Calibration moves each ProPhoto primary in CIE xy around white as Lightroom Classic does (hue turns it,
+    /// Saturation scales its distance from white), measured on Lightroom Classic's charts.
+    V16,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -366,13 +392,14 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
         | Process::V12
         | Process::V13
         | Process::V14
-        | Process::V15 => 1.0 - (1.0 - a).powi(3),
+        | Process::V15
+        | Process::V16 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 15] = [
+    pub const ALL: [Process; 16] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -388,8 +415,9 @@ impl Process {
         Process::V13,
         Process::V14,
         Process::V15,
+        Process::V16,
     ];
-    pub const LATEST: Process = Process::V15;
+    pub const LATEST: Process = Process::V16;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -408,6 +436,7 @@ impl Process {
             Process::V13 => ProcessVersion(13),
             Process::V14 => ProcessVersion(14),
             Process::V15 => ProcessVersion(15),
+            Process::V16 => ProcessVersion(16),
         }
     }
 }
@@ -3401,7 +3430,13 @@ impl Default for Hdr {
 }
 
 impl Hdr {
-    pub const DEFAULT_MAX_EV: f64 = 3.0;
+    /// New HDR edits start at Lightroom Classic's default headroom: it writes `crs:HDRMaxValue="+2.30"` on a
+    /// photo whose HDR is switched on (read from its saved XMP, 7 Nov 2026), so an edit moved from LrC keeps its
+    /// look. More headroom is the user's choice on the Headroom slider. Edits saved with HDR on keep their own
+    /// value (an enabled `Hdr` is saved whole).
+    pub const DEFAULT_MAX_EV: f64 = 2.3;
+    /// The headroom the SDR blend's strength is measured against (the old default, so saved blends keep their effect).
+    pub const BLEND_REF_EV: f64 = 3.0;
     pub const MAX_EV_LIMIT: f64 = 5.0;
 
     /// Whether these are the default HDR settings (HDR off, nothing changed).
@@ -3463,7 +3498,7 @@ impl DevelopSettings {
         // takes a stronger compression; damaged values contribute nothing
         let blend = clamp_finite(h.sdr_blend, -100.0, 100.0, 0.0);
         let ev = clamp_finite(h.max_ev, 0.0, Hdr::MAX_EV_LIMIT, Hdr::DEFAULT_MAX_EV);
-        let k = blend * (ev / Hdr::DEFAULT_MAX_EV).min(1.5);
+        let k = blend * (ev / Hdr::BLEND_REF_EV).min(1.5);
         s.light.highlights = add(s.light.highlights, -0.6 * k);
         s.light.whites = add(s.light.whites, -0.3 * k);
         std::borrow::Cow::Owned(s)
