@@ -23,8 +23,9 @@ use serde_json::{Value, json};
 
 use crate::cmd::{CommandSpec, always, bad, cmd};
 use crate::export::{ExportFormat, ExportOptions, encode_image};
+use crate::job_memory::{Claim, JobBudget, JobClass};
 use crate::media::RenderJob;
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 /// Most distinct photos one render prepares.
 const MAX_PHOTOS: usize = 2_000;
@@ -579,55 +580,10 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// Most photos and pages in one `export.contactSheet`.
 pub const CONTACT_SHEET_MAX_PHOTOS: usize = 1_000;
 pub const CONTACT_SHEET_MAX_PAGES: usize = 100;
-/// The least memory the renders of one contact sheet may take, on any machine.
-const CONTACT_SHEET_MIN_RENDER_BYTES: u64 = 512 << 20;
-/// What they may take when the platform says nothing about its memory.
-const CONTACT_SHEET_UNKNOWN_RENDER_BYTES: u64 = 2 << 30;
-/// The setting (an environment variable, `<PREFIX>_CONTACT_SHEET_MEMORY`, in GiB) that sets the memory the renders
-/// of a contact sheet may take, above or below [`contact_sheet_render_budget`]'s choice.
+/// The contact sheet's own setting (an environment variable, `<PREFIX>_CONTACT_SHEET_MEMORY`, in GiB) for the memory
+/// its renders may take. [`crate::job_memory::RENDER_MEMORY_ENV`] and `app.jobMemoryOverride` come first.
 pub const CONTACT_SHEET_MEMORY_ENV: &str = "CONTACT_SHEET_MEMORY";
 
-/// The memory the renders of one contact sheet may take (bytes): every distinct photo is kept as an 8-bit RGBA image
-/// until the PDF is written, and is counted at its largest possible size (the longest side squared, four bytes a
-/// pixel; a 3:2 photo really takes two thirds of that). Half of what is free now (`free_memory`), or a quarter of the
-/// machine (`total_memory`) when that isn't known, and never less than [`CONTACT_SHEET_MIN_RENDER_BYTES`], so a fixed
-/// figure does not refuse sheets a large machine handles or exhaust a small one. `override_gib` (from
-/// [`CONTACT_SHEET_MEMORY_ENV`]) replaces it. The size of the PDF written is not limited: it is made from these
-/// renders, so it is bounded by them.
-pub(crate) fn contact_sheet_render_budget(total_memory: Option<u64>, free_memory: Option<u64>, override_gib: Option<f64>) -> u64 {
-    if let Some(gib) = override_gib.filter(|g| g.is_finite() && *g > 0.0) {
-        // saturating float to int: a huge figure is "all of it"
-        return (gib * f64::from(1u32 << 30)) as u64;
-    }
-    let bytes = match (free_memory, total_memory) {
-        (Some(free), _) => free / 2,
-        (None, Some(total)) => total / 4,
-        (None, None) => CONTACT_SHEET_UNKNOWN_RENDER_BYTES,
-    };
-    bytes.max(CONTACT_SHEET_MIN_RENDER_BYTES)
-}
-
-/// [`contact_sheet_render_budget`] on this machine, now, with the [`CONTACT_SHEET_MEMORY_ENV`] override.
-fn contact_sheet_render_budget_here() -> u64 {
-    let total = crate::memory::total_ram().map(|m| m as u64);
-    let override_gib = lcc_brand::env(CONTACT_SHEET_MEMORY_ENV).and_then(|v| v.trim().parse::<f64>().ok());
-    contact_sheet_render_budget(total, lcc_sysmem::available(), override_gib)
-}
-
-/// The memory limit of one contact sheet. [`prepare_contact_sheet`] works it out for this machine; tests give
-/// smaller ones to reach the refusal without rendering gigabytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContactSheetLimits {
-    /// Most bytes the renders may take, as [`check_render_budget`] counts them.
-    pub render_bytes: u64,
-}
-
-impl ContactSheetLimits {
-    /// The limit on this machine now.
-    pub fn here() -> Self {
-        Self { render_bytes: contact_sheet_render_budget_here() }
-    }
-}
 /// Resolution the contact sheet's photos are placed at.
 const CONTACT_SHEET_DPI: f32 = 150.0;
 /// What `export.contactSheet` takes besides its settings.
@@ -693,19 +649,11 @@ impl ContactSheetOptions {
     }
 }
 
-/// An error when rendering `sides` (see `photo_sides`) would hold more than `cap` bytes.
-fn check_render_budget(sides: &HashMap<String, usize>, cap: u64) -> std::result::Result<(), String> {
-    let bytes = sides.values().fold(0u64, |sum, s| sum.saturating_add((*s as u64).saturating_mul(*s as u64).saturating_mul(4)));
-    if bytes > cap {
-        return Err(format!(
-            "this contact sheet needs about {} MB of renders (the limit on this computer is {} MB): select fewer photos or use a bigger grid, \
-             close other apps, or set {}=<GiB> to allow more",
-            bytes >> 20,
-            cap >> 20,
-            lcc_brand::env_var(CONTACT_SHEET_MEMORY_ENV)
-        ));
-    }
-    Ok(())
+/// The bytes rendering `sides` (see `photo_sides`) holds: every distinct photo is kept as an 8-bit RGBA image until
+/// the PDF is written, and is counted at its largest possible size (the longest side squared, four bytes a pixel; a
+/// 3:2 photo really takes two thirds of that).
+fn render_bytes(sides: &HashMap<String, usize>) -> u64 {
+    sides.values().fold(0u64, |sum, s| sum.saturating_add((*s as u64).saturating_mul(*s as u64).saturating_mul(4)))
 }
 
 /// A contact sheet ready to render off the session (see [`prepare_contact_sheet`]).
@@ -715,6 +663,7 @@ pub struct ContactSheetWork {
     jobs: Vec<(String, RenderJob)>,
     infos: HashMap<String, PhotoInfo>,
     photos: usize,
+    claim: Claim,
 }
 
 /// A finished contact sheet PDF.
@@ -725,9 +674,16 @@ pub struct ContactSheetPdf {
     /// What went wrong without stopping the sheet: a photo that couldn't be added to the PDF is a
     /// grey slot. (A photo that can't be rendered stops the sheet with an error instead.)
     pub warnings: Vec<String>,
+    /// The memory the sheet was admitted with, held while its bytes are.
+    _claim: Option<Claim>,
 }
 
 impl ContactSheetPdf {
+    /// A finished sheet holding no memory claim.
+    pub fn new(bytes: Vec<u8>, pages: usize, photos: usize, warnings: Vec<String>) -> Self {
+        Self { bytes, pages, photos, warnings, _claim: None }
+    }
+
     /// The `export.contactSheet` reply for the sheet written to `path`: the one place its keys
     /// are named (the command and the in-app export both send it).
     pub fn reply(&self, path: &str) -> Value {
@@ -737,12 +693,26 @@ impl ContactSheetPdf {
 
 /// The contact sheet an `export.contactSheet` call asks for: settings checked, photos (`ids`, else
 /// the selection) laid out and their renders prepared with the current edits.
-pub fn prepare_contact_sheet(s: &mut Session, p: &Value) -> std::result::Result<ContactSheetWork, String> {
-    prepare_contact_sheet_within(s, p, ContactSheetLimits::here())
+pub fn prepare_contact_sheet(s: &mut Session, p: &Value) -> Result<ContactSheetWork> {
+    let budget = JobBudget::here(s.job_memory_override, Some(CONTACT_SHEET_MEMORY_ENV));
+    prepare_contact_sheet_within(s, p, &budget)
 }
 
-/// [`prepare_contact_sheet`] under `limits`.
-fn prepare_contact_sheet_within(s: &mut Session, p: &Value, limits: ContactSheetLimits) -> std::result::Result<ContactSheetWork, String> {
+/// [`prepare_contact_sheet`] admitted against `budget`: a sheet too large for it is a
+/// [`EngineError::ResourceLimit`], any other refusal an [`EngineError::Other`] with its message.
+fn prepare_contact_sheet_within(s: &mut Session, p: &Value, budget: &JobBudget) -> Result<ContactSheetWork> {
+    let (doc, settings, photos) = lay_out_contact_sheet(s, p).map_err(EngineError::Other)?;
+    let need = render_bytes(&photo_sides(&doc, settings.job.dpi));
+    let claim = budget.ledger.try_claim(JobClass::Render, need, "contact sheet", &budget.machine, budget.override_bytes).map_err(|refusal| {
+        let msg = crate::job_memory::refusal_message("this contact sheet", "select fewer photos or use a bigger grid", &refusal);
+        EngineError::ResourceLimit { refusal, msg }
+    })?;
+    let (jobs, infos) = prepare_jobs(s, &doc, settings.job.dpi).map_err(EngineError::Other)?;
+    Ok(ContactSheetWork { doc, settings, jobs, infos, photos, claim })
+}
+
+/// The pages the call asks for, its settings and how many photos they hold.
+fn lay_out_contact_sheet(s: &mut Session, p: &Value) -> std::result::Result<(Document, lcc_print::PrintSettings, usize), String> {
     let options = ContactSheetOptions::parse(p)?;
     // the sheet is a PDF whatever the path says: a script still asking for the old `.jpg` is told.
     // The path is not trimmed: the file is written under the path as given.
@@ -770,9 +740,7 @@ fn prepare_contact_sheet_within(s: &mut Session, p: &Value, limits: ContactSheet
     let settings = options.settings()?;
     let keys: Vec<String> = ids.iter().map(|i| i.0.to_string()).collect();
     let doc = settings.build(&keys).map_err(|e| e.to_string())?;
-    check_render_budget(&photo_sides(&doc, settings.job.dpi), limits.render_bytes)?;
-    let (jobs, infos) = prepare_jobs(s, &doc, settings.job.dpi)?;
-    Ok(ContactSheetWork { doc, settings, jobs, infos, photos: ids.len() })
+    Ok((doc, settings, ids.len()))
 }
 
 impl ContactSheetWork {
@@ -804,7 +772,7 @@ impl ContactSheetWork {
             log::warn!("contact sheet: {w}");
         }
         let bytes = out.files.into_iter().next().ok_or("the contact sheet PDF was not written")?;
-        Ok(ContactSheetPdf { bytes, pages: out.pages, photos: self.photos, warnings: out.warnings })
+        Ok(ContactSheetPdf { bytes, pages: out.pages, photos: self.photos, warnings: out.warnings, _claim: Some(self.claim) })
     }
 
     /// [`Self::run`] on the calling thread with one activity row (✕, `activity.cancel`) counting
@@ -839,7 +807,11 @@ pub fn contact_sheet_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let path = p.get("path").and_then(Value::as_str).filter(|v| !v.trim().is_empty()).ok_or_else(|| bad(ID, "missing path"))?;
     s.check_write_target(path).map_err(|e| bad(ID, e))?;
     crate::export::ensure_none_running(&s.activity).map_err(|e| bad(ID, e))?;
-    let doc = prepare_contact_sheet(s, p).and_then(|work| work.run_with_row(&s.activity)).map_err(|e| bad(ID, e))?;
+    let work = prepare_contact_sheet(s, p).map_err(|e| match e {
+        EngineError::Other(msg) => bad(ID, msg),
+        e => e,
+    })?;
+    let doc = work.run_with_row(&s.activity).map_err(|e| bad(ID, e))?;
     s.check_write_target(path).map_err(|e| bad(ID, e))?;
     crate::export::write_file(path, &doc.bytes).map_err(|e| bad(ID, e))?;
     Ok(doc.reply(path))
@@ -880,6 +852,7 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job_memory::{MachineMemory, MemoryLedger};
 
     /// `{Shutter}` and `{Filename}` come from the catalog's own parsing: every shutter spelling the
     /// catalog reads (capital S, ′ quotes, an exact exposure time) and one-line file names.
@@ -1116,6 +1089,7 @@ mod tests {
         let mut sheet = |n: usize, columns: usize, rows: usize| {
             prepare_contact_sheet(&mut s, &json!({"ids": vec![id; n], "columns": columns, "rows": rows, "captions": false}))
                 .map(|w| (w.photos, w.len()))
+                .map_err(|e| e.to_string())
         };
         // photos: 1 to 1000 (the same photo twice is two cells and one render)
         assert_eq!(sheet(1, 8, 10), Ok((1, 1)));
@@ -1146,7 +1120,7 @@ mod tests {
             let r = prepare_contact_sheet(&mut s, &json!({"path": path, "ids": [id]}));
             assert_eq!(r.is_ok(), ok, "{path:?}");
             if !ok {
-                assert!(r.err().is_some_and(|e| e.contains(".pdf")), "{path:?}");
+                assert!(r.err().is_some_and(|e| e.to_string().contains(".pdf")), "{path:?}");
             }
         }
 
@@ -1168,70 +1142,60 @@ mod tests {
     }
 
     #[test]
-    fn contact_sheet_render_memory_is_capped() {
+    fn contact_sheet_renders_are_counted_at_four_bytes_a_pixel() {
         let sides = |n: usize, side: usize| (0..n).map(|i| (i.to_string(), side)).collect::<HashMap<_, _>>();
-        // 1000 px squared × 4 bytes = 4,000,000 per photo
-        assert!(check_render_budget(&sides(2, 1000), 8_000_000).is_ok(), "at the cap");
-        let e = check_render_budget(&sides(2, 1000), 7_999_999).unwrap_err();
-        assert!(e.contains("fewer photos") && e.contains("bigger grid"), "{e}");
-        assert!(check_render_budget(&sides(0, 1000), 0).is_ok());
-        assert!(check_render_budget(&sides(1, usize::MAX), u64::MAX - 1).is_err(), "no overflow");
-        // a budget of 2 GiB (a machine with about 4 GiB free): a hundred A4 pages of one photo are inside it, a
-        // hundred big-paper pages are not
-        let sheet = |paper: &str, n: usize| {
-            let st = ContactSheetOptions { paper: paper.into(), columns: 1, rows: 1, ..Default::default() }.settings().unwrap();
-            let keys: Vec<String> = (0..n).map(|i| i.to_string()).collect();
-            check_render_budget(&photo_sides(&st.build(&keys).unwrap(), st.job.dpi), 2 << 30)
-        };
-        assert!(sheet("a4", 100).is_ok() && sheet("letter", 100).is_ok());
-        assert!(sheet("super-b", 100).is_err());
-        assert!(sheet("super-b", 10).is_ok());
+        assert_eq!(render_bytes(&sides(2, 1000)), 8_000_000);
+        assert_eq!(render_bytes(&sides(0, 1000)), 0);
+        assert_eq!(render_bytes(&sides(1, usize::MAX)), u64::MAX, "no overflow");
     }
 
-    /// The limit is applied by the command's own path, not only by its helper: with the limit at what the
-    /// sheet needs it is made, one byte under it is refused (deleting the check, or setting another limit, fails
-    /// here). The PDF written has no size limit of its own.
+    /// The limit is applied by the command's own path: with a figure at what the sheet needs it is made, one byte
+    /// under it is refused with the figures, and the claim lasts as long as the sheet does.
     #[test]
     fn contact_sheet_limit_is_applied_to_the_sheet() {
         let mut s = Session::with_demo();
         let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
         let p = json!({"ids": ids, "columns": 3, "rows": 4, "captions": false});
-        let work = prepare_contact_sheet_within(&mut s, &p, ContactSheetLimits { render_bytes: u64::MAX }).unwrap();
-        // renders: three distinct photos, each counted at its longest side squared × 4 bytes
-        let need: u64 = photo_sides(&work.doc, work.settings.job.dpi).values().map(|side| (*side as u64) * (*side as u64) * 4).sum();
+        let budget = |override_bytes| JobBudget {
+            ledger: MemoryLedger::new(),
+            machine: MachineMemory { total: Some(64 << 30), ..Default::default() },
+            override_bytes,
+        };
+        let open = budget(None);
+        let work = prepare_contact_sheet_within(&mut s, &p, &open).unwrap();
+        let need = render_bytes(&photo_sides(&work.doc, work.settings.job.dpi));
         assert!(need > 0 && work.len() == 3);
-        let within = |s: &mut Session, render_bytes: u64| prepare_contact_sheet_within(s, &p, ContactSheetLimits { render_bytes }).map(|_| ());
-        assert_eq!(within(&mut s, need), Ok(()), "at the budget");
-        let e = within(&mut s, need - 1).unwrap_err();
-        assert!(e.contains("fewer photos") && e.contains("renders") && e.contains("GiB"), "one byte over the budget: {e}");
-        assert!(within(&mut s, 0).is_err() && within(&mut s, u64::MAX).is_ok());
-        // the command works under the machine's own limit, and no cap is put on the PDF it writes
-        let doc = prepare_contact_sheet(&mut s, &p).unwrap().run(&|_| true).unwrap();
+        assert_eq!(open.ledger.claims().iter().map(|c| c.bytes).collect::<Vec<_>>(), [need]);
+        let doc = work.run(&|_| true).unwrap();
         assert!(!doc.bytes.is_empty());
-    }
+        assert_eq!(open.ledger.claims().len(), 1, "held while the bytes are");
+        drop(doc);
+        assert!(open.ledger.claims().is_empty());
 
-    /// The budget follows the machine: half of what is free, a quarter of the machine when free memory is not
-    /// known, a floor on small machines, the setting over all of it (a figure that is not a positive number
-    /// is ignored).
-    #[test]
-    fn contact_sheet_render_budget_follows_the_machine() {
-        const GIB: u64 = 1 << 30;
-        let b = contact_sheet_render_budget;
-        assert_eq!(b(Some(256 * GIB), Some(200 * GIB), None), 100 * GIB, "a large machine is not held to a fixed figure");
-        assert_eq!(b(Some(8 * GIB), Some(4 * GIB), None), 2 * GIB);
-        assert_eq!(b(Some(64 * GIB), None, None), 16 * GIB, "free memory unknown: a quarter of the machine");
-        assert_eq!(b(None, None, None), CONTACT_SHEET_UNKNOWN_RENDER_BYTES);
-        // the floor: at, just under and over it
-        assert_eq!(b(None, Some(2 * CONTACT_SHEET_MIN_RENDER_BYTES), None), CONTACT_SHEET_MIN_RENDER_BYTES);
-        assert_eq!(b(None, Some(2 * CONTACT_SHEET_MIN_RENDER_BYTES - 2), None), CONTACT_SHEET_MIN_RENDER_BYTES, "just under");
-        assert_eq!(b(None, Some(2 * CONTACT_SHEET_MIN_RENDER_BYTES + 2), None), CONTACT_SHEET_MIN_RENDER_BYTES + 1, "just over");
-        assert_eq!(b(Some(GIB), Some(0), None), CONTACT_SHEET_MIN_RENDER_BYTES, "nothing free still allows a small sheet");
-        assert_eq!(b(Some(GIB), Some(0), Some(0.25)), GIB / 4, "the setting may go below the floor");
-        assert_eq!(b(Some(256 * GIB), Some(200 * GIB), Some(3.0)), 3 * GIB);
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(b(Some(8 * GIB), Some(4 * GIB), Some(bad)), 2 * GIB, "{bad} is ignored");
-        }
-        assert_eq!(b(None, None, Some(1e30)), u64::MAX, "a huge figure is all of it");
+        assert!(prepare_contact_sheet_within(&mut s, &p, &budget(Some(need))).is_ok(), "at the figure");
+        let e = prepare_contact_sheet_within(&mut s, &p, &budget(Some(need - 1))).err().unwrap();
+        let text = e.to_string();
+        assert!(text.contains("fewer photos") && text.contains("bigger grid") && text.contains("renders") && text.contains("GiB"), "{text}");
+        let EngineError::ResourceLimit { refusal, .. } = e else { panic!("{e:?}") };
+        assert_eq!((refusal.needed, refusal.granted, refusal.basis), (need, need - 1, crate::refusal::Basis::Override));
+        // two sheets prepared one after the other see each other: on a machine with room for one, the second is told
+        // what holds the memory (a small machine, so that the floor is just under what a sheet needs)
+        let shared = MemoryLedger::new();
+        let small = || JobBudget {
+            ledger: shared.clone(),
+            machine: MachineMemory { total: Some(4 * need - 4), standing: need, ..Default::default() },
+            override_bytes: None,
+        };
+        let first = prepare_contact_sheet_within(&mut s, &p, &small()).unwrap();
+        let e = prepare_contact_sheet_within(&mut s, &p, &small()).err().unwrap();
+        let EngineError::ResourceLimit { refusal, .. } = e else { panic!("{e:?}") };
+        assert_eq!(refusal.holder, Some(crate::refusal::Holder::Render { bytes: need }));
+        drop(first);
+        assert!(prepare_contact_sheet_within(&mut s, &p, &small()).is_ok(), "given back");
+
+        // any other refusal stays a message
+        let other = prepare_contact_sheet_within(&mut s, &json!({"ids": []}), &budget(None)).err().unwrap();
+        assert_eq!(other.kind(), crate::ErrorKind::Other, "{other}");
     }
 
     /// A photo the PDF can't draw is a grey slot and a warning, and the reply carries the warnings.

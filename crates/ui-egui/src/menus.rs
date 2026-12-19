@@ -5,9 +5,9 @@ use crate::json_ext::JsonExt as _;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::LccApp;
 use crate::pick::{PickRequest, Picked};
 use crate::state::{BeforeAfter, Dialog, RightPanel, ViewMode, Zoom};
+use crate::{CommandError, LccApp};
 
 /// (id, label, shortcut, menu path)
 pub type UiCommand = (&'static str, &'static str, Option<&'static str>, &'static str);
@@ -852,6 +852,38 @@ fn prompt_command(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let value = p.get("value").and_then(Value::as_str).unwrap_or("");
     crate::panels::dialogs::prompt(app, title, hint, value, command, params, key);
     Ok(Value::Null)
+}
+
+/// `app.contactSheet`: ask for the file when none is given, then render the sheet in the background. Its own
+/// function, not an arm of [`run_ui_command`], so that a sheet too large for this computer keeps its figures.
+pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value, CommandError> {
+    let id = "app.contactSheet";
+    if app.export.is_some() {
+        return Err("an export is already running".into());
+    }
+    let mut params = p.clone();
+    if p.get("path").is_none() {
+        let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
+        let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
+            Picked::Now(paths) => paths,
+            Picked::Later => return Ok(Value::Null),
+            Picked::Unavailable => return Err("no save dialog on this platform; supply path".into()),
+        };
+        let Some(path) = paths.first() else { return Ok(Value::Null) };
+        *params.field_mut("path") = json!(path);
+    }
+    // The sheet is always a PDF and `export.contactSheet` refuses any other name. The save
+    // dialog's answer reaches here in `path` (pick::poll runs the command again with it),
+    // like a path a script gives, so the name is completed here whichever way it came: a
+    // dialog that returned a bare name (rfd/GTK may not add the filter's extension) gets
+    // `.pdf`, as does a script's bare name; `export.contactSheet` stays strict.
+    // A name that had to be completed was never checked by the dialog's own "replace?"
+    // question (that asked about the bare name), so it must not land on an existing file.
+    if let Some(given) = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        let path = completed_pdf_path(given, |p| std::path::Path::new(p).exists())?;
+        *params.field_mut("path") = json!(path);
+    }
+    crate::export_task::start_contact_sheet(app, &params)
 }
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
@@ -2665,37 +2697,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             *params.field_mut("destination") = json!("pdf");
             app.run("printui.print", params)
-        }
-        "app.contactSheet" => {
-            if app.export.is_some() {
-                return Some(Err("an export is already running".into()));
-            }
-            let mut params = p.clone();
-            if p.get("path").is_none() {
-                let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
-                let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
-                    Picked::Now(paths) => paths,
-                    Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable => return Some(Err("no save dialog on this platform; supply path".into())),
-                };
-                let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
-                *params.field_mut("path") = json!(path);
-            }
-            // The sheet is always a PDF and `export.contactSheet` refuses any other name. The save
-            // dialog's answer reaches this arm in `path` (pick::poll runs the command again with it),
-            // like a path a script gives, so the name is completed here whichever way it came: a
-            // dialog that returned a bare name (rfd/GTK may not add the filter's extension) gets
-            // `.pdf`, as does a script's bare name; `export.contactSheet` stays strict.
-            // A name that had to be completed was never checked by the dialog's own "replace?"
-            // question (that asked about the bare name), so it must not land on an existing file.
-            if let Some(given) = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                let path = match completed_pdf_path(given, |p| std::path::Path::new(p).exists()) {
-                    Ok(path) => path,
-                    Err(e) => return Some(Err(e)),
-                };
-                *params.field_mut("path") = json!(path);
-            }
-            crate::export_task::start_contact_sheet(app, &params)
         }
         // File ▸ Export…, ⇧⌘E, the Export buttons: the Export dialog over whatever is on screen, so
         // exporting or cancelling leaves you where you were, with the same photos selected. The

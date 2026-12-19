@@ -15,7 +15,7 @@ fn demo() -> Headless {
 fn ai_mask_errors_offer_the_model_by_kind() {
     let mut h = demo();
     let ctx = h.view.ctx.clone();
-    let missing = CommandError { message: "Das SAM-3-Modell ist nicht installiert".into(), kind: ErrorKind::ModelMissing(AiModel::Sam3) };
+    let missing = CommandError::new("Das SAM-3-Modell ist nicht installiert", ErrorKind::ModelMissing(AiModel::Sam3));
     h.app.ai_error(&ctx, missing, Some(("object", "new")));
     if Segmenter::AVAILABLE {
         assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "ai".into() }));
@@ -26,7 +26,7 @@ fn ai_mask_errors_offer_the_model_by_kind() {
     h.app.ai_error(&ctx, format!("{NOT_INSTALLED}: but this is some other failure"), None);
     assert_eq!(h.app.ui.dialog, None, "decided on the kind, not the words");
 
-    let face = CommandError { message: "x".into(), kind: ErrorKind::ModelMissing(AiModel::FaceDetector) };
+    let face = CommandError::new("x", ErrorKind::ModelMissing(AiModel::FaceDetector));
     h.app.ai_error(&ctx, face, None);
     assert!(!matches!(h.app.ui.dialog, Some(Dialog::SamModel { .. })), "{:?}", h.app.ui.dialog);
 }
@@ -71,7 +71,7 @@ fn a_cancelled_sam_download_is_told_by_its_flag() {
 fn a_missing_sam2_opens_the_ai_models_dialog() {
     let mut h = demo();
     let ctx = h.view.ctx.clone();
-    let missing = CommandError { message: "x".into(), kind: ErrorKind::ModelMissing(AiModel::Sam2) };
+    let missing = CommandError::new("x", ErrorKind::ModelMissing(AiModel::Sam2));
     h.app.ai_error(&ctx, missing, Some(("object", "new")));
     if !Segmenter::AVAILABLE {
         assert_eq!(h.app.ui.dialog, None);
@@ -146,7 +146,7 @@ fn a_missing_model_with_another_dialog_open_is_still_said() {
     }
     let mut h = demo();
     let ctx = h.view.ctx.clone();
-    let missing = || CommandError { message: "The people model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::People) };
+    let missing = || CommandError::new("The people model is not installed", ErrorKind::ModelMissing(AiModel::People));
     h.app.ui.dialog = Some(Dialog::Settings { tab: "general".into() });
     h.app.ai_error(&ctx, missing(), None);
     assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "ai".into() }), "Settings goes to AI Models");
@@ -155,4 +155,148 @@ fn a_missing_model_with_another_dialog_open_is_still_said() {
     h.app.ai_error(&ctx, missing(), None);
     assert_eq!(h.app.ui.dialog, Some(Dialog::CropOverlays { picked: Vec::new() }), "the other dialog is left alone");
     assert!(h.app.ui.toasts.iter().any(|t| t.text.contains("not installed")), "{:?}", h.app.ui.toasts);
+}
+
+/// A typed error keeps its kind and figures from the engine to the app's caller and to an agent's reply; a menu
+/// click's reply, and every other error, is the message alone.
+#[test]
+fn a_typed_error_reaches_the_control_reply() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(30);
+    let typed = h.app.run_typed("test.typedError", json!({"kind": "resourceLimit"})).unwrap_err();
+    assert_eq!(typed.kind, ErrorKind::ResourceLimit);
+    assert_eq!(typed.data.as_ref().unwrap()["needed"], 3000);
+
+    for method in ["engine.execute", "command"] {
+        let r = h.request(method, json!({"command": "test.typedError", "params": {"kind": "resourceLimit"}}), t);
+        assert_eq!(r["ok"], false, "{method}: {r}");
+        assert_eq!(r["error"], "too large for this computer", "{method}");
+        assert_eq!(r["errorKind"], "resourceLimit", "{method}: {r}");
+        assert_eq!(r["errorData"]["granted"], 2000, "{method}: {r}");
+    }
+    let r = h.request("engine.execute", json!({"command": "test.typedError", "params": {"kind": "needsConfirmation"}}), t);
+    assert_eq!(r["errorKind"], "needsConfirmation", "{r}");
+    assert_eq!(r["errorData"]["triggers"], json!(["sheets", "photos"]), "{r}");
+    let r = h.request("engine.execute", json!({"command": "test.typedError", "params": {"kind": "cancelled"}}), t);
+    assert_eq!(r["errorKind"], "cancelled", "{r}");
+    assert!(r.get("errorData").is_none(), "{r}");
+
+    // a menu click is a person's: a missing model is only its message, a job too large its dialog
+    let click = h.request("ui.menu.invoke", json!({"command": "test.typedError", "params": {"kind": "modelMissing"}}), t);
+    assert_eq!(click["error"], "no model", "{click}");
+    assert!(click.get("errorKind").is_none() && click.get("errorData").is_none(), "{click}");
+    let click = h.request("ui.menu.invoke", json!({"command": "test.typedError", "params": {"kind": "resourceLimit"}}), t);
+    assert_eq!(click["result"]["dialog"], "jobRefusal", "{click}");
+    let plain = h.request("engine.execute", json!({"command": "test.typedError", "params": {"kind": "x"}}), t);
+    assert!(plain.get("errorKind").is_none() && plain.get("errorData").is_none(), "{plain}");
+}
+
+/// A print's refusal is shown when it came from the menu bar or a shortcut, which otherwise drop errors.
+#[test]
+fn a_refused_print_says_why() {
+    let services = Services { png: None, ..Default::default() };
+    let app = LccApp::new(lcc_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.app.native_menu = false;
+    let t = std::time::Duration::from_secs(30);
+    h.settle(t);
+    for (id, params) in [("module.print", json!({})), ("printui.set", json!({"settings": {"destination": "printer"}}))] {
+        h.app.run(id, params).unwrap();
+    }
+    h.step();
+    let refusal = h.app.run("printui.print", json!({})).unwrap_err();
+    h.app.ui.toasts.clear();
+
+    // ⌘P
+    assert_eq!(h.request("ui.key", json!({"key": "p", "cmd": true}), t)["ok"], true);
+    h.step();
+    let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(shown.contains(&refusal), "shortcut: {shown:?} / {refusal:?}");
+    h.app.ui.toasts.clear();
+
+    // File ▸ Print…
+    for id in ["menu:File", "menuitem:dialog.print"] {
+        let r = h.request("ui.clickWidget", json!({"id": id}), t);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+        h.step();
+    }
+    let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(shown.contains(&refusal), "menu bar: {shown:?} / {refusal:?}");
+}
+
+#[test]
+fn every_print_job_id_is_a_command() {
+    let known: Vec<&str> = crate::menus::ui_commands().map(|c| c.0).collect();
+    for id in ["printui.print", "printui.printOne", "app.print", "dialog.print", "app.contactSheet", "book.export"] {
+        assert!(crate::menubar::is_print_job(id), "{id}");
+        assert!(known.contains(&id), "{id} is not a command");
+    }
+    assert!(!crate::menubar::is_print_job("printui.set"));
+}
+
+/// A contact sheet too large for the computer: a person gets a dialog with the figures, from the menu and from the
+/// contact sheet's own dialog; a script gets the figures and no dialog.
+#[test]
+fn a_contact_sheet_too_large_is_explained_in_a_dialog() {
+    let mut h = demo();
+    let t = std::time::Duration::from_secs(60);
+    h.settle(t);
+    let dir = lcc_testkit::TempDir::new("lc-ui-job-refusal");
+    let path = dir.join("sheet.pdf").to_string_lossy().into_owned();
+    h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+
+    let script = h.request("engine.execute", json!({"command": "app.contactSheet", "params": {"path": path}}), t);
+    assert_eq!(script["errorKind"], "resourceLimit", "{script}");
+    assert_eq!(script["errorData"]["basis"], "override", "{script}");
+    assert!(script["error"].as_str().unwrap().contains("fewer photos"), "{script}");
+    assert_eq!(h.app.ui.dialog, None, "a script opens nothing");
+    // the engine's own command, the same
+    let script = h.request("engine.execute", json!({"command": "export.contactSheet", "params": {"path": path}}), t);
+    assert_eq!(script["errorKind"], "resourceLimit", "{script}");
+
+    let asked = h.app.run("app.contactSheet", json!({"path": path})).unwrap();
+    assert_eq!(asked, json!({"asked": true, "dialog": "jobRefusal"}));
+    let Some(Dialog::JobRefusal { refusal }) = h.app.ui.dialog.clone() else { panic!("{:?}", h.app.ui.dialog) };
+    assert!(refusal.needed > refusal.granted);
+    h.step();
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), t)["ok"], true);
+    assert_eq!(h.app.ui.dialog, None, "OK only closes it");
+
+    // a menu click stands for a person
+    let click = h.request("ui.menu.invoke", json!({"command": "app.contactSheet", "params": {"path": path}}), t);
+    assert_eq!(click["result"]["dialog"], "jobRefusal", "{click}");
+    h.app.ui.dialog = None;
+
+    // from the contact sheet's dialog: OK asks where to save, and the file dialog's answer runs the command again
+    let answer = path.clone();
+    h.app.services.picker = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+        Ok(rx)
+    }));
+    h.app.ui.dialog = Some(Dialog::ContactSheet { options: Default::default() });
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), t)["ok"], true);
+    assert!(h.step_until(t, |h| matches!(h.app.ui.dialog, Some(Dialog::JobRefusal { .. }))), "{:?}", h.app.ui.dialog);
+    assert!(!dir.join("sheet.pdf").exists(), "nothing was written");
+    assert!(h.app.export.is_none(), "and nothing started");
+}
+
+#[test]
+fn a_refusal_says_what_holds_the_memory_and_what_to_do() {
+    use lcc_engine::refusal::{Advice, Basis, Holder, Refusal};
+    let lines = |basis, holder, advice: &[Advice]| {
+        crate::panels::dialogs::job_refusal_lines(&Refusal { needed: 900 << 20, granted: 512 << 20, basis, holder, advice: advice.to_vec() })
+            .join("\n")
+    };
+    let all = lines(Basis::PoolShare, Some(Holder::Render { bytes: 3 << 20 }), &[Advice::FewerPhotos, Advice::CloseOtherApps, Advice::RaiseOverride]);
+    for part in ["900 MB", "512 MB", "holding 3 MB", "fewer photos", "Close other apps", "_RENDER_MEMORY"] {
+        assert!(all.contains(part), "{part}: {all}");
+    }
+    assert!(lines(Basis::PoolShare, Some(Holder::CacheBudget { bytes: 2 << 20 }), &[]).contains("caches are set to keep 2 MB"));
+    assert!(lines(Basis::PoolReducedByPressure, Some(Holder::Pressure), &[]).contains("short of memory"));
+    assert!(lines(Basis::CgroupHeadroom, None, &[]).contains("container"));
+    assert!(lines(Basis::FreeMemoryVeto, None, &[]).contains("free right now"));
+    let bare = lines(Basis::Override, None, &[]);
+    assert!(bare.lines().count() == 1 && !bare.contains("other apps"), "{bare}");
 }

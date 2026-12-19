@@ -53,6 +53,59 @@ pub fn available() -> Option<u64> {
     }
 }
 
+/// The system's `MemAvailable` alone (bytes), with no cgroup headroom (Linux/Android only): a second, independent
+/// check beside [`available`], never a figure to size by.
+pub fn mem_available() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        meminfo_bytes(&read(Path::new("/proc/meminfo")).unwrap_or_default(), "MemAvailable")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
+/// The cgroup limit and the room left under it, when a limit is smaller than the computer's memory (Linux/Android
+/// only). A limit at or above the memory there is binds nothing.
+pub fn binding_cgroup() -> Option<(u64, Option<u64>)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let meminfo = read(Path::new("/proc/meminfo")).unwrap_or_default();
+        binding(meminfo_bytes(&meminfo, "MemTotal"), cgroup_memory())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn binding(memory: Option<u64>, cgroup: CgroupMemory) -> Option<(u64, Option<u64>)> {
+    let limit = cgroup.limit?;
+    memory.is_none_or(|total| limit < total).then_some((limit, cgroup.headroom))
+}
+
+/// The pressure-stall file that speaks for this process (Linux).
+#[cfg(target_os = "linux")]
+pub(crate) fn pressure_file() -> Option<PathBuf> {
+    pressure_file_of(binding_cgroup().is_some(), own_dirs())
+}
+
+/// Without a memory limit, the system's file. Under one, the system's says nothing about the limit: the process's own
+/// cgroup v2 file, and nothing where the limit is a v1 one (which has no such file).
+#[cfg(any(target_os = "linux", test))]
+fn pressure_file_of(limited: bool, dirs: &[CgroupDir]) -> Option<PathBuf> {
+    if !limited {
+        return Some(PathBuf::from("/proc/pressure/memory"));
+    }
+    if dirs.iter().any(|d| d.v1) {
+        return None;
+    }
+    // (deepest first: the first is the process's own)
+    Some(dirs.first()?.path.join("memory.pressure"))
+}
+
 pub fn cgroup_memory() -> CgroupMemory {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -407,6 +460,28 @@ mod tests {
     }
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_limit_binds_only_below_the_memory_there_is() {
+        let cgroup = |limit| CgroupMemory { limit, headroom: Some(5) };
+        assert_eq!(binding(Some(100), cgroup(Some(99))), Some((99, Some(5))));
+        assert_eq!(binding(Some(100), cgroup(Some(100))), None);
+        assert_eq!(binding(Some(100), cgroup(None)), None);
+        assert_eq!(binding(None, cgroup(Some(100))), Some((100, Some(5))));
+    }
+
+    #[test]
+    fn the_stall_file_is_the_systems_without_a_limit_and_the_own_cgroups_under_one() {
+        let dir = |path: &str, v1| CgroupDir { path: PathBuf::from(path), v1 };
+        let system = Some(PathBuf::from("/proc/pressure/memory"));
+        assert_eq!(pressure_file_of(false, &[]), system);
+        assert_eq!(pressure_file_of(false, &[dir("/c/a", true)]), system);
+        let v2 = [dir("/c/a/b", false), dir("/c/a", false)];
+        assert_eq!(pressure_file_of(true, &v2), Some(PathBuf::from("/c/a/b/memory.pressure")));
+        assert_eq!(pressure_file_of(true, &[dir("/c/a", true)]), None);
+        assert_eq!(pressure_file_of(true, &[dir("/u/a", false), dir("/m/a", true)]), None, "hybrid: the limit is v1's");
+        assert_eq!(pressure_file_of(true, &[]), None);
+    }
 
     #[test]
     fn limit_files_parse_numbers_and_treat_max_and_garbage_as_no_limit() {

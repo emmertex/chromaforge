@@ -6,7 +6,7 @@ use lcc_engine::activity::{Cancel, TaskGuard};
 use lcc_engine::export::{AfterExport, Destination, ExportOptions, PreparedExport, run_batch_cancellable, set_video_hooks};
 use serde_json::{Value, json};
 
-use crate::LccApp;
+use crate::{CommandError, LccApp};
 
 pub struct ExportTask {
     pub total: usize,
@@ -205,7 +205,7 @@ fn sheet_reply(doc: &lcc_engine::creations::ContactSheetPdf, path: &str) -> Valu
     reply
 }
 
-pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, String> {
+pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, CommandError> {
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
@@ -504,12 +504,7 @@ mod contact_sheet_tests {
     #[test]
     fn a_contact_sheet_with_warnings_says_so_when_it_finishes() {
         let sheet = |warnings: &[&str]| {
-            let doc = lcc_engine::creations::ContactSheetPdf {
-                bytes: b"%PDF-".to_vec(),
-                pages: 1,
-                photos: 3,
-                warnings: warnings.iter().map(|w| w.to_string()).collect(),
-            };
+            let doc = lcc_engine::creations::ContactSheetPdf::new(b"%PDF-".to_vec(), 1, 3, warnings.iter().map(|w| w.to_string()).collect());
             let reply = sheet_reply(&doc, "Sheet.pdf");
             assert_eq!(reply["warnings"], json!(warnings), "the reply carries the warnings");
             let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());

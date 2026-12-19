@@ -1583,6 +1583,8 @@ fn main() -> std::process::ExitCode {
     if let Some(cli_args) = cli_args(argv0.as_deref(), args) {
         return lcc_cli::main_with(cli_args);
     }
+    // (so that a pressure level is already known when a job first asks)
+    lcc_sysmem::watch_pressure();
     let code = match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // what returning the error from `main` printed

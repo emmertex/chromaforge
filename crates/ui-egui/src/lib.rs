@@ -1815,7 +1815,19 @@ impl LccApp {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_typed(id, params).map_err(|e| e.message)
+        self.run_typed(id, params).or_else(|e| self.ask_about(e))
+    }
+
+    /// What a person is shown for a typed error that needs more than a line: a job too large for this computer opens a
+    /// dialog with its figures, so no menu, key or button drops it. Every other error is its message.
+    fn ask_about(&mut self, e: CommandError) -> Result<Value, String> {
+        if e.kind == ErrorKind::ResourceLimit
+            && let Some(refusal) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
+        {
+            self.ui.dialog = Some(state::Dialog::JobRefusal { refusal });
+            return Ok(serde_json::json!({"asked": true, "dialog": "jobRefusal"}));
+        }
+        Err(e.message)
     }
 
     /// Run `f`, in which the app moves the view by itself (an import showing what it brought in, the Import tab
@@ -1857,6 +1869,13 @@ impl LccApp {
         }
         if video_ui::blocked(self, id) {
             return Err(CommandError::from(i18n::tr(video_ui::NOT_FOR_VIDEO).to_string()));
+        }
+        if id == "app.contactSheet" {
+            let r = menus::contact_sheet_command(self, &params);
+            if r.is_ok() {
+                docking::reveal_command(self, id)?;
+            }
+            return r;
         }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if r.is_ok() {

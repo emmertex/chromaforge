@@ -117,6 +117,12 @@ fn pagination_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+/// The job pool as `app.jobMemory` reports it.
+fn job_memory(s: &crate::Session) -> Value {
+    let budget = crate::job_memory::JobBudget::here(s.job_memory_override, None);
+    serde_json::to_value(crate::job_memory::report(&budget.ledger, &budget.machine, budget.override_bytes)).unwrap_or_default()
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?}: omit filter to list the current view", always, |s, p| {
@@ -395,7 +401,25 @@ pub fn specs() -> Vec<CommandSpec> {
             }))
         }),
         cmd!(query "library.memory", "Memory Usage", [], None, "{}: bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented)", always, |s, _| {
-            Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())
+            let mut report = serde_json::to_value(s.memory_report()).unwrap_or_default();
+            if let Some(o) = report.as_object_mut() {
+                o.insert("jobs".into(), job_memory(s));
+            }
+            Ok(report)
+        }),
+        cmd!(query "app.jobMemory", "Job Memory", [], None, "{}: the memory pool large jobs share: its size, what the caches and running jobs hold, what a render would be granted and why, the figure set for renders, and the last refusal (bytes)", always, |s, _| {
+            Ok(job_memory(s))
+        }),
+        cmd!(query "app.jobMemoryOverride", "Job Memory Override", [], None, "{class: \"render\", gib: number|null}: grant every render (contact sheet) this much for the session, whatever else is in use; null goes back to the computed figure. Returns `app.jobMemory`", always, |s, p| {
+            const ID: &str = "app.jobMemoryOverride";
+            if p.get("class").and_then(Value::as_str).and_then(crate::job_memory::JobClass::parse).is_none() {
+                return Err(bad(ID, "`class` must be \"render\""));
+            }
+            s.job_memory_override = match p.get("gib") {
+                Some(Value::Null) => None,
+                v => Some(v.and_then(Value::as_f64).and_then(crate::job_memory::gib_bytes).ok_or_else(|| bad(ID, "`gib` must be a positive number, or null"))?),
+            };
+            Ok(job_memory(s))
         }),
         cmd!(query "app.memoryBudget", "Memory Budget", [], None, "{mb?: number (0 = automatic)}: set the memory budget shared by the caches (automatic: a quarter of the computer's memory, at most 16 GB; by hand at most three quarters of it, `maxBudget`); returns the report", always, |s, p| {
             // missing or null: the report only; anything else must be a number in range (upstream #3706)
