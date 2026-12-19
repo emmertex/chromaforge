@@ -222,7 +222,8 @@ fn mode_bar(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
         let resp = ui.put(r, egui::Button::new(egui::RichText::new(text).size(12.0)).selected(on));
         register(ui.ctx(), format!("secondMode:{}", cmd.trim_start_matches("second.")), r);
         if resp.clicked() {
-            run(app, ui.ctx(), cmd, json!({}));
+            // a click on the mode already shown keeps it (only the commands and keys close the window)
+            run(app, ui.ctx(), cmd, json!({"toggle": false}));
         }
         x += w + 4.0;
         if *mode == SecondMode::Grid || *mode == SecondMode::Locked {

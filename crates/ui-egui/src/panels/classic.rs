@@ -285,13 +285,12 @@ pub fn triangle(p: &egui::Painter, c: egui::Pos2, open: bool, col: Color32) {
 }
 
 /// Library's right column: the Classic panels stacked, each under its header.
-pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
+pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider));
-    let reserve = if app.ui.left_panel { crate::state::LEFT_WIDTH.min } else { 0.0 };
     let width = app.ui.right_width;
     let declared = crate::module::get(app.ui.module).right_panels();
-    let drag = super::side_column(ui, false, "right_panel", frame, width, crate::state::RIGHT_WIDTH, reserve, |ui| {
+    let drag = super::side_column(ui, false, "right_panel", frame, width, crate::state::RIGHT_WIDTH, pair, |ui| {
         // Library: Sync Metadata / Sync Settings under the panels, as Lightroom Classic has them
         let full = ui.available_rect_before_wrap();
         let bar = egui::Rect::from_min_max(pos2(full.left(), full.bottom() - 44.0), full.max);
