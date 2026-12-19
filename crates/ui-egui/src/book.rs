@@ -230,6 +230,29 @@ fn with_status<T>(f: impl FnOnce(&mut ExportStatus) -> T) -> T {
 const PAGE_OPS: &[&str] =
     &["book.cell", "book.text", "book.photoText", "book.pageText", "book.type", "book.place", "book.template", "book.removePage"];
 
+/// The book commands the editor answers itself ([`run`] and `export_command`); every other `book.` command is an op of
+/// the book crate (`lcc_book::ops::OPS`). Both are listed in `module::SHELL_COMMANDS` for the menus and the control
+/// channel, and a test holds the three together.
+#[cfg(test)]
+const UI_COMMANDS: &[&str] = &[
+    "book.preferences",
+    "book.toggleGuides",
+    "book.refreshCaptions",
+    "book.view",
+    "book.go",
+    "book.headerBar",
+    "book.infoOverlay",
+    "book.select",
+    "book.undo",
+    "book.redo",
+    "book.exportStatus",
+    "book.export",
+    "book.save",
+    "book.open",
+    "book.saved",
+    "book.deleteSaved",
+];
+
 fn page_json(r: PageRef) -> Value {
     match r {
         PageRef::Front => json!("front"),
@@ -341,25 +364,45 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             run_op(app, id, &q)
         }
         _ => {
-            let mut q = if p.is_object() { p.clone() } else { json!({}) };
-            if PAGE_OPS.contains(&id) && q.get("page").is_none() && !(id == "book.type" && q.get("target").and_then(Value::as_str) == Some("numbers"))
-            {
-                *q.field_mut("page") = page_json(st.current);
-                if q.get("cell").is_none()
-                    && let Some(c) = st.cell
-                {
-                    *q.field_mut("cell") = json!(c);
-                }
-            }
-            if id == "book.addPage"
-                && q.get("after").is_none()
-                && let PageRef::Page(_) = st.current
-            {
-                *q.field_mut("after") = page_json(st.current);
-            }
+            let q = complete_params(&app.ui.book, id, p);
             run_op(app, id, &q)
         }
     }
+}
+
+/// The params the crate's op receives: a command that names a page and is given none runs on the editor's current
+/// page, and its selected cell goes along only to the ops that take a cell (`lcc_book::ops::OPS` names each op's
+/// parameters, so a new op needs no list here); `book.addPage` adds after the current page. Anything the caller
+/// gave is kept as it is, and a value that is not an object reaches the op to be refused there.
+fn complete_params(st: &BookUi, id: &str, p: &Value) -> Value {
+    let mut q = match p {
+        Value::Null => json!({}),
+        other => other.clone(),
+    };
+    if !q.is_object() {
+        return q;
+    }
+    if PAGE_OPS.contains(&id) && q.get("page").is_none() && !(id == "book.type" && q.get("target").and_then(Value::as_str) == Some("numbers")) {
+        *q.field_mut("page") = page_json(st.current);
+        if q.get("cell").is_none()
+            && takes_cell(id)
+            && let Some(c) = st.cell
+        {
+            *q.field_mut("cell") = json!(c);
+        }
+    }
+    if id == "book.addPage"
+        && q.get("after").is_none()
+        && let PageRef::Page(_) = st.current
+    {
+        *q.field_mut("after") = page_json(st.current);
+    }
+    q
+}
+
+/// Whether the op `id` has a `cell` parameter.
+fn takes_cell(id: &str) -> bool {
+    lcc_book::ops::OPS.iter().any(|o| o.0 == id && o.3.contains(&"cell"))
 }
 
 fn run_op(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
@@ -407,9 +450,14 @@ fn books_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+/// The file name a saved book is kept under: the app's one rule for every name it makes
+/// ([`lcc_engine::rename::portable_name`]: separators and the characters Windows forbids become `_`, a device name
+/// is kept off, dots and spaces at the ends go), cut to leave room for what is added after it. `None` when nothing
+/// is left. Two names that differ only in such characters can still become one (`a:b` and `a|b`): saving refuses a
+/// second collection of a name that is already taken ([`saved_in`]).
 fn safe_name(n: &str) -> Option<String> {
-    let s: String = n.trim().chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')).take(100).collect();
-    let s = s.trim_matches('.').trim().to_string();
+    let s = lcc_engine::rename::portable_name(n, '_');
+    let (s, _cut) = lcc_engine::rename::cap_name_bytes(s, lcc_engine::rename::MAX_NAME_BYTES - lcc_engine::rename::NAME_SPARE_BYTES);
     (!s.is_empty()).then_some(s)
 }
 
@@ -424,24 +472,119 @@ pub fn saved_books() -> Vec<String> {
     v
 }
 
+/// What opening a saved book lost or put aside, for the person to be told (and a script to read: the reply carries it).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum OpenNotice {
+    /// The book's own file could not be used (`why`); the collection's copy was opened and may lack text and settings.
+    FileUnusable { why: String },
+    /// The book's own file is another book, or an older one, than its collection; the collection's copy was opened
+    /// (`lossy`: rebuilt from its cells, so captions, page text and some settings are missing).
+    FileDiffers { lossy: bool },
+    /// There is no book file; the collection's layout was read back as a book and lost what its cells cannot say.
+    Rebuilt,
+}
+
+impl OpenNotice {
+    /// The sentence for `name`.
+    pub fn text(&self, name: &str) -> String {
+        match self {
+            OpenNotice::FileUnusable { why } => crate::i18n::tr_format!(
+                "The book file for “{name}” could not be used ({why}), so it was opened from its collection. Some text and settings may be missing.",
+                name = name,
+                why = why
+            )
+            .to_string(),
+            OpenNotice::FileDiffers { lossy: false } => crate::i18n::tr_format!(
+                "The book file for “{name}” does not match its collection, so it was opened from the collection.",
+                name = name
+            )
+            .to_string(),
+            OpenNotice::FileDiffers { lossy: true } | OpenNotice::Rebuilt => crate::i18n::tr_format!(
+                "“{name}” was rebuilt from its collection's layout. Captions, page text and some settings are missing.",
+                name = name
+            )
+            .to_string(),
+        }
+    }
+}
+
+/// Opens the book of a collection (`doc` is its layout, `file` its own book file): the file when it reads and is this
+/// collection's book, else the collection's layout, with the notice that says why. A file from a newer build is an
+/// error (saving the layout copy over it would lose what that build knows), never a quiet fall back.
+///
+/// The file is this collection's book when the layout it makes is the collection's layout. A collection saved
+/// without the book inside (an older build) cannot say, and keeps its file as before.
+fn open_collection(file: lcc_book::layoutdoc::SidecarText<'_>, doc: &lcc_layout::Document, name: &str) -> Result<(Book, Option<OpenNotice>), String> {
+    use lcc_book::layoutdoc::{Fidelity, Source};
+    let opened = lcc_book::layoutdoc::open_saved(file, doc, name).map_err(|e| format!("{name}: {e}"))?;
+    match opened.source {
+        Source::File => {
+            if let Ok(layout) = lcc_book::layoutdoc::restore(doc, name)
+                && layout.fidelity != Fidelity::Guessed
+            {
+                let made = lcc_book::layoutdoc::to_layout(&opened.book);
+                if made.page != doc.page || made.pages != doc.pages {
+                    let lossy = layout.fidelity != Fidelity::Exact;
+                    return Ok((layout.book, Some(OpenNotice::FileDiffers { lossy })));
+                }
+            }
+            Ok((opened.book, None))
+        }
+        Source::Layout(fidelity) => {
+            let notice = match (opened.file_problem, fidelity) {
+                (Some(why), _) => Some(OpenNotice::FileUnusable { why }),
+                (None, Fidelity::Exact) => None,
+                (None, _) => Some(OpenNotice::Rebuilt),
+            };
+            Ok((opened.book, notice))
+        }
+    }
+}
+
+/// The book file `{name}.json` of `dir`, as [`open_collection`] takes it.
+fn read_book_file(dir: &std::path::Path, name: &str) -> Result<String, std::io::Error> {
+    let Some(f) = safe_name(name) else { return Err(std::io::Error::from(std::io::ErrorKind::NotFound)) };
+    std::fs::read_to_string(dir.join(format!("{f}.json")))
+}
+
+/// The saved books (collections of kind book) as `(id, name)`.
+fn book_collections(app: &LccApp) -> Vec<(u64, String)> {
+    lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Book)).into_iter().map(|c| (c.id.0, c.name)).collect()
+}
+
 fn saved(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let dir = books_dir().ok_or("saved books need a settings folder")?;
-    let name = || -> Result<String, String> {
+    saved_in(&dir, app, id, p)
+}
+
+/// The saved-book commands over the folder `dir` that holds the book files.
+///
+/// A saved book is two things: a collection in the catalog (its layout, which carries the whole book) and the file
+/// `{name}.json` in `dir`, joined by the name. The collection is written first and the file after, so a file that
+/// fails leaves a saved collection and says so; and a second collection is never made under a name that is taken
+/// (what the first one's file would be replaced by).
+fn saved_in(dir: &std::path::Path, app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+    let name = |app: &LccApp| -> Result<String, String> {
         let n = p.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.ui.book.book.name.clone());
         safe_name(&n).ok_or_else(|| "a saved book needs a name".to_string())
     };
     match id {
         "book.saved" => Ok(json!(saved_books())),
         "book.save" => {
-            let n = name()?;
-
+            let n = name(app)?;
+            let bound = app.ui.book.creation;
+            // one collection to a name: this book is the one that holds it, or the name is free
+            if let Some((_, taken)) =
+                book_collections(app).into_iter().find(|(c, name)| Some(*c) != bound && safe_name(name).as_deref() == Some(n.as_str()))
+            {
+                return Err(format!(
+                    "a saved book named “{taken}” already exists; open it to change it, or give this book another name (saving would replace its file)"
+                ));
+            }
             let doc = lcc_book::layoutdoc::to_layout(&app.ui.book.book);
             let document = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
-            let existing = app
-                .ui
-                .book
-                .creation
-                .filter(|c| app.session.catalog.album(lcc_catalog::AlbumId(*c)).is_some_and(|a| a.creation.is_some() && a.name == n));
+            let existing = bound.filter(|c| app.session.catalog.album(lcc_catalog::AlbumId(*c)).is_some_and(|a| a.creation.is_some() && a.name == n));
             let creation = match existing {
                 Some(c) => app.run("creation.update", json!({"id": c, "document": document})).map(|_| c)?,
                 None => app
@@ -454,10 +597,14 @@ fn saved(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let mut b = app.ui.book.book.clone();
             b.name = n.clone();
             let text = b.to_json().map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let path = dir.join(format!("{n}.json"));
-            let tmp = dir.join(format!(".{n}.json.tmp"));
-            std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| format!("{}: {e}", path.display()))?;
+            // the file is written whole or not at all, and a failure says the collection is saved
+            let wrote = std::fs::create_dir_all(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))
+                .and_then(|()| lcc_catalog::safe_file::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display())));
+            if let Err(why) = wrote {
+                return Err(format!("the book was saved as a collection, but its book file was not written ({why}); save again once that is fixed"));
+            }
             app.ui.book.book.name = n.clone();
             Ok(json!({"saved": n, "path": path.to_string_lossy(), "creation": creation}))
         }
@@ -468,24 +615,29 @@ fn saved(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 return Err("that collection is not a saved book".into());
             }
             let n = r.get("name").and_then(Value::as_str).unwrap_or("Book").to_string();
-            let file = safe_name(&n).map(|f| dir.join(format!("{f}.json")));
-            let b = match file.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| Book::from_json(&t).ok()) {
-                Some(b) => b,
-                None => {
-                    let doc =
-                        lcc_layout::Document::from_json(&r.get("document").map(Value::to_string).unwrap_or_default()).map_err(|e| e.to_string())?;
-                    lcc_book::layoutdoc::from_layout(&doc, &n).map_err(|e| e.to_string())?
-                }
+            let doc = lcc_layout::Document::from_json(&r.get("document").map(Value::to_string).unwrap_or_default()).map_err(|e| e.to_string())?;
+            use lcc_book::layoutdoc::SidecarText;
+            let file = read_book_file(dir, &n);
+            let (b, notice) = match &file {
+                Ok(text) => open_collection(SidecarText::Text(text), &doc, &n)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => open_collection(SidecarText::Missing, &doc, &n)?,
+                Err(e) => open_collection(SidecarText::Unreadable(&e.to_string()), &doc, &n)?,
             };
             let st = &mut app.ui.book;
             st.undo.push(std::mem::replace(&mut st.book, b));
             st.creation = Some(c);
             st.current = st.book.all_pages().first().copied().unwrap_or(PageRef::Page(0));
             st.cell = None;
-            Ok(json!({"opened": n, "pages": st.book.pages.len(), "creation": c}))
+            Ok(json!({"opened": n, "pages": st.book.pages.len(), "creation": c, "notice": notice}))
         }
         "book.open" => {
-            let n = name()?;
+            let n = name(app)?;
+            // a book that has a collection is opened from it, whichever way it was named
+            let held: Vec<u64> =
+                book_collections(app).into_iter().filter(|(_, name)| safe_name(name).as_deref() == Some(n.as_str())).map(|(c, _)| c).collect();
+            if let [only] = held.as_slice() {
+                return saved_in(dir, app, id, &json!({"id": only}));
+            }
             let path = dir.join(format!("{n}.json"));
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let b = Book::from_json(&text).map_err(|e| format!("{n}: {e}"))?;
@@ -497,7 +649,7 @@ fn saved(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(json!({"opened": n, "pages": st.book.pages.len()}))
         }
         _ => {
-            let n = name()?;
+            let n = name(app)?;
             let path = dir.join(format!("{n}.json"));
             std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(json!({"deleted": n}))
@@ -570,7 +722,8 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
             app.session.check_write_target(target).map_err(CommandError::from)?;
         }
         let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export").map_err(refused)?;
-        let warnings: Vec<String> = prepared.warning().map(str::to_string).into_iter().collect();
+        let mut warnings: Vec<String> = prepared.warning().map(str::to_string).into_iter().collect();
+        warnings.extend(font_warning(&book));
         for warning in &warnings {
             log::warn!("book export: {warning}");
         }
@@ -633,6 +786,20 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         }
         Ok(json!({"started": true, "pages": total, "taskId": task_id, "warnings": warnings}))
     }
+}
+
+/// What to say before an export when the book names fonts this computer does not have (its text is set in the default
+/// font, in the preview and the export alike).
+#[cfg(not(target_arch = "wasm32"))]
+fn font_warning(book: &Book) -> Option<String> {
+    let missing = with_text(|c| lcc_book::render::missing_fonts(book, &mut c.engine));
+    (!missing.is_empty()).then(|| {
+        crate::i18n::tr_format!(
+            "These fonts are not installed on this computer, so text in them is set in the default font: {fonts}",
+            fonts = missing.join(", ")
+        )
+        .to_string()
+    })
 }
 
 /// The first photo `book` places that `in_library` does not know, as the refusal to give: it names the page and the
@@ -828,6 +995,9 @@ struct TextCache {
     engine: lcc_text::TextEngine,
     tex: HashMap<u64, egui::TextureHandle>,
     families: Vec<String>,
+    /// Texts that could not be drawn (not asked again), and whether a new one is still to be said.
+    failed: std::collections::HashSet<u64>,
+    unsaid: bool,
 }
 
 thread_local! {
@@ -843,7 +1013,7 @@ fn with_text<T>(f: impl FnOnce(&mut TextCache) -> T) -> T {
             #[cfg(target_arch = "wasm32")]
             let mut engine = lcc_text::TextEngine::new();
             let families = engine.fonts.families();
-            TextCache { engine, tex: HashMap::new(), families }
+            TextCache { engine, tex: HashMap::new(), families, failed: std::collections::HashSet::new(), unsaid: false }
         });
         f(cache)
     })
@@ -868,18 +1038,40 @@ fn text_texture(ctx: &egui::Context, item: &lcc_book::render::TextItem, scale: f
         if let Some(t) = c.tex.get(&key) {
             return Some(t.clone());
         }
+        if c.failed.contains(&key) {
+            return None;
+        }
         if c.tex.len() > 600 {
             c.tex.clear();
         }
-        let placed = lcc_book::render::layout_item(&mut c.engine, item, 72.0 * scale);
-        let mut img = lcc_raster::Rgba8::new(w, h);
-        lcc_book::text::draw(&mut img, &placed, 0.0, 0.0, w as f32, h as f32);
+        // Laying out and drawing text reads the fonts installed on the computer: a damaged one is a refused text, not a
+        // crash on every repaint (the export is guarded alike).
+        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let placed = lcc_book::render::layout_item(&mut c.engine, item, 72.0 * scale);
+            let mut img = lcc_raster::Rgba8::new(w, h);
+            let refused = lcc_book::text::draw(&mut img, &placed, 0.0, 0.0, w as f32, h as f32);
+            (img, refused)
+        }));
+        let img = match drawn {
+            Ok((img, None)) => img,
+            Ok((_, Some(_))) | Err(_) => {
+                c.failed.insert(key);
+                c.unsaid = true;
+                return None;
+            }
+        };
         let bytes: Vec<u8> = img.data.iter().flatten().copied().collect();
         let ci = egui::ColorImage::from_rgba_premultiplied([w, h], &bytes);
         let t = ctx.load_texture(format!("book-text-{key}"), ci, egui::TextureOptions::LINEAR);
         c.tex.insert(key, t.clone());
         Some(t)
     })
+}
+
+/// Text on a page that could not be drawn since this was last asked, as the sentence to show (once for each text).
+fn text_problem() -> Option<String> {
+    with_text(|c| std::mem::take(&mut c.unsaid))
+        .then(|| crate::i18n::tr("Some text on this page could not be drawn (it is too large, or its font could not be used).").to_string())
 }
 
 struct CatalogInfo<'a>(&'a LccApp);
@@ -1416,12 +1608,47 @@ fn filmstrip_dense(ui: &mut egui::Ui, app: &mut LccApp, r: Rect, s: &'static cra
 }
 
 fn op(app: &mut LccApp, ctx: &egui::Context, id: &str, p: Value) {
-    if let Err(e) = run(app, id, &p) {
-        app.toast_error(ctx, e);
+    match run(app, id, &p) {
+        Ok(reply) => {
+            if let Some(said) = reply_notice(id, &reply) {
+                app.toast(ctx, said);
+            }
+        }
+        Err(e) => app.toast_error(ctx, e),
+    }
+}
+
+/// What the reply of a command the editor ran has to tell the person: what opening a saved book put aside, and what
+/// changing a page's template could not carry over.
+fn reply_notice(id: &str, reply: &Value) -> Option<String> {
+    match id {
+        "book.open" => {
+            let notice: OpenNotice = serde_json::from_value(reply.get("notice")?.clone()).ok()?;
+            let name = reply.get("opened").and_then(Value::as_str).unwrap_or_default();
+            Some(notice.text(name))
+        }
+        "book.template" => {
+            let photos = reply.get("unplaced").and_then(Value::as_array).map_or(0, Vec::len);
+            let texts = reply.get("droppedText").and_then(Value::as_u64).unwrap_or(0);
+            let mut said = Vec::new();
+            if photos > 0 {
+                said.push(
+                    crate::i18n::tr_format!("{n} photo(s) had no slot on the new template and were taken off the page.", n = photos).to_string(),
+                );
+            }
+            if texts > 0 {
+                said.push(crate::i18n::tr_format!("Text in {n} cell(s) had no place on the new template and was dropped.", n = texts).to_string());
+            }
+            (!said.is_empty()).then(|| said.join(" "))
+        }
+        _ => None,
     }
 }
 
 fn center(ui: &mut egui::Ui, app: &mut LccApp) {
+    if let Some(said) = text_problem() {
+        app.toast(ui.ctx(), said);
+    }
     let mut area = ui.available_rect_before_wrap();
     app.canvas_rect = Some(area);
     ui.allocate_rect(area, Sense::hover());
@@ -2609,8 +2836,213 @@ mod tests {
     }
 
     #[test]
-    fn names() {
-        assert_eq!(safe_name(" a/b:c "), Some("abc".into()));
+    fn saved_book_names_follow_the_apps_one_file_name_rule() {
+        // separators and characters Windows forbids become `_` (they used to be deleted: `a/b` and `ab` were one name)
+        assert_eq!(safe_name(" a/b:c ").as_deref(), Some("a_b_c"));
+        assert_ne!(safe_name("a/b"), safe_name("ab"));
         assert_eq!(safe_name(".."), None);
+        assert_eq!(safe_name("   "), None);
+        // a device name Windows reserves is kept off, with or without an extension
+        for n in ["NUL", "con", "COM1", "lpt9.txt"] {
+            let f = safe_name(n).unwrap();
+            assert_ne!(f.to_ascii_uppercase().split('.').next().unwrap(), n.to_ascii_uppercase().split('.').next().unwrap(), "{n} -> {f}");
+        }
+        // a name is cut in bytes, not characters, at a character boundary, leaving room for what is added after it
+        let long = "é".repeat(300);
+        let f = safe_name(&long).unwrap();
+        assert!(f.len() <= lcc_engine::rename::MAX_NAME_BYTES - lcc_engine::rename::NAME_SPARE_BYTES && f.chars().all(|c| c == 'é'), "{}", f.len());
+        // just under and at the cut
+        let at = "a".repeat(lcc_engine::rename::MAX_NAME_BYTES - lcc_engine::rename::NAME_SPARE_BYTES);
+        assert_eq!(safe_name(&at).as_deref(), Some(at.as_str()));
+        assert_eq!(safe_name(&format!("{at}b")).as_deref(), Some(at.as_str()));
+    }
+
+    #[test]
+    fn every_book_command_is_listed_once_and_something_handles_it() {
+        let listed: Vec<(&str, &str)> = crate::module::SHELL_COMMANDS.iter().filter(|c| is_book_command(c.0)).map(|c| (c.0, c.1)).collect();
+        let mut ids: Vec<&str> = listed.iter().map(|c| c.0).collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "a command is listed twice");
+        // an op that is not listed cannot be run: the dispatch is gated by the list
+        for o in lcc_book::ops::OPS {
+            let Some(entry) = listed.iter().find(|c| c.0 == o.0) else { panic!("{} is an op of the book crate but not in SHELL_COMMANDS", o.0) };
+            assert_eq!(entry.1, o.1, "{}: the menu label differs from the op's", o.0);
+        }
+        for (id, _) in &listed {
+            assert!(
+                lcc_book::ops::OPS.iter().any(|o| o.0 == *id) || UI_COMMANDS.contains(id),
+                "{id} is listed but no op and no editor command is called that"
+            );
+        }
+        for id in UI_COMMANDS {
+            assert!(listed.iter().any(|c| c.0 == *id), "{id} is handled by the editor but not in SHELL_COMMANDS");
+        }
+    }
+
+    #[test]
+    fn page_level_params_default_to_the_editors_page_and_cell_only_where_the_op_takes_one() {
+        let mut st = BookUi { current: PageRef::Page(2), cell: Some(1), ..BookUi::default() };
+        assert_eq!(complete_params(&st, "book.text", &json!({"text": "x"})), json!({"text": "x", "page": 3, "cell": 1}));
+        // ops that name a page but no cell are not sent one: the crate refuses a key an op does not take
+        for id in ["book.template", "book.removePage", "book.pageText"] {
+            assert_eq!(complete_params(&st, id, &json!({})), json!({"page": 3}), "{id}");
+        }
+        // what the caller gave is kept, a page given needs no cell added
+        assert_eq!(
+            complete_params(&st, "book.text", &json!({"page": "back", "cell": 0, "text": "x"})),
+            json!({"page": "back", "cell": 0, "text": "x"})
+        );
+        assert_eq!(complete_params(&st, "book.cell", &json!({"page": 1, "zoom": 2})), json!({"page": 1, "zoom": 2}));
+        // no selected cell, no cell
+        st.cell = None;
+        assert_eq!(complete_params(&st, "book.cell", &json!({"zoom": 2})), json!({"zoom": 2, "page": 3}));
+        // page numbers are the book's, not a page's: no page
+        assert_eq!(complete_params(&st, "book.type", &json!({"target": "numbers"})), json!({"target": "numbers"}));
+        // a page is added after the current interior page, and after nothing from a cover
+        assert_eq!(complete_params(&st, "book.addPage", &json!(null)), json!({"after": 3}));
+        assert_eq!(complete_params(&st, "book.addPage", &json!({"after": 1})), json!({"after": 1}));
+        st.current = PageRef::Front;
+        assert_eq!(complete_params(&st, "book.addPage", &json!({})), json!({}));
+        // a value that is not an object goes to the op to be refused
+        assert_eq!(complete_params(&st, "book.text", &json!("x")), json!("x"));
+        // every op the editor completes has a page parameter, and takes whatever is added to it
+        st.current = PageRef::Page(0);
+        st.cell = Some(0);
+        for id in PAGE_OPS {
+            let op = lcc_book::ops::OPS.iter().find(|o| o.0 == *id).unwrap_or_else(|| panic!("{id} is not an op"));
+            let q = complete_params(&st, id, &json!({}));
+            assert!(q.as_object().unwrap().keys().all(|k| op.3.contains(&k.as_str())), "{id}: {q} has a key the op does not take");
+            assert!(op.3.contains(&"page"), "{id} has no page parameter");
+        }
+    }
+
+    #[test]
+    fn what_a_reply_tells_the_person_is_said_once_and_only_when_something_was_lost() {
+        assert_eq!(reply_notice("book.template", &json!({"template": "x", "unplaced": [], "droppedText": 0})), None);
+        let said = reply_notice("book.template", &json!({"unplaced": ["7", "8"], "droppedText": 3})).unwrap();
+        assert!(said.contains("2 photo(s)") && said.contains("3 cell(s)"), "{said}");
+        let said = reply_notice("book.template", &json!({"unplaced": [], "droppedText": 1})).unwrap();
+        assert!(said.contains("1 cell(s)") && !said.contains("photo"), "{said}");
+        assert_eq!(reply_notice("book.cell", &json!({"unplaced": ["7"]})), None, "only a template change has anything to say");
+        // opening: nothing to say without a notice, and each notice names the book
+        assert_eq!(reply_notice("book.open", &json!({"opened": "Trip", "notice": null})), None);
+        for notice in [
+            OpenNotice::FileUnusable { why: "bad".into() },
+            OpenNotice::FileDiffers { lossy: false },
+            OpenNotice::FileDiffers { lossy: true },
+            OpenNotice::Rebuilt,
+        ] {
+            let reply = json!({"opened": "Trip", "notice": notice});
+            assert!(reply_notice("book.open", &reply).unwrap().contains("Trip"), "{notice:?}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_font_the_computer_lacks_is_said_before_an_export() {
+        let mut book = three_pages("Trip");
+        assert_eq!(font_warning(&book), None);
+        let mut page = lcc_book::templates::page("text-page").unwrap();
+        for c in &mut page.cells {
+            if let CellContent::Text { style, .. } = &mut c.content {
+                style.font = "Zz No Such Family".into();
+            }
+        }
+        book.pages.push(page);
+        let said = font_warning(&book).unwrap();
+        assert!(said.contains("Zz No Such Family"), "{said}");
+    }
+
+    /// A book as its collection holds it.
+    fn collection_of(book: &Book) -> lcc_layout::Document {
+        let doc = lcc_book::layoutdoc::to_layout(book);
+        lcc_layout::Document::from_json(&doc.to_json().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_saved_book_opens_from_its_file_only_when_the_file_is_that_collections_book() {
+        use lcc_book::layoutdoc::SidecarText;
+        let mut book = three_pages("Trip");
+        book.settings.paper = "Lustre".into();
+        let doc = collection_of(&book);
+        let file = book.to_json().unwrap();
+        // the file and the collection agree: the file, nothing said
+        let (b, notice) = open_collection(SidecarText::Text(&file), &doc, "Trip").unwrap();
+        assert_eq!((b.settings.paper.as_str(), notice), ("Lustre", None));
+        // no file: the collection carries the whole book, nothing lost, nothing said
+        let (b, notice) = open_collection(SidecarText::Missing, &doc, "Trip").unwrap();
+        assert_eq!((b.settings.paper.as_str(), notice), ("Lustre", None));
+        // a file that cannot be read or does not parse is said, with its reason, and the collection is opened
+        for (file, why) in [(SidecarText::Unreadable("permission denied"), "permission denied"), (SidecarText::Text("{not json"), "")] {
+            let (b, notice) = open_collection(file, &doc, "Trip").unwrap();
+            assert_eq!(b.pages.len(), 3);
+            assert!(matches!(&notice, Some(OpenNotice::FileUnusable { why: w }) if w.contains(why)), "{notice:?}");
+        }
+        // a file from a newer build is an error: the person is not given the older copy to save over it
+        let mut newer: Value = serde_json::from_str(&file).unwrap();
+        newer["version"] = json!(lcc_book::BOOK_VERSION + 1);
+        assert!(open_collection(SidecarText::Text(&newer.to_string()), &doc, "Trip").is_err());
+        // another book's file under the same name (or this one's after the collection was edited): the collection
+        let mut other = three_pages("Trip");
+        other.pages.pop();
+        let (b, notice) = open_collection(SidecarText::Text(&other.to_json().unwrap()), &doc, "Trip").unwrap();
+        assert_eq!((b.pages.len(), notice), (3, Some(OpenNotice::FileDiffers { lossy: false })));
+        // a collection saved without the book inside (an older build) cannot say, and keeps its file
+        let mut old = doc.clone();
+        old.settings = None;
+        let (b, notice) = open_collection(SidecarText::Text(&other.to_json().unwrap()), &old, "Trip").unwrap();
+        assert_eq!((b.pages.len(), notice), (2, None));
+        // ... and with no file, what the layout can say is opened, and the loss is said
+        let (_, notice) = open_collection(SidecarText::Missing, &old, "Trip").unwrap();
+        assert_eq!(notice, Some(OpenNotice::Rebuilt));
+    }
+
+    #[test]
+    fn saved_books_never_share_a_name_and_a_failed_file_is_said() {
+        let dir = lcc_testkit::TempDir::new("book-saved");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _turn = exports_one_at_a_time();
+        let mut h = demo();
+        run(&mut h, "module.book", json!({}));
+        small_book(&mut h);
+        run(&mut h, "book.autoLayout", json!({"preset": "Two Per Page"}));
+        let first = saved_in(&dir, &mut h.app, "book.save", &json!({"name": "Trip"})).unwrap();
+        let first_id = first["creation"].as_u64().unwrap();
+        let first_file = std::fs::read_to_string(dir.join("Trip.json")).unwrap();
+
+        // a different book under the same name, or one that makes the same file name, is refused; nothing is replaced
+        run(&mut h, "book.new", json!({}));
+        run(&mut h, "book.settings", json!({"resolution": 100}));
+        h.app.ui.book.creation = None;
+        let e = saved_in(&dir, &mut h.app, "book.save", &json!({"name": "Trip"})).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+        assert_eq!(std::fs::read_to_string(dir.join("Trip.json")).unwrap(), first_file, "the first book's file is as it was");
+        assert_eq!(book_collections(&h.app).len(), 1, "no second collection was made");
+        saved_in(&dir, &mut h.app, "book.save", &json!({"name": "Trip: two"})).unwrap();
+        h.app.ui.book.creation = None;
+        let e = saved_in(&dir, &mut h.app, "book.save", &json!({"name": "Trip| two"})).unwrap_err();
+        assert!(e.contains("already exists"), "two names that are one file name: {e}");
+        assert_eq!(book_collections(&h.app).len(), 2);
+
+        // the book that holds a collection saves into it
+        h.app.ui.book.creation = Some(first_id);
+        saved_in(&dir, &mut h.app, "book.save", &json!({"name": "Trip"})).unwrap();
+        assert_eq!(book_collections(&h.app).len(), 2);
+        // opened by name, a book that has a collection is bound to it (so saving again updates it)
+        h.app.ui.book.creation = None;
+        let opened = saved_in(&dir, &mut h.app, "book.open", &json!({"name": "Trip"})).unwrap();
+        assert_eq!(opened["creation"], json!(first_id));
+        assert_eq!(h.app.ui.book.creation, Some(first_id));
+
+        // the book file cannot be written: the error says the collection is saved, and the book stays bound to it
+        run(&mut h, "book.settings", json!({"resolution": 150}));
+        let blocked = dir.join("not-a-folder");
+        std::fs::write(&blocked, b"x").unwrap();
+        let e = saved_in(&blocked, &mut h.app, "book.save", &json!({"name": "Trip"})).unwrap_err();
+        assert!(e.contains("saved as a collection") && e.contains("book file was not written"), "{e}");
+        assert_eq!(h.app.ui.book.creation, Some(first_id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

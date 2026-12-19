@@ -3570,6 +3570,7 @@
   "Some caches were not restored from the backup.": "Alcune cache non sono state ripristinate dal backup.",
   "Some lines of the place name files could not be read and were left out.": "Alcune righe dei file dei nomi dei luoghi non si sono potute leggere e sono state omesse.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Alcuni file dei nomi dei luoghi non sono stati scaricati, quindi potrebbero mancare stati e nomi dei paesi. Aggiorna i nomi dei luoghi per riprovare.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Parte del testo di questa pagina non ha potuto essere disegnata (è troppo grande, o il suo font non ha potuto essere usato).",
   "Sort Collections A–Z": "Ordina raccolte A–Z",
   "Soundtrack": "Colonna sonora",
   "Source Code": "Codice sorgente",

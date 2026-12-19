@@ -3923,6 +3923,7 @@
   "Some caches were not restored from the backup.": "ზოგიერთი ქეში სარეზერვო ასლიდან არ აღდგა.",
   "Some lines of the place name files could not be read and were left out.": "ადგილების სახელების ფაილების ზოგიერთი სტრიქონი ვერ წაიკითხა და გამოტოვებულია.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "ადგილების სახელების ზოგიერთი ფაილი ვერ ჩამოიტვირთა, ამიტომ შტატების და ქვეყნების სახელები შეიძლება აკლდეს. განაახლეთ ადგილების სახელები, რომ ხელახლა სცადოთ.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "ამ გვერდის ზოგი ტექსტის დახატვა ვერ მოხერხდა (ძალიან დიდია, ან მისი შრიფტის გამოყენება ვერ მოხერხდა).",
   "Sort Collections A–Z": "კოლექციების დალაგება A–Z",
   "Soundtrack": "საუნდტრეკი",
   "Source Code": "საწყისი კოდი",

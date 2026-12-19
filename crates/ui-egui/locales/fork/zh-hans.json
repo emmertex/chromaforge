@@ -3622,6 +3622,7 @@
   "Some caches were not restored from the backup.": "部分缓存未从备份中恢复。",
   "Some lines of the place name files could not be read and were left out.": "地名文件中的部分行无法读取，已被忽略。",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "部分地名文件未能下载，因此可能缺少州/省和国家名称。请更新地名后重试。",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "此页面上的部分文字无法绘制（文字过大，或无法使用其字体）。",
   "Sony ARWs from before about 2017 (RX100, RX100 II–V, RX10, NEX, SLT, ILCE-6000, A7 / A7 II / A7R II and their": "约 2017 年之前的 Sony ARW（RX100、RX100 II–V、RX10、NEX、SLT、ILCE-6000、A7 / A7 II / A7R II 及其",
   "Sony ILCE-7M4 downsized lossless ARWs now decode subsampled YCbCr tiles into linear RGB,": "Sony ILCE-7M4 缩小尺寸的无损 ARW 现在会将子采样 YCbCr 图块解码为线性 RGB，",
   "Sort Albums A–Z": "按 A–Z 排序相册",

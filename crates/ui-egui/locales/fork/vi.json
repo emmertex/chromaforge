@@ -3962,6 +3962,7 @@
   "Some caches were not restored from the backup.": "Một số bộ nhớ đệm không được khôi phục từ bản sao lưu.",
   "Some lines of the place name files could not be read and were left out.": "Một số dòng trong các tệp tên địa danh không đọc được và đã bị bỏ qua.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Một số tệp tên địa danh không tải được nên có thể thiếu tên bang và tên quốc gia. Hãy cập nhật địa danh để thử lại.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Không vẽ được một phần văn bản trên trang này (quá lớn, hoặc không dùng được phông chữ của nó).",
   "Sort Collections A–Z": "Sắp xếp bộ sưu tập A–Z",
   "Soundtrack": "Nhạc nền",
   "Source Code": "Mã nguồn",

@@ -3666,6 +3666,7 @@
   "Some caches were not restored from the backup.": "Alguns caches não foram restaurados do backup.",
   "Some lines of the place name files could not be read and were left out.": "Algumas linhas dos arquivos de nomes de lugares não puderam ser lidas e foram omitidas.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Alguns arquivos de nomes de lugares não puderam ser baixados, então estados e nomes de países podem estar faltando. Atualize os nomes de lugares para tentar de novo.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Não foi possível desenhar parte do texto desta página (ele é grande demais ou sua fonte não pôde ser usada).",
   "Sony ARWs from before about 2017 (RX100, RX100 II–V, RX10, NEX, SLT, ILCE-6000, A7 / A7 II / A7R II and their": "ARWs Sony de antes de cerca de 2017 (RX100, RX100 II–V, RX10, NEX, SLT, ILCE-6000, A7 / A7 II / A7R II e seus",
   "Sony ILCE-7M4 downsized lossless ARWs now decode subsampled YCbCr tiles into linear RGB,": "ARWs sem perda reduzidos da Sony ILCE-7M4 agora decodificam blocos YCbCr subamostrados em RGB linear,",
   "Sort Albums A–Z": "Ordenar álbuns A–Z",

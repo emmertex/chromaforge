@@ -17,9 +17,6 @@ use crate::{
 /// Every op as `(id, label, params, keys)`: `params` is the text agents read, `keys` the
 /// parameter names [`apply`] accepts (any other key is an error, so a misspelt one is not
 /// silently ignored). An id outside this table is not an op, whatever [`run`] matches.
-///
-/// `cell` is accepted (and ignored) by the page-level ops `book.template`, `book.removePage` and
-/// `book.pageText`: the book editor sends the selected cell with every command that names a page.
 pub const OPS: &[(&str, &str, &str, &[&str])] = &[
     ("book.new", "New Book", "{name?, size?, kind?: pdf|jpeg, cover?: hardcover|softcover|none}", &["name", "size", "kind", "cover"]),
     ("book.get", "Book Document", "{} → the book JSON", &[]),
@@ -37,13 +34,13 @@ pub const OPS: &[(&str, &str, &str, &[&str])] = &[
     ),
     ("book.clearLayout", "Clear Layout", "{}", &[]),
     ("book.addPage", "Add Page", "{template?: id (default 1-margin), after?: page, blank?: bool}", &["template", "after", "blank"]),
-    ("book.removePage", "Remove Page", "{page, cell?: ignored}", &["page", "cell"]),
+    ("book.removePage", "Remove Page", "{page}", &["page"]),
     ("book.movePage", "Move Page", "{page, to}", &["page", "to"]),
     (
         "book.template",
         "Change Page Template",
-        "{page, template, cell?: ignored}: the page's photos (with their captions) move to the new slots in order, typed text to the new text cells in order; zoom, pan and padding start over. The reply lists unplaced photos and droppedText (text cells with no new text cell)",
-        &["page", "template", "cell"],
+        "{page, template}: the page's photos (with their captions) move to the new slots in order, typed text to the new text cells in order; zoom, pan and padding start over. The reply lists unplaced photos and droppedText (text cells with no new text cell)",
+        &["page", "template"],
     ),
     ("book.place", "Place Photo", "{page, cell, photo: id | null}", &["page", "cell", "photo"]),
     ("book.swap", "Swap Photos", "{from: {page, cell}, to: {page, cell}}", &["from", "to"]),
@@ -63,8 +60,8 @@ pub const OPS: &[(&str, &str, &str, &[&str])] = &[
     (
         "book.pageText",
         "Page Text",
-        "{page, cell?: ignored, enabled?: bool, text?, position?: top|bottom, offset? (pt), style?: {…}}",
-        &["page", "cell", "enabled", "text", "position", "offset", "style"],
+        "{page, enabled?: bool, text?, position?: top|bottom, offset? (pt), style?: {…}}",
+        &["page", "enabled", "text", "position", "offset", "style"],
     ),
     (
         "book.type",
@@ -472,7 +469,7 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
             let mut patch = p.clone();
             let mut style_patch = None;
             if let Some(o) = patch.as_object_mut() {
-                for k in ["page", "cell", "enabled"] {
+                for k in ["page", "enabled"] {
                     o.remove(k);
                 }
                 style_patch = o.remove("style");
@@ -1000,10 +997,6 @@ mod tests {
             assert!(apply(&mut book, id, &p).is_err(), "{id} {p} reported success");
             assert_eq!(book, snap, "{id} {p} changed the book");
         }
-        // the editor sends its selected cell with page-level commands: tolerated, and ignored
-        assert!(apply(&mut book, "book.pageText", &json!({"page": 1, "cell": 0, "text": "x"})).is_ok());
-        assert!(apply(&mut book, "book.template", &json!({"page": 1, "cell": 0, "template": "1-margin"})).is_ok());
-        assert!(apply(&mut book, "book.removePage", &json!({"page": 2, "cell": 0})).is_ok());
         // null parameters are an empty object; known keys are all accepted
         assert!(apply(&mut book, "book.get", &Value::Null).is_ok());
         assert!(apply(&mut book, "book.type", &json!({"target": "numbers", "style": {"size": 8, "kerns": []}})).is_ok());

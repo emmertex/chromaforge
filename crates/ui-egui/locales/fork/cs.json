@@ -3559,6 +3559,7 @@
   "Some caches were not restored from the backup.": "Některé mezipaměti se ze zálohy neobnovily.",
   "Some lines of the place name files could not be read and were left out.": "Některé řádky souborů s názvy míst nešlo přečíst a byly vynechány.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Některé soubory s názvy míst se nepodařilo stáhnout, takže mohou chybět názvy států a zemí. Aktualizujte názvy míst a zkuste to znovu.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Část textu na této stránce nešlo vykreslit (je příliš velký, nebo nešlo použít jeho písmo).",
   "Sort Collections A–Z": "Seřadit kolekce A–Z",
   "Soundtrack": "Hudební doprovod",
   "Source Code": "Zdrojový kód",
