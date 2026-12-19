@@ -451,12 +451,8 @@ fn open_mp4(src: FileSource) -> Result<Clip, VideoError> {
     });
     let fps = mp4_rate(t);
     let md = &file.metadata;
-    let created = md
-        .get("com.apple.quicktime.creationdate")
-        .or_else(|| md.get("©day"))
-        .or_else(|| md.get("date"))
-        .map(str::to_string)
-        .or_else(|| header_created(&src, file.moov_offset));
+    let created =
+        pick_created([md.get("com.apple.quicktime.creationdate"), md.get("©day"), md.get("date")], || header_created(&src, file.moov_offset));
     let gps = md.get("com.apple.quicktime.location.ISO6709").or_else(|| md.get("©xyz")).and_then(crate::parse_iso6709);
     let has_audio = file.track_of_kind(TrackKind::Audio).is_some();
     let (codec, unsupported) = split(codec, table.len());
@@ -533,6 +529,30 @@ fn child_box(src: &FileSource, mut at: u64, end: u64, want: &[u8; 4]) -> Option<
     None
 }
 
+/// Whether a date tag names a day (`YYYY-MM-DD…`, `:` also accepted) and not just a year or junk.
+fn names_a_day(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let sep = |i: usize| matches!(b.get(i), Some(b'-' | b':'));
+    digits(0..4) && sep(4) && digits(5..7) && sep(7) && digits(8..10)
+}
+
+/// Whether a date tag is at least a year (`2026`, `2026-05…`).
+fn names_a_year(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    b.get(..4).is_some_and(|d| d.iter().all(u8::is_ascii_digit)) && !b.get(4).is_some_and(u8::is_ascii_digit)
+}
+
+/// The clip's creation date from its date tags (`creationdate`, `©day`, `date`: in that order) and
+/// the movie header (`header`, read only when no tag names a day): the first tag that names a day
+/// wins; failing that the header's; a tag that is only a year is the last resort (it is no capture
+/// time, but better than none); junk is dropped. A year-only or malformed tag used to win outright
+/// and hide a good movie-header date.
+fn pick_created(tags: [Option<&str>; 3], header: impl FnOnce() -> Option<String>) -> Option<String> {
+    let tag = |ok: fn(&str) -> bool| tags.iter().flatten().find(|t| ok(t)).map(|t| (*t).to_string());
+    tag(names_a_day).or_else(header).or_else(|| tag(names_a_year))
+}
+
 /// The capture time from the movie's header boxes when it has no date tag: a Nikon body's own
 /// tags, else the movie header's.
 fn header_created(src: &FileSource, moov: u64) -> Option<String> {
@@ -554,13 +574,19 @@ fn mvhd_created(src: &FileSource, moov: u64) -> Option<String> {
     if secs == 0 {
         return None;
     }
-    let unix = i64::try_from(secs).ok()?.checked_sub(2_082_844_800)?;
-    // chrono local zone lookup panics far outside camera years
+    local_rfc3339(i64::try_from(secs).ok()?.checked_sub(2_082_844_800)?)
+}
+
+/// A UTC instant (Unix seconds) as RFC 3339 in this computer's time zone, the one rule for every
+/// container's UTC header time (MP4 `mvhd`, Matroska `DateUTC`): photos sort by clock time, and
+/// phones, Canon and Nikon Z write UTC while the catalog's photo times are the camera's local
+/// clock. Older Nikons write clock time as if UTC (hence their own tags first), old Sony shifts
+/// by the zone offset. `None` outside 1970..=9999 (chrono's local zone lookup panics far outside
+/// camera years).
+fn local_rfc3339(unix: i64) -> Option<String> {
     if !(0..=253_402_300_799).contains(&unix) {
         return None;
     }
-    // Phones/Canon/Nikon Z write UTC; grouping by the camera's clock needs local time. Older
-    // Nikons write clock time (hence their own tags first); old Sony shifts by the zone offset.
     let local = chrono::DateTime::from_timestamp(unix, 0)?.with_timezone(&chrono::Local);
     Some(local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
@@ -694,10 +720,10 @@ fn mkv_colr(v: Option<&filmcraft_matroska::VideoInfo>) -> Option<Codes> {
     Some(Codes { primaries: code(col.primaries), transfer: code(col.transfer_characteristics), matrix: code(col.matrix_coefficients), full_range })
 }
 
-/// RFC 3339 for a Matroska `DateUTC` (nanoseconds since 2001-01-01T00:00:00Z).
+/// RFC 3339 in this computer's time zone for a Matroska `DateUTC` (nanoseconds since
+/// 2001-01-01T00:00:00Z), like the MP4 movie header's ([`local_rfc3339`]).
 fn mkv_date(ns: i64) -> Option<String> {
-    let secs = ns.div_euclid(1_000_000_000).checked_add(978_307_200)?;
-    Some(chrono::DateTime::from_timestamp(secs, 0)?.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    local_rfc3339(ns.div_euclid(1_000_000_000).checked_add(978_307_200)?)
 }
 
 fn open_mkv(src: FileSource) -> Result<Clip, VideoError> {
@@ -1057,14 +1083,55 @@ mod tests {
 
     use super::*;
 
+    /// Matroska's `DateUTC` is given in this computer's zone like the MP4 movie header's, so clips
+    /// of both containers (and photos) shot at the same moment sort together.
     #[test]
     fn matroska_dates() {
-        assert_eq!(mkv_date(0).as_deref(), Some("2001-01-01T00:00:00Z"));
+        let instant = |s: Option<String>| {
+            let d = chrono::DateTime::parse_from_rfc3339(&s.unwrap()).unwrap();
+            assert_eq!(d.offset(), d.with_timezone(&chrono::Local).offset());
+            d.timestamp()
+        };
+        assert_eq!(instant(mkv_date(0)), 978_307_200);
         // 2024-02-29T12:34:56Z
         let secs = 1_709_210_096i64 - 978_307_200;
-        assert_eq!(mkv_date(secs * 1_000_000_000).as_deref(), Some("2024-02-29T12:34:56Z"));
-        assert!(mkv_date(i64::MAX).is_some_and(|d| d.starts_with("2293-")));
-        assert!(mkv_date(i64::MIN).is_some_and(|d| d.starts_with("1708-")));
+        assert_eq!(instant(mkv_date(secs * 1_000_000_000)), 1_709_210_096);
+        // the same instant as the MP4 header gives for it (mvhd counts from 1904)
+        assert_eq!(mkv_date(secs * 1_000_000_000), local_rfc3339(1_709_210_096));
+        // i64::MAX ns is the year 2293; before 1970 and far past 9999 there is no date
+        assert!(mkv_date(i64::MAX).is_some());
+        assert_eq!(mkv_date(i64::MIN), None);
+        assert_eq!(mkv_date(-978_307_201 * 1_000_000_000), None);
+        assert!(mkv_date(-978_307_200 * 1_000_000_000).is_some());
+    }
+
+    #[test]
+    fn date_tags_beat_the_header_only_when_they_name_a_day() {
+        let header = || Some("2026-05-01T10:20:30+00:00".to_string());
+        let pick = |tags: [Option<&str>; 3]| pick_created(tags, header);
+        let day = Some("2024-04-18T22:15:27-0500");
+        // the first tag that names a day wins, in order
+        assert_eq!(pick([day, Some("2020-01-01"), None]).as_deref(), day);
+        assert_eq!(pick([None, Some("2020-01-01"), day]).as_deref(), Some("2020-01-01"));
+        assert_eq!(pick([Some("2024:04:18 22:15:27"), None, None]).as_deref(), Some("2024:04:18 22:15:27"));
+        // a year-only or malformed tag no longer hides the header's date
+        assert_eq!(pick([Some("2026"), None, None]).as_deref(), Some("2026-05-01T10:20:30+00:00"));
+        assert_eq!(pick([Some("junk"), Some(""), Some("2024-13")]).as_deref(), Some("2026-05-01T10:20:30+00:00"));
+        assert_eq!(pick([Some("2026"), day, None]).as_deref(), day);
+        // boundaries of "names a day": one character short, and a fifth digit in the year
+        assert_eq!(pick([Some("2024-04-1"), None, None]).as_deref(), Some("2026-05-01T10:20:30+00:00"));
+        assert_eq!(pick([Some("2024-04-18"), None, None]).as_deref(), Some("2024-04-18"));
+        assert_eq!(pick([Some("12024-04-18"), None, None]).as_deref(), Some("2026-05-01T10:20:30+00:00"));
+        // no header: a bare year is the last resort, junk is dropped
+        assert_eq!(pick_created([Some("2026"), None, None], || None).as_deref(), Some("2026"));
+        assert_eq!(pick_created([Some("junk"), Some("20260"), None], || None), None);
+        assert_eq!(pick_created([None; 3], || None), None);
+        // the header is not read when a tag names a day
+        assert_eq!(pick_created([day, None, None], unreachable_header).as_deref(), day);
+    }
+
+    fn unreachable_header() -> Option<String> {
+        panic!("the movie header was read although a tag named a day")
     }
 
     #[test]

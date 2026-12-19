@@ -86,9 +86,10 @@ pub struct VideoInfo {
     /// the container's name for them (MP4 fourcc, Matroska / TS codec name).
     pub codec: String,
     pub has_audio: bool,
-    /// Creation date as written in the file (QuickTime `creationdate` / `©day`, else a Nikon
-    /// body's own tags, else the MP4 movie header's in this computer's time zone), RFC 3339 when
-    /// it is.
+    /// Creation date as written in the file: the first QuickTime `creationdate` / `©day` / `date`
+    /// tag that names a day, else a Nikon body's own tags, else the MP4 movie header's or the
+    /// Matroska `DateUTC` in this computer's time zone (RFC 3339), else a tag that is only a year.
+    /// MPEG-TS and MXF clips have none.
     pub created: Option<String>,
     /// (latitude, longitude) in degrees, from an ISO 6709 location.
     pub gps: Option<(f64, f64)>,
