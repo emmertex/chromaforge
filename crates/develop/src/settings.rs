@@ -3414,6 +3414,8 @@ impl Hdr {
     /// look. More headroom is the user's choice on the Headroom slider. Edits saved with HDR on keep their own
     /// value (an enabled `Hdr` is saved whole).
     pub const DEFAULT_MAX_EV: f64 = 2.3;
+    /// The headroom the SDR blend's strength is measured against (the old default, so saved blends keep their effect).
+    pub const BLEND_REF_EV: f64 = 3.0;
     pub const MAX_EV_LIMIT: f64 = 5.0;
 
     /// Whether these are the default HDR settings (HDR off, nothing changed).
@@ -3475,7 +3477,7 @@ impl DevelopSettings {
         // takes a stronger compression; damaged values contribute nothing
         let blend = clamp_finite(h.sdr_blend, -100.0, 100.0, 0.0);
         let ev = clamp_finite(h.max_ev, 0.0, Hdr::MAX_EV_LIMIT, Hdr::DEFAULT_MAX_EV);
-        let k = blend * (ev / Hdr::DEFAULT_MAX_EV).min(1.5);
+        let k = blend * (ev / Hdr::BLEND_REF_EV).min(1.5);
         s.light.highlights = add(s.light.highlights, -0.6 * k);
         s.light.whites = add(s.light.whites, -0.3 * k);
         std::borrow::Cow::Owned(s)

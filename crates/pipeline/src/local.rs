@@ -1813,8 +1813,8 @@ mod nrc_tests {
     }
 
     /// Toned per ProPhoto channel (V15, a raw with the base curve), a magenta beyond ProPhoto's green edge keeps a green
-    /// of exactly 0 there (as Lightroom Classic renders it), where the clip per Rec.2020 channel left it positive. A
-    /// render without the per-channel tone keeps the clip in Rec.2020.
+    /// of exactly 0 there (as Lightroom Classic renders it). A render without the per-channel tone keeps the negative
+    /// channel values (process V13's rule).
     #[test]
     fn wb_clips_at_prophoto_edge_when_toned_per_channel() {
         let knots = std::array::from_fn(|i| {
@@ -1835,11 +1835,11 @@ mod nrc_tests {
         };
         let pp = m3(&to, one(&v9));
         assert!(pp[1].abs() < 1e-5 && (pp[0] - 0.5).abs() < 1e-4 && (pp[2] - 0.6).abs() < 1e-4, "{pp:?}");
-        // without the per-channel tone (no camera tone): each Rec.2020 channel clipped, ProPhoto green above 0
+        // without the per-channel tone (no camera tone): V15 follows V13 and keeps the negative channel values
         let plain = SourceInfo { raw: true, relative_wb: true, ..Default::default() };
         assert!(prophoto_floor(&plain, &s).is_none());
         let c = one(&plain);
-        assert!(c.iter().all(|v| *v >= 0.0) && m3(&to, c)[1] > 0.005, "{:?}", m3(&to, c));
+        assert!(c.iter().zip(px).all(|(a, b)| (a - b).abs() < 1e-6) && px.iter().any(|v| *v < 0.0), "{c:?} vs {px:?}");
         // a colour inside ProPhoto is unchanged
         let inside = m3(&from, [0.5, 0.2, 0.6]);
         let mut img = Rgb32f::filled(1, 1, inside);

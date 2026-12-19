@@ -384,9 +384,9 @@ mod tests {
     fn graded_frame_matches_photo_pipeline() {
         let img = frame();
         let s = allowed();
-        // a photo under the process video is held to (V8)
+        // a photo under the process video is held to (V14)
         let mut p = s.clone();
-        p.process = Process::V8.version();
+        p.process = Process::V14.version();
         let photo = crate::render(&img, &SourceInfo::default(), &p, &RenderRequest::fit(320, 180)).image;
         assert_eq!(grade_frame(&img, &s, Quality::Full), photo);
     }
@@ -480,9 +480,10 @@ mod tests {
         for f in VIDEO_FIELDS {
             let s = with_field(f.field);
             let (g, fr) = (GRADED.contains(&f.field), FRAMING.contains(&f.field));
-            assert_eq!(video_settings(&s) != none, g, "{}: graded", f.field);
+            // (the grade caps the process, so a default photo is compared with its own capped grade)
+            assert_eq!(video_settings(&s) != video_settings(&none), g, "{}: graded", f.field);
             assert_eq!(video_framing(&s) != none, fr, "{}: framing", f.field);
-            assert_eq!(video_develop(&s) != none, g || fr, "{}: develop", f.field);
+            assert_eq!(video_develop(&s) != video_develop(&none), g || fr, "{}: develop", f.field);
             // (and the table's own reading of it)
             assert_eq!((f.video.in_grade(), f.video.in_framing()), (g, fr), "{}: table", f.field);
         }
@@ -821,7 +822,7 @@ mod tests {
         assert!(a.data.iter().all(|p| p.iter().all(|c| c.is_finite())));
     }
 
-    /// A clip edited under V15 grades as under V8: the same frame, the same pixels.
+    /// A clip edited under V15 grades as under V14: the same frame, the same pixels.
     #[test]
     fn video_grades_with_v7s_tone() {
         let img = frame();
@@ -833,7 +834,7 @@ mod tests {
         s.curve.darks = -100.0;
         s.process = Process::V15.version();
         let new = grade_frame(&img, &s, Quality::Draft);
-        s.process = Process::V8.version();
+        s.process = Process::V14.version();
         let old = grade_frame(&img, &s, Quality::Draft);
         assert_eq!(new.data, old.data);
     }

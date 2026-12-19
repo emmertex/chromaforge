@@ -2,6 +2,10 @@
 //! did on main before process V15 (Lightroom Classic's Highlights / Shadows, region curve and display tone) was
 //! added. Hashes of the 8-bit CPU renders of procedural pictures, recorded on main 7b2ee8bd9 by running this test
 //! there with `V8_GOLDEN_RECORD=1` (it prints the table instead of checking it).
+//!
+//! One hash moved with CF staging, not with this work: `display|regions` (a JPEG with Tone Curve regions). CF's PIPE2-04
+//! (4de2edca1e) computes the parametric curve table in f64 and rounds it once to f32, so a table entry can land one level
+//! apart (its commit: worst difference 2.4e-7, one 8-bit rounding in 1.9 million entries); the hash is re-recorded here.
 
 use lcc_develop::{DevelopSettings, Light, Process, ToneCurve};
 use lcc_pipeline::tone::CameraTone;
@@ -94,7 +98,7 @@ const GOLDEN: &[(&str, u64)] = &[
     ("display|sh-up", 0xf2f047d243121721),
     ("display|whites-blacks", 0x8a6fd93bde8038d0),
     ("display|exposure", 0x6949660cfba34f4e),
-    ("display|regions", 0xc349b858b18acccf),
+    ("display|regions", 0xbc1b757bc3cc6408),
     ("display|busy", 0xd240d27c428e5c7c),
     ("raw|zero", 0x548721c2c60f65fc),
     ("raw|sh", 0x784f4ba5cc1b59f5),

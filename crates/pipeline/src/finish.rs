@@ -763,6 +763,8 @@ fn tone_per_channel(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> Option
     let lrc_base = s.process.process() == Process::V15
         && peak <= 1.0
         && tones_as_raw(s, info)
+        // (a base curve the photo selects replaces the camera's tone: `base_tone_at` returns its film tone)
+        && lcc_develop::base_curve::get(&s.profile.base_curve).is_none_or(|e| e.curve.unsupported().is_some())
         && info.camera_tone.as_ref().is_some_and(crate::tone::CameraTone::has_default_curve);
     if !lrc_base {
         return None;

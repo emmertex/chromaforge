@@ -996,8 +996,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     } else {
         info.mattes.clone()
     };
-    let mask_tone = mask_tone::ranges(aux(), info, s, &whole_frame, mattes.as_deref(), mask_cap);
-    let recolor = recolor::measure::references(aux(), info, s, &whole_frame, mattes.as_deref(), mask_cap);
+    let mask_tone = mask_tone::ranges(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
+    let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     let shown = finish::shown_tone(s, info);
     let tone_lift = if tone_lift::active(s) { tone_lift::for_frame(aux(), info, s, &whole_frame, shown.as_ref()) } else { None };
     let edge_pull = hl_edge::for_frame(aux(), info, s, &whole_frame, (full_w, full_h), origin, shown.as_ref());

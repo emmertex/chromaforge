@@ -1368,6 +1368,10 @@ mod tests {
     #[test]
     fn the_stored_bit_depth_has_a_floor_of_two_and_follows_the_data() {
         let bits_of = |raw: &RawImage| {
+            // (the sensor's white level fits the stored depth too, #3429: here it is the source's own depth)
+            let mut raw = raw.clone();
+            raw.white = vec![((1u32 << raw.bits.clamp(1, 16)) - 1) as f32];
+            let raw = &raw;
             let dng =
                 write_dng(raw, &DngWriteOptions { compression: DngCompression::Lj92 { tile: 16 }, ..DngWriteOptions::default() }).expect("writes");
             let tiff = lcc_tiff::Tiff::parse(&dng).expect("parses");

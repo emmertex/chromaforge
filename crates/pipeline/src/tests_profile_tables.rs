@@ -106,7 +106,8 @@ fn at_the_as_shot_white_the_deferred_tables_give_what_the_decode_gave() {
         let info9 = info(true);
         let mut img = Rgb32f::from_fn(1, 1, |_, _| c);
         local::white_balance(&mut img, &info9, &s);
-        let old = baked(c).map(|v| v.max(0.0));
+        // (process V15 keeps a negative channel through the white balance, as V13 does)
+        let old = baked(c);
         for k in 0..3 {
             assert!((img.data[0][k] - old[k]).abs() <= 1e-5 * old[k].abs().max(1.0), "{c:?}: {:?} vs {old:?}", img.data[0]);
         }
