@@ -70,18 +70,28 @@ pub fn expand_kerned(template: &str, info: &lcc_layout::tokens::PhotoInfo, pairs
     (out, kerns)
 }
 
+/// The smallest and largest size (points) [`block`] sets text at, whatever the style says
+/// ([`TypeStyle::validate`] is stricter: 1 to 500).
+const BLOCK_SIZE_PT: (f32, f32) = (1.0, 1000.0);
+
 fn block(text: &str, s: &TypeStyle, kerns: &[(usize, f32)], width_px: f32, height_px: f32) -> TextBlock {
+    // The block is safe to build from a style nobody validated: a non-finite or absurd size, opacity or
+    // box becomes a bounded one (the same clamps as the Print module's text block).
+    let size = if s.size.is_finite() { s.size.clamp(BLOCK_SIZE_PT.0, BLOCK_SIZE_PT.1) } else { 10.0 };
+    let opacity = if s.opacity.is_finite() { s.opacity.clamp(0.0, 1.0) } else { 1.0 };
+    let fin = |v: f32| if v.is_finite() { v.max(1.0) } else { 1.0 };
+    let bounded = |v: f32, lim: f32| if v.is_finite() { v.clamp(-lim, lim) } else { 0.0 };
     let color =
-        lcc_text::Color { r: f32::from(s.color[0]) / 255.0, g: f32::from(s.color[1]) / 255.0, b: f32::from(s.color[2]) / 255.0, alpha: s.opacity };
+        lcc_text::Color { r: f32::from(s.color[0]) / 255.0, g: f32::from(s.color[1]) / 255.0, b: f32::from(s.color[2]) / 255.0, alpha: opacity };
     let style = CharStyle {
         font_family: s.font.clone(),
         weight: if s.style.bold() { 700 } else { 400 },
         italic: s.style.italic(),
-        size_pt: s.size,
+        size_pt: size,
         color,
-        tracking: s.tracking,
-        leading_pt: s.leading,
-        baseline_shift_pt: s.baseline,
+        tracking: bounded(s.tracking, 2000.0),
+        leading_pt: s.leading.filter(|l| l.is_finite()).map(|l| l.clamp(0.5, 1000.0)),
+        baseline_shift_pt: bounded(s.baseline, 1000.0),
         kerning: match s.kerning {
             Kerning::Metrics => lcc_text::Kerning::Metrics,
             Kerning::Optical => lcc_text::Kerning::Optical,
@@ -106,7 +116,7 @@ fn block(text: &str, s: &TypeStyle, kerns: &[(usize, f32)], width_px: f32, heigh
         if o > at {
             runs.push(TextRun { len: o - at, style: style.clone() });
         }
-        runs.push(TextRun { len, style: CharStyle { kern: k, ..style.clone() } });
+        runs.push(TextRun { len, style: CharStyle { kern: bounded(k, 1000.0), ..style.clone() } });
         at = o + len;
     }
     if at < text.len() || runs.is_empty() {
@@ -115,11 +125,11 @@ fn block(text: &str, s: &TypeStyle, kerns: &[(usize, f32)], width_px: f32, heigh
     TextBlock {
         text: text.to_string(),
         font_family: s.font.clone(),
-        size_pt: s.size,
+        size_pt: size,
         color,
         runs,
         paragraphs: vec![ParagraphRun { len: text.len(), style: ParagraphStyle { align, ..ParagraphStyle::default() } }],
-        shape: TextShape::Box { x: 0.0, y: 0.0, width: width_px.max(1.0), height: height_px.max(1.0) },
+        shape: TextShape::Box { x: 0.0, y: 0.0, width: fin(width_px), height: fin(height_px) },
         ..TextBlock::default()
     }
 }
@@ -307,5 +317,169 @@ mod tests {
         for p in builtin_presets() {
             p.style.validate().unwrap();
         }
+    }
+
+    /// Every template over a small alphabet of the grammar's atoms, kerned at every character: the
+    /// expanded text is always `lcc_layout::tokens::expand`'s, and kern offsets land on characters of it.
+    /// (`expand_kerned` scans the template itself to place kerns, so this fails if `{{`, `}}` or `{token}`
+    /// handling in `lcc-layout` changes without it.)
+    #[test]
+    fn expand_kerned_text_always_equals_the_token_expansion() {
+        let info = lcc_layout::tokens::PhotoInfo { title: "Été".into(), ..Default::default() };
+        let atoms = ["a", "é", "{", "}", "{{", "}}", "Title", "{Title}", "{}", "{Nope}"];
+        let mut checked = 0;
+        let mut stack = vec![String::new()];
+        while let Some(t) = stack.pop() {
+            let pairs: Vec<KernPair> = (0..=t.chars().count() as u32).map(|at| KernPair { at, amount: 1.0 + at as f32 }).collect();
+            let (text, kerns) = expand_kerned(&t, &info, &pairs);
+            assert_eq!(text, lcc_layout::tokens::expand(&t, &info), "template {t:?}");
+            assert!(kerns.len() <= t.chars().count(), "{t:?}: a kern per input character at most");
+            let mut last = None;
+            for &(o, amount) in &kerns {
+                assert!(text.get(o..).is_some_and(|r| !r.is_empty()), "{t:?}: offset {o} is a character start of {text:?}");
+                assert!(last.is_none_or(|l| o > l), "{t:?}: offsets ascend: {kerns:?}");
+                assert!(amount >= 1.0, "{t:?}");
+                last = Some(o);
+            }
+            // the same template without kern pairs is the plain expansion
+            assert_eq!(expand_kerned(&t, &info, &[]), (text, Vec::new()), "template {t:?}");
+            checked += 1;
+            if t.chars().count() < 5 {
+                stack.extend(atoms.iter().map(|a| format!("{t}{a}")));
+            }
+        }
+        assert!(checked > 5_000, "{checked}");
+    }
+
+    #[test]
+    fn a_kern_after_a_token_or_an_escape_lands_on_its_last_character() {
+        let info = lcc_layout::tokens::PhotoInfo { title: "Été".into(), ..Default::default() };
+        let k = |at, amount| KernPair { at, amount };
+        // "{{": the escape is one output char `{`; the pair may sit on either of its two input chars
+        assert_eq!(expand_kerned("{{a", &info, &[k(0, 7.0)]).1, vec![(0, 7.0)]);
+        assert_eq!(expand_kerned("{{a", &info, &[k(1, 7.0)]).1, vec![(0, 7.0)]);
+        // an unclosed `{` is a literal character
+        assert_eq!(expand_kerned("{a", &info, &[k(0, 3.0)]), ("{a".into(), vec![(0, 3.0)]));
+        // a token that expands to nothing carries no kern
+        assert_eq!(expand_kerned("a{Nope}b", &info, &[k(1, 3.0), k(6, 4.0)]).0, lcc_layout::tokens::expand("a{Nope}b", &info));
+    }
+
+    #[test]
+    fn a_style_nobody_validated_still_makes_a_bounded_block() {
+        let hostile = TypeStyle {
+            size: f32::NAN,
+            opacity: f32::INFINITY,
+            tracking: f32::NEG_INFINITY,
+            baseline: f32::NAN,
+            leading: Some(f32::NAN),
+            ..TypeStyle::default()
+        };
+        let b = block("ab", &hostile, &[(0, f32::NAN), (1, 1e30)], f32::NAN, f32::INFINITY);
+        let TextShape::Box { width, height, .. } = b.shape else { panic!("a box") };
+        assert!(width.is_finite() && width >= 1.0 && height.is_finite() && height >= 1.0, "{width} {height}");
+        assert!(b.size_pt.is_finite() && b.color.alpha.is_finite() && (0.0..=1.0).contains(&b.color.alpha));
+        assert_eq!(b.runs.iter().map(|r| r.len).sum::<usize>(), 2);
+        for r in &b.runs {
+            let s = &r.style;
+            assert!((1.0..=1000.0).contains(&s.size_pt), "{}", s.size_pt);
+            assert!(s.tracking.is_finite() && s.baseline_shift_pt.is_finite() && s.kern.is_finite() && s.kern.abs() <= 1000.0);
+            assert!(s.leading_pt.is_none_or(f32::is_finite));
+        }
+        // a huge size is capped, at and just past the cap
+        for (size, want) in [(999.0, 999.0), (1000.0, 1000.0), (1001.0, 1000.0), (1e9, 1000.0), (0.0, 1.0)] {
+            let b = block("a", &TypeStyle { size, ..TypeStyle::default() }, &[], 10.0, 10.0);
+            assert_eq!(b.runs[0].style.size_pt, want, "size {size}");
+        }
+        // and it lays out without a panic
+        let mut e = TextEngine::new();
+        let _ = e.layout(&block("ab", &hostile, &[], 50.0, 50.0), 72.0);
+    }
+
+    /// Line breaks are the same at every resolution, so the PDF's text (laid out at 72 dpi) wraps where
+    /// the JPEG's (laid out at the book's ppi) and the editor preview's (at the screen's) do.
+    #[test]
+    fn line_breaks_do_not_depend_on_the_layout_resolution() {
+        let mut e = TextEngine::new();
+        let story = "The quick brown fox jumps over the lazy dog and keeps running through the long meadow until evening falls. ".repeat(3);
+        let styles = [
+            TypeStyle { size: 11.0, align: HAlign::Justify, ..TypeStyle::default() },
+            TypeStyle { size: 9.5, tracking: 40.0, style: FontStyle::Italic, ..TypeStyle::default() },
+            TypeStyle { size: 14.0, style: FontStyle::Bold, kerning: Kerning::Optical, ..TypeStyle::default() },
+        ];
+        let mut lines = 0;
+        for style in &styles {
+            for w in [120.0f32, 173.3, 251.7, 333.0] {
+                let mut breaks = |dpi| -> Vec<usize> {
+                    let p = layout_box(&mut e, &story, style, w, 400.0, dpi);
+                    assert_eq!(p.len(), 1);
+                    p[0].layout.lines.iter().map(|l| l.range.end).collect()
+                };
+                let at72 = breaks(72.0);
+                assert!(at72.len() >= 3, "a paragraph, not a word: {at72:?}");
+                lines += at72.len();
+                for dpi in [96.0, 144.0, 240.0, 300.0, 600.0] {
+                    assert_eq!(breaks(dpi), at72, "{} pt at {w} pt wide, {dpi} dpi", style.size);
+                }
+            }
+        }
+        assert!(lines > 30);
+    }
+
+    #[test]
+    fn drawn_text_stays_inside_its_clip_box() {
+        let mut e = TextEngine::new();
+        let style = TypeStyle { size: 20.0, color: [0, 0, 0], ..TypeStyle::default() };
+        let placed = layout_box(&mut e, "WWWWWWWWWW WWWWWWWWWW WWWWWWWWWW", &style, 400.0, 100.0, 72.0);
+        let mut img = Rgba8::filled(200, 80, [255; 4]);
+        draw(&mut img, &placed, 10.0, 10.0, 60.0, 25.0);
+        let dark = |x: usize, y: usize| img.get(x, y)[0] < 200;
+        let inside = (10..70).flat_map(|x| (10..35).map(move |y| (x, y))).filter(|&(x, y)| dark(x, y)).count();
+        assert!(inside > 50, "the box has text in it: {inside}");
+        let outside = (0..200)
+            .flat_map(|x| (0..80).map(move |y| (x, y)))
+            .filter(|&(x, y)| !((10..70).contains(&x) && (10..35).contains(&y)))
+            .filter(|&(x, y)| dark(x, y))
+            .count();
+        assert_eq!(outside, 0, "no ink outside the clip box");
+        // alpha: text over a transparent page leaves its coverage in the alpha channel
+        let mut clear = Rgba8::new(40, 40);
+        draw(&mut clear, &placed, 0.0, 0.0, 40.0, 40.0);
+        assert!(clear.data.iter().any(|p| p[3] > 128));
+    }
+
+    #[test]
+    fn pdf_text_is_clipped_to_its_box_and_placed_at_the_box_origin() {
+        let mut e = TextEngine::new();
+        let placed = layout_box(&mut e, "Hi there", &TypeStyle { size: 12.0, ..TypeStyle::default() }, 100.0, 50.0, 72.0);
+        let mut doc = lcc_pdf::Document::new();
+        let mut page = lcc_pdf::Page::new(200.0, 100.0);
+        draw_pdf(&mut page, &placed, lcc_pdf::Rect::new(20.0, 10.0, 100.0, 50.0));
+        doc.push_page(page).unwrap();
+        let bytes = doc.to_bytes().unwrap();
+        let d = lopdf::Document::load_mem(&bytes).unwrap();
+        let (_, id) = d.get_pages().into_iter().next().unwrap();
+        let ops = lopdf::content::Content::decode(&d.get_page_content(id)).unwrap().operations;
+        let names: Vec<&str> = ops.iter().map(|o| o.operator.as_str()).collect();
+        assert_eq!(names.first(), Some(&"q"), "{names:?}");
+        assert_eq!(names.last(), Some(&"Q"), "{names:?}");
+        let (w, n) = (names.iter().position(|n| *n == "W"), names.iter().position(|n| *n == "n"));
+        let first_text = names.iter().position(|n| *n == "BT").unwrap();
+        assert!(matches!((w, n), (Some(a), Some(b)) if a + 1 == b && b < first_text), "clip precedes every glyph: {names:?}");
+        // the clip path is the box: x 20..120, y flipped to 100 - 60 = 40 .. 100 - 10 = 90
+        let pts: Vec<(f64, f64)> = ops[..w.unwrap()]
+            .iter()
+            .filter(|o| o.operator == "m" || o.operator == "l")
+            .map(|o| {
+                let f = |i: usize| o.operands[i].as_float().map(f64::from).or_else(|_| o.operands[i].as_i64().map(|v| v as f64)).unwrap();
+                (f(0), f(1))
+            })
+            .collect();
+        let (xs, ys): (Vec<f64>, Vec<f64>) = pts.iter().copied().unzip();
+        assert_eq!((xs.iter().cloned().fold(f64::MAX, f64::min), xs.iter().cloned().fold(f64::MIN, f64::max)), (20.0, 120.0), "{pts:?}");
+        assert_eq!((ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max)), (40.0, 90.0), "{pts:?}");
+        // glyphs start at the box's left edge (the first Tm x is the box x plus the text's own offset)
+        let tm = ops.iter().find(|o| o.operator == "Tm").unwrap();
+        let x = tm.operands[4].as_float().map(f64::from).unwrap();
+        assert!((20.0..40.0).contains(&x), "first glyph at x {x}");
     }
 }
