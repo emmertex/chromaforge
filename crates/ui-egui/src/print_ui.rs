@@ -2341,10 +2341,7 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
     };
     let [tw, th] = tex.size;
     let (mut iw, mut ih) = (tw as f32, th as f32);
-    let mut turns = ph.rotate % 4;
-    if ph.rotate_to_fit && tw != th && ((tw > th) != (r.width() > r.height())) {
-        turns = (turns + 1) % 4;
-    }
+    let turns = lcc_layout::render::quarter_turns(ph, tw, th, f64::from(r.width()), f64::from(r.height()));
     if turns % 2 == 1 {
         std::mem::swap(&mut iw, &mut ih);
     }
@@ -2361,12 +2358,8 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
 
     let uv = |q: Pos2| -> Pos2 {
         let (u, v) = ((q.x - shown.left()) / shown.width(), (q.y - shown.top()) / shown.height());
-        match turns {
-            1 => pos2(v, 1.0 - u),
-            2 => pos2(1.0 - u, 1.0 - v),
-            3 => pos2(1.0 - v, u),
-            _ => pos2(u, v),
-        }
+        let (u, v) = lcc_layout::render::turn_uv(turns, u, v);
+        pos2(u, v)
     };
     let mut mesh = egui::Mesh::with_texture(tex.id());
     for q in [vis.left_top(), vis.right_top(), vis.right_bottom(), vis.left_bottom()] {

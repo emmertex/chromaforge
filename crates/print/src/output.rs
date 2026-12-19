@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lcc_codecs::encode::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
-use lcc_layout::render::{PhotoSource, RenderOptions, cell_long_side, photo_placement, render_page};
+use lcc_layout::render::{PhotoSource, RenderOptions, cell_long_side, photo_placement, render_page, rotate_to_fit_adds_turn};
 use lcc_layout::tokens::PhotoInfo;
 use lcc_layout::{CellKind, Color, Document, Shape};
 use lcc_pdf::{ColorSpace, Image, Paint, Path, Rect as PRect, Stroke as PStroke};
@@ -163,7 +163,7 @@ pub fn to_pdf(
                     };
                     // rotate to fit: a quarter turn more when orientations disagree
                     let mut iid = iid;
-                    if p.rotate_to_fit && iw != ih && ((iw > ih) != (r.w > r.h)) {
+                    if rotate_to_fit_adds_turn(p.rotate_to_fit, iw, ih, r.w, r.h) {
                         turns = (turns + 1) % 4;
                         let k2 = (id.to_string(), long, turns);
                         if let Some(v) = images.get(&k2) {
@@ -254,12 +254,7 @@ fn add_photo(
         Ok(_) => return Ok(Err("empty image".into())),
         Err(e) => return Ok(Err(e)),
     };
-    let img = match turns % 4 {
-        1 => img.rotate_cw(),
-        2 => img.rotate_180(),
-        3 => img.rotate_180().rotate_cw(),
-        _ => img,
-    };
+    let img = lcc_layout::render::turned(img, turns);
     let bytes = jpeg(&img, settings.job.jpeg_quality.max(80), None)?;
     let iid = pdf.add_image(Image::jpeg(Arc::new(bytes), cs.clone())).map_err(|e| PrintError::Output(e.to_string()))?;
     Ok(Ok((iid, img.width, img.height)))

@@ -33,6 +33,42 @@ pub fn cell_long_side(longer: f64, zoom: f32, k: f64) -> usize {
     ((longer * zoom * k).ceil().max(1.0) as usize).min(MAX_PHOTO_PX)
 }
 
+/// Whether Rotate to Fit turns a picture a further quarter: it is on, the picture is not square, and (as the cell's own
+/// rotation has already turned it, `w` by `h`) it lies the other way from a cell `cell_w` by `cell_h`.
+pub fn rotate_to_fit_adds_turn(on: bool, w: usize, h: usize, cell_w: f64, cell_h: f64) -> bool {
+    on && w != h && ((w > h) != (cell_w > cell_h))
+}
+
+/// Clockwise quarter turns (0 to 3) a photo cell shows its picture with: the cell's own `rotate`, and one more where
+/// Rotate to Fit asks for it ([`rotate_to_fit_adds_turn`], judged on the picture as `rotate` leaves it). `src_w` by
+/// `src_h` is the picture as the source gave it, before any turn. The one rule for the raster, the PDF and the preview.
+pub fn quarter_turns(p: &PhotoCell, src_w: usize, src_h: usize, cell_w: f64, cell_h: f64) -> u8 {
+    let own = p.rotate % 4;
+    let (w, h) = if own % 2 == 1 { (src_h, src_w) } else { (src_w, src_h) };
+    (own + u8::from(rotate_to_fit_adds_turn(p.rotate_to_fit, w, h, cell_w, cell_h))) % 4
+}
+
+/// `src` turned `turns` quarter turns clockwise.
+pub fn turned(src: Rgba8, turns: u8) -> Rgba8 {
+    match turns % 4 {
+        1 => src.rotate_cw(),
+        2 => src.rotate_180(),
+        3 => src.rotate_180().rotate_cw(),
+        _ => src,
+    }
+}
+
+/// Where in the source picture (0 to 1 across and down) the point `(u, v)` of the picture as turned `turns` quarter
+/// turns clockwise comes from: for a preview that draws the source with a texture instead of turning it.
+pub fn turn_uv(turns: u8, u: f32, v: f32) -> (f32, f32) {
+    match turns % 4 {
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (1.0 - v, u),
+        _ => (u, v),
+    }
+}
+
 pub trait PhotoSource {
     /// The developed photo, oriented, in sRGB, with its long side at least `long_side` pixels when
     /// the original is that large (a smaller image is upscaled by the renderer).
@@ -253,16 +289,8 @@ fn draw_photo(img: &mut Rgba8, r: Rect, p: &PhotoCell, photos: &dyn PhotoSource,
             return;
         }
     };
-    let mut turns = p.rotate % 4;
-    if p.rotate_to_fit && ((src.width > src.height) != (r.w > r.h)) && src.width != src.height {
-        turns = (turns + 1) % 4;
-    }
-    let src = match turns {
-        1 => src.rotate_cw(),
-        2 => src.rotate_180(),
-        3 => src.rotate_180().rotate_cw(),
-        _ => src,
-    };
+    let turns = quarter_turns(p, src.width, src.height, f64::from(r.w), f64::from(r.h));
+    let src = turned(src, turns);
     let (iw, ih) = (src.width as f32, src.height as f32);
     let (s, ox, oy) = photo_placement(r, iw, ih, p);
     if !(s.is_finite() && s > 0.0) {
@@ -449,6 +477,75 @@ pub fn render_cells(page: &Page, cells: &[Cell], photos: &dyn PhotoSource, opt: 
 mod tests {
     use super::*;
     use crate::{Insets, Size};
+
+    fn cell_with(rotate: u8, fit: bool) -> PhotoCell {
+        PhotoCell { rotate, rotate_to_fit: fit, ..PhotoCell::default() }
+    }
+
+    /// The turns a photo gets: its own rotation, and a quarter more where Rotate to Fit finds the picture, as that
+    /// rotation leaves it, lying the other way from the cell. The case the raster and the preview once got differently:
+    /// a landscape picture turned a quarter by its own rotation, in a landscape cell, is portrait and wants one more.
+    #[test]
+    fn a_photo_is_turned_by_its_rotation_and_a_quarter_more_where_it_fits_better() {
+        // (rotate, rotate_to_fit, source w×h, cell w×h) -> total quarter turns
+        let cases = [
+            (0, false, (6, 4), (10.0, 5.0), 0),
+            (0, true, (6, 4), (10.0, 5.0), 0),
+            (0, true, (6, 4), (5.0, 10.0), 1),
+            (0, true, (4, 6), (10.0, 5.0), 1),
+            (0, true, (4, 6), (5.0, 10.0), 0),
+            (1, false, (6, 4), (10.0, 5.0), 1),
+            (1, true, (6, 4), (10.0, 5.0), 2),
+            (1, true, (6, 4), (5.0, 10.0), 1),
+            (1, true, (4, 6), (10.0, 5.0), 1),
+            (3, true, (6, 4), (10.0, 5.0), 0),
+            (2, true, (6, 4), (5.0, 10.0), 3),
+            (4, true, (6, 4), (5.0, 10.0), 1),
+            (7, false, (6, 4), (5.0, 10.0), 3),
+            // a square picture is never turned for fit
+            (0, true, (5, 5), (10.0, 5.0), 0),
+            (1, true, (5, 5), (5.0, 10.0), 1),
+            // a square cell counts as a portrait one, as it always has: a landscape picture is turned in it, a portrait one is not
+            (0, true, (6, 4), (5.0, 5.0), 1),
+            (0, true, (4, 6), (5.0, 5.0), 0),
+        ];
+        for (rotate, fit, (sw, sh), (cw, ch), want) in cases {
+            assert_eq!(quarter_turns(&cell_with(rotate, fit), sw, sh, cw, ch), want, "rotate {rotate} fit {fit} source {sw}x{sh} cell {cw}x{ch}");
+        }
+        // the PDF has the picture already turned by the cell's rotation, and asks the same question of it
+        for (w, h, cw, ch) in [(6, 4, 10.0, 5.0), (4, 6, 10.0, 5.0), (5, 5, 10.0, 5.0), (6, 4, 5.0, 5.0)] {
+            assert_eq!(rotate_to_fit_adds_turn(true, w, h, cw, ch), quarter_turns(&cell_with(0, true), w, h, cw, ch) == 1);
+            assert!(!rotate_to_fit_adds_turn(false, w, h, cw, ch));
+        }
+    }
+
+    /// Turning the picture, turning a 16-bit one, and sampling the source through `turn_uv` (the preview's way) agree,
+    /// on a picture that is the same upside down and mirrored nowhere.
+    #[test]
+    fn the_raster_the_deep_image_and_the_previews_texture_turn_alike() {
+        let (w, h) = (3usize, 2usize);
+        let index = |x: usize, y: usize| (y * w + x) as u8 + 1;
+        let src = Rgba8::from_fn(w, h, |x, y| [index(x, y), 0, 0, 255]);
+        let deep = Rgb16 { width: w, height: h, data: (0..w * h).flat_map(|i| [i as u16 + 1, 0, 0]).collect() };
+        for turns in 0..4u8 {
+            let t = turned(src.clone(), turns);
+            let (tw, th) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+            assert_eq!((t.width, t.height), (tw, th), "turns {turns}");
+            let d = deep.rotated(turns);
+            assert_eq!((d.width, d.height), (tw, th));
+            for y in 0..th {
+                for x in 0..tw {
+                    let px = t.data[y * tw + x][0];
+                    assert_eq!(u16::from(px), d.data[(y * tw + x) * 3], "deep, turns {turns} at {x},{y}");
+                    // the preview samples the source where `turn_uv` says, for the middle of this pixel
+                    let (u, v) = turn_uv(turns, (x as f32 + 0.5) / tw as f32, (y as f32 + 0.5) / th as f32);
+                    let (sx, sy) = (((u * w as f32).floor() as usize).min(w - 1), ((v * h as f32).floor() as usize).min(h - 1));
+                    assert_eq!(px, index(sx, sy), "texture, turns {turns} at {x},{y}");
+                }
+            }
+        }
+        assert_eq!(turned(src.clone(), 4).data, src.data, "four quarters is none");
+    }
 
     /// What a cell asks of its photo: the longer side times zoom times scale, rounded up, at least 1 and at most
     /// the cap; at, one below and one above each edge, and every number that is not one.
