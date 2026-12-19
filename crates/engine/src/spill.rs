@@ -44,6 +44,7 @@ impl Scratch {
         let why = |e: std::io::Error| format!("could not make a scratch folder in {}: {e}", root.display());
         std::fs::create_dir_all(root).map_err(why)?;
         let dir = root.join(format!("{PREFIX}{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
