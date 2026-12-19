@@ -798,7 +798,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             }
             cull(app, id, params, advance);
         } else if let Err(e) = app.run(id, params)
-            && matches!(id, "app.export" | "app.exportPrevious")
+            && (matches!(id, "app.export" | "app.exportPrevious") || crate::menubar::is_print_job(id))
         {
             // an export that can't start (e.g. no folder) says why instead of doing nothing
             app.toast_error(ctx, e);
@@ -1053,7 +1053,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             }
             // an export that can't start (e.g. no folder) says why instead of doing nothing
             if let Err(e) = app.run(&f, json!({}))
-                && matches!(f.as_str(), "app.export" | "app.exportPrevious")
+                && (matches!(f.as_str(), "app.export" | "app.exportPrevious") || crate::menubar::is_print_job(&f))
             {
                 app.toast_error(ctx, e);
             }

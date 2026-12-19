@@ -475,7 +475,12 @@ pub fn resolve_raw(
     meta: impl FnOnce() -> lcc_meta::Metadata,
     given: Option<&GivenLens>,
 ) -> Option<(EmbeddedLens, Applied)> {
-    resolve(crate::files::embedded_lens(raw), || {
+    let file = crate::files::embedded_lens(raw).map(|mut lens| {
+        // a smaller image area (DX on a full-frame body) was never checked against the camera's JPEG: not on by default
+        lens.on_by_default &= window.is_none_or(|w| w.is_full());
+        lens
+    });
+    resolve(file, || {
         let db = database()?;
         let (w, h) = raw.developed_size();
         lookup_framed(&db, &meta(), given, w as f64, h as f64, raw.orientation, ImageArea::of(raw, window).as_ref())

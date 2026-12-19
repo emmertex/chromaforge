@@ -224,20 +224,28 @@ fn counts(v: f32) -> u16 {
     v.round().clamp(0.0, f32::from(u16::MAX)) as u16
 }
 
+/// What the passes need of a mosaic that they can work on: the CFA with its phases, the bounds a margin inside the active
+/// area, the black level and range, and the samples read against the mean black level when the sites' differ.
+struct Setup {
+    cfa: Cfa,
+    phases: Vec<Phase>,
+    bounds: (usize, usize, usize, usize),
+    black: f32,
+    white: f32,
+    range: f32,
+    equal: Option<Vec<u16>>,
+}
+
 impl RawImage {
-    /// Replace isolated hot photosites by the median of their same-colour neighbours (see the module docs).
-    /// Returns how many were replaced. Only single-plane integer CFA data is examined: float data, several samples a
-    /// photosite, a missing or unusable CFA, a non-finite black level (or a non-finite entry in its pattern or offsets), a buffer that doesn't match the dimensions, an
-    /// active area that is not inside the image or is under `4 * MARGIN` photosites either way, an image too small to
-    /// fit the noise model, and a CFA some of whose positions have too few same-colour neighbours are all left as they
-    /// are (0 replaced), without a message: a damaged file is the decoder's to report, not this pass's.
-    pub fn suppress_hot_pixels(&mut self) -> usize {
-        let Some(cfa) = self.cfa.clone() else { return 0 };
+    /// The mosaic as the passes can work on it, or `None` for what they leave alone (the list on
+    /// [`RawImage::suppress_hot_pixels`]).
+    fn hot_setup(&self) -> Option<Setup> {
+        let cfa = self.cfa.clone()?;
         let (w, h, a) = (self.width, self.height, self.active_area);
         let black = self.black.mean();
-        let RawData::U16(d) = &mut self.data else { return 0 };
+        let RawData::U16(d) = &self.data else { return None };
         // (the active area's far edges are computed with checked adds: a hostile rectangle must not wrap, or panic in a debug build)
-        let (Some(x_end), Some(y_end)) = (a.x.checked_add(a.width), a.y.checked_add(a.height)) else { return 0 };
+        let (x_end, y_end) = (a.x.checked_add(a.width)?, a.y.checked_add(a.height)?);
         if self.cpp != 1
             || !cfa.valid()
             || w.checked_mul(h) != Some(d.len())
@@ -247,44 +255,105 @@ impl RawImage {
             || y_end > h
             || !black.is_finite()
         {
-            return 0;
+            return None;
         }
         let phases = phases(&cfa);
         if !phases_usable(&phases) {
-            return 0;
+            return None;
         }
         // (inside the image, and a margin from its edges: `x_end - MARGIN` and the like can't wrap)
-        let (x0, x1, y0, y1) = (a.x + MARGIN, x_end - MARGIN, a.y + MARGIN, y_end - MARGIN);
+        let bounds = (a.x + MARGIN, x_end - MARGIN, a.y + MARGIN, y_end - MARGIN);
         let white = self.white.iter().copied().fold(0.0f32, f32::max);
         let range = (white - black).max(1.0);
         // (every site's black level read as the mean one, when they differ: see the module docs)
-        let Ok(equal) = equalised(d.as_slice(), w, a, &self.black, white) else { return 0 };
-        let fixes = {
-            let v = View { d: equal.as_deref().unwrap_or(d.as_slice()), w, pw: cfa.width, ph: cfa.height, phases: &phases };
-            let Some(noise) = noise_model(&v, (x0, x1, y0, y1), black, range) else { return 0 };
-            let candidates = candidates(&v, (x0, x1, y0, y1), black, noise);
-            let sites = (x1 - x0) * (y1 - y0);
-            // the share of CANDIDATES, before the real-light filter below (see the module docs)
-            if candidates.len() as f64 > MAX_SHARE * sites as f64 {
-                return 0;
-            }
-            let mut buf = Vec::with_capacity(8);
-            let n_cand = candidates.len();
-            let kept: Vec<_> = candidates.into_iter().filter(|&(x, y, _)| !lit_around(&v, x, y, black, noise, &mut buf)).collect();
-            // (full-image passes for tuning, seconds a photo: on their own switch, not with every profile)
-            if lcc_brand::env_is_set("PROFILE_HOT_PIXELS") {
-                let run = profile::Run { v: &v, cfa: &cfa, bounds: (x0, x1, y0, y1), black, range, noise, candidates: n_cand, kept: kept.len() };
-                eprintln!("{}", profile::report(&run));
-            }
-            kept
-        };
-        for &(x, y, r) in &fixes {
-            // (inside the image: the candidates come from the active area, which was checked against it)
+        let equal = equalised(d.as_slice(), w, a, &self.black, white).ok()?;
+        Some(Setup { cfa, phases, bounds, black, white, range, equal })
+    }
+
+    /// The photosites [`RawImage::suppress_hot_pixels`] would replace, with the value it would put on each (on the
+    /// site's own black level): `(x, y, value)`, none when the pass leaves the mosaic alone.
+    fn outlier_fixes(&self) -> Vec<(usize, usize, u16)> {
+        let Some(s) = self.hot_setup() else { return Vec::new() };
+        let RawData::U16(d) = &self.data else { return Vec::new() };
+        let (x0, x1, y0, y1) = s.bounds;
+        let v = View { d: s.equal.as_deref().unwrap_or(d.as_slice()), w: self.width, pw: s.cfa.width, ph: s.cfa.height, phases: &s.phases };
+        let Some(noise) = noise_model(&v, s.bounds, s.black, s.range) else { return Vec::new() };
+        let candidates = candidates(&v, s.bounds, s.black, noise);
+        let sites = (x1 - x0) * (y1 - y0);
+        // the share of CANDIDATES, before the real-light filter below (see the module docs)
+        if candidates.len() as f64 > MAX_SHARE * sites as f64 {
+            return Vec::new();
+        }
+        let mut buf = Vec::with_capacity(8);
+        let n_cand = candidates.len();
+        let kept: Vec<_> = candidates.into_iter().filter(|&(x, y, _)| !lit_around(&v, x, y, s.black, noise, &mut buf)).collect();
+        // (full-image passes for tuning, seconds a photo: on their own switch, not with every profile)
+        if lcc_brand::env_is_set("PROFILE_HOT_PIXELS") {
+            let run =
+                profile::Run { v: &v, cfa: &s.cfa, bounds: s.bounds, black: s.black, range: s.range, noise, candidates: n_cand, kept: kept.len() };
+            eprintln!("{}", profile::report(&run));
+        }
+        let a = self.active_area;
+        kept.into_iter().map(|(x, y, r)| (x, y, if s.equal.is_some() { on_site(r, (x, y), a, &self.black, s.white) } else { r })).collect()
+    }
+
+    /// Put `fixes` into the mosaic; how many were inside the image.
+    fn write_sites(&mut self, fixes: &[(usize, usize, u16)]) -> usize {
+        let w = self.width;
+        let RawData::U16(d) = &mut self.data else { return 0 };
+        let mut done = 0;
+        for &(x, y, value) in fixes {
+            // (inside the image: the sites come from the active area, which was checked against it)
             if let Some(site) = d.get_mut(y * w + x) {
-                *site = if equal.is_some() { on_site(r, (x, y), a, &self.black, white) } else { r };
+                *site = value;
+                done += 1;
             }
         }
-        fixes.len()
+        done
+    }
+
+    /// Replace isolated hot photosites by the median of their same-colour neighbours (see the module docs).
+    /// Returns how many were replaced. Only single-plane integer CFA data is examined: float data, several samples a
+    /// photosite, a missing or unusable CFA, a non-finite black level (or a non-finite entry in its pattern or offsets), a buffer that doesn't match the dimensions, an
+    /// active area that is not inside the image or is under `4 * MARGIN` photosites either way, an image too small to
+    /// fit the noise model, and a CFA some of whose positions have too few same-colour neighbours are all left as they
+    /// are (0 replaced), without a message: a damaged file is the decoder's to report, not this pass's.
+    pub fn suppress_hot_pixels(&mut self) -> usize {
+        let fixes = self.outlier_fixes();
+        self.write_sites(&fixes)
+    }
+
+    /// The photosites [`RawImage::suppress_hot_pixels`] would replace, as `(x, y)` in the stored frame, sorted; the
+    /// mosaic is not changed. What a series of frames of one scene compares to tell a defective photosite (an outlier in
+    /// the same place in most frames) from light that fell on one photosite of one frame
+    /// ([`RawImage::replace_photosites`]).
+    pub fn outlier_photosites(&self) -> Vec<(usize, usize)> {
+        let mut sites: Vec<(usize, usize)> = self.outlier_fixes().into_iter().map(|(x, y, _)| (x, y)).collect();
+        sites.sort_unstable();
+        sites
+    }
+
+    /// Replace the photosites `sites` (`(x, y)` in the stored frame) by the median of their same-colour neighbours, as the
+    /// outlier pass does, whether or not this frame's own pass would have found them. Sites a margin from the active
+    /// area's edge or outside it are left alone, as the pass leaves them. Returns how many were replaced (0 for a mosaic
+    /// the pass cannot work on).
+    pub fn replace_photosites(&mut self, sites: &[(usize, usize)]) -> usize {
+        let Some(s) = self.hot_setup() else { return 0 };
+        let RawData::U16(d) = &self.data else { return 0 };
+        let (x0, x1, y0, y1) = s.bounds;
+        let a = self.active_area;
+        let v = View { d: s.equal.as_deref().unwrap_or(d.as_slice()), w: self.width, pw: s.cfa.width, ph: s.cfa.height, phases: &s.phases };
+        let mut buf = Vec::with_capacity(8);
+        let fixes: Vec<(usize, usize, u16)> = sites
+            .iter()
+            .filter(|&&(x, y)| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+            .map(|&(x, y)| {
+                v.neighbours(x, y, &mut buf);
+                let r = counts(median(&mut buf));
+                (x, y, if s.equal.is_some() { on_site(r, (x, y), a, &self.black, s.white) } else { r })
+            })
+            .collect();
+        self.write_sites(&fixes)
     }
 }
 
@@ -554,6 +623,36 @@ mod tests {
             let v = get(&r, x, y) as f32;
             assert!((v - 2512.0).abs() < 120.0, "({x}, {y}) = {v}");
         }
+    }
+
+    /// `outlier_photosites` lists what `suppress_hot_pixels` replaces and changes nothing; `replace_photosites` puts the
+    /// neighbours' median on the sites it is given, found by this frame's pass or not.
+    #[test]
+    fn the_outlier_sites_can_be_listed_and_replaced_apart() {
+        let mut r = mosaic(256, 256);
+        for &(x, y) in &[(100, 100), (101, 60), (151, 151)] {
+            set(&mut r, x, y, 9000);
+        }
+        let before = r.data.clone();
+        assert_eq!(r.outlier_photosites(), vec![(100, 100), (101, 60), (151, 151)]);
+        assert_eq!(r.data, before, "listing changes nothing");
+        // the same sites by the pass itself
+        let mut by_pass = r.clone();
+        assert_eq!(by_pass.suppress_hot_pixels(), 3);
+        // replaced as given: those three, and a site this frame's pass would leave alone (a normal photosite)
+        let mut by_list = r.clone();
+        let sites = r.outlier_photosites();
+        assert_eq!(by_list.replace_photosites(&sites), 3);
+        assert_eq!(by_list.data, by_pass.data, "the listed sites are what the pass replaces, with the same values");
+        let mut one = mosaic(256, 256);
+        let flat = one.data.clone();
+        assert_eq!(one.replace_photosites(&[(120, 120), (2, 2), (255, 255), (10_000, 10)]), 1, "inside the margin only");
+        assert_ne!(one.data, flat, "a site that is not an outlier is replaced by its neighbours' median when it is asked for");
+        assert!((get(&one, 120, 120) as f32 - 2512.0).abs() < 200.0);
+        // a bright site is not an outlier of a frame that holds one bright photosite: not listed, and replaced when asked
+        let mut speck = mosaic(256, 256);
+        set(&mut speck, 90, 90, 2600);
+        assert_eq!(speck.outlier_photosites(), Vec::<(usize, usize)>::new());
     }
 
     #[test]
