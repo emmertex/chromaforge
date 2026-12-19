@@ -94,6 +94,13 @@ pub trait VideoBackend: Send + Sync {
         let _ = (path, t, max_side);
         Err("sequential decoding isn't available in this build".into())
     }
+    /// The start of every frame of the clip, ascending: what frame stepping and snapping follow, so a clip of
+    /// variable frame rate (phone footage, Matroska, TS) steps by its real frames and not by `n / fps`.
+    /// A backend without it (or a clip it cannot list) is stepped at the clip's constant rate.
+    fn frame_times(&self, path: &Path) -> Result<Arc<[f64]>, String> {
+        let _ = path;
+        Err("frame times aren't available in this build".into())
+    }
     /// True if audio-out is enabled and the clip has a decodable audio track.
     fn can_play_audio(&self, _path: &Path) -> bool {
         false
