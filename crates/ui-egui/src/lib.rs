@@ -622,6 +622,8 @@ mod tests_wording;
 #[cfg(test)]
 mod tests_zoom;
 #[cfg(test)]
+mod tests_zoom_control;
+#[cfg(test)]
 mod tests_zoom_keys;
 
 use std::sync::mpsc::{Receiver, Sender};
