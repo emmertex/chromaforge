@@ -3813,11 +3813,12 @@ impl UiState {
     }
 
     /// The panel to show when the tool panel on show closes: the one shown before it, or none
-    /// when the panel was hidden (Edit when nothing is known).
+    /// (Edit when nothing is known, or when the sidebar was hidden: a tool never leaves it hidden).
     pub fn leave_tool(&mut self) -> RightPanel {
         self.note_right();
+        // (a tool never closes into a hidden sidebar: only the sidebar's own key and menu item hide it)
         let back = self.tool_return.take().unwrap_or(RightPanel::Edit);
-        if back.is_tool() { RightPanel::Edit } else { back }
+        if back.is_tool() || back == RightPanel::None { RightPanel::Edit } else { back }
     }
 
     /// A right-panel section that folds by its title is folded shut.
