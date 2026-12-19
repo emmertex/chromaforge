@@ -759,6 +759,7 @@ fn photos_that_cant_be_read_are_skipped_and_indexing_goes_on() {
 /// photos at every start), they never count as photos left, and one whose original comes back is indexed then.
 #[test]
 fn photos_that_cant_be_indexed_are_not_tried_again_at_every_launch() {
+    crate::sched::dont_wait_for_other_screens();
     let d = temp_dir("skips-across-launches");
     let lib_dir = d.join("lib");
     let models_dir = d.join("ml-models");

@@ -13,6 +13,8 @@ use crate::{LccApp, Services};
 const SETTLE: Duration = Duration::from_secs(60);
 
 fn app_with_held_thumbnails(view: ViewMode) -> (Headless, Rc<Cell<bool>>) {
+    // (the photos have no source colour, so a background reader starts on them and `settle` waits for it)
+    lcc_engine::sched::dont_wait_for_other_screens();
     let mut s = Session::new();
     for i in 0..12u64 {
         let path = format!("/loading-cell-test/IMG_{i:03}.jpg");

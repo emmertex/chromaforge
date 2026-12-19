@@ -6,6 +6,7 @@ use lcc_webgallery::{GallerySettings, MetadataMode, Template};
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::command_error::CommandError;
 use crate::module::{Edge, Module, ModuleId, ModuleKey, PanelId};
 use crate::text_field::TextField;
 use crate::theme::Tokens;
@@ -475,6 +476,17 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         "webui.shareImmich" => "web.shareImmich",
         _ => return None,
     };
+    Some(start(app, id, engine_id, p).map_err(|e| e.message))
+}
+
+/// The exports and uploads, which keep a memory refusal's figures (a person is shown them in a dialog: [`LccApp::run`]).
+pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    let engine_id = match id {
+        "webui.export" => "web.export",
+        "webui.upload" => "web.upload",
+        "webui.shareImmich" => "web.shareImmich",
+        _ => return None,
+    };
     Some(start(app, id, engine_id, p))
 }
 
@@ -493,16 +505,16 @@ fn preview_in_browser(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     }
     *q.field_mut("dir") = json!(dir.display().to_string());
     *q.field_mut("openInBrowser") = json!(true);
-    start(app, "webui.export", "web.export", &q)
+    start(app, "webui.export", "web.export", &q).map_err(|e| e.message)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn start(_app: &mut LccApp, _id: &str, engine_id: &str, _p: &Value) -> Result<Value, String> {
-    Err(format!("{engine_id}: not available in the browser"))
+fn start(_app: &mut LccApp, _id: &str, engine_id: &str, _p: &Value) -> Result<Value, CommandError> {
+    Err(format!("{engine_id}: not available in the browser").into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Result<Value, String> {
+fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Result<Value, CommandError> {
     if id == "webui.export" && p.get("dir").and_then(Value::as_str).is_none_or(|d| d.trim().is_empty()) {
         let req = crate::pick::PickRequest::folder(crate::i18n::tr("Export Web Gallery"));
         return match crate::pick::ask(app, id, p, "dir", req, |s| s.pick_folder.as_mut().and_then(|f| f()).map(|x| vec![x])) {
@@ -511,10 +523,10 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
                 None => Ok(Value::Null),
             },
             crate::pick::Picked::Later => Ok(json!({"pending": "folder dialog"})),
-            crate::pick::Picked::Unavailable => Err(crate::i18n::tr("No folder dialog here: use web.export {dir}").to_string()),
+            crate::pick::Picked::Unavailable => Err(crate::i18n::tr("No folder dialog here: use web.export {dir}").to_string().into()),
         };
     }
-    let job = lcc_engine::cmd::web::prepare(&mut app.session, engine_id, p).map_err(|e| e.to_string())?;
+    let job = lcc_engine::cmd::web::prepare(&mut app.session, engine_id, p).map_err(CommandError::from)?;
     let open_index = (p.get("openInBrowser").and_then(Value::as_bool) == Some(true))
         .then(|| p.get("dir").and_then(Value::as_str).map(|d| std::path::Path::new(d).join("index.html")))
         .flatten();

@@ -67,6 +67,8 @@ dnglab = ["lcc-engine/dnglab"]
 heif = ["lcc-codecs/heif"]
 
 [dev-dependencies]
+# test-support: `test.typedError`, to follow a typed error to a reply
+lcc-engine = { workspace = true, features = ["test-support"] }
 lcc-testkit = { workspace = true }
 # the SIL harness (tests/sil.rs) generates its test photos
 lcc-scenes = { workspace = true }
