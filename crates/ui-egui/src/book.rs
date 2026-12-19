@@ -560,6 +560,12 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // every file is checked against the originals before a photo is rendered (a page file named like a
+        // missing original or a sidecar is refused here, not after the last page is drawn)
+        let targets = export_targets(&book, kind, &path);
+        for target in &targets {
+            app.session.check_write_target(target).map_err(CommandError::from)?;
+        }
         let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export").map_err(refused)?;
         let warnings: Vec<String> = prepared.warning().map(str::to_string).into_iter().collect();
         for warning in &warnings {
@@ -567,6 +573,7 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         }
         let total = book.all_pages().len();
         let guard = app.session.original_guard();
+        let writer = app.services.write_shared.clone();
         let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
         with_status(|s| *s = ExportStatus { running: true, done: 0, total, result: None });
 
@@ -595,8 +602,12 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
                 row.progress(done as u64, total as u64);
                 !row.is_cancelled()
             };
-            let r = write_export(&book, kind, &path, &guard, &src, &mut engine, &mut progress);
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) { Err("the book export was cancelled".into()) } else { r }
+            let write = |path: &str, bytes: &[u8]| match &writer {
+                Some(w) => w(path, bytes),
+                None => lcc_engine::export::write_file(path, bytes),
+            };
+            // (a cancel that comes after the last file is written changes nothing: the files are there)
+            write_export(&book, kind, &path, &guard, &write, &src, &mut engine, &mut progress).map_err(|stop| stop.message())
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("book-export".into()).spawn(move || {
@@ -621,57 +632,142 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
     }
 }
 
+/// Why a book export stopped, and what it had already written (a JPEG run writes each page as it is made).
 #[cfg(not(target_arch = "wasm32"))]
-fn write_export(
-    book: &Book,
-    kind: lcc_book::BookKind,
-    path: &str,
-    guard: &lcc_engine::originals::OriginalGuard,
-    src: &dyn lcc_layout::render::PhotoSource,
-    engine: &mut lcc_text::TextEngine,
-    progress: lcc_book::export::Progress,
-) -> Result<Vec<String>, String> {
-    let write = |p: &std::path::Path, bytes: &[u8]| -> Result<(), String> {
-        if std::fs::symlink_metadata(p).is_ok() {
-            guard.check(p)?;
+#[derive(Debug, PartialEq)]
+struct ExportStop {
+    why: String,
+    /// The files written before it stopped.
+    written: Vec<String>,
+    /// How many files the export was to write.
+    total: usize,
+    /// The export was asked to stop (not a failure).
+    cancelled: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ExportStop {
+    fn nothing(why: impl Into<String>) -> Self {
+        ExportStop { why: why.into(), written: Vec::new(), total: 0, cancelled: false }
+    }
+
+    /// What to say: the reason, and where the files already written are when some were.
+    fn message(&self) -> String {
+        let head = if self.cancelled { "the book export was cancelled".to_string() } else { self.why.clone() };
+        match self.written.as_slice() {
+            [] => head,
+            [first, ..] => format!(
+                "{head}; {} of {} page files were already written (the first is {first}), and the pages not reached are as they were",
+                self.written.len(),
+                self.total.max(self.written.len())
+            ),
         }
-        let tmp = p.with_extension("part");
-        std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| format!("{}: {e}", p.display()))
-    };
+    }
+}
+
+/// Where a JPEG export writes: a folder when `path` is an existing folder or ends in a separator (the files are
+/// named after the book), else the file name in `path` is the prefix of the page files, written beside it
+/// (`/out/MyBook` → `/out/MyBook-001.jpg`, as `print.render` numbers its pages; a folder that is not there yet
+/// is named with a trailing separator).
+#[cfg(not(target_arch = "wasm32"))]
+fn jpeg_destination(book: &Book, path: &str) -> (std::path::PathBuf, String) {
+    let p = std::path::PathBuf::from(path);
+    if p.is_dir() || path.ends_with(['/', '\\']) {
+        (p, safe_name(&book.name).unwrap_or_else(|| "Book".into()))
+    } else {
+        (p.parent().map(std::path::Path::to_path_buf).unwrap_or_default(), p.file_stem().and_then(|s| s.to_str()).unwrap_or("Book").to_string())
+    }
+}
+
+/// The files an export of `book` as `kind` to `path` writes: the PDF (`.pdf` added when `path` has another
+/// extension), or one JPEG per page.
+#[cfg(not(target_arch = "wasm32"))]
+fn export_targets(book: &Book, kind: lcc_book::BookKind, path: &str) -> Vec<String> {
     match kind {
         lcc_book::BookKind::Pdf => {
             let mut p = std::path::PathBuf::from(path);
             if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("pdf")) {
                 p.set_extension("pdf");
             }
-            let bytes = lcc_book::export::export_pdf(book, src, engine, progress).map_err(|e| e.to_string())?;
-            if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            }
-            write(&p, &bytes)?;
-            Ok(vec![p.to_string_lossy().into_owned()])
+            vec![p.to_string_lossy().into_owned()]
         }
         lcc_book::BookKind::Jpeg => {
-            let p = std::path::PathBuf::from(path);
-            let (dir, stem) = if p.is_dir() || path.ends_with(['/', '\\']) {
-                (p.clone(), safe_name(&book.name).unwrap_or_else(|| "Book".into()))
-            } else {
-                (
-                    p.parent().map(std::path::Path::to_path_buf).unwrap_or_default(),
-                    p.file_stem().and_then(|s| s.to_str()).unwrap_or("Book").to_string(),
-                )
-            };
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let pages = lcc_book::export::export_jpegs(book, src, engine, progress).map_err(|e| e.to_string())?;
-            let mut out = Vec::with_capacity(pages.len());
-            for (suffix, bytes) in pages {
-                let f = dir.join(format!("{stem}-{suffix}.jpg"));
-                write(&f, &bytes)?;
-                out.push(f.to_string_lossy().into_owned());
-            }
-            Ok(out)
+            let (dir, stem) = jpeg_destination(book, path);
+            book.all_pages()
+                .into_iter()
+                .map(|r| dir.join(format!("{stem}-{}.jpg", lcc_book::export::page_suffix(r))).to_string_lossy().into_owned())
+                .collect()
         }
     }
+}
+
+/// Writes the export to `path`: every file is checked against the originals first (before a page is drawn),
+/// then written whole through `write` (a file is never half there); a JPEG page is written as it is made. When
+/// it stops part way the stop names the files already written.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn write_export(
+    book: &Book,
+    kind: lcc_book::BookKind,
+    path: &str,
+    guard: &lcc_engine::originals::OriginalGuard,
+    write: &dyn Fn(&str, &[u8]) -> Result<(), String>,
+    src: &dyn lcc_layout::render::PhotoSource,
+    engine: &mut lcc_text::TextEngine,
+    progress: lcc_book::export::Progress,
+) -> Result<Vec<String>, ExportStop> {
+    let targets = export_targets(book, kind, path);
+    let mut stop = ExportStop { total: targets.len(), ..ExportStop::nothing("") };
+    // whether the caller said stop (a stop for that reason is a cancel, not a failure)
+    let mut asked_to_stop = false;
+    let mut counted = |done: usize, total: usize| {
+        let go = progress(done, total);
+        asked_to_stop |= !go;
+        go
+    };
+    for target in &targets {
+        if let Err(why) = guard.check(std::path::Path::new(target)) {
+            stop.why = why;
+            return Err(stop);
+        }
+    }
+    let put = |target: &str, bytes: &[u8]| -> Result<(), String> {
+        // checked again: the pages took a while to draw
+        guard.check(std::path::Path::new(target))?;
+        write(target, bytes)
+    };
+    match kind {
+        lcc_book::BookKind::Pdf => {
+            let bytes = lcc_book::export::export_pdf(book, src, engine, &mut counted).map_err(|e| ExportStop {
+                why: e.to_string(),
+                cancelled: asked_to_stop,
+                ..stop_of(&stop)
+            })?;
+            let target = targets.first().cloned().unwrap_or_default();
+            put(&target, &bytes).map_err(|why| ExportStop { why, ..stop_of(&stop) })?;
+            Ok(vec![target])
+        }
+        lcc_book::BookKind::Jpeg => {
+            let (dir, stem) = jpeg_destination(book, path);
+            let mut written: Vec<String> = Vec::new();
+            let r = lcc_book::export::export_jpegs_to(book, src, engine, &mut counted, &mut |suffix, bytes| {
+                let f = dir.join(format!("{stem}-{suffix}.jpg")).to_string_lossy().into_owned();
+                put(&f, &bytes).map_err(lcc_book::BookError::Export)?;
+                written.push(f);
+                Ok(())
+            });
+            match r {
+                Ok(()) => Ok(written),
+                Err(e) => Err(ExportStop { why: e.to_string(), written, cancelled: asked_to_stop, ..stop_of(&stop) }),
+            }
+        }
+    }
+}
+
+/// An empty stop that keeps the file count of `of`.
+#[cfg(not(target_arch = "wasm32"))]
+fn stop_of(of: &ExportStop) -> ExportStop {
+    ExportStop { total: of.total, ..ExportStop::nothing("") }
 }
 
 struct TextCache {
@@ -2240,6 +2336,169 @@ mod tests {
         run(&mut h, "book.headerBar", json!({"on": false}));
         h.settle(Duration::from_secs(60));
         assert!(!on(&h, "book:header") && on(&h, "book:info"));
+    }
+
+    /// A source whose every photo is a flat colour: the export tests care about the files, not the pictures.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Flat;
+    #[cfg(not(target_arch = "wasm32"))]
+    impl lcc_layout::render::PhotoSource for Flat {
+        fn image(&self, _: &str, _: usize) -> Result<lcc_raster::Rgba8, String> {
+            Ok(lcc_raster::Rgba8::filled(40, 30, [200, 30, 30, 255]))
+        }
+        fn info(&self, _: &str) -> lcc_layout::tokens::PhotoInfo {
+            lcc_layout::tokens::PhotoInfo::default()
+        }
+    }
+
+    /// A three-page book (no covers) at a low resolution, named `name`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn three_pages(name: &str) -> Book {
+        let mut b = Book { name: name.into(), ..Book::default() };
+        b.settings.cover = lcc_book::CoverType::None;
+        b.settings.resolution = 72;
+        for _ in 0..3 {
+            b.pages.push(lcc_book::templates::page("1-full").unwrap());
+        }
+        b
+    }
+
+    /// `write_export` with the writer `write`, the guard `guard`, and a progress that answers `go(page)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_with(
+        book: &Book,
+        kind: lcc_book::BookKind,
+        path: &str,
+        guard: &lcc_engine::originals::OriginalGuard,
+        write: &dyn Fn(&str, &[u8]) -> Result<(), String>,
+        drawn: &std::cell::Cell<usize>,
+        go: &dyn Fn(usize) -> bool,
+    ) -> Result<Vec<String>, ExportStop> {
+        let mut engine = lcc_text::TextEngine::new();
+        let mut progress = |done: usize, _total: usize| {
+            drawn.set(drawn.get().max(done + 1));
+            go(done)
+        };
+        write_export(book, kind, path, guard, write, &Flat, &mut engine, &mut progress)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_checks_every_target_before_drawing_and_new_names_too() {
+        let dir = lcc_testkit::TempDir::new("book-export-targets");
+        std::fs::create_dir_all(&dir).unwrap();
+        let book = three_pages("Trip");
+        let folder = format!("{}/", dir.display());
+        // a catalogued original that is missing from disk, named like the second page file: the file would be
+        // read as that photo (a new file the guard refused only when it was already there before)
+        let mut guard = lcc_engine::originals::OriginalGuard::default();
+        guard.add(&dir.join("Trip-002.jpg"), "IMG_2.JPG");
+        let drawn = std::cell::Cell::new(0);
+        let r = export_with(&book, lcc_book::BookKind::Jpeg, &folder, &guard, &lcc_engine::export::write_file, &drawn, &|_| true);
+        let stop = r.unwrap_err();
+        assert!(stop.why.contains("IMG_2.JPG"), "{stop:?}");
+        assert!(stop.written.is_empty() && !stop.cancelled, "{stop:?}");
+        assert_eq!(drawn.get(), 0, "no page was drawn for a set that could not be written");
+        assert!(!dir.join("Trip-001.jpg").exists(), "the page before the refused one was not written either");
+
+        // the same for a PDF named like a missing original
+        let mut guard = lcc_engine::originals::OriginalGuard::default();
+        guard.add(&dir.join("Trip.pdf"), "SCAN.PDF");
+        let pdf = dir.join("Trip.pdf").to_string_lossy().into_owned();
+        let r = export_with(&book, lcc_book::BookKind::Pdf, &pdf, &guard, &lcc_engine::export::write_file, &drawn, &|_| true);
+        assert!(r.unwrap_err().why.contains("SCAN.PDF"));
+        assert!(!dir.join("Trip.pdf").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_never_touches_a_neighbouring_part_file_and_leaves_none() {
+        let dir = lcc_testkit::TempDir::new("book-export-part");
+        std::fs::create_dir_all(&dir).unwrap();
+        // the user's own file, named as the old staging file of Trip.pdf was
+        std::fs::write(dir.join("Trip.part"), b"mine").unwrap();
+        let book = three_pages("Trip");
+        let pdf = dir.join("Trip.pdf").to_string_lossy().into_owned();
+        let guard = lcc_engine::originals::OriginalGuard::default();
+        let drawn = std::cell::Cell::new(0);
+        let files = export_with(&book, lcc_book::BookKind::Pdf, &pdf, &guard, &lcc_engine::export::write_file, &drawn, &|_| true).unwrap();
+        assert_eq!(files, vec![pdf.clone()]);
+        assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
+        assert_eq!(std::fs::read(dir.join("Trip.part")).unwrap(), b"mine");
+
+        // a write that fails: no file of any name is left behind by the export
+        let failing = |_: &str, _: &[u8]| -> Result<(), String> { Err("disk full".into()) };
+        let count = || std::fs::read_dir(&dir).unwrap().count();
+        let before = count();
+        let other = dir.join("Other.pdf").to_string_lossy().into_owned();
+        let stop = export_with(&book, lcc_book::BookKind::Pdf, &other, &guard, &failing, &drawn, &|_| true).unwrap_err();
+        assert!(stop.why.contains("disk full"), "{stop:?}");
+        assert_eq!(count(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_jpeg_export_that_stops_part_way_names_what_it_wrote() {
+        let dir = lcc_testkit::TempDir::new("book-export-partial");
+        std::fs::create_dir_all(&dir).unwrap();
+        let book = three_pages("Trip");
+        let folder = format!("{}/", dir.display());
+        let guard = lcc_engine::originals::OriginalGuard::default();
+        let drawn = std::cell::Cell::new(0);
+
+        // the second page's file cannot be written
+        let calls = std::cell::Cell::new(0);
+        let flaky = |path: &str, bytes: &[u8]| -> Result<(), String> {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 { Err("the disk is full".into()) } else { lcc_engine::export::write_file(path, bytes) }
+        };
+        let stop = export_with(&book, lcc_book::BookKind::Jpeg, &folder, &guard, &flaky, &drawn, &|_| true).unwrap_err();
+        assert_eq!(stop.written.len(), 1, "{stop:?}");
+        assert!(!stop.cancelled);
+        let said = stop.message();
+        assert!(said.contains("the disk is full") && said.contains("1 of 3 page files"), "{said}");
+        assert!(dir.join("Trip-001.jpg").exists() && !dir.join("Trip-002.jpg").exists());
+        let leftovers =
+            std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| !e.file_name().to_string_lossy().ends_with(".jpg")).count();
+        assert_eq!(leftovers, 0, "no staging file is left behind");
+
+        // a cancel while the second page is next: a cancel, with the first page named
+        let stop =
+            export_with(&book, lcc_book::BookKind::Jpeg, &folder, &guard, &lcc_engine::export::write_file, &drawn, &|done| done < 1).unwrap_err();
+        assert!(stop.cancelled && stop.written.len() == 1, "{stop:?}");
+        assert!(stop.message().starts_with("the book export was cancelled"), "{}", stop.message());
+
+        // a cancel of a PDF writes nothing
+        let pdf = dir.join("Trip.pdf").to_string_lossy().into_owned();
+        let stop = export_with(&book, lcc_book::BookKind::Pdf, &pdf, &guard, &lcc_engine::export::write_file, &drawn, &|done| done < 1).unwrap_err();
+        assert!(stop.cancelled && stop.written.is_empty());
+        assert!(!dir.join("Trip.pdf").exists());
+
+        // an export that finished is reported as it is: all three pages
+        let files = export_with(&book, lcc_book::BookKind::Jpeg, &folder, &guard, &lcc_engine::export::write_file, &drawn, &|_| true).unwrap();
+        assert_eq!(files.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_jpeg_path_is_a_folder_or_a_file_name_prefix() {
+        let dir = lcc_testkit::TempDir::new("book-jpeg-destination");
+        std::fs::create_dir_all(dir.join("exists")).unwrap();
+        let book = three_pages("My Trip");
+        let at = |p: &str| export_targets(&book, lcc_book::BookKind::Jpeg, p);
+        let d = dir.display();
+        // an existing folder, or a name ending in a separator: the files are named after the book
+        assert_eq!(at(&format!("{d}/exists"))[0], format!("{d}/exists/My Trip-001.jpg"));
+        assert_eq!(at(&format!("{d}/new/"))[0], format!("{d}/new/My Trip-001.jpg"));
+        // anything else is the prefix of the page files, written beside it (the extension is dropped)
+        assert_eq!(at(&format!("{d}/MyBook"))[0], format!("{d}/MyBook-001.jpg"));
+        assert_eq!(at(&format!("{d}/MyBook.jpg"))[2], format!("{d}/MyBook-003.jpg"));
+        // and a PDF gets its extension
+        assert_eq!(export_targets(&book, lcc_book::BookKind::Pdf, &format!("{d}/b"))[0], format!("{d}/b.pdf"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
