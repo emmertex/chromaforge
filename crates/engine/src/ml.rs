@@ -178,7 +178,18 @@ const MAX_SETTINGS_BYTES: u64 = 1 << 20;
 
 fn read_settings(dir: &Path) -> MlSettings {
     // (a FIFO or a device named for the file is not opened, and a file past the limit is not read)
-    lcc_readcap::read(&dir.join(SETTINGS_FILE), MAX_SETTINGS_BYTES).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let path = dir.join(SETTINGS_FILE);
+    match lcc_readcap::read(&path, MAX_SETTINGS_BYTES) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            log::warn!("ml: {} is not used: {e}", path.display());
+            MlSettings::default()
+        }),
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => MlSettings::default(),
+        Err(e) => {
+            log::warn!("ml: {} is not used: {e}", path.display());
+            MlSettings::default()
+        }
+    }
 }
 
 fn write_settings(dir: &Path, settings: &MlSettings) -> Result<(), String> {
@@ -2755,5 +2766,32 @@ impl Session {
             "lastFit": null,
             "libraryPhotos": 0,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn the_ml_settings_file_is_read_to_its_cap_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-ml-settings");
+        let file = dir.join(SETTINGS_FILE);
+        let padded = |len: u64| {
+            let mut text = String::from("{\"enabled\":false}");
+            text.push_str(&" ".repeat(usize::try_from(len).unwrap() - text.len()));
+            text
+        };
+        for (len, used) in [(MAX_SETTINGS_BYTES - 1, true), (MAX_SETTINGS_BYTES, true), (MAX_SETTINGS_BYTES + 1, false)] {
+            std::fs::write(&file, padded(len)).unwrap();
+            assert_eq!(read_settings(&dir).enabled == Some(false), used, "{len} bytes");
+        }
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert_eq!(lcc_testkit::within(10, move || read_settings(&d).enabled).expect("a FIFO must not be opened"), None);
     }
 }

@@ -4,7 +4,7 @@
 //!   for non-recreatable files (originals, XMP, DNG conversions, smart previews).
 //! - **Atomic-only** (`write_atomic_nosync`, `write_new_nosync`): temp file + rename without fsync;
 //!   for recreatable outputs (exports, renders, screenshots).
-//! - **No-follow** (`open_existing`, `open_or_create`, `read_no_follow`, `open_regular`, `open_or_create_regular`):
+//! - **No-follow** (`open_existing`, `open_or_create`, `read_no_follow_max`, `open_regular`, `open_or_create_regular`):
 //!   refuses symlinks, FIFOs, and devices (issues #2122, #2552).
 //! - `sync_file`: falls back to plain `fsync` when `F_FULLFSYNC` returns `ENOTSUP` (macOS SMB, issue #1407).
 

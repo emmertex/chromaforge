@@ -32,14 +32,33 @@ pub const MAX_ZIP_ENTRY: usize = 256 << 20;
 /// The most a whole preset zip may hold unpacked.
 pub const MAX_ZIP_TOTAL: usize = 1 << 30;
 
-/// Why the file `file` (`bytes`) can't be read as a zip, when it is named like one and is damaged or over a limit; `None`
-/// for a file that is not named `.zip` and for a zip that reads. For an importer whose parser answers "not mine" for an
-/// archive it could not open, so a damaged zip is not reported as the wrong kind of file.
-pub(crate) fn zip_problem(file: &str, bytes: &[u8]) -> Option<String> {
-    if !file.to_ascii_lowercase().ends_with(".zip") {
-        return None;
+thread_local! {
+    /// Why the last archive [`read_zip_noting`] was given could not be read (on this thread, until the next call).
+    static UNREADABLE_ZIP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`read_zip`] for a parser that answers "not mine" (`None`) for what it cannot read: the reason an archive could not be
+/// read is kept on this thread for the importer that called the parser, so it can say why instead of "not a preset" (and
+/// without unpacking the archive a second time to find out). Call [`forget_unreadable_zip`] before the parser and
+/// [`take_unreadable_zip`] after it.
+pub(crate) fn read_zip_noting(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    match read_zip(bytes) {
+        Ok(entries) => Some(entries),
+        Err(why) => {
+            UNREADABLE_ZIP.with(|w| *w.borrow_mut() = Some(why));
+            None
+        }
     }
-    read_zip(bytes).err()
+}
+
+/// Forget what [`read_zip_noting`] kept (before a parser runs on a new file).
+pub(crate) fn forget_unreadable_zip() {
+    UNREADABLE_ZIP.with(|w| *w.borrow_mut() = None);
+}
+
+/// What [`read_zip_noting`] kept since [`forget_unreadable_zip`]: why the archive the parser was given could not be read.
+pub(crate) fn take_unreadable_zip() -> Option<String> {
+    UNREADABLE_ZIP.with(|w| w.borrow_mut().take())
 }
 
 /// The files of a zip archive: (path inside the archive, bytes). Stored and deflated entries;
@@ -979,14 +998,21 @@ mod tests_hostile_reads {
     use super::*;
 
     #[test]
-    fn a_zip_that_cannot_be_read_says_why_and_other_files_say_nothing() {
+    fn an_archive_that_cannot_be_read_leaves_its_reason_for_the_importer_and_one_that_reads_leaves_none() {
         let good = lcc_zipread::fixtures::zip(&[("a.txt", b"hello", false)]);
-        assert_eq!(zip_problem("p.zip", &good), None, "a zip that reads");
-        assert_eq!(zip_problem("p.ZIP", &good), None, "any case");
         let bad = b"PK\x03\x04 this is not a zip".to_vec();
-        assert!(zip_problem("p.zip", &bad).is_some_and(|why| !why.is_empty()), "a damaged zip");
-        assert!(zip_problem("p.ZIP", &bad).is_some(), "any case");
-        assert_eq!(zip_problem("p.xmp", &bad), None, "not named like a zip");
-        assert_eq!(zip_problem("zip", &bad), None, "a name that merely ends in the letters");
+        forget_unreadable_zip();
+        assert!(read_zip_noting(&good).is_some());
+        assert_eq!(take_unreadable_zip(), None, "a zip that reads");
+        assert!(read_zip_noting(&bad).is_none());
+        assert!(take_unreadable_zip().is_some_and(|why| !why.is_empty()), "a damaged zip says why");
+        assert_eq!(take_unreadable_zip(), None, "taken once");
+        // a reason is kept until it is taken or forgotten: importers forget before each file
+        assert!(read_zip_noting(&bad).is_none());
+        assert!(read_zip_noting(&good).is_some());
+        assert!(take_unreadable_zip().is_some(), "a later good read does not erase it");
+        assert!(read_zip_noting(&bad).is_none());
+        forget_unreadable_zip();
+        assert_eq!(take_unreadable_zip(), None, "forgotten");
     }
 }

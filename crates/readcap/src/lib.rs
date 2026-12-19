@@ -2,8 +2,9 @@
 //!
 //! `metadata().len()` then `fs::read` is not a cap: a FIFO, a device or a `/proc` file reports 0 bytes, so opening a FIFO
 //! hangs the caller and reading `/dev/zero` grows until the process aborts; and a file that grows between the check and
-//! the read is read whole. Every place the app reads a file it did not write itself, or must not trust, goes through
-//! here instead:
+//! the read is read whole. The places the app reads a file it did not write itself, or must not trust, go through
+//! here instead (a few stay as they are, each where it says why: a file read in pieces by a program's own library, `/proc`,
+//! a user's model streamed through a hash):
 //!
 //! - the name must be a **plain file** (not a folder, FIFO, device or socket) when looked at, and the file opened must
 //!   still be a plain file (and, where a link is refused, the very file that was looked at: a swap between the look and

@@ -157,15 +157,9 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
-            let entries = match crate::preset_import::read_zip(&b) {
-                Ok(entries) => entries,
-                // (a damaged or over-limit zip says why, as a file that could not be read does)
-                Err(why) => {
-                    failed.push(json!([stem(path), why]));
-                    continue;
-                }
-            };
-            for (inner, data) in entries {
+            // (a zip that cannot be read adds no row here: the Import Presets & Profiles flow sends every zip to this import, to the
+            // camera profile import and to the preset import, and the preset import says why)
+            for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
                 let text = String::from_utf8_lossy(&data);
                 if inner.to_ascii_lowercase().ends_with(".xmp") && crate::xmp_look::is_look(&text) {
                     let ip = Path::new(&inner);
@@ -405,17 +399,5 @@ mod register_tests {
             lcc_pipeline::lut::unregister(&p.id);
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_zip_of_looks_that_cannot_be_read_is_a_failed_row_naming_it() {
-        let dir = lcc_testkit::TempDir::new("lc-lut-zips");
-        let damaged = dir.join("damaged.zip");
-        std::fs::write(&damaged, b"PK\x03\x04 not a zip").unwrap();
-        let (out, failed) = cube_files(&[damaged.to_string_lossy().to_string()]);
-        assert!(out.is_empty());
-        assert_eq!(failed.len(), 1, "{failed:?}");
-        assert_eq!(failed[0][0], "damaged");
-        assert!(failed[0][1].as_str().is_some_and(|why| !why.is_empty()), "{failed:?}");
     }
 }

@@ -675,7 +675,7 @@ pub(crate) fn stamp(secs: i64) -> String {
 
 /// The format version a v3 JSON snapshot says it has (0: none is there, it can't be read or it says none). Only the header
 /// is wanted, and the catalog in the file is skipped, not built: the file is read as a stream, so a snapshot of gigabytes
-/// is never held in memory. A plain file, never a link: `open_regular`.
+/// is never held in memory by this step (the upgrade then reads the library whole). A plain file, never a link: `open_regular`.
 fn snapshot_version(snapshot: &Path) -> u32 {
     #[derive(Deserialize)]
     struct Header {

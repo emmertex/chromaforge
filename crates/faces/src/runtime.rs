@@ -43,9 +43,6 @@ type Plan = Net;
 /// Most faces [`Embedder::embed_batch`] sends to a GPU in one go.
 pub const BATCH: usize = 16;
 
-/// Largest recognition model file read.
-const MAX_MODEL_BYTES: u64 = 512 * 1024 * 1024;
-
 /// A loaded recognition model.
 #[derive(Clone)]
 pub struct Embedder {
@@ -78,12 +75,13 @@ impl Embedder {
         let started = Instant::now();
         crate::manifest::validate(manifest).map_err(|e| RuntimeError::Load(e.to_string()))?;
         // (a FIFO or a device is not opened, a file that grew past the cap is refused, and what is reserved is what it holds)
-        let bytes = lcc_readcap::read(path, MAX_MODEL_BYTES).map_err(|e| match e {
-            lcc_readcap::ReadError::TooLarge(_) => RuntimeError::Load("the model file is empty or exceeds 512 MiB".into()),
+        let too_big = || RuntimeError::Load(format!("the model file is empty or exceeds {} MiB", crate::manifest::MAX_MODEL_BYTES >> 20));
+        let bytes = lcc_readcap::read(path, crate::manifest::MAX_MODEL_BYTES).map_err(|e| match e {
+            lcc_readcap::ReadError::TooLarge(_) => too_big(),
             e => RuntimeError::Load(e.to_string()),
         })?;
         if bytes.is_empty() {
-            return Err(RuntimeError::Load("the model file is empty or exceeds 512 MiB".into()));
+            return Err(too_big());
         }
         let graph = graph::load(&bytes).map_err(|e| RuntimeError::Load(e.to_string()))?;
         let input = graph.inputs.first().ok_or_else(|| RuntimeError::Load("no input".into()))?;

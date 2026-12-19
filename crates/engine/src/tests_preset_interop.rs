@@ -1553,12 +1553,15 @@ fn a_zip_that_cannot_be_read_is_reported_with_its_reason_by_every_preset_importe
         let why = rows[0][1].as_str().unwrap_or_default();
         assert!(!why.is_empty() && why != wrong, "{command}: the zip's own reason, not {wrong:?}: {r}");
     }
-    // found in a folder walked, not named: the effects importer used to say nothing at all
-    let r = s.execute("mask.importEffects", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
-    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "{r}");
     // a file that is no zip stays "not a preset" where it is named, and nothing where it was only found
     let plain = dir.join("notes.xmp");
     std::fs::write(&plain, "<x/>").unwrap();
+    // found in a folder walked, not named: the effects importer used to say nothing at all about the damaged zip, and says
+    // nothing about the file that is no preset
+    let r = s.execute("mask.importEffects", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let rows = r["failed"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "only the damaged zip: {r}");
+    assert!(rows[0][0].as_str().unwrap().ends_with("bad.zip"), "{r}");
     let r = s.execute("mask.importEffects", &json!({"paths": [plain.to_string_lossy()]})).unwrap();
     assert_eq!(r["failed"][0][1], "not a local adjustment preset", "{r}");
 }

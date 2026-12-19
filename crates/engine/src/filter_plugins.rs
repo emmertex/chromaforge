@@ -84,6 +84,13 @@ pub(crate) fn load_dir(r: &Registry, dir: &Path) {
     for f in files {
         let bytes = match read_limited(&f) {
             Ok(b) => b,
+            // (a plug-in past the limit shares this folder and is the manager's: only a filter module is a failure here)
+            Err(lcc_readcap::ReadError::TooLarge(_)) => {
+                if let FilterFile::Refused(why) = too_large_verdict(&f) {
+                    log::warn!("filter plug-in {}: {why}", f.display());
+                }
+                continue;
+            }
             Err(e) => {
                 log::warn!("filter plug-in {}: {e}", f.display());
                 continue;
@@ -155,6 +162,17 @@ pub enum FilterFile {
     Refused(String),
 }
 
+/// What a module file past the size limit is: a filter the loader refuses, or not a filter at all (a plug-in, the other
+/// kind that shares the folder, is the manager's to judge). The first bytes past the limit say which, as they did when the
+/// read was cut there.
+fn too_large_verdict(path: &Path) -> FilterFile {
+    let max = Limits::default().max_module_bytes as u64;
+    match lcc_readcap::read_prefix(path, max.saturating_add(1), lcc_readcap::Follow::Links) {
+        Ok(head) if lcc_filters::is_filter_module(&head) => FilterFile::Refused(format!("the module is larger than the {max} bytes a filter may be")),
+        _ => FilterFile::No,
+    }
+}
+
 /// What `path` is to the filter registry, remembered while the file's size and modification time
 /// stay the same: `plugin.list` sorts the modules that didn't load by kind and gives a filter's own
 /// error, and the Plug-in Manager lists them every frame.
@@ -175,17 +193,7 @@ pub fn filter_file_cached(path: &Path) -> FilterFile {
             Ok(_) => FilterFile::Loads,
             Err(e) => FilterFile::Refused(e.to_string()),
         },
-        // a module past the limit is a filter the loader refuses, and a plug-in (the other kind that shares the folder)
-        // is not: the first bytes past the limit say which, as they did when the read was cut there
-        Err(lcc_readcap::ReadError::TooLarge(_)) => {
-            let max = Limits::default().max_module_bytes as u64;
-            match lcc_readcap::read_prefix(path, max.saturating_add(1), lcc_readcap::Follow::Links) {
-                Ok(head) if lcc_filters::is_filter_module(&head) => {
-                    FilterFile::Refused(format!("the module is larger than the {max} bytes a filter may be"))
-                }
-                _ => FilterFile::No,
-            }
-        }
+        Err(lcc_readcap::ReadError::TooLarge(_)) => too_large_verdict(path),
         _ => FilterFile::No,
     };
     if seen.len() >= 1000 {
@@ -386,12 +394,17 @@ fn remembered_path() -> Option<PathBuf> {
     if cfg!(test) { None } else { crate::config::config_dir().map(|d| d.join("filter-remembered.json")) }
 }
 
+/// The remembered values kept in `p` of at most `max` bytes (a FIFO or a device in its place is not opened): `None` when
+/// they can't be used.
+fn read_remembered(p: &Path, max: u64) -> Option<Value> {
+    serde_json::from_slice::<Value>(&lcc_readcap::read(p, max).ok()?).ok()
+}
+
 fn remembered_all() -> std::sync::MutexGuard<'static, Option<serde_json::Map<String, Value>>> {
     let mut g = REMEMBERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if g.is_none() {
         // (a missing, oversized or unreadable file remembers nothing)
-        let read =
-            remembered_path().and_then(|p| lcc_readcap::read(&p, MAX_REMEMBERED_BYTES).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let read = remembered_path().and_then(|p| read_remembered(&p, MAX_REMEMBERED_BYTES));
         *g = Some(match read {
             Some(Value::Object(m)) => m,
             _ => serde_json::Map::new(),
@@ -487,5 +500,65 @@ mod tests_hostile_reads {
         assert_eq!(read_limited(&file).unwrap().len(), max, "at the limit");
         std::fs::write(&file, vec![0u8; max + 1]).unwrap();
         assert!(matches!(read_limited(&file), Err(lcc_readcap::ReadError::TooLarge(_))), "one over");
+    }
+
+    /// A module that has the four exports of a pixel filter and then a custom section of `extra` bytes.
+    fn filter_module_padded_by(extra: usize) -> Vec<u8> {
+        let mut bytes = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+  (func (export "pc_abi_version") (result i32) (i32.const 1))
+  (func (export "pc_manifest") (result i64) (i64.const 0))
+  (func (export "pc_alloc") (param i32) (result i32) (i32.const 0))
+  (func (export "pc_filter") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0)))"#,
+        )
+        .unwrap();
+        // a custom section: id 0, its size as a LEB128, a one-byte name `x`, then the padding
+        let size = extra + 2;
+        bytes.push(0);
+        let mut n = size;
+        loop {
+            let byte = u8::try_from(n & 0x7f).unwrap();
+            n >>= 7;
+            if n == 0 {
+                bytes.push(byte);
+                break;
+            }
+            bytes.push(byte | 0x80);
+        }
+        bytes.extend_from_slice(&[1, b'x']);
+        bytes.resize(bytes.len() + extra, 0);
+        bytes
+    }
+
+    #[test]
+    fn a_module_past_the_limit_is_a_refused_filter_when_it_is_one_and_nothing_when_it_is_not() {
+        let dir = lcc_testkit::TempDir::new("lc-filterplugins-toolarge");
+        let max = Limits::default().max_module_bytes;
+        let filter = dir.join("big-filter.wasm");
+        std::fs::write(&filter, filter_module_padded_by(max)).unwrap();
+        assert!(matches!(filter_file_cached(&filter), FilterFile::Refused(why) if why.contains("larger than")));
+        let other = dir.join("big-plugin.wasm");
+        std::fs::write(&other, vec![0u8; max + 1]).unwrap();
+        assert!(matches!(filter_file_cached(&other), FilterFile::No), "past the limit and no filter: the manager's");
+        let small = dir.join("small-filter.wasm");
+        std::fs::write(&small, filter_module_padded_by(16)).unwrap();
+        assert!(
+            matches!(filter_file_cached(&small), FilterFile::Loads | FilterFile::Refused(_)),
+            "within the limit it is read, whatever its verdict"
+        );
+        assert!(!matches!(filter_file_cached(&small), FilterFile::No), "a filter module within the limit is recognised");
+    }
+
+    #[test]
+    fn the_remembered_values_are_read_at_the_limit_and_not_one_byte_past_it() {
+        let dir = lcc_testkit::TempDir::new("lc-filterplugins-remembered");
+        let file = dir.join("filter-remembered.json");
+        for (len, read) in [(9, true), (10, true), (11, false)] {
+            let mut text = String::from("{}");
+            text.push_str(&" ".repeat(len - 2));
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read_remembered(&file, 10).is_some(), read, "{len} bytes under a limit of 10");
+        }
+        assert_eq!(MAX_REMEMBERED_BYTES, 1024 * 1024);
     }
 }

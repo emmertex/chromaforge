@@ -2,6 +2,7 @@
 
 use crate::manifest::{MANIFEST_FILE, MAX_MANIFEST_BYTES, ManifestError, ModelManifest, VerifyError};
 use crate::tokenizer::{MAX_TOKENIZER_FILE_BYTES, TokenizerError, read_bounded, read_bounded_text};
+use crate::weights::SafetensorsFile;
 use lcc_testkit::TempDir;
 
 #[test]
@@ -62,4 +63,19 @@ fn a_merges_file_that_is_not_utf8_is_an_error_not_a_lossy_read() {
     assert!(matches!(read_bounded_text(&file), Err(TokenizerError::Io { .. })));
     std::fs::write(&file, "a b\nc d\n").unwrap();
     assert_eq!(read_bounded_text(&file).unwrap(), "a b\nc d\n");
+}
+
+#[test]
+fn a_fifo_named_for_the_weights_or_a_model_file_to_hash_is_not_opened() {
+    let dir = TempDir::new("ml-weights-fifo");
+    let weights = dir.join("model.safetensors");
+    if !lcc_testkit::make_fifo(&weights) {
+        lcc_testkit::skip!(System, "mkfifo is not available");
+        return;
+    }
+    let w = weights.clone();
+    let got = lcc_testkit::within(10, move || SafetensorsFile::open(&w).map(|_| ())).expect("a FIFO must not be opened");
+    assert!(got.is_err());
+    let got = lcc_testkit::within(10, move || crate::manifest::sha256_file(&weights, 1 << 20)).expect("a FIFO must not be opened");
+    assert!(matches!(got, Err(VerifyError::Io { .. })), "{got:?}");
 }

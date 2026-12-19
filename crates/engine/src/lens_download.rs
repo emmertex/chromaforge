@@ -295,10 +295,16 @@ fn save(settings_dir: Option<&Path>, dir: Option<&Path>) -> Result<(), String> {
     })
 }
 
+/// Most entries of the database folder looked at for the date shown.
+const MAX_NEWEST_SCAN: usize = 10_000;
+
 /// Newest modification time (Unix seconds) of the database's XML files.
 fn newest(dir: &Path) -> Option<u64> {
-    lcc_readcap::list_dir_capped(dir, 10_000)
-        .ok()?
+    let listing = lcc_readcap::list_dir_capped(dir, MAX_NEWEST_SCAN).ok()?;
+    if listing.truncated {
+        log::warn!("lens profiles: {} holds more than {MAX_NEWEST_SCAN} entries; the date shown is of the first of them", dir.display());
+    }
+    listing
         .entries
         .into_iter()
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")))

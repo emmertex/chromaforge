@@ -220,12 +220,16 @@ pub fn dcim_in(root: &std::path::Path) -> Option<std::path::PathBuf> {
         return None;
     }
     // (a volume's root may be a network share: a listing of it is limited)
-    lcc_readcap::list_dir_capped(root, MAX_ROOT_ENTRIES)
-        .ok()?
-        .entries
-        .iter()
-        .map(std::fs::DirEntry::path)
-        .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("DCIM")) && p.is_dir())
+    let listing = lcc_readcap::list_dir_capped(root, MAX_ROOT_ENTRIES).ok()?;
+    let found =
+        listing.entries.iter().map(std::fs::DirEntry::path).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("DCIM")) && p.is_dir());
+    if found.is_none() && listing.truncated {
+        log::warn!(
+            "devices: {} holds more than {MAX_ROOT_ENTRIES} entries; a DCIM folder spelled another way past them was not looked for",
+            root.display()
+        );
+    }
+    found
 }
 
 /// Most entries of a mount parent (`/Volumes`, `/media`) that are looked at.

@@ -36,21 +36,15 @@ fn dcp_files(paths: &[String]) -> (Vec<(String, Vec<u8>)>, Vec<Value>) {
             }
         } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
             match crate::bounded_read::read_bounded(path, crate::preset_import::MAX_ZIP_TOTAL as u64) {
-                Ok(b) => match crate::preset_import::read_zip(&b) {
-                    Ok(entries) => {
-                        let before = out.len();
-                        for (inner, data) in entries {
-                            if is_dcp(Path::new(&inner)) {
-                                out.push((name(Path::new(&inner)), data));
-                            }
-                        }
-                        if out.len() == before {
-                            failed.push(json!([name(path), "no camera profile (.dcp) in the zip"]));
+                Ok(b) => {
+                    // (a zip that cannot be read, or holds no profile, adds no row here: the Import Presets & Profiles flow sends
+                    // every zip to this import, to the profile import and to the preset import, and the preset import says why)
+                    for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
+                        if is_dcp(Path::new(&inner)) {
+                            out.push((name(Path::new(&inner)), data));
                         }
                     }
-                    // (a damaged or over-limit zip says why, as a file that could not be read does)
-                    Err(why) => failed.push(json!([name(path), why])),
-                },
+                }
                 Err(e) => failed.push(json!([name(path), e.to_string()])),
             }
         } else {
@@ -595,29 +589,4 @@ pub fn specs() -> Vec<CommandSpec> {
             export_lut
         ),
     ]
-}
-
-#[cfg(test)]
-mod tests_hostile_reads {
-    use super::*;
-
-    #[test]
-    fn a_zip_of_camera_profiles_that_cannot_be_read_or_holds_none_is_a_failed_row() {
-        let dir = lcc_testkit::TempDir::new("lc-dcp-zips");
-        let write = |name: &str, bytes: &[u8]| {
-            let p = dir.join(name);
-            std::fs::write(&p, bytes).unwrap();
-            p.to_string_lossy().to_string()
-        };
-        let damaged = write("damaged.zip", b"PK\x03\x04 not a zip");
-        let empty = write("empty.zip", &lcc_zipread::fixtures::zip(&[("readme.txt", b"hi", false)]));
-        let good = write("good.zip", &lcc_zipread::fixtures::zip(&[("sub/a.dcp", b"bytes", false)]));
-        let (out, failed) = dcp_files(&[damaged, empty, good]);
-        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a.dcp"]);
-        let rows: Vec<(String, String)> = failed.iter().map(|r| (r[0].as_str().unwrap().to_string(), r[1].as_str().unwrap().to_string())).collect();
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        assert_eq!(rows[0].0, "damaged.zip");
-        assert!(!rows[0].1.is_empty() && !rows[0].1.contains("no camera profile"), "{rows:?}");
-        assert_eq!(rows[1], ("empty.zip".to_string(), "no camera profile (.dcp) in the zip".to_string()));
-    }
 }

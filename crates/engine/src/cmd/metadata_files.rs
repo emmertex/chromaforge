@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::metadata::{FIELDS, MetadataPreset};
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::preset_import::{Lua, delocalize, parse_lua, read_zip};
+use crate::preset_import::{Lua, delocalize, parse_lua};
 use crate::{Result, Session};
 
 /// File extension of exported metadata presets (JSON).
@@ -449,7 +449,7 @@ pub fn parse_bytes(file: &str, bytes: &[u8], room: usize) -> Option<std::result:
         "lrtemplate" => from_lrtemplate(file, &text()).map(|r| r.map(|f| Parsed::one(f, room))),
         "xmp" => from_xmp(file, &text()).map(|r| r.map(|f| Parsed::one(f, room))),
         "zip" => {
-            let entries = read_zip(bytes).ok()?;
+            let entries = crate::preset_import::read_zip_noting(bytes)?;
             let mut out = Parsed::default();
             for (inner, data) in entries {
                 let at = format!("{file}/{inner}");
@@ -563,8 +563,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         // one import adds at most MAX_PRESETS in all (each preset is indexed and named), and says so
+        crate::preset_import::forget_unreadable_zip();
         if !gathered.read(&f, &bytes, &mut failed) {
-            failed.push(json!([f, crate::preset_import::zip_problem(&f, &bytes).unwrap_or_else(|| "not a metadata preset".into())]));
+            // (a zip that could not be read says why: it is no metadata preset of the wrong kind)
+            failed.push(json!([f, crate::preset_import::take_unreadable_zip().unwrap_or_else(|| "not a metadata preset".into())]));
         }
     }
     let (found, left_out) = gathered.finish();
