@@ -1470,10 +1470,10 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     ui.allocate_rect(area, Sense::hover());
     register(&ctx, "view:module:print", area);
     let p = ui.painter().clone();
-    // the left column leaves the right one its minimum
-    let right_min = if crate::module::edge_visible(app, Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
+    // both columns, when both are shown, have one maximum width
+    let pair = (crate::module::edge_visible(app, Edge::Left) && crate::module::edge_visible(app, Edge::Right)).then(|| area.width());
     if crate::module::edge_visible(app, Edge::Left) {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, right_min);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         p.rect_filled(left, 0.0, t.chrome);
         p.line_segment([left.right_top(), left.right_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink(10.0)));
@@ -1483,7 +1483,7 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
         }
     }
     if crate::module::edge_visible(app, Edge::Right) {
-        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair);
         p.rect_filled(right, 0.0, t.chrome);
         p.line_segment([right.left_top(), right.left_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink(10.0)));

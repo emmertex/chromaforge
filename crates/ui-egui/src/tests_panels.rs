@@ -3668,6 +3668,106 @@ fn two_side_columns_in_a_narrow_window_leave_the_photo_area_its_minimum() {
     }
 }
 
+/// The modules with two side columns, each with the ids of its left and right column.
+const TWO_COLUMN_MODULES: [(&str, &str, &str); 5] = [
+    ("library", "panel:left_panel", "panel:right_panel"),
+    ("develop", "panel:left_panel", "panel:right_panel"),
+    ("book", "panel:book:left", "panel:book:right"),
+    ("print", "panel:print:left", "panel:print:right"),
+    ("slideshow", "panel:slideshow-left", "panel:slideshow-right"),
+];
+
+/// A window with `module` showing both side columns at the saved widths.
+fn both_columns(size: [f32; 2], module: &str, left: f32, right: f32) -> Headless {
+    let mut h = demo(size, json!({"view": "detail", "right": "edit", "leftPanel": true}));
+    let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+    assert_eq!(r["ok"], true, "{module}: {r}");
+    // (a module keeps its own edges: show both)
+    h.request("ui.set", json!({"leftPanel": true, "leftWidth": left, "rightWidth": right}), T);
+    h.settle(SETTLE);
+    h
+}
+
+/// The one maximum both columns have in a window `w` wide.
+fn shared_max(w: f32) -> f32 {
+    ((w - MIN_PHOTO_WIDTH) / 2.0).clamp(LEFT_WIDTH.min, LEFT_WIDTH.max)
+}
+
+/// Two columns saved wider than the room are both shown at the one maximum, in every module and whichever column the module
+/// lays out first (the first used to take everything but the other's minimum: 340 and 200 at 900 wide).
+#[test]
+fn two_side_columns_saved_too_wide_end_at_the_same_width() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        for w in [900.0, 1000.0, 1400.0] {
+            let h = both_columns([w, 700.0], module, 520.0, 520.0);
+            let (l, r) = (widget(&h, left), widget(&h, right));
+            let max = shared_max(w);
+            let what = format!("{module} at {w}: {l:?} {r:?}");
+            assert!((l.width() - max).abs() <= 1.0 && (r.width() - max).abs() <= 1.0, "both are {max} wide: {what}");
+            assert!((r.left() - l.right() - (w - 2.0 * max)).abs() <= 1.0, "the photo area is what is left: {what}");
+        }
+    }
+}
+
+/// A column saved narrower than the maximum keeps its width, and the other doesn't take its room.
+#[test]
+fn a_narrow_side_column_keeps_its_width_and_the_other_does_not_take_the_room() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        for (saved_left, saved_right) in [(250.0, 520.0), (520.0, 250.0)] {
+            let h = both_columns([900.0, 700.0], module, saved_left, saved_right);
+            let (l, r) = (widget(&h, left), widget(&h, right));
+            let (want_l, want_r) = (saved_left.min(270.0), saved_right.min(270.0));
+            let what = format!("{module}, saved {saved_left} and {saved_right}: {l:?} {r:?}");
+            assert!((l.width() - want_l).abs() <= 1.0 && (r.width() - want_r).abs() <= 1.0, "{want_l} and {want_r}: {what}");
+        }
+    }
+}
+
+/// Dragging an inner edge wider stops at the maximum, and dragging both as wide as they go leaves two columns of one width
+/// with the photo area equally far from each edge. The squeeze changes no saved width: widening the window brings the
+/// saved widths back.
+#[test]
+fn dragging_two_side_columns_as_wide_as_they_go_ends_symmetric() {
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        let mut h = both_columns([900.0, 700.0], module, 290.0, 290.0);
+        let max = shared_max(900.0);
+        let r = widget(&h, right);
+        drag(&mut h, r.left() + 1.0, -400.0);
+        assert!((h.app.ui.right_width - max).abs() <= 1.0, "{module}: the drag stored {} past the maximum {max}", h.app.ui.right_width);
+        let l = widget(&h, left);
+        drag(&mut h, l.right() - 1.0, 400.0);
+        assert!((h.app.ui.left_width - max).abs() <= 1.0, "{module}: the drag stored {} past the maximum {max}", h.app.ui.left_width);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!((l.width() - r.width()).abs() <= 1.0 && (r.left() - l.right() - MIN_PHOTO_WIDTH).abs() <= 1.0, "{module}: {l:?} {r:?}");
+        // saved wider (a drag in a roomy window), shown squeezed, back when the window widens
+        h.request("ui.set", json!({"leftWidth": 480.0, "rightWidth": 520.0}), T);
+        h.settle(SETTLE);
+        assert!((widget(&h, left).width() - max).abs() <= 1.0, "{module}: squeezed");
+        h.request("ui.resize", json!({"width": 1400, "height": 700}), T);
+        h.settle(SETTLE);
+        assert_eq!((h.app.ui.left_width, h.app.ui.right_width), (480.0, 520.0), "{module}: the squeeze saved nothing");
+        assert!(
+            (widget(&h, left).width() - 480.0).abs() <= 1.0 && (widget(&h, right).width() - 520.0).abs() <= 1.0,
+            "{module}: back at the saved widths"
+        );
+    }
+}
+
+/// With one column shown it still takes everything but the photo area's minimum; two columns in a window too narrow for both
+/// minimums keep both at the minimum.
+#[test]
+fn a_lone_side_column_takes_all_the_room_and_a_tiny_window_keeps_both_minimums() {
+    let mut h = both_columns([700.0, 700.0], "develop", 520.0, 520.0);
+    h.request("ui.set", json!({"leftPanel": false}), T);
+    h.settle(SETTLE);
+    assert!((widget(&h, "panel:right_panel").width() - (700.0 - MIN_PHOTO_WIDTH)).abs() <= 1.0, "alone: {:?}", widget(&h, "panel:right_panel"));
+    for (module, left, right) in TWO_COLUMN_MODULES {
+        let h = both_columns([700.0, 700.0], module, 520.0, 520.0);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!((l.width() - LEFT_WIDTH.min).abs() <= 1.0 && (r.width() - RIGHT_WIDTH.min).abs() <= 1.0, "{module}: {l:?} {r:?}");
+    }
+}
+
 /// Face Maintenance's scope choices wrap whole onto a new row when the dialog is too narrow for all of them: the last
 /// one ("Collection") never gets squeezed into the sliver left at the end of a row with its label a letter per line
 /// (issue #1994).

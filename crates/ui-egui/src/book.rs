@@ -1159,17 +1159,17 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
         area.max.y = film.top();
         filmstrip(ui, app, film);
     }
-    // the right column leaves the left one its minimum
-    let left_min = if crate::module::edge_visible(app, Edge::Left) { crate::state::LEFT_WIDTH.min } else { 0.0 };
+    // both columns, when both are shown, have one maximum width
+    let pair = (crate::module::edge_visible(app, Edge::Left) && crate::module::edge_visible(app, Edge::Right)).then(|| area.width());
     if crate::module::edge_visible(app, Edge::Right) {
-        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min);
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair);
         ui.scope_builder(UiBuilder::new().max_rect(right), |ui| right_panels(ui, app, right));
         if let Some(d) = crate::panels::side_handle(ui, right, false, "book:right", crate::state::RIGHT_WIDTH, max) {
             app.ui.set_side_width(false, d);
         }
     }
     if crate::module::edge_visible(app, Edge::Left) {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, 0.0);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| left_panels(ui, app, left));
         if let Some(d) = crate::panels::side_handle(ui, left, true, "book:left", crate::state::LEFT_WIDTH, max) {
             app.ui.set_side_width(true, d);

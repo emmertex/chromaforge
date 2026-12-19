@@ -39,17 +39,17 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     app.canvas_rect = Some(area);
     register(ui.ctx(), "view:module:map", area);
     super::side::poll_jobs(app, ui.ctx());
-    // the right column leaves the left its minimum
+    // both columns, when both are shown, have one maximum width
     let has_left = edge_visible(app, Edge::Left);
-    let left_min = if has_left { crate::state::LEFT_WIDTH.min } else { 0.0 };
     let has_right = edge_visible(app, Edge::Right);
+    let pair = (has_left && has_right).then(|| area.width());
     let (side, side_max) = if has_right {
-        crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min)
+        crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair)
     } else {
         (Rect::from_min_max(area.right_top(), area.right_bottom()), 0.0)
     };
     if has_left {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, 0.0);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         register(ui.ctx(), "map:left", left);
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
             ui.set_clip_rect(left.intersect(ui.clip_rect()));

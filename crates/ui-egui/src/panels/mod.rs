@@ -105,7 +105,7 @@ pub struct SideDrag {
 /// Show a side column of `width` (in [`crate::UiState`], which survives navigation and restarts) taking the `left` or
 /// right edge of `ui`: the contents are `add`'s, in egui's panel (fixed size, no resize of its own), and the drag of its
 /// inner edge is [`side_handle`]'s, drawn after the contents so a widget reaching the edge doesn't take the drag.
-/// `reserve` is the room a column laid out later still needs on the other side. Returns the drag, if any.
+/// `pair` is the width both columns share when the other one is shown too ([`side_max`]). Returns the drag, if any.
 pub fn side_column(
     ui: &mut egui::Ui,
     left: bool,
@@ -113,11 +113,11 @@ pub fn side_column(
     frame: egui::Frame,
     width: f32,
     limits: crate::state::PanelWidth,
-    reserve: f32,
+    pair: Option<f32>,
     add: impl FnOnce(&mut egui::Ui),
 ) -> Option<SideDrag> {
     let mut area = ui.available_rect_before_wrap();
-    let (col, max) = side_rect(&mut area, left, width, limits, reserve);
+    let (col, max) = side_rect(&mut area, left, width, limits, pair);
     let pid = egui::Id::new(id);
     let panel = if left { egui::Panel::left(pid) } else { egui::Panel::right(pid) };
     // The contents get a child `Ui` of the panel's inner size, clipped to it: a widget row wider than the column
@@ -133,15 +133,23 @@ pub fn side_column(
     side_handle(ui, col, left, id, limits, max)
 }
 
-/// Cut a side column of `width` (within `limits`, leaving the photo area its minimum) off `area` for a module that lays
-/// out its own sides (Map, Book, Print, Web, the Import tab), taking the left or right edge. Returns the column and the
-/// widest it may be dragged to ([`side_handle`]). `reserve` is the room a column cut off later still needs (its minimum
-/// width, when the module has one on the other side): the first column leaves it, so both fit and the photo area keeps
-/// its minimum.
-pub fn side_rect(area: &mut Rect, left: bool, width: f32, limits: crate::state::PanelWidth, reserve: f32) -> (Rect, f32) {
-    let room = (area.width() - reserve).max(0.0);
-    let max = (room - crate::state::MIN_PHOTO_WIDTH).clamp(limits.min, limits.max).min(room * 0.5).max(0.0);
-    let w = limits.clamp(width).min(max);
+/// The widest a side column may be: with the other column shown too (`pair`: the width both share, the photo area
+/// between them), the one maximum both have, whichever is cut off first: half the room the photo area's minimum
+/// leaves, within `limits`. Alone, everything but the photo area's minimum, within `limits`.
+pub fn side_max(room: f32, limits: crate::state::PanelWidth, pair: Option<f32>) -> f32 {
+    match pair {
+        Some(total) => ((total - crate::state::MIN_PHOTO_WIDTH).max(0.0) * 0.5).clamp(limits.min, limits.max),
+        None => (room - crate::state::MIN_PHOTO_WIDTH).clamp(limits.min, limits.max).min(room * 0.5).max(0.0),
+    }
+}
+
+/// Cut a side column of `width` (within `limits` and [`side_max`]) off `area` for a module that lays out its own sides
+/// (Map, Book, Print, Web, the Import tab), taking the left or right edge. Returns the column and the widest it may be
+/// dragged to ([`side_handle`]). `pair` is the width both columns share (`area`'s width before the first is cut off),
+/// when the module shows the other one too: both then have the same maximum, so which is cut off first doesn't matter.
+pub fn side_rect(area: &mut Rect, left: bool, width: f32, limits: crate::state::PanelWidth, pair: Option<f32>) -> (Rect, f32) {
+    let max = side_max(area.width().max(0.0), limits, pair);
+    let w = limits.clamp(width).min(max).min(area.width().max(0.0));
     let col = if left {
         Rect::from_min_max(area.min, pos2(area.left() + w, area.bottom()))
     } else {

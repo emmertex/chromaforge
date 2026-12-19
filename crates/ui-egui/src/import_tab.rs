@@ -514,14 +514,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let limits = crate::state::LEFT_WIDTH;
     let (sources_r, rest) = if wide {
         let mut rest = area;
-        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, crate::state::RIGHT_WIDTH.min);
+        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, Some(area.width()));
         (Some((r, max)), rest)
     } else {
         (None, area)
     };
     let (middle, settings_r) = if wide {
         let mut middle = rest;
-        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, 0.0);
+        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, Some(area.width()));
         (middle, Some((r, max)))
     } else {
         (rest, None)
