@@ -251,11 +251,12 @@ pub(crate) fn cell_look(app: &mut LccApp, ui: &mut egui::Ui, photo: &Photo, resp
     // the picture
     let size = thumb_px(pic.width().max(pic.height()), ppp);
     request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    super::grid::show_tiny_first(app, ui.ctx(), photo);
     if onscreen {
         note_cell(app, id);
     }
-    let failed = app.renderer.thumb(id).is_none() && app.renderer.thumb_failure(id).is_some();
-    let shown = if let Some(tex) = app.renderer.thumb(id) {
+    let failed = app.renderer.thumb_or_tiny(id).is_none() && app.renderer.thumb_failure(id).is_some();
+    let shown = if let Some(tex) = app.renderer.thumb_or_tiny(id) {
         let [tw, th] = tex.size;
         // Preserve the decoded preview's ratio when it differs from the catalog dimensions.
         let fit = super::detail::fit_texture_rect(pic, [tw, th]);

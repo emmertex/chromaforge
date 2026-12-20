@@ -486,6 +486,8 @@ pub struct Renderer {
     thumb_inputs: HashMap<PhotoId, (std::sync::Weak<lcc_catalog::Photo>, usize, u64, bool)>,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lcc_catalog::Photo>, usize, u64)>,
+    /// A tiny copy of every thumbnail shown this session, for a cell scrolled to before its own thumbnail is back.
+    pub tiny: crate::tiny_tier::TinyTier,
     pool: JobPool<Slot, Finished>,
     /// Jobs run elsewhere (see [`RenderOffload`]); `queue` holds the ones not started yet.
     offload: Option<Box<dyn RenderOffload>>,
@@ -747,6 +749,7 @@ impl Renderer {
             pool: Self::pool(threads),
             thumb_inputs: HashMap::new(),
             embedded_thumbs: HashMap::new(),
+            tiny: Default::default(),
             offload: None,
             queue: Vec::new(),
             seq: 0,
@@ -1408,6 +1411,9 @@ impl Renderer {
             return;
         }
         self.pending.insert(slot, (job.key, priority));
+        if let Slot::Thumb(id) = slot {
+            self.tiny.asked(id, job.key, Arc::as_ptr(&job.settings) as usize);
+        }
         if has_fill(&job.settings) {
             self.fill_jobs.insert(slot, job.key);
         } else {
@@ -1470,6 +1476,9 @@ impl Renderer {
             return;
         }
         let key = job.key;
+        // the loupe's picture is cached (a built preview, the render of an earlier visit): reading it is
+        // quick, and it does not wait behind raw decodes that hold every ordinary worker for seconds
+        let cached = slot == Slot::Main && job.cached_view_ready();
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         let display = self.display.clone();
         let headroom = self.hdr_headroom;
@@ -1491,6 +1500,8 @@ impl Renderer {
         });
         if overtakes {
             self.pool.submit_overtaking(slot, key, priority, run);
+        } else if cached {
+            self.pool.submit_cheap(slot, key, priority, run);
         } else {
             self.pool.submit(slot, key, priority, run);
         }
@@ -1859,6 +1870,12 @@ impl Renderer {
     /// The texture to show for a grid/filmstrip thumbnail: the rendered one, else its stand-in.
     pub fn thumb(&self, id: PhotoId) -> Option<&Tex> {
         self.textures.get(&Slot::Thumb(id)).or_else(|| self.textures.get(&Slot::ThumbQuick(id)))
+    }
+
+    /// [`Self::thumb`], else the photo's tiny copy once [`crate::tiny_tier::TinyTier::show`] made its texture: for a grid
+    /// cell, whose first picture a tiny copy is.
+    pub fn thumb_or_tiny(&self, id: PhotoId) -> Option<&Tex> {
+        self.thumb(id).or_else(|| self.tiny.get(id))
     }
 
     pub fn queued(&self) -> usize {
@@ -2361,6 +2378,9 @@ impl Renderer {
                 self.textures.remove(&Slot::ThumbQuick(id));
             }
             let img = &rendered.image;
+            if let Slot::Thumb(id) = slot {
+                self.tiny.note(id, r.key, img);
+            }
             let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
             // the loupe's render stays readable on the CPU for the colour readout under the pointer
             let pixels = (self.keep_pixels || slot == Slot::Main).then(|| color.clone());
@@ -2643,6 +2663,7 @@ impl Renderer {
     /// thumbnail jobs for photos that scrolled out of `keep`.
     pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>, max: usize) {
         self.thumb_inputs.retain(|id, _| keep.contains(id));
+        self.tiny.keep_shown(keep);
         let dropped = self.pool.reprioritize(|s, p| match s {
             // (the thumbnails a bulk edit asked for, off screen, stay: that is the point of asking for them)
             Slot::Thumb(id) | Slot::ThumbQuick(id)

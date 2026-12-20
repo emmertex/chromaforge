@@ -1412,10 +1412,22 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     }
 }
 
+/// A cell of `photo` with no thumbnail yet (scrolled here from far away) gets the tiny copy of the photo's look as
+/// its first picture, in this frame ([`crate::tiny_tier`]); the thumbnail that follows replaces it.
+pub(crate) fn show_tiny_first(app: &mut LccApp, ctx: &egui::Context, photo: &lcc_catalog::Photo) {
+    if app.renderer.thumb(photo.id).is_none() {
+        let tag = Arc::as_ptr(&photo.develop) as usize;
+        app.renderer.tiny.show(ctx, photo.id, tag);
+    }
+}
+
 /// A grid or filmstrip cell of photo `id` is on screen: while its first picture is on its way,
 /// every background job waits ([`LccApp::pictures_missing`]; not for a cell whose picture failed).
 pub(crate) fn note_cell(app: &mut LccApp, id: PhotoId) {
-    if app.renderer.thumb(id).is_none() && (app.renderer.is_pending(Slot::ThumbQuick(id)) || app.renderer.is_pending(Slot::Thumb(id))) {
+    let has = app.renderer.thumb_or_tiny(id).is_some();
+    app.thumb_first.note(app.renderer.frame(), id, has, crate::now_ms());
+    // (a tiny copy is a picture: only a cell with nothing at all holds background work back)
+    if !has && (app.renderer.is_pending(Slot::ThumbQuick(id)) || app.renderer.is_pending(Slot::Thumb(id))) {
         app.pictures_missing(app.renderer.frame());
     }
 }
@@ -1769,10 +1781,11 @@ fn cell_classic(
     if onscreen || !synced_hold(app, id) {
         request_thumb(app, id, size, if onscreen { 10 } else { 5 });
     }
+    show_tiny_first(app, ui.ctx(), photo);
     if onscreen {
         note_cell(app, id);
     }
-    if let Some(tex) = app.renderer.thumb(id) {
+    if let Some(tex) = app.renderer.thumb_or_tiny(id) {
         let [tw, th] = tex.size;
         // Preserve the decoded preview's ratio when it differs from the catalog dimensions.
         let fit = super::detail::fit_texture_rect(img_rect, [tw, th]);
