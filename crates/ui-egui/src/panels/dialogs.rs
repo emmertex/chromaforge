@@ -4214,8 +4214,10 @@ pub(crate) fn export_dialog_params(
     resize: &lcc_engine::export::Resize,
     limit_kb: u32,
 ) -> serde_json::Value {
-    let o =
+    let mut o =
         lcc_engine::export::ExportOptions { resize: (!full_size).then_some(*resize), limit_kb: (limit_kb > 0).then_some(limit_kb), ..opts.clone() };
+    // (a custom choice goes out with the switches off, as its selection without the groups they take out)
+    crate::panels::export_metadata::without_switches(&mut o);
     o.to_json()
 }
 
@@ -4276,7 +4278,13 @@ fn export_body(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, id: egui:
     }
     cols.right(ui, |ui| {
         crate::dialog_frame::form(ui, if two_columns { EXPORT_LABEL_W } else { FORM_LABEL_W + 28.0 }, |ui| {
-            export_settings(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, !two_columns, false);
+            export_settings(
+                app,
+                ui,
+                ExportForm { opts, full_size, resize, preset_name, limit_kb, dir },
+                !two_columns,
+                crate::panels::export_metadata::Place::Dialog,
+            );
         });
     });
 }
@@ -4643,7 +4651,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
                 limit_kb: &mut limit_kb,
                 dir: &mut dir,
             };
-            let body = |ui: &mut egui::Ui| export_settings(app, ui, f, !roomy, false);
+            let body = |ui: &mut egui::Ui| export_settings(app, ui, f, !roomy, crate::panels::export_metadata::Place::Dialog);
             if stacked {
                 crate::dialog_frame::stacked_form(ui, 120.0, body);
             } else {
@@ -4724,9 +4732,16 @@ fn label_of<V: PartialEq + Copy>(options: &[(V, &str)], value: V) -> String {
 
 /// The Export dialog's settings, in Lightroom Classic's order (see [`export_body`]). `presets_here`:
 /// no preset column beside them (a narrow window), so the Preset menu and the save row are here.
-/// `for_publish`: a publish service's settings (the Publish Service dialog), without Export Location (the service
+/// `shown_in`: where they are shown; [`Place::Publish`](crate::panels::export_metadata::Place::Publish) is a publish service's settings (the Publish Service dialog), without Export Location (the service
 /// decides where) and Post-Processing (a publish has none).
-pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, presets_here: bool, for_publish: bool) {
+pub(crate) fn export_settings(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    f: ExportForm<'_>,
+    presets_here: bool,
+    shown_in: crate::panels::export_metadata::Place,
+) {
+    let for_publish = shown_in == crate::panels::export_metadata::Place::Publish;
     use lcc_engine::export::{
         Conflict as K, DestinationMode as D, ExportFormat as F, MetadataPolicy as M, OutputSpace as C, ResizeMode as R, SharpenAmount as A,
         SharpenFor as S,
@@ -5231,22 +5246,70 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             (M::CopyrightContact, "Copyright & Contact"),
             (M::None, "None"),
         ];
-        let mut summary = label_of(&METADATA, opts.metadata);
-        let all = !matches!(opts.metadata, M::None | M::Copyright | M::CopyrightContact);
+        use crate::panels::export_metadata as custom;
+        let mut st = custom::state(ui.ctx(), shown_in);
+        // (a custom choice stored with a switch on shows as its selection without those groups)
+        custom::settle(opts, &mut st);
+        let is_custom = opts.metadata == M::Custom;
+        let (mut summary, full) =
+            if is_custom { custom::summary(&opts.metadata_fields) } else { (label_of(&METADATA, opts.metadata), String::new()) };
+        // (the switches: under All and No camera only, the choices that write keywords and places)
+        let all = matches!(opts.metadata, M::All | M::AllExceptCamera);
         if all && opts.remove_location {
             summary = format!("{summary}, {}", crate::i18n::tr("Remove location info"));
         }
         if all && opts.remove_person_info {
             summary = format!("{summary}, {}", crate::i18n::tr("Remove person info"));
         }
+        let original = opts.format == F::Original;
+        let header_top = ui.cursor().top();
         if export_section(app, ui, "Metadata", "Metadata", &summary) {
-            choices(ui, "Metadata", "exportMetadata", &METADATA, &mut opts.metadata);
+            field(ui, "Metadata", |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, (v, l)) in METADATA.iter().enumerate() {
+                    if crate::widgets::text_button(ui, &format!("exportMetadata-{i}"), l, opts.metadata == *v).clicked() {
+                        custom::choose(opts, *v, &mut st);
+                    }
+                }
+                // always opens the window, also when Custom is the choice already
+                // (the row's own ui, disabled for this last button: a child ui wouldn't wrap to the next line)
+                if original {
+                    ui.disable();
+                }
+                let r = crate::widgets::text_button(ui, "exportMetadata-5", "Custom…", is_custom);
+                if original {
+                    r.on_disabled_hover_text(crate::i18n::tr(custom::ORIGINAL_TIP));
+                } else {
+                    let r = if full.is_empty() { r } else { r.on_hover_text(&full) };
+                    if r.clicked() {
+                        custom::open(app, opts, &mut st);
+                    }
+                }
+            });
             if all {
-                // (keywords are written under these two choices only)
                 crate::dialog_frame::checkbox(ui, &mut opts.remove_location, crate::i18n::tr("Remove location info"));
                 crate::dialog_frame::checkbox(ui, &mut opts.remove_person_info, crate::i18n::tr("Remove person info"));
             }
+            // the selection in words, in every layout (the Export screen's cards have no summary on their heading)
+            if is_custom {
+                let r = crate::dialog_frame::note(ui, egui::RichText::new(&summary).color(t.text_dim));
+                crate::widgets::register(ui.ctx(), "label:exportCustomSummary", r.rect);
+                if !full.is_empty() {
+                    r.on_hover_text(&full);
+                }
+            }
+            if is_custom && original {
+                let r = crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(custom::ORIGINAL_NOTE)).color(t.caution));
+                crate::widgets::register(ui.ctx(), "label:exportCustomOriginal", r.rect);
+            }
         }
+        // the summary's whole list, on the section's header
+        if !full.is_empty() {
+            let header = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), header_top..=header_top + 26.0);
+            ui.interact(header, ui.id().with("exportMetadataSummaryTip"), egui::Sense::hover()).on_hover_text(&full);
+        }
+        custom::window(app, ui.ctx(), opts, &mut st, shown_in);
+        custom::keep(ui.ctx(), shown_in, st);
     }
 
     if rendered {

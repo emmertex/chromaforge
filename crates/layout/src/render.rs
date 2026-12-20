@@ -10,13 +10,73 @@
 
 use lcc_raster::Rgba8;
 
-use crate::tokens::{PhotoInfo, expand};
+use crate::tokens::PhotoInfo;
 use crate::{Align, Cell, CellKind, Color, Fit, GraphicCell, LayoutError, Page, PageLayout, PhotoCell, Rect, Result, Shape, Stroke, TextStyle};
 
 /// Largest rendered page (pixels): 600 MP, a 40×50 in print at 300 dpi.
 pub const MAX_PIXELS: usize = 600_000_000;
 /// Highest resolution (ppi) a page is rendered at.
 pub const MAX_DPI: f32 = 2_400.0;
+
+/// Longest side (pixels) a photo is rendered at for a page.
+pub const MAX_PHOTO_PX: usize = 16_384;
+
+/// Pixels along the long side of the picture a photo cell needs: the cell's longer side (`longer`, in points, or in
+/// pixels with `k` 1), times the cell's zoom (1 to 20; one that is not a number is 1), times `k` pixels to a unit,
+/// rounded up (a product within a thousandth of a pixel of a whole number is that number), at least 1 and at most
+/// [`MAX_PHOTO_PX`]. The one rule for what a page asks of a [`PhotoSource`]: the
+/// raster, the PDF and the job that renders the photos ahead (which may cut it shorter) all use it. A side or scale
+/// that is not a number asks for the least.
+pub fn cell_long_side(longer: f64, zoom: f32, k: f64) -> usize {
+    let v = longer * f64::from(effective_zoom(zoom)) * k;
+    // A product within a thousandth of a pixel of a whole number is that number: the same cell at 150 ppi is 900 pixels
+    // however the scale was worked out (a 432 pt side times 150 / 72 is 900.0000000000001 in one order of the sums and
+    // 899.99997 from a scale held in single precision), and the PDF, the raster and the job must not ask for different sizes.
+    let whole = if (v - v.round()).abs() < 1e-3 { v.round() } else { v.ceil() };
+    // (a float to integer conversion saturates, and takes NaN to nothing)
+    (whole.max(1.0) as usize).min(MAX_PHOTO_PX)
+}
+
+/// The zoom a photo cell is drawn at: 1 to 20, and 1 for one that is not a number.
+pub fn effective_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() { zoom.clamp(1.0, 20.0) } else { 1.0 }
+}
+
+/// Whether Rotate to Fit turns a picture a further quarter: it is on, the picture is not square, and (as the cell's own
+/// rotation has already turned it, `w` by `h`) it lies the other way from a cell `cell_w` by `cell_h`.
+pub fn rotate_to_fit_adds_turn(on: bool, w: usize, h: usize, cell_w: f64, cell_h: f64) -> bool {
+    on && w != h && ((w > h) != (cell_w > cell_h))
+}
+
+/// Clockwise quarter turns (0 to 3) a photo cell shows its picture with: the cell's own `rotate`, and one more where
+/// Rotate to Fit asks for it ([`rotate_to_fit_adds_turn`], judged on the picture as `rotate` leaves it). `src_w` by
+/// `src_h` is the picture as the source gave it, before any turn. The one rule for the raster, the PDF and the preview.
+pub fn quarter_turns(p: &PhotoCell, src_w: usize, src_h: usize, cell_w: f64, cell_h: f64) -> u8 {
+    let own = p.rotate % 4;
+    let (w, h) = if own % 2 == 1 { (src_h, src_w) } else { (src_w, src_h) };
+    (own + u8::from(rotate_to_fit_adds_turn(p.rotate_to_fit, w, h, cell_w, cell_h))) % 4
+}
+
+/// `src` turned `turns` quarter turns clockwise.
+pub fn turned(src: Rgba8, turns: u8) -> Rgba8 {
+    match turns % 4 {
+        1 => src.rotate_cw(),
+        2 => src.rotate_180(),
+        3 => src.rotate_180().rotate_cw(),
+        _ => src,
+    }
+}
+
+/// Where in the source picture (0 to 1 across and down) the point `(u, v)` of the picture as turned `turns` quarter
+/// turns clockwise comes from: for a preview that draws the source with a texture instead of turning it.
+pub fn turn_uv(turns: u8, u: f32, v: f32) -> (f32, f32) {
+    match turns % 4 {
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (1.0 - v, u),
+        _ => (u, v),
+    }
+}
 
 /// Supplies developed photos and their metadata.
 pub trait PhotoSource {
@@ -163,24 +223,14 @@ pub fn render_page(page: &Page, layout: &PageLayout, photos: &dyn PhotoSource, t
     let map = |r: &Rect| Rect::new((r.x - area.x) * k, (r.y - area.y) * k, r.w * k, r.h * k);
     let mut img = Rgba8::filled(w, h, page.background);
     let mut warnings = Vec::new();
-    let mut infos: Vec<Option<PhotoInfo>> = Vec::with_capacity(layout.cells.len());
-    for c in &layout.cells {
-        infos.push(c.as_photo().and_then(|p| p.photo.as_deref()).map(|id| {
-            let mut i = photos.info(id);
-            i.page = opt.page;
-            i.pages = opt.pages;
-            i
-        }));
-    }
+    let infos = crate::tokens::page_infos(layout, &|id| photos.info(id), opt.page, opt.pages);
     for (idx, cell) in layout.cells.iter().enumerate() {
         let r = map(&cell.rect);
         match &cell.kind {
             CellKind::Photo(p) => draw_photo(&mut img, r, p, photos, k, &mut warnings),
             CellKind::Graphic(g) => draw_graphic(&mut img, r, g, k),
             CellKind::Text(t) => {
-                let src = t.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
-                let info = src.unwrap_or_else(|| PhotoInfo { page: opt.page, pages: opt.pages, ..PhotoInfo::default() });
-                let s = expand(&t.text, &info);
+                let s = crate::tokens::text_of(t, &infos, opt.page, opt.pages);
                 let (tw, th) = (r.w.round().max(0.0) as usize, r.h.round().max(0.0) as usize);
                 if tw == 0 || th == 0 || s.is_empty() {
                     continue;
@@ -220,8 +270,7 @@ pub fn photo_placement(cell: Rect, iw: f32, ih: f32, p: &PhotoCell) -> (f32, f32
         Fit::Fit => (cell.w / iw).min(cell.h / ih),
         Fit::Fill => (cell.w / iw).max(cell.h / ih),
     };
-    let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-    let s = base * zoom;
+    let s = base * effective_zoom(p.zoom);
     let (dw, dh) = (iw * s, ih * s);
     let pan = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
     // pan −1 shows the left/top end of an overflowing photo; letterboxed axes stay centred
@@ -235,8 +284,7 @@ fn draw_photo(img: &mut Rgba8, r: Rect, p: &PhotoCell, photos: &dyn PhotoSource,
         fill_rect(img, r.x, r.y, r.right(), r.bottom(), EMPTY_SLOT);
         return;
     };
-    let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-    let long = ((r.w.max(r.h) * zoom).ceil().max(1.0) as usize).min(16_384);
+    let long = cell_long_side(f64::from(r.w.max(r.h)), p.zoom, 1.0);
     let src = match photos.image(id, long) {
         Ok(i) if i.width > 0 && i.height > 0 && i.data.len() == i.width.saturating_mul(i.height) => i,
         Ok(_) => {
@@ -250,16 +298,8 @@ fn draw_photo(img: &mut Rgba8, r: Rect, p: &PhotoCell, photos: &dyn PhotoSource,
             return;
         }
     };
-    let mut turns = p.rotate % 4;
-    if p.rotate_to_fit && ((src.width > src.height) != (r.w > r.h)) && src.width != src.height {
-        turns = (turns + 1) % 4;
-    }
-    let src = match turns {
-        1 => src.rotate_cw(),
-        2 => src.rotate_180(),
-        3 => src.rotate_180().rotate_cw(),
-        _ => src,
-    };
+    let turns = quarter_turns(p, src.width, src.height, f64::from(r.w), f64::from(r.h));
+    let src = turned(src, turns);
     let (iw, ih) = (src.width as f32, src.height as f32);
     let (s, ox, oy) = photo_placement(r, iw, ih, p);
     if !(s.is_finite() && s > 0.0) {
@@ -453,6 +493,111 @@ pub fn render_cells(page: &Page, cells: &[Cell], photos: &dyn PhotoSource, opt: 
 mod tests {
     use super::*;
     use crate::{Insets, Size};
+
+    fn cell_with(rotate: u8, fit: bool) -> PhotoCell {
+        PhotoCell { rotate, rotate_to_fit: fit, ..PhotoCell::default() }
+    }
+
+    /// The turns a photo gets: its own rotation, and a quarter more where Rotate to Fit finds the picture, as that
+    /// rotation leaves it, lying the other way from the cell. The case the raster and the preview once got differently:
+    /// a landscape picture turned a quarter by its own rotation, in a landscape cell, is portrait and wants one more.
+    #[test]
+    fn a_photo_is_turned_by_its_rotation_and_a_quarter_more_where_it_fits_better() {
+        // (rotate, rotate_to_fit, source w×h, cell w×h) -> total quarter turns
+        let cases = [
+            (0, false, (6, 4), (10.0, 5.0), 0),
+            (0, true, (6, 4), (10.0, 5.0), 0),
+            (0, true, (6, 4), (5.0, 10.0), 1),
+            (0, true, (4, 6), (10.0, 5.0), 1),
+            (0, true, (4, 6), (5.0, 10.0), 0),
+            (1, false, (6, 4), (10.0, 5.0), 1),
+            (1, true, (6, 4), (10.0, 5.0), 2),
+            (1, true, (6, 4), (5.0, 10.0), 1),
+            (1, true, (4, 6), (10.0, 5.0), 1),
+            (3, true, (6, 4), (10.0, 5.0), 0),
+            (2, true, (6, 4), (5.0, 10.0), 3),
+            (4, true, (6, 4), (5.0, 10.0), 1),
+            (7, false, (6, 4), (5.0, 10.0), 3),
+            // a square picture is never turned for fit
+            (0, true, (5, 5), (10.0, 5.0), 0),
+            (1, true, (5, 5), (5.0, 10.0), 1),
+            // a square cell counts as a portrait one, as it always has: a landscape picture is turned in it, a portrait one is not
+            (0, true, (6, 4), (5.0, 5.0), 1),
+            (0, true, (4, 6), (5.0, 5.0), 0),
+        ];
+        for (rotate, fit, (sw, sh), (cw, ch), want) in cases {
+            assert_eq!(quarter_turns(&cell_with(rotate, fit), sw, sh, cw, ch), want, "rotate {rotate} fit {fit} source {sw}x{sh} cell {cw}x{ch}");
+        }
+        // the PDF has the picture already turned by the cell's rotation, and asks the same question of it
+        for (w, h, cw, ch) in [(6, 4, 10.0, 5.0), (4, 6, 10.0, 5.0), (5, 5, 10.0, 5.0), (6, 4, 5.0, 5.0)] {
+            assert_eq!(rotate_to_fit_adds_turn(true, w, h, cw, ch), quarter_turns(&cell_with(0, true), w, h, cw, ch) == 1);
+            assert!(!rotate_to_fit_adds_turn(false, w, h, cw, ch));
+        }
+    }
+
+    /// Turning the picture, turning a 16-bit one, and sampling the source through `turn_uv` (the preview's way) agree,
+    /// on a picture that is the same upside down and mirrored nowhere.
+    #[test]
+    fn the_raster_the_deep_image_and_the_previews_texture_turn_alike() {
+        let (w, h) = (3usize, 2usize);
+        let index = |x: usize, y: usize| (y * w + x) as u8 + 1;
+        let src = Rgba8::from_fn(w, h, |x, y| [index(x, y), 0, 0, 255]);
+        let deep = Rgb16 { width: w, height: h, data: (0..w * h).flat_map(|i| [i as u16 + 1, 0, 0]).collect() };
+        for turns in 0..4u8 {
+            let t = turned(src.clone(), turns);
+            let (tw, th) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+            assert_eq!((t.width, t.height), (tw, th), "turns {turns}");
+            let d = deep.rotated(turns);
+            assert_eq!((d.width, d.height), (tw, th));
+            for y in 0..th {
+                for x in 0..tw {
+                    let px = t.data[y * tw + x][0];
+                    assert_eq!(u16::from(px), d.data[(y * tw + x) * 3], "deep, turns {turns} at {x},{y}");
+                    // the preview samples the source where `turn_uv` says, for the middle of this pixel
+                    let (u, v) = turn_uv(turns, (x as f32 + 0.5) / tw as f32, (y as f32 + 0.5) / th as f32);
+                    let (sx, sy) = (((u * w as f32).floor() as usize).min(w - 1), ((v * h as f32).floor() as usize).min(h - 1));
+                    assert_eq!(px, index(sx, sy), "texture, turns {turns} at {x},{y}");
+                }
+            }
+        }
+        assert_eq!(turned(src.clone(), 4).data, src.data, "four quarters is none");
+    }
+
+    /// What a cell asks of its photo: the longer side times zoom times scale, rounded up, at least 1 and at most
+    /// the cap; at, one below and one above each edge, and every number that is not one.
+    #[test]
+    fn a_cell_asks_for_its_longer_side_times_zoom_and_scale() {
+        assert_eq!(cell_long_side(72.0, 1.0, 1.0), 72);
+        assert_eq!(cell_long_side(72.0, 1.0, 300.0 / 72.0), 300);
+        assert_eq!(cell_long_side(72.01, 1.0, 1.0), 73, "rounded up");
+        assert_eq!(cell_long_side(71.99, 1.0, 1.0), 72);
+        // a whole number of pixels stays that number however the scale was worked out
+        for k in [150.0 / 72.0, f64::from(150.0f32 / 72.0f32), 150.0 * (1.0 / 72.0)] {
+            assert_eq!(cell_long_side(432.0, 1.0, k), 900, "4 x 6 in at 150 ppi, scale {k}");
+            assert_eq!(cell_long_side(432.0, 1.0, k * 2.0), 1800);
+        }
+        assert_eq!(cell_long_side(900.0009, 1.0, 1.0), 900, "a thousandth of a pixel over is not another pixel");
+        assert_eq!(cell_long_side(900.002, 1.0, 1.0), 901);
+        assert_eq!(cell_long_side(899.9991, 1.0, 1.0), 900);
+        assert_eq!(cell_long_side(10.0, 2.0, 1.0), 20);
+        // zoom is 1 to 20: 1 at and below the least, 20 at and above the most; not a number is 1
+        assert_eq!(cell_long_side(10.0, 0.5, 1.0), 10);
+        assert_eq!(cell_long_side(10.0, 1.0, 1.0), 10);
+        assert_eq!(cell_long_side(10.0, 20.0, 1.0), 200);
+        assert_eq!(cell_long_side(10.0, 20.5, 1.0), 200);
+        assert_eq!(cell_long_side(10.0, f32::INFINITY, 1.0), 10);
+        assert_eq!(cell_long_side(10.0, f32::NAN, 1.0), 10);
+        // at least 1 pixel, at most the cap
+        for bad in [0.0, -5.0, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!(cell_long_side(bad, 1.0, 1.0), 1, "{bad}");
+        }
+        assert_eq!(cell_long_side(10.0, 1.0, f64::NAN), 1);
+        assert_eq!(cell_long_side(10.0, 1.0, 0.0), 1);
+        assert_eq!(cell_long_side(MAX_PHOTO_PX as f64, 1.0, 1.0), MAX_PHOTO_PX);
+        assert_eq!(cell_long_side(MAX_PHOTO_PX as f64 - 1.0, 1.0, 1.0), MAX_PHOTO_PX - 1);
+        assert_eq!(cell_long_side(MAX_PHOTO_PX as f64 + 1.0, 1.0, 1.0), MAX_PHOTO_PX);
+        assert_eq!(cell_long_side(f64::INFINITY, 20.0, f64::MAX), MAX_PHOTO_PX);
+    }
 
     struct Solid;
     impl PhotoSource for Solid {

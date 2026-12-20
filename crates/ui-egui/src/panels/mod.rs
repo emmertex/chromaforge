@@ -19,6 +19,7 @@ pub mod detail;
 pub mod dialogs;
 pub mod edit;
 pub mod empty_library;
+pub mod export_metadata;
 pub mod face_preview;
 pub mod faces;
 pub mod film;

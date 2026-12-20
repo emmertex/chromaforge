@@ -1,0 +1,3 @@
+## Import, export and formats
+
+- **Custom export metadata:** beside the five Metadata choices, **Custom…** opens a window to tick which groups an export writes: copyright, creator name, contact details, GPS position (latitude and longitude), place names, title and caption, categories, keywords, person keywords, capture date, camera and lens, exposure settings, rating, software name and a DNG's develop settings. It is in the Export dialog, the Export module and the Publish Service settings. `app.export` and export presets take `metadata: "custom"` with `metadataFields`; the MCP `export` tool forwards them. The five choices write the same files as before. Original refuses a custom selection, because it copies the file unchanged.

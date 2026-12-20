@@ -163,3 +163,42 @@ fn the_navigator_previews_the_white_balance_under_the_selector() {
     assert_eq!(h.app.session.catalog.photo(id).map(|p| (p.develop.wb.temp, p.develop.wb.tint)), Some(white));
     assert!(!shown(&h, "navigator:wbPreview") && h.app.wb_hover.is_none(), "the selector put away, the preview goes");
 }
+
+/// The selector's loupe shows the new sample size live: it is drawn on every frame the pointer is over the photo,
+/// including the frame a wheel notch changes the size (it used to vanish for that frame, so the grid flickered).
+#[test]
+fn the_loupe_is_drawn_on_every_frame_of_a_wheel_sizing() {
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let id = h.app.session.visible_cloned()[2];
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T);
+    h.app.ui.view = ViewMode::Detail;
+    h.settle(SETTLE);
+    h.request("ui.key", json!({"key": "w"}), T);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.tool, "wbPicker", "W arms the selector");
+    let img = h.app.image_rect.expect("photo on screen");
+    h.app.synthetic.push(egui::Event::PointerMoved(img.center()));
+    h.settle(SETTLE);
+    let loupe = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w == "canvas:wbLoupe");
+    assert!(loupe(&h), "the loupe is up before the wheel");
+    let start = h.app.ui.wb_sample;
+    let mut sizes = vec![start];
+    // (5 -> 9 -> 15: the size stops at the largest sample, so two notches each change it)
+    for notch in 1..=2 {
+        h.app.synthetic.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        });
+        // the frame that takes the notch, and the ones after it
+        for frame in 0..3 {
+            h.step();
+            assert!(loupe(&h), "notch {notch}, frame {frame}: the loupe is drawn");
+        }
+        sizes.push(h.app.ui.wb_sample);
+    }
+    assert!(sizes.windows(2).all(|w| w[0] != w[1]), "each notch changes the size: {sizes:?}");
+    assert_eq!(h.app.ui.tool, "wbPicker", "still armed");
+}

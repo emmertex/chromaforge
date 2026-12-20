@@ -1844,3 +1844,25 @@ fn legacy_app_dng_keeps_the_sensor_anchored_pattern() {
     assert!(!lcc_raw::dngwrite::is_legacy_software(&lcc_raw::dngwrite::software()));
     assert_eq!(build(&lcc_raw::dngwrite::software()).cfa.unwrap().name(), "BGGR");
 }
+
+/// A DNG written without naming the app (`write_dng_anonymous`: no Software tag, no XMP packet unless given) reads its
+/// pattern and samples exactly as the same raw written by `write_dng`: no tag is no legacy file.
+#[test]
+fn a_dng_without_a_software_tag_reads_like_the_current_writers() {
+    let (w, h) = (20, 12);
+    let mut ifd = base_ifd(w, h, 16, 1, true);
+    ifd.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![u16_bytes(&pattern(w, h, 1, 16), ByteOrder::Little)] });
+    ifd.set(t::WHITE_LEVEL, Value::Short(vec![65535]));
+    ifd.set(t::ACTIVE_AREA, Value::Long(vec![1, 0, h as u32 - 1, w as u32 - 1]));
+    let raw = decode(&dng(ifd, ByteOrder::Little)).unwrap();
+    let named = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions::default()).unwrap();
+    let anonymous = lcc_raw::write_dng_anonymous(&raw, &lcc_raw::DngWriteOptions::default()).unwrap();
+    let ifd0 = |b: &[u8]| lcc_tiff::Tiff::parse(b).unwrap().ifds.remove(0);
+    assert!(ifd0(&named).contains(t::SOFTWARE) && ifd0(&named).contains(t::XMP));
+    assert!(!ifd0(&anonymous).contains(t::SOFTWARE) && !ifd0(&anonymous).contains(t::XMP));
+    let (a, b) = (decode(&named).unwrap(), decode(&anonymous).unwrap());
+    assert_eq!(a.cfa, b.cfa);
+    assert_eq!(a.cfa.unwrap().name(), "BGGR");
+    assert_eq!(a.active_area, b.active_area);
+    assert_eq!(a.data, b.data);
+}
