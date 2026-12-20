@@ -2189,27 +2189,12 @@
    "note": "\"Healed n\" repeats the pill (spot.findBlemishes); \"No blemishes found\" does not"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::custom_aspect::toast_error::<e>",
-   "class": "failure"
+   "key": "crates/ui-egui/src/panels/right.rs::custom_aspect::toast::Give the ratio a name to save it",
+   "class": "refusal",
+   "note": "Save in the aspect menu with no name typed"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::custom_aspect::toast_error::The aspect needs two positive numbers with a ratio between 1:20 and 20:1",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#3",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#4",
    "class": "failure"
   },
   {

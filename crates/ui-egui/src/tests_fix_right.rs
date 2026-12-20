@@ -1110,3 +1110,202 @@ fn create_version_from_a_step_makes_none_when_the_step_cannot_be_reached() {
     right::create_version_from_step(&mut h.app, &ctx, first_edit, "Again");
     assert_eq!(h.app.session.catalog.photo(id).expect("photo").versions.len(), 2);
 }
+
+// ================================================================================================ B4b-3: crop aspects
+
+// #90: the table of built-in ratios agrees with the engine's list (key, width and height say one thing)
+#[test]
+fn every_builtin_ratio_has_its_numbers_and_they_agree_with_its_key() {
+    use lcc_engine::cmd::crop_aspects::{ALWAYS_SHOWN, BUILTIN_ASPECTS};
+    let mut with_numbers = 0;
+    for (label, key) in BUILTIN_ASPECTS {
+        match right::builtin_ratio(key) {
+            None => assert!(ALWAYS_SHOWN.contains(&key), "`{label}` ({key}) has no numbers"),
+            Some((w, h)) => {
+                assert!(!ALWAYS_SHOWN.contains(&key), "{key}");
+                let (kw, kh) = key.split_once('x').expect("a WxH key");
+                assert_eq!((kw.parse::<f64>().expect("w"), kh.parse::<f64>().expect("h")), (w, h), "{key}");
+                assert!(lcc_engine::cmd::crop_aspects::valid_ratio(w, h), "{key}");
+                with_numbers += 1;
+            }
+        }
+    }
+    // no row of the table is without a place in the engine's list
+    assert_eq!(right::BUILTIN_RATIOS.len(), with_numbers);
+    for (key, ..) in right::BUILTIN_RATIOS {
+        assert!(BUILTIN_ASPECTS.iter().any(|(_, k)| *k == key), "{key}");
+    }
+    assert_eq!(right::builtin_ratio("free"), None);
+    assert_eq!(right::builtin_ratio("original"), None);
+    assert_eq!(right::builtin_ratio(""), None);
+    assert_eq!(right::builtin_ratio("7x9"), None);
+}
+
+// #195: what is a number in the custom ratio's boxes: a comma is a decimal point only when it can't be a thousands separator
+#[test]
+fn a_ratio_number_takes_a_decimal_comma_but_not_a_thousands_separator() {
+    for (text, want) in [
+        ("3", 3.0),
+        ("2.5", 2.5),
+        ("2,5", 2.5),
+        (" 4 ", 4.0),
+        ("1,0", 1.0),
+        ("1,25", 1.25),
+        ("1,2500", 1.25),
+        ("1,00", 1.0),
+        (",5", 0.5),
+        (".5", 0.5),
+        ("5.", 5.0),
+        ("0", 0.0),
+        ("007", 7.0),
+    ] {
+        assert_eq!(right::ratio_number(text), Some(want), "{text:?}");
+    }
+    let long = "9".repeat(400);
+    let long_decimal = format!("1,{}", "9".repeat(5000));
+    for text in [
+        // the thousands separator (and the ambiguous three digits after one comma)
+        "1,000",
+        "0,500",
+        "20,000",
+        "1,000,000",
+        "1.000,5",
+        "1,2,3",
+        "1,5.5",
+        // not plain positive numbers
+        "",
+        " ",
+        ",",
+        ".",
+        "..",
+        "1..2",
+        "1.2.3",
+        "-3",
+        "+3",
+        "1e3",
+        "inf",
+        "NaN",
+        "infinity",
+        "3 2",
+        "3x",
+        "x",
+        // digits of other scripts
+        "٣",
+        "３",
+        "1,٥",
+        "४",
+        // too many digits to be a number
+        long.as_str(),
+    ] {
+        assert_eq!(right::ratio_number(text), None, "{text:?}");
+    }
+    // a very long decimal part is a number (a huge one), never a panic
+    let _ = right::ratio_number(&long_decimal);
+}
+
+/// The crop panel (Classic) with the aspect menu open.
+fn aspect_menu_open() -> Headless {
+    let mut h = Headless::new(app(), [1200.0, 1000.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "panel.crop", json!({}));
+    h.settle(SETTLE);
+    click_id(&mut h, "dropdown:cropAspect");
+    assert!(!widgets_like(&h, "cropAspectPreset:").is_empty(), "the aspect menu is open");
+    h
+}
+
+fn click_id(h: &mut Headless, id: &str) {
+    let r = h.request("ui.clickWidget", json!({"id": id}), T);
+    assert_eq!(r["ok"], true, "{id}: {r}");
+    h.step();
+    h.step();
+}
+
+fn widgets_like(h: &Headless, prefix: &str) -> Vec<String> {
+    h.app.widgets.iter().filter(|(w, _)| w.contains(prefix)).map(|(w, _)| w.clone()).collect()
+}
+
+fn type_in(h: &mut Headless, field: &str, text: &str) {
+    click_id(h, field);
+    for key in ["a", "Backspace"] {
+        let r = h.request("ui.key", json!({"key": key, "cmd": key == "a"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    let r = h.request("ui.text", json!({"text": text}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+}
+
+fn toasts_now(h: &Headless) -> Vec<(crate::toast::ToastKind, String)> {
+    h.app.ui.toasts.iter().map(|t| (t.kind, t.text.clone())).collect()
+}
+
+// #195: "1,000" in a box is refused with the message, not read as 1; a decimal comma still works
+#[test]
+fn a_thousands_separator_in_the_custom_ratio_is_refused() {
+    let mut h = aspect_menu_open();
+    let before = h.app.crop_tool_aspect();
+    h.app.ui.toasts.clear();
+    type_in(&mut h, "field:cropCustomW", "1,000");
+    type_in(&mut h, "field:cropCustomH", "1");
+    click_id(&mut h, "button:cropCustomApply");
+    assert_eq!(h.app.crop_tool_aspect(), before, "nothing applied");
+    let toasts = toasts_now(&h);
+    assert!(toasts.iter().any(|(k, t)| *k == crate::toast::ToastKind::Error && t.contains("two positive numbers")), "{toasts:?}");
+    assert!(!widgets_like(&h, "cropAspectPreset:").is_empty(), "the menu stays open");
+    // a decimal comma is a decimal
+    h.app.ui.toasts.clear();
+    type_in(&mut h, "field:cropCustomW", "1,5");
+    type_in(&mut h, "field:cropCustomH", "1");
+    click_id(&mut h, "button:cropCustomApply");
+    assert_eq!(h.app.crop_tool_aspect(), Some((150, 100)));
+    assert!(toasts_now(&h).is_empty(), "{:?}", toasts_now(&h));
+    // hostile: other scripts' digits, an exponent, a long run of digits
+    let long = "9".repeat(400);
+    for typed in ["٣", "1e3", "inf", long.as_str()] {
+        let mut h = aspect_menu_open();
+        let before = h.app.crop_tool_aspect();
+        type_in(&mut h, "field:cropCustomW", typed);
+        click_id(&mut h, "button:cropCustomApply");
+        assert_eq!(h.app.crop_tool_aspect(), before, "{typed:?}");
+    }
+}
+
+// #196: Save with no name says so (it did nothing, silently) and keeps what was typed
+#[test]
+fn saving_a_ratio_with_no_name_says_so() {
+    let mut h = aspect_menu_open();
+    h.app.ui.toasts.clear();
+    type_in(&mut h, "field:cropCustomW", "4");
+    type_in(&mut h, "field:cropCustomH", "5");
+    click_id(&mut h, "button:cropCustomSave");
+    assert!(h.app.session.crop_aspects.custom.is_empty(), "nothing saved");
+    let toasts = toasts_now(&h);
+    assert!(toasts.iter().any(|(_, t)| t == "Give the ratio a name to save it"), "{toasts:?}");
+    assert!(!widgets_like(&h, "cropAspectPreset:").is_empty(), "the menu stays open");
+    // a name in white space only is no name
+    h.app.ui.toasts.clear();
+    type_in(&mut h, "field:cropCustomName", "   ");
+    click_id(&mut h, "button:cropCustomSave");
+    assert!(h.app.session.crop_aspects.custom.is_empty());
+    assert!(toasts_now(&h).iter().any(|(_, t)| t == "Give the ratio a name to save it"));
+    // with a name it saves, and applies
+    h.app.ui.toasts.clear();
+    type_in(&mut h, "field:cropCustomName", "Print");
+    click_id(&mut h, "button:cropCustomSave");
+    assert_eq!(h.app.session.crop_aspects.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Print"]);
+    assert!(toasts_now(&h).is_empty(), "{:?}", toasts_now(&h));
+}
+
+// #148: Edit List offers a Show box for every built-in ratio the engine allows to hide, and for none it always shows
+#[test]
+fn edit_list_has_a_show_box_for_exactly_the_hideable_built_ins() {
+    use lcc_engine::cmd::crop_aspects::{ALWAYS_SHOWN, BUILTIN_ASPECTS};
+    let mut h = aspect_menu_open();
+    click_id(&mut h, "button:cropAspectEdit");
+    for (label, key) in BUILTIN_ASPECTS {
+        let has_box = widget(&h, &format!("check:cropAspectShow:{key}")).is_some();
+        assert_eq!(has_box, !ALWAYS_SHOWN.contains(&key), "`{label}` ({key})");
+    }
+}

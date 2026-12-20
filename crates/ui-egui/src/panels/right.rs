@@ -10,7 +10,7 @@ use crate::state::RightPanel;
 use crate::text_field::{Ending, TextField};
 use crate::theme::Tokens;
 use crate::widgets::{divider, register, slider, text_button};
-use lcc_engine::cmd::crop_aspects::{BUILTIN_ASPECTS, CustomAspect};
+use lcc_engine::cmd::crop_aspects::{ALWAYS_SHOWN, BUILTIN_ASPECTS, CustomAspect};
 
 #[path = "classic_crop.rs"]
 mod classic_crop;
@@ -358,6 +358,41 @@ fn inset(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     }
 }
 
+/// The width and height of each built-in ratio of [`BUILTIN_ASPECTS`], by its key (the engine's list keeps the label and the
+/// `crop.aspect` value, not the numbers; a test holds this table to it): `None` for Free and Original, which have none.
+pub(crate) const BUILTIN_RATIOS: [(&str, f64, f64); 8] = [
+    ("1x1", 1.0, 1.0),
+    ("4x5", 4.0, 5.0),
+    ("8.5x11", 8.5, 11.0),
+    ("5x7", 5.0, 7.0),
+    ("2x3", 2.0, 3.0),
+    ("4x3", 4.0, 3.0),
+    ("16x9", 16.0, 9.0),
+    ("16x10", 16.0, 10.0),
+];
+
+/// The width and height of the built-in ratio `key`, if it has any.
+pub(crate) fn builtin_ratio(key: &str) -> Option<(f64, f64)> {
+    BUILTIN_RATIOS.iter().find(|(k, ..)| *k == key).map(|&(_, w, h)| (w, h))
+}
+
+/// The number typed in a custom ratio's Width or Height box, or `None` when it is not one: digits with at most one decimal
+/// point, which may be a comma (`1,5` is 1.5). A comma that stands before exactly three digits (`1,000`) is a thousands
+/// separator and no decimal, and a comma with a point (`1.000,5`) or several commas say nothing sure, so none of these is
+/// guessed at. No sign, exponent, `inf`, `NaN`, spaces inside or letters of another script: ratios are plain positive numbers.
+pub(crate) fn ratio_number(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let decimal: std::borrow::Cow<str> = match t.matches(',').count() {
+        0 => t.into(),
+        1 if !t.contains('.') && t.split_once(',').is_some_and(|(_, after)| after.len() != 3) => t.replace(',', ".").into(),
+        _ => return None,
+    };
+    if decimal.is_empty() || !decimal.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    decimal.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 /// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
 /// "Original" for the photo's own shape, else the name of a ratio the user saved, else a built-in
 /// ratio's name, when the ratio matches one in either orientation; otherwise the ratio as
@@ -381,8 +416,7 @@ pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>, cu
         return a.name.clone();
     }
     for (label, key) in BUILTIN_ASPECTS {
-        if let Some((x, y)) = key.split_once('x')
-            && let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>())
+        if let Some((x, y)) = builtin_ratio(key)
             && is(x / y)
         {
             return label.to_string();
@@ -409,24 +443,26 @@ fn custom_aspect(app: &mut LccApp, ui: &mut egui::Ui) {
         let go = text_button(ui, "cropCustomSave", "Save", false);
         save = go.clicked() || n.ending == Some(Ending::Return);
     });
-    let save = save && !name.trim().is_empty();
     if !(save || apply) {
         ui.data_mut(|d| d.insert_temp(key, (w, h, name)));
         return;
     }
-    let num = |t: &str| t.trim().replace(',', ".").parse::<f64>().ok();
-    let done = match (num(&w), num(&h)) {
-        (Some(x), Some(y)) if lcc_engine::cmd::crop_aspects::valid_ratio(x, y) => {
-            let saved = if save { app.run("crop.saveAspect", json!({"name": name.trim(), "aspect": [x, y]})) } else { Ok(json!(null)) };
-            match saved.and_then(|_| app.run("crop.aspect", json!({"aspect": [x, y]}))) {
-                Ok(_) => true,
-                Err(e) => {
-                    app.toast_error(ui.ctx(), e);
-                    false
-                }
+    // Save with no name: say so, and leave what was typed as it is (it used to do nothing, with no word)
+    if save && name.trim().is_empty() {
+        app.toast(ui.ctx(), crate::i18n::tr("Give the ratio a name to save it"));
+        ui.data_mut(|d| d.insert_temp(key, (w, h, name)));
+        return;
+    }
+    let done = match ratio_number(&w).zip(ratio_number(&h)).filter(|(x, y)| lcc_engine::cmd::crop_aspects::valid_ratio(*x, *y)) {
+        Some((x, y)) => {
+            let mut steps = Vec::with_capacity(2);
+            if save {
+                steps.push(("crop.saveAspect", json!({"name": name.trim(), "aspect": [x, y]})));
             }
+            steps.push(("crop.aspect", json!({"aspect": [x, y]})));
+            app.run_sequence_reported(ui.ctx(), steps).is_some()
         }
-        _ => {
+        None => {
             app.toast_error(ui.ctx(), crate::i18n::tr("The aspect needs two positive numbers with a ratio between 1:20 and 20:1"));
             false
         }
@@ -455,23 +491,21 @@ fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         for (label, key) in BUILTIN_ASPECTS {
             let hidden = app.session.crop_aspects.is_hidden(key);
             if editing {
-                if matches!(key, "free" | "original") {
+                if ALWAYS_SHOWN.contains(&key) {
                     ui.add_enabled(false, egui::Checkbox::new(&mut true, crate::i18n::tr(label)));
                     continue;
                 }
                 let mut shown = !hidden;
                 let r = ui.checkbox(&mut shown, crate::i18n::tr(label));
                 register(ui.ctx(), format!("check:cropAspectShow:{key}"), r.rect);
-                if r.changed()
-                    && let Err(e) = app.run("crop.hideAspect", json!({"aspect": key, "hidden": !shown}))
-                {
-                    app.toast_error(ui.ctx(), e);
+                if r.changed() {
+                    app.run_reported(ui.ctx(), "crop.hideAspect", json!({"aspect": key, "hidden": !shown}));
                 }
             } else if !hidden {
                 let r = ui.button(crate::i18n::tr(label));
                 register(ui.ctx(), format!("cropAspectPreset:{key}"), r.rect);
                 if r.clicked() {
-                    let _ = app.run("crop.aspect", json!({"aspect": key}));
+                    app.run_reported(ui.ctx(), "crop.aspect", json!({"aspect": key}));
                     ui.close();
                 }
             }
@@ -486,22 +520,14 @@ fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     ui.label(&a.name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if text_button(ui, &format!("cropAspectDelete-{i}"), "Delete", false).clicked()
-                            && let Err(e) = app.run("crop.deleteAspect", json!({"name": a.name}))
-                        {
-                            app.toast_error(ui.ctx(), e);
+                        if text_button(ui, &format!("cropAspectDelete-{i}"), "Delete", false).clicked() {
+                            app.run_reported(ui.ctx(), "crop.deleteAspect", json!({"name": a.name}));
                         }
-                        if i < last
-                            && text_button(ui, &format!("cropAspectDown-{i}"), "↓", false).clicked()
-                            && let Err(e) = app.run("crop.moveAspect", json!({"name": a.name, "to": i + 1}))
-                        {
-                            app.toast_error(ui.ctx(), e);
+                        if i < last && text_button(ui, &format!("cropAspectDown-{i}"), "↓", false).clicked() {
+                            app.run_reported(ui.ctx(), "crop.moveAspect", json!({"name": a.name, "to": i + 1}));
                         }
-                        if i > 0
-                            && text_button(ui, &format!("cropAspectUp-{i}"), "↑", false).clicked()
-                            && let Err(e) = app.run("crop.moveAspect", json!({"name": a.name, "to": i - 1}))
-                        {
-                            app.toast_error(ui.ctx(), e);
+                        if i > 0 && text_button(ui, &format!("cropAspectUp-{i}"), "↑", false).clicked() {
+                            app.run_reported(ui.ctx(), "crop.moveAspect", json!({"name": a.name, "to": i - 1}));
                         }
                     });
                 });
@@ -509,7 +535,7 @@ fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
                 let r = ui.button(&a.name);
                 register(ui.ctx(), format!("cropAspectSaved:{i}"), r.rect);
                 if r.clicked() {
-                    let _ = app.run("crop.aspect", json!({"aspect": a.aspect}));
+                    app.run_reported(ui.ctx(), "crop.aspect", json!({"aspect": a.aspect}));
                     ui.close();
                 }
             }
@@ -523,160 +549,6 @@ fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     if text_button(ui, "cropAspectEdit", if editing { "Done" } else { "Edit List" }, editing).clicked() {
         ui.data_mut(|d| d.insert_temp(editing_id, !editing));
     }
-}
-
-#[allow(dead_code)]
-fn crop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
-    let d = app.session.develop_of(id).unwrap_or_default();
-    header(ui, "Crop");
-    padded(ui, |ui| {
-        let original = app.session.catalog.photo(id).map(|p| {
-            let (w, h) = (p.width.max(1) as f64, p.height.max(1) as f64);
-            if d.orientation.swaps_axes() { h / w } else { w / h }
-        });
-        ui.horizontal(|ui| {
-            ui.label(crate::i18n::tr("Aspect Ratio"));
-            let cur = aspect_label(app.crop_tool_aspect(), original, &app.session.crop_aspects.custom);
-            let t = Tokens::get(ui.ctx());
-            let saved = app.session.crop_aspects.custom.iter().any(|a| a.name == cur);
-            let text = if saved { cur.as_str() } else { crate::i18n::tr(&cur) };
-            let r = crate::widgets::dropdown(ui, "cropAspect", text, t.font(12.5), t.text);
-
-            if r.clicked() {
-                ui.data_mut(|d| d.insert_temp(egui::Id::new(ASPECT_EDITING), false));
-            }
-            egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| aspect_menu(app, ui));
-            let locked = app.crop_tool_aspect().is_some();
-            let (icon, label) = if locked { (Icon::Link, "Aspect Locked") } else { (Icon::Unlink, "Lock Aspect") };
-            if cmd_icon(app, ui, "cropLock", icon, label, None, locked).clicked() {
-                let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let row = [
-                ("cropRotateLeft", Icon::RotateLeft, "Rotate Left", "photo.rotateLeft", false),
-                ("cropRotateRight", Icon::RotateRight, "Rotate Right", "photo.rotateRight", false),
-                ("cropFlipH", Icon::FlipH, "Flip Horizontal", "photo.flipHorizontal", d.crop.flip_h),
-                ("cropFlipV", Icon::FlipV, "Flip Vertical", "photo.flipVertical", d.crop.flip_v),
-                ("cropSwapAspect", Icon::SwapAspect, "Rotate Crop Aspect", "crop.rotateAspect", false),
-                ("cropReset", Icon::Reset, "Reset Crop", "crop.reset", false),
-            ];
-            for (id, icon, label, command, on) in row {
-                if cmd_icon(app, ui, id, icon, label, Some(command), on).clicked() {
-                    let _ = app.run(command, json!({}));
-                }
-            }
-        });
-    });
-    let ang = lcc_develop::controls::find("crop.angle").copied();
-    if let Some(spec) = ang {
-        let out = slider(ui, &spec, d.crop.geometry.angle, true, Some("Straighten"));
-        super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("crop.straighten", json!({"angle": v})));
-        padded(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::tr("Angle"));
-                let mut angle = d.crop.geometry.angle;
-                let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let r = ui.add(
-                    egui::DragValue::new(&mut angle)
-                        .range(spec.min..=spec.max)
-                        .clamp_existing_to_range(false)
-                        .speed(0.05)
-                        .fixed_decimals(2)
-                        .custom_formatter(|v, _| super::detail::crop_angle_label(v).trim_end_matches('°').to_string())
-                        .suffix("°")
-                        .custom_parser(|text| crate::widgets::typed_value(&spec, text.trim().trim_end_matches('°')))
-                        .update_while_editing(false),
-                );
-                crate::widgets::register(ui.ctx(), "cropAngleField", r.rect);
-                if r.drag_started() {
-                    let _ = app.run("develop.beginInteraction", json!({"label": "Straighten"}));
-                }
-                let cancel = egui::Id::new("cropAngleFieldEscaped");
-                let escaped = ui.data_mut(|m| m.remove_temp::<bool>(cancel)).unwrap_or(false);
-                if escape && r.lost_focus() {
-                    ui.data_mut(|m| m.insert_temp(cancel, true));
-                }
-                if r.changed() && !escaped && angle.is_finite() && angle != d.crop.geometry.angle {
-                    let _ = app.run("crop.straighten", json!({"angle": (angle.clamp(spec.min, spec.max) * 100.0).round() / 100.0}));
-                }
-                if r.drag_stopped() {
-                    let _ = app.run("develop.endInteraction", json!({}));
-                }
-            });
-        });
-    }
-    padded(ui, |ui| {
-        ui.horizontal(|ui| {
-            let on = app.ui.tool == "straighten";
-            if cmd_icon(app, ui, "straightenTool", Icon::Straighten, "Straighten Tool", None, on)
-                .on_hover_text(crate::i18n::tr("Drag along the horizon; double-click for Auto"))
-                .clicked()
-            {
-                app.ui.tool = if on { String::new() } else { "straighten".into() };
-            }
-            if cmd_icon(app, ui, "straightenAuto", Icon::Auto, "Auto Straighten", Some("crop.autoStraighten"), false).clicked() {
-                app.auto_straighten(ui.ctx());
-            }
-        });
-    });
-    padded(ui, |ui| {
-        ui.label(crate::i18n::tr("Overlay"));
-        {
-            use crate::state::CropOverlay as O;
-            let opts = [
-                (O::Thirds, Icon::OverlayThirds, "Thirds", "thirds"),
-                (O::Grid, Icon::OverlayGrid, "Grid", "grid"),
-                (O::Golden, Icon::OverlayGolden, "Golden", "golden"),
-                (O::Diagonal, Icon::OverlayDiagonal, "Diagonal", "diagonal"),
-                (O::Triangle, Icon::OverlayTriangle, "Triangle", "triangle"),
-                (O::Spiral, Icon::OverlaySpiral, "Spiral", "spiral"),
-                (O::None, Icon::OverlayNone, "None", "none"),
-            ];
-            let items: Vec<(Icon, &str, &str)> = opts.iter().map(|(_, i, l, k)| (*i, *l, *k)).collect();
-            let active = opts.iter().position(|(o, ..)| *o == app.ui.crop_overlay);
-            if let Some(i) = crate::widgets::icon_segmented(ui, "cropOverlay", &items, active)
-                && let Some(o) = opts.get(i)
-            {
-                app.ui.crop_overlay = o.0;
-            }
-            if matches!(app.ui.crop_overlay, O::Triangle | O::Spiral)
-                && cmd_icon(app, ui, "cropOverlayOrient", Icon::FlipH, "Flip Overlay (⇧O)", None, false).clicked()
-            {
-                let _ = app.run("view.cropOverlayOrientation", json!({}));
-            }
-        }
-    });
-    padded(ui, |ui| {
-        ui.label(crate::i18n::tr("Crop Mask"));
-        let levels = crate::state::CROP_MASK_OPACITY_LEVELS;
-        let labels: Vec<String> = levels.iter().map(|v| if *v == 0 { crate::i18n::tr("Off").to_string() } else { format!("{v}%") }).collect();
-        let items: Vec<(&str, String)> = labels.iter().map(|l| (l.as_str(), format!("cropMask{l}"))).collect();
-        let items: Vec<(&str, &str)> = items.iter().map(|(l, k)| (*l, k.as_str())).collect();
-        let active = levels.iter().position(|v| *v == app.ui.crop_mask_opacity);
-        if let Some(level) = crate::widgets::segmented(ui, "cropMask", &items, active, 6).and_then(|i| levels.get(i)) {
-            let _ = app.run("view.cropMaskOpacity", json!({"opacity": level}));
-        }
-    });
-    divider(ui);
-    header(ui, "Geometry");
-    crate::video_ui::video_gate(ui, false, |ui| {
-        padded(ui, |ui| {
-            classic_crop::upright_controls(app, ui, &d);
-            ui.add_space(6.0);
-            let mut c = d.geometry.constrain_crop;
-            if ui.checkbox(&mut c, crate::i18n::tr("Constrain Crop")).changed() {
-                let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
-            }
-        });
-        for spec in lcc_develop::controls::in_section(lcc_develop::Section::Geometry).filter(|c| c.id != "crop.angle") {
-            let v = lcc_develop::controls::get(&d, spec.id).unwrap_or(spec.default);
-            let out = slider(ui, spec, v, true, None);
-            super::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})));
-        }
-    });
 }
 
 /// Every mode a spot can have, to hold the two tables below (and [`REMOVE_MODES`]) to it.
