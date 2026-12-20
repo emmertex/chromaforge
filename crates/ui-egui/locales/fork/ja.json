@@ -2557,6 +2557,7 @@
   "Nothing new is allowed: it asks when it needs one.": "新たに許可されるものはありません。必要になったときに確認されます。",
   "Nothing of it is kept on this device.": "このデバイスには何も保持されません。",
   "Nothing remembered yet. Select a thing with any mask, then choose Remember as… in the mask's menu.": "まだ何も記憶されていません。任意のマスクで対象を選択し、マスクのメニューで「名前を付けて記憶…」を選んでください。",
+  "Nothing to add: type a keyword, or several with commas between them": "追加するものがありません。キーワードを入力してください（複数はカンマで区切ります）",
   "Nothing to import": "読み込むものはありません",
   "Nothing to publish": "公開するものはありません",
   "Nothing will be downloaded.": "何もダウンロードされません。",

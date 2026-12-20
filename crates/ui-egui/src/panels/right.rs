@@ -1655,6 +1655,75 @@ fn keywords(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     super::keyword_list::show(app, ui);
 }
 
+/// What the Add keyword box keeps from one frame to the next (in egui memory): what was typed when the offers under it were
+/// drawn, which offer the arrow keys stand on, where the offers were drawn (a click on them is not a click away from the box),
+/// the pass they were drawn in, and whether the box itself was scrolled out of sight (its offers are not drawn then).
+#[derive(Clone, Debug)]
+struct OffersState {
+    typed: String,
+    at: Option<String>,
+    drawn: Rect,
+    pass: u64,
+    hidden: bool,
+}
+
+impl Default for OffersState {
+    fn default() -> Self {
+        OffersState { typed: String::new(), at: None, drawn: Rect::NOTHING, pass: 0, hidden: false }
+    }
+}
+
+/// How many suggestions the Keywording box offers: three to a row, three rows (both looks).
+const SUGGESTIONS: usize = 9;
+
+/// One suggestion of the Keywording box: the keyword it adds, its whole name (the hover) and what its chip says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SuggestionChip {
+    pub(crate) keyword: String,
+    pub(crate) whole: String,
+    pub(crate) text: String,
+}
+
+/// The suggestions as both looks show them: a chip says the keyword's own name when the box is grouped and no other
+/// suggestion has the same name, else the whole path; a path is always written with ` › ` between its parts, never the
+/// catalog's `|`.
+pub(crate) fn suggestion_chips(suggestions: &[String], grouped: bool) -> Vec<SuggestionChip> {
+    let names = if grouped { super::keywording::suggestion_names(suggestions) } else { Vec::new() };
+    suggestions
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let shown = names.get(i).filter(|n| !n.contains(" › ")).map_or(k.as_str(), String::as_str);
+            SuggestionChip { keyword: k.clone(), whole: k.replace('|', " › "), text: shown.replace('|', " › ") }
+        })
+        .collect()
+}
+
+/// The keyword the painter is painting with, if it is painting keywords.
+fn keyword_painting(app: &LccApp) -> Option<String> {
+    app.ui.lib.painter.as_ref().filter(|p| p.kind == crate::libtools::PaintKind::Keywords).map(|p| p.value.clone())
+}
+
+/// The Paint / Stop key and Return in the painter's field (both looks): Stop always stops; Paint starts only with a keyword to
+/// paint (an empty field made a painter with nothing in it in Classic).
+fn paint_keyword(app: &mut LccApp, ctx: &egui::Context, painting: bool, typed: &str) {
+    if !painting && typed.trim().is_empty() {
+        return;
+    }
+    let keyword = if painting { serde_json::Value::Null } else { json!(typed) };
+    app.run_reported(ctx, "tool.keywordPainter", json!({"keyword": keyword}));
+}
+
+/// What Return or an offer gives: nothing when the text has no keyword in it (the field keeps what was typed and a message
+/// says why), else the keywords to add. `true` when the keywords were given.
+fn give_keywords(app: &mut LccApp, ctx: &egui::Context, keywords: Vec<String>) -> bool {
+    if keywords.is_empty() {
+        app.toast(ctx, crate::i18n::tr("Nothing to add: type a keyword, or several with commas between them"));
+        return false;
+    }
+    app.run_reported(ctx, "photo.setMeta", json!({"addKeywords": keywords})).is_some()
+}
+
 pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let dense = crate::look::dense(ui).is_some();
@@ -1668,16 +1737,15 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
         let field = crate::text_field::id("field:keyword");
         let oid = egui::Id::new("kw-offers");
         let pass = ui.ctx().cumulative_pass_nr();
-        let (typed_then, at_then, drawn, drawn_pass, hidden): (String, Option<String>, Rect, u64, bool) =
-            ui.data(|d| d.get_temp(oid)).unwrap_or((String::new(), None, Rect::NOTHING, 0, false));
-        let last_frame = drawn_pass.checked_add(1) == Some(pass);
+        let before: OffersState = ui.data(|d| d.get_temp(oid)).unwrap_or_default();
+        let last_frame = before.pass.checked_add(1) == Some(pass);
         let clicking = last_frame
-            && ui.input(|i| (i.pointer.any_down() || i.pointer.any_released()) && i.pointer.interact_pos().is_some_and(|p| drawn.contains(p)));
+            && ui.input(|i| (i.pointer.any_down() || i.pointer.any_released()) && i.pointer.interact_pos().is_some_and(|p| before.drawn.contains(p)));
         let typed = super::keywording::typing(&text).to_string();
-        let offers = ((ui.memory(|m| m.has_focus(field)) || clicking) && !(last_frame && hidden))
+        let offers = ((ui.memory(|m| m.has_focus(field)) || clicking) && !(last_frame && before.hidden))
             .then(|| app.caches.completions(&app.session.catalog, &have, &typed))
             .filter(|o| !o.keywords.is_empty() || o.create.is_some());
-        let mut at = at_then.filter(|k| typed_then == typed && offers.as_ref().is_some_and(|o| o.keywords.contains(k)));
+        let mut at = before.at.filter(|k| before.typed == typed && offers.as_ref().is_some_and(|o| o.keywords.contains(k)));
         let mut picked = None;
         if let Some(o) = offers.as_ref().filter(|o| !o.keywords.is_empty()) {
             let pressed = |ui: &mut egui::Ui, key: egui::Key| {
@@ -1729,7 +1797,7 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             drawn = rect;
             picked = picked.or(clicked);
         }
-        ui.data_mut(|d| d.insert_temp(oid, (typed.clone(), at, drawn, pass, !in_sight)));
+        ui.data_mut(|d| d.insert_temp(oid, OffersState { typed: typed.clone(), at, drawn, pass, hidden: !in_sight }));
         let returned = r.ending == Some(crate::text_field::Ending::Return) && !text.trim().is_empty();
         let as_typed = |app: &LccApp, text: &str| -> Vec<String> {
             text.split(',').map(|s| app.session.catalog.typed_keyword(s)).filter(|s| !s.is_empty()).collect()
@@ -1744,15 +1812,12 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             None if returned => Some(as_typed(app, &text)),
             None => None,
         };
-        if let Some(kws) = adding {
-            match app.run("photo.setMeta", json!({"addKeywords": kws})) {
-                Ok(_) => {
-                    text.clear();
-                    if !returned {
-                        ui.data_mut(|d| d.insert_temp(bid, pass));
-                    }
-                }
-                Err(e) => app.toast_error(ui.ctx(), e),
+        if let Some(kws) = adding
+            && give_keywords(app, ui.ctx(), kws)
+        {
+            text.clear();
+            if !returned {
+                ui.data_mut(|d| d.insert_temp(bid, pass));
             }
         }
         ui.data_mut(|d| d.insert_temp(kid, text));
@@ -1774,7 +1839,7 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let pid = egui::Id::new("kw-painter");
-            let painting = app.ui.lib.painter.as_ref().filter(|p| p.kind == crate::libtools::PaintKind::Keywords).map(|p| p.value.clone());
+            let painting = keyword_painting(app);
             let mut k: String = ui.data(|d| d.get_temp(pid)).unwrap_or_else(|| painting.clone().unwrap_or_default());
             let field = ui
                 .add_enabled_ui(painting.is_none(), |ui| {
@@ -1786,36 +1851,33 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
                 .inner;
             ui.data_mut(|d| d.insert_temp(pid, k.clone()));
             let label = if painting.is_some() { "Stop" } else { "Paint" };
-            let returned = field.ending == Some(crate::text_field::Ending::Return) && painting.is_none() && !k.trim().is_empty();
+            let returned = field.ending == Some(crate::text_field::Ending::Return) && painting.is_none();
             if text_button(ui, "keywordPaint", label, painting.is_some())
                 .on_hover_text(crate::i18n::tr("Click photos in the grid to toggle the keyword; Esc stops"))
                 .clicked()
                 || returned
             {
-                let _ = app.run("tool.keywordPainter", json!({"keyword": if painting.is_some() { serde_json::Value::Null } else { json!(k) }}));
+                paint_keyword(app, ui.ctx(), painting.is_some(), &k);
             }
         });
         ui.add_space(10.0);
-        let suggestions = (*app.caches.suggestions(&app.session.catalog, &have, "", 9)).clone();
+        let suggestions = (*app.caches.suggestions(&app.session.catalog, &have, "", SUGGESTIONS)).clone();
         if !suggestions.is_empty() {
             ui.label(egui::RichText::new(crate::i18n::tr("Suggestions")).color(t.text_dim));
-            let grouped = app.ui.settings.keyword_chips == crate::state::KeywordChips::Grouped;
-            let names = if grouped { super::keywording::suggestion_names(&suggestions) } else { Vec::new() };
+            let chips = suggestion_chips(&suggestions, app.ui.settings.keyword_chips == crate::state::KeywordChips::Grouped);
             let bw = ((ui.available_width() - 8.0) / 3.0).floor().max(40.0);
             let font = t.font(11.5);
             egui::Grid::new("kw-suggest-grid").num_columns(3).spacing([4.0, 4.0]).show(ui, |ui| {
-                for (i, k) in suggestions.into_iter().enumerate() {
-                    let whole = k.replace('|', " › ");
-                    let shown = names.get(i).filter(|n| !n.contains(" › ")).map_or(k.as_str(), String::as_str);
-                    let name = super::keywording::chip_label(shown, false, bw - 12.0, |s| {
+                for (i, chip) in chips.iter().enumerate() {
+                    let name = super::keywording::chip_label(&chip.text, false, bw - 12.0, |s| {
                         ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text_label).size().x
                     });
                     let r = ui
                         .add_sized([bw, 22.0], egui::Button::new(egui::RichText::new(name).font(font.clone()).color(t.text_label)).truncate())
-                        .on_hover_text(&whole);
-                    register(ui.ctx(), format!("kwSuggest:{k}"), r.rect);
+                        .on_hover_text(&chip.whole);
+                    register(ui.ctx(), format!("kwSuggest:{}", chip.keyword), r.rect);
                     if r.clicked() {
-                        let _ = app.run("photo.setMeta", json!({"addKeywords": [k]}));
+                        app.run_reported(ui.ctx(), "photo.setMeta", json!({"addKeywords": [chip.keyword]}));
                     }
                     if i % 3 == 2 {
                         ui.end_row();
@@ -1873,7 +1935,7 @@ fn keywording_dense(app: &mut LccApp, ui: &mut egui::Ui, selection: &[PhotoId], 
     let sets = lcc_engine::cmd::keywords::keyword_sets_json(&app.session);
     let current = sets.get("current").and_then(|c| c.as_str()).unwrap_or_default().to_string();
     let chips = app.caches.keyword_chips(&app.session.catalog, selection);
-    let suggestions = (*app.caches.suggestions(&app.session.catalog, have, "", 9)).clone();
+    let suggestions = (*app.caches.suggestions(&app.session.catalog, have, "", SUGGESTIONS)).clone();
     form::card(ui, None, |ui| {
         // the set's drop-down
         form::row(ui, "Keyword Set", g.control_h, |ui, rect| {
@@ -1886,7 +1948,7 @@ fn keywording_dense(app: &mut LccApp, ui: &mut egui::Ui, selection: &[PhotoId], 
         let mut kws: Vec<String> =
             sets.get("keywords").and_then(|k| k.as_array()).into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
         let none_in_set = kws.is_empty();
-        kws.resize(9, String::new());
+        kws.resize(lcc_engine::cmd::keywords::KEYWORD_SET_SLOTS, String::new());
         let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
         let key = |i: usize| crate::menubar::shortcut_text(&format!("Alt+{}", i + 1), mac);
         // a set with nothing in it is one quiet line, not nine empty keys
@@ -1933,11 +1995,11 @@ fn keywording_dense(app: &mut LccApp, ui: &mut egui::Ui, selection: &[PhotoId], 
             })
         };
         if let Some(n) = toggled {
-            let _ = app.run("keyword.toggleFromSet", json!({"index": n}));
+            app.run_reported(ui.ctx(), "keyword.toggleFromSet", json!({"index": n}));
         }
         // the painter: click photos in the grid to give them (or take away) a keyword
         let pid = egui::Id::new("kw-painter");
-        let painting = app.ui.lib.painter.as_ref().filter(|p| p.kind == crate::libtools::PaintKind::Keywords).map(|p| p.value.clone());
+        let painting = keyword_painting(app);
         let mut k: String = ui.data(|d| d.get_temp(pid)).unwrap_or_else(|| painting.clone().unwrap_or_default());
         let go = form::row(ui, "Keyword to paint", g.control_h, |ui, rect| {
             let key_w = (rect.width() / 3.0).floor();
@@ -1956,49 +2018,58 @@ fn keywording_dense(app: &mut LccApp, ui: &mut egui::Ui, selection: &[PhotoId], 
             resp.clicked() || (r.ending == Some(crate::text_field::Ending::Return) && painting.is_none())
         });
         ui.data_mut(|d| d.insert_temp(pid, k.clone()));
-        if go && (painting.is_some() || !k.trim().is_empty()) {
-            let _ = app.run("tool.keywordPainter", json!({"keyword": if painting.is_some() { serde_json::Value::Null } else { json!(k) }}));
+        if go {
+            paint_keyword(app, ui.ctx(), painting.is_some(), &k);
         }
         // suggestions: keywords used with the selection's keywords, else the most used (nine, three to a row)
         if !suggestions.is_empty() {
-            let grouped = app.ui.settings.keyword_chips == crate::state::KeywordChips::Grouped;
-            let names = if grouped { super::keywording::suggestion_names(&suggestions) } else { Vec::new() };
+            let chips = suggestion_chips(&suggestions, app.ui.settings.keyword_chips == crate::state::KeywordChips::Grouped);
             let picked = form::row(ui, "Suggestions", 3.0 * g.control_h, |ui, rect| {
                 let d = Draw::of(ui);
                 let joints = d.joined(rect, &[3, 3, 3]);
                 let mut picked = None;
                 for (i, j) in joints.iter().enumerate() {
-                    let Some(k) = suggestions.get(i) else {
+                    let Some(chip) = chips.get(i) else {
                         d.joint(j, Mark::Text(""), State::Disabled);
                         continue;
                     };
-                    let whole = k.replace('|', " › ");
-                    let shown = names.get(i).filter(|n| !n.contains(" › ")).map_or(k.as_str(), String::as_str);
-                    let name = form::cut_end(&shown.replace('|', " › "), j.content.width() - 2.0 * g.pad, |s| d.wide(s));
+                    let name = form::cut_end(&chip.text, j.content.width() - 2.0 * g.pad, |s| d.wide(s));
                     let resp = ui.interact(j.content, ui.id().with(("kw-suggest", i)), Sense::click());
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &whole));
-                    register(ui.ctx(), format!("kwSuggest:{k}"), j.content);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &chip.whole));
+                    register(ui.ctx(), format!("kwSuggest:{}", chip.keyword), j.content);
                     d.joint(j, Mark::Text(&name), parts::state_of(&resp, PLAIN));
-                    if resp.on_hover_text(&whole).clicked() {
-                        picked = Some(k.clone());
+                    if resp.on_hover_text(&chip.whole).clicked() {
+                        picked = Some(chip.keyword.clone());
                     }
                 }
                 picked
             });
             if let Some(k) = picked {
-                let _ = app.run("photo.setMeta", json!({"addKeywords": [k]}));
+                app.run_reported(ui.ctx(), "photo.setMeta", json!({"addKeywords": [k]}));
             }
         }
         let _ = t;
     });
 }
 
-/// The keyword set drop-down's list: the sets, Edit Set…, Save Current Keywords as Set… and Delete.
+/// Whether the user can delete the keyword set `name`: only a set they saved. Recent Keywords and the sets the app comes with
+/// (`builtin` in `keyword.sets`) can't be, and a name no set has is nothing to delete.
+pub(crate) fn set_can_be_deleted(sets: &serde_json::Value, name: &str) -> bool {
+    sets["sets"].as_array().into_iter().flatten().any(|s| s["name"].as_str() == Some(name) && s["builtin"].as_bool() == Some(false))
+}
+
+/// Delete the keyword set `name`; the engine's refusal (a set the app comes with, a set that is gone) is told.
+pub(crate) fn delete_keyword_set(app: &mut LccApp, ctx: &egui::Context, name: &str) {
+    app.run_reported(ctx, "keyword.deleteSet", json!({"name": name}));
+}
+
+/// The keyword set drop-down's list, in both looks: the sets, Edit Set…, Save Current Keywords as Set… and, for a set the user
+/// saved, Delete.
 fn keyword_set_menu(app: &mut LccApp, ui: &mut egui::Ui, sets: &serde_json::Value, current: &str) {
     for set in sets["sets"].as_array().into_iter().flatten() {
         let name = set["name"].as_str().unwrap_or_default();
-        if ui.selectable_label(name == current, crate::i18n::builtin_label(name, name == lcc_engine::cmd::keywords::RECENT)).clicked() {
-            let _ = app.run("keyword.useSet", json!({"name": name}));
+        if ui.pick_label(name == current, crate::i18n::builtin_label(name, name == lcc_engine::cmd::keywords::RECENT)).clicked() {
+            app.run_reported(ui.ctx(), "keyword.useSet", json!({"name": name}));
             ui.close();
         }
     }
@@ -2020,9 +2091,13 @@ fn keyword_set_menu(app: &mut LccApp, ui: &mut egui::Ui, sets: &serde_json::Valu
         });
         ui.close();
     }
-    if current != lcc_engine::cmd::keywords::RECENT && ui.button(crate::i18n::tr_format!("Delete “{current}”", current = current)).clicked() {
-        let _ = app.run("keyword.deleteSet", json!({"name": current}));
-        ui.close();
+    if set_can_be_deleted(sets, current) {
+        let delete = ui.button(crate::i18n::tr_format!("Delete “{current}”", current = current));
+        register(ui.ctx(), "keywordSetMenu:delete", delete.rect);
+        if delete.clicked() {
+            delete_keyword_set(app, ui.ctx(), current);
+            ui.close();
+        }
     }
 }
 
@@ -2056,7 +2131,7 @@ pub(crate) fn edit_keyword_set(app: &mut LccApp) {
     let sets = lcc_engine::cmd::keywords::keyword_sets_json(&app.session);
     let current = sets.field("current").as_str().unwrap_or_default().to_string();
     let mut slots: Vec<String> = sets.field("keywords").as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
-    slots.resize(9, String::new());
+    slots.resize(lcc_engine::cmd::keywords::KEYWORD_SET_SLOTS, String::new());
     let named = current != lcc_engine::cmd::keywords::RECENT;
     app.ui.dialog = Some(crate::state::Dialog::KeywordSet {
         replaces: named.then(|| current.clone()),
@@ -2076,40 +2151,12 @@ fn keyword_set(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new(crate::i18n::tr("Keyword Set")).color(t.text_dim));
         let combo = crate::widgets::combo_box("kw-set")
             .selected_text(crate::i18n::builtin_label(&current, current == lcc_engine::cmd::keywords::RECENT))
-            .show_ui(ui, |ui| {
-                for set in sets.field("sets").as_array().into_iter().flatten() {
-                    let name = set["name"].as_str().unwrap_or_default();
-                    if ui.pick_label(name == current, crate::i18n::builtin_label(name, name == lcc_engine::cmd::keywords::RECENT)).clicked() {
-                        let _ = app.run("keyword.useSet", json!({"name": name}));
-                    }
-                }
-                ui.separator();
-                let edit = ui.button(crate::i18n::tr("Edit Set…"));
-                register(ui.ctx(), "keywordSetMenu:edit", edit.rect);
-                if edit.clicked() {
-                    edit_keyword_set(app);
-                }
-                if ui.button(crate::i18n::tr("Save Current Keywords as Set…")).clicked() {
-                    app.ui.dialog = Some(crate::state::Dialog::TextPrompt {
-                        title: "Save Keyword Set".into(),
-                        hint: "Set name".into(),
-                        value: String::new(),
-                        command: "keyword.saveSet".into(),
-                        params: json!({}),
-                        key: "name".into(),
-                    });
-                }
-                if current != lcc_engine::cmd::keywords::RECENT
-                    && ui.button(crate::i18n::tr_format!("Delete “{current}”", current = current)).clicked()
-                {
-                    let _ = app.run("keyword.deleteSet", json!({"name": current}));
-                }
-            });
+            .show_ui(ui, |ui| keyword_set_menu(app, ui, &sets, &current));
         register(ui.ctx(), "keywordSetCombo", combo.response.rect);
     });
     let mut kws: Vec<String> = sets.field("keywords").as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
     if kws.is_empty() {
-        kws = vec![String::new(); 9];
+        kws = vec![String::new(); lcc_engine::cmd::keywords::KEYWORD_SET_SLOTS];
     }
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     let key = |i: usize| crate::menubar::shortcut_text(&format!("Alt+{}", i + 1), mac);
@@ -2143,7 +2190,7 @@ fn keyword_set(app: &mut LccApp, ui: &mut egui::Ui) {
                 register(ui.ctx(), format!("kwSetSome:{}", i + 1), r.rect);
             }
             if r.clicked() {
-                let _ = app.run("keyword.toggleFromSet", json!({"index": i + 1}));
+                app.run_reported(ui.ctx(), "keyword.toggleFromSet", json!({"index": i + 1}));
             }
             if i % 3 == 2 {
                 ui.end_row();

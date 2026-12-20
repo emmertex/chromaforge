@@ -2229,8 +2229,9 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::keywording::toast_error::<e>",
-   "class": "failure"
+   "key": "crates/ui-egui/src/panels/right.rs::give_keywords::toast::Nothing to add: type a keyword, or several with commas between them",
+   "class": "refusal",
+   "note": "Return on text with no keyword in it"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::upright_note::toast::<note>",

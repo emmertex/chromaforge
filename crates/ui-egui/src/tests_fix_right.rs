@@ -740,3 +740,196 @@ fn both_looks_select_with_the_same_ways() {
         }
     }
 }
+
+// ================================================================================================ B4b-1: keywords
+
+/// The Library with the Keywording panel open and two photos selected: the first has the keywords `beach` and `Weddings`, the second
+/// `beach`. The screen reader's labels of every frame since the start are kept in the second place.
+fn keywords_panel(compact: bool) -> (Headless, std::collections::BTreeSet<String>) {
+    let mut a = app();
+    a.ui.settings.compact_layout = compact;
+    let mut h = Headless::new(a, [1400.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let r = h.request("ui.set", json!({"view": "photoGrid", "right": "keywords"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "photo.setMeta", json!({"ids": [ids[0]], "keywords": ["beach", "Weddings"]}));
+    exec(&mut h, "photo.setMeta", json!({"ids": [ids[1]], "keywords": ["beach"]}));
+    exec(&mut h, "library.select", json!({"ids": ids}));
+    let mut labels = std::collections::BTreeSet::new();
+    step_collecting(&mut h, 40, &mut labels);
+    (h, labels)
+}
+
+/// `steps` frames, the screen reader's labels of each added to `labels` (an update holds only what changed).
+fn step_collecting(h: &mut Headless, steps: usize, labels: &mut std::collections::BTreeSet<String>) {
+    for _ in 0..steps {
+        h.step();
+        if let Some(update) = &h.view.access {
+            labels.extend(update.nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)));
+        }
+    }
+}
+
+// #111: Paint with nothing in the field starts no painter, in either look; Stop stops
+#[test]
+fn paint_with_an_empty_field_starts_no_painter_in_either_look() {
+    for compact in [false, true] {
+        let (mut h, _) = keywords_panel(compact);
+        let ran = click_logging(&mut h, "button:keywordPaint");
+        assert!(!ran.iter().any(|c| c == "tool.keywordPainter"), "compact {compact}: {ran:?}");
+        assert!(h.app.ui.lib.painter.is_none(), "compact {compact}: no painter");
+        // a keyword in the field: it paints, and the same key stops it
+        h.view.ctx.data_mut(|d| d.insert_temp(egui::Id::new("kw-painter"), "beach".to_string()));
+        h.step();
+        let ran = click_logging(&mut h, "button:keywordPaint");
+        assert!(ran.iter().any(|c| c == "tool.keywordPainter"), "compact {compact}: {ran:?}");
+        assert_eq!(h.app.ui.lib.painter.as_ref().map(|p| p.value.as_str()), Some("beach"), "compact {compact}");
+        let ran = click_logging(&mut h, "button:keywordPaint");
+        assert!(ran.iter().any(|c| c == "tool.keywordPainter") && h.app.ui.lib.painter.is_none(), "compact {compact}: Stop stops: {ran:?}");
+    }
+}
+
+// #112 #110: one text for a suggestion in both looks (the whole path with " › ", the keyword's own name when grouped and not shared)
+#[test]
+fn a_suggestion_reads_the_same_in_both_looks() {
+    let paths: Vec<String> = ["Places|Portugal|Lisbon", "Cities|Lisbon", "beach"].map(String::from).to_vec();
+    let flat = right::suggestion_chips(&paths, false);
+    assert_eq!(flat.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Places › Portugal › Lisbon", "Cities › Lisbon", "beach"]);
+    assert!(flat.iter().all(|c| c.text == c.whole), "{flat:?}");
+    let grouped = right::suggestion_chips(&paths, true);
+    // two Lisbons: each says its whole path; the one name is its own
+    assert_eq!(grouped.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Places › Portugal › Lisbon", "Cities › Lisbon", "beach"]);
+    let alone = right::suggestion_chips(&["Places|Portugal|Porto".to_string()], true);
+    assert_eq!(
+        (alone[0].text.as_str(), alone[0].whole.as_str(), alone[0].keyword.as_str()),
+        ("Porto", "Places › Portugal › Porto", "Places|Portugal|Porto")
+    );
+    assert!(right::suggestion_chips(&[], true).is_empty());
+    // on the screen: both looks show the chip's text with ` › ` between the parts
+    for compact in [false, true] {
+        let (mut h, mut seen) = keywords_panel(compact);
+        let first = h.app.session.visible_cloned()[0].0;
+        exec(&mut h, "photo.setMeta", json!({"ids": [first], "addKeywords": ["Places|Portugal|Lisbon"]}));
+        step_collecting(&mut h, 30, &mut seen);
+        assert!(widget(&h, "kwSuggest:Places|Portugal|Lisbon").is_some(), "compact {compact}: the suggestion");
+        assert!(seen.contains("Places › Portugal › Lisbon"), "compact {compact}: {seen:?}");
+        assert!(!seen.iter().any(|l| l.contains('|')), "compact {compact}: no catalog separator on show");
+    }
+}
+
+/// What the keyword set drop-down offers: its items, as a screen reader names them.
+fn set_menu_items(labels: &std::collections::BTreeSet<String>) -> Vec<String> {
+    let known =
+        ["Recent Keywords", "Outdoor Photography", "Portrait Photography", "Wedding Photography", "Edit Set…", "Save Current Keywords as Set…"];
+    labels.iter().filter(|l| known.contains(&l.as_str()) || l.starts_with("Delete “")).cloned().collect()
+}
+
+// #115 #113 #114 #190: the drop-down is one list in both looks; Delete only for a set the user saved
+#[test]
+fn the_keyword_set_menu_is_one_list_and_deletes_only_a_users_set() {
+    let mut items = Vec::new();
+    for compact in [false, true] {
+        let (mut h, _) = keywords_panel(compact);
+        // a set the app comes with: nothing to delete
+        exec(&mut h, "keyword.useSet", json!({"name": "Outdoor Photography"}));
+        h.step();
+        let mut seen = std::collections::BTreeSet::new();
+        let r = h.request("ui.clickWidget", json!({"id": "keywordSetCombo"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        step_collecting(&mut h, 4, &mut seen);
+        assert!(widget(&h, "keywordSetMenu:edit").is_some(), "compact {compact}: the menu is open");
+        assert!(widget(&h, "keywordSetMenu:delete").is_none(), "compact {compact}: no Delete for a set the app comes with");
+        items.push(set_menu_items(&seen));
+        // one the user saved: Delete is there and deletes it (the menu opened anew)
+        let r = h.request("ui.key", json!({"key": "Escape"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert!(widget(&h, "keywordSetMenu:edit").is_none(), "compact {compact}: the menu closed");
+        exec(&mut h, "keyword.saveSet", json!({"name": "Mine", "keywords": ["beach"]}));
+        h.settle(SETTLE);
+        let r = h.request("ui.clickWidget", json!({"id": "keywordSetCombo"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert!(widget(&h, "keywordSetMenu:delete").is_some(), "compact {compact}: Delete for the user's set");
+        // (Classic's drop-down scrolls: bring its last item into view with the wheel over the list)
+        let over = widget(&h, "keywordSetMenu:edit").expect("the menu is open").center();
+        h.events.push(egui::Event::PointerMoved(over));
+        h.step();
+        h.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -400.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        for _ in 0..4 {
+            h.step();
+        }
+        let r = h.request("ui.clickWidget", json!({"id": "keywordSetMenu:delete"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let sets = exec(&mut h, "keyword.sets", json!({}));
+        assert!(!sets["sets"].as_array().expect("sets").iter().any(|s| s["name"] == "Mine"), "compact {compact}: deleted: {sets}");
+        assert_eq!(sets["current"], "Recent Keywords", "compact {compact}");
+    }
+    assert_eq!(items[0], items[1], "Classic and the new look offer the same items");
+    assert!(items[0].contains(&"Edit Set…".to_string()) && items[0].contains(&"Outdoor Photography".to_string()), "{:?}", items[0]);
+}
+
+// #114 #190: which sets can be deleted, and what the engine's refusal looks like to the person
+#[test]
+fn a_refused_set_delete_is_told() {
+    let sets = |s: &mut lcc_engine::Session| lcc_engine::cmd::keywords::keyword_sets_json(s);
+    let mut s = lcc_engine::Session::with_demo();
+    s.execute("keyword.saveSet", &json!({"name": "Mine", "keywords": ["beach"]})).expect("save");
+    let all = sets(&mut s);
+    assert!(right::set_can_be_deleted(&all, "Mine"));
+    for name in ["Recent Keywords", "Outdoor Photography", "no such set", ""] {
+        assert!(!right::set_can_be_deleted(&all, name), "{name:?}");
+    }
+    assert!(!right::set_can_be_deleted(&json!(null), "Mine") && !right::set_can_be_deleted(&json!({"sets": 3}), "Mine"));
+    // a user set that takes a built-in's name replaces it: it is the user's, so it can go
+    s.execute("keyword.saveSet", &json!({"name": "Outdoor Photography", "keywords": ["x"]})).expect("save");
+    assert!(right::set_can_be_deleted(&sets(&mut s), "Outdoor Photography"));
+    // the engine's refusal reaches a toast
+    let mut h = Headless::new(app(), [800.0, 600.0], 1.0);
+    h.step();
+    let ctx = h.view.ctx.clone();
+    right::delete_keyword_set(&mut h.app, &ctx, "Outdoor Photography");
+    let toasts: Vec<_> = h.app.ui.toasts.iter().map(|t| (t.kind, t.text.clone())).collect();
+    assert!(toasts.iter().any(|(k, t)| *k == crate::toast::ToastKind::Error && t.contains("comes with the app")), "{toasts:?}");
+}
+
+// #192: Return on text with no keyword in it keeps the field and says why
+#[test]
+fn return_on_text_with_no_keyword_keeps_the_field_and_says_why() {
+    for compact in [false, true] {
+        let (mut h, _) = keywords_panel(compact);
+        let before = h.app.session.catalog.photo(h.app.session.active().expect("active")).expect("photo").meta.keywords.clone();
+        for typed in [",,", " , ", "|"] {
+            h.app.ui.toasts.clear();
+            h.view.ctx.data_mut(|d| d.insert_temp(egui::Id::new("kw-input"), typed.to_string()));
+            for key in ["field:keyword"] {
+                let r = h.request("ui.clickWidget", json!({"id": key}), T);
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            let r = h.request("ui.key", json!({"key": "Enter"}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+            let kept = h.view.ctx.data(|d| d.get_temp::<String>(egui::Id::new("kw-input")));
+            assert_eq!(kept.as_deref(), Some(typed), "compact {compact}: {typed:?} stays in the field");
+            assert!(h.app.ui.toasts.iter().any(|t| t.text.starts_with("Nothing to add")), "compact {compact}: {typed:?}: {:?}", h.app.ui.toasts);
+        }
+        let after = h.app.session.catalog.photo(h.app.session.active().expect("active")).expect("photo").meta.keywords.clone();
+        assert_eq!(before, after, "compact {compact}: nothing was given");
+        // a real keyword still goes in and clears the field
+        h.view.ctx.data_mut(|d| d.insert_temp(egui::Id::new("kw-input"), "harbour".to_string()));
+        let r = h.request("ui.clickWidget", json!({"id": "field:keyword"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.key", json!({"key": "Enter"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let now = h.app.session.catalog.photo(h.app.session.active().expect("active")).expect("photo").meta.keywords.clone();
+        assert!(now.iter().any(|k| k == "harbour"), "compact {compact}: {now:?}");
+    }
+}
