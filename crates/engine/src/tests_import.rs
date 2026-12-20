@@ -1715,6 +1715,74 @@ fn the_grids_stand_in_keeps_the_edited_thumbnail_it_shows() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// After an update of the app a photo's thumbnail for the new version is not cached: its kept thumbnail of the same
+/// settings fills the cell while the new one renders.
+#[test]
+fn an_update_shows_the_kept_thumbnail_while_the_new_one_renders() {
+    let _keys = crate::sensor_maps::keep_generation();
+    let src = temp_dir("keptupdsrc");
+    let lib = temp_dir("keptupdlib");
+    write_png(&src.join("a.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let a = import_png(&mut s, &src.join("a.png"));
+    let first = s.thumb_job(a, CELL).unwrap().run().rendered.expect("renders").image;
+    drain_thumbnail_writes(&s);
+    s.media.thumb_version += 1;
+    let job = s.thumb_job(a, CELL).unwrap();
+    let r = s.quick_thumb_job(&job).expect("the kept thumbnail stands in").run();
+    assert_eq!(r.quick, Some(crate::media::QuickSource::Last));
+    assert!(mean_diff(&r.rendered.expect("a picture").image, &first) < 2.0);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A kept thumbnail of other settings than the photo's current ones never stands in.
+#[test]
+fn an_edit_since_the_kept_thumbnail_is_never_shown_as_the_old_look() {
+    let _keys = crate::sensor_maps::keep_generation();
+    let src = temp_dir("keptedsrc");
+    let lib = temp_dir("keptedlib");
+    write_png(&src.join("a.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let a = import_png(&mut s, &src.join("a.png"));
+    s.thumb_job(a, CELL).unwrap().run().rendered.expect("renders");
+    drain_thumbnail_writes(&s);
+    s.media.thumb_version += 1;
+    let p = s.catalog.photo(a).unwrap().clone();
+    s.media.rendered.remove(crate::media::latest_thumb_key(&p));
+    let mut bright = (*s.catalog.photo(a).unwrap().develop).clone();
+    bright.light.exposure = 2.0;
+    s.set_develop(a, bright, "Exposure").unwrap();
+    let job = s.thumb_job(a, CELL).unwrap();
+    let quick = s.quick_thumb_job(&job);
+    assert!(quick.map(|q| q.run()).is_none_or(|r| r.quick != Some(crate::media::QuickSource::Last)));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// With no kept thumbnail there is nothing to stand in: the render is the first picture.
+#[test]
+fn nothing_kept_means_no_stand_in() {
+    let _keys = crate::sensor_maps::keep_generation();
+    let src = temp_dir("keptnonesrc");
+    let lib = temp_dir("keptnonelib");
+    write_png(&src.join("a.png"), 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let a = import_png(&mut s, &src.join("a.png"));
+    s.thumb_job(a, CELL).unwrap().run().rendered.expect("renders");
+    drain_thumbnail_writes(&s);
+    s.media.thumb_version += 1;
+    // (everything cached is gone: the kept thumbnail, and the latest-thumbnail alias that would stand in too)
+    s.media.rendered.clear();
+    let job = s.thumb_job(a, CELL).unwrap();
+    assert!(s.quick_thumb_job(&job).is_none());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #1534: the decoder facts a render interprets its settings against (a camera colour model,
 /// the file's local tone map, its semantic mattes) must be stored with the smart preview, so an
 /// edit made while the original is offline renders the same picture as the online source instead

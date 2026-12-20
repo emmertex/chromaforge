@@ -2856,6 +2856,7 @@ mod thumbnail_tests {
             draft: None,
             want: None,
             kept: None,
+            kept_stands_in: false,
         };
         (p, quick)
     }
@@ -4342,6 +4343,7 @@ mod thumbnail_tests {
             draft: None,
             want: None,
             kept: None,
+            kept_stands_in: false,
         };
 
         r.request_quick(Slot::ThumbQuick(id), job(), 5);
