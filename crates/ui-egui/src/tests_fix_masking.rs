@@ -792,3 +792,222 @@ fn begin_ai_refuses_what_is_not_an_ai_mask() {
         assert_eq!(a.ui.describe, Some((op.to_string(), String::new())));
     }
 }
+
+// ------------------------------------------------------------------------------------------------ the Roles window (B3b-2: #69-#71 #178-#182)
+
+use crate::panels::masking::{RoleBinding, RoleScope, Roles};
+
+/// The scope as the engine stores it, in the window's words: an exhaustive match, so a new kind of scope in the engine is a
+/// compile error here, not a role the window shows as unknown.
+fn window_scope(s: &lcc_engine::people_store::Scope) -> RoleScope {
+    use lcc_engine::people_store::Scope;
+    match s {
+        Scope::Folder(f) => RoleScope::Folder(f.clone()),
+        Scope::Album(a) => RoleScope::Album(*a),
+        Scope::Dates { from, to } => RoleScope::Dates { from: from.clone(), to: to.clone() },
+        Scope::Photos(ids) => RoleScope::Photos(ids.clone()),
+    }
+}
+
+// #69 #180: the window reads what the engine really says of each kind of scope, and the Clear it builds from that reading
+// clears exactly that binding (before, dates and photos were rewritten by hand, and anything else was "Everywhere")
+#[test]
+fn every_kind_of_scope_the_engine_stores_is_read_and_cleared_as_itself() {
+    let (mut a, id, _) = photo_with_masks(0);
+    let given = [
+        ("Bride", json!({"folder": "/shoot/church"})),
+        ("Groom", json!({"album": 3})),
+        ("Best man", json!({"from": "2026-05-01", "to": "2026-05-03"})),
+        ("Officiant", json!({"ids": [id.0, 7]})),
+    ];
+    for (role, scope) in &given {
+        a.run("people.setRole", json!({"role": role, "person": "Sam", "scope": scope})).unwrap_or_else(|e| panic!("{role}: {e}"));
+    }
+    let told = a.run("people.roles", json!({})).expect("the roles");
+    let roles = masking::parse_roles(&told).expect("readable");
+    assert_eq!((roles.all.len(), roles.unreadable), (4, 0), "{told}");
+    let stored: Vec<RoleScope> = a.session.people_store().roles.iter().map(|b| window_scope(&b.scope)).collect();
+    let read: Vec<RoleScope> = roles.all.iter().map(|b| b.scope.clone()).collect();
+    assert_eq!(read, stored, "what the window reads is what the engine holds");
+    assert!(matches!(read[0], RoleScope::Folder(_)) && matches!(read[1], RoleScope::Album(3)));
+    assert!(matches!(&read[2], RoleScope::Dates { from, to } if (from.as_str(), to.as_str()) == ("2026-05-01", "2026-05-03")));
+    assert_eq!(read[3], RoleScope::Photos(vec![id.0, 7]));
+    // each Clear takes out its own binding and no other
+    for (i, b) in roles.all.iter().enumerate() {
+        let scope = b.scope.clear_scope().unwrap_or_else(|| panic!("{:?} can be cleared", b.scope));
+        let r = a.run("people.clearRole", json!({"role": b.role, "scope": scope})).expect("a clear");
+        assert_eq!(r["removed"], 1, "{:?}", b.scope);
+        assert_eq!(a.session.people_store().roles.len(), roles.all.len() - 1 - i);
+    }
+    // the same role in two scopes: clearing one leaves the other
+    a.run("people.setRole", json!({"role": "Bride", "person": "Sam", "scope": {"album": 1}})).expect("a role");
+    a.run("people.setRole", json!({"role": "Bride", "person": "Alex", "scope": {"album": 2}})).expect("a role");
+    let roles = masking::parse_roles(&a.run("people.roles", json!({})).expect("the roles")).expect("readable");
+    let first = roles.all[0].scope.clear_scope().expect("a clear");
+    a.run("people.clearRole", json!({"role": "Bride", "scope": first})).expect("a clear");
+    assert_eq!(a.session.people_store().roles.len(), 1);
+    assert_eq!(a.session.people_store().roles[0].person, "Alex");
+}
+
+// #69 #180: a scope the window does not know is shown as unknown (never "Everywhere") and has no Clear; a long or
+// multi-byte one is cut on a character boundary
+#[test]
+fn a_scope_the_window_does_not_know_is_unknown_and_has_no_clear() {
+    let long = "é".repeat(400);
+    for told in [
+        json!({"venue": "church"}),
+        json!({}),
+        json!(null),
+        json!("everywhere"),
+        json!({"folder": 3}),
+        json!({"photos": [1, "a"]}),
+        json!({"folder": "/a", "album": 2}),
+        json!({"dates": {"from": "2026-01-01"}}),
+        json!({"album": -1}),
+        json!({"venue": long}),
+    ] {
+        let scope = RoleScope::parse(&told);
+        assert!(matches!(scope, RoleScope::Other(_)), "{told}: {scope:?}");
+        assert_eq!(scope.words(), "Unknown scope", "{told}");
+        assert_ne!(scope.words(), "Everywhere");
+        assert_eq!(scope.clear_scope(), None, "{told}: nothing to clear by");
+        let RoleScope::Other(shown) = &scope else { panic!("other") };
+        assert!(shown.chars().count() <= 121, "{} characters", shown.chars().count());
+    }
+    let RoleScope::Other(cut) = RoleScope::parse(&json!({"venue": "é".repeat(400)})) else { panic!("other") };
+    assert!(cut.ends_with('…'), "a cut one says so");
+}
+
+// #178 #69: a reply with no list of roles is an error to show; what cannot be read in the list is counted
+#[test]
+fn a_roles_reply_that_cannot_be_read_is_an_error_and_odd_entries_are_counted() {
+    for bad in [json!(null), json!({}), json!({"roles": "none"}), json!({"roles": {"a": 1}}), json!([1, 2]), json!("x")] {
+        assert!(masking::parse_roles(&bad).is_err(), "{bad}");
+    }
+    let r = masking::parse_roles(&json!({
+        "here": [{"role": "Bride", "person": "Sam"}, {"role": "x"}, 5],
+        "roles": [1, null, {"role": "a"}, {"role": "a", "person": "b"}, {"role": 1, "person": "b", "scope": {}},
+                  {"role": "Bride", "person": "Sam", "scope": {"album": 1}}]
+    }))
+    .expect("a list");
+    assert_eq!(r.all.len(), 1);
+    assert_eq!(r.unreadable, 5, "every entry that could not be read is counted");
+    assert_eq!(r.here, vec![("Bride".to_string(), "Sam".to_string())]);
+    // an empty list is empty, not an error
+    assert_eq!(masking::parse_roles(&json!({"roles": []})), Ok(Roles::default()));
+}
+
+// #182: the engine names a role by its words without regard to case or the spaces around them; so does "applies to this photo"
+#[test]
+fn a_role_applies_when_the_engine_would_say_so_whatever_the_case() {
+    let b = |role: &str, person: &str| RoleBinding { role: role.into(), person: person.into(), scope: RoleScope::Album(1) };
+    let here = vec![("bride".to_string(), "SAM".to_string())];
+    assert!(masking::role_applies(&here, &b("Bride", "Sam")));
+    assert!(masking::role_applies(&here, &b(" Bride ", "sam ")));
+    assert!(!masking::role_applies(&here, &b("Bride", "Samuel")));
+    assert!(!masking::role_applies(&here, &b("Groom", "Sam")));
+    assert!(!masking::role_applies(&[], &b("Bride", "Sam")));
+    assert!(!masking::role_applies(&here, &b("", "")));
+}
+
+// #181: the folder's whole path, the album's name, an unknown scope as it was told; dates and photos say it all already
+#[test]
+fn a_scopes_hover_names_what_its_words_cut() {
+    let names = |id: u64| (id == 3).then(|| "Wedding".to_string());
+    let folder = RoleScope::Folder("/Volumes/Photos/2026/Wedding".into());
+    assert_eq!(folder.words(), "Folder Wedding");
+    assert_eq!(folder.hover(names).as_deref(), Some("/Volumes/Photos/2026/Wedding"));
+    assert_eq!(RoleScope::Album(3).hover(names).as_deref(), Some("Wedding"));
+    assert_eq!(RoleScope::Album(4).hover(names), None, "an album that is gone has no name to give");
+    assert_eq!(RoleScope::Dates { from: "a".into(), to: "b".into() }.hover(names), None);
+    assert_eq!(RoleScope::Photos(vec![1]).hover(names), None);
+    assert_eq!(RoleScope::Other("{\"x\":1}".into()).hover(names).as_deref(), Some("{\"x\":1}"));
+    // a folder given as a bare name has no parent to cut
+    assert_eq!(RoleScope::Folder("/".into()).words(), "Folder /");
+}
+
+// #70: what the window read is kept for ROLES_MAX_AGE; another photo, a clock gone back or a stale read asks again
+#[test]
+fn the_roles_window_reads_again_for_another_photo_or_after_two_seconds() {
+    let stale = masking::roles_stale;
+    assert!(stale(None, Some(1), 10.0), "nothing read yet");
+    assert!(!stale(Some((Some(1), 10.0)), Some(1), 10.0), "just read");
+    assert!(!stale(Some((Some(1), 10.0)), Some(1), 11.999), "just under two seconds");
+    assert!(stale(Some((Some(1), 10.0)), Some(1), 12.0), "at two seconds");
+    assert!(stale(Some((Some(1), 10.0)), Some(1), 12.001), "just over");
+    assert!(stale(Some((Some(1), 10.0)), Some(1), 9.999), "the clock went back");
+    assert!(stale(Some((Some(1), 10.0)), Some(2), 10.5), "another photo");
+    assert!(stale(Some((Some(1), 10.0)), None, 10.5), "no photo now");
+    assert!(stale(Some((Some(1), 10.0)), Some(1), f64::NAN), "a clock that is not a number");
+    assert!(stale(Some((Some(1), f64::NAN)), Some(1), 10.0));
+}
+
+/// The Masking panel with a People mask's Roles window open.
+fn roles_window_open() -> Headless {
+    let mut h = masking_panel(false);
+    // (the window is part of a selected mask's panel)
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    h.app.ui.roles_window = true;
+    h.step();
+    h
+}
+
+fn set_roles(h: &mut Headless, n: usize) {
+    for i in 0..n {
+        let r = h.app.run("people.setRole", json!({"role": format!("Role {i}"), "person": "Sam", "scope": {"ids": [i]}}));
+        assert!(r.is_ok(), "{r:?}");
+    }
+}
+
+// #70 #178: a reply that cannot be read is said in the window with its reason, not shown as "No roles yet"
+#[test]
+fn the_roles_window_says_why_it_cannot_list_the_roles() {
+    let mut h = roles_window_open();
+    assert!(widget(&h, "roles:empty").is_some(), "no roles: said so");
+    assert!(widget(&h, "roles:error").is_none());
+    let (ctx, now) = (masking::frame_ctx(&h.app), masking::frame_ctx(&h.app).input(|i| i.time));
+    masking::keep_roles(&ctx, h.app.session.active().map(|p| p.0), now, Err("the people file is damaged".into()));
+    h.step();
+    assert!(widget(&h, "roles:error").is_some(), "the reason is shown");
+    assert!(widget(&h, "roles:empty").is_none(), "not as an empty list");
+    // a reply that is not a list of roles: the same
+    masking::forget_roles(&ctx);
+    masking::keep_roles(&ctx, h.app.session.active().map(|p| p.0), now, masking::parse_roles(&json!({"roles": 4})));
+    h.step();
+    assert!(widget(&h, "roles:error").is_some() && widget(&h, "roles:empty").is_none());
+}
+
+// #70: the window asks the engine when it opens and when a role changes, not every frame (people.roles copies the whole
+// people file)
+#[test]
+fn the_roles_window_does_not_ask_the_engine_every_frame() {
+    let mut h = roles_window_open();
+    set_roles(&mut h, 2);
+    masking::forget_roles(&masking::frame_ctx(&h.app));
+    h.step();
+    h.step();
+    h.step();
+    assert!(!h.app.frame_log.iter().any(|c| c == "people.roles"), "a frame with nothing changed asked again: {:?}", h.app.frame_log);
+    // a Clear is shown at the next frame
+    assert_eq!(widgets(&h, "button:roleClear:").len(), 2);
+    clicked(&mut h, "button:roleClear:0");
+    h.step();
+    assert_eq!(widgets(&h, "button:roleClear:").len(), 1, "the cleared role is gone from the list");
+}
+
+// #71 #179: past 500 roles the window says how many there are; clearing some brings the rest into the list
+#[test]
+fn the_roles_window_says_when_it_shows_only_the_first_500() {
+    let mut h = roles_window_open();
+    set_roles(&mut h, masking::ROLES_SHOWN + 1);
+    masking::forget_roles(&masking::frame_ctx(&h.app));
+    h.step();
+    assert_eq!(widgets(&h, "button:roleClear:").len(), masking::ROLES_SHOWN, "the first 500 are listed");
+    assert!(widget(&h, "roles:more").is_some(), "and the rest are said to be there");
+    clicked(&mut h, "button:roleClear:0");
+    h.step();
+    assert_eq!(widgets(&h, "button:roleClear:").len(), masking::ROLES_SHOWN, "the 501st took its place");
+    assert!(widget(&h, "roles:more").is_none(), "nothing is hidden now");
+    // exactly 500: nothing hidden
+    assert_eq!(h.app.session.people_store().roles.len(), masking::ROLES_SHOWN);
+}

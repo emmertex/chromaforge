@@ -2105,6 +2105,7 @@ fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, mask: u32, co
         // the photo's folder; a photo outside any folder (demo, a phone import) keeps it to itself
         let scope = if app.session.photo_context(photo).folder.is_some() { json!("folder") } else { json!({"ids": [photo.0]}) };
         if app.run_reported(ui.ctx(), "people.setRole", json!({"role": role, "person": person, "id": photo.0, "scope": scope})).is_some() {
+            forget_roles(ui.ctx());
             app.ui.role_draft = None;
             set_who(app, ui.ctx(), photo, mask, comp, parts, Some(lcc_develop::recipe::Who::Role(role)));
         }
@@ -2130,37 +2131,174 @@ pub(crate) fn set_who(
     app.run_sequence_reported(ctx, steps).is_some()
 }
 
-/// What a role binding's scope covers, in words.
-fn scope_words(scope: &serde_json::Value) -> String {
-    let tr = crate::i18n::tr;
-    if let Some(f) = scope.get("folder").and_then(serde_json::Value::as_str) {
-        let name = std::path::Path::new(f).file_name().and_then(|n| n.to_str()).unwrap_or(f);
-        return format!("{} {name}", tr("Folder"));
+/// Where a role binding applies, as `people.roles` tells it (the engine's `Scope`, serialized: `{"folder": path}`,
+/// `{"album": id}`, `{"dates": {"from", "to"}}`, `{"photos": [id, …]}`). A scope this window does not know is kept as it was
+/// told (`Other`), shown as unknown and never cleared from here: it is never read as "everywhere".
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RoleScope {
+    Folder(String),
+    Album(u64),
+    Dates { from: String, to: String },
+    Photos(Vec<u64>),
+    Other(String),
+}
+
+/// The longest scope text `Other` keeps (a hand-edited file could hold anything).
+const OTHER_SCOPE_CHARS: usize = 120;
+
+impl RoleScope {
+    pub(crate) fn parse(v: &serde_json::Value) -> RoleScope {
+        let known = v.as_object().filter(|o| o.len() == 1).and_then(|o| {
+            let (key, x) = o.iter().next()?;
+            Some(match key.as_str() {
+                "folder" => RoleScope::Folder(x.as_str()?.to_string()),
+                "album" => RoleScope::Album(x.as_u64()?),
+                "dates" => RoleScope::Dates { from: x.get("from")?.as_str()?.to_string(), to: x.get("to")?.as_str()?.to_string() },
+                "photos" => RoleScope::Photos(x.as_array()?.iter().map(serde_json::Value::as_u64).collect::<Option<Vec<u64>>>()?),
+                _ => return None,
+            })
+        });
+        known.unwrap_or_else(|| {
+            let text = v.to_string();
+            let cut: String = text.chars().take(OTHER_SCOPE_CHARS).collect();
+            RoleScope::Other(if cut.len() < text.len() { format!("{cut}…") } else { cut })
+        })
     }
-    if scope.get("album").is_some() {
-        return tr("Album").to_string();
+
+    /// What the scope covers, in words.
+    pub(crate) fn words(&self) -> String {
+        let tr = crate::i18n::tr;
+        match self {
+            RoleScope::Folder(f) => {
+                let name = std::path::Path::new(f).file_name().and_then(|n| n.to_str()).unwrap_or(f);
+                format!("{} {name}", tr("Folder"))
+            }
+            RoleScope::Album(_) => tr("Album").to_string(),
+            RoleScope::Dates { from, to } => format!("{from} – {to}"),
+            RoleScope::Photos(ids) => crate::i18n::tr_format!("{n} photos", n = ids.len()),
+            RoleScope::Other(_) => tr("Unknown scope").to_string(),
+        }
     }
-    let dates = scope.get("dates").unwrap_or(scope);
-    if let (Some(a), Some(b)) = (dates.get("from").and_then(serde_json::Value::as_str), dates.get("to").and_then(serde_json::Value::as_str)) {
-        return format!("{a} – {b}");
+
+    /// The words' hover: the whole folder path, the album's name (`album_name` looks it up), a scope as it was told.
+    pub(crate) fn hover(&self, album_name: impl Fn(u64) -> Option<String>) -> Option<String> {
+        match self {
+            RoleScope::Folder(f) => Some(f.clone()),
+            RoleScope::Album(id) => album_name(*id),
+            RoleScope::Other(told) => Some(told.clone()),
+            RoleScope::Dates { .. } | RoleScope::Photos(_) => None,
+        }
     }
-    if let Some(n) = scope.get("photos").or_else(|| scope.get("ids")).and_then(serde_json::Value::as_array).map(Vec::len) {
-        return crate::i18n::tr_format!("{n} photos", n = n);
+
+    /// The `scope` of the `people.clearRole` that clears exactly this binding (it takes dates as `{from, to}` and photos as
+    /// `{ids}`); none for a scope this window does not know, which a clear would have to guess at.
+    pub(crate) fn clear_scope(&self) -> Option<serde_json::Value> {
+        match self {
+            RoleScope::Folder(f) => Some(json!({"folder": f})),
+            RoleScope::Album(id) => Some(json!({"album": id})),
+            RoleScope::Dates { from, to } => Some(json!({"from": from, "to": to})),
+            RoleScope::Photos(ids) => Some(json!({"ids": ids})),
+            RoleScope::Other(_) => None,
+        }
     }
-    tr("Everywhere").to_string()
+}
+
+/// "In this scope, `role` is `person`."
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RoleBinding {
+    pub role: String,
+    pub person: String,
+    pub scope: RoleScope,
+}
+
+/// What `people.roles` told: the bindings that cover the photo shown, every binding, and how many entries could not be read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Roles {
+    pub here: Vec<(String, String)>,
+    pub all: Vec<RoleBinding>,
+    pub unreadable: usize,
+}
+
+/// Read the reply of `people.roles` (`{here: [{role, person}], roles: [{role, person, scope}]}`). A reply without the list of
+/// roles is an error, not an empty list; an entry that cannot be read is counted.
+pub(crate) fn parse_roles(reply: &serde_json::Value) -> Result<Roles, String> {
+    let text = |b: &serde_json::Value, key: &str| b.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+    let list = reply.get("roles").and_then(serde_json::Value::as_array).ok_or("people.roles gave no list of roles")?;
+    let mut roles = Roles::default();
+    for b in list {
+        match (text(b, "role"), text(b, "person"), b.get("scope")) {
+            (Some(role), Some(person), Some(scope)) => roles.all.push(RoleBinding { role, person, scope: RoleScope::parse(scope) }),
+            _ => roles.unreadable += 1,
+        }
+    }
+    roles.here = reply
+        .get("here")
+        .and_then(serde_json::Value::as_array)
+        .map(|v| v.iter().filter_map(|b| Some((text(b, "role")?, text(b, "person")?))).collect())
+        .unwrap_or_default();
+    Ok(roles)
+}
+
+/// Whether the binding is the one `people.roles` says covers the photo: the engine compares names without regard to case or
+/// the spaces around them, and `here` spells a role as its first binding does.
+pub(crate) fn role_applies(here: &[(String, String)], b: &RoleBinding) -> bool {
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    here.iter().any(|(r, p)| same(r, &b.role) && same(p, &b.person))
+}
+
+/// The most bindings the Roles window lists (the rest are said to be there).
+pub(crate) const ROLES_SHOWN: usize = 500;
+
+/// How long the window keeps what it read (seconds): `people.roles` copies the people file's contents.
+const ROLES_MAX_AGE: f64 = 2.0;
+
+/// What the Roles window last read, kept with the window (egui's memory).
+#[derive(Clone)]
+struct RolesRead {
+    photo: Option<u64>,
+    at: f64,
+    roles: std::sync::Arc<Result<Roles, String>>,
+}
+
+fn roles_cache_id() -> egui::Id {
+    egui::Id::new("rolesRead")
+}
+
+/// Whether what was read at `at` for `read_for` must be read again for `photo` at `now`: another photo, a clock that went
+/// back, or a read `ROLES_MAX_AGE` old.
+pub(crate) fn roles_stale(read: Option<(Option<u64>, f64)>, photo: Option<u64>, now: f64) -> bool {
+    read.is_none_or(|(read_for, at)| read_for != photo || !(now >= at && now - at < ROLES_MAX_AGE))
+}
+
+/// Keep what `people.roles` told (or why it could not) for the window, at `now`.
+pub(crate) fn keep_roles(ctx: &egui::Context, photo: Option<u64>, now: f64, roles: Result<Roles, String>) -> std::sync::Arc<Result<Roles, String>> {
+    let roles = std::sync::Arc::new(roles);
+    ctx.data_mut(|d| d.insert_temp(roles_cache_id(), RolesRead { photo, at: now, roles: roles.clone() }));
+    roles
+}
+
+/// The window's roles are read again at its next frame (a role was set or cleared).
+pub(crate) fn forget_roles(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<RolesRead>(roles_cache_id()));
+}
+
+/// The roles for the window: what it read lately, or `people.roles` asked again.
+fn read_roles(app: &mut LccApp, ctx: &egui::Context, photo: Option<u64>) -> std::sync::Arc<Result<Roles, String>> {
+    let now = ctx.input(|i| i.time);
+    let kept: Option<RolesRead> = ctx.data(|d| d.get_temp(roles_cache_id()));
+    if let Some(k) = kept.filter(|k| !roles_stale(Some((k.photo, k.at)), photo, now)) {
+        return k.roles;
+    }
+    let told = app.run_typed("people.roles", json!({})).map_err(|e| e.message).and_then(|reply| parse_roles(&reply));
+    keep_roles(ctx, photo, now, told)
 }
 
 /// The Roles window: every role binding (who is the Bride, and where), the ones that apply to
 /// this photo first, each with Clear. Roles are set from a People mask's Set Role….
 fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
     let tr = crate::i18n::tr;
-    let r = app.run("people.roles", json!({})).unwrap_or_default();
-    let here: Vec<(String, String)> = r
-        .get("here")
-        .and_then(serde_json::Value::as_array)
-        .map(|v| v.iter().filter_map(|b| Some((b["role"].as_str()?.to_string(), b["person"].as_str()?.to_string()))).collect())
-        .unwrap_or_default();
-    let all: Vec<serde_json::Value> = r.get("roles").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    let roles = read_roles(app, ctx, app.session.active().map(|p| p.0));
+    let album_name = |id: u64| app.session.catalog.album(lcc_catalog::AlbumId(id)).map(|a| a.name.clone());
     let mut open = true;
     let mut clear: Option<(String, serde_json::Value)> = None;
     egui::Window::new(tr("Roles")).id(egui::Id::new("rolesWindow")).open(&mut open).collapsible(false).resizable(false).default_width(320.0).show(
@@ -2168,37 +2306,66 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
         |ui| {
             let t = Tokens::get(ui.ctx());
             register(ui.ctx(), "window:roles", ui.max_rect());
-            if all.is_empty() {
-                ui.label(egui::RichText::new(tr("No roles yet. Give one with Set Role… under a People mask.")).color(t.text_dim));
+            let roles = match &*roles {
+                Ok(roles) => roles,
+                Err(why) => {
+                    let r = ui.label(egui::RichText::new(format!("{} {why}", tr("The roles couldn't be read:"))).color(ui.visuals().error_fg_color));
+                    register(ui.ctx(), "roles:error", r.rect);
+                    return;
+                }
+            };
+            if roles.all.is_empty() && roles.unreadable == 0 {
+                let r = ui.label(egui::RichText::new(tr("No roles yet. Give one with Set Role… under a People mask.")).color(t.text_dim));
+                register(ui.ctx(), "roles:empty", r.rect);
                 return;
             }
             egui::Grid::new("rolesGrid").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-                for (i, b) in all.iter().take(500).enumerate() {
-                    let (role, person) = (b["role"].as_str().unwrap_or_default(), b["person"].as_str().unwrap_or_default());
-                    let applies = here.iter().any(|(r, p)| r == role && p == person);
-                    let colour = if applies { t.text } else { t.text_dim };
-                    ui.label(egui::RichText::new(role).color(colour).strong());
-                    ui.label(egui::RichText::new(person).color(colour));
-                    ui.label(egui::RichText::new(scope_words(&b["scope"])).color(t.text_dim).size(11.5));
-                    if text_button(ui, &format!("roleClear:{i}"), tr("Clear"), false).clicked() {
-                        // (as `people.clearRole` takes a scope: dates as {from, to}, photos as {ids})
-                        let sc = &b["scope"];
-                        let scope = match (sc.get("dates"), sc.get("photos")) {
-                            (Some(d), _) => d.clone(),
-                            (_, Some(p)) => json!({"ids": p}),
-                            _ => sc.clone(),
-                        };
-                        clear = Some((role.to_string(), scope));
+                for (i, b) in roles.all.iter().take(ROLES_SHOWN).enumerate() {
+                    let colour = if role_applies(&roles.here, b) { t.text } else { t.text_dim };
+                    ui.label(egui::RichText::new(&b.role).color(colour).strong());
+                    ui.label(egui::RichText::new(&b.person).color(colour));
+                    let words = ui.label(egui::RichText::new(b.scope.words()).color(t.text_dim).size(11.5));
+                    if let Some(hover) = b.scope.hover(&album_name) {
+                        words.on_hover_text(hover);
+                    }
+                    // (a scope this window does not know is not cleared: the engine would have to be guessed at)
+                    let scope = b.scope.clear_scope();
+                    let button = ui.add_enabled_ui(scope.is_some(), |ui| text_button(ui, &format!("roleClear:{i}"), tr("Clear"), false)).inner;
+                    let button = button.on_disabled_hover_text(tr("This window can't clear a scope like this one"));
+                    if button.clicked()
+                        && let Some(scope) = scope
+                    {
+                        clear = Some((b.role.clone(), scope));
                     }
                     ui.end_row();
                 }
             });
+            if roles.all.len() > ROLES_SHOWN {
+                let r = ui.label(
+                    egui::RichText::new(crate::i18n::tr_format!(
+                        "Showing the first {shown} of {total} roles; clear some to see the rest",
+                        shown = ROLES_SHOWN,
+                        total = roles.all.len()
+                    ))
+                    .color(t.text_dim),
+                );
+                register(ui.ctx(), "roles:more", r.rect);
+            }
+            if roles.unreadable > 0 {
+                let r = ui.label(
+                    egui::RichText::new(crate::i18n::tr_format!("{n} roles could not be read", n = roles.unreadable))
+                        .color(ui.visuals().error_fg_color),
+                );
+                register(ui.ctx(), "roles:unreadable", r.rect);
+            }
         },
     );
     if !open {
         app.ui.roles_window = false;
     }
     if let Some((role, scope)) = clear {
+        // (read again at the next frame whatever the engine says: a clear that did nothing shows as it is)
+        forget_roles(ctx);
         app.run_reported(ctx, "people.clearRole", json!({"role": role, "scope": scope}));
     }
 }
