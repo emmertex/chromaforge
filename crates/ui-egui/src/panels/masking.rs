@@ -47,8 +47,21 @@ const AMOUNT: ControlSpec = slider_spec("amount", "Amount", 0.0, 200.0, 100.0);
 /// `Mask::refine` and `Mask::feather` to it (`the_brush_and_refine_sliders_are_the_ranges_settings_keep`).
 pub(crate) const REFINE_EDGES: ControlSpec = slider_spec("refine", "Refine Edges", 0.0, 100.0, 0.0);
 pub(crate) const FEATHER: ControlSpec = ControlSpec { id: "maskFeather", label: "Feather", ..REFINE_EDGES };
-/// A Luminance or Depth Range's Smoothness (both falloffs at once).
-const SMOOTHNESS: ControlSpec = slider_spec("smoothness", "Smoothness", 0.0, 100.0, 20.0);
+/// A Luminance or Depth Range's Smoothness (both falloffs at once): a hundredth of the engine's falloff, which runs 0..1 (the
+/// slider's 10 is the 0.1 a range starts with and `MaskShape::keep_in_range` falls back to).
+const SMOOTHNESS: ControlSpec = slider_spec("smoothness", "Smoothness", 0.0, 100.0, SMOOTHNESS_DEFAULT);
+const SMOOTHNESS_DEFAULT: f64 = 10.0;
+
+/// The Smoothness slider's number for a falloff (0..1 as the engine holds it); a number that is not finite reads as the default.
+pub(crate) fn smoothness_of(feather: f64) -> f64 {
+    if feather.is_finite() { (feather * 100.0).clamp(0.0, 100.0) } else { SMOOTHNESS_DEFAULT }
+}
+
+/// The falloff (0..1) a Smoothness slider number stands for: [`smoothness_of`] back.
+pub(crate) fn feather_of(smoothness: f64) -> f64 {
+    if smoothness.is_finite() { (smoothness / 100.0).clamp(0.0, 1.0) } else { SMOOTHNESS_DEFAULT / 100.0 }
+}
+
 /// A Radial's Feather, the softness of its edge.
 const RADIAL_FEATHER: ControlSpec = slider_spec("feather", "Feather", 0.0, 100.0, 50.0);
 /// A Colour Range's Refine.
@@ -923,6 +936,13 @@ pub(crate) fn commit_mask_rename(app: &mut LccApp, ctx: &egui::Context, m: &lcc_
     app.run_reported(ctx, "mask.rename", json!({"id": m.id, "name": name})).is_some()
 }
 
+/// What the rename field of a part starts with: the name it has, or nothing when it has none (its label is the field's hint). Seeding
+/// it with the label would make Return, pressed with nothing typed, give the part that label as a name, which then no longer follows
+/// what the part is.
+pub(crate) fn rename_seed(c: &lcc_develop::MaskComponent) -> String {
+    c.name.as_deref().map(str::trim).unwrap_or_default().to_string()
+}
+
 /// A finished inline rename of component `i` of `mask` to `typed`: says whether the field is done (as [`commit_mask_rename`]).
 pub(crate) fn commit_component_rename(
     app: &mut LccApp,
@@ -933,7 +953,7 @@ pub(crate) fn commit_component_rename(
     typed: &str,
 ) -> bool {
     let name = typed.trim();
-    if Some(name) == c.name.as_deref() {
+    if name == rename_seed(c) {
         return true;
     }
     app.run_reported(ctx, "mask.component", json!({"id": mask, "component": i, "action": "rename", "name": name})).is_some()
@@ -962,14 +982,13 @@ fn mask_rows(
         if let Some((rid, name)) = app.ui.renaming_mask.as_mut().filter(|(rid, _)| *rid == m.id) {
             // inline rename: Enter (or leaving the field) commits, Escape cancels
             let rid = *rid;
-            let r = ui.add(egui::TextEdit::singleline(name).desired_width(ui.available_width()).id_salt(("maskRename", rid)));
-            register(ui.ctx(), format!("maskRename:{rid}"), r.rect);
-            if !r.has_focus() && !r.lost_focus() {
-                r.request_focus();
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let widget = format!("maskRename:{rid}");
+            let begin = !crate::text_field::was_editing(ui.ctx(), &widget);
+            let field =
+                crate::text_field::TextField::singleline(&widget, name).hint(mask_title(m)).width(ui.available_width()).begin_edit(begin).show(ui);
+            if field.cancelled() {
                 app.ui.renaming_mask = None;
-            } else if r.lost_focus() {
+            } else if field.committed() {
                 let name = name.clone();
                 // (a rename the engine refuses keeps the field open, with what was typed, beside the message)
                 if commit_mask_rename(app, ui.ctx(), m, &name) {
@@ -1020,29 +1039,8 @@ fn mask_rows(
                 }
             }
             // a stale AI mask (copied, synced, a preset's): an amber badge on its icon; click to update
-            let mut badge_clicked = false;
-            if let Some(why) = mask_ai_status(m).filter(|_| !app.session.segmenter.recomputing()) {
-                let br = Rect::from_center_size(pos2(thumb_r.right() - 4.0, thumb_r.top() + 4.0), vec2(10.0, 10.0));
-                register(ui.ctx(), format!("maskStale:{}", m.id), br);
-                let badge = ui.interact(br.expand(2.0), egui::Id::new(("maskStale", m.id)), Sense::click());
-                crate::widgets::announce(&badge, crate::i18n::tr(why));
-                ui.painter().circle_filled(br.center(), 4.5, egui::Color32::from_rgb(240, 170, 40));
-                ui.painter().text(br.center(), Align2::CENTER_CENTER, "!", t.semibold(8.5), egui::Color32::BLACK);
-                let tip = if why == PICK_OBJECT {
-                    crate::i18n::tr(why).to_string()
-                } else {
-                    format!("{}\n{}", crate::i18n::tr(why), crate::i18n::tr("Click to update it."))
-                };
-                let badge = badge.on_hover_text(tip);
-                if badge.clicked() {
-                    badge_clicked = true;
-                    if why != PICK_OBJECT
-                        && let Err(e) = app.run("mask.updateAi", json!({"id": m.id}))
-                    {
-                        app.ai_error(ui.ctx(), e, None);
-                    }
-                }
-            }
+            let badge_clicked =
+                stale_ai_badge(app, ui, m, Rect::from_center_size(pos2(thumb_r.right() - 4.0, thumb_r.top() + 4.0), vec2(10.0, 10.0)), 4.5, true);
             // a long name is cut short (with …) before the right buttons, the full name on hover
             let color = if m.visible { t.text } else { t.text_disabled };
             let right_room = if sel || ui.rect_contains_pointer(r) { 92.0 } else { 28.0 };
@@ -1200,14 +1198,17 @@ fn mask_rows(
                     let label = component_label(c);
                     let comp_sel = sel && app.ui.active_mask_component == Some(i);
                     if let Some((_, _, name)) = app.ui.renaming_component.as_mut().filter(|(mid, k, _)| *mid == m.id && *k == i) {
-                        let r = ui.add(egui::TextEdit::singleline(name).desired_width(ui.available_width() - 30.0).id_salt(("compRename", m.id, i)));
-                        register(ui.ctx(), format!("componentRename:{i}"), r.rect);
-                        if !r.has_focus() && !r.lost_focus() {
-                            r.request_focus();
-                        }
-                        if ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
+                        // (the field is empty while the part has no name of its own: its label is the hint, and leaving it empty keeps it so)
+                        let widget = format!("componentRename:{i}");
+                        let begin = !crate::text_field::was_editing(ui.ctx(), &widget);
+                        let field = crate::text_field::TextField::singleline(&widget, name)
+                            .hint(&label)
+                            .width((ui.available_width() - 30.0).max(10.0))
+                            .begin_edit(begin)
+                            .show(ui);
+                        if field.cancelled() {
                             app.ui.renaming_component = None;
-                        } else if r.lost_focus() {
+                        } else if field.committed() {
                             let name = name.clone();
                             if commit_component_rename(app, ui.ctx(), m.id, i, c, &name) {
                                 app.ui.renaming_component = None;
@@ -1247,11 +1248,7 @@ fn mask_rows(
                         let icon_r = Rect::from_min_size(pos2(opr.right() + 4.0, r.center().y - 14.0), vec2(28.0, 28.0));
                         register(ui.ctx(), format!("componentIcon:{i}"), icon_r);
                         // the component's own thumbnail (made into a mask of its own)
-                        let alone = lcc_develop::Mask {
-                            components: vec![lcc_develop::MaskComponent { op: lcc_develop::MaskOp::Add, ..c.clone() }],
-                            on_photo: cur_m.on_photo,
-                            ..Default::default()
-                        };
+                        let alone = component_alone(c, cur_m.on_photo);
                         match crate::mask_thumbs::thumb(app, ui.ctx(), id, &cur_d, &alone) {
                             Some(tex) => {
                                 crate::mask_thumbs::paint(
@@ -1327,7 +1324,7 @@ fn mask_rows(
                         app.run_reported(ui.ctx(), "mask.editComponent", json!({"id": m.id, "component": i}));
                     }
                     if resp.double_clicked() {
-                        app.ui.renaming_component = Some((m.id, i, label.clone()));
+                        app.ui.renaming_component = Some((m.id, i, rename_seed(c)));
                     }
                     crate::widgets::context_menu(&resp, |ui| component_row_menu(app, ui, m.id, i, &label, cur_m.components.len()));
 
@@ -1671,10 +1668,17 @@ fn mask_point_color(app: &mut LccApp, ui: &mut egui::Ui, m: &lcc_develop::Mask) 
     });
 }
 
-/// The active mask's Amount slider, under a line naming the mask (its name, else "Mask N").
+/// The line over a mask's Amount slider: the mask as the list names it ([`mask_title`]: a mask from before automatic names, "Mask 3",
+/// shows what it selects), "Mask N" for one with no name and nothing selected.
+pub(crate) fn amount_heading(m: &lcc_develop::Mask, index: usize) -> String {
+    let title = mask_title(m);
+    if title.trim().is_empty() { format!("{} {}", crate::i18n::tr("Mask"), index.saturating_add(1)) } else { title }
+}
+
+/// The active mask's Amount slider, under a line naming the mask ([`amount_heading`]).
 pub(crate) fn amount_slider(app: &mut LccApp, ui: &mut egui::Ui, index: usize, m: &lcc_develop::Mask) {
     let t = Tokens::get(ui.ctx());
-    let name = if m.name.trim().is_empty() { format!("{} {}", crate::i18n::tr("Mask"), index + 1) } else { m.name.clone() };
+    let name = amount_heading(m, index);
     if look_rows::Lay::of(ui).is_none() {
         ui.vertical_centered(|ui| {
             let r = ui.add(egui::Label::new(egui::RichText::new(&name).font(t.semibold(13.0)).color(t.text_label)).truncate());
@@ -1713,19 +1717,76 @@ pub(crate) fn photo_mask_menu(app: &mut LccApp, ui: &mut egui::Ui) -> bool {
 /// What an AI mask's row badge and panel say when its AI selection isn't there for this photo: an
 /// Object without clicks here (copied or synced from another photo) is picked again, any other AI
 /// part not computed for this photo needs updating. `None`: up to date.
-pub(crate) fn mask_ai_status(m: &lcc_develop::Mask) -> Option<&'static str> {
+pub(crate) fn mask_ai_status(m: &lcc_develop::Mask) -> Option<AiStatus> {
     if !m.uses_ai() || !m.needs_compute() {
         return None;
     }
     let unpicked =
         m.components.iter().any(|c| matches!(&c.shape, MaskShape::Object { hint, seg: None, detail, .. } if hint.is_empty() && detail.is_empty()));
-    Some(if unpicked { PICK_OBJECT } else { NEEDS_UPDATE })
+    Some(if unpicked { AiStatus::PickObject } else { AiStatus::Stale })
 }
 
-/// See [`mask_ai_status`].
-pub(crate) const PICK_OBJECT: &str = "Pick the object on this photo: click it with the Object tool.";
-/// See [`mask_ai_status`].
-pub(crate) const NEEDS_UPDATE: &str = "This mask's AI selection wasn't computed for this photo yet.";
+/// Why an AI mask shows the amber badge (see [`mask_ai_status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AiStatus {
+    /// An Object mask with no click yet: the Object tool picks it.
+    PickObject,
+    /// Its selection was not computed for this photo (copied, synced, a preset's): an update computes it.
+    Stale,
+}
+
+impl AiStatus {
+    /// What the badge says (translated).
+    pub(crate) fn words(self) -> &'static str {
+        crate::i18n::tr(match self {
+            AiStatus::PickObject => "Pick the object on this photo: click it with the Object tool.",
+            AiStatus::Stale => "This mask's AI selection wasn't computed for this photo yet.",
+        })
+    }
+
+    /// The badge's hover: what is wrong, and for a stale mask that a click updates it.
+    pub(crate) fn tip(self) -> String {
+        match self {
+            AiStatus::PickObject => self.words().to_string(),
+            AiStatus::Stale => format!("{}\n{}", self.words(), crate::i18n::tr("Click to update it.")),
+        }
+    }
+
+    /// Whether a click on the badge computes the selection again (a mask with no click picked has nothing to compute).
+    pub(crate) fn updates(self) -> bool {
+        self == AiStatus::Stale
+    }
+}
+
+/// The amber badge of a stale AI mask on its row, at `at`: a hover that says why, and a click that updates the mask (or, for an Object
+/// mask with no click yet, only says so). Says whether it was clicked, so the row itself does not take that click too. One drawing for
+/// the Classic and the Compact rows (`radius` and the "!" are what differ).
+fn stale_ai_badge(app: &mut LccApp, ui: &mut egui::Ui, m: &lcc_develop::Mask, at: Rect, radius: f32, bang: bool) -> bool {
+    let Some(why) = mask_ai_status(m).filter(|_| !app.session.segmenter.recomputing()) else { return false };
+    let t = Tokens::get(ui.ctx());
+    register(ui.ctx(), format!("maskStale:{}", m.id), at);
+    let badge = ui.interact(at.expand(2.0), egui::Id::new(("maskStale", m.id)), Sense::click());
+    crate::widgets::announce(&badge, why.words());
+    ui.painter().circle_filled(at.center(), radius, egui::Color32::from_rgb(240, 170, 40));
+    if bang {
+        ui.painter().text(at.center(), Align2::CENTER_CENTER, "!", t.semibold(8.5), egui::Color32::BLACK);
+    }
+    let badge = badge.on_hover_text(why.tip());
+    if !badge.clicked() {
+        return false;
+    }
+    if why.updates()
+        && let Err(e) = app.run("mask.updateAi", json!({"id": m.id}))
+    {
+        app.ai_error(ui.ctx(), e, None);
+    }
+    true
+}
+
+/// A component as a mask of its own (what its thumbnail shows): combined by Add whatever it does in its mask.
+fn component_alone(c: &lcc_develop::MaskComponent, on_photo: bool) -> lcc_develop::Mask {
+    lcc_develop::Mask { components: vec![lcc_develop::MaskComponent { op: lcc_develop::MaskOp::Add, ..c.clone() }], on_photo, ..Default::default() }
+}
 
 /// The right-click menu of a mask in the Masks list.
 fn mask_menu(app: &mut LccApp, ui: &mut egui::Ui, id: u32, name: &str, visible: bool, index: usize, count: usize) {
@@ -2309,7 +2370,7 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
                     ui.label(egui::RichText::new(&b.role).color(colour).strong());
                     ui.label(egui::RichText::new(&b.person).color(colour));
                     let words = ui.label(egui::RichText::new(b.scope.words()).color(t.text_dim).size(11.5));
-                    if let Some(hover) = b.scope.hover(&album_name) {
+                    if let Some(hover) = b.scope.hover(album_name) {
                         words.on_hover_text(hover);
                     }
                     // (a scope this window does not know is not cleared: the engine would have to be guessed at)
@@ -2541,10 +2602,9 @@ pub(crate) fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, com
             ui.add_space(4.0);
             // Smoothness: both falloffs at once
             let smooth = SMOOTHNESS;
-            let cur = ((lo_feather + hi_feather) / 2.0 / 0.5 * 100.0).clamp(0.0, 100.0);
-            let out = slider(ui, &smooth, cur, true, None);
+            let out = slider(ui, &smooth, smoothness_of((lo_feather + hi_feather) / 2.0), true, None);
             apply_slider_out(app, &smooth, out, |app, v| {
-                let f = v / 100.0 * 0.5;
+                let f = feather_of(v);
                 app.run(
                     "mask.update",
                     json!({"id": mask, "component": comp, "shape": MaskShape::LuminanceRange { lo, hi, lo_feather: f, hi_feather: f }}),
@@ -2569,9 +2629,9 @@ pub(crate) fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, com
             range_track(app, ui, mask, comp, &DEPTH_TRACK, (lo, hi), |lo, hi| MaskShape::DepthRange { lo, hi, feather });
             ui.add_space(4.0);
             let smooth = SMOOTHNESS;
-            let out = slider(ui, &smooth, (feather / 0.5 * 100.0).clamp(0.0, 100.0), true, None);
+            let out = slider(ui, &smooth, smoothness_of(feather), true, None);
             apply_slider_out(app, &smooth, out, |app, v| {
-                app.run("mask.update", json!({"id": mask, "component": comp, "shape": MaskShape::DepthRange { lo, hi, feather: v / 100.0 * 0.5 }}))
+                app.run("mask.update", json!({"id": mask, "component": comp, "shape": MaskShape::DepthRange { lo, hi, feather: feather_of(v) }}))
             });
         }
         MaskShape::Path { nodes, feather, grow, density } => path_controls(app, ui, mask, comp, nodes.len(), [*feather, *grow, *density], shape),
@@ -2668,7 +2728,12 @@ fn component_row_menu(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, k: usize, 
     crate::widgets::menu_button(ui, crate::i18n::tr("Subtract"), |ui| component_menu(app, ui, "subtract"));
     ui.separator();
     if ui.button(crate::i18n::tr("Rename…")).clicked() {
-        app.ui.renaming_component = Some((mask, k, label.to_string()));
+        let seed = app
+            .session
+            .active()
+            .and_then(|id| app.session.develop_of(id))
+            .and_then(|d| d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(k)).map(rename_seed));
+        app.ui.renaming_component = Some((mask, k, seed.unwrap_or_default()));
         ui.close();
     }
     let del = if count == 1 {
@@ -2863,7 +2928,7 @@ pub(crate) fn begin_ai(app: &mut LccApp, kind: &str, op: &str) -> Result<serde_j
     match kind {
         "object" => begin_object(app, &frame_ctx(app), op, json!({})).map_err(|e| e.message),
         "prompt" => {
-            app.ui.describe = Some((op.to_string(), String::new()));
+            open_describe(app, op);
             Ok(serde_json::Value::Null)
         }
         other => Err(format!("begin_ai: `{other}` is not an AI mask kind (object|prompt)")),
@@ -2875,7 +2940,13 @@ pub(crate) fn start_describe(app: &mut LccApp, op: &str) {
     if needs_model(app, "prompt", op) {
         return;
     }
+    open_describe(app, op);
+}
+
+/// Open the Describe field for `op`, on the photo shown: it closes when another photo comes up ([`put_tools_away`]).
+pub(crate) fn open_describe(app: &mut LccApp, op: &str) {
     app.ui.describe = Some((op.to_string(), String::new()));
+    app.mask_landing.describe_for = app.session.active().map(|p| p.0);
 }
 
 /// The SAM model's download, `width` wide. The label is a percentage once the size is known and
@@ -2922,12 +2993,11 @@ fn describe_field(app: &mut LccApp, ui: &mut egui::Ui, new_mask: bool) {
         if crate::button::Button::new("Select").small().busy(working).widget("button:maskDescribeGo").show(ui).clicked() {
             submit = true;
         }
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut text)
-                .hint_text(crate::i18n::tr("e.g. sky · the red car · car, road"))
-                .desired_width(ui.available_width()),
-        );
-        register(ui.ctx(), "maskDescribe", r.rect);
+        let r = crate::text_field::TextField::singleline("maskDescribe", &mut text)
+            .hint(crate::i18n::tr("e.g. sky · the red car · car, road"))
+            .width(ui.available_width())
+            .show(ui)
+            .response;
         if !r.has_focus() && !r.lost_focus() && text.is_empty() {
             r.request_focus();
         }
@@ -3205,29 +3275,8 @@ fn dense_mask_row(
     );
 
     // a stale AI mask (copied, synced, a preset's): an amber badge on its picture; click to update
-    let mut badge_clicked = false;
-    if let Some(why) = mask_ai_status(m).filter(|_| !app.session.segmenter.recomputing()) {
-        let thumb_right = r.left() + g.margin + g.tick + g.step + g.thumb_w;
-        let br = Rect::from_center_size(pos2(thumb_right - 1.0, r.top() + 5.0), vec2(8.0, 8.0));
-        register(ui.ctx(), format!("maskStale:{}", m.id), br);
-        let badge = ui.interact(br.expand(2.0), egui::Id::new(("maskStale", m.id)), Sense::click());
-        crate::widgets::announce(&badge, crate::i18n::tr(why));
-        ui.painter().circle_filled(br.center(), 4.0, egui::Color32::from_rgb(240, 170, 40));
-        let tip = if why == PICK_OBJECT {
-            crate::i18n::tr(why).to_string()
-        } else {
-            format!("{}\n{}", crate::i18n::tr(why), crate::i18n::tr("Click to update it."))
-        };
-        let badge = badge.on_hover_text(tip);
-        if badge.clicked() {
-            badge_clicked = true;
-            if why != PICK_OBJECT
-                && let Err(e) = app.run("mask.updateAi", json!({"id": m.id}))
-            {
-                app.ai_error(ui.ctx(), e, None);
-            }
-        }
-    }
+    let thumb_right = r.left() + g.margin + g.tick + g.step + g.thumb_w;
+    let badge_clicked = stale_ai_badge(app, ui, m, Rect::from_center_size(pos2(thumb_right - 1.0, r.top() + 5.0), vec2(8.0, 8.0)), 4.0, false);
 
     // the tails, from the right: the eye, the bin, minus and plus
     let tail = |ui: &mut egui::Ui, i: usize, key: (&str, u32), ids: &[String]| -> egui::Response {
@@ -3314,11 +3363,7 @@ fn dense_component_row(
     }
     let state = parts::state_of(&resp, Is { selected: comp_sel, enabled: true });
     let (_, icon) = kind_label(&c.shape);
-    let alone = lcc_develop::Mask {
-        components: vec![lcc_develop::MaskComponent { op: lcc_develop::MaskOp::Add, ..c.clone() }],
-        on_photo: cur_m.on_photo,
-        ..Default::default()
-    };
+    let alone = component_alone(c, cur_m.on_photo);
     let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, cur_d, &alone);
     let border = if comp_sel { s.ink } else { s.ink_dim };
     let picture = |p: &egui::Painter, rect: Rect| match &tex {
@@ -3511,6 +3556,19 @@ pub(crate) fn disarm(app: &mut LccApp) {
     app.ui.mask_drawing = None;
 }
 
+/// `p.id` as a mask id, as the engine's commands read it: absent or null is none (the selected mask); anything but a whole,
+/// non-negative number that fits a mask id (a string, `-1`, `2^32 + 3`, which a cast would have made mask 3) is an error.
+pub(crate) fn mask_id_param(p: &serde_json::Value, c: &str) -> Result<Option<u32>, String> {
+    match p.get("id") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("{c}: `id` must be a mask id (a non-negative integer), got {v}")),
+    }
+}
+
 /// `mask.editComponent {id, component}`: make component `k` of mask `mid` the one edited on the
 /// photo. The mask is selected and any tool waiting for a new mask put away; a Brush component
 /// arms the brush on it (strokes add to it, erasing takes from it, by its own Add or Subtract),
@@ -3518,7 +3576,7 @@ pub(crate) fn disarm(app: &mut LccApp) {
 pub(crate) fn edit_component(app: &mut LccApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let c = "mask.editComponent";
     let photo = app.session.active().ok_or_else(|| format!("{c}: no photo"))?;
-    let mid = p.get("id").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok()).or(app.session.active_mask);
+    let mid = mask_id_param(p, c)?.or(app.session.active_mask);
     let mid = mid.ok_or_else(|| format!("{c}: no mask selected"))?;
     let k = p
         .get("component")
@@ -3547,6 +3605,16 @@ pub(crate) fn edit_component(app: &mut LccApp, p: &serde_json::Value) -> Result<
     Ok(json!({"mask": mid, "component": k, "brush": brush}))
 }
 
+/// The Point Color sample being edited is the first of whichever mask is selected now: another mask (or photo) starts at its first
+/// sample, as a mask with fewer samples would otherwise clamp to its last.
+fn reset_point_color_sample(app: &mut LccApp, photo: Option<u64>) {
+    let now = photo.zip(app.session.active_mask);
+    if app.mask_landing.point_color_for != now {
+        app.mask_landing.point_color_for = now;
+        app.ui.mask_point_color = 0;
+    }
+}
+
 /// Leaving Masking or the loupe puts its tools away, checked once a frame whatever path left it:
 /// coming back never finds the brush armed (it hid the overlay elsewhere and made pin drags paint).
 /// One masking mode at a time: another photo puts the tools away, and so does a mask selected
@@ -3555,6 +3623,7 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
     sync_reset_new(app);
     reconcile_component_index(app);
     let photo = app.session.active().map(|p| p.0);
+    reset_point_color_sample(app, photo);
     let left = app.ui.right != crate::state::RightPanel::Masking || app.ui.view != crate::state::ViewMode::Detail;
     let armed = is_mask_tool(&app.ui.tool) || app.ui.mask_new.is_some();
     let carried = carry_component(app, photo);
@@ -3564,6 +3633,16 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
     // The Lens Blur brush paints from the Edit panel, so its stroke stays.
     if left && !crate::menus::lens_blur_brush_in_hand(app) {
         cancel_mask_gestures(app);
+    }
+    // (a field opened another way, a script's, is taken to belong to the photo shown when it is first seen)
+    match (app.ui.describe.is_some(), app.mask_landing.describe_for) {
+        (false, _) => app.mask_landing.describe_for = None,
+        (true, None) => app.mask_landing.describe_for = photo,
+        (true, Some(opened_on)) if Some(opened_on) != photo => {
+            app.ui.describe = None;
+            app.mask_landing.describe_for = None;
+        }
+        (true, Some(_)) => {}
     }
     if left || other_photo {
         app.ui.describe = None;
@@ -3605,6 +3684,10 @@ pub(crate) struct Landing {
     before_arm: Option<(u64, Option<u32>)>,
     /// The mask being edited and how many components it had at the last frame (photo, mask, count).
     components: Option<(u64, u32, usize)>,
+    /// The mask (photo, mask) whose Point Color sample `UiState::mask_point_color` counts in.
+    point_color_for: Option<(u64, u32)>,
+    /// The photo the Describe field was opened on: another photo closes it.
+    describe_for: Option<u64>,
 }
 
 /// Which mask Masks has selected, worked out every frame:
@@ -3666,14 +3749,14 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
     }
 }
 
-/// Keep "Reset settings on new mask" in the saved UI settings: the saved choice goes to the engine
-/// at start, and a `mask.next {resetNew}` from any surface comes back to be saved.
+/// Keep "Reset settings on new mask" in the saved UI settings. The engine's value (`Session::mask_reset_new`, which the panel reads
+/// and `mask.next {resetNew}` sets, from any surface) is the one owner: the saved choice goes to it once, when the settings are
+/// taken up (the first frame, or a new `UiState`, whose `mask_reset_seen` starts empty), and from then on the saved copy follows it.
 fn sync_reset_new(app: &mut LccApp) {
-    let now = app.session.mask_reset_new;
-    match app.ui.mask_reset_seen {
-        Some(seen) if seen != now => app.ui.mask_reset_new = now,
-        _ => app.session.mask_reset_new = app.ui.mask_reset_new,
+    if app.ui.mask_reset_seen.is_none() {
+        app.session.mask_reset_new = app.ui.mask_reset_new;
     }
+    app.ui.mask_reset_new = app.session.mask_reset_new;
     app.ui.mask_reset_seen = Some(app.session.mask_reset_new);
 }
 

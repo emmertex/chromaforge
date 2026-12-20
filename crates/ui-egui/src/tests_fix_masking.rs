@@ -1080,3 +1080,390 @@ fn every_local_point_color_slider_reads_what_the_command_wrote() {
         assert_eq!((row.get)(&pc), 3.0 + 7.0 * i as f64, "{}", row.key);
     }
 }
+
+// ------------------------------------------------------------------------------------------------ the rest (B3b-4: #56 #57 #58 #62 #63 #64 #144 #147 #186 #86 #87)
+
+/// A click on the widget `id`, with every command the frames of it ran.
+fn click_logging(h: &mut Headless, id: &str) -> Vec<String> {
+    let pos = widget(h, id).unwrap_or_else(|| panic!("{id} is on show")).center();
+    let mut ran = Vec::new();
+    h.events.push(egui::Event::PointerMoved(pos));
+    h.step();
+    ran.extend(h.app.frame_log.iter().cloned());
+    for pressed in [true, false] {
+        h.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+        ran.extend(h.app.frame_log.iter().cloned());
+    }
+    h.step();
+    ran.extend(h.app.frame_log.iter().cloned());
+    ran
+}
+
+/// A double click on the widget `id` (the pointer first leaves what it rested on, so no earlier hint covers the row).
+fn double_click_row(h: &mut Headless, id: &str) {
+    let pos = widget(h, id).unwrap_or_else(|| panic!("{id} is on show")).center();
+    h.events.push(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+    for _ in 0..30 {
+        h.step();
+    }
+    h.events.push(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false, true, false] {
+        h.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.step();
+}
+
+fn key(h: &mut Headless, key: &str) {
+    let r = h.request("ui.key", json!({"key": key}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+}
+
+fn type_text(h: &mut Headless, text: &str) {
+    let r = h.request("ui.text", json!({"text": text}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+}
+
+fn focused_field(h: &Headless) -> Option<egui::Id> {
+    masking::frame_ctx(&h.app).memory(|m| m.focused())
+}
+
+// #58 #56: a part with no name starts its rename with an empty field (its label is the hint): Return with nothing typed leaves it
+// unnamed (it used to be given its own label as a name), and what is typed is its name; both layouts, the text field of the kit
+#[test]
+fn renaming_a_part_that_has_no_name_keeps_it_unnamed_until_something_is_typed() {
+    for compact in [false, true] {
+        let mut h = masking_panel(compact);
+        exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+        h.step();
+        let mask = develop(&h).masks[0].id;
+        let undo = h.app.session.undo.len();
+        double_click_row(&mut h, "component:0");
+        assert_eq!(h.app.ui.renaming_component, Some((mask, 0, String::new())), "compact={compact}: no name, nothing in the field");
+        assert!(widget(&h, "componentRename:0").is_some(), "compact={compact}: the field is on show");
+        assert_eq!(focused_field(&h), Some(crate::text_field::id("componentRename:0")), "compact={compact}: and has the keyboard");
+        key(&mut h, "Return");
+        assert_eq!(h.app.ui.renaming_component, None, "compact={compact}: Return ends it");
+        assert_eq!(develop(&h).masks[0].components[0].name, None, "compact={compact}: nothing typed, no name");
+        assert_eq!(h.app.session.undo.len(), undo, "compact={compact}: and no step in History");
+        // typed: it is the name, and the field then starts with it
+        double_click_row(&mut h, "component:0");
+        type_text(&mut h, "Edge");
+        key(&mut h, "Return");
+        assert_eq!(develop(&h).masks[0].components[0].name.as_deref(), Some("Edge"), "compact={compact}");
+        double_click_row(&mut h, "component:0");
+        assert_eq!(h.app.ui.renaming_component, Some((mask, 0, "Edge".to_string())));
+        let undo = h.app.session.undo.len();
+        key(&mut h, "Return");
+        assert_eq!(h.app.session.undo.len(), undo, "compact={compact}: the same name again is no change");
+        // Escape leaves the name as it was
+        double_click_row(&mut h, "component:0");
+        type_text(&mut h, "More");
+        key(&mut h, "Escape");
+        assert_eq!(develop(&h).masks[0].components[0].name.as_deref(), Some("Edge"), "compact={compact}: Escape cancels");
+        assert_eq!(h.app.ui.renaming_component, None);
+    }
+}
+
+// #56: the mask's rename field and the Describe field are the kit's text fields: registered, focused when they open, typed into
+#[test]
+fn the_mask_rename_and_describe_fields_take_the_keyboard_as_the_kits_text_fields() {
+    for compact in [false, true] {
+        let mut h = masking_panel(compact);
+        exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+        let mask = develop(&h).masks[0].clone();
+        h.app.ui.renaming_mask = Some((mask.id, mask.name.clone()));
+        h.step();
+        h.step();
+        assert!(widget(&h, &format!("maskRename:{}", mask.id)).is_some(), "compact={compact}: registered");
+        assert_eq!(focused_field(&h), Some(crate::text_field::id(&format!("maskRename:{}", mask.id))), "compact={compact}");
+        // (what is in the field is selected: typing replaces it)
+        type_text(&mut h, "Sky left");
+        key(&mut h, "Return");
+        assert_eq!(develop(&h).masks[0].name, "Sky left", "compact={compact}");
+        assert_eq!(h.app.ui.renaming_mask, None);
+        // Describe, under the selected mask
+        masking::open_describe(&mut h.app, "add");
+        h.step();
+        h.step();
+        assert!(widget(&h, "maskDescribe").is_some(), "compact={compact}: registered");
+        assert_eq!(focused_field(&h), Some(crate::text_field::id("maskDescribe")), "compact={compact}");
+        type_text(&mut h, "the boat");
+        assert_eq!(h.app.ui.describe, Some(("add".to_string(), "the boat".to_string())), "compact={compact}");
+        key(&mut h, "Escape");
+        assert_eq!(h.app.ui.describe, None, "compact={compact}");
+    }
+}
+
+// #86: a Describe field opened on one photo is closed by another photo coming up (it asks for what to select on the photo it was opened on)
+#[test]
+fn a_describe_field_closes_when_another_photo_comes_up() {
+    let mut h = masking_panel(false);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    let photos = h.app.session.visible_cloned();
+    assert!(photos.len() >= 2, "the demo has more than one photo");
+    masking::open_describe(&mut h.app, "add");
+    h.step();
+    h.step();
+    assert!(h.app.ui.describe.is_some(), "it stays while the photo does");
+    exec(&mut h, "library.select", json!({"ids": [photos[1].0]}));
+    h.step();
+    assert_ne!(h.app.session.active(), Some(photos[0]));
+    assert_eq!(h.app.ui.describe, None, "another photo: closed");
+    // opened on the second photo, it stays there
+    masking::open_describe(&mut h.app, "new");
+    h.step();
+    h.step();
+    assert!(h.app.ui.describe.is_some());
+    // a field opened without the panel's own function (a script's) belongs to the photo it is first seen on
+    h.app.ui.describe = None;
+    h.step();
+    h.app.ui.describe = Some(("new".into(), String::new()));
+    h.step();
+    exec(&mut h, "library.select", json!({"ids": [photos[0].0]}));
+    h.step();
+    assert_eq!(h.app.ui.describe, None);
+}
+
+// #62: another mask starts at its first Point Color sample, the same one keeps the sample being edited
+#[test]
+fn the_point_color_sample_being_edited_starts_again_with_another_mask() {
+    let mut h = masking_panel(false);
+    for _ in 0..2 {
+        exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+        for _ in 0..2 {
+            exec(&mut h, "mask.pointColorPick", json!({"x": 0.5, "y": 0.5}));
+        }
+    }
+    let (a, b) = (develop(&h).masks[0].id, develop(&h).masks[1].id);
+    exec(&mut h, "mask.select", json!({"id": a}));
+    h.step();
+    h.app.ui.mask_point_color = 1;
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.mask_point_color, 1, "the same mask keeps its sample");
+    exec(&mut h, "mask.select", json!({"id": b}));
+    h.step();
+    assert_eq!(h.app.ui.mask_point_color, 0, "another mask starts at its first");
+    h.app.ui.mask_point_color = 1;
+    exec(&mut h, "mask.select", json!({"id": null}));
+    h.step();
+    assert_eq!(h.app.ui.mask_point_color, 0, "and none selected: the first again");
+}
+
+// #63: the heading over Amount names the mask as the list does: a mask from before automatic names shows what it selects
+#[test]
+fn the_amount_heading_names_a_mask_as_the_list_does() {
+    let (a, id, _) = photo_with_masks(1);
+    // (a mask from before automatic names)
+    let m = lcc_develop::Mask { name: "Mask 3".into(), ..masks_of(&a, id)[0].clone() };
+    assert!(lcc_develop::recipe::generic_name(&m.name));
+    let title = masking::mask_title(&m);
+    assert_eq!(title, "Radial Gradient", "the list shows what it selects");
+    assert_ne!(title, m.name);
+    assert_eq!(masking::amount_heading(&m, 0), title, "so does the heading");
+    // a name of its own is the name
+    let named = lcc_develop::Mask { name: "Sky left".into(), ..m.clone() };
+    assert_eq!(masking::amount_heading(&named, 0), "Sky left");
+    // nothing to name it by: Mask N (counted from 1)
+    let blank = lcc_develop::Mask { name: "  ".into(), components: Vec::new(), ..m };
+    assert_eq!(masking::amount_heading(&blank, 2), "Mask 3");
+    assert_eq!(masking::amount_heading(&blank, usize::MAX), format!("Mask {}", usize::MAX), "an index at the end of its range does not wrap");
+}
+
+// #64: why an AI mask is badged: no click picked yet, or not computed for this photo; and what the badge says and does for each
+#[test]
+fn an_ai_masks_badge_says_what_is_missing_and_a_click_only_updates_what_can_be() {
+    use lcc_develop::{Mask, MaskComponent, MaskOp};
+    let part = |shape: MaskShape| Mask {
+        components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }],
+        ..Default::default()
+    };
+    let object = |hint: Vec<lcc_geom::Point>| MaskShape::Object { hint, exclude: Vec::new(), seg: None, detail: Vec::new(), edge: 0.0 };
+    assert_eq!(masking::mask_ai_status(&part(object(Vec::new()))), Some(masking::AiStatus::PickObject));
+    assert_eq!(masking::mask_ai_status(&part(object(vec![lcc_geom::Point::new(0.5, 0.5)]))), Some(masking::AiStatus::Stale));
+    assert_eq!(
+        masking::mask_ai_status(&part(MaskShape::Prompt { text: "sky".into(), seg: None, detail: Vec::new(), edge: 0.0 })),
+        Some(masking::AiStatus::Stale)
+    );
+    assert_eq!(
+        masking::mask_ai_status(&part(MaskShape::Radial { center: Default::default(), rx: 0.1, ry: 0.1, angle: 0.0, feather: 50.0, invert: false })),
+        None
+    );
+    assert!(masking::AiStatus::Stale.updates() && !masking::AiStatus::PickObject.updates());
+    assert!(masking::AiStatus::Stale.tip().contains(crate::i18n::tr("Click to update it.")));
+    assert!(!masking::AiStatus::PickObject.tip().contains(crate::i18n::tr("Click to update it.")), "nothing to click to update");
+    assert_ne!(masking::AiStatus::Stale.words(), masking::AiStatus::PickObject.words());
+}
+
+// #57: the badge of a stale AI mask is one drawing in both layouts: it shows, a click on it asks for an update (an Object with no
+// click picked has none to ask for), and the click is not the row's
+#[test]
+fn a_stale_ai_badge_does_the_same_in_both_layouts() {
+    use lcc_develop::{Mask, MaskComponent, MaskOp};
+    for compact in [false, true] {
+        let mut h = masking_panel(compact);
+        let photo = h.app.session.active().expect("a photo");
+        let mut d = develop(&h);
+        let part = |shape: MaskShape| vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }];
+        d.masks.push(Mask {
+            id: 5,
+            components: part(MaskShape::Prompt { text: "the sky".into(), seg: None, detail: Vec::new(), edge: 0.0 }),
+            ..Default::default()
+        });
+        d.masks.push(Mask {
+            id: 6,
+            components: part(MaskShape::Object { hint: Vec::new(), exclude: Vec::new(), seg: None, detail: Vec::new(), edge: 0.0 }),
+            ..Default::default()
+        });
+        h.app.session.set_develop(photo, d, "paste").expect("masks");
+        exec(&mut h, "mask.select", json!({"id": 5}));
+        h.step();
+        assert!(widget(&h, "maskStale:5").is_some() && widget(&h, "maskStale:6").is_some(), "compact={compact}: both badges show");
+        // the stale mask: a click asks for the update, and does not select the other row
+        exec(&mut h, "mask.select", json!({"id": 6}));
+        h.step();
+        let ran = click_logging(&mut h, "maskStale:5");
+        assert!(ran.iter().any(|c| c == "mask.updateAi"), "compact={compact}: the update was asked for: {ran:?}");
+        assert_eq!(h.app.session.active_mask, Some(6), "compact={compact}: the click was the badge's, not the row's");
+        // the Object with no click: only the hover says so, nothing is asked of the engine
+        let ran = click_logging(&mut h, "maskStale:6");
+        assert!(!ran.iter().any(|c| c == "mask.updateAi"), "compact={compact}: {ran:?}");
+    }
+}
+
+// #144: Smoothness is a hundredth of the engine's falloff, which runs 0..1: a falloff of 0.8 reads 80 (it read 100 and its drag wrote
+// at most 0.5), and nothing is written until the slider moves
+#[test]
+fn the_smoothness_slider_covers_the_engines_whole_falloff_range() {
+    assert_eq!(masking::smoothness_of(0.8), 80.0);
+    assert_eq!((masking::smoothness_of(0.0), masking::smoothness_of(1.0)), (0.0, 100.0));
+    assert_eq!((masking::smoothness_of(1.5), masking::smoothness_of(-0.2)), (100.0, 0.0), "out of range is held to the ends");
+    assert_eq!(masking::smoothness_of(f64::NAN), 10.0, "a number that is not one reads as the default");
+    assert_eq!(masking::feather_of(80.0), 0.8);
+    assert_eq!((masking::feather_of(0.0), masking::feather_of(100.0), masking::feather_of(150.0), masking::feather_of(-5.0)), (0.0, 1.0, 1.0, 0.0));
+    assert_eq!(masking::feather_of(f64::INFINITY), 0.1);
+    assert_eq!(masking::feather_of(masking::smoothness_of(0.1)), 0.1, "the engine's default falloff is the slider's default");
+    for kind in ["luminanceRange", "depthRange"] {
+        let mut h = masking_panel_of(false, 1400.0);
+        // (a depth range needs the depth model: put one in the document as a script's paste does)
+        let photo = h.app.session.active().expect("a photo");
+        let mut d = develop(&h);
+        let shape: MaskShape = match kind {
+            "luminanceRange" => MaskShape::LuminanceRange { lo: 0.2, hi: 0.8, lo_feather: 0.8, hi_feather: 0.8 },
+            _ => MaskShape::DepthRange { lo: 0.2, hi: 0.8, feather: 0.8 },
+        };
+        d.masks.push(lcc_develop::Mask {
+            id: 1,
+            components: vec![lcc_develop::MaskComponent { anchor: None, name: None, op: lcc_develop::MaskOp::Add, invert: false, shape }],
+            ..Default::default()
+        });
+        h.app.session.set_develop(photo, d, "paste").expect("a mask");
+        exec(&mut h, "mask.select", json!({"id": 1}));
+        h.step();
+        h.step();
+        let undo = h.app.session.undo.len();
+        let track = widget(&h, "slider:smoothness").unwrap_or_else(|| panic!("{kind}: the Smoothness slider shows"));
+        assert_eq!(h.app.session.undo.len(), undo, "{kind}: reading it writes nothing");
+        // a short drag from where 80 is: the new value is near it, not at most 50
+        let from = egui::pos2(track.left() + 0.8 * track.width(), track.center().y);
+        h.events.push(egui::Event::PointerMoved(from));
+        h.step();
+        h.events.push(egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        for dx in [-3.0, -6.0, -9.0] {
+            h.events.push(egui::Event::PointerMoved(from + egui::vec2(dx, 0.0)));
+            h.step();
+        }
+        h.events.push(egui::Event::PointerButton {
+            pos: from + egui::vec2(-9.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.step();
+        let written = match develop(&h).masks[0].components[0].shape {
+            MaskShape::LuminanceRange { lo_feather, hi_feather, lo, hi } => {
+                assert_eq!((lo, hi), (0.2, 0.8), "{kind}: the range itself is where it was");
+                assert_eq!(lo_feather, hi_feather, "{kind}: both falloffs at once");
+                lo_feather
+            }
+            MaskShape::DepthRange { feather, lo, hi } => {
+                assert_eq!((lo, hi), (0.2, 0.8), "{kind}: the range itself is where it was");
+                feather
+            }
+            ref other => panic!("{kind}: {other:?}"),
+        };
+        assert!(written > 0.6 && written < 0.8, "{kind}: a little under 0.8, not held to 0.5: {written}");
+    }
+}
+
+// #147 #186: a mask id that is given and is not a mask id is an error, as the engine's commands refuse it (a string and -1 meant
+// the selected mask, 2^32 + 1 meant mask 1)
+#[test]
+fn edit_component_refuses_an_id_that_is_not_a_mask_id_as_the_engine_does() {
+    let mut h = masking_panel(false);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    let first = develop(&h).masks[0].id;
+    assert_eq!(first, 1);
+    let second = develop(&h).masks[1].id;
+    assert_eq!(h.app.session.active_mask, Some(second));
+    let odd = [
+        json!("1"),
+        json!(-1),
+        json!(4_294_967_297u64),
+        json!(1.5),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!(18_446_744_073_709_551_615u64),
+        json!(1e30),
+    ];
+    for id in &odd {
+        let ours = h.app.run("mask.editComponent", json!({"id": id, "component": 0}));
+        let theirs = h.app.run("mask.mixer", json!({"id": id, "reset": true}));
+        assert!(ours.is_err(), "{id}: the panel's command took it ({ours:?})");
+        assert!(theirs.is_err(), "{id}: and the engine's command refuses it too ({theirs:?})");
+        assert_eq!(h.app.session.active_mask, Some(second), "{id}: nothing was selected by it");
+    }
+    // absent or null: the selected mask; a real id: that mask
+    assert!(h.app.run("mask.editComponent", json!({"component": 0})).is_ok());
+    assert!(h.app.run("mask.editComponent", json!({"id": null, "component": 0})).is_ok());
+    assert_eq!(h.app.session.active_mask, Some(second));
+    assert!(h.app.run("mask.editComponent", json!({"id": first, "component": 0})).is_ok());
+    assert_eq!(h.app.session.active_mask, Some(first));
+    // a mask that is not there is still an error of its own
+    assert!(h.app.run("mask.editComponent", json!({"id": 77, "component": 0})).is_err());
+    // the helper alone
+    assert_eq!(masking::mask_id_param(&json!({}), "c"), Ok(None));
+    assert_eq!(masking::mask_id_param(&json!({"id": 4_294_967_295u64}), "c"), Ok(Some(u32::MAX)));
+    assert!(masking::mask_id_param(&json!({"id": 4_294_967_296u64}), "c").is_err(), "one past the largest id");
+}
+
+// #87: "Reset settings on new mask": the engine's value is the owner; the saved copy follows it, and a saved choice reaches it once
+#[test]
+fn the_saved_reset_on_new_mask_follows_the_engine_after_the_first_frame() {
+    let mut h = masking_panel(false);
+    assert!(!h.app.session.mask_reset_new);
+    exec(&mut h, "mask.next", json!({"resetNew": true}));
+    h.step();
+    assert!(h.app.ui.mask_reset_new, "the saved copy follows the engine");
+    // a later write to the saved copy is not the owner's: the engine's value stands, the copy goes back to it
+    h.app.ui.mask_reset_new = false;
+    h.step();
+    assert!(h.app.session.mask_reset_new && h.app.ui.mask_reset_new);
+    exec(&mut h, "mask.next", json!({"resetNew": false}));
+    h.step();
+    assert!(!h.app.session.mask_reset_new && !h.app.ui.mask_reset_new);
+}
