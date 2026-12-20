@@ -124,9 +124,9 @@ fn remember(ctx: &egui::Context, key: Id, value: f32) {
     }
 }
 
-use egui::{Align, Layout, RichText, Shape, StrokeKind, layers::ShapeIdx, vec2};
-
+use crate::icons::Icon;
 use crate::theme::Tokens;
+use egui::{Align, Layout, RichText, Sense, Shape, StrokeKind, layers::ShapeIdx, vec2};
 
 pub const LABEL_W: f32 = 150.0;
 
@@ -135,9 +135,11 @@ pub const LABEL_GAP: f32 = 10.0;
 pub const GROUP_PAD: f32 = 10.0;
 
 const ROW_H: f32 = 24.0;
-
-const DENSE_ROW_H: f32 = 20.0;
-
+/// A form row's height in the Compact layout's dense look.
+const DENSE_ROW_H: f32 = 26.0;
+/// How far a group's card reaches out past the rows at each side in the new look.
+const DENSE_CARD_PAD: f32 = 6.0;
+/// The longest line of help text in a [`plain_form`].
 pub const HELP_MAX_W: f32 = 680.0;
 
 fn row_h(ui: &Ui) -> f32 {
@@ -202,7 +204,26 @@ pub fn plain_label_width(label_w: f32, room: f32) -> f32 {
     label_w.min(third).max(90.0)
 }
 
+/// Rows, help text and checkboxes drawn from now on follow the new look's form (`panels::lib_form`: its
+/// label column and 22 pt rows; the Import tab's settings in the Compact layout); returns the previous setting.
+pub fn set_lib_form(ctx: &egui::Context, on: bool) -> bool {
+    let key = Id::new("dialog-form-lib");
+    let was = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    ctx.data_mut(|d| d.insert_temp(key, on));
+    was
+}
+
+/// Rows drawn here follow the new look's form ([`set_lib_form`]).
+pub fn lib_form(ui: &Ui) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(Id::new("dialog-form-lib"))).unwrap_or(false) && crate::look::dense(ui).is_some()
+}
+
+/// One form row: `label` right-aligned in the label column, then the control(s) `add` draws.
 pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if lib_form(ui) {
+        let h = crate::look::style_of(ui).grid.control_h;
+        return crate::panels::lib_form::row(ui, label, h, |ui, _| add(ui));
+    }
     let w = label_width(ui);
     let t = Tokens::get(ui.ctx());
     if plain(ui) {
@@ -248,8 +269,13 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
             }
         });
         ui.add_space((LABEL_GAP - gap).max(0.0));
-
-        let room = vec2(ui.available_width().max(40.0), row_h(ui));
+        // a row of many choices wraps inside the control column instead of widening the dialog
+        // (a card's right edge bounds the column: nothing in a row passes it)
+        let mut room_w = ui.available_width().max(40.0);
+        if let Some(right) = ui.ctx().data(|d| d.get_temp::<f32>(Id::new("settings-card-right"))) {
+            room_w = room_w.min((right - ui.cursor().left()).max(40.0));
+        }
+        let room = vec2(room_w, row_h(ui));
         ui.allocate_ui_with_layout(room, Layout::left_to_right(Align::Center).with_main_wrap(true), add).inner
     })
     .inner
@@ -273,6 +299,15 @@ pub fn in_control_column<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 pub fn help(ui: &mut Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
+    if lib_form(ui) {
+        let d = crate::look::Draw::of(ui);
+        let dim = d.dim();
+        let text = RichText::new(crate::i18n::tr(text)).size(dim.size).color(dim.color);
+        crate::panels::lib_form::flow(ui, "", |ui| {
+            ui.add(egui::Label::new(text).wrap());
+        });
+        return;
+    }
     let text = RichText::new(crate::i18n::tr(text)).size(11.0).color(t.text_dim);
     let max = if plain(ui) { HELP_MAX_W } else { f32::INFINITY };
     in_control_column(ui, |ui| {
@@ -283,17 +318,51 @@ pub fn help(ui: &mut Ui, text: &str) {
     });
 }
 
+/// The new look's tick box with its name; a name too long for the room wraps under itself (the row
+/// grows, the form does not).
+fn dense_check(ui: &mut Ui, value: &mut bool, text: &str) -> egui::Response {
+    use crate::look::{Draw, Is, parts::state_of};
+    let s = crate::look::style_of(ui);
+    let t = Tokens::get(ui.ctx());
+    let w = ui.available_width().max(40.0);
+    let (side, gap) = (s.grid.tick, s.grid.pad);
+    let galley = ui.painter().layout(text.to_string(), t.font(s.text.body), s.ink, (w - side - gap).max(20.0));
+    if galley.rows.len() <= 1 {
+        return crate::look::parts::check(ui, value, text);
+    }
+    let h = galley.size().y.max(s.grid.tick_row);
+    let (row, mut resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, text));
+    if resp.clicked() {
+        *value = !*value;
+        resp.mark_changed();
+    }
+    let d = Draw::of(ui);
+    let first = galley.rows.first().map_or(s.grid.tick_row, |r| r.height());
+    let square = Rect::from_min_size(egui::pos2(row.left(), row.top() + (first - side) / 2.0), vec2(side, side));
+    d.tick_box(square, (*value).then_some(Icon::Check), state_of(&resp, Is { selected: *value, enabled }));
+    ui.painter().galley(egui::pos2(row.left() + side + gap, row.top()), galley, s.ink);
+    resp
+}
 pub fn form_check(ui: &mut Ui, id: &str, value: &mut bool, label: &str) -> bool {
     let label = crate::i18n::tr(label).to_string();
     in_control_column(ui, |ui| {
-        let r = ui.checkbox(value, label);
+        let r = if crate::look::active(ui.ctx()) { dense_check(ui, value, &label) } else { ui.checkbox(value, label) };
         crate::widgets::register(ui.ctx(), format!("check:{id}"), r.rect);
         r.changed()
     })
 }
 
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
-    in_control_column(ui, |ui| ui.checkbox(value, text))
+    let text = text.into();
+    if lib_form(ui) {
+        let h = crate::look::style_of(ui).grid.control_h;
+        let _ = h;
+        // a name too long for the column wraps under itself
+        return crate::panels::lib_form::flow(ui, "", |ui| dense_check(ui, value, text.text()));
+    }
+    in_control_column(ui, |ui| if crate::look::active(ui.ctx()) { dense_check(ui, value, text.text()) } else { ui.checkbox(value, text) })
 }
 
 pub fn note(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
@@ -364,13 +433,27 @@ pub fn group_begin_help(ui: &mut Ui, title: Option<&str>, help: Option<&str>) {
         return;
     }
     if t.dense {
-        ui.add_space(2.0);
+        // the new look: a sunken card (painted when the group ends) with its bold name inside
+        let s = crate::look::style_of(ui);
+        ui.add_space(s.grid.step);
+        let shape = ui.painter().add(Shape::Noop);
+        let rect = ui.max_rect();
+        let top = ui.cursor().top();
+        ui.add_space(s.grid.step);
         if let Some(title) = title.filter(|s| !s.is_empty()) {
-            let r = band(ui, title);
+            let r = ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(s.text.body)).color(s.ink));
             if let Some(topic) = help {
-                crate::help_link::beside(ui, r, topic);
+                crate::help_link::beside(ui, r.rect, topic);
             }
+            crate::widgets::register(
+                ui.ctx(),
+                format!("formBand:{title}"),
+                Rect::from_min_size(egui::pos2(rect.left(), top), vec2(rect.width(), 18.0)),
+            );
         }
+        let open = OpenGroup { shape, top, left: rect.left() - DENSE_CARD_PAD, right: rect.right() + DENSE_CARD_PAD };
+        ui.ctx().data_mut(|d| d.insert_temp(group_key(ui), open));
+        return;
     } else {
         ui.add_space(6.0);
         if let Some(title) = title.filter(|s| !s.is_empty()) {
@@ -388,6 +471,9 @@ pub fn group_begin_help(ui: &mut Ui, title: Option<&str>, help: Option<&str>) {
 }
 
 pub fn card_frame(ctx: &egui::Context) -> egui::Frame {
+    if crate::look::active(ctx) {
+        return crate::dialog_look::card_look_frame(ctx);
+    }
     egui::Frame::window(&ctx.global_style())
         .inner_margin(egui::Margin { left: 18, right: 18, top: 14, bottom: 14 })
         .corner_radius(Tokens::get(ctx).radius(16.0))
@@ -396,6 +482,9 @@ pub fn card_frame(ctx: &egui::Context) -> egui::Frame {
 }
 
 pub fn card_header(ui: &mut Ui, title: &str, close: Option<&str>) -> bool {
+    if crate::look::dense(ui).is_some() {
+        return crate::dialog_look::card_bar(ui, title, close);
+    }
     let t = Tokens::get(ui.ctx());
     let mut closed = false;
     ui.horizontal(|ui| {
@@ -414,28 +503,14 @@ pub fn card_header(ui: &mut Ui, title: &str, close: Option<&str>) -> bool {
 
 pub fn esc_closes(app_dialog_open: bool, text_focus: bool, ctx: &egui::Context) -> bool {
     !app_dialog_open
+        && !crate::panels::export_metadata::window_up(ctx)
         && !text_focus
         && !egui::Popup::is_any_open(ctx)
         && !ctx.egui_wants_keyboard_input()
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 
-fn band(ui: &mut Ui, title: &str) -> Rect {
-    let t = Tokens::get(ui.ctx());
-    let rect = ui.max_rect();
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), egui::Sense::hover());
-    let bar = Rect::from_min_max(egui::pos2(rect.left() - GROUP_PAD, row.top()), egui::pos2(rect.right() + GROUP_PAD, row.bottom()));
-    let p = ui.painter();
-    p.rect_filled(bar, 0.0, t.inset);
-    p.hline(bar.x_range(), bar.top(), egui::Stroke::new(1.0, t.divider));
-    let g = p.layout_no_wrap(crate::i18n::tr(title).to_string(), t.semibold(11.0), t.text_label);
-    let at = egui::pos2(bar.left() + GROUP_PAD, bar.center().y - g.size().y / 2.0);
-    let text = Rect::from_min_size(at, g.size());
-    p.galley(at, g, t.text_label);
-    crate::widgets::register(ui.ctx(), format!("formBand:{title}"), bar);
-    text
-}
-
+/// A group's heading: small spaced capitals in the dim text colour, above its card.
 fn heading(ui: &mut Ui, title: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
     let text = crate::i18n::tr(title).to_uppercase();
@@ -457,7 +532,12 @@ pub fn group_end(ui: &mut Ui) {
     let bottom = ui.cursor().top() - ui.spacing().item_spacing.y + 2.0;
     let rect = Rect::from_min_max(egui::pos2(open.left, open.top), egui::pos2(open.right, bottom.max(open.top)));
     if t.dense {
-        ui.add_space(2.0);
+        // the new look: the card behind the rows
+        let g = &crate::look::style_of(ui).grid;
+        let d = crate::look::Draw::of(ui);
+        let rect = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y + g.step));
+        ui.painter().set(open.shape, crate::look::paint::face(d.p, rect, d.round(), &d.s.tray));
+        ui.add_space(g.step);
         return;
     }
 
@@ -522,6 +602,7 @@ pub fn group<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 pub fn form<R>(ui: &mut Ui, label_w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let outer_label_w = label_width(ui);
     set_label_width(ui, label_w);
     let active = Id::new("dialog-form-active");
     let outer = in_form(ui);
@@ -534,9 +615,37 @@ pub fn form<R>(ui: &mut Ui, label_w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
             let out = add(ui);
             group_end(ui);
             ui.ctx().data_mut(|d| d.insert_temp(active, outer));
+            // (a form drawn inside another, as a window opened from its rows: the outer form's rows keep their column)
+            if outer {
+                set_label_width(ui, outer_label_w);
+            }
             out
         })
         .inner
+}
+
+/// A [`form`] for one card of the new look's Settings pages: rows as in a dialog (label right-aligned in
+/// its column, controls and help text in the control column) with no panel margin, since the card has
+/// its own padding. `label_w` is this card's label column.
+pub fn card_form<R>(ui: &mut Ui, label_w: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let flags = [Id::new("dialog-form-plain"), Id::new("dialog-form-stacked"), Id::new("dialog-form-active")];
+    let before: Vec<bool> = flags.iter().map(|k| ui.ctx().data(|d| d.get_temp::<bool>(*k)).unwrap_or(false)).collect();
+    let old_w = label_width(ui);
+    set_label_width(ui, label_w);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(flags[0], false);
+        d.insert_temp(flags[1], false);
+        d.insert_temp(flags[2], true);
+    });
+    let out = add(ui);
+    group_end(ui);
+    ui.ctx().data_mut(|d| {
+        for (k, v) in flags.iter().zip(&before) {
+            d.insert_temp(*k, *v);
+        }
+    });
+    set_label_width(ui, old_w);
+    out
 }
 
 pub fn in_form(ui: &Ui) -> bool {

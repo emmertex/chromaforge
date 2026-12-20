@@ -22,6 +22,8 @@ mod exif;
 pub mod fits;
 pub mod focus;
 mod focus_canon;
+mod focus_nikon;
+mod focus_nikon_dslr;
 mod focus_read;
 mod fuji;
 mod gpx;
@@ -31,10 +33,17 @@ mod jpeg_xmp_write;
 pub mod jxl;
 mod legacy;
 pub mod mrw;
+mod nikon;
+mod nikon_af_points;
+mod nikon_lens_ids;
+mod nikon_notes;
 mod psd;
 pub mod tags;
 mod xmp;
 mod xmp_merge;
+
+/// The longest camera serial number kept.
+pub const MAX_SERIAL: usize = 64;
 
 pub use colour_source::{ColourModel, READER_VERSION, SourceColour, icc_description};
 pub use container::{Embedded, embedded, jpeg_segments, jpeg_segments_with_all_xmp, png_chunks, webp_chunks};
@@ -46,11 +55,12 @@ pub use gpx::{GpxError, Match, TrackPoint, Tracklog, parse_gpx};
 pub use iptc::parse_iptc;
 pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
+pub use nikon_notes::CameraNotes;
 pub use tags::{TagRow, file_tag_rows, tag_rows};
 pub use xmp::{
     CRS_NS, FILTERS_PREFIX, IGNORED_FACE_TYPE, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp,
-    plugin_fields, plugin_fields_ns, plugin_filters, plugin_filters_ns, regions_element, video_ns, write_xmp, write_xmp_ext, write_xmp_filters,
-    write_xmp_lc, write_xmp_video,
+    plugin_fields, plugin_fields_ns, plugin_filters, plugin_filters_ns, regions_element, video_ns, write_xmp, write_xmp_anonymous, write_xmp_ext,
+    write_xmp_filters, write_xmp_lc, write_xmp_video,
 };
 pub use xmp_merge::{MergeRules, merge_xmp};
 
@@ -103,6 +113,13 @@ pub enum RegionKind {
     BarCode,
     /// `mwg-rs:Type` was missing, empty, or a value we don't recognise.
     Other(String),
+}
+
+/// Whether any of `regions` is a face the app has searched and found: a [`RegionKind::Face`] or a [`RegionKind::IgnoredFace`] (a
+/// pet, a focus point, a bar code and the rest are not). The one test of "this photo's face search has a result", for the scan that
+/// skips such a photo and for a restore that decides which scanned marks the catalog it brings back still backs.
+pub fn has_face_region(regions: &[Region]) -> bool {
+    regions.iter().any(|r| matches!(r.kind, RegionKind::Face | RegionKind::IgnoredFace))
 }
 
 /// The creator's contact details (IPTC Core `Iptc4xmpCore:CreatorContactInfo`) and job title
@@ -262,9 +279,30 @@ pub struct Metadata {
     pub label: Option<String>,
     /// Face/pet/focus/barcode regions (`mwg-rs:Regions`), read from XMP only.
     pub regions: Vec<Region>,
-    /// Where the camera focused, from its maker notes ([`focus`]; Sony only for now), on the upright photo.
+    /// Where the camera focused, from its maker notes ([`focus`]; Sony, Canon and Nikon), on the upright photo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusPoint>,
+    /// The body's running image number when the photo was taken, as recorded (Nikon: maker note `0x00a7`
+    /// ShutterCount). Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_number: Option<u32>,
+    /// The mechanical shutter's count, where a body records it apart from the image number (Nikon: `0x0037`);
+    /// `None` when zero. Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_shutter_count: Option<u32>,
+    /// The body serial, lens name and ISO a maker note states (Nikon). Kept apart from [`Metadata::serial_number`],
+    /// [`Metadata::lens_model`] and [`Metadata::iso`], which hold what Exif or XMP say: camera bodies (sensor maps,
+    /// default profiles) and lens profiles go by those alone. The catalog shows and searches these where the others
+    /// are empty ([`Metadata::lens_name`]). Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_note_serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_note_lens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_note_iso: Option<u32>,
+    /// The settings and readings a Nikon body records per frame. Not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_notes: Option<Box<CameraNotes>>,
     /// Fujifilm in-camera film recipe from the MakerNote. Not written back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuji_recipe: Option<FujiRecipe>,
@@ -278,6 +316,11 @@ macro_rules! overlay {
 }
 
 impl Metadata {
+    /// What to call the lens: the name Exif or XMP states, else the maker note's, else its focal and aperture range.
+    pub fn lens_name(&self) -> Option<String> {
+        self.lens_model.clone().or_else(|| self.maker_note_lens.clone()).or_else(|| self.lens_spec.and_then(lens_spec_name))
+    }
+
     /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]).
     fn place_names(&self) -> [&Option<String>; 5] {
         [&self.sublocation, &self.city, &self.state, &self.country, &self.country_code]
@@ -303,6 +346,12 @@ impl Metadata {
             make,
             model,
             serial_number,
+            image_number,
+            mechanical_shutter_count,
+            maker_note_serial,
+            maker_note_lens,
+            maker_note_iso,
+            camera_notes,
             software,
             lens_make,
             lens_model,

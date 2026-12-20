@@ -109,6 +109,7 @@ impl Photo {
             imported: _,
             duration: _,
             as_shot_wb: _,
+            sensor_noise: _,
             content_hash: _,
             embedded_lens: _,
             sha1: _,
@@ -164,6 +165,11 @@ impl Photo {
             country_code: _,
             focus: _,
             source_colour: _,
+            image_number: _,
+            mechanical_shutter_count: _,
+            camera_notes: _,
+            maker_serial: _,
+            maker_lens: _,
             // what the user writes (an IPTC field the file already had counts as theirs too: the record is kept)
             location,
             city,
@@ -432,6 +438,7 @@ impl Op {
             | Op::SetPreview { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. }
+            | Op::SetSensorNoise { id, .. }
             | Op::SetVideoMeta { id, .. }
             | Op::SetVideoTrim { id, .. }
             | Op::SetVideoPoster { id, .. } => out(*id),

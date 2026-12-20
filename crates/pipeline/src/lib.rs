@@ -44,6 +44,7 @@ pub mod recolor;
 pub mod redeye;
 pub mod retouch;
 pub mod scene_model;
+pub mod sensor_noise;
 pub mod settings_turn;
 pub mod skin;
 pub mod source_stage;
@@ -175,6 +176,10 @@ pub struct SourceInfo {
     pub bits_per_sample: Option<u8>,
     /// Whether the source file stored floating-point samples.
     pub float: bool,
+    /// The sensor's noise, measured on a raw's mosaic, and how the decode developed it ([`sensor_noise::SourceNoise`]):
+    /// the joint colour NR's noise model from process V14 ([`colour_noise`]). `None` for every other source (no mosaic, a
+    /// layout or development not carried) and for a decode not asked for it (an edit on V13 or earlier).
+    pub sensor_noise: Option<Arc<sensor_noise::SourceNoise>>,
 }
 
 /// Hot, dead and stuck pixels corrected on a raw's mosaic while it was decoded.
@@ -237,6 +242,7 @@ impl Default for SourceInfo {
             space_origin: None,
             bits_per_sample: None,
             float: false,
+            sensor_noise: None,
         }
     }
 }
@@ -723,6 +729,9 @@ pub struct Plan<'a> {
     /// The whole output frame (before any window), at which pixel-scale Source filters run
     /// ([`source_stage`]).
     pub whole_frame: geometry::Frame,
+    /// The photo's full pixel count, when the source filters that work pixel by pixel run on a reduced copy of it
+    /// ([`source_stage::MAX_NATIVE_PIXELS`]).
+    filters_reduced_from: Option<usize>,
     /// The whole output frame's size (`full_w, full_h`; a windowed render is part of it).
     pub full_size: (usize, usize),
     /// Lens Blur's distance grid, when Lens Blur is on ([`lens_blur::resolve`]).
@@ -743,6 +752,13 @@ pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
     let mut warnings = Vec::new();
     if plan.lens_blur.as_ref().is_some_and(|d| d.source == lens_blur::DepthSource::Subject) {
         warnings.push(lens_blur::NO_MODEL_WARNING.to_string());
+    }
+    if let Some(pixels) = plan.filters_reduced_from {
+        warnings.push(format!(
+            "Plug-in filters that work pixel by pixel ran on a copy of at most {} megapixels, then scaled back up: this photo has {} megapixels.",
+            source_stage::MAX_NATIVE_PIXELS / 1_000_000,
+            pixels.div_ceil(1_000_000)
+        ));
     }
     let cap = plan.mask_cap();
     let dropped = masks::dropped_within(&plan.settings.masks, cap);
@@ -858,6 +874,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source: plugin_filters::image_source(info),
     };
     let source_filters = Arc::new(plugin_filters::Stack::resolve(info, s, lcc_develop::FilterStage::Source));
+    let filters_reduced_from = source_filters.pixel_scale().then(|| source_stage::reduced_from(&whole_frame, info)).flatten();
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
     let eyes = redeye::resolve(src, &s.red_eye, &frame, w, h, px_per_long);
@@ -992,6 +1009,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         source_filters,
         filter_frame,
         whole_frame,
+        filters_reduced_from,
         full_size: (full_w, full_h),
         lens_blur: lens_depth,
     }
@@ -1010,8 +1028,28 @@ fn joint_nr_reach(s: &DevelopSettings, detail_scale: f32) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// The joint colour NR's noise model of the whole frame, measured on fixed tiles of it
-/// ([`nrc_joint::tiles`]) so that every window of it is filtered alike. The tiles are resampled,
+/// Whether the joint colour NR filters the sensor's noise carried to the render ([`sensor_noise`]) rather than the
+/// noise measured on the render: from process V14, for a source that has it ([`SourceInfo::sensor_noise`]), unless a
+/// stage before the colour NR changes the noise in a way not carried: the camera's local tone map (a gain that varies
+/// over the picture) and a mix with the AI-denoised picture. (Source plug-in filters keep the measured noise too:
+/// [`colour_noise`] asks before this.)
+pub fn carries_sensor_noise(info: &SourceInfo, s: &DevelopSettings) -> bool {
+    s.process.process() >= lcc_develop::Process::V14 && info.sensor_noise.is_some() && !local_tone::enabled(info, s) && s.denoise_amount() <= 0.0
+}
+
+/// The sensor's noise carried to the whole output frame of `p` ([`carries_sensor_noise`]): the source's development
+/// and decode, then the frame's orientation, prefilter and sample to its full size, under the render's white balance.
+fn carried_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc_joint::JointNoise> {
+    let s = &*p.settings;
+    let source = info.sensor_noise.as_deref().filter(|_| carries_sensor_noise(info, s))?;
+    let (fw, fh) = p.full_size;
+    let steps = p.whole_frame.noise_steps(src.width, src.height, fw, fh);
+    source.joint_noise(&steps, local::wb_matrix_for(info, s))
+}
+
+/// The joint colour NR's noise model of the whole frame. From process V14, for a source that has the sensor's noise,
+/// that noise carried to the frame ([`carries_sensor_noise`]). Otherwise, and when that can't be carried, measured on
+/// fixed tiles of it ([`nrc_joint::tiles`]) so that every window of it is filtered alike. The tiles are resampled,
 /// tone-mapped (the camera's local tone map), white-balanced and luminance-denoised like the frame;
 /// the retouching and defringing are left out. `None` when the joint colour NR is off, when the
 /// render is the whole frame and that is a single tile (the noise is then measured on the image
@@ -1021,6 +1059,9 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
     let s = &*p.settings;
     if !local::joint_colour_nr_runs(s, p.detail_scale) || !p.source_filters.is_empty() {
         return None;
+    }
+    if let Some(n) = carried_noise(src, info, p) {
+        return Some(n);
     }
     let full = &p.whole_frame;
     let (fw, fh) = p.full_size;
@@ -1081,6 +1122,8 @@ fn colour_noise_key(
         local_tone::enabled(info, s),
         lum,
         detail_scale.to_bits(),
+        // (the sensor's noise, when the model is carried from it)
+        carries_sensor_noise(info, s).then(|| info.sensor_noise.as_ref().map(|n| n.key())),
     ))
 }
 
@@ -1936,6 +1979,8 @@ mod tests_plugin_filters;
 mod tests_recolor_render;
 #[cfg(test)]
 mod tests_retouch;
+#[cfg(test)]
+mod tests_sensor_noise;
 #[cfg(test)]
 mod tests_sharpen;
 #[cfg(test)]

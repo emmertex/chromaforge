@@ -173,11 +173,19 @@ impl<'a> AlbumPicker<'a> {
         let chosen = value.filter(|v| entries.iter().any(|e| e.id == *v && !e.folder));
         let text =
             chosen.map_or_else(|| empty_text.unwrap_or_else(|| crate::i18n::tr("Choose a collection…").to_string()), |c| path_label(entries, c));
-
-        let mut button =
-            ui.add_sized(vec2(width, ui.spacing().interact_size.y), egui::Button::new(text.as_str()).truncate().right_text(" ")).on_hover_text(text);
-        let arrow_color = crate::theme::Tokens::get(ui.ctx()).icon;
-        disclosure(ui.painter(), egui::pos2(button.rect.right() - 10.0, button.rect.center().y), true, arrow_color);
+        // the name, and a drop-down arrow painted at the right (the UI font has no arrow glyph)
+        let mut button = if crate::dialog_frame::lib_form(ui) {
+            // the new look's form: the same dark drop-down as its neighbours
+            let rect = ui.max_rect();
+            crate::look::parts::dropdown(ui, rect, ("albumPicker-button", id.as_str()), &text, crate::look::PLAIN)
+        } else {
+            let button = ui
+                .add_sized(vec2(width, ui.spacing().interact_size.y), egui::Button::new(text.as_str()).truncate().right_text(" "))
+                .on_hover_text(text);
+            let arrow_color = crate::theme::Tokens::get(ui.ctx()).icon;
+            disclosure(ui.painter(), egui::pos2(button.rect.right() - 10.0, button.rect.center().y), true, arrow_color);
+            button
+        };
         register(ui.ctx(), format!("albumPicker:{id}"), button.rect);
         let key = egui::Id::new(("albumPicker", id.as_str()));
         if button.clicked() {

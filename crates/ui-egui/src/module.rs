@@ -429,6 +429,9 @@ pub trait Module: Sync {
 struct Library;
 struct Develop;
 
+/// How long the status line keeps a refused command's message (seconds).
+pub const REFUSAL_STATUS_SECS: f64 = 5.0;
+
 pub const LIBRARY_LEFT: &[PanelId] =
     &[PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Collections, PanelId::Versions, PanelId::Publish, PanelId::Local];
 /// Map's left column: the catalog's photo pickers, in Library's order (no Navigator yet).
@@ -830,7 +833,7 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("module.setVisible", "Show Module in Picker", None, ""),
     ("panel.toggle", "Toggle Panel", None, ""),
     ("panel.top", "Show Module Picker", None, "Window>Panels"),
-    ("panel.bottom", "Show Filmstrip", None, "Window>Panels"),
+    ("panel.bottom", "Show Filmstrip", Some("F6"), "Window>Panels"),
     ("panel.left", "Show Left Module Panels", None, "Window>Panels"),
     ("panel.right", "Show Right Module Panels", None, "Window>Panels"),
     ("panel.sides", "Toggle Side Panels", None, "Window>Panels"),
@@ -1012,7 +1015,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         return Ok(edges_json(app));
     }
     if let Some(mode) = id.strip_prefix("second.").and_then(SecondMode::parse) {
-        return second(app, mode);
+        return second(app, mode, bool_param(p, "toggle").unwrap_or(true));
     }
     match id {
         "view.activityList" => {
@@ -1256,7 +1259,17 @@ fn set_screen_mode(app: &mut LccApp, mode: ScreenMode) -> Value {
     json!({"screenMode": mode})
 }
 
-fn second(app: &mut LccApp, mode: SecondMode) -> Result<Value, String> {
+/// The Secondary Display's modes a second request for closes it, as Lightroom Classic's menu items do.
+const fn toggles(mode: SecondMode) -> bool {
+    matches!(mode, SecondMode::Grid | SecondMode::Loupe | SecondMode::Compare | SecondMode::Survey)
+}
+
+/// Show the Secondary Display in `mode`. With `toggle`, asking for the mode it already shows closes it.
+fn second(app: &mut LccApp, mode: SecondMode, toggle: bool) -> Result<Value, String> {
+    if toggle && toggles(mode) && app.ui.second_window && app.ui.second_mode == mode {
+        app.ui.second_window = false;
+        return Ok(json!({"mode": mode, "open": false}));
+    }
     app.ui.second_mode = mode;
     app.ui.second_window = true;
     if mode == SecondMode::Locked {
@@ -1363,11 +1376,12 @@ fn plate_menu(app: &mut LccApp, ui: &mut egui::Ui, plate: Rect) {
 
 pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let dense = crate::look::dense(ui);
     egui::Panel::top("module_bar")
-        .exact_size(44.0)
+        .exact_size(if dense.is_some() { crate::look::film::MODULE_BAR } else { 44.0 })
         .frame(
             egui::Frame::NONE
-                .fill(t.chrome)
+                .fill(dense.map_or(t.chrome, |s| s.panel))
                 .inner_margin(egui::Margin { left: 14, right: 14, top: 0, bottom: 0 })
                 .stroke(egui::Stroke::new(1.0, t.divider)),
         )
@@ -1405,36 +1419,98 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
             let sep = 22.0;
             let total: f32 = sizes.iter().map(|(_, w)| w).sum::<f32>() + sep * sizes.len().saturating_sub(1) as f32;
             let mut x = (full.right() - total).max(plate.right() + 40.0);
+            // the new look's keys are one group of fixed-width keys
+            let dense_w =
+                dense.map(|_| (shown.len().max(1) as f32 * crate::look::film::MODULE_W).min((full.right() - plate.right() - 40.0).max(0.0)));
 
-            let quick_zone = crate::quick_bar::zone(full, plate.right(), x);
+            let quick_zone = crate::quick_bar::zone(full, plate.right(), dense_w.map_or(x, |w| full.right() - w));
             let quick_hover = crate::quick_bar::hover(app, ui, quick_zone);
 
+            // the status line beside the plate (imports, exports, builds report here), while no task runs; its time
+            // starts when it is shown, not while a task covers it
+            if busy && !app.ui.status.is_empty() {
+                ui.data_mut(|d| d.remove_temp::<(String, u64, f64)>(egui::Id::new("status-first-seen")));
+            }
             if ip.show_status && !busy && !app.ui.status.is_empty() {
                 let w = (full.width() * 0.3).max(120.0);
-                let status: String = app.ui.status.chars().take(120).collect();
+                let status: String = crate::state::plain_toast_text(app.ui.status.clone()).chars().take(120).collect();
                 let g = ui.painter().layout(status, t.font(12.0), t.text_dim, w);
                 let at = pos2(plate.right() + 28.0, full.center().y - g.size().y / 2.0);
-
+                // a message goes away after 15 s, or when clicked; a refused command's after 5 s (a new identical
+                // refusal starts its time again, it does not blink)
                 const STATUS_SECS: f64 = 15.0;
+                let refused = app.ui.status_refusal.0 == app.ui.status;
+                let (secs, stamp) = if refused { (REFUSAL_STATUS_SECS, app.ui.status_refusal.1) } else { (STATUS_SECS, 0) };
                 let now = ui.input(|i| i.time);
                 let key = egui::Id::new("status-first-seen");
-                let (seen_text, since): (String, f64) = ui.data(|d| d.get_temp(key)).unwrap_or_default();
-                let since = if seen_text == app.ui.status { since } else { now };
-                ui.data_mut(|d| d.insert_temp(key, (app.ui.status.clone(), since)));
+                let (seen_text, seen_stamp, since): (String, u64, f64) = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+                let since = if seen_text == app.ui.status && seen_stamp == stamp { since } else { now };
+                ui.data_mut(|d| d.insert_temp(key, (app.ui.status.clone(), stamp, since)));
                 let rect = Rect::from_min_size(at, g.size());
                 register(ui.ctx(), "status:message", rect);
                 let dismiss = ui.interact(rect, egui::Id::new("status-dismiss"), Sense::click());
                 crate::access::button(&dismiss, "Dismiss Message");
                 let dismiss = dismiss.on_hover_text(crate::i18n::tr("Click to dismiss")).clicked();
                 ui.painter().galley(at, g, t.text_dim);
-                if dismiss || now - since >= STATUS_SECS {
+                if dismiss || now - since >= secs {
                     app.ui.status.clear();
                 } else {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((STATUS_SECS - (now - since)).max(0.05)));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((secs - (now - since)).max(0.05)));
                 }
             }
 
             crate::quick_bar::show(app, ui, quick_zone, quick_hover);
+            if let Some(s) = dense {
+                // the new look: one group of keys, the open module lit
+                let g = &s.grid;
+                let big = crate::look::style::Style { text: crate::look::style::Type { body: s.text.window, ..s.text }, ..*s };
+                let painter = ui.painter().clone();
+                let d = crate::look::Draw::new(&painter, &big);
+                let n = shown.len().max(1);
+                let w = dense_w.unwrap_or(0.0);
+                let row = Rect::from_min_size(pos2(full.right() - w, full.center().y - g.footer_key / 2.0), vec2(w, g.footer_key));
+                let joints = d.joined(row, &[n]);
+                let mut switch_to = None;
+                let mut states = Vec::new();
+                for (i, m) in shown.iter().enumerate() {
+                    let Some(j) = joints.get(i) else { continue };
+                    let id = format!("module:{}", m.map_or("import", |m| m.key()));
+                    register(ui.ctx(), &id, j.content);
+                    let resp = ui.interact(j.content, egui::Id::new(&id), Sense::click());
+                    let on = match m {
+                        None => importing,
+                        Some(m) => *m == app.ui.module && !importing,
+                    };
+                    crate::access::choice(&resp, label_of(m), on);
+                    if resp.clicked() && !on {
+                        switch_to = Some(*m);
+                    }
+                    resp.context_menu(|ui| picker_menu(app, ui));
+                    let st = crate::look::parts::state_of(&resp, crate::look::Is { selected: on, enabled: true });
+                    states.push((i, on, st));
+                }
+                let chosen = states.iter().find(|(_, on, _)| *on).map(|(i, ..)| *i);
+                for (i, on, st) in states.iter().filter(|(_, on, _)| !*on).chain(states.iter().filter(|(_, on, _)| *on)) {
+                    let _ = on;
+                    if let (Some(j), Some(m)) = (joints.get(*i), shown.get(*i)) {
+                        d.joint(j, crate::look::Mark::Text(crate::i18n::tr(label_of(m))), *st);
+                    }
+                }
+                let _ = chosen;
+                if let Some(m) = switch_to {
+                    let result = match m {
+                        None => app.run("view.importTab", json!({})),
+                        Some(m) => {
+                            let back = if importing { app.run("view.libraryTab", json!({})) } else { Ok(json!({})) };
+                            back.and_then(|_| app.run(m.command(), json!({})))
+                        }
+                    };
+                    if let Err(e) = result {
+                        app.ui.status = e;
+                    }
+                }
+                return;
+            }
             let mut switch_to = None;
             for (i, (m, w)) in sizes.iter().enumerate() {
                 if i > 0 {

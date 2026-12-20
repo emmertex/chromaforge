@@ -83,7 +83,9 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// per cent of gain at the edge); `FixVignetteRadial` follows the optical frame the pipeline's lens uses (a sub-pixel move of
 /// every DNG and Fujifilm vignette); a Fujifilm RAF's list applies the vignette gain before the warp; and a crop one pixel
 /// across is no crop in any reader (`lcc_raw::Rect::default_crop`). (`LOOK_VERSION` 31 covers the fitted looks.)
-pub const RENDER_CACHE_VERSION: u64 = 96;
+/// 98: a Nikon DSLR raw whose lens only the maker note names takes that lens's database profile, when its switch is
+/// on (97 is taken by the Nikon Z corrections).
+pub const RENDER_CACHE_VERSION: u64 = 98;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -251,6 +253,13 @@ pub struct LoadOptions {
     /// ([`crate::files::export_bin_factor`]); without a block that leaves enough, the whole sensor is demosaiced and
     /// kept whole. Off: the preview levels' binning (a block that leaves 90 % of `max_edge`) and a box fit to it.
     pub keep_binned: bool,
+    /// Measure a raw's sensor noise on its mosaic while it is decoded ([`lcc_pipeline::sensor_noise`]), for the colour
+    /// noise reduction of process V14 on, which filters that noise. Off for an edit on V13 or earlier, which never pays
+    /// for it; a source decoded without it does not serve an edit that wants it.
+    pub sensor_noise: bool,
+    /// The sensor noise the catalog holds for the file (`Photo::sensor_noise`, of this build's measurement), as the bits
+    /// of `a` and `b`: taken instead of measuring again. Not a setting: [`DecodedSource::serves`] ignores it.
+    pub known_noise: Option<[u32; 2]>,
 }
 
 impl Default for LoadOptions {
@@ -275,6 +284,8 @@ impl LoadOptions {
             decoders: crate::raw_decoder::key(),
             path: None,
             keep_binned: false,
+            sensor_noise: s.process.process() >= lcc_develop::Process::V14,
+            known_noise: None,
         }
     }
 
@@ -292,6 +303,11 @@ impl LoadOptions {
         if !o.camera_look && !crate::camera_profiles::photo_profile(p).is_some_and(|d| d.has_look()) {
             o.camera_look = true;
         }
+        // the catalog's measurement of the file, when it is this build's
+        o.known_noise = p
+            .sensor_noise
+            .filter(|n| n.version == lcc_pipeline::sensor_noise::MEASUREMENT_VERSION && n.is_valid())
+            .map(|n| [n.a.to_bits(), n.b.to_bits()]);
         o
     }
 
@@ -440,7 +456,9 @@ impl DecodedSource {
                 && (self.options.highlight == options.highlight || !info.is_some_and(|i| i.raw))
                 && (self.options.decoders == options.decoders || !info.is_some_and(|i| i.raw))
                 // (an export's binned source is not the size a view's level is)
-                && (self.options.keep_binned == options.keep_binned || !info.is_some_and(|i| i.raw)))
+                && (self.options.keep_binned == options.keep_binned || !info.is_some_and(|i| i.raw))
+                // (a decode that measured the sensor noise serves one that does not want it, not the other way round)
+                && (self.options.sensor_noise || !options.sensor_noise || !info.is_some_and(|i| i.raw)))
     }
 
     /// The picture to develop for a Denoise `amount` (0 to 1, see [`DevelopSettings::denoise_amount`]): the plain one,
@@ -1536,18 +1554,24 @@ const VIEW_REUSE_SLACK: f64 = 0.01;
 /// (within [`VIEW_REUSE_SLACK`]): as it is, or shrunk.
 pub fn fit_cached(img: &Rgba8, max_w: usize, max_h: usize) -> Option<Rgba8> {
     let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+    if !cached_fits(w, h, max_w, max_h) {
         return None;
     }
     let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
-    if !s.is_finite() || s > 1.0 + VIEW_REUSE_SLACK {
-        return None;
-    }
     let (nw, nh) = (((w as f64 * s).round() as usize).clamp(1, w), ((h as f64 * s).round() as usize).clamp(1, h));
     if nw == w && nh == h {
         return Some(img.clone());
     }
     Some(fit_for_display(img, nw, nh))
+}
+
+/// Whether a cached picture of `w × h` is big enough for `max_w × max_h` ([`fit_cached`]).
+fn cached_fits(w: usize, h: usize, max_w: usize, max_h: usize) -> bool {
+    if w == 0 || h == 0 || max_w == 0 || max_h == 0 {
+        return false;
+    }
+    let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    s.is_finite() && s <= 1.0 + VIEW_REUSE_SLACK
 }
 
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
@@ -1605,23 +1629,59 @@ impl RenderJob {
 
     /// The view render kept for this job's photo and settings ([`Self::view_cache`]), fitted to the
     /// size asked for, when it is at least that big (else `None`: render). Only for what the cached
-    /// view is: a full-quality, 8-bit, whole-frame sRGB render of the photo (no HDR, display
-    /// profile or transparency).
+    /// view is: a full-quality, 8-bit, whole-frame sRGB render of the photo (no HDR, transparency or
+    /// slide). A monitor profile doesn't stop it: the kept picture is sRGB, and the frontend converts
+    /// it for the monitor as it does every cached picture ([`crate::display::present`]), as in
+    /// OneSlips 199204550. (Refusing it made every step of a culling pass on a profiled monitor
+    /// render the raw again, after the preview build and going back to a photo already seen.)
     pub fn cached_view(&self) -> Option<Rgba8> {
+        self.cached_view_parts().map(|(img, _)| img)
+    }
+
+    /// [`Self::cached_view`] and the whole cached picture it was fitted from, whose histogram is the
+    /// result's (the size a render would have had before a display fit, as a render's histogram is;
+    /// as in OneSlips' `cached_view_with_histogram`).
+    fn cached_view_parts(&self) -> Option<(Rgba8, Arc<Rgba8>)> {
         let (cache, key) = self.view_cache.as_ref()?;
-        if self.request.quality != Quality::Full
-            || self.request.depth != lcc_pipeline::OutputDepth::U8
-            || self.request.window.is_some()
-            || self.request.alpha
-            || self.request.display.is_some()
-            || self.display.is_some()
-            || self.hdr_texels.is_some()
-            || self.settings.hdr.enabled
-        {
+        if !self.cached_view_allowed() {
             return None;
         }
         let img = cache.get_at(self.cache_generation, *key)?;
-        fit_cached(&img, self.request.max_w, self.request.max_h)
+        // the loupe at rest asks for at least the preview level (2560 px) and shrinks the result to
+        // the drawn size ([`Self::display_fit`]): a cached view as big as the drawn size serves it (a
+        // 2048 px built preview for a ~1 300 px canvas), as in OneSlips (PERF-PREVIEW-REUSE). Measured
+        // against the asked-for size instead, no built preview ever served the loupe at rest.
+        let (w, h) = self.cached_view_size();
+        Some((fit_cached(&img, w, h)?, img))
+    }
+
+    /// What a cached view of this job's photo must serve: the drawn size, else the asked-for one.
+    fn cached_view_size(&self) -> (usize, usize) {
+        self.display_fit.unwrap_or((self.request.max_w, self.request.max_h))
+    }
+
+    /// Whether this job is one a cached view render can be (full quality, 8-bit, whole frame, SDR).
+    fn cached_view_allowed(&self) -> bool {
+        self.request.quality == Quality::Full
+            && self.request.depth == lcc_pipeline::OutputDepth::U8
+            && self.request.window.is_none()
+            && !self.request.alpha
+            && self.hdr_texels.is_none()
+            && !self.settings.hdr.enabled
+    }
+
+    /// Whether [`Self::cached_view`] will find its picture without a render, and quickly: the kept
+    /// view is in memory or its file on the disk cache is big enough (only its header is read).
+    /// The frontend runs such a job on a worker of the fast lane, so it never waits behind raw
+    /// decodes that hold every other worker for seconds.
+    pub fn cached_view_ready(&self) -> bool {
+        let Some((cache, key)) = self.view_cache.as_ref() else { return false };
+        if !self.cached_view_allowed() || cache.generation() != self.cache_generation {
+            return false;
+        }
+        let dims = cache.get_in_memory(*key).map(|i| (i.width, i.height)).or_else(|| cache.disk()?.dims(*key));
+        let (w, h) = self.cached_view_size();
+        dims.is_some_and(|(iw, ih)| cached_fits(iw, ih, w, h))
     }
 
     /// See [`Self::drawn_view_cache`].
@@ -1793,13 +1853,13 @@ impl RenderJob {
     fn run_photo(self) -> RenderResult {
         // the loupe: a cached view render of these settings at least this big is the render (a
         // built preview, or the render kept from an earlier visit, is not rendered again)
-        if let Some(mut image) = self.cached_view() {
+        if let Some((mut image, full)) = self.cached_view_parts() {
             if let Some((fw, fh)) = self.display_fit
                 && (image.width > fw.max(1) || image.height > fh.max(1))
             {
                 image = fit_for_display(&image, fw, fh);
             }
-            let histogram = Histogram::of_srgb8(&image);
+            let histogram = Histogram::of_srgb8(&full);
             return RenderResult {
                 request_id: self.request_id,
                 source_key: self.source_key,
@@ -2540,6 +2600,14 @@ pub(crate) fn photo_corrections(p: &Photo) -> u64 {
     if p.develops_raw() { corrections_term(&p.meta.camera_serial, &p.file_name) } else { 0 }
 }
 
+/// `k`'s key with `term` in it when it is not 0.
+fn with_term(mut k: Hasher128, term: u64) -> Hash128 {
+    if term != 0 {
+        k.u64(term);
+    }
+    k.finish()
+}
+
 /// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
 /// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and (a render from a denoised picture) its
 /// `salt`.
@@ -2646,10 +2714,15 @@ fn embedded_thumb_key(k: Hash128) -> Hash128 {
 
 /// What identifies a photo's pixels for caching: its content hash, else its source.
 pub fn content_key(p: &Photo) -> String {
-    match (&p.content_hash, &p.source) {
-        (Some(h), _) => h.clone(),
+    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size)
+}
+
+/// [`content_key`] from the parts of a photo that make it (a restore reads only these from the catalog it checks caches against).
+pub fn content_key_of(content_hash: Option<&str>, source: &Source, file_size: u64) -> String {
+    match (content_hash, source) {
+        (Some(h), _) => h.to_string(),
         (None, Source::Demo { scene }) => format!("demo:{scene}"),
-        (None, Source::File { path }) => format!("file:{path}:{}", p.file_size),
+        (None, Source::File { path }) => format!("file:{path}:{file_size}"),
     }
 }
 
@@ -2853,7 +2926,11 @@ impl crate::Session {
             0
         };
         // (and a Content-Aware spot when its network is switched, arrives or goes)
-        let salt = self.media.denoise_salt(id, &settings) ^ models ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots);
+        // (and a linear DNG whose render an update of the app changed)
+        let salt = self.media.denoise_salt(id, &settings)
+            ^ models
+            ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots)
+            ^ crate::linear_dng::cache_term(&p);
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -2965,15 +3042,15 @@ impl crate::Session {
 
     /// Cache key of a variant thumbnail ([`Self::variant_job`]).
     pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize) -> Hash128 {
-        Hasher128::new()
-            .str(&pixels_key(p))
+        let mut k = Hasher128::new();
+        k.str(&pixels_key(p))
             .str("variant")
             .u64(settings.hash64())
             .u64(edge as u64)
             .u64(RENDER_CACHE_VERSION)
             .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p))
-            .finish()
+            .u64(sensor_key(p));
+        with_term(k, crate::linear_dng::cache_term(p))
     }
 
     /// A thumbnail of `id` rendered with `settings` instead of its own (profile and preset
@@ -3104,15 +3181,15 @@ impl crate::Session {
 
     /// Size-independent cache key of a photo's view render (loupe) for its current settings.
     fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
-        Hasher128::new()
-            .str(&pixels_key(p))
+        let mut k = Hasher128::new();
+        k.str(&pixels_key(p))
             .str("view")
             .u64(if apply_crop { p.develop.hash64() } else { without_crop(&p.develop).hash64() })
             .u64(apply_crop as u64)
             .u64(RENDER_CACHE_VERSION)
             .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p))
-            .finish()
+            .u64(sensor_key(p));
+        with_term(k, crate::linear_dng::cache_term(p))
     }
 
     /// Key of the photo's 1:1 preview (Build 1:1 Previews): kept apart from the standard view
@@ -3443,7 +3520,8 @@ impl crate::Session {
         {
             if let Some(info) = &src.info {
                 self.learn_as_shot_wb(r.photo, info);
-                self.learn_file_lens(r.photo, info);
+                self.learn_file_lens(r.photo, info, src.from_proxy);
+                self.learn_sensor_noise(r.photo, info);
             }
             if !src.from_proxy {
                 self.learn_upright_size(r.photo, src.image.width, src.image.height);
@@ -3479,6 +3557,27 @@ impl crate::Session {
     /// reference) until its file is next decoded (issue #730). Bookkeeping, not an undo step; the look does not
     /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
     /// says and what a smart preview renders with. Only for raws edited in Kelvin.
+    /// Record the sensor noise a decode of `id`'s file measured ([`SourceInfo::sensor_noise`]) with the photo and every
+    /// virtual copy of it (they share the file), so the file is measured once: later decodes take it from the catalog
+    /// ([`LoadOptions::known_noise`]). Bookkeeping, not an undo step; nothing is written when the catalog already holds
+    /// this build's measurement.
+    fn learn_sensor_noise(&mut self, id: PhotoId, info: &SourceInfo) {
+        let Some(n) = info.sensor_noise.as_deref() else { return };
+        let Some(p) = self.catalog.photo(id) else { return };
+        let record = lcc_catalog::SensorNoiseRecord { a: n.a, b: n.b, version: lcc_pipeline::sensor_noise::MEASUREMENT_VERSION };
+        if !record.is_valid() || p.sensor_noise == Some(record) {
+            return;
+        }
+        let root = p.copy_of.unwrap_or(p.id);
+        let ids: Vec<PhotoId> =
+            self.catalog.photos().filter(|q| (q.id == root || q.copy_of == Some(root)) && q.sensor_noise != Some(record)).map(|q| q.id).collect();
+        for photo in ids {
+            if let Err(e) = self.apply_system(Op::SetSensorNoise { id: photo, noise: Some(record) }) {
+                log::warn!("photo {}: sensor noise not recorded: {e}", photo.0);
+            }
+        }
+    }
+
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(p) = self.catalog.photo(id) else { return };
         if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
@@ -3526,11 +3625,21 @@ impl crate::Session {
     /// Record the file's own lens correction a decode of photo `id` read (`info`) when the catalog holds another: a raw
     /// imported before its camera's in-file correction was read renders with the decode's lens, while the Optics panel
     /// and the crop read the catalog's copy and said there was no profile until Reload. Bookkeeping, not an undo step.
-    /// A decode without a file correction (none, or a database profile matched by name) changes nothing, and a lens the
-    /// user picked keeps the copy their pick resolved to ([`crate::lens_profiles::resolve_picked`]).
-    fn learn_file_lens(&mut self, id: PhotoId, info: &SourceInfo) {
-        let Some(lens) = info.lens.filter(|_| info.lens_from_file) else { return };
+    /// A decode without a file correction (none, or a database profile matched by name) changes nothing, except for a
+    /// catalog import's unread original, whose stand-in the decode of the raw itself (not of a smart preview) replaces
+    /// ([`crate::cmd::convert::stand_in_was_wrong`]). A lens the user picked keeps the copy their pick resolved to
+    /// ([`crate::lens_profiles::resolve_picked`]).
+    fn learn_file_lens(&mut self, id: PhotoId, info: &SourceInfo, from_proxy: bool) {
         let Some(p) = self.catalog.photo(id) else { return };
+        if info.raw && !from_proxy && crate::cmd::convert::stand_in_was_wrong(p, info.lens.as_ref(), info.lens_from_file) {
+            let ops = crate::cmd::convert::drop_stand_in_ops(id, p, info.lens);
+            if let Err(e) = self.apply_system(Op::Batch { ops }) {
+                log::warn!("photo {}: lens correction not recorded: {e}", id.0);
+            }
+            return;
+        }
+        let Some(mut lens) = info.lens.filter(|_| info.lens_from_file) else { return };
+        lens = crate::cmd::convert::with_record_default(lens, p);
         if p.embedded_lens.as_deref() == Some(&lens) || p.develop.optics.lens.is_some() {
             return;
         }
@@ -3721,7 +3830,8 @@ impl crate::Session {
         let image = r.image.clone();
         if let Some(info) = &r.info {
             self.learn_as_shot_wb(id, info);
-            self.learn_file_lens(id, info);
+            self.learn_file_lens(id, info, r.from_proxy);
+            self.learn_sensor_noise(id, info);
         }
         self.media.insert_source(id, level, r);
         Ok(image)
@@ -3745,7 +3855,8 @@ impl crate::Session {
                     let image = r.image.clone();
                     if let Some(info) = &r.info {
                         self.learn_as_shot_wb(id, info);
-                        self.learn_file_lens(id, info);
+                        self.learn_file_lens(id, info, r.from_proxy);
+                        self.learn_sensor_noise(id, info);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
@@ -4241,6 +4352,41 @@ mod thumbnail_hash_tests {
         assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
         let s = decode(false);
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().embedded_lens, None, "a database profile is not the file's own");
+        // a camera's own correction learnt from a decode takes the record's default: off for a photo catalogued without
+        // it, on for a catalog import's unread original; neither changes its switch or edited state
+        let own = lcc_develop::EmbeddedLens { on_by_default: true, ..corr(0.2) };
+        for pending in [false, true] {
+            let mut s = session();
+            let mut p = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+            p.id = PhotoId(2);
+            p.embedded_lens = pending.then(|| Box::new(crate::files::unread_camera_lens()));
+            Arc::make_mut(&mut p.develop).optics.lens_profile = pending;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            s.media.file_loader = Some(Arc::new(move |_, _, _| {
+                Ok((Rgb32f::new(8, 8), SourceInfo { raw: true, lens: Some(own), lens_from_file: true, ..SourceInfo::default() }))
+            }));
+            let r = s.render_job(PhotoId(2), 64, 64, false, true).unwrap().run();
+            s.accept(&r);
+            let p = s.catalog.photo(PhotoId(2)).unwrap();
+            assert_eq!(p.develop.optics.lens_profile, pending, "pending = {pending}");
+            assert_eq!(p.embedded_lens.as_deref().map(|l| (l.on_by_default, l.vignette.is_some())), Some((pending, true)));
+        }
+        // an unread original opened before it is read: a decode of the raw with no correction of its own takes the
+        // stand-in's switch back; anything that is not the raw says nothing
+        for raw in [true, false] {
+            let mut s = session();
+            let mut p = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+            p.id = PhotoId(2);
+            p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+            Arc::make_mut(&mut p.develop).optics.lens_profile = true;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            s.media.file_loader = Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(8, 8), SourceInfo { raw, ..SourceInfo::default() }))));
+            let r = s.render_job(PhotoId(2), 64, 64, false, true).unwrap().run();
+            s.accept(&r);
+            let p = s.catalog.photo(PhotoId(2)).unwrap();
+            assert_eq!((p.develop.optics.lens_profile, p.embedded_lens.is_some()), (!raw, !raw), "raw = {raw}");
+            assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
+        }
     }
 
     /// The photo's Camera colour option is part of the decode: a source decoded with another option is decoded again
@@ -4692,6 +4838,87 @@ mod tests {
         // release finds the drag's last render)
         let at_rest = s.loupe_job(id, 1024, 1024, true).unwrap().with_display_fit(400, 400);
         assert_eq!(at_rest.clone().with_drawn_view_cache().key, at_rest.key);
+    }
+
+    // Given a photo whose kept view render (a built preview) is smaller than the loupe asks for at
+    // rest (at least the 2560 px preview level) but as big as the loupe draws it, when the loupe asks
+    // for it, then the kept picture, shrunk to the drawn size, is the result: nothing is rendered
+    #[test]
+    fn the_loupe_at_rest_uses_a_kept_view_as_big_as_it_is_drawn() {
+        let _keys = crate::sensor_maps::keep_generation();
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let built = s.loupe_job(id, 640, 640, true).unwrap();
+        let (cache, key) = built.view_cache.clone().expect("a loupe job keeps the view preview");
+        let kept = built.run().rendered.unwrap().image;
+        let t0 = std::time::Instant::now();
+        while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (kw, kh) = (kept.width, kept.height);
+        // at rest: a bigger render box, drawn smaller than the kept picture
+        let at_rest = s.loupe_job(id, 2560, 2560, true).unwrap().with_display_fit(kw * 3 / 4, kh * 3 / 4);
+        let shown = at_rest.cached_view().expect("the kept picture serves the drawn size");
+        assert!(shown.width <= kw * 3 / 4 && shown.height <= kh * 3 / 4, "shrunk to the drawn size: {}x{}", shown.width, shown.height);
+        let r = s.loupe_job(id, 2560, 2560, true).unwrap().with_display_fit(kw * 3 / 4, kh * 3 / 4).run();
+        assert!(r.loaded.is_none(), "nothing decoded or rendered");
+        // drawn bigger than the kept picture: rendered
+        assert!(s.loupe_job(id, 2560, 2560, true).unwrap().with_display_fit(kw * 2, kh * 2).cached_view().is_none());
+        // with no drawn size, the asked-for size decides, as before
+        assert!(s.loupe_job(id, 2560, 2560, true).unwrap().cached_view().is_none() || kw.max(kh) >= 2560);
+    }
+
+    // Given a photo whose view render is kept and a monitor profile in use, when the loupe asks for
+    // it again (the next step of a culling pass back onto it, or onto a built preview), then the kept
+    // sRGB picture is the result, not a new render of the raw: the frontend converts it for the
+    // monitor as it does every cached picture
+    #[test]
+    fn the_loupe_uses_a_kept_view_render_on_a_profiled_monitor() {
+        let _keys = crate::sensor_maps::keep_generation();
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let monitor =
+            Arc::new(crate::display::Display::from_bytes("p3.icc", &lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3)).unwrap());
+        let job = s.loupe_job(id, 1024, 1024, true).unwrap().with_display(Some(monitor.clone()));
+        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let first = job.run();
+        assert_eq!(first.display, Some(monitor.id()), "the first visit renders for the monitor");
+        let t0 = std::time::Instant::now();
+        while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let again = s.loupe_job(id, 1024, 1024, true).unwrap().with_display(Some(monitor.clone()));
+        assert!(again.cached_view().is_some(), "the kept render serves the profiled loupe");
+        let mut shown = again.run();
+        assert!(shown.loaded.is_none(), "nothing was decoded or rendered");
+        assert_eq!(shown.display, None, "the kept picture is sRGB");
+        crate::display::present(&mut shown, &monitor);
+        assert_eq!(shown.display, Some(monitor.id()), "and the frontend makes it the monitor's");
+        let (a, b) = (first.rendered.unwrap(), shown.rendered.unwrap());
+        assert_eq!((a.image.width, a.image.height), (b.image.width, b.image.height));
+        assert_eq!(b.histogram.total, a.histogram.total, "the histogram is the whole picture's, as the render's");
+    }
+
+    // Given a photo whose view render is kept, when the loupe asks for it again, then the job says
+    // its picture is ready (so the frontend runs it on the fast lane), and not for a size the kept
+    // render is too small for, a draft, or a photo with nothing kept.
+    #[test]
+    fn a_loupe_job_with_its_picture_kept_says_it_is_ready() {
+        let _keys = crate::sensor_maps::keep_generation();
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let job = s.loupe_job(id, 1024, 1024, true).unwrap();
+        assert!(!job.cached_view_ready(), "nothing kept yet");
+        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let _ = job.run();
+        let t0 = std::time::Instant::now();
+        while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s.loupe_job(id, 1024, 1024, true).unwrap().cached_view_ready(), "the kept render is ready");
+        assert!(s.loupe_job(id, 512, 512, true).unwrap().cached_view_ready(), "also for a smaller size");
+        assert!(!s.loupe_job(id, 512, 512, true).unwrap().draft().cached_view_ready(), "a draft renders");
+        assert!(!s.loupe_job(id, 8192, 8192, true).unwrap().cached_view_ready(), "a size the kept render is too small for renders");
     }
 
     // Given a photo whose view render of these settings is kept (a built preview, an earlier

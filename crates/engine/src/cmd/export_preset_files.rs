@@ -911,8 +911,15 @@ pub(crate) fn gather(found: &mut Vec<Found>, parsed: Parsed, file: &str, failed:
 pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Value>> {
     let builtins: Vec<String> = builtin_presets().into_iter().map(|b| b.name).collect();
     let mut names = FreeNames::new(builtins.iter().map(String::as_str).chain(s.export_presets.iter().map(|x| x.name.as_str())));
-    // a preset as (lower-case name, settings as JSON text: object keys sorted, so equal settings give equal text)
-    let key = |name: &str, params: &Value| (name.to_ascii_lowercase(), params.to_string());
+    // a preset as (lower-case name, settings as JSON text: object keys sorted, so equal settings give equal text; a custom
+    // metadata selection in its fixed order, so the same groups in another order are the same settings)
+    let key = |name: &str, params: &Value| {
+        let mut p = params.clone();
+        if let Some(f) = p.get_mut("metadataFields").filter(|f| f.is_array()) {
+            *f = crate::export::MetadataFields::from_json(Some(f)).to_json();
+        }
+        (name.to_ascii_lowercase(), p.to_string())
+    };
     let mut have: std::collections::HashSet<(String, String)> = s.export_presets.iter().map(|x| key(&x.name, &x.params)).collect();
     let mut rows = Vec::new();
     let mut changed = false;

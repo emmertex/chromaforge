@@ -34,6 +34,8 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         if app.startup_update_check
             && app.session.updater.prefs().check_at_startup
             && !app.session.updater.checking()
+            // the network is known to be down: the check would only wait, and Help ▸ Check for Updates… still tries
+            && !app.session.updater.network_unreachable()
             && app.session.execute("update.check", &json!({})).is_ok()
         {
             app.ui.startup_update_checking = true;

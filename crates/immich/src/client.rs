@@ -806,6 +806,15 @@ pub fn api_key_page(base: &str) -> String {
     format!("{}/user-settings?isOpen=api-keys", base.trim_end_matches('/'))
 }
 
+/// `url` is a page on the server at `base`: same scheme, host and port. A URL either side can't
+/// parse is never on the server.
+pub fn on_server(base: &str, url: &str) -> bool {
+    let (Ok(b), Ok(u)) = (normalize_url(base).and_then(|b| lcc_net::Url::parse(&b).map_err(ImmichError::from)), lcc_net::Url::parse(url)) else {
+        return false;
+    };
+    b.tls == u.tls && b.port == u.port && b.host.eq_ignore_ascii_case(&u.host)
+}
+
 /// An id that goes into a path: Immich ids are UUIDs; anything with other characters is refused
 /// rather than sent (no path or query injection from a hostile listing).
 fn path_id(id: &str) -> Result<&str, ImmichError> {

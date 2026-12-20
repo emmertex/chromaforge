@@ -1103,6 +1103,47 @@ fn the_fast_lane_runs_cheap_jobs_while_every_other_worker_is_busy() {
     p.shutdown(Duration::from_secs(5));
 }
 
+/// A job the caller knows to be cheap (a view whose picture is cached) runs on the fast lane at once
+/// while every ordinary worker decodes for seconds, though its slot is not a cheap slot; a job
+/// submitted the usual way waits (CULL-PREVIEW).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_cheap_job_of_any_slot_runs_on_the_fast_lane() {
+    use std::time::{Duration, Instant};
+    let mut p: JobPool<u8, u8> = JobPool::with_fast_lane(2, 1, |s| *s >= 100);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Arc::new(std::sync::Mutex::new(held));
+    for slot in [1u8, 2] {
+        let h = held.clone();
+        p.submit(
+            slot,
+            0,
+            50,
+            Box::new(move || {
+                let _ = h.lock().map(|r| r.recv_timeout(Duration::from_secs(20)));
+                0
+            }),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    p.submit(3, 0, 60, Box::new(|| 3));
+    p.submit_cheap(4, 0, 40, Box::new(|| 4));
+    let t0 = Instant::now();
+    let mut got = Vec::new();
+    while t0.elapsed() < Duration::from_secs(5) && !got.contains(&4) {
+        if p.wait(Duration::from_millis(20))
+            && let Some(d) = p.try_recv()
+        {
+            got.push(d.result);
+        }
+    }
+    assert!(got.contains(&4), "the cheap job ran while the other workers were busy");
+    assert!(!got.contains(&3), "an ordinary job still waits: {got:?}");
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    drop(release);
+    p.shutdown(Duration::from_secs(5));
+}
+
 /// Background jobs (a folder's thumbnail renders) run a few at a time: a worker stays free for the
 /// photo on screen.
 #[test]

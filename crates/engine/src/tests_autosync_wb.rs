@@ -180,3 +180,87 @@ fn a_preset_with_its_own_tint_on_a_jpeg_carries_that_tint() {
     s.execute("develop.wb", &json!({"mode": "shade"})).unwrap();
     assert!(close(wb(&s, b), (6500.0 * 7500.0 / 5500.0, 10.0)), "b: {:?}", wb(&s, b));
 }
+
+/// A large selection of raws from two bodies where only some photos have been decoded (their scale
+/// comes from the decoder) and the rest are known by their headers, which can say another scale
+/// (a lens-calibrated camera decodes in Kelvin; its header once said relative): a Temp typed or
+/// dragged on the active photo is the same Kelvin on EVERY raw, never the active photo's move added
+/// to each photo's own value (which left a 200-photo selection spread over 2600 to 3000 K).
+#[test]
+fn auto_sync_temp_is_the_same_kelvin_on_a_large_mixed_selection() {
+    let mut s = Session::with_demo();
+    let ids: Vec<PhotoId> = s.visible_cloned().into_iter().take(60).collect();
+    assert!(ids.len() >= 12, "a selection big enough to mix: {}", ids.len());
+    let a = ids[0];
+    raw_as_shot(&mut s, a, 2800.0, 3.0, false, 1.0);
+    for (i, &id) in ids.iter().enumerate().skip(1) {
+        match i % 3 {
+            // body one, decoded: Kelvin, as-shot white of its own
+            0 => raw_as_shot(&mut s, id, 2600.0 + ((i * 37) % 400) as f64, (i % 7) as f64 - 3.0, false, 1.0),
+            // body two, decoded on the relative scale (6500 / 0 = as shot)
+            1 => {
+                let img = std::sync::Arc::new(lcc_raster::Rgb32f::filled(48, 32, [0.4, 0.4, 0.4]));
+                let info = lcc_pipeline::SourceInfo { raw: true, relative_wb: true, as_shot_temp: 6500.0, as_shot_tint: 0.0, ..Default::default() };
+                s.media.insert_with_info(id, crate::media::SourceLevel::Thumb, img.clone(), info.clone());
+                s.media.insert_with_info(id, crate::media::SourceLevel::Preview, img, info);
+            }
+            // not decoded: its header gives the facts
+            _ => {}
+        }
+    }
+    let all: Vec<u64> = ids.iter().map(|x| x.0).collect();
+    s.execute("library.select", &json!({"ids": all, "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+    let tints: Vec<f64> = ids.iter().map(|&id| wb(&s, id).1).collect();
+    let check = |s: &Session, kelvin: f64, how: &str| {
+        for (i, &id) in ids.iter().enumerate() {
+            let (t, ti) = wb(s, id);
+            assert!((t - kelvin).abs() < 1.0, "{how}: photo {i} reads {t} K, not {kelvin}");
+            assert!((ti - tints[i]).abs() < 0.5, "{how}: photo {i} keeps its own tint {} (now {ti})", tints[i]);
+        }
+    };
+    // typed
+    s.execute("develop.set", &json!({"control": "wb.temp", "value": 2890.0})).unwrap();
+    check(&s, 2890.0, "typed");
+    // a drag, synced on release
+    s.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+    for v in [2950.0, 3100.0, 2750.0] {
+        s.execute("develop.set", &json!({"control": "wb.temp", "value": v})).unwrap();
+    }
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    check(&s, 2750.0, "dragged");
+}
+
+/// A raw file imported as preview-only (its header could not be read when it was probed, so its facts say "not a
+/// raw") and a photo still holding an old relative-scale value are raws like the rest of a bulk selection: a typed
+/// Temp gives them the same number, not the active photo's move on top of their own.
+#[test]
+fn auto_sync_temp_reaches_preview_only_raws_and_old_scale_photos_as_the_same_number() {
+    use lcc_catalog::{MediaKind, Op, Photo, Source};
+    let (mut s, [a, b, c]) = three_raws();
+    let id = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/no/such/place/X0001.CR3".into() }, "X0001.CR3", "CR3", 600, 400, "2026-10-01T00:00:00");
+    p.kind = MediaKind::Raw;
+    p.set_preview_only(Some("CR3 unsupported variant".into()));
+    s.commit("Add", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert!(!s.source_info(id).raw, "its facts say it is no raw");
+    s.execute("library.select", &json!({"ids": [a.0, b.0, c.0, id.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "asShot"})).unwrap();
+    let own_tint = wb(&s, id).1;
+    s.execute("develop.set", &json!({"control": "wb.temp", "value": 2890.0})).unwrap();
+    for photo in [a, b, c, id] {
+        assert!((wb(&s, photo).0 - 2890.0).abs() < 1.0, "photo {}: {:?}", photo.0, wb(&s, photo));
+    }
+    assert!((wb(&s, id).1 - own_tint).abs() < 0.5, "the preview-only raw keeps its own tint");
+    // a drag
+    s.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+    for v in [3000.0, 2600.0] {
+        s.execute("develop.set", &json!({"control": "wb.temp", "value": v})).unwrap();
+    }
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    for photo in [a, b, c, id] {
+        assert!((wb(&s, photo).0 - 2600.0).abs() < 1.0, "after the drag, photo {}: {:?}", photo.0, wb(&s, photo));
+    }
+}

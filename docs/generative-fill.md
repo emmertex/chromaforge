@@ -96,6 +96,7 @@ size and SHA-256 in `lcc_segment::models::FLUX2_KLEIN`); needs the `onnxruntime`
 
 ### Persistence & Retry Guarantees
 - **Disk-first:** Writes `<library>/genfill/<photo id>/<id>-<n>.lcpatch` and `<id>.json` before displaying; never auto-deleted.
+- **Backups:** a backup holds the whole `genfill/` folder (local and cloud results alike, and the `edge/` fills); Library Settings ▸ **Include generative fills** (`catalog.settings {backupGenfill}`) leaves it out, and shows what it takes now. The copy kept before an upgrade does not take it.
 - **Locked spot geometry:** Generated spots refuse drag/resize (*"A generated fill stays where it was made"*); sliders/`[`/`]` affect next stroke. Legacy moved spots offer **Put Back** (`spot.putBack`).
 - **History & restore:** Up to 32 generations retained per spot (`spot.variation` `result`/`delta`). Completed generations always attach even if spot moved/deleted while running. Deleted/older generations remain restorable (`genfill.results`, `spot.restoreGenerated`).
 - **No double-charge retry:** BFL/fal polling URLs are retained for several minutes so **Retry** fetches the existing job instead of re-submitting.

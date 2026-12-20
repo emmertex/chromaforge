@@ -1,0 +1,37 @@
+---
+title: Secondary Display
+description: Show photos on a Secondary Display in Grid, Loupe, Compare, Survey or Slideshow.
+sidebar:
+  order: 17
+---
+
+import Shot from '../../../components/Shot.astro';
+import NeedsImage from '../../../components/NeedsImage.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+- **Window ▸ Show Secondary Display** (`Cmd/Ctrl+F11`) opens the Secondary Display, a window with its own render. Drag it to the other display. Where there are no native windows (web), it is a floating panel.
+- **Window ▸ Secondary Display** (the submenu) picks what it shows; the bar at the top of the window switches too.
+
+| Mode | Shows | Classic keymap |
+|---|---|---|
+| **Grid** | The photos the main window shows, the first 200 ("Showing 200 of N" when there are more) | `Shift+G` |
+| **Loupe – Normal** | The active photo | `Shift+E` |
+| **Loupe – Live** | The photo under the pointer in the main window's grid | |
+| **Loupe – Locked** | The photo it was locked on, whatever you select next | `Cmd/Ctrl+Shift+Enter` |
+| **Compare** | The main window's compare pair, or the first two selected photos | `Shift+C` |
+| **Survey** | The selected photos, in view order, up to 48 | `Shift+N` |
+| **Slideshow** | The photos the main window shows, one after another | `Cmd/Ctrl+Alt+Shift+Enter` |
+
+- **Grid is on one display at a time.** Choosing Grid on the Secondary Display takes it from the main window, which then shows what the Secondary Display was showing (the loupe, Compare or Survey); choosing Grid in the main window does the same the other way. In other modules the main window has no Grid, so the Secondary Display can keep it there.
+- **Choosing the mode it already shows closes it.** Choose Grid, Loupe – Normal, Compare or Survey from Window ▸ Secondary Display (or its key) a second time and the Secondary Display closes; choose one while it is closed and it opens in that mode. The buttons in its own bar don't close it.
+- **No filters of its own:** Grid, the filmstrip and Slideshow follow the main window's source and filters, in every module. Change a filter anywhere and the Secondary Display follows; switching module changes nothing in it.
+- **Compare and Locked** never show a deleted photo, and showing Compare here doesn't change the main window's own Compare pair.
+- **Filmstrip:** under the loupe, Compare and Survey, keeping the active photo in view; the **Filmstrip** button at the top right hides it.
+- **Click** a grid tile or a filmstrip thumbnail to select that photo.
+- **Reopens** where it was, at the size it was and showing what it showed, when the app or the library opens again: each library keeps its own, for each set of displays it has been used with, so it comes back after a monitor is unplugged and plugged in again ([Libraries](../../library/libraries/)). Reopened that way, it leaves the keyboard with the main window.
+
+<NeedsImage what="The Secondary Display on another display next to the main window" />
+
+<Aside type="note" title="Modern layout">
+  **☰ ▸ Window ▸ Show Secondary Display**.
+</Aside>

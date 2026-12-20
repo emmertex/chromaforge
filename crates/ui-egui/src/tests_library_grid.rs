@@ -76,7 +76,7 @@ fn the_filmstrip_runs_under_the_grid(h: &mut Headless) {
         h.step();
     }
     assert_eq!(h.app.renderer.thumb_jobs_built, jobs, "no thumbnail rendered again on every frame");
-    let r = h.request("engine.execute", json!({"command": "view.filmstrip"}), T);
+    let r = h.request("engine.execute", json!({"command": "panel.bottom"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(bottom(h, "filmstrip").is_none());
