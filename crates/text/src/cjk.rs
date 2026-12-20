@@ -86,7 +86,8 @@ fn locale_from(var: impl Fn(&str) -> Option<String>, os: impl FnOnce() -> Option
     ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"].iter().find_map(|k| env(k)).map(|v| v.split(':').next().unwrap_or("").to_string())
 }
 
-/// Largest preferences file read for the OS language (inclusive).
+/// Largest preferences file read for the OS language (inclusive); only macOS reads one, and the test pins the figure everywhere.
+#[cfg(any(target_os = "macos", test))]
 const MAX_PREFERENCES_BYTES: u64 = 4 << 20;
 
 #[cfg(target_os = "macos")]
