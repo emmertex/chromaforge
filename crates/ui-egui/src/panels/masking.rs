@@ -528,11 +528,20 @@ pub(crate) fn component_label(c: &lcc_develop::MaskComponent) -> String {
 /// first component, which starts the mask. Drawn as vector icons, so they never depend on a font
 /// having the glyph (no bundled face has ∩).
 pub(crate) fn component_op_sign(index: usize, op: lcc_develop::MaskOp) -> Option<Icon> {
+    (index > 0).then(|| component_op(op).0)
+}
+
+/// The word of the same sign, for the new look's rows (untranslated): Add, Subtract, Intersect; none on the first component.
+pub(crate) fn component_op_word(index: usize, op: lcc_develop::MaskOp) -> Option<&'static str> {
+    (index > 0).then(|| component_op(op).1)
+}
+
+/// How a mask combines a component: its sign and its word, the one place each operation has them.
+const fn component_op(op: lcc_develop::MaskOp) -> (Icon, &'static str) {
     match op {
-        _ if index == 0 => None,
-        lcc_develop::MaskOp::Add => Some(Icon::Plus),
-        lcc_develop::MaskOp::Subtract => Some(Icon::Minus),
-        lcc_develop::MaskOp::Intersect => Some(Icon::Intersect),
+        lcc_develop::MaskOp::Add => (Icon::Plus, "Add"),
+        lcc_develop::MaskOp::Subtract => (Icon::Minus, "Subtract"),
+        lcc_develop::MaskOp::Intersect => (Icon::Intersect, "Intersect"),
     }
 }
 
@@ -759,11 +768,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     };
     app.ui.mask_hover = hovered_row;
     // (the new look has no lines between its cards)
-    let rule = |ui: &mut egui::Ui| {
-        if lay.is_none() {
-            divider(ui);
-        }
-    };
     let Some(mid) = app.session.active_mask else {
         if !d.masks.is_empty() {
             if let Some(lay) = lay {
@@ -776,14 +780,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         }
         // the brush or object tool armed for a new mask: its settings before the first stroke
-        if app.ui.tool == "brush" {
-            rule(ui);
-            brush_settings(app, ui);
-        }
-        if app.ui.tool == "object" {
-            rule(ui);
-            object_settings(app, ui);
-        }
+        armed_tool_block(app, ui, lay.is_none());
         next_mask_settings(app, ui, !d.masks.is_empty());
         return;
     };
@@ -797,14 +794,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             show_overlay_row(app, ui);
         });
     }
-    if app.ui.tool == "brush" {
-        rule(ui);
-        brush_settings(app, ui);
-    }
-    if app.ui.tool == "object" {
-        rule(ui);
-        object_settings(app, ui);
-    }
+    armed_tool_block(app, ui, lay.is_none());
     if lay.is_none() {
         divider(ui);
         super::mask_effects::effect_row(app, ui, &m, true);
@@ -882,8 +872,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 if open {
                     mask_mixer(app, ui, &m);
                 }
-            }
-            if !crate::is_bw(&d) {
                 let open = app.ui.flyout_open("maskPointColor");
                 if mask_flyout(ui, "maskPointColor", "Point Color", Icon::Picker, open).clicked() {
                     app.ui.toggle_flyout("maskPointColor");
@@ -905,7 +893,22 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         roles_window(app, ui.ctx());
     }
     ui.add_space(30.0);
-    let _ = Stroke::NONE;
+}
+
+/// The settings of the tool armed on the photo (the Brush's, the Object tool's), under a rule in Classic.
+fn armed_tool_block(app: &mut LccApp, ui: &mut egui::Ui, rule: bool) {
+    if app.ui.tool == "brush" {
+        if rule {
+            divider(ui);
+        }
+        brush_settings(app, ui);
+    }
+    if app.ui.tool == "object" {
+        if rule {
+            divider(ui);
+        }
+        object_settings(app, ui);
+    }
 }
 
 /// A finished inline rename of mask `m` to `typed`: says whether the field is done. An empty name gives the mask back its
@@ -1689,8 +1692,10 @@ pub(crate) fn amount_slider(app: &mut LccApp, ui: &mut egui::Ui, index: usize, m
     let name = if m.name.trim().is_empty() { format!("{} {}", crate::i18n::tr("Mask"), index + 1) } else { m.name.clone() };
     if look_rows::Lay::of(ui).is_none() {
         ui.vertical_centered(|ui| {
-            let r = ui.add(egui::Label::new(egui::RichText::new(name).font(t.semibold(13.0)).color(t.text_label)).truncate());
+            let r = ui.add(egui::Label::new(egui::RichText::new(&name).font(t.semibold(13.0)).color(t.text_label)).truncate());
             register(ui.ctx(), "maskAmountName", r.rect);
+            // (a name cut short shows whole on hover)
+            r.on_hover_text(&name);
         });
     }
     let amt = AMOUNT;
@@ -2049,7 +2054,7 @@ fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, mask: u32, co
     ui.horizontal_wrapped(|ui| {
         ui.add_space(if crate::theme::compact(ui.ctx()) { 4.0 } else { 20.0 });
         ui.label(tr("Who"));
-        let r = egui::ComboBox::from_id_salt(("maskWho", comp)).selected_text(current).show_ui(ui, |ui| {
+        let r = crate::widgets::combo_box(("maskWho", comp)).selected_text(current).show_ui(ui, |ui| {
             if ui.pick_label(who.is_none() && *person == 0, tr("Everyone")).clicked() {
                 chosen = Some(None);
             }
@@ -3152,13 +3157,7 @@ fn dense_component_row(
         Some(t) => crate::mask_thumbs::paint(p, rect, Some(t), border),
         None => paint(p, Rect::from_center_size(rect.center(), vec2(g.icon, g.icon)), icon, s.icon),
     };
-    let sign = match component_op_sign(i, c.op) {
-        Some(Icon::Plus) => "Add ",
-        Some(Icon::Minus) => "Subtract ",
-        Some(_) => "Intersect ",
-        None => "",
-    };
-    let sign = if sign.is_empty() { String::new() } else { crate::i18n::tr(sign.trim_end()).to_string() + " " };
+    let sign = component_op_word(i, c.op).map_or(String::new(), |word| crate::i18n::tr(word).to_string() + " ");
     let text = format!("{sign}{label}{}", if c.invert { crate::i18n::tr(" (inverted)") } else { "" });
     let tails = [
         look::Tail { icon: Icon::More, name: "Component options", on_hover: true },

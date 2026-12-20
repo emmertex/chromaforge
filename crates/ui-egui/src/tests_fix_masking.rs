@@ -668,3 +668,18 @@ fn the_overlay_menu_shows_the_keymap_and_each_row_flips_its_switch() {
     clicked(&mut h, "menuitem:maskOverlayAuto");
     assert_ne!(h.app.ui.mask_overlay_auto, auto);
 }
+
+// #83: a component's sign and its word are the same operation, for every operation (the new look's row read the word back
+// from the icon with a catch-all)
+#[test]
+fn a_components_sign_and_word_agree_for_every_operation() {
+    use lcc_develop::MaskOp;
+    for (op, sign, word) in
+        [(MaskOp::Add, Icon::Plus, "Add"), (MaskOp::Subtract, Icon::Minus, "Subtract"), (MaskOp::Intersect, Icon::Intersect, "Intersect")]
+    {
+        assert_eq!(masking::component_op_sign(1, op), Some(sign));
+        assert_eq!(masking::component_op_word(1, op), Some(word));
+        // the first component starts the mask: neither
+        assert_eq!((masking::component_op_sign(0, op), masking::component_op_word(0, op)), (None, None));
+    }
+}
