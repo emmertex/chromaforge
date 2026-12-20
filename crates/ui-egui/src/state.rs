@@ -2415,6 +2415,10 @@ pub struct UiState {
     pub originals: crate::read_originals::OriginalsState,
     #[serde(skip)]
     pub status: String,
+    /// The last refused command's message and how many refusals there have been: the status line keeps such a
+    /// message for [`crate::module::REFUSAL_STATUS_SECS`], and a new identical one restarts that time.
+    #[serde(skip)]
+    pub status_refusal: (String, u64),
     #[serde(skip)]
     pub dialog: Option<Dialog>,
     /// A Settings section to bring into view once (`app.settings {section}`), e.g. `lensProfiles`.
@@ -3617,6 +3621,7 @@ impl Default for UiState {
             rechecked_library: None,
             originals: Default::default(),
             status: String::new(),
+            status_refusal: (String::new(), 0),
             dialog: None,
             settings_section: None,
             whats_new_opens: 0,
