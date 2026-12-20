@@ -1467,3 +1467,387 @@ fn the_saved_reset_on_new_mask_follows_the_engine_after_the_first_frame() {
     h.step();
     assert!(!h.app.session.mask_reset_new && !h.app.ui.mask_reset_new);
 }
+
+// ================================================================================================ B5: the tests the review found missing
+
+/// Where the screen shows the text `label` (the centre of its first painting).
+fn text_at(h: &Headless, label: &str) -> Option<egui::Pos2> {
+    h.view.painted_shapes().iter().find_map(|s| match s {
+        egui::epaint::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.rect.center().to_vec2()),
+        _ => None,
+    })
+}
+
+/// Every text on show that starts with `prefix`.
+fn texts_starting(h: &Headless, prefix: &str) -> Vec<String> {
+    h.view.painted_text().into_iter().filter(|t| t.starts_with(prefix)).collect()
+}
+
+/// A primary click at `pos`, with every command the frames of it ran.
+fn click_at_logging(h: &mut Headless, pos: egui::Pos2) -> Vec<String> {
+    let mut ran = Vec::new();
+    h.events.push(egui::Event::PointerMoved(pos));
+    h.step();
+    ran.extend(h.app.frame_log.iter().cloned());
+    for pressed in [true, false] {
+        h.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+        ran.extend(h.app.frame_log.iter().cloned());
+    }
+    h.step();
+    ran.extend(h.app.frame_log.iter().cloned());
+    ran
+}
+
+/// Closes the menu that is open (Escape with none open leaves the photo for the grid: call it only with one open).
+fn close_menu(h: &mut Headless) {
+    key(h, "Escape");
+    h.step();
+    h.step();
+}
+
+/// Opens the context menu of the widget `id` (a right click on it; none may be open).
+fn open_menu_of(h: &mut Headless, id: &str) {
+    let at = widget(h, id).unwrap_or_else(|| panic!("{id} is on show")).center();
+    let r = h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+}
+
+/// Whether the item `label` of the context menu of `row` runs `command` when it is clicked (a disabled item runs nothing).
+fn menu_item_runs(h: &mut Headless, row: &str, label: &str, command: &str) -> bool {
+    open_menu_of(h, row);
+    let at = text_at(h, label).unwrap_or_else(|| panic!("`{label}` is in the menu of {row}"));
+    let ran = click_at_logging(h, at);
+    // (the menu closes on the click, an item that is off included; Escape only if it is still there)
+    if text_at(h, label).is_some() {
+        close_menu(h);
+    }
+    ran.iter().any(|c| c == command)
+}
+
+// #201 (T05): Move Up and Move Down are offered where there is somewhere to move to, in both looks
+#[test]
+fn a_masks_move_up_and_down_are_offered_only_where_the_mask_can_move() {
+    for compact in [false, true] {
+        let mut h = masking_panel(compact);
+        for _ in 0..3 {
+            exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+        }
+        h.step();
+        // (each check reads the order again: an item that runs moves its mask)
+        for (position, up, down) in [(0, false, true), (1, true, true), (2, true, false)] {
+            let id = develop(&h).masks[position].id;
+            let row = format!("mask:{id}");
+            assert_eq!(menu_item_runs(&mut h, &row, "Move Up", "mask.move"), up, "compact={compact}: Move Up of mask {position} of 3");
+            let id = develop(&h).masks[position].id;
+            let row = format!("mask:{id}");
+            assert_eq!(menu_item_runs(&mut h, &row, "Move Down", "mask.move"), down, "compact={compact}: Move Down of mask {position} of 3");
+        }
+        // the only mask has nowhere to go
+        let mut h = masking_panel(compact);
+        exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+        h.step();
+        let row = format!("mask:{}", develop(&h).masks[0].id);
+        assert!(!menu_item_runs(&mut h, &row, "Move Up", "mask.move"), "compact={compact}: one mask, Move Up");
+        assert!(!menu_item_runs(&mut h, &row, "Move Down", "mask.move"), "compact={compact}: one mask, Move Down");
+    }
+}
+
+// #201 (T05): a part's menu has Mode (and it works) from the second part on, and says Delete takes the mask with it for the only one
+#[test]
+fn a_parts_menu_offers_mode_after_the_first_and_names_what_delete_takes() {
+    use lcc_develop::MaskOp;
+    for compact in [false, true] {
+        let mut h = masking_panel(compact);
+        exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+        h.step();
+        // one part: no Mode; Delete takes the mask
+        open_menu_of(&mut h, "component:0");
+        assert!(text_at(&h, "Mode").is_none(), "compact={compact}: the first part has no Mode");
+        let delete = texts_starting(&h, "Delete \"");
+        assert_eq!(delete.len(), 1, "compact={compact}: {delete:?}");
+        assert!(delete[0].ends_with("(and the mask)"), "compact={compact}: the only part: {}", delete[0]);
+        close_menu(&mut h);
+        // two parts: Delete takes the part only
+        exec(&mut h, "mask.addComponent", json!({"kind": "linear", "op": "add"}));
+        h.step();
+        open_menu_of(&mut h, "component:1");
+        let delete = texts_starting(&h, "Delete \"");
+        assert_eq!(delete.len(), 1, "compact={compact}: {delete:?}");
+        assert!(!delete[0].contains("(and the mask)"), "compact={compact}: one of two parts: {}", delete[0]);
+        close_menu(&mut h);
+        open_menu_of(&mut h, "component:0");
+        assert!(text_at(&h, "Mode").is_none(), "compact={compact}: the first of two still has no Mode");
+        close_menu(&mut h);
+        // the second part: Mode is there, and its Intersect combines the part so
+        open_menu_of(&mut h, "component:1");
+        let mode = text_at(&h, "Mode").unwrap_or_else(|| panic!("compact={compact}: the second part has Mode"));
+        click_at_logging(&mut h, mode);
+        h.step();
+        let intersect = text_at(&h, "Intersect").unwrap_or_else(|| panic!("compact={compact}: Mode lists Intersect"));
+        click_at_logging(&mut h, intersect);
+        assert_eq!(develop(&h).masks[0].components[1].op, MaskOp::Intersect, "compact={compact}");
+        assert_eq!(develop(&h).masks[0].components[0].op, MaskOp::Add, "compact={compact}: the first part is left alone");
+    }
+}
+
+/// A photo with `masks` radial masks, and the first of them with `parts` parts in all (a tall window keeps them on show).
+fn crowded_panel(compact: bool, masks: usize, parts: usize) -> Headless {
+    let mut h = masking_panel_of(compact, 3000.0);
+    for _ in 0..masks {
+        h.app.run("mask.add", json!({"kind": "radial", "center": [0.5, 0.5]})).expect("a mask under the cap");
+    }
+    let first = develop(&h).masks[0].id;
+    h.app.run("mask.select", json!({"id": first})).expect("select");
+    for _ in 1..parts {
+        h.app.run("mask.addComponent", json!({"kind": "radial", "op": "add", "center": [0.5, 0.5]})).expect("a part under the cap");
+    }
+    h.settle(Duration::from_secs(60));
+    h
+}
+
+// #202 (T06): at the cap a click on a tile, and Duplicate in a mask's menu, say the engine's refusal and change nothing
+#[test]
+fn at_the_cap_a_new_mask_and_a_duplicate_say_the_engine_refused_and_the_list_is_as_it_was() {
+    let cap = lcc_develop::MAX_MASKS;
+    for compact in [false, true] {
+        let mut h = crowded_panel(compact, cap, 1);
+        let order = |h: &Headless| develop(h).masks.iter().map(|m| m.id).collect::<Vec<_>>();
+        let before = order(&h);
+        assert_eq!(before.len(), cap);
+        // the tile: a Sky is made by the click (a Radial arms its tool and waits for the photo), which the engine refuses
+        let refusal = h.app.run("mask.add", json!({"kind": "sky"})).expect_err("the cap refuses a new mask");
+        let refusal = crate::state::plain_toast_text(refusal);
+        assert!(refusal.contains(&cap.to_string()), "the refusal names the limit: {refusal}");
+        h.app.ui.toasts.clear();
+        clicked(&mut h, "maskNew:sky");
+        assert_eq!(errors(&h.app), [refusal.clone()], "compact={compact}: the tile tells why nothing was made");
+        assert_eq!(order(&h), before, "compact={compact}: the list is as it was");
+        // the menu's Duplicate (and Duplicate and Invert)
+        let first = format!("mask:{}", before[0]);
+        for item in ["Duplicate Mask", "Duplicate and Invert Mask"] {
+            h.app.ui.toasts.clear();
+            assert!(menu_item_runs(&mut h, &first, item, "mask.duplicate"), "compact={compact}: {item} is asked for");
+            let told = errors(&h.app);
+            assert_eq!(told.len(), 1, "compact={compact}: {item}: {told:?}");
+            assert!(told[0].contains(&cap.to_string()), "compact={compact}: {item}: {}", told[0]);
+            assert_eq!(order(&h), before, "compact={compact}: {item} made no mask");
+        }
+        // 100 rows are all laid out
+        let rows = (0..cap).filter(|i| widget(&h, &format!("mask:{}", before[*i])).is_some()).count();
+        assert_eq!(rows, cap, "compact={compact}: every mask has its row");
+    }
+}
+
+// #202 (T06): a mask with every part it may hold lists them all inside the panel
+#[test]
+fn a_mask_with_the_most_parts_it_may_hold_lists_them_inside_the_panel() {
+    let parts = lcc_develop::MAX_MASK_COMPONENTS;
+    for compact in [false, true] {
+        let mut h = crowded_panel(compact, 1, parts);
+        assert_eq!(develop(&h).masks[0].components.len(), parts);
+        let err = h.app.run("mask.addComponent", json!({"kind": "radial", "op": "add"})).expect_err("one part too many");
+        assert!(err.contains(&parts.to_string()), "{err}");
+        h.step();
+        // (the list scrolls: no row has to be on the screen, none may reach past the panel's sides or lie on the one before)
+        let mut above = f32::NEG_INFINITY;
+        for i in 0..parts {
+            let r = widget(&h, &format!("component:{i}")).unwrap_or_else(|| panic!("compact={compact}: part {i} has its row"));
+            assert!(r.left() >= 0.0 && r.right() <= 1200.0, "compact={compact}: part {i} is inside the window's width: {r:?}");
+            assert!(r.width() > 100.0 && r.height() > 10.0, "compact={compact}: part {i} has a readable row: {r:?}");
+            assert!(r.top() >= above - 0.5, "compact={compact}: part {i} lies below the part before it: {r:?} after {above}");
+            above = r.bottom();
+        }
+        // below the last the rows end (no row drawn past it)
+        assert!(widget(&h, &format!("component:{parts}")).is_none());
+    }
+}
+
+// #203 (T07): see `panels::masking::tests::the_create_new_mask_grid_changes_columns_at_its_limits` (the function is private)
+
+// #206 (T10): the new look's row of a part says its operation in words, none on the first part whatever its operation is
+#[test]
+fn the_new_looks_part_rows_say_their_operation_and_the_first_part_says_none() {
+    use lcc_develop::MaskOp;
+    let mut h = masking_panel(true);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "linear", "op": "subtract"}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "luminanceRange", "op": "intersect"}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "linear", "op": "add"}));
+    exec(&mut h, "mask.component", json!({"component": 3, "action": "invert"}));
+    h.step();
+    let comps = develop(&h).masks[0].components.clone();
+    assert_eq!(comps.iter().map(|c| c.op).collect::<Vec<_>>(), [MaskOp::Add, MaskOp::Subtract, MaskOp::Intersect, MaskOp::Add]);
+    let label = |i: usize| masking::component_label(&comps[i]);
+    for (i, expected) in [
+        (0, label(0)),
+        (1, format!("Subtract {}", label(1))),
+        (2, format!("Intersect {}", label(2))),
+        (3, format!("Add {} (inverted)", label(3))),
+    ] {
+        assert!(text_at(&h, &expected).is_some(), "part {i} reads `{expected}`: {:?}", h.view.painted_text());
+    }
+    // the first part has no word before it, even when its own operation is not Add
+    let mut d = develop(&h);
+    d.masks[0].components[0].op = MaskOp::Subtract;
+    let photo = h.app.session.active().expect("a photo");
+    h.app.session.set_develop(photo, d, "paste").expect("set");
+    h.step();
+    h.step();
+    assert!(text_at(&h, &label(0)).is_some(), "still `{}` alone", label(0));
+    for word in ["Add", "Subtract", "Intersect"] {
+        assert!(text_at(&h, &format!("{word} {}", label(0))).is_none(), "no `{word}` before the first part");
+    }
+    // and in Classic the first part has no sign (the others have)
+    assert_eq!(
+        (masking::component_op_sign(0, MaskOp::Subtract), masking::component_op_sign(1, MaskOp::Subtract)),
+        (None, Some(Icon::Minus))
+    );
+}
+
+// #210 (T14): the tint swatch for any number it may be given: a colour only for a finite hue and strength above zero
+#[test]
+fn a_tint_swatch_is_a_colour_for_a_hue_and_strength_and_none_for_hostile_numbers() {
+    let sw = masking::tint_swatch;
+    let red = egui::Color32::from_rgb(255, 0, 0);
+    assert_eq!(sw(0.0, 100.0), Some(red));
+    // strength: zero and below tint nothing, the least above it does, past 100 is held to 100
+    assert_eq!(sw(0.0, 0.0), None);
+    assert_eq!(sw(0.0, -1.0), None, "a negative strength");
+    assert_eq!(sw(0.0, -1e30), None);
+    assert!(sw(0.0, 1e-9).is_some(), "the least strength still tints");
+    assert_eq!(sw(0.0, 100.5), Some(red), "past 100 is 100");
+    assert_eq!(sw(0.0, 1e30), Some(red));
+    // the hue goes round the wheel: a negative one and one past 360 are the colour they are on it
+    assert_eq!(sw(360.0, 50.0), sw(0.0, 50.0), "360 is 0");
+    assert_eq!(sw(720.0, 50.0), sw(0.0, 50.0));
+    assert_eq!(sw(-90.0, 100.0), sw(270.0, 100.0), "-90 is 270");
+    assert_eq!(sw(-360.0, 100.0), Some(red));
+    assert_ne!(sw(0.0, 100.0), sw(120.0, 100.0), "a hue is a colour");
+    assert_eq!(sw(120.0, 100.0), Some(egui::Color32::from_rgb(0, 255, 0)));
+    // numbers that are no numbers: nothing to draw (and no panic)
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(sw(bad, 100.0), None, "hue {bad}");
+        assert_eq!(sw(0.0, bad), None, "strength {bad}");
+    }
+}
+
+// #211 (T15): the mask Hue slider runs the same distance each way, Lightroom's reach unless Expanded sliders is on, and
+// what the engine keeps is the wider range either way (the narrow one only limits the slider)
+#[test]
+fn the_mask_hue_slider_is_symmetric_and_the_standard_reach_is_lightrooms_34_degrees() {
+    let hue = masking::LOCAL.iter().find(|s| s.id == "hue").expect("the Hue slider");
+    assert!((lcc_develop::LOCAL_HUE_STANDARD - 34.377).abs() < 1e-3, "{}", lcc_develop::LOCAL_HUE_STANDARD);
+    assert_eq!(lcc_develop::LOCAL_HUE_MAX, 180.0);
+    for (expanded, reach) in [(false, lcc_develop::LOCAL_HUE_STANDARD), (true, lcc_develop::LOCAL_HUE_MAX)] {
+        let s = masking::local_spec(hue, expanded);
+        assert_eq!((s.min, s.max), (-reach, reach), "expanded={expanded}: the same either way");
+        assert!(s.min < s.default && s.default < s.max, "expanded={expanded}: the default is inside");
+    }
+    // another slider keeps its range with the setting on or off, and the id is matched exactly
+    for s in masking::LOCAL.iter().filter(|s| s.id != "hue") {
+        for expanded in [false, true] {
+            let n = masking::local_spec(s, expanded);
+            assert_eq!((n.min, n.max), (s.min, s.max), "{} expanded={expanded}", s.id);
+        }
+    }
+    // what is stored: the standard reach, a little past it and the wide end are kept; past the wide end is held to it
+    let kept = |v: f64| {
+        let mut j = serde_json::to_value(lcc_develop::LocalAdjustments::default()).expect("settings");
+        j["hue"] = json!(v);
+        j["hue_deg"] = json!(true);
+        let a: lcc_develop::LocalAdjustments = serde_json::from_value(j).expect("settings");
+        a.clamped().hue
+    };
+    let (standard, wide) = (lcc_develop::LOCAL_HUE_STANDARD, lcc_develop::LOCAL_HUE_MAX);
+    assert_eq!(kept(standard), standard);
+    assert_eq!(kept(standard + 0.01), standard + 0.01, "past the slider's narrow end is still kept");
+    assert_eq!(kept(-standard - 0.01), -standard - 0.01);
+    assert_eq!(kept(wide), wide);
+    assert_eq!(kept(-wide), -wide);
+    assert_eq!(kept(wide + 0.01), wide, "past the wide end is held to it");
+    assert_eq!(kept(-wide - 0.01), -wide);
+}
+
+// #197 (T01): the issue 694 sequence (tests_masking.rs) in both layouts: the parts under their mask, the bin only on hover, the
+// plus and minus on the mask's row, a part's bin and menu, the fold, and the badge of a stale AI mask
+#[test]
+fn the_issue_694_sequence_runs_the_same_in_both_layouts() {
+    use lcc_develop::{Mask, MaskComponent, MaskOp};
+    for compact in [false, true] {
+        let tag = format!("compact={compact}");
+        let mut h = masking_panel(compact);
+        let has = |h: &Headless, id: &str| widget(h, id).is_some();
+        exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2}));
+        exec(&mut h, "mask.addComponent", json!({"kind": "linear", "op": "add", "start": [0.3, 0.3], "end": [0.7, 0.7]}));
+        exec(&mut h, "tool.brush", json!({"op": "subtract"}));
+        h.settle(Duration::from_secs(60));
+        assert_eq!(develop(&h).masks[0].components.len(), 3, "{tag}");
+        let mask = develop(&h).masks[0].id;
+        let row = format!("mask:{mask}");
+        // the mask's bin shows only while the pointer is on its row
+        h.events.push(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(!has(&h, &format!("maskDeleteRow:{mask}")), "{tag}: no bin without the pointer on the row");
+        let r = h.request("ui.hoverWidget", json!({"id": row}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert!(has(&h, &format!("maskDeleteRow:{mask}")) && has(&h, "button:maskDelete"), "{tag}: the bin shows on hover");
+        // plus and minus are on the row, the parts under it, each with its bin and menu
+        assert!(has(&h, &format!("button:maskPlus:{mask}")) && has(&h, &format!("button:maskMinus:{mask}")), "{tag}: plus and minus");
+        for i in 0..3 {
+            for id in [format!("component:{i}"), format!("button:componentDelete:{i}"), format!("button:componentMenu:{i}")] {
+                assert!(has(&h, &id), "{tag}: {id}");
+            }
+        }
+        // a part's row picks it and its tool
+        clicked(&mut h, "component:1");
+        assert_eq!((h.app.ui.active_mask_component, h.app.ui.tool.as_str()), (Some(1), "linear"), "{tag}");
+        clicked(&mut h, "component:2");
+        assert_eq!((h.app.ui.active_mask_component, h.app.ui.tool.as_str()), (Some(2), "brush"), "{tag}");
+        // a part's menu opens from its dots
+        clicked(&mut h, "button:componentMenu:0");
+        h.step();
+        assert!(!texts_starting(&h, "Duplicate \"").is_empty(), "{tag}: the part's menu is open: {:?}", h.view.painted_text());
+        close_menu(&mut h);
+        // a part's bin takes that part out
+        clicked(&mut h, "button:componentDelete:1");
+        assert_eq!(develop(&h).masks[0].components.len(), 2, "{tag}");
+        // the fold hides the parts and shows them again
+        assert!(!h.app.ui.is_mask_collapsed(mask), "{tag}");
+        clicked(&mut h, &format!("button:maskCollapse:{mask}"));
+        h.step();
+        assert!(h.app.ui.is_mask_collapsed(mask) && !has(&h, "component:0"), "{tag}: folded");
+        clicked(&mut h, &format!("button:maskCollapse:{mask}"));
+        h.step();
+        assert!(!h.app.ui.is_mask_collapsed(mask) && has(&h, "component:0"), "{tag}: open again");
+        // an AI mask that has to be computed again wears its badge, and the mask above it does not
+        let photo = h.app.session.active().expect("a photo");
+        let mut d = develop(&h);
+        d.masks.push(Mask {
+            id: 9,
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Prompt { text: "the sky".into(), seg: None, detail: Vec::new(), edge: 0.0 },
+            }],
+            ..Default::default()
+        });
+        h.app.session.set_develop(photo, d, "paste").expect("a stale mask");
+        h.step();
+        h.step();
+        assert!(has(&h, "maskStale:9") && !has(&h, &format!("maskStale:{mask}")), "{tag}: the badge is on the stale mask only");
+        // the mask's bin takes the mask out
+        let r = h.request("ui.hoverWidget", json!({"id": row}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        clicked(&mut h, "button:maskDelete");
+        assert!(develop(&h).masks.iter().all(|m| m.id != mask), "{tag}: the mask is gone");
+    }
+}

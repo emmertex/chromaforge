@@ -3917,6 +3917,38 @@ mod tests {
         }
     }
 
+    /// #203: where the Create New Mask grid changes its columns and its label size, at, just below and just above each limit
+    /// (the grid is four tiles from 48 points up, a tile's text with its padding must fit it, and a tile grows for a long label).
+    #[test]
+    fn the_create_new_mask_grid_changes_columns_at_its_limits() {
+        // a label whose width is `big` at 10.5 pt and `small` at 9.5 pt
+        let label = |big: f32, small: f32| move |size: f32| if size > 10.0 { big } else { small };
+        // four tiles need room(4) >= 48: width 210 is 48 each ((210 - 3 gaps of 6) / 4), a little less is 47 and drops to three
+        assert_eq!(tile_layout(210.0, label(10.0, 10.0)), (4, 48.0, 10.5), "at the limit");
+        assert_eq!(tile_layout(210.1, label(10.0, 10.0)), (4, 48.0, 10.5), "just above (still 48 after the floor)");
+        assert_eq!(tile_layout(209.9, label(10.0, 10.0)), (3, 65.0, 10.5), "just below: three tiles of (209.9 - 12) / 3");
+        // a tile never grows past 68 for a short label, and the grid's own width decides below that
+        assert_eq!(tile_layout(400.0, label(10.0, 10.0)), (4, 68.0, 10.5));
+        // the text must fit the tile with TILE_PAD each side (rounded up): 42 + 6 = 48 fits 48, a little more does not at 10.5
+        assert_eq!(tile_layout(210.0, label(42.0, 30.0)), (4, 48.0, 10.5), "need == the tile");
+        assert_eq!(tile_layout(210.0, label(41.99, 30.0)), (4, 48.0, 10.5), "just under");
+        assert_eq!(tile_layout(210.0, label(42.01, 30.0)), (4, 48.0, 9.5), "just over at 10.5: the small size before a column is dropped");
+        // neither size fits four: three, then two
+        assert_eq!(tile_layout(210.0, label(60.0, 60.0)), (3, 66.0, 10.5), "need 66 == the tile of three");
+        assert_eq!(tile_layout(210.0, label(60.01, 60.01)), (2, 68.0, 10.5), "need 67 > 66: two tiles, held to 68");
+        // a tile grows past 68 for a long label
+        assert_eq!(tile_layout(400.0, label(100.0, 100.0)), (3, 106.0, 10.5), "the label and its padding");
+        // nothing fits: two tiles of what room there is, at the small size, and never narrower than 24
+        assert_eq!(tile_layout(100.0, label(500.0, 500.0)), (2, 47.0, 9.5));
+        assert_eq!(tile_layout(40.0, label(500.0, 500.0)), (2, 24.0, 9.5), "last resort floor");
+        assert_eq!(tile_layout(0.0, label(500.0, 500.0)), (2, 24.0, 9.5));
+        assert_eq!(tile_layout(-50.0, label(500.0, 500.0)), (2, 24.0, 9.5));
+        // numbers that are no widths: no panic, a grid of two or the widest
+        assert_eq!(tile_layout(f32::NAN, label(10.0, 10.0)), (2, 24.0, 9.5));
+        assert_eq!(tile_layout(f32::INFINITY, label(10.0, 10.0)), (4, 68.0, 10.5));
+        assert_eq!(tile_layout(210.0, label(f32::NAN, f32::NAN)), (2, 102.0, 9.5), "a label with no width fits nothing");
+    }
+
     #[test]
     fn a_detail_pass_counts_as_the_segmenter_working() {
         assert!(segmenter_working(false, false, true, false));
