@@ -4092,7 +4092,7 @@ pub(crate) fn capture_day(captured: &str) -> String {
 /// Why a calibration can't serve a photo: `match.refused` of `vignettingCalibration.photo`
 /// (`lcc_engine::vignetting_calibration_library::Refusal`, in its camelCase wording).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum CalibrationRefusal {
+pub enum CalibrationRefusal {
     NotRaw,
     AnotherCamera,
     ImageArea,
@@ -4124,7 +4124,7 @@ impl CalibrationRefusal {
 
 /// What differs between a calibration's reference shot and a photo (`match.warnings`); the calibration still applies.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum CalibrationWarning {
+pub enum CalibrationWarning {
     LensUnknown,
     /// By how many millimetres (photo − reference); `None` when the engine gave no figure: the clause is then left out.
     FocalLength(Option<f64>),
@@ -4154,7 +4154,7 @@ impl CalibrationWarning {
 
 /// How a reference was exposed (`Exposure::verdict`): the advice that goes with a reading.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum CalibrationVerdict {
+pub enum CalibrationVerdict {
     Under,
     NearClip,
     Ok,
@@ -4193,7 +4193,7 @@ impl CalibrationMatch {
 
 /// The setup a calibration was made with (`map_json` of the engine): what the panel names it by.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct CalibrationSource {
+pub struct CalibrationSource {
     pub(crate) lens: Option<String>,
     pub(crate) focal: Option<f64>,
     pub(crate) aperture: Option<f64>,
@@ -4258,7 +4258,7 @@ impl CalibrationMap {
 
 /// Why Apply has no reference to pick for a photo (`auto.none`).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum CalibrationNone {
+pub enum CalibrationNone {
     NoReference,
     NoReferenceAtAperture,
     NotRaw,
@@ -4281,7 +4281,7 @@ impl CalibrationNone {
 
 /// What Apply would use for the photo now (`auto`).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum CalibrationAuto {
+pub enum CalibrationAuto {
     Pick(CalibrationSource),
     None { why: CalibrationNone, aperture: Option<f64> },
 }
@@ -4289,7 +4289,7 @@ pub(crate) enum CalibrationAuto {
 /// The reply of `vignettingCalibration.photo`, read once: the panel's three note writers and its layout use this and never
 /// the JSON, so a code or a key the panel doesn't know shows up here (as `Other`, an absent value) and not in a string match.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CalibrationInfo {
+pub struct CalibrationInfo {
     pub(crate) raw: bool,
     pub(crate) missing: bool,
     /// The calibration the photo uses (`None`: it uses none).
@@ -4338,7 +4338,7 @@ impl CalibrationInfo {
 
 /// What Create said about its reference (`vignettingCalibration.create`'s result), the part the panel shows.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CalibrationReport {
+pub struct CalibrationReport {
     pub(crate) map_id: String,
     /// The reference's green level in the middle and in the darkest corner, as shares of white; `None` when the engine gave none.
     pub(crate) centre: Option<f64>,
