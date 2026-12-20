@@ -10,7 +10,8 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 - Open: **Book** in the module bar.
-- **Book Settings**: Name, **Book** PDF or JPEG, **Size** (six presets or custom), **Cover** type, **Paper** note, **JPEG Quality**, **File Resolution**, **Sharpening**, **Colour Profile** (sRGB only), **Bleed**.
+- **Book Settings**: Name, **Book** PDF or JPEG, **Size** (six presets or custom), **Cover** type, **Paper** note, **JPEG Quality**, **File Resolution**, **Sharpening** (Off, Low, Standard, High), **Colour Profile** (sRGB only), **Bleed**.
+- **Sharpening** is the output sharpening every export uses, set for print (the Glossy medium; see [Output Sharpening](../export-size-sharpen/#output-sharpening)): it sharpens brightness only, so edges get no colour fringes and no light or dark rims, and Low, Standard and High are half, full and 1.6 times its amount. The radius grows with **File Resolution** (the same physical blur at 600 ppi as at 300, but never under the 0.7-pixel radius of Screen). Only the exported files are sharpened; the page in the editor is not.
 - **Auto Layout**: presets (one photo per page, left blank, with text, fill, two, four); **Auto Layout** places the selected or filmstrip photos, **Clear Layout** empties.
 - **Page**: **Add Page**, **Add Blank**, **Page Numbers** (position).
 - **Page Templates** (left): 26 templates sorted by photo count, text, blank and cover pages; ★ marks favourites. Changing a page's template moves its photos (with their captions) and its typed text to the new template's slots in order; zoom, pan and padding start over, and photos or text with no slot left are dropped from the page (a message says how many).

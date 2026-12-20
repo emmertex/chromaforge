@@ -3,7 +3,8 @@
 //! text (photo text, text cells, page text, page number) and, in the editor, guides.
 //!
 //! Everything is placed in points and scaled by `dpi / 72`, so the editor preview and a 300 ppi
-//! export show the same page.
+//! export lay out the same page. The export then sharpens it ([`crate::export::sharpen`]); the
+//! editor preview does not, so it is the unsharpened page.
 
 use lcc_layout::render::{PhotoSource, RenderOptions};
 use lcc_layout::tokens::PhotoInfo;
@@ -22,10 +23,12 @@ pub const MAX_PIXELS: usize = 400_000_000;
 /// Highest resolution (ppi) a page is rendered at.
 pub const MAX_DPI: f32 = 1200.0;
 
-/// Peak working set of one exported page, in bytes per pixel: the page buffer (4), the photo layer the
-/// layout renderer draws (4) and the encoder's input (3, rounded up with the sharpening row buffers).
+/// Peak working set of rendering and encoding one exported page, in bytes per pixel: the page buffer (4), the photo
+/// layer the layout renderer draws (4) and the encoder's input (3, rounded up).
 /// A host budgeting memory for a book export multiplies the largest page's pixels by this
-/// ([`export_dims`]).
+/// ([`export_dims`]). The sharpening between the two holds the page buffer (4) and a band of working planes
+/// that does not grow with the page ([`crate::export::sharpen_working_bytes`]), so a host counts it apart,
+/// and the host takes the larger of the two.
 pub const EXPORT_BYTES_PER_PIXEL: usize = 12;
 
 /// Pixel size of a page at `dpi`, with or without the bleed margin.
