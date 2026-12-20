@@ -118,7 +118,8 @@ fn background_work_waits_for_a_cell_with_nothing_not_for_one_with_a_tiny_copy() 
     assert!(h.app.pictures_busy(h.app.renderer.frame()), "background work waits for them");
     h.settle(T);
     std::thread::sleep(Duration::from_millis(300)); // (the engine's hold on background work runs out)
-    assert!(!lcc_engine::prep::pictures_busy(), "every cell has its picture: background work goes on");
+    // (this app's own hold: the engine's flag is process-wide, and other tests' apps in this binary set it too)
+    assert!(!h.app.pictures_busy(h.app.renderer.frame()), "every cell has its picture: background work goes on");
 
     // (the far end's cells show their tiny copies: nothing is missing)
     back_to_top(&mut h);

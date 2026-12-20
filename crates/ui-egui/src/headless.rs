@@ -782,7 +782,7 @@ mod tests {
         h.step();
         const MSG: &str = "AI Denoise needs a model for finished pictures";
         // (the status line paints the refusal; the panel's own hint says the same in other words and stays)
-        let shown = |h: &Headless| h.view.painted_text().iter().any(|s| s.contains("`denoise.toggle`"));
+        let shown = |h: &Headless| h.app.ui.status.contains(MSG) && h.app.widgets.iter().any(|(w, _)| w == "status:message");
         let before = h.view.painted_text().join("\n").matches(MSG).count();
         let r = h.request("ui.clickWidget", json!({"id": "denoise:enabled"}), t);
         assert_eq!(r["ok"], true, "{r}");
