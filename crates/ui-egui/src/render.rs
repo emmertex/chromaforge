@@ -96,7 +96,7 @@ pub enum Slot {
     Import(u32),
     /// A duplicate group member's thumbnail in the Find Duplicates window (by index).
     Duplicates(u32),
-    /// The second window's view of the active photo.
+    /// The Secondary Display's view of the active photo.
     Second,
     /// A photo of a playing slideshow, rendered at the size its slide draws it (the one up and the
     /// next one; see [`crate::slideshow_ui`]). Released when the show moves on or ends.
@@ -123,7 +123,7 @@ pub enum Slot {
 }
 
 /// The views an HDR edit is shown in HDR in ([`Slot::HdrView`], [`crate::HdrOutput::upload`]):
-/// the loupe's whole frame, its Before side, the second window, the zoomed window of a pane
+/// the loupe's whole frame, its Before side, the Secondary Display, the zoomed window of a pane
 /// (`HDR_ZOOMED + pane`, see [`PANE_AFTER`]…) and the Compare / Reference photos
 /// (`HDR_COMPARE + i`).
 pub const HDR_LOUPE: u8 = 0;
@@ -154,6 +154,10 @@ const HDR_WINDOWS_BYTES: usize = 256 << 20;
 /// nothing but unreadable files cannot grow the map forever; once full, it is cleared and the
 /// next visit of a cell retries (and re-records) its file once.
 const THUMB_FAILURES_MAX: usize = 16_384;
+
+/// What a thumbnail's stand-in render answers when no cached, earlier, embedded or draft picture exists
+/// (`lcc_engine::media`, `QuickJob::run`).
+pub(crate) const NO_QUICK_PREVIEW: &str = "no quick preview";
 /// Zoomed panes that can show at once (Before / After, the two Compare panes).
 const HDR_ZOOMED_PANES: u64 = 2;
 /// The kept windows may take no more than this share of the GPU's memory (1 / n): the rest is
@@ -377,7 +381,7 @@ fn hard_factor() -> usize {
 /// Which stage caches to clear, in order, so that the rest fit `budget` bytes.
 ///
 /// What nothing is looking at goes first, the cheapest to rebuild and least reused first (hover,
-/// compare, second window, background work). The open photo's own views are what a slider drag
+/// compare, Secondary Display, background work). The open photo's own views are what a slider drag
 /// reuses on every tick, and a cache cleared every frame is rebuilt every frame (a drag on a
 /// 2800 px canvas got 3.6x slower), so they stay — counted and reported — up to
 /// [`hard_factor`] times the budget; past that (a runaway: 8:1 on a huge canvas, both sides of
@@ -482,6 +486,8 @@ pub struct Renderer {
     thumb_inputs: HashMap<PhotoId, (std::sync::Weak<lcc_catalog::Photo>, usize, u64, bool)>,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lcc_catalog::Photo>, usize, u64)>,
+    /// A tiny copy of every thumbnail shown this session, for a cell scrolled to before its own thumbnail is back.
+    pub tiny: crate::tiny_tier::TinyTier,
     pool: JobPool<Slot, Finished>,
     /// Jobs run elsewhere (see [`RenderOffload`]); `queue` holds the ones not started yet.
     offload: Option<Box<dyn RenderOffload>>,
@@ -557,6 +563,9 @@ pub struct Renderer {
     /// re-logged at every cell it appears in. A changed file (or edit) renders under another job
     /// key, which this never held, and so is tried again.
     thumb_failures: HashMap<(PhotoId, bool), (u64, String)>,
+    /// Thumbnails (photo, job key) whose stand-in found nothing cheap to show ([`NO_QUICK_PREVIEW`]): that is no failed
+    /// thumbnail, the real render is asked for instead, never a black cell with a "!".
+    quick_unavailable: std::collections::HashSet<(PhotoId, u64)>,
     /// Photos whose grid cell showed a failure or the photo's kept thumbnail while their original
     /// was known to be missing ([`Self::note_missing_original`]): the cell asks again once the
     /// original is back.
@@ -571,6 +580,13 @@ pub struct Renderer {
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// (a relinked or re-imported file).
     catalog_rev: u64,
+    /// Renders that failed because the original file is missing, by slot and job key, with the availability's gone
+    /// generation then. Unlike other failures they are not asked for again when the catalog changes (a missing
+    /// file is not helped by a rating): only once a file is found gone or back, or a relink gives the photo
+    /// another key. One log line, then quiet.
+    offline_failed: HashMap<(Slot, u64), u64>,
+    /// [`lcc_engine::availability::Availability::gone_generation`] at the last poll.
+    gone_generation: u64,
     /// Prefetch slot → key of the last job submitted (each runs once).
     prefetched: HashMap<Slot, u64>,
     /// A neighbouring photo's finished prefetch, by prefetch slot: the very render the loupe asks
@@ -733,6 +749,7 @@ impl Renderer {
             pool: Self::pool(threads),
             thumb_inputs: HashMap::new(),
             embedded_thumbs: HashMap::new(),
+            tiny: Default::default(),
             offload: None,
             queue: Vec::new(),
             seq: 0,
@@ -770,10 +787,13 @@ impl Renderer {
             quick_tried: HashMap::new(),
             failed: HashMap::new(),
             thumb_failures: HashMap::new(),
+            quick_unavailable: std::collections::HashSet::new(),
             missing_originals: std::collections::HashSet::new(),
             found_back: HashMap::new(),
             arrived_seen: HashMap::new(),
             catalog_rev: 0,
+            offline_failed: HashMap::new(),
+            gone_generation: 0,
             prefetched: HashMap::new(),
             ready_views: HashMap::new(),
             adopted: Vec::new(),
@@ -918,6 +938,7 @@ impl Renderer {
             self.quick_tried.remove(&slot);
             self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
         }
+        self.offline_failed.retain(|(slot, _), _| !matches!(slot, Slot::Thumb(p) | Slot::ThumbQuick(p) if *p == id));
         self.thumb_inputs.remove(&id);
         self.embedded_thumbs.remove(&id);
     }
@@ -1193,6 +1214,10 @@ impl Renderer {
         if self.textures.get(&slot).is_some_and(|t| t.key == key) || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev) {
             return false;
         }
+        // the original is missing: not asked for again until a file is found gone or back
+        if self.offline_failed.get(&(slot, key)) == Some(&self.gone_generation) {
+            return false;
+        }
         // A thumbnail whose decode already failed for this very key (issue #448) is not asked
         // for again: the failure survives the slot's eviction and the catalog revision moving
         // on, which would otherwise re-request the same broken file every visit.
@@ -1386,6 +1411,9 @@ impl Renderer {
             return;
         }
         self.pending.insert(slot, (job.key, priority));
+        if let Slot::Thumb(id) = slot {
+            self.tiny.asked(id, job.key, Arc::as_ptr(&job.settings) as usize);
+        }
         if has_fill(&job.settings) {
             self.fill_jobs.insert(slot, job.key);
         } else {
@@ -1448,6 +1476,9 @@ impl Renderer {
             return;
         }
         let key = job.key;
+        // the loupe's picture is cached (a built preview, the render of an earlier visit): reading it is
+        // quick, and it does not wait behind raw decodes that hold every ordinary worker for seconds
+        let cached = slot == Slot::Main && job.cached_view_ready();
         let background = matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_) | Slot::Prefetch(_));
         let display = self.display.clone();
         let headroom = self.hdr_headroom;
@@ -1469,6 +1500,8 @@ impl Renderer {
         });
         if overtakes {
             self.pool.submit_overtaking(slot, key, priority, run);
+        } else if cached {
+            self.pool.submit_cheap(slot, key, priority, run);
         } else {
             self.pool.submit(slot, key, priority, run);
         }
@@ -1669,6 +1702,8 @@ impl Renderer {
         self.quick_tried.clear();
         self.failed.clear();
         self.thumb_failures.clear();
+        self.quick_unavailable.clear();
+        self.offline_failed.clear();
         self.missing_originals.clear();
         self.found_back.clear();
         self.prefetched.clear();
@@ -1837,6 +1872,12 @@ impl Renderer {
         self.textures.get(&Slot::Thumb(id)).or_else(|| self.textures.get(&Slot::ThumbQuick(id)))
     }
 
+    /// [`Self::thumb`], else the photo's tiny copy once [`crate::tiny_tier::TinyTier::show`] made its texture: for a grid
+    /// cell, whose first picture a tiny copy is.
+    pub fn thumb_or_tiny(&self, id: PhotoId) -> Option<&Tex> {
+        self.thumb(id).or_else(|| self.tiny.get(id))
+    }
+
     pub fn queued(&self) -> usize {
         self.pool.queued() + self.queue.len()
     }
@@ -1866,6 +1907,26 @@ impl Renderer {
     /// The job key of `slot`'s last failed render.
     pub fn failed_key(&self, slot: Slot) -> Option<u64> {
         self.failed.get(&slot).map(|f| f.0)
+    }
+
+    /// The stand-in of photo `id`'s thumbnail (job key `key`) had nothing cheap to show: its cell asks for the real
+    /// render at once (`grid::request_thumb`) and shows no failure meanwhile.
+    pub(crate) fn note_quick_unavailable(&mut self, id: PhotoId, key: u64) {
+        if self.quick_unavailable.len() >= THUMB_FAILURES_MAX {
+            self.quick_unavailable.clear();
+        }
+        self.quick_unavailable.insert((id, key));
+        self.thumb_inputs.remove(&id);
+    }
+
+    /// How many grid thumbnail renders are waiting or running.
+    pub fn pending_thumbs(&self) -> usize {
+        self.pending.keys().filter(|s| matches!(s, Slot::Thumb(_) | Slot::ThumbQuick(_))).count()
+    }
+
+    /// Whether the stand-in of photo `id`'s thumbnail under job key `key` came back empty ([`Self::note_quick_unavailable`]).
+    pub fn quick_unavailable(&self, id: PhotoId, key: u64) -> bool {
+        self.quick_unavailable.contains(&(id, key))
     }
 
     /// Test seam: a failure left by an earlier request of `slot` for `photo` (a key no later job has).
@@ -2010,6 +2071,7 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.catalog_rev = session.catalog.revision;
+        self.gone_generation = session.media.availability.gone_generation();
         self.frame += 1;
         self.trim_stages();
         // wasm: run one job per frame on this thread, timed with the host clock
@@ -2208,12 +2270,26 @@ impl Renderer {
                     x
                 }
                 Err(e) => {
+                    // a stand-in with nothing cheap to show is not a failed thumbnail: the real render is asked for next
+                    if let Slot::ThumbQuick(id) = slot
+                        && e == NO_QUICK_PREVIEW
+                    {
+                        self.note_quick_unavailable(id, r.key);
+                        changed = true;
+                        continue;
+                    }
                     if !matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
                         let message = render_failure_message(slot, r.photo, source.as_ref(), &e);
                         #[cfg(test)]
                         self.failure_messages.push(message.clone());
                         log::warn!("{message}");
                         self.failed.insert(slot, (r.key, e.clone(), self.catalog_rev, r.photo));
+                        if original_missing(source.as_ref(), &e, &session.media.availability) {
+                            if self.offline_failed.len() >= THUMB_FAILURES_MAX {
+                                self.offline_failed.clear();
+                            }
+                            self.offline_failed.insert((slot, r.key), self.gone_generation);
+                        }
                         // Remember the decode failure past the slot's eviction and the catalog
                         // revision moving on (issue #448): the file is not decoded again at this
                         // key. A bounded map: a library of unreadable files cannot grow it forever.
@@ -2302,6 +2378,9 @@ impl Renderer {
                 self.textures.remove(&Slot::ThumbQuick(id));
             }
             let img = &rendered.image;
+            if let Slot::Thumb(id) = slot {
+                self.tiny.note(id, r.key, img);
+            }
             let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
             // the loupe's render stays readable on the CPU for the colour readout under the pointer
             let pixels = (self.keep_pixels || slot == Slot::Main).then(|| color.clone());
@@ -2540,7 +2619,7 @@ impl Renderer {
 
     /// The system wants memory back (Android's `onTrimMemory`, [`LccApp::trim_memory`]): everything
     /// that is made again when it is drawn goes. The zoomed views' tiles and windows, the camera JPEG
-    /// under them, the stand-ins made ahead, the Before / Compare / second-window renders and every
+    /// under them, the stand-ins made ahead, the Before / Compare / Secondary Display renders and every
     /// stage cache (the float planes a slider drag re-uses: the next render makes them again). The
     /// pinch-zoom of a big photo is where the memory goes, and these are what it holds. `hidden` (the
     /// app went to the background): the grid's thumbnail textures go down to [`HIDDEN_THUMBS`].
@@ -2584,8 +2663,16 @@ impl Renderer {
     /// thumbnail jobs for photos that scrolled out of `keep`.
     pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>, max: usize) {
         self.thumb_inputs.retain(|id, _| keep.contains(id));
+        self.tiny.keep_shown(keep);
         let dropped = self.pool.reprioritize(|s, p| match s {
-            Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep.contains(id) && (p <= 11 || p == crate::panels::grid::STAND_IN_ON_SCREEN) => None,
+            // (the thumbnails a bulk edit asked for, off screen, stay: that is the point of asking for them)
+            Slot::Thumb(id) | Slot::ThumbQuick(id)
+                if !keep.contains(id)
+                    && p != crate::panels::grid::SYNC_THUMB_PRIORITY
+                    && (p <= 11 || p == crate::panels::grid::STAND_IN_ON_SCREEN) =>
+            {
+                None
+            }
             _ => Some(p),
         });
         for s in dropped {
@@ -2596,7 +2683,7 @@ impl Renderer {
         let requests = &mut self.requests;
         let pending = &mut self.pending;
         self.queue.retain(|q| match q.slot {
-            Slot::Thumb(id) if !keep.contains(&id) && q.priority <= 10 => {
+            Slot::Thumb(id) if !keep.contains(&id) && q.priority <= 10 && q.priority != crate::panels::grid::SYNC_THUMB_PRIORITY => {
                 pending.remove(&q.slot);
                 requests.remove(&q.slot);
                 false
@@ -2614,6 +2701,19 @@ impl Renderer {
 
 /// Include the source identity in diagnostics for every catalog-backed render slot (#1890).
 /// Debug-format paths so whitespace/control characters cannot forge another log entry.
+/// Whether a failed render failed because the photo's original file is missing: the availability cache says so, or
+/// the error is the file system's "not found" (what the worker saw when it opened the file).
+fn original_missing(source: Option<&lcc_catalog::Source>, error: &str, availability: &lcc_engine::availability::Availability) -> bool {
+    if let Some(lcc_catalog::Source::File { path }) = source
+        && availability.exists(path) == Some(false)
+    {
+        return true;
+    }
+    // os error 2 / 3: no such file / path (Windows: "cannot find the path"); also the wording of other systems
+    let e = error.to_lowercase();
+    e.contains("(os error 2)") || e.contains("(os error 3)") || e.contains("no such file") || e.contains("cannot find the")
+}
+
 fn render_failure_message(slot: Slot, photo: PhotoId, source: Option<&lcc_catalog::Source>, error: &str) -> String {
     match source {
         Some(lcc_catalog::Source::File { path }) => format!("render {slot:?}, {photo:?}, file {path:?}: {error}"),
@@ -2820,6 +2920,35 @@ mod thumbnail_tests {
         assert_eq!(r.failure_of(slot, PhotoId(p.id.0 + 1)), None, "another photo's error");
         r.catalog_rev = 1;
         assert!(!r.thumb_current(&p, 384, 10));
+    }
+
+    /// A photo whose original file is missing fails once and is then left alone: a catalog change (a rating, a
+    /// sidecar write) no longer asks again for the loupe's pictures, which had them rendered, failed and logged 60
+    /// times a second. It asks again once a file is found gone or back.
+    #[test]
+    fn a_missing_original_is_not_asked_for_again_when_the_catalog_changes() {
+        let (mut app, work, ctx) = fixture();
+        let id = PhotoId(1);
+        let ask = |app: &mut crate::LccApp| {
+            let job = app.session.render_job(id, 64, 64, false, true).expect("a job");
+            app.renderer.request(Slot::Main, job, 100);
+        };
+        ask(&mut app);
+        let (slot, job) = take_job(&work);
+        let mut failed = job.run();
+        failed.rendered = Err(r"E:\gone\a.CR3: The system cannot find the path specified. (os error 3)".into());
+        finish(&mut app, &work, &ctx, slot, failed);
+        assert!(app.renderer.failure(Slot::Main).is_some(), "the failure is kept");
+        for rev in 1..=5 {
+            // the catalog moves on (a rating, a sidecar write): the poll sees the new revision
+            app.renderer.catalog_rev += rev;
+            ask(&mut app);
+            assert!(work.borrow().jobs.is_empty(), "revision {rev}: a missing original is not rendered again");
+        }
+        // a file found gone or back moves the availability's generation: one more try
+        app.renderer.gone_generation += 1;
+        ask(&mut app);
+        assert_eq!(work.borrow().jobs.len(), 1, "asked again once the availability changed");
     }
 
     #[test]
@@ -4218,17 +4347,11 @@ mod thumbnail_tests {
         r.request_quick(Slot::ThumbQuick(id), job(), 5);
         r.pool.run_inline(1);
         r.poll(&ctx, &mut s);
-        assert_eq!(r.thumb_failure(id), Some("no quick preview"));
-
-        // the eviction dropped `quick_tried` with the cell: still not decoded again
-        r.quick_tried.clear();
-        r.request_quick(Slot::ThumbQuick(id), job(), 5);
-        assert_eq!(r.pool.queued(), 0, "the failed stand-in is not requested again");
+        // nothing cheap to show is no failed thumbnail (the cell asks for the real render, and shows no "!" meanwhile)
+        assert_eq!(r.thumb_failure(id), None, "an empty stand-in is not a failure");
+        assert!(r.quick_unavailable(id, 42), "the cell is told to ask for the real render");
+        assert!(!r.quick_unavailable(id, 43), "another look or size is tried afresh");
         assert!(!r.is_pending(Slot::ThumbQuick(id)));
-        assert_eq!(r.thumb_failure(id), Some("no quick preview"));
-        // another key (a new look or size) is on its way, so the cell is loading again
-        r.pending.insert(Slot::ThumbQuick(id), (43, 6));
-        assert_eq!(r.thumb_failure(id), None);
     }
 
     /// A missing photo's cell asks for its thumbnail again once the original is back (a drive mounted while the
@@ -4488,7 +4611,7 @@ mod stage_budget_tests {
             [(Slot::Main, 300 * MB), (Slot::Hover, 100 * MB), (Slot::Second, 80 * MB), (Slot::Compare(0), 60 * MB), (Slot::Compare(1), 60 * MB)];
         // 600 held, 500 allowed: the hover render's 100 is enough
         assert_eq!(stage_trim_order(&sizes, 500 * MB), vec![Slot::Hover]);
-        // 400 allowed: the compare tiles' too (380 left), then, at 350, the second window's
+        // 400 allowed: the compare tiles' too (380 left), then, at 350, the Secondary Display's
         assert_eq!(stage_trim_order(&sizes, 400 * MB), vec![Slot::Hover, Slot::Compare(0), Slot::Compare(1)]);
         assert_eq!(stage_trim_order(&sizes, 350 * MB), vec![Slot::Hover, Slot::Compare(0), Slot::Compare(1), Slot::Second]);
     }

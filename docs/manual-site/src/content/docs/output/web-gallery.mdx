@@ -19,6 +19,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **Output**: large image size, JPEG quality, metadata (all or copyright only), watermark text, sharpen for screen.
 - **Export** to a folder, or **Upload** by SFTP: **Server name**, **Host**, **Port**, **User**, **Server path**, key file, **Save Server**; **Check Host Key** confirms the fingerprint before anything is sent. Passwords live in the keychain.
 - **Share via Immich**: create a share link for the gallery's photos (account, album, expiry, password, allow download).
+- A gallery holds every finished image in memory until all are made, then writes or sends them. It counts that (half a byte a pixel of each image, the pages, and the photo being rendered) against the memory large prints share, and is refused before anything is made, saying what it needs, when the computer can't hold it: choose fewer photos or a smaller image size. The figure is an estimate.
 - **Saved Galleries**: **Save Gallery** keeps the settings as a collection.
 - 🟡 No plain FTP (deliberately) and no in-app browser view.
 

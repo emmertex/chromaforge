@@ -1,0 +1,2 @@
+### Raws the built-in decoder refuses open through LibRaw
+- With the raw decoder on Auto, a raw the built-in decoder can't read, such as a RAW burst frame from the Canon EOS R6 Mark II, now imports at its full size through LibRaw or dnglab instead of opening as the camera's embedded preview, as Settings ▸ Raw decoder describes. Photos imported before open from their raw data after Reload from Disk.

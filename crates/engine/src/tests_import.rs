@@ -2745,6 +2745,28 @@ fn fresh_import_of_two_trashed_photos_in_one_album_and_stack_works() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A library's `<name>.<catalog_ext>` entry file, given at launch or dropped, names its library: it is opened, never
+/// imported as a photo. A file with that extension that is not there, or any other file, is not a library.
+#[test]
+fn a_catalog_entry_file_names_its_library() {
+    use crate::import::{LaunchPath, is_catalog_entry, launch_path, library_dir_of};
+    let dir = std::env::temp_dir().join(format!("lc-launch-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lib = dir.join("Trip LC");
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.close_library().unwrap();
+    let entry = lcc_catalog::library::find_entry(&lib).expect("entry file");
+    let given = entry.to_string_lossy().to_string();
+    assert!(is_catalog_entry(&given));
+    assert!(is_catalog_entry(&format!("{}/Old.{}", dir.display(), lcc_brand::catalog_exts().last().unwrap())), "legacy extensions too");
+    assert!(!is_catalog_entry("a.jpg") && !is_catalog_entry("catalog.snap") && !is_catalog_entry("chromacat"));
+    assert_eq!(library_dir_of(&entry), Some(lib.clone()));
+    assert_eq!(launch_path(&given, None, None, |_| None), Some(LaunchPath::Library(lib.to_string_lossy().to_string())));
+    assert_eq!(library_dir_of(&dir.join(format!("Gone.{}", lcc_brand::CATALOG_EXT))), None, "no such file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #374: launch arguments never turn into a walk of a whole drive or home folder. An empty
 /// argument is ignored; `.`, `..` and (on Windows) `/` are resolved against the working folder a
 /// launcher picked, which is often a drive root; a root is replaced by its memory card's DCIM
@@ -3176,6 +3198,7 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
         assert!(!crate::smart::look_checked(&dir), "no marker");
         let cur = crate::camera_preview::LOOK_VERSION;
         let enc = crate::smart::ENCODE_VERSION;
+        let linear = crate::linear_dng::VERSION;
         for (text, checked) in [
             (String::new(), false),
             ("banana".into(), false),
@@ -3187,8 +3210,12 @@ fn smart_preview_look_markers_and_versions_are_read_safely() {
             (format!("{cur}\n"), false),
             (format!("{cur} {}\n", enc.saturating_sub(1)), false),
             (format!("{cur} banana\n"), false),
-            (format!("{cur} {enc}\n"), true),
-            (format!(" {} {}\n", cur + 1, enc + 1), true),
+            // Written before linear DNGs were checked, or damaged there: scanned once more too.
+            (format!("{cur} {enc}\n"), false),
+            (format!("{cur} {enc} {}\n", linear - 1), false),
+            (format!("{cur} {enc} banana\n"), false),
+            (format!("{cur} {enc} {linear}\n"), true),
+            (format!(" {} {} {}\n", cur + 1, enc + 1, linear + 1), true),
         ] {
             std::fs::write(dir.join("look-version"), &text).unwrap();
             assert_eq!(crate::smart::look_checked(&dir), checked, "{text:?}");

@@ -1,0 +1,3 @@
+### Each backup lists what it holds, with a checksum for every file
+- A backup, and the copy kept before an upgrade, now end with a file `backup.json` that lists everything in the folder with its size and checksum, and says which library it is of, when, and why it was made. It is written last, after the backup has passed its integrity test, so a folder that has it is a whole one. Backups from older versions have none and work as before.
+- The library keeps a `lineage.json` beside its catalog and every copy holds it: a record of which library it is and where its photo numbers were last forked. Nothing uses it yet; restoring from a backup will, to tell a backup of this library from another one before it keeps or sets aside what was built from the photos.

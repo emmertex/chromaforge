@@ -332,6 +332,11 @@ impl Headless {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app.with_control(rx);
         app.headless_host = true;
+        // tests only: LCC_TEST_DENSE=1 runs a suite in the new look (Compact), to prove behaviour does not depend on it
+        #[cfg(test)]
+        if std::env::var_os("LCC_TEST_DENSE").is_some() {
+            app.ui.settings.compact_layout = true;
+        }
         // a headless run never opens the file manager or starts other programs
         app.session.desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
         Headless {
@@ -754,6 +759,56 @@ mod tests {
             !text.contains(RAW_ONLY) && !text.contains(NEEDS_MODEL) && !text.contains(PREVIEW),
             "a raw denoise applies to explains nothing: {text}"
         );
+    }
+
+    /// Ticking AI Denoise on a finished picture with no model for it is refused with a message in the status line at
+    /// the top; it stays about five seconds (more clicks keep it steady) and then goes, nothing is added to the panel.
+    #[test]
+    fn a_refused_ai_denoise_message_stays_in_the_status_bar_for_five_seconds() {
+        use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+        let mut h = demo([1400.0, 1600.0]);
+        let t = Duration::from_secs(10);
+        let next = h.app.session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0);
+        let id = PhotoId(next + 1);
+        let mut p =
+            Photo::new(id, Source::File { path: "/denoise-msg/IMG_0001.jpg".into() }, "IMG_0001.jpg", "JPEG", 6000, 4000, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Image;
+        h.app.session.commit("setup", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        h.request("ui.set", json!({"view": "detail"}), t);
+        h.app.ui.open_sections = vec!["detail".to_string()];
+        h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
+        h.settle(SETTLE);
+        h.step();
+        h.step();
+        const MSG: &str = "AI Denoise needs a model for finished pictures";
+        // (the status line paints the refusal; the panel's own hint says the same in other words and stays)
+        let shown = |h: &Headless| h.app.ui.status.contains(MSG) && h.app.widgets.iter().any(|(w, _)| w == "status:message");
+        let before = h.view.painted_text().join("\n").matches(MSG).count();
+        let r = h.request("ui.clickWidget", json!({"id": "denoise:enabled"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        assert!(shown(&h), "the refusal is painted: {:?}", h.view.painted_text());
+        // the panel itself gains nothing: the message is painted once
+        assert_eq!(h.view.painted_text().join("\n").matches(MSG).count(), before + 1);
+        assert!(!h.app.session.develop_of(id).is_some_and(|d| d.enhance.denoise_enabled()), "the box stays unticked");
+        // still there four seconds later
+        h.time += 4.0;
+        h.step();
+        h.step();
+        assert!(shown(&h), "still painted after 4 s");
+        // another click (as the owner did, again and again) restarts the time: four seconds on it is still there
+        h.request("ui.clickWidget", json!({"id": "denoise:enabled"}), t);
+        h.step();
+        h.time += 4.0;
+        h.step();
+        h.step();
+        assert!(shown(&h), "a new identical message restarts its time");
+        // with no more clicks it goes
+        h.time += 3.0;
+        h.step();
+        h.step();
+        assert!(!shown(&h), "gone after 7 s: {:?}", h.view.painted_text());
     }
 
     /// Install from file… with a model the engine rejects says why in the AI Denoise section (#1381), instead of
@@ -6143,7 +6198,7 @@ mod tests {
     }
 
     /// A slider drag of an HDR edit on an HDR display: the views that show the edit (the After
-    /// of a Before / After split, the second window) stay HDR and update live; what the drag
+    /// of a Before / After split, the Secondary Display) stay HDR and update live; what the drag
     /// does not change (another photo's Compare tile) is not rendered again at its start or end.
     #[test]
     fn hdr_drags_update_the_views_of_the_edit_and_leave_the_rest() {
@@ -6202,7 +6257,7 @@ mod tests {
         drag(&mut h, HDR_LOUPE, &after_hdr, "Before / After");
         assert_eq!(count(HDR_BEFORE), 0);
         h.request("ui.set", json!({"beforeAfter": "off"}), t);
-        // the second window: its HDR frame is up on every frame of the drag
+        // the Secondary Display: its HDR frame is up on every frame of the drag
         h.app.run("second.live", json!({})).unwrap();
         let second_hdr = |h: &Headless| {
             let wanted = h.app.renderer.wanted(Slot::HdrView(HDR_SECOND));
@@ -6212,9 +6267,9 @@ mod tests {
                 .get(&HDR_SECOND)
                 .is_some_and(|v| v.photo == id && wanted.is_none_or(|k| h.app.renderer.hdr_frame(HDR_SECOND, id, k).is_some()))
         };
-        assert!(h.step_until(SETTLE, |h| count(HDR_SECOND) > 0 && second_hdr(h)), "the second window shows the HDR edit");
+        assert!(h.step_until(SETTLE, |h| count(HDR_SECOND) > 0 && second_hdr(h)), "the Secondary Display shows the HDR edit");
         h.settle(SETTLE);
-        drag(&mut h, HDR_SECOND, &second_hdr, "second window");
+        drag(&mut h, HDR_SECOND, &second_hdr, "Secondary Display");
         h.app.run("view.secondWindow", json!({"show": false})).unwrap();
         // Compare: the select (not being edited) keeps its HDR render through a drag of the candidate
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0].0, vis[1].0]}}), t);
@@ -6860,7 +6915,7 @@ mod tests {
         let t = Duration::from_secs(10);
         h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.click_zoom, 100, "1:1 by default");
+        assert_eq!(h.app.ui.click_zoom, 100.0, "1:1 by default");
         let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 3}}), t);
         assert_eq!(r["result"]["ratio"], 3, "{r}");
         let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 5}}), t);

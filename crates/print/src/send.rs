@@ -97,7 +97,7 @@ pub fn send_to_printer(
         return send_to_system_printer(uri, doc, settings, photos, text, opt, None, progress);
     }
     ipp::IppUri::parse(uri)?;
-    let copies = settings.job.copies.clamp(1, 999);
+    let copies = lcc_winspool::clamp_copies(settings.job.copies);
     let mut warnings = Vec::new();
     let formats = match ipp::printer_info(uri) {
         Ok(info) => Some(info),
@@ -166,7 +166,7 @@ pub fn send_to_system_printer(
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<Sent> {
     doc.validate()?;
-    let copies = settings.job.copies.clamp(1, 999);
+    let copies = lcc_winspool::clamp_copies(settings.job.copies);
     let pages = doc.pages.len();
     let mm = 25.4 / PT_PER_INCH;
     let job = lcc_winspool::Job {
@@ -192,6 +192,7 @@ pub fn send_to_system_printer(
             let p = doc.pages.get(i).ok_or("no such page")?;
             let ro = RenderOptions { dpi, include_bleed: false, show_guides: false, page: i + 1, pages };
             let r = render_page(&doc.page, p, photos, text, &ro).map_err(|e| e.to_string())?;
+            crate::output::source_ok(photos).map_err(|e| e.to_string())?;
             page_warnings.extend(r.warnings.into_iter().map(|w| format!("page {}: {w}", i + 1)));
             let (width, height) = (r.image.width, r.image.height);
             Ok(lcc_winspool::PageImage { rgba: r.image.data.into_flattened(), width, height })
@@ -244,7 +245,7 @@ pub fn submit_document(uri: &str, ticket: &ipp::JobTicket<'_>, document: &[u8], 
             ticket.driver.clone()
         }
     };
-    let t = ipp::JobTicket { driver: &driver, copies: ticket.copies.clamp(1, 999), ..*ticket };
+    let t = ipp::JobTicket { driver: &driver, copies: lcc_winspool::clamp_copies(ticket.copies), ..*ticket };
     let job = ipp::print_job_pinned(uri, &t, document, pins)?;
     Ok(Submitted { job, warnings })
 }
