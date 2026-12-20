@@ -30,7 +30,7 @@ pub const MAX_SHARPEN_SIGMA: f32 = 32.0;
 pub const SRGB_LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
 /// Pixels in one band of [`sharpen_rgba8_in_place`] (without its margins): about half a megapixel, a working set of
-/// about 30 MB for any page; a taller band wastes less on its margins, a shorter one holds less.
+/// about 25 MB for any page; a taller band wastes less on its margins, a shorter one holds less.
 pub const SHARPEN_BAND_PIXELS: usize = 1 << 19;
 
 /// What the picture is for: print media blur more than a screen and get a wider, stronger mask.
@@ -91,39 +91,80 @@ pub fn unsharp_luma(w: usize, h: usize, src: &[[f32; 3]], weights: [f32; 3], sig
         return None;
     }
     let (sigma, k) = sanitize(sigma_px, k)?;
-    Some(unsharp_core(w, h, src, weights, sigma, k))
+    let mut scratch = Scratch::default();
+    unsharp_into(w, h, src, weights, sigma, k, &mut scratch);
+    Some(scratch.out)
 }
 
-/// [`unsharp_luma`] without its size floor and checks: `src` is `w × h` with `w, h ≥ 1` and `sigma` within bounds.
-/// A band of a bigger picture (its margins make its output rows right) can be under 3 rows.
-fn unsharp_core(w: usize, h: usize, src: &[[f32; 3]], weights: [f32; 3], sigma: f32, k: f32) -> Vec<[f32; 3]> {
-    let luma: Vec<f32> = src.iter().map(|p| weights[0] * p[0] + weights[1] * p[1] + weights[2] * p[2]).collect();
+/// The planes [`unsharp_into`] works in, kept between calls so a banded run allocates them once (a fresh set of
+/// megabyte vectors per band is what an allocator keeps resident after freeing them).
+#[derive(Default)]
+struct Scratch {
+    luma: Vec<f32>,
+    /// A pass's result on its way to the next.
+    pass: Vec<f32>,
+    blur: Vec<f32>,
+    lo: Vec<f32>,
+    hi: Vec<f32>,
+    /// The sharpened values.
+    out: Vec<[f32; 3]>,
+}
+
+impl Scratch {
+    /// Room for `n` pixels in every plane, exactly (a `Vec` that grows by itself doubles, which is the slack a bound
+    /// on the working set cannot have).
+    fn reserve_exact(&mut self, n: usize) {
+        for plane in [&mut self.luma, &mut self.pass, &mut self.blur, &mut self.lo, &mut self.hi] {
+            plane.reserve_exact(n);
+        }
+        self.out.reserve_exact(n);
+    }
+}
+
+/// [`unsharp_luma`] without its size floor and checks, into `s.out`: `src` is `w × h` with `w, h ≥ 1` and `sigma` within
+/// bounds. A band of a bigger picture (its margins make its output rows right) can be under 3 rows.
+fn unsharp_into(w: usize, h: usize, src: &[[f32; 3]], weights: [f32; 3], sigma: f32, k: f32, s: &mut Scratch) {
+    s.luma.clear();
+    s.luma.extend(src.iter().map(|p| weights[0] * p[0] + weights[1] * p[1] + weights[2] * p[2]));
     let r = reach(sigma);
     let taps: Vec<f32> = (-r..=r).map(|d| (-((d * d) as f32) / (2.0 * sigma * sigma)).exp()).collect();
     let norm: f32 = taps.iter().sum();
     let taps: Vec<f32> = taps.iter().map(|t| t / norm).collect();
     let gauss = |acc: f32, d: isize, v: f32| acc + v * taps[(d + r) as usize];
-    let blur = separable(&separable(&luma, w, h, r, true, 0.0, gauss), w, h, r, false, 0.0, gauss);
+    separable(&s.luma, &mut s.pass, w, h, r, true, 0.0, gauss);
+    separable(&s.pass, &mut s.blur, w, h, r, false, 0.0, gauss);
     let lo = |acc: f32, _: isize, v: f32| acc.min(v);
     let hi = |acc: f32, _: isize, v: f32| acc.max(v);
-    let lo = separable(&separable(&luma, w, h, 1, true, f32::INFINITY, lo), w, h, 1, false, f32::INFINITY, lo);
-    let hi = separable(&separable(&luma, w, h, 1, true, f32::NEG_INFINITY, hi), w, h, 1, false, f32::NEG_INFINITY, hi);
-    src.iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let (y, margin) = (luma[i], (hi[i] - lo[i]) * SHARPEN_OVERSHOOT);
-            // max/min rather than clamp: never panics, even on bounds a non-finite input left inverted or NaN.
-            let sharp = (y + (y - blur[i]) * k).max(lo[i] - margin).min(hi[i] + margin);
-            p.map(|v| v + sharp - y)
-        })
-        .collect()
+    separable(&s.luma, &mut s.pass, w, h, 1, true, f32::INFINITY, lo);
+    separable(&s.pass, &mut s.lo, w, h, 1, false, f32::INFINITY, lo);
+    separable(&s.luma, &mut s.pass, w, h, 1, true, f32::NEG_INFINITY, hi);
+    separable(&s.pass, &mut s.hi, w, h, 1, false, f32::NEG_INFINITY, hi);
+    s.out.clear();
+    s.out.extend(src.iter().enumerate().map(|(i, p)| {
+        let (y, margin) = (s.luma[i], (s.hi[i] - s.lo[i]) * SHARPEN_OVERSHOOT);
+        // max/min rather than clamp: never panics, even on bounds a non-finite input left inverted or NaN.
+        let sharp = (y + (y - s.blur[i]) * k).max(s.lo[i] - margin).min(s.hi[i] + margin);
+        p.map(|v| v + sharp - y)
+    }));
 }
 
-/// One pass of a separable filter over a `w × h` plane: each value folds (`f(acc, offset, value)`,
-/// from `init`) its neighbours up to `reach` away along a row (`horizontal`) or a column, edges repeated.
-fn separable(inp: &[f32], w: usize, h: usize, reach: isize, horizontal: bool, init: f32, f: impl Fn(f32, isize, f32) -> f32 + Sync) -> Vec<f32> {
-    let mut out = vec![0.0; inp.len()];
-    par_rows(&mut out, w, |y, row| {
+/// One pass of a separable filter over a `w × h` plane into `out` (resized to fit): each value folds
+/// (`f(acc, offset, value)`, from `init`) its neighbours up to `reach` away along a row (`horizontal`) or a column,
+/// edges repeated.
+#[allow(clippy::too_many_arguments)]
+fn separable(
+    inp: &[f32],
+    out: &mut Vec<f32>,
+    w: usize,
+    h: usize,
+    reach: isize,
+    horizontal: bool,
+    init: f32,
+    f: impl Fn(f32, isize, f32) -> f32 + Sync,
+) {
+    out.clear();
+    out.resize(inp.len(), 0.0);
+    par_rows(out, w, |y, row| {
         for (x, o) in row.iter_mut().enumerate() {
             *o = (-reach..=reach).fold(init, |acc, d| {
                 let i = if horizontal {
@@ -135,13 +176,12 @@ fn separable(inp: &[f32], w: usize, h: usize, reach: isize, horizontal: bool, in
             });
         }
     });
-    out
 }
 
 /// The most bytes [`sharpen_rgba8_in_place`] holds at once beyond the image, for a `width × height` picture and a
 /// mask of `sigma_px`: the f32 working planes of one band with its margins (a picture shorter than that, its own
 /// size). Constant in the picture's height past one band. For a host budgeting memory; a deliberate over-estimate
-/// ([`SHARPEN_BYTES_PER_PIXEL`] a pixel, where the planes hold about 40).
+/// ([`SHARPEN_BYTES_PER_PIXEL`] a pixel, where the planes hold 44).
 pub fn sharpen_working_bytes(width: usize, height: usize, sigma_px: f32) -> usize {
     let sigma = if sigma_px.is_finite() { sigma_px.clamp(MIN_SHARPEN_SIGMA, MAX_SHARPEN_SIGMA) } else { MAX_SHARPEN_SIGMA };
     let margin = (reach(sigma) as usize).max(1);
@@ -150,10 +190,11 @@ pub fn sharpen_working_bytes(width: usize, height: usize, sigma_px: f32) -> usiz
     rows.saturating_mul(width).saturating_mul(SHARPEN_BYTES_PER_PIXEL)
 }
 
-/// What [`sharpen_working_bytes`] counts a pixel of a band as. At the kernel's peak a pixel holds its source triple (12),
-/// luma (4), blur (4), 3×3 minimum (4) and maximum (4) and the output triple (12): 40, and a pass's intermediate (4)
-/// while the maximum is made; the 8-bit rows kept above the next band are under 1. Rounded up.
-pub const SHARPEN_BYTES_PER_PIXEL: usize = 60;
+/// What [`sharpen_working_bytes`] counts a pixel of a band as. The planes, allocated once for the tallest band and
+/// reused, hold a pixel's source triple (12), luma (4), a pass's result (4), blur (4), 3×3 minimum (4) and maximum (4)
+/// and the output triple (12): 44 (measured: 24 MB live and resident for a band of 0.54 MP, on pages from 2 to 36 MP);
+/// the 8-bit rows kept above the next band are under 1. Rounded up.
+pub const SHARPEN_BYTES_PER_PIXEL: usize = 48;
 
 /// Sharpens `img` in place with [`unsharp_luma`]'s mask, alpha kept; the same result as running that over the
 /// whole image (bit for bit), but in horizontal bands of about [`SHARPEN_BAND_PIXELS`] pixels with a margin of the
@@ -178,6 +219,11 @@ fn sharpen_banded(img: &mut Rgba8, weights: [f32; 3], sigma_px: f32, k: f32, ban
     // `min(m, y0)` source rows before row `y0`, over as many bands as that takes (a band can be under `m` rows).
     let mut above: Vec<[u8; 4]> = Vec::new();
     let mut src: Vec<[f32; 3]> = Vec::new();
+    let mut scratch = Scratch::default();
+    // every band's planes, sized for the tallest band once: the working set is these and nothing else
+    let most = band.saturating_add(2 * m).min(h).saturating_mul(w);
+    scratch.reserve_exact(most);
+    src.reserve_exact(most);
     let mut y0 = 0;
     while y0 < h {
         let y1 = y0.saturating_add(band).min(h);
@@ -187,9 +233,9 @@ fn sharpen_banded(img: &mut Rgba8, weights: [f32; 3], sigma_px: f32, k: f32, ban
         };
         src.clear();
         src.extend(top.iter().chain(body).map(|p| [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])]));
-        let out = unsharp_core(w, b1 - t0, &src, weights, sigma, k);
+        unsharp_into(w, b1 - t0, &src, weights, sigma, k, &mut scratch);
         let first = (y0 - t0) * w;
-        let Some(out) = out.get(first..first + (y1 - y0) * w) else { return };
+        let Some(out) = scratch.out.get(first..first + (y1 - y0) * w) else { return };
         // keep the band's last `m` source rows for the next band before they are overwritten
         let keep_from = y1.saturating_sub(m).max(y0);
         if let Some(rows) = img.data.get(keep_from * w..y1 * w) {
