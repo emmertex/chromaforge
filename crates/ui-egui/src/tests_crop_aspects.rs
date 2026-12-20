@@ -178,7 +178,11 @@ fn edit_list_reorders_deletes_and_hides_without_closing_the_menu() {
 }
 
 fn builtin_label(key: &str) -> &'static str {
-    lcc_engine::cmd::crop_aspects::BUILTIN_ASPECTS.iter().find(|(_, k)| *k == key).map(|(label, _)| *label).unwrap_or_else(|| panic!("{key} is built in"))
+    lcc_engine::cmd::crop_aspects::BUILTIN_ASPECTS
+        .iter()
+        .find(|(_, k)| *k == key)
+        .map(|(label, _)| *label)
+        .unwrap_or_else(|| panic!("{key} is built in"))
 }
 
 // #207: the aspect button says "Original" for a ratio within 0.4 % of the photo's own, either orientation, and not for one further off
@@ -187,9 +191,15 @@ fn the_aspect_button_says_original_within_four_tenths_of_a_percent() {
     use crate::panels::right::aspect_label;
     let original = Some(1.5);
     // (the lock is width x 100 by height x 100; 1.505 is 0.33 % off, and 1.506 is 0.4 % off, which float arithmetic puts just over)
-    for (lock, says_original) in
-        [((150_000, 100_000), true), ((150_500, 100_000), true), ((149_500, 100_000), true), ((150_600, 100_000), false), ((150_700, 100_000), false), ((149_400, 100_000), false), ((149_300, 100_000), false)]
-    {
+    for (lock, says_original) in [
+        ((150_000, 100_000), true),
+        ((150_500, 100_000), true),
+        ((149_500, 100_000), true),
+        ((150_600, 100_000), false),
+        ((150_700, 100_000), false),
+        ((149_400, 100_000), false),
+        ((149_300, 100_000), false),
+    ] {
         assert_eq!(aspect_label(Some(lock), original, &[]) == "Original", says_original, "{lock:?} against 1.5");
         // the same shape standing up
         assert_eq!(aspect_label(Some((lock.1, lock.0)), original, &[]) == "Original", says_original, "{lock:?} turned, against 1.5");

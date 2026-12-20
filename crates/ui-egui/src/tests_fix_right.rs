@@ -1393,7 +1393,7 @@ fn return_to_latest_is_offered_only_before_the_last_step() {
     // a cursor a synced catalog may carry: on the last step, past it, at the end of the numbers: no step is gone back to
     for cursor in [len - 1, len, usize::MAX] {
         h.app.session.catalog.apply(lcc_catalog::Op::SetHistoryCursor { id, cursor: Some(cursor) }).expect("a cursor");
-        assert_eq!(offered(&mut h), false, "the cursor at {cursor} of {len} steps");
+        assert!(!offered(&mut h), "the cursor at {cursor} of {len} steps");
     }
     h.app.session.catalog.apply(lcc_catalog::Op::SetHistoryCursor { id, cursor: Some(len - 2) }).expect("a cursor");
     assert!(offered(&mut h), "one before the last");

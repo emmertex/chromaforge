@@ -1623,7 +1623,7 @@ fn at_the_cap_a_new_mask_and_a_duplicate_say_the_engine_refused_and_the_list_is_
         assert!(refusal.contains(&cap.to_string()), "the refusal names the limit: {refusal}");
         h.app.ui.toasts.clear();
         clicked(&mut h, "maskNew:sky");
-        assert_eq!(errors(&h.app), [refusal.clone()], "compact={compact}: the tile tells why nothing was made");
+        assert_eq!(errors(&h.app), std::slice::from_ref(&refusal), "compact={compact}: the tile tells why nothing was made");
         assert_eq!(order(&h), before, "compact={compact}: the list is as it was");
         // the menu's Duplicate (and Duplicate and Invert)
         let first = format!("mask:{}", before[0]);
@@ -1681,12 +1681,9 @@ fn the_new_looks_part_rows_say_their_operation_and_the_first_part_says_none() {
     let comps = develop(&h).masks[0].components.clone();
     assert_eq!(comps.iter().map(|c| c.op).collect::<Vec<_>>(), [MaskOp::Add, MaskOp::Subtract, MaskOp::Intersect, MaskOp::Add]);
     let label = |i: usize| masking::component_label(&comps[i]);
-    for (i, expected) in [
-        (0, label(0)),
-        (1, format!("Subtract {}", label(1))),
-        (2, format!("Intersect {}", label(2))),
-        (3, format!("Add {} (inverted)", label(3))),
-    ] {
+    for (i, expected) in
+        [(0, label(0)), (1, format!("Subtract {}", label(1))), (2, format!("Intersect {}", label(2))), (3, format!("Add {} (inverted)", label(3)))]
+    {
         assert!(text_at(&h, &expected).is_some(), "part {i} reads `{expected}`: {:?}", h.view.painted_text());
     }
     // the first part has no word before it, even when its own operation is not Add
@@ -1701,10 +1698,7 @@ fn the_new_looks_part_rows_say_their_operation_and_the_first_part_says_none() {
         assert!(text_at(&h, &format!("{word} {}", label(0))).is_none(), "no `{word}` before the first part");
     }
     // and in Classic the first part has no sign (the others have)
-    assert_eq!(
-        (masking::component_op_sign(0, MaskOp::Subtract), masking::component_op_sign(1, MaskOp::Subtract)),
-        (None, Some(Icon::Minus))
-    );
+    assert_eq!((masking::component_op_sign(0, MaskOp::Subtract), masking::component_op_sign(1, MaskOp::Subtract)), (None, Some(Icon::Minus)));
 }
 
 // #210 (T14): the tint swatch for any number it may be given: a colour only for a finite hue and strength above zero
