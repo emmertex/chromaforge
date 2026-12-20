@@ -568,6 +568,11 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
         app.ui.right = match before {
             // a tool opened from another tool closes back to the panel under both
             Some(before) if p.is_tool() && before.is_tool() => app.ui.leave_tool(),
+            // a tool opened with the sidebar hidden leaves it shown, on the sliders panel
+            Some(RightPanel::None) if p.is_tool() => {
+                app.ui.tool_return = None;
+                RightPanel::Edit
+            }
             Some(before) => {
                 app.ui.tool_return = None;
                 before
