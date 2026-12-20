@@ -1170,10 +1170,7 @@ fn mask_rows(
                         paint(ui.painter(), bin_r.shrink(2.5), Icon::Trash, if comp_bin.hovered() { t.text } else { t.text_dim });
                         let comp_bin = comp_bin.on_hover_text(crate::i18n::tr("Delete component"));
                         if comp_bin.clicked() {
-                            let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "delete"}));
-                            if app.ui.active_mask_component == Some(i) {
-                                app.ui.active_mask_component = i.checked_sub(1);
-                            }
+                            delete_component(app, ui.ctx(), m.id, i);
                         }
 
                         // Options (three dots) button
@@ -1269,7 +1266,7 @@ fn detach_item(app: &mut LccApp, ui: &mut egui::Ui) {
 fn component_controls(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, mask: u32, i: usize, comp_sel: bool, shape: &MaskShape) {
     // each component's sliders in a scope of its own: two radial components each have a
     // Feather slider, and without it both took the same egui id
-    ui.push_id(("componentControls", mask, i), |ui| range_controls(app, ui, i, shape));
+    ui.push_id(("componentControls", mask, i), |ui| range_controls(app, ui, mask, i, shape));
     if comp_sel
         && (app.ui.show_people_who || app.ui.role_draft.is_some())
         && let MaskShape::People { .. } = shape
@@ -2106,7 +2103,7 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
 
 /// A Path's settings (#1613): Feather (the soft band centred on the outline), Grow (the edge moved out or in), Density
 /// (how much of the effect it carries), and Straighten, Undo Point and Clear; the Path and Lasso tools to draw with.
-fn path_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, points: usize, [feather, grow, density]: [f64; 3], shape: &MaskShape) {
+fn path_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, comp: usize, points: usize, [feather, grow, density]: [f64; 3], shape: &MaskShape) {
     let t = Tokens::get(ui.ctx());
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -2144,7 +2141,7 @@ fn path_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, points: usize
                     _ => *density = v,
                 }
             }
-            app.run("mask.update", json!({"component": comp, "shape": s}))
+            app.run("mask.update", json!({"id": mask, "component": comp, "shape": s}))
         });
     }
     ui.horizontal(|ui| {
@@ -2155,83 +2152,146 @@ fn path_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, points: usize
         ] {
             let b = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)));
             register(ui.ctx(), format!("pathAction:{comp}:{cmd}"), b.rect);
-            if b.clicked()
-                && let Err(e) = app.run(cmd, json!({"component": comp}))
-            {
-                app.toast_error(ui.ctx(), e);
+            if b.clicked() {
+                app.run_reported(ui.ctx(), cmd, json!({"id": mask, "component": comp}));
             }
         }
     });
 }
 
-fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &MaskShape) {
+/// How close the two ends of a range track may come: a range never closes to nothing.
+pub(crate) const RANGE_GAP: f64 = 0.01;
+
+/// The range after a drag took one end (`low`: the low one) to `v`: both ends held in 0..1 with [`RANGE_GAP`] between
+/// them, the end not grabbed staying where it is unless the gap leaves it no room (a range already closed up to the edge
+/// opens by the gap on its far side, so the pair never leaves 0..1 and is never empty). A pair given the wrong way round
+/// is put right first; a number that is not finite counts as 0.
+pub(crate) fn drag_range(lo: f64, hi: f64, low: bool, v: f64) -> (f64, f64) {
+    let unit = |x: f64| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+    let (v, lo, hi) = (unit(v), unit(lo), unit(hi));
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    if low {
+        let lo = v.min(hi - RANGE_GAP).max(0.0);
+        (lo, hi.max(lo + RANGE_GAP).min(1.0))
+    } else {
+        let hi = v.max(lo + RANGE_GAP).min(1.0);
+        (lo.min(hi - RANGE_GAP).max(0.0), hi)
+    }
+}
+
+/// The slider id a range drag is held under (`UiState::dragging_control`), so that a drag whose end the window never saw
+/// is closed ([`LccApp::end_lost_drag`]) like a slider's. The track shapes the mask's own graphics, which stay on the photo.
+pub(crate) const RANGE_DRAG: &str = "maskRange";
+
+/// A Luminance or Depth Range's track: what it is called, the widget it registers (`<registered>:<component>`), the name of
+/// the History step a drag makes and which way its gradient runs.
+struct RangeTrack {
+    registered: &'static str,
+    name: &'static str,
+    step: &'static str,
+    /// Black on the left, white on the right (a luminance); the other way round for a depth, near to far.
+    black_first: bool,
+}
+
+const LUMINANCE_TRACK: RangeTrack = RangeTrack { registered: "lumRange", name: "Select Luminance Range", step: "Luminance Range", black_first: true };
+const DEPTH_TRACK: RangeTrack = RangeTrack { registered: "depthRange", name: "Depth Range", step: "Depth Range", black_first: false };
+
+/// A range track of component `comp` of mask `mask`: the gradient with a handle at each end, dragged or clicked to move the
+/// nearer end (the one grabbed stays the one for the whole drag). Each move is a `mask.update` of the component with
+/// `shape_of(lo, hi)`, inside one History step; a drag whose end is missed (the widget gone, the release unseen) is closed.
+fn range_track(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    mask: u32,
+    comp: usize,
+    track: &RangeTrack,
+    (lo, hi): (f64, f64),
+    shape_of: impl Fn(f64, f64) -> MaskShape,
+) {
     let t = Tokens::get(ui.ctx());
-    let update = |app: &mut LccApp, shape: MaskShape| {
-        let _ = app.run("mask.update", json!({"component": comp, "shape": shape}));
-    };
+    let total_w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 24.0), Sense::click_and_drag());
+    crate::widgets::announce(&resp, crate::i18n::tr(track.name));
+    let track_rect = Rect::from_min_size(rect.min, vec2(total_w, 18.0));
+    register(ui.ctx(), format!("{}:{comp}", track.registered), track_rect);
+    let p = ui.painter();
+    // a smooth horizontal gradient
+    let (left, right) = if track.black_first { (egui::Color32::BLACK, egui::Color32::WHITE) } else { (egui::Color32::WHITE, egui::Color32::BLACK) };
+    let mut mesh = egui::Mesh::default();
+    for (pos, c) in
+        [(track_rect.left_top(), left), (track_rect.left_bottom(), left), (track_rect.right_top(), right), (track_rect.right_bottom(), right)]
+    {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color: c });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
+    p.add(egui::Shape::mesh(mesh));
+    p.rect_stroke(track_rect, 0.0, Stroke::new(1.0, egui::Color32::from_gray(60)), egui::StrokeKind::Inside);
+    let x = |v: f64| track_rect.left() + v.clamp(0.0, 1.0) as f32 * total_w;
+    // high and low indicators: a vertical line across the track and a round handle at the bottom
+    for v in [lo, hi] {
+        let px = x(v);
+        p.line_segment([pos2(px, track_rect.top()), pos2(px, track_rect.bottom())], Stroke::new(1.5, t.accent));
+        p.circle_filled(pos2(px, track_rect.bottom()), 4.5, egui::Color32::WHITE);
+        p.circle_stroke(pos2(px, track_rect.bottom()), 4.5, Stroke::new(1.5, t.accent));
+    }
+    // (a panel with no width has no track to take a position from)
+    let usable = total_w.is_finite() && total_w > 0.0;
+    // Choose at the press position, then keep that handle for the entire drag. Testing proximity on every frame can move
+    // the opposite endpoint after a fast/crossing drag.
+    let handle_id = resp.id.with("range-handle");
+    let nearer_low = |px: f32| (px - x(lo)).abs() <= (px - x(hi)).abs();
+    let ctx = ui.ctx().clone();
+    if resp.drag_started() && usable {
+        if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+            ui.data_mut(|d| d.insert_temp(handle_id, nearer_low(origin.x)));
+        } else {
+            ui.data_mut(|d| d.insert_temp(handle_id, nearer_low(track_rect.center().x)));
+        }
+        app.run_reported(&ctx, "develop.beginInteraction", json!({"label": track.step}));
+        app.ui.dragging_control = Some(RANGE_DRAG.to_string());
+    }
+    if (resp.dragged() || resp.clicked())
+        && usable
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let v = f64::from((pos.x - track_rect.left()) / total_w);
+        let low = if resp.dragged() { ui.data(|d| d.get_temp::<bool>(handle_id)).unwrap_or_else(|| nearer_low(pos.x)) } else { nearer_low(pos.x) };
+        let (nlo, nhi) = drag_range(lo, hi, low, v);
+        app.run_reported(&ctx, "mask.update", json!({"id": mask, "component": comp, "shape": shape_of(nlo, nhi)}));
+    }
+    // the drag ends with the release, or when nothing saw it end (the widget went, the pointer let go elsewhere)
+    let held = ui.data(|d| d.get_temp::<bool>(handle_id)).is_some();
+    if held && app.session.interaction.is_none() {
+        // (something closed the interaction already: there is nothing left to end)
+        ui.data_mut(|d| d.remove::<bool>(handle_id));
+        app.ui.dragging_control = None;
+    } else if super::edit::commit_interaction(app, ui, held, resp.drag_stopped()) {
+        ui.data_mut(|d| d.remove::<bool>(handle_id));
+        app.ui.dragging_control = None;
+    }
+}
+
+/// The controls of a component of kind `shape` under its row: Luminance and Depth tracks, Smoothness, a Radial's Feather, a
+/// Colour Range's swatches and Refine, a Path's settings. Every command names mask `mask` (the one whose row it is, not
+/// whichever is selected).
+pub(crate) fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, comp: usize, shape: &MaskShape) {
+    let t = Tokens::get(ui.ctx());
     match shape {
         MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(crate::i18n::tr("Select Luminance Range")).color(t.text_dim));
-                let picking = app.ui.tool == "lumRange";
+                let picking = lum_picking(app);
                 if text_button(ui, &format!("lumPick{comp}"), crate::i18n::tr("Pick"), picking)
                     .on_hover_text(crate::i18n::tr("Click the photo to pick its tone, or drag over an area to pick its tones; ⇧ widens the range"))
                     .clicked()
                 {
-                    app.ui.tool = if picking { String::new() } else { "lumRange".into() };
+                    app.ui.tool = if picking { String::new() } else { LUM_PICK.into() };
                 }
             });
             ui.add_space(4.0);
-            let (lo, hi) = (*lo, *hi);
-            let total_w = ui.available_width();
-            let track_h = 18.0;
-            let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 24.0), Sense::click_and_drag());
-            crate::widgets::announce(&resp, crate::i18n::tr("Select Luminance Range"));
-            let track_rect = Rect::from_min_size(rect.min, vec2(total_w, track_h));
-            register(ui.ctx(), format!("lumRange:{comp}"), track_rect);
-            let p = ui.painter();
-            // smooth horizontal gradient: black to white
-            let mut mesh = egui::Mesh::default();
-            mesh.vertices.push(egui::epaint::Vertex { pos: track_rect.left_top(), uv: egui::epaint::WHITE_UV, color: egui::Color32::BLACK });
-            mesh.vertices.push(egui::epaint::Vertex { pos: track_rect.left_bottom(), uv: egui::epaint::WHITE_UV, color: egui::Color32::BLACK });
-            mesh.vertices.push(egui::epaint::Vertex { pos: track_rect.right_top(), uv: egui::epaint::WHITE_UV, color: egui::Color32::WHITE });
-            mesh.vertices.push(egui::epaint::Vertex { pos: track_rect.right_bottom(), uv: egui::epaint::WHITE_UV, color: egui::Color32::WHITE });
-            mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
-            p.add(egui::Shape::mesh(mesh));
-            p.rect_stroke(track_rect, 0.0, Stroke::new(1.0, egui::Color32::from_gray(60)), egui::StrokeKind::Inside);
-
-            let x = |v: f64| track_rect.left() + v.clamp(0.0, 1.0) as f32 * total_w;
-            // High/low threshold indicators: vertical line across track and circular pin handle at bottom
-            for v in [lo, hi] {
-                let px = x(v);
-                p.line_segment([pos2(px, track_rect.top()), pos2(px, track_rect.bottom())], Stroke::new(1.5, t.accent));
-                p.circle_filled(pos2(px, track_rect.bottom()), 4.5, egui::Color32::WHITE);
-                p.circle_stroke(pos2(px, track_rect.bottom()), 4.5, Stroke::new(1.5, t.accent));
-            }
-            // Choose at the press position, then keep that handle for the entire drag. Testing
-            // proximity on every frame can move the opposite endpoint after a fast/crossing drag.
-            let handle_id = resp.id.with("luminance-handle");
-            let nearer_low = |px: f32| (px - x(lo)).abs() <= (px - x(hi)).abs();
-            if resp.drag_started() {
-                if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
-                    ui.data_mut(|d| d.insert_temp(handle_id, nearer_low(origin.x)));
-                }
-                let _ = app.run("develop.beginInteraction", json!({"label": "Luminance Range"}));
-            }
-            if (resp.dragged() || resp.clicked())
-                && let Some(pos) = resp.interact_pointer_pos()
-            {
-                let v = (((pos.x - track_rect.left()) / total_w) as f64).clamp(0.0, 1.0);
-                let low =
-                    if resp.dragged() { ui.data(|d| d.get_temp::<bool>(handle_id)).unwrap_or_else(|| nearer_low(pos.x)) } else { nearer_low(pos.x) };
-                let (nlo, nhi) = if low { (v.min((hi - 0.01).max(0.0)), hi) } else { (lo, v.max((lo + 0.01).min(1.0))) };
-                update(app, MaskShape::LuminanceRange { lo: nlo, hi: nhi, lo_feather: *lo_feather, hi_feather: *hi_feather });
-            }
-            if resp.drag_stopped() {
-                ui.data_mut(|d| d.remove::<bool>(handle_id));
-                let _ = app.run("develop.endInteraction", json!({}));
-            }
+            let (lo, hi, lo_feather, hi_feather) = (*lo, *hi, *lo_feather, *hi_feather);
+            range_track(app, ui, mask, comp, &LUMINANCE_TRACK, (lo, hi), |lo, hi| MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather });
             ui.add_space(4.0);
             // Smoothness: both falloffs at once
             let smooth = ControlSpec {
@@ -2250,7 +2310,10 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
             let out = slider(ui, &smooth, cur, true, None);
             apply_slider_out(app, &smooth, out, |app, v| {
                 let f = v / 100.0 * 0.5;
-                app.run("mask.update", json!({"component": comp, "shape": MaskShape::LuminanceRange { lo, hi, lo_feather: f, hi_feather: f }}))
+                app.run(
+                    "mask.update",
+                    json!({"id": mask, "component": comp, "shape": MaskShape::LuminanceRange { lo, hi, lo_feather: f, hi_feather: f }}),
+                )
             });
             let mut map = app.ui.mask_overlay && app.ui.mask_overlay_mode == "colorOnBw";
             let r = ui.checkbox(&mut map, crate::i18n::tr("Show Luminance Map"));
@@ -2268,53 +2331,7 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
             // near (white, left) to far (black, right), as Lightroom's depth track
             ui.add_space(4.0);
             let (lo, hi, feather) = (*lo, *hi, *feather);
-            let total_w = ui.available_width();
-            let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 24.0), Sense::click_and_drag());
-            crate::widgets::announce(&resp, crate::i18n::tr("Depth Range"));
-            let track_rect = Rect::from_min_size(rect.min, vec2(total_w, 18.0));
-            register(ui.ctx(), format!("depthRange:{comp}"), track_rect);
-            let p = ui.painter();
-            let mut mesh = egui::Mesh::default();
-            for (pos, c) in [
-                (track_rect.left_top(), egui::Color32::WHITE),
-                (track_rect.left_bottom(), egui::Color32::WHITE),
-                (track_rect.right_top(), egui::Color32::BLACK),
-                (track_rect.right_bottom(), egui::Color32::BLACK),
-            ] {
-                mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color: c });
-            }
-            mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
-            p.add(egui::Shape::mesh(mesh));
-            p.rect_stroke(track_rect, 0.0, Stroke::new(1.0, egui::Color32::from_gray(60)), egui::StrokeKind::Inside);
-            let x = |v: f64| track_rect.left() + v.clamp(0.0, 1.0) as f32 * total_w;
-            for v in [lo, hi] {
-                let px = x(v);
-                p.line_segment([pos2(px, track_rect.top()), pos2(px, track_rect.bottom())], Stroke::new(1.5, t.accent));
-                p.circle_filled(pos2(px, track_rect.bottom()), 4.5, egui::Color32::WHITE);
-                p.circle_stroke(pos2(px, track_rect.bottom()), 4.5, Stroke::new(1.5, t.accent));
-            }
-            let handle_id = resp.id.with("depth-handle");
-            let nearer_low = |px: f32| (px - x(lo)).abs() <= (px - x(hi)).abs();
-            if resp.drag_started() {
-                if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
-                    ui.data_mut(|d| d.insert_temp(handle_id, nearer_low(origin.x)));
-                }
-                let _ = app.run("develop.beginInteraction", json!({"label": "Depth Range"}));
-            }
-            if (resp.dragged() || resp.clicked())
-                && let Some(pos) = resp.interact_pointer_pos()
-                && total_w > 0.0
-            {
-                let v = (((pos.x - track_rect.left()) / total_w) as f64).clamp(0.0, 1.0);
-                let low =
-                    if resp.dragged() { ui.data(|d| d.get_temp::<bool>(handle_id)).unwrap_or_else(|| nearer_low(pos.x)) } else { nearer_low(pos.x) };
-                let (nlo, nhi) = if low { (v.min((hi - 0.01).max(0.0)), hi) } else { (lo, v.max((lo + 0.01).min(1.0))) };
-                update(app, MaskShape::DepthRange { lo: nlo, hi: nhi, feather });
-            }
-            if resp.drag_stopped() {
-                ui.data_mut(|d| d.remove::<bool>(handle_id));
-                let _ = app.run("develop.endInteraction", json!({}));
-            }
+            range_track(app, ui, mask, comp, &DEPTH_TRACK, (lo, hi), |lo, hi| MaskShape::DepthRange { lo, hi, feather });
             ui.add_space(4.0);
             let smooth = ControlSpec {
                 id: "smoothness",
@@ -2330,10 +2347,10 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
             };
             let out = slider(ui, &smooth, (feather / 0.5 * 100.0).clamp(0.0, 100.0), true, None);
             apply_slider_out(app, &smooth, out, |app, v| {
-                app.run("mask.update", json!({"component": comp, "shape": MaskShape::DepthRange { lo, hi, feather: v / 100.0 * 0.5 }}))
+                app.run("mask.update", json!({"id": mask, "component": comp, "shape": MaskShape::DepthRange { lo, hi, feather: v / 100.0 * 0.5 }}))
             });
         }
-        MaskShape::Path { nodes, feather, grow, density } => path_controls(app, ui, comp, nodes.len(), [*feather, *grow, *density], shape),
+        MaskShape::Path { nodes, feather, grow, density } => path_controls(app, ui, mask, comp, nodes.len(), [*feather, *grow, *density], shape),
         MaskShape::Radial { feather, .. } => {
             // the softness of the edge, as the inner ring on the photo shows it (both stay in step)
             let spec = ControlSpec {
@@ -2355,7 +2372,7 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
                 if let MaskShape::Radial { feather, .. } = &mut s {
                     *feather = v.clamp(0.0, 100.0);
                 }
-                app.run("mask.update", json!({"component": comp, "shape": s}))
+                app.run("mask.update", json!({"id": mask, "component": comp, "shape": s}))
             });
         }
         MaskShape::ColorRange { samples, refine, areas } => {
@@ -2397,7 +2414,7 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
             apply_slider_out(app, &spec, out, |app, v| {
                 app.run(
                     "mask.update",
-                    json!({"component": comp, "shape": MaskShape::ColorRange { samples: samples.clone(), refine: v, areas: areas.clone() }}),
+                    json!({"id": mask, "component": comp, "shape": MaskShape::ColorRange { samples: samples.clone(), refine: v, areas: areas.clone() }}),
                 )
             });
         }
@@ -2435,22 +2452,13 @@ fn component_row_menu(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, k: usize, 
         }
         ui.separator();
     }
-    let mut run = |ui: &mut egui::Ui, text: &str, p: serde_json::Value| {
-        if ui.button(menu_label(text)).clicked() {
-            let mut p = p;
-            crate::json_set(&mut p, "id", json!(mask));
-            crate::json_set(&mut p, "component", json!(k));
-            let _ = app.run("mask.component", p);
-            ui.close();
-        }
-    };
-    run(ui, "Invert", json!({"action": "invert"}));
-    run(ui, &crate::i18n::tr_format!("Duplicate \"{label}\"", label = label), json!({"action": "duplicate"}));
+    component_action(app, ui, mask, k, crate::i18n::tr("Invert"), json!({"action": "invert"}));
+    component_action(app, ui, mask, k, &crate::i18n::tr_format!("Duplicate \"{label}\"", label = label), json!({"action": "duplicate"}));
 
     if k > 0 {
         crate::widgets::menu_button(ui, crate::i18n::tr("Mode"), |ui| {
             for (op, text) in [("add", "Add"), ("subtract", "Subtract"), ("intersect", "Intersect")] {
-                run(ui, text, json!({"action": "op", "op": op}));
+                component_action(app, ui, mask, k, crate::i18n::tr(text), json!({"action": "op", "op": op}));
             }
         });
     }
@@ -2467,9 +2475,99 @@ fn component_row_menu(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, k: usize, 
         crate::i18n::tr_format!("Delete \"{label}\"", label = label)
     };
     if ui.button(del).clicked() {
-        let _ = app.run("mask.component", json!({"id": mask, "component": k, "action": "delete"}));
+        delete_component(app, ui.ctx(), mask, k);
         ui.close();
     }
+}
+
+/// A menu item `text` of component `k` of `mask` that runs `mask.component` with `p` (its `action`, and `op`): the
+/// component being edited follows a copy put in beside it ([`after_component_inserted`]).
+fn component_action(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, k: usize, text: &str, mut p: serde_json::Value) {
+    if ui.button(text).clicked() {
+        let duplicate = p.get("action").and_then(serde_json::Value::as_str) == Some("duplicate");
+        crate::json_set(&mut p, "id", json!(mask));
+        crate::json_set(&mut p, "component", json!(k));
+        if app.run_reported(ui.ctx(), "mask.component", p).is_some() && duplicate {
+            // (the copy sits right after the original)
+            after_component_inserted(app, mask, k + 1);
+        }
+        ui.close();
+    }
+}
+
+/// Where the component being edited is, once component `removed` of the same mask is gone: the one taken out hands it to
+/// the one before it, a later one moves up a place, an earlier one is not touched.
+pub(crate) fn index_after_removal(active: Option<usize>, removed: usize) -> Option<usize> {
+    match active {
+        Some(a) if a == removed => removed.checked_sub(1),
+        Some(a) if a > removed => a.checked_sub(1),
+        other => other,
+    }
+}
+
+/// Where the component being edited is, once a component is put in at `at`: it moves down a place when the new one lands
+/// at or before it.
+pub(crate) fn index_after_insertion(active: Option<usize>, at: usize) -> Option<usize> {
+    active.map(|a| if a >= at { a.saturating_add(1) } else { a })
+}
+
+/// What the Masks panel knows of the components of the mask being edited, from the last frame: (photo, mask, how many).
+/// A change it did not make itself (an undo, a command from outside) is [`reconcile_component_index`]'s to put right.
+fn note_components(app: &mut LccApp) {
+    app.mask_landing.components = component_count(app);
+}
+
+fn component_count(app: &LccApp) -> Option<(u64, u32, usize)> {
+    let photo = app.session.active()?;
+    let mask = app.session.active_mask?;
+    let d = app.session.develop_of(photo)?;
+    let count = d.masks.iter().find(|m| m.id == mask)?.components.len();
+    Some((photo.0, mask, count))
+}
+
+/// Component `i` of `mask` was taken out by this panel: the component being edited keeps pointing at the same one. (When it
+/// was the last one the mask went with it: none is being edited.)
+pub(crate) fn after_component_removed(app: &mut LccApp, mask: u32, i: usize) {
+    if app.session.active_mask == Some(mask) {
+        let gone = component_count(app).is_none_or(|(_, m, _)| m != mask);
+        app.ui.active_mask_component = if gone { None } else { index_after_removal(app.ui.active_mask_component, i) };
+    }
+    note_components(app);
+}
+
+/// A component was put in at `at` of `mask` by this panel: the component being edited keeps pointing at the same one.
+pub(crate) fn after_component_inserted(app: &mut LccApp, mask: u32, at: usize) {
+    if app.session.active_mask == Some(mask) {
+        app.ui.active_mask_component = index_after_insertion(app.ui.active_mask_component, at);
+    }
+    note_components(app);
+}
+
+/// Delete component `i` of `mask` (the mask with it, when it is the last one), and say so if the engine refuses. The
+/// component being edited moves only when it went.
+pub(crate) fn delete_component(app: &mut LccApp, ctx: &egui::Context, mask: u32, i: usize) {
+    if app.run_reported(ctx, "mask.component", json!({"id": mask, "component": i, "action": "delete"})).is_some() {
+        after_component_removed(app, mask, i);
+    }
+}
+
+/// A change in the number of components of the mask being edited that this panel did not make (an undo or redo, a command
+/// from a script or the control surface): a component gone clamps the index to the last one, a component added makes the
+/// newest the one edited. Checked every frame, so the index never points past the end or at the wrong component.
+pub(crate) fn reconcile_component_index(app: &mut LccApp) {
+    let now = component_count(app);
+    if let (Some((p, m, was)), Some((np, nm, count))) = (app.mask_landing.components, now)
+        && (p, m) == (np, nm)
+        && was != count
+    {
+        app.ui.active_mask_component = match (app.ui.active_mask_component, count) {
+            (_, 0) => None,
+            (_, c) if c > was => Some(c - 1),
+            (Some(a), c) => Some(a.min(c - 1)),
+            (None, _) => None,
+        };
+    }
+    app.mask_landing.components = now;
 }
 
 /// Whether the model an AI mask needs is missing in a build that could use it (SAM 3, or the open
@@ -3046,10 +3144,7 @@ fn dense_component_row(
     );
     crate::widgets::announce(&comp_bin, crate::i18n::tr("Delete component"));
     if comp_bin.clicked() {
-        let _ = app.run("mask.component", json!({"id": cur_m.id, "component": i, "action": "delete"}));
-        if app.ui.active_mask_component == Some(i) {
-            app.ui.active_mask_component = i.checked_sub(1);
-        }
+        delete_component(app, ui.ctx(), cur_m.id, i);
     }
     let more = hit(ui, 0, "componentMenu", &[format!("button:componentMenu{i}"), format!("button:componentMenu:{i}")], "Component options");
     egui::Popup::menu(&more).show(|ui| component_row_menu(app, ui, cur_m.id, i, label, cur_m.components.len()));
@@ -3234,6 +3329,7 @@ pub(crate) fn edit_component(app: &mut LccApp, p: &serde_json::Value) -> Result<
 /// (its row, pin or a command) while a tool waits for a new mask.
 pub(crate) fn put_tools_away(app: &mut LccApp) {
     sync_reset_new(app);
+    reconcile_component_index(app);
     let photo = app.session.active().map(|p| p.0);
     let left = app.ui.right != crate::state::RightPanel::Masking || app.ui.view != crate::state::ViewMode::Detail;
     let armed = is_mask_tool(&app.ui.tool) || app.ui.mask_new.is_some();
@@ -3283,6 +3379,8 @@ pub(crate) struct Landing {
     seen: Option<(Option<u64>, bool)>,
     /// The mask selected when a tool was armed for a new one (photo, mask).
     before_arm: Option<(u64, Option<u32>)>,
+    /// The mask being edited and how many components it had at the last frame (photo, mask, count).
+    components: Option<(u64, u32, usize)>,
 }
 
 /// Which mask Masks has selected, worked out every frame:

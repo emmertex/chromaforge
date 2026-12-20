@@ -190,3 +190,213 @@ fn a_pin_press_puts_every_gradient_and_range_tool_away() {
         assert!(k.tool.is_none_or(masking::pin_press_puts_away), "{}", k.id);
     }
 }
+
+// ------------------------------------------------------------------------------------------------ components (#59 #141)
+
+fn widget(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+/// A mask of four parts, the third a Luminance Range (the one told apart): radial, linear, luminance, radial.
+fn four_part_mask(h: &mut Headless) {
+    exec(h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    exec(h, "mask.addComponent", json!({"kind": "linear", "op": "add"}));
+    exec(h, "mask.addComponent", json!({"kind": "luminanceRange", "op": "add"}));
+    exec(h, "mask.addComponent", json!({"kind": "radial", "op": "add"}));
+    h.step();
+}
+
+fn kinds_of(h: &Headless) -> Vec<&'static str> {
+    develop(h).masks[0].components.iter().map(|c| masking::kind_of_shape(&c.shape).id).collect()
+}
+
+#[test]
+fn the_edited_component_follows_what_is_taken_out_or_put_in() {
+    // taken out: the one before it takes over, a later one moves up, an earlier one stays
+    assert_eq!(masking::index_after_removal(Some(2), 2), Some(1));
+    assert_eq!(masking::index_after_removal(Some(0), 0), None, "nothing before the first");
+    assert_eq!(masking::index_after_removal(Some(3), 1), Some(2));
+    assert_eq!(masking::index_after_removal(Some(1), 3), Some(1));
+    assert_eq!(masking::index_after_removal(None, 0), None);
+    // put in: at or before it moves it down a place
+    assert_eq!(masking::index_after_insertion(Some(1), 1), Some(2));
+    assert_eq!(masking::index_after_insertion(Some(2), 1), Some(3));
+    assert_eq!(masking::index_after_insertion(Some(0), 1), Some(0));
+    assert_eq!(masking::index_after_insertion(None, 0), None);
+    assert_eq!(masking::index_after_insertion(Some(usize::MAX), 0), Some(usize::MAX), "never wraps");
+}
+
+#[test]
+fn deleting_an_earlier_part_keeps_the_edited_part_in_both_layouts() {
+    for compact in [false, true] {
+        let mut h = masking_panel(compact);
+        four_part_mask(&mut h);
+        exec(&mut h, "mask.editComponent", json!({"component": 2}));
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "componentDelete:0"}), T);
+        assert_eq!(r["ok"], true, "compact {compact}: {r}");
+        h.step();
+        assert_eq!(kinds_of(&h), ["linear", "luminanceRange", "radial"], "compact {compact}");
+        let edited = h.app.ui.active_mask_component.expect("a part is edited");
+        assert_eq!(kinds_of(&h)[edited], "luminanceRange", "compact {compact}: still the Luminance Range, now part {edited}");
+    }
+}
+
+#[test]
+fn the_menu_deletes_a_part_and_the_edited_one_follows() {
+    let mut h = masking_panel(false);
+    four_part_mask(&mut h);
+    exec(&mut h, "mask.editComponent", json!({"component": 3}));
+    let ctx = h.view.ctx.clone();
+    masking::delete_component(&mut h.app, &ctx, 1, 1);
+    assert_eq!(kinds_of(&h), ["radial", "luminanceRange", "radial"]);
+    assert_eq!(h.app.ui.active_mask_component, Some(2), "the last part moved up to 2");
+    // a refused delete leaves the index alone
+    masking::delete_component(&mut h.app, &ctx, 1, 9);
+    assert_eq!(h.app.ui.active_mask_component, Some(2));
+    assert_eq!(kinds_of(&h).len(), 3);
+}
+
+#[test]
+fn a_change_from_outside_moves_the_edited_part_with_it() {
+    let mut h = masking_panel(false);
+    four_part_mask(&mut h);
+    exec(&mut h, "mask.editComponent", json!({"component": 3}));
+    h.step();
+    // a part taken out by a command (or an undo): the index is held to the last one
+    exec(&mut h, "mask.component", json!({"component": 3, "action": "delete"}));
+    h.step();
+    assert_eq!(h.app.ui.active_mask_component, Some(2));
+    // a part put in by a command: the newest is the one edited
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "duplicate"}));
+    h.step();
+    assert_eq!(h.app.ui.active_mask_component, Some(3), "{:?}", kinds_of(&h));
+    // the edit undone: the count changes back and the index stays inside
+    exec(&mut h, "edit.undo", json!({}));
+    h.step();
+    let n = develop(&h).masks[0].components.len();
+    assert!(h.app.ui.active_mask_component.is_some_and(|a| a < n), "{:?} of {n}", h.app.ui.active_mask_component);
+}
+
+// ------------------------------------------------------------------------------------------------ range tracks (#60 #72 #74 #75 #76)
+
+#[test]
+fn a_range_dragged_in_another_masks_row_changes_that_mask() {
+    let mut h = masking_panel(false);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+    let (first, second) = (develop(&h).masks[0].id, develop(&h).masks[1].id);
+    exec(&mut h, "mask.select", json!({"id": first}));
+    h.step();
+    // open the other mask's branch (only the selected mask's opens by itself)
+    let r = h.request("ui.clickWidget", json!({"id": format!("maskCollapse:{second}")}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(widget(&h, "lumRange:0").is_some(), "the other mask's range track is on show");
+    let r = h.request("ui.dragWidget", json!({"id": "lumRange:0", "fx": 0.2, "fy": 0.5, "dx": 60.0, "steps": 4}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let d = develop(&h);
+    assert!(
+        matches!(d.masks[0].components[0].shape, MaskShape::Radial { .. }),
+        "the selected mask is untouched: {:?}",
+        d.masks[0].components[0].shape
+    );
+    let MaskShape::LuminanceRange { lo, hi, .. } = d.masks[1].components[0].shape else { panic!("{:?}", d.masks[1].components) };
+    assert!(lo > 0.2 && hi == 0.8, "the dragged mask's low end moved: {lo}..{hi}");
+    assert_eq!(h.app.session.active_mask, Some(first), "and the selection stayed where it was");
+}
+
+#[test]
+fn a_range_drag_whose_widget_goes_is_closed() {
+    let mut h = masking_panel(false);
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+    h.step();
+    let at = widget(&h, "lumRange:0").expect("the track").center();
+    let down = |h: &mut Headless, pos: egui::Pos2, pressed: bool| {
+        h.events.push(egui::Event::PointerMoved(pos));
+        h.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    };
+    down(&mut h, at, true);
+    for dx in [8.0, 16.0, 24.0] {
+        h.events.push(egui::Event::PointerMoved(at + egui::vec2(dx, 0.0)));
+        h.step();
+    }
+    assert!(h.app.session.interaction.is_some(), "the drag is open");
+    assert_eq!(h.app.ui.dragging_control.as_deref(), Some(masking::RANGE_DRAG));
+    // the part is deleted under the drag (a script, an undo): its track is no longer drawn
+    exec(&mut h, "mask.component", json!({"component": 0, "action": "delete"}));
+    h.step();
+    down(&mut h, at + egui::vec2(24.0, 0.0), false);
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.app.session.interaction.is_none(), "the History step is closed, not left open for the next edit");
+    assert!(h.app.ui.dragging_control.is_none());
+}
+
+#[test]
+fn the_ends_of_a_range_keep_a_gap_inside_zero_to_one() {
+    let g = masking::RANGE_GAP;
+    // the end grabbed holds a gap short of the other, at, below and above the gap
+    assert_eq!(masking::drag_range(0.2, 0.8, true, 0.5), (0.5, 0.8));
+    assert_eq!(masking::drag_range(0.2, 0.8, true, 0.8 - g), (0.8 - g, 0.8));
+    assert_eq!(masking::drag_range(0.2, 0.8, true, 0.8 - g / 2.0), (0.8 - g, 0.8));
+    assert_eq!(masking::drag_range(0.2, 0.8, true, 0.95), (0.8 - g, 0.8));
+    assert_eq!(masking::drag_range(0.2, 0.8, false, 0.2 + g), (0.2, 0.2 + g));
+    assert_eq!(masking::drag_range(0.2, 0.8, false, 0.0), (0.2, 0.2 + g));
+    // a range at the edge keeps its gap inside 0..1 (it was 0.99..1 closing to nothing, or 1..1)
+    assert_eq!(masking::drag_range(0.99, 1.0, false, 0.0), (0.99, 1.0));
+    let (lo, hi) = masking::drag_range(1.0, 1.0, false, 0.5);
+    assert!((hi - lo - g).abs() < 1e-12 && hi <= 1.0 && lo >= 0.0, "{lo}..{hi}");
+    let (lo, hi) = masking::drag_range(0.0, 0.0, true, 0.7);
+    assert!((hi - lo - g).abs() < 1e-12 && hi <= 1.0 && lo >= 0.0, "{lo}..{hi}");
+    // an end pulled past the photo, a pair the wrong way round, numbers that are not numbers
+    assert_eq!(masking::drag_range(0.2, 0.8, true, -5.0), (0.0, 0.8));
+    assert_eq!(masking::drag_range(0.2, 0.8, false, 9.0), (0.2, 1.0));
+    assert_eq!(masking::drag_range(0.8, 0.2, true, 0.5), (0.5, 0.8));
+    for (lo, hi, v) in [(f64::NAN, f64::NAN, f64::NAN), (f64::INFINITY, -f64::INFINITY, 0.5), (1e300, -1e300, f64::MAX)] {
+        for low in [true, false] {
+            let (a, b) = masking::drag_range(lo, hi, low, v);
+            assert!((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) && b - a >= g - 1e-12, "{lo} {hi} {v}: {a}..{b}");
+        }
+    }
+}
+
+// #75: a panel with no width has no track to take a position from: nothing is sent, nothing panics
+#[test]
+fn a_range_track_in_a_panel_with_no_width_sends_nothing() {
+    let mut a = app();
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    // (the fonts take hold at the start of the next pass)
+    let mut warm = ctx.run_ui(crate::headless::HeadlessView::raw_input(egui::vec2(400.0, 400.0), 1.0, 0.0, vec![]), |_| {});
+    warm.textures_delta.clear();
+    let id = a.session.visible_cloned()[0];
+    a.session.selection = lcc_engine::Selection::single(id);
+    a.run("mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8})).expect("a mask");
+    let before = a.session.undo.len();
+    let shapes =
+        [MaskShape::LuminanceRange { lo: 0.2, hi: 0.8, lo_feather: 0.1, hi_feather: 0.1 }, MaskShape::DepthRange { lo: 0.2, hi: 0.8, feather: 0.1 }];
+    for width in [0.0_f32, f32::MIN_POSITIVE] {
+        for shape in &shapes {
+            let mut input = egui::RawInput::default();
+            // a press and a drag over where the track would be
+            input.events.push(egui::Event::PointerMoved(egui::pos2(5.0, 5.0)));
+            input.events.push(egui::Event::PointerButton {
+                pos: egui::pos2(5.0, 5.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input.events.push(egui::Event::PointerMoved(egui::pos2(40.0, 5.0)));
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_ui(egui::vec2(width, 100.0), |ui| masking::range_controls(&mut a, ui, 1, 0, shape));
+            });
+            output.textures_delta.clear();
+        }
+    }
+    assert_eq!(a.session.undo.len(), before, "no step was made");
+    assert!(a.session.interaction.is_none());
+}

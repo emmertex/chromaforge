@@ -3798,6 +3798,7 @@ pub(crate) fn adjusting(app: &LccApp) -> bool {
 /// Slider ids that change what the tool graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
     matches!(id, "refine" | "smoothness" | "edge" | "feather" | "maskFeather" | "ui.removeSize" | "ui.removeFeather")
+        || id == crate::panels::masking::RANGE_DRAG
         || id.starts_with("geometry.")
         || id.starts_with("crop.")
 }
