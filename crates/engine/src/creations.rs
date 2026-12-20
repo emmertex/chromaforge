@@ -707,6 +707,30 @@ pub fn prepare_jobs_on_disk(
     prepare(s, doc, dpi, OutputDepth::U8, output, budget, owner, Some(root))
 }
 
+/// [`prepare_jobs_depth`], or [`prepare_jobs_on_disk`] under the session's scratch folder when `spill` is true (the answer
+/// of [`precheck_print`]) and the session has one: the one place a print, a page render to PDF and a contact sheet choose
+/// how their renders are held (a JPEG or PNG page render and a book export hold theirs in memory, by design).
+///
+/// `spill` is only ever offered for 8-bit output ([`precheck_print`] says `NoUse` otherwise), and renders kept on disk are
+/// 8-bit: `depth` is not used when they are. A `spill` with no scratch folder to spill to is a job held in memory (the
+/// precheck is what refuses a job the computer cannot hold in memory).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_jobs_spilling(
+    s: &mut Session,
+    doc: &Document,
+    dpi: f32,
+    depth: OutputDepth,
+    output: JobOutput,
+    budget: &JobBudget,
+    owner: &'static str,
+    spill: bool,
+) -> std::result::Result<Prepared, PrepareError> {
+    match s.scratch_dir.clone().filter(|_| spill) {
+        Some(root) => prepare_jobs_on_disk(s, doc, dpi, output, budget, owner, &root),
+        None => prepare_jobs_depth(s, doc, dpi, depth, output, budget, owner),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     s: &mut Session,
@@ -762,6 +786,16 @@ pub fn run_jobs_until(prepared: Prepared, stopped: &(dyn Fn() -> bool + Sync)) -
 /// renders and once at the end; a `false` stops it. It never pauses for memory ([`Watch::sync`]).
 pub fn run_jobs_counted(prepared: Prepared, go: &(dyn Fn(usize) -> bool + Sync)) -> std::result::Result<PreparedPhotos, RenderStop> {
     run_jobs_watched(prepared, go, &Watch::sync())
+}
+
+/// [`run_jobs_watched`] for a run that shows itself on an activity row: it goes on until `watch.cancelled` says stop, and
+/// when the renders are done it clears the note the last look at memory may have left on the row (it is stale then). A
+/// contact sheet's own run ([`ContactSheetWork::run_watched`]) goes on to make the PDF before the note is stale, and
+/// clears it itself ([`Watch::clear`]).
+pub fn run_jobs_on_row(prepared: Prepared, watch: &Watch<'_>) -> std::result::Result<PreparedPhotos, RenderStop> {
+    let photos = run_jobs_watched(prepared, &|_| !(watch.cancelled)(), watch)?;
+    watch.clear();
+    Ok(photos)
 }
 
 /// [`run_jobs_counted`] that also looks at the system's memory pressure before each batch ([`crate::pressure_watch`]):
@@ -965,11 +999,8 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         let mut settings = lcc_print::PrintSettings::default();
         settings.job.dpi = dpi.clamp(lcc_print::job::MIN_DPI, lcc_print::job::MAX_DPI);
         settings.options.crop_marks = p.get("cropMarks").and_then(Value::as_bool).unwrap_or(false);
-        let prepared = match s.scratch_dir.clone().filter(|_| spill) {
-            Some(root) => prepare_jobs_on_disk(s, &doc, settings.job.dpi, JobOutput::Pdf, &budget, "page render", &root),
-            None => prepare_jobs(s, &doc, settings.job.dpi, JobOutput::Pdf, &budget, "page render"),
-        }
-        .map_err(|e| render_refused(c, e))?;
+        let prepared = prepare_jobs_spilling(s, &doc, settings.job.dpi, OutputDepth::U8, JobOutput::Pdf, &budget, "page render", spill)
+            .map_err(|e| render_refused(c, e))?;
         let photos = run_jobs(prepared).map_err(|e| render_refused(c, e.into()))?;
         let mut out = lcc_print::output::to_pdf(&doc, &settings, &photos, &lcc_print::text::ShapedText::new(), &Default::default(), &mut |_, _| true)
             .map_err(|e| bad(c, e.to_string()))?;
@@ -1336,11 +1367,8 @@ pub fn prepare_contact_sheet(s: &mut Session, p: &Value) -> Result<ContactSheetW
 /// [`EngineError::ResourceLimit`], any other refusal an [`EngineError::Other`] with its message.
 fn prepare_contact_sheet_within(s: &mut Session, p: &Value, budget: &JobBudget) -> Result<ContactSheetWork> {
     let (doc, settings, photos, spill) = admit_contact_sheet(s, p, budget)?;
-    let prepared = match s.scratch_dir.clone().filter(|_| spill) {
-        Some(root) => prepare_jobs_on_disk(s, &doc, settings.job.dpi, JobOutput::Pdf, budget, "contact sheet", &root),
-        None => prepare_jobs(s, &doc, settings.job.dpi, JobOutput::Pdf, budget, "contact sheet"),
-    }
-    .map_err(|e| e.into_engine("this contact sheet", "select fewer photos or use a bigger grid"))?;
+    let prepared = prepare_jobs_spilling(s, &doc, settings.job.dpi, OutputDepth::U8, JobOutput::Pdf, budget, "contact sheet", spill)
+        .map_err(|e| e.into_engine("this contact sheet", "select fewer photos or use a bigger grid"))?;
     Ok(ContactSheetWork { doc, settings, prepared, photos })
 }
 
@@ -2098,6 +2126,52 @@ mod tests {
         let r = run_jobs_watched(prepared, &|_| true, &watch);
         let (notes, slept) = (notes.into_inner().unwrap(), slept.into_inner().unwrap());
         (r, notes, slept, budget)
+    }
+
+    /// A run on a row clears the row's memory note when the renders are done, goes on until the row is stopped, and a run
+    /// that was stopped leaves the note as it was (nothing was done; the row is about to end).
+    #[test]
+    fn a_run_on_a_row_clears_its_memory_note_when_done_and_stops_when_the_row_does() {
+        use crate::pressure_watch::{Note, PressurePolicy};
+        use std::sync::Mutex;
+        let run = |stopped_at_once: bool| {
+            let mut s = Session::with_demo();
+            let (doc, _) = sheet_of(&s, 4, false);
+            let prepared = prepare_jobs(&mut s, &doc, 40.0, JobOutput::Pdf, &roomy(), "t").unwrap();
+            let notes = Mutex::new(Vec::new());
+            let (get, say) = (|| None, |n| notes.lock().unwrap().push(n));
+            let cancelled = move || stopped_at_once;
+            let sleep = |_| {};
+            let watch = Watch { policy: PressurePolicy::here_sync(), reading: &get, note: &say, cancelled: &cancelled, sleep: &sleep };
+            let r = run_jobs_on_row(prepared, &watch);
+            (r, notes.into_inner().unwrap())
+        };
+        let (done, notes) = run(false);
+        assert_eq!(done.unwrap().images.len(), 4);
+        assert_eq!(notes, [Note::Clear], "one clear, after the renders");
+        let (stopped, notes) = run(true);
+        assert_eq!(stopped.err(), Some(RenderStop::Cancelled));
+        assert!(notes.is_empty(), "a stopped run says nothing more: {notes:?}");
+    }
+
+    /// Renders are held on disk only when asked for, offered and a scratch folder exists; in every other combination they are
+    /// held in memory (and a job asked to spill with nowhere to spill to is not an error here: the precheck decides that).
+    #[test]
+    fn a_job_is_held_on_disk_only_when_it_is_asked_to_and_has_a_folder() {
+        let dir = lcc_testkit::TempDir::new("lc-spilling-choice");
+        for (spill, folder, on_disk) in [(false, false, false), (false, true, false), (true, false, false), (true, true, true)] {
+            let mut s = Session::with_demo();
+            s.scratch_dir = folder.then(|| dir.join("scratch"));
+            let (doc, _) = sheet_of(&s, 3, false);
+            let prepared = prepare_jobs_spilling(&mut s, &doc, 40.0, OutputDepth::U8, JobOutput::Pdf, &roomy(), "t", spill).unwrap();
+            assert_eq!(prepared.scratch.is_some(), on_disk, "spill {spill}, scratch folder {folder}");
+            let photos = run_jobs(prepared).unwrap();
+            assert_eq!(
+                photos.images.len(),
+                if on_disk { 0 } else { 3 },
+                "memory holds the images unless they are on disk (spill {spill}, folder {folder})"
+            );
+        }
     }
 
     fn critical(trust: lcc_sysmem::Trust) -> Option<lcc_sysmem::PressureReading> {
