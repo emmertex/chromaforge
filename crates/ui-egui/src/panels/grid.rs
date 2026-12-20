@@ -772,8 +772,6 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
     });
     let mut viewport_seen = Rect::NOTHING;
-    // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
-    let mut empty_click = false;
     // a pinch keeps the photo under the fingers where they are, whatever the size does to the rows
     let pinch_to = pinch.and_then(|h| {
         let i = ids.iter().position(|p| *p == h.photo)?;
@@ -816,7 +814,6 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
         // named for screen readers (and the accessibility test): it is the grid itself
         area_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, crate::i18n::tr("Grid")));
-        empty_click = area_resp.clicked();
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
@@ -869,10 +866,6 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     });
     // (where the bar is: the viewport is narrower by the bar's width while there is one)
     register(ui.ctx(), "gridViewport", scrolled.inner_rect);
-    if empty_click {
-        // no photo selected and no active photo (Cmd+D clears the active photo too)
-        let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
-    }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls.
     // The phone's fast-scroll handle carries a small date label instead (below).
     if date_label(modern, crate::modern::phone(app)) {
@@ -1309,6 +1302,11 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
     // once the drag ends, so their renders (a raw decode the first time) don't compete with the
     // loupe's drafts. In a grid the thumbnails are what the user watches: they follow live, one
     // render at a time per photo (the newest settings when the last one is in).
+    // Auto Sync: the other selected photos keep the picture they have while the edits go on; one render each follows
+    // once they pause (a pause of SYNC_SETTLE_SECS, or the release of the slider)
+    if synced_hold(app, id) && app.renderer.thumb(id).is_some() {
+        return;
+    }
     if drag_edits(app.session.interaction.as_ref(), id) {
         let loupe = matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Reference);
         if drag_waits(loupe, app.renderer.thumb(id).is_some(), app.renderer.is_pending(Slot::Thumb(id))) {
@@ -1348,7 +1346,17 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
     // shows a picture already (the look before this edit) keeps it until the real render arrives.
     let shows_stand_in = app.renderer.textures.contains_key(&Slot::ThumbQuick(id))
         && app.session.catalog.photo(id).is_some_and(|p| !app.session.embedded_thumb_is_final(p));
-    let quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) || shows_stand_in { None } else { app.session.quick_thumb_job(&job) };
+    // (a stand-in that came back empty is not asked for again: the real render is the first picture; a synced photo
+    // off screen needs no stand-in, its render is asked for at once)
+    let quick = if app.renderer.textures.contains_key(&Slot::Thumb(id))
+        || shows_stand_in
+        || priority == SYNC_THUMB_PRIORITY
+        || app.renderer.quick_unavailable(id, job.key)
+    {
+        None
+    } else {
+        app.session.quick_thumb_job(&job)
+    };
     // A cached render is a stand-in for whatever comes next; an embedded camera preview of an
     // unedited raw is the picture itself, so no sensor decode is scheduled behind it.
     let embedded_is_final =
@@ -1404,10 +1412,22 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     }
 }
 
+/// A cell of `photo` with no thumbnail yet (scrolled here from far away) gets the tiny copy of the photo's look as
+/// its first picture, in this frame ([`crate::tiny_tier`]); the thumbnail that follows replaces it.
+pub(crate) fn show_tiny_first(app: &mut LccApp, ctx: &egui::Context, photo: &lcc_catalog::Photo) {
+    if app.renderer.thumb(photo.id).is_none() {
+        let tag = Arc::as_ptr(&photo.develop) as usize;
+        app.renderer.tiny.show(ctx, photo.id, tag);
+    }
+}
+
 /// A grid or filmstrip cell of photo `id` is on screen: while its first picture is on its way,
 /// every background job waits ([`LccApp::pictures_missing`]; not for a cell whose picture failed).
 pub(crate) fn note_cell(app: &mut LccApp, id: PhotoId) {
-    if app.renderer.thumb(id).is_none() && (app.renderer.is_pending(Slot::ThumbQuick(id)) || app.renderer.is_pending(Slot::Thumb(id))) {
+    let has = app.renderer.thumb_or_tiny(id).is_some();
+    app.thumb_first.note(app.renderer.frame(), id, has, crate::now_ms());
+    // (a tiny copy is a picture: only a cell with nothing at all holds background work back)
+    if !has && (app.renderer.is_pending(Slot::ThumbQuick(id)) || app.renderer.is_pending(Slot::Thumb(id))) {
         app.pictures_missing(app.renderer.frame());
     }
 }
@@ -1534,6 +1554,22 @@ pub(crate) fn drag_edits(interaction: Option<&lcc_engine::Interaction>, id: Phot
     interaction.is_some_and(|i| i.photo == id || i.others.iter().chain(&i.along).any(|(x, _)| *x == id))
 }
 
+/// How long (s) the edits Auto Sync carries to the other selected photos must pause (outside a slider drag, which
+/// holds until it ends) before their thumbnails render with the final settings.
+pub const SYNC_SETTLE_SECS: f64 = 0.4;
+
+/// Whether photo `id` is one Auto Sync is changing right now, for the photo on screen: another selected photo
+/// while a synced edit goes on ([`crate::LccApp::sync_hold`]). Its picture keeps what it shows until the edits pause.
+pub(crate) fn synced_hold(app: &LccApp, id: PhotoId) -> bool {
+    // (an edit the frame has not seen yet holds too: a command that runs after the frame's own check would otherwise
+    // let this frame's cells ask for the photo's thumbnail at once)
+    // (the first edit of a burst holds nothing: see [`crate::LccApp::sync_last_edit`])
+    (app.sync_hold || (app.session.synced_edits != app.sync_edits_seen && app.last_time - app.sync_last_edit < SYNC_SETTLE_SECS))
+        && app.session.auto_sync
+        && app.session.active() != Some(id)
+        && app.session.selection.contains(id)
+}
+
 /// During a slider drag, whether a photo it edits skips asking for a new thumbnail this frame:
 /// under the loupe (`loupe`) while it has one, anywhere while one is being rendered (`pending`);
 /// in a grid it follows the drag.
@@ -1556,6 +1592,12 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 
 /// Rendered thumbnails replacing embedded previews: after everything on screen.
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
+
+/// The priority of the thumbnails of the selected photos Auto Sync changed, once its edits settle: after the cells on
+/// screen (10), before the rows drawn ahead (5) and every other background job.
+pub const SYNC_THUMB_PRIORITY: u32 = 8;
+/// How many of the synced photos' thumbnails are asked for in one frame (a selection of hundreds is not built in one).
+pub const SYNC_THUMBS_PER_FRAME: usize = 24;
 
 #[allow(clippy::too_many_arguments)]
 /// Quiet loading cue on a thumbnail placeholder (an unreadable one shows "!" instead): three small static dots in
@@ -1733,11 +1775,17 @@ fn cell_classic(
     };
     // thumbnail
     let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
-    request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    app.sync_thumb_px = size;
+    // (a cell off screen, in the rows drawn ahead, waits while Auto Sync changes its photo: it renders when it scrolls
+    // into view, or once the edits pause)
+    if onscreen || !synced_hold(app, id) {
+        request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    }
+    show_tiny_first(app, ui.ctx(), photo);
     if onscreen {
         note_cell(app, id);
     }
-    if let Some(tex) = app.renderer.thumb(id) {
+    if let Some(tex) = app.renderer.thumb_or_tiny(id) {
         let [tw, th] = tex.size;
         // Preserve the decoded preview's ratio when it differs from the catalog dimensions.
         let fit = super::detail::fit_texture_rect(img_rect, [tw, th]);
@@ -1756,6 +1804,8 @@ fn cell_classic(
         }
     }
     crate::video_ui::grid_badge(ui, img_rect, photo);
+    // the original is missing: a badge saying so, and where the photo was last seen
+    crate::auto_locate::badge(app, ui, id, img_rect);
     // labels and badges
     if square && app.ui.lib.cell_style == crate::libtools::CellStyle::Expanded {
         super::cells::expanded_header(app, ui, photo, r, index);
@@ -2463,6 +2513,22 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         let _ = app.run("view.detail", json!({}));
     }
+    // the original moved or its drive is gone: point the photo at the file again
+    // (a cached answer, checked off the UI thread)
+    let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
+    if missing
+        && row(app, ui, "Auto Locate This Photo", "photo.autoLocate", true).clicked()
+        && let Err(e) = app.run("photo.autoLocate", json!({"id": id.0}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+    if missing && row(app, ui, "Locate Missing File…", "photo.locate", true).clicked() {
+        t.select_for_dialog(app);
+        let _ = app.run("photo.locate", json!({}));
+    }
+    if missing && row(app, ui, "Find Missing Photos…", "file.findMissing", true).clicked() {
+        let _ = app.run("file.findMissing", json!({}));
+    }
     // a photo that doesn't work: the frames around it in its folder, imported or not
     let alt = ui.button(crate::i18n::tr("Show Alternatives"));
     register(ui.ctx(), "menu:showAlternatives", alt.rect);
@@ -2728,13 +2794,6 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             if let Err(e) = app.run("photo.reload", t.ids(json!({}))) {
                 app.toast_error(ui.ctx(), e);
             }
-        }
-        // the original moved or its drive is gone: point the photo at the file again
-        // (a cached answer, checked off the UI thread)
-        let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
-        if missing && row(app, ui, "Locate Missing File…", "photo.locate", true).clicked() {
-            t.select_for_dialog(app);
-            let _ = app.run("photo.locate", json!({}));
         }
         let reveal = crate::menus::can_reveal(app, &t.photos(&app.session));
         if item(ui, "showInFinder", crate::i18n::tr(crate::menus::reveal_label()), reveal).clicked() {

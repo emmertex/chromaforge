@@ -29,6 +29,7 @@
     { "name": "Getting Started", "file": "src/onboarding.rs", "function": "show", "kind": "modal", "id": ["getting-started"] },
     { "name": "Edited Version Saved Again", "file": "src/panels/connections.rs", "function": "versions_ui", "kind": "modal", "id": ["immich-resave"] },
     { "name": "Dialogs (`app.ui.dialog`: Settings, New Collection, Edit Smart Collection…, …)", "file": "src/panels/dialogs.rs", "function": "show", "kind": "modal", "survey": "a Dialog" },
+    { "name": "Custom Metadata (over the Export, Export module and Publish Service settings)", "file": "src/panels/export_metadata.rs", "function": "window", "kind": "modal", "survey": "the custom metadata window" },
     { "name": "Upgrading your catalog", "file": "src/panels/library_problem.rs", "function": "upgrade_window", "kind": "modal", "id": ["library-upgrade"], "survey": "the catalog upgrading" },
     { "name": "Opening your catalog", "file": "src/panels/library_problem.rs", "function": "opening_window", "kind": "modal", "id": ["library-opening"], "survey": "the catalog opening" },
     {

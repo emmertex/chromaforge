@@ -49,6 +49,20 @@ pub const PAPERS: &[Paper] = &[
     Paper { key: "business-card", label: "名刺 (55 × 91 mm)", size: mm(55.0, 91.0) },
 ];
 
+/// Most copies of each page one job asks for: what the spooler takes, and so what every route to a printer is held to.
+pub const MAX_COPIES: u32 = lcc_winspool::MAX_COPIES;
+
+/// How near, in points, each side of a page must be to a paper's to be that paper.
+pub const PAPER_TOLERANCE: f32 = 0.5;
+
+/// The paper a page of `size` is, either way up: the first of [`PAPERS`] whose sides are within [`PAPER_TOLERANCE`]
+/// points of the page's. The one answer to "which paper is this" for the info line, the Page Setup list and the paper
+/// shown to the person. A size that is not a number is no paper.
+pub fn paper_for(size: Size) -> Option<&'static Paper> {
+    let near = |a: f32, b: f32| (a - b).abs() < PAPER_TOLERANCE;
+    PAPERS.iter().find(|p| (near(p.size.w, size.w) && near(p.size.h, size.h)) || (near(p.size.w, size.h) && near(p.size.h, size.w)))
+}
+
 /// Names a paper also answers to (the Japanese sizes by their customary names).
 const PAPER_ALIASES: &[(&str, &str)] = &[
     ("l判", "l"),
@@ -401,8 +415,8 @@ impl PrintSettings {
         if !(j.dpi.is_finite() && (MIN_DPI..=MAX_DPI).contains(&j.dpi)) {
             return Err(PrintError::Invalid("print resolution must be 36–1200 ppi".into()));
         }
-        if !(1..=999).contains(&j.copies) {
-            return Err(PrintError::Invalid("copies must be 1–999".into()));
+        if !(1..=MAX_COPIES).contains(&j.copies) {
+            return Err(PrintError::Invalid(format!("copies must be 1–{MAX_COPIES}")));
         }
         let c = &j.color;
         if !(c.brightness.is_finite() && c.contrast.is_finite() && (-100.0..=100.0).contains(&c.brightness) && (-100.0..=100.0).contains(&c.contrast))
@@ -461,11 +475,7 @@ impl PrintSettings {
     /// The one-line summary used by Page Info.
     pub fn info_line(&self) -> String {
         let s = self.page.size;
-        let paper = PAPERS
-            .iter()
-            .find(|p| (p.size.w - s.w.min(s.h)).abs() < 0.5 && (p.size.h - s.w.max(s.h)).abs() < 0.5)
-            .map(|p| p.label.to_string())
-            .unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
+        let paper = paper_for(s).map(|p| p.label.to_string()).unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
         format!("{} · {} · {} ppi{}", paper, self.layout.label(), self.job.dpi.round(), if self.job.draft { " · draft" } else { "" })
     }
 
@@ -678,8 +688,13 @@ impl PrintSettings {
             };
             let h = plate.size * 1.5;
             if plate.every_image {
-                for (_, r) in &photo_cells {
-                    p.cells.push(Cell::text(Rect::new(r.x, r.bottom() - h - r.h * 0.04, r.w, h), plate.text.clone(), ps.clone()));
+                // each plate is about the photo cell it sits on, as the Photo Info text is: without the source a plate's
+                // {Title}, {Seq} or {Folder} would describe the page's first photo on every cell
+                for (i, r) in &photo_cells {
+                    p.cells.push(Cell {
+                        rect: Rect::new(r.x, r.bottom() - h - r.h * 0.04, r.w, h),
+                        kind: CellKind::Text(TextCell { text: plate.text.clone(), style: ps.clone(), source: Some(*i) }),
+                    });
                 }
             } else {
                 let y = if m.top >= h { (m.top - h) / 2.0 } else { content.y };
@@ -825,6 +840,43 @@ fn package_cells(inches: &[(f32, f32)]) -> Vec<Size> {
 
 #[cfg(test)]
 mod tests {
+    /// Which paper a page is: each paper is itself either way up and none is another; a side within the tolerance
+    /// still is, one at it or past it is not; a size that is no number is no paper.
+    #[test]
+    fn a_page_is_the_paper_whose_sides_it_matches_either_way_up() {
+        use super::{PAPER_TOLERANCE, PAPERS, paper_for};
+        use lcc_layout::Size;
+        for p in PAPERS {
+            for (w, h) in [(p.size.w, p.size.h), (p.size.h, p.size.w)] {
+                assert_eq!(paper_for(Size { w, h }).map(|q| q.key), Some(p.key), "{} {w}x{h}", p.key);
+            }
+        }
+        for (i, a) in PAPERS.iter().enumerate() {
+            for b in &PAPERS[i + 1..] {
+                let apart = |x: f32, y: f32| (x - y).abs() >= PAPER_TOLERANCE;
+                let same = !(apart(a.size.w, b.size.w) || apart(a.size.h, b.size.h)) || !(apart(a.size.w, b.size.h) || apart(a.size.h, b.size.w));
+                assert!(!same, "{} and {} are one paper", a.key, b.key);
+            }
+        }
+        let letter = PAPERS[0].size;
+        assert_eq!(PAPERS[0].key, "letter");
+        let off = |d: f32| paper_for(Size { w: letter.w + d, h: letter.h }).map(|p| p.key);
+        assert_eq!(off(PAPER_TOLERANCE - 0.01), Some("letter"), "just inside");
+        assert_eq!(off(-(PAPER_TOLERANCE - 0.01)), Some("letter"));
+        assert_eq!(off(PAPER_TOLERANCE), None, "at the tolerance is not within it");
+        assert_eq!(off(PAPER_TOLERANCE + 0.01), None);
+        // the same edges on the height, and with the page turned the other way up
+        let on_height = |d: f32| paper_for(Size { w: letter.w, h: letter.h + d }).map(|p| p.key);
+        let turned = |d: f32| paper_for(Size { w: letter.h + d, h: letter.w }).map(|p| p.key);
+        let turned_height = |d: f32| paper_for(Size { w: letter.h, h: letter.w + d }).map(|p| p.key);
+        for (inside, at) in [(on_height(0.49), on_height(0.5)), (turned(-0.49), turned(0.5)), (turned_height(0.49), turned_height(-0.5))] {
+            assert_eq!((inside, at), (Some("letter"), None));
+        }
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            assert!(paper_for(Size { w: bad, h: letter.h }).is_none(), "{bad}");
+        }
+    }
+
     use super::*;
 
     fn ids(n: usize) -> Vec<String> {
@@ -881,6 +933,31 @@ mod tests {
         // 20 photos + 20 captions + page numbers
         assert_eq!(doc.pages[0].cells.len(), 41);
         assert_eq!(doc.pages[2].photo_cells().filter(|c| c.photo.is_some()).count(), 5);
+    }
+
+    /// An identity plate on every image is about the photo it sits on, not the page's first photo (a plate that says
+    /// `{Title}` or `{Seq}` is how a person meets those tokens).
+    #[test]
+    fn a_plate_on_every_image_is_about_its_own_photo() {
+        let (_, mut s) = builtin_templates().into_iter().find(|(n, _)| n == "4×5 Contact Sheet").unwrap();
+        s.options.photo_info = None;
+        s.options.identity_plate = Some(IdentityPlate { text: "{Title}".into(), every_image: true, ..IdentityPlate::default() });
+        let doc = s.build(&ids(6)).unwrap();
+        let page = &doc.pages[0];
+        let info_of = |id: &str| lcc_layout::tokens::PhotoInfo { title: id.to_string(), ..Default::default() };
+        let infos = lcc_layout::tokens::page_infos(page, &info_of, 1, 1);
+        let said: Vec<String> = page
+            .cells
+            .iter()
+            .filter_map(|c| match &c.kind {
+                CellKind::Text(t) if t.text == "{Title}" => Some(lcc_layout::tokens::text_of(t, &infos, 1, 1)),
+                _ => None,
+            })
+            .collect();
+        let named: Vec<&str> = said.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        assert_eq!(named, ["p0", "p1", "p2", "p3", "p4", "p5"], "each cell's plate names its own photo");
+        assert_eq!(said.len(), 20, "a plate on every cell of the sheet");
+        assert!(said[6..].iter().all(String::is_empty), "none on the slots with no photo: {said:?}");
     }
 
     #[test]
@@ -1186,6 +1263,14 @@ mod tests {
             assert!((mm(p.size.w) - w).abs() < 0.01 && (mm(p.size.h) - h).abs() < 0.01, "{name}: {:?}", p.size);
             assert!(p.label.contains(&format!("{w:.0} × {h:.0} mm")), "{name}: label {}", p.label);
         }
+    }
+
+    /// What any route asks a printer for is 1 to the one limit: at, below and above each end.
+    #[test]
+    fn copies_are_held_to_the_one_limit_wherever_they_are_sent() {
+        let held = [0, 1, 2, MAX_COPIES - 1, MAX_COPIES, MAX_COPIES + 1, u32::MAX].map(lcc_winspool::clamp_copies);
+        assert_eq!(held, [1, 1, 2, 998, 999, 999, 999]);
+        assert_eq!(MAX_COPIES, 999, "the limit the manual states");
     }
 
     /// The numeric limits of the settings: at, just below and just above each.

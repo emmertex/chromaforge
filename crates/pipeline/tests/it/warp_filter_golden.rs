@@ -1,6 +1,7 @@
 //! Processes V1 to V14 resample their geometry (crop, straighten, shift, lens, colour fringes, perspective) as they always
 //! did, bilinearly: the samples of a set of frames on a procedural scene are pinned by a hash of their bits, taken on
-//! the build before process V15 existed. A change to the resample that reaches an existing edit changes a hash.
+//! the build before process V15 existed. A change to the resample that reaches an existing edit changes a hash. The
+//! hashes are bit-exact, so they are checked on x86_64 Linux, the toolchain they were pinned on; other targets skip.
 //!
 //! `<PREFIX>_GOLDEN_PRINT=1 cargo test -p lcc-pipeline --test it warp_filter_golden -- --nocapture` prints the table.
 //! Written with the public API only, so it runs unchanged on the build the hashes come from.
@@ -132,6 +133,12 @@ const GOLDEN: &[(&str, u64)] = &[
 
 #[test]
 fn processes_up_to_v14_resample_their_geometry_as_before() {
+    // The hashes are float bits, and another target's codegen (fused multiply-adds on aarch64, another libm on Windows)
+    // moves the last bit of a sample: the table is pinned on the x86_64-linux CI toolchain and checked there only.
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        lcc_testkit::skip!(System, "the resample's bit hashes are pinned on x86_64 Linux only");
+        return;
+    }
     let scene = lcc_scenes::demo_library()[2].render(300, 200);
     let print = lcc_brand::env_is_set("GOLDEN_PRINT");
     let mut seen = Vec::new();
