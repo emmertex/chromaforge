@@ -2213,20 +2213,8 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::fill_model_section::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::film_dust_mask::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::detect_cables::toast::Removing {n} cable{}",
    "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::detect_cables::toast_error::<e>",
-   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::find_dust::toast::Removing dust from {n} photos",
@@ -2237,15 +2225,15 @@
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::find_dust::toast_error::<e>",
-   "class": "failure"
+   "key": "crates/ui-egui/src/panels/right.rs::find_dust::toast::Healed {n} dust spot{}",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::keywording::toast_error::<e>",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::upright_note::toast::<note.to_string()>",
+   "key": "crates/ui-egui/src/panels/right.rs::upright_note::toast::<note>",
    "class": "refusal",
    "note": "Upright found nothing to correct"
   },

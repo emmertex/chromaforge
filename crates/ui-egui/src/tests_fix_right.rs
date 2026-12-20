@@ -6,7 +6,7 @@ use egui::{Rect, pos2};
 use serde_json::{Value, json};
 
 use crate::headless::Headless;
-use crate::panels::right::{self, SyncAction, sync_bar_key};
+use crate::panels::right::{self, CableResult, DustResult, SELECT_WAYS, SpotKey, SyncAction, UprightNote, sync_bar_key};
 use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -42,13 +42,25 @@ fn develop_panel(compact: bool, size: [f32; 2]) -> Headless {
     h
 }
 
-/// A click on the widget `id`, with every command the frames of it ran.
+/// A click on the widget `id`, with every command the frames of it ran. (The panel may still be settling when the click is
+/// asked for: the widget is waited for until it stops moving.)
 fn click_logging(h: &mut Headless, id: &str) -> Vec<String> {
-    let pos = widget(h, id).unwrap_or_else(|| panic!("{id} is on show")).center();
+    let mut at = widget(h, id).unwrap_or_else(|| panic!("{id} is on show"));
+    for _ in 0..60 {
+        h.step();
+        let now = widget(h, id).unwrap_or_else(|| panic!("{id} is on show"));
+        if now == at {
+            break;
+        }
+        at = now;
+    }
+    let pos = at.center();
     let mut ran = Vec::new();
     h.events.push(egui::Event::PointerMoved(pos));
-    h.step();
-    ran.extend(h.app.frame_log.iter().cloned());
+    for _ in 0..2 {
+        h.step();
+        ran.extend(h.app.frame_log.iter().cloned());
+    }
     for pressed in [true, false] {
         h.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
         h.step();
@@ -194,4 +206,537 @@ fn develop_in_the_new_look_shows_exactly_one_auto_sync_switch() {
         h.step();
     }
     assert!(widget(&h, "button:autoSyncSwitch").is_none() && widget(&h, "toggle:autoSync").is_some());
+}
+
+// ================================================================================================ B4a-3: the Remove panel
+
+/// The Remove panel of the demo photo on the photo (the loupe), in the layout asked for.
+fn remove_panel(compact: bool) -> Headless {
+    let mut a = app();
+    a.ui.settings.compact_layout = compact;
+    remove_panel_of(a)
+}
+
+fn remove_panel_of(a: LccApp) -> Headless {
+    let mut h = Headless::new(a, [1200.0, 1000.0], 1.0);
+    h.settle(SETTLE);
+    let r = h.request("ui.set", json!({"view": "detail", "moduleBar": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "panel.remove", json!({}));
+    // (the pointer is somewhere before the first click, and the panel's layout has settled)
+    h.events.push(egui::Event::PointerMoved(egui::pos2(5.0, 5.0)));
+    for _ in 0..8 {
+        h.step();
+    }
+    h
+}
+
+fn develop_of(h: &Headless) -> lcc_develop::DevelopSettings {
+    let id = h.app.session.active().expect("active photo");
+    (*h.app.session.develop_of(id).unwrap_or_default()).clone()
+}
+
+fn add_spots(h: &mut Headless, n: usize) {
+    for i in 0..n {
+        exec(h, "spot.add", json!({"mode": "remove", "points": [[0.2 + 0.1 * i as f64, 0.3]]}));
+    }
+    for _ in 0..2 {
+        h.step();
+    }
+}
+
+/// The ids the double-click on the name of slider `id` ran.
+fn double_click_label(h: &mut Headless, id: &str) -> Vec<String> {
+    let at = widget(h, &format!("sliderLabel:{id}")).unwrap_or_else(|| panic!("{id} has no name on show")).left_center() + egui::vec2(6.0, 0.0);
+    let mut ran = Vec::new();
+    h.events.push(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+    for _ in 0..30 {
+        h.step();
+    }
+    let mut steps = vec![vec![egui::Event::PointerMoved(at)]];
+    for pressed in [true, false, true, false] {
+        steps.push(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    steps.push(vec![]);
+    for events in steps {
+        h.events.extend(events);
+        h.step();
+        ran.extend(h.app.frame_log.iter().cloned());
+    }
+    ran
+}
+
+/// Whether the widget named `name` is disabled for a screen reader: the last word of the tree updates over `steps` frames
+/// (an update holds only what changed).
+fn disabled_after(h: &mut Headless, name: &str, steps: usize) -> Option<bool> {
+    let mut seen = None;
+    for _ in 0..steps {
+        h.step();
+        if let Some(update) = &h.view.access {
+            seen = update.nodes.iter().find(|(_, n)| n.label() == Some(name)).map(|(_, n)| n.is_disabled()).or(seen);
+        }
+    }
+    seen
+}
+
+/// A scanner's RGBI TIFF imported: a photo with an infrared pass, decoded once.
+fn infrared_app() -> LccApp {
+    let dir = lcc_testkit::TempDir::new("lc-b4a-infrared");
+    let path = dir.join("scan.tif");
+    let px = |x: u32, y: u32| {
+        let speck = (x as i64 - 80).pow(2) + (y as i64 - 60).pow(2) <= 4;
+        if speck { vec![4000u16, 3000, 2000, 3000] } else { vec![30000, 25000, 20000, 42000] }
+    };
+    std::fs::write(&path, lcc_testkit::tiff16(320, 240, 4, "VueScan 9 x64 (9.8.52)", None, px)).expect("write the scan");
+    let mut s = lcc_engine::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).expect("a library");
+    s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).expect("import the scan");
+    let id = s.active().expect("the scan is active");
+    let _ = s.source_now(id, lcc_engine::SourceLevel::Preview).expect("decode the scan");
+    assert!(s.source_info(id).infrared.is_some(), "the pass is kept with the source");
+    // (the folder stays: the photo is read from it again if the source is evicted)
+    std::mem::forget(dir);
+    LccApp::new(s, Services { png: None, ..Default::default() })
+}
+
+// #98 #93: the Infrared Dust Removal block, and the View chosen in it, are not lost when the decode cache drops the source
+#[test]
+fn the_infrared_block_stays_when_the_decode_cache_drops_the_source() {
+    for compact in [false, true] {
+        let mut a = infrared_app();
+        a.ui.settings.compact_layout = compact;
+        a.ui.film_dust_view = 1;
+        let mut h = remove_panel_of(a);
+        assert!(widget(&h, "checkbox:filmDustRemove").is_some(), "compact {compact}: the block is shown for a photo with an infrared pass");
+        assert_eq!(h.app.ui.film_dust_view, 1);
+        // the decode cache needs room: the source (and its facts) goes
+        h.app.session.media.clear_sources();
+        let id = h.app.session.active().expect("active");
+        assert!(h.app.session.source_info(id).infrared.is_none(), "the facts went with the source");
+        h.step();
+        assert!(widget(&h, "checkbox:filmDustRemove").is_some(), "compact {compact}: the block stays");
+        assert_eq!(h.app.ui.film_dust_view, 1, "compact {compact}: the chosen View stays");
+    }
+    // a photo with no pass shows no block, and its View is put back
+    let mut h = remove_panel(false);
+    h.app.ui.film_dust_view = 2;
+    h.step();
+    assert!(widget(&h, "checkbox:filmDustRemove").is_none());
+    assert_eq!(h.app.ui.film_dust_view, 0);
+}
+
+// #95: the replies the Remove buttons read, from the engine's own output
+#[test]
+fn the_remove_buttons_read_the_engines_replies_as_typed_results() {
+    let mut s = lcc_engine::Session::with_demo();
+    // Remove Dust on the one active photo: how many spots it added
+    let one = s.execute("spot.findDust", &json!({})).expect("Remove Dust on one photo");
+    let single = DustResult::read(&one).expect("a single photo's answer");
+    assert!(matches!(single, DustResult::Single { .. }), "{one}");
+    assert_eq!(single, DustResult::Single { added: one["added"].as_u64().expect("added") });
+    // on a selection: the job
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let batch = s.execute("spot.findDust", &json!({"ids": ids, "wait": true})).expect("Remove Dust on two photos");
+    assert_eq!(DustResult::read(&batch), Ok(DustResult::Batch { total: 2 }), "{batch}");
+    // cables: how many it made spots of; none found is an error of the command, not a reply of 0
+    match s.execute("spot.cableDetect", &json!({})) {
+        Ok(reply) => assert_eq!(CableResult::read(&reply), Ok(CableResult { found: reply["found"].as_u64().expect("found") }), "{reply}"),
+        Err(e) => assert!(e.to_string().contains("no cables"), "{e}"),
+    }
+    // Upright says why a mode could not do what it says, or nothing
+    let reply = s.execute("geometry.upright", &json!({"mode": "off"})).expect("Upright off");
+    assert_eq!(UprightNote::read(&reply), UprightNote(None), "{reply}");
+    assert_eq!(UprightNote::read(&json!({"mode": "level", "note": "No level correction: x"})), UprightNote(Some("No level correction: x".into())));
+}
+
+// #95: a reply of another shape is an error that is said, never a "no dust" or "0 cables"
+#[test]
+fn a_reply_the_remove_buttons_cannot_read_is_an_error_not_zero() {
+    use serde_json::Value::Null;
+    for odd in
+        [Null, json!({}), json!([]), json!("added"), json!({"added": -1}), json!({"added": 1.5}), json!({"added": "3"}), json!({"added": null})]
+    {
+        assert!(DustResult::read(&odd).is_err(), "{odd}");
+    }
+    for odd in [
+        json!({"what": "removeDust"}),
+        json!({"what": "removeDust", "total": -2}),
+        json!({"what": "removeDust", "total": "2"}),
+        json!({"what": "pixels", "total": 3}),
+        json!({"what": 7, "total": 3}),
+        json!({"what": Null, "total": 3}),
+    ] {
+        assert!(DustResult::read(&odd).is_err(), "{odd}");
+    }
+    // the single reply wins over nothing; the job's own "added" does not stand for a single photo's
+    assert_eq!(DustResult::read(&json!({"added": 0})), Ok(DustResult::Single { added: 0 }));
+    assert_eq!(DustResult::read(&json!({"what": "removeDust", "total": 0, "added": 9})), Ok(DustResult::Batch { total: 0 }));
+    for odd in [Null, json!({}), json!({"found": -1}), json!({"found": "1"}), json!({"found": 1.5}), json!({"found": null})] {
+        assert!(CableResult::read(&odd).is_err(), "{odd}");
+    }
+    assert_eq!(CableResult::read(&json!({"found": 3, "lengths": [], "size": [1, 1]})), Ok(CableResult { found: 3 }));
+    for odd in [Null, json!({}), json!({"note": 4}), json!({"note": null}), json!([])] {
+        assert_eq!(UprightNote::read(&odd), UprightNote(None), "{odd}");
+    }
+}
+
+// #96: Remove Dust is shown disabled, and says why, while a sensor job runs; no command either
+#[test]
+fn remove_dust_is_disabled_while_a_sensor_job_runs_in_both_looks() {
+    for compact in [false, true] {
+        let mut a = app();
+        a.ui.settings.compact_layout = compact;
+        let mut h = Headless::new(a, [1200.0, 1000.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.settle(SETTLE);
+        let r = h.request("ui.set", json!({"view": "detail", "moduleBar": false}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        exec(&mut h, "panel.remove", json!({}));
+        assert_eq!(disabled_after(&mut h, "Remove Dust", 4), Some(false), "compact {compact}: free to use");
+        let mut job = lcc_engine::cmd::sensor::SensorJob::default();
+        (job.what, job.total) = ("pixels", 3);
+        h.app.session.sensor_job = Some(std::sync::Arc::new(job));
+        assert_eq!(disabled_after(&mut h, "Remove Dust", 3), Some(true), "compact {compact}: disabled while the job runs");
+        let ran = click_logging(&mut h, "button:findDust");
+        assert!(!ran.iter().any(|c| c == "spot.findDust"), "compact {compact}: {ran:?}");
+        if let Some(job) = &h.app.session.sensor_job {
+            job.finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        assert_eq!(disabled_after(&mut h, "Remove Dust", 3), Some(false), "compact {compact}: free again when it ends");
+    }
+}
+
+// #97: both looks' Special section does the same: the cable brush, Visualize Spots, Remove Dust and the Threshold slider
+#[test]
+fn the_two_looks_special_sections_do_the_same_things() {
+    let mut seen = Vec::new();
+    for compact in [false, true] {
+        let mut h = remove_panel(compact);
+        h.app.ui.tool = "remove".into();
+        h.app.ui.remove_tool = "heal".into();
+        click_logging(&mut h, "button:cableBrush");
+        let on = h.app.ui.tool.clone();
+        click_logging(&mut h, "button:cableBrush");
+        let off = (h.app.ui.tool.clone(), h.app.session.active_spot);
+        let was = h.app.ui.visualize_spots;
+        click_logging(&mut h, "checkbox:visualizeSpots");
+        let visualize = h.app.ui.visualize_spots != was;
+        h.app.ui.visualize_spots = true;
+        h.step();
+        let ran = click_logging(&mut h, "button:findDust");
+        exec(&mut h, "ui.set", json!({"id": "ui.spotsThreshold", "value": 80.0}));
+        h.step();
+        let ran_reset = double_click_label(&mut h, "ui.spotsThreshold");
+        seen.push((
+            on,
+            off,
+            visualize,
+            ran.iter().filter(|c| c.starts_with("spot.")).cloned().collect::<Vec<_>>(),
+            ran_reset.iter().filter(|c| *c == "ui.set").count() > 0,
+            h.app.ui.spots_threshold,
+        ));
+    }
+    assert_eq!(seen[0], seen[1], "Classic and the new look: the same tool, spot commands and Threshold");
+    assert_eq!(seen[0].0, "cable");
+    assert_eq!(seen[0].1.0, "heal", "put down, the brush gives back the tool in hand");
+    assert!(seen[0].2 && seen[0].3.contains(&"spot.findDust".to_string()) && seen[0].4, "{:?}", seen[0]);
+    assert_eq!(seen[0].5, 50.0, "a double click is back at the default");
+}
+
+// #100: every mode of a spot has one tool key and one name, and the Remove tool row says the same
+#[test]
+fn every_spot_mode_has_a_tool_key_and_a_name_the_tool_row_agrees_with() {
+    let mut keys = std::collections::BTreeSet::new();
+    for mode in right::SPOT_MODES {
+        assert!(keys.insert(right::spot_tool_key(mode)), "{mode:?}: a key of its own");
+        assert!(!right::spot_mode_label(mode).is_empty());
+        // `spot.update {mode}` takes the same word
+        let spoken = serde_json::to_value(mode).expect("a mode serialises");
+        assert_eq!(spoken, json!(right::spot_tool_key(mode)), "{mode:?}");
+    }
+    assert_eq!(keys.len(), 7);
+    for (_, label, key, _) in right::REMOVE_MODES {
+        let mode = right::SPOT_MODES.iter().find(|m| right::spot_tool_key(**m) == key).unwrap_or_else(|| panic!("the tool row's {key} is a mode"));
+        assert_eq!(right::spot_mode_label(*mode), label, "{key}");
+    }
+    for l in crate::i18n::Locale::ALL.iter().filter(|l| **l != crate::i18n::Locale::En) {
+        let c = catalog(l.code());
+        for mode in right::SPOT_MODES {
+            assert!(c.contains_key(right::spot_mode_label(mode)), "{}: {}", l.code(), right::spot_mode_label(mode));
+        }
+    }
+}
+
+// #102: the count of spots is worded once, in both looks
+#[test]
+fn the_classic_panel_counts_the_spots_in_the_new_looks_words() {
+    for (n, want) in [(1usize, "1 spot on this photo"), (3, "3 spots on this photo")] {
+        let mut h = remove_panel(false);
+        add_spots(&mut h, n);
+        let texts = h.painted_text();
+        assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("spot(s) on this photo")), "{texts:?}");
+    }
+}
+
+// #103 #150: the Remove sliders' range and defaults are the engine's, in every place that holds a copy
+#[test]
+fn the_remove_sliders_are_the_engines_range_and_defaults() {
+    use lcc_engine::cmd::SPOT_SIZE;
+    let def = lcc_develop::Spot::default();
+    let [size, feather, opacity] = right::remove_sliders();
+    assert_eq!((size.spec.min, size.spec.max), (SPOT_SIZE.0 * right::REMOVE_SIZE_SCALE, SPOT_SIZE.1 * right::REMOVE_SIZE_SCALE));
+    assert_eq!(size.spec.default, def.size * right::REMOVE_SIZE_SCALE);
+    assert_eq!((feather.spec.min, feather.spec.max, feather.spec.default), (0.0, 100.0, def.feather));
+    assert_eq!((opacity.spec.min, opacity.spec.max, opacity.spec.default), (0.0, 100.0, def.opacity));
+    // the panel's own starting values, and what `ui.set` holds them to
+    let ui = crate::state::UiState::default();
+    assert!(((size.of_panel)(&ui) - size.spec.default).abs() < 1e-3, "{} vs {}", (size.of_panel)(&ui), size.spec.default);
+    assert_eq!((feather.of_panel)(&ui), feather.spec.default);
+    assert_eq!((opacity.of_panel)(&ui), opacity.spec.default);
+    let mut h = Headless::new(app(), [800.0, 600.0], 1.0);
+    for (id, value, shown) in [
+        ("ui.removeSize", 1.0e6, SPOT_SIZE.1 * 1000.0),
+        ("ui.removeSize", -4.0, SPOT_SIZE.0 * 1000.0),
+        ("ui.removeFeather", 500.0, 100.0),
+        ("ui.removeOpacity", -1.0, 0.0),
+    ] {
+        let r = exec(&mut h, "ui.set", json!({"id": id, "value": value}));
+        assert!((r["value"].as_f64().expect("a number") - shown).abs() < 1e-6, "{id}: {r}");
+    }
+    assert_eq!(h.app.ui.remove_size, SPOT_SIZE.0 as f32, "the last value set, held to the range");
+    // a slider of a selected spot reads the spot's own value, the scale included
+    let sp = lcc_develop::Spot { size: 0.05, feather: 12.0, opacity: 34.0, ..Default::default() };
+    assert_eq!(((size.of_spot)(&sp), (feather.of_spot)(&sp), (opacity.of_spot)(&sp)), (50.0, 12.0, 34.0));
+    assert_eq!((size.key, feather.key, opacity.key), ("size", "feather", "opacity"));
+}
+
+// #66: the Remove sliders and the Threshold are set by `ui.set`, in both looks, and a double click goes back to the default
+#[test]
+fn the_remove_sliders_are_set_through_ui_set_in_both_looks() {
+    for compact in [false, true] {
+        let mut h = remove_panel(compact);
+        // (the Threshold slider is for Visualize Spots: it is live only while that is on)
+        h.app.ui.visualize_spots = true;
+        for (id, set_to, read) in
+            [("ui.removeSize", 90.0, 0.0), ("ui.removeFeather", 10.0, 50.0), ("ui.removeOpacity", 20.0, 100.0), ("ui.spotsThreshold", 80.0, 50.0)]
+        {
+            exec(&mut h, "ui.set", json!({"id": id, "value": set_to}));
+            h.step();
+            let ran = double_click_label(&mut h, id);
+            let now = match id {
+                "ui.removeSize" => f64::from(h.app.ui.remove_size) * 1000.0,
+                "ui.removeFeather" => f64::from(h.app.ui.remove_feather),
+                "ui.removeOpacity" => f64::from(h.app.ui.remove_opacity),
+                _ => f64::from(h.app.ui.spots_threshold),
+            };
+            let want = if id == "ui.removeSize" { 20.0 } else { read };
+            assert!((now - want).abs() < 1e-3, "compact {compact}: {id} went back to {want}, not {now}");
+            assert!(ran.iter().any(|r| r == "ui.set"), "compact {compact}: {id} was set by the `ui.set` command: {ran:?}");
+        }
+    }
+}
+
+// a slider of a selected spot moves the spot, in one step of Undo for the drag, and the next stroke's value with it
+#[test]
+fn a_remove_slider_of_a_picked_spot_edits_the_spot_and_the_next_strokes_value() {
+    let mut h = remove_panel(false);
+    add_spots(&mut h, 1);
+    exec(&mut h, "spot.select", json!({"index": 0}));
+    h.step();
+    h.step();
+    let ran = double_click_label(&mut h, "ui.removeFeather");
+    assert!(ran.iter().any(|r| r == "ui.set") && ran.iter().any(|r| r == "spot.update"), "{ran:?}");
+    assert_eq!(develop_of(&h).spots[0].feather, 50.0);
+    exec(&mut h, "spot.update", json!({"index": 0, "feather": 20.0}));
+    h.step();
+    h.step();
+    let _ = double_click_label(&mut h, "ui.removeFeather");
+    assert_eq!(develop_of(&h).spots[0].feather, 50.0, "back at the spot's default");
+    assert_eq!(h.app.ui.remove_feather, 50.0, "and the next stroke's");
+}
+
+// #104: the spot keys' tooltips read the keymap, so a rebound key is the one they name
+#[test]
+fn the_spot_keys_tooltips_name_the_keys_the_keymap_gives_them() {
+    let mut keymap = crate::shortcuts::Keymap::default();
+    for mac in [false, true] {
+        for key in SpotKey::ALL {
+            let default = right::spot_key_tip(&keymap, mac, key);
+            let named = crate::shortcuts::shortcut_of(&keymap, key.shortcut_command().unwrap_or("none")).is_some();
+            assert_eq!(default.contains('('), named, "{key:?}: {default}");
+        }
+    }
+    // Delete is `photo.delete`, `/` is `library.deselectActive`, Escape is `view.back`: each reads its own command
+    for key in [SpotKey::Delete, SpotKey::Refresh, SpotKey::Deselect] {
+        let command = key.shortcut_command().expect("a command");
+        let before = right::spot_key_tip(&keymap, false, key);
+        keymap.insert(command.to_string(), "Ctrl+Shift+Alt+J".to_string());
+        let after = right::spot_key_tip(&keymap, false, key);
+        assert_ne!(before, after, "{key:?}: a rebound {command} is named");
+        assert!(after.contains("J"), "{key:?}: {after}");
+        // unbound: no key is named at all
+        keymap.insert(command.to_string(), String::new());
+        assert!(!right::spot_key_tip(&keymap, false, key).contains('('), "{key:?}");
+    }
+    assert_eq!(right::spot_key_tip(&keymap, false, SpotKey::Reset), "Reset");
+    let mut ids: Vec<&str> = SpotKey::ALL.iter().map(|k| k.id()).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), 4);
+    for l in crate::i18n::Locale::ALL.iter().filter(|l| **l != crate::i18n::Locale::En) {
+        let c = catalog(l.code());
+        for key in SpotKey::ALL {
+            assert!(c.contains_key(key.label()), "{}: {}", l.code(), key.label());
+        }
+    }
+}
+
+/// A Generative spot whose fill is showing (the fill is not a real file: the engine only checks that it fits the stroke).
+fn generative_spot_with_fill(h: &mut Headless) {
+    let id = h.app.session.active().expect("active photo");
+    let mut d = develop_of(h);
+    d.spots.push(lcc_develop::Spot {
+        mode: lcc_develop::SpotMode::Generate,
+        points: vec![lcc_geom::Point::new(0.5, 0.5)],
+        size: 0.05,
+        feather: 10.0,
+        opacity: 40.0,
+        ..Default::default()
+    });
+    let key = d.spots[0].stroke_key();
+    d.spots[0].generated = Some(lcc_develop::GenFill { id: "0123456789abcdef".into(), variants: 1, stroke: key, scale: 1.0, ..Default::default() });
+    assert!(d.spots[0].shown_gen().is_some(), "the fill fits its stroke");
+    h.app.session.set_develop(id, d, "Generate").expect("set the spot");
+    exec(h, "spot.select", json!({"index": 0}));
+    for _ in 0..3 {
+        h.step();
+    }
+}
+
+// #105 #120: Reset sends the size on its own, so a Generative spot that refuses a size still gets its feather and opacity back
+#[test]
+fn reset_on_a_generative_spot_with_a_fill_resets_what_it_can_and_says_what_it_cannot() {
+    for compact in [false, true] {
+        let mut h = remove_panel(compact);
+        generative_spot_with_fill(&mut h);
+        h.app.ui.remove_size = 0.1;
+        h.app.ui.toasts.clear();
+        let ran = click_logging(&mut h, "icon:spotReset");
+        let sp = develop_of(&h).spots[0].clone();
+        assert_eq!((sp.feather, sp.opacity), (50.0, 100.0), "compact {compact}: feather and opacity reset ({ran:?})");
+        assert_eq!(sp.size, 0.05, "compact {compact}: the fill keeps its size");
+        assert_eq!(h.app.ui.remove_size, 0.1, "compact {compact}: the next stroke's size is not reset where the engine refused");
+        assert_eq!((h.app.ui.remove_feather, h.app.ui.remove_opacity), (50.0, 100.0), "compact {compact}");
+        let toasts: Vec<&str> = h.app.ui.toasts.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(toasts.len(), 1, "compact {compact}: one note says why the size stayed: {toasts:?}");
+    }
+    // an ordinary spot is reset as a whole, the panel's sliders with it
+    for compact in [false, true] {
+        let mut h = remove_panel(compact);
+        exec(&mut h, "spot.add", json!({"mode": "remove", "points": [[0.4, 0.4]], "size": 0.1, "feather": 5.0, "opacity": 30.0}));
+        exec(&mut h, "spot.select", json!({"index": 0}));
+        h.app.ui.remove_size = 0.1;
+        for _ in 0..3 {
+            h.step();
+        }
+        h.app.ui.toasts.clear();
+        click_logging(&mut h, "icon:spotReset");
+        let sp = develop_of(&h).spots[0].clone();
+        assert_eq!((sp.size, sp.feather, sp.opacity), (0.02, 50.0, 100.0), "compact {compact}");
+        assert_eq!(h.app.ui.remove_size, 0.02, "compact {compact}");
+        assert!(h.app.ui.toasts.is_empty(), "compact {compact}: nothing to say");
+    }
+}
+
+// #106: Delete all spots (and all eyes) is one step of Undo, in both looks
+#[test]
+fn delete_all_spots_is_one_step_of_undo_in_both_looks() {
+    for compact in [false, true] {
+        let mut h = remove_panel(compact);
+        add_spots(&mut h, 5);
+        let steps = |h: &Headless| h.app.session.catalog.photo(h.app.session.active().expect("photo")).map_or(0, |p| p.history.len());
+        let steps_before = steps(&h);
+        let ran = click_logging(&mut h, "button:removeClear");
+        assert!(develop_of(&h).spots.is_empty(), "compact {compact}: all gone ({ran:?})");
+        let steps_after = steps(&h);
+        assert_eq!(steps_after, steps_before + 1, "compact {compact}: one History row for the five deletions");
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(develop_of(&h).spots.len(), 5, "compact {compact}: one Undo brings them all back");
+    }
+    for compact in [false, true] {
+        let mut a = app();
+        a.ui.settings.compact_layout = compact;
+        let mut h = Headless::new(a, [1200.0, 1000.0], 1.0);
+        h.settle(SETTLE);
+        let r = h.request("ui.set", json!({"view": "detail", "moduleBar": false}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        exec(&mut h, "panel.redeye", json!({}));
+        for i in 0..3 {
+            exec(&mut h, "redeye.add", json!({"center": [0.2 + 0.2 * i as f64, 0.3], "rx": 0.03, "ry": 0.03}));
+        }
+        for _ in 0..3 {
+            h.step();
+        }
+        assert_eq!(develop_of(&h).red_eye.len(), 3);
+        click_logging(&mut h, "button:eyeDeleteAll");
+        assert!(develop_of(&h).red_eye.is_empty(), "compact {compact}");
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(develop_of(&h).red_eye.len(), 3, "compact {compact}: one Undo");
+    }
+}
+
+// #109: the eye in use is held to the list, whatever it was
+#[test]
+fn the_eye_in_use_is_held_to_the_eyes_there_are() {
+    let mut a = app();
+    for (eye, n, want) in [(0usize, 0usize, 0usize), (5, 0, 0), (0, 1, 0), (1, 2, 1), (2, 2, 1), (usize::MAX, 3, 2), (7, 8, 7)] {
+        a.ui.eye = eye;
+        assert_eq!(right::clamp_eye(&mut a, n), want, "eye {eye} of {n}");
+        assert_eq!(a.ui.eye, want);
+    }
+}
+
+// #119: both looks offer the same ways of making the selection, in the table's order, named as the masking table names them
+#[test]
+fn both_looks_select_with_the_same_ways() {
+    let mut per_look = Vec::new();
+    for compact in [false, true] {
+        let mut h = remove_panel(compact);
+        h.app.ui.remove_tool = "remove".into();
+        h.app.ui.tool = "remove".into();
+        for _ in 0..2 {
+            h.step();
+        }
+        let shown: Vec<&str> = SELECT_WAYS.iter().filter(|w| widget(&h, &format!("button:{}", w.id)).is_some()).map(|w| w.id).collect();
+        per_look.push(shown);
+        // clicking a one-click way asks the engine for that kind
+        let ran = click_logging(&mut h, "button:removeSelSky");
+        assert!(ran.iter().any(|c| c == "spot.selection"), "compact {compact}: {ran:?}");
+        click_logging(&mut h, "button:removeSelColour");
+        assert_eq!(h.app.ui.remove_sel_tool.as_deref(), Some("colour"), "compact {compact}");
+        click_logging(&mut h, "button:removeSelBrush");
+        assert_eq!(h.app.ui.remove_sel_tool, None, "compact {compact}");
+    }
+    let all: Vec<&str> = SELECT_WAYS.iter().map(|w| w.id).collect();
+    assert_eq!(per_look[0], all, "Classic offers all eight");
+    assert_eq!(per_look[1], all, "the new look offers all eight");
+    // the words: a mask kind's tile word where there is a kind, and Clothing, which is a part of People
+    for w in SELECT_WAYS {
+        match crate::panels::masking::kind_of_id(w.kind) {
+            Some(k) => assert_eq!(w.label(), k.tile, "{}", w.id),
+            None => assert_eq!((w.kind, w.label()), ("clothing", "Clothing")),
+        }
+        let kind_is_engines = matches!(w.how, right::SelectHow::OneClick) == !matches!(w.kind, "brush" | "object" | "colorRange");
+        assert!(kind_is_engines, "{}: only the three tools wait for the photo", w.id);
+    }
+    let mut ids: Vec<&str> = all.clone();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 8);
+    for l in crate::i18n::Locale::ALL.iter().filter(|l| **l != crate::i18n::Locale::En) {
+        let c = catalog(l.code());
+        for w in SELECT_WAYS {
+            assert!(c.contains_key(w.label()), "{}: {}", l.code(), w.label());
+        }
+    }
 }
