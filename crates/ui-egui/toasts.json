@@ -954,13 +954,9 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/bottombar.rs::centre::toast::<crate::i18n::tr(msg)>",
+   "key": "crates/ui-egui/src/panels/bottombar.rs::copy_or_paste_settings::toast::<crate::i18n::tr(done)>",
    "class": "result",
    "note": "pasting repeats the pill (develop.paste), copying does not"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast::Settings pasted",
-   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/classic.rs::library_sync_bar::toast_error::<e>",
@@ -968,10 +964,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/classic.rs::dense_sync_bar::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/classic_crop.rs::extend_controls::toast_error::Fill Edges failed: {e}",
    "class": "failure"
   },
   {

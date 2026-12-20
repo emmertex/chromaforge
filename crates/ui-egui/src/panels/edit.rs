@@ -195,25 +195,6 @@ pub(crate) fn card_group(ui: &mut egui::Ui, name: &str, classic_title: bool, add
     }
 }
 
-/// A named group of rows that is a card in the new look and a divider with the rows padded elsewhere: the shape the Masks and
-/// Remove panels each spelled out by hand (`lay` is [`crate::panels::look_rows::Lay::of`] of the `Ui`, `None` outside the new
-/// look; `name` titles the card at the panel's margin).
-// (no Develop section draws this shape: the Masks and Remove panels take it over from their copies)
-#[allow(dead_code)]
-pub(crate) fn card_or_padded(ui: &mut egui::Ui, lay: Option<crate::panels::look_rows::Lay>, name: Option<&str>, add: impl FnOnce(&mut egui::Ui)) {
-    use crate::panels::look_rows as cards;
-    match lay {
-        Some(lay) => {
-            cards::card(ui, name.map(|n| (crate::i18n::tr(n), lay.cols.margin)), add);
-            cards::between(ui);
-        }
-        None => {
-            divider(ui);
-            super::right::padded(ui, add);
-        }
-    }
-}
-
 /// A card without a name, followed by one step of space (the new look); the rows alone elsewhere.
 pub(crate) fn plain_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     if let Some(s) = crate::look::dense(ui) {

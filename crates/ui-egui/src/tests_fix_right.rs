@@ -909,10 +909,8 @@ fn return_on_text_with_no_keyword_keeps_the_field_and_says_why() {
         for typed in [",,", " , ", "|"] {
             h.app.ui.toasts.clear();
             h.view.ctx.data_mut(|d| d.insert_temp(egui::Id::new("kw-input"), typed.to_string()));
-            for key in ["field:keyword"] {
-                let r = h.request("ui.clickWidget", json!({"id": key}), T);
-                assert_eq!(r["ok"], true, "{r}");
-            }
+            let r = h.request("ui.clickWidget", json!({"id": "field:keyword"}), T);
+            assert_eq!(r["ok"], true, "{r}");
             let r = h.request("ui.key", json!({"key": "Enter"}), T);
             assert_eq!(r["ok"], true, "{r}");
             h.settle(SETTLE);
@@ -1308,4 +1306,30 @@ fn edit_list_has_a_show_box_for_exactly_the_hideable_built_ins() {
         let has_box = widget(&h, &format!("check:cropAspectShow:{key}")).is_some();
         assert_eq!(has_box, !ALWAYS_SHOWN.contains(&key), "`{label}` ({key})");
     }
+}
+
+// ================================================================================================ B4b-4: the sweep
+
+// #189: the bottom bar's copy / paste key says "pasted" only when the paste was done, and tells why when it was refused
+#[test]
+fn the_copy_settings_key_claims_nothing_the_engine_refused() {
+    let mut h = Headless::new(app(), [1200.0, 800.0], 1.0);
+    h.step();
+    let ctx = h.view.ctx.clone();
+    // Paste asked for with nothing copied: the engine refuses, one error toast, no "Settings pasted"
+    assert!(h.app.session.clipboard.is_none());
+    h.app.ui.toasts.clear();
+    crate::panels::bottombar::copy_or_paste_settings(&mut h.app, &ctx, true);
+    let toasts = toasts_now(&h);
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert_eq!(toasts[0].0, crate::toast::ToastKind::Error, "{toasts:?}");
+    assert!(!toasts[0].1.contains("pasted"), "{toasts:?}");
+    // Copy works: said once, and then Paste works too
+    h.app.ui.toasts.clear();
+    crate::panels::bottombar::copy_or_paste_settings(&mut h.app, &ctx, false);
+    assert_eq!(toasts_now(&h).iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["Edit settings copied"]);
+    assert!(h.app.session.clipboard.is_some());
+    h.app.ui.toasts.clear();
+    crate::panels::bottombar::copy_or_paste_settings(&mut h.app, &ctx, true);
+    assert_eq!(toasts_now(&h).iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["Settings pasted"]);
 }

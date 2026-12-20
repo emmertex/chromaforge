@@ -1804,7 +1804,6 @@ fn keywording_dense(app: &mut LccApp, ui: &mut egui::Ui, selection: &[PhotoId], 
         app.ui.keywording_view = *v;
     }
 
-    let t = Tokens::get(ui.ctx());
     let sets = lcc_engine::cmd::keywords::keyword_sets_json(&app.session);
     let current = sets.get("current").and_then(|c| c.as_str()).unwrap_or_default().to_string();
     let chips = app.caches.keyword_chips(&app.session.catalog, selection);
@@ -1921,7 +1920,6 @@ fn keywording_dense(app: &mut LccApp, ui: &mut egui::Ui, selection: &[PhotoId], 
                 app.run_reported(ui.ctx(), "photo.setMeta", json!({"addKeywords": [k]}));
             }
         }
-        let _ = t;
     });
 }
 
