@@ -1011,3 +1011,72 @@ fn the_roles_window_says_when_it_shows_only_the_first_500() {
     // exactly 500: nothing hidden
     assert_eq!(h.app.session.people_store().roles.len(), masking::ROLES_SHOWN);
 }
+
+// ------------------------------------------------------------------------------------------------ the mixer and Point Color tables (B3b-3: #61 #142 #183)
+
+// #61 #142: the mask Color Mixer's ids are the engine's bands by the tabs' groups, and what a slider reads is what mask.mixer wrote
+// for that band and group (24 of them: the old hand-typed table and its `_ => hue` could drift from either)
+#[test]
+fn the_mask_color_mixers_ids_and_values_are_the_bands_by_group() {
+    let groups: Vec<&str> = crate::panels::edit::MIXER_GROUPS[..3].iter().map(|(_, k)| *k).collect();
+    assert_eq!(groups, ["hue", "sat", "lum"]);
+    let ids = masking::mask_mixer_ids();
+    let mut all = std::collections::BTreeSet::new();
+    for (row, group) in ids.iter().zip(&groups) {
+        for (id, band) in row.iter().zip(lcc_develop::MIXER_BANDS) {
+            assert_eq!(*id, format!("maskMixer.{band}.{group}"));
+            assert!(lcc_develop::controls::find(&format!("mixer.{band}.{group}")).is_some(), "the photo's slider {band}.{group} the mask's copies");
+            assert!(all.insert(*id), "{id} twice");
+        }
+    }
+    assert_eq!(all.len(), 24);
+    // the engine writes `<band>.<group>` and the panel reads the same band and group back
+    let mut h = masking_panel(false);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    let mut n = 0.0;
+    for band in lcc_develop::MIXER_BANDS {
+        for group in &groups {
+            n += 1.0;
+            exec(&mut h, "mask.mixer", json!({"values": {format!("{band}.{group}"): n}}));
+        }
+    }
+    let mixer = develop(&h).masks[0].mixer;
+    let mut n = 0.0;
+    for hsl in mixer.bands() {
+        for group in &groups {
+            n += 1.0;
+            assert_eq!(masking::mixer_value(&hsl, group), Some(n), "{group}");
+        }
+    }
+    // a key that is no group reads nothing (it used to read Hue)
+    for odd in ["", "all", "Hue", "hue "] {
+        assert_eq!(masking::mixer_value(&lcc_develop::Hsl { hue: 5.0, sat: 6.0, lum: 7.0 }, odd), None, "{odd:?}");
+    }
+}
+
+// #61 #142 #183: every local Point Color slider is a field of a sample, written by the key mask.pointColorSet takes and read by
+// the row's own getter (the old `match key { _ => lum_range }` read any misspelt key as the last field)
+#[test]
+fn every_local_point_color_slider_reads_what_the_command_wrote() {
+    let mut h = masking_panel(false);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    let r = exec(&mut h, "mask.pointColorPick", json!({"x": 0.5, "y": 0.5}));
+    assert_eq!(r["index"], 0, "{r}");
+    assert_eq!(masking::MASK_POINT_FIELDS.len(), 11);
+    let (mut keys, mut fields) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for (i, row) in masking::MASK_POINT_FIELDS.iter().enumerate() {
+        assert_eq!(row.id, format!("maskPointColor.{}", row.field));
+        assert!(
+            lcc_develop::controls::find(&format!("pointColor.0.{}", row.field)).is_some(),
+            "{}: the photo has a control of this field",
+            row.field
+        );
+        assert!(keys.insert(row.key) && fields.insert(row.field), "{} twice", row.field);
+        // a different number for each field, in range for all of them
+        exec(&mut h, "mask.pointColorSet", json!({"index": 0, "values": {row.key: 3.0 + 7.0 * i as f64}}));
+    }
+    let pc = develop(&h).masks[0].point_colors[0];
+    for (i, row) in masking::MASK_POINT_FIELDS.iter().enumerate() {
+        assert_eq!((row.get)(&pc), 3.0 + 7.0 * i as f64, "{}", row.key);
+    }
+}

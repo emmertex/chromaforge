@@ -1509,38 +1509,31 @@ fn next_mask_settings(app: &mut LccApp, ui: &mut egui::Ui, enabled: bool) {
 }
 
 /// The mask Color Mixer's slider ids, per group (hue, sat, lum) and band (`MIXER_BANDS`' order).
-const MASK_MIXER_IDS: [[&str; 8]; 3] = [
-    [
-        "maskMixer.red.hue",
-        "maskMixer.orange.hue",
-        "maskMixer.yellow.hue",
-        "maskMixer.green.hue",
-        "maskMixer.aqua.hue",
-        "maskMixer.blue.hue",
-        "maskMixer.purple.hue",
-        "maskMixer.magenta.hue",
-    ],
-    [
-        "maskMixer.red.sat",
-        "maskMixer.orange.sat",
-        "maskMixer.yellow.sat",
-        "maskMixer.green.sat",
-        "maskMixer.aqua.sat",
-        "maskMixer.blue.sat",
-        "maskMixer.purple.sat",
-        "maskMixer.magenta.sat",
-    ],
-    [
-        "maskMixer.red.lum",
-        "maskMixer.orange.lum",
-        "maskMixer.yellow.lum",
-        "maskMixer.green.lum",
-        "maskMixer.aqua.lum",
-        "maskMixer.blue.lum",
-        "maskMixer.purple.lum",
-        "maskMixer.magenta.lum",
-    ],
-];
+/// The ids of the mask Color Mixer's sliders, `maskMixer.<band>.<group>`: a row for each of the three groups of the tabs
+/// ([`super::edit::MIXER_GROUPS`], Hue | Saturation | Luminance), an id for each of the mixer's bands, in the engine's order
+/// ([`lcc_develop::MIXER_BANDS`]). Made from those two lists, once (a slider's id lives as long as the program).
+pub(crate) fn mask_mixer_ids() -> &'static [[&'static str; 8]; 3] {
+    static IDS: std::sync::OnceLock<[[&'static str; 8]; 3]> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let mut ids = [[""; 8]; 3];
+        for (row, (_, group)) in ids.iter_mut().zip(super::edit::MIXER_GROUPS) {
+            for (id, band) in row.iter_mut().zip(lcc_develop::MIXER_BANDS) {
+                *id = Box::leak(format!("maskMixer.{band}.{group}").into_boxed_str());
+            }
+        }
+        ids
+    })
+}
+
+/// What a mixer group (`hue`, `sat`, `lum`) holds for a band; none for a key that is no group.
+pub(crate) fn mixer_value(hsl: &lcc_develop::Hsl, group: &str) -> Option<f64> {
+    match group {
+        "hue" => Some(hsl.hue),
+        "sat" => Some(hsl.sat),
+        "lum" => Some(hsl.lum),
+        _ => None,
+    }
+}
 
 /// The active mask's Color Mixer: Hue | Saturation | Luminance tabs, the group's targeted adjustment
 /// (tool `maskMixer:<group>`: drag up / down on the photo), a slider per colour (the photo mixer's
@@ -1579,17 +1572,11 @@ fn mask_mixer(app: &mut LccApp, ui: &mut egui::Ui, m: &lcc_develop::Mask) {
             }
         });
     });
-    let gi = groups.iter().position(|(_, k)| *k == key).unwrap_or(0);
-    let Some(ids) = MASK_MIXER_IDS.get(gi) else { return };
-    for ((band, name), wid) in lcc_develop::MIXER_BANDS.iter().zip(super::edit::BAND_NAMES).zip(ids) {
-        let Some(base) = lcc_develop::controls::find(&format!("mixer.{band}.{key}")) else { continue };
+    let Some(ids) = groups.iter().position(|(_, k)| *k == key).and_then(|gi| mask_mixer_ids().get(gi)) else { return };
+    let bands = m.mixer.bands();
+    for (((band, name), wid), hsl) in lcc_develop::MIXER_BANDS.iter().zip(super::edit::BAND_NAMES).zip(ids).zip(&bands) {
+        let (Some(base), Some(v)) = (lcc_develop::controls::find(&format!("mixer.{band}.{key}")), mixer_value(hsl, &key)) else { continue };
         let spec = ControlSpec { id: wid, ..*base };
-        let hsl = m.mixer.bands().get(lcc_develop::MIXER_BANDS.iter().position(|b| b == band).unwrap_or(0)).copied().unwrap_or_default();
-        let v = match key.as_str() {
-            "sat" => hsl.sat,
-            "lum" => hsl.lum,
-            _ => hsl.hue,
-        };
         let out = slider(ui, &spec, v, true, Some(name));
         let field = format!("{band}.{key}");
         apply_slider_out(app, &spec, out, |app, v| app.run("mask.mixer", json!({"id": m.id, "values": {field.clone(): v}})));
@@ -1605,19 +1592,28 @@ fn mask_mixer(app: &mut LccApp, ui: &mut egui::Ui, m: &lcc_develop::Mask) {
     }
 }
 
-/// The local Point Color sliders: (widget id, the global control's field, the `mask.pointColorSet` key).
-const MASK_POINT_FIELDS: [(&str, &str, &str); 11] = [
-    ("maskPointColor.hueShift", "hueShift", "hue_shift"),
-    ("maskPointColor.satShift", "satShift", "sat_shift"),
-    ("maskPointColor.lumShift", "lumShift", "lum_shift"),
-    ("maskPointColor.variance", "variance", "variance"),
-    ("maskPointColor.hueUniformity", "hueUniformity", "hue_uniformity"),
-    ("maskPointColor.satUniformity", "satUniformity", "sat_uniformity"),
-    ("maskPointColor.lumUniformity", "lumUniformity", "lum_uniformity"),
-    ("maskPointColor.range", "range", "range"),
-    ("maskPointColor.hueRange", "hueRange", "hue_range"),
-    ("maskPointColor.satRange", "satRange", "sat_range"),
-    ("maskPointColor.lumRange", "lumRange", "lum_range"),
+/// A local Point Color slider: its widget id, the photo's control of the same field (`pointColor.<n>.<field>`), the key
+/// `mask.pointColorSet` takes, and what a sample holds for it.
+pub(crate) struct PointField {
+    pub id: &'static str,
+    pub field: &'static str,
+    pub key: &'static str,
+    pub get: fn(&lcc_develop::PointColor) -> f64,
+}
+
+/// The local Point Color sliders, in the order they are drawn.
+pub(crate) const MASK_POINT_FIELDS: [PointField; 11] = [
+    PointField { id: "maskPointColor.hueShift", field: "hueShift", key: "hue_shift", get: |p| p.hue_shift },
+    PointField { id: "maskPointColor.satShift", field: "satShift", key: "sat_shift", get: |p| p.sat_shift },
+    PointField { id: "maskPointColor.lumShift", field: "lumShift", key: "lum_shift", get: |p| p.lum_shift },
+    PointField { id: "maskPointColor.variance", field: "variance", key: "variance", get: |p| p.variance },
+    PointField { id: "maskPointColor.hueUniformity", field: "hueUniformity", key: "hue_uniformity", get: |p| p.hue_uniformity },
+    PointField { id: "maskPointColor.satUniformity", field: "satUniformity", key: "sat_uniformity", get: |p| p.sat_uniformity },
+    PointField { id: "maskPointColor.lumUniformity", field: "lumUniformity", key: "lum_uniformity", get: |p| p.lum_uniformity },
+    PointField { id: "maskPointColor.range", field: "range", key: "range", get: |p| p.range },
+    PointField { id: "maskPointColor.hueRange", field: "hueRange", key: "hue_range", get: |p| p.hue_range },
+    PointField { id: "maskPointColor.satRange", field: "satRange", key: "sat_range", get: |p| p.sat_range },
+    PointField { id: "maskPointColor.lumRange", field: "lumRange", key: "lum_range", get: |p| p.lum_range },
 ];
 
 /// The active mask's Point Color: its samples' swatches (+ the eyedropper, tool `maskPointColor`), the selected
@@ -1659,24 +1655,12 @@ fn mask_point_color(app: &mut LccApp, ui: &mut egui::Ui, m: &lcc_develop::Mask) 
         });
         return;
     };
-    for (wid, field, key) in MASK_POINT_FIELDS {
-        let Some(base) = lcc_develop::controls::find(&format!("pointColor.0.{field}")) else { continue };
-        let spec = ControlSpec { id: wid, ..*base };
-        let v = match key {
-            "hue_shift" => pc.hue_shift,
-            "sat_shift" => pc.sat_shift,
-            "lum_shift" => pc.lum_shift,
-            "variance" => pc.variance,
-            "hue_uniformity" => pc.hue_uniformity,
-            "sat_uniformity" => pc.sat_uniformity,
-            "lum_uniformity" => pc.lum_uniformity,
-            "range" => pc.range,
-            "hue_range" => pc.hue_range,
-            "sat_range" => pc.sat_range,
-            _ => pc.lum_range,
-        };
+    for row in &MASK_POINT_FIELDS {
+        let Some(base) = lcc_develop::controls::find(&format!("pointColor.0.{}", row.field)) else { continue };
+        let spec = ControlSpec { id: row.id, ..*base };
+        let v = (row.get)(&pc);
         let out = slider(ui, &spec, v, true, None);
-        apply_slider_out(app, &spec, out, |app, v| app.run("mask.pointColorSet", json!({"id": m.id, "index": sel, "values": {key: v}})));
+        apply_slider_out(app, &spec, out, |app, v| app.run("mask.pointColorSet", json!({"id": m.id, "index": sel, "values": {row.key: v}})));
     }
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 8 }).show(ui, |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
