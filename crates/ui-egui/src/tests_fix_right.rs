@@ -1333,3 +1333,141 @@ fn the_copy_settings_key_claims_nothing_the_engine_refused() {
     crate::panels::bottombar::copy_or_paste_settings(&mut h.app, &ctx, true);
     assert_eq!(toasts_now(&h).iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["Settings pasted"]);
 }
+
+// ================================================================================================ B5: History body (#199)
+
+/// A primary click at `pos`, with every command the frames of it ran.
+fn click_at_logging(h: &mut Headless, pos: egui::Pos2) -> Vec<String> {
+    let mut ran = Vec::new();
+    h.events.push(egui::Event::PointerMoved(pos));
+    for _ in 0..2 {
+        h.step();
+        ran.extend(h.app.frame_log.iter().cloned());
+    }
+    for pressed in [true, false] {
+        h.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+        ran.extend(h.app.frame_log.iter().cloned());
+    }
+    h.step();
+    ran.extend(h.app.frame_log.iter().cloned());
+    ran
+}
+
+/// The History panel of a photo with three edits of Exposure (one group of several steps) and one of Vibrance (a group of one).
+fn history_of_two_groups() -> Headless {
+    let (mut h, _) = history_panel();
+    for v in [1.0, 2.0, 3.0] {
+        exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": v}));
+    }
+    exec(&mut h, "develop.set", json!({"control": "color.vibrance", "value": 20.0}));
+    for _ in 0..10 {
+        h.step();
+    }
+    h
+}
+
+fn history_groups_of(h: &Headless) -> Vec<lcc_engine::history_groups::Group> {
+    let id = h.app.session.active().expect("a photo");
+    lcc_engine::history_groups::groups(&h.app.session.catalog.photo(id).expect("it").history)
+}
+
+// #199: Return to Latest is offered when the photo is at a step before the last, and at no other time
+#[test]
+fn return_to_latest_is_offered_only_before_the_last_step() {
+    let mut h = history_of_two_groups();
+    let id = h.app.session.active().expect("a photo");
+    let len = h.app.session.catalog.photo(id).expect("it").history.len();
+    assert!(len >= 4, "{len} steps");
+    let offered = |h: &mut Headless| {
+        for _ in 0..4 {
+            h.step();
+        }
+        widget(h, "button:historyLatest").is_some()
+    };
+    assert!(!offered(&mut h), "no step gone back to: nothing to return to");
+    for (index, expected) in [(len - 1, false), (len - 2, true), (1, true), (0, true)] {
+        exec(&mut h, "history.restore", json!({"index": index}));
+        assert_eq!(offered(&mut h), expected, "at step {index} of {len}");
+    }
+    // a cursor a synced catalog may carry: on the last step, past it, at the end of the numbers: no step is gone back to
+    for cursor in [len - 1, len, usize::MAX] {
+        h.app.session.catalog.apply(lcc_catalog::Op::SetHistoryCursor { id, cursor: Some(cursor) }).expect("a cursor");
+        assert_eq!(offered(&mut h), false, "the cursor at {cursor} of {len} steps");
+    }
+    h.app.session.catalog.apply(lcc_catalog::Op::SetHistoryCursor { id, cursor: Some(len - 2) }).expect("a cursor");
+    assert!(offered(&mut h), "one before the last");
+    // a click returns, and the button goes
+    let ran = click_logging(&mut h, "button:historyLatest");
+    assert!(ran.iter().any(|c| c == "history.latest"), "{ran:?}");
+    assert!(!offered(&mut h), "at the latest again");
+    let photo = h.app.session.catalog.photo(id).expect("it");
+    assert_eq!(photo.history_index(), Some(len - 1));
+}
+
+// #199: a group of several steps says how many, one step does not
+#[test]
+fn a_history_group_says_how_many_steps_it_holds_only_when_it_holds_several() {
+    let h = history_of_two_groups();
+    let groups = history_groups_of(&h);
+    let texts = h.view.painted_text();
+    let several: Vec<_> = groups.iter().filter(|g| g.end > g.start).collect();
+    assert!(!several.is_empty() && groups.iter().any(|g| g.end == g.start), "the premise: a group of several and a group of one: {groups:?}");
+    let id = h.app.session.active().expect("a photo");
+    let history = h.app.session.catalog.photo(id).expect("it").history.clone();
+    for g in &groups {
+        let title = right::group_title(g.section.as_deref(), &history[g.start].label, &h.app.session.presets);
+        let n = g.end - g.start + 1;
+        if g.end > g.start {
+            assert!(texts.contains(&format!("{title} ({n})")), "{title} ({n}) is on show: {texts:?}");
+        } else {
+            assert!(texts.contains(&title), "{title} is on show: {texts:?}");
+            assert!(!texts.iter().any(|t| t.starts_with(&format!("{title} ("))), "no count on a single step: {title}");
+        }
+    }
+}
+
+// #199: the chevron of a group of several opens it, the rest of its row goes to its newest step, and a step of one has no chevron
+#[test]
+fn a_history_groups_chevron_opens_it_and_the_rest_of_its_row_goes_to_its_newest_step() {
+    let mut h = history_of_two_groups();
+    let group = history_groups_of(&h).into_iter().find(|g| g.end > g.start).expect("a group of several");
+    let row = format!("historyGroup:{}", group.start);
+    let inside = |h: &Headless| (group.start..=group.end).filter(|i| widget(h, &format!("history:{i}")).is_some()).count();
+    assert_eq!(inside(&h), 0, "closed: no step of it on show");
+    // just inside the chevron's 20 points opens it and goes nowhere; at 20 and past it the row restores the newest step
+    let r = widget(&h, &row).expect("the group's row");
+    for (dx, opens) in [(19.5, true), (20.0, false), (20.5, false), (60.0, false)] {
+        // (closed again first)
+        if inside(&h) > 0 {
+            let r = widget(&h, &row).expect("the row");
+            click_at_logging(&mut h, pos2(r.left() + 10.0, r.center().y));
+            assert_eq!(inside(&h), 0, "closed again");
+        }
+        let r = widget(&h, &row).unwrap_or(r);
+        let ran = click_at_logging(&mut h, pos2(r.left() + dx, r.center().y));
+        let restored = ran.iter().any(|c| c == "history.restore");
+        assert_eq!(restored, !opens, "{dx} points in: {ran:?}");
+        assert_eq!(inside(&h) > 0, opens, "{dx} points in: the group {}", if opens { "opens" } else { "stays shut" });
+    }
+    // opened, its steps are listed newest first, each restores its own step, and the chevron shuts it
+    let r = widget(&h, &row).expect("the row");
+    if inside(&h) == 0 {
+        click_at_logging(&mut h, pos2(r.left() + 10.0, r.center().y));
+    }
+    assert_eq!(inside(&h), group.end - group.start + 1, "every step of the group is listed");
+    let tops: Vec<f32> = (group.start..=group.end).rev().map(|i| widget(&h, &format!("history:{i}")).expect("a step").top()).collect();
+    assert!(tops.windows(2).all(|w| w[0] < w[1]), "newest first: {tops:?}");
+    let ran = click_logging(&mut h, &format!("history:{}", group.start));
+    assert!(ran.iter().any(|c| c == "history.restore"), "{ran:?}");
+    let id = h.app.session.active().expect("a photo");
+    assert_eq!(h.app.session.catalog.photo(id).expect("it").history_index(), Some(group.start), "the step clicked");
+    let r = widget(&h, &row).expect("the row");
+    click_at_logging(&mut h, pos2(r.left() + 10.0, r.center().y));
+    assert_eq!(inside(&h), 0, "the chevron shut it");
+    // a group of one steps onto its step at any x, and has no chevron to open
+    let single = history_groups_of(&h).into_iter().find(|g| g.end == g.start && g.start > 0).expect("a group of one");
+    let r = widget(&h, &format!("historyGroup:{}", single.start)).expect("its row");
+    let ran = click_at_logging(&mut h, pos2(r.left() + 10.0, r.center().y));
+    assert!(ran.iter().any(|c| c == "history.restore"), "a single step restores from its left edge too: {ran:?}");
+}
