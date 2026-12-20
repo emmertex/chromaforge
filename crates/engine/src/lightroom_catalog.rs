@@ -56,6 +56,13 @@ fn touch_time(image: &Row) -> Option<String> {
     // (a cast saturates: a huge time fails the checked add or the year check)
     lcc_catalog::dates::local((secs.floor() as i64).checked_add(LIGHTROOM_EPOCH)?)
 }
+/// Whether Lightroom never touched the image: `Adobe_images.touchTime` and `touchCount` are both 0 (Lightroom 6 to
+/// Lightroom Classic 16 write that for a photo imported and left alone). A 0 time with a count above 0, or with no
+/// count in the catalog, is not this: the time is then one that can't be read.
+fn never_touched(image: &Row) -> bool {
+    let zero = |k: &str| image.get(k).and_then(Value::as_f64) == Some(0.0);
+    zero("touchTime") && zero("touchCount")
+}
 fn number(r: &Row, k: &str) -> i64 {
     r.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.0) as i64
 }
@@ -117,7 +124,7 @@ const UNREAD_TABLES: [(&str, &str); 5] = [
 /// ([`Reader::own_lens_cameras`]). Not `cameraModel`: that fills the record's camera fields.
 const EXIF_CAMERA_MODEL: &str = "exifCameraModel";
 
-/// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 14 define them: one
+/// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 16 define them: one
 /// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
 const READ_COLUMNS: [(&str, &[&str]); 10] = [
     (
@@ -135,10 +142,13 @@ const READ_COLUMNS: [(&str, &[&str]); 10] = [
     ("Adobe_libraryImageDevelopHistoryStep", &["image", "text"]),
 ];
 
-/// The Lightroom versions whose catalogs the import has been checked against: Lightroom 3 to Lightroom Classic 14.
-/// A catalog's `Adobe_DBVersion` starts with its major version in two digits (`0600008` is Lightroom 6, `1300025`
-/// Lightroom Classic 13), as other catalog readers parse it.
-const CHECKED_MAJOR_VERSIONS: std::ops::RangeInclusive<u32> = 3..=14;
+/// The catalog versions the import has been checked against: 3 to 15. "Checked" means a real catalog of that version
+/// imports with no missing-column warning. A catalog's `Adobe_DBVersion` is the catalog's own version, not the
+/// app's, and starts with its major version in two digits, as other catalog readers parse it. Catalogs tried:
+/// `0600008` (Lightroom 6.3, 6.6 and 6.14 alike), `1300000` (Lightroom Classic 13), `1500000` (Classic 15.3) and
+/// `1504001` (Classic 16.0). The majors between are assumed to follow, so the range stays contiguous; 14 is the one
+/// no catalog has been seen for.
+const CHECKED_MAJOR_VERSIONS: std::ops::RangeInclusive<u32> = 3..=15;
 
 /// The warning for a catalog whose `Adobe_DBVersion` is outside [`CHECKED_MAJOR_VERSIONS`] or can't be read; none
 /// for a checked one, or a catalog without the variable (a test's, or a tool's).
@@ -149,9 +159,9 @@ fn version_note(version: Option<&str>) -> Option<String> {
     match major {
         Some(n) if CHECKED_MAJOR_VERSIONS.contains(&n) => None,
         Some(_) => Some(format!(
-            "this catalog's Lightroom version ({shown}) is one this import hasn't been checked against (Lightroom 3 to Lightroom Classic 14): check the imported photos"
+            "this catalog's version ({shown}) is one this import hasn't been checked against (catalog versions 3 to 15, the newest being Lightroom Classic 16's): check the imported photos"
         )),
-        None => Some(format!("this catalog's Lightroom version ({shown}) can't be read: check the imported photos")),
+        None => Some(format!("this catalog's version ({shown}) can't be read: check the imported photos")),
     }
 }
 
@@ -2500,6 +2510,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let kept_marks = (existing_id.is_some() && !fresh && !update_existing)
             .then(|| (p.rating, p.flag, p.label, p.meta.keywords.clone(), p.meta.caption.clone()));
         let touched = touch_time(&src.image);
+        // (no edit date to give it, and nothing to warn about)
+        let untouched = never_touched(&src.image);
         // dated from the catalog's develop settings (below); otherwise from `touched` alone
         let mut dated = false;
         let previous_develop = (p.develop.clone(), p.edited.clone());
@@ -2640,10 +2652,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             match apply_mapped(&base, own(mapped)) {
                 Ok((develop, unknown)) => {
                     p.develop = Arc::new(develop);
-                    if touched.is_none() {
-                        untimed.push(src.source_id);
+                    if !untouched {
+                        if touched.is_none() {
+                            untimed.push(src.source_id);
+                        }
+                        p.edited = Some(touched.clone().unwrap_or_else(|| now.clone()));
                     }
-                    p.edited = Some(touched.clone().unwrap_or_else(|| now.clone()));
                     dated = true;
                     if !unknown.is_empty() {
                         unmapped.insert(src.source_id, unknown);
@@ -2741,10 +2755,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             }
             if partial.as_object().is_some_and(|o| !o.is_empty()) {
                 p.develop = Arc::new(lcc_develop::apply_partial(&p.develop, &partial, 1.0));
-                if touched.is_none() {
-                    untimed.push(src.source_id);
+                if !untouched {
+                    if touched.is_none() {
+                        untimed.push(src.source_id);
+                    }
+                    p.edited = Some(touched.clone().unwrap_or_else(|| now.clone()));
                 }
-                p.edited = Some(touched.clone().unwrap_or_else(|| now.clone()));
                 dated = true;
             }
             if !unknown.is_empty() {
@@ -2756,6 +2772,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if !dated && !library_edits {
             match &touched {
                 Some(t) => p.edited = Some(t.clone()),
+                None if untouched => {}
                 None => untimed.push(src.source_id),
             }
         }
@@ -5837,13 +5854,22 @@ pub(crate) mod tests {
             read(&path).unwrap().warnings
         };
         let checked = warnings_for("1300025");
-        assert!(!checked.iter().any(|w| w.contains("Lightroom version")), "{checked:?}");
+        assert!(!checked.iter().any(|w| w.contains("hasn't been checked against") || w.contains("can't be read")), "{checked:?}");
         // the fixture's Adobe_images has no masterImage, copyName, colorLabels, captureTime or orientation
         let missing: Vec<_> = checked.iter().filter(|w| w.contains("Lightroom table Adobe_images has no")).collect();
         assert_eq!(missing.len(), 1, "{checked:?}");
         assert!(missing[0].contains("masterImage") && missing[0].contains("captureTime") && !missing[0].contains("rating"), "{missing:?}");
-        let newer = warnings_for("2100000");
-        assert!(newer.iter().any(|w| w.contains("(2100000) is one this import hasn't been checked against")), "{newer:?}");
+        for version in ["1500000", "1504001"] {
+            let recent = warnings_for(version);
+            assert!(!recent.iter().any(|w| w.contains("hasn't been checked against") || w.contains("can't be read")), "{version}: {recent:?}");
+        }
+        for version in ["1600000", "0200000", "2100000"] {
+            let outside = warnings_for(version);
+            assert!(
+                outside.iter().any(|w| w.contains(&format!("version ({version}) is one this import hasn't been checked against"))),
+                "{version}: {outside:?}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -7534,22 +7560,59 @@ pub(crate) mod tests {
         // the master has develop settings and no `touchTime`; the plain photos have none and a broken one
         let broken = [json!(0), json!(-5.0), json!("yesterday"), json!(1e15), json!(1e300), Value::Null];
         for (n, t) in broken.iter().enumerate() {
-            data.photos.push(plain_photo(3 + n as i64, json!({"touchTime": t})));
+            // (a time of 0 is only "never touched" with a `touchCount` of 0: here the count is above 0, or missing)
+            let count = if n == 0 { json!(2) } else { json!(1) };
+            data.photos.push(plain_photo(3 + n as i64, json!({"touchTime": t, "touchCount": count})));
         }
         data.photos.push(plain_photo(20, json!({})));
+        data.photos.push(plain_photo(21, json!({"touchTime": 0.0})));
         data.photos[0].image.insert("touchTime".into(), json!(OLD.0));
         data.photos[1].image.remove("touchTime");
         let r = apply(&mut s, data, false).unwrap();
         let id = |n: i64| PhotoId(r["mapping"][n.to_string()].as_u64().unwrap());
         assert_eq!(s.catalog.photo(id(1)).unwrap().edited.as_deref(), Some("2026-09-30T12:00:00"), "with settings: dated at the import");
-        for n in (3..3 + broken.len() as i64).chain([20]) {
+        for n in (3..3 + broken.len() as i64).chain([20, 21]) {
             assert_eq!(s.catalog.photo(id(n)).unwrap().edited, None, "image {n} without settings: no edit date");
         }
         assert_eq!(edit_instant(&s, id(2)), Some(OLD.1));
         let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("edit time")).collect();
         assert_eq!(warnings.len(), 1, "one warning: {warnings:?}");
         let named = warnings[0].strip_prefix("images ").and_then(|w| w.split(':').next()).unwrap_or_default();
-        assert_eq!(named, "1, 3, 4, 5, 6, 7, 8, 20", "the warning names each image whose time can't be read: {}", warnings[0]);
+        assert_eq!(named, "1, 3, 4, 5, 6, 7, 8, 20, 21", "the warning names each image whose time can't be read: {}", warnings[0]);
+    }
+
+    /// A photo Lightroom never touched has `touchTime` 0 and `touchCount` 0 (Lightroom 6 to Lightroom Classic 16).
+    /// It is no broken time: no warning, and no edit date even with develop settings, so it is not one the user edited.
+    #[test]
+    fn a_photo_lightroom_never_touched_has_no_edit_date_and_no_warning() {
+        let mut s = crate::Session::new();
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.photos[0].image.insert("touchTime".into(), json!(0.0));
+        data.photos[0].image.insert("touchCount".into(), json!(0.0));
+        data.photos.push(plain_photo(3, json!({"touchTime": 0.0, "touchCount": 0.0})));
+        data.photos.push(plain_photo(4, json!({"touchTime": OLD.0, "touchCount": 1.0})));
+        let r = apply(&mut s, data, false).unwrap();
+        let id = |n: i64| PhotoId(r["mapping"][n.to_string()].as_u64().unwrap());
+        assert!(*s.catalog.photo(id(1)).unwrap().develop != lcc_develop::DevelopSettings::default(), "its develop settings still come across");
+        assert_eq!(s.catalog.photo(id(1)).unwrap().edited, None, "with settings: no edit date");
+        assert_eq!(s.catalog.photo(id(3)).unwrap().edited, None, "without settings: no edit date");
+        assert_eq!(edit_instant(&s, id(4)), Some(OLD.1));
+        let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("edit time")).collect();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // a second import, now reading it as never touched, keeps the date it had
+        let mut first = sample();
+        first.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        first.photos[0].image.insert("touchTime".into(), json!(OLD.0));
+        let mut t = crate::Session::new();
+        let r = apply(&mut t, first, false).unwrap();
+        let dated = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+        let mut again = sample();
+        again.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        again.photos[0].image.insert("touchTime".into(), json!(0.0));
+        again.photos[0].image.insert("touchCount".into(), json!(0.0));
+        apply(&mut t, again, true).unwrap();
+        assert_eq!(edit_instant(&t, dated), Some(OLD.1), "an existing date stays");
     }
 
     #[test]

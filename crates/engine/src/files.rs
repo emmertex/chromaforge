@@ -1088,6 +1088,23 @@ fn gpu_demosaic() -> bool {
     std::env::var(lcc_brand::env_var("GPU_DEMOSAIC")).map_or(true, |v| v.trim() != "0")
 }
 
+/// Loads that fitted a kept photo tone beside the development (`load_bytes_now`, tests).
+#[cfg(test)]
+pub(crate) static TONE_BESIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Tests: fit the kept photo tone before the development, as before CULL-SPEED-TONE-BESIDE.
+#[cfg(test)]
+pub(crate) static TONE_BESIDE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn tone_beside_off() -> bool {
+    TONE_BESIDE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+fn tone_beside_off() -> bool {
+    false
+}
+
 fn load_bytes_now(
     bytes: std::borrow::Cow<'_, [u8]>,
     max_edge: usize,
@@ -1176,6 +1193,15 @@ fn load_bytes_now(
             !dcp && raw.linear_dng_color().is_some_and(|c| crate::camera_preview::linear_dng_profile(c, raw.metadata.model.as_deref()).is_some());
         // (a DNG of rendered RGB: no camera profile describes it, so the Profiles panel offers none)
         let rendered_rgb = lcc_raw::color::is_rendered_rgb(&raw.color);
+        // The tone a profile without a curve of its own keeps (`own_colour`) is fitted to the camera JPEG (~0.3 s on a
+        // 45 MP raw). Only `camera_tone` reads it, not the development below, so it is fitted beside the development,
+        // on a copy of the mosaic as it is now (CULL-SPEED-TONE-BESIDE). The fit and the starting colour leave each
+        // other's results as they are in either order (they only set the camera database's level overrides, the same
+        // values each time, and put the colour tags back). A DNG whose lens opcodes are put back for the fit keeps the
+        // fit before the starting colour.
+        let tone_beside = own_colour.is_some() && dng_lens_ops.is_none() && !tone_beside_off();
+        let (own_beside, own_colour) = if tone_beside { (own_colour, None) } else { (None, own_colour) };
+        let mut fit_copy = own_beside.as_ref().map(|_| raw.clone());
         let t_colour = web_time::Instant::now();
         // the source's segmentation mattes (DNG semantic masks), read while the starting colour is fitted
         let (((xy, t, camera_look), kept_tone), mattes) = rayon::join(
@@ -1195,7 +1221,6 @@ fn load_bytes_now(
             },
             || dng_mattes(&bytes, &info),
         );
-        drop(bytes);
         lcc_pipeline::meter::add("raw starting colour", t_colour.elapsed());
         if lcc_pipeline::profiling() {
             eprintln!(
@@ -1206,51 +1231,78 @@ fn load_bytes_now(
         }
         // Previews and thumbnails bin the mosaic straight to (about) the size they need; only
         // larger levels (exports, 1:1) demosaic the whole sensor.
+        // (the binning or demosaic, the denoised twin and the sensor's noise read the mosaic; the kept tone's fit runs
+        // beside them on its own copy of it)
         let t0 = web_time::Instant::now();
-        let bin = if options.keep_binned { export_bin_factor(&raw, max_edge) } else { bin_factor(&raw, max_edge) };
-        // (binned: block means, and which colours had a clipped sample in each block)
-        let binned = match bin {
-            Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
-            None => None,
-        };
-        let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
-        let (img, clip_mask) = match binned {
-            Some((img, mask)) => (img, Some(mask)),
-            None => {
-                let img = if max_edge <= 600 {
-                    raw.develop(lcc_raw::Method::Bilinear)
-                } else if gpu_demosaic() {
-                    raw.develop_ahd_with(lcc_gpu::demosaic_ahd)
-                } else {
-                    raw.develop(lcc_raw::Method::Ahd)
-                };
-                (img.map_err(|e| e.to_string())?, None)
+        let develop_mosaic = || -> Result<_, String> {
+            let bin = if options.keep_binned { export_bin_factor(&raw, max_edge) } else { bin_factor(&raw, max_edge) };
+            // (binned: block means, and which colours had a clipped sample in each block)
+            let binned = match bin {
+                Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
+                None => None,
+            };
+            let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
+            let (img, clip_mask) = match binned {
+                Some((img, mask)) => (img, Some(mask)),
+                None => {
+                    let img = if max_edge <= 600 {
+                        raw.develop(lcc_raw::Method::Bilinear)
+                    } else if gpu_demosaic() {
+                        raw.develop_ahd_with(lcc_gpu::demosaic_ahd)
+                    } else {
+                        raw.develop(lcc_raw::Method::Ahd)
+                    };
+                    (img.map_err(|e| e.to_string())?, None)
+                }
+            };
+            // the same development from the denoised mosaic, when the photo has been denoised
+            let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
+            // The sensor's noise for the colour NR of process V14 on (`lcc_pipeline::sensor_noise`), read off the repaired
+            // mosaic before its samples go: a Bayer mosaic developed whole (not a reduced copy), with no opcode list or pixel
+            // aspect that changes the samples after the development. The catalog's measurement of the file, when it has
+            // one, instead of measuring again.
+            let t_noise = web_time::Instant::now();
+            let noise_ab: Option<(f32, f32)> = (options.sensor_noise
+                && !used_reduced
+                && raw.cfa.as_ref().is_some_and(|c| c.is_bayer())
+                && raw.opcodes.list3.is_empty()
+                && (raw.pixel_aspect - 1.0).abs() < 1e-9)
+                .then(|| match options.known_noise {
+                    Some([a, b]) => Some((f32::from_bits(a), f32::from_bits(b))),
+                    None => raw.normalized_sampler().map(|at| {
+                        let a = raw.active_area;
+                        lcc_denoise_core::builtin::estimate_noise_by(a.width, a.height, &lcc_denoise_core::builtin::NoiseProbe::default(), at)
+                    }),
+                })
+                .flatten()
+                .filter(|&(a, b)| lcc_pipeline::sensor_noise::SensorNoise::new(a, b).is_some());
+            if lcc_pipeline::profiling() && options.sensor_noise {
+                eprintln!("[profile] raw sensor noise: {:.1} ms ({noise_ab:?})", t_noise.elapsed().as_secs_f64() * 1e3);
             }
+            Ok((img, clip_mask, factor, twin, noise_ab))
         };
-        // the same development from the denoised mosaic, when the photo has been denoised
-        let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
-        // The sensor's noise for the colour NR of process V14 on (`lcc_pipeline::sensor_noise`), read off the repaired
-        // mosaic before its samples go: a Bayer mosaic developed whole (not a reduced copy), with no opcode list or pixel
-        // aspect that changes the samples after the development. The catalog's measurement of the file, when it has
-        // one, instead of measuring again.
-        let t_noise = web_time::Instant::now();
-        let noise_ab: Option<(f32, f32)> = (options.sensor_noise
-            && !used_reduced
-            && raw.cfa.as_ref().is_some_and(|c| c.is_bayer())
-            && raw.opcodes.list3.is_empty()
-            && (raw.pixel_aspect - 1.0).abs() < 1e-9)
-            .then(|| match options.known_noise {
-                Some([a, b]) => Some((f32::from_bits(a), f32::from_bits(b))),
-                None => raw.normalized_sampler().map(|at| {
-                    let a = raw.active_area;
-                    lcc_denoise_core::builtin::estimate_noise_by(a.width, a.height, &lcc_denoise_core::builtin::NoiseProbe::default(), at)
-                }),
-            })
-            .flatten()
-            .filter(|&(a, b)| lcc_pipeline::sensor_noise::SensorNoise::new(a, b).is_some());
-        if lcc_pipeline::profiling() && options.sensor_noise {
-            eprintln!("[profile] raw sensor noise: {:.1} ms ({noise_ab:?})", t_noise.elapsed().as_secs_f64() * 1e3);
-        }
+        let fit_kept_tone = || {
+            let (own, copy) = (own_beside?, fit_copy.as_mut()?);
+            let t = web_time::Instant::now();
+            let mut trace = crate::camera_preview::StartTrace::default();
+            let tone =
+                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace);
+            if lcc_pipeline::profiling() {
+                eprintln!("[profile] kept photo tone fitted beside the development in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+            tone
+        };
+        let (developed, kept_beside) = if tone_beside {
+            #[cfg(test)]
+            TONE_BESIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            rayon::join(develop_mosaic, fit_kept_tone)
+        } else {
+            (develop_mosaic(), None)
+        };
+        drop(fit_copy);
+        drop(bytes);
+        let (img, clip_mask, factor, twin, noise_ab) = developed?;
+        let kept_tone = kept_tone.or(kept_beside);
         let develop = match clip_mask.as_ref() {
             Some(_) => lcc_pipeline::sensor_noise::Develop::Binned(factor),
             None if max_edge <= 600 => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Bilinear),

@@ -238,7 +238,7 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, Co
             )
             .and_then(|doc| {
                 // (the renders are done: a note left from the last look at memory is stale)
-                say(lcc_engine::pressure_watch::Note::Clear);
+                watch.clear();
                 if c.load(Ordering::Relaxed) {
                     return Err("Contact sheet cancelled".into());
                 }

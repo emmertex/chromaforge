@@ -435,6 +435,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.backupLibrary", "Back Up Catalog…", None, "File>Catalog"),
     ("file.restoreLibrary", "Restore Catalog from Backup…", None, "File>Catalog"),
     ("photo.locate", "Locate Missing File…", None, ""),
+    // {id?, wait?}: looks for the photo's file near where the rest of the library is now (Auto Locate This Photo)
+    ("photo.autoLocate", "Auto Locate This Photo", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them
     ("dialog.keywordShortcut", "Set Keyword Shortcut…", Some("Cmd+Alt+Shift+K"), ""),
@@ -568,6 +570,11 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
         app.ui.right = match before {
             // a tool opened from another tool closes back to the panel under both
             Some(before) if p.is_tool() && before.is_tool() => app.ui.leave_tool(),
+            // a tool opened with the sidebar hidden leaves it shown, on the sliders panel
+            Some(RightPanel::None) if p.is_tool() => {
+                app.ui.tool_return = None;
+                RightPanel::Edit
+            }
             Some(before) => {
                 app.ui.tool_return = None;
                 before
@@ -3418,6 +3425,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             r
         }
+        "photo.autoLocate" => crate::auto_locate::run(app, p),
         "photo.locate" => {
             let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
             let path = match p.get("path").and_then(Value::as_str) {

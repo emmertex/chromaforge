@@ -1014,6 +1014,9 @@ pub enum MetadataPolicy {
     CopyrightContact,
     /// Nothing (the sRGB profile is still embedded).
     None,
+    /// The groups in [`ExportOptions::metadata_fields`], nothing else ([`custom_metadata`]). Not for Original: its file
+    /// is copied unchanged.
+    Custom,
 }
 
 impl MetadataPolicy {
@@ -1024,8 +1027,166 @@ impl MetadataPolicy {
             "copyright" => Some(Self::Copyright),
             "copyrightcontact" => Some(Self::CopyrightContact),
             "none" => Some(Self::None),
+            "custom" => Some(Self::Custom),
             _ => None,
         }
+    }
+}
+
+/// One group of a custom metadata selection ([`MetadataPolicy::Custom`]). The keys are stored in export settings
+/// (`metadataFields`) and never change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MetadataGroup {
+    /// The copyright notice, its status, the usage terms and the copyright info URL.
+    Copyright,
+    /// The creator's name.
+    Creator,
+    /// The creator's contact details and job title.
+    CreatorContact,
+    /// The GPS position.
+    Gps,
+    /// Sublocation, city, state, country and country code.
+    PlaceNames,
+    /// Title, headline, caption, the caption writer, alt text and extended description.
+    TitleCaption,
+    /// Category, supplemental categories and subject codes.
+    Categories,
+    /// The keywords not marked as a person.
+    Keywords,
+    /// The keywords marked as a person.
+    PersonKeywords,
+    /// The capture date and time.
+    CaptureTime,
+    /// Camera and lens make and model.
+    Camera,
+    /// Exposure time, f-number, ISO and focal length.
+    Exposure,
+    /// The rating (and in a DNG's packet the colour label and pick flag).
+    Rating,
+    /// The app's name: Exif `Software`, `xmp:CreatorTool`, the XMP toolkit, OpenEXR `software` and a DNG's `Software`.
+    Software,
+    /// A DNG's develop settings (`lc:settings` and the pixel-filter stack).
+    DevelopSettings,
+}
+
+impl MetadataGroup {
+    /// Every group with its stored key.
+    pub const ALL: [(Self, &'static str); 15] = [
+        (Self::Copyright, "copyright"),
+        (Self::Creator, "creator"),
+        (Self::CreatorContact, "creatorContact"),
+        (Self::Gps, "gps"),
+        (Self::PlaceNames, "placeNames"),
+        (Self::TitleCaption, "titleCaption"),
+        (Self::Categories, "categories"),
+        (Self::Keywords, "keywords"),
+        (Self::PersonKeywords, "personKeywords"),
+        (Self::CaptureTime, "captureTime"),
+        (Self::Camera, "camera"),
+        (Self::Exposure, "exposure"),
+        (Self::Rating, "rating"),
+        (Self::Software, "software"),
+        (Self::DevelopSettings, "developSettings"),
+    ];
+
+    pub fn key(self) -> &'static str {
+        Self::ALL.iter().find(|(g, _)| *g == self).map_or("", |(_, k)| k)
+    }
+
+    pub fn parse(key: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, k)| *k == key).map(|(g, _)| *g)
+    }
+
+    /// The groups one of the five other choices `m` writes to a file of `format`, with Remove Location `location`
+    /// and Remove Person Info `person` (as the baseline tests check them field by field): what the Export dialog
+    /// ticks when a custom selection starts from that choice. Develop settings only in a DNG of the raw data,
+    /// whose packet carries them under every choice.
+    pub fn of_choice(m: MetadataPolicy, format: ExportFormat, location: bool, person: bool) -> std::collections::BTreeSet<Self> {
+        use MetadataPolicy as M;
+        let mut g = std::collections::BTreeSet::new();
+        if !matches!(m, M::None | M::Custom) {
+            g.extend([Self::Copyright, Self::Creator, Self::Software]);
+        }
+        if matches!(m, M::CopyrightContact | M::All | M::AllExceptCamera) {
+            g.insert(Self::CreatorContact);
+        }
+        if matches!(m, M::All | M::AllExceptCamera) {
+            g.extend([Self::TitleCaption, Self::Categories, Self::Keywords, Self::CaptureTime, Self::Rating]);
+            if !person {
+                g.insert(Self::PersonKeywords);
+            }
+            if !location {
+                g.extend([Self::Gps, Self::PlaceNames]);
+            }
+        }
+        if m == M::All {
+            g.extend([Self::Camera, Self::Exposure]);
+        }
+        if format == ExportFormat::Dng && m != M::Custom {
+            g.insert(Self::DevelopSettings);
+        }
+        g
+    }
+
+    /// Whether a file of `format` holds any of this group: AVIF only what Exif holds, OpenEXR only its standard
+    /// attributes, the develop settings only a DNG of the raw data. An Original holds none (it refuses a selection).
+    pub fn held_by(self, format: ExportFormat) -> bool {
+        use ExportFormat as F;
+        match (self, format) {
+            (_, F::Original) => false,
+            (Self::DevelopSettings, f) => f == F::Dng,
+            (Self::CreatorContact | Self::PlaceNames | Self::Categories | Self::Keywords | Self::PersonKeywords | Self::Rating, F::Avif | F::Exr) => {
+                false
+            }
+            (Self::Creator | Self::Camera, F::Exr) => false,
+            _ => true,
+        }
+    }
+}
+
+/// Why a custom metadata selection is refused for an Original.
+pub const ORIGINAL_CUSTOM: &str =
+    "custom metadata isn't available for Original: the file is copied unchanged; export as JPEG, TIFF or DNG to choose the metadata";
+
+/// The neutral `UniqueCameraModel` of a Render to DNG under a custom selection that doesn't name the camera (or whose
+/// source names none): no camera, and not the app.
+pub const NEUTRAL_CAMERA_MODEL: &str = "Rendered DNG";
+
+/// The groups of a custom metadata selection, and the keys a newer version wrote that this one doesn't know: those are
+/// kept (a preset opened and saved here keeps them) and never exported.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetadataFields {
+    pub groups: std::collections::BTreeSet<MetadataGroup>,
+    pub unknown: Vec<String>,
+}
+
+impl MetadataFields {
+    pub fn of(groups: &[MetadataGroup]) -> Self {
+        Self { groups: groups.iter().copied().collect(), unknown: Vec::new() }
+    }
+
+    pub fn has(&self, g: MetadataGroup) -> bool {
+        self.groups.contains(&g)
+    }
+
+    /// Read leniently (stored settings): a list of keys; anything else is no group, an item that is not a string is
+    /// dropped, an unknown key is kept as it is.
+    pub fn from_json(v: Option<&serde_json::Value>) -> Self {
+        let mut out = Self::default();
+        for key in v.and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str) {
+            match MetadataGroup::parse(key) {
+                Some(g) => drop(out.groups.insert(g)),
+                None if !out.unknown.iter().any(|u| u == key) => out.unknown.push(key.to_string()),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// The stored list: the known keys in their fixed order, then the unknown ones as read.
+    pub fn to_json(&self) -> serde_json::Value {
+        let known = MetadataGroup::ALL.iter().filter(|(g, _)| self.has(*g)).map(|(_, k)| serde_json::Value::from(*k));
+        serde_json::Value::Array(known.chain(self.unknown.iter().map(|u| serde_json::Value::from(u.as_str()))).collect())
     }
 }
 
@@ -1130,6 +1291,10 @@ pub struct ExportOptions {
     /// Leave out keywords marked as a person (Lightroom's Remove Person Info; FX-142).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remove_person_info: bool,
+    /// The groups of [`MetadataPolicy::Custom`] (`metadataFields`); [`ExportOptions::to_json`] writes them with that
+    /// choice only, so settings with one of the other choices read and write exactly as before.
+    #[serde(skip)]
+    pub metadata_fields: MetadataFields,
     /// Text watermark (none when absent or the text is empty).
     pub watermark: Option<Watermark>,
     /// Output colour space (AVIF is always sRGB: its muxer cannot embed a profile; lossy JPEG XL
@@ -1197,6 +1362,7 @@ impl Default for ExportOptions {
             metadata: MetadataPolicy::All,
             remove_location: false,
             remove_person_info: false,
+            metadata_fields: MetadataFields::default(),
             watermark: None,
             color_space: OutputSpace::Srgb,
             bit_depth: None,
@@ -1269,6 +1435,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "metadata",
     "removeLocation",
     "removePersonInfo",
+    "metadataFields",
     "watermark",
     "colorSpace",
     "bitDepth",
@@ -1591,8 +1758,19 @@ impl ExportOptions {
                     serde_json::from_value::<DngCompression>(v.clone())
                         .map_err(|_| bad(format!("`{k}` must be one of lossless|deflate|uncompressed|lossy")))?;
                 }
-                "metadata" => {
-                    parses(k, v, |s| MetadataPolicy::parse(s).is_some(), &["all", "allExceptCamera", "copyright", "copyrightContact", "none"])?
+                "metadata" => parses(
+                    k,
+                    v,
+                    |s| MetadataPolicy::parse(s).is_some(),
+                    &["all", "allExceptCamera", "copyright", "copyrightContact", "none", "custom"],
+                )?,
+                "metadataFields" => {
+                    // keys this version doesn't know are kept and never exported (a newer version's, or misspelt: the export says so)
+                    let ok =
+                        v.as_array().is_some_and(|a| a.len() <= 64 && a.iter().all(|s| s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64)));
+                    if !ok {
+                        return Err(bad(format!("`{k}` must be a list of metadata groups (up to 64 names)")));
+                    }
                 }
                 "colorSpace" => {
                     if OutputSpace::parse(string(cmd, k, v)?).is_none() {
@@ -1636,6 +1814,18 @@ impl ExportOptions {
             if let Some(why) = why {
                 return Err(bad(format!("`hdrMode`: {why} for {name}")));
             }
+        }
+        // a custom metadata selection names its groups, and only it does; an Original's file is copied unchanged
+        let custom = obj.get("metadata").and_then(Value::as_str).and_then(MetadataPolicy::parse) == Some(MetadataPolicy::Custom);
+        let fields = obj.get("metadataFields").is_some_and(|v| !v.is_null());
+        if custom && !fields {
+            return Err(bad("`metadata: \"custom\"` needs `metadataFields`: the groups to export".into()));
+        }
+        if fields && !custom {
+            return Err(bad("`metadataFields` only goes with `metadata: \"custom\"`".into()));
+        }
+        if custom && format == Some(ExportFormat::Original) {
+            return Err(bad(ORIGINAL_CUSTOM.into()));
         }
         // issue #1952: a depth the format doesn't have would be written at the format's own depth
         if let (Some(format), Some(depth)) = (format, obj.get("bitDepth").and_then(whole)) {
@@ -1761,6 +1951,12 @@ impl ExportOptions {
             },
             remove_location: fail_closed_bool(p.get("removeLocation"), d.remove_location),
             remove_person_info: fail_closed_bool(p.get("removePersonInfo"), d.remove_person_info),
+            // the groups of a custom selection: missing or unreadable is no group (it never exports more than ticked);
+            // beside one of the other choices they are ignored
+            metadata_fields: match p.get("metadata").and_then(Value::as_str).and_then(MetadataPolicy::parse) {
+                Some(MetadataPolicy::Custom) => MetadataFields::from_json(p.get("metadataFields")),
+                _ => MetadataFields::default(),
+            },
             watermark: match p.get("watermark") {
                 Some(Value::String(t)) => Some(Watermark { text: t.clone(), ..Default::default() }),
                 Some(v @ Value::Object(_)) => watermark_from_json(v).ok(),
@@ -1830,6 +2026,9 @@ impl ExportOptions {
             }
             if self.resize.is_none() {
                 o.insert("longEdge".into(), 0.into());
+            }
+            if self.metadata == MetadataPolicy::Custom {
+                o.insert("metadataFields".into(), self.metadata_fields.to_json());
             }
             o.retain(|_, v| !v.is_null());
         }
@@ -2139,7 +2338,7 @@ fn encode_8bit(
     let img = finish_8bit(img, o);
     check()?;
     let space = o.effective_space();
-    let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+    let embedded = Embedded::of_export(space, None, meta, o)?;
     let meta = embedded.encode_meta();
     if o.format == ExportFormat::Jpeg {
         // 4:4:4 normally; 4:2:0 when targeting a file size (much smaller at equal visual quality).
@@ -2227,6 +2426,23 @@ impl Embedded {
         let exif = exif_block(meta)?;
         let xmp = meta.map(|m| lcc_meta::write_xmp(m, None));
         Ok(Self::new(space, icc, exif, xmp, Some(ppi)))
+    }
+
+    /// [`Embedded::of_metadata`] for an export under `o`. A custom selection ([`MetadataPolicy::Custom`]) writes no Exif
+    /// block and no XMP packet that holds nothing of the photo (an empty record's), and no XMP toolkit name unless the
+    /// software group is ticked; the other choices write exactly what [`Embedded::of_metadata`] does.
+    pub(crate) fn of_export(space: OutputSpace, icc: Option<Vec<u8>>, meta: Option<&Metadata>, o: &ExportOptions) -> Result<Self, String> {
+        if o.metadata != MetadataPolicy::Custom {
+            return Self::of_metadata(space, icc, meta, o.ppi);
+        }
+        let empty = Metadata::default();
+        let exif = exif_block(meta)?.filter(|b| exif_block(Some(&empty)).ok().flatten().as_ref() != Some(b));
+        let write = |m: &Metadata| match o.metadata_fields.has(MetadataGroup::Software) {
+            true => lcc_meta::write_xmp(m, None),
+            false => lcc_meta::write_xmp_anonymous(m, &[], &[]),
+        };
+        let xmp = meta.map(write).filter(|x| *x != write(&empty));
+        Ok(Self::new(space, icc, exif, xmp, Some(o.ppi)))
     }
 
     /// The embedded parts as the codecs take them.
@@ -2470,7 +2686,7 @@ fn encode_gain_map_file(
             drop(sdr_lin);
             lap("gain map: compute", &mut t);
             check()?;
-            let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+            let embedded = Embedded::of_export(space, None, meta, o)?;
             let em = embedded.encode_meta();
             let e = EncodeImage::rgba8(&base);
             // AVIF is always sRGB (`effective_space`), so the map measured in the output space fits
@@ -2524,7 +2740,7 @@ fn encode_gain_map_with_quality(
     drop(sdr_lin);
     lap("gain map: compute", &mut t);
     check()?;
-    let embedded = Embedded::of_metadata(space, None, meta, o.ppi)?;
+    let embedded = Embedded::of_export(space, None, meta, o)?;
     let em = embedded.encode_meta();
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
     // the gain map is encoded once; a file size limit only encodes the primary image again
@@ -2660,7 +2876,7 @@ fn encode_deep_with_alpha(
         DeepSamples::F32(_) => Some(icc::write_matrix_trc(&img.space.rgb_space(), &lcc_codecs::Trc::Linear)),
         DeepSamples::U16(_) => None,
     };
-    let embedded = Embedded::of_metadata(img.space, linear, meta, o.ppi)?;
+    let embedded = Embedded::of_export(img.space, linear, meta, o)?;
     let meta = embedded.encode_meta();
     let (w, h) = (img.width as u32, img.height as u32);
     // RGB plus the alpha as a fourth sample
@@ -2693,8 +2909,17 @@ fn encode_deep_with_alpha(
         (ExportFormat::Psd, _) => encode::encode_psd(&e, &meta),
         (ExportFormat::RenderedDng, DeepSamples::F32(v)) => {
             let m = meta_src.cloned().unwrap_or_default();
-            return lcc_raw::write_rendered_dng(img.width, img.height, v, &img.space.rgb_space(), &m, embedded.xmp().map(str::to_string))
-                .map_err(|e| e.to_string());
+            let xmp = embedded.xmp().map(str::to_string);
+            if o.metadata == MetadataPolicy::Custom {
+                // the camera's name only when it is ticked and the photo has one; the app's name only with the software group
+                let camera = m.make.is_some() || m.model.is_some();
+                let unique_camera_model = (!camera).then(|| NEUTRAL_CAMERA_MODEL.to_string());
+                let anonymous = !o.metadata_fields.has(MetadataGroup::Software);
+                let opts = lcc_raw::DngWriteOptions { xmp, unique_camera_model, ..Default::default() };
+                return lcc_raw::write_rendered_dng_with(img.width, img.height, v, &img.space.rgb_space(), &m, opts, anonymous)
+                    .map_err(|e| e.to_string());
+            }
+            return lcc_raw::write_rendered_dng(img.width, img.height, v, &img.space.rgb_space(), &m, xmp).map_err(|e| e.to_string());
         }
         (ExportFormat::Exr, DeepSamples::F32(v)) => {
             let primaries = o.exr_primaries.rgb_space();
@@ -2702,8 +2927,11 @@ fn encode_deep_with_alpha(
             let lin: Vec<f32> =
                 v.as_chunks::<3>().0.iter().flat_map(|p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2])).collect();
             let opts = lcc_codecs::ExrOptions { half: o.bit_depth != Some(32), primaries };
+            // (a custom selection without the software group names no app, also when nothing else is written)
+            let anonymous = o.metadata == MetadataPolicy::Custom && !o.metadata_fields.has(MetadataGroup::Software);
             let header = meta_src.map(exr_metadata);
-            return lcc_codecs::encode_exr_with_metadata(w, h, 3, &lin, &opts, header.as_ref()).map_err(|e| e.to_string());
+            let encode = if anonymous { lcc_codecs::encode_exr_anonymous } else { lcc_codecs::encode_exr_with_metadata };
+            return encode(w, h, 3, &lin, &opts, header.as_ref()).map_err(|e| e.to_string());
         }
         (ExportFormat::Avif, DeepSamples::F32(v)) if img.space == OutputSpace::Rec2020 => {
             lcc_codecs::encode_avif_hdr(w, h, v, o.quality, 8, &meta, o.hdr_transfer.codec())
@@ -2766,6 +2994,7 @@ pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalo
         ..Default::default()
     };
     match o.metadata {
+        MetadataPolicy::Custom => return Some(custom_metadata(photo, catalog, o)),
         MetadataPolicy::None => return None,
         MetadataPolicy::Copyright => return Some(out),
         MetadataPolicy::CopyrightContact => {
@@ -2821,6 +3050,175 @@ pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalo
         out.iso = m.iso;
     }
     Some(out)
+}
+
+/// The metadata a custom selection ([`MetadataPolicy::Custom`]) embeds for `photo`: what "All" writes, each field kept
+/// only when its group is ticked; keywords by kind (people, the others); never an orientation (pixels are exported
+/// upright). Remove Location (or a private place) and Remove Person Info still take their fields out. The record is
+/// taken apart field by field: a field added to [`Metadata`] doesn't build until it is given a group here.
+pub fn custom_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Metadata {
+    use MetadataGroup as G;
+    let all = ExportOptions { metadata: MetadataPolicy::All, remove_location: false, remove_person_info: false, ..o.clone() };
+    let full = export_metadata(photo, catalog, &all).unwrap_or_default();
+    let has = |g: G| o.metadata_fields.has(g);
+    fn keep<T>(on: bool, v: T) -> T
+    where
+        T: Default,
+    {
+        if on { v } else { T::default() }
+    }
+    let kw = catalog.export_keyword_kinds(&photo.meta.keywords, has(G::Keywords), has(G::PersonKeywords) && !o.remove_person_info);
+    let Metadata {
+        make,
+        model,
+        serial_number: _,
+        software,
+        lens_make,
+        lens_model,
+        lens_serial_number: _,
+        lens_spec: _,
+        stabilization: _,
+        capture_time,
+        exposure_time,
+        f_number,
+        iso,
+        focal_length,
+        focal_length_35mm: _,
+        flash: _,
+        exposure_bias: _,
+        exposure_program: _,
+        metering_mode: _,
+        white_balance: _,
+        orientation: _,
+        gps,
+        width: _,
+        height: _,
+        artist,
+        copyright,
+        copyright_marked,
+        usage_terms,
+        copyright_url,
+        title,
+        headline,
+        caption,
+        description_writer,
+        category,
+        alt_text,
+        extended_description,
+        sublocation,
+        city,
+        state,
+        country,
+        country_code,
+        contact,
+        keywords: _,
+        supplemental_categories,
+        subject_code,
+        hierarchical_keywords: _,
+        rating,
+        label: _,
+        regions: _,
+        focus: _,
+        fuji_recipe: _,
+        image_number: _,
+        mechanical_shutter_count: _,
+        maker_note_serial: _,
+        maker_note_lens: _,
+        maker_note_iso: _,
+        camera_notes: _,
+    } = full;
+    let mut m = Metadata {
+        make: keep(has(G::Camera), make),
+        model: keep(has(G::Camera), model),
+        lens_make: keep(has(G::Camera), lens_make),
+        lens_model: keep(has(G::Camera), lens_model),
+        software: keep(has(G::Software), software),
+        capture_time: keep(has(G::CaptureTime), capture_time),
+        exposure_time: keep(has(G::Exposure), exposure_time),
+        f_number: keep(has(G::Exposure), f_number),
+        iso: keep(has(G::Exposure), iso),
+        focal_length: keep(has(G::Exposure), focal_length),
+        gps: keep(has(G::Gps), gps),
+        artist: keep(has(G::Creator), artist),
+        copyright: keep(has(G::Copyright), copyright),
+        copyright_marked: keep(has(G::Copyright), copyright_marked),
+        usage_terms: keep(has(G::Copyright), usage_terms),
+        copyright_url: keep(has(G::Copyright), copyright_url),
+        title: keep(has(G::TitleCaption), title),
+        headline: keep(has(G::TitleCaption), headline),
+        caption: keep(has(G::TitleCaption), caption),
+        description_writer: keep(has(G::TitleCaption), description_writer),
+        alt_text: keep(has(G::TitleCaption), alt_text),
+        extended_description: keep(has(G::TitleCaption), extended_description),
+        category: keep(has(G::Categories), category),
+        supplemental_categories: keep(has(G::Categories), supplemental_categories),
+        subject_code: keep(has(G::Categories), subject_code),
+        sublocation: keep(has(G::PlaceNames), sublocation),
+        city: keep(has(G::PlaceNames), city),
+        state: keep(has(G::PlaceNames), state),
+        country: keep(has(G::PlaceNames), country),
+        country_code: keep(has(G::PlaceNames), country_code),
+        contact: keep(has(G::CreatorContact), contact),
+        keywords: kw.flat,
+        hierarchical_keywords: kw.hierarchical,
+        rating: keep(has(G::Rating), rating),
+        // never exported by any choice
+        serial_number: None,
+        lens_serial_number: None,
+        lens_spec: None,
+        stabilization: None,
+        focal_length_35mm: None,
+        flash: None,
+        exposure_bias: None,
+        exposure_program: None,
+        metering_mode: None,
+        white_balance: None,
+        orientation: None,
+        width: None,
+        height: None,
+        label: None,
+        regions: Vec::new(),
+        focus: None,
+        fuji_recipe: None,
+        image_number: None,
+        mechanical_shutter_count: None,
+        maker_note_serial: None,
+        maker_note_lens: None,
+        maker_note_iso: None,
+        camera_notes: None,
+    };
+    if removes_location(photo, catalog, o) {
+        m.clear_location();
+    }
+    m
+}
+
+/// What a custom selection's export of `photo` (named `label`) did not write of what was ticked, beyond what the format
+/// can't hold ([`metadata_left_out`]): the position and place names of a photo inside a private place, what Remove
+/// Location and Remove Person Info took out, and keys this version doesn't know. Nothing for the other choices.
+pub fn custom_notes(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions, label: &str) -> Vec<String> {
+    use MetadataGroup as G;
+    if o.metadata != MetadataPolicy::Custom {
+        return Vec::new();
+    }
+    let has = |g: G| o.metadata_fields.has(g);
+    let mut out = Vec::new();
+    let located = photo.meta.gps.is_some()
+        || [&photo.meta.location, &photo.meta.city, &photo.meta.state, &photo.meta.country].iter().any(|s| !s.trim().is_empty());
+    if (has(G::Gps) || has(G::PlaceNames)) && located {
+        if o.remove_location {
+            out.push(format!("{label}: Remove Location Info is on, so its ticked GPS position and place names were not exported"));
+        } else if photo.meta.gps.is_some_and(|g| catalog.is_private_location(g)) {
+            out.push(format!("{label}: it lies in a private location, so its GPS position and place names were not exported"));
+        }
+    }
+    if has(G::PersonKeywords) && o.remove_person_info {
+        out.push(format!("{label}: Remove Person Info is on, so its person keywords were not exported"));
+    }
+    if !o.metadata_fields.unknown.is_empty() {
+        out.push(format!("{label}: metadata groups this version doesn't know were not exported: {}", o.metadata_fields.unknown.join(", ")));
+    }
+    out
 }
 
 /// Recognized raw XMP location properties make an Original unsafe to copy even when malformed or held
@@ -2975,6 +3373,8 @@ pub struct PreparedExport {
     /// Said in the result's warnings: what was changed from what was asked before any work (a file name cut to fit a
     /// file system, FX-224; a size past the largest written).
     notes: Vec<String>,
+    /// What a custom metadata selection did not write of what was ticked ([`custom_notes`]): said in the warnings.
+    metadata_notes: Vec<String>,
 }
 
 struct RenderWork {
@@ -3088,6 +3488,10 @@ fn prepare_as(
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let (mut file_name, cut) = o.file_name_and_cut(p, seq);
+    // (also for stored settings, a publish service and saved presets, which skip the check of `app.export`)
+    if o.format == ExportFormat::Original && o.metadata == MetadataPolicy::Custom {
+        return Err(format!("{}: {ORIGINAL_CUSTOM}", p.file_name));
+    }
     let mut notes: Vec<String> = cut.then(|| name_cut_warning(&p.file_name, &file_name)).into_iter().collect();
     let source_dir = original_folder(&p.source);
     if let Some(v) = p.video.as_ref().filter(|_| movie && o.format.is_rendered()) {
@@ -3120,6 +3524,7 @@ fn prepare_as(
             gpu: export_gpu(),
             want_hdr: true,
             notes,
+            metadata_notes: Vec::new(),
         });
     }
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
@@ -3207,7 +3612,19 @@ fn prepare_as(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight, mix: export_mix(), gpu: export_gpu(), want_hdr: true, notes })
+    Ok(PreparedExport {
+        photo: id,
+        file_name,
+        source_dir,
+        work,
+        guard,
+        weight,
+        mix: export_mix(),
+        gpu: export_gpu(),
+        want_hdr: true,
+        notes,
+        metadata_notes: session.catalog.photo(id).map(|p| custom_notes(p, &session.catalog, o, &p.file_name)).unwrap_or_default(),
+    })
 }
 
 /// Why video clip `p`'s original file can't be copied under `o`: a movie's location can sit in places no reader here
@@ -3552,6 +3969,12 @@ impl PreparedExport {
     /// library keeps what it was prepared with.
     pub fn refresh_privacy(&mut self, session: &crate::Session) {
         let Some(p) = session.catalog.photo(self.photo) else { return };
+        let opts = match &self.work {
+            Work::Render(r) => Some(&r.opts),
+            Work::File { opts, .. } => Some(&**opts),
+            Work::Video(_) => None,
+        };
+        self.metadata_notes = opts.map(|o| custom_notes(p, &session.catalog, o, &p.file_name)).unwrap_or_default();
         match &mut self.work {
             Work::Render(r) => r.meta = export_metadata(p, &session.catalog, &r.opts),
             Work::Video(_) => {}
@@ -3630,7 +4053,9 @@ impl PreparedExport {
     /// `stop()` says so: a cancelled export stops within a step, not after the photo.
     pub fn run_until(mut self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
         let notes = std::mem::take(&mut self.notes);
+        let metadata_notes = std::mem::take(&mut self.metadata_notes);
         let mut done = self.run_named(stop)?;
+        done.warnings.extend(metadata_notes);
         done.warnings.extend(notes);
         Ok(done)
     }
@@ -3705,6 +4130,7 @@ impl PreparedExport {
                 private_places,
                 camera,
                 refusal,
+                opts,
                 ..
             } => {
                 if let Some(why) = refusal {
@@ -3801,8 +4227,29 @@ impl PreparedExport {
                 // the raw's own geometry is written as it is, so the look (a gain table map included) goes with it whole:
                 // `write_dng` takes it through `for_picture(ActiveArea)`; the lossy compression frames its own picture
                 // (every compression but the lossy one refuses a raw whose opcode lists were not read whole)
-                let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() })
-                    .map_err(|e| format!("{label}: {e}"))?;
+                let dng = if opts.metadata == MetadataPolicy::Custom {
+                    // a custom selection: the camera's make and model only when ticked (its UniqueCameraModel always, which
+                    // the colour depends on), no packet when nothing is left, the app's name only with the software group
+                    let mut unique_camera_model = None;
+                    if !opts.metadata_fields.has(MetadataGroup::Camera) {
+                        let (make, model) = (raw.metadata.make.take().unwrap_or_default(), raw.metadata.model.take().unwrap_or_default());
+                        let name = lcc_raw::dngwrite::unique_camera_model(make.trim(), model.trim());
+                        unique_camera_model = Some(if name.trim().is_empty() { NEUTRAL_CAMERA_MODEL.to_string() } else { name });
+                    }
+                    let o = lcc_raw::DngWriteOptions {
+                        xmp: (!packet.is_empty()).then_some(packet),
+                        compression,
+                        unique_camera_model,
+                        ..Default::default()
+                    };
+                    match opts.metadata_fields.has(MetadataGroup::Software) {
+                        true => lcc_raw::write_dng(&raw, &o),
+                        false => lcc_raw::write_dng_anonymous(&raw, &o),
+                    }
+                } else {
+                    lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() })
+                }
+                .map_err(|e| format!("{label}: {e}"))?;
                 Ok(Exported {
                     file_name,
                     bytes: dng,
