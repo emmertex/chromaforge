@@ -1320,6 +1320,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/edit.rs::section_with::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/edit.rs::set_tat::toast::Targeted adjustment on: drag up or down on the photo · Esc to stop",
    "class": "guidance"
   },

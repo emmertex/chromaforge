@@ -1731,7 +1731,9 @@ pub struct UiState {
     #[serde(skip)]
     pub before_after: BeforeAfter,
     pub thumb_size: f32,
-    /// Open Edit sections by id.
+    /// The open Edit sections in the order they were opened, the last opened last (a control surface follows
+    /// it; Solo Mode keeps it). Whether a section is open is the panel store's (`sectionOpen`'s `panel:<id>`,
+    /// [`Self::section_open`]), and this list follows it.
     pub open_sections: Vec<String>,
     /// Open flyouts (curve, mixer, grading…).
     pub open_flyouts: Vec<String>,
@@ -3877,29 +3879,104 @@ impl UiState {
         }
     }
 
+    /// Whether the Edit section `id` is unfolded: its panel's fold (`panel:<id>`), else its default (Basic and
+    /// Primaries open, the others folded).
     pub fn section_open(&self, id: &str) -> bool {
-        self.open_sections.iter().any(|s| s == id)
+        self.section_open.get(&section_key(id)).copied().unwrap_or(SECTIONS_OPEN_AT_FIRST.contains(&id))
     }
-    pub fn toggle_section(&mut self, id: &str) {
-        if self.section_open(id) {
-            self.open_sections.retain(|s| s != id);
-        } else if self.single_panel {
-            self.solo_section(id);
-        } else {
+    /// Folds or unfolds the Edit section `id`. In Solo Mode, unfolding one folds the other sections.
+    pub fn set_section_open(&mut self, id: &str, open: bool) {
+        if open && self.single_panel {
+            self.fold_sections_but(id);
+        }
+        self.section_open.insert(section_key(id), open);
+        self.open_sections.retain(|s| s != id);
+        if open {
             self.open_sections.push(id.to_string());
         }
     }
+    /// Opens the Edit section `id` and shows its panel if it is hidden: for a command that opens a section to put it
+    /// on screen.
+    pub fn show_section(&mut self, id: &str) {
+        if let Some(p) = crate::module::PanelId::parse(id) {
+            self.hidden_panels.retain(|h| *h != p);
+        }
+        if !self.section_open(id) {
+            self.set_section_open(id, true);
+        }
+    }
+    pub fn toggle_section(&mut self, id: &str) {
+        self.set_section_open(id, !self.section_open(id));
+    }
     /// Opens `id` and closes every other Edit section (⌥-click on a section header).
     pub fn solo_section(&mut self, id: &str) {
-        self.open_sections.clear();
-        self.open_sections.push(id.to_string());
+        self.fold_sections_but(id);
+        self.set_section_open(id, true);
     }
-    /// Turns Solo Mode on or off. Turning it on keeps only the section opened last.
+    /// Opens `id` without making it the section opened last (a control surface keeps following the one it
+    /// follows): the Custom section a tool profile brings.
+    pub fn open_section_first(&mut self, id: &str) {
+        if !self.section_open(id) {
+            self.section_open.insert(section_key(id), true);
+            self.open_sections.insert(0, id.to_string());
+        }
+    }
+    /// Exactly these Edit sections open, opened in this order (a test's or a script's starting point). An id no
+    /// section has is left out.
+    pub fn only_sections_open(&mut self, ids: &[&str]) {
+        self.fold_sections_but("");
+        for id in ids.iter().filter(|id| crate::module::DEVELOP_EDIT.iter().any(|p| p.key() == **id)) {
+            self.section_open.insert(section_key(id), true);
+            self.open_sections.retain(|s| s != id);
+            self.open_sections.push(id.to_string());
+        }
+    }
+    /// The Edit section opened last that is still open and whose panel is shown.
+    pub fn last_opened_section(&self) -> Option<&str> {
+        let shown = |s: &str| !crate::module::PanelId::parse(s).is_some_and(|p| self.hidden_panels.contains(&p));
+        self.open_sections.iter().rev().map(String::as_str).find(|s| self.section_open(s) && shown(s))
+    }
+    fn fold_sections_but(&mut self, keep: &str) {
+        for p in crate::module::DEVELOP_EDIT {
+            let id = p.key();
+            if id != keep && self.section_open(&id) {
+                self.section_open.insert(section_key(&id), false);
+            }
+        }
+        // a section id no panel has (an old file's, a script's) is dropped from the list, with no fold saved for it
+        self.open_sections.retain(|s| s == keep);
+    }
+    /// The open-order list after a load: an older file's list of open sections (from before the sections were
+    /// panels) becomes the panels' folds, once; then the list keeps only the open ones, and gains any open one
+    /// it lacks, at the end.
+    fn adopt_open_sections(&mut self) {
+        let has_folds = crate::module::DEVELOP_EDIT.iter().any(|p| self.section_open.contains_key(&section_key(&p.key())));
+        if !has_folds {
+            for p in crate::module::DEVELOP_EDIT {
+                let id = p.key();
+                let open = self.open_sections.contains(&id);
+                if open != SECTIONS_OPEN_AT_FIRST.contains(&id.as_str()) {
+                    self.section_open.insert(section_key(&id), open);
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let list = std::mem::take(&mut self.open_sections);
+        self.open_sections = list.into_iter().filter(|s| self.section_open(s) && seen.insert(s.clone())).take(64).collect();
+        for p in crate::module::DEVELOP_EDIT {
+            let id = p.key();
+            if self.section_open(&id) && !self.open_sections.contains(&id) {
+                self.open_sections.push(id);
+            }
+        }
+    }
+    /// Turns Solo Mode on or off (one setting for every panel, the Edit sections' too). Turning it on keeps only
+    /// the section opened last.
     pub fn set_single_panel(&mut self, on: bool) {
         self.single_panel = on;
         if on {
-            let keep = self.open_sections.len().saturating_sub(1);
-            self.open_sections.drain(..keep);
+            let keep = self.last_opened_section().unwrap_or_default().to_string();
+            self.fold_sections_but(&keep);
         }
     }
     /// Whether the preset / profile group `key` is unfolded: as the user left it, else open only
@@ -3987,6 +4064,7 @@ impl UiState {
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
         self.clamp_ranges();
+        self.adopt_open_sections();
         self.sidebar.adopt_collapsed(&self.collapsed_sidebar);
         self.collapsed_sidebar.retain(|id| id.starts_with("panel:"));
         // A settings file written before Develop had its Classic column knows nothing of the
@@ -4116,6 +4194,14 @@ impl UiState {
             self.settings.sync_preview_keep_mb = AppSettings::default().sync_preview_keep_mb;
         }
     }
+}
+
+/// The Edit sections unfolded when nothing says otherwise.
+const SECTIONS_OPEN_AT_FIRST: [&str; 2] = ["light", "primaries"];
+
+/// Where an Edit section's fold is kept: its panel's (`panel:<id>`, as `panels::classic` names it).
+fn section_key(id: &str) -> String {
+    format!("panel:{id}")
 }
 
 /// The `sectionOpen` map, keeping only `name: true|false` entries (anything else is ignored).

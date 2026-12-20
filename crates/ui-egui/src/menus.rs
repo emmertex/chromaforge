@@ -251,19 +251,20 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("panel.collapseRight", "Show/Hide Right Panel", None, "Window>Panels"),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
     // Lightroom Classic's ⌘1–⌘9, top to bottom (the fork's Tone Curve, Color Mixer, Color Grading and Transform are
-    // in `menus_fork`; Color, split into those, stays a command for older scripts)
-    ("section.light", "Basic", Some("Cmd+1"), "Window>Edit Sections"),
+    // in `menus_fork`; Color, split into those, stays a command for older scripts). Window ▸ Edit Panels lists them in
+    // Develop, in the panels' order (`menubar::expanded`)
+    ("section.light", "Basic", Some("Cmd+1"), ""),
     ("section.color", "Color", None, ""),
-    ("section.effects", "Effects", Some("Cmd+8"), "Window>Edit Sections"),
-    ("section.detail", "Detail", Some("Cmd+5"), "Window>Edit Sections"),
-    ("section.optics", "Lens Corrections", Some("Cmd+6"), "Window>Edit Sections"),
-    ("section.calibration", "Calibration", Some("Cmd+9"), "Window>Edit Sections"),
-    ("section.retouch", "Retouch", None, "Window>Edit Sections"),
+    ("section.effects", "Effects", Some("Cmd+8"), ""),
+    ("section.detail", "Detail", Some("Cmd+5"), ""),
+    ("section.optics", "Lens Corrections", Some("Cmd+6"), ""),
+    ("section.calibration", "Calibration", Some("Cmd+9"), ""),
+    ("section.retouch", "Retouch", None, ""),
     // {on?}; no params toggles. Opening one Edit section closes the others.
-    ("view.soloSections", "Solo Mode", None, "Window>Edit Sections"),
+    ("view.soloSections", "Solo Mode", None, "Window>Edit Panels"),
     // {on?} (no params toggles) or {section}: Light, Color, Color Grading, Effects, Detail in the
     // Masking panel; opening one folds the others (issue #1305)
-    ("mask.solo", "Solo Mode in Masks", None, "Window>Edit Sections"),
+    ("mask.solo", "Solo Mode in Masks", None, "Window>Edit Panels"),
     ("tool.brush", "Brush", Some("B"), "Window>Tools"),
     ("tool.linear", "Linear Gradient", Some("L"), "Window>Tools"),
     ("tool.radial", "Radial Gradient", Some("R"), "Window>Tools"),
@@ -826,9 +827,7 @@ fn color_mixer_layout(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     crate::panels::edit::drop_hidden_mixer_tool(app);
     app.ui.right = RightPanel::Edit;
     app.ui.view = ViewMode::Detail;
-    if !app.ui.section_open("mixer") {
-        app.ui.toggle_section("mixer");
-    }
+    app.ui.show_section("mixer");
     let tab = if app.ui.flyout_open("pointColor") { "point" } else { "mixer" };
     Ok(json!({"tab": tab, "adjust": app.ui.mixer_adjust, "group": app.ui.mixer_group, "band": app.ui.mixer_mode}))
 }
@@ -2363,16 +2362,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if !UI_COMMANDS.iter().any(|c| c.0 == s) {
                 return Err(format!("{s}: no such Edit section"));
             }
-            let sec = &s["section.".len()..];
-            // in Library there is no Edit panel to open a section of
-            if !crate::module::show_edit_for_section(app) {
-                return Ok(Value::Null);
-            }
-            if solo == Some(true) {
-                app.ui.solo_section(sec);
-            } else {
-                app.ui.toggle_section(sec);
-            }
+            crate::module::run_section(app, &s["section.".len()..], solo == Some(true));
             Ok(Value::Null)
         }),
         s if s.starts_with("tool.") => {

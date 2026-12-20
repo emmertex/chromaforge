@@ -18,7 +18,7 @@ fn transform() -> Headless {
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.app.ui.open_sections = vec!["geometry".to_string()];
+    h.app.ui.only_sections_open(&["geometry"]);
     h.settle(SETTLE);
     if rect(&h, "button:upright-off").is_none() {
         let r = h.request("engine.execute", json!({"command": "panel.crop"}), T);
@@ -73,7 +73,7 @@ fn transform_section() -> Headless {
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.right = RightPanel::Edit;
-    h.app.ui.open_sections = vec!["geometry".to_string()];
+    h.app.ui.only_sections_open(&["geometry"]);
     h.settle(SETTLE);
     assert!(rect(&h, "icon:uprightGuidedTool").is_some(), "Transform's Upright row is on screen");
     h
