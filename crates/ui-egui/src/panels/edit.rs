@@ -19,20 +19,39 @@ use crate::theme::Tokens;
 pub(crate) mod look_rows;
 use crate::widgets::{BAND_COLORS, SliderOut, divider, flyout_row, hex, register, section_header, slider, text_button};
 
-pub fn apply_slider_out(app: &mut LccApp, spec: &ControlSpec, out: SliderOut, mut set: impl FnMut(&mut LccApp, f64) -> Result<Value, String>) {
+/// What a slider did (drag start, new value, drag end, reset), as commands. The one chokepoint for every slider of the
+/// panels: a command that fails is told of (one error toast per interaction, see [`LccApp::report_once`]), and the
+/// interaction is closed whether or not the value was set, so a failing slider never leaves one open.
+///
+/// The error toast needs the frame's context: `app.tasks.repaint` is the one the last frame kept. A caller that has the
+/// context at hand uses [`apply_slider_out_in`].
+pub fn apply_slider_out(app: &mut LccApp, spec: &ControlSpec, out: SliderOut, set: impl FnMut(&mut LccApp, f64) -> Result<Value, String>) {
+    let ctx = app.tasks.repaint.clone().unwrap_or_default();
+    apply_slider_out_in(app, &ctx, spec, out, set);
+}
+
+/// [`apply_slider_out`] with the context of the frame the slider is drawn in.
+pub fn apply_slider_out_in(
+    app: &mut LccApp,
+    ctx: &egui::Context,
+    spec: &ControlSpec,
+    out: SliderOut,
+    mut set: impl FnMut(&mut LccApp, f64) -> Result<Value, String>,
+) {
     if out.drag_started || out.reset || out.value.is_some() {
         app.ui.put_away_picker();
     }
     if out.drag_started && !out.reset {
         app.end_midi_interaction();
-        let _ = app.run("develop.beginInteraction", json!({"label": spec.label}));
+        app.run_reported(ctx, "develop.beginInteraction", json!({"label": spec.label}));
         app.ui.dragging_control = Some(spec.id.to_string());
     }
     if let Some(v) = out.value {
-        let _ = set(app, v);
+        let result = set(app, v);
+        app.report_once(ctx, result);
     }
     if out.drag_stopped || out.reset {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(ctx, "develop.endInteraction", json!({}));
         app.ui.dragging_control = None;
     }
 }
@@ -65,7 +84,7 @@ fn draw_control(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &s
     let own = photo_default_spec(app, spec);
     let spec = own.as_ref().unwrap_or(spec);
     let out = slider(ui, spec, v, enabled && ui.is_enabled(), label);
-    apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
+    apply_slider_out_in(app, ui.ctx(), spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
 }
 
 pub(crate) fn photo_default_spec(app: &LccApp, spec: &ControlSpec) -> Option<ControlSpec> {
@@ -86,6 +105,25 @@ pub(crate) fn card_group(ui: &mut egui::Ui, name: &str, classic_title: bool, add
             sub_title(ui, name);
         }
         add(ui);
+    }
+}
+
+/// A named group of rows that is a card in the new look and a divider with the rows padded elsewhere: the shape the Masks and
+/// Remove panels each spelled out by hand (`lay` is [`crate::panels::look_rows::Lay::of`] of the `Ui`, `None` outside the new
+/// look; `name` titles the card at the panel's margin).
+// (no Develop section draws this shape: the Masks and Remove panels take it over from their copies)
+#[allow(dead_code)]
+pub(crate) fn card_or_padded(ui: &mut egui::Ui, lay: Option<crate::panels::look_rows::Lay>, name: Option<&str>, add: impl FnOnce(&mut egui::Ui)) {
+    use crate::panels::look_rows as cards;
+    match lay {
+        Some(lay) => {
+            cards::card(ui, name.map(|n| (crate::i18n::tr(n), lay.cols.margin)), add);
+            cards::between(ui);
+        }
+        None => {
+            divider(ui);
+            super::right::padded(ui, add);
+        }
     }
 }
 
@@ -241,9 +279,9 @@ fn histogram_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     let tip = histogram_tip(app, ui, label, "view.histogram.float");
     let icon_clicked = histogram_icon(ui, icon_rect, "histogram:float", icon, false, &tip).clicked();
     if icon_clicked {
-        let _ = app.run("view.histogram.float", json!({"on": on}));
+        app.run_reported(ui.ctx(), "view.histogram.float", json!({"on": on}));
     } else if resp.on_hover_text(bar_tip).clicked() {
-        let _ = app.run(bar_command, if bar_command == "view.histogram.float" { json!({"on": false}) } else { json!({}) });
+        app.run_reported(ui.ctx(), bar_command, if bar_command == "view.histogram.float" { json!({"on": false}) } else { json!({}) });
     }
 }
 
@@ -293,7 +331,7 @@ fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
             histogram(app, ui, id);
         });
     if !open {
-        let _ = app.run("view.histogram.float", json!({"on": false}));
+        app.run_reported(ctx, "view.histogram.float", json!({"on": false}));
     }
 }
 
@@ -309,6 +347,10 @@ fn only_section(ui: &egui::Ui) -> Option<String> {
     ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new(ONLY_SECTION)))
 }
 
+/// The Develop panel's sections and rows. Three notions of "dense" meet in it: `Tokens::dense` (the compact tokens:
+/// smaller rows and type, which the new look shares), `look::active(ctx)` / `look::dense(ui)` (the new look itself, the
+/// Compact layout: the kit's rows, cards and bars) and `dense` below (the new look drawn for the whole panel, not for a
+/// single section shown on its own in the dock).
 pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let only = only_section(ui);
@@ -348,7 +390,7 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let video = crate::video_ui::photo_is_video(app, id);
     let custom = app.ui.settings.tool_profiles.active().custom.clone();
     if full && !custom.is_empty() {
-        section_with(app, ui, &d, crate::tool_profiles::CUSTOM, "Custom", false, None, |app, ui, d| {
+        section_with(app, ui, &d, crate::tool_profiles::CUSTOM, false, None, |app, ui, d| {
             ui.push_id("toolProfileCustom", |ui| {
                 for c in &custom {
                     custom_control(app, ui, d, c, raw);
@@ -357,8 +399,9 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.add_space(8.0);
         });
     }
-    let basic_switch = !d.section_enabled("light") || !d.section_enabled("color");
-    section_with(app, ui, &d, "light", "Basic", basic_switch, None, |app, ui, d| {
+    // (no eye while Basic is on; one appears when it or Color has been turned off by a command or a sidecar, to turn them on)
+    let basic_switch = !eye_on(&d, "light");
+    section_with(app, ui, &d, "light", basic_switch, None, |app, ui, d| {
         if full {
             if let Some(s) = crate::look::dense(ui) {
                 ui.add_space(s.grid.pad - s.grid.step);
@@ -432,22 +475,22 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
     if crate::tool_profiles::witchcraft_shown(app) {
         if shows("primaries") {
-            section_with(app, ui, &d, "primaries", "Primaries", true, Some("Witchcraft"), |app, ui, d| {
+            section_with(app, ui, &d, "primaries", true, Some("Witchcraft"), |app, ui, d| {
                 super::witchcraft::primaries(app, ui, d);
                 end_pad(ui);
             });
         }
         if shows("hsl") && !crate::is_bw(&d) {
-            section_with(app, ui, &d, "hsl", "HSL Curves", true, Some("Witchcraft"), |app, ui, d| {
+            section_with(app, ui, &d, "hsl", true, Some("Witchcraft"), |app, ui, d| {
                 super::witchcraft::hsl_curves(app, ui, d);
                 end_pad(ui);
             });
         }
     }
-    section(app, ui, &d, "levels", "Levels", |app, ui, d| {
+    section(app, ui, &d, "levels", |app, ui, d| {
         super::levels::levels(app, ui, id, d);
     });
-    section(app, ui, &d, "toneEq", "Tone Equalizer", |app, ui, d| {
+    section(app, ui, &d, "toneEq", |app, ui, d| {
         sub_title(ui, crate::i18n::tr("Exposure by Luminance"));
         for c in lcc_develop::controls::in_section(lcc_develop::Section::ToneEq).take(lcc_develop::tone_eq::BANDS) {
             control(app, ui, d, c.id, true);
@@ -459,11 +502,11 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         ui.add_space(8.0);
     });
-    section(app, ui, &d, "curve", "Tone Curve", |app, ui, d| {
+    section(app, ui, &d, "curve", |app, ui, d| {
         curve_editor(app, ui, id, d, CurveTarget::Photo);
         end_pad(ui);
     });
-    section(app, ui, &d, "mixer", "Color Mixer", |app, ui, d| {
+    section(app, ui, &d, "mixer", |app, ui, d| {
         let point = !crate::is_bw(d) && app.ui.flyout_open("pointColor");
         // the new look: Mixer and Point Color are tabs on the card that holds them
         if let Some(s) = crate::look::dense(ui) {
@@ -507,11 +550,11 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         end_pad(ui);
     });
-    section(app, ui, &d, "grading", "Color Grading", |app, ui, d| {
+    section(app, ui, &d, "grading", |app, ui, d| {
         plain_card(ui, |ui| grading(app, ui, d, id));
         end_pad(ui);
     });
-    section(app, ui, &d, "detail", "Detail", |app, ui, d| {
+    section(app, ui, &d, "detail", |app, ui, d| {
         // Compact: the sharpening sliders under their caption, with short names
         card_group(ui, "Sharpening", false, |ui| {
             for c in ["detail.sharpenAmount", "detail.sharpenRadius", "detail.sharpenDetail", "detail.sharpenMasking"] {
@@ -556,11 +599,11 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 |ui| {
                     let mut on = d.detail.nr_outliers;
                     if super::settings::check(ui, "detail.nrOutliers", &mut on, "Remove Hot Pixels") {
-                        let _ = app.run("develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
+                        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
                     }
                     let mut fix = d.sensor.fixes_pixels();
                     if super::settings::check(ui, "sensor.pixelFix", &mut fix, "Fix Hot and Dead Pixels") {
-                        let _ = app.run("develop.set", json!({"control": "sensor.pixelFix", "value": if fix { 1.0 } else { 0.0 }}));
+                        app.run_reported(ui.ctx(), "develop.set", json!({"control": "sensor.pixelFix", "value": if fix { 1.0 } else { 0.0 }}));
                     }
                     if let Some(px) = app.session.source_info(id).pixels.filter(|p| p.on) {
                         let label = px.body.as_deref().map(lcc_engine::sensor_maps::body_label).unwrap_or_default();
@@ -597,7 +640,7 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                         let tip = "How clipped highlights are rebuilt: Rebuild uses the colour of reliable detail nearby; Inpaint Opposed and Guided Laplacian are darktable's methods";
                         r.response.on_hover_text(crate::i18n::tr(tip));
                         if let Some(i) = r.inner.flatten() {
-                            let _ = app.run("develop.set", json!({"control": "sensor.highlightMode", "value": i as f64}));
+                            app.run_reported(ui.ctx(), "develop.set", json!({"control": "sensor.highlightMode", "value": i as f64}));
                         }
                     });
                 },
@@ -605,11 +648,11 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         end_pad(ui);
     });
-    section(app, ui, &d, "retouch", "Retouch", |app, ui, d| super::retouch::panel(app, ui, d, id));
+    section(app, ui, &d, "retouch", |app, ui, d| super::retouch::panel(app, ui, d, id));
     if d.optics.lens_profile && app.session.lens_profiles_stale(id) {
         let _ = app.session.refresh_lens_profiles(&[id]);
     }
-    section(app, ui, &d, "optics", "Lens Corrections", |app, ui, d| {
+    section(app, ui, &d, "optics", |app, ui, d| {
         let has_lens = app.session.catalog.photo(id).is_some_and(|p| lcc_engine::media::render_lens(p).is_some());
         let default_row = shown_here(app, ui, "option:newPhotoDefault");
         if dense {
@@ -675,9 +718,9 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         end_pad(ui);
     });
-    section(app, ui, &d, "lensBlur", "Lens Blur", lens_blur_body);
-    section(app, ui, &d, "geometry", "Transform", |app, ui, _| super::right::transform_body(app, ui, id));
-    section(app, ui, &d, "effects", "Effects", |app, ui, d| {
+    section(app, ui, &d, "lensBlur", lens_blur_body);
+    section(app, ui, &d, "geometry", |app, ui, _| super::right::transform_body(app, ui, id));
+    section(app, ui, &d, "effects", |app, ui, d| {
         card_group(ui, "Vignette", true, |ui| {
             if shown_here(app, ui, "option:vignetteStyle") {
                 use lcc_develop::VignetteStyle as V;
@@ -688,19 +731,10 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 ];
                 let items: Vec<(&str, &str)> = styles.iter().map(|(_, l, k)| (*l, *k)).collect();
                 let active = styles.iter().position(|(v, _, _)| *v == d.vignette.style);
-                let chosen = if crate::look::active(ui.ctx()) {
-                    look_rows::choice_row(ui, "vignetteStyle", &items, active, Some("Style"), 3)
-                } else {
-                    let mut chosen = None;
-                    egui::Frame::NONE
-                        .inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3))
-                        .show(ui, |ui| {
-                            chosen = crate::widgets::segmented(ui, "vignetteStyle", &items, active, 3);
-                        });
-                    chosen
-                };
+                let chosen = enum_chooser(ui, "vignetteStyle", &items, active, Some("Style"), 3);
                 if let Some((style, ..)) = chosen.and_then(|i| styles.get(i)) {
-                    let _ = app.run(
+                    app.run_reported(
+                        ui.ctx(),
                         "develop.merge",
                         serde_json::json!({"settings": {"vignette": {"style": serde_json::to_value(style).unwrap_or_default()}}}),
                     );
@@ -717,20 +751,13 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 let modes = [(G::Screen, "glow composite|Screen", "screen"), (G::Add, "glow composite|Add", "add")];
                 let items: Vec<(&str, &str)> = modes.iter().map(|(_, l, k)| (*l, *k)).collect();
                 let active = modes.iter().position(|(v, _, _)| *v == d.glow.mode);
-                let chosen = if crate::look::active(ui.ctx()) {
-                    look_rows::choice_row(ui, "glowComposite", &items, active, Some("Mode"), 2)
-                } else {
-                    let mut chosen = None;
-                    egui::Frame::NONE
-                        .inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3))
-                        .show(ui, |ui| {
-                            chosen = crate::widgets::segmented(ui, "glowComposite", &items, active, 2);
-                        });
-                    chosen
-                };
+                let chosen = enum_chooser(ui, "glowComposite", &items, active, Some("Mode"), 2);
                 if let Some((mode, ..)) = chosen.and_then(|i| modes.get(i)) {
-                    let _ =
-                        app.run("develop.merge", serde_json::json!({"settings": {"glow": {"mode": serde_json::to_value(mode).unwrap_or_default()}}}));
+                    app.run_reported(
+                        ui.ctx(),
+                        "develop.merge",
+                        serde_json::json!({"settings": {"glow": {"mode": serde_json::to_value(mode).unwrap_or_default()}}}),
+                    );
                 }
             }
             for c in ["glow.amount", "glow.threshold", "glow.spread", "glow.gain", "glow.gamma", "glow.ratio", "glow.recovery"] {
@@ -762,7 +789,7 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         });
         end_pad(ui);
     });
-    section(app, ui, &d, "calibration", "Calibration", |app, ui, d| {
+    section(app, ui, &d, "calibration", |app, ui, d| {
         card_group(ui, "Shadows", true, |ui| {
             control_as(app, ui, d, "calibration.shadowsTint", true, Some("Tint"));
         });
@@ -779,6 +806,19 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     ui.add_space(40.0);
     ui.ctx().data_mut(|m| m.remove::<bool>(egui::Id::new(TOOL_FILTER)));
+}
+
+/// A choice among a few named values (Vignette Style, Glow Composite): in the new look the kit's joined keys under the
+/// row's name, elsewhere the segmented switch. The index of the one picked.
+fn enum_chooser(ui: &mut egui::Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, name: Option<&str>, per_row: usize) -> Option<usize> {
+    if crate::look::active(ui.ctx()) {
+        return look_rows::choice_row(ui, id, items, active, name, per_row);
+    }
+    let mut chosen = None;
+    egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(ui, |ui| {
+        chosen = crate::widgets::segmented(ui, id, items, active, per_row);
+    });
+    chosen
 }
 
 /// A tick box row: in the new look in the control column, elsewhere egui's checkbox. True when changed.
@@ -798,11 +838,11 @@ fn lens_checks(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSett
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }, 3, 3)).show(ui, |ui| {
         let mut ca = d.optics.remove_ca;
         if check_row(ui, "optics.removeCa", "Remove Chromatic Aberration", &mut ca) {
-            let _ = app.run("develop.merge", json!({"settings": {"optics": {"remove_ca": ca}}, "label": "Remove CA"}));
+            app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"optics": {"remove_ca": ca}}, "label": "Remove CA"}));
         }
         let mut lp = d.optics.lens_profile;
         if check_row(ui, "optics.lensProfile", "Enable Lens Corrections", &mut lp) {
-            let _ = app.run("develop.merge", json!({"settings": {"optics": {"lens_profile": lp}}, "label": "Lens Corrections"}));
+            app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"optics": {"lens_profile": lp}}, "label": "Lens Corrections"}));
         }
         if lp {
             lens_note(app, ui, id, has_lens);
@@ -870,12 +910,10 @@ pub(super) fn tool_profile_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     let r = ui.button(crate::i18n::tr("Edit Tool Profiles…"));
     register(ui.ctx(), "toolProfileMenu:settings", r.rect);
     if r.clicked() {
-        let _ = app.run("app.settings", json!({"tab": "develop"}));
+        app.run_reported(ui.ctx(), "app.settings", json!({"tab": "develop"}));
     }
-    if let Some(pid) = pick
-        && let Err(e) = app.run("view.toolProfile", json!({"id": pid}))
-    {
-        app.toast_error(ui.ctx(), e);
+    if let Some(pid) = pick {
+        app.run_reported(ui.ctx(), "view.toolProfile", json!({"id": pid}));
     }
 }
 
@@ -909,7 +947,7 @@ fn tool_profile_row(app: &mut LccApp, ui: &mut egui::Ui) {
                 )
                 .clicked()
                 {
-                    let _ = app.run("app.settings", json!({"tab": "develop"}));
+                    app.run_reported(ui.ctx(), "app.settings", json!({"tab": "develop"}));
                 }
             });
         });
@@ -921,11 +959,11 @@ fn custom_control(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: 
     match id {
         "wb.temp" if !raw => {
             let out = slider(ui, &REL_TEMP, k_to_rel(d.wb.temp), true, None);
-            apply_slider_out(app, &REL_TEMP, out, |app, v| app.run("develop.set", json!({"control": "wb.temp", "value": rel_to_k(v)})));
+            apply_slider_out_in(app, ui.ctx(), &REL_TEMP, out, |app, v| app.run("develop.set", json!({"control": "wb.temp", "value": rel_to_k(v)})));
         }
         "wb.tint" if !raw => {
             let out = slider(ui, &REL_TINT, d.wb.tint.clamp(-100.0, 100.0), true, None);
-            apply_slider_out(app, &REL_TINT, out, |app, v| app.run("develop.set", json!({"control": "wb.tint", "value": v})));
+            apply_slider_out_in(app, ui.ctx(), &REL_TINT, out, |app, v| app.run("develop.set", json!({"control": "wb.tint", "value": v})));
         }
         _ => draw_control(app, ui, d, id, true, None),
     }
@@ -964,25 +1002,25 @@ fn treatment_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSe
                     )
                     .clicked()
                     {
-                        let _ = app.run("panel.profiles", json!({}));
+                        app.run_reported(ui.ctx(), "panel.profiles", json!({}));
                     }
                 }
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = if dense { 4.0 } else { 8.0 };
                     if text_button(ui, "hdr", crate::i18n::tr("HDR"), d.hdr.enabled).on_hover_text(hdr_button_tip(app.hdr_display_sdr)).clicked() {
-                        let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
+                        app.run_reported(ui.ctx(), "develop.hdr", json!({"enabled": !d.hdr.enabled}));
                     }
                     let (sep, _) = ui.allocate_exact_size(vec2(1.0, if dense { 14.0 } else { 18.0 }), Sense::hover());
                     ui.painter().vline(sep.center().x, sep.y_range(), egui::Stroke::new(1.0, t.button_border));
                     let bw = crate::is_bw(d);
                     if text_button(ui, "treatment-bw", crate::i18n::tr("B&W"), bw).on_hover_text(crate::i18n::tr("Black & White")).clicked() {
-                        let _ = app.run("develop.treatment", json!({"bw": !bw}));
+                        app.run_reported(ui.ctx(), "develop.treatment", json!({"bw": !bw}));
                     }
                     let applied = app.session.auto_is_current(id);
                     let r = ui.add_enabled_ui(!applied, |ui| text_button(ui, "auto", crate::i18n::tr("Auto"), false)).inner;
                     if r.clicked() {
-                        let _ = app.run("develop.auto", json!({}));
+                        app.run_reported(ui.ctx(), "develop.auto", json!({}));
                     }
                 });
             });
@@ -1013,7 +1051,7 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
                 ui.label(egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n)).color(t.accent).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if text_button(ui, "autoSyncOff", crate::i18n::tr("Turn Off"), false).clicked() {
-                        let _ = app.run("develop.autoSync", json!({"on": false}));
+                        app.run_reported(ui.ctx(), "develop.autoSync", json!({"on": false}));
                     }
                 });
             });
@@ -1030,7 +1068,11 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             let r = ui.checkbox(&mut on, crate::i18n::tr("Camera local tone mapping"));
             crate::widgets::register(ui.ctx(), "check:profile.cameraLocalTone", r.rect);
             if r.on_hover_text(crate::i18n::tr("Apply the local tone mapping stored in the raw (Apple ProRAW), as the camera renders it")).changed() {
-                let _ = app.run("develop.merge", json!({"settings": {"profile": {"camera_local_tone": on}}, "label": "Camera Local Tone Mapping"}));
+                app.run_reported(
+                    ui.ctx(),
+                    "develop.merge",
+                    json!({"settings": {"profile": {"camera_local_tone": on}}, "label": "Camera Local Tone Mapping"}),
+                );
             }
         });
     }
@@ -1056,7 +1098,11 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             let tip = "Start from the colour measured for this camera model instead of the look fitted to the camera's JPEG";
             if r.on_hover_text(crate::i18n::tr(tip)).changed() {
                 let mode = if on { "colorimetric" } else { "auto" };
-                let _ = app.run("develop.merge", json!({"settings": {"profile": {"camera_colour": mode}}, "label": "Calibrated Camera Colour"}));
+                app.run_reported(
+                    ui.ctx(),
+                    "develop.merge",
+                    json!({"settings": {"profile": {"camera_colour": mode}}, "label": "Calibrated Camera Colour"}),
+                );
             }
         });
     }
@@ -1136,7 +1182,7 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
         }
     });
     if let Some(id) = picked {
-        let _ = app.run("develop.merge", json!({"settings": {"profile": {"base_curve": id}}, "label": "Base Curve"}));
+        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"profile": {"base_curve": id}}, "label": "Base Curve"}));
     }
 }
 
@@ -1197,10 +1243,8 @@ fn lens_blur_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let dim = Tokens::get(ui.ctx()).text_dim;
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }, 3, 3)).show(ui, |ui| {
         let mut on = lb.enabled;
-        if super::settings::check(ui, "lensBlur.enabled", &mut on, "Apply")
-            && let Err(e) = app.run("lensBlur.set", json!({"enabled": on}))
-        {
-            app.toast_error(ui.ctx(), e);
+        if super::settings::check(ui, "lensBlur.enabled", &mut on, "Apply") {
+            app.run_reported(ui.ctx(), "lensBlur.set", json!({"enabled": on}));
         }
         let note = if lcc_pipeline::depth_model::has_depth_model() {
             "Depth: estimated by the depth model."
@@ -1219,7 +1263,7 @@ fn lens_blur_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         if lb.focus.is_some() {
             ui.add_space(2.0);
             if crate::widgets::text_button(ui, "lensBlurClearFocus", "Clear Focus", false).clicked() {
-                let _ = app.run("lensBlur.set", json!({"focus": null}));
+                app.run_reported(ui.ctx(), "lensBlur.set", json!({"focus": null}));
             }
         }
     });
@@ -1233,7 +1277,7 @@ fn lens_blur_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         chosen = crate::widgets::segmented(ui, "lensBlurBokeh", &items, shapes.iter().position(|b| *b == lb.bokeh), shapes.len());
     });
     if let Some(b) = chosen.and_then(|i| shapes.get(i)) {
-        let _ = app.run("lensBlur.set", json!({"bokeh": b.name()}));
+        app.run_reported(ui.ctx(), "lensBlur.set", json!({"bokeh": b.name()}));
     }
     sub_title(ui, crate::i18n::tr("Focal Range"));
     control(app, ui, d, "lensBlur.focalDistance", lb.enabled && lb.focus.is_none());
@@ -1255,23 +1299,95 @@ pub fn group<R>(ui: &mut egui::Ui, title: Option<&str>, add: impl FnOnce(&mut eg
     add(ui)
 }
 
+/// The sections the Develop panel draws, in the order of their bars: the id (what `section.<id>`, the eye, the open
+/// state and the tool profiles call it) and the title on the bar. The one list: [`section`] looks its title up here, and
+/// the tool profiles' groups ([`crate::tool_profiles::GROUPS`]) are held to it by a test.
+pub(crate) const SECTIONS: &[(&str, &str)] = &[
+    (crate::tool_profiles::CUSTOM, "Custom"),
+    ("light", "Basic"),
+    ("primaries", "Primaries"),
+    ("hsl", "HSL Curves"),
+    ("levels", "Levels"),
+    ("toneEq", "Tone Equalizer"),
+    ("curve", "Tone Curve"),
+    ("mixer", "Color Mixer"),
+    ("grading", "Color Grading"),
+    ("detail", "Detail"),
+    ("retouch", "Retouch"),
+    ("optics", "Lens Corrections"),
+    ("lensBlur", "Lens Blur"),
+    ("geometry", "Transform"),
+    ("effects", "Effects"),
+    ("calibration", "Calibration"),
+    (lcc_develop::PLUGIN_FILTERS_SECTION, "Plug-in Filters"),
+];
+
+/// The title of the section `id` (its bar's text, before translation); the id itself for one that is not in
+/// [`SECTIONS`], so a new section is drawn with a visible (if raw) name rather than none.
+pub(crate) fn section_title(id: &str) -> &str {
+    SECTIONS.iter().find(|(s, _)| *s == id).map_or(id, |(_, title)| title)
+}
+
+/// The sections one section's eye switches: Basic holds Color's white balance, presence and mixers as well (the `color`
+/// section has no bar of its own), so its eye shows and switches both.
+fn eye_sections(id: &str) -> &'static [&'static str] {
+    match id {
+        "light" => &["light", "color"],
+        _ => &[],
+    }
+}
+
+/// Whether the eye of section `id` reads as on: every section it switches is on.
+fn eye_on(d: &DevelopSettings, id: &str) -> bool {
+    let held = eye_sections(id);
+    if held.is_empty() { d.section_enabled(id) } else { held.iter().all(|s| d.section_enabled(s)) }
+}
+
+/// Turns the sections of `id`'s eye on or off: one command for one section, one undo step for the several of Basic.
+pub(crate) fn set_eye(app: &mut LccApp, ctx: &egui::Context, id: &str, on: bool) {
+    let held = eye_sections(id);
+    if held.is_empty() {
+        app.run_reported(ctx, "develop.sectionEnabled", json!({"section": id, "enabled": on}));
+        return;
+    }
+    app.run_reported(ctx, "develop.beginInteraction", json!({"label": "Toggle Section"}));
+    for section in held {
+        app.run_reported(ctx, "develop.sectionEnabled", json!({"section": section, "enabled": on}));
+    }
+    app.run_reported(ctx, "develop.endInteraction", json!({}));
+}
+
+/// The Solo Mode check box in a section header's context menu: `on` is whether it is on now, `reg` its widget id and
+/// `command` the command that turns it on or off (`{on: bool}`); a failure is told of.
+pub(crate) fn section_solo_menu(app: &mut LccApp, resp: &egui::Response, on: bool, reg: &str, command: &str) {
+    crate::widgets::context_menu(resp, |ui| {
+        let mut solo = on;
+        let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
+        register(ui.ctx(), reg.to_string(), item.rect);
+        if item.clicked() {
+            app.run_reported(ui.ctx(), command, json!({"on": solo}));
+            ui.close();
+        }
+    });
+}
+
 pub(crate) fn section(
     app: &mut LccApp,
     ui: &mut egui::Ui,
     d: &DevelopSettings,
     id: &str,
-    title: &str,
     body: impl FnOnce(&mut LccApp, &mut egui::Ui, &DevelopSettings),
 ) {
-    section_with(app, ui, d, id, title, true, None, body);
+    section_with(app, ui, d, id, true, None, body);
 }
 
+/// One section of the panel: its bar (titled from [`SECTIONS`]; the fold, the eye when `switch`, a badge) and, open, its
+/// body.
 pub(crate) fn section_with(
     app: &mut LccApp,
     ui: &mut egui::Ui,
     d: &DevelopSettings,
     id: &str,
-    title: &str,
     switch: bool,
     badge: Option<&str>,
     body: impl FnOnce(&mut LccApp, &mut egui::Ui, &DevelopSettings),
@@ -1287,28 +1403,17 @@ pub(crate) fn section_with(
         return;
     }
     let open = app.ui.section_open(id);
-    let (resp, toggled) = section_header(ui, id, title, open, switch.then(|| d.section_enabled(id)), badge);
+    let (resp, toggled) = section_header(ui, id, section_title(id), open, switch.then(|| eye_on(d, id)), badge);
     let blocked = !crate::video_ui::section_allowed(id) && app.session.active().is_some_and(|p| crate::video_ui::photo_is_video(app, p));
     let resp = if blocked { resp.on_hover_text(crate::i18n::tr(crate::video_ui::NOT_FOR_VIDEO)) } else { resp };
     if let Some(on) = toggled.filter(|_| !blocked) {
-        let _ = app.run("develop.sectionEnabled", json!({"section": id, "enabled": on}));
+        set_eye(app, ui.ctx(), id, on);
     } else if resp.clicked() {
         let solo = ui.input(|i| i.modifiers.alt);
-        if let Err(e) = app.run(&format!("section.{id}"), json!({"solo": solo})) {
-            app.toast_error(ui.ctx(), e);
-        }
+        // (`section.<id>` exists for every id of SECTIONS)
+        app.run_reported(ui.ctx(), &format!("section.{id}"), json!({"solo": solo}));
     }
-    crate::widgets::context_menu(&resp, |ui| {
-        let mut solo = app.ui.single_panel;
-        let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
-        register(ui.ctx(), "sectionMenu:solo", item.rect);
-        if item.clicked() {
-            if let Err(e) = app.run("view.soloSections", json!({"on": solo})) {
-                app.toast_error(ui.ctx(), e);
-            }
-            ui.close();
-        }
-    });
+    section_solo_menu(app, &resp, app.ui.single_panel, "sectionMenu:solo", "view.soloSections");
     if open {
         // the new look: one pad under the bar
         if let Some(s) = crate::look::dense(ui) {
@@ -1316,7 +1421,7 @@ pub(crate) fn section_with(
         }
         crate::video_ui::video_gate(ui, blocked, |ui| body(app, ui, d));
     }
-    if !t_dense(ui) {
+    if !crate::look::active(ui.ctx()) {
         divider(ui);
     }
 }
@@ -1325,10 +1430,6 @@ pub(crate) fn section_with(
 /// the flyout row elsewhere.
 fn fold_row(ui: &mut egui::Ui, id: &str, title: &str, icon: Icon, open: bool) -> egui::Response {
     if crate::look::active(ui.ctx()) { look_rows::fold_row(ui, id, title, open) } else { flyout_row(ui, id, title, icon, open) }
-}
-
-fn t_dense(ui: &egui::Ui) -> bool {
-    crate::look::active(ui.ctx())
 }
 
 fn paint_clip_triangle(p: &egui::Painter, rect: Rect, out: f32, color: Color32, lit: bool) {
@@ -1654,7 +1755,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let second_resp = histogram_icon(ui, second_rect, "histogram:second", Icon::PanelBottom, second_on, &second_tip);
     let mut icon_clicked = second_resp.clicked();
     if second_resp.clicked() {
-        let _ = app.run("view.histogram.second", json!({}));
+        app.run_reported(ui.ctx(), "view.histogram.second", json!({}));
     }
     crate::widgets::context_menu(&second_resp, |ui| second_histogram_menu(app, ui));
     let floating = app.ui.histogram_floating;
@@ -1662,15 +1763,15 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let float_tip = histogram_tip(app, ui, float_label, "view.histogram.float");
     if histogram_icon(ui, float_rect, "histogram:float", float_icon, false, &float_tip).clicked() {
         icon_clicked = true;
-        let _ = app.run("view.histogram.float", json!({"on": !floating}));
+        app.run_reported(ui.ctx(), "view.histogram.float", json!({"on": !floating}));
     }
     let fold_tip = histogram_tip(app, ui, "Hide Histogram", "view.histogram");
     if histogram_icon(ui, fold_rect, "histogram:fold", Icon::ChevronUp, false, &fold_tip).clicked() {
         icon_clicked = true;
-        let _ = app.run("view.histogram", json!({}));
+        app.run_reported(ui.ctx(), "view.histogram", json!({}));
     }
     if clicked && !menu_clicked && !icon_clicked {
-        let _ = app.run("view.clipping", json!({}));
+        app.run_reported(ui.ctx(), "view.clipping", json!({}));
     }
     let (now, pass) = (ui.input(|i| i.time), ui.ctx().cumulative_pass_nr());
     app.clipping_hover = if preview {
@@ -1695,7 +1796,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 crate::color_readout::ColorReadout::Lab => crate::i18n::tr("Show Lab Color Values"),
             };
             if ui.radio(app.ui.settings.color_readout == f, label).clicked() {
-                let _ = app.run(f.command(), json!({}));
+                app.run_reported(ui.ctx(), f.command(), json!({}));
                 ui.close();
             }
         }
@@ -1795,7 +1896,7 @@ fn original_photo_box(app: &mut LccApp, ui: &mut egui::Ui, row: Rect) {
         );
         register(ui.ctx(), "check:originalPhoto", resp.rect);
         if resp.on_hover_text(crate::i18n::tr("Show the photo without its edit while ticked")).clicked() {
-            let _ = app.run("view.showOriginal", json!({"on": on}));
+            app.run_reported(ui.ctx(), "view.showOriginal", json!({"on": on}));
         }
         return;
     }
@@ -1805,7 +1906,7 @@ fn original_photo_box(app: &mut LccApp, ui: &mut egui::Ui, row: Rect) {
         let r = ui.checkbox(&mut on, RichText::new(crate::i18n::tr("Original Photo")).font(t.font(11.5)).color(t.text_label));
         register(ui.ctx(), "check:originalPhoto", r.rect);
         if r.on_hover_text(crate::i18n::tr("Show the photo without its edit while ticked")).changed() {
-            let _ = app.run("view.showOriginal", json!({"on": on}));
+            app.run_reported(ui.ctx(), "view.showOriginal", json!({"on": on}));
         }
     });
 }
@@ -1852,12 +1953,12 @@ fn second_histogram_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     let cur = HistogramMode::parse(&app.ui.histogram_second);
     ui.label(RichText::new(crate::i18n::tr("Second Histogram")).color(t.text_label));
     if ui.pick_label(cur.is_none(), crate::i18n::tr("None")).clicked() {
-        let _ = app.run("view.histogram.second", json!({"mode": "off"}));
+        app.run_reported(ui.ctx(), "view.histogram.second", json!({"mode": "off"}));
         ui.close();
     }
     for m in HistogramMode::ALL {
         if ui.pick_label(cur == Some(m), crate::i18n::tr(m.label())).clicked() {
-            let _ = app.run("view.histogram.second", json!({"mode": m.name()}));
+            app.run_reported(ui.ctx(), "view.histogram.second", json!({"mode": m.name()}));
             ui.close();
         }
     }
@@ -1868,7 +1969,7 @@ fn histogram_display_menu(app: &mut LccApp, ui: &mut egui::Ui, mode: HistogramMo
     ui.label(RichText::new(crate::i18n::tr("Histogram Mode")).color(t.text_label));
     for m in HistogramMode::ALL {
         if ui.pick_label(mode == m, crate::i18n::tr(m.label())).clicked() {
-            let _ = app.run("view.histogram.mode", json!({"mode": m.name()}));
+            app.run_reported(ui.ctx(), "view.histogram.mode", json!({"mode": m.name()}));
             ui.close();
         }
     }
@@ -1876,7 +1977,7 @@ fn histogram_display_menu(app: &mut LccApp, ui: &mut egui::Ui, mode: HistogramMo
     ui.label(RichText::new(crate::i18n::tr("Scale")).color(t.text_label));
     for s in HistogramScale::ALL {
         if ui.pick_label(scale == s, crate::i18n::tr(s.label())).clicked() {
-            let _ = app.run("view.histogram.scale", json!({"scale": s.name()}));
+            app.run_reported(ui.ctx(), "view.histogram.scale", json!({"scale": s.name()}));
             ui.close();
         }
     }
@@ -1902,7 +2003,7 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     .on_hover_text(crate::i18n::tr("Show display gamut warning"));
                 register(ui.ctx(), "button:proofDisplayWarning", r2.rect);
                 if dest != app.ui.proof.dest_warning || disp != app.ui.proof.display_warning {
-                    let _ = app.run("view.softProof", json!({"destWarning": dest, "displayWarning": disp}));
+                    app.run_reported(ui.ctx(), "view.softProof", json!({"destWarning": dest, "displayWarning": disp}));
                 }
             });
         });
@@ -1915,7 +2016,7 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             crate::widgets::combo_box("proof-space").width(170.0).selected_text(shown).show_ui(ui, |ui| {
                 for s in OutputSpace::ALL {
                     if ui.pick_label(device.is_none() && cur == s, s.label()).clicked() {
-                        let _ = app.run("view.softProof", json!({"space": s}));
+                        app.run_reported(ui.ctx(), "view.softProof", json!({"space": s}));
                     }
                 }
                 if let Some(n) = &device {
@@ -1937,7 +2038,7 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     let r = ui.pick_label(app.ui.proof_intent == i, crate::i18n::tr(label));
                     register(ui.ctx(), format!("button:proofIntent-{}", i.name()), r.rect);
                     if r.clicked() && app.ui.proof_intent != i {
-                        let _ = app.run("view.softProof", json!({"intent": i.name()}));
+                        app.run_reported(ui.ctx(), "view.softProof", json!({"intent": i.name()}));
                     }
                 }
             });
@@ -1945,7 +2046,7 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let r = ui.checkbox(&mut paper, crate::i18n::tr("Simulate Paper & Ink"));
             register(ui.ctx(), "button:proofPaperInk", r.rect);
             if r.changed() {
-                let _ = app.run("view.softProof", json!({"paperInk": paper}));
+                app.run_reported(ui.ctx(), "view.softProof", json!({"paperInk": paper}));
             }
         }
         let r = ui.button(crate::i18n::tr("Create Proof Copy"));
@@ -1954,7 +2055,7 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let target = app.ui.proof_profile.as_ref().map_or_else(|| app.ui.proof.space.label().to_string(), |(_, n)| n.clone());
             let name = crate::i18n::tr_format!("Proof Copy ({})", target);
             // (the overlay says "Create Virtual Copy")
-            let _ = app.run("photo.virtualCopy", json!({"ids": [id.0], "name": name}));
+            app.run_reported(ui.ctx(), "photo.virtualCopy", json!({"ids": [id.0], "name": name}));
         }
     });
     divider(ui);
@@ -2050,7 +2151,7 @@ pub(crate) fn commit_interaction(app: &mut LccApp, ui: &egui::Ui, dragging: bool
     if !dragging || !(stopped || released) {
         return false;
     }
-    let _ = app.run("develop.endInteraction", json!({}));
+    app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
     true
 }
 
@@ -2080,7 +2181,7 @@ fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Respons
         && near_curve(q) <= PARAM_GRAB
     {
         let x = from_screen_x(q);
-        let _ = app.run("develop.beginInteraction", json!({"label": "Parametric Curve"}));
+        app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": "Parametric Curve"}));
         let region = model.region_at(x);
         let initial_amount = model.amounts.get(region).copied().unwrap_or(0.0);
         let start_pos = to_screen(x, stacked.at(x));
@@ -2105,7 +2206,7 @@ fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Respons
         }
     }
     if let Some((id, v)) = set {
-        let _ = app.run("develop.set", json!({"control": id, "value": v}));
+        app.run_reported(ui.ctx(), "develop.set", json!({"control": id, "value": v}));
     }
     let dropped = resp.drag_stopped();
     if commit_interaction(app, ui, dragged.is_some(), dropped) {
@@ -2240,7 +2341,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
                 let resp = resp.on_hover_text(crate::i18n::tr_format!("{name}: double-click to reset it", name = name));
                 if resp.double_clicked() {
                     target.set_channel(app, ch);
-                    let _ = app.run("curve.reset", target.params(json!({"channel": ch})));
+                    app.run_reported(ui.ctx(), "curve.reset", target.params(json!({"channel": ch})));
                 } else if resp.clicked() {
                     target.set_channel(app, ch);
                 }
@@ -2341,7 +2442,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
             register(ui.ctx(), target.widget("Menu:deletePoint"), r.rect);
             if r.clicked() {
                 let arr: Vec<[f64; 2]> = pts.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| [p.x, p.y]).collect();
-                let _ = app.run("develop.curve", target.params(json!({"channel": ch, "points": arr})));
+                app.run_reported(ui.ctx(), "develop.curve", target.params(json!({"channel": ch, "points": arr})));
                 ui.close();
             }
             ui.separator();
@@ -2391,7 +2492,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
             _ => with_point(&pts, x, y).map(|(i, v)| (i, Some(v))),
         };
         if let Some((i, added)) = grabbed {
-            let _ = app.run("develop.beginInteraction", json!({"label": target.label()}));
+            app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": target.label()}));
             dragging = Some(i);
             selected = Some(i);
             new_pts = added;
@@ -2459,7 +2560,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
     }
     if let Some(v) = new_pts {
         let arr: Vec<[f64; 2]> = v.iter().map(|p| [p.x, p.y]).collect();
-        let _ = app.run("develop.curve", target.params(json!({"channel": ch, "points": arr})));
+        app.run_reported(ui.ctx(), "develop.curve", target.params(json!({"channel": ch, "points": arr})));
     }
     if commit_interaction(app, ui, dragging.is_some(), resp.drag_stopped()) {
         dragging = None;
@@ -2539,13 +2640,13 @@ fn curve_preset_menu(app: &mut LccApp, ui: &mut egui::Ui, target: CurveTarget, c
         let r = ui.pick_label(current.as_deref() == Some(p.name.as_str()), crate::i18n::builtin_label(&p.name, p.builtin));
         register(ui.ctx(), target.widget(&format!("Preset:{}", p.name)), r.rect);
         if r.clicked() {
-            let _ = app.run("curve.applyPreset", target.params(json!({"name": p.name})));
+            app.run_reported(ui.ctx(), "curve.applyPreset", target.params(json!({"name": p.name})));
             ui.close();
         }
         if !p.builtin {
             crate::widgets::context_menu(&r, |ui| {
                 if ui.button(crate::i18n::tr("Delete Preset")).clicked() {
-                    let _ = app.run("curve.deletePreset", json!({"name": p.name}));
+                    app.run_reported(ui.ctx(), "curve.deletePreset", json!({"name": p.name}));
                     ui.close();
                 }
             });
@@ -2560,12 +2661,12 @@ fn curve_preset_menu(app: &mut LccApp, ui: &mut egui::Ui, target: CurveTarget, c
         ui.close();
     }
     if ui.add_enabled(app.services.pick_curve_preset_files.is_some(), egui::Button::new(crate::i18n::tr("Import Presets…"))).clicked() {
-        let _ = app.run("file.importCurvePresets", json!({}));
+        app.run_reported(ui.ctx(), "file.importCurvePresets", json!({}));
         ui.close();
     }
     let can_export = app.services.save_curve_preset_file.is_some() && !app.session.curve_presets.is_empty();
     if ui.add_enabled(can_export, egui::Button::new(crate::i18n::tr("Export Presets…"))).clicked() {
-        let _ = app.run("file.exportCurvePresets", json!({}));
+        app.run_reported(ui.ctx(), "file.exportCurvePresets", json!({}));
         ui.close();
     }
     if presets.iter().any(|p| !p.builtin) {
@@ -2597,7 +2698,7 @@ fn curve_footer(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, target
                 };
                 let r = text_button(ui, &target.widget("Reset"), crate::i18n::tr("Reset"), false).on_hover_text(crate::i18n::tr(tip));
                 if r.clicked() {
-                    let _ = app.run("curve.reset", target.params(json!({"channel": "all"})));
+                    app.run_reported(ui.ctx(), "curve.reset", target.params(json!({"channel": "all"})));
                 }
             });
         });
@@ -2613,13 +2714,13 @@ fn curve_reset_menu(app: &mut LccApp, ui: &mut egui::Ui, ch: &str, target: Curve
     let r = ui.button(label);
     register(ui.ctx(), target.widget("Menu:resetChannel"), r.rect);
     if r.clicked() {
-        let _ = app.run("curve.reset", target.params(json!({"channel": ch})));
+        app.run_reported(ui.ctx(), "curve.reset", target.params(json!({"channel": ch})));
         ui.close();
     }
     let r = ui.button(crate::i18n::tr("Reset All Curves"));
     register(ui.ctx(), target.widget("Menu:resetAll"), r.rect);
     if r.clicked() {
-        let _ = app.run("curve.reset", target.params(json!({"channel": "all"})));
+        app.run_reported(ui.ctx(), "curve.reset", target.params(json!({"channel": "all"})));
         ui.close();
     }
 }
@@ -2852,7 +2953,7 @@ fn mixer_by_color(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
                 .on_hover_text(crate::i18n::tr("Set the mix from the photo's colours"))
                 .clicked()
             {
-                let _ = app.run("develop.autoBwMix", json!({}));
+                app.run_reported(ui.ctx(), "develop.autoBwMix", json!({}));
             }
         });
         control(app, ui, d, &format!("bw.{b}"), true);
@@ -2943,7 +3044,7 @@ fn point_color(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if text_button(ui, "pointColorDelete", crate::i18n::tr("Delete"), false).clicked() {
-                    let _ = app.run("pointColor.delete", json!({"index": sel}));
+                    app.run_reported(ui.ctx(), "pointColor.delete", json!({"index": sel}));
                 }
             });
         });
@@ -2973,8 +3074,8 @@ fn wb_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, raw: bool) 
                     {
                         if active {
                             app.ui.tool.clear();
-                        } else if let Err(e) = app.run("tool.wbPicker", json!({})) {
-                            app.toast_error(ui.ctx(), e);
+                        } else {
+                            app.run_reported(ui.ctx(), "tool.wbPicker", json!({}));
                         }
                     }
                     if active {
@@ -3004,7 +3105,7 @@ fn wb_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, raw: bool) 
                             }
                             if ui.pick_label(d.wb.mode == m, crate::i18n::tr(m.label())).clicked() {
                                 let mode = serde_json::to_value(m).unwrap_or_default();
-                                let _ = app.run("develop.wb", json!({"mode": mode}));
+                                app.run_reported(ui.ctx(), "develop.wb", json!({"mode": mode}));
                             }
                         }
                     });
@@ -3102,7 +3203,7 @@ fn contrast_mode_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     if let Some((mode, _, _)) = chosen.and_then(|i| CONTRAST_MODES.get(i)).copied()
         && mode != d.light.contrast_mode
     {
-        let _ = app.run("develop.merge", json!({"settings": {"light": {"contrast_mode": mode}}, "label": "Contrast Mode"}));
+        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"light": {"contrast_mode": mode}}, "label": "Contrast Mode"}));
     }
 }
 
@@ -3246,16 +3347,20 @@ fn grading_wheel(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, photo
     ui.painter().circle_stroke(dot, 5.0, Stroke::new(1.0, Color32::BLACK));
     ui.painter().text(pos2(c.x, c.y + rad + 12.0), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(12.0), t.text_label);
     if resp.drag_started() {
-        let _ = app.run("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}));
+        app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}));
     }
     if (resp.dragged() || resp.clicked())
         && let Some(q) = pointer
     {
         let (hue, sat) = grab.map_or_else(|| wheel_pick(q - c, rad, None), |g| g.pick(q - c, rad));
-        let _ = app.run("develop.set", json!({"values": {format!("grading.{key}.hue"): hue.round(), format!("grading.{key}.sat"): sat.round()}}));
+        app.run_reported(
+            ui.ctx(),
+            "develop.set",
+            json!({"values": {format!("grading.{key}.hue"): hue.round(), format!("grading.{key}.sat"): sat.round()}}),
+        );
     }
     if resp.drag_stopped() || resp.clicked() {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
     }
     if resp.drag_stopped()
         && let Some(held) = ui.ctx().data_mut(|m| m.remove_temp::<WheelCapture>(egui::Id::new(WHEEL_CAPTURE)))
@@ -3264,7 +3369,7 @@ fn grading_wheel(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, photo
         give_pointer_back(ui.ctx(), held.origin);
     }
     if resp.double_clicked() {
-        let _ = app.run("develop.set", json!({"values": {format!("grading.{key}.hue"): 0, format!("grading.{key}.sat"): 0}}));
+        app.run_reported(ui.ctx(), "develop.set", json!({"values": {format!("grading.{key}.hue"): 0, format!("grading.{key}.sat"): 0}}));
     }
     if readout && (hovering || resp.dragged()) {
         ui.painter().text(
@@ -3509,7 +3614,7 @@ fn quick_develop(app: &mut LccApp, ui: &mut egui::Ui, n: usize) {
                     if r.on_hover_text(crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = d, label = crate::i18n::tr(label)))
                         .clicked()
                     {
-                        let _ = app.run("develop.quickAdjust", json!({"control": ctl, "delta": d}));
+                        app.run_reported(ui.ctx(), "develop.quickAdjust", json!({"control": ctl, "delta": d}));
                     }
                 }
                 ui.end_row();
@@ -3544,7 +3649,7 @@ fn lens_note(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, has_
             let r = ui.add(egui::Label::new(link).sense(egui::Sense::click()));
             crate::widgets::register(ui.ctx(), "link:lensDbSetup", r.rect);
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                let _ = app.run("app.settings", serde_json::json!({"section": "lensProfiles"}));
+                app.run_reported(ui.ctx(), "app.settings", serde_json::json!({"section": "lensProfiles"}));
             }
             return;
         }

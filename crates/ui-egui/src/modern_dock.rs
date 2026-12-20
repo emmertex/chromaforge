@@ -505,7 +505,7 @@ fn pill(app: &mut LccApp, ui: &mut egui::Ui, spec: &'static ControlSpec) {
     if out.more {
         app.ui.modern.more = section.map(str::to_string);
     }
-    edit::apply_slider_out(app, spec, out, |app, v| {
+    edit::apply_slider_out_in(app, ui.ctx(), spec, out, |app, v| {
         let (control, value) = develop_value(spec, v);
         app.run("develop.set", json!({"control": control, "value": value}))
     });

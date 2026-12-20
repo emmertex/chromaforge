@@ -5350,6 +5350,8 @@ mod tests_docking_acceptance;
 #[cfg(test)]
 mod tests_external_control;
 #[cfg(test)]
+mod tests_fix_edit;
+#[cfg(test)]
 mod tests_fix_foundation;
 #[cfg(test)]
 mod tests_grid_empty_click;

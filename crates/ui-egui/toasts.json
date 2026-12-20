@@ -1312,28 +1312,8 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_menu::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/edit.rs::lens_blur_body::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/edit.rs::section_with::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/edit.rs::section_with::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/edit.rs::set_tat::toast::Targeted adjustment on: drag up or down on the photo · Esc to stop",
    "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/edit.rs::wb_rows::toast_error::<e>",
-   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<e.to_string()>",

@@ -105,7 +105,7 @@ enum Action {
 }
 
 pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
-    super::edit::section(app, ui, d, PLUGIN_FILTERS_SECTION, "Plug-in Filters", |app, ui, d| {
+    super::edit::section(app, ui, d, PLUGIN_FILTERS_SECTION, |app, ui, d| {
         // the new look: the filters sit in a card
         if crate::look::active(ui.ctx()) {
             super::edit::plain_card(ui, |ui| body(app, ui, d));

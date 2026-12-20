@@ -40,26 +40,26 @@ pub(crate) fn treatment_row(app: &mut LccApp, ui: &mut Ui, id: PhotoId, d: &Deve
         let rect = control(row, &cols, row.top(), 0.0, g.control_h, g.control_h);
         register(ui.ctx(), "icon:profileBrowser", rect);
         if parts::key(ui, rect, "profileBrowser", Mark::Icon(Icon::ProfileGrid, crate::i18n::tr("Browse Profiles")), PLAIN).clicked() {
-            let _ = app.run("panel.profiles", json!({}));
+            app.run_reported(ui.ctx(), "panel.profiles", json!({}));
         }
     }
     let w = (cols.control_w - lead - 2.0 * g.step) / 3.0;
     let cell = |i: usize| control(row, &cols, row.top(), lead + (w + g.step) * i as f32, w, g.control_h);
     let applied = app.session.auto_is_current(id);
     if key(ui, cell(0), "auto", crate::i18n::tr("Auto"), Is { selected: false, enabled: !applied && ui.is_enabled() }).clicked() {
-        let _ = app.run("develop.auto", json!({}));
+        app.run_reported(ui.ctx(), "develop.auto", json!({}));
         app.toast(ui.ctx(), crate::i18n::tr("Auto settings applied"));
     }
     let bw = crate::is_bw(d);
     let r = key(ui, cell(1), "treatment-bw", crate::i18n::tr("B&W"), Is { selected: bw, enabled: ui.is_enabled() })
         .on_hover_text(crate::i18n::tr("Black & White"));
     if r.clicked() {
-        let _ = app.run("develop.treatment", json!({"bw": !bw}));
+        app.run_reported(ui.ctx(), "develop.treatment", json!({"bw": !bw}));
     }
     let r = key(ui, cell(2), "hdr", crate::i18n::tr("HDR"), Is { selected: d.hdr.enabled, enabled: ui.is_enabled() })
         .on_hover_text(hdr_button_tip(app.hdr_display_sdr));
     if r.clicked() {
-        let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
+        app.run_reported(ui.ctx(), "develop.hdr", json!({"enabled": !d.hdr.enabled}));
     }
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn tool_row(app: &mut LccApp, ui: &mut Ui) {
     register(ui.ctx(), "icon:toolProfileSettings", gear);
     let r = parts::key(ui, gear, "toolProfileSettings", Mark::Icon(Icon::Gear, crate::i18n::tr("Edit Tool Profiles…")), PLAIN);
     if r.clicked() {
-        let _ = app.run("app.settings", json!({"tab": "develop"}));
+        app.run_reported(ui.ctx(), "app.settings", json!({"tab": "develop"}));
     }
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn wb_row(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
             }
             if ui.selectable_label(d.wb.mode == m, crate::i18n::tr(m.label())).clicked() {
                 let mode = serde_json::to_value(m).unwrap_or_default();
-                let _ = app.run("develop.wb", json!({"mode": mode}));
+                app.run_reported(ui.ctx(), "develop.wb", json!({"mode": mode}));
             }
         }
     });
@@ -326,7 +326,7 @@ pub(crate) fn mixer_by_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings)
             .on_hover_text(crate::i18n::tr("Set the mix from the photo's colours"))
             .clicked()
         {
-            let _ = app.run("develop.autoBwMix", json!({}));
+            app.run_reported(ui.ctx(), "develop.autoBwMix", json!({}));
         }
         super::control(app, ui, d, &format!("bw.{b}"), true);
     } else {
@@ -350,14 +350,14 @@ pub(crate) fn pixel_row(app: &mut LccApp, ui: &mut Ui, id: PhotoId, d: &DevelopS
     let r = parts::tick(ui, x, y, "nrOutliers", crate::i18n::tr("Remove Hot Pixels"), false, &mut outliers, is);
     register(ui.ctx(), "check:detail.nrOutliers", r.rect);
     if r.clicked() {
-        let _ = app.run("develop.merge", json!({"settings": {"detail": {"nr_outliers": outliers}}, "label": "Remove Hot Pixels"}));
+        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"detail": {"nr_outliers": outliers}}, "label": "Remove Hot Pixels"}));
     }
     // hot, dead and stuck pixels this camera body has shown (its sensor map) and the clear ones in this photo
     let mut fix = d.sensor.fixes_pixels();
     let r = parts::tick(ui, x + (cols.control_w / 2.0).floor(), y, "pixelFix", crate::i18n::tr("Fix Hot and Dead Pixels"), false, &mut fix, is);
     register(ui.ctx(), "check:sensor.pixelFix", r.rect);
     if r.clicked() {
-        let _ = app.run("develop.set", json!({"control": "sensor.pixelFix", "value": if fix { 1.0 } else { 0.0 }}));
+        app.run_reported(ui.ctx(), "develop.set", json!({"control": "sensor.pixelFix", "value": if fix { 1.0 } else { 0.0 }}));
     }
     if let Some(px) = app.session.source_info(id).pixels.filter(|p| p.on) {
         let label = px.body.as_deref().map(lcc_engine::sensor_maps::body_label).unwrap_or_default();
@@ -419,7 +419,7 @@ pub(crate) fn curve_footer_row(app: &mut LccApp, ui: &mut Ui, d: &DevelopSetting
         super::CurveTarget::Mask(_) => "Reset the mask's curve, all channels (double-click a channel to reset only that one)",
     };
     if parts::key(ui, reset, &reset_id, Mark::Text(crate::i18n::tr("Reset")), PLAIN).on_hover_text(crate::i18n::tr(tip)).clicked() {
-        let _ = app.run("curve.reset", target.params(json!({"channel": "all"})));
+        app.run_reported(ui.ctx(), "curve.reset", target.params(json!({"channel": "all"})));
     }
 }
 
@@ -577,7 +577,7 @@ pub(crate) fn point_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
     let del = Rect::from_min_size(pos2(row.left() + cols.control_x + cols.track_w - del_w, row.top()), vec2(del_w, g.control_h));
     register(ui.ctx(), "button:pointColorDelete", del);
     if parts::key(ui, del, "pointColorDelete", Mark::Text(crate::i18n::tr("Delete")), PLAIN).clicked() {
-        let _ = app.run("pointColor.delete", json!({"index": sel}));
+        app.run_reported(ui.ctx(), "pointColor.delete", json!({"index": sel}));
     }
     let mut v = app.ui.point_color_visualize;
     let tick = parts::tick(
