@@ -708,7 +708,14 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         .catalog
         .photos()
         .filter_map(|p| match &p.source {
-            lcc_catalog::Source::File { path } => Path::new(path).strip_prefix(src).ok().map(|rel| (p.id, p.file_name.clone(), dst.join(rel))),
+            // found the way the folder lists find a photo (either separator, any letter case on Windows): a path
+            // spelled differently from the folder's would otherwise stay behind, pointing at the old place
+            lcc_catalog::Source::File { path } => {
+                let rest = lcc_catalog::query::folder_rest(path, from).filter(|r| !r.is_empty())?;
+                rest.iter()
+                    .all(|name| super::folders::plain_name(name))
+                    .then(|| (p.id, p.file_name.clone(), rest.iter().fold(dst.to_path_buf(), |d, name| d.join(name))))
+            }
             _ => None,
         })
         .map(|(id, file_name, np)| Op::Relink {

@@ -578,6 +578,13 @@ pub struct Renderer {
     /// The catalog revision seen at the last poll: a failure is retried once the catalog changes
     /// (a relinked or re-imported file).
     catalog_rev: u64,
+    /// Renders that failed because the original file is missing, by slot and job key, with the availability's gone
+    /// generation then. Unlike other failures they are not asked for again when the catalog changes (a missing
+    /// file is not helped by a rating): only once a file is found gone or back, or a relink gives the photo
+    /// another key. One log line, then quiet.
+    offline_failed: HashMap<(Slot, u64), u64>,
+    /// [`lcc_engine::availability::Availability::gone_generation`] at the last poll.
+    gone_generation: u64,
     /// Prefetch slot → key of the last job submitted (each runs once).
     prefetched: HashMap<Slot, u64>,
     /// A neighbouring photo's finished prefetch, by prefetch slot: the very render the loupe asks
@@ -782,6 +789,8 @@ impl Renderer {
             found_back: HashMap::new(),
             arrived_seen: HashMap::new(),
             catalog_rev: 0,
+            offline_failed: HashMap::new(),
+            gone_generation: 0,
             prefetched: HashMap::new(),
             ready_views: HashMap::new(),
             adopted: Vec::new(),
@@ -926,6 +935,7 @@ impl Renderer {
             self.quick_tried.remove(&slot);
             self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
         }
+        self.offline_failed.retain(|(slot, _), _| !matches!(slot, Slot::Thumb(p) | Slot::ThumbQuick(p) if *p == id));
         self.thumb_inputs.remove(&id);
         self.embedded_thumbs.remove(&id);
     }
@@ -1199,6 +1209,10 @@ impl Renderer {
             return k != key || (p < priority && self.is_queued(slot));
         }
         if self.textures.get(&slot).is_some_and(|t| t.key == key) || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev) {
+            return false;
+        }
+        // the original is missing: not asked for again until a file is found gone or back
+        if self.offline_failed.get(&(slot, key)) == Some(&self.gone_generation) {
             return false;
         }
         // A thumbnail whose decode already failed for this very key (issue #448) is not asked
@@ -1678,6 +1692,7 @@ impl Renderer {
         self.failed.clear();
         self.thumb_failures.clear();
         self.quick_unavailable.clear();
+        self.offline_failed.clear();
         self.missing_originals.clear();
         self.found_back.clear();
         self.prefetched.clear();
@@ -2039,6 +2054,7 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.catalog_rev = session.catalog.revision;
+        self.gone_generation = session.media.availability.gone_generation();
         self.frame += 1;
         self.trim_stages();
         // wasm: run one job per frame on this thread, timed with the host clock
@@ -2251,6 +2267,12 @@ impl Renderer {
                         self.failure_messages.push(message.clone());
                         log::warn!("{message}");
                         self.failed.insert(slot, (r.key, e.clone(), self.catalog_rev, r.photo));
+                        if original_missing(source.as_ref(), &e, &session.media.availability) {
+                            if self.offline_failed.len() >= THUMB_FAILURES_MAX {
+                                self.offline_failed.clear();
+                            }
+                            self.offline_failed.insert((slot, r.key), self.gone_generation);
+                        }
                         // Remember the decode failure past the slot's eviction and the catalog
                         // revision moving on (issue #448): the file is not decoded again at this
                         // key. A bounded map: a library of unreadable files cannot grow it forever.
@@ -2658,6 +2680,19 @@ impl Renderer {
 
 /// Include the source identity in diagnostics for every catalog-backed render slot (#1890).
 /// Debug-format paths so whitespace/control characters cannot forge another log entry.
+/// Whether a failed render failed because the photo's original file is missing: the availability cache says so, or
+/// the error is the file system's "not found" (what the worker saw when it opened the file).
+fn original_missing(source: Option<&lcc_catalog::Source>, error: &str, availability: &lcc_engine::availability::Availability) -> bool {
+    if let Some(lcc_catalog::Source::File { path }) = source
+        && availability.exists(path) == Some(false)
+    {
+        return true;
+    }
+    // os error 2 / 3: no such file / path (Windows: "cannot find the path"); also the wording of other systems
+    let e = error.to_lowercase();
+    e.contains("(os error 2)") || e.contains("(os error 3)") || e.contains("no such file") || e.contains("cannot find the")
+}
+
 fn render_failure_message(slot: Slot, photo: PhotoId, source: Option<&lcc_catalog::Source>, error: &str) -> String {
     match source {
         Some(lcc_catalog::Source::File { path }) => format!("render {slot:?}, {photo:?}, file {path:?}: {error}"),
@@ -2864,6 +2899,35 @@ mod thumbnail_tests {
         assert_eq!(r.failure_of(slot, PhotoId(p.id.0 + 1)), None, "another photo's error");
         r.catalog_rev = 1;
         assert!(!r.thumb_current(&p, 384, 10));
+    }
+
+    /// A photo whose original file is missing fails once and is then left alone: a catalog change (a rating, a
+    /// sidecar write) no longer asks again for the loupe's pictures, which had them rendered, failed and logged 60
+    /// times a second. It asks again once a file is found gone or back.
+    #[test]
+    fn a_missing_original_is_not_asked_for_again_when_the_catalog_changes() {
+        let (mut app, work, ctx) = fixture();
+        let id = PhotoId(1);
+        let ask = |app: &mut crate::LccApp| {
+            let job = app.session.render_job(id, 64, 64, false, true).expect("a job");
+            app.renderer.request(Slot::Main, job, 100);
+        };
+        ask(&mut app);
+        let (slot, job) = take_job(&work);
+        let mut failed = job.run();
+        failed.rendered = Err(r"E:\gone\a.CR3: The system cannot find the path specified. (os error 3)".into());
+        finish(&mut app, &work, &ctx, slot, failed);
+        assert!(app.renderer.failure(Slot::Main).is_some(), "the failure is kept");
+        for rev in 1..=5 {
+            // the catalog moves on (a rating, a sidecar write): the poll sees the new revision
+            app.renderer.catalog_rev += rev;
+            ask(&mut app);
+            assert!(work.borrow().jobs.is_empty(), "revision {rev}: a missing original is not rendered again");
+        }
+        // a file found gone or back moves the availability's generation: one more try
+        app.renderer.gone_generation += 1;
+        ask(&mut app);
+        assert_eq!(work.borrow().jobs.len(), 1, "asked again once the availability changed");
     }
 
     #[test]

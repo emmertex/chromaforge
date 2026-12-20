@@ -435,6 +435,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.backupLibrary", "Back Up Catalog…", None, "File>Catalog"),
     ("file.restoreLibrary", "Restore Catalog from Backup…", None, "File>Catalog"),
     ("photo.locate", "Locate Missing File…", None, ""),
+    // {id?, wait?}: looks for the photo's file near where the rest of the library is now (Auto Locate This Photo)
+    ("photo.autoLocate", "Auto Locate This Photo", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them
     ("dialog.keywordShortcut", "Set Keyword Shortcut…", Some("Cmd+Alt+Shift+K"), ""),
@@ -3423,6 +3425,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             r
         }
+        "photo.autoLocate" => crate::auto_locate::run(app, p),
         "photo.locate" => {
             let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
             let path = match p.get("path").and_then(Value::as_str) {
