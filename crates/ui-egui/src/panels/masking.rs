@@ -3818,7 +3818,10 @@ mod tests {
         }
         specs.extend(MASK_LENS_BLUR.iter().map(|s| (*s, s.id)));
         specs.extend(amount_range_specs());
-        assert!(specs.len() >= 17 + 2 + 12 + 2 + 2, "every panel is covered: {}", specs.len());
+        // every slider the panel draws is range-checked (no count to bump when one is added): each section's slider is in `specs`
+        for id in GROUPS.iter().flat_map(|(_, _, ids)| ids.iter()) {
+            assert!(specs.iter().any(|(s, _)| s.id == *id), "{id} is drawn in a section but its range is not checked");
+        }
         let kept = |field: &str, v: f64| {
             let mut j = serde_json::to_value(LocalAdjustments::default()).unwrap();
             j[field] = serde_json::json!(v);

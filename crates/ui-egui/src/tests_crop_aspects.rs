@@ -52,8 +52,10 @@ fn type_into(h: &mut Headless, field: &str, text: &str) {
     h.step();
 }
 
-fn toast(h: &Headless) -> String {
-    h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default()
+/// The newest toast: its kind and text.
+fn toast(h: &Headless) -> (crate::toast::ToastKind, String) {
+    let t = h.app.ui.toast().expect("a toast is showing");
+    (t.kind, t.text.clone())
 }
 
 fn custom_names(h: &Headless) -> Vec<String> {
@@ -131,7 +133,11 @@ fn a_custom_save_that_fails_says_why_and_keeps_the_menu_open() {
     click(&mut h, "button:cropCustomSave");
     assert!(custom_names(&h).is_empty(), "nothing saved");
     assert_eq!(h.app.crop_tool_aspect(), before, "nor applied");
-    assert!(toast(&h).contains("aspect"), "the reason is shown: {:?}", toast(&h));
+    assert_eq!(
+        toast(&h),
+        (crate::toast::ToastKind::Error, crate::i18n::tr("The aspect needs two positive numbers with a ratio between 1:20 and 20:1").to_string()),
+        "the reason is shown, as an error"
+    );
     assert!(!widgets(&mut h, "cropAspectPreset:").is_empty(), "the menu stays open");
     h.app.ui.toasts.clear();
     type_into(&mut h, "field:cropCustomW", "3");
@@ -139,7 +145,9 @@ fn a_custom_save_that_fails_says_why_and_keeps_the_menu_open() {
     type_into(&mut h, "field:cropCustomName", "Free");
     click(&mut h, "button:cropCustomSave");
     assert!(custom_names(&h).is_empty());
-    assert!(toast(&h).contains("built-in"), "{:?}", toast(&h));
+    // the engine's own refusal, as the toast shows it (not a phrase of ours: the words are the engine's to change)
+    let refusal = h.app.run("crop.saveAspect", json!({"name": "Free", "aspect": [3, 2]})).expect_err("a built-in's name is refused");
+    assert_eq!(toast(&h), (crate::toast::ToastKind::Error, crate::state::plain_toast_text(refusal)), "the engine's reason is shown, as an error");
     assert!(!widgets(&mut h, "cropAspectPreset:").is_empty(), "the menu stays open");
 }
 

@@ -976,11 +976,11 @@ fn a_short_time_in_another_language_has_no_seconds() {
         lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
         return;
     }
-    crate::i18n::set_language(crate::i18n::Locale::De);
-    let with_clock = right::short_time("2026-09-30T12:00:05");
-    let date_only = right::short_time("2026-09-30");
-    let garbage = right::short_time("meet at noon");
-    crate::i18n::set_language(crate::i18n::Locale::En);
+    let (with_clock, date_only, garbage) = {
+        let _english = crate::tests_masking_layout::BackToEnglish;
+        crate::i18n::set_language(crate::i18n::Locale::De);
+        (right::short_time("2026-09-30T12:00:05"), right::short_time("2026-09-30"), right::short_time("meet at noon"))
+    };
     assert!(with_clock.ends_with(" 12:00") && !with_clock.contains("12:00:05"), "{with_clock}");
     assert!(with_clock.starts_with(&date_only), "{with_clock} / {date_only}");
     assert!(!date_only.contains(':') && date_only.contains("2026"), "{date_only}");
