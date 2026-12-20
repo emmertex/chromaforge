@@ -1254,6 +1254,35 @@ const BASE_CURVES_SHOWN: usize = 200;
 
 const BASE_CURVES_FILTER_FROM: usize = 8;
 
+/// Whether the base curve list has a filter box: from the ninth curve on.
+pub(crate) fn base_curve_filter_shown(listed: usize) -> bool {
+    listed > BASE_CURVES_FILTER_FROM
+}
+
+/// The rows of the base curve list for `filter` (any case, matched in the file stem): the first [`BASE_CURVES_SHOWN`] of the
+/// curves that match, and how many more match beyond them. The filter reaches the curves the cap hides.
+pub(crate) fn base_curve_rows<'a>(curves: &'a [lcc_engine::base_curves::Listed], filter: &str) -> (Vec<&'a lcc_engine::base_curves::Listed>, usize) {
+    let f = filter.to_lowercase();
+    let mut matching: Vec<&lcc_engine::base_curves::Listed> = curves.iter().filter(|c| f.is_empty() || c.stem.to_lowercase().contains(&f)).collect();
+    let hidden = matching.len().saturating_sub(BASE_CURVES_SHOWN);
+    matching.truncate(BASE_CURVES_SHOWN);
+    (matching, hidden)
+}
+
+/// What Refresh says of the curve files it could not use (`base_curves::refresh`'s reasons, one per file): the count and the first
+/// few reasons; `None` when every file was read.
+pub(crate) fn base_curve_refresh_notice(warnings: &[String]) -> Option<String> {
+    const SHOWN: usize = 3;
+    if warnings.is_empty() {
+        return None;
+    }
+    let mut reasons = warnings.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join("; ");
+    if warnings.len() > SHOWN {
+        reasons.push('…');
+    }
+    Some(crate::i18n::tr_format!("Base curve files not used ({n}): {reasons}", n = warnings.len(), reasons = reasons).to_string())
+}
+
 pub(crate) const BASE_CURVE_OPTION: &str = "option:baseCurve";
 
 pub(crate) fn base_curve_row_shown(profile_shows: bool, curve_set: bool, curves_listed: usize) -> bool {
@@ -1296,6 +1325,7 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
     }
     let m = crate::widgets::row_margin;
     let mut picked: Option<String> = None;
+    let mut refreshed: Option<Vec<String>> = None;
     egui::Frame::NONE.inner_margin(m(ui, egui::Margin { left: 12, right: 16, top: 0, bottom: 10 }, 0, 3)).show(ui, |ui| {
         let stem = current.strip_prefix(lcc_develop::base_curve::ID_PREFIX).unwrap_or(&current).to_string();
         let selected = if current.is_empty() {
@@ -1310,7 +1340,7 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             let r = crate::widgets::combo_box("profile.baseCurve").selected_text(selected).width(180.0).show_ui(ui, |ui| {
                 let filter_id = egui::Id::new("profile.baseCurve.filter");
                 let mut filter: String = ui.ctx().data(|data| data.get_temp(filter_id)).unwrap_or_default();
-                if curves.len() > BASE_CURVES_FILTER_FROM {
+                if base_curve_filter_shown(curves.len()) {
                     ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::i18n::tr("Filter")));
                     ui.ctx().data_mut(|data| data.insert_temp(filter_id, filter.clone()));
                 } else {
@@ -1319,12 +1349,8 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
                 if ui.pick_label(current.is_empty(), crate::i18n::tr("Default")).clicked() {
                     picked = Some(String::new());
                 }
-                let f = filter.to_lowercase();
-                for (listed, c) in curves.iter().filter(|c| f.is_empty() || c.stem.to_lowercase().contains(&f)).enumerate() {
-                    if listed >= BASE_CURVES_SHOWN {
-                        ui.weak("…");
-                        break;
-                    }
+                let (rows, hidden) = base_curve_rows(&curves, &filter);
+                for c in rows {
                     let mut label = if c.unsupported.is_some() { format!("{} (not supported)", c.stem) } else { c.stem.clone() };
                     if c.bundled {
                         label = format!("{label} · {}", crate::i18n::tr("built in"));
@@ -1333,12 +1359,15 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
                         picked = Some(c.id.clone());
                     }
                 }
+                if hidden > 0 {
+                    ui.weak(crate::i18n::tr_format!("{n} more…", n = hidden).to_string());
+                }
                 if let Some(folder) = lcc_engine::base_curves::dir() {
                     let hint = crate::i18n::tr_format!("Your own curve files go in {folder}", folder = folder.display().to_string());
                     ui.add(egui::Label::new(egui::RichText::new(hint.to_string()).size(11.0).weak()).wrap());
                 }
                 if ui.button(crate::i18n::tr("Refresh")).clicked() {
-                    lcc_engine::base_curves::refresh();
+                    refreshed = Some(lcc_engine::base_curves::refresh());
                 }
             });
             crate::widgets::register(ui.ctx(), "combo:profile.baseCurve", r.response.rect);
@@ -1347,6 +1376,9 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             ui.label(egui::RichText::new(why).color(ui.visuals().warn_fg_color).size(12.0));
         }
     });
+    if let Some(notice) = refreshed.as_deref().and_then(base_curve_refresh_notice) {
+        app.toast(ui.ctx(), notice);
+    }
     if let Some(id) = picked {
         merge_setting(app, ui.ctx(), &BASE_CURVE, json!(id));
     }
@@ -4401,6 +4433,46 @@ fn vignetting_calibration_section(app: &mut LccApp, ui: &mut egui::Ui, id: Photo
     }
 }
 
+/// The focal length of a picked lens as the box shows it: the stored one, the one being set (before it is stored), or none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FocalLength {
+    Stored(f64),
+    Pending(f64),
+    Unknown,
+}
+
+impl FocalLength {
+    pub(crate) fn of(stored: Option<f64>, pending: Option<f64>) -> Self {
+        match (stored.filter(|f| f.is_finite()), pending.filter(|f| f.is_finite())) {
+            (Some(f), _) => Self::Stored(f),
+            (None, Some(f)) => Self::Pending(f),
+            (None, None) => Self::Unknown,
+        }
+    }
+
+    /// Where a drag starts from; an unknown focal length starts at a normal lens, which is shown only once it is moved.
+    pub(crate) fn value(self) -> f64 {
+        match self {
+            Self::Stored(f) | Self::Pending(f) => f,
+            Self::Unknown => 50.0,
+        }
+    }
+
+    /// The text of the box for the value `v` it holds: a dash while no focal length is known, not an invented 50 mm.
+    pub(crate) fn text(self, v: f64) -> String {
+        match self {
+            Self::Unknown => "–".to_string(),
+            Self::Stored(_) | Self::Pending(_) => format!("{} mm", v.round()),
+        }
+    }
+}
+
+/// Whether the focal length box commits (`lens.choose`) this frame: a typed value (changed, not dragged) and the end of a drag, not
+/// every frame of a drag.
+pub(crate) fn focal_commits(changed: bool, dragged: bool, drag_stopped: bool) -> bool {
+    (changed && !dragged) || drag_stopped
+}
+
 fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d: &lcc_develop::DevelopSettings) {
     use crate::i18n::tr;
     let Some(photo) = app.session.catalog.photo(id) else { return };
@@ -4461,10 +4533,23 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
         ui.end_row();
         if let Some(l) = picked.as_ref().filter(|_| !photo_focal) {
             ui.label(egui::RichText::new(tr("Focal length")).size(11.5).color(t.text_dim));
-            let mut f = l.focal.unwrap_or(50.0);
-            let r = ui.add(egui::DragValue::new(&mut f).range(1.0..=2000.0).speed(1.0).suffix(" mm"));
+            // while none is stored the drag keeps its own value: the box shows a dash until the user gives one
+            let pending_id = egui::Id::new(("lens-focal-pending", l.model.as_str()));
+            let pending: Option<f64> = ui.ctx().data(|d| d.get_temp(pending_id));
+            let known = FocalLength::of(l.focal, pending);
+            let mut f = known.value();
+            let drag = egui::DragValue::new(&mut f)
+                .range(1.0..=2000.0)
+                .speed(1.0)
+                .custom_formatter(|v, _| known.text(v))
+                .custom_parser(|text| text.trim().trim_end_matches("mm").trim().parse::<f64>().ok());
+            let r = ui.add(drag);
             crate::widgets::register(ui.ctx(), "drag:lensFocal", r.rect);
-            if (r.changed() && !r.dragged()) || r.drag_stopped() || (l.focal.is_none() && r.changed()) {
+            if r.changed() && l.focal.is_none() {
+                ui.ctx().data_mut(|d| d.insert_temp(pending_id, f));
+            }
+            if focal_commits(r.changed(), r.dragged(), r.drag_stopped()) {
+                ui.ctx().data_mut(|d| d.remove_temp::<f64>(pending_id));
                 action = Some(json!({"maker": l.make, "model": l.model, "focal": f}));
             }
             ui.end_row();

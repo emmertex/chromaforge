@@ -1312,6 +1312,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/edit.rs::base_curve_row::toast::<notice>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/edit.rs::set_tat::toast::Targeted adjustment on: drag up or down on the photo · Esc to stop",
    "class": "guidance"
   },

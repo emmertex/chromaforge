@@ -538,3 +538,123 @@ fn every_path_the_panels_merge_is_a_field_of_the_settings() {
     }
     assert_eq!(seen.len(), samples.len(), "no path without a sample, no sample without a path");
 }
+
+// ------------------------------------------------------------------------------------------------ base curves (#156, #172, #208)
+
+fn curves(n: usize) -> Vec<lcc_engine::base_curves::Listed> {
+    (0..n)
+        .map(|i| lcc_engine::base_curves::Listed {
+            id: format!("base:Curve {i}"),
+            stem: format!("Curve {i}"),
+            name: format!("Curve {i}"),
+            unsupported: None,
+            camera: String::new(),
+            bundled: false,
+        })
+        .collect()
+}
+
+/// #172 (#208): the list shows 200 curves and says how many more there are; at 199 and 200 nothing is hidden, at 201 one is. The
+/// filter looks through all of them, also the ones the cap hides.
+#[test]
+fn the_base_curve_list_says_how_many_it_cuts() {
+    use crate::panels::edit::{base_curve_filter_shown, base_curve_rows};
+    for (n, shown, hidden) in [(0, 0, 0), (199, 199, 0), (200, 200, 0), (201, 200, 1), (250, 200, 50)] {
+        let all = curves(n);
+        let (rows, more) = base_curve_rows(&all, "");
+        assert_eq!((rows.len(), more), (shown, hidden), "{n} curves");
+    }
+    let all = curves(300);
+    let (rows, more) = base_curve_rows(&all, "curve 29");
+    assert_eq!(
+        (rows.len(), more),
+        (11, 0),
+        "Curve 29 and Curve 290-299: the filter reaches past the 200th: {:?}",
+        rows.iter().map(|c| &c.stem).collect::<Vec<_>>()
+    );
+    assert!(rows.iter().any(|c| c.stem == "Curve 299"));
+    let (rows, more) = base_curve_rows(&all, "nothing like it");
+    assert_eq!((rows.len(), more), (0, 0));
+    // the filter box: from the ninth curve (8 and fewer fit the menu)
+    for (n, shown) in [(0, false), (1, false), (8, false), (9, true), (200, true)] {
+        assert_eq!(base_curve_filter_shown(n), shown, "{n} curves");
+    }
+}
+
+/// #156: Refresh tells why a file in the folder was not used: nothing when all were read, else the count and the first reasons.
+#[test]
+fn refreshing_the_base_curves_names_the_files_it_could_not_use() {
+    use crate::panels::edit::base_curve_refresh_notice;
+    assert_eq!(base_curve_refresh_notice(&[]), None);
+    let one = base_curve_refresh_notice(&["mine.json: not a curve file".to_string()]).expect("a notice");
+    assert!(one.contains("(1)") && one.contains("mine.json: not a curve file"), "{one}");
+    let many: Vec<String> = (1..=5).map(|i| format!("f{i}.json: too big")).collect();
+    let said = base_curve_refresh_notice(&many).expect("a notice");
+    assert!(said.contains("(5)") && said.contains("f1.json") && said.contains("f3.json"), "{said}");
+    assert!(!said.contains("f4.json") && said.ends_with('…'), "the first three, then an ellipsis: {said}");
+}
+
+// ------------------------------------------------------------------------------------------------ the lens picker's focal length (#46, #168)
+
+/// #46: the focal length box commits when a typed value is entered and when a drag ends, not on every frame of a drag.
+#[test]
+fn the_lens_focal_length_commits_once_per_drag() {
+    use crate::panels::edit::focal_commits;
+    // (changed, dragged, drag_stopped)
+    assert!(!focal_commits(false, false, false), "nothing happened");
+    assert!(!focal_commits(true, true, false), "a frame in the middle of a drag");
+    assert!(focal_commits(false, false, true), "the drag ended");
+    assert!(focal_commits(true, true, true) && focal_commits(true, false, true), "the last frame of a drag");
+    assert!(focal_commits(true, false, false), "a typed value");
+    let frames = [(true, true, false), (true, true, false), (true, true, false), (false, false, true)];
+    assert_eq!(frames.iter().filter(|(c, d, s)| focal_commits(*c, *d, *s)).count(), 1, "one command for a drag of four frames");
+}
+
+/// #168: with no focal length known the box shows a dash, not an invented 50 mm; once a value is stored or being dragged it shows it.
+#[test]
+fn the_lens_focal_length_shows_none_until_there_is_one() {
+    use crate::panels::edit::FocalLength;
+    let unknown = FocalLength::of(None, None);
+    assert_eq!(unknown, FocalLength::Unknown);
+    assert_eq!(unknown.text(unknown.value()), "–", "not '50 mm'");
+    assert_eq!(unknown.value(), 50.0, "a drag still starts from a normal lens");
+    let dragging = FocalLength::of(None, Some(71.4));
+    assert_eq!((dragging, dragging.text(71.4)), (FocalLength::Pending(71.4), "71 mm".to_string()));
+    let stored = FocalLength::of(Some(35.0), Some(71.0));
+    assert_eq!((stored, stored.text(stored.value())), (FocalLength::Stored(35.0), "35 mm".to_string()), "the stored one wins");
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(FocalLength::of(Some(bad), Some(bad)), FocalLength::Unknown, "{bad} is no focal length");
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the curve editor (#212)
+
+/// #212: `with_point` keeps exactly the gap: a point closer than `POINT_GAP` to another is refused, one at the gap goes in, a point
+/// is placed in x order, and hostile numbers never panic.
+#[test]
+fn a_new_curve_point_goes_in_x_order_and_keeps_exactly_the_gap() {
+    use crate::panels::edit::{POINT_GAP, with_point};
+    use lcc_geom::Point;
+    let pts = [Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)];
+    assert_eq!(with_point(&pts, 0.25, 0.3).map(|(i, v)| (i, v.len())), Some((1, 4)), "between the first two");
+    let (i, v) = with_point(&pts, 0.75, 0.7).expect("room");
+    assert_eq!((i, v[i].x, v[i].y), (2, 0.75, 0.7));
+    assert!(with_point(&pts, 0.5, 0.2).is_none(), "on a point");
+    assert!(with_point(&pts, 0.5 + POINT_GAP * 0.5, 0.2).is_none(), "inside the gap");
+    assert!(with_point(&pts, 0.5 - POINT_GAP * 0.5, 0.2).is_none(), "inside the gap on the other side");
+    // below / at / above the gap: the gap itself is refused (`<`: a point exactly POINT_GAP away is not "inside")
+    let just_over = with_point(&pts, 0.5 + POINT_GAP * 1.01, 0.2);
+    assert!(just_over.is_some(), "just past the gap goes in");
+    // exactly the gap from the first point (at 0): in; a hair inside: refused
+    assert_eq!(with_point(&pts, POINT_GAP, 0.2).map(|(i, _)| i), Some(1), "a distance of exactly the gap is not inside it (`<`)");
+    assert!(with_point(&pts, POINT_GAP * 0.999, 0.2).is_none(), "a hair inside the gap");
+    // before the first and after the last, and an empty curve
+    assert_eq!(with_point(&[Point::new(0.5, 0.5)], 0.1, 0.1).map(|(i, _)| i), Some(0));
+    assert_eq!(with_point(&[Point::new(0.5, 0.5)], 0.9, 0.9).map(|(i, _)| i), Some(1), "appended");
+    assert_eq!(with_point(&[], 0.4, 0.4).map(|(i, v)| (i, v.len())), Some((0, 1)), "an empty curve takes it");
+    // hostile x: not a number or infinite is a point somewhere, not a panic
+    for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300] {
+        let _ = with_point(&pts, x, 0.5);
+        let _ = with_point(&[], x, 0.5);
+    }
+}
