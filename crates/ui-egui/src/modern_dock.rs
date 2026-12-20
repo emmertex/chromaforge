@@ -188,15 +188,15 @@ fn develop_value(spec: &ControlSpec, v: f64) -> (&'static str, f64) {
 pub(crate) fn value_of(app: &LccApp, spec: &ControlSpec) -> Option<f64> {
     let id = app.session.active()?;
     let d = app.session.develop_of(id).unwrap_or_default();
-    match spec.id {
-        "wb.tempRel" => return Some(edit::k_to_rel(d.wb.temp)),
-        "wb.tintRel" => return Some(d.wb.tint.clamp(-100.0, 100.0)),
-        _ => {}
-    }
     if spec.id.starts_with("wb.") {
-        let info = app.session.source_info(id);
-        let (temp, tint) = lcc_engine::pipeline::local::effective_wb(&info, &d);
-        return Some(if spec.id == "wb.temp" { temp } else { tint });
+        // (the panel's own reading of the white balance: As Shot on a relative-WB raw is 0 / 0, a Kelvin raw its effective white)
+        let (temp, tint) = edit::displayed_wb(app, id, &d);
+        return Some(match spec.id {
+            "wb.tempRel" => edit::k_to_rel(temp),
+            "wb.tintRel" => tint.clamp(-100.0, 100.0),
+            "wb.temp" => temp,
+            _ => tint,
+        });
     }
     Some(controls::get(&d, spec.id).unwrap_or(spec.default))
 }

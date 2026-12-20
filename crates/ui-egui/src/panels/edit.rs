@@ -226,11 +226,35 @@ pub(crate) static REL_TINT: ControlSpec = ControlSpec {
     shade: lcc_develop::Shade::Plain,
 };
 
+/// Kelvin → the relative scale of a rendered file's Temp slider (-100..100: a mired shift around 6500 K, 0.8 mired a step).
+/// A temperature that is not one (zero, negative, not a number) reads as 0, the neutral middle.
 pub(crate) fn k_to_rel(k: f64) -> f64 {
+    if !(k.is_finite() && k > 0.0) {
+        return 0.0;
+    }
     ((1e6 / 6500.0 - 1e6 / k) / 0.8).clamp(-100.0, 100.0)
 }
+
+/// The relative scale → Kelvin: the engine's own conversion ([`lcc_engine::crs::rel_to_kelvin`], which a sidecar import
+/// reads the scale with), so the slider and the import agree and nothing past ±100 reaches the formula's pole.
 pub(crate) fn rel_to_k(r: f64) -> f64 {
-    1e6 / (1e6 / 6500.0 - r * 0.8)
+    lcc_engine::crs::rel_to_kelvin(if r.is_nan() { 0.0 } else { r })
+}
+
+/// The white balance the panel shows for photo `id` (its Temp and Tint): a relative-WB raw still on As Shot reads 6500 / 0,
+/// whatever its stored numbers; a raw edited in Kelvin the one that renders (`effective_wb`: the file's as-shot white
+/// for As Shot, Auto and the presets); anything else its stored values. The one place the panel and the Modern dock
+/// read it.
+pub(crate) fn displayed_wb(app: &LccApp, id: PhotoId, d: &DevelopSettings) -> (f64, f64) {
+    let Some(photo) = app.session.catalog.photo(id) else { return (d.wb.temp, d.wb.tint) };
+    if d.wb.mode == WbMode::AsShot && photo.relative_wb() {
+        return (6500.0, 0.0);
+    }
+    if photo.develops_raw() && !photo.relative_wb() {
+        let info = app.session.source_info(id);
+        return lcc_engine::pipeline::local::effective_wb(&info, d);
+    }
+    (d.wb.temp, d.wb.tint)
 }
 
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
@@ -358,16 +382,10 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let raw = app.session.catalog.photo(id).is_some_and(|p| p.develops_raw() && !p.relative_wb());
     let mut d = d;
-    if d.wb.mode == WbMode::AsShot && app.session.catalog.photo(id).is_some_and(|p| p.relative_wb()) {
+    let shown = displayed_wb(app, id, &d);
+    if shown != (d.wb.temp, d.wb.tint) {
         let wb = &mut std::sync::Arc::make_mut(&mut d).wb;
-        wb.temp = 6500.0;
-        wb.tint = 0.0;
-    } else if raw {
-        let info = app.session.source_info(id);
-        let (temp, tint) = lcc_engine::pipeline::local::effective_wb(&info, &d);
-        let wb = &mut std::sync::Arc::make_mut(&mut d).wb;
-        wb.temp = temp;
-        wb.tint = tint;
+        (wb.temp, wb.tint) = shown;
     }
     let preview_only = app.session.catalog.photo(id).and_then(|p| p.preview_only.clone());
 

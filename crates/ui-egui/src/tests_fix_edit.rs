@@ -134,3 +134,58 @@ fn the_basic_eye_turns_light_and_color_on_together() {
     ask(&mut h, "ui.clickWidget", json!({"id": "sectionEye:light"}));
     assert!(disabled(&h).is_empty(), "{:?}", disabled(&h));
 }
+
+// ------------------------------------------------------------------------------------------------ white balance (#04, #05)
+
+/// #04 (#133, #214): the relative temperature scale of the panel and the sidecar import are one conversion: the panel's
+/// `rel_to_k` is the engine's `rel_to_kelvin`, holds the scale to ±100 (past it the formula passes its pole at about 192 and
+/// comes out negative), and a number that is no temperature reads as the neutral middle. The two directions round-trip.
+#[test]
+fn the_relative_temperature_scale_is_the_engines_and_stays_inside_its_range() {
+    use crate::panels::edit::{k_to_rel, rel_to_k};
+    for r in [-100.0, -63.5, -1.0, 0.0, 0.4, 50.0, 100.0] {
+        assert_eq!(rel_to_k(r), lcc_engine::crs::rel_to_kelvin(r), "{r}: the same Kelvin as the import");
+        assert!((k_to_rel(rel_to_k(r)) - r).abs() < 1e-9, "{r}: and back");
+    }
+    // past the ends: held at the ends (the pole of 1e6 / (1e6 / 6500 - 0.8 r) is at r = 192.3)
+    for r in [100.5, 150.0, 192.3, 200.0, 1e6, f64::INFINITY] {
+        assert_eq!(rel_to_k(r), rel_to_k(100.0), "{r}");
+        assert_eq!(rel_to_k(-r), rel_to_k(-100.0), "-{r}");
+        assert!(rel_to_k(r) > 0.0, "{r}: a temperature");
+    }
+    assert_eq!(rel_to_k(f64::NAN), 6500.0, "not a number: as shot");
+    // a temperature that is none reads as 0; the scale never leaves ±100
+    for k in [0.0, -5.0, -6500.0, f64::NAN, f64::NEG_INFINITY] {
+        assert_eq!(k_to_rel(k), 0.0, "{k}");
+    }
+    for k in [1.0, 2000.0, 6500.0, 50_000.0, 1e12, f64::INFINITY] {
+        assert!((-100.0..=100.0).contains(&k_to_rel(k)), "{k}");
+    }
+    assert_eq!(k_to_rel(6500.0), 0.0);
+}
+
+/// #05: a raw whose camera has no matrices is edited relative to its as-shot look: on As Shot the panel shows 0 / 0 whatever
+/// numbers are stored, and the Modern dock's sliders read the same.
+#[test]
+fn the_dock_reads_as_shot_on_a_relative_white_balance_raw_as_the_panel_does() {
+    use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut app = app();
+    let id = PhotoId(app.session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+    let mut photo = Photo::new(id, Source::File { path: "/nonexistent/IMG_1.ARW".into() }, "IMG_1.ARW", "ARW", 6000, 4000, "2026-10-01T00:00:00");
+    photo.kind = MediaKind::Raw;
+    photo.meta.camera = "Zzz NoSuchMaker Test 1".into();
+    app.session.commit("setup", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    app.run("library.select", json!({"ids": [id.0]})).unwrap();
+    // As Shot, with numbers stored that a sidecar or a script left
+    app.run("develop.merge", json!({"settings": {"wb": {"temp": 5000.0, "tint": 12.0}}})).unwrap();
+
+    let photo = app.session.catalog.photo(id).expect("the photo");
+    assert!(photo.relative_wb(), "the premise: this raw is edited relative to as shot");
+    let d = app.session.develop_of(id).unwrap();
+    assert_eq!(d.wb.mode, lcc_develop::WbMode::AsShot, "still on As Shot");
+    assert_eq!((d.wb.temp, d.wb.tint), (5000.0, 12.0), "with the stored numbers");
+
+    assert_eq!(crate::panels::edit::displayed_wb(&app, id, &d), (6500.0, 0.0));
+    assert_eq!(crate::modern_dock::value_of(&app, &crate::panels::edit::REL_TEMP), Some(0.0));
+    assert_eq!(crate::modern_dock::value_of(&app, &crate::panels::edit::REL_TINT), Some(0.0));
+}
