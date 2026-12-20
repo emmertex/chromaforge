@@ -281,16 +281,17 @@ pub fn metadata_panel(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 const AREA: &str = "right-scroll-id";
-const OFFSET: &str = "right-scroll-offset";
-const HOLD: &str = "right-scroll-hold";
+pub(crate) const OFFSET: &str = "right-scroll-offset";
+pub(crate) const HOLD: &str = "right-scroll-hold";
 
-fn held_offset(ctx: &egui::Context) -> Option<f32> {
+pub(crate) fn held_offset(ctx: &egui::Context) -> Option<f32> {
     let (grew, asked) = ctx.data_mut(|d| d.remove_temp::<(f32, u64)>(egui::Id::new(HOLD)))?;
     if asked.checked_add(1) != Some(ctx.cumulative_pass_nr()) {
         return None;
     }
     let offset = ctx.data(|d| d.get_temp::<f32>(egui::Id::new(OFFSET)))?;
-    Some((offset + grew).max(0.0)).filter(|o| o.is_finite())
+    // (checked before `max`: it answers the other number for a NaN, which would scroll the panel to the top)
+    Some(offset + grew).filter(|o| o.is_finite()).map(|o| o.max(0.0))
 }
 
 pub fn header(ui: &mut egui::Ui, title: &str) {
@@ -2217,7 +2218,7 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 text_button(ui, "versionCreate", crate::i18n::tr("Create Version"), false).clicked()
             };
             if clicked {
-                let _ = app.run("version.create", json!({}));
+                app.run_reported(ui.ctx(), "version.create", json!({}));
             }
             ui.add_space(8.0);
         });
@@ -2328,7 +2329,7 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             if resp.double_clicked() {
                 crate::panels::dialogs::prompt(app, "Rename Version", "Version name", &v.name, "version.rename", json!({"index": i}), "name");
             } else if resp.clicked() && !current {
-                let _ = app.run("version.restore", json!({"index": i}));
+                app.run_reported(ui.ctx(), "version.restore", json!({"index": i}));
             }
             let resp = resp.on_hover_text(crate::i18n::tr(if current {
                 "The photo has these settings"
@@ -2337,20 +2338,20 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }));
             crate::widgets::context_menu(&resp, |ui| {
                 if ui.button(crate::i18n::tr("Restore")).clicked() {
-                    let _ = app.run("version.restore", json!({"index": i}));
+                    app.run_reported(ui.ctx(), "version.restore", json!({"index": i}));
                 }
                 if ui.button(crate::i18n::tr("Update with Current Settings")).clicked() {
-                    let _ = app.run("version.update", json!({"index": i}));
+                    app.run_reported(ui.ctx(), "version.update", json!({"index": i}));
                 }
                 if ui.button(crate::i18n::tr("Rename…")).clicked() {
                     crate::panels::dialogs::prompt(app, "Rename Version", "Version name", &v.name, "version.rename", json!({"index": i}), "name");
                 }
                 if ui.button(crate::i18n::tr("Set as Before")).clicked() {
-                    let _ = app.run("beforeAfter.setBefore", set_before_version_params(i));
+                    app.run_reported(ui.ctx(), "beforeAfter.setBefore", set_before_version_params(i));
                 }
                 ui.separator();
                 if ui.button(crate::i18n::tr("Delete")).clicked() {
-                    let _ = app.run("version.delete", json!({"index": i}));
+                    app.run_reported(ui.ctx(), "version.delete", json!({"index": i}));
                 }
             });
         }
@@ -2363,20 +2364,31 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-fn short_time(iso: &str) -> String {
-    if crate::i18n::language() != crate::i18n::Locale::En {
-        return crate::i18n::display_time(iso);
+/// A capture or creation time for a list row, in the UI language: English "Sep 30, 2026, 12:00 PM" (no seconds, 12-hour clock),
+/// the others their date label and "HH:MM". Read from the ISO time itself, not from the long text the date code makes of it.
+/// A year or a month alone is shown as that; a time that can't be read is shown as it is.
+pub(crate) fn short_time(iso: &str) -> String {
+    use chrono::{Datelike as _, NaiveDate, NaiveDateTime};
+    let english = crate::i18n::language() == crate::i18n::Locale::En;
+    if let Some((year, month)) = lcc_catalog::dates::partial_capture(iso) {
+        if !english {
+            return crate::i18n::display_time(iso);
+        }
+        // (chrono's `%b` is the English short month name)
+        return month
+            .and_then(|m| NaiveDate::from_ymd_opt(i32::from(year), u32::from(m), 1))
+            .map_or_else(|| year.to_string(), |d| format!("{} {}", d.format("%b"), d.year()));
     }
-    let long = lcc_catalog::dates::display_time(iso);
-    let (date, time) = long.split_once(" at ").map_or((long.as_str(), None), |(d, t)| (d, Some(t)));
-    let date = match date.split_once(' ') {
-        Some((m, rest)) => format!("{} {rest}", m.chars().take(3).collect::<String>()),
-        None => date.to_string(),
-    };
-    match time.and_then(|t| t.rsplit_once(' ')) {
-        Some((hms, ampm)) => format!("{date}, {} {ampm}", hms.rsplit_once(':').map_or(hms, |x| x.0)),
-        None => date,
+    let Some(whole) = lcc_catalog::dates::normalize_iso(iso) else { return iso.to_string() };
+    let Ok(at) = NaiveDateTime::parse_from_str(&whole, "%Y-%m-%dT%H:%M:%S") else { return iso.to_string() };
+    // a date alone (no clock in what was given) shows no clock
+    let clock = iso.trim().len() > 10;
+    if english {
+        let date = at.format("%b %-d, %Y").to_string();
+        return if clock { format!("{date}, {}", at.format("%-I:%M %p")) } else { date };
     }
+    let date = whole.get(..10).map_or_else(|| iso.to_string(), |d| crate::i18n::date_group_label(d, false));
+    if clock { format!("{date} {}", at.format("%H:%M")) } else { date }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2405,29 +2417,48 @@ fn activity(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     history_body(app, ui, id);
 }
 
+/// The Develop panel's section a History section id stands for, where the panel has a bar for it: the History groups steps by
+/// the engine's section ids ([`lcc_engine::history_groups::section_ids`]), which differ from the bars' ids in two places.
+fn panel_section_of(section: &str) -> &str {
+    match section {
+        "basic" => "light",
+        "lens" => "optics",
+        other => other,
+    }
+}
+
+/// What a History group made on `section` is called when the Develop panel has no bar of that name (English; `tr` it): what
+/// the engine groups that the panel does not draw as a section of its own. "visibility" is the group an eye makes
+/// (`develop.sectionEnabled`).
+const GROUP_NAMES: &[(&str, &str)] = &[
+    ("color", "Color"),
+    ("crop", "Crop"),
+    ("masking", "Masking"),
+    ("healing", "Remove"),
+    ("enhance", "Enhance"),
+    ("visibility", "Section Visibility"),
+];
+
+/// The English name of the History group on `section`: the Develop panel's bar title where the panel has the bar (one source of
+/// the words), else [`GROUP_NAMES`]. `None` for an id neither knows.
+pub(crate) fn group_name(section: &str) -> Option<&str> {
+    let panel = panel_section_of(section);
+    super::edit::SECTIONS
+        .iter()
+        .find(|(id, _)| *id == panel)
+        .map(|(_, title)| *title)
+        .or_else(|| GROUP_NAMES.iter().find(|(id, _)| *id == section).map(|(_, name)| *name))
+}
+
 pub(crate) fn group_title(section: Option<&str>, step_label: &str, presets: &[lcc_develop::Preset]) -> String {
-    let name = match section {
-        Some("basic") => "Basic",
-        Some("levels") => "Levels",
-        Some("toneEq") => "Tone Equalizer",
-        Some("curve") => "Tone Curve",
-        Some("color") => "Color",
-        Some("grading") => "Color Grading",
-        Some("detail") => "Detail",
-        Some("effects") => "Effects",
-        Some("lens") => "Lens Corrections",
-        Some("geometry") => "Geometry",
-        Some("crop") => "Crop",
-        Some("masking") => "Masking",
-        Some("healing") => "Remove",
-        Some("lensBlur") => "Lens Blur",
-        Some("enhance") => "Enhance",
-        Some("calibration") => "Calibration",
-        Some("pluginFilters") => "Plug-in Filters",
-        Some(other) => other,
-        None => return crate::i18n::history_label(step_label, presets),
-    };
-    crate::i18n::tr(name).to_string()
+    match section {
+        Some(section) => match group_name(section) {
+            Some(name) => crate::i18n::tr(name).to_string(),
+            // an id this build has no name for (a newer engine's): said as it is (a test holds every id of this build to a name)
+            None => section.to_string(),
+        },
+        None => crate::i18n::history_label(step_label, presets),
+    }
 }
 
 pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
@@ -2444,7 +2475,7 @@ pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let mut back = false;
             inset(ui, |ui| back = text_button(ui, "historyLatest", "Return to Latest", false).clicked());
             if back {
-                let _ = app.run("history.latest", json!({}));
+                app.run_reported(ui.ctx(), "history.latest", json!({}));
             }
         }
         for g in lcc_engine::history_groups::groups(&p.history).into_iter().rev() {
@@ -2476,7 +2507,7 @@ pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 {
                     ui.ctx().data_mut(|d| d.insert_temp(open_id, !open));
                 } else {
-                    let _ = app.run("history.restore", json!({"index": g.end}));
+                    app.run_reported(ui.ctx(), "history.restore", json!({"index": g.end}));
                 }
             }
             step_menu(app, &resp, &newest.label, g.end);
@@ -2489,7 +2520,7 @@ pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 let (r, resp) = history_row_ui(ui, &t, &label, Icon::Clock, history_row(i, cursor), 20.0, false);
                 register(ui.ctx(), format!("history:{i}"), r);
                 if resp.clicked() {
-                    let _ = app.run("history.restore", json!({"index": i}));
+                    app.run_reported(ui.ctx(), "history.restore", json!({"index": i}));
                 }
                 step_menu(app, &resp, &h.label, i);
             }
@@ -2532,19 +2563,35 @@ fn set_before_version_params(i: usize) -> serde_json::Value {
     json!({"source": "version", "index": i})
 }
 
+/// "Create Version from Step": a version holding the settings of History step `i`, named after the step. The engine makes a version
+/// of the photo's current settings, so the photo goes to the step first (as clicking the step does, and the cursor stays there). A
+/// step that can't be gone to makes no version: the refusal is told, once, and nothing is made.
+pub(crate) fn create_version_from_step(app: &mut LccApp, ctx: &egui::Context, i: usize, label: &str) {
+    let already_there = app
+        .session
+        .active()
+        .and_then(|id| app.session.catalog.photo(id))
+        .is_some_and(|p| p.history_index() == Some(i) && p.history.get(i).is_some_and(|h| h.settings.same_ignoring_analyses(&p.develop)));
+    let mut steps = Vec::with_capacity(2);
+    if !already_there {
+        steps.push(("history.restore", json!({"index": i})));
+    }
+    steps.push(("version.create", json!({"name": label})));
+    app.run_sequence_reported(ctx, steps);
+}
+
 /// The context menu of History step `i` (labelled `label`).
 fn step_menu(app: &mut LccApp, resp: &egui::Response, label: &str, i: usize) {
     crate::widgets::context_menu(resp, |ui| {
         if ui.button(crate::i18n::tr("Copy History Step Settings to Before")).clicked() {
-            let _ = app.run("beforeAfter.setBefore", json!({"source": "history", "index": i}));
+            app.run_reported(ui.ctx(), "beforeAfter.setBefore", json!({"source": "history", "index": i}));
         }
         if ui.button(crate::i18n::tr("Create Version from Step")).clicked() {
-            let _ = app.run("history.restore", json!({"index": i}));
-            let _ = app.run("version.create", json!({"name": label}));
+            create_version_from_step(app, ui.ctx(), i, label);
         }
         ui.separator();
         if ui.button(crate::i18n::tr("Clear History")).clicked() {
-            let _ = app.run("history.clear", json!({}));
+            app.run_reported(ui.ctx(), "history.clear", json!({}));
         }
     });
 }
@@ -2679,7 +2726,7 @@ fn one_click_selection(app: &mut LccApp, ctx: &egui::Context, kind: &str, sel: O
 }
 
 /// "2 spots on this photo", with the plural of the count.
-fn spots_on_photo(n: usize) -> String {
+pub(crate) fn spots_on_photo(n: usize) -> String {
     match n {
         1 => crate::i18n::tr("1 spot on this photo").to_string(),
         n => crate::i18n::tr_format!("{n} spots on this photo", n = n),

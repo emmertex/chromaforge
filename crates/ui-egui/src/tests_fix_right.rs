@@ -933,3 +933,180 @@ fn return_on_text_with_no_keyword_keeps_the_field_and_says_why() {
         assert!(now.iter().any(|k| k == "harbour"), "compact {compact}: {now:?}");
     }
 }
+
+// ================================================================================================ B4b-2: History
+
+// #116 #213: the short time of a Versions row, read from the ISO time itself
+#[test]
+fn a_short_time_is_read_from_the_iso_time_in_english() {
+    let t = right::short_time;
+    assert_eq!(t("2026-09-30T12:00:05"), "Sep 30, 2026, 12:00 PM", "noon");
+    assert_eq!(t("2026-09-30T00:00:00"), "Sep 30, 2026, 12:00 AM", "midnight is 12 AM, not 0");
+    assert_eq!(t("2026-09-30T00:30:59"), "Sep 30, 2026, 12:30 AM");
+    assert_eq!(t("2026-09-30T13:05:00"), "Sep 30, 2026, 1:05 PM");
+    assert_eq!(t("2026-09-30T23:59:59"), "Sep 30, 2026, 11:59 PM");
+    assert_eq!(t("2026-01-02"), "Jan 2, 2026", "a date alone has no clock");
+    assert_eq!(t("2026-09-30T12:00:05.250+02:00"), "Sep 30, 2026, 12:00 PM", "sub-seconds and a zone are not shown");
+    // a year or a month alone
+    assert_eq!(t("1983"), "1983");
+    assert_eq!(t("1983-04"), "Apr 1983");
+    // what can't be read is shown as it is, not cut at a word that happens to be " at "
+    for odd in [
+        "",
+        "meet at noon",
+        "not a time",
+        "2026-13-45",
+        "2026-02-30T10:00:00",
+        "2026-09-30T25:00:00",
+        "2026-09-30T12",
+        "0000-00-00",
+        "９９９９-01-01",
+        "🙂",
+    ] {
+        assert_eq!(t(odd), odd, "{odd:?}");
+    }
+    // hostile lengths: no panic
+    let long = "9".repeat(10_000);
+    let _ = t(&long);
+    let _ = t(&format!("2026-09-30T12:00:05{long}"));
+}
+
+// #116: another language says the date its own way and the time without seconds
+#[test]
+fn a_short_time_in_another_language_has_no_seconds() {
+    if lcc_engine::fonts::BUILD_LANGUAGE.is_some() {
+        lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
+        return;
+    }
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let with_clock = right::short_time("2026-09-30T12:00:05");
+    let date_only = right::short_time("2026-09-30");
+    let garbage = right::short_time("meet at noon");
+    crate::i18n::set_language(crate::i18n::Locale::En);
+    assert!(with_clock.ends_with(" 12:00") && !with_clock.contains("12:00:05"), "{with_clock}");
+    assert!(with_clock.starts_with(&date_only), "{with_clock} / {date_only}");
+    assert!(!date_only.contains(':') && date_only.contains("2026"), "{date_only}");
+    assert_eq!(garbage, "meet at noon");
+}
+
+// #213: how many spots, with the plural of the count
+#[test]
+fn the_spot_count_has_a_one_and_a_many() {
+    assert_eq!(right::spots_on_photo(0), "0 spots on this photo");
+    assert_eq!(right::spots_on_photo(1), "1 spot on this photo");
+    assert_eq!(right::spots_on_photo(2), "2 spots on this photo");
+    assert_eq!(right::spots_on_photo(usize::MAX), format!("{} spots on this photo", usize::MAX));
+}
+
+// #213: the scroll offset the Keyword list asked the panel to hold, used only in the pass after it was asked
+#[test]
+fn a_held_scroll_offset_is_used_once_in_the_pass_after_it_was_asked() {
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+    let pass = ctx.cumulative_pass_nr();
+    assert!(pass >= 3, "a pass has run");
+    let hold = egui::Id::new(right::HOLD);
+    let offset = egui::Id::new(right::OFFSET);
+    let ask = |grew: f32, asked: u64, at: f32| {
+        ctx.data_mut(|d| {
+            d.insert_temp(hold, (grew, asked));
+            d.insert_temp(offset, at);
+        });
+        right::held_offset(&ctx)
+    };
+    assert_eq!(ask(10.0, pass - 1, 100.0), Some(110.0), "asked in the pass before this one");
+    assert_eq!(ctx.data(|d| d.get_temp::<(f32, u64)>(hold)), None, "taken: used once");
+    assert_eq!(ask(10.0, pass, 100.0), None, "asked in this pass, not the one before");
+    assert_eq!(ask(10.0, pass - 2, 100.0), None, "asked two passes ago");
+    assert_eq!(ask(10.0, u64::MAX, 100.0), None, "the pass number cannot be added to");
+    assert_eq!(ask(-300.0, pass - 1, 100.0), Some(0.0), "never above the top");
+    assert_eq!(ask(f32::NAN, pass - 1, 100.0), None);
+    assert_eq!(ask(f32::INFINITY, pass - 1, 100.0), None);
+    assert_eq!(ask(1.0, pass - 1, f32::NAN), None);
+    // no offset kept: nothing to hold
+    ctx.data_mut(|d| {
+        d.insert_temp(hold, (10.0f32, pass - 1));
+        d.remove_temp::<f32>(offset);
+    });
+    assert_eq!(right::held_offset(&ctx), None);
+}
+
+// #117 #152 #200: every section the engine groups History by has a name, and none is a raw key
+#[test]
+fn every_history_section_is_named_and_translated() {
+    let ids = lcc_engine::history_groups::section_ids();
+    assert!(ids.contains(&"visibility") && ids.len() >= 17, "{ids:?}");
+    for id in &ids {
+        let name = right::group_name(id).unwrap_or_else(|| panic!("History section `{id}` has no name"));
+        assert_ne!(name, *id, "{id}");
+        assert_eq!(right::group_title(Some(id), "", &[]), name, "{id}: English shows the name");
+        assert!(!right::group_title(Some(id), "", &[]).chars().next().is_some_and(char::is_lowercase), "{id}: a title, not a key");
+        for l in crate::i18n::Locale::ALL.iter().filter(|l| **l != crate::i18n::Locale::En) {
+            assert!(catalog(l.code()).contains_key(name), "{}: `{name}` ({id})", l.code());
+        }
+    }
+    assert_eq!(right::group_name("visibility"), Some("Section Visibility"));
+    // a panel bar and its History group say the same word (one source), and an id of no table is not made up
+    for (history, bar) in
+        [("levels", "levels"), ("curve", "curve"), ("grading", "grading"), ("lensBlur", "lensBlur"), ("basic", "light"), ("lens", "optics")]
+    {
+        assert_eq!(right::group_name(history), Some(crate::panels::edit::section_title(bar)), "{history}");
+    }
+    assert_eq!(right::group_name("no-such-section"), None);
+    assert_eq!(right::group_title(Some("no-such-section"), "", &[]), "no-such-section");
+    assert_eq!(right::group_title(None, "Exposure", &[]), crate::i18n::history_label("Exposure", &[]));
+}
+
+/// The demo photo with History in the right column (Classic).
+fn history_panel() -> (Headless, std::collections::BTreeSet<String>) {
+    let mut h = Headless::new(app(), [1400.0, 1000.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let r = h.request("ui.set", json!({"view": "detail", "right": "activity"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let mut labels = std::collections::BTreeSet::new();
+    step_collecting(&mut h, 20, &mut labels);
+    (h, labels)
+}
+
+// #117: a section's eye makes a History group, and its row reads "Section Visibility", not the raw key
+#[test]
+fn the_history_row_of_a_section_eye_says_section_visibility() {
+    let (mut h, mut seen) = history_panel();
+    exec(&mut h, "develop.sectionEnabled", json!({"section": "curve", "enabled": false}));
+    step_collecting(&mut h, 20, &mut seen);
+    assert!(seen.contains("Section Visibility"), "{seen:?}");
+    assert!(!seen.contains("visibility"), "no raw key on show");
+}
+
+// #118: Create Version from Step: the version holds the step's settings; a step that can't be gone to makes none
+#[test]
+fn create_version_from_a_step_makes_none_when_the_step_cannot_be_reached() {
+    let (mut h, _) = history_panel();
+    for v in [1.0, 2.0, 3.0] {
+        exec(&mut h, "develop.set", json!({"values": {"light.exposure": v}}));
+    }
+    let id = h.app.session.active().expect("active");
+    let steps = h.app.session.catalog.photo(id).expect("photo").history.len();
+    assert!(steps >= 3, "{steps} steps");
+    let ctx = h.view.ctx.clone();
+    // a step that is not there: refused, told once, no version
+    h.app.ui.toasts.clear();
+    right::create_version_from_step(&mut h.app, &ctx, steps + 5, "Gone");
+    assert!(h.app.session.catalog.photo(id).expect("photo").versions.is_empty(), "no version from a step that is not there");
+    assert!(h.app.ui.toasts.iter().any(|t| t.kind == crate::toast::ToastKind::Error), "{:?}", h.app.ui.toasts);
+    assert_eq!(h.app.ui.toasts.len(), 1, "told once");
+    // an earlier step: the version has that step's exposure, the photo is at the step
+    let exposure_at = |h: &Headless, i: usize| h.app.session.catalog.photo(id).expect("photo").history[i].settings.light.exposure;
+    let first_edit = steps - 3;
+    right::create_version_from_step(&mut h.app, &ctx, first_edit, "From the first");
+    let p = h.app.session.catalog.photo(id).expect("photo");
+    assert_eq!(p.versions.len(), 1);
+    assert_eq!(p.versions[0].name, "From the first");
+    assert_eq!(p.versions[0].settings.light.exposure, exposure_at(&h, first_edit));
+    assert_eq!(p.history_index(), Some(first_edit), "the photo is at the step, as clicking it leaves it");
+    // the step the photo is at already: no step to go to, the version is made
+    right::create_version_from_step(&mut h.app, &ctx, first_edit, "Again");
+    assert_eq!(h.app.session.catalog.photo(id).expect("photo").versions.len(), 2);
+}
