@@ -138,6 +138,61 @@ pub(crate) fn sync_switch_on_screen(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::new(SYNC_SWITCH_PASS))) == Some(ctx.cumulative_pass_nr())
 }
 
+/// Record that the panel's own Auto Sync switch is drawn in this pass: both of the panel's bars (Classic and the new look) call
+/// it, and [`sync_switch_on_screen`] is the only way the bottom bar learns whether to draw its copy.
+fn mark_sync_switch(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SYNC_SWITCH_PASS), pass));
+}
+
+/// What a sync bar's key does, one per state of the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncAction {
+    AutoSyncOff,
+    SyncDialog,
+    PastePrevious,
+}
+
+impl SyncAction {
+    /// The command the key runs.
+    pub(crate) fn command(self) -> (&'static str, serde_json::Value) {
+        match self {
+            SyncAction::AutoSyncOff => ("develop.autoSync", json!({"on": false})),
+            SyncAction::SyncDialog => ("dialog.syncSettings", json!({})),
+            SyncAction::PastePrevious => ("develop.pastePrevious", json!({})),
+        }
+    }
+}
+
+/// The sync bar's key beside its switch: its widget id, its (English) label and what it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SyncKey {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub action: SyncAction,
+}
+
+/// The one table of the sync bar's key: Auto Sync while it is on (a click turns it off), Sync... with several photos selected,
+/// Previous with one. Both of the panel's bars read it, so they cannot say or do different things.
+pub(crate) fn sync_bar_key(auto: bool, several: bool) -> SyncKey {
+    match (auto, several) {
+        (true, _) => SyncKey { id: "syncBar", label: "Auto Sync", action: SyncAction::AutoSyncOff },
+        (false, true) => SyncKey { id: "syncBar", label: "Sync…", action: SyncAction::SyncDialog },
+        (false, false) => SyncKey { id: "previousBar", label: "Previous", action: SyncAction::PastePrevious },
+    }
+}
+
+/// The switch was clicked: Auto Sync goes over, and a refusal is told once.
+fn toggle_auto_sync(app: &mut LccApp, ctx: &egui::Context, auto: bool) {
+    app.run_reported(ctx, "develop.autoSync", json!({"on": !auto}));
+}
+
+/// The bar's key was clicked.
+fn run_sync_key(app: &mut LccApp, ctx: &egui::Context, key: SyncKey) {
+    let (command, params) = key.action.command();
+    app.run_reported(ctx, command, params);
+}
+
 fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     if let Some(s) = crate::look::dense(ui) {
         look_sync_bar(app, ui, r, s);
@@ -156,8 +211,7 @@ fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         ui.spacing_mut().item_spacing.x = gap;
         let (sr, resp) = ui.allocate_exact_size(vec2(switch_w, 16.0), Sense::click());
         register(ui.ctx(), "button:autoSyncSwitch", sr);
-        let pass = ui.ctx().cumulative_pass_nr();
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(SYNC_SWITCH_PASS), pass));
+        mark_sync_switch(ui.ctx());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, auto, crate::i18n::tr("Auto Sync")));
         let p = ui.painter();
         p.rect_filled(sr, 8.0, if auto { t.accent } else { t.divider });
@@ -165,25 +219,17 @@ fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
         p.circle_filled(pos2(knob, sr.center().y), 6.0, t.text);
         let tip = crate::i18n::tr(if auto { "Auto Sync is on: edits apply to every selected photo" } else { "Turn on Auto Sync" });
         if resp.on_hover_text(tip).clicked() {
-            let _ = app.run("develop.autoSync", json!({"on": !auto}));
+            toggle_auto_sync(app, ui.ctx(), auto);
         }
-        let (id, label) = match (auto, several) {
-            (true, _) => ("syncBar", "Auto Sync"),
-            (false, true) => ("syncBar", "Sync…"),
-            (false, false) => ("previousBar", "Previous"),
-        };
-        if crate::widgets::text_button_wide(ui, id, crate::i18n::tr(label), auto, w).clicked() {
-            let _ = match (auto, several) {
-                (true, _) => app.run("develop.autoSync", json!({"on": false})),
-                (false, true) => app.run("dialog.syncSettings", json!({})),
-                (false, false) => app.run("develop.pastePrevious", json!({})),
-            };
+        let key = sync_bar_key(auto, several);
+        if crate::widgets::text_button_wide(ui, key.id, crate::i18n::tr(key.label), auto, w).clicked() {
+            run_sync_key(app, ui.ctx(), key);
         }
         if crate::widgets::text_button_wide(ui, "reset", crate::i18n::tr("Reset"), false, w)
             .on_hover_text(super::edit::reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac))
             .clicked()
         {
-            let _ = app.run("develop.reset", json!({}));
+            app.run_reported(ui.ctx(), "develop.reset", json!({}));
         }
     });
 }
@@ -199,34 +245,27 @@ fn look_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, s: &'static crate
     let key_y = r.top() + (r.height() - g.footer_key) / 2.0;
     let sw = Rect::from_min_size(pos2(r.left() + g.margin, r.top() + (r.height() - g.switch_h) / 2.0), vec2(g.switch_w, g.switch_h));
     register(ui.ctx(), "button:autoSyncSwitch", sw);
+    mark_sync_switch(ui.ctx());
     let mut lit = auto;
     let tip = crate::i18n::tr(if auto { "Auto Sync is on: edits apply to every selected photo" } else { "Turn on Auto Sync" });
     let resp = parts::switch(ui, sw, "autoSyncSwitch", crate::i18n::tr("Auto Sync"), &mut lit, Is { selected: auto, enabled: ui.is_enabled() })
         .on_hover_text(tip);
     if resp.clicked() {
-        let _ = app.run("develop.autoSync", json!({"on": !auto}));
+        toggle_auto_sync(app, ui.ctx(), auto);
     }
     let from = sw.right() + g.gutter;
     let w = ((r.right() - g.margin - from - g.step) / 2.0).max(1.0);
-    let (id, label) = match (auto, several) {
-        (true, _) => ("syncBar", "Auto Sync"),
-        (false, true) => ("syncBar", "Sync…"),
-        (false, false) => ("previousBar", "Previous"),
-    };
+    let key = sync_bar_key(auto, several);
     let left = Rect::from_min_size(pos2(from, key_y), vec2(w, g.footer_key));
-    register(ui.ctx(), format!("button:{id}"), left);
-    if parts::key(ui, left, id, Mark::Text(crate::i18n::tr(label)), Is { selected: auto, enabled: ui.is_enabled() }).clicked() {
-        let _ = match (auto, several) {
-            (true, _) => app.run("develop.autoSync", json!({"on": false})),
-            (false, true) => app.run("dialog.syncSettings", json!({})),
-            (false, false) => app.run("develop.pastePrevious", json!({})),
-        };
+    register(ui.ctx(), format!("button:{}", key.id), left);
+    if parts::key(ui, left, key.id, Mark::Text(crate::i18n::tr(key.label)), Is { selected: auto, enabled: ui.is_enabled() }).clicked() {
+        run_sync_key(app, ui.ctx(), key);
     }
     let reset = Rect::from_min_size(pos2(left.right() + g.step, key_y), vec2(w, g.footer_key));
     register(ui.ctx(), "button:reset", reset);
     let tip = super::edit::reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
     if parts::key(ui, reset, "reset", Mark::Text(crate::i18n::tr("Reset")), crate::look::PLAIN).on_hover_text(tip).clicked() {
-        let _ = app.run("develop.reset", json!({}));
+        app.run_reported(ui.ctx(), "develop.reset", json!({}));
     }
 }
 

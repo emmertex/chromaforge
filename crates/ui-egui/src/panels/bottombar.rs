@@ -294,10 +294,8 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -
     if footer_switch_shown(app, child.ctx()) && full.width() >= 360.0 {
         let on = app.session.auto_sync;
         label_drawn = labelled;
-        if auto_sync_switch(&mut child, &t, on, labelled).clicked()
-            && let Err(e) = app.run("develop.autoSync", json!({"on": !on}))
-        {
-            app.toast_error(child.ctx(), e);
+        if auto_sync_switch(&mut child, &t, on, labelled).clicked() {
+            app.run_reported(child.ctx(), "develop.autoSync", json!({"on": !on}));
         }
         child.add_space(10.0);
         let (sep, _) = child.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());

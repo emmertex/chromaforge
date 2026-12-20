@@ -959,14 +959,6 @@
    "note": "pasting repeats the pill (develop.paste), copying does not"
   },
   {
-   "key": "crates/ui-egui/src/panels/bottombar.rs::right_side::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast::Settings pasted",
    "class": "result"
   },

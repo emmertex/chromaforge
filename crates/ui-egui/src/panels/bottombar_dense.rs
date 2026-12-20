@@ -15,11 +15,10 @@ use crate::state::{ViewMode, Zoom};
 use crate::widgets::register;
 
 /// Whether the toolbar shows its Auto Sync switch. In Develop the panel with the sliders carries its own,
-/// so the toolbar's goes while that panel is open.
-pub(crate) fn auto_sync_in_bar(app: &LccApp) -> bool {
-    let develop = app.ui.module == crate::module::ModuleId::Develop;
-    let sliders_open = develop && app.ui.right.is_edit_tool() && crate::module::edge_visible(app, crate::module::Edge::Right);
-    !app.importing() && !sliders_open
+/// so the toolbar's goes only where that switch was drawn in this pass (the rule of the Classic bar, from one source: with
+/// Develop open and no photo there is no panel switch, so this one stays).
+pub(crate) fn auto_sync_in_bar(app: &LccApp, ctx: &egui::Context) -> bool {
+    !app.importing() && !super::right::sync_switch_on_screen(ctx)
 }
 
 /// One key of a group: its registered id, what it shows, its tooltip.
@@ -106,7 +105,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             *right -= w;
             at(*right, w)
         };
-        if auto_sync_in_bar(app) && bar.width() >= 360.0 {
+        if auto_sync_in_bar(app, ui.ctx()) && bar.width() >= 360.0 {
             let on = app.session.auto_sync;
             let name = crate::i18n::tr("Auto Sync");
             let w = d.wide(name) + g.step + g.switch_w;
@@ -119,10 +118,8 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             d.switch(sw, on, state);
             d.text(Rect::from_min_max(r.min, pos2(sw.left() - g.step, r.bottom())), egui::Align::Min, cy, d.body(), name);
             let tip = if on { "Auto Sync is on: edits change every selected photo" } else { "Auto Sync is off: edits change the active photo only" };
-            if resp.on_hover_text(crate::i18n::tr(tip)).clicked()
-                && let Err(e) = app.run("develop.autoSync", json!({"on": !on}))
-            {
-                app.toast_error(ui.ctx(), e);
+            if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
+                app.run_reported(ui.ctx(), "develop.autoSync", json!({"on": !on}));
             }
             right -= g.gutter;
         }
