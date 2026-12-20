@@ -217,6 +217,8 @@ mod tests_breadcrumb_more;
 #[cfg(test)]
 mod tests_browse_active;
 #[cfg(test)]
+mod tests_bulk_timing;
+#[cfg(test)]
 mod tests_button;
 #[cfg(test)]
 mod tests_camera_colour;
@@ -594,6 +596,8 @@ mod tests_sync;
 mod tests_sync_linger;
 #[cfg(test)]
 mod tests_sync_onboarding;
+#[cfg(test)]
+mod tests_sync_renders;
 #[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
@@ -1260,6 +1264,26 @@ pub struct LccApp {
     /// The op (`add`, `subtract`, `intersect`) a People or Remembered picker opened from the selected mask's menu
     /// combines its selection by (`None`: a new mask).
     pub(crate) mask_pick_op: Option<String>,
+    /// While Auto Sync carries a slider's edits to the other selected photos (a drag in progress, and
+    /// [`panels::grid::SYNC_SETTLE_SECS`] after a click, a typed value or a key step), their
+    /// thumbnails keep the picture they have: one render each once the edits pause, never one per
+    /// tick. See [`panels::grid::synced_hold`].
+    pub(crate) sync_hold: bool,
+    /// When the pause after the last click-style synced edit ends (`ctx` time).
+    pub(crate) sync_hold_until: f64,
+    /// A slider drag carried its edits to other photos in the last frame (the release of it ends the hold at once).
+    pub(crate) sync_dragging: bool,
+    /// When the last click-style synced edit was seen (`ctx` time): the first edit of a burst is not held.
+    pub(crate) sync_last_edit: f64,
+    /// [`lcc_engine::Session::synced_edits`] as of the last frame.
+    pub(crate) sync_edits_seen: u64,
+    /// The selected photos whose thumbnails Auto Sync's last edits made out of date and nothing on screen has asked for
+    /// yet (the rows off screen): asked for, [`panels::grid::SYNC_THUMBS_PER_FRAME`] a frame, once the edits settle.
+    pub(crate) sync_catchup: std::collections::VecDeque<lcc_catalog::PhotoId>,
+    /// Synced edits happened and the catch-up queue is not built yet (it is, once they settle).
+    pub(crate) sync_catchup_armed: bool,
+    /// The thumbnail size (px) of the last grid cell drawn: what the catch-up asks for.
+    pub(crate) sync_thumb_px: usize,
     /// Files the control channel (`ui.dropFiles`) holds over the window: every frame reports them
     /// as hovered, as the OS does while a drag is over the window.
     drop_hover: Vec<String>,
@@ -1644,6 +1668,31 @@ impl LccApp {
         }
     }
 
+    /// Auto Sync changed other selected photos: once the edits settle their thumbnails are asked for (the ones on
+    /// screen ask for their own as the grid draws them, first), then every other selected photo's, a few a frame, after
+    /// the cells on screen and before every other background job, so a bulk edit reaches the whole selection in seconds
+    /// whichever rows are in view. A new edit starts the list again (one pending render per photo: the newest settings).
+    fn sync_catchup_step(&mut self, ctx: &egui::Context, edited: bool) {
+        if edited {
+            self.sync_catchup.clear();
+            self.sync_catchup_armed = true;
+        }
+        if self.sync_hold || self.sync_thumb_px == 0 {
+            return;
+        }
+        if self.sync_catchup_armed {
+            self.sync_catchup_armed = false;
+            self.sync_catchup = self.session.selection.ids.iter().copied().collect();
+        }
+        for _ in 0..panels::grid::SYNC_THUMBS_PER_FRAME {
+            let Some(id) = self.sync_catchup.pop_front() else { return };
+            panels::grid::request_thumb(self, id, self.sync_thumb_px, panels::grid::SYNC_THUMB_PRIORITY);
+        }
+        if !self.sync_catchup.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Whether a picture was missing in frame `pass` or the one before.
     pub fn pictures_busy(&self, pass: u64) -> bool {
         self.pictures_missing_pass.is_some_and(|p| pass.saturating_sub(p) <= 1)
@@ -1742,6 +1791,14 @@ impl LccApp {
             user_events: vec![],
             paint_hold_until: f64::NEG_INFINITY,
             paint_hold: false,
+            sync_hold: false,
+            sync_hold_until: f64::NEG_INFINITY,
+            sync_dragging: false,
+            sync_last_edit: f64::NEG_INFINITY,
+            sync_edits_seen: 0,
+            sync_catchup: std::collections::VecDeque::new(),
+            sync_catchup_armed: false,
+            sync_thumb_px: 0,
             mask_landing: Default::default(),
             mask_pick_op: None,
             drop_hover: vec![],
@@ -3088,6 +3145,32 @@ impl LccApp {
         if self.paint_hold {
             ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.paint_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
         }
+        // Auto Sync: the other selected photos' pictures wait while the edits to them go on (a drag: until it ends;
+        // a click, a typed value, a key step: until they pause), then render once with the final settings
+        let synced = self.session.synced_edits;
+        let synced_now = synced != self.sync_edits_seen;
+        if synced_now {
+            self.sync_edits_seen = synced;
+            // the first edit of a burst (a click, a typed value) reaches the pictures on screen at once; the ones that
+            // follow it within the pause are held until the edits stop
+            if now - self.sync_last_edit < panels::grid::SYNC_SETTLE_SECS {
+                self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
+            }
+            self.sync_last_edit = now;
+        }
+        let dragging = self.session.interaction.as_ref().is_some_and(|i| !i.others.is_empty() || !i.along.is_empty());
+        // the release of a drag commits its edit to every photo: that is the end of the edits, no pause follows it
+        if synced_now && self.sync_dragging && !dragging {
+            self.sync_hold_until = f64::NEG_INFINITY;
+        }
+        self.sync_dragging = dragging;
+        // (a clock that went back never holds for longer than the pause)
+        let pausing = now < self.sync_hold_until && self.sync_hold_until - now <= 2.0 * panels::grid::SYNC_SETTLE_SECS;
+        self.sync_hold = dragging || pausing;
+        if pausing && !dragging {
+            ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.sync_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
+        }
+        self.sync_catchup_step(ctx, synced_now);
         widgets::sync_section_folds(ctx, &mut self.ui.section_open);
         let t0 = now_ms();
         // (every part lapped: a slow frame's log names what cost it, issue #2245's "nothing named")

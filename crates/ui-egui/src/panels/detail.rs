@@ -1624,8 +1624,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // (nor while a cell on screen waits for its first picture: those come before anything bigger;
     // nor while the user's own work runs, an export above all)
     // (nor while the photographer paints: only the photo on screen renders, OneSlips NOTES-1028 note 29)
+    // (nor while Auto Sync carries edits to the photos around: they are prepared once the edits pause)
     if !interacting
         && !app.paint_hold
+        && !app.sync_hold
         && !app.renderer.is_pending(Slot::Main)
         && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id)
         && !app.pictures_busy(app.renderer.frame())
@@ -1759,7 +1761,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let q = cheapest_first(app, id, q, want.max(8), !crop_tool, settling);
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
-    if !interacting && let Some(i) = here {
+    if !interacting
+        && !app.sync_hold
+        && let Some(i) = here
+    {
         look_ahead(app, &ids, i, want.max(8), !crop_tool);
     }
     // (held \ peeks only while the main window has the keys: not behind a window that waits over
@@ -7704,7 +7709,10 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 };
                 let resp = ui.interact(cr, egui::Id::new(("film", id.0)), sense);
                 // asked for first: a failure left by an earlier request is not this tile's verdict once a new one is on its way
-                super::grid::request_thumb(app, *id, thumb_px, 8);
+                // (the tiles drawn ahead of the scroll wait while Auto Sync changes their photos)
+                if local.intersects(vp) || !super::grid::synced_hold(app, *id) {
+                    super::grid::request_thumb(app, *id, thumb_px, 8);
+                }
                 if local.intersects(vp) {
                     super::grid::note_cell(app, *id);
                 }
