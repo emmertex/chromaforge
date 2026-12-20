@@ -49,7 +49,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         app.right_panel_rect = Some(full);
         let tools = classic_tools::develop_tools(app);
         let bar_h = crate::look::dense(ui).map_or(SYNC_BAR_H, |s| s.grid.footer_h);
-        let footer = (app.ui.right == RightPanel::Edit || tools).then(|| Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), full.max));
+        let footer = (app.ui.right == RightPanel::Edit || tools).then(|| footer_rect(full, bar_h));
         let mut body = footer.map_or(full, |f| Rect::from_min_max(full.min, pos2(full.right(), f.top())));
         if app.ui.right == RightPanel::Edit || tools {
             let pinned = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
@@ -59,8 +59,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     classic_tools::row(app, ui);
                 }
             });
-            let bottom = pinned.response.rect.bottom().clamp(body.top(), body.bottom());
-            body = Rect::from_min_max(pos2(body.left(), bottom), body.max);
+            body = below_pinned(body, pinned.response.rect.bottom());
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             let mut area = egui::ScrollArea::vertical().id_salt(("right-scroll", app.ui.right)).auto_shrink([false, false]);
@@ -102,6 +101,22 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             ui.scope_builder(egui::UiBuilder::new().max_rect(f), |ui| sync_bar(app, ui, f));
         }
     });
+}
+
+/// The footer's rectangle: `bar_h` tall at the bottom of `full`, never reaching above it (a panel shorter than the bar gets a
+/// shorter footer, not one that starts outside the panel).
+pub(crate) fn footer_rect(full: Rect, bar_h: f32) -> Rect {
+    Rect::from_min_max(pos2(full.left(), (full.bottom() - bar_h).max(full.top())), full.max)
+}
+
+/// `body` below the part pinned above it that ends at `pinned_bottom`. The cut is held inside `body` (a footer taller than the
+/// panel leaves it no height at all), and a NaN or infinite `pinned_bottom` leaves the whole body to the page: `f32::clamp`
+/// panics where its bounds cross or are NaN, so it is not used on numbers a window size or a layout produces.
+pub(crate) fn below_pinned(body: Rect, pinned_bottom: f32) -> Rect {
+    let top = body.top();
+    let bottom = body.bottom().max(top);
+    let cut = if pinned_bottom.is_finite() { pinned_bottom.max(top).min(bottom) } else { top };
+    Rect::from_min_max(pos2(body.left(), cut), pos2(body.right(), bottom))
 }
 
 pub(crate) fn tool_only(app: &mut LccApp, ui: &mut egui::Ui) {
