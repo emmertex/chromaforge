@@ -4071,95 +4071,388 @@ fn lens_note(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, has_
     crate::widgets::register(ui.ctx(), "label:lensNote", r.rect);
 }
 
-fn vignetting_calibration_key(app: &LccApp, d: &DevelopSettings) -> u64 {
-    let maps = app.session.catalog.vignetting_maps().fold(0u64, |acc, (id, r)| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (id.as_str(), r.withdrawn).hash(&mut h);
-        acc ^ h.finish()
-    });
-    d.hash64() ^ app.session.vignetting_calibration_placements.generation().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ maps.rotate_left(17)
+/// What decides that the vignetting calibration shown for a photo may have changed: the settings, the placements read so far
+/// and every map's state. One hash of these, so the panel asks the engine again only when one of them moved.
+#[derive(Hash)]
+struct CalibrationKey<'a> {
+    develop: u64,
+    placements: u64,
+    maps: Vec<(&'a str, bool)>,
 }
 
-fn vignetting_calibration_info(app: &mut LccApp, id: PhotoId, d: &DevelopSettings) -> Value {
+fn vignetting_calibration_key(app: &LccApp, d: &DevelopSettings) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let key = CalibrationKey {
+        develop: d.hash64(),
+        placements: app.session.vignetting_calibration_placements.generation(),
+        maps: app.session.catalog.vignetting_maps().map(|(id, r)| (id.as_str(), r.withdrawn)).collect(),
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// The words of an aperture and of a focal length wherever a calibration's source is told (the panel's line, the Replace question):
+/// `f/4` and `f/1.8` as cameras show them, and a focal length in whole millimetres.
+pub(crate) fn aperture_label(a: f64) -> String {
+    format!("f/{}", lcc_engine::cmd::vignetting_calibration::aperture_text(a))
+}
+
+pub(crate) fn focal_label(f: f64) -> String {
+    format!("{} mm", f.round())
+}
+
+/// A capture date as the panel shows it: the day, `2021-03-27` of `2021-03-27T10:00:00` (by characters, so a date with a
+/// multi-byte character in it can't be cut inside one).
+pub(crate) fn capture_day(captured: &str) -> String {
+    captured.chars().take(10).collect()
+}
+
+/// Why a calibration can't serve a photo: `match.refused` of `vignettingCalibration.photo`
+/// (`lcc_engine::vignetting_calibration_library::Refusal`, in its camelCase wording).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CalibrationRefusal {
+    NotRaw,
+    AnotherCamera,
+    ImageArea,
+    AnotherLens,
+    FocalLength,
+    Aperture,
+    ApertureUnknown,
+    /// A code this build doesn't know (an engine newer than the panel): kept, logged and shown in general words.
+    Other(String),
+}
+
+impl CalibrationRefusal {
+    pub(crate) fn parse(code: &str) -> Self {
+        match code {
+            "notRaw" => Self::NotRaw,
+            "anotherCamera" => Self::AnotherCamera,
+            "imageArea" => Self::ImageArea,
+            "anotherLens" => Self::AnotherLens,
+            "focalLength" => Self::FocalLength,
+            "aperture" => Self::Aperture,
+            "apertureUnknown" => Self::ApertureUnknown,
+            other => {
+                log::warn!("vignetting calibration: a refusal this panel doesn't know: {other}");
+                Self::Other(other.to_string())
+            }
+        }
+    }
+}
+
+/// What differs between a calibration's reference shot and a photo (`match.warnings`); the calibration still applies.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CalibrationWarning {
+    LensUnknown,
+    /// By how many millimetres (photo − reference); `None` when the engine gave no figure: the clause is then left out.
+    FocalLength(Option<f64>),
+    ApertureUnknown,
+    Uneven,
+    Other(String),
+}
+
+impl CalibrationWarning {
+    pub(crate) fn parse(w: &Value) -> Option<Self> {
+        let Some(kind) = w["kind"].as_str() else {
+            log::warn!("vignetting calibration: a warning with no kind: {w}");
+            return None;
+        };
+        Some(match kind {
+            "lensUnknown" => Self::LensUnknown,
+            "focalLength" => Self::FocalLength(w["diff"].as_f64().filter(|d| d.is_finite())),
+            "apertureUnknown" => Self::ApertureUnknown,
+            "uneven" => Self::Uneven,
+            other => {
+                log::warn!("vignetting calibration: a warning this panel doesn't know: {other}");
+                Self::Other(other.to_string())
+            }
+        })
+    }
+}
+
+/// How a reference was exposed (`Exposure::verdict`): the advice that goes with a reading.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CalibrationVerdict {
+    Under,
+    NearClip,
+    Ok,
+    Other(String),
+}
+
+impl CalibrationVerdict {
+    pub(crate) fn parse(code: &str) -> Self {
+        match code {
+            "under" => Self::Under,
+            "nearClip" => Self::NearClip,
+            "ok" => Self::Ok,
+            other => {
+                log::warn!("vignetting calibration: an exposure verdict this panel doesn't know: {other}");
+                Self::Other(other.to_string())
+            }
+        }
+    }
+}
+
+/// How a calibration fits one photo (`match` of `vignettingCalibration.photo`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CalibrationMatch {
+    pub(crate) refused: Option<CalibrationRefusal>,
+    pub(crate) warnings: Vec<CalibrationWarning>,
+}
+
+impl CalibrationMatch {
+    pub(crate) fn parse(m: &Value) -> Self {
+        Self {
+            refused: m["refused"].as_str().map(CalibrationRefusal::parse),
+            warnings: m["warnings"].as_array().into_iter().flatten().filter_map(CalibrationWarning::parse).collect(),
+        }
+    }
+}
+
+/// The setup a calibration was made with (`map_json` of the engine): what the panel names it by.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CalibrationSource {
+    pub(crate) lens: Option<String>,
+    pub(crate) focal: Option<f64>,
+    pub(crate) aperture: Option<f64>,
+    pub(crate) model: Option<String>,
+    pub(crate) file_name: Option<String>,
+    pub(crate) captured: Option<String>,
+}
+
+impl CalibrationSource {
+    pub(crate) fn parse(m: &Value) -> Self {
+        let text = |k: &str| m[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        Self {
+            lens: text("lens"),
+            focal: m["focal"].as_f64().filter(|f| f.is_finite()),
+            aperture: m["aperture"].as_f64().filter(|a| a.is_finite()),
+            model: text("model"),
+            file_name: text("fileName"),
+            captured: text("captured"),
+        }
+    }
+
+    /// "NIKKOR Z 85mm f/1.8 S, 85 mm, f/1.8, Nikon Z 8": what is known of it, the parts it has.
+    pub(crate) fn line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        parts.extend(self.lens.clone());
+        parts.extend(self.focal.map(focal_label));
+        parts.extend(self.aperture.map(aperture_label));
+        parts.extend(self.model.clone());
+        parts.join(", ")
+    }
+
+    /// "From REF_0001.NEF, 2021-03-27", or the one of the two there is; `None` when it has neither.
+    pub(crate) fn origin_line(&self) -> Option<String> {
+        use crate::i18n::tr;
+        let day = self.captured.as_deref().map(capture_day);
+        match (self.file_name.as_deref(), day.as_deref()) {
+            (Some(file), Some(day)) => Some(tr("From {file}, {date}").replace("{file}", file).replace("{date}", day)),
+            (Some(file), None) => Some(tr("From {file}").replace("{file}", file)),
+            (None, Some(day)) => Some(tr("From {file}").replace("{file}", day)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// A calibration of the catalog or of the library, as the panel lists it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CalibrationMap {
+    pub(crate) id: String,
+    pub(crate) source: CalibrationSource,
+    pub(crate) withdrawn: bool,
+}
+
+impl CalibrationMap {
+    pub(crate) fn parse(m: &Value) -> Self {
+        Self {
+            id: m["id"].as_str().unwrap_or_default().to_string(),
+            source: CalibrationSource::parse(m),
+            withdrawn: m["withdrawn"].as_bool() == Some(true),
+        }
+    }
+}
+
+/// Why Apply has no reference to pick for a photo (`auto.none`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CalibrationNone {
+    NoReference,
+    NoReferenceAtAperture,
+    NotRaw,
+    Other(String),
+}
+
+impl CalibrationNone {
+    pub(crate) fn parse(code: &str) -> Self {
+        match code {
+            "noReference" => Self::NoReference,
+            "noReferenceAtAperture" => Self::NoReferenceAtAperture,
+            "notRaw" => Self::NotRaw,
+            other => {
+                log::warn!("vignetting calibration: a reason for no reference this panel doesn't know: {other}");
+                Self::Other(other.to_string())
+            }
+        }
+    }
+}
+
+/// What Apply would use for the photo now (`auto`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CalibrationAuto {
+    Pick(CalibrationSource),
+    None { why: CalibrationNone, aperture: Option<f64> },
+}
+
+/// The reply of `vignettingCalibration.photo`, read once: the panel's three note writers and its layout use this and never
+/// the JSON, so a code or a key the panel doesn't know shows up here (as `Other`, an absent value) and not in a string match.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CalibrationInfo {
+    pub(crate) raw: bool,
+    pub(crate) missing: bool,
+    /// The calibration the photo uses (`None`: it uses none).
+    pub(crate) map: Option<CalibrationMap>,
+    pub(crate) matched: CalibrationMatch,
+    /// Whether the reference photo is in this catalog.
+    pub(crate) reference_in_catalog: bool,
+    pub(crate) profile_vignetting_replaced: bool,
+    pub(crate) auto: CalibrationAuto,
+    /// The calibrations this photo is the reference of.
+    pub(crate) reference_of: Vec<CalibrationMap>,
+}
+
+impl CalibrationInfo {
+    pub(crate) fn parse(v: &Value) -> Self {
+        let auto = &v["auto"];
+        let auto = match auto["none"].as_str() {
+            Some(why) => CalibrationAuto::None { why: CalibrationNone::parse(why), aperture: auto["aperture"].as_f64().filter(|a| a.is_finite()) },
+            None if auto["id"].is_string() => CalibrationAuto::Pick(CalibrationSource::parse(auto)),
+            // neither a reference nor a reason: the reply is not the one this panel knows
+            None => {
+                log::warn!("vignetting calibration: an `auto` with neither a reference nor a reason: {auto}");
+                CalibrationAuto::None { why: CalibrationNone::NoReference, aperture: None }
+            }
+        };
+        Self {
+            raw: v["raw"].as_bool().unwrap_or(false),
+            missing: v["missing"].as_bool() == Some(true),
+            map: v["map"].is_object().then(|| CalibrationMap::parse(&v["map"])),
+            matched: CalibrationMatch::parse(&v["match"]),
+            reference_in_catalog: v.field("reference").field("inCatalog").as_bool() == Some(true),
+            profile_vignetting_replaced: v["profileVignettingReplaced"].as_bool() == Some(true),
+            auto,
+            reference_of: v["referenceOf"].as_array().into_iter().flatten().map(CalibrationMap::parse).collect(),
+        }
+    }
+
+    /// Whether Apply has a reference for this photo.
+    fn auto_pick(&self) -> Option<&CalibrationSource> {
+        match &self.auto {
+            CalibrationAuto::Pick(s) => Some(s),
+            CalibrationAuto::None { .. } => None,
+        }
+    }
+}
+
+/// What Create said about its reference (`vignettingCalibration.create`'s result), the part the panel shows.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CalibrationReport {
+    pub(crate) map_id: String,
+    /// The reference's green level in the middle and in the darkest corner, as shares of white; `None` when the engine gave none.
+    pub(crate) centre: Option<f64>,
+    pub(crate) darkest: Option<f64>,
+    pub(crate) verdict: Option<CalibrationVerdict>,
+    pub(crate) kept_for_other_areas: bool,
+    pub(crate) vr: bool,
+}
+
+impl CalibrationReport {
+    pub(crate) fn parse(r: &Value) -> Self {
+        let e = r.field("exposure");
+        Self {
+            map_id: r.field("map").field("id").as_str().unwrap_or_default().to_string(),
+            centre: e.field("centre").get(1).and_then(Value::as_f64).filter(|c| c.is_finite()),
+            darkest: e["darkest"].as_f64().filter(|c| c.is_finite()),
+            verdict: e["verdict"].as_str().map(CalibrationVerdict::parse),
+            kept_for_other_areas: r["keptForOtherAreas"].as_array().is_some_and(|a| !a.is_empty()),
+            vr: r["vr"].as_bool() == Some(true),
+        }
+    }
+}
+
+/// `vignettingCalibration.photo` for photo `id`, asked again only when `vignetting_calibration_key` moved. A reply that is an
+/// error is told once (a toast) and kept as "not read" until the key moves: it is not shown as a photo with no calibration.
+pub(crate) fn vignetting_calibration_info(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &DevelopSettings) -> Option<CalibrationInfo> {
     let hash = vignetting_calibration_key(app, d);
     if let Some((pid, h, v)) = &app.ui.vignetting_calibration_info
         && (*pid, *h) == (id, hash)
     {
         return v.clone();
     }
-    let v = app.run("vignettingCalibration.photo", json!({"id": id.0})).unwrap_or(Value::Null);
-    app.ui.vignetting_calibration_info = Some((id, hash, v.clone()));
-    v
+    let reply = app.run("vignettingCalibration.photo", json!({"id": id.0}));
+    let info = app.report_once(ctx, reply).map(|v| CalibrationInfo::parse(&v));
+    app.ui.vignetting_calibration_info = Some((id, hash, info.clone()));
+    info
 }
 
-fn vignetting_calibration_source_line(m: &Value) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(l) = m["lens"].as_str().filter(|l| !l.trim().is_empty()) {
-        parts.push(l.trim().to_string());
-    }
-    if let Some(f) = m["focal"].as_f64() {
-        parts.push(format!("{} mm", f.round()));
-    }
-    if let Some(a) = m["aperture"].as_f64() {
-        parts.push(format!("f/{a:.1}"));
-    }
-    if let Some(b) = m["model"].as_str().filter(|b| !b.trim().is_empty()) {
-        parts.push(b.trim().to_string());
-    }
-    parts.join(", ")
-}
-
-fn vignetting_calibration_refusal(r: &Value) -> Option<String> {
+pub(crate) fn vignetting_calibration_refusal(m: &CalibrationMatch) -> Option<String> {
     use crate::i18n::tr;
-    Some(match r["refused"].as_str()? {
-        "imageArea" => tr("This calibration doesn't fit this photo's image area").to_string(),
-        "anotherCamera" => tr("Made with another camera").to_string(),
-        "anotherLens" => tr("Made with another lens").to_string(),
-        "focalLength" => tr("Made at another focal length").to_string(),
-        "aperture" => tr("Made at another aperture").to_string(),
-        "apertureUnknown" => tr("Only one of the photo and the reference records its aperture").to_string(),
-        _ => return None,
-    })
+    Some(
+        match m.refused.as_ref()? {
+            CalibrationRefusal::ImageArea => tr("This calibration doesn't fit this photo's image area"),
+            CalibrationRefusal::AnotherCamera => tr("Made with another camera"),
+            CalibrationRefusal::AnotherLens => tr("Made with another lens"),
+            CalibrationRefusal::FocalLength => tr("Made at another focal length"),
+            CalibrationRefusal::Aperture => tr("Made at another aperture"),
+            CalibrationRefusal::ApertureUnknown => tr("Only one of the photo and the reference records its aperture"),
+            CalibrationRefusal::NotRaw => tr("Vignetting calibrations are made from raw photos"),
+            CalibrationRefusal::Other(_) => tr("This calibration can't be used for this photo"),
+        }
+        .to_string(),
+    )
 }
 
-fn vignetting_calibration_note(r: &Value) -> Option<String> {
+pub(crate) fn vignetting_calibration_note(m: &CalibrationMatch) -> Option<String> {
     use crate::i18n::tr;
-    let parts: Vec<String> = r["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let parts: Vec<String> = m
+        .warnings
+        .iter()
         .filter_map(|w| {
-            Some(match w["kind"].as_str()? {
-                "focalLength" => format!("{:+} mm", w["diff"].as_f64().unwrap_or(0.0)),
-                "lensUnknown" => tr("lens not recorded, can't be checked").to_string(),
-                "apertureUnknown" => tr("aperture not recorded, can't be checked").to_string(),
-                "uneven" => tr("unevenly lit reference").to_string(),
-                _ => return None,
+            Some(match w {
+                // (no figure from the engine: no clause, not "+0 mm")
+                CalibrationWarning::FocalLength(diff) => format!("{:+} mm", (*diff)?),
+                CalibrationWarning::LensUnknown => tr("lens not recorded, can't be checked").to_string(),
+                CalibrationWarning::ApertureUnknown => tr("aperture not recorded, can't be checked").to_string(),
+                CalibrationWarning::Uneven => tr("unevenly lit reference").to_string(),
+                CalibrationWarning::Other(_) => tr("differs from the reference").to_string(),
             })
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-fn vignetting_calibration_exposure_lines(report: &Value) -> Vec<String> {
+pub(crate) fn vignetting_calibration_exposure_lines(report: &CalibrationReport) -> Vec<String> {
     use crate::i18n::tr;
-    let e = &report["exposure"];
-    let pct = |v: &Value| format!("{:.0}", v.as_f64().unwrap_or(0.0) * 100.0);
-    let mut out = vec![
-        tr("Reference: centre at {centre} % of white, darkest corner at {corner} %")
-            .replace("{centre}", &pct(&e.field("centre")[1]))
-            .replace("{corner}", &pct(&e["darkest"])),
-    ];
-    match e["verdict"].as_str() {
-        Some("under") => out.push(tr("Underexposed: aim the histogram peak at 2/3 to 3/4 of its width").to_string()),
-        Some("nearClip") => out.push(tr("Close to clipping: expose a little less").to_string()),
-        _ => {}
+    let pct = |v: f64| format!("{:.0}", v * 100.0);
+    let mut out = Vec::new();
+    // (a level the engine didn't give is not "0 %": no line)
+    if let (Some(centre), Some(darkest)) = (report.centre, report.darkest) {
+        out.push(
+            tr("Reference: centre at {centre} % of white, darkest corner at {corner} %")
+                .replace("{centre}", &pct(centre))
+                .replace("{corner}", &pct(darkest)),
+        );
     }
-    if report["keptForOtherAreas"].as_array().is_some_and(|a| !a.is_empty()) {
+    match report.verdict {
+        Some(CalibrationVerdict::Under) => out.push(tr("Underexposed: aim the histogram peak at 2/3 to 3/4 of its width").to_string()),
+        Some(CalibrationVerdict::NearClip) => out.push(tr("Close to clipping: expose a little less").to_string()),
+        Some(CalibrationVerdict::Ok | CalibrationVerdict::Other(_)) | None => {}
+    }
+    if report.kept_for_other_areas {
         out.push(tr("References for other image areas with this lens and aperture stay in use for those shots").to_string());
     }
-    if report["vr"].as_bool() == Some(true) {
+    if report.vr {
         out.push(tr("VR was on: turn it off for references for the most precise result").to_string());
     }
     out
@@ -4220,10 +4513,12 @@ pub(crate) fn continue_vignetting_calibration(
         app.ui.dialog = Some(crate::state::Dialog::VignettingCreateAnyway { photo: id.0, reasons });
         return Ok(Value::Null);
     }
-    if let Some(old) = vc::conflicts(&app.session, &m).first() {
-        let mut question = replace_question(&old.map);
+    let conflicts = vc::conflicts(&app.session, &m);
+    if !conflicts.is_empty() {
+        let olds: Vec<&lcc_develop::EmbeddedVignettingMap> = conflicts.iter().map(|e| &e.map).collect();
+        let mut question = replace_question(&olds);
         let lib = &lcc_engine::vignetting_calibration_library::coverage;
-        if lib(&old.map) != lib(&m.map) {
+        if olds.iter().any(|old| lib(old) != lib(&m.map)) {
             question = format!("{question} {}", crate::i18n::tr("The new reference covers its image area too."));
         }
         app.ui.vignetting_calibration_pending = Some((id, Box::new(m)));
@@ -4233,20 +4528,36 @@ pub(crate) fn continue_vignetting_calibration(
     commit_vignetting_calibration(app, id, m, false)
 }
 
-fn replace_question(old: &lcc_develop::EmbeddedVignettingMap) -> String {
+/// The Replace question for the references in use that a new one would replace (`conflicts`, at least one): the setup they share in
+/// words and where each came from. With several, all of them are named: the commit withdraws every one of them.
+pub(crate) fn replace_question(olds: &[&lcc_develop::EmbeddedVignettingMap]) -> String {
     use crate::i18n::tr;
-    let s = &old.source;
+    let Some(first) = olds.first() else { return String::new() };
+    let s = &first.source;
     let mut lens = s.lens.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| tr("this lens").to_string());
     if let (true, Some(f)) = (s.lens.as_deref().is_some_and(lcc_engine::vignetting_calibration_library::is_zoom), s.focal_length) {
-        lens = format!("{lens} ({} mm)", f.round());
+        lens = format!("{lens} ({})", focal_label(f));
     }
-    let aperture = s.aperture.map_or_else(|| "?".to_string(), |a| format!("f/{}", lcc_engine::cmd::vignetting_calibration::aperture_text(a)));
-    tr("There's already a reference for {lens} at {aperture} on {camera} (from {file}, {date}). Replace it?")
+    let aperture = s.aperture.map_or_else(|| "?".to_string(), aperture_label);
+    let origin = |m: &lcc_develop::EmbeddedVignettingMap| {
+        let file = m.source.file_name.as_deref().unwrap_or("");
+        format!("{file}, {}", m.source.captured.as_deref().map(capture_day).unwrap_or_default())
+    };
+    if let [only] = olds {
+        return tr("There's already a reference for {lens} at {aperture} on {camera} (from {file}, {date}). Replace it?")
+            .replace("{lens}", &lens)
+            .replace("{aperture}", &aperture)
+            .replace("{camera}", s.model.as_deref().unwrap_or(""))
+            .replace("{file}", only.source.file_name.as_deref().unwrap_or(""))
+            .replace("{date}", &only.source.captured.as_deref().map(capture_day).unwrap_or_default());
+    }
+    let from: Vec<String> = olds.iter().map(|m| origin(m)).collect();
+    tr("There are already {n} references for {lens} at {aperture} on {camera} (from {sources}). Replace them?")
+        .replace("{n}", &olds.len().to_string())
         .replace("{lens}", &lens)
         .replace("{aperture}", &aperture)
         .replace("{camera}", s.model.as_deref().unwrap_or(""))
-        .replace("{file}", s.file_name.as_deref().unwrap_or(""))
-        .replace("{date}", s.captured.as_deref().map(|c| c.get(..10).unwrap_or(c)).unwrap_or(""))
+        .replace("{sources}", &from.join("; "))
 }
 
 fn commit_vignetting_calibration(
@@ -4257,7 +4568,7 @@ fn commit_vignetting_calibration(
 ) -> Result<Value, String> {
     let report = lcc_engine::cmd::vignetting_calibration::commit_measured(&mut app.session, id, m, true, replace).map_err(|e| e.to_string())?;
     app.ui.vignetting_calibration_info = None;
-    app.ui.vignetting_calibration_report = Some((id, report.clone()));
+    app.ui.vignetting_calibration_report = Some((id, CalibrationReport::parse(&report)));
     if let Some(ctx) = app.tasks.repaint.clone() {
         app.toast(&ctx, crate::i18n::tr("Vignetting calibration created"));
     }
@@ -4270,7 +4581,7 @@ fn take_pending(app: &mut LccApp, photo: u64) -> Result<(PhotoId, lcc_engine::cm
         .take()
         .filter(|(id, _)| id.0 == photo)
         .map(|(id, m)| (id, *m))
-        .ok_or_else(|| "the measured reference is gone; Create again".into())
+        .ok_or_else(|| crate::i18n::tr("The measured reference is gone; Create again").to_string())
 }
 
 pub(crate) fn create_vignetting_calibration_anyway(app: &mut LccApp, photo: u64) -> Result<Value, String> {
@@ -4300,25 +4611,38 @@ fn plausibility_reasons(reasons: &[lcc_raw::vignetting_plausibility::Reason]) ->
     format!("{}.", text.join(". "))
 }
 
+/// The Apply button's tooltip while there is nothing to apply: the reason the engine gave for it.
+pub(crate) fn calibration_apply_unavailable(why: &CalibrationNone, aperture: Option<f64>) -> String {
+    use crate::i18n::tr;
+    match (why, aperture) {
+        (CalibrationNone::NoReferenceAtAperture, Some(a)) => {
+            tr("No reference at {aperture} for this lens yet").replace("{aperture}", &aperture_label(a))
+        }
+        (CalibrationNone::NotRaw, _) => tr("Vignetting calibrations are made from raw photos").to_string(),
+        // (and a reason this build doesn't know says the general thing)
+        _ => tr("No reference for this camera and lens yet").to_string(),
+    }
+}
+
 fn vignetting_calibration_section(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings) {
     use crate::i18n::tr;
     let t = Tokens::get(ui.ctx());
     sub_title(ui, tr("Vignetting Calibration"));
-    let info = vignetting_calibration_info(app, id, d);
+    // (a reply that could not be read was told once: there is nothing to show of it)
+    let Some(info) = vignetting_calibration_info(app, ui.ctx(), id, d) else { return };
     let note = |ui: &mut egui::Ui, text: &str, key: &str| {
         let r = ui.label(egui::RichText::new(text).size(11.0).color(t.text_dim));
         register(ui.ctx(), key, r.rect);
     };
     let mut run: Option<(&str, Value)> = None;
-    let map = &info.field("map");
-    let has_map = !map.is_null();
-    let missing = info.field("missing").as_bool() == Some(true);
+    let map = info.map.as_ref();
+    let has_map = map.is_some();
+    let missing = info.missing;
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(ui, |ui| {
-        let raw = info.field("raw").as_bool().unwrap_or(false);
+        let raw = info.raw;
         let measuring = app.ui.vignetting_calibration_creating.is_some();
         let selected = app.session.selection.ids.len();
-        let auto = &info.field("auto");
-        let can_apply = selected > 1 || auto["id"].is_string();
+        let can_apply = selected > 1 || info.auto_pick().is_some();
         ui.horizontal_wrapped(|ui| {
             let r = ui.add_enabled_ui(raw && !measuring, |ui| text_button(ui, "vignettingCalibrationCreate", "Create", false)).inner;
             register(ui.ctx(), "button:vignettingCalibrationCreate", r.rect);
@@ -4332,13 +4656,10 @@ fn vignetting_calibration_section(app: &mut LccApp, ui: &mut egui::Ui, id: Photo
             }
             let r = ui.add_enabled_ui(can_apply, |ui| text_button(ui, "vignettingCalibrationApply", "Apply", false)).inner;
             register(ui.ctx(), "button:vignettingCalibrationApply", r.rect);
-            let r = if !can_apply {
-                let text = match (auto["none"].as_str(), auto["aperture"].as_f64()) {
-                    (Some("noReferenceAtAperture"), Some(a)) => tr("No reference at {aperture} for this lens yet")
-                        .replace("{aperture}", &format!("f/{}", lcc_engine::cmd::vignetting_calibration::aperture_text(a))),
-                    _ => tr("No reference for this camera and lens yet").to_string(),
-                };
-                r.on_disabled_hover_text(text)
+            let r = if let CalibrationAuto::None { why, aperture } = &info.auto
+                && !can_apply
+            {
+                r.on_disabled_hover_text(calibration_apply_unavailable(why, *aperture))
             } else if selected > 1 {
                 r.on_hover_text(tr("Each of the {n} selected photos gets the reference that fits it").replace("{n}", &selected.to_string()))
             } else {
@@ -4359,38 +4680,34 @@ fn vignetting_calibration_section(app: &mut LccApp, ui: &mut egui::Ui, id: Photo
         if app.ui.vignetting_calibration_creating == Some(id) {
             note(ui, tr("Measuring the vignetting reference…"), "label:vignettingCalibrationMeasuring");
         }
-        let active = info.field("referenceOf").as_array().into_iter().flatten().filter(|m| m.field("withdrawn").as_bool() != Some(true));
-        for (k, m) in active.enumerate() {
-            let line = tr("This photo is a vignetting reference ({reference})").replace("{reference}", &vignetting_calibration_source_line(m));
+        for (k, m) in info.reference_of.iter().filter(|m| !m.withdrawn).enumerate() {
+            let line = tr("This photo is a vignetting reference ({reference})").replace("{reference}", &m.source.line());
             note(ui, &line, &format!("label:vignettingCalibrationIsReference{k}"));
             let r = text_button(ui, &format!("vignettingCalibrationWithdraw{k}"), "Stop Using as Reference", false)
                 .on_hover_text(tr("Apply no longer picks this reference; photos that use it keep it"));
             register(ui.ctx(), format!("button:vignettingCalibrationWithdraw{k}"), r.rect);
             if r.clicked() {
-                run = Some(("vignettingCalibration.withdraw", json!({"map": m["id"]})));
+                run = Some(("vignettingCalibration.withdraw", json!({"map": m.id})));
             }
         }
-        if !has_map {
-            if auto["id"].is_string() {
-                note(
-                    ui,
-                    &tr("Apply uses {reference}").replace("{reference}", &vignetting_calibration_source_line(auto)),
-                    "label:vignettingCalibrationAuto",
-                );
+        let Some(map) = map else {
+            if let Some(auto) = info.auto_pick() {
+                note(ui, &tr("Apply uses {reference}").replace("{reference}", &auto.line()), "label:vignettingCalibrationAuto");
             }
             return;
-        }
+        };
         if missing {
             note(ui, tr("This photo's vignetting map is missing"), "label:vignettingCalibrationMissing");
             return;
         }
-        let r = ui.label(egui::RichText::new(vignetting_calibration_source_line(map)).size(11.5));
+        let r = ui.label(egui::RichText::new(map.source.line()).size(11.5));
         register(ui.ctx(), "label:vignettingCalibrationSource", r.rect);
-        let file = map["fileName"].as_str().unwrap_or("");
-        let date = map["captured"].as_str().map(|c| c.get(..10).unwrap_or(c)).unwrap_or("");
-        if info.field("reference").field("inCatalog").as_bool() == Some(true) {
+        let origin = map.source.origin_line();
+        if info.reference_in_catalog {
             ui.horizontal_wrapped(|ui| {
-                note(ui, &tr("From {file}, {date}").replace("{file}", file).replace("{date}", date), "label:vignettingCalibrationReference");
+                if let Some(origin) = &origin {
+                    note(ui, origin, "label:vignettingCalibrationReference");
+                }
                 let link = egui::RichText::new(tr("Show Reference")).size(11.0).color(t.accent).underline();
                 let r = ui.add(egui::Label::new(link).sense(egui::Sense::click()));
                 register(ui.ctx(), "link:vignettingCalibrationShowReference", r.rect);
@@ -4399,27 +4716,27 @@ fn vignetting_calibration_section(app: &mut LccApp, ui: &mut egui::Ui, id: Photo
                 }
             });
         } else {
-            note(ui, &tr("From {file}, {date}").replace("{file}", file).replace("{date}", date), "label:vignettingCalibrationReference");
+            if let Some(origin) = &origin {
+                note(ui, origin, "label:vignettingCalibrationReference");
+            }
             note(
                 ui,
                 tr("The reference photo is no longer in this catalog; the correction still applies"),
                 "label:vignettingCalibrationReferenceGone",
             );
         }
-        if let Some(n) = vignetting_calibration_refusal(info.field("match")) {
+        if let Some(n) = vignetting_calibration_refusal(&info.matched) {
             note(ui, &n, "label:vignettingCalibrationRefused");
         }
-        if let Some(n) = vignetting_calibration_note(info.field("match")) {
+        if let Some(n) = vignetting_calibration_note(&info.matched) {
             note(ui, &n, "label:vignettingCalibrationNote");
         }
-        if let Some((_, report)) =
-            app.ui.vignetting_calibration_report.as_ref().filter(|(p, r)| *p == id && r.field("map").field("id") == map.field("id"))
-        {
+        if let Some((_, report)) = app.ui.vignetting_calibration_report.as_ref().filter(|(p, r)| *p == id && r.map_id == map.id) {
             for (k, line) in vignetting_calibration_exposure_lines(report).iter().enumerate() {
                 note(ui, line, &format!("label:vignettingCalibrationExposure{k}"));
             }
         }
-        if info.field("profileVignettingReplaced").as_bool() == Some(true) {
+        if info.profile_vignetting_replaced {
             note(ui, tr("Profile vignetting is replaced by the vignetting calibration"), "label:vignettingCalibrationReplacesProfile");
         }
     });

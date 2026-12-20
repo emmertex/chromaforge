@@ -658,3 +658,331 @@ fn a_new_curve_point_goes_in_x_order_and_keeps_exactly_the_gap() {
         let _ = with_point(&[], x, 0.5);
     }
 }
+
+// ------------------------------------------------------------------------------------------------ vignetting calibration (#41-#44, #157, #159-#162)
+
+fn a_calibration_map(file: &str, sha1: &str, ev: f64) -> lcc_develop::EmbeddedVignettingMap {
+    let source = lcc_develop::VignettingMapOrigin {
+        lens: Some("NIKKOR Z 85mm f/1.8 S".into()),
+        model: Some("Nikon Z 8".into()),
+        focal_length: Some(85.0),
+        aperture: Some(1.8),
+        file_name: Some(file.into()),
+        captured: Some("2021-03-27T10:00:00".into()),
+        sha1: Some(sha1.into()),
+        ..Default::default()
+    };
+    lcc_develop::EmbeddedVignettingMap::from_ev([300, 200], [3, 2], None, source, &[ev, 0.1, ev, ev, 0.1, ev]).expect("a map")
+}
+
+/// A raw photo with `lens` and `camera` in its metadata that uses `map`, in an app that has no calibration library.
+fn raw_using(map: &lcc_develop::EmbeddedVignettingMap, lens: &str, camera: &str, aperture: Option<f32>) -> (LccApp, lcc_catalog::PhotoId) {
+    use lcc_catalog::{MediaKind, Op, Photo, Source};
+    let mut app = app();
+    app.session.vignetting_calibration_dir_override = Some(None);
+    let id = app.session.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::Demo { scene: 0 }, "SHOT_0001.NEF", "NEF", 300, 200, "2026-01-01T10:00:00");
+    p.kind = MediaKind::Raw;
+    p.meta.lens = lens.into();
+    p.meta.camera_model = camera.into();
+    p.meta.aperture = aperture;
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).expect("added");
+    let fid = lcc_develop::VignettingMapId::of(map);
+    let record = Box::new(lcc_catalog::VignettingMapRecord { map: map.clone(), photo: None, added: String::new(), withdrawn: false });
+    app.session.catalog.apply(Op::AddVignettingMap { id: fid.clone(), record }).expect("the map is kept");
+    app.run("library.select", json!({"ids": [id.0]})).expect("selected");
+    app.run("develop.merge", json!({"settings": {"optics": {"vignetting_calibration": fid.as_str()}}})).expect("used");
+    (app, id)
+}
+
+/// #41 (#159, #161): the seam with the engine. `vignettingCalibration.photo`'s real reply, for a photo that fits the calibration, for
+/// one that has another lens or camera and one that records no aperture, is read into the typed form with no code it does not
+/// know, and the words come from the typed form.
+#[test]
+fn the_calibration_replys_codes_are_all_known_to_the_panel() {
+    use crate::panels::edit::{CalibrationAuto, CalibrationInfo, CalibrationNone, CalibrationRefusal, CalibrationWarning};
+    let map = a_calibration_map("REF_0001.NEF", "a9993e364706816aba3e25717850c26c9cd0d89d", 0.4);
+    for (lens, camera, aperture) in [
+        ("NIKKOR Z 85mm f/1.8 S", "Nikon Z 8", Some(1.8)),
+        ("", "Nikon Z 8", Some(1.8)),
+        ("Another 50mm", "Nikon Z 8", Some(1.8)),
+        ("NIKKOR Z 85mm f/1.8 S", "Canon R5", Some(1.8)),
+        ("NIKKOR Z 85mm f/1.8 S", "Nikon Z 8", None),
+        ("NIKKOR Z 85mm f/1.8 S", "Nikon Z 8", Some(8.0)),
+    ] {
+        let (mut app, id) = raw_using(&map, lens, camera, aperture);
+        let reply = app.run("vignettingCalibration.photo", json!({"id": id.0})).expect("the command answers");
+        let info = CalibrationInfo::parse(&reply);
+        let case = format!("{lens:?} {camera:?} {aperture:?}: {reply}");
+        assert!(info.raw && !info.missing, "{case}");
+        let used = info.map.as_ref().unwrap_or_else(|| panic!("the photo uses the map: {case}"));
+        assert_eq!(used.source.line(), "NIKKOR Z 85mm f/1.8 S, 85 mm, f/1.8, Nikon Z 8", "{case}");
+        assert_eq!(used.source.origin_line().as_deref(), Some("From REF_0001.NEF, 2021-03-27"), "{case}");
+        assert_eq!(info.reference_in_catalog, reply["reference"]["inCatalog"] == json!(true));
+        // what the engine said is what was read: a refusal of the reply is a refusal of the form, and none is an unknown code
+        assert_eq!(info.matched.refused.is_some(), reply["match"]["refused"].is_string(), "{case}");
+        assert!(!matches!(info.matched.refused, Some(CalibrationRefusal::Other(_))), "{case}");
+        assert_eq!(info.matched.warnings.len(), reply["match"]["warnings"].as_array().map_or(0, Vec::len), "{case}");
+        assert!(!info.matched.warnings.iter().any(|w| matches!(w, CalibrationWarning::Other(_))), "{case}");
+        assert!(!matches!(info.auto, CalibrationAuto::None { why: CalibrationNone::Other(_), .. }), "{case}");
+        // and the words follow
+        assert_eq!(
+            crate::panels::edit::vignetting_calibration_refusal(&info.matched).is_some(),
+            info.matched.refused.is_some(),
+            "a refusal is worded, nothing else is: {case}"
+        );
+    }
+    // a photo with no lens named: the engine's warning is read (it names no figure)
+    let (mut app, id) = raw_using(&map, "", "Nikon Z 8", Some(1.8));
+    let info = CalibrationInfo::parse(&app.run("vignettingCalibration.photo", json!({"id": id.0})).expect("answers"));
+    assert!(info.matched.warnings.contains(&CalibrationWarning::LensUnknown), "{:?}", info.matched);
+    assert_eq!(crate::panels::edit::vignetting_calibration_note(&info.matched).as_deref(), Some("lens not recorded, can't be checked"));
+}
+
+/// #159: every code the engine documents is one the panel knows: each variant of the engine's refusals, warnings and verdicts and each
+/// reason Apply has none, written as the command writes it, is read as itself, not as an unknown code.
+#[test]
+fn every_code_the_engine_documents_is_read_as_itself() {
+    use crate::panels::edit::{CalibrationNone, CalibrationRefusal as R, CalibrationVerdict as V, CalibrationWarning as W};
+    use lcc_engine::vignetting_calibration_library::{Refusal, Warning};
+    // (an exhaustive match: a variant added to the engine is a compile error here until the panel learns it)
+    let refusals = [
+        (Refusal::NotRaw, R::NotRaw),
+        (Refusal::AnotherCamera, R::AnotherCamera),
+        (Refusal::ImageArea, R::ImageArea),
+        (Refusal::AnotherLens, R::AnotherLens),
+        (Refusal::FocalLength, R::FocalLength),
+        (Refusal::Aperture, R::Aperture),
+        (Refusal::ApertureUnknown, R::ApertureUnknown),
+    ];
+    for (engine, panel) in refusals {
+        match engine {
+            Refusal::NotRaw
+            | Refusal::AnotherCamera
+            | Refusal::ImageArea
+            | Refusal::AnotherLens
+            | Refusal::FocalLength
+            | Refusal::Aperture
+            | Refusal::ApertureUnknown => {}
+        }
+        let code = serde_json::to_value(&engine).expect("serializes");
+        assert_eq!(R::parse(code.as_str().expect("a string")), panel, "{code}");
+    }
+    let warnings = [
+        (Warning::LensUnknown, W::LensUnknown),
+        (Warning::FocalLength { diff: -3.0 }, W::FocalLength(Some(-3.0))),
+        (Warning::ApertureUnknown, W::ApertureUnknown),
+        (Warning::Uneven, W::Uneven),
+    ];
+    for (engine, panel) in warnings {
+        match engine {
+            Warning::LensUnknown | Warning::FocalLength { .. } | Warning::ApertureUnknown | Warning::Uneven => {}
+        }
+        let code = serde_json::to_value(&engine).expect("serializes");
+        assert_eq!(W::parse(&code), Some(panel), "{code}");
+    }
+    // the exposure verdicts as the engine decides them
+    use lcc_engine::cmd::vignetting_calibration::Exposure;
+    for (centre, verdict) in [([0.1; 3], V::Under), ([0.5; 3], V::Ok), ([0.9, 0.5, 0.5], V::NearClip)] {
+        let code = Exposure { centre, darkest: 0.2, clipped: 0.0 }.verdict();
+        assert_eq!(V::parse(code), verdict, "{centre:?}");
+    }
+    for (code, none) in [
+        ("noReference", CalibrationNone::NoReference),
+        ("noReferenceAtAperture", CalibrationNone::NoReferenceAtAperture),
+        ("notRaw", CalibrationNone::NotRaw),
+    ] {
+        assert_eq!(CalibrationNone::parse(code), none);
+    }
+    // a code from a newer engine is kept (and logged), shown in general words, not dropped
+    assert_eq!(R::parse("fromTheFuture"), R::Other("fromTheFuture".into()));
+    let m = crate::panels::edit::CalibrationMatch { refused: Some(R::Other("x".into())), warnings: vec![W::Other("y".into())] };
+    assert_eq!(crate::panels::edit::vignetting_calibration_refusal(&m).as_deref(), Some("This calibration can't be used for this photo"));
+    assert_eq!(crate::panels::edit::vignetting_calibration_note(&m).as_deref(), Some("differs from the reference"));
+    // a refusal for a photo that is not a raw is worded (it was not before)
+    let not_raw = crate::panels::edit::CalibrationMatch { refused: Some(R::NotRaw), warnings: Vec::new() };
+    assert_eq!(crate::panels::edit::vignetting_calibration_refusal(&not_raw).as_deref(), Some("Vignetting calibrations are made from raw photos"));
+}
+
+/// #161: a value the reply does not carry hides its clause: no `+0 mm`, no `0 %`, no `From , `; and nothing in a reply of the wrong shape
+/// panics.
+#[test]
+fn a_missing_value_hides_its_clause_and_a_hostile_reply_panics_nowhere() {
+    use crate::panels::edit::{CalibrationInfo, CalibrationMatch, CalibrationReport, CalibrationSource, CalibrationWarning as W};
+    let no_figure = CalibrationMatch { refused: None, warnings: vec![W::FocalLength(None), W::Uneven] };
+    assert_eq!(crate::panels::edit::vignetting_calibration_note(&no_figure).as_deref(), Some("unevenly lit reference"), "no '+0 mm'");
+    let figure = CalibrationMatch { refused: None, warnings: vec![W::FocalLength(Some(-3.0))] };
+    assert_eq!(crate::panels::edit::vignetting_calibration_note(&figure).as_deref(), Some("-3 mm"));
+    let only_no_figure = CalibrationMatch { refused: None, warnings: vec![W::FocalLength(None)] };
+    assert_eq!(crate::panels::edit::vignetting_calibration_note(&only_no_figure), None, "nothing to say, nothing said");
+
+    let bare = CalibrationReport::parse(&json!({"map": {"id": "x"}}));
+    assert!(crate::panels::edit::vignetting_calibration_exposure_lines(&bare).is_empty(), "no levels, no '0 %' line");
+    let full = CalibrationReport::parse(
+        &json!({"map": {"id": "x"}, "exposure": {"centre": [0.4, 0.5, 0.4], "darkest": 0.25, "verdict": "under"}, "vr": true}),
+    );
+    let lines = crate::panels::edit::vignetting_calibration_exposure_lines(&full);
+    assert_eq!(lines.len(), 3, "the levels, the verdict's advice and the VR note: {lines:?}");
+    assert!(lines[0].contains("50 %") && lines[0].contains("25 %"), "{lines:?}");
+
+    let neither = CalibrationSource::default();
+    assert_eq!(neither.origin_line(), None, "no file and no date: no 'From , '");
+    let file_only = CalibrationSource { file_name: Some("REF.NEF".into()), ..Default::default() };
+    assert_eq!(file_only.origin_line().as_deref(), Some("From REF.NEF"));
+    assert_eq!(neither.line(), "");
+
+    for hostile in [
+        json!(null),
+        json!(7),
+        json!("text"),
+        json!([1, 2, 3]),
+        json!({"map": 5, "match": [], "auto": {"none": 4}, "referenceOf": {"a": 1}}),
+        json!({"match": {"warnings": [null, 3, {"kind": 5}]}}),
+    ] {
+        let info = CalibrationInfo::parse(&hostile);
+        assert!(info.map.is_none() || hostile["map"].is_object(), "{hostile}");
+        let _ = CalibrationReport::parse(&hostile);
+        let _ = crate::panels::edit::vignetting_calibration_note(&info.matched);
+    }
+}
+
+/// #42 (#157): a reply that is an error is told once, is not shown as "no calibration" and is not asked for again until what it depends
+/// on changes.
+#[test]
+fn a_calibration_reply_that_fails_is_told_once_and_not_kept_as_an_empty_one() {
+    use crate::panels::edit::vignetting_calibration_info;
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let settings = lcc_develop::DevelopSettings::default();
+    let ghost = lcc_catalog::PhotoId(9_999_999);
+    let asked = in_pass(&ctx, |ctx| vignetting_calibration_info(&mut app, ctx, ghost, &settings));
+    assert!(asked.is_none(), "an unreadable reply is not an empty calibration");
+    assert_eq!(errors(&app).len(), 1, "the failure is told: {:?}", errors(&app));
+    assert!(matches!(&app.ui.vignetting_calibration_info, Some((id, _, None)) if *id == ghost), "kept as 'not read'");
+
+    app.ui.toasts.clear();
+    let again = in_pass(&ctx, |ctx| vignetting_calibration_info(&mut app, ctx, ghost, &settings));
+    assert!(again.is_none());
+    assert!(errors(&app).is_empty(), "not asked again while nothing changed: {:?}", errors(&app));
+
+    // a photo that is there reads, and is kept as read
+    let id = app.session.visible_cloned()[0];
+    let info = in_pass(&ctx, |ctx| vignetting_calibration_info(&mut app, ctx, id, &settings));
+    assert!(info.is_some_and(|i| i.map.is_none() && !i.raw), "a demo photo has no calibration and is no raw");
+    assert!(errors(&app).is_empty());
+}
+
+/// #43: an f-number reads the same everywhere (`f/4`, not `f/4.0` in one line and `f/4` in the next), a focal length in whole
+/// millimetres, and a date is cut by characters.
+#[test]
+fn a_calibrations_aperture_and_date_read_the_same_in_every_line() {
+    use crate::panels::edit::{CalibrationSource, aperture_label, capture_day, focal_label, replace_question};
+    for (a, want) in [(4.0, "f/4"), (1.8, "f/1.8"), (5.6, "f/5.6"), (1.4, "f/1.4"), (11.0, "f/11"), (6.299999, "f/6.3")] {
+        assert_eq!(aperture_label(a), want);
+        let line = CalibrationSource { aperture: Some(a), ..Default::default() }.line();
+        assert_eq!(line, want, "the panel's line says it the same way");
+        let mut map = a_calibration_map("REF.NEF", "a9993e364706816aba3e25717850c26c9cd0d89d", 0.4);
+        map.source.aperture = Some(a);
+        assert!(replace_question(&[&map]).contains(&format!("at {want} on")), "the question too: {}", replace_question(&[&map]));
+    }
+    assert_eq!(focal_label(49.6), "50 mm");
+    assert_eq!(capture_day("2021-03-27T10:00:00"), "2021-03-27");
+    assert_eq!(capture_day("2021"), "2021", "a year alone is whole");
+    assert_eq!(capture_day(""), "");
+    assert_eq!(capture_day("2021年03月27日10:00"), "2021年03月27日10:00".chars().take(10).collect::<String>(), "cut by characters, not bytes");
+}
+
+/// #162: the Replace question names every reference the new one would replace, not the first only.
+#[test]
+fn the_replace_question_lists_every_reference_it_replaces() {
+    use crate::panels::edit::replace_question;
+    let one = a_calibration_map("REF_0001.NEF", "a9993e364706816aba3e25717850c26c9cd0d89d", 0.4);
+    let two = a_calibration_map("REF_0002.NEF", "84983e441c3bd26ebaae4aa1f95129e5e54670f1", 0.45);
+    let q1 = replace_question(&[&one]);
+    assert!(q1.contains("REF_0001.NEF") && q1.contains("Replace it?"), "{q1}");
+    let q2 = replace_question(&[&one, &two]);
+    assert!(q2.contains("REF_0001.NEF") && q2.contains("REF_0002.NEF") && q2.contains('2') && q2.contains("Replace them?"), "{q2}");
+    assert!(q2.contains("NIKKOR Z 85mm f/1.8 S") && q2.contains("f/1.8") && q2.contains("Nikon Z 8"), "{q2}");
+    assert_eq!(replace_question(&[]), "", "none: no question, no panic");
+
+    // end to end: Create over two references in use asks about both
+    let (mut app, id) = raw_using(&one, "NIKKOR Z 85mm f/1.8 S", "Nikon Z 8", Some(1.8));
+    let record = Box::new(lcc_catalog::VignettingMapRecord { map: two.clone(), photo: None, added: String::new(), withdrawn: false });
+    app.session.catalog.apply(lcc_catalog::Op::AddVignettingMap { id: lcc_develop::VignettingMapId::of(&two), record }).expect("a second reference");
+    let new = a_calibration_map("REF_0003.NEF", "da39a3ee5e6b4b0d3255bfef95601890afd80709", 0.5);
+    let pass = lcc_raw::vignetting_plausibility::Plausibility::judge(lcc_raw::vignetting_plausibility::Metrics {
+        level: 0.3,
+        falloff: 1.0,
+        ..Default::default()
+    });
+    let measured = lcc_engine::cmd::vignetting_calibration::Measured::for_tests(new, pass);
+    crate::panels::edit::continue_vignetting_calibration(&mut app, id, measured, false).expect("asks");
+    let Some(crate::state::Dialog::VignettingReplace { question, .. }) = app.ui.dialog.clone() else { panic!("asks first: {:?}", app.ui.dialog) };
+    assert!(question.contains("REF_0001.NEF") && question.contains("REF_0002.NEF"), "both are named: {question}");
+}
+
+/// #160: the Apply tooltip says why there is nothing to apply: a photo that is not a raw gets its own reason.
+#[test]
+fn the_apply_tooltip_says_why_there_is_nothing_to_apply() {
+    use crate::panels::edit::{CalibrationAuto, CalibrationInfo, CalibrationNone as N, calibration_apply_unavailable as why};
+    assert_eq!(why(&N::NotRaw, None), "Vignetting calibrations are made from raw photos");
+    assert_eq!(why(&N::NoReferenceAtAperture, Some(2.8)), "No reference at f/2.8 for this lens yet");
+    assert_eq!(why(&N::NoReferenceAtAperture, None), "No reference for this camera and lens yet", "no aperture to name");
+    assert_eq!(why(&N::NoReference, Some(2.8)), "No reference for this camera and lens yet");
+    assert_eq!(why(&N::Other("future".into()), None), "No reference for this camera and lens yet");
+    // the engine's own answer for a demo photo (not a raw) is the reason the tooltip now names
+    let mut app = app();
+    let id = app.session.visible_cloned()[0];
+    let info = CalibrationInfo::parse(&app.run("vignettingCalibration.photo", json!({"id": id.0})).expect("answers"));
+    assert!(matches!(info.auto, CalibrationAuto::None { why: N::NotRaw, .. }), "{:?}", info.auto);
+}
+
+/// #44: the error for a measured reference that is gone is a sentence of the interface (capitalised, from the catalogs), not a
+/// lower-case string of the code.
+#[test]
+fn the_error_for_a_reference_that_is_gone_is_a_sentence() {
+    let mut app = app();
+    let said = crate::panels::edit::create_vignetting_calibration_anyway(&mut app, 424_242).expect_err("nothing was measured");
+    assert_eq!(said, "The measured reference is gone; Create again");
+    let said = crate::panels::edit::replace_vignetting_calibration(&mut app, 424_242).expect_err("nothing was measured");
+    assert_eq!(said, "The measured reference is gone; Create again");
+}
+
+// ------------------------------------------------------------------------------------------------ slider reset on a raw (#215)
+
+/// #215: a slider's own default on a raw photo is the photo's camera default (a raw starts with its own sharpening): a default within
+/// 1e-9 of the control's is the control's, one further off is the photo's.
+#[test]
+fn a_raw_photos_slider_default_is_its_camera_default_past_a_billionth() {
+    use crate::panels::edit::photo_default_spec;
+    let spec = lcc_develop::controls::find("detail.sharpenAmount").expect("a control");
+    let (app, id) = raw_using(&a_calibration_map("REF.NEF", "a9993e364706816aba3e25717850c26c9cd0d89d", 0.4), "", "", None);
+    let photo = app.session.catalog.photo(id).expect("the photo");
+    let camera = lcc_develop::controls::get(&photo.camera_defaults(), spec.id).expect("a value");
+    assert!(camera > spec.default + 1.0, "the premise: a raw starts sharpened ({camera} against {})", spec.default);
+    let own = photo_default_spec(&app, spec).expect("the raw has its own default");
+    assert_eq!(own.default, camera.clamp(spec.min, spec.max));
+
+    // at the boundary: a control whose default is the camera's, give or take a billionth, has nothing of its own
+    for (off, own) in [(0.0, false), (5e-10, false), (-5e-10, false), (2e-9, true), (-2e-9, true)] {
+        let near = lcc_develop::ControlSpec { default: camera + off, ..*spec };
+        assert_eq!(photo_default_spec(&app, &near).is_some(), own, "off by {off}");
+    }
+}
+
+/// #215: on a raw photo with a non-zero default, a double click on the slider's name brings the value to that default, in one undo
+/// step (not to the control's zero).
+#[test]
+fn double_clicking_a_raw_photos_sharpening_goes_to_its_camera_default() {
+    let mut h = raw_edit_panel(&["detail"], false);
+    let spec = lcc_develop::controls::find("detail.sharpenAmount").expect("a control");
+    let id = h.app.session.active().expect("a photo");
+    let camera = lcc_develop::controls::get(&h.app.session.catalog.photo(id).expect("it").camera_defaults(), spec.id).expect("a value");
+    assert!(camera > 1.0, "the premise: a raw starts sharpened: {camera}");
+    command(&mut h, "develop.set", json!({"control": spec.id, "value": 7.0}));
+    assert_eq!(lcc_develop::controls::get(&develop(&h), spec.id), Some(7.0));
+    let undo = h.app.session.undo.len();
+    ask(&mut h, "ui.clickWidget", json!({"id": format!("sliderLabel:{}", spec.id), "count": 2, "fx": 0.1}));
+    assert_eq!(lcc_develop::controls::get(&develop(&h), spec.id), Some(camera), "back to the camera's default, not to {}", spec.default);
+    assert_eq!(h.app.session.undo.len() - undo, 1, "one undo step");
+}
