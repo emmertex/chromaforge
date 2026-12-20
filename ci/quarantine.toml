@@ -6,3 +6,10 @@
 # name      = "<package>::<test path>"  (unit tests of the library)
 # binary    = "<tests/ file stem>"       (integration tests only)
 # platforms = any of "linux", "macos", "windows"
+
+[[test]]
+name = "lcc-ui-egui::tests_cull_preview::a_far_jump_shows_a_cached_tiny_preview_in_the_first_frame"
+platforms = ["linux", "macos", "windows"]
+issue = "#2450"
+until = "2027-01-10"
+reason = "2-5 of the 22 cells drawn in the first frame of a second far jump have no tiny copy, about half the runs"
