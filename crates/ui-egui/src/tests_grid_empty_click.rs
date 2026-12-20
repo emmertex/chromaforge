@@ -67,7 +67,7 @@ fn select(h: &mut Headless, ids: &[u64], active: u64) {
 }
 
 #[test]
-fn a_click_on_empty_space_clears_the_selection_and_the_active_photo_with_any_modifier() {
+fn a_click_on_empty_space_keeps_the_selection_and_the_active_photo_with_any_modifier() {
     let mut h = library();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
     for modifiers in [json!({}), json!({"cmd": true}), json!({"shift": true}), json!({"ctrl": true}), json!({"alt": true})] {
@@ -75,8 +75,8 @@ fn a_click_on_empty_space_clears_the_selection_and_the_active_photo_with_any_mod
         assert_eq!(h.app.session.selection.ids.len(), 2, "two photos selected before the click");
         let spot = empty_spot(&h);
         click(&mut h, spot, modifiers.clone());
-        assert!(h.app.session.selection.ids.is_empty(), "a click on empty space ({modifiers}) clears the selection");
-        assert_eq!(h.app.session.selection.active, None, "and the active photo ({modifiers})");
+        assert_eq!(h.app.session.selection.ids.len(), 2, "a click on empty space ({modifiers}) keeps the selection");
+        assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(ids[1]), "and the active photo ({modifiers})");
     }
 }
 
@@ -112,7 +112,7 @@ fn a_click_on_a_date_header_keeps_its_behaviour() {
 }
 
 #[test]
-fn a_click_below_the_last_row_clears_the_selection() {
+fn a_click_below_the_last_row_keeps_the_selection() {
     let mut h = library();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
     select(&mut h, &ids[..2], ids[0]);
@@ -131,11 +131,11 @@ fn a_click_below_the_last_row_clears_the_selection() {
     let spot = pos2(grid.center().x, last_row + 4.0);
     assert!(grid.contains(spot) && spot.y < grid.bottom(), "a spot below the last row is in the grid: {spot:?} in {grid:?}");
     click(&mut h, spot, json!({}));
-    assert!(h.app.session.selection.ids.is_empty(), "a click below the last row clears the selection");
+    assert_eq!(h.app.session.selection.ids.len(), 2, "a click below the last row keeps the selection");
 }
 
 #[test]
-fn a_press_that_becomes_a_drag_on_empty_space_clears_nothing() {
+fn a_press_that_becomes_a_drag_on_empty_space_keeps_the_selection() {
     let mut h = library();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
     select(&mut h, &ids[..2], ids[1]);
@@ -145,4 +145,15 @@ fn a_press_that_becomes_a_drag_on_empty_space_clears_nothing() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.session.selection.ids, before, "a drag from empty space leaves the selection");
+}
+
+#[test]
+fn deselect_all_still_clears_the_selection_and_the_active_photo() {
+    let mut h = library();
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    select(&mut h, &ids[..2], ids[1]);
+    let r = exec(&mut h, "library.selectNone", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.session.selection.ids.is_empty(), "Deselect All clears the selection");
+    assert_eq!(h.app.session.selection.active, None, "and the active photo");
 }

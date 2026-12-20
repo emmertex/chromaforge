@@ -402,6 +402,31 @@ fn float_white_rescaled(raw: &RawImage) -> Result<Option<RawImage>> {
 /// [`RawError::OpcodesUnread`] and nothing is written; this holds for every compression but the lossy one, which carries no
 /// opcode list (`lossy_source` bakes the opcodes that were read into its pixels and writes `OpcodeLists::default()`).
 pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
+    write_dng_named(raw, opts, false)
+}
+
+/// [`write_dng`] for a file that must not name the app: no `Software` tag, and without `opts.xmp` no XMP packet at
+/// all (rather than one made from the metadata, which names the app). A reader of the CFA pattern takes a DNG without
+/// `Software` as one written to the DNG specification, as it takes `<app> DNG 2` ([`is_legacy_software`]).
+pub fn write_dng_anonymous(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
+    write_dng_named(raw, opts, true)
+}
+
+/// The `UniqueCameraModel` [`write_dng`] makes from a camera's Exif make and model (empty when both are).
+pub fn unique_camera_model(make: &str, model: &str) -> String {
+    let model_includes_make = !make.is_empty()
+        && model.get(..make.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(make))
+        && model.get(make.len()..).is_some_and(|suffix| suffix.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_'));
+    if model_includes_make || make.is_empty() {
+        model.to_owned()
+    } else if model.is_empty() {
+        make.to_owned()
+    } else {
+        format!("{make} {model}")
+    }
+}
+
+fn write_dng_named(raw: &RawImage, opts: &DngWriteOptions, anonymous: bool) -> Result<Vec<u8>> {
     raw.validate()?;
     if !matches!(opts.compression, DngCompression::LossyJpeg { .. }) {
         raw.opcodes.require_all_read()?;
@@ -438,22 +463,21 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     if !model.is_empty() {
         ifd.set(t::MODEL, Value::Ascii(model.to_owned()));
     }
-    let model_includes_make = !make.is_empty()
-        && model.get(..make.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(make))
-        && model.get(make.len()..).is_some_and(|suffix| suffix.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_'));
-    let unique = if model_includes_make || make.is_empty() {
-        model.to_owned()
-    } else if model.is_empty() {
-        make.to_owned()
-    } else {
-        format!("{make} {model}")
-    };
+    let unique = unique_camera_model(make, model);
     let unique = opts.unique_camera_model.as_deref().map(str::trim).filter(|u| !u.is_empty()).map(str::to_owned).unwrap_or(unique);
     ifd.set(t::UNIQUE_CAMERA_MODEL, Value::Ascii(if unique.is_empty() { lcc_brand::DISPLAY_NAME.into() } else { unique }));
     ifd.set(t::ORIENTATION, Value::Short(vec![raw.orientation.to_exif()]));
-    ifd.set(t::SOFTWARE, Value::Ascii(software()));
-    let xmp = opts.xmp.clone().unwrap_or_else(|| lcc_meta::write_xmp(&raw.metadata, None));
-    ifd.set(t::XMP, Value::Byte(xmp.into_bytes()));
+    if !anonymous {
+        ifd.set(t::SOFTWARE, Value::Ascii(software()));
+    }
+    let xmp = match (&opts.xmp, anonymous) {
+        (Some(x), _) => Some(x.clone()),
+        (None, false) => Some(lcc_meta::write_xmp(&raw.metadata, None)),
+        (None, true) => None,
+    };
+    if let Some(xmp) = xmp {
+        ifd.set(t::XMP, Value::Byte(xmp.into_bytes()));
+    }
     if opts.exif
         && let Some(e) = exif_ifd(&raw.metadata)
     {
@@ -805,6 +829,20 @@ pub fn write_rendered_dng(
     metadata: &lcc_meta::Metadata,
     xmp: Option<String>,
 ) -> Result<Vec<u8>> {
+    write_rendered_dng_with(width, height, rgb, space, metadata, DngWriteOptions { xmp, ..DngWriteOptions::default() }, false)
+}
+
+/// [`write_rendered_dng`] with the writer's `opts` (the XMP packet, `UniqueCameraModel`; compression and byte order are
+/// this function's own) and, with `anonymous`, without naming the app ([`write_dng_anonymous`]).
+pub fn write_rendered_dng_with(
+    width: usize,
+    height: usize,
+    rgb: &[f32],
+    space: &lcc_color::RgbSpace,
+    metadata: &lcc_meta::Metadata,
+    opts: DngWriteOptions,
+    anonymous: bool,
+) -> Result<Vec<u8>> {
     let n = width.checked_mul(height).and_then(|p| p.checked_mul(3)).ok_or(RawError::Limit("image too large"))?;
     if width == 0 || height == 0 || width > u32::MAX as usize || height > u32::MAX as usize {
         return Err(RawError::Corrupt(format!("cannot write a {width}×{height} DNG")));
@@ -845,8 +883,8 @@ pub fn write_rendered_dng(
         metadata: metadata.clone(),
         lens_metadata: Default::default(),
     };
-    let order = ByteOrder::Little;
-    write_dng(&raw, &DngWriteOptions { compression: DngCompression::Deflate { tile: 256, half: true }, order, xmp, ..DngWriteOptions::default() })
+    let opts = DngWriteOptions { compression: DngCompression::Deflate { tile: 256, half: true }, order: ByteOrder::Little, ..opts };
+    if anonymous { write_dng_anonymous(&raw, &opts) } else { write_dng(&raw, &opts) }
 }
 
 #[cfg(test)]

@@ -959,6 +959,23 @@ pub fn write_xmp_filters(
     video: &[(&str, &str)],
     filters: &[XmpPluginFilter],
 ) -> String {
+    write_packet(meta, lc, plugin_fields, video, filters, true)
+}
+
+/// [`write_xmp_filters`] without the toolkit attribute (`x:xmptk`, the app's name) on `x:xmpmeta`, and without plug-in
+/// fields or video settings: for a file that must not name the app (an export's custom metadata selection).
+pub fn write_xmp_anonymous(meta: &Metadata, lc: &[(&str, &str)], filters: &[XmpPluginFilter]) -> String {
+    write_packet(meta, lc, &[], &[], filters, false)
+}
+
+fn write_packet(
+    meta: &Metadata,
+    lc: &[(&str, &str)],
+    plugin_fields: &[(&str, &str, &str)],
+    video: &[(&str, &str)],
+    filters: &[XmpPluginFilter],
+    toolkit: bool,
+) -> String {
     let mut simple: Vec<(&str, String)> = Vec::new();
     let mut push = |k: &'static str, v: Option<String>| {
         if let Some(v) = v {
@@ -1011,9 +1028,13 @@ pub fn write_xmp_filters(
 
     let mut x = String::new();
     x.push_str("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
-    x.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"");
-    x.push_str(lcc_brand::DISPLAY_NAME);
-    x.push_str("\">\n");
+    if toolkit {
+        x.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"");
+        x.push_str(lcc_brand::DISPLAY_NAME);
+        x.push_str("\">\n");
+    } else {
+        x.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n");
+    }
     x.push_str(" <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
     x.push_str("  <rdf:Description rdf:about=\"\"");
     for (p, u) in NAMESPACES.iter().skip(2).filter(|(p, _)| *p != "crs") {

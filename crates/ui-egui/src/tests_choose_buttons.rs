@@ -108,7 +108,8 @@ fn no_ui_code_calls_a_synchronous_chooser() {
             if !name.ends_with(".rs") || name.starts_with("tests_") || name == "headless.rs" {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).unwrap();
+            // (a Windows checkout writes CRLF line ends: the split below and the line numbers read `\n`)
+            let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
             // the code before a file's own tests (`mod tests {`, not a `mod tests_…;` declaration)
             let code = text.split("\n#[cfg(test)]\nmod tests {").next().unwrap_or_default();
             let line_of = |at: usize| code[..at].matches('\n').count() + 1;

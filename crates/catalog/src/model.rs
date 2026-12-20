@@ -1275,8 +1275,15 @@ pub fn relative_wb_camera(format: &str, camera: &str) -> bool {
 /// [`relative_wb_camera`] for a photo whose camera-profile choice is `choice` (`profile.camera`): a raw
 /// developed through a `.dcp` has colour matrices and edits in Kelvin.
 pub fn relative_wb_camera_as(format: &str, camera: &str, choice: &str) -> bool {
+    relative_wb_camera_with_lens(format, camera, choice, "")
+}
+
+/// [`relative_wb_camera_as`] for a photo taken with `lens` (`Meta::lens`, empty when unknown): the decoder resolves a
+/// calibrated camera profile with the photo's lens, so a camera calibrated lens by lens edits in Kelvin on the photos
+/// of those lenses and the header must say the same before anything is decoded (Auto Sync reads the others' scale from it).
+pub fn relative_wb_camera_with_lens(format: &str, camera: &str, choice: &str, lens: &str) -> bool {
     relative_wb_format(format)
-        && lcc_raw::dcp::resolve_camera(choice, camera).is_none()
+        && lcc_raw::dcp::resolve_camera_lens(choice, camera, Some(lens).filter(|l| !l.is_empty())).is_none()
         && lcc_raw::spectral::find_camera(camera).is_none()
         && !lcc_raw::kelvin_presets::covers_camera(camera)
         && !lcc_camdb::has_matrices_camera(camera)
@@ -1401,17 +1408,22 @@ impl Photo {
         // (a raw developed through a `.dcp` takes its colour from the profile instead)
         self.develops_raw()
             && relative_wb_format(self.colour_format())
-            && lcc_raw::dcp::resolve_camera(&self.develop.profile.camera, &self.meta.camera).is_none()
+            && lcc_raw::dcp::resolve_camera_lens(
+                &self.develop.profile.camera,
+                &self.meta.camera,
+                Some(self.meta.lens.as_str()).filter(|l| !l.is_empty()),
+            )
+            .is_none()
     }
     /// White balance relative to the camera's as-shot look, as for rendered photographs: a
     /// [`Photo::fitted_look`] raw whose camera has no colour matrices measured either
     /// ([`relative_wb_camera`]). Other raws edit white balance in Kelvin.
     pub fn relative_wb(&self) -> bool {
-        self.develops_raw() && relative_wb_camera_as(self.colour_format(), &self.meta.camera, &self.develop.profile.camera)
+        self.develops_raw() && relative_wb_camera_with_lens(self.colour_format(), &self.meta.camera, &self.develop.profile.camera, &self.meta.lens)
     }
     /// What [`Self::relative_wb`] depends on: photos with equal keys have the same answer.
-    pub fn relative_wb_key(&self) -> (bool, &str, &str, &str) {
-        (self.develops_raw(), self.colour_format(), &self.meta.camera, &self.develop.profile.camera)
+    pub fn relative_wb_key(&self) -> (bool, &str, &str, &str, &str) {
+        (self.develops_raw(), self.colour_format(), &self.meta.camera, &self.develop.profile.camera, &self.meta.lens)
     }
     /// The settings the Before view starts from: the one set by the user, else the photo as it
     /// came into the library (its import state), else its import defaults.
@@ -2025,6 +2037,43 @@ mod merged_colour_tests {
         // the format the library shows and the lens correction it starts with are the DNG's own
         assert_eq!(merged.format, "DNG");
         assert_eq!(dng.colour_format(), "DNG");
+    }
+
+    /// A camera calibrated lens by lens edits white balance in Kelvin on the photos of those lenses, as the decoder
+    /// decides it (it resolves the calibration with the photo's lens): the catalog's header answer must agree, or Auto
+    /// Sync reads the same body's photos on two scales before they are decoded.
+    #[test]
+    fn a_lens_calibrated_camera_is_edited_in_kelvin_on_that_lens_only() {
+        let look = std::sync::Arc::new(lcc_raw::dcp::Dcp {
+            model: "LENSCAL ONE".into(),
+            name: "Look".into(),
+            copyright: String::new(),
+            color: lcc_raw::ColorData::default(),
+        });
+        let others = || lcc_raw::dcp::calibrated().iter().filter(|c| c.make != "LENSCAL").map(|c| (**c).clone()).collect::<Vec<_>>();
+        let mut list = others();
+        list.push(lcc_raw::dcp::Calibrated {
+            make: "LENSCAL".into(),
+            names: vec!["LENSCAL ONE".into()],
+            lens: Some("LENSCAL 24-70mm F2.8".into()),
+            looks: vec![("cal:lenscal-look".into(), look)],
+            default: Some("cal:lenscal-look".into()),
+            own_matrix_only: false,
+        });
+        lcc_raw::dcp::install_calibrated(list);
+        let photo = |lens: &str| {
+            let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.cr3", "CR3", 10, 10, "2026-10-01T00:00:00");
+            p.kind = MediaKind::Raw;
+            p.meta.camera = "LENSCAL CORP LENSCAL ONE".into();
+            p.meta.lens = lens.into();
+            p
+        };
+        let (on_it, on_another, unknown) = (photo("LENSCAL 24-70mm F2.8"), photo("LENSCAL 85mm F1.4"), photo(""));
+        let answers = (on_it.relative_wb(), on_another.relative_wb(), unknown.relative_wb());
+        let fitted = (on_it.fitted_look(), on_another.fitted_look(), unknown.fitted_look());
+        lcc_raw::dcp::install_calibrated(others());
+        assert_eq!(answers, (false, true, true), "Kelvin only where the calibration serves");
+        assert_eq!(fitted, (false, true, true));
     }
 }
 

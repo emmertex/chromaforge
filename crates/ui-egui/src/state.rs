@@ -2415,6 +2415,10 @@ pub struct UiState {
     pub originals: crate::read_originals::OriginalsState,
     #[serde(skip)]
     pub status: String,
+    /// The last refused command's message and how many refusals there have been: the status line keeps such a
+    /// message for [`crate::module::REFUSAL_STATUS_SECS`], and a new identical one restarts that time.
+    #[serde(skip)]
+    pub status_refusal: (String, u64),
     #[serde(skip)]
     pub dialog: Option<Dialog>,
     /// A Settings section to bring into view once (`app.settings {section}`), e.g. `lensProfiles`.
@@ -3617,6 +3621,7 @@ impl Default for UiState {
             rechecked_library: None,
             originals: Default::default(),
             status: String::new(),
+            status_refusal: (String::new(), 0),
             dialog: None,
             settings_section: None,
             whats_new_opens: 0,
@@ -3813,11 +3818,12 @@ impl UiState {
     }
 
     /// The panel to show when the tool panel on show closes: the one shown before it, or none
-    /// when the panel was hidden (Edit when nothing is known).
+    /// (Edit when nothing is known, or when the sidebar was hidden: a tool never leaves it hidden).
     pub fn leave_tool(&mut self) -> RightPanel {
         self.note_right();
+        // (a tool never closes into a hidden sidebar: only the sidebar's own key and menu item hide it)
         let back = self.tool_return.take().unwrap_or(RightPanel::Edit);
-        if back.is_tool() { RightPanel::Edit } else { back }
+        if back.is_tool() || back == RightPanel::None { RightPanel::Edit } else { back }
     }
 
     /// A right-panel section that folds by its title is folded shut.
