@@ -2694,7 +2694,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 (Ok(k), Ok(o)) => (k.to_string(), o.to_string()),
                 (Err(e), _) | (_, Err(e)) => return Some(Err(format!("mask.startComponent: {e}"))),
             };
-            if !crate::panels::masking::MASK_KINDS.iter().any(|(k, _)| *k == kind) {
+            if !crate::panels::masking::kind_offered(&kind) {
                 return Some(Err(format!("mask.startComponent: unknown mask kind `{kind}`")));
             }
             if app.session.active_mask.is_none() {

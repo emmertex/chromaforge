@@ -5354,6 +5354,8 @@ mod tests_fix_edit;
 #[cfg(test)]
 mod tests_fix_foundation;
 #[cfg(test)]
+mod tests_fix_masking;
+#[cfg(test)]
 mod tests_grid_empty_click;
 #[cfg(test)]
 mod tests_grid_scroll_bar;

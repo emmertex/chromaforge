@@ -5464,7 +5464,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some((mid, ci)) = pin_press
         && Some(mid) != active
         && app.ui.tool != "brush"
-        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "path" | "lasso" | "colorRange" | "lumRange"))
+        && (app.ui.mask_new.is_some() || crate::panels::masking::pin_press_puts_away(&app.ui.tool))
     {
         let _ = app.run("mask.select", json!({"id": mid}));
         app.ui.active_mask_component = Some(ci);
@@ -5551,7 +5551,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             Ok(_) => {
                 app.ui.mask_new = None;
                 // (a Luminance Range's picker is `lumRange`: the click that made the mask goes on to pick the range)
-                app.ui.tool = if kind == "luminanceRange" { "lumRange".into() } else { kind };
+                app.ui.tool = if kind == crate::panels::masking::LUM_ARM { crate::panels::masking::LUM_PICK.into() } else { kind };
                 app.ui.active_mask_component = Some(0);
             }
             Err(e) => {
@@ -5570,7 +5570,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // the Luminance Range picker
-    if app.ui.tool == "lumRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
+    if crate::panels::masking::lum_picking(app) && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }

@@ -249,71 +249,158 @@ pub fn local_get(a: &LocalAdjustments, key: &str) -> f64 {
     serde_json::to_value(a).ok().and_then(|v| v.get(key).and_then(|x| x.as_f64())).unwrap_or(0.0)
 }
 
-/// Every kind of mask, in Create New Mask's order, with its tile label (OneSlips 1138a5edd): the tiles and the Add /
-/// Subtract / Intersect menus offer all of them, in the same order, with the same icons.
-pub(crate) const MASK_KINDS: [(&str, &str); 15] = [
-    ("object", "Object"),
-    ("prompt", "Describe"),
-    ("subject", "Subject"),
-    ("sky", "Sky"),
-    ("background", "Background"),
-    ("people", "People"),
-    ("concept", "Remembered"),
-    ("brush", "Brush"),
-    ("linear", "Linear"),
-    ("radial", "Radial"),
-    // an outline placed point by point, or traced freehand (#1613)
-    ("path", "Path"),
-    ("lasso", "Lasso"),
-    ("luminanceRange", "Luminance"),
-    ("colorRange", "Color"),
-    // (Depth Anything V2 Small; without it the AI Models settings offer its download, issue #1144)
-    ("depthRange", "Depth"),
-];
+/// What a click on a Create New Mask tile of a kind does (also Tools ▸ Create New Mask ▸ …): see [`start_new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// Armed: the first click (or drag) on the photo makes the mask ([`arm_new`]).
+    Arm,
+    /// The Describe field opens under the tiles.
+    Describe,
+    /// A picker opens under the tiles (People, Remembered).
+    Picker,
+    /// The kind's own tool command (`tool.<kind>` with `{new: true}`).
+    Tool,
+    /// The mask is made at once (`mask.add`).
+    Add,
+}
+
+/// One kind of mask: the single place that says what the Create New Mask tiles, the Add / Subtract / Intersect menus, the
+/// mask list, the on-photo tools and the tool commands call it and draw for it. A kind's words and icon, and which tool its
+/// component works with on the photo, are read from here by every one of them, so a kind cannot be a Tag in one place and
+/// an Object in another.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MaskKind {
+    /// The `mask.add` kind id.
+    pub(crate) id: &'static str,
+    /// The Create New Mask tile's label.
+    pub(crate) tile: &'static str,
+    /// The label in the Add / Subtract / Intersect menus (a trailing "…" where a picker or field opens first).
+    pub(crate) menu: &'static str,
+    /// The label of a component of this kind in the mask list.
+    pub(crate) row: &'static str,
+    pub(crate) icon: Icon,
+    /// The tool a component of this kind works with on the photo (its handles, eyedropper or clicks), if it has one.
+    pub(crate) tool: Option<&'static str>,
+    /// What a tile's click does.
+    pub(crate) start: Start,
+    /// Whether adding a component of this kind arms its tool at once.
+    pub(crate) arms: bool,
+    /// Whether the tiles and the combine menus offer it (Landscape is made from Tools ▸ Create New Mask only).
+    pub(crate) offered: bool,
+    /// Whether it can be combined by Intersect (painting only adds or erases).
+    pub(crate) intersects: bool,
+}
+
+/// The tool name of a Luminance Range picker (the eyedropper on the photo), and of an armed Luminance Range tool waiting
+/// for the click that makes the mask. A mask's Pick button is lit by either ([`lum_picking`]).
+pub(crate) const LUM_PICK: &str = "lumRange";
+pub(crate) const LUM_ARM: &str = "luminanceRange";
+
+const fn entry(
+    id: &'static str,
+    tile: &'static str,
+    menu: &'static str,
+    row: &'static str,
+    icon: Icon,
+    tool: Option<&'static str>,
+    start: Start,
+) -> MaskKind {
+    MaskKind { id, tile, menu, row, icon, tool, start, arms: false, offered: true, intersects: true }
+}
+
+const fn arming(k: MaskKind) -> MaskKind {
+    MaskKind { arms: true, ..k }
+}
+
+const OBJECT: MaskKind = entry("object", "Object", "Object", "Object", Icon::Object, Some("object"), Start::Arm);
+const PROMPT: MaskKind = entry("prompt", "Describe", "Describe…", "Describe", Icon::Describe, Some("prompt"), Start::Describe);
+const SUBJECT: MaskKind = entry("subject", "Subject", "Subject", "Subject", Icon::Subject, None, Start::Add);
+const SKY: MaskKind = entry("sky", "Sky", "Sky", "Sky", Icon::Sky, None, Start::Add);
+const BACKGROUND: MaskKind = entry("background", "Background", "Background", "Background", Icon::Background, None, Start::Add);
+const PEOPLE: MaskKind = entry("people", "People", "People…", "People", Icon::People, None, Start::Picker);
+const CONCEPT: MaskKind = entry("concept", "Remembered", "Remembered…", "Remembered", Icon::Tag, None, Start::Picker);
+const BRUSH: MaskKind = MaskKind { intersects: false, ..entry("brush", "Brush", "Brush", "Brush", Icon::Brush, Some("brush"), Start::Tool) };
+const LINEAR: MaskKind = arming(entry("linear", "Linear", "Linear Gradient", "Linear Gradient", Icon::Linear, Some("linear"), Start::Tool));
+const RADIAL: MaskKind = arming(entry("radial", "Radial", "Radial Gradient", "Radial Gradient", Icon::Radial, Some("radial"), Start::Tool));
+// an outline placed point by point, or traced freehand (#1613)
+const PATH: MaskKind = arming(entry("path", "Path", "Path", "Path", Icon::PenPath, Some("path"), Start::Arm));
+const LASSO: MaskKind = arming(entry("lasso", "Lasso", "Lasso", "Lasso", Icon::Lasso, Some("lasso"), Start::Arm));
+const LUMINANCE: MaskKind =
+    arming(entry("luminanceRange", "Luminance", "Luminance Range", "Luminance Range", Icon::Luminance, Some(LUM_PICK), Start::Arm));
+const COLOR: MaskKind = arming(entry("colorRange", "Color", "Color Range", "Color Range", Icon::Picker, Some("colorRange"), Start::Arm));
+// (Depth Anything V2 Small; without it the AI Models settings offer its download, issue #1144)
+const DEPTH: MaskKind = arming(entry("depthRange", "Depth", "Depth Range", "Depth Range", Icon::Depth, Some("depthRange"), Start::Arm));
+const LANDSCAPE: MaskKind =
+    MaskKind { offered: false, ..entry("landscape", "Landscape", "Landscape", "Landscape", Icon::Landscape, None, Start::Add) };
+
+/// Every kind of mask, the offered ones in Create New Mask's order (OneSlips 1138a5edd): the tiles and the Add / Subtract /
+/// Intersect menus offer all of them, in this order, with these icons and words.
+pub(crate) static KINDS: [MaskKind; 16] =
+    [OBJECT, PROMPT, SUBJECT, SKY, BACKGROUND, PEOPLE, CONCEPT, BRUSH, LINEAR, RADIAL, PATH, LASSO, LUMINANCE, COLOR, DEPTH, LANDSCAPE];
+
+/// The kinds Create New Mask and the combine menus offer, in their order.
+pub(crate) fn offered() -> impl Iterator<Item = &'static MaskKind> {
+    KINDS.iter().filter(|k| k.offered)
+}
+
+/// The kind with `mask.add` id `id`.
+pub(crate) fn kind_of_id(id: &str) -> Option<&'static MaskKind> {
+    KINDS.iter().find(|k| k.id == id)
+}
+
+/// Whether Create New Mask and the combine menus offer a kind of this id.
+pub(crate) fn kind_offered(id: &str) -> bool {
+    kind_of_id(id).is_some_and(|k| k.offered)
+}
+
+/// The kind of a component's shape (a Lasso outline is a Path).
+pub(crate) fn kind_of_shape(s: &MaskShape) -> &'static MaskKind {
+    match s {
+        MaskShape::Brush { .. } => &BRUSH,
+        MaskShape::Linear { .. } => &LINEAR,
+        MaskShape::Radial { .. } => &RADIAL,
+        MaskShape::Path { .. } => &PATH,
+        MaskShape::ColorRange { .. } => &COLOR,
+        MaskShape::LuminanceRange { .. } => &LUMINANCE,
+        MaskShape::DepthRange { .. } => &DEPTH,
+        MaskShape::Subject => &SUBJECT,
+        MaskShape::Sky => &SKY,
+        MaskShape::Background => &BACKGROUND,
+        MaskShape::Object { .. } => &OBJECT,
+        MaskShape::Prompt { .. } => &PROMPT,
+        MaskShape::People { .. } => &PEOPLE,
+        MaskShape::Landscape { .. } => &LANDSCAPE,
+        MaskShape::Concept { .. } => &CONCEPT,
+    }
+}
 
 /// The icon of a mask kind, by its `mask.add` kind id: the one table the Create New Mask tiles and
 /// the mask list share.
 pub(crate) fn kind_icon(kind: &str) -> Icon {
-    match kind {
-        "brush" => Icon::Brush,
-        "linear" => Icon::Linear,
-        "radial" => Icon::Radial,
-        "path" => Icon::PenPath,
-        "lasso" => Icon::Lasso,
-        "colorRange" => Icon::Picker,
-        "luminanceRange" => Icon::Luminance,
-        "depthRange" => Icon::Depth,
-        "subject" => Icon::Subject,
-        "sky" => Icon::Sky,
-        "background" => Icon::Background,
-        "object" => Icon::Object,
-        "prompt" => Icon::Describe,
-        "people" => Icon::People,
-        "landscape" => Icon::Landscape,
-        "concept" => Icon::Tag,
-        _ => Icon::Mask,
-    }
+    kind_of_id(kind).map_or(Icon::Mask, |k| k.icon)
 }
 
+/// The label and icon of a component's kind in the mask list.
 pub(crate) fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
-    let (kind, label) = match s {
-        MaskShape::Brush { .. } => ("brush", "Brush"),
-        MaskShape::Linear { .. } => ("linear", "Linear Gradient"),
-        MaskShape::Radial { .. } => ("radial", "Radial Gradient"),
-        MaskShape::Path { .. } => ("path", "Path"),
-        MaskShape::ColorRange { .. } => ("colorRange", "Color Range"),
-        MaskShape::LuminanceRange { .. } => ("luminanceRange", "Luminance Range"),
-        MaskShape::DepthRange { .. } => ("depthRange", "Depth Range"),
-        MaskShape::Subject => ("subject", "Subject"),
-        MaskShape::Sky => ("sky", "Sky"),
-        MaskShape::Background => ("background", "Background"),
-        MaskShape::Object { .. } => ("object", "Object"),
-        MaskShape::Prompt { .. } => ("prompt", "Describe"),
-        MaskShape::People { .. } => ("people", "People"),
-        MaskShape::Landscape { .. } => ("landscape", "Landscape"),
-        MaskShape::Concept { .. } => ("object", "Object"),
-    };
-    (label, kind_icon(kind))
+    let k = kind_of_shape(s);
+    (k.row, k.icon)
+}
+
+/// Whether `tool` (`app.ui.tool`) is one of the Masking panel's tools: a kind's tool, the armed Luminance Range, the
+/// Point Color picker and the Color Mixer's targeted tools.
+pub(crate) fn is_mask_tool(tool: &str) -> bool {
+    tool == LUM_ARM || KINDS.iter().any(|k| k.tool == Some(tool)) || tool == "maskPointColor" || tool.starts_with("maskMixer:")
+}
+
+/// Whether a press on another mask's pin puts `tool` away: a gradient, outline or range tool or picker (one masking mode at
+/// a time). The Brush and Object tools keep their own rules there.
+pub(crate) fn pin_press_puts_away(tool: &str) -> bool {
+    tool == LUM_ARM || KINDS.iter().any(|k| k.tool == Some(tool) && !matches!(k.id, "brush" | "object"))
+}
+
+/// Whether the Luminance Range eyedropper is the tool at hand (either spelling of its tool name).
+pub(crate) fn lum_picking(app: &LccApp) -> bool {
+    app.ui.tool == LUM_PICK || app.ui.tool == LUM_ARM
 }
 
 /// A component's row in the mask tree, named after its source as the mask is: the name the
@@ -379,7 +466,7 @@ pub(crate) fn mask_title(m: &lcc_develop::Mask) -> String {
 /// Whether the Create New Mask tile of `kind` is the one at work (its tool armed, or its picker open).
 pub(crate) fn kind_active(app: &LccApp, kind: &str) -> bool {
     app.ui.tool == kind
-        || (matches!(kind, "luminanceRange") && (app.ui.tool == "lumRange" || app.ui.tool == "luminanceRange"))
+        || (kind == LUM_ARM && lum_picking(app))
         || (matches!(kind, "concept") && app.ui.concept_pick)
         || (matches!(kind, "people") && app.ui.people_pick.is_some())
         || app.ui.mask_new.as_ref().is_some_and(|(_, k)| k == kind)
@@ -477,13 +564,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.label(egui::RichText::new(crate::i18n::tr("Create New Mask")).font(t.semibold(13.0)).color(t.text_label));
             });
             ui.add_space(6.0);
-            let tiles = MASK_KINDS;
+            let tiles: Vec<&MaskKind> = offered().collect();
             // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
             let widest = |size: f32| {
                 let font = t.font(size);
                 tiles
                     .iter()
-                    .map(|(_, l)| ui.painter().layout_no_wrap(crate::i18n::tr(l).to_string(), font.clone(), t.text_dim).size().x)
+                    .map(|k| ui.painter().layout_no_wrap(crate::i18n::tr(k.tile).to_string(), font.clone(), t.text_dim).size().x)
                     .fold(0.0, f32::max)
             };
             let (cols, tile, size) = tile_layout(ui.available_width(), widest);
@@ -494,7 +581,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(pad);
                 egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(ui, |ui| {
-                    for (i, (kind, label)) in tiles.iter().enumerate() {
+                    for (i, MaskKind { id: kind, tile: label, .. }) in tiles.iter().copied().enumerate() {
                         // Compact: shorter tiles with a smaller icon
                         let (tile_h, icon, icon_up, label_up) = if compact { (36.0, 14.0, 5.0, 7.0) } else { (52.0, 20.0, 7.0, 9.0) };
                         let (r, resp) = ui.allocate_exact_size(vec2(tile, tile_h), Sense::click());
@@ -2543,33 +2630,22 @@ fn describe_field(app: &mut LccApp, ui: &mut egui::Ui, new_mask: bool) {
     }
 }
 
-/// Add / Subtract / Intersect with: every kind Create New Mask offers ([`MASK_KINDS`]), in its order and with its icons
-/// (OneSlips 1138a5edd; Background, People, Remembered and Color were missing). People and Remembered open their
-/// picker, whose selection then combines with the selected mask.
+/// Add / Subtract / Intersect with: every kind Create New Mask offers ([`offered`]), in its order, with its icon and its
+/// menu words (OneSlips 1138a5edd; Background, People, Remembered and Color were missing). People and Remembered open
+/// their picker, whose selection then combines with the selected mask; a Brush is not offered to Intersect.
 pub(crate) fn component_menu(app: &mut LccApp, ui: &mut egui::Ui, op: &str) {
     let t = Tokens::get(ui.ctx());
-    for (kind, label) in MASK_KINDS {
+    for k in offered() {
         // painting only adds or erases
-        if kind == "brush" && op == "intersect" {
+        if !k.intersects && op == "intersect" {
             continue;
         }
-        let label = match kind {
-            "prompt" => "Describe…",
-            "linear" => "Linear Gradient",
-            "radial" => "Radial Gradient",
-            "luminanceRange" => "Luminance Range",
-            "colorRange" => "Color Range",
-            "depthRange" => "Depth Range",
-            "people" => "People…",
-            "concept" => "Remembered…",
-            _ => label,
-        };
         // the tile's icon before the name
-        let b = ui.button(format!("      {}", menu_label(label)));
-        paint(ui.painter(), Rect::from_center_size(pos2(b.rect.left() + 13.0, b.rect.center().y), vec2(14.0, 14.0)), kind_icon(kind), t.text_label);
-        register(ui.ctx(), format!("maskComp:{op}:{kind}"), b.rect);
+        let b = ui.button(format!("      {}", crate::i18n::tr(k.menu)));
+        paint(ui.painter(), Rect::from_center_size(pos2(b.rect.left() + 13.0, b.rect.center().y), vec2(14.0, 14.0)), k.icon, t.text_label);
+        register(ui.ctx(), format!("maskComp:{op}:{}", k.id), b.rect);
         if b.clicked() {
-            start_component(app, ui.ctx(), kind, op);
+            start_component(app, ui.ctx(), k.id, op);
         }
     }
 }
@@ -2577,10 +2653,11 @@ pub(crate) fn component_menu(app: &mut LccApp, ui: &mut egui::Ui, op: &str) {
 /// A component of `kind` the selected mask combines by `op`: tools wait for the photo, pickers open, the rest is made
 /// at once.
 pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str, op: &str) {
-    match kind {
-        "object" => return start_object(app, ctx, op),
-        "prompt" => return start_describe(app, op),
-        "people" | "concept" => {
+    let known = kind_of_id(kind);
+    match known.map(|k| k.start) {
+        _ if kind == "object" => return start_object(app, ctx, op),
+        Some(Start::Describe) => return start_describe(app, op),
+        Some(Start::Picker) => {
             // one picker at a time, its selection combined with the selected mask
             app.mask_pick_op = Some(op.to_string());
             app.ui.people_pick = (kind == "people").then(|| (Vec::new(), Vec::new()));
@@ -2588,15 +2665,17 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
             app.ui.concept_pick = kind == "concept";
             return;
         }
-        "brush" => {
-            let _ = app.run("tool.brush", json!({"op": op}));
+        Some(Start::Tool) if kind == "brush" => {
+            app.run_reported(ctx, "tool.brush", json!({"op": op}));
         }
         _ => {
             if let Err(e) = app.run_typed("mask.addComponent", json!({"op": op, "kind": kind})) {
                 return app.ai_error(ctx, e, None);
             }
-            if matches!(kind, "linear" | "radial" | "path" | "lasso" | "colorRange" | "luminanceRange" | "depthRange") {
-                app.ui.tool = kind.to_string();
+            if let Some(k) = known.filter(|k| k.arms)
+                && let Some(tool) = k.tool
+            {
+                app.ui.tool = tool.to_string();
             }
         }
     }
@@ -3014,84 +3093,64 @@ fn object_settings(app: &mut LccApp, ui: &mut egui::Ui) {
     });
 }
 
+/// The hint a tile that arms its tool shows (the first click on the photo makes the mask).
+pub(crate) fn arm_hint(kind: &str) -> Option<String> {
+    Some(
+        match kind {
+            "colorRange" => crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more"),
+            "object" => crate::i18n::tr("Click the object to select it · ⌥-click leaves a part out"),
+            // armed: the first click (Path) or trace (Lasso) on the photo makes the mask
+            "path" => crate::i18n::tr("Click to place points · drag to pull out a curve · ⌥-drag a handle to bend one side"),
+            "lasso" => crate::i18n::tr("Drag round what to select; the outline closes when you let go"),
+            // a Luminance Range picks the tones where the first click makes the mask
+            "luminanceRange" => crate::i18n::tr("Click the photo to pick the tones · drag over an area for its range"),
+            // (no depth model: the AI Models settings offer its download)
+            "depthRange" => crate::i18n::tr("Click the photo to make a Depth Range mask"),
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
 /// What a Create New Mask tile of `kind` does when clicked (also Tools ▸ Create New Mask ▸ Select People / Color Range /
-/// Luminance Range): arm the tool for the first click on the photo, open the picker under the tiles, or make the mask.
+/// Luminance Range), as the kind's [`Start`] says: arm the tool for the first click on the photo, open the picker or the field
+/// under the tiles, run the kind's tool command, or make the mask.
 pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
-    match kind {
-        // armed: the first click on the photo makes the mask and picks there
-        "colorRange" => match arm_new(app, "colorRange") {
-            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to pick a colour · ⇧-click adds more")),
-            Err(e) => app.toast_error(ctx, e),
-        },
-        "object" if !needs_model(app, "object", "new") => match arm_new(app, "object") {
-            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the object to select it · ⌥-click leaves a part out")),
-            Err(e) => app.toast_error(ctx, e),
-        },
-        "object" => {}
-        "prompt" => start_describe(app, "new"),
+    // (a kind this table does not know is left to the engine, which refuses it)
+    let start = kind_of_id(kind).map_or(Start::Add, |k| k.start);
+    match start {
+        Start::Arm => {
+            if kind == "object" && needs_model(app, "object", "new") {
+                return;
+            }
+            match arm_new(app, kind) {
+                Ok(_) => {
+                    if let Some(hint) = arm_hint(kind) {
+                        app.toast(ctx, hint);
+                    }
+                }
+                Err(e) => app.toast_error(ctx, e),
+            }
+        }
+        Start::Describe => start_describe(app, "new"),
         // a picker under the tiles: who and which parts, or which object
-        "people" => {
-            app.ui.concept_pick = false;
+        Start::Picker => {
+            let people = kind == "people";
+            app.ui.concept_pick = !people;
             app.mask_pick_op = None;
-            app.ui.people_pick = Some((Vec::new(), Vec::new()));
+            app.ui.people_pick = people.then(|| (Vec::new(), Vec::new()));
             app.ui.people_separate = false;
         }
-        "concept" => {
-            app.ui.people_pick = None;
-            app.mask_pick_op = None;
-            app.ui.concept_pick = true;
+        Start::Tool => {
+            app.run_reported(ctx, &format!("tool.{kind}"), json!({"new": true}));
         }
-        "brush" | "linear" | "radial" => {
-            if let Err(e) = app.run(&format!("tool.{kind}"), json!({"new": true})) {
-                app.toast_error(ctx, e);
-            }
-        }
-        // armed: the first click (Path) or trace (Lasso) on the photo makes the mask
-        "path" => match arm_new(app, "path") {
-            Ok(_) => app.toast(ctx, crate::i18n::tr("Click to place points · drag to pull out a curve · ⌥-drag a handle to bend one side")),
-            Err(e) => app.toast_error(ctx, e),
-        },
-        "lasso" => match arm_new(app, "lasso") {
-            Ok(_) => app.toast(ctx, crate::i18n::tr("Drag round what to select; the outline closes when you let go")),
-            Err(e) => app.toast_error(ctx, e),
-        },
-        // armed: the first click on the photo makes the mask and, for a Luminance Range, picks the tones there
-        "luminanceRange" => match arm_new(app, "luminanceRange") {
-            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to pick the tones · drag over an area for its range")),
-            Err(e) => app.toast_error(ctx, e),
-        },
-        // armed: the first click makes the mask (no depth model: the AI Models settings offer its download)
-        "depthRange" => match arm_new(app, "depthRange") {
-            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to make a Depth Range mask")),
-            Err(e) => app.toast_error(ctx, e),
-        },
-        k => {
-            if let Err(e) = app.run("mask.add", json!({"kind": k})) {
-                app.toast_error(ctx, e);
-            }
+        Start::Add => {
+            app.run_reported(ctx, "mask.add", json!({"kind": kind}));
         }
     }
 }
 
-pub(crate) fn is_mask_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "brush"
-            | "linear"
-            | "radial"
-            | "path"
-            | "lasso"
-            | "object"
-            | "prompt"
-            | "depthRange"
-            | "luminanceRange"
-            | "lumRange"
-            | "colorRange"
-            | "maskPointColor"
-    ) || tool.starts_with("maskMixer:")
-}
-
-/// Arm mask tool `kind` (`brush`, `linear`, `radial`, `colorRange`, `object`) for a new mask: no mask is selected, and the
+/// Arm mask tool `kind` (every kind whose [`Start`] is [`Start::Arm`]) for a new mask: no mask is selected, and the
 /// first stroke or drag on the photo makes the mask (one masking mode at a time: a selected mask
 /// and a tool waiting for a new one are never at once).
 pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value, String> {
@@ -3158,19 +3217,7 @@ pub(crate) fn edit_component(app: &mut LccApp, p: &serde_json::Value) -> Result<
     }
     app.ui.active_mask_component = Some(k);
     // the component's own tool on the photo (its handles, eyedropper or clicks)
-    let tool = match shape {
-        MaskShape::Brush { .. } => "brush",
-        MaskShape::Linear { .. } => "linear",
-        MaskShape::Radial { .. } => "radial",
-        MaskShape::Path { .. } => "path",
-        MaskShape::ColorRange { .. } => "colorRange",
-        MaskShape::LuminanceRange { .. } => "luminanceRange",
-        MaskShape::DepthRange { .. } => "depthRange",
-        MaskShape::Object { .. } => "object",
-        MaskShape::Prompt { .. } => "prompt",
-        _ => "",
-    };
-    if !tool.is_empty() {
+    if let Some(tool) = kind_of_shape(shape).tool {
         app.ui.right = crate::state::RightPanel::Masking;
         app.ui.tool = tool.into();
         app.ui.tool_photo = Some(photo.0);

@@ -7,7 +7,7 @@ use lcc_develop::{ControlSpec, Mask, Section, Track};
 use serde_json::json;
 
 use super::look_rows::{self, Lay};
-use super::masking::{self, MASK_KINDS};
+use super::masking::{self, MaskKind};
 use crate::LccApp;
 use crate::icons::Icon;
 use crate::look::{self, Draw, Is, Mark, PLAIN, parts};
@@ -16,7 +16,8 @@ use crate::widgets::{register, slider};
 /// Create New Mask: the kinds of mask in three columns, the icon beside the name.
 pub(super) fn kinds(app: &mut LccApp, ui: &mut Ui, lay: Lay) {
     let g = lay.s.grid;
-    let n = MASK_KINDS.len();
+    let kinds: Vec<&MaskKind> = masking::offered().collect();
+    let n = kinds.len();
     let rows = n.div_ceil(3);
     let row = lay.row(ui, rows as f32 * g.control_h + g.step);
     let area = lay.whole(row);
@@ -24,14 +25,14 @@ pub(super) fn kinds(app: &mut LccApp, ui: &mut Ui, lay: Lay) {
     let counts: Vec<usize> = (0..rows).map(|r| (n - r * 3).min(3)).collect();
     let d = Draw::of(ui);
     let cells = d.joined(area, &counts);
-    let active: Vec<bool> = MASK_KINDS.iter().map(|(kind, _)| masking::kind_active(app, kind)).collect();
+    let active: Vec<bool> = kinds.iter().map(|k| masking::kind_active(app, k.id)).collect();
     let chosen = active.iter().position(|a| *a);
     let order = (0..cells.len()).filter(|i| Some(*i) != chosen).chain(chosen);
     for i in order {
-        let (Some(cell), Some((kind, label))) = (cells.get(i), MASK_KINDS.get(i)) else { continue };
+        let (Some(cell), Some(&&MaskKind { id: kind, tile: label, .. })) = (cells.get(i), kinds.get(i)) else { continue };
         let on = active.get(i).copied().unwrap_or(false);
         let label = crate::i18n::tr(label);
-        let resp = ui.interact(cell.content, ui.id().with(("maskKind", *kind)), Sense::click());
+        let resp = ui.interact(cell.content, ui.id().with(("maskKind", kind)), Sense::click());
         crate::widgets::announce_selected(&resp, label.to_string(), on);
         register(ui.ctx(), format!("maskNew:{kind}"), cell.content);
         register(ui.ctx(), format!("maskNewLabel:{kind}"), cell.content.shrink2(vec2(g.pad, 0.0)));
@@ -44,7 +45,7 @@ pub(super) fn kinds(app: &mut LccApp, ui: &mut Ui, lay: Lay) {
 
 /// The key that opens the list of kinds for a mask of its own.
 fn new_menu(app: &mut LccApp, ui: &mut Ui) {
-    for (kind, label) in MASK_KINDS {
+    for MaskKind { id: kind, tile: label, .. } in masking::offered().copied() {
         let r = ui.button(crate::i18n::tr(label));
         register(ui.ctx(), format!("maskNewMenu:{kind}"), r.rect);
         if r.clicked() {
