@@ -35,18 +35,25 @@ pub const MAX_PHOTOS: usize = lcc_print::job::MAX_PHOTOS;
 /// Longest side a photo is rendered at for a layout.
 const MAX_SIDE: usize = 12_000;
 
-/// `PhotoInfo` (token text) from a catalog photo.
+/// `name` with every control character and Unicode line or paragraph separator turned into a space.
+fn one_line(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect()
+}
+
+/// `PhotoInfo` (token text) from a catalog photo: the one place a print, a contact sheet and the print preview learn
+/// what a token says. `{Seq}` is the photo's number in the job, which only the job knows ([`photo_info_at`]).
 pub fn photo_info(p: &Photo) -> PhotoInfo {
     let m = &p.meta;
     PhotoInfo {
-        // a file name is one line of caption text, whatever characters it holds (controls and the
+        // a file or folder name is one line of caption text, whatever characters it holds (controls and the
         // Unicode line and paragraph separators)
-        filename: p.file_name.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect(),
-        folder: String::new(),
-        date: p.captured.clone().unwrap_or_default(),
+        filename: one_line(&p.file_name),
+        folder: one_line(&crate::rename::folder_name(p)),
+        // a capture time somebody stated: the file-date guess import makes is not printed as if the camera said it
+        date: p.captured_stated().unwrap_or_default().to_string(),
         title: m.title.clone(),
         caption: m.caption.clone(),
-        headline: String::new(),
+        headline: m.headline.clone(),
         creator: m.creator.clone(),
         copyright: m.copyright.clone(),
         camera: m.camera.clone(),
@@ -60,6 +67,28 @@ pub fn photo_info(p: &Photo) -> PhotoInfo {
         dimensions: Some((p.width, p.height)).filter(|(w, h)| *w > 0 && *h > 0),
         ..PhotoInfo::default()
     }
+}
+
+/// [`photo_info`] for the photo that is number `seq` (from 1) of a job.
+pub fn photo_info_at(p: &Photo, seq: usize) -> PhotoInfo {
+    PhotoInfo { seq, ..photo_info(p) }
+}
+
+/// Each photo of `doc` and its number in the job (`{Seq}`): 1 for the first photo to appear, and so on; one that appears
+/// again keeps its first number.
+pub fn photo_numbers(doc: &Document) -> HashMap<&str, usize> {
+    first_appearance(doc.photos())
+}
+
+/// Each distinct item and its number (from 1) by the order it first appears in: the rule for `{Seq}`, shared by the job
+/// (over its document's photos) and the print preview (over the job's photo list), so that they number alike.
+pub fn first_appearance<K: std::hash::Hash + Eq>(items: impl IntoIterator<Item = K>) -> HashMap<K, usize> {
+    let mut numbers = HashMap::new();
+    for item in items {
+        let next = numbers.len() + 1;
+        numbers.entry(item).or_insert(next);
+    }
+    numbers
 }
 
 /// Photos rendered ahead (the session isn't borrowed while pages are drawn).
@@ -193,8 +222,7 @@ fn photo_sides(doc: &Document, dpi: f32) -> HashMap<String, usize> {
             if let CellKind::Photo(p) = &c.kind
                 && let Some(id) = &p.photo
             {
-                let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-                let side = ((c.rect.w.max(c.rect.h) * k * zoom).ceil().max(16.0) as usize).min(MAX_SIDE);
+                let side = lcc_layout::render::cell_long_side(f64::from(c.rect.w.max(c.rect.h)), p.zoom, f64::from(k)).clamp(16, MAX_SIDE);
                 let e = sizes.entry(id.clone()).or_insert(0);
                 *e = (*e).max(side);
             }
@@ -436,11 +464,9 @@ fn below_resolution(doc: &Document, dpi: f32) -> u64 {
     for c in doc.pages.iter().flat_map(|p| &p.cells) {
         if let CellKind::Photo(p) = &c.kind
             && let Some(id) = &p.photo
+            && lcc_layout::render::cell_long_side(f64::from(c.rect.w.max(c.rect.h)), p.zoom, f64::from(k)) > MAX_SIDE
         {
-            let zoom = if p.zoom.is_finite() { p.zoom.clamp(1.0, 20.0) } else { 1.0 };
-            if (c.rect.w.max(c.rect.h) * k * zoom).ceil() > MAX_SIDE as f32 {
-                over.insert(id);
-            }
+            over.insert(id);
         }
     }
     over.len() as u64
@@ -711,10 +737,11 @@ fn prepare(
     let scratch = spill.map(crate::spill::Scratch::create).transpose().map_err(PrepareError::Failed)?;
     let mut jobs = Vec::with_capacity(sizes.len());
     let mut infos = HashMap::new();
+    let numbers = photo_numbers(doc);
     for (key, side) in sizes {
         let id = PhotoId(key.parse::<u64>().map_err(|_| PrepareError::Failed(format!("{key:?} is not a photo id")))?);
         let photo = s.catalog.photo(id).ok_or_else(|| PrepareError::Failed(format!("no photo {key}")))?;
-        infos.insert(key.clone(), photo_info(photo));
+        infos.insert(key.clone(), photo_info_at(photo, numbers.get(key.as_str()).copied().unwrap_or(0)));
         jobs.push((key, s.export_job(id, side, side, OutputSpace::Srgb, depth).map_err(PrepareError::Failed)?));
     }
     Ok(Prepared { jobs, infos, claim, warning: below_resolution_warning(doc, dpi), finish: None, scratch, width, held })
@@ -1502,6 +1529,106 @@ mod tests {
     use super::*;
     use crate::job_memory::{MachineMemory, MemoryLedger};
 
+    /// `{Folder}`, `{Headline}` and `{Date}` say what the catalog knows, and a capture time that is only the file-date
+    /// guess import made is not printed as a capture time.
+    #[test]
+    fn photo_info_fills_folder_headline_and_the_stated_date() {
+        let photo = |source: lcc_catalog::Source| Photo::new(PhotoId(1), source, "IMG_1.jpg", "jpg", 10, 10, "2026-10-01T00:00:00");
+        let mut p = photo(lcc_catalog::Source::File { path: "/Photos/Trip 2026/IMG_1.jpg".into() });
+        p.meta.headline = "A morning".into();
+        p.captured = Some("2024-05-01T10:00:00".into());
+        let info = photo_info(&p);
+        assert_eq!((info.folder.as_str(), info.headline.as_str(), info.date.as_str()), ("Trip 2026", "A morning", "2024-05-01T10:00:00"));
+        // the file-date guess is no capture time
+        p.captured_fallback = p.captured.clone();
+        assert_eq!(photo_info(&p).date, "");
+        // a file with no folder, and a demo photo, have no folder name
+        assert_eq!(photo_info(&photo(lcc_catalog::Source::File { path: "IMG_1.jpg".into() })).folder, "");
+        assert_eq!(photo_info(&photo(lcc_catalog::Source::Demo { scene: 0 })).folder, "");
+    }
+
+    /// A library keeps the paths as the computer that imported them wrote them: the folder is the last one before the
+    /// file whichever separator that computer used, and a folder's name is one line of caption like a file's.
+    #[test]
+    fn the_folder_name_reads_both_separators_and_is_one_line() {
+        let folder = |path: &str| {
+            let p = Photo::new(PhotoId(1), lcc_catalog::Source::File { path: path.into() }, "a.jpg", "jpg", 1, 1, "2026-10-01T00:00:00");
+            photo_info(&p).folder
+        };
+        assert_eq!(folder("C:\\Photos\\Trip\\a.jpg"), "Trip", "a Windows path read on any computer");
+        assert_eq!(folder("/Photos/Trip/a.jpg"), "Trip");
+        assert_eq!(folder("Photos/Trip\\a.jpg"), "Trip", "mixed separators");
+        assert_eq!(folder("//server/share/a.jpg"), "share");
+        assert_eq!(folder("/Photos/Trip//a.jpg"), "Trip", "a doubled separator");
+        assert_eq!(folder("/Photos/Trip/./a.jpg"), "Trip", "a `.` is no folder");
+        assert_eq!(folder("/Photos/../a.jpg"), "", "nor `..`");
+        assert_eq!(folder("C:\\a.jpg"), "", "a drive is no folder");
+        assert_eq!(folder("/a.jpg"), "", "a file in the root");
+        assert_eq!(folder("a.jpg"), "");
+        assert_eq!(folder(""), "");
+        assert_eq!(folder("/Photos/Trip\n2026\u{2028}x/a.jpg"), "Trip 2026 x", "one line");
+    }
+
+    /// What a prepared job hands the pages: each photo's info carries its number in the job, in the order of the document.
+    #[test]
+    fn a_prepared_job_numbers_its_photos_in_document_order() {
+        let mut s = Session::with_demo();
+        let (doc, _) = sheet_of(&s, 4, false);
+        let budget = JobBudget { ledger: MemoryLedger::new(), machine: MachineMemory::default(), override_bytes: Some(u64::MAX) };
+        let prepared = prepare_jobs(&mut s, &doc, 40.0, JobOutput::Pdf, &budget, "t").unwrap();
+        let numbers = photo_numbers(&doc);
+        assert_eq!(numbers.len(), 4);
+        for (id, n) in &numbers {
+            assert_eq!(prepared.infos.get(*id).map(|i| i.seq), Some(*n), "photo {id}");
+        }
+    }
+
+    /// A photo's number in the job is its first appearance in the document; one that appears again keeps it.
+    #[test]
+    fn photos_are_numbered_by_their_first_appearance() {
+        let mut doc = square(0, 1.0);
+        for id in ["7", "3", "7", "9", "3"] {
+            let mut cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(0.0, 0.0, 72.0, 72.0));
+            if let Some(p) = cell.as_photo_mut() {
+                p.photo = Some(id.into());
+            }
+            doc.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
+        }
+        let numbers = photo_numbers(&doc);
+        assert_eq!((numbers["7"], numbers["3"], numbers["9"], numbers.len()), (1, 2, 3, 3));
+        assert!(photo_numbers(&square(0, 1.0)).is_empty(), "no photos, no numbers");
+        // the preview numbers the job's photo list by the same rule: a photo listed twice keeps its first number
+        let listed: HashMap<u64, usize> = first_appearance([7u64, 7, 3, 9, 3]);
+        assert_eq!((listed[&7], listed[&3], listed[&9], listed.len()), (1, 2, 3, 3));
+        let info = photo_info_at(&Photo::new(PhotoId(1), lcc_catalog::Source::Demo { scene: 0 }, "a.jpg", "jpg", 1, 1, "2026-10-01T00:00:00"), 5);
+        assert_eq!(info.seq, 5);
+    }
+
+    /// The print preview numbers the job's photo list; the job numbers the photos of the document it built. Every layout
+    /// the Print module offers places the list in order (a photo that is repeated, or placed on every page of a package,
+    /// keeps its first number), so the two give each photo the same number.
+    #[test]
+    fn the_preview_numbers_a_photo_as_the_job_does_for_every_built_in_layout() {
+        let ids: Vec<String> = (1..=9).map(|i| (i * 7).to_string()).collect();
+        let mut seen = 0;
+        for (name, settings) in lcc_print::job::builtin_templates() {
+            // a template whose cells already name photos is numbered by its document: not a list in order
+            if matches!(&settings.layout, lcc_print::job::LayoutStyle::CustomPackage { pages } if pages.iter().any(|p| p.photo_cells().any(|c| c.photo.is_some())))
+            {
+                continue;
+            }
+            let Ok(doc) = settings.build(&ids) else { continue };
+            let by_job = photo_numbers(&doc);
+            let by_preview: HashMap<&str, usize> = first_appearance(ids.iter().map(String::as_str));
+            for (id, n) in &by_job {
+                assert_eq!(by_preview.get(id), Some(n), "{name}: photo {id}");
+            }
+            assert!(by_job.keys().all(|id| by_preview.contains_key(id)), "{name}: a photo the list does not have");
+            seen += by_job.len();
+        }
+        assert!(seen > 0, "no layout placed a photo: the test saw nothing");
+    }
+
     /// `{Shutter}` and `{Filename}` come from the catalog's own parsing: every shutter spelling the
     /// catalog reads (capital S, ′ quotes, an exact exposure time) and one-line file names.
     #[test]
@@ -1809,6 +1936,76 @@ mod tests {
         }
         doc.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
         doc
+    }
+
+    /// A one-photo print whose photo cell is `w` by `h` points.
+    fn cell_of(w: f32, h: f32) -> Document {
+        let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: w.max(1.0), h: h.max(1.0) }));
+        let mut cell = lcc_layout::Cell::photo(lcc_layout::Rect::new(0.0, 0.0, w, h));
+        if let Some(p) = cell.as_photo_mut() {
+            p.photo = Some("1".into());
+        }
+        doc.pages.push(lcc_layout::PageLayout { cells: vec![cell], guides: Vec::new() });
+        doc
+    }
+
+    /// The size a job renders a photo at is the cell's LONGER side, a whole pixel count the layout's rule gives, not one
+    /// pixel more for a product that is a whole number but for the arithmetic: a landscape and a portrait cell, a cell
+    /// that is a whole number of pixels at the resolution (432 pt at 150 dpi is 900), and the biggest of a photo's cells.
+    #[test]
+    fn a_job_sizes_a_photo_for_the_longer_side_of_its_cell() {
+        let sides = |w: f32, h: f32, dpi: f32| photo_sides(&cell_of(w, h), dpi)["1"];
+        assert_eq!(sides(300.0, 100.0, 72.0), 300, "a landscape cell");
+        assert_eq!(sides(100.0, 300.0, 72.0), 300, "a portrait cell");
+        assert_eq!(sides(432.0, 100.0, 150.0), 900, "a whole number of pixels is not one more");
+        assert_eq!(sides(100.0, 432.0, 150.0), 900);
+        assert_eq!(sides(8640.0, 10.0, 100.0), 12_000, "at the most a render is, whole");
+        let mut two = cell_of(100.0, 50.0);
+        let mut big = lcc_layout::Cell::photo(lcc_layout::Rect::new(0.0, 0.0, 40.0, 400.0));
+        if let Some(p) = big.as_photo_mut() {
+            p.photo = Some("1".into());
+        }
+        two.pages[0].cells.push(big);
+        assert_eq!(photo_sides(&two, 72.0)["1"], 400, "the largest of the photo's cells");
+    }
+
+    /// The warning that a photo prints below the resolution asked for says so for the longer side of a cell, not the
+    /// shorter, and not for a cell that is exactly as big as a render can be.
+    #[test]
+    fn the_below_resolution_warning_is_about_the_longer_side_of_a_cell() {
+        assert_eq!(below_resolution(&cell_of(12_001.0, 100.0), 72.0), 1, "a wide cell past the limit");
+        assert_eq!(below_resolution(&cell_of(100.0, 12_001.0), 72.0), 1, "a tall one");
+        assert_eq!(below_resolution(&cell_of(12_000.0, 100.0), 72.0), 0, "at the limit");
+        assert_eq!(below_resolution(&cell_of(100.0, 100.0), 72.0), 0, "small");
+        assert_eq!(below_resolution(&cell_of(8640.0, 10.0), 100.0), 0, "12,000 whole pixels is not past 12,000");
+    }
+
+    /// Every route to a printer is held to the same number of copies: the print crate's (which is the spooler's) and the
+    /// plug-in host's own (a plug-in crate cannot see the print crate).
+    #[test]
+    fn every_route_to_a_printer_has_the_same_copies_limit() {
+        assert_eq!(u64::from(lcc_print::job::MAX_COPIES), lcc_plugins::print::MAX_COPIES);
+    }
+
+    /// What a job renders each photo at is the layout's size for the cell, kept between 16 and 12,000 pixels: at, one
+    /// below and one above each edge, with a zoom and a resolution, and agreeing with the layout's own rule.
+    #[test]
+    fn a_photo_is_rendered_at_the_layouts_size_between_the_job_limits() {
+        let side = |points: f32, zoom: f32, dpi: f32| {
+            let mut doc = sided(points);
+            if let Some(p) = doc.pages[0].cells[0].as_photo_mut() {
+                p.zoom = zoom;
+            }
+            photo_sides(&doc, dpi)["1"]
+        };
+        assert_eq!([15.0, 16.0, 17.0].map(|p| side(p, 1.0, 72.0)), [16, 16, 17], "the least is 16");
+        assert_eq!([11_999.0, 12_000.0, 12_001.0].map(|p| side(p, 1.0, 72.0)), [11_999, 12_000, 12_000], "the most is 12,000");
+        assert_eq!(side(100.0, 2.0, 72.0), 200, "a zoomed photo");
+        assert_eq!(side(100.0, 1.0, 144.0), 200, "a finer resolution");
+        for (points, zoom, dpi) in [(72.0f32, 1.0f32, 300.0f32), (33.3, 1.5, 150.0), (500.0, 20.0, 72.0), (10.0, f32::NAN, 72.0)] {
+            let layout = lcc_layout::render::cell_long_side(f64::from(points), zoom, f64::from(dpi / lcc_layout::PT_PER_INCH));
+            assert_eq!(side(points, zoom, dpi), layout.clamp(16, MAX_SIDE), "{points} pt, zoom {zoom}, {dpi} dpi");
+        }
     }
 
     /// A render larger than a preview decodes its source whole, counted as that many pixels up to a cap.
