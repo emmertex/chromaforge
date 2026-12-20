@@ -280,3 +280,136 @@ fn a_bokeh_shape_is_not_picked_while_lens_blur_is_not_applied() {
     ask(&mut h, "ui.clickWidget", json!({"id": "button:lensBlurBokeh-hexagon"}));
     assert_eq!(develop(&h).lens_blur.bokeh, lcc_develop::BokehShape::Hexagon);
 }
+
+// ------------------------------------------------------------------------------------------------ histogram (#20, #22)
+
+/// #22: the HDR part of the histogram is drawn in at most a few dozen bands whatever the bins say: a count from a damaged cache word
+/// (a huge, infinite or not-a-number number of stops) neither makes the panel loop for ever nor draw nothing.
+#[test]
+fn the_hdr_bands_of_the_histogram_are_few_whatever_the_stops_say() {
+    use crate::panels::edit::hdr_stop_count;
+    use lcc_raster::HdrBins;
+    for stops in [f32::NAN, f32::NEG_INFINITY, -3.0, 0.0, 0.4, 0.5, 1.0] {
+        assert_eq!(hdr_stop_count(HdrBins { from: 128, stops }), 1, "{stops}: at least one band");
+    }
+    assert_eq!(hdr_stop_count(HdrBins { from: 128, stops: 3.4 }), 3);
+    assert_eq!(hdr_stop_count(HdrBins { from: 128, stops: 7.0 }), 7);
+    for stops in [64.0, 65.0, 1e9, f32::MAX, f32::INFINITY] {
+        let n = hdr_stop_count(HdrBins { from: 128, stops });
+        assert!((1..=64).contains(&n), "{stops}: {n} bands");
+    }
+}
+
+/// #20: the HDR histogram an edit keeps for a moment is the photo's own: after looking at another photo, coming back to the first
+/// shows nothing of the one it had before until its render arrives (and only one is ever kept).
+#[test]
+fn a_photo_does_not_get_back_the_hdr_histogram_it_had_before_another_photo() {
+    use crate::panels::edit::steady_hdr_histogram;
+    use lcc_catalog::PhotoId;
+    use lcc_raster::Histogram;
+    let ctx = egui::Context::default();
+    let (a, b) = (PhotoId(7), PhotoId(8));
+    let hdr = |v: f32| Histogram::of_hdr(&[[v, v, v]], 5.0);
+    assert_eq!(steady_hdr_histogram(&ctx, a, true, Some(hdr(2.0))), Some(hdr(2.0)));
+    assert_eq!(steady_hdr_histogram(&ctx, a, true, None), Some(hdr(2.0)), "kept while its render is not there");
+    assert_eq!(steady_hdr_histogram(&ctx, b, true, Some(hdr(3.0))), Some(hdr(3.0)));
+    assert_eq!(steady_hdr_histogram(&ctx, a, true, None), None, "back on the first photo: not the one from before the second");
+    assert_eq!(steady_hdr_histogram(&ctx, b, true, None), Some(hdr(3.0)), "the slot is the second photo's now");
+}
+
+// ------------------------------------------------------------------------------------------------ curves (#25, #29, #30, #31)
+
+/// #25: the four amounts of the parametric curve are sliders of the range the curve model honours: set to either end of their range, the
+/// model reads them as set (it holds an amount to ±100). The drag takes its limits and steps from the same specs.
+#[test]
+fn the_parametric_amounts_span_the_range_the_curve_model_reads() {
+    for (region, id) in lcc_pipeline::PARAM_AMOUNTS.iter().enumerate() {
+        let spec = lcc_develop::controls::find(id).expect("a control");
+        assert_eq!((spec.min, spec.max), (-spec.max, spec.max), "{id}: symmetric");
+        for end in [spec.min, spec.max] {
+            let mut settings = lcc_develop::DevelopSettings::default();
+            assert!(lcc_develop::controls::set(&mut settings, id, end), "{id}");
+            let model = lcc_pipeline::ParametricCurve::new(&settings.curve);
+            assert_eq!(model.amounts[region], end, "{id} at {end}: the model reads the whole range of the slider");
+            assert_eq!(spec.snap(end + 0.4 * spec.step), end, "{id}: the drag holds a value to the ends");
+        }
+    }
+}
+
+/// #29: the parametric sliders are listed brightest first, as Lightroom does: Highlights, Lights, Darks, Shadows.
+#[test]
+fn the_parametric_curve_lists_highlights_first() {
+    let mut h = Headless::new(app(), [1400.0, 3200.0], 1.0);
+    assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
+    h.app.ui.curve_channel = "parametric".into();
+    h.app.ui.open_sections = vec!["curve".to_string()];
+    h.settle(SETTLE);
+    let top = |id: &str| widget(&h, &format!("slider:curve.{id}")).unwrap_or_else(|| panic!("no slider curve.{id}")).top();
+    assert!(top("highlights") < top("lights") && top("lights") < top("darks") && top("darks") < top("shadows"));
+}
+
+/// #30 (#31, #212): the room of a point of the curve and the one rule for x that the drag and the typed Input field share: at and
+/// either side of the gap to the neighbours, the first and last point as well as the ones between, and neighbours too close to leave
+/// any room.
+#[test]
+fn a_point_of_the_curve_keeps_its_gap_to_its_neighbours_wherever_its_x_comes_from() {
+    use crate::panels::edit::{POINT_GAP, clamp_point_x, point_x_range};
+    use lcc_geom::Point;
+    let curve = |xs: &[f64]| xs.iter().map(|x| Point::new(*x, *x)).collect::<Vec<_>>();
+    let pts = curve(&[0.0, 0.5, 1.0]);
+    // between
+    assert_eq!(point_x_range(&pts, 1), (POINT_GAP, 1.0 - POINT_GAP));
+    assert_eq!(clamp_point_x(&pts, 1, POINT_GAP), POINT_GAP, "at the gap");
+    assert_eq!(clamp_point_x(&pts, 1, POINT_GAP - 1e-9), POINT_GAP, "just inside it: held to it");
+    assert_eq!(clamp_point_x(&pts, 1, POINT_GAP + 1e-9), POINT_GAP + 1e-9, "just outside: as typed");
+    assert_eq!(clamp_point_x(&pts, 1, 1.0 - POINT_GAP + 1e-9), 1.0 - POINT_GAP);
+    // the first point: from the left end to one gap short of the next; the last: one gap past the one before it to the right end
+    assert_eq!(clamp_point_x(&pts, 0, 0.7), 0.5 - POINT_GAP);
+    assert_eq!(clamp_point_x(&pts, 0, -0.2), 0.0);
+    assert_eq!(clamp_point_x(&pts, 2, 0.1), 0.5 + POINT_GAP);
+    assert_eq!(clamp_point_x(&pts, 2, 1.3), 1.0);
+    // neighbours closer than two gaps: midway between them, never out of the graph
+    let tight = curve(&[0.0, 0.004, 0.012, 1.0]);
+    assert!(point_x_range(&tight, 1).0 > point_x_range(&tight, 1).1);
+    assert_eq!(clamp_point_x(&tight, 1, 0.9), 0.006);
+    assert!((clamp_point_x(&tight, 2, 0.0) - (0.004 + POINT_GAP)).abs() < 1e-12, "a point with room is held to its own gap");
+    // the end points with a neighbour inside the first gap used to be put left of the graph (or right of it) by `min` / `max` alone
+    let crowded = curve(&[0.0, 0.004, 1.0]);
+    assert_eq!(clamp_point_x(&crowded, 0, 0.3), 0.002, "the first point");
+    let crowded = curve(&[0.0, 0.996, 1.0]);
+    assert_eq!(clamp_point_x(&crowded, 2, 0.3), 0.998, "the last point");
+    // a point alone, or no point: nothing to keep a gap to
+    assert_eq!(clamp_point_x(&curve(&[0.4]), 0, 2.0), 1.0);
+    assert_eq!(clamp_point_x(&[], 0, 0.3), 0.3, "no points at all: held to the graph");
+    for x in [f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+        assert!((0.0..=1.0).contains(&clamp_point_x(&pts, 1, x)), "{x}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Point Color (#34)
+
+/// #34: the Compact layout lists the Uniformity sliders of a Point Color swatch too (photo-level Uniformity could only be reached in
+/// Classic), and both layouts list the same sliders.
+#[test]
+fn both_layouts_list_the_same_point_color_sliders() {
+    let mut lists = Vec::new();
+    for compact in [false, true] {
+        let mut h = Headless::new(app(), [1400.0, 3200.0], 1.0);
+        assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
+        command(&mut h, "develop.merge", json!({"settings": {"point_colors": [{"lum": 0.6, "chroma": 0.1, "hue": 30.0}]}}));
+        h.app.ui.settings.compact_layout = compact;
+        h.app.ui.open_sections = vec!["mixer".to_string()];
+        if !h.app.ui.flyout_open("pointColor") {
+            h.app.ui.toggle_flyout("pointColor");
+        }
+        h.settle(SETTLE);
+        assert_eq!(develop(&h).point_colors.len(), 1, "the premise: one sampled colour");
+        let mut ids: Vec<String> = h.app.widgets.iter().map(|(w, _)| w.clone()).filter(|w| w.starts_with("slider:pointColor.")).collect();
+        ids.sort();
+        for k in ["hueUniformity", "satUniformity", "lumUniformity"] {
+            assert!(ids.iter().any(|w| w == &format!("slider:pointColor.{k}")), "compact {compact}: {k} is listed: {ids:?}");
+        }
+        lists.push(ids);
+    }
+    assert_eq!(lists[0], lists[1], "the same sliders in Classic and in Compact");
+}

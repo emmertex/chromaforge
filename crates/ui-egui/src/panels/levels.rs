@@ -23,13 +23,19 @@ fn tab_of(ui: &egui::Ui) -> usize {
     ui.data(|d| d.get_temp::<usize>(egui::Id::new("levels-tab"))).unwrap_or(0).min(TABS.len() - 1)
 }
 
-fn tint(channel: &str) -> Color32 {
+/// The colour a channel is drawn in: red, green and blue their own; anything else (the master / RGB channel, the parametric
+/// curve) the `neutral` grey of the place that asks (the curve editor, its backdrop and Levels each keep their own grey).
+pub(crate) fn channel_color(channel: &str, neutral: Color32) -> Color32 {
     match channel {
         "red" => hex("#dd3333"),
         "green" => hex("#33bb55"),
         "blue" => hex("#3377ee"),
-        _ => Color32::from_gray(225),
+        _ => neutral,
     }
+}
+
+fn tint(channel: &str) -> Color32 {
+    channel_color(channel, Color32::from_gray(225))
 }
 
 fn input_histogram(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, d: &DevelopSettings) -> Option<lcc_raster::Histogram> {

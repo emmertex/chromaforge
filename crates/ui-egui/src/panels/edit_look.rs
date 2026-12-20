@@ -250,13 +250,13 @@ pub(crate) fn mixer(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
     };
     let all = shown.len() > 1;
     if !all && let Some((_, key)) = shown.first() {
-        target_key(app, ui, row.top(), row, key, &format!("tat:{key}"));
+        target_key(app, ui, row.top(), row, key, &super::tat_tool(key));
     }
     for (label, key) in shown {
         if all {
             // the group's heading with its own target key
             let (hrow, hcols, _) = self::row(ui, g.control_h + g.step);
-            target_key(app, ui, hrow.top(), hrow, key, &format!("tat:{key}"));
+            target_key(app, ui, hrow.top(), hrow, key, &super::tat_tool(key));
             let draw = look::Draw::of(ui);
             let room = Rect::from_min_size(pos2(hrow.left() + hcols.control_x, hrow.top()), vec2(hcols.control_w, g.control_h));
             draw.text(room, egui::Align::Min, room.center().y, draw.strong(), crate::i18n::tr(label));
@@ -300,7 +300,7 @@ pub(crate) fn mixer_by_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings)
     let items: &[(&str, &str)] = if bw { &[("lum", "B&W Mix")] } else { &[("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] };
     let (trow, tcols, _) = self::row(ui, g.control_h + g.step);
     let strip = control(trow, &tcols, trow.top(), 0.0, tcols.track_w, g.control_h);
-    let at = items.iter().position(|(k, _)| app.ui.tool == format!("tat:{k}"));
+    let at = items.iter().position(|(k, _)| app.ui.tool == super::tat_tool(k));
     let keys: Vec<&str> = items.iter().map(|(k, _)| *k).collect();
     let labels: Vec<&str> = items.iter().map(|(_, l)| *l).collect();
     for (j, k) in look::Draw::of(ui).joined(strip, &[keys.len()]).iter().zip(&keys) {
@@ -310,7 +310,7 @@ pub(crate) fn mixer_by_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings)
     if let Some(i) = parts::segments(ui, strip, "tatMixer", &marks, at, ui.is_enabled())
         && let Some(k) = keys.get(i)
     {
-        let tool = format!("tat:{k}");
+        let tool = super::tat_tool(k);
         let active = app.ui.tool == tool;
         super::set_tat(app, ui.ctx(), &tool, active);
     }
@@ -411,29 +411,25 @@ pub(crate) fn hsl_pick_row(app: &mut LccApp, ui: &mut Ui) {
 /// The Tone Curve's footer: "Point Curve" in the label column, the preset drop-down, and Reset at the end of
 /// the control column.
 pub(crate) fn curve_footer_row(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings, target: super::CurveTarget) {
-    use lcc_engine::cmd::curves::{all_presets, matching_points_preset};
     let (row, cols, s) = row(ui, s_h(ui, |g| g.control_h + g.step));
     let g = &s.grid;
     let mid = row.top() + g.control_h / 2.0;
     look::Draw::of(ui).label(&cols, row.left(), mid, crate::i18n::tr("Point Curve"), s.ink);
-    let current = matching_points_preset(&app.session, &target.points(d));
-    let builtin = current.as_ref().is_none_or(|name| all_presets(&app.session).iter().any(|p| p.builtin && &p.name == name));
-    let label = crate::i18n::builtin_label(current.as_deref().unwrap_or("Custom"), builtin);
+    let (current, label) = super::curve_preset_state(app, d, target);
     let reset_w = 56.0_f32.min(cols.control_w / 3.0);
     let dd = control(row, &cols, row.top(), 0.0, (cols.control_w - reset_w - g.step).floor(), g.control_h);
     let preset_id = target.widget("Preset");
-    let r = parts::dropdown(ui, dd, &preset_id, label, PLAIN);
+    let r = parts::dropdown(ui, dd, &preset_id, &label, PLAIN);
     register(ui.ctx(), format!("dropdown:{preset_id}"), dd);
     egui::Popup::menu(&r).show(|ui| super::curve_preset_menu(app, ui, target, current.clone()));
     let reset = control(row, &cols, row.top(), cols.control_w - reset_w, reset_w, g.control_h);
     let reset_id = target.widget("Reset");
     register(ui.ctx(), format!("button:{reset_id}"), reset);
-    let tip = match target {
-        super::CurveTarget::Photo => "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)",
-        super::CurveTarget::Mask(_) => "Reset the mask's curve, all channels (double-click a channel to reset only that one)",
-    };
-    if parts::key(ui, reset, &reset_id, Mark::Text(crate::i18n::tr("Reset")), PLAIN).on_hover_text(crate::i18n::tr(tip)).clicked() {
-        app.run_reported(ui.ctx(), "curve.reset", target.params(json!({"channel": "all"})));
+    if parts::key(ui, reset, &reset_id, Mark::Text(crate::i18n::tr("Reset")), PLAIN)
+        .on_hover_text(crate::i18n::tr(super::curve_reset_tip(target)))
+        .clicked()
+    {
+        super::reset_curves(app, ui.ctx(), target);
     }
 }
 
@@ -579,13 +575,7 @@ pub(crate) fn point_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
         note(ui, crate::i18n::tr("Pick a colour on the photo"));
         return;
     }
-    for k in ["hueShift", "satShift", "lumShift", "variance"] {
-        super::control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
-    }
-    super::set_break(ui);
-    for k in ["range", "hueRange", "satRange", "lumRange"] {
-        super::control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
-    }
+    super::point_color_sliders(app, ui, d, sel);
     let (row, cols, _) = self::row(ui, s_h(ui, |g| g.control_h + g.step));
     let del_w = look::Draw::of(ui).key_w(crate::i18n::tr("Delete"));
     let del = Rect::from_min_size(pos2(row.left() + cols.control_x + cols.track_w - del_w, row.top()), vec2(del_w, g.control_h));

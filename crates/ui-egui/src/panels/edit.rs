@@ -1226,9 +1226,36 @@ pub(crate) fn base_curve_row_shown(profile_shows: bool, curve_set: bool, curves_
     (profile_shows || curve_set) && (curve_set || curves_listed > 0)
 }
 
+/// The installed base curves for `camera` ([`lcc_engine::base_curves::list_for`]), made again only when the installed set changes
+/// (a new folder scan, a changed file): listing them hashes every bundled curve's text once per installed curve, which the row
+/// would otherwise do every frame.
+fn base_curves_for(camera: &str) -> std::sync::Arc<Vec<lcc_engine::base_curves::Listed>> {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(u64, std::sync::Arc<Vec<lcc_engine::base_curves::Listed>>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    camera.hash(&mut h);
+    for e in lcc_develop::base_curve::library() {
+        (e.id.as_str(), e.hash).hash(&mut h);
+    }
+    let key = h.finish();
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        match last.as_ref() {
+            Some((k, listed)) if *k == key => listed.clone(),
+            _ => {
+                let listed = std::sync::Arc::new(lcc_engine::base_curves::list_for(camera));
+                *last = Some((key, listed.clone()));
+                listed
+            }
+        }
+    })
+}
+
 fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings) {
     let camera = app.session.catalog.photo(id).map(|p| p.meta.camera.clone()).unwrap_or_default();
-    let curves = lcc_engine::base_curves::list_for(&camera);
+    let curves = base_curves_for(&camera);
     let current = d.profile.base_curve.clone();
     if !base_curve_row_shown(shown_here(app, ui, BASE_CURVE_OPTION), !current.is_empty(), curves.len()) {
         return;
@@ -1548,10 +1575,11 @@ fn fold_row(ui: &mut egui::Ui, id: &str, title: &str, icon: Icon, open: bool) ->
     if crate::look::active(ui.ctx()) { look_rows::fold_row(ui, id, title, open) } else { flyout_row(ui, id, title, icon, open) }
 }
 
-fn paint_clip_triangle(p: &egui::Painter, rect: Rect, out: f32, color: Color32, lit: bool) {
+/// The triangle of a clipping indicator, pointing out of the plot: left for the shadows, right for the highlights.
+fn paint_clip_triangle(p: &egui::Painter, rect: Rect, shadows: bool, color: Color32, lit: bool) {
     let c = rect.center();
     let (w, h) = (7.0, 8.0);
-    let pts = if out < 0.0 {
+    let pts = if shadows {
         vec![pos2(c.x - w, c.y), pos2(c.x + w * 0.6, c.y - h), pos2(c.x + w * 0.6, c.y + h)]
     } else {
         vec![pos2(c.x + w, c.y), pos2(c.x - w * 0.6, c.y - h), pos2(c.x - w * 0.6, c.y + h)]
@@ -1591,14 +1619,32 @@ pub(crate) fn panel_render_histogram(app: &mut LccApp, id: PhotoId, mode: lcc_ra
     }
 }
 
-fn steady_hdr_histogram(ctx: &egui::Context, id: PhotoId, hdr_edit: bool, hist: Option<Histogram>) -> Option<Histogram> {
-    let key = egui::Id::new(("hdrHistogram", id));
+/// The most stops of HDR range the histogram draws a band and a divider for (the engine's own ranges are a handful).
+const HDR_STOPS_DRAWN: usize = 64;
+
+/// How many bands the HDR part of the histogram is drawn in: its stops, rounded, from 1 to [`HDR_STOPS_DRAWN`] (a count that is none,
+/// or huge, from a damaged cache word must not make the panel draw for ever).
+pub(crate) fn hdr_stop_count(b: lcc_raster::HdrBins) -> usize {
+    (b.stops.round().max(1.0) as usize).min(HDR_STOPS_DRAWN)
+}
+
+/// Where the HDR range starts across the plot (the split is a bin from 2 to 255, as the bins read it).
+fn hdr_split_x(plot: Rect, b: lcc_raster::HdrBins) -> f32 {
+    plot.left() + plot.width() * b.from.clamp(2, 255) as f32 / 255.0
+}
+
+/// The last HDR histogram an HDR edit drew, with the photo it was of: one slot, so leaving a photo leaves nothing behind (and
+/// coming back to it shows nothing until its own render has arrived, never the one it had before).
+type SteadyHdr = (PhotoId, Histogram);
+
+pub(crate) fn steady_hdr_histogram(ctx: &egui::Context, id: PhotoId, hdr_edit: bool, hist: Option<Histogram>) -> Option<Histogram> {
+    let key = egui::Id::new("hdrHistogram");
     match hist {
         Some(h) if hdr_edit && h.hdr.is_some() => {
-            ctx.data_mut(|d| d.insert_temp(key, h.clone()));
+            ctx.data_mut(|d| d.insert_temp::<SteadyHdr>(key, (id, h.clone())));
             Some(h)
         }
-        h if hdr_edit => ctx.data(|d| d.get_temp::<Histogram>(key)).or(h),
+        h if hdr_edit => ctx.data(|d| d.get_temp::<SteadyHdr>(key)).filter(|(photo, _)| *photo == id).map(|(_, held)| held).or(h),
         Some(h) if h.hdr.is_some() => Some(Histogram { hdr: None, ..h }),
         h => h,
     }
@@ -1606,25 +1652,29 @@ fn steady_hdr_histogram(ctx: &egui::Context, id: PhotoId, hdr_edit: bool, hist: 
 
 const HISTOGRAM_HOLD_S: f64 = 0.25;
 
+/// The live HDR histogram a drag just ended on, kept for a moment (see [`HISTOGRAM_HOLD_S`]): the photo, the render it was of, the
+/// histogram and when it was last live. One slot, as [`SteadyHdr`].
+type HeldHdr = (PhotoId, Option<u64>, Histogram, f64);
+
 fn current_histogram(app: &LccApp, ctx: &egui::Context, id: PhotoId, hdr_edit: bool) -> Option<Histogram> {
     let interacting = app.session.interaction.is_some();
     let loupe_live = interacting && !super::detail::adjust_drafts(app) && !super::detail::hdr_shown(app);
     let live = app.renderer.live_hdr_histogram.as_ref().filter(|l| interacting && hdr_edit && !loupe_live && l.0 == id).map(|l| l.2.clone());
-    let hold = egui::Id::new(("histogramHold", id));
+    let hold = egui::Id::new("histogramHold");
     let now = ctx.input(|i| i.time);
     let main_key = app.renderer.textures.get(&Slot::Main).filter(|t| t.photo == id).map(|t| t.key);
     let live = match live {
         Some(h) => {
-            ctx.data_mut(|d| d.insert_temp(hold, (main_key, h.clone(), now)));
+            ctx.data_mut(|d| d.insert_temp::<HeldHdr>(hold, (id, main_key, h.clone(), now)));
             Some(h)
         }
         None if !interacting && hdr_edit => {
-            let held = ctx.data(|d| d.get_temp::<(Option<u64>, Histogram, f64)>(hold));
+            let held = ctx.data(|d| d.get_temp::<HeldHdr>(hold));
             let pending = app.renderer.is_pending(Slot::Main);
-            match held.filter(|(key, _, at)| *key == main_key && (pending || now - *at < HISTOGRAM_HOLD_S)) {
-                Some((_, h, _)) => Some(h),
+            match held.filter(|(photo, key, _, at)| *photo == id && *key == main_key && (pending || now - *at < HISTOGRAM_HOLD_S)) {
+                Some((_, _, h, _)) => Some(h),
                 None => {
-                    ctx.data_mut(|d| d.remove::<(Option<u64>, Histogram, f64)>(hold));
+                    ctx.data_mut(|d| d.remove::<HeldHdr>(hold));
                     None
                 }
             }
@@ -1659,29 +1709,13 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let hdr = hist.as_ref().and_then(|h| h.hdr).filter(|_| !mode.is_scope());
     let legend = if hdr.is_some() { 26.0 } else { 0.0 };
     let dense = t.dense;
-    // the new look: a sunken well with the plot in it, then one reading row (Original Photo, the
-    // reading or EXIF line, the mode)
     let look = crate::look::dense(ui);
-    let options = if dense { crate::widgets::DENSE_ROW_H } else { 0.0 };
-    let plot_h = |s: &crate::look::Style| {
-        if mode.is_waveform() || mode.is_scope() { histogram_height(mode) - 32.0 } else { s.grid.histogram_h }
-    };
-    let height = match look {
-        Some(s) => s.grid.pad + plot_h(s) + legend + s.grid.reading_row,
-        None => histogram_height(mode) + legend + options,
-    };
-    let (r, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click_and_drag());
+    let (r, resp) = ui.allocate_exact_size(vec2(w, HistogramGeometry::height(ui, mode, legend)), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr("Histogram"));
     register(ui.ctx(), "histogram", r);
+    let HistogramGeometry { plot, well, menu: menu_rect, second: second_rect, float: float_rect, fold: fold_rect, footer, original } =
+        HistogramGeometry::new(ui, r, mode, legend);
     let p = ui.painter();
-    let well = look.map(|s| {
-        let g = &s.grid;
-        Rect::from_min_max(pos2(r.left() + g.margin, r.top() + g.pad), pos2(r.right() - g.margin, r.top() + g.pad + plot_h(s)))
-    });
-    let plot = match (look, well) {
-        (Some(s), Some(wl)) => wl.shrink(s.grid.line),
-        _ => Rect::from_min_max(r.min + vec2(0.0, 6.0), pos2(r.right(), r.bottom() - 26.0 - legend - options)),
-    };
     register(ui.ctx(), "histogram:plot", plot);
     // the plot's near-black well, under the zone band and the distribution
     match (look, well) {
@@ -1703,11 +1737,11 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         super::histogram::paint_zone(p, plot, a, &t);
     }
     if let Some(b) = hdr {
-        let x0 = plot.left() + plot.width() * b.from as f32 / 255.0;
+        let x0 = hdr_split_x(plot, b);
         let bar = |a: f32, z: f32, c: Color32| p.rect_filled(Rect::from_min_max(pos2(a, below + 2.0), pos2(z, below + 7.0)), 0.0, c);
         let white = Color32::from_rgb(228, 228, 230);
         bar(plot.left(), x0 - 1.0, white);
-        let stops = b.stops.round().max(1.0) as usize;
+        let stops = hdr_stop_count(b);
         let bands = lcc_pipeline::visualize::HDR_BANDS;
         let colours = app.ui.hdr_visualize;
         for k in 0..stops {
@@ -1726,8 +1760,8 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     let clipping = hist.as_ref().map(|h| h.clipping_channels());
     if let Some(b) = hdr {
-        let x0 = plot.left() + plot.width() * b.from as f32 / 255.0;
-        let stops = b.stops.round().max(1.0) as usize;
+        let x0 = hdr_split_x(plot, b);
+        let stops = hdr_stop_count(b);
         for k in 1..stops {
             let x = x0 + (plot.right() - x0) * k as f32 / stops as f32;
             let mut y = plot.top();
@@ -1755,9 +1789,9 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let [shadow_rect, highlight_rect] = super::histogram::clipping_rects(ui, plot);
     let mut preview = false;
     let mut indicator_clicked = false;
-    for (name, rect, out, label, clipped) in [
-        ("shadows", shadow_rect, -1.0, "Shadow clipping", clipping.map(|c| c.shadow_channels())),
-        ("highlights", highlight_rect, 1.0, "Highlight clipping", clipping.map(|c| c.highlight_channels())),
+    for (name, rect, shadows, label, clipped) in [
+        ("shadows", shadow_rect, true, "Shadow clipping", clipping.map(|c| c.shadow_channels())),
+        ("highlights", highlight_rect, false, "Highlight clipping", clipping.map(|c| c.highlight_channels())),
     ] {
         let response = ui.interact(rect, ui.id().with(("histogram-clipping", name)), Sense::click());
         register(ui.ctx(), format!("histogram:{name}"), rect);
@@ -1780,7 +1814,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             };
             crate::look::Draw::new(p, s).key(rect, crate::look::Mark::Text(""), state);
             let colour = if lit { super::histogram::blend_color(parts.parts()) } else { s.icon };
-            crate::look::paint::clip_mark(p, rect.center(), s.grid.pad, out < 0.0, colour);
+            crate::look::paint::clip_mark(p, rect.center(), s.grid.pad, shadows, colour);
         } else {
             let box_rect = rect.shrink2(vec2(2.0, 2.0));
             p.rect_filled(
@@ -1797,7 +1831,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             if active {
                 p.rect_stroke(box_rect, 3.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
             }
-            paint_clip_triangle(p, rect, out, if lit { super::histogram::blend_color(parts.parts()) } else { t.text_dim }, lit);
+            paint_clip_triangle(p, rect, shadows, if lit { super::histogram::blend_color(parts.parts()) } else { t.text_dim }, lit);
         }
         let status = match clipped {
             Some(c) if c.any() => "Clipping detected in this preview.",
@@ -1817,31 +1851,14 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     // the plot's own controls, in the strip under it: which distribution it draws and how tall its
     // bins are, the same values `view.histogram.mode` / `view.histogram.scale` select
-    let menu_rect = if let Some(s) = look {
-        // the mode's drop-down at the right of the reading row, on the control column's last quarter
-        let g = &s.grid;
-        let cols = s.cols(r.width());
-        let w = (cols.control_w / 4.0).max(64.0);
-        let mid = r.bottom() - g.reading_row / 2.0;
-        Rect::from_min_size(pos2(r.left() + cols.control_x + cols.control_w - w, mid - g.control_h / 2.0), vec2(w, g.control_h))
-    } else if dense {
-        Rect::from_min_size(pos2(r.right() - crate::widgets::PAD_R - 72.0, r.bottom() - options + 2.0), vec2(72.0, options - 4.0))
-    } else {
-        Rect::from_min_size(pos2(r.left() + 4.0, r.bottom() - 22.0), vec2(72.0, 18.0))
-    };
     let menu = if look.is_some() {
         crate::look::parts::dropdown(ui, menu_rect, "histogram-display", crate::i18n::tr(mode.short()), crate::look::PLAIN)
     } else {
-        ui.interact(menu_rect, ui.id().with("histogram-display"), Sense::click())
+        mode_button(ui, p, menu_rect, "histogram-display", mode)
     };
     menu.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), crate::i18n::tr("Histogram display")));
     register(ui.ctx(), "histogram:display", menu_rect);
     let menu_clicked = menu.clicked();
-    if look.is_none() {
-        let col = if menu.hovered() { t.text } else { t.text_label };
-        p.text(pos2(menu_rect.left() + 3.0, menu_rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(mode.short()), t.font(11.5), col);
-        paint(p, Rect::from_center_size(pos2(menu_rect.right() - 8.0, menu_rect.center().y), vec2(12.0, 12.0)), Icon::ChevronDown, col);
-    }
     menu.clone().on_hover_text(format!(
         "{}\n{}\n{}",
         crate::i18n::tr("Histogram display"),
@@ -1851,20 +1868,6 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Popup::menu(&menu).show(|ui| histogram_display_menu(app, ui, mode, scale));
     // the panel's own toggles (issue #2097): the second histogram beside the mode menu; floating and
     // folding at the far end of the row (in the dense layout, all three before the mode menu)
-    let icon = vec2(20.0, 18.0);
-    let [second_rect, float_rect, fold_rect] = if dense {
-        let y = menu_rect.center().y;
-        let x = menu_rect.left() - 2.0 - icon.x / 2.0;
-        [0.0, 1.0, 2.0].map(|k| Rect::from_center_size(pos2(x - k * (icon.x + 2.0), y), icon))
-    } else {
-        let y = menu_rect.center().y;
-        let right = r.right() - crate::widgets::PAD_R - icon.x / 2.0;
-        [
-            Rect::from_center_size(pos2(menu_rect.right() + 2.0 + icon.x / 2.0, y), icon),
-            Rect::from_center_size(pos2(right - icon.x - 2.0, y), icon),
-            Rect::from_center_size(pos2(right, y), icon),
-        ]
-    };
     let second_on = !app.ui.histogram_second.is_empty();
     let second_tip =
         format!("{}\n{}", crate::i18n::tr("Second Histogram"), crate::i18n::tr("Click to show or hide it. Right-click to choose what it draws."));
@@ -1922,19 +1925,6 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     // pointer is on). All three are centred in the room the mode selector leaves, so the two never
     // run into each other in a narrow panel
     // (the new look: the reading row's middle, between the Original Photo box and the mode)
-    let original_end = look.map(|s| {
-        let d = crate::look::Draw::of(ui);
-        r.left() + s.grid.margin + s.grid.tick + s.grid.pad + d.wide(crate::i18n::tr("Original Photo")) + s.grid.gutter
-    });
-    let footer = if let (Some(s), Some(from)) = (look, original_end) {
-        let mid = r.bottom() - s.grid.reading_row / 2.0;
-        Rect::from_min_max(pos2(from, mid - 13.0), pos2((fold_rect.left() - s.grid.pad).max(from + 1.0), mid + 13.0))
-    } else if dense {
-        // the EXIF line across the whole width, over the options row
-        Rect::from_min_max(pos2(r.left(), r.bottom() - options - 26.0), pos2(r.right(), r.bottom() - options))
-    } else {
-        Rect::from_min_max(pos2(second_rect.right() + 4.0, r.bottom() - 26.0), pos2(float_rect.left() - 4.0, r.bottom()))
-    };
     let footer_x = footer.center().x;
     let footer_y = footer.bottom() - 13.0;
 
@@ -1972,22 +1962,8 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             p.text(pos2(footer_x, footer_y), Align2::CENTER_CENTER, text, t.font(size), t.text_label);
         }
     }
-    if let Some(s) = look {
-        let mid = r.bottom() - s.grid.reading_row / 2.0;
-        original_photo_box(
-            app,
-            ui,
-            Rect::from_min_max(
-                pos2(r.left() + s.grid.margin, mid - s.grid.control_h / 2.0),
-                pos2(fold_rect.left() - 4.0, mid + s.grid.control_h / 2.0),
-            ),
-        );
-    } else if dense {
-        original_photo_box(
-            app,
-            ui,
-            Rect::from_min_max(pos2(r.left() + crate::widgets::PAD_L, r.bottom() - options), pos2(fold_rect.left() - 4.0, r.bottom())),
-        );
+    if let Some(row) = original {
+        original_photo_box(app, ui, row);
     }
     if let Some(second) = HistogramMode::parse(&app.ui.histogram_second) {
         second_histogram(app, ui, id, second, scale, hdr_edit);
@@ -2027,6 +2003,132 @@ fn original_photo_box(app: &mut LccApp, ui: &mut egui::Ui, row: Rect) {
     });
 }
 
+/// The plot of a histogram laid out the plain way (Classic, and the second histogram in every layout): from six points under the
+/// top to the strip of the mode menu, the legend and the options row under it.
+fn plain_plot(r: Rect, legend: f32, options: f32) -> Rect {
+    Rect::from_min_max(r.min + vec2(0.0, 6.0), pos2(r.right(), r.bottom() - 26.0 - legend - options))
+}
+
+/// The mode menu of a plain histogram, at the left of the strip under the plot.
+fn plain_menu(r: Rect) -> Rect {
+    Rect::from_min_size(pos2(r.left() + 4.0, r.bottom() - 22.0), vec2(72.0, 18.0))
+}
+
+/// The button of a plain histogram's mode menu: the mode's short name and a chevron on `rect`.
+fn mode_button(ui: &egui::Ui, p: &egui::Painter, rect: Rect, salt: &str, mode: HistogramMode) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let resp = ui.interact(rect, ui.id().with(salt), Sense::click());
+    let col = if resp.hovered() { t.text } else { t.text_label };
+    p.text(pos2(rect.left() + 3.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(mode.short()), t.font(11.5), col);
+    paint(p, Rect::from_center_size(pos2(rect.right() - 8.0, rect.center().y), vec2(12.0, 12.0)), Icon::ChevronDown, col);
+    resp
+}
+
+/// Where the parts of the panel's histogram go in the rectangle it was given, for the layout in use: the plot (and, in the new look,
+/// the well round it), the mode menu, the three toggles (second histogram, float, fold) and the line that reads the pointer or the
+/// EXIF, with the Original Photo box where the layout has one. Worked out once, before anything is drawn.
+struct HistogramGeometry {
+    plot: Rect,
+    well: Option<Rect>,
+    menu: Rect,
+    second: Rect,
+    float: Rect,
+    fold: Rect,
+    footer: Rect,
+    original: Option<Rect>,
+}
+
+impl HistogramGeometry {
+    /// The height of the histogram (plot, `legend`, and the strip under it) in this layout. The new look: a sunken well with the
+    /// plot in it, then one reading row (Original Photo, the reading or EXIF line, the mode).
+    fn height(ui: &egui::Ui, mode: HistogramMode, legend: f32) -> f32 {
+        match crate::look::dense(ui) {
+            Some(s) => s.grid.pad + Self::well_height(s, mode) + legend + s.grid.reading_row,
+            None => histogram_height(mode) + legend + Self::options(ui),
+        }
+    }
+
+    /// The options row under the plot of the compact tokens' classic layout.
+    fn options(ui: &egui::Ui) -> f32 {
+        if Tokens::get(ui.ctx()).dense { crate::widgets::DENSE_ROW_H } else { 0.0 }
+    }
+
+    fn well_height(s: &crate::look::Style, mode: HistogramMode) -> f32 {
+        if mode.is_waveform() || mode.is_scope() { histogram_height(mode) - 32.0 } else { s.grid.histogram_h }
+    }
+
+    /// The parts inside `r`, a rectangle [`Self::height`] high.
+    fn new(ui: &egui::Ui, r: Rect, mode: HistogramMode, legend: f32) -> Self {
+        let look = crate::look::dense(ui);
+        let dense = Tokens::get(ui.ctx()).dense;
+        let options = Self::options(ui);
+        let well = look.map(|s| {
+            let g = &s.grid;
+            Rect::from_min_max(pos2(r.left() + g.margin, r.top() + g.pad), pos2(r.right() - g.margin, r.top() + g.pad + Self::well_height(s, mode)))
+        });
+        let plot = match (look, well) {
+            (Some(s), Some(wl)) => wl.shrink(s.grid.line),
+            _ => plain_plot(r, legend, options),
+        };
+        let menu = if let Some(s) = look {
+            // the mode's drop-down at the right of the reading row, on the control column's last quarter
+            let g = &s.grid;
+            let cols = s.cols(r.width());
+            let w = (cols.control_w / 4.0).max(64.0);
+            let mid = r.bottom() - g.reading_row / 2.0;
+            Rect::from_min_size(pos2(r.left() + cols.control_x + cols.control_w - w, mid - g.control_h / 2.0), vec2(w, g.control_h))
+        } else if dense {
+            Rect::from_min_size(pos2(r.right() - crate::widgets::PAD_R - 72.0, r.bottom() - options + 2.0), vec2(72.0, options - 4.0))
+        } else {
+            plain_menu(r)
+        };
+        let icon = vec2(20.0, 18.0);
+        let y = menu.center().y;
+        let [second, float, fold] = if dense {
+            let x = menu.left() - 2.0 - icon.x / 2.0;
+            [0.0, 1.0, 2.0].map(|k| Rect::from_center_size(pos2(x - k * (icon.x + 2.0), y), icon))
+        } else {
+            let right = r.right() - crate::widgets::PAD_R - icon.x / 2.0;
+            [
+                Rect::from_center_size(pos2(menu.right() + 2.0 + icon.x / 2.0, y), icon),
+                Rect::from_center_size(pos2(right - icon.x - 2.0, y), icon),
+                Rect::from_center_size(pos2(right, y), icon),
+            ]
+        };
+        // the colour under the pointer in the loupe, and the tonal zone the pointer is on, replace the EXIF strip while either is
+        // there (the histogram's own readout comes first: it is what the pointer is on); centred in the room the mode selector
+        // leaves, so the two never run into each other in a narrow panel (the new look: the reading row's middle, between the
+        // Original Photo box and the mode)
+        let footer = if let Some(s) = look {
+            let from = r.left()
+                + s.grid.margin
+                + s.grid.tick
+                + s.grid.pad
+                + crate::look::Draw::of(ui).wide(crate::i18n::tr("Original Photo"))
+                + s.grid.gutter;
+            let mid = r.bottom() - s.grid.reading_row / 2.0;
+            Rect::from_min_max(pos2(from, mid - 13.0), pos2((fold.left() - s.grid.pad).max(from + 1.0), mid + 13.0))
+        } else if dense {
+            // the EXIF line across the whole width, over the options row
+            Rect::from_min_max(pos2(r.left(), r.bottom() - options - 26.0), pos2(r.right(), r.bottom() - options))
+        } else {
+            Rect::from_min_max(pos2(second.right() + 4.0, r.bottom() - 26.0), pos2(float.left() - 4.0, r.bottom()))
+        };
+        let original = if let Some(s) = look {
+            let mid = r.bottom() - s.grid.reading_row / 2.0;
+            Some(Rect::from_min_max(
+                pos2(r.left() + s.grid.margin, mid - s.grid.control_h / 2.0),
+                pos2(fold.left() - 4.0, mid + s.grid.control_h / 2.0),
+            ))
+        } else if dense {
+            Some(Rect::from_min_max(pos2(r.left() + crate::widgets::PAD_L, r.bottom() - options), pos2(fold.left() - 4.0, r.bottom())))
+        } else {
+            None
+        };
+        HistogramGeometry { plot, well, menu, second, float, fold, footer, original }
+    }
+}
+
 fn histogram_height(mode: HistogramMode) -> f32 {
     if mode.is_waveform() {
         195.0
@@ -2049,17 +2151,13 @@ fn second_histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, mode: Hist
     register(ui.ctx(), "histogram2", r);
     let p = ui.painter();
     p.rect_filled(r, 0.0, t.button);
-    let plot = Rect::from_min_max(r.min + vec2(0.0, 6.0), pos2(r.right(), r.bottom() - 26.0));
+    let (plot, menu_rect) = (plain_plot(r, 0.0, 0.0), plain_menu(r));
     p.rect_filled(plot, 0.0, super::histogram::SCOPE_BG);
     if let Some(h) = &hist {
         super::histogram::paint_plot(p, plot, h, mode, scale);
     }
-    let menu_rect = Rect::from_min_size(pos2(r.left() + 4.0, r.bottom() - 22.0), vec2(72.0, 18.0));
-    let menu = ui.interact(menu_rect, ui.id().with("histogram2-display"), Sense::click());
+    let menu = mode_button(ui, p, menu_rect, "histogram2-display", mode);
     register(ui.ctx(), "histogram2:display", menu_rect);
-    let col = if menu.hovered() { t.text } else { t.text_label };
-    p.text(pos2(menu_rect.left() + 3.0, menu_rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(mode.short()), t.font(11.5), col);
-    paint(p, Rect::from_center_size(pos2(menu_rect.right() - 8.0, menu_rect.center().y), vec2(12.0, 12.0)), Icon::ChevronDown, col);
     egui::Popup::menu(&menu).show(|ui| second_histogram_menu(app, ui));
     crate::widgets::context_menu(&resp, |ui| second_histogram_menu(app, ui));
 }
@@ -2177,13 +2275,83 @@ fn soft_proofing(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     divider(ui);
 }
 
+/// A channel of the Tone Curve editor. The panel stores it by name (`curve_channel`); this is what that name means, in one place:
+/// its colour, what it is called, which histogram bins stand behind it. A name that is none is the master (RGB) curve, as every
+/// reader of the name took it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CurveChannel {
+    Parametric,
+    Master,
+    Red,
+    Green,
+    Blue,
+}
+
+impl CurveChannel {
+    /// The channels in the order of the editor's buttons.
+    pub(crate) const ALL: [CurveChannel; 5] =
+        [CurveChannel::Parametric, CurveChannel::Master, CurveChannel::Red, CurveChannel::Green, CurveChannel::Blue];
+
+    pub(crate) fn parse(name: &str) -> CurveChannel {
+        match name {
+            "parametric" => CurveChannel::Parametric,
+            "red" => CurveChannel::Red,
+            "green" => CurveChannel::Green,
+            "blue" => CurveChannel::Blue,
+            _ => CurveChannel::Master,
+        }
+    }
+
+    /// The name the channel is stored, widget-addressed and sent to the commands by.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            CurveChannel::Parametric => "parametric",
+            CurveChannel::Master => "master",
+            CurveChannel::Red => "red",
+            CurveChannel::Green => "green",
+            CurveChannel::Blue => "blue",
+        }
+    }
+
+    /// What the channel's button says on hover.
+    fn hover_name(self) -> &'static str {
+        match self {
+            CurveChannel::Parametric => "Parametric curve",
+            CurveChannel::Master => "Point curve",
+            CurveChannel::Red => "Red channel",
+            CurveChannel::Green => "Green channel",
+            CurveChannel::Blue => "Blue channel",
+        }
+    }
+
+    /// The channel's name in the reset menu ("Reset Red Channel"; the master curve is RGB).
+    fn label(self) -> &'static str {
+        match self {
+            CurveChannel::Red => "Red",
+            CurveChannel::Green => "Green",
+            CurveChannel::Blue => "Blue",
+            CurveChannel::Parametric | CurveChannel::Master => "RGB",
+        }
+    }
+
+    /// The channel's colour, the `neutral` grey of the place asking for the ones that have none of their own.
+    fn colour(self, neutral: Color32) -> Color32 {
+        super::levels::channel_color(self.name(), neutral)
+    }
+
+    /// The bins of `h` that stand behind the channel's curve: its own, the luma for the master and parametric curves.
+    fn bins(self, h: &lcc_raster::Histogram) -> &[u32] {
+        match self {
+            CurveChannel::Red => &h.r,
+            CurveChannel::Green => &h.g,
+            CurveChannel::Blue => &h.b,
+            CurveChannel::Parametric | CurveChannel::Master => &h.luma,
+        }
+    }
+}
+
 fn curve_histogram_profile(h: &lcc_raster::Histogram, channel: &str) -> [f32; 256] {
-    let source = match channel {
-        "red" => &h.r,
-        "green" => &h.g,
-        "blue" => &h.b,
-        _ => &h.luma,
-    };
+    let source = CurveChannel::parse(channel).bins(h);
     let bins = h.hdr.map_or(256, |hdr| hdr.from.clamp(2, 256));
     let samples: [f32; 256] = std::array::from_fn(|i| {
         let j = i * (bins - 1) / 255;
@@ -2198,13 +2366,7 @@ fn curve_histogram_profile(h: &lcc_raster::Histogram, channel: &str) -> [f32; 25
 
 pub(crate) fn draw_curve_histogram(p: &egui::Painter, r: Rect, h: &lcc_raster::Histogram, channel: &str) {
     let profile = curve_histogram_profile(h, channel);
-    let color = match channel {
-        "red" => hex("#dd3333"),
-        "green" => hex("#33bb55"),
-        "blue" => hex("#3377ee"),
-        _ => Color32::from_gray(130),
-    }
-    .gamma_multiply(0.27);
+    let color = CurveChannel::parse(channel).colour(Color32::from_gray(130)).gamma_multiply(0.27);
     let mut mesh = Mesh::default();
     for (i, height) in profile.into_iter().enumerate() {
         let x = r.left() + r.width() * i as f32 / 255.0;
@@ -2273,6 +2435,16 @@ pub(crate) fn commit_interaction(app: &mut LccApp, ui: &egui::Ui, dragging: bool
 
 const PARAM_GRAB: f32 = 14.0;
 
+/// A drag of the parametric curve in progress: the region grabbed, where along the curve it was taken, the region's amount then and the
+/// screen height the pointer started at.
+#[derive(Clone, Copy)]
+struct ParamDrag {
+    region: usize,
+    x: f64,
+    amount: f64,
+    start_y: f32,
+}
+
 fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Response, d: &DevelopSettings) {
     if r.width() <= 1.0 || r.height() <= 1.0 {
         return;
@@ -2288,7 +2460,7 @@ fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Respons
     };
     let drag_id = egui::Id::new("curve-param-drag");
     let cursor_id = egui::Id::new("curve-param-cursor");
-    let mut dragged: Option<(usize, f64, f64, f32)> = ui.data(|dd| dd.get_temp::<Option<(usize, f64, f64, f32)>>(drag_id)).flatten();
+    let mut dragged: Option<ParamDrag> = ui.data(|dd| dd.get_temp::<Option<ParamDrag>>(drag_id)).flatten();
     let hovered = dragged.is_none() && resp.hover_pos().is_some_and(|q| near_curve(q) <= PARAM_GRAB);
     let mut set: Option<(&'static str, f64)> = None;
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
@@ -2301,10 +2473,10 @@ fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Respons
         let region = model.region_at(x);
         let initial_amount = model.amounts.get(region).copied().unwrap_or(0.0);
         let start_pos = to_screen(x, stacked.at(x));
-        dragged = Some((region, x, initial_amount, start_pos.y));
+        dragged = Some(ParamDrag { region, x, amount: initial_amount, start_y: start_pos.y });
         ui.data_mut(|dd| dd.insert_temp(cursor_id, start_pos));
     }
-    if let Some((region, x, initial_amount, start_y)) = dragged
+    if let Some(ParamDrag { region, x, amount: initial_amount, start_y }) = dragged
         && resp.dragged()
     {
         let alt = ui.input(|i| i.modifiers.alt);
@@ -2315,9 +2487,11 @@ fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Respons
         let level_of = |y: f32| ((r.bottom() - y) / r.height()).clamp(0.0, 1.0) as f64;
         let delta_level = stacked.param_level(level_of(cursor.y)) - stacked.param_level(level_of(start_y));
         let per_unit = model.level_per_unit(region, x);
-        let new_amount =
-            if per_unit.abs() > f64::EPSILON { (initial_amount + delta_level / per_unit).clamp(-100.0, 100.0).round() } else { initial_amount };
-        if let Some(&id) = PARAM_AMOUNTS.get(region) {
+        // (held to the amount's own range and steps, as every other writer of the control is)
+        if let Some(&id) = PARAM_AMOUNTS.get(region)
+            && let Some(spec) = controls::find(id)
+        {
+            let new_amount = if per_unit.abs() > f64::EPSILON { spec.snap(initial_amount + delta_level / per_unit) } else { initial_amount };
             set = Some((id, new_amount));
         }
     }
@@ -2329,7 +2503,7 @@ fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Respons
         dragged = None;
         ui.data_mut(|d| {
             d.remove::<Pos2>(cursor_id);
-            d.remove::<Option<(usize, f64, f64, f32)>>(drag_id);
+            d.remove::<Option<ParamDrag>>(drag_id);
         });
     }
     ui.data_mut(|dd| dd.insert_temp(drag_id, dragged));
@@ -2338,7 +2512,7 @@ fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Respons
     } else if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    let shown = dragged.map(|(region, ..)| region).or_else(|| hovered.then(|| resp.hover_pos()).flatten().map(|q| model.region_at(from_screen_x(q))));
+    let shown = dragged.map(|drag| drag.region).or_else(|| hovered.then(|| resp.hover_pos()).flatten().map(|q| model.region_at(from_screen_x(q))));
     if let Some(region) = shown
         && let Some(&id) = PARAM_AMOUNTS.get(region)
         && let Some(v) = set.and_then(|(s_id, v)| (s_id == id).then_some(v)).or_else(|| controls::get(d, id))
@@ -2348,7 +2522,7 @@ fn param_drag(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, resp: &egui::Respons
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CurveTarget {
     Photo,
     Mask(u32),
@@ -2395,6 +2569,37 @@ impl CurveTarget {
 
 pub(crate) const POINT_GAP: f64 = 0.01;
 
+/// How near the pointer must be to a point of the curve (screen points) to grab or hover it.
+const CURVE_HIT_R: f32 = 10.0;
+
+/// The id a curve editor keeps one piece of its state under (`kind`: the drag, the selected point, the menu's point, the plot):
+/// per target (a mask's curve is its own, not the photo's or another mask's) and per channel.
+fn state_id(kind: &str, target: CurveTarget, channel: &str) -> egui::Id {
+    egui::Id::new((kind, target, channel))
+}
+
+/// The room the x of point `i` of `pts` (sorted by x) has: from one [`POINT_GAP`] past the point before it (the left end of the graph
+/// for the first) to one gap short of the point after it (the right end for the last). `lo > hi` when the neighbours are closer than
+/// two gaps.
+pub(crate) fn point_x_range(pts: &[Point], i: usize) -> (f64, f64) {
+    let lo = i.checked_sub(1).and_then(|h| pts.get(h)).map_or(0.0, |p| p.x + POINT_GAP);
+    let hi = pts.get(i + 1).map_or(1.0, |p| p.x - POINT_GAP);
+    (lo, hi)
+}
+
+/// `x` for point `i` held to its room ([`point_x_range`]): the one rule of the drag and the typed Input field, for the first and last
+/// point as for the ones between. Where the neighbours leave no room, the point goes midway between them (the graph's end standing in
+/// for a missing one), so it neither crosses a neighbour nor leaves the graph.
+pub(crate) fn clamp_point_x(pts: &[Point], i: usize, x: f64) -> f64 {
+    let (lo, hi) = point_x_range(pts, i);
+    if lo <= hi {
+        return x.clamp(lo, hi);
+    }
+    let before = i.checked_sub(1).and_then(|h| pts.get(h)).map_or(0.0, |p| p.x);
+    let after = pts.get(i + 1).map_or(1.0, |p| p.x);
+    ((before + after) / 2.0).clamp(0.0, 1.0)
+}
+
 pub(crate) fn with_point(pts: &[Point], x: f64, y: f64) -> Option<(usize, Vec<Point>)> {
     if pts.iter().any(|p| (p.x - x).abs() < POINT_GAP) {
         return None;
@@ -2422,21 +2627,17 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
     }
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 6, bottom: 4 }, 3, 3)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            for (ch, c) in [
-                ("parametric", Color32::from_gray(200)),
-                ("master", Color32::WHITE),
-                ("red", hex("#dd3333")),
-                ("green", hex("#33bb55")),
-                ("blue", hex("#3377ee")),
-            ] {
-                if ch == "parametric" && !photo {
+            for channel in CurveChannel::ALL {
+                let ch = channel.name();
+                let c = channel.colour(if channel == CurveChannel::Parametric { Color32::from_gray(200) } else { Color32::WHITE });
+                if channel == CurveChannel::Parametric && !photo {
                     continue;
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                 crate::widgets::announce(&resp, format!("{} {ch}", crate::i18n::tr("Curve channel")));
                 register(ui.ctx(), target.widget(&format!("Channel:{ch}")), r);
                 let sel = target.channel(app) == ch;
-                if ch == "parametric" {
+                if channel == CurveChannel::Parametric {
                     paint(ui.painter(), r.shrink(4.0), Icon::Curve, if sel { t.text } else { t.icon });
                 } else {
                     ui.painter().circle_stroke(r.center(), 7.0, Stroke::new(2.0, c));
@@ -2447,14 +2648,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
                 if sel {
                     ui.painter().line_segment([r.left_bottom() + vec2(4.0, 1.0), r.right_bottom() + vec2(-4.0, 1.0)], Stroke::new(2.0, t.text));
                 }
-                let name = match ch {
-                    "parametric" => "Parametric curve",
-                    "master" => "Point curve",
-                    "red" => "Red channel",
-                    "green" => "Green channel",
-                    _ => "Blue channel",
-                };
-                let resp = resp.on_hover_text(crate::i18n::tr_format!("{name}: double-click to reset it", name = name));
+                let resp = resp.on_hover_text(crate::i18n::tr_format!("{name}: double-click to reset it", name = channel.hover_name()));
                 if resp.double_clicked() {
                     target.set_channel(app, ch);
                     app.run_reported(ui.ctx(), "curve.reset", target.params(json!({"channel": ch})));
@@ -2464,18 +2658,20 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
             }
             if photo {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    tat_button(app, ui, "tat:curve", "Targeted adjustment: drag up/down on the photo to adjust the curve there");
+                    tat_button(app, ui, &tat_tool("curve"), "Targeted adjustment: drag up/down on the photo to adjust the curve there");
                 });
             }
         });
     });
-    let ch = target.channel(app);
+    // (a stored name that is none is the master curve; the commands and the widgets are given the channel's own name)
+    let channel = CurveChannel::parse(&target.channel(app));
+    let ch = channel.name().to_string();
     let w = ui.available_width();
     let inset = crate::look::dense(ui).map_or(24.0, |s| s.grid.margin);
     let side = (w - 2.0 * inset).max(80.0);
     let (outer, _) = ui.allocate_exact_size(vec2(w, side + 12.0), Sense::hover());
     let r = Rect::from_min_size(pos2(outer.left() + inset, outer.top() + 6.0), vec2(side, side));
-    let resp = ui.interact(r, egui::Id::new(("curve", target.widget(""), &ch)), Sense::click_and_drag());
+    let resp = ui.interact(r, state_id("curve", target, &ch), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr(target.label()));
     register(ui.ctx(), target.widget(""), r);
     let p = ui.painter();
@@ -2505,7 +2701,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
     p.line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.0, Color32::from_gray(70)));
     let to_screen = |x: f64, y: f64| pos2(r.left() + x as f32 * r.width(), r.bottom() - y as f32 * r.height());
     let from_screen = |q: Pos2| (((q.x - r.left()) / r.width()).clamp(0.0, 1.0) as f64, ((r.bottom() - q.y) / r.height()).clamp(0.0, 1.0) as f64);
-    if ch == "parametric" && photo {
+    if channel == CurveChannel::Parametric && photo {
         let c = &d.curve;
         let model = StackedCurve::new(c);
         let pts: Vec<Pos2> =
@@ -2513,7 +2709,8 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
         p.add(egui::Shape::line(pts, Stroke::new(2.0, Color32::from_gray(220))));
         param_drag(app, ui, r, &resp, d);
         curve_footer(app, ui, d, target);
-        for c in PARAM_AMOUNTS {
+        // (the brightest region first, as Lightroom lists them: Highlights, Lights, Darks, Shadows)
+        for c in PARAM_AMOUNTS.iter().rev() {
             control(app, ui, d, c, true);
         }
         control_as(app, ui, d, "curve.refineSaturation", true, Some("Refine"));
@@ -2528,26 +2725,26 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
     };
     let pts = pts_of(&curves);
     let curve = lcc_color::spline::MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
-    let color = match ch.as_str() {
-        "red" => hex("#dd3333"),
-        "green" => hex("#33bb55"),
-        "blue" => hex("#3377ee"),
-        _ => Color32::from_gray(225),
-    };
-    let line: Vec<Pos2> = (0..=96).map(|i| to_screen(i as f64 / 96.0, curve.eval(i as f64 / 96.0).clamp(0.0, 1.0))).collect();
+    let color = channel.colour(Color32::from_gray(225));
+    let line: Vec<Pos2> = (0..=CURVE_SAMPLES)
+        .map(|i| {
+            let x = i as f64 / CURVE_SAMPLES as f64;
+            to_screen(x, curve.eval(x).clamp(0.0, 1.0))
+        })
+        .collect();
     p.add(egui::Shape::line(line, Stroke::new(2.0, color)));
-    let drag_id = egui::Id::new(("curve-drag", target.widget(""), &ch));
+    let drag_id = state_id("curve-drag", target, &ch);
     let mut dragging: Option<usize> = ui.data(|dd| dd.get_temp::<Option<usize>>(drag_id)).flatten();
-    let sel_id = egui::Id::new(("curve-selected", target.widget(""), &ch));
+    let sel_id = state_id("curve-selected", target, &ch);
     let mut selected: Option<usize> = ui.data(|dd| dd.get_temp::<Option<usize>>(sel_id)).flatten().filter(|i| *i < pts.len());
     let nearest = |q: Pos2| pts.iter().enumerate().map(|(i, p)| (i, to_screen(p.x, p.y).distance(q))).min_by(|a, b| a.1.total_cmp(&b.1));
-    let hovered = resp.hover_pos().and_then(nearest).filter(|(_, dist)| *dist < 10.0).map(|(i, _)| i);
-    let menu_point_id = egui::Id::new(("curve-menu-point", target.widget(""), &ch));
+    let hovered = resp.hover_pos().and_then(nearest).filter(|(_, dist)| *dist < CURVE_HIT_R).map(|(i, _)| i);
+    let menu_point_id = state_id("curve-menu-point", target, &ch);
     if resp.secondary_clicked() {
         let hit = resp
             .interact_pointer_pos()
             .and_then(nearest)
-            .filter(|(i, dist)| *dist < 10.0 && *i != 0 && i.checked_add(1).is_some_and(|n| n < pts.len()))
+            .filter(|(i, dist)| *dist < CURVE_HIT_R && *i != 0 && i.checked_add(1).is_some_and(|n| n < pts.len()))
             .map(|(i, _)| i);
         ui.data_mut(|dd| dd.insert_temp(menu_point_id, hit));
     }
@@ -2592,7 +2789,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
     if resp.double_clicked()
         && let Some(q) = resp.interact_pointer_pos()
         && let Some((i, dist)) = nearest(q)
-        && dist < 10.0
+        && dist < CURVE_HIT_R
         && i != 0
         && i != pts.len() - 1
     {
@@ -2604,7 +2801,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
     {
         let (x, y) = from_screen(q);
         let grabbed = match nearest(q) {
-            Some((i, dist)) if dist < 10.0 => Some((i, None)),
+            Some((i, dist)) if dist < CURVE_HIT_R => Some((i, None)),
             _ => with_point(&pts, x, y).map(|(i, v)| (i, Some(v))),
         };
         if let Some((i, added)) = grabbed {
@@ -2626,20 +2823,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
             _ => from_screen(q),
         };
         if i < v.len() {
-            let lo = i.checked_sub(1).and_then(|h| v.get(h)).map_or(0.0, |p| p.x + POINT_GAP);
-            let hi = v.get(i + 1).map_or(1.0, |p| p.x - POINT_GAP);
-            if i == 0 {
-                x = x.min(hi);
-            } else if i + 1 == v.len() {
-                x = x.max(lo);
-            } else if lo <= hi {
-                x = x.clamp(lo, hi);
-            } else {
-                x = match (i.checked_sub(1).and_then(|h| v.get(h)), v.get(i + 1)) {
-                    (Some(a), Some(b)) => (a.x + b.x) / 2.0,
-                    _ => x,
-                };
-            }
+            x = clamp_point_x(&v, i, x);
             if let Some(p) = v.get_mut(i) {
                 *p = Point::new(x, y);
             }
@@ -2647,7 +2831,7 @@ fn curve_editor_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
         }
     } else if resp.clicked()
         && let Some(q) = resp.interact_pointer_pos()
-        && nearest(q).is_none_or(|(_, dist)| dist >= 10.0)
+        && nearest(q).is_none_or(|(_, dist)| dist >= CURVE_HIT_R)
     {
         let (x, _) = from_screen(q);
         let y = curve.eval(x).clamp(0.0, 1.0);
@@ -2720,9 +2904,7 @@ fn curve_point_fields(ui: &mut egui::Ui, target: CurveTarget, i: usize, pts: &[P
                         let v = (n / 255.0).clamp(0.0, 1.0);
                         let mut q = cur;
                         if axis == 0 {
-                            let lo = if i == 0 { 0.0 } else { pts.get(i - 1).map_or(0.0, |p| p.x + 0.01) };
-                            let hi = pts.get(i + 1).map_or(1.0, |p| p.x - 0.01);
-                            q.x = if lo <= hi { v.clamp(lo, hi) } else { cur.x };
+                            q.x = clamp_point_x(pts, i, v);
                         } else {
                             q.y = v;
                         }
@@ -2790,8 +2972,30 @@ fn curve_preset_menu(app: &mut LccApp, ui: &mut egui::Ui, target: CurveTarget, c
     }
 }
 
-fn curve_footer(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, target: CurveTarget) {
+/// What the Tone Curve's footer shows for `target`: the name of the preset its points match (`None`: none does) and the label of
+/// the drop-down ("Custom" for none; a built-in preset's name translated). The Classic footer and the new look's row both read it.
+pub(crate) fn curve_preset_state(app: &LccApp, d: &DevelopSettings, target: CurveTarget) -> (Option<String>, String) {
     use lcc_engine::cmd::curves::{all_presets, matching_points_preset};
+    let current = matching_points_preset(&app.session, &target.points(d));
+    let builtin = current.as_ref().is_none_or(|name| all_presets(&app.session).iter().any(|p| p.builtin && &p.name == name));
+    let label = crate::i18n::builtin_label(current.as_deref().unwrap_or("Custom"), builtin).to_string();
+    (current, label)
+}
+
+/// What the footer's Reset says on hover (before translation).
+pub(crate) fn curve_reset_tip(target: CurveTarget) -> &'static str {
+    match target {
+        CurveTarget::Photo => "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)",
+        CurveTarget::Mask(_) => "Reset the mask's curve, all channels (double-click a channel to reset only that one)",
+    }
+}
+
+/// The footer's Reset: every channel of the target's curve.
+pub(crate) fn reset_curves(app: &mut LccApp, ctx: &egui::Context, target: CurveTarget) {
+    app.run_reported(ctx, "curve.reset", target.params(json!({"channel": "all"})));
+}
+
+fn curve_footer(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, target: CurveTarget) {
     if crate::look::active(ui.ctx()) {
         look_rows::curve_footer_row(app, ui, d, target);
         return;
@@ -2800,21 +3004,14 @@ fn curve_footer(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, target
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::tr("Point Curve")).font(t.font(12.0)).color(t.text_label));
-            let current = matching_points_preset(&app.session, &target.points(d));
-            let builtin = current.as_ref().is_none_or(|name| all_presets(&app.session).iter().any(|p| p.builtin && &p.name == name));
-            let label = crate::i18n::builtin_label(current.as_deref().unwrap_or("Custom"), builtin);
-            let r = crate::widgets::dropdown(ui, &target.widget("Preset"), label, t.font(12.0), t.text);
+            let (current, label) = curve_preset_state(app, d, target);
+            let r = crate::widgets::dropdown(ui, &target.widget("Preset"), &label, t.font(12.0), t.text);
             egui::Popup::menu(&r).show(|ui| curve_preset_menu(app, ui, target, current.clone()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let tip = match target {
-                    CurveTarget::Photo => {
-                        "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)"
-                    }
-                    CurveTarget::Mask(_) => "Reset the mask's curve, all channels (double-click a channel to reset only that one)",
-                };
-                let r = text_button(ui, &target.widget("Reset"), crate::i18n::tr("Reset"), false).on_hover_text(crate::i18n::tr(tip));
+                let r =
+                    text_button(ui, &target.widget("Reset"), crate::i18n::tr("Reset"), false).on_hover_text(crate::i18n::tr(curve_reset_tip(target)));
                 if r.clicked() {
-                    app.run_reported(ui.ctx(), "curve.reset", target.params(json!({"channel": "all"})));
+                    reset_curves(app, ui.ctx(), target);
                 }
             });
         });
@@ -2822,10 +3019,11 @@ fn curve_footer(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, target
 }
 
 fn curve_reset_menu(app: &mut LccApp, ui: &mut egui::Ui, ch: &str, target: CurveTarget) {
-    let label = if ch == "parametric" {
+    let channel = CurveChannel::parse(ch);
+    let label = if channel == CurveChannel::Parametric {
         crate::i18n::tr("Reset Parametric Curve").to_string()
     } else {
-        crate::i18n::tr_format!("Reset {} Channel", crate::i18n::tr(channel_label(ch)))
+        crate::i18n::tr_format!("Reset {} Channel", crate::i18n::tr(channel.label()))
     };
     let r = ui.button(label);
     register(ui.ctx(), target.widget("Menu:resetChannel"), r.rect);
@@ -2841,13 +3039,21 @@ fn curve_reset_menu(app: &mut LccApp, ui: &mut egui::Ui, ch: &str, target: Curve
     }
 }
 
-fn channel_label(ch: &str) -> &'static str {
-    match ch {
-        "red" => "Red",
-        "green" => "Green",
-        "blue" => "Blue",
-        _ => "RGB",
-    }
+/// The tool name of a targeted adjustment (`tat:curve`, `tat:hue`, `tat:sat`, `tat:lum`): the target after the prefix.
+pub(crate) fn tat_tool(target: &str) -> String {
+    format!("{TAT_PREFIX}{target}")
+}
+
+const TAT_PREFIX: &str = "tat:";
+
+/// The target of a targeted-adjustment tool name; `None` for any other tool.
+pub(crate) fn parse_tat(tool: &str) -> Option<&str> {
+    tool.strip_prefix(TAT_PREFIX)
+}
+
+/// Whether `target` is one of the Color Mixer's attributes (a group of [`MIXER_GROUPS`] that is one attribute, not "All").
+fn is_mixer_attribute(target: &str) -> bool {
+    MIXER_GROUPS.iter().any(|(_, key)| *key == target && *key != "all")
 }
 
 fn tat_button(app: &mut LccApp, ui: &mut egui::Ui, tool: &str, tip: &str) {
@@ -2904,7 +3110,7 @@ pub(crate) fn start_tat(app: &mut LccApp, target: &str) -> Result<(), String> {
             app.ui.mixer_group = target.to_string();
         }
     }
-    app.ui.tool = format!("tat:{target}");
+    app.ui.tool = tat_tool(target);
     Ok(())
 }
 
@@ -2913,8 +3119,8 @@ pub(crate) const MIXER_GROUPS: [(&str, &str); 4] = [("Hue", "hue"), ("Saturation
 pub(crate) const BAND_NAMES: [&str; 8] = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
 
 pub(crate) fn drop_hidden_mixer_tool(app: &mut LccApp) {
-    let Some(key) = app.ui.tool.strip_prefix("tat:") else { return };
-    if !matches!(key, "hue" | "sat" | "lum") {
+    let Some(key) = parse_tat(&app.ui.tool) else { return };
+    if !is_mixer_attribute(key) {
         return;
     }
     let bw = app.session.active().and_then(|id| app.session.develop_of(id)).is_some_and(|d| crate::is_bw(&d));
@@ -2978,7 +3184,7 @@ fn mixer(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: if all { 8 } else { 2 }, bottom: 0 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let tool = format!("tat:{key}");
+                let tool = tat_tool(key);
                 let active = app.ui.tool == tool;
                 if crate::widgets::icon_button(
                     ui,
@@ -3050,7 +3256,7 @@ fn mixer_by_color(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
             let items: &[(&str, &str)] =
                 if crate::is_bw(d) { &[("lum", "B&W Mix")] } else { &[("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] };
             for (k, label) in items {
-                let tool = format!("tat:{k}");
+                let tool = tat_tool(k);
                 let active = app.ui.tool == tool;
                 if text_button(ui, &format!("tatMixer-{k}"), crate::i18n::tr(label), active)
                     .on_hover_text(crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colours there"))
@@ -3086,6 +3292,29 @@ pub(crate) fn oklch_color(l: f64, c: f64, h_deg: f64) -> Color32 {
     let s = lcc_color::REC2020.to_space(&lcc_color::SRGB).apply_f32(lin);
     let e = s.map(|v| (lcc_color::transfer::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8);
     Color32::from_rgb(e[0], e[1], e[2])
+}
+
+/// The sliders of one Point Color swatch (`pointColor.<n>.<key>`), in groups: the group's heading (the first has none) and the keys of
+/// its sliders. The one list of the Classic panel and the new look.
+pub(crate) const POINT_COLOR_ROWS: [(Option<&str>, &[&str]); 3] = [
+    (None, &["hueShift", "satShift", "lumShift", "variance"]),
+    (Some("Uniformity"), &["hueUniformity", "satUniformity", "lumUniformity"]),
+    (Some("Range"), &["range", "hueRange", "satRange", "lumRange"]),
+];
+
+/// The sliders of swatch `sel`: each group under its heading in Classic, one group after the other set apart by a space in the new look.
+pub(crate) fn point_color_sliders(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, sel: usize) {
+    for (i, (heading, keys)) in POINT_COLOR_ROWS.iter().enumerate() {
+        match heading {
+            Some(_) if crate::look::active(ui.ctx()) => set_break(ui),
+            Some(heading) => sub_title(ui, crate::i18n::tr(heading)),
+            None if i > 0 => set_break(ui),
+            None => {}
+        }
+        for k in keys.iter() {
+            control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
+        }
+    }
 }
 
 fn point_color(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
@@ -3141,17 +3370,7 @@ fn point_color(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         );
         return;
     }
-    for k in ["hueShift", "satShift", "lumShift", "variance"] {
-        control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
-    }
-    sub_title(ui, crate::i18n::tr("Uniformity"));
-    for k in ["hueUniformity", "satUniformity", "lumUniformity"] {
-        control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
-    }
-    sub_title(ui, crate::i18n::tr("Range"));
-    for k in ["range", "hueRange", "satRange", "lumRange"] {
-        control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
-    }
+    point_color_sliders(app, ui, d, sel);
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 4, bottom: 8 }, 3, 3)).show(ui, |ui| {
         ui.horizontal(|ui| {
             let mut v = app.ui.point_color_visualize;
