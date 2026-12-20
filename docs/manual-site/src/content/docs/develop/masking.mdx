@@ -74,6 +74,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 - Add, subtract and intersect to refine; **Refine Edges** and **Feather** soften the border.
 - Masks use image-relative coordinates, so previews and exports match at any size.
 - **Limits**: a photo holds at most 100 masks and a mask at most 64 parts. **Duplicate Mask**, duplicating a part and a brush stroke that would start a mask past the limit are refused with a message; nothing is dropped.
+- **Control surfaces**: a knob or fader on a mask's **Hue** turns it in degrees across the whole ±180° the mask stores (so a Hue set beyond Lightroom's ±34° is not pulled back by the next turn). A surface reset of the brush Size goes to 15, as the slider's double-click does.
 
 <Aside type="note" title="Modern layout">
   **Masks** is in the dock. Show or hide the mask overlay: **View ▸ Tool Overlay**. Brush size and feather: **Window ▸ Tools**.
