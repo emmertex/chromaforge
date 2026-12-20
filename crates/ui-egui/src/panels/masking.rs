@@ -18,6 +18,52 @@ const fn spec(id: &'static str, label: &'static str, min: f64, max: f64, step: f
     ControlSpec { id, label, section: Section::Light, min, max, default: 0.0, step, decimals, track, shade: lcc_develop::Shade::Plain }
 }
 
+/// A plain 0..`max`-style slider of the panel: one step, no decimals, the plain track. The one constructor of the sliders the
+/// panel draws that are not mask fields ([`LOCAL`]), so no two of them spell out the same record.
+const fn slider_spec(id: &'static str, label: &'static str, min: f64, max: f64, default: f64) -> ControlSpec {
+    ControlSpec {
+        id,
+        label,
+        section: Section::Light,
+        min,
+        max,
+        default,
+        step: 1.0,
+        decimals: 0,
+        track: Track::Plain,
+        shade: lcc_develop::Shade::Plain,
+    }
+}
+
+/// `s` with its track drawn from the middle.
+const fn centered(s: ControlSpec) -> ControlSpec {
+    ControlSpec { track: Track::Centered, ..s }
+}
+
+/// The active mask's Amount.
+const AMOUNT: ControlSpec = slider_spec("amount", "Amount", 0.0, 200.0, 100.0);
+/// Refine Edges of a mask (its Feather slider is the same range, [`FEATHER`]): `lcc_develop`'s range check holds
+/// `Mask::refine` and `Mask::feather` to it (`the_brush_and_refine_sliders_are_the_ranges_settings_keep`).
+pub(crate) const REFINE_EDGES: ControlSpec = slider_spec("refine", "Refine Edges", 0.0, 100.0, 0.0);
+pub(crate) const FEATHER: ControlSpec = ControlSpec { id: "maskFeather", label: "Feather", ..REFINE_EDGES };
+/// A Luminance or Depth Range's Smoothness (both falloffs at once).
+const SMOOTHNESS: ControlSpec = slider_spec("smoothness", "Smoothness", 0.0, 100.0, 20.0);
+/// A Radial's Feather, the softness of its edge.
+const RADIAL_FEATHER: ControlSpec = slider_spec("feather", "Feather", 0.0, 100.0, 50.0);
+/// A Colour Range's Refine.
+const COLOR_REFINE: ControlSpec = ControlSpec { section: Section::Color, ..slider_spec("refine", "Refine", 0.0, 100.0, 50.0) };
+/// A Path's Feather, Grow and Density.
+const PATH_SLIDERS: [ControlSpec; 3] = [
+    slider_spec("feather", "Feather", 0.0, 100.0, 0.0),
+    centered(slider_spec("grow", "Grow", -100.0, 100.0, 0.0)),
+    slider_spec("density", "Density", 0.0, 100.0, 100.0),
+];
+/// The mask overlay's Opacity (an interface value: [`crate::surface::set_ui_value`], the `ui.set` command).
+pub(crate) const OVERLAY_OPACITY: ControlSpec = slider_spec("ui.maskOverlayOpacity", "Opacity", 0.0, 100.0, 50.0);
+/// The brush's Auto Mask range (an interface value too).
+pub(crate) const AUTO_RANGE: ControlSpec =
+    centered(slider_spec("ui.brushAutoRange", "Auto Mask range", -lcc_develop::AUTO_RANGE_MAX, lcc_develop::AUTO_RANGE_MAX, 0.0));
+
 /// `s` with the grey ramp of its Edit twin (drawn only in the Compact layout).
 const fn shaded(s: ControlSpec, shade: lcc_develop::Shade) -> ControlSpec {
     ControlSpec { shade, ..s }
@@ -77,17 +123,53 @@ pub const GROUPS: &[(&str, &str, &[&str])] = &[
     ("detail", "Detail", &["sharpness", "noise", "moire", "defringe"]),
 ];
 
-/// The colour-grading zones of a mask: (key in the `grade_<key>_*` fields, label).
-pub const GRADE_ZONES: [(&str, &str); 4] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global")];
+/// A colour-grading zone of a mask: the `grade_<zone>_*` fields of [`LocalAdjustments`] its Hue, Saturation and Luminance
+/// sliders are, and the zone's name on its button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GradeZone {
+    Shadows,
+    Midtones,
+    Highlights,
+    Global,
+}
+
+impl GradeZone {
+    /// The zones, in the order of their buttons.
+    pub const ALL: [GradeZone; 4] = [GradeZone::Shadows, GradeZone::Midtones, GradeZone::Highlights, GradeZone::Global];
+
+    /// The zone's key (the middle of its field names; its button's id).
+    pub const fn key(self) -> &'static str {
+        match self {
+            GradeZone::Shadows => "shadows",
+            GradeZone::Midtones => "midtones",
+            GradeZone::Highlights => "highlights",
+            GradeZone::Global => "global",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            GradeZone::Shadows => "Shadows",
+            GradeZone::Midtones => "Midtones",
+            GradeZone::Highlights => "Highlights",
+            GradeZone::Global => "Global",
+        }
+    }
+
+    /// The ids of its Hue, Saturation and Luminance (the `LocalAdjustments` field names).
+    pub const fn ids(self) -> [&'static str; 3] {
+        match self {
+            GradeZone::Shadows => ["grade_shadows_hue", "grade_shadows_sat", "grade_shadows_lum"],
+            GradeZone::Midtones => ["grade_midtones_hue", "grade_midtones_sat", "grade_midtones_lum"],
+            GradeZone::Highlights => ["grade_highlights_hue", "grade_highlights_sat", "grade_highlights_lum"],
+            GradeZone::Global => ["grade_global_hue", "grade_global_sat", "grade_global_lum"],
+        }
+    }
+}
 
 /// The sliders of one colour-grading zone (ids are the `LocalAdjustments` field names).
-pub fn grade_specs(zone: &str) -> [ControlSpec; 3] {
-    let (h, s, l): (&'static str, &'static str, &'static str) = match zone {
-        "midtones" => ("grade_midtones_hue", "grade_midtones_sat", "grade_midtones_lum"),
-        "highlights" => ("grade_highlights_hue", "grade_highlights_sat", "grade_highlights_lum"),
-        "global" => ("grade_global_hue", "grade_global_sat", "grade_global_lum"),
-        _ => ("grade_shadows_hue", "grade_shadows_sat", "grade_shadows_lum"),
-    };
+pub fn grade_specs(zone: GradeZone) -> [ControlSpec; 3] {
+    let [h, s, l] = zone.ids();
     let c = |id, label, min, max, track| ControlSpec {
         id,
         label,
@@ -108,9 +190,20 @@ fn group_changed(a: &LocalAdjustments, ids: &[&str]) -> bool {
     ids.iter().any(|k| local_get(a, k).abs() > 1e-9)
 }
 
-/// A mask slider section's title row: click folds it shut and open again (`section:mask:<key>`, kept
-/// in [`crate::state::UiState::folded_sections`], so open unless folded). A dot after the title
-/// marks a section whose sliders are not all at 0, so a folded one still shows it does something.
+/// The new look's raised bar of a mask section over `r`, named `title` (a chevron at the left, as the sections around it):
+/// the one bar the section titles and the sub-tool rows (Curve, Color Mixer, Point Color) share. Returns where the title
+/// sits.
+fn fold_bar(ui: &egui::Ui, r: Rect, resp: &egui::Response, title: &str, open: bool) -> Rect {
+    let state = if resp.has_focus() {
+        crate::look::State::Focused
+    } else if resp.hovered() {
+        crate::look::State::Hover
+    } else {
+        crate::look::State::Normal
+    };
+    crate::look::Draw::of(ui).header(r, title, open, state).rect
+}
+
 /// A sub-tool of a mask's section (Curve, Color Mixer, Point Color): in the new look a section bar of its own with the
 /// chevron at the left, as the sections around it; otherwise the usual flyout row. Addressable as `flyout:{id}`.
 fn mask_flyout(ui: &mut egui::Ui, id: &str, title: &str, icon: Icon, open: bool) -> egui::Response {
@@ -123,20 +216,15 @@ fn mask_flyout(ui: &mut egui::Ui, id: &str, title: &str, icon: Icon, open: bool)
     let resp = ui.interact(r, ui.id().with(("flyout", id)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
     register(ui.ctx(), format!("flyout:{id}"), r);
-    let state = if resp.has_focus() {
-        crate::look::State::Focused
-    } else if resp.hovered() {
-        crate::look::State::Hover
-    } else {
-        crate::look::State::Normal
-    };
-    crate::look::Draw::of(ui).header(r, title, open, state);
+    fold_bar(ui, r, &resp, title, open);
     resp
 }
 
-/// An icon before the title sets the colour tools apart (issue #1305). In Solo Mode
-/// (`mask.solo`), or on an Alt-click, opening one section folds the others; the header's context
-/// menu turns Solo Mode on and off. Says whether the section is open.
+/// A mask slider section's title row: click folds it shut and open again (`section:mask:<key>`, kept in
+/// [`crate::state::UiState::folded_sections`], so open unless folded). A dot after the title marks a section whose sliders
+/// are not all at 0, so a folded one still shows it does something. An icon before the title sets the colour tools apart
+/// (issue #1305). In Solo Mode (`mask.solo`), or on an Alt-click, opening one section folds the others; the header's
+/// context menu turns Solo Mode on and off, in either look. Says whether the section is open.
 fn section_header(app: &mut LccApp, ui: &mut egui::Ui, key: &str, title: &str, icon: Option<Icon>, changed: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let id = format!("mask:{key}");
@@ -152,87 +240,67 @@ fn section_header(app: &mut LccApp, ui: &mut egui::Ui, key: &str, title: &str, i
     crate::widgets::begin_slider_group(ui, &id);
     if let Some(lay) = look_rows::Lay::of(ui) {
         // the new look's raised bar, as the Develop panel's; a dot after the title marks a section that does something
-        let state = if resp.has_focus() {
-            crate::look::State::Focused
-        } else if ui.rect_contains_pointer(r) {
-            crate::look::State::Hover
-        } else {
-            crate::look::State::Normal
-        };
-        let placed = crate::look::Draw::of(ui).header(r, title, open, state);
+        let placed = fold_bar(ui, r, &resp, title, open);
         if changed {
-            let x = placed.rect.right() + lay.s.grid.pad;
+            let x = placed.right() + lay.s.grid.pad;
             ui.painter().circle_filled(pos2(x, r.center().y), 2.5, lay.s.accent);
         }
-        if resp.clicked() {
-            app.ui.toggle_folded(&id);
-        }
-        return open;
-    }
-    let p = ui.painter();
-    if dense {
-        crate::widgets::paint_section_band(p, r, &t, resp.hovered());
-    } else if resp.hovered() {
-        p.rect_filled(r, 0.0, t.chrome.gamma_multiply(1.06));
-    }
-    let (chev_x, title_x, colour) = if dense {
-        (r.left() + crate::widgets::PAD_L + 5.0, r.left() + crate::widgets::PAD_L + 16.0, t.text)
     } else {
-        (r.left() + 20.0, r.left() + 32.0, t.text_label)
-    };
-    let chevron = Rect::from_center_size(pos2(chev_x, r.center().y), vec2(12.0, 12.0));
-    paint(p, chevron, if open { Icon::ChevronDown } else { Icon::ChevronRight }, if dense { t.text } else { t.icon });
-    let title_x = match icon {
-        Some(icon) => {
-            let at = Rect::from_center_size(pos2(title_x + 7.0, r.center().y), vec2(14.0, 14.0));
-            paint(p, at, icon, if dense { t.text } else { t.icon });
-            title_x + 20.0
+        let p = ui.painter();
+        if dense {
+            crate::widgets::paint_section_band(p, r, &t, resp.hovered());
+        } else if resp.hovered() {
+            p.rect_filled(r, 0.0, t.chrome.gamma_multiply(1.06));
         }
-        None => title_x,
-    };
-    let g = p.layout_no_wrap(title.to_string(), t.semibold(13.0), colour);
-    let at = pos2(title_x, r.center().y - g.size().y / 2.0);
-    let end = at.x + g.size().x;
-    p.galley(at, g, colour);
-    if changed {
-        p.circle_filled(pos2(end + 8.0, r.center().y), 2.5, t.accent);
+        let (chev_x, title_x, colour) = if dense {
+            (r.left() + crate::widgets::PAD_L + 5.0, r.left() + crate::widgets::PAD_L + 16.0, t.text)
+        } else {
+            (r.left() + 20.0, r.left() + 32.0, t.text_label)
+        };
+        let chevron = Rect::from_center_size(pos2(chev_x, r.center().y), vec2(12.0, 12.0));
+        paint(p, chevron, if open { Icon::ChevronDown } else { Icon::ChevronRight }, if dense { t.text } else { t.icon });
+        let title_x = match icon {
+            Some(icon) => {
+                let at = Rect::from_center_size(pos2(title_x + 7.0, r.center().y), vec2(14.0, 14.0));
+                paint(p, at, icon, if dense { t.text } else { t.icon });
+                title_x + 20.0
+            }
+            None => title_x,
+        };
+        let g = p.layout_no_wrap(title.to_string(), t.semibold(13.0), colour);
+        let at = pos2(title_x, r.center().y - g.size().y / 2.0);
+        let end = at.x + g.size().x;
+        p.galley(at, g, colour);
+        if changed {
+            p.circle_filled(pos2(end + 8.0, r.center().y), 2.5, t.accent);
+        }
     }
     if resp.clicked() {
         let solo = !open && (app.ui.mask_solo || ui.input(|i| i.modifiers.alt));
         if !solo {
             app.ui.toggle_folded(&id);
-        } else if let Err(e) = app.run("mask.solo", json!({"section": key})) {
-            app.toast_error(ui.ctx(), e);
+        } else {
+            app.run_reported(ui.ctx(), "mask.solo", json!({"section": key}));
         }
     }
-    resp.context_menu(|ui| {
-        let mut solo = app.ui.mask_solo;
-        let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
-        register(ui.ctx(), "maskSectionMenu:solo", item.rect);
-        if item.changed() {
-            if let Err(e) = app.run("mask.solo", json!({"on": solo})) {
-                app.toast_error(ui.ctx(), e);
-            }
-            ui.close();
-        }
-    });
+    super::edit::section_solo_menu(app, &resp, app.ui.mask_solo, "maskSectionMenu:solo", "mask.solo");
     open
 }
 
 /// The Color Grading section inside a mask (issue #642): one zone at a time (Shadows, Midtones,
 /// Highlights, Global, picked by the buttons), its Hue, Saturation and Luminance.
 fn grading_section(app: &mut LccApp, ui: &mut egui::Ui, a: &LocalAdjustments) {
-    let ids: Vec<&str> = GRADE_ZONES.iter().flat_map(|(z, _)| grade_specs(z).map(|s| s.id)).collect();
+    let ids: Vec<&str> = GradeZone::ALL.iter().flat_map(|z| z.ids()).collect();
     if !section_header(app, ui, "grading", "Color Grading", Some(Icon::GradeAll), group_changed(a, &ids)) {
         return;
     }
     let zone_id = egui::Id::new("maskGradeZone");
-    let zone: &str = ui.ctx().data(|d| d.get_temp::<usize>(zone_id)).and_then(|i| GRADE_ZONES.get(i)).map_or("shadows", |(z, _)| z);
+    let zone = ui.ctx().data(|d| d.get_temp::<usize>(zone_id)).and_then(|i| GradeZone::ALL.get(i).copied()).unwrap_or(GradeZone::Shadows);
     egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 2, bottom: 6 }).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (i, (z, label)) in GRADE_ZONES.iter().enumerate() {
-                if text_button(ui, &format!("maskGradeZone:{z}"), label, *z == zone).clicked() {
+            for (i, z) in GradeZone::ALL.into_iter().enumerate() {
+                if text_button(ui, &format!("maskGradeZone:{}", z.key()), z.label(), z == zone).clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(zone_id, i));
                 }
             }
@@ -245,8 +313,47 @@ fn grading_section(app: &mut LccApp, ui: &mut egui::Ui, a: &LocalAdjustments) {
     }
 }
 
+/// How a mask slider id reads its value out of a [`LocalAdjustments`]: one table, so a slider is drawn from the field it is
+/// written to, and a new field is one row, not a serialization of the whole record per slider per frame.
+const LOCAL_GETTERS: [(&str, fn(&LocalAdjustments) -> f64); 32] = [
+    ("temp", |a| a.temp),
+    ("tint", |a| a.tint),
+    ("exposure", |a| a.exposure),
+    ("contrast", |a| a.contrast),
+    ("highlights", |a| a.highlights),
+    ("shadows", |a| a.shadows),
+    ("whites", |a| a.whites),
+    ("blacks", |a| a.blacks),
+    ("texture", |a| a.texture),
+    ("clarity", |a| a.clarity),
+    ("dehaze", |a| a.dehaze),
+    ("hue", |a| a.hue),
+    ("saturation", |a| a.saturation),
+    ("sharpness", |a| a.sharpness),
+    ("noise", |a| a.noise),
+    ("moire", |a| a.moire),
+    ("defringe", |a| a.defringe),
+    ("color_hue", |a| a.color_hue),
+    ("color_sat", |a| a.color_sat),
+    ("grade_shadows_hue", |a| a.grade_shadows_hue),
+    ("grade_shadows_sat", |a| a.grade_shadows_sat),
+    ("grade_shadows_lum", |a| a.grade_shadows_lum),
+    ("grade_midtones_hue", |a| a.grade_midtones_hue),
+    ("grade_midtones_sat", |a| a.grade_midtones_sat),
+    ("grade_midtones_lum", |a| a.grade_midtones_lum),
+    ("grade_highlights_hue", |a| a.grade_highlights_hue),
+    ("grade_highlights_sat", |a| a.grade_highlights_sat),
+    ("grade_highlights_lum", |a| a.grade_highlights_lum),
+    ("grade_global_hue", |a| a.grade_global_hue),
+    ("grade_global_sat", |a| a.grade_global_sat),
+    ("grade_global_lum", |a| a.grade_global_lum),
+    ("amount", |a| a.amount),
+];
+
+/// The value of mask slider `key` (its [`LOCAL`], [`TINT`] or [`GradeZone`] id, or `amount`). An id the table does not know
+/// reads 0; `every_mask_slider_id_reads_its_field` holds every id the panel draws to a row.
 pub fn local_get(a: &LocalAdjustments, key: &str) -> f64 {
-    serde_json::to_value(a).ok().and_then(|v| v.get(key).and_then(|x| x.as_f64())).unwrap_or(0.0)
+    LOCAL_GETTERS.iter().find(|(k, _)| *k == key).map_or(0.0, |(_, get)| get(a))
 }
 
 /// What a click on a Create New Mask tile of a kind does (also Tools ▸ Create New Mask ▸ …): see [`start_new`].
@@ -801,6 +908,33 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let _ = Stroke::NONE;
 }
 
+/// A finished inline rename of mask `m` to `typed`: says whether the field is done. An empty name gives the mask back its
+/// automatic one (what it selects), a name that did not change sends nothing, and one the engine refuses is told of and
+/// leaves the field open.
+pub(crate) fn commit_mask_rename(app: &mut LccApp, ctx: &egui::Context, m: &lcc_develop::Mask, typed: &str) -> bool {
+    let name = typed.trim();
+    if name == m.name || (name.is_empty() && m.components.is_empty()) {
+        return true;
+    }
+    app.run_reported(ctx, "mask.rename", json!({"id": m.id, "name": name})).is_some()
+}
+
+/// A finished inline rename of component `i` of `mask` to `typed`: says whether the field is done (as [`commit_mask_rename`]).
+pub(crate) fn commit_component_rename(
+    app: &mut LccApp,
+    ctx: &egui::Context,
+    mask: u32,
+    i: usize,
+    c: &lcc_develop::MaskComponent,
+    typed: &str,
+) -> bool {
+    let name = typed.trim();
+    if Some(name) == c.name.as_deref() {
+        return true;
+    }
+    app.run_reported(ctx, "mask.component", json!({"id": mask, "component": i, "action": "rename", "name": name})).is_some()
+}
+
 /// The masks and their components, as rows (the list in the panel, or in its own window when detached: then
 /// the selected mask's settings — its description, a component's range and Feather, Refine Edges — stay in the
 /// panel, [`selected_mask_settings`]). Returns the mask whose component row the pointer is over.
@@ -832,11 +966,10 @@ fn mask_rows(
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 app.ui.renaming_mask = None;
             } else if r.lost_focus() {
-                let name = name.trim().to_string();
-                app.ui.renaming_mask = None;
-                // an empty name gives the mask back its automatic one (what it selects)
-                if name != m.name && (!name.is_empty() || !m.components.is_empty()) {
-                    let _ = app.run("mask.rename", json!({"id": rid, "name": name}));
+                let name = name.clone();
+                // (a rename the engine refuses keeps the field open, with what was typed, beside the message)
+                if commit_mask_rename(app, ui.ctx(), m, &name) {
+                    app.ui.renaming_mask = None;
                 }
             }
             continue;
@@ -945,7 +1078,7 @@ fn mask_rows(
                 let eye = eye.on_hover_text(crate::i18n::tr("The mask's effect on / off"));
                 if eye.clicked() {
                     eye_clicked = true;
-                    let _ = app.run("mask.visible", json!({"id": m.id}));
+                    app.run_reported(ui.ctx(), "mask.visible", json!({"id": m.id}));
                 }
             }
 
@@ -962,7 +1095,7 @@ fn mask_rows(
                 let bin = bin.on_hover_text(crate::i18n::tr("Delete Mask"));
                 if bin.clicked() {
                     bin_clicked = true;
-                    let _ = app.run("mask.delete", json!({"id": m.id}));
+                    app.run_reported(ui.ctx(), "mask.delete", json!({"id": m.id}));
                 }
             }
 
@@ -980,7 +1113,7 @@ fn mask_rows(
                 if minus.clicked() {
                     minus_clicked = true;
                     if !sel {
-                        let _ = app.run("mask.select", json!({"id": m.id}));
+                        app.run_reported(ui.ctx(), "mask.select", json!({"id": m.id}));
                     }
                     app.ui.collapsed_masks.remove(&m.id);
                 }
@@ -1001,7 +1134,7 @@ fn mask_rows(
                 if plus.clicked() {
                     plus_clicked = true;
                     if !sel {
-                        let _ = app.run("mask.select", json!({"id": m.id}));
+                        app.run_reported(ui.ctx(), "mask.select", json!({"id": m.id}));
                     }
                     app.ui.collapsed_masks.remove(&m.id);
                 }
@@ -1023,9 +1156,10 @@ fn mask_rows(
             // one edited: a Brush arms the brush on it (paint adds strokes, ⌥ erases), a
             // gradient shows its handles
             disarm(app);
-            let top = if m.components.is_empty() { None } else { app.run("mask.editComponent", json!({"id": m.id, "component": 0})).ok() };
+            let top =
+                if m.components.is_empty() { None } else { app.run_reported(ui.ctx(), "mask.editComponent", json!({"id": m.id, "component": 0})) };
             if top.is_none() {
-                let _ = app.run("mask.select", json!({"id": m.id}));
+                app.run_reported(ui.ctx(), "mask.select", json!({"id": m.id}));
                 if app.ui.active_mask_component.is_none() {
                     app.ui.active_mask_component = Some(0);
                 }
@@ -1070,10 +1204,9 @@ fn mask_rows(
                         if ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
                             app.ui.renaming_component = None;
                         } else if r.lost_focus() {
-                            let name = name.trim().to_string();
-                            app.ui.renaming_component = None;
-                            if Some(&name) != c.name.as_ref() {
-                                let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "rename", "name": name}));
+                            let name = name.clone();
+                            if commit_component_rename(app, ui.ctx(), m.id, i, c, &name) {
+                                app.ui.renaming_component = None;
                             }
                         }
                         continue;
@@ -1157,7 +1290,7 @@ fn mask_rows(
                         paint(ui.painter(), inv_r.shrink(3.0), Icon::MaskInvert, if comp_inv.hovered() || c.invert { t.text } else { t.text_dim });
                         let comp_inv = comp_inv.on_hover_text(crate::i18n::tr("Invert"));
                         if comp_inv.clicked() {
-                            let _ = app.run("mask.component", json!({"id": m.id, "component": i, "action": "invert"}));
+                            app.run_reported(ui.ctx(), "mask.component", json!({"id": m.id, "component": i, "action": "invert"}));
                         }
 
                         // Bin icon next to the three dots
@@ -1186,14 +1319,8 @@ fn mask_rows(
                         (resp, comp_bin, comp_inv, more)
                     };
 
-                    if resp.clicked()
-                        && !comp_bin.clicked()
-                        && !comp_inv.clicked()
-                        && !more.clicked()
-                        && !popup_open_at_start
-                        && let Err(e) = app.run("mask.editComponent", json!({"id": m.id, "component": i}))
-                    {
-                        app.toast_error(ui.ctx(), e);
+                    if resp.clicked() && !comp_bin.clicked() && !comp_inv.clicked() && !more.clicked() && !popup_open_at_start {
+                        app.run_reported(ui.ctx(), "mask.editComponent", json!({"id": m.id, "component": i}));
                     }
                     if resp.double_clicked() {
                         app.ui.renaming_component = Some((m.id, i, label.clone()));
@@ -1256,7 +1383,7 @@ fn mask_list_window(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &lcc_
 fn detach_item(app: &mut LccApp, ui: &mut egui::Ui) {
     let detached = app.ui.settings.masks_detached;
     if ui.button(crate::i18n::tr(if detached { "Dock Mask List" } else { "Detach Mask List" })).clicked() {
-        let _ = app.run("view.masksDetached", json!({"on": !detached}));
+        app.run_reported(ui.ctx(), "view.masksDetached", json!({"on": !detached}));
         ui.close();
     }
 }
@@ -1271,24 +1398,7 @@ fn component_controls(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, mask:
         && (app.ui.show_people_who || app.ui.role_draft.is_some())
         && let MaskShape::People { .. } = shape
     {
-        who_picker(app, ui, photo, i, shape);
-    }
-}
-
-/// The Refine Edges slider of a mask (its Feather slider is the same range): `lcc_develop`'s range check holds
-/// `Mask::refine` and `Mask::feather` to it (`the_brush_and_refine_sliders_are_the_ranges_settings_keep`).
-fn refine_spec() -> ControlSpec {
-    ControlSpec {
-        id: "refine",
-        label: "Refine Edges",
-        section: Section::Light,
-        min: 0.0,
-        max: 100.0,
-        default: 0.0,
-        step: 1.0,
-        decimals: 0,
-        track: Track::Plain,
-        shade: lcc_develop::Shade::Plain,
+        who_picker(app, ui, photo, mask, i, shape);
     }
 }
 
@@ -1308,14 +1418,14 @@ fn combine_and_refine(app: &mut LccApp, ui: &mut egui::Ui, cur_m: &lcc_develop::
         let int = mask_icon(ui, "maskIntComp", Icon::MaskIntersect, "Intersect", false);
         egui::Popup::menu(&int).show(|ui| component_menu(app, ui, "intersect"));
         if mask_icon(ui, "maskInvert", Icon::MaskInvert, "Invert", cur_m.invert).clicked() {
-            let _ = app.run("mask.invert", json!({}));
+            app.run_reported(ui.ctx(), "mask.invert", json!({}));
         }
     });
     ui.add_space(6.0);
-    let refine = refine_spec();
+    let refine = REFINE_EDGES;
     let out = slider(ui, &refine, cur_m.refine, true, None);
     apply_slider_out(app, &refine, out, |app, v| app.run("mask.refine", json!({"value": v})));
-    let feather = ControlSpec { id: "maskFeather", label: "Feather", ..refine };
+    let feather = FEATHER;
     let out = slider(ui, &feather, cur_m.feather, true, None);
     apply_slider_out(app, &feather, out, |app, v| app.run("mask.feather", json!({"value": v})));
 }
@@ -1354,7 +1464,7 @@ fn next_mask_settings(app: &mut LccApp, ui: &mut egui::Ui, enabled: bool) {
             let r = lay.tick(ui, line, lay.control(line).left(), "maskResetNew", crate::i18n::tr("Reset settings on new mask"), &mut on);
             register(ui.ctx(), "maskResetNew", r.rect);
             if r.clicked() {
-                let _ = app.run("mask.next", json!({"resetNew": on}));
+                app.run_reported(ui.ctx(), "mask.next", json!({"resetNew": on}));
             }
             super::mask_effects::effect_row(app, ui, &shown, enabled);
         });
@@ -1368,7 +1478,7 @@ fn next_mask_settings(app: &mut LccApp, ui: &mut egui::Ui, enabled: bool) {
             let r = ui.checkbox(&mut on, crate::i18n::tr("Reset settings on new mask"));
             register(ui.ctx(), "maskResetNew", r.rect);
             if r.changed() {
-                let _ = app.run("mask.next", json!({"resetNew": on}));
+                app.run_reported(ui.ctx(), "mask.next", json!({"resetNew": on}));
             }
         });
         super::mask_effects::effect_row(app, ui, &shown, enabled);
@@ -1484,7 +1594,7 @@ fn mask_mixer(app: &mut LccApp, ui: &mut egui::Ui, m: &lcc_develop::Mask) {
         egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 8 }).show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if text_button(ui, "maskMixerReset", crate::i18n::tr("Reset"), false).clicked() {
-                    let _ = app.run("mask.mixer", json!({"id": m.id, "reset": true}));
+                    app.run_reported(ui.ctx(), "mask.mixer", json!({"id": m.id, "reset": true}));
                 }
             });
         });
@@ -1567,7 +1677,7 @@ fn mask_point_color(app: &mut LccApp, ui: &mut egui::Ui, m: &lcc_develop::Mask) 
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 4, bottom: 8 }).show(ui, |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if text_button(ui, "maskPointColorDelete", crate::i18n::tr("Delete"), false).clicked() {
-                let _ = app.run("mask.pointColorDelete", json!({"id": m.id, "index": sel}));
+                app.run_reported(ui.ctx(), "mask.pointColorDelete", json!({"id": m.id, "index": sel}));
             }
         });
     });
@@ -1583,25 +1693,9 @@ pub(crate) fn amount_slider(app: &mut LccApp, ui: &mut egui::Ui, index: usize, m
             register(ui.ctx(), "maskAmountName", r.rect);
         });
     }
-    let amt = ControlSpec {
-        id: "amount",
-        label: "Amount",
-        section: Section::Light,
-        min: 0.0,
-        max: 200.0,
-        default: 100.0,
-        step: 1.0,
-        decimals: 0,
-        track: Track::Plain,
-        shade: lcc_develop::Shade::Plain,
-    };
+    let amt = AMOUNT;
     let out = slider(ui, &amt, m.adjust.amount, true, None);
     apply_slider_out(app, &amt, out, |app, v| app.run("mask.adjust", json!({"values": {"amount": v}})));
-}
-
-/// Translate fixed action labels, but never mutate or translate user-entered mask names.
-fn menu_label(source: &str) -> &str {
-    crate::i18n::tr(source)
 }
 
 /// The photo's right-click menu in Masking: a pin right-clicked opens its mask's menu (→ `true`:
@@ -1613,7 +1707,7 @@ pub(crate) fn photo_mask_menu(app: &mut LccApp, ui: &mut egui::Ui) -> bool {
         return true;
     }
     if let Some(m) = d.masks.iter().find(|m| Some(m.id) == app.session.active_mask).filter(|m| m.uses_ai()) {
-        let b = ui.button(menu_label("Update AI Mask"));
+        let b = ui.button(crate::i18n::tr("Update AI Mask"));
         register(ui.ctx(), "photoMenu:updateAiMask", b.rect);
         if b.clicked() {
             if let Err(e) = app.run("mask.updateAi", json!({"id": m.id})) {
@@ -1645,23 +1739,17 @@ pub(crate) const NEEDS_UPDATE: &str = "This mask's AI selection wasn't computed 
 
 /// The right-click menu of a mask in the Masks list.
 fn mask_menu(app: &mut LccApp, ui: &mut egui::Ui, id: u32, name: &str, visible: bool, index: usize, count: usize) {
-    let mut run = |ui: &mut egui::Ui, label: &str, enabled: bool, cmd: &str, p: serde_json::Value| {
-        if ui.add_enabled(enabled, egui::Button::new(menu_label(label))).clicked() {
-            let _ = app.run(cmd, p);
-            ui.close();
-        }
-    };
-    run(ui, "Duplicate Mask", true, "mask.duplicate", json!({"id": id}));
-    run(ui, "Duplicate and Invert Mask", true, "mask.duplicate", json!({"id": id, "invert": true}));
-    run(ui, "Invert Mask", true, "mask.invert", json!({"id": id}));
-    run(ui, if visible { "Hide Mask" } else { "Show Mask" }, true, "mask.visible", json!({"id": id}));
+    menu_command(app, ui, "Duplicate Mask", true, "mask.duplicate", json!({"id": id}));
+    menu_command(app, ui, "Duplicate and Invert Mask", true, "mask.duplicate", json!({"id": id, "invert": true}));
+    menu_command(app, ui, "Invert Mask", true, "mask.invert", json!({"id": id}));
+    menu_command(app, ui, if visible { "Hide Mask" } else { "Show Mask" }, true, "mask.visible", json!({"id": id}));
     ui.separator();
     // compute the mask's AI selections again from this photo (one mask, or every AI mask on it)
     let photo = app.session.active();
     let d = photo.and_then(|p| app.session.develop_of(p));
     let ai = d.as_ref().and_then(|d| d.masks.iter().find(|m| m.id == id)).is_some_and(|m| m.uses_ai());
     let any_ai = d.as_ref().is_some_and(|d| d.masks.iter().any(|m| m.uses_ai()));
-    let b = ui.add_enabled(ai, egui::Button::new(menu_label("Update AI Mask")));
+    let b = ui.add_enabled(ai, egui::Button::new(crate::i18n::tr("Update AI Mask")));
     register(ui.ctx(), format!("maskMenu:update:{id}"), b.rect);
     if b.clicked() {
         if let Err(e) = app.run("mask.updateAi", json!({"id": id})) {
@@ -1669,23 +1757,17 @@ fn mask_menu(app: &mut LccApp, ui: &mut egui::Ui, id: u32, name: &str, visible: 
         }
         ui.close();
     }
-    if ui.add_enabled(any_ai, egui::Button::new(menu_label("Update All AI Masks"))).clicked() {
+    if ui.add_enabled(any_ai, egui::Button::new(crate::i18n::tr("Update All AI Masks"))).clicked() {
         if let Some(p) = photo {
-            let _ = app.run("masks.updateAi", json!({"ids": [p.0]}));
+            app.run_reported(ui.ctx(), "masks.updateAi", json!({"ids": [p.0]}));
         }
         ui.close();
     }
     ui.separator();
     super::mask_pickers::remember_item(app, ui, id);
     ui.separator();
-    let mut run = |ui: &mut egui::Ui, label: &str, enabled: bool, cmd: &str, p: serde_json::Value| {
-        if ui.add_enabled(enabled, egui::Button::new(menu_label(label))).clicked() {
-            let _ = app.run(cmd, p);
-            ui.close();
-        }
-    };
-    run(ui, "Move Up", index > 0, "mask.move", json!({"id": id, "delta": -1}));
-    run(ui, "Move Down", index + 1 < count, "mask.move", json!({"id": id, "delta": 1}));
+    menu_command(app, ui, "Move Up", index > 0, "mask.move", json!({"id": id, "delta": -1}));
+    menu_command(app, ui, "Move Down", index + 1 < count, "mask.move", json!({"id": id, "delta": 1}));
     ui.separator();
     detach_item(app, ui);
     ui.separator();
@@ -1694,7 +1776,16 @@ fn mask_menu(app: &mut LccApp, ui: &mut egui::Ui, id: u32, name: &str, visible: 
         ui.close();
     }
     if ui.button(crate::i18n::tr("Delete Mask")).clicked() {
-        let _ = app.run("mask.delete", json!({"id": id}));
+        app.run_reported(ui.ctx(), "mask.delete", json!({"id": id}));
+        ui.close();
+    }
+}
+
+/// A menu item `label` (fixed words, translated here; never a user's mask name) that runs `cmd` with `p` and tells of a
+/// failure.
+fn menu_command(app: &mut LccApp, ui: &mut egui::Ui, label: &str, enabled: bool, cmd: &str, p: serde_json::Value) {
+    if ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label))).clicked() {
+        app.run_reported(ui.ctx(), cmd, p);
         ui.close();
     }
 }
@@ -1725,116 +1816,119 @@ pub(crate) fn color_overlay_popup(app: &mut LccApp, ui: &mut egui::Ui) {
                 ui.painter().rect_stroke(r, 3.0, Stroke::new(1.5, t.text), egui::StrokeKind::Inside);
             }
             if resp.clicked() {
-                let _ = app.run("view.maskOverlayColor", json!({"color": c}));
+                app.run_reported(ui.ctx(), "view.maskOverlayColor", json!({"color": c}));
             }
         }
     });
 
     ui.add_space(6.0);
-    let spec = ControlSpec {
-        id: "ui.maskOverlayOpacity",
-        label: "Opacity",
-        section: Section::Light,
-        min: 0.0,
-        max: 100.0,
-        default: 50.0,
-        step: 1.0,
-        decimals: 0,
-        track: Track::Plain,
-        shade: lcc_develop::Shade::Plain,
-    };
-    let out = slider(ui, &spec, app.ui.mask_overlay_opacity as f64, true, None);
-    if let Some(v) = out.value {
-        app.ui.mask_overlay_opacity = v as f32;
-    }
+    let out = slider(ui, &OVERLAY_OPACITY, f64::from(app.ui.mask_overlay_opacity), true, None);
+    set_interface_value(app, ui.ctx(), &OVERLAY_OPACITY, out);
 }
+
+/// The key `command` has in the keymap, written for the platform (`mac` or not): what a menu row of it shows at the right,
+/// nothing when it has none. A key the user rebinds shows as rebound. `fixed` is a key the command also answers to that is
+/// not in the keymap (Show Pins and Tools has V, whatever it is bound to).
+pub(crate) fn menu_key(app: &LccApp, mac: bool, command: &str, fixed: Option<&str>) -> Option<String> {
+    crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command).or(fixed).map(|sc| crate::menubar::shortcut_text(sc, mac))
+}
+
+/// The tooltip of the Show All Overlays button: its name and the key it has now.
+pub(crate) fn overlay_all_tip(app: &LccApp, mac: bool) -> String {
+    crate::widgets::command_tooltip_for(mac, "Show all overlays", crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.maskOverlayAll"))
+}
+
+/// A menu row `label` of the mask overlay's options: a check mark in front when `on`, `key` at the right.
+fn check_item(ui: &mut egui::Ui, label: &str, on: bool, key: Option<String>) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let mut b = egui::Button::new(format!("      {}", crate::i18n::tr(label)));
+    if let Some(key) = key {
+        b = b.shortcut_text(key);
+    }
+    let r = ui.add(b);
+    if on {
+        let c = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 11.0, r.rect.center().y), egui::vec2(13.0, 13.0));
+        crate::icons::paint(ui.painter(), c, Icon::Check, t.text);
+    }
+    r
+}
+
+/// A switch of the mask overlay's options menu: its name, the command that flips it and what that takes, the widget ids it
+/// answers to, how to read it, and the key it has when that is not in the keymap.
+struct OverlayToggle {
+    label: &'static str,
+    command: &'static str,
+    ids: &'static [&'static str],
+    on: fn(&LccApp) -> bool,
+    params: fn(bool) -> serde_json::Value,
+    fixed_key: Option<&'static str>,
+}
+
+const OVERLAY_TOGGLES: [OverlayToggle; 4] = [
+    OverlayToggle {
+        label: "Automatically Toggle Overlay",
+        command: "view.maskOverlayAuto",
+        ids: &["menuitem:maskOverlayAuto"],
+        on: |a| a.ui.mask_overlay_auto,
+        params: |on| json!({"auto": !on}),
+        fixed_key: None,
+    },
+    OverlayToggle {
+        label: "Show Unselected Mask Pins",
+        command: "view.maskUnselectedPins",
+        ids: &["menuitem:maskUnselectedPins"],
+        on: |a| a.ui.mask_unselected_pins,
+        params: |on| json!({"show": !on}),
+        fixed_key: None,
+    },
+    OverlayToggle {
+        label: "Show Pins and Tools",
+        command: "view.maskPins",
+        ids: &["menuitem:maskPins", "menuitem:view.maskPins"],
+        on: |a| a.ui.mask_pins,
+        params: |on| json!({"show": !on}),
+        fixed_key: Some("V"),
+    },
+    OverlayToggle {
+        label: "Show All Overlays",
+        command: "view.maskOverlayAll",
+        ids: &["menuitem:maskOverlayAll", "maskOverlayAll"],
+        on: |a| a.ui.mask_overlay_all,
+        params: |_| json!({}),
+        fixed_key: None,
+    },
+];
 
 /// Dedicated Mask Overlay display options menu under the "..." button.
 pub(crate) fn overlay_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     use lcc_pipeline::MaskView;
-    let t = Tokens::get(ui.ctx());
     let current_mode = MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default();
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
 
     // 1. Overlay Modes
     for v in MaskView::ALL {
-        let is_current = v == current_mode;
-        let b = egui::Button::new(format!("      {}", menu_label(v.label())));
-        let r = ui.add(b);
+        let r = check_item(ui, v.label(), v == current_mode, None);
         register(ui.ctx(), format!("maskOverlayMode:{}", v.name()), r.rect);
-        if is_current {
-            let c = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 11.0, r.rect.center().y), egui::vec2(13.0, 13.0));
-            crate::icons::paint(ui.painter(), c, Icon::Check, t.text);
-        }
         if r.clicked() {
             // choosing how it looks doesn't switch the overlay on for good (OneSlips 0c58de7ad; ⇧O and Show Overlay do)
-            let _ = app.run("view.maskOverlayMode", json!({"mode": v.name(), "show": false}));
+            app.run_reported(ui.ctx(), "view.maskOverlayMode", json!({"mode": v.name(), "show": false}));
             ui.close();
         }
     }
 
     ui.separator();
 
-    // 2. Quick Toggles & Pins
-    // Automatically Toggle Overlay
-    let auto_on = app.ui.mask_overlay_auto;
-    let b_auto = egui::Button::new(format!("      {}", crate::i18n::tr("Automatically Toggle Overlay")));
-    let r_auto = ui.add(b_auto);
-    register(ui.ctx(), "menuitem:maskOverlayAuto", r_auto.rect);
-    if auto_on {
-        let c = egui::Rect::from_center_size(egui::pos2(r_auto.rect.left() + 11.0, r_auto.rect.center().y), egui::vec2(13.0, 13.0));
-        crate::icons::paint(ui.painter(), c, Icon::Check, t.text);
-    }
-    if r_auto.clicked() {
-        let _ = app.run("view.maskOverlayAuto", json!({"auto": !auto_on}));
-        ui.close();
-    }
-
-    // Show Unselected Mask Pins (Alt+V / ⌥V)
-    let unselected_on = app.ui.mask_unselected_pins;
-    let mut b_unsel = egui::Button::new(format!("      {}", crate::i18n::tr("Show Unselected Mask Pins")));
-    b_unsel = b_unsel.shortcut_text(if mac { "⌥V" } else { "Alt+V" });
-    let r_unsel = ui.add(b_unsel);
-    register(ui.ctx(), "menuitem:maskUnselectedPins", r_unsel.rect);
-    if unselected_on {
-        let c = egui::Rect::from_center_size(egui::pos2(r_unsel.rect.left() + 11.0, r_unsel.rect.center().y), egui::vec2(13.0, 13.0));
-        crate::icons::paint(ui.painter(), c, Icon::Check, t.text);
-    }
-    if r_unsel.clicked() {
-        let _ = app.run("view.maskUnselectedPins", json!({"show": !unselected_on}));
-        ui.close();
-    }
-
-    // Show Pins and Tools (V)
-    let pins_on = app.ui.mask_pins;
-    let mut b_pins = egui::Button::new(format!("      {}", crate::i18n::tr("Show Pins and Tools")));
-    b_pins = b_pins.shortcut_text("V");
-    let r_pins = ui.add(b_pins);
-    register(ui.ctx(), "menuitem:maskPins", r_pins.rect);
-    register(ui.ctx(), "menuitem:view.maskPins", r_pins.rect);
-    if pins_on {
-        let c = egui::Rect::from_center_size(egui::pos2(r_pins.rect.left() + 11.0, r_pins.rect.center().y), egui::vec2(13.0, 13.0));
-        crate::icons::paint(ui.painter(), c, Icon::Check, t.text);
-    }
-    if r_pins.clicked() {
-        let _ = app.run("view.maskPins", json!({"show": !pins_on}));
-        ui.close();
-    }
-
-    // Show All Overlays (⇧⌘O / Ctrl+Shift+O)
-    let all_on = app.ui.mask_overlay_all;
-    let mut b_all = egui::Button::new(format!("      {}", crate::i18n::tr("Show All Overlays")));
-    b_all = b_all.shortcut_text(if mac { "⇧⌘O" } else { "Ctrl+Shift+O" });
-    let r_all = ui.add(b_all);
-    register(ui.ctx(), "menuitem:maskOverlayAll", r_all.rect);
-    register(ui.ctx(), "maskOverlayAll", r_all.rect);
-    if all_on {
-        let c = egui::Rect::from_center_size(egui::pos2(r_all.rect.left() + 11.0, r_all.rect.center().y), egui::vec2(13.0, 13.0));
-        crate::icons::paint(ui.painter(), c, Icon::Check, t.text);
-    }
-    if r_all.clicked() {
-        let _ = app.run("view.maskOverlayAll", json!({}));
-        ui.close();
+    // 2. Quick toggles and pins, each with the key it has now
+    for toggle in &OVERLAY_TOGGLES {
+        let on = (toggle.on)(app);
+        let r = check_item(ui, toggle.label, on, menu_key(app, mac, toggle.command, toggle.fixed_key));
+        for id in toggle.ids {
+            register(ui.ctx(), *id, r.rect);
+        }
+        if r.clicked() {
+            app.run_reported(ui.ctx(), toggle.command, (toggle.params)(on));
+            ui.close();
+        }
     }
 
     ui.separator();
@@ -1866,7 +1960,7 @@ fn overlay_button(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.painter().rect_stroke(b.rect.shrink(0.5), t.radius(3.0), Stroke::new(1.0, c), egui::StrokeKind::Inside);
     }
     if b.clicked() || label.clicked() {
-        let _ = app.run("view.maskOverlay", json!({"show": !on}));
+        app.run_reported(ui.ctx(), "view.maskOverlay", json!({"show": !on}));
     }
 }
 
@@ -1882,7 +1976,7 @@ fn show_overlay_row(app: &mut LccApp, ui: &mut egui::Ui) {
             register(ui.ctx(), "check:maskOverlay", r.rect);
             register(ui.ctx(), "maskOverlay", r.rect);
             if r.changed() {
-                let _ = app.run("view.maskOverlay", json!({"show": show_overlay}));
+                app.run_reported(ui.ctx(), "view.maskOverlay", json!({"show": show_overlay}));
             }
         }
 
@@ -1895,14 +1989,9 @@ fn show_overlay_row(app: &mut LccApp, ui: &mut egui::Ui) {
             });
 
             let all = app.ui.mask_overlay_all;
-            let all_mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
-            let all_base = crate::i18n::tr("Show all overlays");
-            let all_tip = match crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.maskOverlayAll") {
-                Some(sc) => format!("{all_base} ({})", crate::menubar::shortcut_text(sc, all_mac)),
-                None => all_base.to_string(),
-            };
+            let all_tip = overlay_all_tip(app, ui.ctx().os() == egui::os::OperatingSystem::Mac);
             if icon_button(ui, "maskOverlayAll", Icon::Stack, vec2(20.0, 20.0), all, true, &all_tip).clicked() {
-                let _ = app.run("view.maskOverlayAll", json!({}));
+                app.run_reported(ui.ctx(), "view.maskOverlayAll", json!({}));
             }
 
             let [cr, cg, cb] = app.ui.mask_overlay_color;
@@ -1926,7 +2015,7 @@ fn show_overlay_row(app: &mut LccApp, ui: &mut egui::Ui) {
 /// on this photo, or a role of the shoot (`people.setRole`). Choosing one stores it in the mask's
 /// recipe and finds that person here (`masks.recompute`); on other photos presets, Paste and Sync
 /// find them again.
-fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, comp: usize, shape: &MaskShape) {
+fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, mask: u32, comp: usize, shape: &MaskShape) {
     let MaskShape::People { person, parts, who, .. } = shape else { return };
     let tr = crate::i18n::tr;
     let mut names: Vec<String> = app
@@ -2009,21 +2098,30 @@ fn who_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, comp: usize, 
     if let Some((role, person)) = set {
         // the photo's folder; a photo outside any folder (demo, a phone import) keeps it to itself
         let scope = if app.session.photo_context(photo).folder.is_some() { json!("folder") } else { json!({"ids": [photo.0]}) };
-        match app.run("people.setRole", json!({"role": role, "person": person, "id": photo.0, "scope": scope})) {
-            Ok(_) => {
-                app.ui.role_draft = None;
-                let shape = MaskShape::People { person: 0, parts: parts.clone(), who: Some(lcc_develop::recipe::Who::Role(role)), seg: None };
-                let _ = app.run("mask.update", json!({"component": comp, "shape": shape}));
-                let _ = app.run("masks.recompute", json!({"id": photo.0}));
-            }
-            Err(e) => app.toast_error(ui.ctx(), e),
+        if app.run_reported(ui.ctx(), "people.setRole", json!({"role": role, "person": person, "id": photo.0, "scope": scope})).is_some() {
+            app.ui.role_draft = None;
+            set_who(app, ui.ctx(), photo, mask, comp, parts, Some(lcc_develop::recipe::Who::Role(role)));
         }
     }
     if let Some(w) = chosen {
-        let shape = MaskShape::People { person: 0, parts: parts.clone(), who: w, seg: None };
-        let _ = app.run("mask.update", json!({"component": comp, "shape": shape}));
-        let _ = app.run("masks.recompute", json!({"id": photo.0}));
+        set_who(app, ui.ctx(), photo, mask, comp, parts, w);
     }
+}
+
+/// Point the People component `comp` of `mask` at `who` and find them again on `photo`: the update, then the recompute, the
+/// second not run when the first fails (told of once). Says whether both ran.
+pub(crate) fn set_who(
+    app: &mut LccApp,
+    ctx: &egui::Context,
+    photo: PhotoId,
+    mask: u32,
+    comp: usize,
+    parts: &[String],
+    who: Option<lcc_develop::recipe::Who>,
+) -> bool {
+    let shape = MaskShape::People { person: 0, parts: parts.to_vec(), who, seg: None };
+    let steps = vec![("mask.update", json!({"id": mask, "component": comp, "shape": shape})), ("masks.recompute", json!({"id": photo.0}))];
+    app.run_sequence_reported(ctx, steps).is_some()
 }
 
 /// What a role binding's scope covers, in words.
@@ -2094,10 +2192,8 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
     if !open {
         app.ui.roles_window = false;
     }
-    if let Some((role, scope)) = clear
-        && let Err(e) = app.run("people.clearRole", json!({"role": role, "scope": scope}))
-    {
-        app.toast_error(ctx, e);
+    if let Some((role, scope)) = clear {
+        app.run_reported(ctx, "people.clearRole", json!({"role": role, "scope": scope}));
     }
 }
 
@@ -2121,21 +2217,14 @@ fn path_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, comp: usize, po
     if points < 3 {
         ui.label(egui::RichText::new(crate::i18n::tr("Click the photo to place points, or trace an outline with the Lasso")).color(t.text_dim));
     }
-    let specs = [
-        ("feather", "Feather", 0.0, 100.0, 0.0, Track::Plain, feather),
-        ("grow", "Grow", -100.0, 100.0, 0.0, Track::Centered, grow),
-        ("density", "Density", 0.0, 100.0, 100.0, Track::Plain, density),
-    ];
-    for (id, label, min, max, default, track, v) in specs {
-        let spec =
-            ControlSpec { id, label, section: Section::Light, min, max, default, step: 1.0, decimals: 0, track, shade: lcc_develop::Shade::Plain };
-        let out = slider(ui, &spec, v, true, None);
+    for (spec, v) in PATH_SLIDERS.iter().zip([feather, grow, density]) {
+        let out = slider(ui, spec, v, true, None);
         let base = shape.clone();
-        apply_slider_out(app, &spec, out, |app, v| {
+        apply_slider_out(app, spec, out, |app, v| {
             let mut s = base.clone();
             if let MaskShape::Path { feather, grow, density, .. } = &mut s {
-                let v = v.clamp(min, max);
-                match id {
+                let v = v.clamp(spec.min, spec.max);
+                match spec.id {
                     "feather" => *feather = v,
                     "grow" => *grow = v,
                     _ => *density = v,
@@ -2294,18 +2383,7 @@ pub(crate) fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, com
             range_track(app, ui, mask, comp, &LUMINANCE_TRACK, (lo, hi), |lo, hi| MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather });
             ui.add_space(4.0);
             // Smoothness: both falloffs at once
-            let smooth = ControlSpec {
-                id: "smoothness",
-                label: "Smoothness",
-                section: Section::Light,
-                min: 0.0,
-                max: 100.0,
-                default: 20.0,
-                step: 1.0,
-                decimals: 0,
-                track: Track::Plain,
-                shade: lcc_develop::Shade::Plain,
-            };
+            let smooth = SMOOTHNESS;
             let cur = ((lo_feather + hi_feather) / 2.0 / 0.5 * 100.0).clamp(0.0, 100.0);
             let out = slider(ui, &smooth, cur, true, None);
             apply_slider_out(app, &smooth, out, |app, v| {
@@ -2333,18 +2411,7 @@ pub(crate) fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, com
             let (lo, hi, feather) = (*lo, *hi, *feather);
             range_track(app, ui, mask, comp, &DEPTH_TRACK, (lo, hi), |lo, hi| MaskShape::DepthRange { lo, hi, feather });
             ui.add_space(4.0);
-            let smooth = ControlSpec {
-                id: "smoothness",
-                label: "Smoothness",
-                section: Section::Light,
-                min: 0.0,
-                max: 100.0,
-                default: 20.0,
-                step: 1.0,
-                decimals: 0,
-                track: Track::Plain,
-                shade: lcc_develop::Shade::Plain,
-            };
+            let smooth = SMOOTHNESS;
             let out = slider(ui, &smooth, (feather / 0.5 * 100.0).clamp(0.0, 100.0), true, None);
             apply_slider_out(app, &smooth, out, |app, v| {
                 app.run("mask.update", json!({"id": mask, "component": comp, "shape": MaskShape::DepthRange { lo, hi, feather: v / 100.0 * 0.5 }}))
@@ -2353,18 +2420,7 @@ pub(crate) fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, com
         MaskShape::Path { nodes, feather, grow, density } => path_controls(app, ui, mask, comp, nodes.len(), [*feather, *grow, *density], shape),
         MaskShape::Radial { feather, .. } => {
             // the softness of the edge, as the inner ring on the photo shows it (both stay in step)
-            let spec = ControlSpec {
-                id: "feather",
-                label: "Feather",
-                section: Section::Light,
-                min: 0.0,
-                max: 100.0,
-                default: 50.0,
-                step: 1.0,
-                decimals: 0,
-                track: Track::Plain,
-                shade: lcc_develop::Shade::Plain,
-            };
+            let spec = RADIAL_FEATHER;
             let out = slider(ui, &spec, *feather, true, None);
             let base = shape.clone();
             apply_slider_out(app, &spec, out, |app, v| {
@@ -2397,18 +2453,7 @@ pub(crate) fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, com
                     app.ui.tool = if picking { String::new() } else { "colorRange".into() };
                 }
             });
-            let spec = ControlSpec {
-                id: "refine",
-                label: "Refine",
-                section: Section::Color,
-                min: 0.0,
-                max: 100.0,
-                default: 50.0,
-                step: 1.0,
-                decimals: 0,
-                track: Track::Plain,
-                shade: lcc_develop::Shade::Plain,
-            };
+            let spec = COLOR_REFINE;
             let out = slider(ui, &spec, *refine, true, None);
             let samples = samples.clone();
             apply_slider_out(app, &spec, out, |app, v| {
@@ -2444,7 +2489,7 @@ fn component_row_menu(app: &mut LccApp, ui: &mut egui::Ui, mask: u32, k: usize, 
         ui.separator();
     }
     if comp_data.is_some_and(|(ai, _)| ai) {
-        if ui.button(menu_label("Update AI Mask")).clicked() {
+        if ui.button(crate::i18n::tr("Update AI Mask")).clicked() {
             if let Err(e) = app.run("mask.updateAi", json!({"id": mask})) {
                 app.ai_error(ui.ctx(), e, None);
             }
@@ -2788,22 +2833,16 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
 /// paint, −100 (tight) … 0 (Lightroom's limits, a double-click goes back) … 100 (wide). Each stroke
 /// keeps the range it was painted with.
 pub(crate) fn auto_range_slider(app: &mut LccApp, ui: &mut egui::Ui) {
-    let max = lcc_develop::AUTO_RANGE_MAX;
-    let s = ControlSpec {
-        id: "ui.brushAutoRange",
-        label: "Auto Mask range",
-        section: Section::Light,
-        min: -max,
-        max,
-        default: 0.0,
-        step: 1.0,
-        decimals: 0,
-        track: Track::Centered,
-        shade: lcc_develop::Shade::Plain,
-    };
-    let out = slider(ui, &s, f64::from(app.ui.brush_auto_range), true, None);
+    let out = slider(ui, &AUTO_RANGE, f64::from(app.ui.brush_auto_range), true, None);
+    set_interface_value(app, ui.ctx(), &AUTO_RANGE, out);
+}
+
+/// What a slider of an interface value (a brush, the overlay: not part of the photo's edit) changed, sent through the one
+/// command that sets them (`ui.set`, the control surfaces' and scripts' way too): nothing is written to the interface
+/// state from here. `spec.id` is the value's target id; the slider's own reset and typed values land the same way.
+pub(crate) fn set_interface_value(app: &mut LccApp, ctx: &egui::Context, spec: &ControlSpec, out: crate::widgets::SliderOut) {
     if let Some(v) = out.value.filter(|v| v.is_finite()) {
-        app.ui.brush_auto_range = v.clamp(-max, max) as f32;
+        app.run_reported(ctx, "ui.set", json!({"id": spec.id, "value": v}));
     }
 }
 
@@ -2830,7 +2869,7 @@ fn brush_settings(app: &mut LccApp, ui: &mut egui::Ui) {
             // Lightroom's brush A / B: two presets, each with its own size, feather, flow, density
             for (slot, id, label) in [(0u8, "brushA", "A"), (1, "brushB", "B")] {
                 if text_button(ui, id, label, app.ui.brush_slot == slot).clicked() && app.ui.brush_slot != slot {
-                    let _ = app.run("brush.preset", json!({"slot": label.to_ascii_lowercase()}));
+                    app.run_reported(ui.ctx(), "brush.preset", json!({"slot": label.to_ascii_lowercase()}));
                 }
             }
             // (no extra space before Done: a space that ends the row widens the panel past its minimum)
@@ -2862,33 +2901,36 @@ fn brush_settings(app: &mut LccApp, ui: &mut egui::Ui) {
             app.ui.brush_pressure = pressure;
         }
     });
-    let set = app.ui.brush_set(erasing);
-    for row in BRUSH_SLIDERS {
-        let s = ControlSpec {
-            id: row.id,
-            label: row.label,
-            section: Section::Light,
-            min: row.min,
-            max: row.max,
-            default: row.min,
-            step: 1.0,
-            decimals: 0,
-            track: Track::Plain,
-            shade: lcc_develop::Shade::Plain,
-        };
-        let out = slider(ui, &s, (row.get)(&set), true, None);
-        if let Some(v) = out.value {
-            let mut s = app.ui.brush_set(erasing);
-            (row.set)(&mut s, v as f32);
-            app.ui.set_brush_set(erasing, s);
-        }
+    for row in &BRUSH_SLIDERS {
+        brush_row(app, ui, row, row.id, erasing);
     }
+}
+
+/// Brush slider `row` of the painting (`erase` false) or the eraser's settings, drawn under widget id `id` (the row's own,
+/// or the name the new look's pair gives the half that is not in use). Its default is the brush preset's, what a double
+/// click goes back to. The brush being shown is an interface value and goes through `ui.set`; the other half of the pair is
+/// not one `ui.set` can name, so it is stored directly.
+pub(crate) fn brush_row(app: &mut LccApp, ui: &mut egui::Ui, row: &BrushSlider, id: &'static str, erase: bool) {
+    let spec = ControlSpec { id, ..brush_spec(row) };
+    let out = slider(ui, &spec, (row.get)(&app.ui.brush_set(erase)), true, None);
+    if id == row.id && erase == app.ui.brush_erasing() {
+        set_interface_value(app, ui.ctx(), &spec, out);
+    } else if let Some(v) = out.value.filter(|v| v.is_finite()) {
+        let mut s = app.ui.brush_set(erase);
+        (row.set)(&mut s, v as f32);
+        app.ui.set_brush_set(erase, s);
+    }
+}
+
+/// The control of brush slider `row`: its range from the table, its default from [`BrushPreset::default`].
+pub(crate) fn brush_spec(row: &BrushSlider) -> ControlSpec {
+    slider_spec(row.id, row.label, row.min, row.max, (row.get)(&BrushPreset::default()))
 }
 
 /// One of the brush's sliders: its id, label and range, and how it reads and writes the brush settings it shows (no row's
 /// place in the table is a contract).
-struct BrushSlider {
-    id: &'static str,
+pub(crate) struct BrushSlider {
+    pub(crate) id: &'static str,
     label: &'static str,
     min: f64,
     max: f64,
@@ -2900,12 +2942,21 @@ struct BrushSlider {
 /// (`BrushStroke::keep_in_range`: Feather, Flow and Density 0..100) is checked against these by
 /// `the_brush_and_refine_sliders_are_the_ranges_settings_keep`: Flow's slider starts at 1 (a brush that paints nothing is
 /// not offered), while a stroke may hold 0 (a Lightroom import, a script), which paints nothing, so settings keep it.
-const BRUSH_SLIDERS: [BrushSlider; 4] = [
-    BrushSlider { id: "ui.brushSize", label: "Size", min: 1.0, max: 100.0, get: |b| f64::from(b.size), set: |b, v| b.size = v },
-    BrushSlider { id: "ui.brushFeather", label: "Feather", min: 0.0, max: 100.0, get: |b| f64::from(b.feather), set: |b, v| b.feather = v },
-    BrushSlider { id: "ui.brushFlow", label: "Flow", min: 1.0, max: 100.0, get: |b| f64::from(b.flow), set: |b, v| b.flow = v },
-    BrushSlider { id: "ui.brushDensity", label: "Density", min: 0.0, max: 100.0, get: |b| f64::from(b.density), set: |b, v| b.density = v },
-];
+pub(crate) const BRUSH_SIZE: BrushSlider = BrushSlider {
+    id: "ui.brushSize",
+    label: "Size",
+    min: crate::state::BRUSH_SIZE_MIN as f64,
+    max: crate::state::BRUSH_SIZE_MAX as f64,
+    get: |b| f64::from(b.size),
+    set: |b, v| b.size = v,
+};
+pub(crate) const BRUSH_FEATHER: BrushSlider =
+    BrushSlider { id: "ui.brushFeather", label: "Feather", min: 0.0, max: 100.0, get: |b| f64::from(b.feather), set: |b, v| b.feather = v };
+pub(crate) const BRUSH_FLOW: BrushSlider =
+    BrushSlider { id: "ui.brushFlow", label: "Flow", min: 1.0, max: 100.0, get: |b| f64::from(b.flow), set: |b, v| b.flow = v };
+pub(crate) const BRUSH_DENSITY: BrushSlider =
+    BrushSlider { id: "ui.brushDensity", label: "Density", min: 0.0, max: 100.0, get: |b| f64::from(b.density), set: |b, v| b.density = v };
+pub(crate) const BRUSH_SLIDERS: [BrushSlider; 4] = [BRUSH_SIZE, BRUSH_FEATHER, BRUSH_FLOW, BRUSH_DENSITY];
 
 /// The new look's row of a mask: the fold, its picture, its name and the tails, painted as the look's list row. Returns
 /// the answers the row's click needs: (the fold, the stale badge, the eye, the bin, minus, plus) as clicked.
@@ -3019,7 +3070,7 @@ fn dense_mask_row(
     let eye = eye.on_hover_text(crate::i18n::tr("The mask's effect on / off"));
     if eye.clicked() {
         eye_clicked = true;
-        let _ = app.run("mask.visible", json!({"id": m.id}));
+        app.run_reported(ui.ctx(), "mask.visible", json!({"id": m.id}));
     }
     let mut bin_clicked = false;
     if hovered {
@@ -3029,7 +3080,7 @@ fn dense_mask_row(
         let bin = bin.on_hover_text(crate::i18n::tr("Delete Mask"));
         if bin.clicked() {
             bin_clicked = true;
-            let _ = app.run("mask.delete", json!({"id": m.id}));
+            app.run_reported(ui.ctx(), "mask.delete", json!({"id": m.id}));
         }
     }
     let mut minus_clicked = false;
@@ -3052,7 +3103,7 @@ fn dense_mask_row(
                     plus_clicked = true;
                 }
                 if !sel {
-                    let _ = app.run("mask.select", json!({"id": m.id}));
+                    app.run_reported(ui.ctx(), "mask.select", json!({"id": m.id}));
                 }
                 app.ui.collapsed_masks.remove(&m.id);
             }
@@ -3133,7 +3184,7 @@ fn dense_component_row(
     let comp_inv = hit(ui, 2, "componentInvert", &[format!("componentInvert:{i}"), format!("button:componentInvert:{i}")], "Invert");
     crate::widgets::announce_selected(&comp_inv, crate::i18n::tr("Invert"), c.invert);
     if comp_inv.clicked() {
-        let _ = app.run("mask.component", json!({"id": cur_m.id, "component": i, "action": "invert"}));
+        app.run_reported(ui.ctx(), "mask.component", json!({"id": cur_m.id, "component": i, "action": "invert"}));
     }
     let comp_bin = hit(
         ui,
@@ -3262,6 +3313,12 @@ pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value,
     Ok(json!({"armed": kind}))
 }
 
+/// The context of the frame in the making, for the panel code that runs outside a `Ui` (the app keeps the last one): where a
+/// failure's toast is shown from.
+pub(crate) fn frame_ctx(app: &LccApp) -> egui::Context {
+    app.tasks.repaint.clone().unwrap_or_default()
+}
+
 /// End what a mask tool has in hand: a brush stroke, a handle or pin drag, a gradient being drawn (its undo step
 /// closed) and a range pick's area. A tool key, Esc, another panel or another photo leaves none of it behind.
 pub(crate) fn cancel_mask_gestures(app: &mut LccApp) {
@@ -3273,7 +3330,7 @@ pub(crate) fn cancel_mask_gestures(app: &mut LccApp) {
     }
     let drawing = app.ui.mask_drawing.take().is_some();
     if (handle || drawing) && app.session.interaction.is_some() {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(&frame_ctx(app), "develop.endInteraction", json!({}));
     }
 }
 
@@ -3407,7 +3464,7 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
         && let Some(id) = before.filter(|id| has(*id))
     {
         // put away without making a mask: the one selected before
-        let _ = app.run("mask.select", json!({"id": id}));
+        app.run_reported(&frame_ctx(app), "mask.select", json!({"id": id}));
     }
     let seen = (photo, in_masks);
     let entered = in_masks && app.mask_landing.seen != Some(seen);
@@ -3428,11 +3485,11 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
             (Some(_), _) if brush_carried => {}
             (current, Some(id)) => {
                 if current != Some(id) {
-                    let _ = app.run("mask.select", json!({"id": id}));
+                    app.run_reported(&frame_ctx(app), "mask.select", json!({"id": id}));
                 }
             }
             (Some(_), None) => {
-                let _ = app.run("mask.select", json!({"id": null}));
+                app.run_reported(&frame_ctx(app), "mask.select", json!({"id": null}));
             }
             _ => {}
         }
@@ -3506,8 +3563,8 @@ mod tests {
         use crate::panels::{lens_blur::MASK_LENS_BLUR, mask_recolor::amount_range_specs};
         let mut specs: Vec<(ControlSpec, &str)> = LOCAL.iter().map(|s| (*s, s.id)).collect();
         specs.extend(TINT.iter().map(|s| (*s, s.id)));
-        for zone in GRADE_ZONES {
-            specs.extend(grade_specs(zone.0).into_iter().map(|s| (s, s.id)));
+        for zone in GradeZone::ALL {
+            specs.extend(grade_specs(zone).into_iter().map(|s| (s, s.id)));
         }
         specs.extend(MASK_LENS_BLUR.iter().map(|s| (*s, s.id)));
         specs.extend(amount_range_specs());
@@ -3599,7 +3656,7 @@ mod tests {
             assert_eq!(kept_stroke(&|s| s.size = fraction).size, fraction, "Size {size}");
         }
         // Refine Edges and Feather of the mask
-        let spec = refine_spec();
+        let spec = REFINE_EDGES;
         for (value, want) in [(spec.min, spec.min), (spec.max, spec.max), (spec.max + 1.0, spec.max), (spec.min - 1.0, spec.min)] {
             let mask = Mask { refine: value, feather: value, ..Default::default() };
             let kept = DevelopSettings::default().merged(&DevelopSettings { masks: vec![mask], ..Default::default() }.to_json()).unwrap();

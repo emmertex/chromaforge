@@ -20,9 +20,14 @@ fn app() -> LccApp {
 
 /// The Masking panel of the demo photo on the photo (the loupe), in the layout asked for.
 fn masking_panel(compact: bool) -> Headless {
+    masking_panel_of(compact, 1000.0)
+}
+
+/// [`masking_panel`] in a window `height` points tall (a tall one keeps every section on show).
+fn masking_panel_of(compact: bool, height: f32) -> Headless {
     let mut a = app();
     a.ui.settings.compact_layout = compact;
-    let mut h = Headless::new(a, [1200.0, 1000.0], 1.0);
+    let mut h = Headless::new(a, [1200.0, height], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "moduleBar": false}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": "panel.masking"}), T);
@@ -399,4 +404,267 @@ fn a_range_track_in_a_panel_with_no_width_sends_nothing() {
     }
     assert_eq!(a.session.undo.len(), before, "no step was made");
     assert!(a.session.interaction.is_none());
+}
+
+// ------------------------------------------------------------------------------------------------ section headers, sliders (#138 #82 #146 #66 #48 #49 #51 #204)
+
+fn clicked(h: &mut Headless, id: &str) {
+    let r = h.request("ui.clickWidget", json!({"id": id}), T);
+    assert_eq!(r["ok"], true, "{id}: {r}");
+    h.step();
+}
+
+// #138: a click on a section's title opens just that one while Solo Mode is on, in the new look as in Classic
+#[test]
+fn a_section_title_clicked_in_solo_mode_folds_the_others_in_both_layouts() {
+    for compact in [false, true] {
+        let mut h = masking_panel_of(compact, 3200.0);
+        exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+        h.step();
+        // fold Detail (a click on an open section), then turn Solo Mode on and open it again
+        clicked(&mut h, "section:mask:detail");
+        assert!(h.app.ui.section_folded("mask:detail"), "compact {compact}: folded");
+        exec(&mut h, "mask.solo", json!({"on": true}));
+        h.step();
+        clicked(&mut h, "section:mask:detail");
+        for other in ["light", "color", "effects"] {
+            assert!(h.app.ui.section_folded(&format!("mask:{other}")), "compact {compact}: {other} is folded by Solo Mode");
+        }
+        assert!(!h.app.ui.section_folded("mask:detail"), "compact {compact}: the one clicked is open");
+    }
+}
+
+// #138: and its context menu turns Solo Mode on and off in the new look too
+#[test]
+fn the_section_menu_turns_solo_mode_on_in_both_layouts() {
+    for compact in [false, true] {
+        let mut h = masking_panel(compact);
+        exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+        h.step();
+        assert!(!h.app.ui.mask_solo);
+        let r = widget(&h, "section:mask:light").expect("a section title");
+        // a secondary click on the title opens its menu
+        let at = r.center();
+        h.events.push(egui::Event::PointerMoved(at));
+        h.events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.step();
+        assert!(widget(&h, "maskSectionMenu:solo").is_some(), "compact {compact}: the menu has its Solo Mode item");
+        clicked(&mut h, "maskSectionMenu:solo");
+        assert!(h.app.ui.mask_solo, "compact {compact}: Solo Mode is on");
+    }
+}
+
+/// The ids the double-click on `label` ran (every frame of the click's own).
+fn double_click_label(h: &mut Headless, id: &str) -> Vec<String> {
+    let at = widget(h, &format!("sliderLabel:{id}")).unwrap_or_else(|| panic!("{id} has no name on show")).left_center() + egui::vec2(6.0, 0.0);
+    let mut ran = Vec::new();
+    // (the pointer first leaves the last name it rested on, whose hint would cover this one)
+    h.events.push(egui::Event::PointerMoved(egui::pos2(2.0, 2.0)));
+    for _ in 0..30 {
+        h.step();
+    }
+    let mut steps = vec![vec![egui::Event::PointerMoved(at)]];
+    for pressed in [true, false, true, false] {
+        steps.push(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    steps.push(vec![]);
+    for events in steps {
+        h.events.extend(events);
+        h.step();
+        ran.extend(h.app.frame_log.iter().cloned());
+    }
+    ran
+}
+
+// #82 #146 #66: a double click on a brush slider goes back to the brush preset's value, through `ui.set`
+#[test]
+fn the_brush_sliders_reset_to_the_presets_values_through_ui_set_in_both_layouts() {
+    let preset = crate::state::BrushPreset::default();
+    for compact in [false, true] {
+        let mut h = masking_panel(compact);
+        exec(&mut h, "tool.brush", json!({"new": true}));
+        h.step();
+        for (id, set_to) in [("ui.brushSize", 60.0), ("ui.brushFeather", 10.0), ("ui.brushFlow", 20.0), ("ui.brushDensity", 5.0)] {
+            exec(&mut h, "ui.set", json!({"id": id, "value": set_to}));
+            h.step();
+            let ran = double_click_label(&mut h, id);
+            let shown = h.app.ui.brush_set(false);
+            let want = match id {
+                "ui.brushSize" => (shown.size, preset.size),
+                "ui.brushFeather" => (shown.feather, preset.feather),
+                "ui.brushFlow" => (shown.flow, preset.flow),
+                _ => (shown.density, preset.density),
+            };
+            assert_eq!(want.0, want.1, "compact {compact}: {id} went back to the brush preset's value");
+            assert!(ran.iter().any(|r| r == "ui.set"), "compact {compact}: {id} was set by the `ui.set` command: {ran:?}");
+        }
+    }
+}
+
+// #146: what the panel's interface sliders offer is what the control surfaces' targets do
+#[test]
+fn the_panels_interface_sliders_are_the_surface_targets() {
+    let mut specs: Vec<lcc_develop::ControlSpec> = masking::BRUSH_SLIDERS.iter().map(masking::brush_spec).collect();
+    specs.extend([masking::OVERLAY_OPACITY, masking::AUTO_RANGE]);
+    for s in specs {
+        let t = lcc_surface::targets::target_spec(s.id).unwrap_or_else(|| panic!("{} is a surface target", s.id));
+        assert_eq!((s.min, s.max, s.default), (t.min, t.max, t.default), "{}", s.id);
+        assert_eq!(t.kind, lcc_surface::targets::TargetKind::Ui, "{}", s.id);
+    }
+}
+
+// #51 #49 #204: every id a mask slider is drawn with reads its own field, and is in one place of the panel
+#[test]
+fn every_mask_slider_id_reads_its_field() {
+    let mut ids: Vec<&str> = masking::LOCAL.iter().map(|s| s.id).collect();
+    ids.extend(masking::TINT.iter().map(|s| s.id));
+    ids.extend(masking::GradeZone::ALL.iter().flat_map(|z| z.ids()));
+    ids.push("amount");
+    // each field set to a value of its own is read back by its id, and by no other id
+    let mut j = serde_json::to_value(lcc_develop::LocalAdjustments::default()).expect("settings");
+    for (i, id) in ids.iter().enumerate() {
+        j[*id] = json!(1.0 + i as f64);
+    }
+    j["hue_deg"] = json!(true);
+    let a: lcc_develop::LocalAdjustments = serde_json::from_value(j).expect("settings");
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(masking::local_get(&a, id), 1.0 + i as f64, "{id}");
+    }
+    assert_eq!(masking::local_get(&a, "no such slider"), 0.0);
+}
+
+#[test]
+fn every_mask_slider_is_in_one_section_and_every_section_slider_exists() {
+    let local: Vec<&str> = masking::LOCAL.iter().map(|s| s.id).collect();
+    let tint: Vec<&str> = masking::TINT.iter().map(|s| s.id).collect();
+    let in_groups: Vec<&str> = masking::GROUPS.iter().flat_map(|(_, _, ids)| ids.iter().copied()).collect();
+    for id in &local {
+        assert_eq!(in_groups.iter().filter(|g| *g == id).count(), 1, "{id} is in exactly one section");
+    }
+    for id in &in_groups {
+        assert!(local.contains(id) || tint.contains(id), "{id} is a slider");
+    }
+}
+
+#[test]
+fn every_grading_zone_slider_is_a_field_the_engine_writes() {
+    let mut h = masking_panel(false);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    let mut n = 0.0;
+    for zone in masking::GradeZone::ALL {
+        for spec in masking::grade_specs(zone) {
+            n += 1.0;
+            let v = (spec.min + n).min(spec.max);
+            exec(&mut h, "mask.adjust", json!({"values": {spec.id: v}}));
+            assert_eq!(masking::local_get(&develop(&h).masks[0].adjust, spec.id), v, "{}: written and read as the same field", spec.id);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ failures the panel tells of (#177, the sweep)
+
+fn errors(app: &LccApp) -> Vec<String> {
+    app.ui.toasts.iter().filter(|t| t.kind == crate::toast::ToastKind::Error).map(|t| t.text.clone()).collect()
+}
+
+/// Runs `f` inside one egui pass.
+fn in_pass<R>(ctx: &egui::Context, f: impl FnOnce(&egui::Context) -> R) -> R {
+    let mut out = None;
+    let mut f = Some(f);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        if let Some(f) = f.take() {
+            out = Some(f(ui.ctx()));
+        }
+    });
+    output.textures_delta.clear();
+    out.expect("the pass ran")
+}
+
+/// An app with one radial mask on the demo photo.
+fn app_with_a_mask() -> (LccApp, lcc_develop::Mask) {
+    let mut a = app();
+    let id = a.session.visible_cloned()[0];
+    a.session.selection = lcc_engine::Selection::single(id);
+    a.run("mask.add", json!({"kind": "radial", "center": [0.5, 0.5]})).expect("a mask");
+    let m = a.session.develop_of(id).unwrap_or_default().masks[0].clone();
+    (a, m)
+}
+
+// #177: a rename the engine refuses keeps the field open (what was typed is not lost) and says why, once
+#[test]
+fn a_rename_that_fails_keeps_its_field_open() {
+    let (mut a, m) = app_with_a_mask();
+    let ctx = egui::Context::default();
+    // a mask that is gone (deleted under the open field)
+    let gone = lcc_develop::Mask { id: m.id + 100, name: "Old".into(), ..m.clone() };
+    assert!(!in_pass(&ctx, |c| masking::commit_mask_rename(&mut a, c, &gone, "New name")), "the engine has no such mask: the field stays");
+    assert_eq!(errors(&a).len(), 1, "{:?}", errors(&a));
+    // nothing typed, nothing sent: done
+    assert!(in_pass(&ctx, |c| masking::commit_mask_rename(&mut a, c, &gone, "  Old ")));
+    assert_eq!(errors(&a).len(), 1);
+    // a real rename is taken, and ends the field
+    assert!(in_pass(&ctx, |c| masking::commit_mask_rename(&mut a, c, &m, "  Sky left ")));
+    let id = a.session.active().expect("a photo");
+    assert_eq!(a.session.develop_of(id).unwrap_or_default().masks[0].name, "Sky left");
+    // a component's rename: the same
+    let comp = &m.components[0];
+    assert!(!in_pass(&ctx, |c| masking::commit_component_rename(&mut a, c, m.id + 100, 0, comp, "Edge")));
+    assert!(in_pass(&ctx, |c| masking::commit_component_rename(&mut a, c, m.id, 0, comp, "Edge")));
+    assert_eq!(a.session.develop_of(id).unwrap_or_default().masks[0].components[0].name.as_deref(), Some("Edge"));
+}
+
+// #177: the Who picker's update and recompute stop at the first failure, which is told of once
+#[test]
+fn the_who_picker_stops_at_the_first_failure() {
+    let (mut a, m) = app_with_a_mask();
+    let photo = a.session.active().expect("a photo");
+    let ctx = egui::Context::default();
+    a.frame_log.clear();
+    let done = in_pass(&ctx, |c| masking::set_who(&mut a, c, photo, m.id + 100, 0, &[], None));
+    assert!(!done);
+    assert_eq!(errors(&a).len(), 1, "{:?}", errors(&a));
+    assert!(a.frame_log.iter().any(|c| c == "mask.update"), "{:?}", a.frame_log);
+    assert!(!a.frame_log.iter().any(|c| c == "masks.recompute"), "the recompute is not run after a failed update: {:?}", a.frame_log);
+}
+
+// #67: the overlay options menu's rows are the table's, each shows the key its command has now, and each does its command
+#[test]
+fn the_overlay_menu_shows_the_keymap_and_each_row_flips_its_switch() {
+    let mut h = masking_panel(false);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
+    h.step();
+    let mac = false;
+    // the keys: the keymap's, rebound ones included; Show Pins has the one key nobody can rebind
+    assert_eq!(masking::menu_key(&h.app, mac, "view.maskUnselectedPins", None).as_deref(), Some("Alt+V"));
+    assert_eq!(masking::menu_key(&h.app, mac, "view.maskPins", Some("V")).as_deref(), Some("V"));
+    let r = h.app.run("app.setShortcut", json!({"id": "view.maskUnselectedPins", "shortcut": "Shift+K"})).expect("a rebinding");
+    assert_eq!(r["shortcut"], "Shift+K", "{r}");
+    assert_eq!(masking::menu_key(&h.app, mac, "view.maskUnselectedPins", None).as_deref(), Some("Shift+K"), "a rebound key shows as rebound");
+    assert!(masking::overlay_all_tip(&h.app, mac).contains("Ctrl+Shift+O"), "{}", masking::overlay_all_tip(&h.app, mac));
+    // the rows
+    clicked(&mut h, "button:maskOverlayMenu");
+    h.step();
+    for id in ["menuitem:maskOverlayAuto", "menuitem:maskUnselectedPins", "menuitem:maskPins", "menuitem:maskOverlayAll"] {
+        assert!(widget(&h, id).is_some(), "{id} is in the menu");
+    }
+    let (unselected, auto) = (h.app.ui.mask_unselected_pins, h.app.ui.mask_overlay_auto);
+    clicked(&mut h, "menuitem:maskUnselectedPins");
+    assert_ne!(h.app.ui.mask_unselected_pins, unselected, "the row flipped its switch");
+    clicked(&mut h, "button:maskOverlayMenu");
+    h.step();
+    clicked(&mut h, "menuitem:maskOverlayAuto");
+    assert_ne!(h.app.ui.mask_overlay_auto, auto);
 }

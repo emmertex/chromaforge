@@ -1141,10 +1141,6 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/detail.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/detail.rs::add_face_pill::toast_error::<e>",
    "class": "failure"
   },
@@ -1772,26 +1768,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/mask_effects.rs::start_style_brush::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::section_header::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::section_header::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::mask_rows::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::who_picker::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::roles_window::toast_error::<e>",
    "class": "failure"
   },
   {

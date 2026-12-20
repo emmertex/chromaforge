@@ -42,6 +42,8 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 - **New or existing**: a tool key starts a new mask, and the mask begins where you press on the photo. To work on a mask you already have, click it, then use its **Add** or **Subtract**. A press on a mask's pin selects that mask (drag to move it), whichever tool is ready. After you open Masks or move to another photo, pick the mask you want to work on.
 - **Lines, handles and pins**: the selected mask's lines and handles stay on the photo while you work, wherever the pointer is, and a drag carries on past the edge of the photo until you let go. **Show Pins** and **Tool Overlay** choose which pins show.
 - **Overlay**: the coloured mask tint shows when you ask for it (**O**, or point at a mask or its pin); an overlay you switch off stays off.
+- **Brush sliders**: a double click on the name of Size, Feather, Flow or Density goes back to the brush's standard value (Size 15, Feather 50, Flow 60, Density 100). The brush and overlay sliders are interface values, set with the `ui.set` command ([Commands](../../automate/commands/)).
+- **Failures**: when the engine refuses something the panel asked (a rename, a delete, a pick), its message shows as a notice; a rename it refuses keeps the name field open.
 
 - **Create from the photo**: Object, Describe (text prompt), Subject, Sky, Background, People, Remembered (reuse a saved selection). AI selections need their model installed. A Remembered part shows the tag icon in the mask list, as on its tile.
 - **Draw**: Brush, Linear, Radial, Path, Lasso.
@@ -66,7 +68,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 - **Colour tools**: under Colour's sliders are **Color** (paint-bucket icon), **Color Mixer** (palette icon) and **Point Color** (eyedropper icon). **Color Grading** is its own section right under Colour, with the colour-wheels icon. The Targeted Adjustment buttons (Tone Curve, Color Mixer, the mask's Color Mixer) show a reticle.
 - **Lens Blur** (a block under the mask's slider sections): blurs what the mask selects, or what it leaves out, with bokeh. See [Lens blur](../../ai/lens-blur/#lens-blur-in-a-mask).
 - **Recolor** (beyond Lightroom, under the mask's slider sections): the masked area's main colour takes a colour you choose and keeps its own shading, folds and light, so red boots become purple boots with the same contrast. Pick the colour with the swatches, a `#rrggbb` value or the eyedropper on the photo; **Amount** (0 is off) sets how strongly, **Range** widens or narrows which hues count as the main colour. **Color to Replace** picks which of two colours changes (Automatic uses the strongest one); a white lining, black rubber or a logo inside the mask stays as it is. Commands: `mask.recolor`, `mask.recolorPick`.
-- **Solo Mode**: right-click any mask section title and tick **Solo Mode** (or **Window ▸ Edit Sections ▸ Solo Mode in Masks**). Opening one section then folds the others. Alt-click a section title to open just that one with the mode off.
+- **Solo Mode**: right-click any mask section title and tick **Solo Mode** (or **Window ▸ Edit Sections ▸ Solo Mode in Masks**). Opening one section then folds the others, in Classic and in Compact. Alt-click a section title to open just that one with the mode off.
 
   <NeedsImage what="A mask's sections in Solo Mode: only Colour open, with the Color, Color Mixer and Point Color rows and their icons" />
 
