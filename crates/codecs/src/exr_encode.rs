@@ -81,6 +81,31 @@ pub fn encode_exr_with_metadata(
     opts: &ExrOptions,
     meta: Option<&ExrMetadata>,
 ) -> Result<Vec<u8>> {
+    encode_exr_named(width, height, channels, data, opts, meta, false)
+}
+
+/// [`encode_exr_with_metadata`] without the `software` attribute (the app's name), which that writes also without
+/// metadata.
+pub fn encode_exr_anonymous(
+    width: u32,
+    height: u32,
+    channels: usize,
+    data: &[f32],
+    opts: &ExrOptions,
+    meta: Option<&ExrMetadata>,
+) -> Result<Vec<u8>> {
+    encode_exr_named(width, height, channels, data, opts, meta, true)
+}
+
+fn encode_exr_named(
+    width: u32,
+    height: u32,
+    channels: usize,
+    data: &[f32],
+    opts: &ExrOptions,
+    meta: Option<&ExrMetadata>,
+    anonymous: bool,
+) -> Result<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
         return Err(Error::Encode(format!("EXR: empty image ({width}×{height})")));
@@ -105,7 +130,8 @@ pub fn encode_exr_with_metadata(
     let chroma = Chromaticities { red: xy(p.r), green: xy(p.g), blue: xy(p.b), white: xy(p.white) };
     let mut attrs = ImageAttributes::new(exr::prelude::IntegerBounds::from_dimensions((w, h)));
     attrs.chromaticities = Some(chroma);
-    let mut layer_attrs = LayerAttributes { software_name: Some(Text::from(lcc_brand::DISPLAY_NAME)), ..Default::default() };
+    let software = (!anonymous).then(|| Text::from(lcc_brand::DISPLAY_NAME));
+    let mut layer_attrs = LayerAttributes { software_name: software, ..Default::default() };
     if let Some(meta) = meta {
         header_metadata(&mut layer_attrs, meta);
     }
