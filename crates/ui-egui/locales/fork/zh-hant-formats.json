@@ -263,6 +263,7 @@
   "Signed by {signer}": "由 {signer} 簽署",
   "Signed by {signer}, the same author as the installed version": "由 {signer} 簽署，與已安裝版本的作者相同",
   "Slideshow {n}": "幻燈片 {n}",
+  "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}": "部分字元在任何已安裝的字型中都沒有字形，將被繪製為空方框，位置：{pages}",
   "Some earlier slideshow settings could not be brought over ({n}): the Slideshow module's template list has the details": "部分以前的幻燈片設定未能帶過來（{n}）：詳情見幻燈片模組的範本清單",
   "Some of {app}'s fonts are missing or damaged ({fonts}), so some text may show as empty boxes. Reinstall {app} to restore them.": "{app} 的部分字型遺失或已損毀（{fonts}），部分文字可能顯示為空白方框。重新安裝 {app} 即可復原。",
   "Stacked {n} group{}": "已堆疊 {n} 組{:.0}",

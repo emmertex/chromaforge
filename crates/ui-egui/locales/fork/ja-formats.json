@@ -263,6 +263,7 @@
   "Signed by {signer}": "{signer} による署名",
   "Signed by {signer}, the same author as the installed version": "{signer} による署名 (インストール済みのバージョンと同じ作成者)",
   "Slideshow {n}": "スライドショー {n}",
+  "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}": "インストールされているどのフォントにもグリフがない文字があり、空の四角として描画されます（対象: {pages}）",
   "Some earlier slideshow settings could not be brought over ({n}): the Slideshow module's template list has the details": "以前のスライドショー設定の一部を引き継げませんでした（{n}）: 詳細はスライドショーモジュールのテンプレート一覧にあります",
   "Some of {app}'s fonts are missing or damaged ({fonts}), so some text may show as empty boxes. Reinstall {app} to restore them.": "{app} のフォントの一部が見つからないか破損しています（{fonts}）。一部の文字が空白の四角で表示されることがあります。{app} を再インストールすると元に戻ります。",
   "Stacked {n} group{}": "{n} グループをスタックしました{:.0}",

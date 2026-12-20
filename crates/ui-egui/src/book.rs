@@ -724,6 +724,7 @@ pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Va
         let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export").map_err(refused)?;
         let mut warnings: Vec<String> = prepared.warning().map(str::to_string).into_iter().collect();
         warnings.extend(font_warning(&book));
+        warnings.extend(undrawable_text_warning(&book));
         for warning in &warnings {
             log::warn!("book export: {warning}");
         }
@@ -797,6 +798,34 @@ fn font_warning(book: &Book) -> Option<String> {
         crate::i18n::tr_format!(
             "These fonts are not installed on this computer, so text in them is set in the default font: {fonts}",
             fonts = missing.join(", ")
+        )
+        .to_string()
+    })
+}
+
+/// A photo source that knows no photos: its metadata is empty, so a token such as `{Title}` expands to nothing.
+#[cfg(not(target_arch = "wasm32"))]
+struct NoPhotos;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl lcc_layout::render::PhotoSource for NoPhotos {
+    fn image(&self, _: &str, _: usize) -> Result<lcc_raster::Rgba8, String> {
+        Err("no photos".into())
+    }
+}
+
+/// What to say before an export when text in the book has characters no installed font can draw (they are drawn
+/// as empty boxes, in the preview and the export alike): the pages, in one sentence. The check lays the text out
+/// without the photos' metadata, so a character that only a photo token's value (a title, a caption) would bring
+/// is not seen here; characters typed into the book are.
+#[cfg(not(target_arch = "wasm32"))]
+fn undrawable_text_warning(book: &Book) -> Option<String> {
+    let pages = with_text(|c| lcc_book::render::pages_with_undrawable_text(book, &NoPhotos, &mut c.engine));
+    (!pages.is_empty()).then(|| {
+        let names: Vec<String> = pages.iter().map(|r| r.label()).collect();
+        crate::i18n::tr_format!(
+            "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}",
+            pages = names.join(", ")
         )
         .to_string()
     })
@@ -3000,6 +3029,24 @@ mod tests {
         book.pages.push(page);
         let said = font_warning(&book).unwrap();
         assert!(said.contains("Zz No Such Family"), "{said}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_character_no_font_can_draw_is_said_before_an_export() {
+        let mut book = three_pages("Trip");
+        assert_eq!(undrawable_text_warning(&book), None);
+        let mut page = lcc_book::templates::page("text-page").unwrap();
+        for c in &mut page.cells {
+            if let CellContent::Text { text, .. } = &mut c.content {
+                *text = "Tofu \u{10FFFD}".into();
+            }
+        }
+        book.pages.push(page.clone());
+        book.pages.push(page);
+        let said = undrawable_text_warning(&book).unwrap();
+        assert!(said.contains("Page 4, Page 5"), "{said}");
+        assert!(!said.contains("Page 1"), "{said}");
     }
 
     /// A book as its collection holds it.

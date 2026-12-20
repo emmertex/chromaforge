@@ -268,6 +268,7 @@
   "Signed by {signer}": "Podpisany kluczem {signer}",
   "Signed by {signer}, the same author as the installed version": "Podpisany kluczem {signer}, ten sam autor co zainstalowanej wersji",
   "Slideshow {n}": "Pokaz slajdów {n}",
+  "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}": "Niektóre znaki nie mają glifu w żadnej zainstalowanej czcionce i są rysowane jako puste ramki na: {pages}",
   "Some earlier slideshow settings could not be brought over ({n}): the Slideshow module's template list has the details": "Niektórych wcześniejszych ustawień pokazu slajdów nie udało się przenieść ({n}): szczegóły są na liście szablonów modułu Pokaz slajdów",
   "Some of {app}'s fonts are missing or damaged ({fonts}), so some text may show as empty boxes. Reinstall {app} to restore them.": "Brakuje niektórych czcionek aplikacji {app} lub są uszkodzone ({fonts}), więc część tekstu może wyświetlać się jako puste prostokąty. Zainstaluj ponownie {app}, aby je przywrócić.",
   "Stacked {n} group{}": "Pogrupowano w stosy: {n}{:.0}",

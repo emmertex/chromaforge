@@ -143,6 +143,14 @@ pub struct TextLayout {
 }
 
 impl TextLayout {
+    /// How many placed glyphs are glyph id 0 (`.notdef`, drawn as an empty box):
+    /// characters no installed font has. Whitespace, tabs and line breaks are laid
+    /// out by the shaper with real glyphs (or none), so they are not counted; the
+    /// tests pin that.
+    pub fn notdef_glyphs(&self) -> usize {
+        self.glyphs.iter().filter(|g| g.id == 0).count()
+    }
+
     pub fn to_text(&self, x: f32, y: f32) -> (f32, f32) {
         if self.vertical { (-y, x) } else { (x, y) }
     }

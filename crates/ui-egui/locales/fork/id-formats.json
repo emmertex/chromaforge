@@ -278,6 +278,7 @@
   "Signed by {signer}": "Ditandatangani oleh {signer}",
   "Signed by {signer}, the same author as the installed version": "Ditandatangani oleh {signer}, pembuat yang sama dengan versi yang terinstal",
   "Slideshow {n}": "Tayangan slide {n}",
+  "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}": "Beberapa karakter tidak punya glif di font mana pun yang terpasang dan digambar sebagai kotak kosong pada: {pages}",
   "Some earlier slideshow settings could not be brought over ({n}): the Slideshow module's template list has the details": "Beberapa pengaturan tayangan slide sebelumnya tidak dapat dibawa ({n}): rinciannya ada di daftar templat modul Tayangan slide",
   "Some of {app}'s fonts are missing or damaged ({fonts}), so some text may show as empty boxes. Reinstall {app} to restore them.": "Beberapa font {app} hilang atau rusak ({fonts}), sehingga sebagian teks mungkin tampil sebagai kotak kosong. Instal ulang {app} untuk memulihkannya.",
   "Stacked {n} group{}": "{n} grup ditumpuk{:.0}",

@@ -283,6 +283,7 @@
   "Signed by {signer}": "Signerad av {signer}",
   "Signed by {signer}, the same author as the installed version": "Signerad av {signer}, samma upphovsperson som den installerade versionen",
   "Slideshow {n}": "Bildspel {n}",
+  "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}": "Vissa tecken saknar glyf i alla installerade typsnitt och ritas som tomma rutor på: {pages}",
   "Some earlier slideshow settings could not be brought over ({n}): the Slideshow module's template list has the details": "Några tidigare bildspelsinställningar kunde inte föras över ({n}): detaljerna finns i mallistan i bildspelsmodulen",
   "Some of {app}'s fonts are missing or damaged ({fonts}), so some text may show as empty boxes. Reinstall {app} to restore them.": "Några av {app}s typsnitt saknas eller är skadade ({fonts}), så viss text kan visas som tomma rutor. Installera om {app} för att återställa dem.",
   "Stacked {n} group{}": "Stackade grupper: {n}{:.0}",

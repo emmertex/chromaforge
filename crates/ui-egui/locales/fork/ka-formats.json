@@ -313,6 +313,7 @@
   "Skipped {problem}": "გამოტოვებულია: {problem}",
   "Slideshow exported: {what}": "სლაიდშოუ ექსპორტირებულია: {what}",
   "Slideshow {n}": "სლაიდშოუ {n}",
+  "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}": "ზოგ სიმბოლოს არც ერთ დაყენებულ შრიფტში გლიფი არ აქვს და ცარიელი კვადრატის სახით დაიხატება აქ: {pages}",
   "Some earlier slideshow settings could not be brought over ({n}): the Slideshow module's template list has the details": "სლაიდშოუს ზოგიერთი ძველი პარამეტრი ვერ გადმოვიდა ({n}): დეტალები სლაიდშოუს მოდულის შაბლონების სიაშია",
   "Some of {app}'s fonts are missing or damaged ({fonts}), so some text may show as empty boxes. Reinstall {app} to restore them.": "{app}-ის ზოგიერთი შრიფტი აკლია ან დაზიანებულია ({fonts}), ამიტომ ტექსტის ნაწილი შეიძლება ცარიელ კვადრატებად გამოჩნდეს. მათ აღსადგენად ხელახლა დააინსტალირეთ {app}.",
   "Stacked {n} group{}": "დაწყობილია ჯგუფი: {n}{:.0}",

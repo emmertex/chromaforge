@@ -263,6 +263,7 @@
   "Signed by {signer}": "Firmado por {signer}",
   "Signed by {signer}, the same author as the installed version": "Firmado por {signer}, el mismo autor que la versión instalada",
   "Slideshow {n}": "Presentación {n}",
+  "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}": "Algunos caracteres no tienen glifo en ninguna fuente instalada y se dibujan como cuadros vacíos en: {pages}",
   "Some earlier slideshow settings could not be brought over ({n}): the Slideshow module's template list has the details": "Algunos ajustes anteriores de la presentación no se pudieron trasladar ({n}): los detalles están en la lista de plantillas del módulo Presentación",
   "Some of {app}'s fonts are missing or damaged ({fonts}), so some text may show as empty boxes. Reinstall {app} to restore them.": "Faltan algunas fuentes de {app} o están dañadas ({fonts}), por lo que parte del texto puede mostrarse como recuadros vacíos. Reinstala {app} para recuperarlas.",
   "Stacked {n} group{}": "Se apilaron {n} grupo{}",

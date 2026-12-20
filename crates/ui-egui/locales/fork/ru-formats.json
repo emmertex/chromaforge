@@ -263,6 +263,7 @@
   "Signed by {signer}": "Подписано ключом {signer}",
   "Signed by {signer}, the same author as the installed version": "Подписано ключом {signer}, тот же автор, что и у установленной версии",
   "Slideshow {n}": "Слайд-шоу {n}",
+  "Some characters have no glyph in any installed font and are drawn as empty boxes on: {pages}": "У некоторых символов нет глифа ни в одном установленном шрифте, и они рисуются пустыми квадратами на: {pages}",
   "Some earlier slideshow settings could not be brought over ({n}): the Slideshow module's template list has the details": "Часть прежних настроек слайд-шоу не удалось перенести ({n}): подробности в списке шаблонов модуля «Слайд-шоу»",
   "Some of {app}'s fonts are missing or damaged ({fonts}), so some text may show as empty boxes. Reinstall {app} to restore them.": "Некоторые шрифты {app} отсутствуют или повреждены ({fonts}), поэтому часть текста может отображаться пустыми прямоугольниками. Переустановите {app}, чтобы восстановить их.",
   "Stacked {n} group{}": "Сгруппировано в стопки: {n}{:.0}",

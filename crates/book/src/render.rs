@@ -334,6 +334,40 @@ pub fn missing_fonts(book: &Book, engine: &mut TextEngine) -> Vec<String> {
     missing_fonts_of(engine, styles.into_iter())
 }
 
+/// The one wording of "this page has characters no installed font can draw" (the layout holds a glyph
+/// id 0, `.notdef`, which is drawn as an empty box); `page` is the page's label.
+pub fn undrawable_text_warning(page: &str) -> String {
+    format!("text on {page} uses characters no installed font has; they are drawn as empty boxes")
+}
+
+fn has_notdef(placed: &[Placed]) -> bool {
+    placed.iter().any(|p| p.layout.notdef_glyphs() > 0)
+}
+
+/// The pages (book order) whose text has a character no installed font can draw. Text is laid out as
+/// the export lays it out, but photo tokens are filled from `photos.info` only: a source that knows no
+/// photos leaves them empty, so a character that only a token's value would add is not seen.
+pub fn pages_with_undrawable_text(book: &Book, photos: &dyn PhotoSource, engine: &mut TextEngine) -> Vec<PageRef> {
+    book.all_pages()
+        .into_iter()
+        .filter(|&r| text_items(book, r, photos, false).iter().any(|item| has_notdef(&layout_item(engine, item, 72.0))))
+        .collect()
+}
+
+/// Most pages [`uncovered_text`] names one by one.
+pub const MAX_UNCOVERED_PAGES: usize = 20;
+
+/// One warning per page whose text has a character no installed font can draw (see
+/// [`pages_with_undrawable_text`]); past [`MAX_UNCOVERED_PAGES`] the rest is counted in a last entry.
+pub fn uncovered_text(book: &Book, photos: &dyn PhotoSource, engine: &mut TextEngine) -> Vec<String> {
+    let pages = pages_with_undrawable_text(book, photos, engine);
+    let mut out: Vec<String> = pages.iter().take(MAX_UNCOVERED_PAGES).map(|r| undrawable_text_warning(&r.label())).collect();
+    if pages.len() > MAX_UNCOVERED_PAGES {
+        out.push(format!("and {} more pages", pages.len() - MAX_UNCOVERED_PAGES));
+    }
+    out
+}
+
 /// Rendered page + warnings (missing photos render as grey slots).
 pub struct Rendered {
     pub image: Rgba8,
@@ -393,11 +427,16 @@ pub fn render_page(book: &Book, r: PageRef, photos: &dyn PhotoSource, engine: &m
     let items = text_items(book, r, photos, opt.editor);
     warnings.extend(missing_fonts_of(engine, items.iter().map(|i| &i.style)));
     if opt.text {
+        let mut undrawable = false;
         for item in items {
             let placed = layout_item(engine, &item, opt.dpi);
+            undrawable |= has_notdef(&placed);
             if crate::text::draw(&mut img, &placed, px(item.rect.x), px(item.rect.y), item.rect.w * k, item.rect.h * k).is_some() {
                 warnings.push(format!("some text on {} was too large to draw", r.label()));
             }
+        }
+        if undrawable {
+            warnings.push(undrawable_text_warning(&r.label()));
         }
     }
     if opt.editor && book.guides.show {
@@ -497,6 +536,58 @@ mod tests {
         assert_eq!(r.warnings.len(), 1);
         assert!(render_page(&b, PageRef::Page(9), &Solid, &mut e, &Options::default()).is_err());
         assert!(render_page(&b, PageRef::Page(0), &Solid, &mut e, &Options { dpi: f32::NAN, ..Options::default() }).is_err());
+    }
+
+    fn text_page(text: &str, cells: usize) -> BookPage {
+        let mut p = crate::templates::page("text-page").unwrap();
+        if let CellContent::Text { text: t, .. } = &mut p.cells[0].content {
+            *t = text.into();
+        }
+        for i in 1..cells {
+            let mut c = p.cells[0].clone();
+            c.rect.y = 0.5 + 0.1 * i as f32;
+            c.rect.h = 0.1;
+            p.cells.push(c);
+        }
+        p
+    }
+
+    #[test]
+    fn undrawable_characters_are_reported_once_per_page() {
+        let mut e = TextEngine::new();
+        let mut b = Book::default();
+        b.pages.push(text_page("Plain text", 1));
+        // two text boxes on this page both have a character no bundled font has
+        b.pages.push(text_page("a\u{10FFFD}b", 2));
+        b.pages.push(text_page("c\u{10FFFD}", 1));
+        let warn = undrawable_text_warning("Page 2");
+        let clean = render_page(&b, PageRef::Page(0), &Solid, &mut e, &Options::default()).unwrap();
+        assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+        let two = render_page(&b, PageRef::Page(1), &Solid, &mut e, &Options::default()).unwrap();
+        assert_eq!(two.warnings, vec![warn.clone()], "one warning though two boxes have the character");
+        // text drawing off (the PDF's raster layer): nothing is laid out here, `uncovered_text` covers it
+        let off = render_page(&b, PageRef::Page(1), &Solid, &mut e, &Options { text: false, ..Options::default() }).unwrap();
+        assert!(off.warnings.is_empty());
+        assert_eq!(uncovered_text(&b, &Solid, &mut e), vec![warn, undrawable_text_warning("Page 3")]);
+        assert_eq!(pages_with_undrawable_text(&b, &Solid, &mut e), vec![PageRef::Page(1), PageRef::Page(2)]);
+        assert!(uncovered_text(&Book::default(), &Solid, &mut e).is_empty());
+    }
+
+    #[test]
+    fn uncovered_text_counts_the_pages_it_does_not_name() {
+        let mut e = TextEngine::new();
+        let mut b = Book::default();
+        for n in 0..MAX_UNCOVERED_PAGES + 3 {
+            b.pages.push(text_page(&format!("{n}\u{10FFFD}"), 1));
+        }
+        let w = uncovered_text(&b, &Solid, &mut e);
+        assert_eq!(w.len(), MAX_UNCOVERED_PAGES + 1);
+        assert_eq!(w.last().unwrap(), "and 3 more pages");
+        // exactly at the cap: every page is named, no "more" entry
+        b.pages.truncate(MAX_UNCOVERED_PAGES);
+        let w = uncovered_text(&b, &Solid, &mut e);
+        assert_eq!(w.len(), MAX_UNCOVERED_PAGES);
+        assert!(w.iter().all(|x| x.starts_with("text on Page ")), "{w:?}");
     }
 
     #[test]
