@@ -9,6 +9,7 @@ use serde_json::json;
 use super::edit::apply_slider_out;
 use super::look_rows;
 use crate::LccApp;
+use crate::command_error::CommandError;
 use crate::icons::{Icon, paint};
 use crate::state::BrushPreset;
 use crate::theme::Tokens;
@@ -2648,48 +2649,73 @@ fn needs_model(app: &mut LccApp, kind: &str, op: &str) -> bool {
     missing
 }
 
+/// A new mask (`op` `new`) or a component of the selected mask combined by `op` (add|subtract|intersect), of `kind`; `shape`
+/// holds the shape's own parameters (a Describe mask's `text`). The one place the panel sends `mask.add` / `mask.addComponent`
+/// for what the user is making, so the Object, Describe and plain kinds all start the same way.
+pub(crate) fn add_component(app: &mut LccApp, kind: &str, op: &str, shape: serde_json::Value) -> Result<serde_json::Value, CommandError> {
+    let mut p = serde_json::Map::new();
+    p.insert("kind".into(), json!(kind));
+    if op != "new" {
+        p.insert("op".into(), json!(op));
+    }
+    if let serde_json::Value::Object(extra) = shape {
+        p.extend(extra);
+    }
+    app.run_typed(if op == "new" { "mask.add" } else { "mask.addComponent" }, serde_json::Value::Object(p))
+}
+
+/// Make the last component of the selected mask (the one just added) the one edited on the photo.
+pub(crate) fn select_last_component(app: &mut LccApp) {
+    if let Some(d) = app.session.active().and_then(|id| app.session.develop_of(id))
+        && let Some(m) = d.masks.iter().find(|m| Some(m.id) == app.session.active_mask)
+    {
+        app.ui.active_mask_component = Some(m.components.len().saturating_sub(1));
+    }
+}
+
 /// Start an Object selection (SAM 3 clicks): a new mask, or a component of the selected one
 /// combined by `op`; the photo is analyzed meanwhile (in the background).
 pub(crate) fn start_object(app: &mut LccApp, ctx: &egui::Context, op: &str) {
     if needs_model(app, "object", op) {
         return;
     }
-    let r = if op == "new" {
-        app.run_typed("mask.add", json!({"kind": "object"}))
-    } else {
-        app.run_typed("mask.addComponent", json!({"op": op, "kind": "object"}))
-    };
-    match r {
-        Ok(_) => {
-            app.ui.tool = "object".into();
-            if let Some(d) = app.session.active().and_then(|id| app.session.develop_of(id))
-                && let Some(m) = d.masks.iter().find(|m| Some(m.id) == app.session.active_mask)
-            {
-                app.ui.active_mask_component = Some(m.components.len().saturating_sub(1));
-            }
-            app.toast(ctx, crate::i18n::tr("Click the object to select it · ⌥-click leaves a part out"));
-        }
-        Err(e) => app.ai_error(ctx, e, Some(("object", op))),
+    if let Err(e) = begin_object(app, ctx, op, json!({})) {
+        app.ai_error(ctx, e, Some(("object", op)));
     }
 }
 
+/// Start an Object mask once the model is there, for [`start_object`] and [`begin_ai`] (after the download): a new mask arms
+/// the tool for the first click on the photo, as its tile does (no empty mask is made before it); a component is added to the
+/// selected mask, becomes the one edited, and the tool waits for its clicks. `shape`: the component's own parameters (none from
+/// the panel; a stored selection when a script gives one).
+pub(crate) fn begin_object(app: &mut LccApp, ctx: &egui::Context, op: &str, shape: serde_json::Value) -> Result<serde_json::Value, CommandError> {
+    let reply = if op == "new" {
+        arm_new(app, "object")?
+    } else {
+        let reply = add_component(app, "object", op, shape)?;
+        app.ui.tool = "object".into();
+        select_last_component(app);
+        reply
+    };
+    if let Some(hint) = arm_hint("object") {
+        app.toast(ctx, hint);
+    }
+    Ok(reply)
+}
+
 /// Start an AI mask of `kind` (object|prompt) combined by `op` (new|add|subtract|intersect),
-/// after the model was installed.
+/// after the model was installed: the same start as the tile or menu that was clicked before the download.
 pub(crate) fn begin_ai(app: &mut LccApp, kind: &str, op: &str) -> Result<serde_json::Value, String> {
+    if !matches!(op, "new" | "add" | "subtract" | "intersect") {
+        return Err(format!("begin_ai: `{op}` is not new|add|subtract|intersect"));
+    }
     match kind {
-        "object" => {
-            let r = if op == "new" {
-                app.run("mask.add", json!({"kind": "object"}))
-            } else {
-                app.run("mask.addComponent", json!({"op": op, "kind": "object"}))
-            }?;
-            app.ui.tool = "object".into();
-            Ok(r)
-        }
-        _ => {
+        "object" => begin_object(app, &frame_ctx(app), op, json!({})).map_err(|e| e.message),
+        "prompt" => {
             app.ui.describe = Some((op.to_string(), String::new()));
             Ok(serde_json::Value::Null)
         }
+        other => Err(format!("begin_ai: `{other}` is not an AI mask kind (object|prompt)")),
     }
 }
 
@@ -2765,12 +2791,7 @@ fn describe_field(app: &mut LccApp, ui: &mut egui::Ui, new_mask: bool) {
     }
     app.ui.describe = Some((op.clone(), text.clone()));
     if submit && !text.trim().is_empty() {
-        let r = if op == "new" {
-            app.run_typed("mask.add", json!({"kind": "prompt", "text": text}))
-        } else {
-            app.run_typed("mask.addComponent", json!({"op": op, "kind": "prompt", "text": text}))
-        };
-        match r {
+        match add_component(app, "prompt", &op, json!({"text": text})) {
             // the mask appears when the model has found it (a detail pass follows)
             Ok(_) => app.ui.describe = None,
             Err(e) => app.ai_error(ui.ctx(), e, Some(("prompt", op.as_str()))),
@@ -2817,7 +2838,7 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
             app.run_reported(ctx, "tool.brush", json!({"op": op}));
         }
         _ => {
-            if let Err(e) = app.run_typed("mask.addComponent", json!({"op": op, "kind": kind})) {
+            if let Err(e) = add_component(app, kind, op, json!({})) {
                 return app.ai_error(ctx, e, None);
             }
             if let Some(k) = known.filter(|k| k.arms)
@@ -2827,11 +2848,7 @@ pub(crate) fn start_component(app: &mut LccApp, ctx: &egui::Context, kind: &str,
             }
         }
     }
-    if let Some(d) = app.session.active().and_then(|id| app.session.develop_of(id))
-        && let Some(m) = d.masks.iter().find(|m| Some(m.id) == app.session.active_mask)
-    {
-        app.ui.active_mask_component = Some(m.components.len().saturating_sub(1));
-    }
+    select_last_component(app);
 }
 
 /// Auto Mask range: how different a pixel may be from the one under the brush and still take the

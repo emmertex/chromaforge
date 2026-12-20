@@ -1771,7 +1771,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_object::toast::Click the object to select it · ⌥-click leaves a part out",
+   "key": "crates/ui-egui/src/panels/masking.rs::begin_object::toast::<hint>",
    "class": "guidance"
   },
   {

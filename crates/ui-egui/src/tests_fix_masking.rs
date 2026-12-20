@@ -683,3 +683,112 @@ fn a_components_sign_and_word_agree_for_every_operation() {
         assert_eq!((masking::component_op_sign(0, op), masking::component_op_word(0, op)), (None, None));
     }
 }
+
+// ------------------------------------------------------------------------------------------------ starting an AI mask (B3b-1: #77 #78 #79 #185)
+
+/// A photo with `n` radial masks, and the context to start things from.
+fn photo_with_masks(n: usize) -> (LccApp, lcc_catalog::PhotoId, egui::Context) {
+    let mut a = app();
+    let id = a.session.visible_cloned()[0];
+    a.session.selection = lcc_engine::Selection::single(id);
+    for _ in 0..n {
+        a.run("mask.add", json!({"kind": "radial", "center": [0.5, 0.5]})).expect("a mask");
+    }
+    (a, id, egui::Context::default())
+}
+
+fn masks_of(a: &LccApp, id: lcc_catalog::PhotoId) -> Vec<lcc_develop::Mask> {
+    a.session.develop_of(id).unwrap_or_default().masks.clone()
+}
+
+// #77: one function makes a mask or a component of a kind for every start (Object, Describe, the tiles and menus); one test per op
+#[test]
+fn a_new_mask_or_a_component_of_each_operation_is_made_by_one_function() {
+    use lcc_develop::MaskOp;
+    let (mut a, id, _) = photo_with_masks(0);
+    // `new`: a mask of its own
+    masking::add_component(&mut a, "sky", "new", json!({})).expect("a new mask");
+    let masks = masks_of(&a, id);
+    assert_eq!((masks.len(), masks[0].components.len()), (1, 1));
+    assert!(matches!(masks[0].components[0].shape, MaskShape::Sky));
+    // each operation: a component of the selected mask, by that operation
+    for (op, expected) in [("add", MaskOp::Add), ("subtract", MaskOp::Subtract), ("intersect", MaskOp::Intersect)] {
+        let before = masks_of(&a, id)[0].components.len();
+        masking::add_component(&mut a, "subject", op, json!({})).unwrap_or_else(|e| panic!("{op}: {e:?}"));
+        let masks = masks_of(&a, id);
+        assert_eq!(masks.len(), 1, "{op} made no second mask");
+        let added = masks[0].components.get(before).unwrap_or_else(|| panic!("{op} added a component"));
+        assert_eq!(added.op, expected, "{op}");
+        assert!(matches!(added.shape, MaskShape::Subject), "{op}");
+    }
+    // the shape's own parameters go with it, and a refusal comes back as the engine's error
+    masking::add_component(&mut a, "radial", "add", json!({"center": [0.25, 0.75]})).expect("a radial");
+    assert!(
+        matches!(masks_of(&a, id)[0].components.last().map(|c| &c.shape), Some(MaskShape::Radial { center, .. }) if (center.x - 0.25).abs() < 1e-9)
+    );
+    assert!(masking::add_component(&mut a, "sky", "sideways", json!({})).is_err(), "an operation the engine does not know");
+    a.run("mask.select", json!({"id": null})).expect("nothing selected");
+    assert!(masking::add_component(&mut a, "sky", "add", json!({})).is_err(), "no mask to add to");
+}
+
+// #78: a component added after the model download is the one edited, the Object tool is on, and the hint is shown
+// (begin_ai used to leave the index on whatever it was and put no hint up)
+#[test]
+fn an_object_part_started_after_the_download_is_the_one_edited() {
+    use lcc_develop::SegMask;
+    let (mut a, id, ctx) = photo_with_masks(1);
+    a.ui.active_mask_component = None;
+    a.ui.tool.clear();
+    // the stored selection stands in for the model's work: the part is added without it
+    let seg = serde_json::to_value(SegMask::from_logits(16, &vec![8.0f32; 16 * 16])).expect("a selection");
+    let reply = in_pass(&ctx, |c| masking::begin_object(&mut a, c, "add", json!({"seg": seg}))).expect("an Object part");
+    assert!(reply.is_object() || reply.is_null(), "{reply}");
+    let parts = &masks_of(&a, id)[0].components;
+    assert_eq!(parts.len(), 2);
+    assert!(matches!(parts[1].shape, MaskShape::Object { .. }));
+    assert_eq!(a.ui.active_mask_component, Some(1), "the new part is the one edited");
+    assert_eq!(a.ui.tool, "object", "its clicks come next");
+    assert!(a.ui.toasts.iter().any(|t| t.text == crate::i18n::tr("Click the object to select it · ⌥-click leaves a part out")), "the hint is up");
+    // a refusal is the engine's, and changes none of it
+    a.ui.tool.clear();
+    a.ui.active_mask_component = Some(0);
+    assert!(in_pass(&ctx, |c| masking::begin_object(&mut a, c, "sideways", json!({"seg": seg}))).is_err());
+    assert_eq!((a.ui.tool.as_str(), a.ui.active_mask_component), ("", Some(0)));
+}
+
+// #79: a new Object mask after the download arms the tool for the first click, as its tile does: no empty mask exists before it
+#[test]
+fn a_new_object_mask_after_the_download_waits_for_the_first_click() {
+    let (mut a, id, _) = photo_with_masks(0);
+    masking::begin_ai(&mut a, "object", "new").expect("armed");
+    assert!(masks_of(&a, id).is_empty(), "no mask is made before the click");
+    assert_eq!(a.ui.mask_new, Some((id.0, "object".into())), "the tool waits for a new mask");
+    assert_eq!(a.ui.tool, "object");
+    assert_eq!(a.session.active_mask, None);
+    assert!(a.ui.toasts.iter().any(|t| t.text == crate::i18n::tr("Click the object to select it · ⌥-click leaves a part out")), "the hint is up");
+    // the same arming as the tile's: with a mask selected, it is put away for the new one
+    let (mut b, id, ctx) = photo_with_masks(1);
+    in_pass(&ctx, |c| masking::start_new(&mut b, c, "object"));
+    assert_eq!((b.ui.mask_new.clone(), b.ui.tool.clone(), masks_of(&b, id).len()), (Some((id.0, "object".into())), "object".into(), 1));
+}
+
+// #185: begin_ai knows the two AI kinds and four operations, and refuses the rest instead of opening a Describe field
+#[test]
+fn begin_ai_refuses_what_is_not_an_ai_mask() {
+    let (mut a, id, _) = photo_with_masks(0);
+    for kind in ["brush", "sky", "", "Object", "prompt "] {
+        assert!(masking::begin_ai(&mut a, kind, "new").is_err(), "{kind:?} is not an AI mask");
+        assert_eq!(a.ui.describe, None, "{kind:?} opened no Describe field");
+    }
+    for op in ["", "ADD", "replace"] {
+        assert!(masking::begin_ai(&mut a, "prompt", op).is_err(), "{op:?} is not an operation");
+        assert_eq!(a.ui.describe, None);
+        assert!(masking::begin_ai(&mut a, "object", op).is_err());
+    }
+    assert!(masks_of(&a, id).is_empty() && a.ui.mask_new.is_none() && a.ui.tool.is_empty(), "nothing was started");
+    // Describe: the field opens for the operation
+    for op in ["new", "add", "subtract", "intersect"] {
+        masking::begin_ai(&mut a, "prompt", op).expect("the field opens");
+        assert_eq!(a.ui.describe, Some((op.to_string(), String::new())));
+    }
+}
