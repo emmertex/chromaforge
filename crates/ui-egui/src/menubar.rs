@@ -188,6 +188,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "catalog.backup",
             "file.backupLibrary",
             "file.restoreLibrary",
+            "dialog.restoreCatalog",
             "---",
             "catalog.checkIntegrity",
             "library.compact",
@@ -285,7 +286,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
         &[
             "view.leftPanel",
             "view.photoCounts",
-            "view.filmstrip",
+            "panel.bottom",
             "panel.toolbar",
             "view.navigator",
             "view.histogram",
@@ -344,6 +345,7 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         // (the web build's download) shows that one instead
         "catalog.backup" => app.services.backup_library.is_none(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
+        "dialog.restoreCatalog" => app.services.restore_library.is_none(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
         "photo.delete" => !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
@@ -410,7 +412,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.focusPoint" => Some(u.settings.focus_point),
         "metadata.targetOnly" => Some(u.settings.metadata_target_only),
         "view.zoomToFocus" => Some(u.settings.zoom_to_focus),
-        "view.filmstrip" => Some(u.filmstrip),
+        "view.filmstrip" | "panel.bottom" => Some(u.filmstrip),
         "view.shotInfo" => Some(u.shot_info),
         "view.lockZoomPosition" => Some(u.settings.lock_zoom),
         "view.scrollByRow" => Some(u.settings.scroll_by_row),
@@ -1285,6 +1287,11 @@ pub fn menu_bar(app: &LccApp) -> Vec<(String, Vec<MenuNode>)> {
     bar
 }
 
+/// The items of the menu titled `title` (see [`menu_bar`]); built on demand, for the one menu that is open.
+fn menu_items(app: &LccApp, title: &str) -> Vec<MenuNode> {
+    menu_bar(app).into_iter().find(|(t, _)| t == title).map(|(_, items)| items).unwrap_or_default()
+}
+
 /// Run a menu item. Rating, flag and label items behave like their keys (the active photo only in
 /// Compare/Survey; Auto Advance moves on).
 /// The text-editing shortcuts a focused text field owns (⌘A / ⌘C / ⌘X / ⌘V / ⌘Z / ⇧⌘Z).
@@ -1312,6 +1319,13 @@ pub fn forward_to_text_field(app: &mut LccApp, ctx: &egui::Context, shortcut: Op
     }
     ctx.request_repaint();
     true
+}
+
+/// Whether `id` starts a print, contact sheet or book export. Their refusals ("no photos to print", "choose a
+/// printer") are shown wherever they were run from: the menu bar, a shortcut and the system's own menu otherwise
+/// drop an error.
+pub fn is_print_job(id: &str) -> bool {
+    matches!(id, "printui.print" | "printui.printOne" | "app.print" | "dialog.print" | "app.contactSheet" | "book.export")
 }
 
 pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, String> {
@@ -1402,7 +1416,8 @@ const MENU_GAP: f32 = 2.0;
 /// knows whether its menu is open.
 fn title_button(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: egui::Color32) -> (egui::Response, std::sync::Arc<egui::Galley>) {
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
-    let size = egui::vec2(galley.size().x + 2.0 * TITLE_PAD, TITLE_H);
+    let h = crate::look::dense(ui).map_or(TITLE_H, |s| s.grid.control_h);
+    let size = egui::vec2(galley.size().x + 2.0 * TITLE_PAD, h);
     let (_, r) = ui.allocate_exact_size(size, egui::Sense::click());
     crate::widgets::announce(&r, text);
     (r, galley)
@@ -1412,6 +1427,23 @@ fn title_button(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: egui::
 /// pressed, like the titles of a native menu bar.
 fn paint_title(ui: &egui::Ui, r: &egui::Response, galley: std::sync::Arc<egui::Galley>, open: bool) {
     let t = crate::theme::Tokens::get(ui.ctx());
+    if let Some(s) = crate::look::dense(ui) {
+        // the new look: the title lights as a list row does
+        let [hover, pressed, _] = s.row;
+        let fill = if r.is_pointer_button_down_on() {
+            Some(pressed)
+        } else if open || r.hovered() {
+            Some(hover)
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().add(crate::look::paint::plate(ui.painter(), r.rect, egui::CornerRadius::same(s.grid.radius), fill, fill));
+        }
+        let pos = r.rect.center() - galley.size() / 2.0;
+        ui.painter().galley(pos, galley, s.ink);
+        return;
+    }
     let fill = if r.is_pointer_button_down_on() {
         Some(t.pressed)
     } else if open || r.hovered() {
@@ -1431,7 +1463,10 @@ pub fn bar_width(ui: &egui::Ui, module: crate::module::ModuleId) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
     crate::lrc_menus::titles(module)
         .iter()
-        .map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), t.font(13.0), t.text).size().x + TITLE_GAP)
+        .map(|m| {
+            let font = crate::look::dense(ui).map_or_else(|| t.font(13.0), |s| egui::FontId::proportional(s.text.list));
+            ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), font, t.text).size().x + TITLE_GAP
+        })
         .sum::<f32>()
 }
 
@@ -1439,10 +1474,12 @@ pub fn bar_width(ui: &egui::Ui, module: crate::module::ModuleId) -> f32 {
 /// "Menu" button when the space is too narrow. Returns the width used.
 pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
-    let bar = menu_bar(app);
-    let font = t.font(13.0);
+    // Only the titles are needed to draw the closed bar; the items of every menu (a few ms to build) are made
+    // when a menu is open, inside its popup.
+    let names: &[&str] = crate::lrc_menus::titles(app.ui.module);
+    let font = crate::look::dense(ui).map_or_else(|| t.font(13.0), |s| egui::FontId::proportional(s.text.list));
     let widths: Vec<f32> =
-        bar.iter().map(|(title, _)| ui.painter().layout_no_wrap(crate::i18n::tr(title).to_string(), font.clone(), t.text).size().x).collect();
+        names.iter().map(|title| ui.painter().layout_no_wrap(crate::i18n::tr(title).to_string(), font.clone(), t.text).size().x).collect();
     let text: f32 = widths.iter().sum();
     let n = widths.len().max(1) as f32;
     let gap = ((max_width - text) / n).clamp(MIN_TITLE_GAP, TITLE_GAP);
@@ -1458,9 +1495,9 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         ui.spacing_mut().item_spacing.x = (gap - 2.0 * TITLE_PAD).max(0.0);
         // All titles first, then their popups, so a title the pointer moves onto can take over
         // from the open menu before either is drawn (no frame with two menus or none).
-        let (titles, galleys): (Vec<egui::Response>, Vec<_>) = bar
+        let (titles, galleys): (Vec<egui::Response>, Vec<_>) = names
             .iter()
-            .map(|(title, _)| {
+            .map(|title| {
                 let (r, g) = title_button(ui, crate::i18n::tr(title), font.clone(), t.text_label);
                 crate::widgets::register(ui.ctx(), format!("menu:{title}"), r.rect);
                 (r, g)
@@ -1471,7 +1508,8 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         for (r, g) in titles.iter().zip(galleys) {
             paint_title(ui, r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(r)));
         }
-        for ((_, items), r) in bar.iter().zip(&titles) {
+        let shared: &LccApp = app;
+        for (title, r) in names.iter().zip(&titles) {
             // (opening and closing by click is done in `switch_open_title`)
             // (the click confirming a menu a hover opened must not close it again)
             let close = if confirmed == Some(egui::Popup::default_response_id(r)) {
@@ -1479,21 +1517,23 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
             } else {
                 egui::PopupCloseBehavior::CloseOnClick
             };
-            egui::Popup::menu(r)
-                .gap(MENU_GAP)
-                .close_behavior(close)
-                .open_memory(None)
-                .show(|ui| crate::menu_level::level(ui, 1, bar_bottom, |ui| nodes_ui(ui, items, mac, &mut clicked, 1, bar_bottom)));
+            egui::Popup::menu(r).gap(MENU_GAP).close_behavior(close).open_memory(None).show(|ui| {
+                let items = menu_items(shared, title);
+                crate::menu_level::level(ui, 1, bar_bottom, |ui| nodes_ui(ui, &items, mac, &mut clicked, 1, bar_bottom))
+            });
         }
         ui.spacing_mut().item_spacing.x = saved;
     } else {
         let (r, g) = title_button(ui, crate::i18n::tr("Menu"), font.clone(), t.text_label);
         crate::widgets::register(ui.ctx(), "menu:all", r.rect);
         paint_title(ui, &r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r)));
+        let shared: &LccApp = app;
         egui::Popup::menu(&r).gap(MENU_GAP).show(|ui| {
+            let bar = menu_bar(shared);
             crate::menu_level::level(ui, 1, bar_bottom, |ui| {
                 for (title, items) in &bar {
-                    submenu(ui, title, menu_text(crate::i18n::tr(title)), 1, bar_bottom, |ui| nodes_ui(ui, items, mac, &mut clicked, 2, bar_bottom));
+                    let text = menu_text(ui, crate::i18n::tr(title));
+                    submenu(ui, title, text, 1, bar_bottom, |ui| nodes_ui(ui, items, mac, &mut clicked, 2, bar_bottom));
                 }
             });
         });
@@ -1503,7 +1543,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary")
+            && (matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary") || is_print_job(&id))
         {
             app.toast_error(ui.ctx(), e);
         }
@@ -1575,13 +1615,34 @@ pub const MENU_LETTER_SPACING: f32 = 0.3;
 /// Room kept between an item's name and its shortcut.
 const SHORTCUT_GAP: &str = "        ";
 
-fn menu_text(text: impl Into<String>) -> egui::RichText {
-    egui::RichText::new(text).size(MENU_TEXT_SIZE).extra_letter_spacing(MENU_LETTER_SPACING)
+fn menu_text(ui: &egui::Ui, text: impl Into<String>) -> egui::RichText {
+    match crate::look::dense(ui) {
+        Some(s) => egui::RichText::new(text).size(s.text.list),
+        None => egui::RichText::new(text).size(MENU_TEXT_SIZE).extra_letter_spacing(MENU_LETTER_SPACING),
+    }
 }
 
 /// A native menu's row: about 27 pt tall, the text inset from the highlight's edges.
 fn menu_text_style(ui: &mut egui::Ui) {
     ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+    menu_look(ui);
+}
+
+/// The new look's menu: rows one control tall with the check, the name, the shortcut and the submenu arrow in
+/// their own columns, in the body size. Classic and Modern keep their rows.
+pub(crate) fn menu_look(ui: &mut egui::Ui) {
+    let Some(s) = crate::look::dense(ui) else { return };
+    let g = &s.grid;
+    ui.set_min_width(220.0);
+    let style = ui.style_mut();
+    style.spacing.button_padding = egui::vec2(g.pad + 2.0, 2.0);
+    style.spacing.item_spacing.y = 0.0;
+    style.spacing.interact_size.y = g.control_h;
+    for id in [egui::TextStyle::Button, egui::TextStyle::Body] {
+        if let Some(f) = style.text_styles.get_mut(&id) {
+            f.size = s.text.list;
+        }
+    }
 }
 
 /// Screens narrower than this (an upright phone) keep wrapping long menu rows.
@@ -1610,16 +1671,15 @@ pub(crate) fn nodes_ui(
                 ui.separator();
             }
             MenuNode::Submenu { label, children } => {
-                submenu(ui, label, menu_text(format!("      {}", crate::i18n::tr(label))), depth, bar_bottom, |ui| {
-                    nodes_ui(ui, children, mac, clicked, depth + 1, bar_bottom)
-                });
+                let text = menu_text(ui, format!("      {}", crate::i18n::tr(label)));
+                submenu(ui, label, text, depth, bar_bottom, |ui| nodes_ui(ui, children, mac, clicked, depth + 1, bar_bottom));
             }
             MenuNode::Item { id, params, label, shortcut, enabled, checked } => {
                 // a gutter for check marks, like native menus
-                let mut b = egui::Button::new(menu_text(format!("      {}", display_item_label(id, params, label))));
+                let mut b = egui::Button::new(menu_text(ui, format!("      {}", display_item_label(id, params, label))));
                 if let Some(sc) = shortcut {
                     // a native menu's gap between the name and its key
-                    b = b.shortcut_text(menu_text(format!("{SHORTCUT_GAP}{}", shortcut_text(sc, mac))));
+                    b = b.shortcut_text(menu_text(ui, format!("{SHORTCUT_GAP}{}", shortcut_text(sc, mac))));
                 }
                 let mut r = ui.add_enabled(*enabled, b);
                 // a Classic item still to build: greyed, and says so on hover
@@ -1633,7 +1693,8 @@ pub(crate) fn nodes_ui(
                 crate::widgets::register(ui.ctx(), format!("menuitem:{id}"), r.rect);
                 if *checked == Some(true) {
                     let t = crate::theme::Tokens::get(ui.ctx());
-                    let c = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 11.0, r.rect.center().y), egui::vec2(13.0, 13.0));
+                    let side = crate::look::dense(ui).map_or(13.0, |s| s.grid.tick);
+                    let c = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 11.0, r.rect.center().y), egui::vec2(side, side));
                     crate::icons::paint(ui.painter(), c, crate::icons::Icon::Check, if *enabled { t.text } else { t.text_disabled });
                 }
                 if r.clicked() {
@@ -1715,6 +1776,25 @@ mod tests {
             MenuNode::Submenu { children, .. } => find(children, id),
             _ => None,
         })
+    }
+
+    /// Window ▸ Panels has one filmstrip item, `panel.bottom` (with its key); the older id `view.filmstrip` is a command only.
+    #[test]
+    fn the_panels_menu_lists_the_filmstrip_once() {
+        fn count(nodes: &[MenuNode], id: &str) -> usize {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    MenuNode::Item { id: i, .. } => usize::from(i == id),
+                    MenuNode::Submenu { children, .. } => count(children, id),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let app = app();
+        let all: Vec<MenuNode> = menu_bar(&app).iter().flat_map(|(_, v)| v.clone()).collect();
+        assert_eq!(count(&all, "panel.bottom"), 1);
+        assert_eq!(count(&all, "view.filmstrip"), 0);
     }
 
     /// View ▸ Zoom holds Space Zooms To: picking a choice checks it (and Zoom to Focus Point).
@@ -2007,7 +2087,7 @@ mod tests {
             .filter(|n| matches!(n, MenuNode::Item { checked: Some(true), .. }))
             .collect();
         assert!(matches!(&rated[..], [MenuNode::Item { params, .. }] if params["rating"] == 3));
-        let Some(MenuNode::Item { checked, .. }) = find(&all, "view.filmstrip") else { panic!() };
+        let Some(MenuNode::Item { checked, .. }) = find(&all, "panel.bottom") else { panic!() };
         assert_eq!(*checked, Some(app.ui.filmstrip));
     }
 

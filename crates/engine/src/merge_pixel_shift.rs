@@ -15,6 +15,7 @@ use lcc_merge::pixelshift_registered::register::FallbackReason;
 use lcc_raw::merge_provenance::{ENGINE, ENGINE_REGISTERED, Provenance, Registration, SourceFrame, Window};
 use serde_json::{Value, json};
 
+use crate::files::SeriesDefects;
 use crate::merge::{MergeJob, MergeKind, MergeOutput, PIXEL_SHIFT_PACKING, ProgressFn};
 
 /// The reason code of a series that was merged plainly because the registered merge would not have fitted in memory.
@@ -65,7 +66,54 @@ fn stage(f: f32) -> &'static str {
     }
 }
 
+/// The share of a pixel-shift job's progress that looking for defective photosites across the frames takes.
+const SCAN_SHARE: f32 = 0.10;
+
 impl MergeJob {
+    /// The hook that repairs the mosaic of frame `path` of the series: the body's confirmed pixels, and the photosites the
+    /// series found defective (`defects`), when the photo's own outlier setting is on; nothing a single frame decides
+    /// ([`crate::files::repair_for_series`]).
+    pub(crate) fn prepare_series<'a>(&'a self, path: &'a str, defects: &'a SeriesDefects) -> impl Fn(&mut lcc_raw::RawImage, &[u8]) + Sync + 'a {
+        let repair = self.repair_of(path);
+        move |raw, bytes| {
+            crate::files::repair_for_series(raw, bytes, path, &repair);
+            if repair.outliers && !defects.sites.is_empty() && [raw.width, raw.height] == defects.size {
+                raw.replace_photosites(&defects.sites);
+            }
+        }
+    }
+
+    /// Look at every frame once for the photosites that are an outlier in most of them ([`crate::files::series_defects`]).
+    /// A frame whose photo has the outlier pass off is not looked at, and is not repaired by the result either.
+    pub(crate) fn scan_series_defects(&self, progress: &ProgressFn) -> std::result::Result<SeriesDefects, String> {
+        let n = self.sources.len();
+        let mut per_frame = Vec::with_capacity(n);
+        for (i, (_, path)) in self.sources.iter().enumerate() {
+            if !self.repair_of(path).outliers {
+                continue;
+            }
+            if !progress(SCAN_SHARE * i as f32 / n as f32, &format!("Checking frame {} of {n} for defective photosites", i + 1)) {
+                return Err("cancelled".into());
+            }
+            let bytes = (self.read)(path)?;
+            let mut raw = self.decode(path)(&bytes).map_err(|e| format!("{path}: {e}"))?;
+            crate::files::repair_for_series(&mut raw, &bytes, path, &self.repair_of(path));
+            per_frame.push(([raw.width, raw.height], raw.outlier_photosites()));
+        }
+        let defects = crate::files::series_defects(&per_frame);
+        if lcc_pipeline::profiling() {
+            eprintln!(
+                "[profile] pixel shift: {} of {} outlier photosites are defective ({} of {} frames needed); photosites by number of frames they are an outlier in: {:?}",
+                defects.sites.len(),
+                defects.candidates,
+                crate::files::series_defect_quorum(defects.frames),
+                defects.frames,
+                defects.by_count.iter().enumerate().skip(1).collect::<Vec<_>>()
+            );
+        }
+        Ok(defects)
+    }
+
     /// A pixel-shift merge. `progress(fraction, stage)` returns false to cancel.
     pub(crate) fn run_pixel_shift(&self, progress: &ProgressFn) -> std::result::Result<MergeOutput, String> {
         let plan = self.pixel_shift.as_ref().ok_or("the photos were not checked as a pixel-shift series")?;
@@ -79,14 +127,16 @@ impl MergeJob {
         // frame 01 gives the result its colour, lens data, metadata and place on the sensor
         let bytes = (self.read)(&self.sources[0].1)?;
         let mut first = self.decode(&self.sources[0].1)(&bytes).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
-        // (a defective photosite is in the same place in every frame: repaired here, before anything reads the samples, it
-        // never becomes the 4 × 4 block of identical outliers it is in a merged picture)
-        self.prepare(&self.sources[0].1)(&mut first, &bytes);
-        let lens = first.opcodes.list3.clone();
         // what frame 01's file declares and could not be read has no bytes to carry, and the DNG would be refused at the end
-        // (`DngSource`): say so before the hours of merging, not after
+        // (`DngSource`): say so before the hours of merging, not after (and before the frames are looked at for defects)
         let path = &self.sources[0].1;
         first.opcodes.require_all_read().map_err(|e| format!("{path}: {e}"))?;
+        // which photosites are defective is decided across all the frames, before one of them is read for the merge
+        let defects = self.scan_series_defects(progress)?;
+        // (a defective photosite is in the same place in every frame: repaired here, before anything reads the samples, it
+        // never becomes the 4 × 4 block of identical outliers it is in a merged picture; what only one frame shows is light)
+        self.prepare_series(&self.sources[0].1, &defects)(&mut first, &bytes);
+        let lens = first.opcodes.list3.clone();
         let unread_opcodes = first.opcodes.unread;
         // the colour fit sees the raw without its lens warp, as when the photo opens
         first.opcodes.list3.retain(|op| !op.is_lens_correction());
@@ -133,12 +183,12 @@ impl MergeJob {
             let bytes = (self.read)(path)?;
             let mut raw = self.decode(path)(&bytes).map_err(|e| format!("{path}: {e}"))?;
             // repaired before the merge places a single sample of it (registered or plain)
-            self.prepare(path)(&mut raw, &bytes);
+            self.prepare_series(path, &defects)(&mut raw, &bytes);
             Ok(raw)
         };
         let wanted = matches!(self.kind, MergeKind::PixelShift { registered: true });
         let (merged, registration, fallback) = if wanted && !plan.memory_limited {
-            let step = |f: f32| progress(0.02 + 0.78 * f, stage(f));
+            let step = |f: f32| progress(SCAN_SHARE + (0.80 - SCAN_SHARE) * f, stage(f));
             let (merged, report) =
                 merge_series_registered(pattern, 0..self.sources.len(), &load, &step, &Options::default()).map_err(|e| e.to_string())?;
             let registration = registration_of(&report);
@@ -146,7 +196,9 @@ impl MergeJob {
             (merged, registration, fallback)
         } else {
             // the plain merge: frames are placed one at a time (the merged image is the only large buffer)
-            let step = |f: f32| progress(0.02 + 0.78 * f, &format!("Merging frame {} of {}", (f * plan.count as f32) as usize + 1, plan.count));
+            let step = |f: f32| {
+                progress(SCAN_SHARE + (0.80 - SCAN_SHARE) * f, &format!("Merging frame {} of {}", (f * plan.count as f32) as usize + 1, plan.count))
+            };
             let mut plain_load = |i: usize| load(i);
             let merged = pixelshift::merge_series(pattern, 0..self.sources.len(), &mut plain_load, &step).map_err(|e| e.to_string())?;
             let memory = wanted.then(|| REASON_MEMORY.to_string());

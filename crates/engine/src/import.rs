@@ -682,6 +682,16 @@ impl ImportDefaults {
     }
 }
 
+/// Whether import's defaults would turn lens corrections on for `p` without a camera's own correction (a default
+/// preset). Such a photo gets no stand-in record ([`crate::files::unread_camera_lens`]): the switch is not the
+/// camera's, so reading the file must not take it back.
+pub(crate) fn lens_on_without_camera(s: &Session, p: &Photo) -> bool {
+    let mut plain = p.clone();
+    plain.embedded_lens = None;
+    apply_import_defaults(s, &mut plain);
+    plain.develop.optics.lens_profile
+}
+
 /// Give a freshly imported photo its default settings: the camera defaults, then the matching
 /// default preset ([`ImportDefaults::preset_for`]), remembered as the photo's import look.
 pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
@@ -944,9 +954,19 @@ pub enum LaunchPath {
     Library(String),
 }
 
-/// The library folder `path` names: a library's catalog file (`catalog.snap`, or the v4 store's `catalog.redb`; its
-/// folder), or a folder holding one. `None` for anything else (photos, folders of photos).
+/// Whether `path` names a catalog's entry file (`<name>.<catalog_ext>`, or a legacy extension), by its extension alone.
+/// What the file holds is checked when the library is opened, so a damaged one is reported then and not imported as a photo.
+pub fn is_catalog_entry(path: &str) -> bool {
+    Path::new(path).extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)))
+}
+
+/// The library folder `path` names: a library's entry file (`<name>.<catalog_ext>`), its catalog file (`catalog.snap`,
+/// or the v4 store's `catalog.redb`; the folder of either), or a folder holding one. `None` for anything else (photos,
+/// folders of photos).
 pub fn library_dir_of(path: &Path) -> Option<PathBuf> {
+    if is_catalog_entry(&path.to_string_lossy()) && path.is_file() {
+        return path.parent().map(Path::to_path_buf);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let names = [lcc_catalog::journal::SNAPSHOT, lcc_catalog::db::DB_FILE];
     #[cfg(target_arch = "wasm32")]
@@ -3516,6 +3536,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 }
                 p.sha1 = info.sha1.filter(|h| lcc_catalog::is_sha1_hex(h));
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                // (where it came from, so the Optics panel doesn't have to guess)
+                s.lens_from_file.insert(id, info.lens_from_file);
                 // a merged pixel-shift file says in its own XMP which frames it was made from: those in the library
                 // are found again, when the photos agree with what the file says (a frame that is not there, or whose
                 // photo does not agree, stays in the list as not found; see `Session::restored_merge_sources`)
@@ -3529,6 +3551,16 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     .and_then(lcc_raw::merge_provenance::Provenance::from_packet)
                     .map(|prov| Box::new(s.restored_merge_sources(&merged_path, &prov)));
                 p.set_preview_only(info.preview_only.clone());
+                // a raw that can't be decoded yet: its camera's own correction still starts on
+                // (not one a sidecar or a default preset switches on itself)
+                if p.embedded_lens.is_none()
+                    && info.preview_only.is_some()
+                    && crate::files::camera_corrects_lens(p.extension(), &p.meta.camera_model)
+                    && !sidecar.as_ref().is_some_and(crate::sidecar::SidecarData::turns_lens_on)
+                    && !lens_on_without_camera(s, &p)
+                {
+                    p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+                }
                 // a clip's stream facts land with the photo record: one undo step with the import
                 p.video = info.video;
                 p.duration = info.duration;

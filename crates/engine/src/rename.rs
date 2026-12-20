@@ -60,6 +60,22 @@ pub fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// The name of the folder a photo's original is in (`{folder}`): empty for a demo photo or a file with no folder.
+///
+/// Read on both separators: a library's paths are kept as the computer that imported them wrote them, and `Path` splits
+/// only the separator of the computer it runs on (a `C:\Photos\Trip\a.jpg` on a Mac would have no folder at all).
+pub fn folder_name(p: &Photo) -> String {
+    match &p.source {
+        Source::File { path } => {
+            let mut parts = path.rsplit(['/', '\\']).filter(|s| !s.is_empty() && *s != ".");
+            parts.next(); // the file's own name
+            // `..` is no folder's name, and `C:` is a drive
+            parts.next().filter(|f| *f != ".." && !f.ends_with(':')).map(str::to_string).unwrap_or_default()
+        }
+        Source::Demo { .. } => String::new(),
+    }
+}
+
 /// A file or folder name every file system takes, from a name built out of a template and
 /// metadata. The one rule for every name the app makes (export, Rename Photos, import folders,
 /// Edit In): path separators, the characters Windows forbids (`: * ? " < > |`) and control
@@ -577,12 +593,7 @@ pub fn expand_tokens_with(
                 }
                 // a year or a month alone (`1983`) names the start of its period
                 "date" => format_date(&lcc_catalog::dates::capture_start(p.date()), arg.unwrap_or("%Y%m%d")),
-                "folder" => match &p.source {
-                    Source::File { path } => {
-                        Path::new(path).parent().and_then(Path::file_name).map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
-                    }
-                    Source::Demo { .. } => String::new(),
-                },
+                "folder" => folder_name(p),
                 "camera" => p.meta.camera.clone(),
                 "lens" => p.meta.lens.clone(),
                 "iso" => p.meta.iso.map(|v| v.to_string()).unwrap_or_default(),

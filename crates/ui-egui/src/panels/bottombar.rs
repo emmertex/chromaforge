@@ -5,16 +5,16 @@ use serde_json::json;
 
 use crate::LccApp;
 use crate::icons::{Icon, paint};
-use crate::state::{ViewMode, Zoom};
+use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
-const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
-    ("photoGrid", Icon::GridPhoto, ViewMode::PhotoGrid, "Photo Grid (G)"),
-    ("squareGrid", Icon::GridSquare, ViewMode::SquareGrid, "Square Grid (G toggles)"),
-    ("detail", Icon::Single, ViewMode::Detail, "Detail (D)"),
-    ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
-    ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
+pub(super) const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
+    ("photoGrid", Icon::GridPhoto, ViewMode::PhotoGrid, "Photo Grid"),
+    ("squareGrid", Icon::GridSquare, ViewMode::SquareGrid, "Square Grid"),
+    ("detail", Icon::Single, ViewMode::Detail, "Detail"),
+    ("compare", Icon::Compare, ViewMode::Compare, "Compare"),
+    ("survey", Icon::Survey, ViewMode::Survey, "Survey"),
     ("people", Icon::People, ViewMode::People, "People"),
 ];
 
@@ -32,18 +32,25 @@ fn auto_sync_label_extra(ui: &egui::Ui, t: &Tokens) -> f32 {
 const SWITCH_LABEL_PAD: f32 = 8.0;
 pub(crate) const SWITCH_RADIUS: f32 = 4.0;
 
+/// The footer's Auto Sync switch shows in Compact, except where the Develop panel's own switch is on screen.
+fn footer_switch_shown(app: &LccApp, ctx: &egui::Context) -> bool {
+    app.compact() && !app.importing() && !super::right::sync_switch_on_screen(ctx)
+}
+
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
+    if let Some(s) = crate::look::dense(ui) {
+        return super::bottombar_dense::show(app, ui, s);
+    }
     let t = Tokens::get(ui.ctx());
     egui::Panel::bottom("bottom_bar")
         .exact_size(t.bottom_bar_h)
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }))
         .show(ui, |ui| {
             let full = ui.max_rect();
-            let compact_zoom = full.width() < 360.0;
             let room_id = egui::Id::new(SWITCH_ROOM);
             let extra = auto_sync_label_extra(ui, &t);
             let labelled = auto_sync_labelled(ui.ctx().data(|d| d.get_temp::<f32>(room_id)), extra);
-            let (right_start, label_drawn) = right_side(app, ui, full, compact_zoom, labelled);
+            let (right_start, label_drawn) = right_side(app, ui, full, labelled);
             let right_start_bare = if label_drawn { right_start + extra } else { right_start };
             let left_rect = Rect::from_min_max(full.min, pos2((right_start - 12.0).max(full.left()), full.bottom()));
             let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
@@ -51,9 +58,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 .horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if left_rect.width() >= 270.0 {
-                        for &(id, icon, mode, tip) in VIEW_MODES {
-                            if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
-                                let _ = app.run(&format!("view.{id}"), json!({}));
+                        for &(id, icon, mode, name) in VIEW_MODES {
+                            let command = format!("view.{id}");
+                            if command_button(app, ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, name, &command).clicked() {
+                                let _ = app.run(&command, json!({}));
                             }
                         }
                         ui.add_space(10.0);
@@ -62,8 +70,17 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         ui.add_space(10.0);
                         let library_grid = library_grid(app);
                         if library_grid
-                            && icon_button(ui, "painter", Icon::Brush, vec2(30.0, 30.0), app.ui.lib.painter.is_some(), true, "Painter (⌥⌘K)")
-                                .clicked()
+                            && command_button(
+                                app,
+                                ui,
+                                "painter",
+                                Icon::Brush,
+                                vec2(30.0, 30.0),
+                                app.ui.lib.painter.is_some(),
+                                "Painter",
+                                "tool.painter",
+                            )
+                            .clicked()
                         {
                             let _ = app.run("tool.painter", json!({}));
                         }
@@ -94,10 +111,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                             }
                             ui.separator();
                             crate::widgets::menu_button(ui, crate::i18n::tr("Sort"), |ui| sort_menu(app, ui));
-                            if compact_zoom && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-                                crate::widgets::menu_button(ui, crate::i18n::tr_format!("Click {}%", app.ui.click_zoom), |ui| {
-                                    click_zoom_menu(app, ui)
-                                });
+                            if narrow_zoom(full) && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
+                                crate::widgets::menu_button(ui, crate::i18n::tr("Zoom"), |ui| crate::panels::zoom_control::overflow_menu(app, ui));
                             }
                         });
                     }
@@ -131,11 +146,11 @@ fn centre_widths(app: &LccApp, ui: &egui::Ui) -> (f32, f32) {
 const PILL_W: f32 = 208.0;
 const LABELS_W: f32 = 6.0 + 5.0 * 12.0 + 5.0 * 3.0;
 
-fn library_grid(app: &LccApp) -> bool {
+pub(super) fn library_grid(app: &LccApp) -> bool {
     app.ui.module == crate::module::ModuleId::Library && matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid)
 }
 
-fn sort_key_label(key: lcc_catalog::SortKey) -> &'static str {
+pub(super) fn sort_key_label(key: lcc_catalog::SortKey) -> &'static str {
     use lcc_catalog::SortKey::*;
     match key {
         CaptureDate => "Capture Date",
@@ -259,19 +274,24 @@ fn centre(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
     }
 }
 
-fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: bool, labelled: bool) -> (f32, bool) {
+/// A window too narrow for the zoom control beside the view buttons: it is in the overflow menu then.
+fn narrow_zoom(full: Rect) -> bool {
+    full.width() < 360.0
+}
+
+fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -> (f32, bool) {
     let t = Tokens::get(ui.ctx());
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
-                pos2((full.right() - if app.compact() { 540.0 } else { 360.0 }).max(full.left()), full.top()),
+                pos2((full.right() - if footer_switch_shown(app, ui.ctx()) { 540.0 } else { 360.0 }).max(full.left()), full.top()),
                 full.right_bottom(),
             ))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     child.spacing_mut().item_spacing.x = 6.0;
     let mut label_drawn = false;
-    if app.compact() && !app.importing() && full.width() >= 360.0 {
+    if footer_switch_shown(app, child.ctx()) && full.width() >= 360.0 {
         let on = app.session.auto_sync;
         label_drawn = labelled;
         if auto_sync_switch(&mut child, &t, on, labelled).clicked()
@@ -285,14 +305,15 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
         child.add_space(10.0);
     }
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
-        && icon_button(
+        && command_button(
+            app,
             &mut child,
             "autoAdvance",
             Icon::ChevronRight,
             vec2(30.0, 30.0),
             app.ui.auto_advance,
-            true,
             "Auto Advance after rating or flagging",
+            "view.autoAdvance",
         )
         .clicked()
     {
@@ -301,51 +322,35 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
     if app.ui.view == ViewMode::Survey {
         survey_film_slider(app, &mut child, &t);
     } else if matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-        if icon_button(&mut child, "beforeAfter", Icon::BeforeAfter, vec2(30.0, 30.0), app.ui.before_after.is_layout(), true, "Before/After (Y)")
-            .clicked()
+        if command_button(
+            app,
+            &mut child,
+            "beforeAfter",
+            Icon::BeforeAfter,
+            vec2(30.0, 30.0),
+            app.ui.before_after.is_layout(),
+            "Before/After",
+            "view.beforeAfter",
+        )
+        .clicked()
         {
             let _ = app.run("view.beforeAfter", json!({}));
         }
         if app.ui.view == ViewMode::Detail
-            && icon_button(&mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, true, "Face boxes").clicked()
+            && command_button(app, &mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, "Face boxes", "view.faceBoxes")
+                .clicked()
         {
             let _ = app.run("view.faceBoxes", json!({}));
         }
-        if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
-            let _ = app.run("view.filmstrip", json!({}));
+        if command_button(app, &mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, "Filmstrip", "panel.bottom").clicked() {
+            let _ = app.run("panel.bottom", json!({}));
         }
         child.add_space(10.0);
-        let zoom_label = match app.ui.zoom {
-            Zoom::Fit => "Fit".to_string(),
-            Zoom::Fill => "Fill".to_string(),
-            Zoom::Percent(p) => format!("{p:.0}%"),
-        };
-        let zr = crate::widgets::dropdown(&mut child, "zoom", crate::i18n::tr(&zoom_label), t.font(13.0), t.text_label);
-        egui::Popup::menu(&zr).show(|ui| {
-            for (label, z) in [
-                ("Fit", Zoom::Fit),
-                ("Fill", Zoom::Fill),
-                ("50%", Zoom::Percent(50.0)),
-                ("100%", Zoom::Percent(100.0)),
-                ("200%", Zoom::Percent(200.0)),
-                ("400%", Zoom::Percent(400.0)),
-            ] {
-                if ui.pick_label(app.ui.zoom == z, crate::i18n::tr(label)).clicked() {
-                    app.ui.zoom = z;
-                    app.ui.pan = (0.5, 0.5);
-                }
-            }
-        });
-        if !compact_zoom {
-            child.add_space(6.0);
-            let cz = crate::widgets::dropdown(
-                &mut child,
-                "clickZoom",
-                &crate::i18n::tr_format!("Click {}%", app.ui.click_zoom),
-                t.font(13.0),
-                t.text_label,
-            );
-            egui::Popup::menu(&cz).show(|ui| click_zoom_menu(app, ui));
+        // in a narrow window the control moves into the overflow menu (`zoom_control::overflow_menu`)
+        if !narrow_zoom(full) {
+            let size = 13.0;
+            let (area, _) = child.allocate_exact_size(vec2(crate::panels::zoom_control::width(app, &child, size), 26.0), egui::Sense::hover());
+            crate::panels::zoom_control::show(app, &mut child, "zoom", area, size);
         }
     } else {
         thumb_slider(app, &mut child, &t);
@@ -358,13 +363,29 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, compact_zoom: boo
                 ("rotateRight", Icon::RotateRight, "Rotate Right", "photo.rotateRight"),
                 ("rotateLeft", Icon::RotateLeft, "Rotate Left", "photo.rotateLeft"),
             ] {
-                if icon_button(&mut child, id, icon, vec2(26.0, 26.0), false, true, tip).clicked() {
+                if command_button(app, &mut child, id, icon, vec2(26.0, 26.0), false, tip, command).clicked() {
                     let _ = app.run(command, json!({}));
                 }
             }
         }
     }
     (if child.min_rect().width() > 0.0 { child.min_rect().left() } else { full.right() }, label_drawn)
+}
+
+/// A footer icon button whose tooltip is `name` plus the key `command` has in the user's keymap right now (none when unbound).
+#[allow(clippy::too_many_arguments)]
+fn command_button(
+    app: &LccApp,
+    ui: &mut egui::Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    name: &str,
+    command: &str,
+) -> egui::Response {
+    let tip = crate::widgets::command_tooltip(ui, name, crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command));
+    crate::widgets::icon_button_named(ui, id, icon, size, active, true, crate::i18n::tr(name), &tip)
 }
 
 fn auto_sync_switch(ui: &mut egui::Ui, t: &Tokens, on: bool, labelled: bool) -> egui::Response {
@@ -436,15 +457,15 @@ fn thumb_slider(app: &mut LccApp, child: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-fn click_zoom_menu(app: &mut LccApp, ui: &mut egui::Ui) {
+pub(super) fn click_zoom_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     for pct in crate::state::CLICK_ZOOMS {
-        if ui.pick_label(app.ui.click_zoom == pct, format!("{pct}%")).clicked() {
+        if ui.pick_label(app.ui.click_zoom_whole == pct, format!("{pct}%")).clicked() {
             let _ = app.run("view.clickZoom", json!({"ratio": pct / 100}));
         }
     }
 }
 
-fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
+pub(super) fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     use lcc_catalog::GroupBy;
     use lcc_catalog::SortKey::*;
     let cur = app.session.sort;

@@ -44,14 +44,14 @@ struct Setup {
 #[derive(Default)]
 pub struct PeerSyncUi {
     /// The last `sync.status` (shared: the screen takes a handle each frame instead of a copy).
-    status: Arc<Value>,
+    pub(crate) status: Arc<Value>,
     polled: f64,
     seen: f64,
     pub(crate) finding: Option<f64>,
     started: bool,
     name: String,
     name_loaded: bool,
-    errors: BTreeMap<String, String>,
+    pub(crate) errors: BTreeMap<String, String>,
     /// The "Address" field's text of each paired device (by id), as typed.
     addresses: BTreeMap<String, String>,
     ticked: f64,
@@ -335,7 +335,9 @@ fn this_device(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     super::settings::heading_help(ui, t, "This Device", "sync");
     let mut rename = false;
     super::settings::row(ui, t, "Name", |ui| {
-        let r = crate::text_field::TextField::singleline("field:syncDeviceName", &mut app.peer_sync.name).width(240.0).show(ui);
+        let r = crate::text_field::TextField::singleline("field:syncDeviceName", &mut app.peer_sync.name)
+            .width(super::settings::combo_w(ui, 240.0))
+            .show(ui);
         rename = r.committed();
     });
     super::settings::hint(ui, t, "Other devices see this name. Every device needs its own.");
@@ -437,8 +439,8 @@ fn camera_roll_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) 
         } else if app.services.camera_roll.is_some() {
             crate::camera_roll::set_watch(app, true);
             run(app, "roll", "sync.cameraRoll", json!({"on": true}));
-        } else if let Some(folder) = app.services.pick_folder.as_mut().and_then(|f| f()) {
-            run(app, "roll", "sync.cameraRoll", json!({"on": true, "folder": folder}));
+        } else {
+            choose_camera_roll_folder(app, ui.ctx());
         }
         if let Ok(v) = app.session.execute("sync.status", &json!({})) {
             app.peer_sync.status = Arc::new(v);
@@ -1116,6 +1118,20 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
+}
+
+/// Sync this device's camera roll, where the device has no camera roll: the folder to sync comes back as
+/// `sync.cameraRoll`.
+pub(crate) fn choose_camera_roll_folder(app: &mut LccApp, ctx: &egui::Context) {
+    // the folder comes back once the chooser closes: then the sync starts, and its status is read again
+    let req = crate::pick::PickRequest::folder(tr("Sync this device's camera roll"));
+    let answer: crate::pick::Answer = |app, _, id, p| {
+        run(app, "roll", id, p);
+        if let Ok(v) = app.session.execute("sync.status", &json!({})) {
+            app.peer_sync.status = Arc::new(v);
+        }
+    };
+    crate::pick::choose(app, ctx, "sync.cameraRoll", &json!({"on": true}), "folder", req, crate::pick::folder_now, Some(answer));
 }
 
 #[cfg(test)]

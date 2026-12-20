@@ -10,13 +10,17 @@ pub struct Sorted {
 
     pub presets: Vec<String>,
 
+    /// Catalog entry files (`<name>.<catalog_ext>`): the first opens as the library, never imported as a photo.
+    pub catalogs: Vec<String>,
+
     pub photos: Vec<String>,
 }
 
 pub fn classify(paths: Vec<String>) -> Sorted {
     let (models, rest): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| crate::is_model_file(p));
+    let (catalogs, rest): (Vec<String>, Vec<String>) = rest.into_iter().partition(|p| lcc_engine::import::is_catalog_entry(p));
     let (presets, photos) = crate::split_presets(rest);
-    Sorted { models, presets, photos }
+    Sorted { models, presets, catalogs, photos }
 }
 
 fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<String> {
@@ -26,10 +30,31 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
     }
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
+    // the web build's own drop path still refuses while a dialog is open
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+        let drop = classify(paths.clone());
+        if !drop.photos.is_empty() && drop.models.is_empty() && drop.presets.is_empty() {
+            return vec![
+                if app.lightroom.is_some() {
+                    crate::i18n::tr("Finish the catalog import before adding photos")
+                } else if crate::import::running(app) {
+                    crate::i18n::tr("An import is running. Drop photos when it has finished")
+                } else {
+                    crate::i18n::tr("Drop to replace the import source")
+                }
+                .to_string(),
+            ];
+        }
+    }
     if app.ui.dialog.is_some() {
         return vec![crate::i18n::tr("Close the open dialog to drop files here").to_string()];
     }
     let drop = classify(paths);
+    if !drop.catalogs.is_empty() {
+        let busy = crate::catalog_ui::enabled(app, "catalog.open") == Some(false);
+        return vec![crate::i18n::tr(if busy { "Finish the catalog import before adding photos" } else { "Open Catalog…" }).to_string()];
+    }
     let mut out = Vec::new();
     if !drop.models.is_empty() {
         out.push(crate::i18n::tr("Drop to open the face model").to_string());
@@ -66,7 +91,8 @@ fn lines(app: &LccApp, ctx: &Context, paths: Vec<String>, unknown: bool) -> Vec<
 
 pub fn show(app: &LccApp, ctx: &Context) {
     let count = ctx.input(|i| i.raw.hovered_files.len());
-    if count == 0 {
+    // a file dialog is open: the window behind it takes no drop, so it doesn't offer one
+    if count == 0 || crate::pick::any_open(app) {
         return;
     }
     let known: Vec<String> = ctx.input(|i| {

@@ -279,13 +279,196 @@ fn append(path: &Path, buf: &[u8]) -> std::io::Result<()> {
     written
 }
 
-const SCAN_MAGIC: &[u8; 4] = b"LCFS";
+pub(crate) const SCAN_MAGIC: &[u8; 4] = b"LCFS";
 const SCAN_VERSION: u8 = 1;
 /// The detector a search was made with: a record made by another one is ignored (a better detector may find more), so
 /// photos YuNet searched are searched again with the MediaPipe face model.
 pub(crate) const SCAN_TAG: &str = "mediapipe-face-landmarker-1";
 /// Largest record file we read.
 const SCAN_MAX_FILE: u64 = 64 << 20;
+
+/// The head of a scanned record: its magic, the version, and the tag of the detector that made it.
+pub(crate) fn scanned_header(magic: [u8; 4], tag: &str) -> Vec<u8> {
+    let mut h = Vec::new();
+    h.extend_from_slice(&magic);
+    h.push(SCAN_VERSION);
+    let tag = tag.as_bytes().get(..usize::from(u16::MAX)).unwrap_or(tag.as_bytes());
+    h.extend_from_slice(&(tag.len() as u16).to_le_bytes());
+    h.extend_from_slice(tag);
+    h
+}
+
+/// The photo ids of a scanned record, read from its bytes (no state, nothing reset): `None` when the record was made by
+/// another detector (its magic, version or tag is not `magic` and `tag`: the app would ignore it), else the ids and whether a
+/// half-written id ended it. A record over [`SCAN_MAX_FILE`] is not read.
+pub(crate) fn parse_scanned(bytes: &[u8], magic: [u8; 4], tag: &str) -> Result<Option<(Vec<u64>, bool)>, String> {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SCAN_MAX_FILE {
+        return Err("it is larger than the app reads".into());
+    }
+    let Some(rest) = bytes.strip_prefix(scanned_header(magic, tag).as_slice()) else { return Ok(None) };
+    let (ids, tail) = rest.as_chunks::<8>();
+    Ok(Some((ids.iter().map(|c| u64::from_le_bytes(*c)).collect(), !tail.is_empty())))
+}
+
+/// A scanned record holding `ids`, as the app would write it fresh.
+pub(crate) fn encode_scanned(magic: [u8; 4], tag: &str, ids: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    let mut out = scanned_header(magic, tag);
+    for id in ids {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out
+}
+
+/// What an embeddings file's head says: its length in bytes and the record size after it.
+fn embeddings_layout(head: &[u8]) -> Result<(usize, usize), String> {
+    const MAX_TAG: usize = 1_024;
+    const MAX_DIM: usize = 4_096;
+    if head.get(..4) != Some(&MAGIC[..]) || head.get(4) != Some(&VERSION) {
+        return Err("it is not a face embeddings file of this version".into());
+    }
+    let tag_len = usize::from(u16::from_le_bytes([*head.get(5).ok_or("cut short")?, *head.get(6).ok_or("cut short")?]));
+    if tag_len == 0 || tag_len > MAX_TAG {
+        return Err("its tag is not one".into());
+    }
+    let dim_at = 7 + tag_len;
+    let dim = head.get(dim_at..dim_at + 4).and_then(|d| <[u8; 4]>::try_from(d).ok()).map(u32::from_le_bytes).ok_or("cut short")? as usize;
+    if dim == 0 || dim > MAX_DIM {
+        return Err("its embeddings are not of a size the app makes".into());
+    }
+    Ok((dim_at + 4, 40 + dim * 4))
+}
+
+/// Why [`rewrite_embeddings`] made no copy: a file that can't be read is set aside, a copy that can't be written stops the
+/// restore.
+#[derive(Debug)]
+pub(crate) enum Rewrite {
+    Unreadable(String),
+    NotWritten(String),
+}
+
+/// A face embeddings file opened at its first record: the reader, the head as it is, and the size of a record.
+fn open_embeddings(path: &Path) -> Result<(std::io::BufReader<std::fs::File>, Vec<u8>, usize), String> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
+    let mut fixed = [0u8; 7];
+    file.read_exact(&mut fixed).map_err(|_| "it is cut short".to_string())?;
+    let tag_len = usize::from(u16::from_le_bytes([fixed[5], fixed[6]]));
+    let mut head = fixed.to_vec();
+    head.resize(7 + tag_len + 4, 0);
+    file.read_exact(&mut head[7..]).map_err(|_| "it is cut short".to_string())?;
+    let (_, record) = embeddings_layout(&head)?;
+    Ok((file, head, record))
+}
+
+/// Give `each` every whole record of `file`, in order. `Ok(true)` when a half-written last one was left over.
+fn each_record(file: &mut impl Read, record: usize, each: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> std::io::Result<bool> {
+    let mut buf = vec![0u8; record];
+    loop {
+        let mut got = 0;
+        while got < record {
+            let n = file.read(&mut buf[got..])?;
+            if n == 0 {
+                return Ok(got > 0);
+            }
+            got += n;
+        }
+        each(&buf)?;
+    }
+}
+
+/// The photo and region key a record is of.
+fn record_key(buf: &[u8]) -> Key {
+    let photo = u64::from_le_bytes(buf.get(..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]));
+    let mut key = [0i32; 4];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = i32::from_le_bytes(buf.get(8 + i * 4..12 + i * 4).and_then(|b| b.try_into().ok()).unwrap_or([0; 4]));
+    }
+    (photo, key)
+}
+
+/// What [`rewrite_embeddings`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rewritten {
+    /// Records of the library's file that were kept.
+    pub kept: u64,
+    /// Records of the library's file that were not (a half-written last one among them).
+    pub dropped: u64,
+    /// Records of the backup's file that the library's lacked and that were added.
+    pub from_backup: u64,
+}
+
+/// Copy the face embeddings file `input` to `out`, record by record, keeping each record for which `keep(photo, region key)`
+/// is true, in the file's order (the last of two records of one face wins at load, so order is kept). A half-written last record
+/// is dropped (and counted). The head is copied as it is: the tag and size stay the model's.
+///
+/// `backup` adds the records of another file of the same model (the same head; else it is left alone) that `keep_backup`
+/// accepts and of which `input` keeps none, before the library's own, which therefore win.
+pub(crate) fn rewrite_embeddings(
+    input: &Path,
+    out: &Path,
+    keep: &mut dyn FnMut(u64, [i32; 4]) -> bool,
+    backup: Option<&Path>,
+    keep_backup: &mut dyn FnMut(u64, [i32; 4]) -> bool,
+) -> Result<Rewritten, Rewrite> {
+    let (mut file, head, record) = open_embeddings(input).map_err(Rewrite::Unreadable)?;
+    let mut theirs = backup.and_then(|p| open_embeddings(p).ok()).filter(|(_, h, _)| *h == head).map(|(f, _, _)| f);
+    let mut done = Rewritten { kept: 0, dropped: 0, from_backup: 0 };
+    // the faces the library's file keeps, which the backup's records give way to
+    let mut mine: HashSet<Key> = HashSet::new();
+    if theirs.is_some() {
+        let (mut first, _, _) = open_embeddings(input).map_err(Rewrite::Unreadable)?;
+        each_record(&mut first, record, &mut |buf| {
+            let (photo, key) = record_key(buf);
+            if keep(photo, key) {
+                mine.insert((photo, key));
+            }
+            Ok(())
+        })
+        .map_err(|e| Rewrite::Unreadable(e.to_string()))?;
+    }
+    let mut unread = false;
+    lcc_catalog::safe_file::write_atomic_with(out, &mut |w| {
+        w.write_all(&head)?;
+        if let Some(theirs) = theirs.as_mut() {
+            each_record(theirs, record, &mut |buf| {
+                let (photo, key) = record_key(buf);
+                if !mine.contains(&(photo, key)) && keep_backup(photo, key) {
+                    w.write_all(buf)?;
+                    done.from_backup += 1;
+                }
+                Ok(())
+            })?;
+        }
+        // (a failed write ends the pass; which of reading or writing failed decides what the restore does)
+        let mut not_written = false;
+        let torn = each_record(&mut file, record, &mut |buf| {
+            let (photo, key) = record_key(buf);
+            if keep(photo, key) {
+                w.write_all(buf).inspect_err(|_| not_written = true)?;
+                done.kept += 1;
+            } else {
+                done.dropped += 1;
+            }
+            Ok(())
+        })
+        .inspect_err(|_| unread = !not_written)?;
+        done.dropped += u64::from(torn);
+        Ok(())
+    })
+    .map_err(|e| if unread { Rewrite::Unreadable(e.to_string()) } else { Rewrite::NotWritten(e.to_string()) })?;
+    Ok(done)
+}
+
+/// The photos a face embeddings file holds records of, read record by record. A half-written last record is not counted.
+pub(crate) fn embedding_photos(input: &Path) -> Result<HashSet<u64>, String> {
+    let (mut file, _, record) = open_embeddings(input)?;
+    let mut photos = HashSet::new();
+    each_record(&mut file, record, &mut |buf| {
+        photos.insert(record_key(buf).0);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(photos)
+}
 
 /// The photos the detector has already searched for faces, so each is searched once, however many times the app
 /// starts. Kept beside the library (`face-scanned.bin`: a header naming the detector, then photo ids, appended to).
@@ -365,13 +548,7 @@ impl Scanned {
     }
 
     fn header(&self) -> Vec<u8> {
-        let mut h = Vec::new();
-        h.extend_from_slice(&self.magic);
-        h.push(SCAN_VERSION);
-        let tag = self.tag.as_bytes().get(..usize::from(u16::MAX)).unwrap_or(self.tag.as_bytes());
-        h.extend_from_slice(&(tag.len() as u16).to_le_bytes());
-        h.extend_from_slice(tag);
-        h
+        scanned_header(self.magic, &self.tag)
     }
 
     fn load(&mut self, path: &Path) {
@@ -730,6 +907,8 @@ pub(crate) struct FaceScanStatus {
     pub task_id: Option<u64>,
     pub trained_faces: Option<usize>,
     pub people_updated: Option<usize>,
+    /// Why a finished pass's training wasn't done or saved.
+    pub problem: Option<String>,
     /// Photos in the scope that needed nothing (already searched, nothing left to embed): never queued.
     pub skipped: u64,
     /// Photos the quick check found no face in, so the detailed search was left out (`skipUnlikely`).
@@ -757,6 +936,11 @@ impl FaceScanStatus {
         {
             map.insert("trainedFaces".to_string(), json!(trained));
             map.insert("peopleUpdated".to_string(), json!(people));
+        }
+        if let Some(problem) = &self.problem
+            && let Some(map) = out.as_object_mut()
+        {
+            map.insert("problem".to_string(), json!(problem));
         }
         out
     }
@@ -803,6 +987,7 @@ impl FaceScanRun {
             task_id: Some(self.task.id()),
             trained_faces: None,
             people_updated: None,
+            problem: None,
             skipped: self.skipped,
             unlikely: self.unlikely,
         }

@@ -18,6 +18,8 @@ serde_json = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# test-support: `test.typedError`, to follow a typed error to a reply
+lcc-engine = { workspace = true, features = ["test-support"] }
 # reusable presets end to end (tests/e2e.rs): read the exported files' metadata back
 lcc-meta = { workspace = true }
 lcc-testkit = { workspace = true }

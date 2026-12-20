@@ -131,6 +131,12 @@ fn into_new_library(app: &mut LccApp, path: &str, req: &Request) -> Result<Value
         return Err(format!("file.importLightroom: {}: the location must be a full folder path", location.display()));
     }
     let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), Some(&location)));
+    // the new catalog's question about running tasks comes first, and the import follows it once they have stopped
+    if let Some(asking) =
+        crate::panels::settings::ask_before_switch(app, "file.importLightroom", params(path, true, &name, &location.to_string_lossy()))
+    {
+        return Ok(asking);
+    }
     let library = app.run("app.newLibrary", json!({"path": location.to_string_lossy(), "name": name}))?;
     let mut started = app.run("library.importLightroom", json!({"path": path}))?;
     if let Some(o) = started.as_object_mut() {
@@ -236,12 +242,8 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
                 .label(tr("Location"))
                 .width((ui.available_width() - button_w).max(120.0))
                 .show(ui);
-            if choose
-                && crate::widgets::text_button(ui, "lightroomLibraryChoose", tr("Choose…"), false).clicked()
-                && let Some(pick) = app.services.pick_folder.as_mut()
-                && let Some(d) = pick()
-            {
-                *location = d;
+            if choose && crate::widgets::text_button(ui, "lightroomLibraryChoose", tr("Choose…"), false).clicked() {
+                choose_location(app, ui.ctx());
             }
         });
         note(ui, tr("{app} opens the new catalog, then imports the Lightroom catalog into it. Its folder must be new or empty."));
@@ -259,6 +261,12 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
             .size(11.0)
             .color(t.text_dim),
     );
+}
+
+/// Location's Choose…: the folder comes back as `lightroom.chooseLocation`.
+pub(crate) fn choose_location(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Folder…"));
+    crate::pick::choose(app, ctx, "lightroom.chooseLocation", &json!({}), "path", req, crate::pick::folder_now, None);
 }
 
 #[cfg(test)]
