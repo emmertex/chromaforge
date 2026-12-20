@@ -56,6 +56,56 @@ pub fn apply_slider_out_in(
     }
 }
 
+/// A setting the panels write as a partial settings document (`develop.merge`), not through a control: where it sits in the
+/// settings JSON and the name of its History step. The one table of them ([`DEVELOP_PATHS`]), so a rename in the settings is
+/// one edit here and a path that no longer exists fails a test instead of merging into nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MergePath {
+    pub(crate) section: &'static str,
+    pub(crate) field: &'static str,
+    pub(crate) label: &'static str,
+}
+
+impl MergePath {
+    /// The `develop.merge` params that set this path to `value`.
+    pub(crate) fn params(&self, value: Value) -> Value {
+        json!({"settings": {self.section: {self.field: value}}, "label": self.label})
+    }
+}
+
+pub(crate) const VIGNETTE_STYLE: MergePath = MergePath { section: "vignette", field: "style", label: "Vignette Style" };
+pub(crate) const GLOW_MODE: MergePath = MergePath { section: "glow", field: "mode", label: "Glow Composite" };
+pub(crate) const REMOVE_HOT_PIXELS: MergePath = MergePath { section: "detail", field: "nr_outliers", label: "Remove Hot Pixels" };
+pub(crate) const REMOVE_CA: MergePath = MergePath { section: "optics", field: "remove_ca", label: "Remove CA" };
+pub(crate) const LENS_CORRECTIONS: MergePath = MergePath { section: "optics", field: "lens_profile", label: "Lens Corrections" };
+pub(crate) const CAMERA_LOCAL_TONE: MergePath = MergePath { section: "profile", field: "camera_local_tone", label: "Camera Local Tone Mapping" };
+pub(crate) const CAMERA_COLOUR: MergePath = MergePath { section: "profile", field: "camera_colour", label: "Calibrated Camera Colour" };
+pub(crate) const BASE_CURVE: MergePath = MergePath { section: "profile", field: "base_curve", label: "Base Curve" };
+pub(crate) const CONTRAST_MODE: MergePath = MergePath { section: "light", field: "contrast_mode", label: "Contrast Mode" };
+/// The Crop panel writes this too (`right.rs`, `classic_crop.rs`: they still spell it out; the next one to touch them takes this).
+#[allow(dead_code)]
+pub(crate) const CONSTRAIN_CROP: MergePath = MergePath { section: "geometry", field: "constrain_crop", label: "Constrain Crop" };
+
+/// Every path the panels merge, for the test that holds each to the settings' own JSON.
+#[allow(dead_code)]
+pub(crate) const DEVELOP_PATHS: [MergePath; 10] = [
+    VIGNETTE_STYLE,
+    GLOW_MODE,
+    REMOVE_HOT_PIXELS,
+    REMOVE_CA,
+    LENS_CORRECTIONS,
+    CAMERA_LOCAL_TONE,
+    CAMERA_COLOUR,
+    BASE_CURVE,
+    CONTRAST_MODE,
+    CONSTRAIN_CROP,
+];
+
+/// Sets `path` to `value` as one History step, telling of a failure (once per interaction).
+pub(crate) fn merge_setting(app: &mut LccApp, ctx: &egui::Context, path: &MergePath, value: Value) {
+    app.run_reported(ctx, "develop.merge", path.params(value));
+}
+
 pub(crate) fn control(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, enabled: bool) {
     control_as(app, ui, d, id, enabled, None);
 }
@@ -764,11 +814,7 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 let active = styles.iter().position(|(v, _, _)| *v == d.vignette.style);
                 let chosen = enum_chooser(ui, "vignetteStyle", &items, active, Some("Style"), 3);
                 if let Some((style, ..)) = chosen.and_then(|i| styles.get(i)) {
-                    app.run_reported(
-                        ui.ctx(),
-                        "develop.merge",
-                        serde_json::json!({"settings": {"vignette": {"style": serde_json::to_value(style).unwrap_or_default()}}}),
-                    );
+                    merge_setting(app, ui.ctx(), &VIGNETTE_STYLE, serde_json::to_value(style).unwrap_or_default());
                 }
             }
             for c in ["vignette.amount", "vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights"] {
@@ -784,11 +830,7 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 let active = modes.iter().position(|(v, _, _)| *v == d.glow.mode);
                 let chosen = enum_chooser(ui, "glowComposite", &items, active, Some("Mode"), 2);
                 if let Some((mode, ..)) = chosen.and_then(|i| modes.get(i)) {
-                    app.run_reported(
-                        ui.ctx(),
-                        "develop.merge",
-                        serde_json::json!({"settings": {"glow": {"mode": serde_json::to_value(mode).unwrap_or_default()}}}),
-                    );
+                    merge_setting(app, ui.ctx(), &GLOW_MODE, serde_json::to_value(mode).unwrap_or_default());
                 }
             }
             for c in ["glow.amount", "glow.threshold", "glow.spread", "glow.gain", "glow.gamma", "glow.ratio", "glow.recovery"] {
@@ -914,7 +956,7 @@ pub(crate) enum PixelEdit {
 pub(crate) fn edit_pixels(app: &mut LccApp, ctx: &egui::Context, edit: PixelEdit) {
     match edit {
         PixelEdit::Outliers(on) => {
-            app.run_reported(ctx, "develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
+            merge_setting(app, ctx, &REMOVE_HOT_PIXELS, json!(on));
         }
         PixelEdit::Fix(on) => {
             app.run_reported(ctx, "develop.set", json!({"control": "sensor.pixelFix", "value": bool_value(on)}));
@@ -943,11 +985,11 @@ fn lens_checks(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSett
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }, 3, 3)).show(ui, |ui| {
         let mut ca = d.optics.remove_ca;
         if check_row(ui, "optics.removeCa", "Remove Chromatic Aberration", &mut ca) {
-            app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"optics": {"remove_ca": ca}}, "label": "Remove CA"}));
+            merge_setting(app, ui.ctx(), &REMOVE_CA, json!(ca));
         }
         let mut lp = d.optics.lens_profile;
         if check_row(ui, "optics.lensProfile", "Enable Lens Corrections", &mut lp) {
-            app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"optics": {"lens_profile": lp}}, "label": "Lens Corrections"}));
+            merge_setting(app, ui.ctx(), &LENS_CORRECTIONS, json!(lp));
         }
         if lp {
             lens_note(app, ui, id, has_lens);
@@ -1173,11 +1215,7 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             let r = ui.checkbox(&mut on, crate::i18n::tr("Camera local tone mapping"));
             crate::widgets::register(ui.ctx(), "check:profile.cameraLocalTone", r.rect);
             if r.on_hover_text(crate::i18n::tr("Apply the local tone mapping stored in the raw (Apple ProRAW), as the camera renders it")).changed() {
-                app.run_reported(
-                    ui.ctx(),
-                    "develop.merge",
-                    json!({"settings": {"profile": {"camera_local_tone": on}}, "label": "Camera Local Tone Mapping"}),
-                );
+                merge_setting(app, ui.ctx(), &CAMERA_LOCAL_TONE, json!(on));
             }
         });
     }
@@ -1203,11 +1241,7 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             let tip = "Start from the colour measured for this camera model instead of the look fitted to the camera's JPEG";
             if r.on_hover_text(crate::i18n::tr(tip)).changed() {
                 let colour = if on { lcc_develop::CameraColour::Colorimetric } else { lcc_develop::CameraColour::Auto };
-                app.run_reported(
-                    ui.ctx(),
-                    "develop.merge",
-                    json!({"settings": {"profile": {"camera_colour": colour}}, "label": "Calibrated Camera Colour"}),
-                );
+                merge_setting(app, ui.ctx(), &CAMERA_COLOUR, json!(colour));
             }
         });
     }
@@ -1314,7 +1348,7 @@ fn base_curve_row(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
         }
     });
     if let Some(id) = picked {
-        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"profile": {"base_curve": id}}, "label": "Base Curve"}));
+        merge_setting(app, ui.ctx(), &BASE_CURVE, json!(id));
     }
 }
 
@@ -3448,11 +3482,7 @@ fn wb_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, raw: bool) 
             },
         );
     }
-    for c in ["wb.temp", "wb.tint"] {
-        if shown_here(app, ui, c) {
-            custom_control(app, ui, d, c, raw);
-        }
-    }
+    wb_sliders(app, ui, d, raw);
 }
 
 /// The Temp and Tint sliders (the relative scale for a rendered file), as far as the tool profile shows them.
@@ -3538,7 +3568,7 @@ fn contrast_mode_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     if let Some((mode, _, _)) = chosen.and_then(|i| CONTRAST_MODES.get(i)).copied()
         && mode != d.light.contrast_mode
     {
-        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"light": {"contrast_mode": mode}}, "label": "Contrast Mode"}));
+        merge_setting(app, ui.ctx(), &CONTRAST_MODE, json!(mode));
     }
 }
 
@@ -3552,19 +3582,44 @@ fn contrast_mode_switch_min_width(ui: &egui::Ui, items: &[(&str, &str)]) -> f32 
     (widest + 16.0) * items.len() as f32 + 4.0
 }
 
-const GRADING_TABS: [(&str, &str, Icon); 4] = [
-    ("3way", "3-Way", Icon::GradeAll),
-    ("shadows", "Shadows", Icon::GradeShadows),
-    ("midtones", "Midtones", Icon::GradeMidtones),
-    ("highlights", "Highlights", Icon::GradeHighlights),
+/// One tab of Color Grading: the key `UiState::grading_mode` stores, the label of the tab and, for a single-wheel tab, the wheel it shows.
+pub(crate) struct GradingTab {
+    pub(crate) key: &'static str,
+    pub(crate) label: &'static str,
+    icon: Icon,
+    pub(crate) wheel: Option<GradingWheel>,
+}
+
+/// A grading wheel: its place in `UiState::grading_hidden_for`, the word under it and where the develop settings keep it.
+pub(crate) struct GradingWheel {
+    pub(crate) index: usize,
+    pub(crate) get: fn(&lcc_develop::ColorGrading) -> lcc_develop::Wheel,
+}
+
+/// The tabs of Color Grading, in the order they are drawn: the 3-way view and then one tab per wheel. The only table of the wheels
+/// (their order, keys and labels): the 3-way view, the single-wheel tabs and the wheel itself all read it.
+pub(crate) static GRADING_TABS: [GradingTab; 4] = [
+    GradingTab { key: "3way", label: "3-Way", icon: Icon::GradeAll, wheel: None },
+    GradingTab { key: "shadows", label: "Shadows", icon: Icon::GradeShadows, wheel: Some(GradingWheel { index: 0, get: |g| g.shadows }) },
+    GradingTab { key: "midtones", label: "Midtones", icon: Icon::GradeMidtones, wheel: Some(GradingWheel { index: 1, get: |g| g.midtones }) },
+    GradingTab { key: "highlights", label: "Highlights", icon: Icon::GradeHighlights, wheel: Some(GradingWheel { index: 2, get: |g| g.highlights }) },
 ];
 
-const GRADING_WHEELS: [(&str, &str); 3] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights")];
+/// The tab a stored mode names; an unknown (or a stale) mode reads as the 3-way view.
+pub(crate) fn grading_tab(mode: &str) -> &'static GradingTab {
+    GRADING_TABS.iter().find(|t| t.key == mode).unwrap_or(&GRADING_TABS[0])
+}
+
+/// The wheels in drawing order with the tab that shows each one alone.
+pub(crate) fn grading_wheels() -> impl Iterator<Item = (&'static GradingTab, &'static GradingWheel)> {
+    GRADING_TABS.iter().filter_map(|t| t.wheel.as_ref().map(|w| (t, w)))
+}
 
 fn grading(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: PhotoId) {
-    let mode = GRADING_TABS.iter().find(|(k, ..)| *k == app.ui.grading_mode).map_or("3way", |(k, ..)| *k);
+    let tab = grading_tab(&app.ui.grading_mode);
+    let mode = tab.key;
     if crate::look::active(ui.ctx()) {
-        let items: Vec<(&str, Icon, &str)> = GRADING_TABS.iter().map(|(k, tip, icon)| (*k, *icon, *tip)).collect();
+        let items: Vec<(&str, Icon, &str)> = GRADING_TABS.iter().map(|t| (t.key, t.icon, t.label)).collect();
         if let Some(key) = look_rows::icon_keys(ui, "grading", &items, mode) {
             app.ui.grading_mode = key.to_string();
         }
@@ -3574,11 +3629,10 @@ fn grading(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: Phot
             |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for (key, tip, icon) in GRADING_TABS {
-                        if crate::widgets::icon_button(ui, &format!("grading-{key}"), icon, vec2(28.0, 28.0), key == mode, true, crate::i18n::tr(tip))
-                            .clicked()
-                        {
-                            app.ui.grading_mode = key.to_string();
+                    for t in &GRADING_TABS {
+                        let id = format!("grading-{}", t.key);
+                        if crate::widgets::icon_button(ui, &id, t.icon, vec2(28.0, 28.0), t.key == mode, true, crate::i18n::tr(t.label)).clicked() {
+                            app.ui.grading_mode = t.key.to_string();
                         }
                     }
                 });
@@ -3586,7 +3640,14 @@ fn grading(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: Phot
         );
     }
     let w = ui.available_width();
-    if mode == "3way" {
+    if let Some(wheel) = tab.wheel.as_ref() {
+        let rad = (w * 0.3).clamp(40.0, 80.0);
+        let (area, _) = ui.allocate_exact_size(vec2(w, rad * 2.0 + 40.0), Sense::hover());
+        grading_wheel(app, ui, d, photo, tab, wheel, pos2(area.center().x, area.top() + rad + 10.0), rad, false);
+        for (part, label) in [("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] {
+            control_as(app, ui, d, &format!("grading.{mode}.{part}"), true, Some(label));
+        }
+    } else {
         let rad = 40.0;
         let (area, _) = ui.allocate_exact_size(vec2(w, 276.0), Sense::hover());
         let at = [
@@ -3594,19 +3655,11 @@ fn grading(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: Phot
             pos2(area.center().x, area.top() + 70.0),
             pos2(area.left() + w * 0.72, area.top() + 196.0),
         ];
-        for (i, c) in at.into_iter().enumerate() {
-            grading_wheel(app, ui, d, photo, i, c, rad, true);
+        for (c, (t, wheel)) in at.into_iter().zip(grading_wheels()) {
+            grading_wheel(app, ui, d, photo, t, wheel, c, rad, true);
         }
-        for (c, label) in [("grading.shadows.lum", "Shadows"), ("grading.midtones.lum", "Midtones"), ("grading.highlights.lum", "Highlights")] {
-            control_as(app, ui, d, c, true, Some(label));
-        }
-    } else {
-        let i = GRADING_WHEELS.iter().position(|(k, _)| *k == mode).unwrap_or(1);
-        let rad = (w * 0.3).clamp(40.0, 80.0);
-        let (area, _) = ui.allocate_exact_size(vec2(w, rad * 2.0 + 40.0), Sense::hover());
-        grading_wheel(app, ui, d, photo, i, pos2(area.center().x, area.top() + rad + 10.0), rad, false);
-        for (part, label) in [("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] {
-            control_as(app, ui, d, &format!("grading.{mode}.{part}"), true, Some(label));
+        for (t, _) in grading_wheels() {
+            control_as(app, ui, d, &format!("grading.{}.lum", t.key), true, Some(t.label));
         }
     }
     set_break(ui);
@@ -3616,14 +3669,20 @@ fn grading(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: Phot
 }
 
 #[allow(clippy::too_many_arguments)]
-fn grading_wheel(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: PhotoId, i: usize, c: Pos2, rad: f32, readout: bool) {
+fn grading_wheel(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    d: &DevelopSettings,
+    photo: PhotoId,
+    tab: &GradingTab,
+    wheel: &GradingWheel,
+    c: Pos2,
+    rad: f32,
+    readout: bool,
+) {
     let t = Tokens::get(ui.ctx());
-    let Some(&(key, label)) = GRADING_WHEELS.get(i) else { return };
-    let wh = match key {
-        "shadows" => d.grading.shadows,
-        "midtones" => d.grading.midtones,
-        _ => d.grading.highlights,
-    };
+    let (key, label, i) = (tab.key, tab.label, wheel.index);
+    let wh = (wheel.get)(&d.grading);
     let hidden = app.ui.grading_hidden_for(photo).get(i).copied().unwrap_or(false);
     let r = Rect::from_center_size(c, vec2(rad * 2.0, rad * 2.0));
     let zone = r.expand(10.0);
@@ -3917,19 +3976,8 @@ fn quick_develop(app: &mut LccApp, ui: &mut egui::Ui, n: usize) {
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 0, bottom: 10 }, 0, 3)).show(ui, |ui| {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("Quick Develop · {n} photos", n = n)).color(t.text_label).size(12.5));
         ui.add_space(4.0);
-        let rows: [(&str, &str, f64, f64); 9] = [
-            ("Exposure", "light.exposure", 1.0 / 3.0, 1.0),
-            ("Contrast", "light.contrast", 5.0, 20.0),
-            ("Highlights", "light.highlights", 5.0, 20.0),
-            ("Shadows", "light.shadows", 5.0, 20.0),
-            ("Whites", "light.whites", 5.0, 20.0),
-            ("Blacks", "light.blacks", 5.0, 20.0),
-            ("Clarity", "effects.clarity", 5.0, 20.0),
-            ("Vibrance", "color.vibrance", 5.0, 20.0),
-            ("Temp", "wb.temp", 100.0, 500.0),
-        ];
         egui::Grid::new("quick-develop").num_columns(5).spacing([4.0, 3.0]).show(ui, |ui| {
-            for (label, ctl, small, big) in rows {
+            for &(label, ctl, small, big) in crate::panels::quick_develop::step_rows() {
                 ui.label(egui::RichText::new(crate::i18n::tr(label)).size(11.5).color(t.text_dim));
                 for (txt, icon, d) in [
                     ("◀◀", Icon::ChevronDoubleLeft, -big),
@@ -3938,17 +3986,10 @@ fn quick_develop(app: &mut LccApp, ui: &mut egui::Ui, n: usize) {
                     ("▶▶", Icon::ChevronDoubleRight, big),
                 ] {
                     let r = crate::widgets::arrow_button(ui, "", icon, false);
-                    r.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            ui.is_enabled(),
-                            crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = d, label = crate::i18n::tr(label)),
-                        )
-                    });
+                    let tip = crate::panels::quick_develop::step_tip(label, d);
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &tip));
                     crate::widgets::register(ui.ctx(), format!("button:quick-{ctl}-{txt}"), r.rect);
-                    if r.on_hover_text(crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = d, label = crate::i18n::tr(label)))
-                        .clicked()
-                    {
+                    if r.on_hover_text(tip).clicked() {
                         app.run_reported(ui.ctx(), "develop.quickAdjust", json!({"control": ctl, "delta": d}));
                     }
                 }
@@ -4382,7 +4423,8 @@ fn lens_picker(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId, d:
             }
             let mut makers: Vec<&str> = db.lenses.iter().map(|l| l.maker.trim()).filter(|m| !m.is_empty()).collect();
             makers.sort_by_cached_key(|m| lcc_catalog::names::name_key(m));
-            makers.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            // (one makers' key for the order and for what counts as the same maker)
+            makers.dedup_by(|a, b| lcc_catalog::names::sort_key(a) == lcc_catalog::names::sort_key(b));
             for m in makers {
                 if ui.pick_label(make.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(m)), m).clicked() {
                     app.ui.lens_pick_make = Some(m.to_string());
@@ -4447,11 +4489,7 @@ pub(crate) fn reload_preview_only(app: &mut LccApp, ctx: &egui::Context, id: Pho
 }
 
 pub(crate) fn reset_tip(keymap: &crate::shortcuts::Keymap, mac: bool) -> String {
-    let base = crate::i18n::tr("Reset all edits");
-    match crate::shortcuts::shortcut_of(keymap, "develop.reset") {
-        Some(sc) => format!("{base} ({})", crate::menubar::shortcut_text(sc, mac)),
-        None => base.to_string(),
-    }
+    crate::widgets::command_tooltip_for(mac, "Reset all edits", crate::shortcuts::shortcut_of(keymap, "develop.reset"))
 }
 
 pub(crate) const CLIPPING_PREVIEW_REST_S: f64 = 0.3;

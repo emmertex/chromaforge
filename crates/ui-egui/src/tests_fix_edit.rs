@@ -413,3 +413,128 @@ fn both_layouts_list_the_same_point_color_sliders() {
     }
     assert_eq!(lists[0], lists[1], "the same sliders in Classic and in Compact");
 }
+
+// ================================================================================================ the Edit panel, second half (B2b)
+
+// ------------------------------------------------------------------------------------------------ Color Grading (#37)
+
+/// #37: Color Grading's tabs and wheels are one table: every stored mode resolves to its own tab, a mode no tab has (a stale or a
+/// hand-edited one) reads as the 3-way view, and the wheels come in the order the history, the eyes and the picture use, each
+/// reading its own wheel of the settings.
+#[test]
+fn the_grading_tabs_are_one_table_every_mode_resolves_in() {
+    use crate::panels::edit::{GRADING_TABS, grading_tab, grading_wheels};
+    for t in &GRADING_TABS {
+        assert_eq!(grading_tab(t.key).key, t.key, "{} is its own tab", t.key);
+    }
+    for stale in ["", "nope", "Shadows", "3WAY", "global"] {
+        assert_eq!(grading_tab(stale).key, "3way", "{stale:?} falls back to the 3-way view");
+    }
+    let wheels: Vec<_> = grading_wheels().collect();
+    assert_eq!(wheels.iter().map(|(t, _)| t.key).collect::<Vec<_>>(), ["shadows", "midtones", "highlights"]);
+    assert_eq!(wheels.iter().map(|(_, w)| w.index).collect::<Vec<_>>(), [0, 1, 2]);
+    let mut g = lcc_develop::ColorGrading::default();
+    g.shadows.hue = 10.0;
+    g.midtones.hue = 20.0;
+    g.highlights.hue = 30.0;
+    assert_eq!(wheels.iter().map(|(_, w)| (w.get)(&g).hue).collect::<Vec<_>>(), [10.0, 20.0, 30.0], "each tab reads its own wheel");
+    // every tab that shows one wheel has a slider set in the controls
+    for (t, _) in wheels {
+        for part in ["hue", "sat", "lum"] {
+            assert!(lcc_develop::controls::find(&format!("grading.{}.{part}", t.key)).is_some(), "grading.{}.{part}", t.key);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Quick Develop (#38, #39, #198)
+
+/// #39: the words of a step key are the step to two decimals with its sign and no tail: a third of a stop reads `-0.33`, not
+/// the float's sixteen digits.
+#[test]
+fn a_quick_develop_step_is_told_in_two_decimals() {
+    use crate::panels::quick_develop::step_tip;
+    assert_eq!(step_tip("Exposure", -1.0 / 3.0), "Exposure -0.33 on every selected photo");
+    assert_eq!(step_tip("Exposure", 1.0 / 3.0), "Exposure +0.33 on every selected photo");
+    assert_eq!(step_tip("Exposure", 1.0), "Exposure +1 on every selected photo");
+    assert_eq!(step_tip("Clarity", 5.0), "Clarity +5 on every selected photo");
+    assert_eq!(step_tip("Temperature", -500.0), "Temperature -500 on every selected photo");
+    assert_eq!(step_tip("Exposure", 0.004), "Exposure +0 on every selected photo", "a step that rounds to nothing has no minus");
+    assert_eq!(step_tip("Exposure", -0.004), "Exposure +0 on every selected photo");
+}
+
+/// #38 (#198): the Edit panel's Quick Develop grid is the Quick Develop panel's rows: the same controls with the same steps (so
+/// Tint is there), four keys each, and the keys are the ones that panel names.
+#[test]
+fn the_edit_panels_quick_develop_grid_is_the_quick_develop_panels_rows() {
+    use crate::panels::quick_develop::step_rows;
+    let mut app = app();
+    let ids: Vec<u64> = app.session.visible_cloned().iter().take(2).map(|id| id.0).collect();
+    app.run("library.select", json!({"ids": ids})).expect("a selection of two");
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    let photo = app.session.active().expect("one of them is active");
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    let mut keys = Vec::new();
+    for frame in 0..3 {
+        let raw = crate::headless::HeadlessView::raw_input(egui::vec2(380.0, 4000.0), 1.0, frame as f64 / 60.0, vec![]);
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::edit::show(&mut app, ui, photo));
+        });
+        out.textures_delta.clear();
+        keys = crate::widgets::take_registry(&ctx).into_iter().map(|(w, _)| w).filter(|w| w.starts_with("button:quick-")).collect();
+    }
+    let rows: Vec<_> = step_rows().collect();
+    assert!(rows.iter().any(|(_, ctl, ..)| *ctl == "wb.tint"), "the premise: the panel's table has Tint");
+    assert_eq!(keys.len(), rows.len() * 4, "four keys for each row of the table: {keys:?}");
+    for (_, ctl, ..) in &rows {
+        for txt in ["◀◀", "◀", "▶", "▶▶"] {
+            assert!(keys.contains(&format!("button:quick-{ctl}-{txt}")), "{ctl} {txt}: {keys:?}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ paths of develop.merge (#135)
+
+/// #135: every setting the panels merge by path is a field the settings really have: merged with a value that is not its default, it
+/// reads back at the same path (several of them are left out of the JSON at their default, so only a non-default one proves the
+/// field). A rename of a settings field fails here and not as a toggle that silently does nothing.
+#[test]
+fn every_path_the_panels_merge_is_a_field_of_the_settings() {
+    use crate::panels::edit::{
+        BASE_CURVE, CAMERA_COLOUR, CAMERA_LOCAL_TONE, CONSTRAIN_CROP, CONTRAST_MODE, DEVELOP_PATHS, GLOW_MODE, LENS_CORRECTIONS, MergePath,
+        REMOVE_CA, REMOVE_HOT_PIXELS, VIGNETTE_STYLE,
+    };
+    // each path with a value that differs from the settings' default
+    let samples = [
+        (VIGNETTE_STYLE, json!("paintOverlay")),
+        (GLOW_MODE, json!("add")),
+        (REMOVE_HOT_PIXELS, json!(true)),
+        (REMOVE_CA, json!(true)),
+        (LENS_CORRECTIONS, json!(true)),
+        (CAMERA_LOCAL_TONE, json!(true)),
+        (CAMERA_COLOUR, json!("colorimetric")),
+        (BASE_CURVE, json!("base:Linear")),
+        (CONTRAST_MODE, json!("rgb")),
+        (CONSTRAIN_CROP, json!(true)),
+    ];
+    let default = lcc_develop::DevelopSettings::default();
+    for (path, value) in &samples {
+        let merged = default.merged(&path.params(value.clone())["settings"]).expect("the value merges");
+        let back = serde_json::to_value(merged).expect("the settings serialize");
+        assert_eq!(back[path.section][path.field], *value, "{path:?} is a field of the settings: {}", back[path.section]);
+        let before = serde_json::to_value(&default).expect("the settings serialize");
+        assert_ne!(before[path.section][path.field], *value, "{path:?}: the sample is not the default");
+    }
+    // the table is the list of those, once each, and each runs as the command the panels use
+    let mut seen = std::collections::HashSet::new();
+    let mut h = edit_panel();
+    for path in DEVELOP_PATHS {
+        let MergePath { section, field, .. } = path;
+        assert!(seen.insert((section, field)), "{section}.{field} is listed once");
+        let (_, value) = samples.iter().find(|(p, _)| *p == path).unwrap_or_else(|| panic!("{path:?} has a sample"));
+        let r = h.request("engine.execute", json!({"command": "develop.merge", "params": path.params(value.clone())}), T);
+        assert_eq!(r["ok"], true, "{path:?}: {r}");
+    }
+    assert_eq!(seen.len(), samples.len(), "no path without a sample, no sample without a path");
+}
