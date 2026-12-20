@@ -23,6 +23,8 @@ pub mod app_store;
 pub mod apple_photos;
 pub mod availability;
 mod background_merge;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backup_task;
 pub mod base64;
 pub mod base_curves;
 pub(crate) mod bg_refresh;
@@ -101,6 +103,7 @@ mod import_move;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod instance;
 mod io_sched;
+pub mod job_memory;
 pub mod legacy;
 pub mod lens_download;
 pub mod lens_profiles;
@@ -114,6 +117,7 @@ mod lightroom_print;
 pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
+pub mod linear_dng;
 pub mod link;
 pub mod logging;
 pub mod machine_test;
@@ -143,16 +147,24 @@ pub mod preset_xmp;
 pub mod presets;
 mod presets_save;
 pub mod presets_smart;
+pub mod pressure_watch;
 pub mod profile_bodies;
 pub mod profile_edits;
 pub mod profile_refs;
 pub mod proof;
 pub mod quality_scan;
 pub mod raw_decoder;
+pub mod refusal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 pub mod rename;
 pub mod render_dng;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_caches;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_session;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_task;
 pub mod run_presets;
 pub mod scene_disk;
 pub mod sched;
@@ -170,6 +182,7 @@ mod source_colour;
 #[cfg(not(target_arch = "wasm32"))]
 mod source_colour_scan;
 pub mod source_report;
+pub mod spill;
 pub mod subject_store;
 pub mod sync;
 mod sync_same;
@@ -192,9 +205,11 @@ pub mod xmp_look;
 
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use cmd::catalog::caches_left_out as catalog_backup_left_out;
 pub use cmd::plugin_filters::ROLL_KEY;
 pub use cmd::{CommandInfo, CommandSpec, canonical_id, command_specs, find_command};
-pub use errors::{AiModel, ErrorKind};
+pub use errors::{AiModel, ErrorKind, add_error_fields};
 pub use fonts::{CraftFont, craft_fonts};
 use lcc_catalog::{Catalog, Filter, Op, PhotoId, Sort};
 use lcc_develop::DevelopSettings;
@@ -251,13 +266,24 @@ pub enum EngineError {
     /// offers its download (terms first) on [`ErrorKind::ModelMissing`], not on the message.
     #[error("{msg}")]
     ModelMissing { model: AiModel, msg: String },
+    /// The job needs more than this computer can give it; `refusal` has the figures.
+    #[error("{msg}")]
+    ResourceLimit { refusal: refusal::Refusal, msg: String },
+    /// The job is large enough to ask about first; nothing ran. `review` says how large.
+    #[error("{msg}")]
+    NeedsConfirmation { review: lcc_print::review::Review, msg: String },
     #[error("{0}")]
     Other(String),
 }
 
-/// The diagnostics outcome of an engine error (issue #1363): a cancel is `cancelled`, anything else `failed`.
+/// The diagnostics outcome of an engine error (issue #1363): a cancel, or a job that waits for a yes, is
+/// `cancelled` (nothing ran); anything else `failed`.
 pub(crate) fn diag_outcome(e: &EngineError) -> lcc_diag::Outcome {
-    if matches!(e, EngineError::Cancelled(_)) { lcc_diag::Outcome::Cancelled } else { lcc_diag::Outcome::Failed }
+    if matches!(e, EngineError::Cancelled(_) | EngineError::NeedsConfirmation { .. }) {
+        lcc_diag::Outcome::Cancelled
+    } else {
+        lcc_diag::Outcome::Failed
+    }
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -410,6 +436,10 @@ pub struct Session {
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
+    /// How many edits Auto Sync has carried to the other selected photos outside a slider drag (a
+    /// click on a slider track, a typed value, a key step). A frontend that sees it change knows the
+    /// other photos' pictures are out of date and waits for the edits to pause before rendering them.
+    pub synced_edits: u64,
     /// The values Auto (`develop.auto`) last set on each photo this session: while a photo's tone
     /// sliders still hold them, Auto is shown as applied ([`Session::auto_is_current`]). Not saved.
     pub auto_applied: std::collections::HashMap<PhotoId, [f64; 8]>,
@@ -573,6 +603,26 @@ pub struct Session {
     /// Showing files in the file manager and starting other programs ([`desktop`]); headless
     /// harnesses swap in a [`desktop::Recorder`] so tests never open desktop windows.
     pub desktop: std::sync::Arc<dyn desktop::Desktop>,
+    /// A backup of the open library being built on a thread of its own ([`Session::start_backup`]): while it is there
+    /// the library holds still.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) backup: Option<backup_task::BackupTask>,
+    /// See [`Session::hold_backup_start`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) backup_start_held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The folder of the library this session closed for a restore ([`Session::close_for_restore`]) and has not reopened: the
+    /// session holds no library, its stores forgot what they held, and no command but the restore's own runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restoring: Option<std::path::PathBuf>,
+    /// The library of [`Session::restoring`] was left closed: nothing is restoring it any more.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore_left_closed: bool,
+    /// The restore under way is of a library that was not open: one that does not happen leaves it closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore_of_closed: bool,
+    /// A restore being made on a thread of its own ([`Session::start_restore`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) restore: Option<restore_task::RestoreTask>,
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
@@ -901,6 +951,12 @@ pub struct Session {
     presets_saver: Option<presets_save::Saver>,
     /// Moves a file to the system trash (`photo.deleteFromDisk`). `None` in wasm and sessions without a filesystem.
     pub trash: Option<disk_delete::TrashFn>,
+    /// What `app.jobMemoryOverride` set for renders (bytes), for this session.
+    pub job_memory_override: Option<u64>,
+    /// The paper a print may use before it is asked about (mm², `app.printConfirmArea`).
+    pub print_confirm_area_mm2: u64,
+    /// Where a print too large for memory keeps its renders ([`spill`]); `None` where there is no such folder.
+    pub scratch_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Session {
@@ -991,6 +1047,7 @@ impl Session {
             catalog: Catalog::new(),
             source: LibrarySource::All,
             memories_day: "09-30".to_string(),
+            synced_edits: 0,
             source_history: Default::default(),
             filter: Filter::default(),
             shelved_filter: None,
@@ -1067,6 +1124,18 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             updater: Default::default(),
             desktop: desktop::default_desktop(),
+            #[cfg(not(target_arch = "wasm32"))]
+            backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            backup_start_held: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            restoring: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            restore_left_closed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            restore_of_closed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            restore: None,
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1204,6 +1273,9 @@ impl Session {
             background_saves: false,
             presets_saver: None,
             trash: None,
+            job_memory_override: None,
+            print_confirm_area_mm2: lcc_print::review::CONFIRM_AREA_MM2,
+            scratch_dir: spill::default_root(),
         }
     }
 
@@ -1219,10 +1291,68 @@ impl Session {
         s
     }
 
+    /// Commands that are not journaled but write the library's files or its catalog all the same (a scan's record, a job's
+    /// results, another device's changes): a backup in the making holds them too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const WRITES_BESIDE_THE_JOURNAL: &'static [&'static str] = &[
+        "denoise.pump",
+        "enhance.pump",
+        "faces.pump",
+        "focus.pump",
+        "folder.metadataPump",
+        "immich.setSync",
+        "immich.sync",
+        "remote.pump",
+        "sync.answer",
+        "sync.now",
+        "sync.take",
+    ];
+
+    /// The web build builds no backup beside the session and restores through its host.
+    #[cfg(target_arch = "wasm32")]
+    pub fn backup_running(&self) -> bool {
+        false
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn restore_running(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn closed_for_restore(&self, id: &str) -> EngineError {
+        EngineError::Other(if self.restore_stopped().is_some() {
+            format!("the library is closed: its restore did not leave it open. Open it again before `{id}` can run")
+        } else {
+            format!("the library is being restored; `{id}` can run when it is open again")
+        })
+    }
+
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let id = &*cmd::canonical_id(id);
+        #[cfg(any(test, feature = "test-support"))]
+        if id == refusal::TEST_COMMAND {
+            return Err(refusal::test_error(params));
+        }
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        // a backup being built is of the library as it was when it started: nothing that changes it runs meanwhile
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.backup.is_some()
+            && (spec.journal || id.starts_with("catalog.") || Self::WRITES_BESIDE_THE_JOURNAL.contains(&id))
+            && !matches!(id, "catalog.info" | "activity.cancel")
+        {
+            return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
+        }
+        // the library is closed for a restore, which is the only thing that runs until it is open again
+        #[cfg(not(target_arch = "wasm32"))]
+        // (a library a restore left closed can still be asked what backups it has)
+        if self.restoring.is_some()
+            && !id.starts_with("catalog.restore")
+            && id != "activity.cancel"
+            && !(id == "catalog.backups" && self.restore_stopped().is_some())
+        {
+            return Err(self.closed_for_restore(id));
+        }
         // a command that validates the photos a call names isn't held back by the selection
         cmd::video_gate_call(self, id, params).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
         if !(spec.explicit_targets && cmd::names_photos(params)) {
@@ -1241,6 +1371,14 @@ impl Session {
     /// panic guard, auto versions, XMP sidecar auto-write and the durable save (a failed save is
     /// `NotSaved`). Not journaled. The app's import task commits its batches this way.
     pub fn execute_fn(&mut self, id: &str, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.backup.is_some() {
+            return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.restoring.is_some() && !id.starts_with("catalog.restore") {
+            return Err(self.closed_for_restore(id));
+        }
         self.run_command(id, None, f)
     }
 
@@ -1993,8 +2131,12 @@ impl Session {
         let mut ops = vec![self.develop_op(id, (*settings).clone(), label).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?];
         let (synced, compute) = self.auto_sync_ops(id, &requested, label, &own_auto);
         ops.extend(synced);
+        let carried = ops.len() > 1;
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         self.commit(label, op)?;
+        if carried {
+            self.synced_edits = self.synced_edits.wrapping_add(1);
+        }
         // AI masks Auto Sync carried over are computed on each photo from its own pixels
         for x in compute {
             let _ = if self.segmenter.background { self.compute_masks_later(x, false).map(|_| ()) } else { self.compute_masks(x, false).map(|_| ()) };
@@ -2146,6 +2288,10 @@ impl Session {
         let crop_changed = old.crop != new_crop;
         let adims = cmd::develop::crop_dims(self, id);
         let ainfo = self.source_info(id);
+        // (a raw file shown from its embedded preview reads as no raw in its facts, and is one)
+        let is_raw =
+            |x: PhotoId, info: &lcc_pipeline::SourceInfo| info.raw || self.catalog.photo(x).is_some_and(|p| p.kind == lcc_catalog::MediaKind::Raw);
+        let a_raw = is_raw(id, &ainfo);
         let mut compute = Vec::new();
         let ops = self
             .selection
@@ -2158,7 +2304,9 @@ impl Session {
                 if wb_changed {
                     // each photo on its own scale: Kelvin on a raw with one, relative elsewhere
                     lcc_pipeline::local::normalize_wb(&mut synced, &self.source_info(x));
-                    sync_same::synced_wb(&ainfo, old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
+                    let oinfo = self.source_info(x);
+                    let o_raw = is_raw(x, &oinfo);
+                    sync_same::synced_wb(&ainfo, old, new, &oinfo, &d, own_auto.get(&x).copied(), (a_raw, o_raw), &mut synced);
                 }
                 if crop_changed {
                     synced.crop = sync_same::synced_crop(&new_crop, adims, cmd::develop::crop_dims(self, x));
@@ -3215,6 +3363,12 @@ mod tests_autosync_wb;
 #[cfg(test)]
 mod tests_background_merge;
 #[cfg(test)]
+mod tests_backup_baseline;
+#[cfg(test)]
+mod tests_backup_quiesce;
+#[cfg(test)]
+mod tests_backup_task;
+#[cfg(test)]
 mod tests_brightness;
 #[cfg(test)]
 mod tests_browse_profile;
@@ -3275,6 +3429,10 @@ mod tests_export_batch;
 mod tests_export_binning;
 #[cfg(test)]
 mod tests_export_group;
+#[cfg(test)]
+mod tests_export_metadata_baseline;
+#[cfg(test)]
+mod tests_export_metadata_custom;
 #[cfg(test)]
 mod tests_export_new_files;
 #[cfg(test)]
@@ -3371,6 +3529,8 @@ mod tests_lightroom_history;
 #[cfg(test)]
 mod tests_lightroom_publish;
 #[cfg(test)]
+mod tests_linear_dng;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_marketplace;
 #[cfg(test)]
@@ -3405,6 +3565,8 @@ mod tests_people_masks;
 mod tests_people_scope;
 #[cfg(test)]
 mod tests_persist;
+#[cfg(test)]
+mod tests_pixel_shift_repair;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_plugin_background;
@@ -3449,6 +3611,18 @@ mod tests_render_lens;
 #[cfg(test)]
 mod tests_repair_defaults;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_caches;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_commands;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_open;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_session;
+#[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]
 mod tests_sched;
@@ -3460,6 +3634,8 @@ mod tests_select_menu;
 mod tests_sensor;
 #[cfg(test)]
 mod tests_sensor_crop;
+#[cfg(test)]
+mod tests_sensor_noise;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]

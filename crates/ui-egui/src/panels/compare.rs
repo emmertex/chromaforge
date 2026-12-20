@@ -188,8 +188,18 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     let resp = ui.interact(area, egui::Id::new(("cull-tile", slot_index(slot), id.0)), Sense::click_and_drag());
     crate::widgets::announce(&resp, app.session.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return (area, resp) };
-    let caption_h = 26.0;
-    let img_area = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h));
+    // the new look: the same frame, greys and foot as a cell of the grid
+    let look = if app.compact() { Some(crate::look::style_of(ui)) } else { None };
+    let active = app.session.selection.active == Some(id);
+    let caption_h = look.map_or(26.0, |s| s.grid.grid_marks + 2.0 * s.grid.step);
+    let img_area = match look {
+        Some(s) => {
+            let [_, _, chosen, top] = s.cell;
+            ui.painter().rect_filled(area, 0.0, if active { top } else { chosen });
+            Rect::from_min_max(area.min + vec2(s.grid.pad, s.grid.pad), pos2(area.right() - s.grid.pad, area.bottom() - caption_h))
+        }
+        None => Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - caption_h)),
+    };
     let frame = lcc_pipeline::geometry::Frame::with_lens(
         photo.width.max(1) as usize,
         photo.height.max(1) as usize,
@@ -261,8 +271,9 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     if app.ui.settings.focus_point {
         super::detail::draw_focus_point(&p, display, &photo, &format!("compare:focusPoint:{}", id.0));
     }
-    let active = app.session.selection.active == Some(id);
-    if active {
+    if active && look.is_some() {
+        crate::look::Draw::of(ui).thumb_over(display.intersect(img_area), None, true);
+    } else if active {
         super::grid::selection_ring(&p, &t, display.intersect(img_area.shrink(3.0)), lcc_engine::SelectionState::Active);
     }
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) {
@@ -287,6 +298,13 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
             super::detail::loupe_pill(ui, img_area, over, None, &format!("compare:rendering:{i}"), crate::i18n::tr("Rendering…"), false);
         }
     }
+    if let Some(s) = look {
+        look_caption(ui, s, &photo, label, area, active);
+        register(ui.ctx(), format!("cull:{}", id.0), display);
+        return (display, resp);
+    }
+    // caption: label · file name · stars · flag · colour label
+    // caption right under the image (at the bottom when zoomed in)
     let cap_top = (display.bottom() + 2.0).min(img_area.bottom());
     let cap = Rect::from_min_max(pos2(img.left().max(area.left()), cap_top), pos2(area.right(), cap_top + caption_h));
     let pt = ui.painter();
@@ -326,6 +344,62 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     }
     register(ui.ctx(), format!("cull:{}", id.0), display);
     (display, resp)
+}
+
+/// The foot of a Compare, Survey or Reference tile in the new look: the label and file name, then the
+/// stars, flag and colour label, on the same strip a grid cell has (white under a pick, black under a reject).
+fn look_caption(ui: &egui::Ui, s: &'static crate::look::Style, photo: &lcc_catalog::Photo, label: &str, area: Rect, active: bool) {
+    let d = crate::look::Draw::of(ui);
+    let g = &s.grid;
+    let foot = Rect::from_min_max(pos2(area.left(), area.bottom() - g.grid_marks), area.max);
+    let (icon, ink) = match photo.flag {
+        Flag::Pick => {
+            d.p.add(crate::look::paint::block(d.p, foot, s.picked));
+            (Some(Icon::FlagPickFilled), s.picked_ink)
+        }
+        Flag::Reject => {
+            d.p.add(crate::look::paint::block(d.p, foot, s.rejected));
+            (Some(Icon::FlagReject), super::grid_look::on_foot(s.rejected, s.ink))
+        }
+        Flag::None => (None, s.ink),
+    };
+    let y = foot.center().y;
+    let mut x = foot.left() + g.pad;
+    let text = crate::look::parts::Text {
+        color: if photo.flag == Flag::Pick {
+            s.picked_ink
+        } else if active {
+            s.ink
+        } else {
+            s.ink_dim
+        },
+        ..d.body()
+    };
+    if !label.is_empty() {
+        let placed = d.text(
+            Rect::from_min_max(pos2(x, foot.top()), pos2(foot.right() - g.pad, foot.bottom())),
+            egui::Align::Min,
+            y,
+            crate::look::parts::Text { strong: true, ..text },
+            crate::i18n::tr(label),
+        );
+        x = placed.rect.right() + g.pad;
+    }
+    let name = photo.virtual_copy_name().map(|c| format!("{} ({c})", photo.file_name)).unwrap_or(photo.file_name.clone());
+    // the name only when the marks keep their room
+    let marks_w = 5.0 * g.tick + g.tick + 3.0 * g.step + 2.0 * g.tick;
+    let name_room = foot.right() - g.pad - marks_w - x;
+    if name_room > 60.0 {
+        let placed = d.text(
+            Rect::from_min_max(pos2(x, foot.top()), pos2(x + name_room, foot.bottom())),
+            egui::Align::Min,
+            y,
+            crate::look::parts::Text { color: if photo.flag == Flag::Pick { s.picked_ink } else { s.ink_dim }, ..d.body() },
+            &name,
+        );
+        x = placed.rect.right() + g.pad;
+    }
+    super::grid_look::foot_marks(&d, foot, x, foot.right() - g.pad, photo, icon, ink, 1.0);
 }
 
 fn slot_index(s: Slot) -> u8 {
@@ -384,7 +458,9 @@ pub fn show_compare(app: &mut LccApp, ui: &mut egui::Ui) {
         });
     }
     let mid = area.center().x;
-    ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    if !app.compact() {
+        ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    }
 }
 
 pub fn survey_columns(n: usize, area: Rect) -> usize {
@@ -479,7 +555,9 @@ pub fn show_reference(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     });
     let mid = area.center().x;
-    ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    if !app.compact() {
+        ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

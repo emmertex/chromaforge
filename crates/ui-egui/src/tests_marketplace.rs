@@ -19,8 +19,11 @@ const LOOK: &str = "test.uimarket.look";
 const ELSEWHERE: &str = "test.uimarket.elsewhere";
 
 fn plugin(id: &str, version: &str) -> Vec<u8> {
-    let manifest =
-        json!({"id": id, "name": "Market Tools", "version": version, "permissions": {"catalog": true, "network": ["api.example.org"]}}).to_string();
+    plugin_asking(id, version, json!({"catalog": true, "network": ["api.example.org"]}))
+}
+
+fn plugin_asking(id: &str, version: &str, permissions: Value) -> Vec<u8> {
+    let manifest = json!({"id": id, "name": "Market Tools", "version": version, "permissions": permissions}).to_string();
     let esc = manifest.replace('"', "\\\"");
     let src = format!(
         r#"(module (memory (export "memory") 2)
@@ -122,6 +125,7 @@ fn the_marketplace_lists_installs_and_updates() {
     window::LIVE.set(true);
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    h.app.startup_update_check = true;
     h.settle(T);
 
     open(&mut h, true, None);
@@ -214,6 +218,51 @@ fn the_marketplace_lists_installs_and_updates() {
     open(&mut h, true, Some(TOOLS));
     assert!(!has(&h, &format!("button:marketplaceRemove:{TOOLS}")) && has(&h, &format!("button:marketplaceOpenInstalled:{TOOLS}")));
 }
+/// The automatic pass starts only where the app may do network work by itself and keeps its settings: a
+/// headless session, `--memory` or `NO_PREFS` run (the host flag is off) installs nothing. Where it runs, an
+/// installed update says so with both versions and a button that goes back.
+#[test]
+fn the_automatic_pass_runs_only_on_a_host_that_may_and_says_what_it_installed_with_a_way_back() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, counting) = served_app();
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    exec(&mut h, "plugin.setAutoUpdate", json!({"id": TOOLS, "on": true}));
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    let fetched = counting.fetches();
+
+    assert!(!h.app.startup_update_check, "a headless session is not a host that may");
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.0.0"), "no automatic pass without the host's say-so");
+    assert_eq!(counting.fetches(), fetched, "and nothing fetched");
+    assert!(h.app.ui.toast_action.is_none());
+
+    h.app.startup_update_check = true;
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    let notice = h.app.ui.toast_action.clone().expect("the install is announced with a way back");
+    assert_eq!((notice.command.as_str(), &notice.params), ("plugin.rollback", &json!({"id": TOOLS})), "{notice:?}");
+    for part in [format!("Name of {TOOLS}"), "1.0.0".to_string(), "1.1.0".to_string()] {
+        assert!(notice.text.contains(&part), "{part}: {}", notice.text);
+    }
+
+    // an update that asks for more is left for the user, and the notice says why
+    h.app.ui.toast_action = None;
+    let more = json!({"catalog": true, "network": ["api.example.org", "evil.example"]});
+    market.list(TOOLS, "1.2.0", "vetted", &plugin_asking(TOOLS, "1.2.0", more), json!({}));
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"), "it stays as it is");
+    let said: Vec<String> = h.app.ui.toasts_shown().iter().map(|t| t.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("Not updated automatically") && t.contains("evil.example")), "the notice says why: {said:?}");
+}
+
 // ---- One dialog: the Plug-in Manager's Installed and Marketplace tabs ----
 
 /// Counts fetches of the marketplace index, serving what `inner` serves.
@@ -236,6 +285,74 @@ impl Counting {
     fn fetches(&self) -> usize {
         self.index.load(std::sync::atomic::Ordering::SeqCst)
     }
+}
+
+/// A fetcher whose network can be switched off: `fail` makes every fetch end as "couldn't connect", and `down` is
+/// what the shared reachability check would say after such failures. Counts the index fetches it was asked for.
+#[derive(Debug)]
+struct Offline {
+    inner: Arc<Counting>,
+    fail: std::sync::atomic::AtomicBool,
+    down: std::sync::atomic::AtomicBool,
+    attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl lcc_plugins::Fetch for Offline {
+    fn get(&self, url: &str, max: u64) -> Result<Vec<u8>, String> {
+        self.get_checked(url, max).map_err(|e| e.message)
+    }
+
+    fn get_checked(&self, url: &str, max: u64) -> Result<Vec<u8>, lcc_plugins::updates::FetchError> {
+        if Some(url) == lcc_engine::cmd::marketplace::index_url().as_deref() {
+            self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(lcc_plugins::updates::FetchError { message: "could not connect: no route to host".into(), unreachable: true });
+        }
+        self.inner.get(url, max).map_err(Into::into)
+    }
+
+    fn network_unreachable(&self) -> bool {
+        self.down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn an_unreachable_network_skips_the_fetch_on_opening_says_so_on_installed_and_the_next_opening_after_recovery_fetches() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, _market, counting) = served_app();
+    let offline = Arc::new(Offline { inner: counting, fail: true.into(), down: false.into(), attempts: 0.into() });
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_fetcher(offline.clone());
+
+    // the network is down but nothing has said so yet: opening tries, fails, and the failure is not the day's fetch
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    finish(&mut h);
+    assert_eq!(offline.attempts.load(SeqCst), 1, "opening tried the fetch");
+    assert!(lcc_engine::cmd::marketplace::refresh_due(), "a fetch that never got through leaves the index due");
+    assert_eq!(tab(&h), "installed");
+    assert!(
+        h.painted_text().iter().any(|t| t.contains("Updates from the marketplace may be out of date: could not connect")),
+        "the Installed tab says why: {:?}",
+        h.painted_text()
+    );
+
+    // now the shared check knows: the next opening uses what is saved and starts no fetch
+    offline.down.store(true, SeqCst);
+    click(&mut h, "plugin-manager:close");
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    finish(&mut h);
+    assert_eq!(offline.attempts.load(SeqCst), 1, "no fetch while the network is known to be down");
+
+    // recovered: the next opening fetches and the notice goes
+    offline.down.store(false, SeqCst);
+    offline.fail.store(false, SeqCst);
+    click(&mut h, "plugin-manager:close");
+    exec(&mut h, "plugins.manager", json!({"open": true}));
+    finish(&mut h);
+    assert_eq!(offline.attempts.load(SeqCst), 2, "the opening after recovery fetches");
+    assert!(!h.painted_text().iter().any(|t| t.contains("may be out of date")), "the notice is gone once the index is fetched");
 }
 
 /// Demo app on a served marketplace listing [`TOOLS`] and [`LOOK`] (both vetted), counting fetches.

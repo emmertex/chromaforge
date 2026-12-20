@@ -18,6 +18,9 @@ pub mod keywords;
 pub mod legacy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod library;
+pub mod library_files;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lineage;
 pub mod local;
 pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,8 +28,20 @@ mod log_writer;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use log_writer::{LogWriteFault, LogWriteHold, fail_log_writes_under, hold_log_writes_under};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod manifest;
 pub mod model;
 pub mod names;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_apply;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_caches;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_journal;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod restore_lineage;
 // Migration progress is reported from the native migration paths (library.rs, upgrade_backup.rs,
 // db.rs); on wasm32 nothing starts a migration, so its internals are unreached.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -94,6 +109,10 @@ pub enum CatalogError {
     /// Written by another app; nothing read or modified.
     #[error("this catalog was made by another app ({0}); it can't be opened here. It was left unchanged.")]
     Foreign(String),
+    /// A restore of the library was begun and did not finish (or its record can't be read): the folder is half restored and
+    /// is not opened until the restore is finished or rolled back ([`restore_apply::pending_restore`]).
+    #[error("{0}")]
+    RestorePending(String),
 }
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
@@ -286,6 +305,11 @@ pub enum Op {
     SetEmbeddedLens {
         id: PhotoId,
         lens: Option<Box<lcc_develop::EmbeddedLens>>,
+    },
+    /// Raw sensor noise measured by a decode (`Photo::sensor_noise`); bookkeeping only, not an undo step. Format v30.
+    SetSensorNoise {
+        id: PhotoId,
+        noise: Option<SensorNoiseRecord>,
     },
     /// Raw as-shot WB (Kelvin, tint) from decode/Reload; bookkeeping only.
     SetAsShotWb {
@@ -548,6 +572,11 @@ impl Catalog {
     }
 
     // ---- ids
+
+    /// The id the next photo gets: every photo id given out so far is below it.
+    pub fn next_photo_id(&self) -> u64 {
+        self.next_photo
+    }
 
     pub fn alloc_photo_id(&mut self) -> PhotoId {
         let id = PhotoId(self.next_photo.max(1));
@@ -1175,6 +1204,7 @@ impl Catalog {
             Op::SetFile { .. }
             | Op::Relink { .. }
             | Op::SetSha1 { .. }
+            | Op::SetSensorNoise { .. }
             | Op::SetExported { .. }
             | Op::SetMergeSources { .. }
             | Op::SetCompanion { .. } => self.changes.now = Aspects::FILE,
@@ -1561,6 +1591,13 @@ impl Catalog {
             Op::SetEmbeddedLens { id, lens } => {
                 let p = self.photo_mut(id)?;
                 Op::SetEmbeddedLens { id, lens: std::mem::replace(&mut p.embedded_lens, lens) }
+            }
+            Op::SetSensorNoise { id, noise } => {
+                if noise.is_some_and(|n| !n.is_valid()) {
+                    return Err(CatalogError::Invalid("sensor noise is not a measurement".into()));
+                }
+                let p = self.photo_mut(id)?;
+                Op::SetSensorNoise { id, noise: std::mem::replace(&mut p.sensor_noise, noise) }
             }
             Op::SetAsShotWb { id, wb } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
@@ -1977,6 +2014,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetAsShotWb { .. }
+        | Op::SetSensorNoise { .. }
         | Op::SetRating { .. }
         | Op::SetFlag { .. }
         | Op::SetLabel { .. }
@@ -2220,6 +2258,9 @@ mod tests_lock;
 #[cfg(test)]
 mod tests_log_thread;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_manifest;
+#[cfg(test)]
 mod tests_non_finite;
 #[cfg(test)]
 mod tests_open_writes_nothing;
@@ -2229,6 +2270,15 @@ mod tests_quality;
 mod tests_random_worlds;
 #[cfg(test)]
 mod tests_repair;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_journal;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_restore_lineage;
 #[cfg(test)]
 mod tests_robust;
 #[cfg(test)]

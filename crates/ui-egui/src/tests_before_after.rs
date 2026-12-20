@@ -127,7 +127,7 @@ fn animation_view(mode: BeforeAfter, zoom: Zoom) -> (Headless, [egui::Rect; 2], 
     h.app.ui.before_after = mode;
     h.app.ui.zoom = zoom;
     h.app.ui.pan = (0.5, 0.5);
-    h.app.ui.click_zoom = 300;
+    h.app.ui.click_zoom = 300.0;
     assert!(h.settle(SETTLE), "baseline renders settled");
     let before_id = h.app.renderer.textures[&Slot::Before].id();
     let before = h

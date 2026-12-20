@@ -19,8 +19,12 @@ use lcc_raster::{Rgb32f, Rgba8};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::creations::PrepareError;
 use crate::export_video::VideoFormat;
 use crate::media::RenderJob;
+
+/// How a timelapse needs less memory, for a refusal's message.
+pub const TIMELAPSE_SHRINK: &str = "choose a smaller frame size";
 
 /// Most photos in one timelapse.
 pub const MAX_PHOTOS: usize = 10_000;
@@ -148,6 +152,26 @@ pub struct Prepared {
     items: Vec<(String, RenderJob)>,
     /// Video clips left out.
     pub skipped: usize,
+    /// What the movie is counted for in the shared memory pool, until it is dropped.
+    _claim: crate::job_memory::Claim,
+}
+
+/// Bytes a pixel of a frame the writer encodes is counted for besides the frames below: its own planes and the
+/// reference frames an encoder keeps. An estimate: the timelapse measured at 0.79 to 0.99 of its count with it (lab
+/// repo `tools/x5-exporters`).
+pub const ENCODER_BYTES: u64 = 24;
+
+/// What a movie holds at its peak: the frame being placed, the one before it and the cross-fade between them (3
+/// frames of 12 bytes a pixel), the encoder, and, for one photo, its render at `box_px` pixels (4 bytes a pixel, 12
+/// for the frame it is placed into) and what making it takes from the largest source, of `source_px` pixels
+/// ([`crate::creations::render_transient_from`]).
+pub fn movie_need(frame_px: u64, box_px: u64, box_edge: u64, source_px: u64) -> u64 {
+    frame_px.saturating_mul(36 + ENCODER_BYTES).saturating_add(box_px.saturating_mul(16)).saturating_add(crate::creations::render_transient_from(
+        box_px,
+        box_edge,
+        source_px,
+        OutputDepth::U8,
+    ))
 }
 
 /// What a timelapse wrote.
@@ -190,13 +214,14 @@ pub fn ordered_targets(s: &mut Session, p: &Value) -> Result<Vec<PhotoId>, Strin
     Ok(ids)
 }
 
-pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
+pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, PrepareError> {
     let options = Options::parse(p)?;
     let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("missing path")?.to_string();
     s.check_write_target(&path)?;
     let ids = ordered_targets(s, p)?;
     let mut items = Vec::with_capacity(ids.len().min(MAX_PHOTOS));
     let mut skipped = 0;
+    let (mut box_px, mut box_edge, mut source_px) = (0u64, 0u64, 0u64);
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| format!("no photo {}", id.0))?;
         if ph.kind == MediaKind::Video {
@@ -204,10 +229,15 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
             continue;
         }
         if items.len() >= MAX_PHOTOS {
-            return Err(format!("a timelapse takes at most {MAX_PHOTOS} photos"));
+            return Err(format!("a timelapse takes at most {MAX_PHOTOS} photos").into());
         }
         let name = ph.file_name.clone();
         let (bw, bh) = render_box(&options, ph.width, ph.height);
+        box_px = box_px.max((bw as u64).saturating_mul(bh as u64));
+        box_edge = box_edge.max(bw.max(bh) as u64);
+        // (a photo of no known size is counted as large as its render)
+        let known = u64::from(ph.width).saturating_mul(u64::from(ph.height));
+        source_px = source_px.max(if known == 0 { (bw as u64).saturating_mul(bh as u64) } else { known });
         let job = s.export_job(id, bw, bh, OutputSpace::Srgb, OutputDepth::U8)?;
         items.push((name, job));
     }
@@ -215,9 +245,11 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
         return Err("select at least one photo (video clips are left out)".into());
     }
     if options.frames(items.len()) > MAX_FRAMES {
-        return Err(format!("the timelapse would have {} frames (at most {MAX_FRAMES})", options.frames(items.len())));
+        return Err(format!("the timelapse would have {} frames (at most {MAX_FRAMES})", options.frames(items.len())).into());
     }
-    Ok(Prepared { path, options, items, skipped })
+    let need = movie_need(u64::from(options.width).saturating_mul(u64::from(options.height)), box_px, box_edge, source_px);
+    let claim = crate::job_memory::claim_here(s.job_memory_override, need, "timelapse").map_err(PrepareError::Refusal)?;
+    Ok(Prepared { path, options, items, skipped, _claim: claim })
 }
 
 /// The box a photo renders into: the frame for fit; for fill, large enough that the photo
@@ -349,15 +381,20 @@ impl Prepared {
 }
 
 /// `export.timelapse` on the calling thread, with an activity row whose ✕ stops it.
-pub fn run_command(s: &mut Session, p: &Value) -> Result<Value, String> {
-    let prepared = prepare(s, p)?;
+pub fn run_command(s: &mut Session, p: &Value) -> crate::Result<Value> {
+    let prepared = prepare(s, p).map_err(|e| match e {
+        PrepareError::Failed(msg) => crate::cmd::bad("export.timelapse", msg),
+        refusal => refusal.into_engine("this timelapse", TIMELAPSE_SHRINK),
+    })?;
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let row = s.activity.start("export", "Exporting timelapse", crate::activity::Cancel::Flag(cancel.clone()));
     let total = prepared.len() as u64;
     row.progress(0, total);
-    let rep = prepared.run(&cancel, &mut |done, name| {
-        row.progress(done as u64, total);
-        row.detail(name);
-    })?;
+    let rep = prepared
+        .run(&cancel, &mut |done, name| {
+            row.progress(done as u64, total);
+            row.detail(name);
+        })
+        .map_err(|e| crate::cmd::bad("export.timelapse", e))?;
     Ok(rep.json())
 }

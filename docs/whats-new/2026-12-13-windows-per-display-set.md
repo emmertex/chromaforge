@@ -1,0 +1,4 @@
+### Windows come back after a monitor is unplugged and plugged in again
+- Each library now remembers its windows for every set of displays you have used it with (up to 16, the least recently used forgotten first). Unplug a monitor, plug it in again, wake the Mac from sleep or restart, and the main window and the Secondary Display return to where they were on that set of displays, in the same screen mode.
+- A set of displays the library has not seen keeps the windows where they are, brings one that was left out of reach onto a display that is there, and starts a record for the new set. A full screen window whose display is gone returns to a normal window; the earlier set's record is not changed by it.
+- Nothing is saved while the displays are changing (a monitor takes a few seconds to wake), so a window the system moves by itself is never taken for one you moved. This is macOS only for now.

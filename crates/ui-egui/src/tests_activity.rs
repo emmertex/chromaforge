@@ -516,7 +516,7 @@ fn quit_anyway_with_nothing_left_running_closes_at_once() {
     // the task ends while the prompt is open: nothing is left to wait for
     drop(g);
     click(&mut h, "button:quitAnyway");
-    assert!(h.app.quit_drain.is_none(), "no draining state");
+    assert!(h.app.task_drain.is_none(), "no draining state");
     assert!(h.quit_requested(), "the window closes at once");
 }
 
@@ -524,16 +524,16 @@ fn quit_anyway_with_nothing_left_running_closes_at_once() {
 fn quit_anyway_waits_for_a_task_that_stops_in_time() {
     let mut h = demo();
     let g = quit_anyway_with_a_stubborn_task(&mut h);
-    assert!(g.is_cancelled() && h.app.quit_drain.is_some() && !h.quit_requested(), "it waits for the task");
+    assert!(g.is_cancelled() && h.app.task_drain.is_some() && !h.quit_requested(), "it waits for the task");
     assert!(!has(&h, "button:quitAnyway"), "the buttons are gone while it waits");
     // a second quit request (the OS, the Dock) doesn't restart the wait
-    let started = h.app.quit_drain.as_ref().map(|d| d.started);
+    let started = h.app.task_drain.as_ref().map(|d| d.started);
     assert!(!crate::panels::notices::may_close(&mut h.app));
-    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started);
+    assert_eq!(h.app.task_drain.as_ref().map(|d| d.started), started);
     drop(g);
     h.step();
     h.step();
-    assert!(h.app.quit_drain.is_none() && h.quit_requested());
+    assert!(h.app.task_drain.is_none() && h.quit_requested());
 }
 
 #[test]
@@ -542,12 +542,12 @@ fn quit_anyway_ends_when_the_timer_runs_out_and_the_log_names_the_task() {
     let g = quit_anyway_with_a_stubborn_task(&mut h);
     assert!(!h.quit_requested());
     // the app's timer, run out
-    if let Some(d) = h.app.quit_drain.as_mut() {
+    if let Some(d) = h.app.task_drain.as_mut() {
         d.started = -1.0e9;
     }
     h.step();
     h.step();
-    assert!(h.app.quit_drain.is_none() && h.quit_requested(), "the process ends with the task still running");
+    assert!(h.app.task_drain.is_none() && h.quit_requested(), "the process ends with the task still running");
     drop(g);
 }
 
@@ -563,11 +563,11 @@ fn quit_with_only_a_task_that_must_finish_asks_and_waits_for_it() {
     assert!(text.contains("Moving 3 photos") && text.contains("can't be stopped"), "the prompt names it and says it can't be stopped: {text}");
     assert!(!text.contains("Quitting stops"), "and doesn't promise that quitting stops it: {text}");
     click(&mut h, "button:quitAnyway");
-    assert!(h.app.quit_drain.is_some() && !h.quit_requested(), "Quit Anyway waits for it");
+    assert!(h.app.task_drain.is_some() && !h.quit_requested(), "Quit Anyway waits for it");
     drop(g);
     h.step();
     h.step();
-    assert!(h.app.quit_drain.is_none() && h.quit_requested(), "and quits once it has finished");
+    assert!(h.app.task_drain.is_none() && h.quit_requested(), "and quits once it has finished");
 }
 
 /// A task that can't be stopped never holds Quit past the app's timer.
@@ -580,12 +580,12 @@ fn a_task_that_must_finish_holds_quit_no_longer_than_the_timer() {
     click(&mut h, "button:quitAnyway");
     assert!(!h.quit_requested());
     // the app's timer, run out
-    if let Some(d) = h.app.quit_drain.as_mut() {
+    if let Some(d) = h.app.task_drain.as_mut() {
         d.started = -1.0e9;
     }
     h.step();
     h.step();
-    assert!(h.app.quit_drain.is_none() && h.quit_requested(), "the process ends with the task still running");
+    assert!(h.app.task_drain.is_none() && h.quit_requested(), "the process ends with the task still running");
     // the host answers the app's close with a close request, as a real window does: it isn't asked again
     h.host_close = true;
     h.step();
@@ -661,7 +661,7 @@ fn a_task_started_during_the_wait_does_not_raise_the_tasks_question_again() {
     drop(g);
     h.step();
     h.step();
-    assert!(h.app.quit_drain.is_none() && h.app.quit_prompt.is_none(), "no second question: {:?}", h.app.quit_prompt);
+    assert!(h.app.task_drain.is_none() && h.app.quit_prompt.is_none(), "no second question: {:?}", h.app.quit_prompt);
     assert!(h.quit_requested(), "the wait ended, so the window closes");
     assert!(!h.app.quit_tasks_answered, "the answer is for this quit only");
     assert!(late.is_cancelled(), "the late task was asked to stop before the app ends");
@@ -674,7 +674,7 @@ fn the_spinner_joins_the_card_at_half_a_second() {
     let g = quit_anyway_with_a_stubborn_task(&mut h);
     let shapes_at = |h: &mut Headless, elapsed: f64| {
         let now = h.view.ctx.input(|i| i.time);
-        if let Some(d) = h.app.quit_drain.as_mut() {
+        if let Some(d) = h.app.task_drain.as_mut() {
             d.started = now - elapsed;
             d.timeout = lcc_engine::activity::QUIT_DRAIN * 1_000_000_000; // the timer stays out of it
         }
@@ -697,12 +697,12 @@ fn the_wait_shows_a_spinner_after_half_a_second_and_refuses_input() {
     h.app.ui.fullscreen = true;
     let g = quit_anyway_with_a_stubborn_task(&mut h);
     // under the threshold the prompt looks as it did
-    if let Some(d) = h.app.quit_drain.as_mut() {
+    if let Some(d) = h.app.task_drain.as_mut() {
         d.started = f64::MAX / 2.0; // just begun, by any clock
     }
     h.step();
     assert!(h.painted_text().join("\n").contains("Waiting for"), "the card is up from the first frame, so the dim layer doesn't flicker");
-    if let Some(d) = h.app.quit_drain.as_mut() {
+    if let Some(d) = h.app.task_drain.as_mut() {
         d.started = -1.0e9;
         d.timeout = lcc_engine::activity::QUIT_DRAIN * 1_000_000_000; // past the spinner threshold, not the timer
     }
@@ -719,7 +719,7 @@ fn the_wait_shows_a_spinner_after_half_a_second_and_refuses_input() {
     h.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
     h.step();
     h.step();
-    assert!(h.app.quit_drain.is_some() && !h.quit_requested() && g.is_cancelled(), "Esc leaves the wait as it was");
+    assert!(h.app.task_drain.is_some() && !h.quit_requested() && g.is_cancelled(), "Esc leaves the wait as it was");
     assert_eq!(before, (h.app.ui.fullscreen, h.app.ui.dialog.is_some(), h.app.ui.tool.clone()), "nothing beneath the prompt reacted");
     assert!(h.app.ui.fullscreen, "Esc didn't leave full screen beneath the prompt");
     drop(g);
@@ -1400,7 +1400,7 @@ fn the_watchdog_ends_the_process_when_the_frame_loop_cannot() {
     let flag = ended.clone();
     let ctx = egui::Context::default();
     let ms = Duration::from_millis;
-    let drain = crate::QuitDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), move || {
+    let drain = crate::TaskDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), move || {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     std::thread::sleep(ms(400));
@@ -1415,7 +1415,7 @@ fn a_drain_that_ends_normally_stops_the_watchdog() {
     let flag = ended.clone();
     let ctx = egui::Context::default();
     let ms = Duration::from_millis;
-    let drain = crate::QuitDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), move || {
+    let drain = crate::TaskDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), move || {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     drop(drain); // the frame loop ended the wait
@@ -1432,16 +1432,16 @@ fn a_drain_the_frame_loop_has_ended_stops_the_watchdog_while_it_still_saves() {
     let ms = Duration::from_millis;
     // the drain the frame loop steps, with a watchdog on short times
     let now = h.view.ctx.input(|i| i.time);
-    let drain = crate::QuitDrain::start_with(now, &h.view.ctx, &h.app.session.activity, ms(30), ms(30), move || {
+    let drain = crate::TaskDrain::start_with(now, &h.view.ctx, &h.app.session.activity, ms(30), ms(30), move || {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     // something else holds a clone, as `show` does while the quit's saves run: dropping can't be what stops the watchdog
     let held = drain.clone();
-    h.app.quit_drain = Some(drain);
+    h.app.task_drain = Some(drain);
     drop(g);
     h.step();
     h.step();
-    assert!(h.app.quit_drain.is_none() && h.quit_requested(), "the frame loop ended the wait");
+    assert!(h.app.task_drain.is_none() && h.quit_requested(), "the frame loop ended the wait");
     std::thread::sleep(ms(400));
     assert!(!ended.load(std::sync::atomic::Ordering::SeqCst), "the watchdog stood down when the wait was over");
     drop(held);
@@ -1468,9 +1468,9 @@ fn the_wait_ignores_dropped_files_and_holds_the_native_menu_back() {
     assert_eq!(crate::keyboard::menu_choice(owner, "view.zoomIn", Some("Cmd+="), false), crate::keyboard::MenuChoice::Drop);
     assert_eq!(crate::keyboard::menu_choice(owner, "app.quit", None, false), crate::keyboard::MenuChoice::Run);
     // …and the Quit it lets through (the host asks may_close) neither closes nor restarts the wait
-    let started = h.app.quit_drain.as_ref().map(|d| d.started);
+    let started = h.app.task_drain.as_ref().map(|d| d.started);
     assert!(!crate::panels::notices::may_close(&mut h.app));
-    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started);
+    assert_eq!(h.app.task_drain.as_ref().map(|d| d.started), started);
     drop(g);
 }
 
@@ -1487,7 +1487,7 @@ fn the_watchdog_wakes_the_ui_at_the_timer_before_it_ends_anything() {
     let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = ended.clone();
     let ms = Duration::from_millis;
-    let drain = crate::QuitDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(2000), move || {
+    let drain = crate::TaskDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(2000), move || {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     std::thread::sleep(ms(400));
@@ -1505,7 +1505,7 @@ fn the_watchdog_really_ends_the_process() {
     if std::env::var_os("LCC_QUIT_WATCHDOG_CHILD").is_some() {
         let ctx = egui::Context::default();
         let ms = Duration::from_millis;
-        let _drain = crate::QuitDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), crate::end_process);
+        let _drain = crate::TaskDrain::start_with(0.0, &ctx, &h.app.session.activity, ms(30), ms(30), crate::end_process);
         std::thread::sleep(Duration::from_secs(20));
         panic!("the watchdog did not end the process");
     }
@@ -1527,15 +1527,15 @@ fn the_window_answers_the_os_during_the_wait() {
     let mut h = demo();
     let g = quit_anyway_with_a_stubborn_task(&mut h);
     h.step();
-    let started = h.app.quit_drain.as_ref().map(|d| d.started);
+    let started = h.app.task_drain.as_ref().map(|d| d.started);
     // a resize, a minimise and a lost focus: the card is still there, and nothing ends or restarts the wait
     h.size = egui::vec2(900.0, 600.0);
     h.window_occluded = true;
     h.window_focused = false;
     h.step();
     h.step();
-    assert!(h.app.quit_drain.is_some() && !h.quit_requested(), "the wait goes on");
-    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started, "it wasn't restarted");
+    assert!(h.app.task_drain.is_some() && !h.quit_requested(), "the wait goes on");
+    assert_eq!(h.app.task_drain.as_ref().map(|d| d.started), started, "it wasn't restarted");
     h.window_occluded = false;
     h.window_focused = true;
     h.step();
@@ -1545,8 +1545,8 @@ fn the_window_answers_the_os_during_the_wait() {
     h.host_close = true;
     h.step();
     assert!(h.window_commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose)), "the close is cancelled while the tasks stop");
-    assert!(h.app.quit_drain.is_some() && !h.quit_requested());
-    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started, "a second quit didn't restart the wait");
+    assert!(h.app.task_drain.is_some() && !h.quit_requested());
+    assert_eq!(h.app.task_drain.as_ref().map(|d| d.started), started, "a second quit didn't restart the wait");
     // and when the task has stopped, the window closes
     drop(g);
     h.step();
@@ -1684,10 +1684,10 @@ fn a_system_quit_during_the_wait_is_refused_and_leaves_the_wait_alone() {
     let mut h = demo();
     let g = quit_anyway_with_a_stubborn_task(&mut h);
     h.step();
-    let started = h.app.quit_drain.as_ref().map(|d| d.started);
+    let started = h.app.task_drain.as_ref().map(|d| d.started);
     assert_eq!(sq(&mut h, true), SystemQuit::Cancel);
-    assert!(h.app.quit_drain.is_some() && !h.app.system_quit_owed && !h.quit_requested());
-    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started, "the wait wasn't restarted");
+    assert!(h.app.task_drain.is_some() && !h.app.system_quit_owed && !h.quit_requested());
+    assert_eq!(h.app.task_drain.as_ref().map(|d| d.started), started, "the wait wasn't restarted");
     drop(g);
 }
 

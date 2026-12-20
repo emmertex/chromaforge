@@ -1,4 +1,10 @@
 use crate::json_ext::JsonExt as _;
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_engine::creations::JobOutput;
+#[cfg(not(target_arch = "wasm32"))]
+use lcc_engine::job_memory::JobBudget;
+
+use crate::CommandError;
 use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -288,7 +294,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
             Ok(json!({"page": page_json(st.current), "cell": st.cell}))
         }
-        "book.export" => export(app, id, p),
         "book.undo" | "book.redo" => {
             let (from, to) = if id == "book.undo" { (&mut st.undo, &mut st.redo) } else { (&mut st.redo, &mut st.undo) };
             let b = from.pop().ok_or(if id == "book.undo" { "nothing to undo in the book" } else { "nothing to redo in the book" })?;
@@ -504,7 +509,8 @@ pub fn photo_info(app: &LccApp, id: &str) -> lcc_layout::tokens::PhotoInfo {
     id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
 }
 
-fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+/// `book.export`. Not through [`run`], so that a book too large for this computer keeps its figures.
+pub(crate) fn export_command(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     if with_status(|s| s.running) {
         return Err("a book export is already running".into());
     }
@@ -516,8 +522,21 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let kind = match p.get("kind").and_then(Value::as_str) {
         Some(k) if k.eq_ignore_ascii_case("jpeg") || k.eq_ignore_ascii_case("jpg") => lcc_book::BookKind::Jpeg,
         Some(k) if k.eq_ignore_ascii_case("pdf") => lcc_book::BookKind::Pdf,
-        Some(k) => return Err(format!("unknown kind: {k} (pdf|jpeg)")),
+        Some(k) => return Err(format!("unknown kind: {k} (pdf|jpeg)").into()),
         None => book.settings.kind,
+    };
+    let refused =
+        |e: lcc_engine::creations::PrepareError| CommandError::from(e.into_engine("this book", "lower the book's resolution, or export fewer pages"));
+    // whether this computer can hold it, before a file name is asked for
+    #[cfg(not(target_arch = "wasm32"))]
+    let (layout, output, dpi, budget) = {
+        let layout = lcc_book::layoutdoc::to_layout(&book);
+        // (both kinds draw every page as a picture, a PDF with its bleed)
+        let output = JobOutput::Paged { dpi: book.settings.resolution as f32, bleed: kind == lcc_book::BookKind::Pdf };
+        let budget = JobBudget::here(app.session.job_memory_override, None);
+        let dpi = book.settings.resolution as f32;
+        lcc_engine::creations::precheck_job(&layout, dpi, lcc_pipeline::OutputDepth::U8, output, &budget).map_err(refused)?;
+        (layout, output, dpi, budget)
     };
     let path = match p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         Some(s) => s.to_string(),
@@ -541,8 +560,11 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let layout = lcc_book::layoutdoc::to_layout(&book);
-        let (jobs, infos) = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, book.settings.resolution as f32)?;
+        let prepared = lcc_engine::creations::prepare_jobs(&mut app.session, &layout, dpi, output, &budget, "book export").map_err(refused)?;
+        let warnings: Vec<String> = prepared.warning().map(str::to_string).into_iter().collect();
+        for warning in &warnings {
+            log::warn!("book export: {warning}");
+        }
         let total = book.all_pages().len();
         let guard = app.session.original_guard();
         let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
@@ -554,7 +576,14 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         let work = move || -> Result<Vec<String>, String> {
             #[cfg(test)]
             drop(test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            let src = lcc_engine::creations::run_jobs(jobs, infos)?;
+            // memory running short: the row says so; critical memory pauses it, unless a caller waits for the result
+            let say = |note: lcc_engine::pressure_watch::Note| row.detail(note.text());
+            let stopped = || row.is_cancelled();
+            let mut watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
+            if wait {
+                watch.policy = lcc_engine::pressure_watch::PressurePolicy::here_sync();
+            }
+            let src = lcc_engine::creations::run_jobs_on_row(prepared, &watch).map_err(|e| e.to_string())?;
             let mut engine = lcc_text::TextEngine::with_system_fonts();
             let mut progress = |done: usize, total: usize| {
                 with_status(|s| {
@@ -580,13 +609,13 @@ fn export(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         });
         if let Err(e) = spawned {
             with_status(|s| s.running = false);
-            return Err(format!("can't start the book export: {e}"));
+            return Err(format!("can't start the book export: {e}").into());
         }
         if wait {
             let r = rx.recv().unwrap_or_else(|_| Err("the book export stopped unexpectedly".into()));
-            return r.map(|files| json!({"files": files, "taskId": task_id}));
+            return r.map(|files| json!({"files": files, "taskId": task_id, "warnings": warnings})).map_err(CommandError::from);
         }
-        Ok(json!({"started": true, "pages": total, "taskId": task_id}))
+        Ok(json!({"started": true, "pages": total, "taskId": task_id, "warnings": warnings}))
     }
 }
 
@@ -701,14 +730,37 @@ fn text_texture(ctx: &egui::Context, item: &lcc_book::render::TextItem, scale: f
     })
 }
 
-struct CatalogInfo<'a>(&'a LccApp);
+/// The book's text on screen: each photo's info from the catalog, and (when some text asks for `{Seq}`) its number in the
+/// book, numbered as the export numbers it ([`lcc_engine::creations::photo_numbers`] over the book's layout), so that the
+/// editor and the exported book say the same.
+struct CatalogInfo<'a> {
+    app: &'a LccApp,
+    numbers: Option<std::collections::HashMap<String, usize>>,
+}
+
+impl<'a> CatalogInfo<'a> {
+    fn new(app: &'a LccApp, book: &lcc_book::Book) -> Self {
+        let wants_seq = book.all_pages().into_iter().filter_map(|r| book.page(r)).any(|p| {
+            p.cells.iter().any(|c| matches!(&c.content, lcc_book::CellContent::Text { text, .. } if lcc_layout::tokens::uses_token(text, "seq")))
+        });
+        let numbers = wants_seq.then(|| {
+            let doc = lcc_book::layoutdoc::to_layout(book);
+            lcc_engine::creations::photo_numbers(&doc).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        });
+        Self { app, numbers }
+    }
+}
 
 impl lcc_layout::render::PhotoSource for CatalogInfo<'_> {
     fn image(&self, _: &str, _: usize) -> Result<lcc_raster::Rgba8, String> {
         Err("not used on screen".into())
     }
     fn info(&self, photo: &str) -> lcc_layout::tokens::PhotoInfo {
-        photo_info(self.0, photo)
+        let mut info = photo_info(self.app, photo);
+        if let Some(n) = self.numbers.as_ref().and_then(|n| n.get(photo)) {
+            info.seq = *n;
+        }
+        info
     }
 }
 
@@ -832,7 +884,7 @@ fn draw_page(ui: &mut egui::Ui, app: &mut LccApp, r: PageRef, rect: Rect, intera
     }
 
     let editor = interactive || rect.width() > 200.0;
-    let src = CatalogInfo(app);
+    let src = CatalogInfo::new(app, &book);
     let items = lcc_book::render::text_items(&book, r, &src, editor && book.guides.show);
     let ppp = ui.ctx().pixels_per_point();
     for item in items {
@@ -1043,7 +1095,16 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
                 let resp = ui.button(crate::i18n::tr(label));
                 register(ui.ctx(), "book:export", resp.rect);
                 if resp.clicked() {
-                    op(app, ui.ctx(), "book.export", json!({}));
+                    // (through the app, which shows a job too large for this computer in a dialog)
+                    match app.run("book.export", json!({})) {
+                        Ok(v) => {
+                            let warnings: Vec<&str> = v.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                            if !warnings.is_empty() {
+                                app.toast(ui.ctx(), crate::export_task::warnings_note(&warnings).trim_start_matches(" · ").to_string());
+                            }
+                        }
+                        Err(e) => app.toast_error(ui.ctx(), e),
+                    }
                 }
                 let status = with_status(|s| s.clone());
                 if status.running {
@@ -1063,6 +1124,9 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
 }
 
 fn filmstrip(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
+    if let Some(s) = crate::look::dense(ui) {
+        return filmstrip_dense(ui, app, r, s);
+    }
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
     register(ui.ctx(), "book:filmstrip", r);
@@ -1104,6 +1168,124 @@ fn filmstrip(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     });
 }
 
+/// The strip in the new look: the same cells as the other modules, dragged onto the pages from the photo.
+fn filmstrip_dense(ui: &mut egui::Ui, app: &mut LccApp, r: Rect, s: &'static crate::look::style::Style) {
+    use crate::look::film::{Cell, Size};
+    use crate::look::parts::Draw;
+    use crate::look::style::State;
+    let painter = ui.painter().clone();
+    let d = Draw::new(&painter, s);
+    d.block(r, s.canvas);
+    register(ui.ctx(), "book:filmstrip", r);
+    let ids = app.session.visible_cloned();
+    let used: HashMap<String, usize> = app.ui.book.book.photos().into_iter().fold(HashMap::new(), |mut m, p| {
+        *m.entry(p.to_string()).or_insert(0) += 1;
+        m
+    });
+    let size = Size::of(r.height(), app.ui.settings.film_names);
+    let pitch = size.pitch();
+    let thumb_px = crate::panels::detail::film_thumb_px(size.cell.x, ui.ctx().pixels_per_point());
+    let marks = app.ui.settings.film_badges;
+    let body = r.shrink2(egui::vec2(0.0, 2.0));
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+        egui::ScrollArea::horizontal().id_salt("book-film").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * pitch, size.cell.y.min(body.height())), Sense::hover());
+            let painter = ui.painter().clone();
+            let d = Draw::new(&painter, s);
+            for (i, id) in ids.iter().enumerate().take(50_000) {
+                let cr = Rect::from_min_size(pos2(area.left() + i as f32 * pitch, area.top()), size.cell);
+                let local = Rect::from_min_size(pos2(i as f32 * pitch, 0.0), cr.size());
+                if !local.intersects(vp) {
+                    continue;
+                }
+                let resp = ui.interact(cr, egui::Id::new(("book-film", id.0)), Sense::click_and_drag());
+                crate::panels::grid::request_thumb(app, *id, thumb_px, 8);
+                register(ui.ctx(), format!("book:film:{}", id.0), cr);
+                resp.dnd_set_drag_payload(PhotoDrag(id.0));
+                if resp.clicked() {
+                    let _ = app.run("library.select", json!({"ids": [id.0]}));
+                }
+                let thumb = app.renderer.thumb(*id);
+                let failed = thumb.is_none() && app.renderer.thumb_failure(*id).is_some();
+                let Some(ph) = app.session.catalog.photo(*id) else { continue };
+                crate::access::named(&resp, egui::WidgetType::Button, &ph.file_name);
+                let stem = ph.file_name.rsplit_once('.').map_or(ph.file_name.as_str(), |(n, _)| n).to_owned();
+                let video = if ph.kind == lcc_catalog::MediaKind::Video {
+                    ph.duration.map(crate::panels::film::clock).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let copy = ph.virtual_copy_name().unwrap_or_default().to_owned();
+                let data = Cell {
+                    name: &stem,
+                    kind: &ph.format,
+                    stars: if marks { usize::from(ph.rating.min(5)) } else { 0 },
+                    flag: match ph.flag {
+                        _ if !marks => None,
+                        lcc_catalog::Flag::Pick => Some(crate::icons::Icon::FlagPickFilled),
+                        lcc_catalog::Flag::Reject => Some(crate::icons::Icon::FlagReject),
+                        lcc_catalog::Flag::None => None,
+                    },
+                    label: ph.label.filter(|_| marks).and_then(|l| lcc_catalog::ColorLabel::ALL.iter().position(|c| *c == l)),
+                    edited: false,
+                    cropped: false,
+                    exported: false,
+                    stack: "",
+                    stack_hover: false,
+                    copy: &copy,
+                    video: &video,
+                    away: false,
+                    loading: thumb.is_none() && !failed,
+                    unreadable: failed,
+                };
+                let sel = app.session.selection.state_of(*id);
+                let state = if resp.is_pointer_button_down_on() || resp.dragged() {
+                    State::Pressed
+                } else if resp.hovered() {
+                    State::Hover
+                } else {
+                    State::Normal
+                };
+                let room = size.room(cr);
+                let photo = match &thumb {
+                    Some(tex) if tex.size[0] > 0 && tex.size[1] > 0 => {
+                        let [tw, th] = tex.size;
+                        let k = (room.width() / tw as f32).min(room.height() / th as f32);
+                        Rect::from_center_size(room.center(), vec2((tw as f32 * k).round().max(1.0), (th as f32 * k).round().max(1.0)))
+                    }
+                    _ => room,
+                };
+                let picture = |p: &egui::Painter, at: Rect| match &thumb {
+                    Some(tex) => {
+                        p.image(tex.id(), at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    None => {
+                        p.rect_filled(at, 0.0, s.badge);
+                    }
+                };
+                d.film_cell(
+                    cr,
+                    &data,
+                    &size,
+                    state,
+                    sel != lcc_engine::SelectionState::NotSelected,
+                    sel == lcc_engine::SelectionState::Active,
+                    photo,
+                    &picture,
+                );
+                // how many times the photo is in the book
+                if let Some(n) = used.get(&id.0.to_string()) {
+                    let text = n.to_string();
+                    let w = d.wide(&text) + 2.0 * s.grid.step;
+                    let b = Rect::from_min_size(pos2(photo.right() - w - s.grid.step, photo.top() + s.grid.step), vec2(w, s.grid.mark + 2.0));
+                    d.block(b, s.badge);
+                    d.text(b, egui::Align::Center, b.center().y, d.body(), &text);
+                }
+            }
+        });
+    });
+}
+
 fn op(app: &mut LccApp, ctx: &egui::Context, id: &str, p: Value) {
     if let Err(e) = run(app, id, &p) {
         app.toast_error(ctx, e);
@@ -1119,19 +1301,19 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
         area.max.y = film.top();
         filmstrip(ui, app, film);
     }
-    // the right column leaves the left one its minimum
-    let left_min = if crate::module::edge_visible(app, Edge::Left) { crate::state::LEFT_WIDTH.min } else { 0.0 };
+    // both columns, when both are shown, have one maximum width
+    let pair = (crate::module::edge_visible(app, Edge::Left) && crate::module::edge_visible(app, Edge::Right)).then(|| area.width());
     if crate::module::edge_visible(app, Edge::Right) {
-        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min);
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair);
         ui.scope_builder(UiBuilder::new().max_rect(right), |ui| right_panels(ui, app, right));
-        if let Some(d) = crate::panels::side_handle(ui, right, false, "book:right", crate::state::RIGHT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, right, false, "book:right", crate::state::RIGHT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(false, d);
         }
     }
     if crate::module::edge_visible(app, Edge::Left) {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, 0.0);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         ui.scope_builder(UiBuilder::new().max_rect(left), |ui| left_panels(ui, app, left));
-        if let Some(d) = crate::panels::side_handle(ui, left, true, "book:left", crate::state::LEFT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "book:left", crate::state::LEFT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(true, d);
         }
     }
@@ -1966,6 +2148,42 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-"));
         let r = run(&mut h, "book.export", json!({"path": dir.join("pages").to_string_lossy(), "kind": "jpeg", "wait": true}));
         assert!(r["files"].as_array().unwrap().len() >= 3, "{r}");
+
+        // too large for this computer: a script gets the figures, the button and the menu a dialog, and nothing starts
+        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": 0.000001})).unwrap();
+        let over = dir.join("over.pdf");
+        let e = h.app.run_typed("book.export", json!({"path": over.to_string_lossy()})).unwrap_err();
+        assert_eq!(e.kind, lcc_engine::ErrorKind::ResourceLimit, "{e}");
+        assert_eq!(h.app.ui.dialog, None, "a script opens nothing");
+        let asked = h.app.run("book.export", json!({"path": over.to_string_lossy()})).unwrap();
+        assert_eq!(asked, json!({"asked": true, "dialog": "jobRefusal"}));
+        h.app.ui.dialog = None;
+        assert!(!over.exists() && !with_status(|s| s.running));
+        // with no path, too: refused before a file name is asked for
+        let names = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, answer) = (names.clone(), dir.join("picked.pdf").to_string_lossy().into_owned());
+        h.app.services.picker = Some(Box::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(vec![answer.clone()])).map_err(|e| e.to_string())?;
+            Ok(rx)
+        }));
+        assert_eq!(h.app.run("book.export", json!({})).unwrap()["dialog"], "jobRefusal");
+        assert_eq!(names.load(std::sync::atomic::Ordering::SeqCst), 0);
+        h.app.ui.dialog = None;
+        h.app.run("app.jobMemoryOverride", json!({"class": "render", "gib": null})).unwrap();
+        // the warning of an export started from the save window is said
+        let largest = h.app.ui.book.book.clone();
+        run(&mut h, "book.select", json!({"page": 1, "cell": 0}));
+        run(&mut h, "book.cell", json!({"zoom": 10}));
+        run(&mut h, "book.settings", json!({"resolution": 600}));
+        assert_eq!(h.app.run("book.export", json!({})).unwrap()["waiting"], "dialog");
+        h.step();
+        let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+        assert!(shown.contains("below the resolution"), "{shown:?}");
+        assert!(h.step_until(Duration::from_secs(120), |_| !with_status(|s| s.running)));
+        h.app.ui.book.book = largest;
+        h.app.services.picker = None;
 
         {
             let _gate = test_gate().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
