@@ -3067,8 +3067,8 @@ fn delete_from_disk_dialog_trashes_file_and_removes_from_catalog() {
 
     let trashed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let t_clone = trashed.clone();
-    h.app.session.trash = Some(std::sync::Arc::new(move |p: &std::path::Path| {
-        t_clone.lock().unwrap().push(p.to_path_buf());
+    h.app.session.trash = Some(std::sync::Arc::new(move |paths: &[std::path::PathBuf]| {
+        t_clone.lock().unwrap().extend(paths.iter().cloned());
         Ok(())
     }));
 
@@ -3080,6 +3080,8 @@ fn delete_from_disk_dialog_trashes_file_and_removes_from_catalog() {
     assert!(has(&h, "button:dialogDeleteFromDisk"));
 
     click(&mut h, "button:dialogDeleteFromDisk");
+    // (the files go to the trash in the background)
+    h.settle(std::time::Duration::from_secs(30));
     assert_eq!(h.app.ui.dialog, None);
     assert!(trashed.lock().unwrap().contains(&file));
     assert!(h.app.session.catalog.photo(id).is_none());
@@ -3135,8 +3137,8 @@ fn delete_dialog_acts_on_the_photos_it_asked_about() {
     let (third, _) = add("third.jpg");
     let trashed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let t_clone = trashed.clone();
-    h.app.session.trash = Some(std::sync::Arc::new(move |p: &std::path::Path| {
-        t_clone.lock().unwrap().push(p.to_path_buf());
+    h.app.session.trash = Some(std::sync::Arc::new(move |paths: &[std::path::PathBuf]| {
+        t_clone.lock().unwrap().extend(paths.iter().cloned());
         Ok(())
     }));
 
@@ -3147,6 +3149,8 @@ fn delete_dialog_acts_on_the_photos_it_asked_about() {
     h.step();
     exec(&mut h, "library.select", json!({"ids": [other.0]}));
     click(&mut h, "button:dialogDeleteFromDisk");
+    // (the files go to the trash in the background)
+    h.settle(std::time::Duration::from_secs(30));
     assert_eq!(h.app.ui.dialog, None);
     let gone = trashed.lock().unwrap().clone();
     assert_eq!(gone, vec![asked_file], "only the confirmed photo's file goes to the trash");

@@ -1,0 +1,3 @@
+## Fixes
+
+- **Delete from Disk in the background, in batches:** Delete from Disk and Delete Rejected ▸ Move to Trash move the files on a worker with a cancellable activity row, and the photos whose files went leave the library in one undo step when it finishes; the window no longer freezes. Files go to the system trash 50 per call (on macOS one Finder request and one trash sound per call instead of one per file: 36 files took 0.6 s in one request against 0.22 s each one at a time, and a 36-photo Delete Rejected froze the window for 8.7 s). A call that fails is retried file by file, and a file already gone counts as moved (#1588).

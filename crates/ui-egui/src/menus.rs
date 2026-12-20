@@ -928,6 +928,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
     }
+    if matches!(id, "photo.deleteFromDisk" | "library.deleteRejected")
+        && let Some(r) = crate::disk_delete::command(app, id, p)
+    {
+        // the files go to the trash in the background (one Finder call per batch on macOS)
+        return Some(r);
+    }
     if id == "midi.reload" {
         let ctx = app.tasks.repaint.clone().unwrap_or_default();
         let result = match app.midi_reload.as_mut() {

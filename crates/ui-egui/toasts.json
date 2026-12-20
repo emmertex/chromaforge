@@ -152,6 +152,22 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<OTHER_LIBRARY>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast::{n} rejected photos moved to the trash",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<partial>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast::DNG previews were updated in a different catalog",
    "class": "result"
   },
@@ -1580,10 +1596,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::choose_local_folder::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_tree::toast_error::<e>",
    "class": "failure"
   },
@@ -1695,10 +1707,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::choose_new_location::toast::{n} photos relinked",
-   "class": "result"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#4",
    "class": "failure"
   },
@@ -1707,12 +1715,12 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#6",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast::Path copied",
    "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#6",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#7",
@@ -1721,6 +1729,14 @@
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#8",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::choose_local_folder::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::choose_new_location::toast::{n} photos relinked",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::choose_new_location::toast_error::<e>",
@@ -1939,10 +1955,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#5",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<error>",
    "class": "failure"
   },
@@ -1963,11 +1975,15 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/ml_models.rs::choose_runtime::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#5",
    "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/ml_models.rs::model_row::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::choose_runtime::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2164,6 +2180,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/presets_manager.rs::choose_preset_folder::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast::<msg>",
    "class": "result"
   },
@@ -2351,10 +2371,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/settings.rs::general_tab::toast_error::{}: {e}",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/presets_manager.rs::choose_preset_folder::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2713,15 +2729,15 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::choose_templates_to_import::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/slideshow_ui.rs::right_column::toast_error::<e>",
    "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/slideshow_ui.rs::right_column::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::choose_templates_to_import::toast_error::<e>",
    "class": "failure"
   },
   {

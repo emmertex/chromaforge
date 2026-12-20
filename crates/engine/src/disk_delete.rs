@@ -41,14 +41,39 @@ use serde_json::{Value, json};
 
 use crate::{EngineError, Result, Session};
 
-/// Moves one file to the system trash (never deletes it outright). `Err` carries a message for
-/// people.
-pub type TrashFn = Arc<dyn Fn(&Path) -> std::result::Result<(), String> + Send + Sync>;
+/// Moves files to the system trash in one go (never deletes them outright). `Err` carries a
+/// message for people; some of the files may have gone before it (see [`trash_each`]).
+pub type TrashFn = Arc<dyn Fn(&[PathBuf]) -> std::result::Result<(), String> + Send + Sync>;
 
-/// The system trash (the `trash` crate: Trash, Recycle Bin, freedesktop trash).
+/// The system trash (the `trash` crate: Trash, Recycle Bin, freedesktop trash). On macOS one call
+/// is one request to the Finder, with one trash sound, however many files it names.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn system_trash() -> TrashFn {
-    Arc::new(|path: &Path| trash::delete(path).map_err(|e| e.to_string()))
+    Arc::new(|paths: &[PathBuf]| trash::delete_all(paths).map_err(|e| e.to_string()))
+}
+
+/// How many files go to the trash in one call. On macOS each call is a Finder request (about a
+/// quarter of a second and a trash sound), so one per file made a 36-photo delete take 9 s and
+/// play the sound 36 times. Cancel and progress act between batches.
+pub const TRASH_BATCH: usize = 50;
+
+/// Sends `paths` to the trash in one call; when that call fails, each file on its own, so each
+/// gets its own outcome. A file no longer where it was after the failed call went to the trash
+/// with it (every path was there before, and nothing else removes them).
+fn trash_each(trash: &TrashFn, paths: &[PathBuf]) -> Vec<std::result::Result<(), String>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    if trash(paths).is_ok() {
+        return paths.iter().map(|_| Ok(())).collect();
+    }
+    paths
+        .iter()
+        .map(|p| match std::fs::symlink_metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => trash(std::slice::from_ref(p)),
+        })
+        .collect()
 }
 
 /// One file to move to the trash and the photos that leave the library with it.
@@ -257,9 +282,47 @@ fn sidecar_names<'a>(original: &str, names: &'a [String]) -> (Vec<&'a str>, Vec<
     (w, st)
 }
 
-/// `photo.deleteFromDisk`: move the targets' files to the trash and take the photos out of the
-/// library (one undo step). See the module docs.
-pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
+/// What [`prepare`] works out on the session thread: the files to trash, their folders' listings
+/// and the trash to use. [`trash_files`] needs nothing else, so it can run on a worker.
+pub struct Job {
+    plan: Plan,
+    folders: Folders,
+    trash: TrashFn,
+}
+
+impl Job {
+    /// How many originals go to the trash (the progress total).
+    pub fn files(&self) -> usize {
+        self.plan.groups.len()
+    }
+}
+
+/// What [`trash_files`] did, for [`finish`] to apply to the library.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    plan: Plan,
+    remove: Vec<PhotoId>,
+    trashed: Vec<String>,
+    failed: Vec<(String, String)>,
+    cancelled: usize,
+}
+
+/// Which file `path` is: two spellings of one file on a case-insensitive disk give the same answer
+/// (where the platform can say; elsewhere the path itself, and a second spelling then finds the
+/// file gone and counts as moved, see [`trash_each`]).
+fn file_identity(path: &Path) -> (u64, u64, String) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata(path) {
+            return (m.dev(), m.ino(), String::new());
+        }
+    }
+    (0, 0, path.to_string_lossy().to_string())
+}
+
+/// `photo.deleteFromDisk`'s checks and plan, on the session thread (nothing is moved yet).
+pub fn prepare(s: &mut Session, p: &Value) -> Result<Job> {
     if p.get("confirm").and_then(Value::as_bool) != Some(true) {
         return Err(crate::cmd::bad("photo.deleteFromDisk", "moves the photos' files to the system trash: pass confirm: true to go ahead"));
     }
@@ -275,74 +338,97 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
     // (issue #1588, entry 8)
     s.settle_sidecar_writes()?;
     let plan = plan(&s.catalog, &targets);
-    let mut folders = Folders::new(originals(&plan));
+    let folders = Folders::new(originals(&plan));
+    Ok(Job { plan, folders, trash })
+}
+
+/// Moves the job's files to the trash, [`TRASH_BATCH`] at a time, reporting to `task` (progress,
+/// the file being moved, cancel between batches). Touches no session state, so the app runs it on
+/// a worker (issue #1588, entry 8: on the UI thread a large delete froze the window).
+pub fn trash_files(job: Job, task: &crate::activity::TaskHandle) -> Outcome {
+    let Job { plan, mut folders, trash } = job;
     let shown = |path: &Path| path.to_string_lossy().to_string();
-    let (mut remove, mut trashed, mut kept, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::<(String, String)>::new());
-    let task = s.activity.start("deleteFromDisk", "Deleting from disk", crate::activity::Cancel::Yes);
+    let mut out = Outcome::default();
     let total = u64::try_from(plan.groups.len()).unwrap_or(u64::MAX);
-    let mut cancelled = 0usize;
     // the originals that went to the trash, and the stem sidecars (`IMG_1.xmp`) to send after them
     let (mut gone, mut shared_stem) = (HashSet::<PathBuf>::new(), BTreeSet::<PathBuf>::new());
-    for (i, g) in plan.groups.iter().enumerate() {
+    let mut done = 0usize;
+    for batch in plan.groups.chunks(TRASH_BATCH) {
         if task.is_cancelled() {
-            cancelled = cancelled.saturating_add(1);
+            out.cancelled = out.cancelled.saturating_add(batch.len());
             continue;
         }
-        task.progress(u64::try_from(i).unwrap_or(u64::MAX), total);
-        if let Some(name) = g.original.file_name() {
+        task.progress(u64::try_from(done).unwrap_or(u64::MAX), total);
+        done = done.saturating_add(batch.len());
+        if let Some(name) = batch.first().and_then(|g| g.original.file_name()) {
             task.detail(&name.to_string_lossy());
         }
-        // never remove a photo whose file is still somewhere: an unplugged disk, a folder
-        match std::fs::symlink_metadata(&g.original) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                failed.push((shown(&g.original), "the file isn't there (is its disk connected?)".into()));
-                continue;
+        let mut ready = Vec::new();
+        for g in batch {
+            // never remove a photo whose file is still somewhere: an unplugged disk, a folder
+            match std::fs::symlink_metadata(&g.original) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    out.failed.push((shown(&g.original), "the file isn't there (is its disk connected?)".into()));
+                    continue;
+                }
+                Err(e) => {
+                    out.failed.push((shown(&g.original), e.to_string()));
+                    continue;
+                }
+                Ok(m) if m.is_dir() => {
+                    out.failed.push((shown(&g.original), "this is a folder, not a photo's file".into()));
+                    continue;
+                }
+                Ok(_) => {}
             }
-            Err(e) => {
-                failed.push((shown(&g.original), e.to_string()));
-                continue;
-            }
-            Ok(m) if m.is_dir() => {
-                failed.push((shown(&g.original), "this is a folder, not a photo's file".into()));
-                continue;
-            }
-            Ok(_) => {}
+            // from the folder's listing, read before its first file goes (see `FolderIndex`)
+            let (sidecars, stem) = folders.split_sidecars_of(&g.original);
+            ready.push((g, sidecars, stem));
         }
-        // from the folder's listing, read before its first file goes (see `FolderIndex`)
-        let (sidecars, stem) = folders.split_sidecars_of(&g.original);
-        if let Err(e) = trash(&g.original) {
-            failed.push((shown(&g.original), e));
-            continue;
-        }
-        trashed.push(shown(&g.original));
-        gone.insert(g.original.clone());
-        remove.extend(g.photos.iter().copied());
-        // a stem sidecar may be another leaving photo's too: decided once every original's outcome is known
-        shared_stem.extend(stem);
-        for sc in &sidecars {
-            // (on a case-insensitive disk `a.xmp` and `a.XMP` are one file, gone with the first)
-            if !sc.is_file() {
+        let originals: Vec<PathBuf> = ready.iter().map(|(g, _, _)| g.original.clone()).collect();
+        let mut sidecars = Vec::new();
+        for ((g, own, stem), r) in ready.into_iter().zip(trash_each(&trash, &originals)) {
+            if let Err(e) = r {
+                out.failed.push((shown(&g.original), e));
                 continue;
             }
-            match trash(sc) {
-                Ok(()) => trashed.push(shown(sc)),
-                Err(e) => failed.push((shown(sc), e)),
+            out.trashed.push(shown(&g.original));
+            gone.insert(g.original.clone());
+            out.remove.extend(g.photos.iter().copied());
+            // a stem sidecar may be another leaving photo's too: decided once every original's outcome is known
+            shared_stem.extend(stem);
+            sidecars.extend(own);
+        }
+        // (on a case-insensitive disk `a.xmp` and `a.XMP` are one file: sent once)
+        let mut seen = HashSet::new();
+        sidecars.retain(|sc| sc.is_file() && seen.insert(file_identity(sc)));
+        for (sc, r) in sidecars.iter().zip(trash_each(&trash, &sidecars)) {
+            match r {
+                Ok(()) => out.trashed.push(shown(sc)),
+                Err(e) => out.failed.push((shown(sc), e)),
             }
         }
     }
     // Issue #1588 (entry 6): `IMG_1.xmp` is shared by `IMG_1.CR3` and `IMG_1.JPG`. It goes only when
     // every original sharing its stem went: when the JPEG's trash failed or was cancelled, the JPEG stays
     // in the library and on disk, and keeps its sidecar.
-    for sc in &shared_stem {
-        if !folders.stem_partners(sc).iter().all(|p| gone.contains(*p)) || !sc.is_file() {
-            continue;
-        }
-        match trash(sc) {
-            Ok(()) => trashed.push(shown(sc)),
-            Err(e) => failed.push((shown(sc), e)),
+    let stems: Vec<PathBuf> =
+        shared_stem.into_iter().filter(|sc| folders.stem_partners(sc).iter().all(|p| gone.contains(*p)) && sc.is_file()).collect();
+    for (sc, r) in stems.iter().zip(trash_each(&trash, &stems)) {
+        match r {
+            Ok(()) => out.trashed.push(shown(sc)),
+            Err(e) => out.failed.push((shown(sc), e)),
         }
     }
-    drop(task);
+    out.plan = plan;
+    out
+}
+
+/// Takes the photos whose files went out of the library (one undo step) and reports. Photos
+/// already gone from the library meanwhile (the delete ran in the background) are left out.
+pub fn finish(s: &mut Session, out: Outcome) -> Result<Value> {
+    let Outcome { plan, mut remove, trashed, mut failed, cancelled } = out;
+    let mut kept = Vec::new();
     for (id, path) in &plan.keep_file {
         remove.push(*id);
         kept.push(path.clone());
@@ -351,6 +437,7 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.catalog.photo(*id).map(|p| p.file_name.clone()).unwrap_or_default();
         failed.push((name, "not a file on disk".into()));
     }
+    remove.retain(|id| s.catalog.photo(*id).is_some());
     if remove.is_empty() {
         let why = if cancelled > 0 {
             "cancelled".to_string()
@@ -371,6 +458,17 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// `photo.deleteFromDisk` in place: move the targets' files to the trash and take the photos out of
+/// the library (one undo step). See the module docs. The app runs the same three steps with the
+/// trashing on a worker.
+pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
+    let job = prepare(s, p)?;
+    let task = s.activity.start("deleteFromDisk", "Deleting from disk", crate::activity::Cancel::Yes);
+    let out = trash_files(job, &task.handle());
+    drop(task);
+    finish(s, out)
+}
+
 /// The photos among `targets` (with their virtual copies) whose file Delete from Disk would move
 /// to the trash, and how many files that is (originals only): what the confirmation shows. Works
 /// from the catalog alone, so it stays quick for thousands of photos.
@@ -384,6 +482,16 @@ pub fn preview(cat: &Catalog, targets: &[PhotoId]) -> (usize, usize) {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// A trash that moves one file at a time, as `f` says: it refuses any call naming more than one
+    /// file, so Delete from Disk falls back to one call per file (see `trash_each`) and `f` sees
+    /// each file on its own.
+    fn each(f: impl Fn(&Path) -> std::result::Result<(), String> + Send + Sync + 'static) -> TrashFn {
+        Arc::new(move |paths: &[PathBuf]| match paths {
+            [one] => f(one),
+            _ => Err("one file at a time (test)".into()),
+        })
+    }
 
     fn add_test_photo(s: &mut Session, path: &Path) -> PhotoId {
         let id = s.catalog.alloc_photo_id();
@@ -543,7 +651,7 @@ mod tests {
         let mut s = Session::new();
         let trashed = Arc::new(Mutex::new(Vec::new()));
         let t_clone = trashed.clone();
-        s.trash = Some(Arc::new(move |p: &Path| {
+        s.trash = Some(each(move |p: &Path| {
             t_clone.lock().unwrap().push(p.to_path_buf());
             Ok(())
         }));
@@ -573,7 +681,7 @@ mod tests {
         let mut s = Session::new();
         let trashed = Arc::new(Mutex::new(Vec::new()));
         let t_clone = trashed.clone();
-        s.trash = Some(Arc::new(move |p: &Path| {
+        s.trash = Some(each(move |p: &Path| {
             t_clone.lock().unwrap().push(p.to_path_buf());
             Ok(())
         }));
@@ -627,7 +735,7 @@ mod tests {
         let mut s = Session::new();
         let trashed = Arc::new(Mutex::new(Vec::new()));
         let t_clone = trashed.clone();
-        s.trash = Some(Arc::new(move |p: &Path| {
+        s.trash = Some(each(move |p: &Path| {
             t_clone.lock().unwrap().push(p.to_path_buf());
             Ok(())
         }));
@@ -649,7 +757,7 @@ mod tests {
         let mut s = Session::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (activity, seen2) = (s.activity.clone(), seen.clone());
-        s.trash = Some(Arc::new(move |_: &Path| {
+        s.trash = Some(each(move |_: &Path| {
             seen2.lock().unwrap().extend(activity.list().into_iter().map(|t| t.kind));
             Ok(())
         }));
@@ -660,25 +768,123 @@ mod tests {
         assert!(s.activity.list().is_empty(), "no row afterwards");
     }
 
-    /// Cancelling from the stack stops between files: what was moved leaves the library, the rest stays.
+    /// Cancelling from the stack stops between batches: what was moved leaves the library, the rest stays.
     #[test]
     fn delete_from_disk_cancel_keeps_the_rest() {
         let tmp = TempDir::new("cancel");
+        let mut s = Session::new();
+        let ids: Vec<PhotoId> = (0..=TRASH_BATCH)
+            .map(|i| {
+                let f = tmp.path.join(format!("p{i:03}.jpg"));
+                std::fs::write(&f, b"x").unwrap();
+                add_test_photo(&mut s, &f)
+            })
+            .collect();
+        let calls = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let (activity, c) = (s.activity.clone(), calls.clone());
+        s.trash = Some(Arc::new(move |paths: &[PathBuf]| {
+            c.lock().unwrap().push(paths.len());
+            activity.cancel_all();
+            Ok(())
+        }));
+        s.selection = crate::Selection::single(ids[0]);
+        let all: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": all, "confirm": true})).unwrap();
+        assert_eq!(calls.lock().unwrap().clone(), vec![TRASH_BATCH], "one call for the first batch, then the cancel");
+        assert_eq!(r["deleted"], TRASH_BATCH);
+        assert_eq!(r["cancelled"], 1);
+        assert_eq!(ids.iter().filter(|id| s.catalog.photo(**id).is_some()).count(), 1);
+    }
+
+    /// A trash that really moves files (into `bin`), naming each call's size in `calls`, and stops
+    /// at a path in `refuse` after moving the ones before it, as a Finder call may.
+    fn moving_trash(bin: PathBuf, refuse: Vec<PathBuf>, calls: Arc<Mutex<Vec<usize>>>) -> TrashFn {
+        Arc::new(move |paths: &[PathBuf]| {
+            calls.lock().unwrap().push(paths.len());
+            std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+            for p in paths {
+                if refuse.contains(p) {
+                    return Err("the file is locked (test)".into());
+                }
+                std::fs::rename(p, bin.join(p.file_name().ok_or("no name")?)).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Each batch's originals go in one call and their sidecars in another: on macOS one Finder
+    /// request and one trash sound, where one per file took 9 s for 36 photos.
+    #[test]
+    fn a_delete_moves_its_files_in_a_few_calls() {
+        let tmp = TempDir::new("batched");
+        let src = tmp.path.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut s = Session::new();
+        let ids: Vec<u64> = (0..36)
+            .map(|i| {
+                let f = src.join(format!("IMG_{i:02}.CR3"));
+                std::fs::write(&f, b"x").unwrap();
+                std::fs::write(src.join(format!("IMG_{i:02}.CR3.xmp")), b"x").unwrap();
+                add_test_photo(&mut s, &f).0
+            })
+            .collect();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        s.trash = Some(moving_trash(tmp.path.join("bin"), Vec::new(), calls.clone()));
+        s.selection = crate::Selection::single(PhotoId(ids[0]));
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": ids, "confirm": true})).unwrap();
+        assert_eq!(calls.lock().unwrap().clone(), vec![36, 36], "originals, then sidecars: {r}");
+        assert_eq!(r["deleted"], 36);
+        assert!(std::fs::read_dir(&src).unwrap().next().is_none());
+    }
+
+    /// A batch that fails part-way: what it moved counts as moved, the rest is tried one file at a
+    /// time, and only the file that can't go keeps its photo.
+    #[test]
+    fn a_failed_batch_is_tried_one_file_at_a_time() {
+        let tmp = TempDir::new("batch-fails");
+        let mut s = Session::new();
+        let files: Vec<PathBuf> = (0..5).map(|i| tmp.path.join(format!("p{i}.jpg"))).collect();
+        let ids: Vec<PhotoId> = files
+            .iter()
+            .map(|f| {
+                std::fs::write(f, b"x").unwrap();
+                add_test_photo(&mut s, f)
+            })
+            .collect();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        s.trash = Some(moving_trash(tmp.path.join("bin"), vec![files[2].clone()], calls.clone()));
+        s.selection = crate::Selection::single(ids[0]);
+        let all: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": all, "confirm": true})).unwrap();
+        // the batch moved p0 and p1, then stopped at p2; p2, p3 and p4 were tried on their own
+        assert_eq!(calls.lock().unwrap().clone(), vec![5, 1, 1, 1], "{r}");
+        assert_eq!(r["deleted"], 4, "{r}");
+        assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{r}");
+        assert!(s.catalog.photo(ids[2]).is_some() && files[2].is_file());
+        assert_eq!(ids.iter().filter(|id| s.catalog.photo(**id).is_some()).count(), 1);
+    }
+
+    /// The app trashes on a worker: a photo removed from the library meanwhile is left out when the
+    /// result comes back, and the others still leave in one undo step.
+    #[test]
+    fn a_photo_removed_while_its_file_was_trashed_is_left_out() {
+        let tmp = TempDir::new("removed-meanwhile");
         let (a, b) = (tmp.path.join("a.jpg"), tmp.path.join("b.jpg"));
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
         let mut s = Session::new();
-        let activity = s.activity.clone();
-        s.trash = Some(Arc::new(move |_: &Path| {
-            activity.cancel_all();
-            Ok(())
-        }));
         let (ia, ib) = (add_test_photo(&mut s, &a), add_test_photo(&mut s, &b));
-        s.selection = crate::Selection::single(ia);
-        let r = s.execute("photo.deleteFromDisk", &json!({"ids": [ia.0, ib.0], "confirm": true})).unwrap();
-        assert_eq!(r["deleted"], 1);
-        assert_eq!(r["cancelled"], 1);
-        assert_eq!([ia, ib].iter().filter(|id| s.catalog.photo(**id).is_some()).count(), 1);
+        s.trash = Some(moving_trash(tmp.path.join("bin"), Vec::new(), Arc::new(Mutex::new(Vec::new()))));
+        let job = prepare(&mut s, &json!({"ids": [ia.0, ib.0], "confirm": true})).unwrap();
+        assert_eq!(job.files(), 2);
+        let task = s.activity.start("deleteFromDisk", "Deleting from disk", crate::activity::Cancel::Yes);
+        let out = trash_files(job, &task.handle());
+        drop(task);
+        let op = s.catalog.delete_photos_permanently_ops(&[ib]);
+        s.commit("Remove from Catalog", op).unwrap();
+        let r = finish(&mut s, out).unwrap();
+        assert_eq!(r["deleted"], 1, "{r}");
+        assert!(s.catalog.photo(ia).is_none());
     }
 
     /// Issue #692: 800 photos in one folder took half an hour, the folder being listed (and every
@@ -706,7 +912,7 @@ mod tests {
 
         let trashed = Arc::new(Mutex::new(0usize));
         let t = trashed.clone();
-        s.trash = Some(Arc::new(move |p: &Path| {
+        s.trash = Some(each(move |p: &Path| {
             std::fs::remove_file(p).map_err(|e| e.to_string())?;
             *t.lock().unwrap() += 1;
             Ok(())
@@ -789,7 +995,7 @@ mod tests {
     fn recording_trash(s: &mut Session, refuse: &[PathBuf]) -> Arc<Mutex<Vec<PathBuf>>> {
         let trashed = Arc::new(Mutex::new(Vec::new()));
         let (t, refuse) = (trashed.clone(), refuse.to_vec());
-        s.trash = Some(Arc::new(move |p: &Path| {
+        s.trash = Some(each(move |p: &Path| {
             if refuse.iter().any(|r| r == p) {
                 return Err("the file is locked (test)".into());
             }
@@ -828,19 +1034,29 @@ mod tests {
         let gone = trashed.lock().unwrap().clone();
         assert!(gone.contains(&cr3) && gone.contains(&jpg) && gone.contains(&xmp), "{gone:?}");
 
-        // a cancel before the JPEG keeps it with its sidecar too
+        // a cancel before the JPEG keeps it with its sidecar too (the JPEG is in the second batch)
         let mut s = Session::new();
+        let mut first: Vec<u64> = (1..TRASH_BATCH)
+            .map(|i| {
+                let f = tmp.path.join(format!("A_{i:03}.jpg"));
+                std::fs::write(&f, b"x").unwrap();
+                add_test_photo(&mut s, &f).0
+            })
+            .collect();
         let (ic, ij) = (add_test_photo(&mut s, &cr3), add_test_photo(&mut s, &jpg));
+        first.extend([ic.0, ij.0]);
         s.selection = crate::Selection::single(ic);
         let trashed = Arc::new(Mutex::new(Vec::new()));
         let (t, activity) = (trashed.clone(), s.activity.clone());
-        s.trash = Some(Arc::new(move |p: &Path| {
+        s.trash = Some(Arc::new(move |paths: &[PathBuf]| {
             activity.cancel_all();
-            t.lock().unwrap().push(p.to_path_buf());
+            t.lock().unwrap().extend(paths.iter().cloned());
             Ok(())
         }));
-        let r = s.execute("photo.deleteFromDisk", &json!({"ids": [ic.0, ij.0], "confirm": true})).unwrap();
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": first, "confirm": true})).unwrap();
         assert_eq!(r["cancelled"], 1, "{r}");
+        assert!(trashed.lock().unwrap().contains(&cr3) && !trashed.lock().unwrap().contains(&jpg));
+        assert!(s.catalog.photo(ij).is_some());
         assert!(!trashed.lock().unwrap().contains(&xmp), "{:?}", trashed.lock().unwrap());
     }
 
