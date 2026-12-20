@@ -350,26 +350,40 @@ pub(crate) fn pixel_row(app: &mut LccApp, ui: &mut Ui, id: PhotoId, d: &DevelopS
     let r = parts::tick(ui, x, y, "nrOutliers", crate::i18n::tr("Remove Hot Pixels"), false, &mut outliers, is);
     register(ui.ctx(), "check:detail.nrOutliers", r.rect);
     if r.clicked() {
-        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"detail": {"nr_outliers": outliers}}, "label": "Remove Hot Pixels"}));
+        super::edit_pixels(app, ui.ctx(), super::PixelEdit::Outliers(outliers));
     }
     // hot, dead and stuck pixels this camera body has shown (its sensor map) and the clear ones in this photo
     let mut fix = d.sensor.fixes_pixels();
     let r = parts::tick(ui, x + (cols.control_w / 2.0).floor(), y, "pixelFix", crate::i18n::tr("Fix Hot and Dead Pixels"), false, &mut fix, is);
     register(ui.ctx(), "check:sensor.pixelFix", r.rect);
     if r.clicked() {
-        app.run_reported(ui.ctx(), "develop.set", json!({"control": "sensor.pixelFix", "value": if fix { 1.0 } else { 0.0 }}));
+        super::edit_pixels(app, ui.ctx(), super::PixelEdit::Fix(fix));
     }
-    if let Some(px) = app.session.source_info(id).pixels.filter(|p| p.on) {
-        let label = px.body.as_deref().map(lcc_engine::sensor_maps::body_label).unwrap_or_default();
-        let text = if label.is_empty() {
-            crate::i18n::tr_format!("{} fixed in this photo", px.found)
-        } else {
-            crate::i18n::tr_format!("{} fixed: {} known for camera {}, {} found in this photo", px.from_map + px.found, px.from_map, label, px.found)
-        };
+    if let Some(text) = super::pixel_fix_note(app, id) {
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.tick_row + g.pad), Sense::hover());
         let draw = look::Draw::of(ui);
         let room = Rect::from_min_max(pos2(line.left() + cols.control_x, line.top()), pos2(line.right() - g.margin, line.top() + g.tick_row));
         draw.text(room, egui::Align::Min, room.center().y, draw.dim(), &text);
+    }
+    highlight_row(app, ui, d);
+}
+
+/// The highlight reconstruction method: "Highlights" in the label column and a drop-down over the control column, as the
+/// Classic block's combo.
+fn highlight_row(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
+    let (row, cols, s) = row(ui, s_h(ui, |g| g.control_h + g.step));
+    let g = &s.grid;
+    let mid = row.top() + g.control_h / 2.0;
+    look::Draw::of(ui).label(&cols, row.left(), mid, crate::i18n::tr("Highlights"), s.ink);
+    let current = usize::from(d.sensor.highlight_mode());
+    let dd = control(row, &cols, row.top(), 0.0, cols.track_w, g.control_h);
+    let r =
+        parts::dropdown(ui, dd, "sensor.highlightMode", super::highlight_name(current), PLAIN).on_hover_text(crate::i18n::tr(super::HIGHLIGHT_TIP));
+    register(ui.ctx(), "dropdown:sensor.highlightMode", dd);
+    let mut chosen = None;
+    egui::Popup::menu(&r).show(|ui| chosen = super::highlight_menu(ui, current));
+    if let Some(i) = chosen {
+        super::edit_pixels(app, ui.ctx(), super::PixelEdit::Highlight(i));
     }
 }
 

@@ -18,7 +18,7 @@ fn app() -> LccApp {
 
 /// The Edit panel of the demo photo, with the Basic section open.
 fn edit_panel() -> Headless {
-    let mut h = Headless::new(app(), [1400.0, 900.0], 1.0);
+    let mut h = Headless::new(app(), [1400.0, 3200.0], 1.0);
     let id = h.app.session.visible_cloned()[0].0;
     assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T)["ok"], true);
     assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
@@ -188,4 +188,95 @@ fn the_dock_reads_as_shot_on_a_relative_white_balance_raw_as_the_panel_does() {
     assert_eq!(crate::panels::edit::displayed_wb(&app, id, &d), (6500.0, 0.0));
     assert_eq!(crate::modern_dock::value_of(&app, &crate::panels::edit::REL_TEMP), Some(0.0));
     assert_eq!(crate::modern_dock::value_of(&app, &crate::panels::edit::REL_TINT), Some(0.0));
+}
+
+// ------------------------------------------------------------------------------------------------ hot pixels, Lens Blur (#08, #10, #15)
+
+/// The edit panel of a raw photo (a file that is not there: the panel only needs the record), the sections `open` unfolded, in the
+/// Classic or the Compact layout.
+fn raw_edit_panel(open: &[&str], compact: bool) -> Headless {
+    use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut h = Headless::new(app(), [1400.0, 3200.0], 1.0);
+    let id = PhotoId(h.app.session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+    let path = std::env::temp_dir().join("lc-fix-edit").join("IMG_1.dng");
+    let mut photo = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, "IMG_1.dng", "DNG", 6000, 4000, "2026-10-01T00:00:00");
+    photo.kind = MediaKind::Raw;
+    h.app.session.commit("setup", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), T)["ok"], true);
+    assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
+    h.app.ui.settings.compact_layout = compact;
+    h.app.ui.open_sections = open.iter().map(|s| s.to_string()).collect();
+    h.settle(SETTLE);
+    h
+}
+
+fn develop(h: &Headless) -> lcc_develop::DevelopSettings {
+    let id = h.app.session.active().expect("a photo is open");
+    (*h.app.session.develop_of(id).unwrap_or_default()).clone()
+}
+
+/// #10: the highlight reconstruction methods are one list, as long as the control's range, and each entry is the method the
+/// renderer reads that control value as.
+#[test]
+fn the_highlight_method_list_is_the_controls_values() {
+    use crate::panels::edit::{HIGHLIGHT_MODES, highlight_name};
+    let spec = lcc_develop::controls::find("sensor.highlightMode").expect("the control");
+    assert_eq!(spec.min, 0.0);
+    assert_eq!(HIGHLIGHT_MODES.len() as f64, spec.max - spec.min + 1.0, "one entry for each value the control takes");
+    for (i, (mode, name)) in HIGHLIGHT_MODES.iter().enumerate() {
+        assert_eq!(lcc_raw::highlight::Mode::from_control(i as f64), *mode, "value {i} is {name}");
+        assert_eq!(lcc_develop::Sensor { highlight_mode: i as f64, ..Default::default() }.highlight_mode() as usize, i);
+    }
+    assert_eq!(highlight_name(99), highlight_name(0), "an index that is none is the first method");
+}
+
+/// #08 (#10): both layouts offer the highlight method and picking one sets `sensor.highlightMode`. (The Compact rows had no such
+/// choice before: it could only be changed in Classic.)
+#[test]
+fn both_layouts_offer_the_highlight_method_and_picking_one_sets_it() {
+    for (compact, opener) in [(false, "combo:sensor.highlightMode"), (true, "dropdown:sensor.highlightMode")] {
+        let mut h = raw_edit_panel(&["detail"], compact);
+        assert!(widget(&h, opener).is_some(), "compact {compact}: {opener} is drawn");
+        assert_eq!(develop(&h).sensor.highlight_mode(), 0);
+        ask(&mut h, "ui.clickWidget", json!({"id": opener}));
+        ask(&mut h, "ui.clickWidget", json!({"id": "item:sensor.highlightMode-2"}));
+        assert_eq!(develop(&h).sensor.highlight_mode(), 2, "compact {compact}: Guided Laplacian was picked");
+        assert!(errors(&h.app).is_empty(), "{:?}", errors(&h.app));
+    }
+}
+
+/// #15: Clear Focus is off while Apply is unticked: a click on it does not clear the focus point and switch Lens Blur on.
+#[test]
+fn clear_focus_does_nothing_while_lens_blur_is_not_applied() {
+    let mut h = edit_panel();
+    h.app.ui.open_sections = vec!["lensBlur".to_string()];
+    command(&mut h, "lensBlur.set", json!({"focus": {"x": 0.3, "y": 0.6}}));
+    command(&mut h, "lensBlur.set", json!({"enabled": false}));
+    let lb = |h: &Headless| develop(h).lens_blur;
+    assert!(lb(&h).focus.is_some() && !lb(&h).enabled, "the premise: a focus point and Apply unticked");
+
+    ask(&mut h, "ui.clickWidget", json!({"id": "button:lensBlurClearFocus"}));
+    assert!(lb(&h).focus.is_some(), "the focus point is still there");
+    assert!(!lb(&h).enabled, "and Lens Blur is still off");
+
+    // ticked, the same click clears the point
+    command(&mut h, "lensBlur.set", json!({"enabled": true}));
+    ask(&mut h, "ui.clickWidget", json!({"id": "button:lensBlurClearFocus"}));
+    assert!(lb(&h).focus.is_none());
+}
+
+/// #15: the Bokeh shapes are off the same way while Apply is unticked.
+#[test]
+fn a_bokeh_shape_is_not_picked_while_lens_blur_is_not_applied() {
+    let mut h = edit_panel();
+    h.app.ui.open_sections = vec!["lensBlur".to_string()];
+    h.settle(SETTLE);
+    assert!(!develop(&h).lens_blur.enabled);
+    let before = develop(&h).lens_blur.bokeh;
+    ask(&mut h, "ui.clickWidget", json!({"id": "button:lensBlurBokeh-hexagon"}));
+    assert_eq!(develop(&h).lens_blur.bokeh, before, "the shape is as it was");
+    assert!(!develop(&h).lens_blur.enabled, "and Lens Blur is still off");
+    command(&mut h, "lensBlur.set", json!({"enabled": true}));
+    ask(&mut h, "ui.clickWidget", json!({"id": "button:lensBlurBokeh-hexagon"}));
+    assert_eq!(develop(&h).lens_blur.bokeh, lcc_develop::BokehShape::Hexagon);
 }

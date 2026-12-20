@@ -60,6 +60,12 @@ pub(crate) fn control(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, 
     control_as(app, ui, d, id, enabled, None);
 }
 
+/// [`control`] under the short name of [`short_name`] in both looks (a slider whose group's caption already says what it
+/// is: Sharpening ▸ Amount); the full name for a control that has none.
+pub(crate) fn control_short(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, enabled: bool) {
+    control_as(app, ui, d, id, enabled, short_name(id));
+}
+
 pub(crate) fn control_as(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, enabled: bool, label: Option<&str>) {
     if !shown_here(app, ui, id) {
         return;
@@ -87,11 +93,42 @@ fn draw_control(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &s
     apply_slider_out_in(app, ui.ctx(), spec, out, |app, v| app.run("develop.set", json!({"control": id, "value": v})));
 }
 
+/// What a slider's double-click puts it back to on the active photo, when that differs from the control's own default
+/// (a raw starts with its own sharpening, for one).
 pub(crate) fn photo_default_spec(app: &LccApp, spec: &ControlSpec) -> Option<ControlSpec> {
     let id = app.session.active()?;
     let photo = app.session.catalog.photo(id)?;
-    let default = controls::get(&photo.camera_defaults(), spec.id)?;
+    let default = controls::get(&camera_defaults_of(photo), spec.id)?;
     ((default - spec.default).abs() > 1e-9).then(|| ControlSpec { default: default.clamp(spec.min, spec.max), ..*spec })
+}
+
+/// The photo's camera defaults, worked out once while what they depend on stays the same. [`lcc_catalog::Photo::camera_defaults`]
+/// builds a whole settings value and looks the camera up by name in the profile tables, and every slider of the panel asks for it every
+/// frame; the last photo's answer is kept, keyed by everything the defaults are made from (the photo, its format and camera,
+/// the camera profile and lens it resolves against, the as-shot white balance, the built-in lens correction, the process and
+/// Constrain Crop). A camera profile added to the library while a photo is open shows from the next photo on.
+fn camera_defaults_of(photo: &lcc_catalog::Photo) -> std::sync::Arc<DevelopSettings> {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(u64, std::sync::Arc<DevelopSettings>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (photo.id, photo.relative_wb_key()).hash(&mut h);
+    photo.as_shot_wb.map(|(t, tint)| (t.to_bits(), tint.to_bits())).hash(&mut h);
+    (photo.lens_correction_built_in(), photo.develop.process, photo.develop.geometry.constrain_crop, photo.kind == lcc_catalog::MediaKind::Raw)
+        .hash(&mut h);
+    let key = h.finish();
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        match last.as_ref() {
+            Some((k, defaults)) if *k == key => defaults.clone(),
+            _ => {
+                let defaults = std::sync::Arc::new(photo.camera_defaults());
+                *last = Some((key, defaults.clone()));
+                defaults
+            }
+        }
+    })
 }
 
 /// A named group of rows: in the new look a sunken card with the name at the head of the control column,
@@ -593,18 +630,13 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         // under "Noise Reduction", as in Lightroom Classic: Luminance, Detail, Contrast, Color, …
         card_group(ui, "Noise Reduction", true, |ui| {
-            for (c, label) in [
-                ("detail.nrLuminance", Some("Luminance")),
-                ("detail.nrDetail", None),
-                ("detail.nrContrast", None),
-                ("detail.nrColor", Some("Color")),
-                ("detail.nrColorDetail", None),
-                ("detail.nrColorSmoothness", None),
-            ] {
+            for c in
+                ["detail.nrLuminance", "detail.nrDetail", "detail.nrContrast", "detail.nrColor", "detail.nrColorDetail", "detail.nrColorSmoothness"]
+            {
                 if c == "detail.nrColor" {
                     set_break(ui);
                 }
-                control_as(app, ui, d, c, true, label);
+                control_short(app, ui, d, c, true);
             }
         });
         // single outlier photosites, replaced in the raw mosaic (#1345): raws only
@@ -617,48 +649,27 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 |ui| {
                     let mut on = d.detail.nr_outliers;
                     if super::settings::check(ui, "detail.nrOutliers", &mut on, "Remove Hot Pixels") {
-                        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
+                        edit_pixels(app, ui.ctx(), PixelEdit::Outliers(on));
                     }
                     let mut fix = d.sensor.fixes_pixels();
                     if super::settings::check(ui, "sensor.pixelFix", &mut fix, "Fix Hot and Dead Pixels") {
-                        app.run_reported(ui.ctx(), "develop.set", json!({"control": "sensor.pixelFix", "value": if fix { 1.0 } else { 0.0 }}));
+                        edit_pixels(app, ui.ctx(), PixelEdit::Fix(fix));
                     }
-                    if let Some(px) = app.session.source_info(id).pixels.filter(|p| p.on) {
-                        let label = px.body.as_deref().map(lcc_engine::sensor_maps::body_label).unwrap_or_default();
-                        let text = if label.is_empty() {
-                            crate::i18n::tr_format!("{} fixed in this photo", px.found)
-                        } else {
-                            crate::i18n::tr_format!(
-                                "{} fixed: {} known for camera {}, {} found in this photo",
-                                px.from_map + px.found,
-                                px.from_map,
-                                label,
-                                px.found
-                            )
-                        };
+                    if let Some(text) = pixel_fix_note(app, id) {
                         ui.label(egui::RichText::new(text).size(11.0).color(Tokens::get(ui.ctx()).text_dim));
                     } else if fix && !app.session.media.profile_facts(id).known {
                         ui.label(egui::RichText::new(" ").size(11.0));
                     }
-                    let modes = ["Rebuild", "Inpaint Opposed", "Guided Laplacian"];
                     let current = usize::from(d.sensor.highlight_mode());
                     ui.horizontal(|ui| {
                         ui.label(crate::i18n::tr("Highlights"));
-                        let name = |i: usize| crate::i18n::tr(modes.get(i).copied().unwrap_or("Rebuild"));
-                        let r = crate::widgets::combo_box("sensor.highlightMode").selected_text(name(current)).show_ui(ui, |ui| {
-                            let mut chosen = None;
-                            for i in 0..modes.len() {
-                                if ui.pick_label(i == current, name(i)).clicked() && i != current {
-                                    chosen = Some(i);
-                                }
-                            }
-                            chosen
-                        });
+                        let r = crate::widgets::combo_box("sensor.highlightMode")
+                            .selected_text(highlight_name(current))
+                            .show_ui(ui, |ui| highlight_menu(ui, current));
                         crate::widgets::register(ui.ctx(), "combo:sensor.highlightMode", r.response.rect);
-                        let tip = "How clipped highlights are rebuilt: Rebuild uses the colour of reliable detail nearby; Inpaint Opposed and Guided Laplacian are darktable's methods";
-                        r.response.on_hover_text(crate::i18n::tr(tip));
+                        r.response.on_hover_text(crate::i18n::tr(HIGHLIGHT_TIP));
                         if let Some(i) = r.inner.flatten() {
-                            app.run_reported(ui.ctx(), "develop.set", json!({"control": "sensor.highlightMode", "value": i as f64}));
+                            edit_pixels(app, ui.ctx(), PixelEdit::Highlight(i));
                         }
                     });
                 },
@@ -668,7 +679,9 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
     section(app, ui, &d, "retouch", |app, ui, d| super::retouch::panel(app, ui, d, id));
     if d.optics.lens_profile && app.session.lens_profiles_stale(id) {
-        let _ = app.session.refresh_lens_profiles(&[id]);
+        // (the attempt is recorded in the session whether or not it works, so a failure is told of once, not every frame)
+        let refreshed = app.session.refresh_lens_profiles(&[id]).map_err(|e| e.to_string());
+        app.report_once(ui.ctx(), refreshed);
     }
     section(app, ui, &d, "optics", |app, ui, d| {
         let has_lens = app.session.catalog.photo(id).is_some_and(|p| lcc_engine::media::render_lens(p).is_some());
@@ -717,20 +730,20 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         if open {
             crate::widgets::slider_group(ui, "defringe", |ui| {
                 card_group(ui, "Purple", true, |ui| {
-                    control_as(app, ui, d, "optics.defringePurple", true, Some("Amount"));
+                    control_short(app, ui, d, "optics.defringePurple", true);
                     let on = d.optics.defringe_purple_amount > 0.0;
-                    control_as(app, ui, d, "optics.defringePurpleHueLo", on, Some("Hue Low"));
-                    control_as(app, ui, d, "optics.defringePurpleHueHi", on, Some("Hue High"));
+                    control_short(app, ui, d, "optics.defringePurpleHueLo", on);
+                    control_short(app, ui, d, "optics.defringePurpleHueHi", on);
                 });
                 card_group(ui, "Green", true, |ui| {
-                    control_as(app, ui, d, "optics.defringeGreen", true, Some("Amount"));
+                    control_short(app, ui, d, "optics.defringeGreen", true);
                     let on = d.optics.defringe_green_amount > 0.0;
-                    control_as(app, ui, d, "optics.defringeGreenHueLo", on, Some("Hue Low"));
-                    control_as(app, ui, d, "optics.defringeGreenHueHi", on, Some("Hue High"));
+                    control_short(app, ui, d, "optics.defringeGreenHueLo", on);
+                    control_short(app, ui, d, "optics.defringeGreenHueHi", on);
                 });
                 card_group(ui, "Lateral Chromatic Aberration", true, |ui| {
-                    control_as(app, ui, d, "optics.caRed", true, Some("Red/Cyan"));
-                    control_as(app, ui, d, "optics.caBlue", true, Some("Blue/Yellow"));
+                    control_short(app, ui, d, "optics.caRed", true);
+                    control_short(app, ui, d, "optics.caBlue", true);
                 });
             });
         }
@@ -809,12 +822,12 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
     section(app, ui, &d, "calibration", |app, ui, d| {
         card_group(ui, "Shadows", true, |ui| {
-            control_as(app, ui, d, "calibration.shadowsTint", true, Some("Tint"));
+            control_short(app, ui, d, "calibration.shadowsTint", true);
         });
         for (title, k) in [("Red Primary", "red"), ("Green Primary", "green"), ("Blue Primary", "blue")] {
             card_group(ui, title, true, |ui| {
-                control_as(app, ui, d, &format!("calibration.{k}Hue"), true, Some("Hue"));
-                control_as(app, ui, d, &format!("calibration.{k}Sat"), true, Some("Saturation"));
+                control_short(app, ui, d, &format!("calibration.{k}Hue"), true);
+                control_short(app, ui, d, &format!("calibration.{k}Sat"), true);
             });
         }
         end_pad(ui);
@@ -849,6 +862,80 @@ fn check_row(ui: &mut egui::Ui, reg: &str, text: &str, value: &mut bool) -> bool
         return false;
     }
     ui.checkbox(value, crate::i18n::tr(text)).changed()
+}
+
+/// The words of the highlight reconstruction methods in the order of the `sensor.highlightMode` control's values (0 Rebuild,
+/// 1 Inpaint Opposed, 2 Guided Laplacian), each with the method the renderer takes the value as. One list for the combo of
+/// the Classic panel and the Compact row; a test holds it to the control's range and to the renderer's reading of each value.
+pub(crate) const HIGHLIGHT_MODES: [(lcc_raw::highlight::Mode, &str); 3] = [
+    (lcc_raw::highlight::Mode::Rebuild, "Rebuild"),
+    (lcc_raw::highlight::Mode::Opposed, "Inpaint Opposed"),
+    (lcc_raw::highlight::Mode::Laplacian, "Guided Laplacian"),
+];
+
+/// What the highlight combo says on hover.
+pub(crate) const HIGHLIGHT_TIP: &str = "How clipped highlights are rebuilt: Rebuild uses the colour of reliable detail nearby; Inpaint Opposed and Guided Laplacian are darktable's methods";
+
+/// The translated name of highlight method `i` (the first one for an index that is none).
+pub(crate) fn highlight_name(i: usize) -> &'static str {
+    crate::i18n::tr(HIGHLIGHT_MODES.get(i).map_or("Rebuild", |(_, name)| name))
+}
+
+/// The highlight methods as the items of a menu, the one in use ticked: the index of the one picked (not of the one in use).
+/// Each item is registered `item:sensor.highlightMode-<index>`.
+pub(crate) fn highlight_menu(ui: &mut egui::Ui, current: usize) -> Option<usize> {
+    let mut chosen = None;
+    for i in 0..HIGHLIGHT_MODES.len() {
+        let r = ui.pick_label(i == current, highlight_name(i));
+        register(ui.ctx(), format!("item:sensor.highlightMode-{i}"), r.rect);
+        if r.clicked() && i != current {
+            chosen = Some(i);
+        }
+    }
+    chosen
+}
+
+/// A control value for a tick: 1 on, 0 off.
+pub(crate) fn bool_value(on: bool) -> f64 {
+    f64::from(u8::from(on))
+}
+
+/// What the Detail section's hot-pixel rows change.
+pub(crate) enum PixelEdit {
+    /// Remove Hot Pixels (single outlier photosites, replaced in the raw mosaic).
+    Outliers(bool),
+    /// Fix Hot and Dead Pixels (the camera's pixel map and the clear ones in the photo).
+    Fix(bool),
+    /// The highlight reconstruction method, by index into [`HIGHLIGHT_MODES`].
+    Highlight(usize),
+}
+
+/// Makes one change of the hot-pixel rows, as the Classic block and the Compact rows both do.
+pub(crate) fn edit_pixels(app: &mut LccApp, ctx: &egui::Context, edit: PixelEdit) {
+    match edit {
+        PixelEdit::Outliers(on) => {
+            app.run_reported(ctx, "develop.merge", json!({"settings": {"detail": {"nr_outliers": on}}, "label": "Remove Hot Pixels"}));
+        }
+        PixelEdit::Fix(on) => {
+            app.run_reported(ctx, "develop.set", json!({"control": "sensor.pixelFix", "value": bool_value(on)}));
+        }
+        PixelEdit::Highlight(i) => {
+            app.run_reported(ctx, "develop.set", json!({"control": "sensor.highlightMode", "value": i as f64}));
+        }
+    }
+}
+
+/// The line under the pixel ticks, when the fix is on and found something to say: how many pixels were fixed in this photo
+/// and how many of them the camera's map already knew.
+pub(crate) fn pixel_fix_note(app: &LccApp, id: PhotoId) -> Option<String> {
+    let px = app.session.source_info(id).pixels.filter(|p| p.on)?;
+    let label = px.body.as_deref().map(lcc_engine::sensor_maps::body_label).unwrap_or_default();
+    Some(if label.is_empty() {
+        crate::i18n::tr_format!("{} fixed in this photo", px.found).to_string()
+    } else {
+        crate::i18n::tr_format!("{} fixed: {} known for camera {}, {} found in this photo", px.from_map + px.found, px.from_map, label, px.found)
+            .to_string()
+    })
 }
 
 /// Lens Corrections' two ticks, the lens note and the lens pickers.
@@ -1075,7 +1162,7 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             });
         });
     }
-    if d.profile.id != "lc.color" {
+    if d.profile.id != lcc_develop::DEFAULT_LOOK {
         control(app, ui, d, "profile.amount", true);
         ui.add_space(if dense { 2.0 } else { 6.0 });
     }
@@ -1115,11 +1202,11 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
             crate::widgets::register(ui.ctx(), "check:profile.cameraColour", r.rect);
             let tip = "Start from the colour measured for this camera model instead of the look fitted to the camera's JPEG";
             if r.on_hover_text(crate::i18n::tr(tip)).changed() {
-                let mode = if on { "colorimetric" } else { "auto" };
+                let colour = if on { lcc_develop::CameraColour::Colorimetric } else { lcc_develop::CameraColour::Auto };
                 app.run_reported(
                     ui.ctx(),
                     "develop.merge",
-                    json!({"settings": {"profile": {"camera_colour": mode}}, "label": "Calibrated Camera Colour"}),
+                    json!({"settings": {"profile": {"camera_colour": colour}}, "label": "Calibrated Camera Colour"}),
                 );
             }
         });
@@ -1256,6 +1343,9 @@ pub fn sub_title(ui: &mut egui::Ui, title: &str) {
     ui.painter().text(pos2(r.left() + 12.0, r.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(11.75), t.text_label);
 }
 
+/// Why Lens Blur's Clear Focus and Bokeh are off while Apply is unticked: they would switch it on.
+const LENS_BLUR_OFF_TIP: &str = "Tick Apply first: changing this would switch Lens Blur on";
+
 fn lens_blur_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let lb = &d.lens_blur;
     let dim = Tokens::get(ui.ctx()).text_dim;
@@ -1280,7 +1370,9 @@ fn lens_blur_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         }
         if lb.focus.is_some() {
             ui.add_space(2.0);
-            if crate::widgets::text_button(ui, "lensBlurClearFocus", "Clear Focus", false).clicked() {
+            // (any change of Lens Blur's settings switches it on: while Apply is unticked these two would do that by the way)
+            let clear = ui.add_enabled_ui(lb.enabled, |ui| crate::widgets::text_button(ui, "lensBlurClearFocus", "Clear Focus", false)).inner;
+            if clear.on_disabled_hover_text(crate::i18n::tr(LENS_BLUR_OFF_TIP)).clicked() {
                 app.run_reported(ui.ctx(), "lensBlur.set", json!({"focus": null}));
             }
         }
@@ -1292,7 +1384,13 @@ fn lens_blur_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     let items: Vec<(&str, &str)> = shapes.iter().map(|b| (b.label(), b.name())).collect();
     let mut chosen = None;
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(ui, |ui| {
-        chosen = crate::widgets::segmented(ui, "lensBlurBokeh", &items, shapes.iter().position(|b| *b == lb.bokeh), shapes.len());
+        let out = ui.add_enabled_ui(lb.enabled, |ui| {
+            crate::widgets::segmented(ui, "lensBlurBokeh", &items, shapes.iter().position(|b| *b == lb.bokeh), shapes.len())
+        });
+        if !lb.enabled {
+            out.response.on_hover_text(crate::i18n::tr(LENS_BLUR_OFF_TIP));
+        }
+        chosen = out.inner;
     });
     if let Some(b) = chosen.and_then(|i| shapes.get(i)) {
         app.run_reported(ui.ctx(), "lensBlur.set", json!({"bokeh": b.name()}));
@@ -4034,7 +4132,7 @@ fn vignetting_calibration_section(app: &mut LccApp, ui: &mut egui::Ui, id: Photo
         }
     });
     if has_map {
-        control_as(app, ui, d, "optics.vignettingCalibrationAmount", !missing, Some("Amount"));
+        control_short(app, ui, d, "optics.vignettingCalibrationAmount", !missing);
     }
     if let Some((c, p)) = run {
         app.ui.vignetting_calibration_info = None;
