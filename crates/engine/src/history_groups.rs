@@ -50,6 +50,18 @@ const SECTIONS: &[(&str, &str)] = &[
     ("plugin_filters", "pluginFilters"),
 ];
 
+/// Every Develop section id a History group can carry ([`Group::section`]), each once, in the table's order: the
+/// closed vocabulary the panel titles its group rows from (a group made by a section's eye is `visibility`).
+pub fn section_ids() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for (_, id) in SECTIONS {
+        if !out.contains(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Step labels that apply several sections at once (presets, paste, sync, auto, restores…):
 /// such a step is always a group of its own, whatever it happened to change.
 const MULTI_LABELS: &[&str] = &[
