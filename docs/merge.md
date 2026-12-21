@@ -31,6 +31,7 @@ Algorithms in `crates/merge` (L3, clean-room from published papers cited in modu
   - Pass 1 (≤ 1200 px, mosaic-binned raws): neighbour-to-neighbour similarity alignment (3-frame bridge on failure; unchained frames reported in `skipped`), most-magnified frame = reference; brightness from unclipped luma-thumbnail sums (steps `< 0.05 EV` snapped to 0; EXIF fallback).
   - Pass 2 (outward from reference): `refine.rs` similarity (±8 px), Lanczos-3 warp, square-root Laplacian pyramid fusion weighted by `1` (`e ≤ 2ε`) else `(1 + e/ε − 2)¹⁶` over `σ = 3` level-px Gaussian luma energy (`ε` = 10th percentile of first frame). Output: 16-bit int DNG with reference colour/metadata/lens corrections.
 - **DNG output (`output.rs`):** LinearRaw, 3 samples, Deflate tiles, scaled `< 1.0` with `BaselineExposure`; preserves raw camera tags or writes `ColorMatrix1`/`ForwardMatrix1`.
+  - **Marker:** each result says what it is in its XMP (`lcc_raw::linear_source::MergeMarker`, namespace `…/ns/photomerge/1.0/`, prefix `lcmg`): `Version`, `Result` (`hdr`, `hdrPanorama`, `panorama`, `focusStack`), `Sources` (`bayer` when every photo was a Bayer raw merged at full size, else `other`), `Scale` (result pixels per source pixel). Process V16's colour NR reads it ([nr-color-joint.md](nr-color-joint.md)). Files without it are told apart by what each merge stores; a marker of an unknown version or value leaves the source unknown.
 
 ## Benchmarks & memory (`cargo test -p lcc-merge`)
 

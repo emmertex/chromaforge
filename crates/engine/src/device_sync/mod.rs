@@ -385,7 +385,7 @@ pub fn default_device_name() -> String {
     let host = std::env::var("COMPUTERNAME")
         .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .or_else(|| lcc_readcap::read_text(Path::new("/etc/hostname"), 4096, lcc_readcap::Follow::Links).ok())
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty() && h != "localhost");
     host.unwrap_or_else(|| {
@@ -956,15 +956,15 @@ fn replica_path(dir: &Path) -> PathBuf {
 /// The largest replica file read (about 400 bytes a photo: room for well over a million).
 const MAX_REPLICA: u64 = 1 << 30;
 
+/// The replica kept in `path` of at most `max` bytes (a FIFO or a device in its place is not opened, and a file past the
+/// limit is not read): `None` when it can't be used.
+fn read_replica(path: &Path, max: u64) -> Option<Replica> {
+    serde_json::from_slice(&lcc_readcap::read(path, max).ok()?).ok()
+}
+
 fn load_replica(dir: &Path, device: &str) -> Replica {
     let path = replica_path(dir);
-    let read = || -> Option<Replica> {
-        if std::fs::metadata(&path).ok()?.len() > MAX_REPLICA {
-            return None;
-        }
-        serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
-    };
-    match read() {
+    match read_replica(&path, MAX_REPLICA) {
         // (a catalogue copied to another device starts over there: its cursors are the other device's)
         Some(mut r) if r.device == device => {
             r.rebuild();
@@ -1482,5 +1482,41 @@ fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
                 lib.missing.insert((peer, key), Instant::now());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_fifo_for_the_replica_starts_sync_over_without_being_opened_or_moved() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-replica-fifo");
+        std::fs::create_dir_all(dir.join("sync")).unwrap();
+        let path = replica_path(&dir);
+        if !lcc_testkit::make_fifo(&path) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        let device = lcc_testkit::within(10, move || load_replica(&d, "dev-a").device.clone()).expect("a FIFO must not be opened");
+        assert_eq!(device, "dev-a");
+        assert!(std::fs::symlink_metadata(&path).is_ok(), "not a plain file: left where it is, not set aside");
+    }
+
+    #[test]
+    fn a_replica_is_read_at_the_limit_and_not_one_byte_past_it() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-replica-cap");
+        let file = dir.join("replica.json");
+        let json = serde_json::to_string(&Replica::new("dev-a")).unwrap();
+        let max = u64::try_from(json.len()).unwrap();
+        for (len, read) in [(max, true), (max + 1, false)] {
+            let mut text = json.clone();
+            text.push_str(&" ".repeat(usize::try_from(len - max).unwrap()));
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read_replica(&file, max).is_some(), read, "{len} bytes under a limit of {max}");
+        }
+        assert!(read_replica(&file, max + 1).is_some(), "one above the file's size");
+        assert!(read_replica(&dir.join("none.json"), max).is_none());
     }
 }

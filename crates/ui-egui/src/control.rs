@@ -112,9 +112,11 @@ pub fn all_commands(app: &LccApp) -> Value {
         let mut entry = json!({"id": id, "label": label, "shortcut": sc, "menu": [menu], "enabled": crate::menus::ui_enabled(app, id), "ui": true});
         // the Slideshow module's commands say what they take, as the engine's own commands do
         // and so do the Choose… buttons' commands
-        if let (Some(params), Some(o)) =
-            (crate::slideshow_show::params_doc(id).or_else(|| crate::choose::params_doc(id).map(str::to_string)), entry.as_object_mut())
-        {
+        if let (Some(params), Some(o)) = (
+            crate::slideshow_show::params_doc(id)
+                .or_else(|| crate::choose::params_doc(id).or_else(|| crate::menus::params_doc(id)).map(str::to_string)),
+            entry.as_object_mut(),
+        ) {
             o.insert("params".into(), json!(params));
         }
         v.push(entry);

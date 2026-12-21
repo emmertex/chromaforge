@@ -396,10 +396,8 @@ fn load_calibrations(dir: &Path) -> Vec<lcc_camdb::calibration::Calibration> {
     json_files(dir)
         .into_iter()
         .filter_map(|p| {
-            let read = std::fs::metadata(&p)
+            let read = lcc_readcap::read_text(&p, lcc_camdb::calibration::MAX_FILE as u64, lcc_readcap::Follow::Links)
                 .map_err(|e| e.to_string())
-                .and_then(|m| if m.len() > lcc_camdb::calibration::MAX_FILE as u64 { Err("too large".to_string()) } else { Ok(()) })
-                .and_then(|()| std::fs::read_to_string(&p).map_err(|e| e.to_string()))
                 .and_then(|t| lcc_camdb::calibration::Calibration::parse(&t).map_err(|e| e.to_string()));
             read.inspect_err(|e| log::warn!("ignoring camera calibration {}: {e}", p.display())).ok()
         })

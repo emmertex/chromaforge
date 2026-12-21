@@ -1,0 +1,2 @@
+### Brush, overlay and Remove values can be set by command
+- The new `ui.set` command moves the brush's Size, Feather, Flow and Density, the Auto Mask range, the mask overlay's opacity, the Remove tool's Size, Feather and Opacity, the spots threshold and the zoom, the way their sliders do, so scripts, MCP and control surfaces can drive them. They are not part of the photo's edit, so nothing is added to Undo.

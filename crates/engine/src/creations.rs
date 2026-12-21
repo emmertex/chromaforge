@@ -241,6 +241,11 @@ pub enum JobOutput {
     Paged { dpi: f32, bleed: bool },
     /// Every page bitmap held at once before the first is written (`print.render` to pictures).
     Raster { bleed: bool },
+    /// A book export, which knows its own page pipeline: one page at a time takes `working` bytes (the page, the
+    /// photo layer drawn into it, the encoder's input and output, from the book's page size and quality), and each
+    /// page leaves `kept_per_page` bytes held until the end (a PDF keeps every encoded page, twice over while it is
+    /// put together; JPEG pages are written as they are made and keep none).
+    Book { working: u64, kept_per_page: u64 },
 }
 
 /// The bytes a job over `doc` holds at its peak: each distinct photo's render at its largest possible size (the
@@ -263,8 +268,11 @@ pub fn render_need(doc: &Document, dpi: f32, depth: OutputDepth, output: JobOutp
 
 /// What `output` holds of `doc`'s pages ([`render_need`]).
 fn page_need(doc: &Document, dpi: f32, output: JobOutput) -> u64 {
+    if let JobOutput::Book { working, kept_per_page } = output {
+        return working.saturating_add((doc.pages.len() as u64).saturating_mul(kept_per_page));
+    }
     let (bleed, page_dpi) = match output {
-        JobOutput::Pdf => (false, dpi),
+        JobOutput::Pdf | JobOutput::Book { .. } => (false, dpi),
         JobOutput::Paged { dpi, bleed } => (bleed, dpi),
         JobOutput::Raster { bleed } => (bleed, dpi),
     };
@@ -275,7 +283,7 @@ fn page_need(doc: &Document, dpi: f32, output: JobOutput) -> u64 {
     let pages = doc.pages.len() as u64;
     let encoded = pages.saturating_mul(page / 2);
     match output {
-        JobOutput::Pdf => encoded,
+        JobOutput::Pdf | JobOutput::Book { .. } => encoded,
         JobOutput::Paged { .. } => page.saturating_mul(4).saturating_add(encoded),
         JobOutput::Raster { .. } => pages.saturating_mul(page).saturating_mul(4),
     }
@@ -879,16 +887,50 @@ pub fn render_document(
     let output = JobOutput::Raster { bleed: opt.include_bleed };
     let prepared = prepare_jobs(s, doc, opt.dpi, output, budget, "page render")?;
     let mut photos = run_jobs(prepared).map_err(PrepareError::from)?;
-    let n = doc.pages.len();
-    let text = lcc_print::text::ShapedText::new();
+    let text = shaped_text(doc.kind);
+    let counts = page_counts(doc);
     let pages = doc
         .pages
         .iter()
-        .enumerate()
-        .map(|(i, p)| render_page(&doc.page, p, &photos, &text, &RenderOptions { page: i + 1, pages: n, ..*opt }).map_err(|e| failed(e.to_string())))
+        .zip(counts)
+        .map(|(p, (page, pages))| {
+            render_page(&doc.page, p, &photos, &text, &RenderOptions { page, pages, ..*opt }).map_err(|e| failed(e.to_string()))
+        })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     // (the claim goes with the page bitmaps, which the caller still holds)
     Ok((pages, photos.warning().map(str::to_string), photos.take_claim()))
+}
+
+/// The type engine a render of a `kind` layout uses. A book names its fonts and is drawn with the installed ones, as
+/// its preview and export are (a family the computer lacks falls back in all three alike); a print is drawn with the
+/// bundled fonts only, the same everywhere. The web has no installed fonts to ask.
+fn shaped_text(kind: CreationKind) -> lcc_print::text::ShapedText {
+    #[cfg(not(target_arch = "wasm32"))]
+    if kind == CreationKind::Book {
+        return lcc_print::text::ShapedText::with_system_fonts();
+    }
+    let _ = kind;
+    lcc_print::text::ShapedText::new()
+}
+
+/// The `{Page}` and `{Pages}` of each page of a render of `doc`, which the tokens in its text cells name. A print
+/// counts every page. A book counts its interior pages only, as its export does: a cover is page 0, the first
+/// interior page 1, and the count is the interior pages (a book whose layout cannot be read back as one is counted
+/// like a print).
+pub fn page_counts(doc: &Document) -> Vec<(usize, usize)> {
+    let n = doc.pages.len();
+    let plain = || (1..=n).map(|i| (i, n)).collect();
+    if doc.kind != CreationKind::Book {
+        return plain();
+    }
+    let Ok(restored) = lcc_book::layoutdoc::restore(doc, "") else { return plain() };
+    let book = restored.book;
+    (0..n)
+        .map(|i| match lcc_book::layoutdoc::page_of(&book, i) {
+            Some(lcc_book::PageRef::Page(p)) => (p.saturating_add(1), book.pages.len()),
+            _ => (0, book.pages.len()),
+        })
+        .collect()
 }
 
 /// What `print.render` and `book.render` answer when their renders are not admitted or prepared.
@@ -1002,8 +1044,15 @@ fn render_cmd(s: &mut Session, p: &Value, c: &str, kind: CreationKind) -> Result
         let prepared = prepare_jobs_spilling(s, &doc, settings.job.dpi, OutputDepth::U8, JobOutput::Pdf, &budget, "page render", spill)
             .map_err(|e| render_refused(c, e))?;
         let photos = run_jobs(prepared).map_err(|e| render_refused(c, e.into()))?;
-        let mut out = lcc_print::output::to_pdf(&doc, &settings, &photos, &lcc_print::text::ShapedText::new(), &Default::default(), &mut |_, _| true)
-            .map_err(|e| bad(c, e.to_string()))?;
+        let mut out = lcc_print::output::to_pdf(
+            &doc,
+            &settings,
+            &photos,
+            &shaped_text(doc.kind),
+            &lcc_print::output::PdfOptions { page_counts: page_counts(&doc), ..Default::default() },
+            &mut |_, _| true,
+        )
+        .map_err(|e| bad(c, e.to_string()))?;
         out.warnings.extend(photos.warning().map(str::to_string));
         let bytes = out.files.into_iter().next().ok_or_else(|| bad(c, "the PDF was not written"))?;
         // checked again: the render took a while
@@ -1088,21 +1137,32 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"id": id.0, "kind": kind_name(kind), "pages": 0}));
     }
     let doc = document_from(s, c, p, Some(kind))?;
-    let mut photos: Vec<PhotoId> = Vec::new();
-    for key in doc.photos() {
-        let id = PhotoId(key.parse::<u64>().map_err(|_| bad(c, format!("{key:?} is not a photo id")))?);
-        if s.catalog.photo(id).is_none() {
-            return Err(bad(c, format!("no photo {key}")));
-        }
-        if !photos.contains(&id) {
-            photos.push(id);
-        }
-    }
+    let photos = placed_photos(s, c, &doc)?;
     let document = doc.to_json().map_err(|e| bad(c, e.to_string()))?;
     let id = s.catalog.alloc_album_id();
     let album = Album { photos, creation: Some(Creation { kind: kind_name(kind).into(), document }), ..Album::new(id, name) };
     s.commit(&format!("Save {}", kind.label()), Op::AddAlbum { album })?;
     Ok(json!({"id": id.0, "kind": kind_name(kind), "pages": doc.pages.len()}))
+}
+
+/// The library's photos that `doc` places, once each in placement order: what a saved creation's collection holds.
+/// The one rule for `creation.save` and `creation.update`: a photo that has since left the library stays in the
+/// layout (a book shows its slot empty, and a render says which photo is missing) but is not in the collection, so
+/// a creation that lost a photo can still be saved; an id that is not a number names no photo and is refused,
+/// naming the page and cell that place it.
+fn placed_photos(s: &Session, c: &str, doc: &Document) -> Result<Vec<PhotoId>> {
+    let mut photos: Vec<PhotoId> = Vec::new();
+    for (page, p) in doc.pages.iter().enumerate() {
+        for (cell, cl) in p.cells.iter().enumerate() {
+            let CellKind::Photo(pc) = &cl.kind else { continue };
+            let Some(key) = &pc.photo else { continue };
+            let id = PhotoId(key.parse::<u64>().map_err(|_| bad(c, format!("page {}, cell {}: {key:?} is not a photo id", page + 1, cell + 1)))?);
+            if s.catalog.photo(id).is_some() && !photos.contains(&id) {
+                photos.push(id);
+            }
+        }
+    }
+    Ok(photos)
 }
 
 fn album_id(c: &str, p: &Value) -> Result<AlbumId> {
@@ -1146,13 +1206,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         update_settings(s, id, kind, settings, photos)?;
         return Ok(json!({"id": id.0, "pages": 0}));
     }
-    let mut photos: Vec<PhotoId> = Vec::new();
-    for key in doc.photos() {
-        let pid = PhotoId(key.parse::<u64>().map_err(|_| bad(c, format!("{key:?} is not a photo id")))?);
-        if !photos.contains(&pid) && s.catalog.photo(pid).is_some() {
-            photos.push(pid);
-        }
-    }
+    let photos = placed_photos(s, c, &doc)?;
     let document = doc.to_json().map_err(|e| bad(c, e.to_string()))?;
     let ops =
         vec![Op::SetAlbumCreation { id, creation: Some(Creation { kind: kind_name(kind).into(), document }) }, Op::SetAlbumPhotos { id, photos }];
@@ -1372,15 +1426,19 @@ fn prepare_contact_sheet_within(s: &mut Session, p: &Value, budget: &JobBudget) 
     Ok(ContactSheetWork { doc, settings, prepared, photos })
 }
 
-/// Refuses a layout naming a photo the library doesn't have, before anything is asked about the job.
+/// Refuses a layout naming a photo the library doesn't have, before anything is asked about the job; the message
+/// names the page and cell that place it.
 fn check_photos(s: &Session, doc: &Document) -> std::result::Result<(), String> {
-    for cell in doc.pages.iter().flat_map(|p| &p.cells) {
-        if let CellKind::Photo(p) = &cell.kind
-            && let Some(key) = &p.photo
-        {
-            let id = key.parse::<u64>().map_err(|_| format!("{key:?} is not a photo id"))?;
-            if s.catalog.photo(PhotoId(id)).is_none() {
-                return Err(format!("no photo {key}"));
+    for (page, p) in doc.pages.iter().enumerate() {
+        for (cell, c) in p.cells.iter().enumerate() {
+            if let CellKind::Photo(p) = &c.kind
+                && let Some(key) = &p.photo
+            {
+                let at = format!("page {}, cell {}", page + 1, cell + 1);
+                let id = key.parse::<u64>().map_err(|_| format!("{at}: {key:?} is not a photo id"))?;
+                if s.catalog.photo(PhotoId(id)).is_none() {
+                    return Err(format!("{at}: no photo {key} in the library (replace or remove it)"));
+                }
             }
         }
     }
@@ -1966,6 +2024,114 @@ mod tests {
         doc
     }
 
+    /// A two-cell print layout placing `photos` (ids as text, in order) on one page.
+    fn two_photo_layout(photos: [&str; 2]) -> Value {
+        let mut doc = find_template("2×2 Cells, A4").unwrap().instantiate(&["1".to_string(), "2".to_string()], false).unwrap();
+        let cells = doc.pages[0].cells.iter_mut().filter_map(|c| c.as_photo_mut());
+        for (c, id) in cells.zip(photos) {
+            c.photo = Some(id.to_string());
+        }
+        serde_json::from_str(&doc.to_json().unwrap()).unwrap()
+    }
+
+    /// A saved creation is held to one rule for the photos it places: a photo that has left the library stays in the
+    /// layout and not in the collection, for the first save and every later one alike; an id that is no number is
+    /// refused, naming where it is placed.
+    #[test]
+    fn save_and_update_treat_photos_that_left_the_library_alike() {
+        let mut s = Session::with_demo();
+        let real = s.catalog.photos().next().unwrap().id;
+        let gone = "999999999";
+        let doc = two_photo_layout([&real.0.to_string(), gone]);
+        let saved = s.execute("creation.save", &json!({"kind": "print", "name": "Lost one", "document": doc})).unwrap();
+        let id = saved["id"].as_u64().unwrap();
+        assert_eq!(s.catalog.album(AlbumId(id)).unwrap().photos, vec![real], "the photo that is gone is not in the collection");
+        let updated = s.execute("creation.update", &json!({"id": id, "document": doc})).unwrap();
+        assert_eq!(updated["pages"], 1);
+        assert_eq!(s.catalog.album(AlbumId(id)).unwrap().photos, vec![real]);
+        // the layout keeps the placement
+        let got = s.execute("creation.get", &json!({"id": id})).unwrap();
+        assert!(got["document"].to_string().contains(gone));
+
+        let bad = two_photo_layout([&real.0.to_string(), "not-a-number"]);
+        for (command, params) in
+            [("creation.save", json!({"kind": "print", "name": "Bad id", "document": bad})), ("creation.update", json!({"id": id, "document": bad}))]
+        {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("page 1, cell 2") && e.contains("not a photo id"), "{command}: {e}");
+        }
+        assert_eq!(s.catalog.album(AlbumId(id)).unwrap().photos, vec![real], "a refused update changed nothing");
+    }
+
+    /// A render refused for a missing photo says which page and cell place it.
+    #[test]
+    fn a_render_names_the_cell_that_places_a_missing_photo() {
+        let mut s = Session::with_demo();
+        let real = s.catalog.photos().next().unwrap().id;
+        let doc = two_photo_layout([&real.0.to_string(), "999999999"]);
+        let path = lcc_testkit::TempFile::new("cf-missing-photo", "page.jpg");
+        let e = s.execute("print.render", &json!({"document": doc, "path": path.to_string_lossy()})).unwrap_err().to_string();
+        assert!(e.contains("page 1, cell 2") && e.contains("no photo 999999999"), "{e}");
+        assert!(!path.exists());
+    }
+
+    /// `{Page}` and `{Pages}` of a book render count as its export counts them: interior pages only.
+    #[test]
+    fn a_books_pages_are_counted_as_its_export_counts_them() {
+        let mut book = lcc_book::Book::default();
+        for _ in 0..2 {
+            book.pages.push(lcc_book::templates::page("1-full").unwrap());
+        }
+        assert_eq!(book.settings.cover, lcc_book::CoverType::Hardcover);
+        let doc = lcc_book::layoutdoc::to_layout(&book);
+        // front cover, two interior pages, back cover
+        assert_eq!(page_counts(&doc), vec![(0, 2), (1, 2), (2, 2), (0, 2)]);
+        book.settings.cover = lcc_book::CoverType::None;
+        assert_eq!(page_counts(&lcc_book::layoutdoc::to_layout(&book)), vec![(1, 2), (2, 2)]);
+        // a print counts every page, from 1
+        let print = square(3, 1.0);
+        assert_eq!(page_counts(&print), vec![(1, 3), (2, 3), (3, 3)]);
+        // a book layout that is not a book (no carried book, so the covers are guessed) still gets a count per page
+        let mut plain = lcc_book::layoutdoc::to_layout(&book);
+        plain.settings = None;
+        assert_eq!(page_counts(&plain).len(), plain.pages.len());
+    }
+
+    /// `book.render` and the book export draw a page alike for what a layout can say (photos, text cells, the page
+    /// colour and graphic); what only the book carries (captions, page text, page numbers) is the export's.
+    #[test]
+    fn book_render_and_book_export_draw_a_page_alike() {
+        let mut s = Session::with_demo();
+        let ids: Vec<String> = s.catalog.photos().take(2).map(|p| p.id.0.to_string()).collect();
+        let mut book = lcc_book::Book::default();
+        book.settings.cover = lcc_book::CoverType::None;
+        book.settings.size = lcc_book::BookSize::SmallSquare;
+        book.settings.bleed = 0.0;
+        book.background.color = [240, 230, 210];
+        book.background.graphic = lcc_book::Graphic::Frame;
+        let mut page = lcc_book::templates::page("1-full").unwrap();
+        if let lcc_book::CellContent::Photo { photo, fill, .. } = &mut page.cells[0].content {
+            *photo = Some(ids[0].clone());
+            *fill = true;
+        }
+        book.pages.push(page);
+        let doc = lcc_book::layoutdoc::to_layout(&book);
+        let dpi = 36.0;
+        let rendered = render_document(&mut s, &doc, &RenderOptions { dpi, ..RenderOptions::default() }, &roomy()).unwrap().0;
+        let prepared = prepare_jobs(&mut s, &doc, dpi, JobOutput::Raster { bleed: false }, &roomy(), "test").unwrap();
+        let photos = run_jobs(prepared).unwrap();
+        let mut engine = lcc_text::TextEngine::new();
+        let opt = lcc_book::render::Options { dpi, ..Default::default() };
+        let direct = lcc_book::render::render_page(&book, lcc_book::PageRef::Page(0), &photos, &mut engine, &opt).unwrap().image;
+        let layout = &rendered[0].image;
+        assert_eq!((layout.width, layout.height), (direct.width, direct.height));
+        let diff: u64 = layout.data.iter().zip(&direct.data).map(|(a, b)| (0..3).map(|k| u64::from(a[k].abs_diff(b[k]))).sum::<u64>()).sum();
+        let mean = diff as f64 / (3.0 * layout.data.len() as f64);
+        assert!(mean < 2.0, "the two renderers drew different pages: mean difference {mean:.2} of 255");
+        // and the page is not blank: the photo covers most of it, the page colour shows at the frame
+        assert_ne!(layout.get(layout.width / 2, layout.height / 2), [240, 230, 210, 255]);
+    }
+
     /// A one-photo print whose photo cell is `w` by `h` points.
     fn cell_of(w: f32, h: f32) -> Document {
         let mut doc = Document::new(CreationKind::Print, Page::new(Size { w: w.max(1.0), h: h.max(1.0) }));
@@ -2075,6 +2241,10 @@ mod tests {
         }
         assert_eq!(render_need(&turning, 100.0, OutputDepth::U16, JobOutput::Pdf), 3 * 220_000 + 15_000 + flight16, "both ways up");
         assert_eq!(need(OutputDepth::U8, JobOutput::Raster { bleed: false }), 3 * 40_000 + 3 * 40_000 + flight8, "every page bitmap");
+        // a book export states its own pipeline: its working set once, what each page leaves held for each page
+        let book = JobOutput::Book { working: 1_000_000, kept_per_page: 7_000 };
+        assert_eq!(need(OutputDepth::U8, book), 3 * 40_000 + 1_000_000 + 3 * 7_000 + flight8);
+        assert_eq!(need(OutputDepth::U8, JobOutput::Book { working: 5, kept_per_page: u64::MAX }), u64::MAX, "saturates");
         assert_eq!(render_transient(&square(0, 1.0), 100.0, OutputDepth::U8), 0, "no photo, no render");
         let huge = render_need(&doc, f32::MAX, OutputDepth::U16, JobOutput::Raster { bleed: true });
         assert!(huge > 1 << 40, "saturates, no overflow: {huge}");

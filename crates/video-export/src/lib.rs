@@ -12,6 +12,8 @@
 //!   (AAC, Opus, AC-3 / E-AC-3; MP4/MOV, Matroska, TS), folded to mono or stereo, encoded once
 //!   per clip: AAC-LC for MP4 (encoder delay hidden with an edit list, resampled to 48 kHz off
 //!   AAC rates), 16-bit PCM (`sowt`) for ProRes MOV.
+//!   Any length (decoded and encoded block by block); a clip whose sound isn't decoded here is written
+//!   without it and says so ([`ClipReport::audio_note`]).
 //! - Mux: `filmcraft-isobmff` `Mp4Writer` (MP4 brand for H.264, QuickTime for ProRes).
 //!
 //! Written to `<out>.partial` and renamed on success; error or cancel removes it, so a failed
@@ -22,7 +24,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod audio;
 #[cfg(not(target_arch = "wasm32"))]
-pub use audio::{AudioCodecOut, AudioPacket, EncodedAudioTrack, encode_audio_range, encode_pcm_track};
+pub use audio::{AudioCodecOut, AudioNote, AudioPacket, ClipAudio, EncodedAudioTrack, MAX_ENCODED_BYTES, encode_audio_range, encode_pcm_track};
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]

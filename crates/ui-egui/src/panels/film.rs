@@ -150,6 +150,12 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 }
                 one(app, ui, &d, *id, cr, local.intersects(vp), &size, thumb_px);
             }
+            // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
+            // and below them have no click handler, so a stray click there keeps a culling selection
+            let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(cells.right(), area.bottom()));
+            if after.width() > 0.5 && ui.interact(after, egui::Id::new("film-after-last"), Sense::click()).clicked() {
+                let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+            }
         },
     );
 }
@@ -362,7 +368,7 @@ fn one(app: &mut LccApp, ui: &mut egui::Ui, d: &Draw<'_>, id: lcc_catalog::Photo
         } else {
             // on the picture: the active photo changes, the set stays; on the frame: this photo alone
             let on_picture = resp.interact_pointer_pos().is_none_or(|at| picture_rect.contains(at));
-            app.run("library.select", json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture)}))
+            app.run("library.select", json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture || is_active)}))
         };
         if compare && let Err(e) = r {
             app.toast_error(ui.ctx(), e);

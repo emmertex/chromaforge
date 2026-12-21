@@ -19,6 +19,7 @@ audio-out = ["lcc-audio-out/audio-out"]
 lcc-raster = { workspace = true }
 lcc-color = { workspace = true }
 lcc-catalog = { workspace = true }
+lcc-readcap = { workspace = true }
 lcc-pipeline = { workspace = true }
 lcc-engine = { workspace = true }
 lcc-codecs = { workspace = true }

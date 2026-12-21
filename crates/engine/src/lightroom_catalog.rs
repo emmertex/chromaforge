@@ -996,23 +996,14 @@ pub(crate) const MAX_INDEX_BYTES: u64 = 1 << 30;
 pub(crate) fn load_index(path: Option<&Path>) -> crate::Result<ImportIndex> {
     match path {
         Some(path) => {
-            let file = match std::fs::File::open(path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ImportIndex::default()),
+            // (a FIFO or a device named for the index is not opened; nothing larger than the file is reserved, and a memory
+            // shortage is an error, not an abort)
+            let bytes = match lcc_readcap::read(path, MAX_INDEX_BYTES) {
+                Ok(bytes) => bytes,
+                Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ImportIndex::default()),
+                Err(lcc_readcap::ReadError::TooLarge(_)) => return Err(error("Lightroom import index exceeds 1 GiB")),
                 Err(e) => return Err(error(e.to_string())),
             };
-            let too_big = || error("Lightroom import index exceeds 1 GiB");
-            let len = file.metadata().map_err(|e| error(e.to_string()))?.len();
-            if len > MAX_INDEX_BYTES {
-                return Err(too_big());
-            }
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(usize::try_from(len).map_err(|_| too_big())?).map_err(|_| too_big())?;
-            use std::io::Read;
-            file.take(MAX_INDEX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| error(e.to_string()))?;
-            if bytes.len() as u64 > MAX_INDEX_BYTES {
-                return Err(too_big());
-            }
             serde_json::from_slice(&bytes).map_err(|e| error(format!("invalid Lightroom import index: {e}")))
         }
         None => Ok(ImportIndex::default()),
@@ -1501,10 +1492,12 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
 pub(crate) fn open_catalog(path: &Path, cancel: &AtomicBool) -> Result<(Reader, SourceGuard), String> {
     ensure_read_active(cancel)?;
     let wal_path = PathBuf::from(format!("{}-wal", path.display()));
-    let main_file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let wal_file = match File::open(&wal_path) {
+    // (a FIFO or a device named for the catalog is not opened, which would block; a link to a catalog is followed)
+    let open = |p: &Path| lcc_readcap::open_read(p, lcc_readcap::Follow::Links).map(|(file, _)| file);
+    let main_file = open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let wal_file = match open(&wal_path) {
         Ok(file) => Some(file),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", wal_path.display())),
     };
     let source_guard = SourceGuard::capture(path, &main_file, &wal_path, wal_file.as_ref())?;
@@ -1807,12 +1800,12 @@ pub(crate) fn read_lightroom(
     Ok(out)
 }
 
-/// A video the catalog lists with the format `VIDEO` and a video extension. It becomes a video record
-/// by reference, so the import never runs an image probe on it (adapted from upstream #4741).
+/// A video the catalog lists with the format `VIDEO` and a video extension
+/// ([`crate::import::VIDEO_EXTENSIONS`], the one list; a clip of another kind, say AVI, is refused by
+/// [`refuse_non_media`] before this is asked). It becomes a video record by reference, so the import never
+/// runs an image probe on it (adapted from upstream #4741).
 pub(crate) fn is_catalog_video(p: &CatalogPhoto) -> bool {
-    const EXTENSIONS: [&str; 12] = ["mp4", "mov", "m4v", "avi", "mts", "m2ts", "3gp", "mkv", "webm", "wmv", "mpg", "mpeg"];
-    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO")
-        && Path::new(&p.path).extension().and_then(|e| e.to_str()).is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    text(&p.image, "fileFormat").eq_ignore_ascii_case("VIDEO") && crate::import::is_video_name(&p.path)
 }
 
 /// How many of the images left out of an import (no file, folder or root record) the warnings name one by one.
@@ -7464,6 +7457,31 @@ pub(crate) mod tests {
             capture_one: None,
         }
     }
+    /// A catalog's videos follow the one list of video extensions ([`crate::import::VIDEO_EXTENSIONS`]): each of its
+    /// entries, in either letter case, is a video the catalog import keeps; formats nothing opens (AVI, WMV) and a
+    /// `.ts` (TypeScript's) are neither a video nor a file type the app reads, so the import refuses them, and a
+    /// photo the catalog does not call a VIDEO is no video whatever its extension.
+    #[test]
+    fn catalog_videos_follow_the_import_extension_list() {
+        let kept = |name: &str, format: &str| {
+            let mut p = plain_photo(1, json!({"fileFormat": format}));
+            p.path = format!("/missing/{name}");
+            let video = is_catalog_video(&p);
+            let mut data = sample();
+            data.photos = vec![p];
+            refuse_non_media(&mut data);
+            (video, data.photos.len() == 1)
+        };
+        for ext in crate::import::VIDEO_EXTENSIONS {
+            for name in [format!("clip.{ext}"), format!("CLIP.{}", ext.to_uppercase())] {
+                assert_eq!(kept(&name, "VIDEO"), (true, true), "{name}");
+            }
+        }
+        for name in ["clip.avi", "clip.wmv", "clip.ts"] {
+            assert_eq!(kept(name, "VIDEO"), (false, false), "{name}");
+        }
+        assert_eq!(kept("clip.mov", "JPEG"), (false, true), "not called a VIDEO: an image record by its format");
+    }
     /// `sample()` (a virtual copy, then its master) with a Copy Name on the master, Lightroom's edit times, a photo
     /// with no develop settings (image 3), and smart collections that test both.
     fn copy_name_and_edit_date_sample() -> CatalogImport {
@@ -7943,5 +7961,48 @@ mod xmp_table_tests {
         // damaged compressed data: an error, never a panic
         assert!(strip_packet(&[0, 0, 0, 9, 1, 2, 3, 4, 5], true, 1000).is_err());
         assert!(strip_packet(blob.get(..blob.len() / 2).unwrap(), true, 1 << 20).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn the_import_index_is_none_when_missing_refused_past_1_gib_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-lrindex");
+        let file = dir.join("lightroom-index.json");
+        assert!(load_index(Some(&file)).unwrap().photos.is_empty(), "missing: an empty index");
+        assert!(load_index(None).unwrap().photos.is_empty());
+        // (a sparse file: it reports a length past the limit without holding the bytes; elsewhere than Unix it would)
+        #[cfg(unix)]
+        {
+            let f = std::fs::File::create(&file).unwrap();
+            f.set_len(MAX_INDEX_BYTES + 1).unwrap();
+            drop(f);
+            let err = load_index(Some(&file)).err().unwrap();
+            assert!(err.to_string().contains("exceeds 1 GiB"), "{err}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        std::fs::write(&file, "{\"photos\":{\"a\":1},\"collections\":{}}").unwrap();
+        assert_eq!(load_index(Some(&file)).unwrap().photos.get("a"), Some(&1));
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        assert!(lcc_testkit::within(10, move || load_index(Some(&file)).is_err()).expect("a FIFO must not be opened"));
+    }
+
+    #[test]
+    fn a_fifo_named_for_the_catalog_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-lrcat-fifo");
+        let fifo = dir.join("pipe.lrcat");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let got = lcc_testkit::within(10, move || open_catalog(&fifo, &AtomicBool::new(false)).is_err()).expect("a FIFO must not be opened");
+        assert!(got);
     }
 }

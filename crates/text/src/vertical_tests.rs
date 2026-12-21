@@ -169,10 +169,16 @@ fn nearest_face_is_not_synthetically_emboldened() {
     #[cfg(target_os = "macos")]
     {
         let path = "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc";
-        let Ok(bytes) = std::fs::read(path) else { return };
+        let Ok(bytes) = std::fs::read(path) else {
+            lcc_testkit::skip!(System, "{path} not installed: the Mincho face check did not run");
+            return;
+        };
         let mut e = TextEngine::new();
         let fams = e.fonts.register_font_data(bytes);
-        let Some(fam) = fams.iter().find(|f| f.contains("Mincho")).cloned() else { return };
+        let Some(fam) = fams.iter().find(|f| f.contains("Mincho")).cloned() else {
+            lcc_testkit::skip!(System, "{path} has no Mincho family: the Mincho face check did not run");
+            return;
+        };
         let l = e.layout(&vertical("縦書き", &fam, 30.0), 72.0);
         assert!(!l.faces.is_empty());
         assert!(l.faces.iter().all(|f| !f.embolden), "{fam}");
@@ -182,6 +188,8 @@ fn nearest_face_is_not_synthetically_emboldened() {
         };
         assert!(e.layout(&bold, 72.0).faces.iter().all(|f| !f.embolden));
     }
+    #[cfg(not(target_os = "macos"))]
+    lcc_testkit::skip!(System, "the Mincho face check needs the macOS Hiragino Mincho system font");
 }
 
 #[test]

@@ -158,6 +158,8 @@ pub(crate) struct VideoOut {
     pub file: TempFile,
     pub width: usize,
     pub height: usize,
+    /// What the movie lacks of the clip, said in the export's warnings (its sound could not be decoded).
+    pub warnings: Vec<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -264,7 +266,33 @@ pub(crate) fn run(w: VideoWork) -> Result<VideoOut, String> {
     if let Some(e) = failed.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
         return Err(format!("{}: {e}", w.file_name));
     }
-    Ok(VideoOut { file, width: rep.width as usize, height: rep.height as usize })
+    let warnings = audio_warnings(&w.file_name, rep.audio_note.as_ref());
+    Ok(VideoOut { file, width: rep.width as usize, height: rep.height as usize, warnings })
+}
+
+/// What the export says of a clip whose sound the movie lacks (nothing for a clip with none, or one whose sound went in).
+#[cfg(not(target_arch = "wasm32"))]
+fn audio_warnings(file_name: &str, note: Option<&lcc_video_export::AudioNote>) -> Vec<String> {
+    match note {
+        Some(lcc_video_export::AudioNote::Undecodable { reason }) => {
+            vec![format!("{file_name}: the clip's sound can't be decoded ({reason}); the movie has no sound")]
+        }
+        None => Vec::new(),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod audio_warning_tests {
+    use super::audio_warnings;
+
+    #[test]
+    fn a_movie_without_the_clips_sound_says_so_and_a_silent_clip_does_not() {
+        let note = lcc_video_export::AudioNote::Undecodable { reason: "unsupported video: audio codec A_FLAC".into() };
+        let w = audio_warnings("beach.mkv", Some(&note));
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("beach.mkv") && w[0].contains("A_FLAC") && w[0].contains("no sound"), "{w:?}");
+        assert!(audio_warnings("beach.mkv", None).is_empty());
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -53,7 +53,10 @@ impl LockOwner {
 
 fn host_name() -> String {
     let env = ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|k| std::env::var(k).ok().filter(|h| !h.trim().is_empty()));
-    env.or_else(|| std::fs::read_to_string("/etc/hostname").ok()).map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_default()
+    env.or_else(|| lcc_readcap::read_text(std::path::Path::new("/etc/hostname"), 4096, lcc_readcap::Follow::Links).ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, thiserror::Error)]

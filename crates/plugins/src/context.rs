@@ -682,6 +682,18 @@ impl CallContext<'_> {
     /// Outside them, a folder the manifest asks for that holds it is what the call needs
     /// ([`CallContext::refuse`]).
     pub(crate) fn path(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
+        let real = self.path_unchecked(path, write, lent)?;
+        // under a granted folder that has gone: name it, not the open error the path would give
+        match self.perms.missing_root(&real, write) {
+            Some(root) => {
+                Err(format!("{path}: the folder {root} this plug-in was granted is not there; put it back, or choose another in the Plug-in Manager"))
+            }
+            None => Ok(real),
+        }
+    }
+
+    /// [`CallContext::path`] without the check that the granted folder is still there.
+    fn path_unchecked(&mut self, path: &str, write: bool, lent: bool) -> Result<PathBuf, String> {
         let readable: Vec<PathBuf>;
         let readable_dirs: Vec<PathBuf>;
         let (files, dirs): (&[PathBuf], &[PathBuf]) = match (lent, write) {
@@ -864,7 +876,7 @@ impl CallContext<'_> {
                 std::fs::remove_file(&path).map(|_| Value::Null).map_err(|e| format!("{e} ({})", crate::paths::shown(&path)))
             }
             "fs.exists" => {
-                let path = self.path(str_arg(p, "path")?, false, true)?;
+                let path = self.path_unchecked(str_arg(p, "path")?, false, true)?;
                 Ok(Value::from(path.exists()))
             }
             "fs.list" => {

@@ -1,0 +1,3 @@
+### A text box keeps the same last line in the preview and in exports
+- A text box (book captions, print text) decides whether its last line still fits with a tolerance of half a point instead of half a pixel, so a line that sits right at the bottom edge is now kept or dropped the same way in the preview, the JPEG and the PDF.
+- A text box whose ink would need more than about 1 GiB of working memory to draw in one piece (a rectangle of roughly 53 million pixels, down from 256 million) is refused with a message instead of drawn; text that large is not meant to be drawn whole, and the book draws only the part inside the page.

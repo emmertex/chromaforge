@@ -2565,6 +2565,10 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 "refused" => {
                     ui.weak(format!("{} {}", tr("can't be granted:"), state.field("reason").as_str().unwrap_or("")));
                 }
+                // a folder that was allowed and has gone: the grant stays
+                _ if state.field("exists").as_bool() == Some(false) => {
+                    ui.weak(tr("folder not found"));
+                }
                 _ => {}
             }
         });
@@ -2582,6 +2586,9 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 ui.weak(format!("{} {}", tr("can't be granted:"), r.field("reason").as_str().unwrap_or("")));
             } else {
                 ui.weak(tr("chosen in Settings"));
+                if r.field("exists").as_bool() == Some(false) {
+                    ui.weak(tr("folder not found"));
+                }
             }
             if Button::new(tr("Revoke")).small().widget(format!("pluginRevokeChosen:{}:{i}", e.id)).show(ui).clicked() {
                 actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));

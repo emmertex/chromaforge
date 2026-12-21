@@ -1823,9 +1823,14 @@ pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: 
 }
 
 pub fn command_tooltip(ui: &Ui, label: &str, shortcut: Option<&str>) -> String {
+    command_tooltip_for(ui.ctx().os() == egui::os::OperatingSystem::Mac, label, shortcut)
+}
+
+/// [`command_tooltip`] for a caller that has no `Ui`: `label (shortcut)`, the shortcut written for `mac` or not.
+pub fn command_tooltip_for(mac: bool, label: &str, shortcut: Option<&str>) -> String {
     let label = crate::i18n::tr(label);
     match shortcut {
-        Some(sc) => format!("{label} ({})", crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac)),
+        Some(sc) => format!("{label} ({})", crate::menubar::shortcut_text(sc, mac)),
         None => label.to_string(),
     }
 }
