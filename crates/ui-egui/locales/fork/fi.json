@@ -3774,6 +3774,7 @@
   "Some caches were not restored from the backup.": "Joitakin välimuisteja ei palautettu varmuuskopiosta.",
   "Some lines of the place name files could not be read and were left out.": "Joitakin paikannimitiedostojen rivejä ei voitu lukea, ja ne jätettiin pois.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Joitakin paikannimitiedostoja ei voitu ladata, joten osavaltioiden ja maiden nimiä voi puuttua. Päivitä paikannimet yrittääksesi uudelleen.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Osaa tämän sivun tekstistä ei voitu piirtää (se on liian suuri tai sen fonttia ei voitu käyttää).",
   "Sort Collections A–Z": "Lajittele kokoelmat A–Ö",
   "Soundtrack": "Ääniraita",
   "Source Code": "Lähdekoodi",

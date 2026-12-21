@@ -839,3 +839,23 @@ fn horizontal_scale_breaks_paragraph_lines_at_the_scaled_width() {
         assert!((ln.x1 - 130.0).abs() < 0.5, "{ln:?}");
     }
 }
+
+#[test]
+fn notdef_glyphs_counts_characters_no_font_has() {
+    let mut e = TextEngine::new();
+    // U+10FFFD is a plane-16 private-use character; the bundled Inter has no glyph for it.
+    for (text, want) in [
+        ("", 0),
+        ("Hello, Wörld! 0123", 0),
+        (" ", 0),
+        ("   ", 0),
+        ("\n\n", 0),
+        ("A\tB", 0),
+        (" \t \n \t ", 0),
+        ("\u{10FFFD}", 1),
+        ("a\u{10FFFD}b\u{10FFFD}\u{10FFFD}", 3),
+    ] {
+        let l = e.layout(&point(text, 12.0), 72.0);
+        assert_eq!(l.notdef_glyphs(), want, "{text:?}");
+    }
+}

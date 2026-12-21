@@ -3846,6 +3846,7 @@
   "Some caches were not restored from the backup.": "Vissa cacheminnen återställdes inte från säkerhetskopian.",
   "Some lines of the place name files could not be read and were left out.": "Vissa rader i filerna med ortnamn gick inte att läsa och utelämnades.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Vissa filer med ortnamn kunde inte hämtas, så delstater och landsnamn kan saknas. Uppdatera ortnamnen för att försöka igen.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "En del text på den här sidan kunde inte ritas (den är för stor, eller så gick dess typsnitt inte att använda).",
   "Sort Collections A–Z": "Sortera samlingar A–Ö",
   "Soundtrack": "Ljudspår",
   "Source Code": "Källkod",

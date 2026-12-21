@@ -34,6 +34,8 @@ lcc-geo = { workspace = true }
 lcc-watch = { workspace = true }
 lcc-hash = { workspace = true }
 lcc-layout = { workspace = true }
+# a book layout's page numbers and its saved book (`book.render` counts pages as the book export does)
+lcc-book = { workspace = true }
 lcc-print = { workspace = true }
 web-time = { workspace = true }
 lcc-preview = { workspace = true }
@@ -158,6 +160,8 @@ lcc-fuzzkit = { workspace = true }
 lcc-fidelity = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }
+# the book render test compares a page with the book crate's own render
+lcc-text = { workspace = true }
 # the in-memory SFTP server the plug-in sftp tests log in to (only with the `sftp` feature)
 lcc-webgallery = { workspace = true, features = ["test-support"] }
 # the catalog-upgrade test marks a store as an older build left it

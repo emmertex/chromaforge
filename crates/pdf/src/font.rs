@@ -17,6 +17,8 @@ pub(crate) struct FaceUse {
     pub font: lcc_text::FontData,
     pub glyphs: BTreeSet<u16>,
     pub chars: BTreeSet<char>,
+    /// What a glyph stands for where the layouts' clusters say (a ligature is its letters): glyph -> text.
+    pub said: BTreeMap<u16, String>,
     pub outlines_only: bool,
 }
 
@@ -28,7 +30,8 @@ pub(crate) struct Embedded {
     pub remap: BTreeMap<u16, u16>,
     /// CID -> advance width (1/1000 em).
     pub widths: Vec<(u16, f32)>,
-    pub to_unicode: Vec<(u16, char)>,
+    /// CID -> the text it stands for (one or several characters).
+    pub to_unicode: Vec<(u16, String)>,
     pub ascent: f32,
     pub descent: f32,
     pub cap_height: f32,
@@ -88,13 +91,28 @@ impl FaceUse {
         widths.sort_by_key(|w| w.0);
 
         let charmap = font.charmap();
-        let mut to_unicode: BTreeMap<u16, char> = BTreeMap::new();
+        let glyph_of = |c: char| charmap.map(c).and_then(|g| u16::try_from(g.to_u32()).ok());
+        let mut to_unicode: BTreeMap<u16, String> = BTreeMap::new();
+        // from the clusters: what the layout said each glyph is (a ligature, a contextual form). A glyph said to be a
+        // single character that the font's own map sends to another glyph was given to the wrong cluster; the map
+        // below has it right.
+        for (&g, said) in &self.said {
+            let mut it = said.chars();
+            if let (Some(c), None) = (it.next(), it.next())
+                && glyph_of(c).is_some_and(|own| own != g)
+            {
+                continue;
+            }
+            if let Some(&new) = remap.get(&g) {
+                to_unicode.entry(new).or_insert_with(|| said.clone());
+            }
+        }
+        // from the font's map for every glyph the clusters did not name
         for &c in &self.chars {
-            if let Some(g) = charmap.map(c)
-                && let Ok(g) = u16::try_from(g.to_u32())
+            if let Some(g) = glyph_of(c)
                 && let Some(&new) = remap.get(&g)
             {
-                to_unicode.entry(new).or_insert(c);
+                to_unicode.entry(new).or_insert_with(|| c.to_string());
             }
         }
 

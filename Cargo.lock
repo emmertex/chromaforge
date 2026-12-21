@@ -4676,6 +4676,7 @@ version = "26.50.2"
 dependencies = [
  "hayro",
  "lcc-codecs",
+ "lcc-color",
  "lcc-fuzzkit",
  "lcc-layout",
  "lcc-pdf",
@@ -5001,6 +5002,7 @@ dependencies = [
  "jxl-oxide",
  "lcc-actions",
  "lcc-audio-out",
+ "lcc-book",
  "lcc-brand",
  "lcc-cable",
  "lcc-camdb",
@@ -5051,6 +5053,7 @@ dependencies = [
  "lcc-sysmem",
  "lcc-testkit",
  "lcc-tether",
+ "lcc-text",
  "lcc-tflite",
  "lcc-tiff",
  "lcc-updater",
