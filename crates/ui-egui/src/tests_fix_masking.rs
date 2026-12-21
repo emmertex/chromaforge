@@ -489,7 +489,7 @@ fn double_click_label(h: &mut Headless, id: &str) -> Vec<String> {
     ran
 }
 
-// #82 #146 #66: a double click on a brush slider goes back to the brush preset's value, through `ui.set`
+// #82 #146 #66: a double click on a brush slider goes back to the brush preset's value, through `ui.setValue`
 #[test]
 fn the_brush_sliders_reset_to_the_presets_values_through_ui_set_in_both_layouts() {
     let preset = crate::state::BrushPreset::default();
@@ -498,7 +498,7 @@ fn the_brush_sliders_reset_to_the_presets_values_through_ui_set_in_both_layouts(
         exec(&mut h, "tool.brush", json!({"new": true}));
         h.step();
         for (id, set_to) in [("ui.brushSize", 60.0), ("ui.brushFeather", 10.0), ("ui.brushFlow", 20.0), ("ui.brushDensity", 5.0)] {
-            exec(&mut h, "ui.set", json!({"id": id, "value": set_to}));
+            exec(&mut h, "ui.setValue", json!({"id": id, "value": set_to}));
             h.step();
             let ran = double_click_label(&mut h, id);
             let shown = h.app.ui.brush_set(false);
@@ -509,7 +509,7 @@ fn the_brush_sliders_reset_to_the_presets_values_through_ui_set_in_both_layouts(
                 _ => (shown.density, preset.density),
             };
             assert_eq!(want.0, want.1, "compact {compact}: {id} went back to the brush preset's value");
-            assert!(ran.iter().any(|r| r == "ui.set"), "compact {compact}: {id} was set by the `ui.set` command: {ran:?}");
+            assert!(ran.iter().any(|r| r == "ui.setValue"), "compact {compact}: {id} was set by the `ui.setValue` command: {ran:?}");
         }
     }
 }

@@ -933,7 +933,7 @@ fn set_visualize_spots(app: &mut LccApp, on: bool) {
     app.ui.visualize_spots = on;
 }
 
-/// The Threshold slider of Special (what Visualize Spots shows as a spot), written once for both looks: a `ui.set`.
+/// The Threshold slider of Special (what Visualize Spots shows as a spot), written once for both looks: a `ui.setValue`.
 fn threshold_slider(app: &mut LccApp, ui: &mut egui::Ui) {
     let spec = ui_spec("ui.spotsThreshold", "Threshold");
     let out = slider(ui, &spec, app.ui.spots_threshold as f64, app.ui.visualize_spots, None);
@@ -941,7 +941,7 @@ fn threshold_slider(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 /// The slider spec of an interface value of the Remove panel: its range and default are the control surfaces' (the target
-/// `id`'s), so the panel, `ui.set` and the surfaces agree on them.
+/// `id`'s), so the panel, `ui.setValue` and the surfaces agree on them.
 fn ui_spec(id: &'static str, label: &'static str) -> lcc_develop::ControlSpec {
     let t = lcc_surface::targets::target_spec(id);
     lcc_develop::ControlSpec {
@@ -1059,7 +1059,7 @@ fn special_removers(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_de
 /// The Remove panel's brush size is shown in thousandths of the photo's long edge (the engine keeps a fraction of it).
 pub(crate) const REMOVE_SIZE_SCALE: f64 = 1000.0;
 
-/// One of the Remove panel's three brush sliders: its spec (the id is an interface value of `ui.set`), the name `spot.update`
+/// One of the Remove panel's three brush sliders: its spec (the id is an interface value of `ui.setValue`), the name `spot.update`
 /// gives the same thing, how much a slider step is of it, and where its value is read from: the selected spot when it is
 /// being edited, the panel's own (the next stroke's) otherwise.
 pub(crate) struct RemoveSlider {
@@ -1097,7 +1097,7 @@ pub(crate) fn remove_sliders() -> [RemoveSlider; 3] {
     ]
 }
 
-/// The three brush sliders. A slider moves the panel's value through `ui.set` (the next stroke's size, feather and opacity);
+/// The three brush sliders. A slider moves the panel's value through `ui.setValue` (the next stroke's size, feather and opacity);
 /// with `bound`, the spot being edited, it moves that spot too, inside one interaction (one Undo step per drag).
 fn remove_brush_sliders(app: &mut LccApp, ui: &mut egui::Ui, bound: Option<(usize, &lcc_develop::Spot)>) {
     for s in remove_sliders() {
@@ -1107,7 +1107,7 @@ fn remove_brush_sliders(app: &mut LccApp, ui: &mut egui::Ui, bound: Option<(usiz
             Some((i, _)) => {
                 let (id, key, scale) = (s.spec.id, s.key, s.scale);
                 super::edit::apply_slider_out_in(app, &ui.ctx().clone(), &s.spec, out, |app, v| {
-                    app.run("ui.set", json!({"id": id, "value": v}))?;
+                    app.run("ui.setValue", json!({"id": id, "value": v}))?;
                     app.run("spot.update", json!({"index": i, key: v / scale}))
                 });
             }

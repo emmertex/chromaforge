@@ -1,4 +1,4 @@
-//! The shared pieces the Develop panel fixes of review b64b stand on: the failure toast helper, the `ui.set` command,
+//! The shared pieces the Develop panel fixes of review b64b stand on: the failure toast helper, the `ui.setValue` command,
 //! the control surface's interface targets and `section.color`.
 
 use std::time::Duration;
@@ -133,10 +133,10 @@ fn report_once_gives_the_value_of_an_ok_result_and_tells_of_an_error() {
     assert_eq!(errors(&app), vec!["it broke".to_string()]);
 }
 
-/// #66 (#137, #146): `ui.set` moves an interface value the way its slider does, held to the range; what is not an
+/// #66 (#137, #146): `ui.setValue` moves an interface value the way its slider does, held to the range; what is not an
 /// interface value, or not a finite number, is an error that changes nothing.
 #[test]
-fn ui_set_moves_an_interface_value_and_refuses_what_is_not_one() {
+fn ui_set_value_moves_an_interface_value_and_refuses_what_is_not_one() {
     let mut app = app();
     let id = app.session.active().unwrap();
     let history = |app: &LccApp| app.session.catalog.photo(id).map_or(0, |p| p.history.len());
@@ -148,24 +148,24 @@ fn ui_set_moves_an_interface_value_and_refuses_what_is_not_one() {
         ("ui.brushFlow", |b| f64::from(b.flow)),
         ("ui.brushDensity", |b| f64::from(b.density)),
     ] {
-        let reply = app.run("ui.set", json!({"id": target, "value": 33.0})).unwrap();
+        let reply = app.run("ui.setValue", json!({"id": target, "value": 33.0})).unwrap();
         assert_eq!((reply["id"].as_str(), reply["value"].as_f64()), (Some(target), Some(33.0)), "{target}");
         assert_eq!(field(&app.ui.brush_set(app.ui.brush_erasing())), 33.0, "{target} reaches the brush");
         // held to its range, whatever it is given
         for (given, held) in [(1e308, 100.0), (-1e308, if target == "ui.brushFeather" || target == "ui.brushDensity" { 0.0 } else { 1.0 })] {
-            app.run("ui.set", json!({"id": target, "value": given})).unwrap();
+            app.run("ui.setValue", json!({"id": target, "value": given})).unwrap();
             assert_eq!(field(&app.ui.brush_set(app.ui.brush_erasing())), held, "{target} at {given}");
         }
     }
-    app.run("ui.set", json!({"id": "ui.maskOverlayOpacity", "value": 80.0})).unwrap();
+    app.run("ui.setValue", json!({"id": "ui.maskOverlayOpacity", "value": 80.0})).unwrap();
     assert_eq!(app.ui.mask_overlay_opacity, 80.0);
-    app.run("ui.set", json!({"id": "ui.brushAutoRange", "value": -40.0})).unwrap();
+    app.run("ui.setValue", json!({"id": "ui.brushAutoRange", "value": -40.0})).unwrap();
     assert_eq!(app.ui.brush_auto_range, -40.0);
-    app.run("ui.set", json!({"id": "ui.brushAutoRange", "value": 500.0})).unwrap();
+    app.run("ui.setValue", json!({"id": "ui.brushAutoRange", "value": 500.0})).unwrap();
     assert_eq!(app.ui.brush_auto_range, 100.0, "held to the Auto Mask range");
-    app.run("ui.set", json!({"id": "ui.spotsThreshold", "value": 12.0})).unwrap();
+    app.run("ui.setValue", json!({"id": "ui.spotsThreshold", "value": 12.0})).unwrap();
     assert_eq!(app.ui.spots_threshold, 12.0);
-    app.run("ui.set", json!({"id": "ui.removeFeather", "value": 20.0})).unwrap();
+    app.run("ui.setValue", json!({"id": "ui.removeFeather", "value": 20.0})).unwrap();
     assert_eq!(app.ui.remove_feather, 20.0);
     assert_eq!(history(&app), steps, "an interface value is not an Undo step");
     assert_eq!(exposure(&app), 0.0);
@@ -185,20 +185,23 @@ fn ui_set_moves_an_interface_value_and_refuses_what_is_not_one() {
         json!({"id": "", "value": 3.0}),
         json!(null),
     ] {
-        let e = app.run("ui.set", params.clone()).err().unwrap_or_else(|| panic!("{params} must be refused"));
-        assert!(e.starts_with("ui.set:"), "{params}: {e}");
+        let e = app.run("ui.setValue", params.clone()).err().unwrap_or_else(|| panic!("{params} must be refused"));
+        assert!(e.starts_with("ui.setValue:"), "{params}: {e}");
         let after = (app.ui.brush_set(false), app.ui.mask_overlay_opacity, app.ui.spots_threshold, app.ui.brush_auto_range, exposure(&app));
         assert_eq!(after, before, "{params} changed something");
     }
     assert_eq!(history(&app), steps);
 }
 
-/// The command list says what `ui.set` takes (as it does for the engine's commands) and lists every interface value.
+/// The command list says what `ui.setValue` takes (as it does for the engine's commands) and lists every interface value.
 #[test]
-fn ui_set_is_in_the_command_list_with_what_it_takes() {
+fn ui_set_value_is_in_the_command_list_with_what_it_takes() {
     let app = app();
     let all = crate::control::all_commands(&app);
-    let entry = all.as_array().unwrap().iter().find(|c| c["id"] == "ui.set").expect("ui.set is listed");
+    let entry = all.as_array().unwrap().iter().find(|c| c["id"] == "ui.setValue").expect("ui.setValue is listed");
+    // `ui.set` is the control channel's whole-state request, so a command of that name is out of its reach: a request
+    // with `{id, value}` would merge two unknown keys into the state and report success
+    assert!(all.as_array().unwrap().iter().all(|c| c["id"] != "ui.set"), "a command shares the name of a control request");
     assert_eq!(entry["ui"], true);
     let doc = entry["params"].as_str().expect("with its parameters");
     for target in lcc_surface::targets::all_targets().iter().filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui) {
