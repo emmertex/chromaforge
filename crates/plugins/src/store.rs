@@ -39,8 +39,8 @@ impl NamespaceStore {
     pub fn open(path: PathBuf) -> Result<NamespaceStore> {
         let bad = |e: String| Error::Io(format!("{}: {e}", path.display()));
         let mut store = NamespaceStore { path: Some(path.clone()), ..NamespaceStore::default() };
-        match std::fs::read(&path) {
-            Ok(b) if b.len() > MAX_NAMESPACE_BYTES => return Err(bad("too large".into())),
+        match lcc_readcap::read(&path, MAX_NAMESPACE_BYTES as u64) {
+            Err(lcc_readcap::ReadError::TooLarge(_)) => return Err(bad("too large".into())),
             Ok(b) => {
                 let v: Value = serde_json::from_slice(&b).map_err(|e| bad(e.to_string()))?;
                 if v.get("format").is_some() {
@@ -55,7 +55,7 @@ impl NamespaceStore {
                     store.legacy = Some(legacy).filter(|l| !l.is_empty());
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(bad(e.to_string())),
         }
         Ok(store)

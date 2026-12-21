@@ -66,15 +66,15 @@ fn path(dir: &Path) -> PathBuf {
 /// The largest list read (some 100 bytes a preview).
 const MAX_FILE: u64 = 64 << 20;
 
+/// The list kept in `p` of at most `max` bytes (a FIFO or a device in its place is not opened): `None` when it can't be used.
+fn read_entries(p: &Path, max: u64) -> Option<BTreeMap<String, Entry>> {
+    serde_json::from_slice(&lcc_readcap::read(p, max).ok()?).ok()
+}
+
 impl Kept {
     pub fn load(dir: &Path) -> Kept {
         let p = path(dir);
-        let entries = std::fs::metadata(&p)
-            .ok()
-            .filter(|m| m.len() <= MAX_FILE)
-            .and_then(|_| std::fs::read(&p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let entries = read_entries(&p, MAX_FILE).unwrap_or_default();
         Kept { entries, dirty: false, disk: None }
     }
 
@@ -250,4 +250,33 @@ pub(crate) fn evict(s: &mut Session) -> usize {
     }
     s.device_sync.lib = Some(lib);
     gone
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_fifo_for_the_kept_list_is_not_opened_and_is_an_empty_list() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-kept-fifo");
+        std::fs::create_dir_all(dir.join("sync")).unwrap();
+        if !lcc_testkit::make_fifo(&path(&dir)) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert!(lcc_testkit::within(10, move || Kept::load(&d).entries.is_empty()).expect("a FIFO must not be opened"));
+    }
+
+    #[test]
+    fn a_kept_list_is_read_at_the_limit_and_not_one_byte_past_it() {
+        let dir = lcc_testkit::TempDir::new("lc-sync-kept-cap");
+        let file = dir.join("previews.json");
+        for (len, read) in [(9, true), (10, true), (11, false)] {
+            let mut text = String::from("{}");
+            text.push_str(&" ".repeat(len - 2));
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read_entries(&file, 10).is_some(), read, "{len} bytes under a limit of 10");
+        }
+    }
 }

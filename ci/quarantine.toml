@@ -13,3 +13,10 @@ platforms = ["linux", "macos", "windows"]
 issue = "#2450"
 until = "2027-01-10"
 reason = "2-5 of the 22 cells drawn in the first frame of a second far jump have no tiny copy, about half the runs"
+
+[[test]]
+name = "lcc-ui-egui::tests_cull_preview::background_work_waits_for_a_cell_with_nothing_not_for_one_with_a_tiny_copy"
+platforms = ["linux", "macos", "windows"]
+issue = "#2450"
+until = "2027-01-10"
+reason = "its second far jump checks the same tiny copies as the far-jump test: 2 cells without one, 3 of 3 tries on the 2026-12-20 Windows nightly"

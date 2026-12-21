@@ -1,115 +1,46 @@
-const EOCD_SIG: u32 = 0x0605_4b50;
-const CENTRAL_SIG: u32 = 0x0201_4b50;
-const LOCAL_SIG: u32 = 0x0403_4b50;
+//! A file out of a zip, as the MediaPipe `.task` bundles hold their models (stored, not compressed): the reading is
+//! [`lcc_zipread`], which checks the directory, the local header and the file's CRC-32.
 
-fn u16_at(b: &[u8], at: usize) -> Option<usize> {
-    let s = b.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]) as usize)
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn eocd(zip: &[u8]) -> Option<usize> {
-    let last = zip.len().checked_sub(22)?;
-    let first = last.saturating_sub(u16::MAX as usize);
-    (first..=last).rev().find(|&p| u32_at(zip, p) == Some(EOCD_SIG))
-}
-
+/// The stored file whose path in the archive `zip` is exactly `name`, borrowed from it; `None` when the archive is
+/// damaged, has no such file, has two, or holds it compressed.
 pub fn entry<'a>(zip: &'a [u8], name: &str) -> Option<&'a [u8]> {
-    let e = eocd(zip)?;
-    let count = u16_at(zip, e + 10)?;
-    let mut p = u32_at(zip, e + 16)? as usize;
-    for _ in 0..count {
-        if u32_at(zip, p)? != CENTRAL_SIG {
-            return None;
-        }
-        let method = u16_at(zip, p + 10)?;
-        let size = u32_at(zip, p + 20)?;
-        let name_len = u16_at(zip, p + 28)?;
-        let extra_len = u16_at(zip, p + 30)?;
-        let comment_len = u16_at(zip, p + 32)?;
-        let local = u32_at(zip, p + 42)? as usize;
-        let n = zip.get(p.checked_add(46)?..p.checked_add(46 + name_len)?)?;
-        if n == name.as_bytes() {
-            if method != 0 || size == u32::MAX {
-                return None;
-            }
-            if u32_at(zip, local)? != LOCAL_SIG {
-                return None;
-            }
-            let start = local.checked_add(30 + u16_at(zip, local + 26)? + u16_at(zip, local + 28)?)?;
-            return zip.get(start..start.checked_add(size as usize)?);
-        }
-        p = p.checked_add(46 + name_len + extra_len + comment_len)?;
-    }
-    None
+    lcc_zipread::stored_slice(zip, name).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn build(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut central = Vec::new();
-        for (name, data) in entries {
-            let off = out.len() as u32;
-            out.extend_from_slice(&LOCAL_SIG.to_le_bytes());
-            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            out.extend_from_slice(&3u16.to_le_bytes());
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&[1, 2, 3]);
-            out.extend_from_slice(data);
-            central.extend_from_slice(&CENTRAL_SIG.to_le_bytes());
-            central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            central.extend_from_slice(&[0; 12]);
-            central.extend_from_slice(&off.to_le_bytes());
-            central.extend_from_slice(name.as_bytes());
-        }
-        let cd = out.len() as u32;
-        out.extend_from_slice(&central);
-        out.extend_from_slice(&EOCD_SIG.to_le_bytes());
-        out.extend_from_slice(&[0, 0, 0, 0]);
-        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
-        out.extend_from_slice(&cd.to_le_bytes());
-        out.extend_from_slice(&[0, 0]);
-        out
-    }
+    use lcc_zipread::fixtures::{get32, places, set32, zip as build};
 
     #[test]
     fn finds_stored_entries() {
-        let z = build(&[("a.tflite", b"hello"), ("dir/b.bin", b"world!")]);
+        let z = build(&[("a.tflite", b"hello", false), ("dir/b.bin", b"world!", false)]);
         assert_eq!(entry(&z, "a.tflite"), Some(&b"hello"[..]));
         assert_eq!(entry(&z, "dir/b.bin"), Some(&b"world!"[..]));
+        assert_eq!(entry(&z, "b.bin"), None, "the path is the name: a file inside a folder is not found by its own name");
         assert_eq!(entry(&z, "missing"), None);
     }
 
     #[test]
     fn malformed_archives_are_none() {
-        let z = build(&[("a.tflite", b"hello"), ("b", b"x")]);
+        let z = build(&[("a.tflite", b"hello", false), ("b", b"x", false)]);
         for n in 0..z.len() {
             let _ = entry(&z[..n], "a.tflite");
             let _ = entry(&z[n..], "b");
         }
+        let (cd, eocd) = places(&z);
         let mut bad = z.clone();
-        let len = bad.len();
-        bad[len - 6..len - 2].copy_from_slice(&u32::MAX.to_le_bytes());
+        set32(&mut bad, eocd + 16, u32::MAX);
         assert_eq!(entry(&bad, "a.tflite"), None);
         let mut deflated = z.clone();
-        let cd = u32_at(&z, len - 6).unwrap() as usize;
         deflated[cd + 10] = 8;
         assert_eq!(entry(&deflated, "a.tflite"), None);
+        // a compressed file is not borrowed, and a changed byte is caught by the checksum
+        assert_eq!(entry(&build(&[("c", b"zzzz", true)]), "c"), None);
+        let mut flipped = z.clone();
+        let data = get32(&z, cd + 42) as usize + 30 + "a.tflite".len();
+        flipped[data] ^= 1;
+        assert_eq!(entry(&flipped, "a.tflite"), None);
         assert_eq!(entry(&[], "a"), None);
     }
 }

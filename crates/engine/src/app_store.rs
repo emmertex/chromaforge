@@ -533,11 +533,11 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// A file of at most `max` bytes (`None` when missing).
 fn read_capped(path: &Path, max: u64) -> std::result::Result<Option<Vec<u8>>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if !m.is_file() => Err(format!("{}: not a regular file", path.display())),
-        Ok(m) if m.len() > max => Err(format!("{}: {} bytes is too large", path.display(), m.len())),
-        Ok(_) => std::fs::read(path).map(Some).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    use lcc_readcap::ReadError;
+    // (an old install's files are read as they are: a link in their place is not one of them)
+    match lcc_readcap::read_no_follow(path, max) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }

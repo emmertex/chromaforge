@@ -1227,7 +1227,8 @@ impl SidecarData {
 /// Exif of their first [`ORIENTATION_SPAN`]; when that part doesn't, the Exif may come later ([`late_orientation`]).
 /// A WebP's chunks are always walked, since its last EXIF chunk is the one that counts ([`webp_orientation`]).
 fn file_orientation(path: &str) -> Option<lcc_meta::Orientation> {
-    let mut file = std::fs::File::open(path).ok()?;
+    // (a FIFO or a device named like a photo is not opened)
+    let (mut file, _) = lcc_readcap::open_read(Path::new(path), lcc_readcap::Follow::Links).ok()?;
     let mut head = Vec::new();
     (&mut file).take(ORIENTATION_SPAN).read_to_end(&mut head).ok()?;
     if (head.len() as u64) < ORIENTATION_SPAN {
@@ -1804,7 +1805,7 @@ fn write_sidecar_unless_changed(path: &Path, data: &[u8], seen: Option<SidecarSt
 /// is not, and a failed write leaves no partial `.bak-*` behind.
 fn backup(path: &Path, stamp: &str) -> std::io::Result<PathBuf> {
     // never a link's target: a sidecar linked to a private file would be copied next to the photo (issue #2122)
-    let bytes = lcc_catalog::safe_file::read_no_follow(path)?;
+    let bytes = lcc_catalog::safe_file::read_no_follow_max(path, SIDECAR_READ_MAX)?;
     let stamp: String = stamp.chars().filter(char::is_ascii_alphanumeric).collect();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut names = (0..1000).map(|k| path.with_file_name(if k == 0 { format!("{name}.bak-{stamp}") } else { format!("{name}.bak-{stamp}-{k}") }));
@@ -2187,7 +2188,7 @@ fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> 
         return read_capped(&sc, SIDECAR_READ_MAX).ok().and_then(|b| String::from_utf8(b).ok()).map(|s| (s, sc));
     }
     if kind == MediaKind::Raw {
-        let mut file = std::fs::File::open(original).ok();
+        let mut file = lcc_readcap::open_read(Path::new(original), lcc_readcap::Follow::Links).ok().map(|(f, _)| f);
         let x = raw_embedded_xmp(file.as_mut(), || match read_capped(original.as_ref(), crate::bounded_read::MAX_MEDIA_BYTES) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -2198,7 +2199,7 @@ fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> 
         return Some((x, PathBuf::from(original)));
     }
     if kind == MediaKind::Image {
-        let mut file = std::fs::File::open(original).ok()?;
+        let (mut file, _) = lcc_readcap::open_read(Path::new(original), lcc_readcap::Follow::Links).ok()?;
         let mut soi = [0; 2];
         file.read_exact(&mut soi).ok()?;
         file.seek(SeekFrom::Start(0)).ok()?;

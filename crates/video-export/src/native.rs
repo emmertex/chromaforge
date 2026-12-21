@@ -61,7 +61,10 @@ pub struct ClipReport {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
+    /// Whether the movie has a sound track.
     pub has_audio: bool,
+    /// Set when the clip has sound the movie does not: its audio could not be decoded.
+    pub audio_note: Option<crate::audio::AudioNote>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -270,7 +273,7 @@ fn run(
     let mut video = VideoOut::new(opts.format, quality, w, h, fnum, fden)?;
     let vtrack = mux.add_track(video.track_config()).map_err(enc)?;
     let end = t0 + total as f64 * f64::from(fden) / f64::from(fnum);
-    let audio = crate::audio::encode_audio_range(src, t0, end, opts.format, cancel)?;
+    let crate::audio::ClipAudio { track: audio, note: audio_note } = crate::audio::encode_audio_range(src, t0, end, opts.format, cancel)?;
     let atrack = match &audio {
         Some(a) => Some(mux.add_track(a.track_config()).map_err(enc)?),
         None => None,
@@ -413,6 +416,7 @@ fn run(
         width: w,
         height: h,
         has_audio: audio.is_some(),
+        audio_note,
     })
 }
 

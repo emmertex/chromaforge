@@ -7837,7 +7837,10 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     } else {
                         // on the picture: the active photo changes, the set stays; on the frame: this photo alone
                         let on_picture = resp.interact_pointer_pos().is_none_or(|at| picture.contains(at));
-                        app.run("library.select", json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture)}))
+                        app.run(
+                            "library.select",
+                            json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture || app.session.selection.active == Some(*id))}),
+                        )
                     };
                     if compare && let Err(e) = r {
                         app.toast_error(ui.ctx(), e);
@@ -7856,6 +7859,12 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 // the same photo actions as the grid and loupe (Restore / Delete Permanently in Recently Deleted)
                 super::compare::activate_on_right_click(app, &resp, *id);
                 crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
+            }
+            // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
+            // and below them have no click handler, so a stray click there keeps a culling selection
+            let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(r.right(), area.bottom()));
+            if after.width() > 0.5 && ui.interact(after, egui::Id::new("film-after-last"), Sense::click()).clicked() {
+                let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
             }
         },
     );

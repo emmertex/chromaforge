@@ -1,7 +1,7 @@
 //! `lcc-video` backend. Caches the last clip's reader for scrubbing.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{FrameImage, FrameIter, VideoBackend, VideoInfo};
 
@@ -10,23 +10,14 @@ pub struct LccVideo {
     reader: Mutex<Option<(PathBuf, lcc_video::FrameReader)>>,
     /// Cached `(path, can_play_audio)` to avoid repeated demux.
     audio: Mutex<Option<(PathBuf, bool)>>,
+    /// The last clip's frame list, or that it has none (a clip that can't be opened is asked once, not on every
+    /// poll of its state). Read through its own reader: a frame being decoded holds `reader` for its whole decode.
+    times: Mutex<Option<(PathBuf, Option<Arc<[f64]>>)>>,
 }
 
 impl VideoBackend for LccVideo {
     fn probe(&self, path: &Path) -> Result<VideoInfo, String> {
-        let i = lcc_video::probe(path).map_err(|e| e.to_string())?;
-        if !i.decodable {
-            return Err(format!("unsupported video: {} can't be decoded", i.codec));
-        }
-        Ok(VideoInfo {
-            duration: i.duration,
-            fps_num: i.fps_num,
-            fps_den: i.fps_den,
-            width: i.width,
-            height: i.height,
-            codec: i.codec,
-            has_audio: i.has_audio,
-        })
+        VideoInfo::from_probe(&lcc_video::probe(path).map_err(|e| e.to_string())?)
     }
 
     fn can_play_audio(&self, path: &Path) -> bool {
@@ -42,6 +33,23 @@ impl VideoBackend for LccVideo {
         let ok = lcc_video::AudioReader::open(path).is_ok();
         *slot = Some((path.to_path_buf(), ok));
         ok
+    }
+
+    fn frame_times(&self, path: &Path) -> Result<Arc<[f64]>, String> {
+        let mut slot = self.times.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((p, times)) = slot.as_ref()
+            && p == path
+        {
+            return times.clone().ok_or_else(|| "the clip's frames can't be listed".into());
+        }
+        let times = match lcc_video::FrameReader::open(path) {
+            Ok(r) => Some(Arc::<[f64]>::from(r.frame_times())).filter(|t| !t.is_empty()),
+            // a clip that can't be read now (an offline drive, a copy in progress) is asked again next time
+            Err(lcc_video::VideoError::Io(e)) => return Err(e),
+            Err(_) => None,
+        };
+        *slot = Some((path.to_path_buf(), times.clone()));
+        times.ok_or_else(|| "the clip's frames can't be listed".into())
     }
 
     fn frame_at(&self, path: &Path, t: f64, max_side: Option<u32>) -> Result<FrameImage, String> {

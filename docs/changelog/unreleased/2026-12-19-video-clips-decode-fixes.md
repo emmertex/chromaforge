@@ -1,0 +1,5 @@
+## Fixes
+
+- **Video: seeking and sound:** audio seeks in MPEG-TS clips no longer land past the target (playback started late, a trimmed export started with silence); 5.1 / 7.1 AAC and Opus sound is reordered to WAV channel order for playback and export (the centre was heard as left and the bass as a surround).
+- **Video: decoding:** HEVC the decoder cannot do (4:2:2, 4:4:4, over 12-bit) is reported as not decodable at import; scaled previews and exports land on the requested size instead of at up to half of it and enlarged; edit-list trimmed MP4/MOV clips start at the edit and report a duration that ends with the last frame; HLG / PQ signalled only in the stream is reported as HDR; interlaced ProRes and DNxHD are deinterlaced; AV1 primaries 7 and 11 get their colours; a zero time scale in the file is an error.
+- **Video: dates:** Matroska / WebM creation dates are shown in the computer's time zone like MP4 ones, and a date tag that is only a year no longer hides the movie header's date.
