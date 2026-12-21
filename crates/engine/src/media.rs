@@ -2657,18 +2657,37 @@ pub struct KeptThumb {
     /// phone's ([`MediaCache::phone_thumbs`]). A computer renders each size.
     serve_larger: bool,
     /// The photo has only its import look ([`crate::import::has_import_look`]): a kept thumbnail whose record names no
-    /// settings (kept before records did) may stand in for it ([`kept_may_stand_in`]).
+    /// settings (kept before records did) may stand in for it, as may one saved after the photo's last edit ([`kept_may_stand_in`]).
     import_look: bool,
+    /// When the photo was last edited (its catalog `edited` time; `None`: never edited): a kept thumbnail saved after
+    /// it shows the photo's current settings ([`kept_newer_than_edit`]).
+    edited: Option<String>,
 }
 
 /// Whether a kept thumbnail with `record` ([`KeptThumb::keep`]) may stand in for a photo whose settings hash is
-/// `settings_hash`: a record that names settings, when they are these; one kept before records did, only for a photo
-/// with its import look (`import_look`).
-pub(crate) fn kept_may_stand_in(record: Option<&[u8]>, settings_hash: u64, import_look: bool) -> bool {
+/// `settings_hash`: a record that names settings, when they are these; one kept before records did, when `trust_old`
+/// (the photo has its import look, or the picture was saved after the photo's last edit: [`kept_newer_than_edit`]).
+pub(crate) fn kept_may_stand_in(record: Option<&[u8]>, settings_hash: u64, trust_old: bool) -> bool {
     match record.and_then(|r| r.get(24..32)).and_then(|b| <[u8; 8]>::try_from(b).ok()) {
         Some(b) => u64::from_le_bytes(b) == settings_hash,
-        None => import_look,
+        None => trust_old,
     }
+}
+
+/// Whether a kept thumbnail saved at `saved_at` (its file's time) shows the settings of a photo last edited at
+/// `edited` (its catalog edit time): saved after the edit, or the photo was never edited. An edit time or file time
+/// that can't be read never trusts it.
+pub(crate) fn kept_newer_than_edit(saved_at: Option<std::time::SystemTime>, edited: Option<&str>) -> bool {
+    let Some(edited) = edited else {
+        return true;
+    };
+    let Some(edit_secs) = lcc_catalog::dates::instant(edited) else {
+        return false;
+    };
+    let Some(saved_secs) = saved_at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()) else {
+        return false;
+    };
+    saved_secs > edit_secs
 }
 
 impl KeptThumb {
@@ -2678,10 +2697,13 @@ impl KeptThumb {
     }
 
     /// The kept thumbnail as a stand-in for a photo whose original is there, while its render for this version and
-    /// size is on its way: only when it shows the photo's current settings ([`kept_may_stand_in`]).
+    /// size is on its way: only when it shows the photo's current settings ([`kept_may_stand_in`], [`kept_newer_than_edit`]).
     pub(crate) fn stand_in(&self) -> Option<Arc<Rgba8>> {
+        // (the file's time is read before the picture: reading a file unused for a long while brings its date forward)
+        let saved_at = self.cache.disk().and_then(|d| d.modified(self.alias));
+        let trust_old = self.import_look || kept_newer_than_edit(saved_at, self.edited.as_deref());
         let (img, record) = self.cache.get_latest_with(self.alias)?;
-        kept_may_stand_in(record.as_deref(), self.settings_hash, self.import_look).then_some(img)
+        kept_may_stand_in(record.as_deref(), self.settings_hash, trust_old).then_some(img)
     }
 
     /// The cache keys of this thumbnail (the same settings, version, camera profiles, sensor maps and source level)
@@ -3002,6 +3024,7 @@ impl crate::Session {
             salt: thumb_salt,
             serve_larger: self.media.phone_thumbs,
             import_look: crate::import::has_import_look(&p),
+            edited: p.edited.clone(),
         });
         let placement = (!before).then(|| self.placement_with(&p, &settings, apply_crop));
         Some(RenderJob {
@@ -4598,6 +4621,21 @@ mod tests {
         assert!(kept_may_stand_in(Some(old), 77, true));
         assert!(!kept_may_stand_in(None, 77, false));
         assert!(kept_may_stand_in(None, 77, true));
+    }
+
+    #[test]
+    fn an_old_kept_thumbnail_stands_in_only_when_saved_after_the_last_edit() {
+        let at = |secs: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        // 2026-12-18T18:55:21+10:00
+        let edit = 1_797_584_121;
+        let edited = Some("2026-12-18T18:55:21+10:00");
+        assert!(kept_newer_than_edit(at(edit + 60), edited));
+        assert!(!kept_newer_than_edit(at(edit - 60), edited));
+        assert!(!kept_newer_than_edit(at(edit), edited));
+        assert!(!kept_newer_than_edit(None, edited));
+        assert!(!kept_newer_than_edit(at(edit + 60), Some("not a date")));
+        assert!(kept_newer_than_edit(at(1), None));
+        assert!(kept_newer_than_edit(None, None));
     }
 
     /// A file-exists probe that does not answer until dropped (or 30 s, as a backstop): the original's availability
