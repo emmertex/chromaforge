@@ -2069,7 +2069,7 @@ mod tests {
         let mut s = Session::with_demo();
         let real = s.catalog.photos().next().unwrap().id;
         let doc = two_photo_layout([&real.0.to_string(), "999999999"]);
-        let path = std::env::temp_dir().join(format!("cf-missing-photo-{}.jpg", std::process::id()));
+        let path = lcc_testkit::TempFile::new("cf-missing-photo", "page.jpg");
         let e = s.execute("print.render", &json!({"document": doc, "path": path.to_string_lossy()})).unwrap_err().to_string();
         assert!(e.contains("page 1, cell 2") && e.contains("no photo 999999999"), "{e}");
         assert!(!path.exists());
